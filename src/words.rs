@@ -546,16 +546,21 @@ mod tests {
         );
     }
 
+    /// A piece in the middle of an alias's word is not the start of a word.
     #[test]
-    fn peek_does_not_find_keep() {
-        for hit in search("eek") {
-            assert!(
-                !matches!(hit.rank.matched, Matched::Alias { .. }),
-                "eek matched an alias of {}: {:?}",
-                hit.long_name,
-                hit.rank
-            );
-        }
+    fn eek_does_not_find_peek() {
+        let aliases = [Alias {
+            word: "Peek".to_string(),
+            source: None,
+        }];
+        let candidate = Candidate {
+            title: Some("Look"),
+            long_name: "look-rows",
+            aliases: &aliases,
+            sentence: "A sentence.",
+        };
+        assert_eq!(rank("pee", &candidate).map(|r| r.tier), Some(4));
+        assert_eq!(rank("eek", &candidate), None);
     }
 
     #[test]
