@@ -207,7 +207,7 @@ const MODULE_FILES: [&str; 59] = [
     "spec.rs",
     "state.rs",
     // What each operation is called: its title, its sentence and the words other
-    // tools use for it, from Meridian's operation catalogue. Published, and its
+    // tools use for it, from Meridian's operation catalogue, and its stage. Published, and its
     // items frozen in `the_words_module_declares_only_contracted_items`.
     "words.rs",
     // Where a Protocol that names no `db:` keeps its working database: arc's data
@@ -228,7 +228,7 @@ const MODULE_FILES: [&str; 59] = [
 /// `src/spec.rs`: editing an existing spec goes through the write path, which splices
 /// original bytes and never re-serialises. This freeze keeps any change to that
 /// arrangement a deliberate, version-visible act instead of a silent drift.
-const FROZEN_DERIVES: [(&str, &str, &[&str]); 29] = [
+const FROZEN_DERIVES: [(&str, &str, &[&str]); 30] = [
     (
         "words.rs",
         "Alias",
@@ -238,6 +238,11 @@ const FROZEN_DERIVES: [(&str, &str, &[&str]); 29] = [
         "words.rs",
         "OperationWords",
         &["Debug", "Clone", "PartialEq", "Eq", "Deserialize"],
+    ),
+    (
+        "words.rs",
+        "Stage",
+        &["Debug", "Clone", "Copy", "PartialEq", "Eq", "Hash"],
     ),
     (
         "manifest.rs",
@@ -1093,8 +1098,11 @@ fn the_words_module_declares_only_contracted_items() {
         frozen(&[
             "Alias",
             "OperationWords",
+            "Stage",
+            "name",
             "operations",
             "of",
+            "stage",
             "landscape_commit"
         ]),
         "`arcform::words` is published. A new `pub` item there widens the contract: \

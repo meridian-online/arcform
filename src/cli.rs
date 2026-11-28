@@ -2840,6 +2840,21 @@ mod tests {
             .find(|e| e["long_name"] == "fill-nulls")
             .expect("fill-nulls is listed");
         assert_eq!(fill["title"], "Fill in missing values");
+        assert_eq!(fill["stage"], "shape");
+    }
+
+    #[test]
+    fn operation_describe_carries_the_stage() {
+        for (long_name, stage) in [
+            ("read-file", "connect"),
+            ("fill-nulls", "shape"),
+            ("join-tables", "model"),
+        ] {
+            let mut out = Vec::new();
+            operation_describe(long_name, &mut out).expect("describe succeeds");
+            let described: serde_json::Value = serde_json::from_slice(&out).expect("JSON");
+            assert_eq!(described["stage"], stage, "{described}");
+        }
     }
 
     #[test]

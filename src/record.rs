@@ -68,6 +68,7 @@ use crate::edit::{
 };
 use crate::error::{Error, Result};
 use crate::manifest::{MANIFEST_FILENAME, Manifest};
+use crate::words::Stage;
 
 /// The one-line header every generated model file opens with. The text after
 /// the marker is the caller's provenance note — which tool wrote the file and
@@ -646,6 +647,8 @@ const READ_FILE: &str = "read-file";
 pub(crate) struct Operation {
     /// The operation's identity: lower case, hyphenated, the verb first.
     pub(crate) long_name: &'static str,
+    /// The stage of the analyst's work the operation belongs to.
+    pub(crate) stage: Stage,
     /// One sentence saying what the operation does.
     pub(crate) summary: &'static str,
     /// Each thing the operation reads, in the order a caller names them:
@@ -867,6 +870,7 @@ const STEP_TABLE: Role = Role {
 const CATALOGUE: &[Operation] = &[
     Operation {
         long_name: FILTER_ROWS,
+        stage: Stage::Shape,
         summary: "Keeps the rows of a table for which a SQL condition holds.",
         reads: &[
             Role {
@@ -898,6 +902,7 @@ const CATALOGUE: &[Operation] = &[
     },
     Operation {
         long_name: SORT_ROWS,
+        stage: Stage::Shape,
         summary: "Orders the rows of a table by a SQL `ORDER BY` clause.",
         reads: &[
             Role {
@@ -929,6 +934,7 @@ const CATALOGUE: &[Operation] = &[
     },
     Operation {
         long_name: HIDE_COLUMN,
+        stage: Stage::Shape,
         summary: "Leaves one column out of a table, keeping every other column and every row.",
         reads: &[
             Role {
@@ -960,6 +966,7 @@ const CATALOGUE: &[Operation] = &[
     },
     Operation {
         long_name: RENAME_COLUMN,
+        stage: Stage::Shape,
         summary: "Renames one column of a table, keeping every column in its place and every row.",
         reads: &[
             Role {
@@ -991,6 +998,7 @@ const CATALOGUE: &[Operation] = &[
     },
     Operation {
         long_name: DERIVE_COLUMN,
+        stage: Stage::Shape,
         summary: "Adds one column to a table, computed for each row by a SQL expression, keeping every other column and every row.",
         reads: &[
             Role {
@@ -1022,6 +1030,7 @@ const CATALOGUE: &[Operation] = &[
     },
     Operation {
         long_name: CAST_COLUMN,
+        stage: Stage::Shape,
         summary: "Converts one column of a table to another type, keeping every other column and every row.",
         reads: &[
             Role {
@@ -1053,6 +1062,7 @@ const CATALOGUE: &[Operation] = &[
     },
     Operation {
         long_name: SUMMARISE_ROWS,
+        stage: Stage::Shape,
         summary: "Summarises the rows of a table with SQL aggregates, one row for each group or one for the whole table.",
         reads: &[
             Role {
@@ -1084,6 +1094,7 @@ const CATALOGUE: &[Operation] = &[
     },
     Operation {
         long_name: DEDUPE_ROWS,
+        stage: Stage::Shape,
         summary: "Keeps one row of each set of duplicates in a table: one of each set of identical rows, or the first in an order of each key's rows.",
         reads: &[
             Role {
@@ -1115,6 +1126,7 @@ const CATALOGUE: &[Operation] = &[
     },
     Operation {
         long_name: LIMIT_ROWS,
+        stage: Stage::Shape,
         summary: "Keeps a given number of the rows of a table: the first in a SQL `ORDER BY` order, or the first that come.",
         reads: &[
             Role {
@@ -1146,6 +1158,7 @@ const CATALOGUE: &[Operation] = &[
     },
     Operation {
         long_name: FILL_NULLS,
+        stage: Stage::Shape,
         summary: "Fills the missing values of one column of a table with a SQL expression, keeping every other column and every row.",
         reads: &[
             Role {
@@ -1177,6 +1190,7 @@ const CATALOGUE: &[Operation] = &[
     },
     Operation {
         long_name: JOIN_TABLES,
+        stage: Stage::Model,
         summary: "Joins a table to another on a key, keeping the rows the join's kind keeps.",
         reads: &[
             Role {
@@ -1217,6 +1231,7 @@ const CATALOGUE: &[Operation] = &[
     },
     Operation {
         long_name: APPEND_ROWS,
+        stage: Stage::Model,
         summary: "Appends the rows of one or more tables to a table's, matching columns by name and keeping every row, duplicates included.",
         reads: &[
             Role {
@@ -1257,6 +1272,7 @@ const CATALOGUE: &[Operation] = &[
     },
     Operation {
         long_name: READ_FILE,
+        stage: Stage::Connect,
         summary: "Makes a table from a file, a glob of files or a URL, as DuckDB reads it.",
         reads: &[],
         writes: &[STEP_TABLE],
@@ -2712,9 +2728,9 @@ impl Operation {
         })
     }
 
-    /// The listing entry: the long name, the one line saying what it does, and
-    /// what the operation catalogue calls it — its title, its sentence and the
-    /// words other tools use for it.
+    /// The listing entry: the long name, the one line saying what it does, its
+    /// stage, and what the operation catalogue calls it — its title, its
+    /// sentence and the words other tools use for it.
     pub(crate) fn listing(&self) -> serde_json::Value {
         let mut entry = serde_json::json!({
             "long_name": self.long_name,
@@ -2738,13 +2754,14 @@ impl Operation {
         entry
     }
 
-    /// Put the catalogue's words for the operation into `entry`. Every
-    /// operation has them: `words`' tests hold the embedded catalogue to one
-    /// entry per operation, so an operation without one fails the build's
-    /// tests, not a user's command.
+    /// Put the operation's stage and the catalogue's words for it into
+    /// `entry`. Every operation has words: `words`' tests hold the embedded
+    /// catalogue to one entry per operation, so an operation without one fails
+    /// the build's tests, not a user's command.
     fn add_words(&self, entry: &mut serde_json::Value) {
         let words = crate::words::of(self.long_name)
             .unwrap_or_else(|| panic!("operations.json has no entry for {}", self.long_name));
+        entry["stage"] = self.stage.name().into();
         for (key, value) in words.fields() {
             entry[key] = value;
         }
@@ -6914,6 +6931,7 @@ mod tests {
     fn operation_taking(parameters: fn() -> serde_json::Value) -> Operation {
         Operation {
             long_name: "test-op",
+            stage: Stage::Shape,
             summary: "A test operation.",
             reads: &[],
             writes: &[],
