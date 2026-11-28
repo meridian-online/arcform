@@ -4947,8 +4947,8 @@ mod tests {
                 .map(String::as_str)
                 .collect();
             keys.sort_unstable();
-            // An operation's description adds the catalogue's words to the five,
-            // and an operator's adds `wraps` and `example`.
+            // An operation's description adds its stage and the catalogue's
+            // words to the five, and an operator's adds `wraps` and `example`.
             let expected: &[&str] = if operation(name).is_some() {
                 &[
                     "aliases",
@@ -4956,6 +4956,7 @@ mod tests {
                     "parameters",
                     "reads",
                     "sentence",
+                    "stage",
                     "summary",
                     "title",
                     "writes",
