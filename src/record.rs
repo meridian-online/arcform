@@ -4929,8 +4929,8 @@ mod tests {
     ];
 
     // Every description, of an operation or of an operator, is read the same way
-    // by a caller: the same five keys (and an operation's `title`, `sentence` and
-    // `aliases`, or an operator's `wraps` and `example`), and each role in `reads` and `writes` named
+    // by a caller: the same five keys (and an operation's `stage`, `title`,
+    // `sentence` and `aliases`, or an operator's `wraps` and `example`), and each role in `reads` and `writes` named
     // once, of a kind arc knows, with a sentence to print, an `of` that points back
     // at an earlier read that holds columns, and `min_items` on a list alone. An
     // operation reads nothing, or reads first one required table called `table`,
