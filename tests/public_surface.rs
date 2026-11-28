@@ -121,7 +121,11 @@ const EXPORTED: [(&str, &str); 51] = [
 /// Every type `arcform::words` publishes, and the module that owns it. Kept apart
 /// from `EXPORTED`, which is compared exactly with `spec`'s re-exports, and joined to
 /// it wherever an impl's location or a rename is checked.
-const WORDS_EXPORTED: [(&str, &str); 2] = [("Alias", "words.rs"), ("OperationWords", "words.rs")];
+const WORDS_EXPORTED: [(&str, &str); 3] = [
+    ("Alias", "words.rs"),
+    ("OperationWords", "words.rs"),
+    ("Stage", "words.rs"),
+];
 
 /// Every module file in the crate. Frozen so a new one cannot be added without
 /// passing under the checks below.
