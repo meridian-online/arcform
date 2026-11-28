@@ -16,7 +16,7 @@ use super::sql_lit;
 /// The bound a rule gives on one step's `with:` block, as worked out from the files on
 /// disk.
 ///
-/// The run's refusal reads `at_most`, `path` and `rows`; `role` and `reason` are there
+/// The run's refusal reads `at_most`, `path`, `rows` and `minus`; `role` and `reason` are there
 /// for a description of the step, which shows what was counted or why nothing was.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[allow(dead_code)]
@@ -30,6 +30,8 @@ pub(crate) struct WorkedBound {
     pub path: String,
     /// The rows the file holds, or `None` when it could not be counted.
     pub rows: Option<u64>,
+    /// What the rule takes off the row count (`minus`, 0 when the rule leaves it out).
+    pub minus: u64,
     /// Why the input was not counted, when it was not. `None` whenever `at_most` is
     /// set.
     pub reason: Option<String>,
@@ -54,6 +56,7 @@ pub(crate) fn work_out(
         role: role.clone(),
         path,
         rows: None,
+        minus,
         reason: Some(reason),
     };
 
@@ -91,6 +94,7 @@ pub(crate) fn work_out(
         role,
         path,
         rows: Some(rows),
+        minus,
         reason: None,
     })
 }
@@ -112,8 +116,7 @@ pub(crate) fn past_bound_sentence(
     let property = super::with_schema(operator)
         .map(|schema| schema["properties"][key].clone())
         .unwrap_or_default();
-    let minus = rows.saturating_sub(at_most);
-    let measure = match minus {
+    let measure = match bound.minus {
         0 => format!("the {rows} rows of {}", bound.path),
         1 => format!("one below the {rows} rows of {}", bound.path),
         n => format!("{n} below the {rows} rows of {}", bound.path),
@@ -202,6 +205,7 @@ mod tests {
                 role: "input".to_string(),
                 path: "build/in.parquet".to_string(),
                 rows: Some(48),
+                minus: 1,
                 reason: None,
             }
         );
@@ -270,6 +274,7 @@ mod tests {
             role: "input".to_string(),
             path: "build/in.parquet".to_string(),
             rows: Some(48),
+            minus: 1,
             reason: None,
         };
         assert_eq!(
@@ -287,22 +292,31 @@ mod tests {
     /// none.
     #[test]
     fn the_sentence_follows_the_rule_and_the_schema() {
-        let counted = |at_most, rows| WorkedBound {
+        let counted = |at_most, rows, minus| WorkedBound {
             at_most: Some(at_most),
             role: "input".to_string(),
             path: "in.parquet".to_string(),
             rows: Some(rows),
+            minus,
             reason: None,
         };
         assert_eq!(
-            past_bound_sentence("umap_project", "min_dist", 9, &counted(8, 8)),
+            past_bound_sentence("umap_project", "min_dist", 9, &counted(8, 8, 0)),
             "umap_project: `min_dist: 9` is above 8, the 8 rows of in.parquet. Set \
              `min_dist:` to 8 or less, or leave it unset to take 0.1"
         );
         assert_eq!(
-            past_bound_sentence("umap_project", "absent", 9, &counted(6, 8)),
+            past_bound_sentence("umap_project", "absent", 9, &counted(6, 8, 2)),
             "umap_project: `absent: 9` is above 6, 2 below the 8 rows of in.parquet. \
              Set `absent:` to 6 or less"
+        );
+        // An empty input floors the bound at 0, and the rule is still one below it.
+        assert_eq!(
+            past_bound_sentence("umap_project", "neighbors", 2, &counted(0, 0, 1)),
+            "umap_project: `neighbors: 2` is above 0, one below the 0 rows of \
+             in.parquet — UMAP cannot place a point against more rows than there are \
+             besides it. Set `neighbors:` to 0 or less, or leave it unset to take 15 or \
+             0, whichever is smaller"
         );
     }
 

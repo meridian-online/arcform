@@ -125,7 +125,7 @@ const WORDS_EXPORTED: [(&str, &str); 2] = [("Alias", "words.rs"), ("OperationWor
 
 /// Every module file in the crate. Frozen so a new one cannot be added without
 /// passing under the checks below.
-const MODULE_FILES: [&str; 59] = [
+const MODULE_FILES: [&str; 60] = [
     "asset.rs",
     "asset_kind.rs",
     "bridge.rs",
@@ -169,6 +169,9 @@ const MODULE_FILES: [&str; 59] = [
     "mcp/hero.rs",
     "mcp/mod.rs",
     "operator.rs",
+    // Works out a parameter's `x-at-most` bound on the data a step reads, for the run's
+    // refusal and for a description. Private to the crate: it exports nothing.
+    "operator/bound.rs",
     // `ducklake_publish`, split out of `operator.rs` because it is a module's worth of
     // code on its own. Private to the crate like every operator: it exports nothing.
     "operator/ducklake_publish.rs",
