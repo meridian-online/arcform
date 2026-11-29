@@ -1048,6 +1048,7 @@ fn extract_from_statement(stmt: &Statement, assets: &mut SqlAssets) {
         // COPY foo FROM 'file.csv'
         Statement::Copy {
             source,
+            to,
             target,
             options,
             ..
@@ -1056,6 +1057,14 @@ fn extract_from_statement(stmt: &Statement, assets: &mut SqlAssets) {
                 CopySource::Table { table_name, .. } => {
                     // COPY <table> ... — table is the source being read/written
                     match target {
+                        CopyTarget::File { filename } if !*to => {
+                            // COPY table FROM 'path' — reading the path, producing the
+                            // table. The path is one file, or a pattern when it is a glob,
+                            // classified as a file reader's path is.
+                            assets.record_input(filename.clone(), read_path_kind(filename));
+                            assets
+                                .record_output(object_name_to_string(table_name), AssetKind::Table);
+                        }
                         CopyTarget::File { filename } => {
                             // COPY table TO 'file' — reading the table, producing the file.
                             // The file path is a first-class produced asset (file-path
@@ -2730,11 +2739,11 @@ mod tests {
         );
     }
 
-    // The two COPY <table> forms record what they recorded before COPY (query) did.
-    // `COPY a FROM 'in.csv'` records the file as *produced* — the direction is not
-    // read from the statement — and this change leaves that as it is.
+    // `COPY a TO 'out.csv'` reads the table and produces the file; `COPY a FROM 'in.csv'`
+    // reads the file and produces the table, as DuckDB's reading has it. A path COPY
+    // reads is a file, or a pattern when it is a glob, the same as a file reader's path.
     #[test]
-    fn test_copy_table_forms_record_what_they_recorded_before() {
+    fn test_copy_table_forms_read_and_produce_in_the_statement_s_direction() {
         let to = sqlparser_assets("COPY a TO 'out.csv' (HEADER);").unwrap();
         assert_eq!(to.inputs, BTreeSet::from(["a".to_string()]), "TO: reads");
         assert_eq!(
@@ -2743,19 +2752,27 @@ mod tests {
             "TO: produces"
         );
         assert_eq!(to.kinds.get("out.csv"), Some(&AssetKind::File));
+        assert_eq!(to.kinds.get("a"), Some(&AssetKind::Table));
 
-        let from = sqlparser_assets("COPY a FROM 'in.csv';").unwrap();
-        assert_eq!(
-            from.inputs,
-            BTreeSet::from(["a".to_string()]),
-            "FROM: reads"
-        );
-        assert_eq!(
-            from.outputs,
-            BTreeSet::from(["in.csv".to_string()]),
-            "FROM: produces"
-        );
-        assert_eq!(from.kinds.get("in.csv"), Some(&AssetKind::File));
+        for (sql, path, kind) in [
+            ("COPY a FROM 'in.csv';", "in.csv", AssetKind::File),
+            ("COPY a FROM 'in.csv' (HEADER);", "in.csv", AssetKind::File),
+            ("COPY a FROM 'in/*.csv';", "in/*.csv", AssetKind::Pattern),
+        ] {
+            let from = sqlparser_assets(sql).unwrap();
+            assert_eq!(
+                from.inputs,
+                BTreeSet::from([path.to_string()]),
+                "{sql}: reads"
+            );
+            assert_eq!(
+                from.outputs,
+                BTreeSet::from(["a".to_string()]),
+                "{sql}: produces"
+            );
+            assert_eq!(from.kinds.get(path), Some(&kind), "{sql}");
+            assert_eq!(from.kinds.get("a"), Some(&AssetKind::Table), "{sql}");
+        }
     }
 
     // A table function called with no string, no quoted identifier and no subquery — a
