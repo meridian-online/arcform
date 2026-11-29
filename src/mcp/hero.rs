@@ -1298,7 +1298,14 @@ mod tests {
                     .collect();
                 assert_eq!(
                     keys,
-                    ["aliases", "long_name", "sentence", "summary", "title"],
+                    [
+                        "aliases",
+                        "long_name",
+                        "sentence",
+                        "stage",
+                        "summary",
+                        "title"
+                    ],
                     "entry: {entry}"
                 );
             }
