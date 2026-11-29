@@ -1844,8 +1844,9 @@ fn serialized_calls(json: &str) -> bool {
             _ => false,
         }
     }
+    // The first parse refuses text that is not JSON, so the second always reads a value.
     serde_json::from_str::<NoRepeatedKeys>(json).is_err()
-        || serde_json::from_str(json).map_or(true, |value| calls(&value))
+        || serde_json::from_str(json).is_ok_and(|value| calls(&value))
 }
 
 /// The warning for one step or hook whose SQL holds places in [`scan_run_time_sql`], naming
