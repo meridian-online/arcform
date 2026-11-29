@@ -3827,6 +3827,13 @@ mod extension_tests {
             json("json_execute_serialized_sql"),
             json(r"query"),
             "not json".to_string(),
+            // An object whose key cannot be read: a bad escape, a number, a trailing comma.
+            r#"{"\q}"#.to_string(),
+            "{1:2}".to_string(),
+            r#"{"a":1,}"#.to_string(),
+            // And one inside an array or another object's value.
+            r#"[{"\q]"#.to_string(),
+            r#"{"a":{"\q}}"#.to_string(),
             // DuckDB reads the first of two keys, serde_json the last, and a key's name is
             // compared once its escapes are read.
             json(r#"query","function_name":"abs"#),
