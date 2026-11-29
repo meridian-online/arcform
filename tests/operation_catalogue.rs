@@ -73,13 +73,15 @@ fn operators() -> Vec<&'static str> {
 }
 
 /// The keys an operation's description holds, sorted: the five every
-/// description holds, and the catalogue's `title`, `sentence` and `aliases`.
-const DESCRIPTION_KEYS: [&str; 8] = [
+/// description holds, the operation's `stage`, and the catalogue's `title`,
+/// `sentence` and `aliases`.
+const DESCRIPTION_KEYS: [&str; 9] = [
     "aliases",
     "long_name",
     "parameters",
     "reads",
     "sentence",
+    "stage",
     "summary",
     "title",
     "writes",

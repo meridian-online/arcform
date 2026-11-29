@@ -1,5 +1,6 @@
 //! What each operation arc holds is called: its title, the one sentence saying
-//! what an analyst gets from it, and the words other tools use for it.
+//! what an analyst gets from it, and the words other tools use for it; and the
+//! [`Stage`] of the analyst's work it belongs to.
 //!
 //! The words come from Meridian's operation catalogue, which publishes them as
 //! `operations.json`. arc embeds a copy of that file, so a build answers with no
@@ -7,6 +8,9 @@
 //! catalogue commit the copy was taken from. To take a newer copy, replace
 //! `src/operations.json` with the catalogue's and run the tests: they hold each
 //! operation arc holds to exactly one entry.
+//!
+//! The stage is arc's own, not the catalogue's: each operation declares it in
+//! arc's operation catalogue, so an operation cannot be added without one.
 //!
 //! An alias is for finding an operation only. An operation is still recorded,
 //! described and looked up by its exact long name, and no alias is ever written
@@ -41,6 +45,41 @@ pub struct OperationWords {
     pub sentence: String,
     /// The words other tools use for the operation, sorted case-folded.
     pub aliases: Vec<Alias>,
+}
+
+/// A stage of the analyst's work, which a tool can group operations by.
+///
+/// The four run in this order: data is connected to where it lives, a table is
+/// shaped, tables are related to one another, and the result is taken out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Stage {
+    /// Reading data in from where it lives.
+    Connect,
+    /// Shaping one table: its rows, its columns and their values.
+    Shape,
+    /// Relating tables to one another.
+    Model,
+    /// Taking the result out.
+    Publish,
+}
+
+impl Stage {
+    /// The stage's name as a description carries it, in lower case:
+    /// `connect`, `shape`, `model` or `publish`.
+    pub fn name(self) -> &'static str {
+        match self {
+            Stage::Connect => "connect",
+            Stage::Shape => "shape",
+            Stage::Model => "model",
+            Stage::Publish => "publish",
+        }
+    }
+}
+
+/// The stage of the operation called `long_name`, or `None` when arc holds no
+/// operation by that name. The match is exact, as [`of`]'s is.
+pub fn stage(long_name: &str) -> Option<Stage> {
+    crate::record::operation(long_name).map(|op| op.stage)
 }
 
 /// The embedded file, as the catalogue writes it.
@@ -179,5 +218,30 @@ mod tests {
     fn a_long_name_is_matched_exactly() {
         assert!(of("Fill-Nulls").is_none());
         assert!(of("fill").is_none());
+        assert!(stage("Fill-Nulls").is_none());
+        assert!(stage("fill").is_none());
+    }
+
+    /// Reading a file connects to data, joining and appending relate tables,
+    /// and every other operation shapes one. No operation publishes yet.
+    #[test]
+    fn each_operation_declares_its_stage() {
+        for op in crate::record::operations() {
+            let expected = match op.long_name {
+                "read-file" => Stage::Connect,
+                "join-tables" | "append-rows" => Stage::Model,
+                _ => Stage::Shape,
+            };
+            assert_eq!(stage(op.long_name), Some(expected), "{}", op.long_name);
+        }
+    }
+
+    #[test]
+    fn a_stage_is_named_in_lower_case() {
+        let names: Vec<&str> = [Stage::Connect, Stage::Shape, Stage::Model, Stage::Publish]
+            .into_iter()
+            .map(Stage::name)
+            .collect();
+        assert_eq!(names, ["connect", "shape", "model", "publish"]);
     }
 }

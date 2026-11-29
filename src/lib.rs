@@ -9,7 +9,8 @@
 //! including what it guarantees, what it deliberately withholds, and why a consumer
 //! should pin an exact version. [`words`] is what each operation arc holds is called:
 //! its title, its sentence and the words other tools use for it, so a tool that lets
-//! someone find an operation reads the same words arc does.
+//! someone find an operation reads the same words arc does, and its stage, which a
+//! tool can group operations by.
 //!
 //! One other item exists at the crate root, and it is not published: [`cli_main`], the
 //! `arc` binary's entry point. It is compiled only under the `cli` feature, which is on
