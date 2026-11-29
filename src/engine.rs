@@ -1772,8 +1772,65 @@ fn reads_argument(name: &str, argument: &[(Tok, usize)], literals: &Literals) ->
 /// Whether SQL serialized as JSON, as `json_execute_serialized_sql()` takes it, calls a
 /// function in [`RUNS_SQL`]: an object whose `function_name` is one, at any depth. DuckDB
 /// runs `query('SELECT ' || '42')` from its serialized form. Text arc cannot read as JSON is
-/// read as making such a call.
+/// read as making such a call, and so is JSON in which an object repeats a key: DuckDB v2.0.0
+/// reads the first of two `function_name` keys, where serde_json keeps the last.
 fn serialized_calls(json: &str) -> bool {
+    /// Any JSON value, refused when an object at any depth names one key twice.
+    struct NoRepeatedKeys;
+
+    impl<'de> serde::Deserialize<'de> for NoRepeatedKeys {
+        fn deserialize<D: serde::Deserializer<'de>>(
+            deserializer: D,
+        ) -> std::result::Result<Self, D::Error> {
+            struct Visit;
+            impl<'de> serde::de::Visitor<'de> for Visit {
+                type Value = NoRepeatedKeys;
+                fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                    f.write_str("JSON whose objects name each key once")
+                }
+                fn visit_bool<E>(self, _: bool) -> std::result::Result<NoRepeatedKeys, E> {
+                    Ok(NoRepeatedKeys)
+                }
+                fn visit_i64<E>(self, _: i64) -> std::result::Result<NoRepeatedKeys, E> {
+                    Ok(NoRepeatedKeys)
+                }
+                fn visit_u64<E>(self, _: u64) -> std::result::Result<NoRepeatedKeys, E> {
+                    Ok(NoRepeatedKeys)
+                }
+                fn visit_f64<E>(self, _: f64) -> std::result::Result<NoRepeatedKeys, E> {
+                    Ok(NoRepeatedKeys)
+                }
+                fn visit_str<E>(self, _: &str) -> std::result::Result<NoRepeatedKeys, E> {
+                    Ok(NoRepeatedKeys)
+                }
+                fn visit_unit<E>(self) -> std::result::Result<NoRepeatedKeys, E> {
+                    Ok(NoRepeatedKeys)
+                }
+                fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                    self,
+                    mut seq: A,
+                ) -> std::result::Result<NoRepeatedKeys, A::Error> {
+                    while seq.next_element::<NoRepeatedKeys>()?.is_some() {}
+                    Ok(NoRepeatedKeys)
+                }
+                fn visit_map<A: serde::de::MapAccess<'de>>(
+                    self,
+                    mut map: A,
+                ) -> std::result::Result<NoRepeatedKeys, A::Error> {
+                    let mut keys = std::collections::HashSet::new();
+                    while let Some(key) = map.next_key::<String>()? {
+                        if !keys.insert(key) {
+                            return Err(serde::de::Error::custom("an object repeats a key"));
+                        }
+                        map.next_value::<NoRepeatedKeys>()?;
+                    }
+                    Ok(NoRepeatedKeys)
+                }
+            }
+            deserializer.deserialize_any(Visit)
+        }
+    }
+
     fn calls(value: &serde_json::Value) -> bool {
         match value {
             serde_json::Value::Object(map) => map.iter().any(|(key, value)| {
@@ -1787,7 +1844,9 @@ fn serialized_calls(json: &str) -> bool {
             _ => false,
         }
     }
-    serde_json::from_str(json).map_or(true, |value| calls(&value))
+    // The first parse refuses text that is not JSON, so the second always reads a value.
+    serde_json::from_str::<NoRepeatedKeys>(json).is_err()
+        || serde_json::from_str(json).is_ok_and(|value| calls(&value))
 }
 
 /// The warning for one step or hook whose SQL holds places in [`scan_run_time_sql`], naming
@@ -3497,6 +3556,54 @@ mod extension_tests {
         }
     }
 
+    /// Serialized SQL reaches no parser switch on the DuckDB arc links. Of two `function_name`
+    /// keys DuckDB runs the first, so a repeated key can hide a `query()` call (which
+    /// [`serialized_calls`] warns of), but `query()` and `json_execute_serialized_sql()` each
+    /// run a single `SELECT` alone, so neither can run a `SET`, however its name is escaped.
+    #[test]
+    fn serialized_sql_reaches_no_parser_switch_on_the_linked_duckdb() {
+        let conn = duckdb::Connection::open_in_memory().unwrap();
+        let first = |sql: &str| conn.query_row(sql, [], |r| r.get::<_, String>(0));
+        let serialized = first("SELECT json_serialize_sql('FROM query(''SELECT 42 AS a'')')")
+            .unwrap()
+            .replace(
+                r#""function_name":"query""#,
+                r#""function_name":"query","function_name":"range""#,
+            );
+        assert!(
+            serialized.contains(r#""function_name":"query","function_name":"range""#),
+            "{serialized}"
+        );
+        let run = |json: &str| {
+            conn.query_row(
+                "SELECT a::VARCHAR FROM json_execute_serialized_sql(?)",
+                [json],
+                |r| r.get::<_, String>(0),
+            )
+        };
+        assert_eq!(
+            run(&serialized).unwrap(),
+            "42",
+            "DuckDB runs the first key's query()"
+        );
+        let set = serialized.replace(
+            "SELECT 42 AS a",
+            r"SET allow_parser_override_extension = 'fallback'",
+        );
+        let err = run(&set).unwrap_err().to_string();
+        assert!(err.contains("Expected a single SELECT statement"), "{err}");
+        let err = first("FROM query('SET allow_parser_override_extension = ''fallback''')")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("Expected a single SELECT statement"), "{err}");
+        let refused =
+            first("SELECT json_serialize_sql('SET allow_parser_override_extension = 1')").unwrap();
+        assert!(
+            refused.contains("Only SELECT statements can be serialized"),
+            "{refused}"
+        );
+    }
+
     #[test]
     fn setting_allow_parser_override_extension_is_still_refused() {
         let switch = |name: &str| ExtensionSql::ParserSwitch(name.into());
@@ -3720,6 +3827,17 @@ mod extension_tests {
             json("json_execute_serialized_sql"),
             json(r"query"),
             "not json".to_string(),
+            // An object whose key cannot be read: a bad escape, a number, a trailing comma.
+            r#"{"\q}"#.to_string(),
+            "{1:2}".to_string(),
+            r#"{"a":1,}"#.to_string(),
+            // And one inside an array or another object's value.
+            r#"[{"\q]"#.to_string(),
+            r#"{"a":{"\q}}"#.to_string(),
+            // DuckDB reads the first of two keys, serde_json the last, and a key's name is
+            // compared once its escapes are read.
+            json(r#"query","function_name":"abs"#),
+            json(r#"abs","function\u005fname":"abs"#),
         ] {
             let sql = format!("FROM json_execute_serialized_sql('{literal}');");
             assert_eq!(
