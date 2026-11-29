@@ -3569,6 +3569,10 @@ mod extension_tests {
                 r#""function_name":"query""#,
                 r#""function_name":"query","function_name":"range""#,
             );
+        assert!(
+            serialized.contains(r#""function_name":"query","function_name":"range""#),
+            "{serialized}"
+        );
         let run = |json: &str| {
             conn.query_row(
                 "SELECT a::VARCHAR FROM json_execute_serialized_sql(?)",
