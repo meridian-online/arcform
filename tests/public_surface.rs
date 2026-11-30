@@ -133,7 +133,7 @@ const WORDS_EXPORTED: [(&str, &str); 7] = [
 
 /// Every module file in the crate. Frozen so a new one cannot be added without
 /// passing under the checks below.
-const MODULE_FILES: [&str; 60] = [
+const MODULE_FILES: [&str; 61] = [
     "asset.rs",
     "asset_kind.rs",
     "bridge.rs",
@@ -217,6 +217,9 @@ const MODULE_FILES: [&str; 60] = [
     "skills.rs",
     "spec.rs",
     "state.rs",
+    // What a step an operator makes is given: `arc step describe`. Private to the
+    // crate, and compiled only with the CLI.
+    "step_describe.rs",
     // What each operation is called: its title, its sentence and the words other
     // tools use for it, from Meridian's operation catalogue, and its stage. Published, and its
     // items frozen in `the_words_module_declares_only_contracted_items`.

@@ -327,6 +327,108 @@ impl StateBackend for DuckDbStateBackend {
     }
 }
 
+impl DuckDbStateBackend {
+    /// Every step's recorded state, read once and read-only, for a command that asks
+    /// what a run would do without running.
+    ///
+    /// Nothing is written: a database that does not exist yet is not created, and is
+    /// read as a Protocol that has never run, as is one with no state table. A state
+    /// table from before artifact hashing reads each step's artifact hash as empty,
+    /// the value [`init`](StateBackend::init)'s migration gives it.
+    pub(crate) fn snapshot(&self) -> Result<StateSnapshot> {
+        let mut steps = std::collections::HashMap::new();
+        if !self.db_path.is_file() {
+            return Ok(StateSnapshot { steps });
+        }
+        let failed = |e: duckdb::Error| {
+            Error::StateBackend(format!(
+                "cannot read the run state in {}: {e}",
+                self.db_path.display()
+            ))
+        };
+        let config = duckdb::Config::default()
+            .access_mode(duckdb::AccessMode::ReadOnly)
+            .and_then(|c| c.with("autoinstall_known_extensions", "false"))
+            .map_err(failed)?;
+        let conn = duckdb::Connection::open_with_flags(&self.db_path, config).map_err(failed)?;
+        let columns: Vec<String> = conn
+            .prepare(
+                "SELECT column_name FROM information_schema.columns \
+                 WHERE table_name = '_arcform_state'",
+            )
+            .and_then(|mut stmt| {
+                stmt.query_map([], |row| row.get(0))?
+                    .collect::<std::result::Result<_, _>>()
+            })
+            .map_err(failed)?;
+        if columns.is_empty() {
+            return Ok(StateSnapshot { steps });
+        }
+        let artifact_hash = if columns.iter().any(|c| c == "artifact_hash") {
+            "coalesce(artifact_hash, '')"
+        } else {
+            "''"
+        };
+        let mut stmt = conn
+            .prepare(&format!(
+                "SELECT step_name, sql_hash, {artifact_hash}, status FROM _arcform_state"
+            ))
+            .map_err(failed)?;
+        let rows = stmt
+            .query_map([], |row| {
+                let status: String = row.get(3)?;
+                Ok((
+                    row.get::<_, String>(0)?,
+                    StepState {
+                        sql_hash: row.get(1)?,
+                        artifact_hash: row.get(2)?,
+                        status: StepStatus::from_str(&status),
+                    },
+                ))
+            })
+            .map_err(failed)?;
+        for row in rows {
+            let (name, state) = row.map_err(failed)?;
+            steps.insert(name, state);
+        }
+        Ok(StateSnapshot { steps })
+    }
+}
+
+/// Each step's recorded state as [`DuckDbStateBackend::snapshot`] read it: a state
+/// backend that answers from what was read and refuses to record anything.
+pub(crate) struct StateSnapshot {
+    steps: std::collections::HashMap<String, StepState>,
+}
+
+impl StateBackend for StateSnapshot {
+    fn init(&self) -> Result<()> {
+        Ok(())
+    }
+
+    fn get_step_state(&self, step_name: &str) -> Result<Option<StepState>> {
+        Ok(self.steps.get(step_name).cloned())
+    }
+
+    fn record_step(&self, step_name: &str, _: &str, _: &str, _: StepStatus) -> Result<()> {
+        Err(Error::StateBackend(format!(
+            "a read-only snapshot of the run state cannot record step {step_name}"
+        )))
+    }
+
+    fn start_run(&self) -> Result<String> {
+        Err(Error::StateBackend(
+            "a read-only snapshot of the run state cannot start a run".to_string(),
+        ))
+    }
+
+    fn finish_run(&self, run_id: &str, _: usize, _: &str, _: usize) -> Result<()> {
+        Err(Error::StateBackend(format!(
+            "a read-only snapshot of the run state cannot finish run {run_id}"
+        )))
+    }
+}
+
 /// Compact timestamp string for run IDs (YYYYMMDD-HHMMSS in UTC).
 fn timestamp_id() -> String {
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -460,6 +562,59 @@ pub mod mock {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_snapshot_reads_what_was_recorded_and_writes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("build/state.duckdb");
+        let backend = DuckDbStateBackend::new(&db);
+
+        let never_run = backend.snapshot().unwrap();
+        assert!(never_run.get_step_state("load").unwrap().is_none());
+        assert!(!db.exists(), "a snapshot creates no database");
+
+        backend.init().unwrap();
+        backend
+            .record_step("load", "abc", "def", StepStatus::Success)
+            .unwrap();
+        let snapshot = backend.snapshot().unwrap();
+        let load = snapshot.get_step_state("load").unwrap().unwrap();
+        assert_eq!(
+            (load.sql_hash.as_str(), load.artifact_hash.as_str()),
+            ("abc", "def")
+        );
+        assert_eq!(load.status, StepStatus::Success);
+        assert!(snapshot.get_step_state("other").unwrap().is_none());
+        assert!(
+            snapshot
+                .record_step("load", "x", "y", StepStatus::Failed)
+                .is_err()
+        );
+    }
+
+    /// A state table written before artifact hashing has no `artifact_hash` column;
+    /// each step reads as having an empty one, as `init`'s migration would give it.
+    #[test]
+    fn a_snapshot_of_a_state_table_before_artifact_hashing_reads_it_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("old.duckdb");
+        duckdb::Connection::open(&db)
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE _arcform_state (step_name TEXT PRIMARY KEY, sql_hash TEXT NOT NULL, \
+                 last_run_at TIMESTAMP NOT NULL DEFAULT current_timestamp, status TEXT NOT NULL); \
+                 INSERT INTO _arcform_state (step_name, sql_hash, status) VALUES ('load', 'abc', 'success');",
+            )
+            .unwrap();
+        let load = DuckDbStateBackend::new(&db)
+            .snapshot()
+            .unwrap()
+            .get_step_state("load")
+            .unwrap()
+            .unwrap();
+        assert_eq!(load.sql_hash, "abc");
+        assert_eq!(load.artifact_hash, "");
+    }
 
     // A populated directory hashes deterministically, independent of readdir order —
     // two identical trees (built via different insertion order) hash equal.

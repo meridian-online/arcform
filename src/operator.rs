@@ -27,7 +27,7 @@ use serde_yaml::Value;
 use crate::engine::StepOutput;
 use crate::error::{Error, Result};
 
-mod bound;
+pub(crate) mod bound;
 mod ducklake_publish;
 #[cfg(feature = "http-fetch")]
 mod ducklake_write;

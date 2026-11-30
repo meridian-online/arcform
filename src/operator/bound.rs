@@ -17,9 +17,8 @@ use super::sql_lit;
 /// disk.
 ///
 /// The run's refusal reads `at_most`, `path`, `rows` and `minus`; `role` and `reason` are there
-/// for a description of the step, which shows what was counted or why nothing was.
+/// for `arc step describe`, which shows what was counted or why nothing was.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[allow(dead_code)]
 pub(crate) struct WorkedBound {
     /// The largest value the parameter may take, or `None` when the input could not be
     /// counted.

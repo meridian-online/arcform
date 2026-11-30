@@ -589,7 +589,7 @@ pub fn run_with_publish(
         &asset_graph,
         &all_produced,
         force,
-        &env_map,
+        Some(&env_map),
     )?;
 
     // The shared fetch cache, resolved once for the run and handed to every operator
@@ -1718,6 +1718,9 @@ fn public_record(
 struct Staleness {
     stale: std::collections::HashSet<String>,
     skip_reasons: HashMap<String, SkipReason>,
+    /// Steps whose verdict only their preconditions could give, when they were not
+    /// evaluated, and the fresh steps downstream of one. Always empty for a run.
+    undecided: std::collections::HashSet<String>,
 }
 
 /// Pick the typed skip reason for a step whose preconditions all evaluated fresh: a
@@ -1761,6 +1764,10 @@ fn precondition_skip_reason(preconditions: &[Precondition]) -> SkipReason {
 ///
 /// For every step that stays fresh, a typed [`SkipReason`] is recorded so the run
 /// contract can distinguish a hash-clean skip from a precondition-driven one.
+///
+/// `env` is what a precondition is evaluated with. With `None` no precondition is
+/// evaluated: a hash-clean step that has them, and each fresh step downstream of one,
+/// is put in `undecided` rather than judged. A run always passes its environment.
 fn compute_staleness(
     manifest: &Manifest,
     dir: &Path,
@@ -1768,9 +1775,10 @@ fn compute_staleness(
     asset_graph: &AssetGraph,
     all_produced: &std::collections::HashSet<String>,
     force: bool,
-    env: &HashMap<String, String>,
+    env: Option<&HashMap<String, String>>,
 ) -> Result<Staleness> {
     let mut stale: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut undecided: std::collections::HashSet<String> = std::collections::HashSet::new();
 
     if force {
         // Force mode: everything is stale — nothing is skipped, so no reasons.
@@ -1780,6 +1788,7 @@ fn compute_staleness(
         return Ok(Staleness {
             stale,
             skip_reasons: HashMap::new(),
+            undecided,
         });
     }
 
@@ -1833,7 +1842,7 @@ fn compute_staleness(
             } else {
                 reasons.insert(step.name.clone(), SkipReason::HashClean);
             }
-        } else {
+        } else if let Some(env) = env {
             // AND: hash AND preconditions must both be fresh to skip.
             let preconditions_fresh =
                 precondition::evaluate_all(&step.preconditions, dir, &step.name, env)?;
@@ -1846,6 +1855,13 @@ fn compute_staleness(
                     precondition_skip_reason(&step.preconditions),
                 );
             }
+        } else if hash_stale {
+            stale.insert(step.name.clone());
+        } else {
+            // Evaluating a precondition can run a command, ask the network or discard
+            // a fetch's sidecar, so with no environment none is evaluated, and only they
+            // could say whether this hash-clean step would run.
+            undecided.insert(step.name.clone());
         }
     }
 
@@ -1860,9 +1876,56 @@ fn compute_staleness(
     // is no longer skipped — drop its provisional reason.
     reasons.retain(|name, _| !stale.contains(name));
 
+    // A fresh step downstream of an undecided one is undecided too: it runs exactly
+    // when that one does. A step already stale, itself or from upstream, is not.
+    let undecided_roots: Vec<String> = undecided.iter().cloned().collect();
+    undecided.extend(asset_graph.downstream_steps(&undecided_roots));
+    undecided.retain(|name| !stale.contains(name));
+
     Ok(Staleness {
         stale,
         skip_reasons: reasons,
+        undecided,
+    })
+}
+
+/// Which steps `arc run` would run now, without `--force`, as far as can be said
+/// without running anything: `stale`, the steps it would run, and `undecided`, the
+/// steps only a precondition could decide, with the fresh steps downstream of one.
+/// Every other step would be skipped.
+///
+/// Runs nothing and writes nothing. The staleness is the run's own, with two
+/// differences. No precondition is evaluated, because evaluating one can run a
+/// command, ask the network or discard a fetch's sidecar. And the state is read from
+/// a [`state::StateSnapshot`], so a Protocol that has never run creates no database
+/// here and reads as every step stale. A run's checks before staleness (the engine,
+/// the extensions, the order of steps) are not made: this says which steps would run,
+/// not whether the run would start.
+pub(crate) struct WouldRun {
+    pub stale: std::collections::HashSet<String>,
+    pub undecided: std::collections::HashSet<String>,
+}
+
+/// [`WouldRun`] for `manifest` in `dir`, on the asset graph its caller built.
+pub(crate) fn would_run(
+    manifest: &Manifest,
+    dir: &Path,
+    asset_graph: &AssetGraph,
+) -> Result<WouldRun> {
+    let all_produced = all_produced_assets(asset_graph);
+    let snapshot = state::DuckDbStateBackend::for_protocol(manifest, dir)?.snapshot()?;
+    let staleness = compute_staleness(
+        manifest,
+        dir,
+        &snapshot,
+        asset_graph,
+        &all_produced,
+        false,
+        None,
+    )?;
+    Ok(WouldRun {
+        stale: staleness.stale,
+        undecided: staleness.undecided,
     })
 }
 
@@ -8713,6 +8776,81 @@ steps:
         }
     }
 
+    /// With no environment, no precondition is evaluated: a hash-clean step that has one
+    /// is undecided, as is a fresh step downstream of it, but a step a stale upstream
+    /// step makes stale is stale and not undecided, since it would run whatever its
+    /// preconditions say.
+    #[test]
+    fn without_an_environment_a_precondition_leaves_a_step_undecided_unless_it_is_stale() {
+        let dir = tempfile::tempdir().unwrap();
+        setup_project(
+            dir.path(),
+            "name: undecided\nengine: duckdb\nsteps:\n\
+             \x20 - name: upstream\n    command: \"true\"\n    produces: [up]\n\
+             \x20 - name: writer\n    command: \"true\"\n    depends_on: [up]\n    produces: [written]\n\
+             \x20   preconditions:\n      - command: \"touch evaluated\"\n\
+             \x20 - name: after\n    command: \"true\"\n    depends_on: [written]\n\
+             \x20   preconditions:\n      - command: \"touch evaluated\"\n\
+             \x20 - name: alone\n    command: \"true\"\n    produces: [apart]\n\
+             \x20   preconditions:\n      - command: \"touch evaluated\"\n\
+             \x20 - name: below_alone\n    sql: models/below.sql\n    depends_on: [apart]\n\
+             \x20 - name: edited\n    command: \"true\"\n\
+             \x20   preconditions:\n      - command: \"touch evaluated\"\n",
+            &[("models/below.sql", "SELECT 1;\n")],
+        );
+        let manifest = crate::manifest::Manifest::load(dir.path()).unwrap();
+        let asset_graph = AssetGraph::build(&manifest, dir.path());
+        let all_produced = all_produced_assets(&asset_graph);
+        // Every step is left as a successful run leaves it, hash-clean, but `edited`,
+        // whose command changed since: hash-stale. `upstream` has no preconditions, so
+        // it always runs.
+        let state = MockStateBackend::new();
+        for step in &manifest.steps {
+            let config = match step.sql_file() {
+                Some(sql) => state::content_hash(&fs::read(dir.path().join(sql)).unwrap()),
+                None if step.name == "edited" => "an earlier command".to_string(),
+                None => command_config_hash(step),
+            };
+            let artifact = produced_artifact_hash(
+                step,
+                dir.path(),
+                &asset_graph,
+                &all_produced,
+                Unreadable::for_step(step),
+            )
+            .unwrap_or_default();
+            state
+                .record_step(&step.name, &config, &artifact, StepStatus::Success)
+                .unwrap();
+        }
+
+        let staleness = compute_staleness(
+            &manifest,
+            dir.path(),
+            &state,
+            &asset_graph,
+            &all_produced,
+            false,
+            None,
+        )
+        .unwrap();
+        let sorted = |set: &std::collections::HashSet<String>| {
+            let mut names: Vec<String> = set.iter().cloned().collect();
+            names.sort();
+            names
+        };
+        // A hash-stale step runs whatever its preconditions say, so it is stale.
+        assert_eq!(
+            sorted(&staleness.stale),
+            ["after", "edited", "upstream", "writer"]
+        );
+        assert_eq!(sorted(&staleness.undecided), ["alone", "below_alone"]);
+        assert!(
+            !dir.path().join("evaluated").exists(),
+            "no precondition is evaluated without an environment"
+        );
+    }
+
     /// Is the `project` step stale right now?
     fn project_is_stale(dir: &Path, state: &MockStateBackend) -> bool {
         let manifest = crate::manifest::Manifest::load(dir).unwrap();
@@ -8726,7 +8864,7 @@ steps:
             &asset_graph,
             &all_produced,
             false,
-            &env,
+            Some(&env),
         )
         .unwrap()
         .stale
