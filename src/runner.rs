@@ -8793,18 +8793,22 @@ steps:
              \x20   preconditions:\n      - command: \"touch evaluated\"\n\
              \x20 - name: alone\n    command: \"true\"\n    produces: [apart]\n\
              \x20   preconditions:\n      - command: \"touch evaluated\"\n\
-             \x20 - name: below_alone\n    sql: models/below.sql\n    depends_on: [apart]\n",
+             \x20 - name: below_alone\n    sql: models/below.sql\n    depends_on: [apart]\n\
+             \x20 - name: edited\n    command: \"true\"\n\
+             \x20   preconditions:\n      - command: \"touch evaluated\"\n",
             &[("models/below.sql", "SELECT 1;\n")],
         );
         let manifest = crate::manifest::Manifest::load(dir.path()).unwrap();
         let asset_graph = AssetGraph::build(&manifest, dir.path());
         let all_produced = all_produced_assets(&asset_graph);
-        // Every step but `upstream` (which has no preconditions, so always runs) is left
-        // as a successful run leaves it: hash-clean.
+        // Every step is left as a successful run leaves it, hash-clean, but `edited`,
+        // whose command changed since: hash-stale. `upstream` has no preconditions, so
+        // it always runs.
         let state = MockStateBackend::new();
         for step in &manifest.steps {
             let config = match step.sql_file() {
                 Some(sql) => state::content_hash(&fs::read(dir.path().join(sql)).unwrap()),
+                None if step.name == "edited" => "an earlier command".to_string(),
                 None => command_config_hash(step),
             };
             let artifact = produced_artifact_hash(
@@ -8835,7 +8839,11 @@ steps:
             names.sort();
             names
         };
-        assert_eq!(sorted(&staleness.stale), ["after", "upstream", "writer"]);
+        // A hash-stale step runs whatever its preconditions say, so it is stale.
+        assert_eq!(
+            sorted(&staleness.stale),
+            ["after", "edited", "upstream", "writer"]
+        );
         assert_eq!(sorted(&staleness.undecided), ["alone", "below_alone"]);
         assert!(
             !dir.path().join("evaluated").exists(),
