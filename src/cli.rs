@@ -202,6 +202,7 @@ pub enum Commands {
     /// / validate / generate) and adds `protocol_run` (run a Protocol, return its
     /// Protocol+Run contract), `operator_describe` (an operator's `with:` schema),
     /// `operation_describe` (the SQL operations arc holds, and what one takes),
+    /// `operation_search` (the operations a word finds, and how each matched),
     /// `operation_record` (record an operation as a step of a Protocol),
     /// `operation_read` (what a recorded step's operation and arguments were),
     /// `operator_record` (record an operator step, its `with:` checked against the
@@ -499,6 +500,19 @@ pub enum OperationCmd {
         /// The operation's long name, as listed by `arc operation list`, or an
         /// operator's name, as a step's `op:` names it.
         long_name: String,
+    },
+    /// Print the operations a text finds, best first, each with how it matched:
+    /// its title, its long name, another tool's word for it, or its sentence.
+    /// Finds an operation by the words an analyst or another tool uses; record it
+    /// by the long name this prints.
+    Search {
+        /// The text to search for, such as `keep only` or `fill_null`.
+        text: String,
+
+        /// Print a JSON array of `long_name`, `title`, `tier`, `matched` and,
+        /// for an alias, `word` and `source`, instead of text.
+        #[arg(long)]
+        json: bool,
     },
     /// Record an operation as a new step at the end of a protocol: a generated
     /// model under `models/` and a step in arcform.yaml naming it. Runs nothing;
@@ -1687,7 +1701,7 @@ fn dispatch_table(cmd: TableCmd, out: &mut impl Write) -> Result<()> {
     }
 }
 
-/// Execute an `arc operation` verb. `list` and `describe` read no protocol and
+/// Execute an `arc operation` verb. `list`, `describe` and `search` read no protocol and
 /// open no database: the answer comes from the catalogue arc holds. `record`
 /// writes a step into a protocol and opens no protocol's database: DuckDB parses
 /// its condition or its order on an empty in-memory one.
@@ -1695,6 +1709,7 @@ fn dispatch_operation(cmd: OperationCmd, out: &mut impl Write) -> Result<()> {
     match cmd {
         OperationCmd::List { json } => operation_list(json, out),
         OperationCmd::Describe { long_name } => operation_describe(&long_name, out),
+        OperationCmd::Search { text, json } => operation_search(&text, json, out),
         OperationCmd::Record {
             long_name,
             on,
@@ -1875,6 +1890,21 @@ fn operation_describe(name: &str, out: &mut impl Write) -> Result<()> {
         ))));
     };
     writeln!(out, "{description:#}")?;
+    Ok(())
+}
+
+/// Execute `arc operation search`: each operation `text` finds, best first, as
+/// one line of its title and how it matched, or as the JSON array
+/// `words::search_json` gives. A text that finds nothing prints no line, or
+/// `[]`, and succeeds.
+fn operation_search(text: &str, json: bool, out: &mut impl Write) -> Result<()> {
+    if json {
+        writeln!(out, "{:#}", crate::words::search_json(text))?;
+        return Ok(());
+    }
+    for hit in crate::words::search(text) {
+        writeln!(out, "{}  {}", hit.title, hit.detail())?;
+    }
     Ok(())
 }
 
@@ -2842,6 +2872,100 @@ mod tests {
             .expect("fill-nulls is listed");
         assert_eq!(fill["title"], "Fill in missing values");
         assert_eq!(fill["stage"], "shape");
+    }
+
+    #[test]
+    fn operation_search_names_how_each_hit_matched() {
+        let mut out = Vec::new();
+        operation_search("keep only", true, &mut out).expect("search succeeds");
+        let hits: serde_json::Value = serde_json::from_slice(&out).expect("JSON");
+        let hits = hits.as_array().expect("an array");
+        assert!(
+            hits.contains(&serde_json::json!({
+                "long_name": "filter-rows",
+                "title": "Filter rows",
+                "tier": 3,
+                "matched": "alias",
+                "word": "Keep Only",
+            })),
+            "{hits:?}"
+        );
+        // A title, long-name or sentence match carries no word and no source.
+        let mut out = Vec::new();
+        operation_search("fill-nulls", true, &mut out).expect("search succeeds");
+        let hits: serde_json::Value = serde_json::from_slice(&out).expect("JSON");
+        assert_eq!(
+            hits[0],
+            serde_json::json!({
+                "long_name": "fill-nulls",
+                "title": "Fill in missing values",
+                "tier": 1,
+                "matched": "long_name",
+            })
+        );
+    }
+
+    #[test]
+    fn operation_search_json_carries_an_aliases_source() {
+        let mut out = Vec::new();
+        operation_search("fill_null", true, &mut out).expect("search succeeds");
+        let hits: serde_json::Value = serde_json::from_slice(&out).expect("JSON");
+        assert_eq!(
+            hits[0],
+            serde_json::json!({
+                "long_name": "fill-nulls",
+                "title": "Fill in missing values",
+                "tier": 3,
+                "matched": "alias",
+                "word": "fill_null",
+                "source": "Polars",
+            })
+        );
+    }
+
+    #[test]
+    fn operation_search_text_reads_as_the_palette() {
+        let mut out = Vec::new();
+        operation_search("fill_null", false, &mut out).expect("search succeeds");
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(
+            text.lines().next(),
+            Some("Fill in missing values  fill_null in Polars"),
+            "{text}"
+        );
+        let mut out = Vec::new();
+        operation_search("keep only", false, &mut out).expect("search succeeds");
+        let text = String::from_utf8(out).unwrap();
+        assert!(
+            text.lines()
+                .any(|l| l == "Filter rows  also known as \u{201c}Keep Only\u{201d}"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn operation_search_with_no_hit_prints_nothing_and_succeeds() {
+        for json in [false, true] {
+            let mut out = Vec::new();
+            operation_search("zzzzqqqq", json, &mut out).expect("search succeeds");
+            let text = String::from_utf8(out).unwrap();
+            if json {
+                assert_eq!(text.trim(), "[]");
+            } else {
+                assert!(text.is_empty(), "{text}");
+            }
+        }
+    }
+
+    #[test]
+    fn operation_search_reports_a_failed_write_in_both_forms() {
+        for json in [false, true] {
+            let err = operation_search("filter", json, &mut FailingWriter).unwrap_err();
+            assert!(
+                err.to_string().contains("stdout is closed"),
+                "json={json}: {err}"
+            );
+        }
     }
 
     #[test]

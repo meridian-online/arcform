@@ -15,6 +15,9 @@
 //!   operation or an operator by its name: the same JSON `arc operation list --json`
 //!   and `arc operation describe` print, both read through the one lookup in
 //!   `record`.
+//! - `operation_search` finds the operations a text names, by title, long name,
+//!   another tool's word or sentence, best first: the array `arc operation search
+//!   --json` prints, under one key, both from `words::search_json`.
 //! - `operation_record` records an operation as a new step of a Protocol, through
 //!   the same record path `arc operation record` takes, so the same request writes
 //!   the same bytes from either.
@@ -368,6 +371,42 @@ fn operation_describe_schema() -> Value {
                 "description": "An operation's long name (e.g. filter-rows) or an operator's name (e.g. splink). Omit to list every operation arc holds."
             }
         }
+    })
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// operation_search
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// The operations `text` finds, best first, each with how it matched: the array
+/// `arc operation search --json` prints, under one key, since a tool's
+/// structured content is an object. A text that finds nothing answers an empty
+/// array; a `text` that is missing or not a string is refused.
+fn operation_search(args: &Value) -> ToolResult {
+    match args.get("text") {
+        Some(Value::String(text)) => Ok(ToolOutput::json(
+            json!({ "operations": crate::words::search_json(text) }),
+        )),
+        None | Some(Value::Null) => Err(
+            "`text` is required: the words to find an operation by, such as `keep only`"
+                .to_string(),
+        ),
+        Some(other) => Err(format!(
+            "`text` must be a string, the words to find an operation by, not {other}"
+        )),
+    }
+}
+
+fn operation_search_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "text": {
+                "type": "string",
+                "description": "The words to find an operation by: its title, its long name, another tool's word for it (e.g. `keep only`, `fill_null`) or words from its sentence."
+            }
+        },
+        "required": ["text"]
     })
 }
 
@@ -1123,6 +1162,13 @@ pub(super) fn tools() -> Vec<ToolDef> {
             annotations: Annotations::READ_ONLY,
         },
         ToolDef {
+            name: "operation_search",
+            description: "Find the SQL operations a text names, best first: by title, long name, another tool's word for the operation (such as `keep only` or `fill_null`) or its sentence. Each hit gives its long name, title, tier (1 best, 6 a sentence match) and what matched, with the alias's word and tool for an alias. Record the operation by the long name it gives.",
+            input_schema: operation_search_schema,
+            handler: operation_search,
+            annotations: Annotations::READ_ONLY,
+        },
+        ToolDef {
             name: "operation_record",
             description: "Record an SQL operation as a new step at the end of a Protocol, from its long name, the table it is applied to, the step's name and its arguments. Writes a generated model and the step naming it; runs nothing.",
             input_schema: operation_record_schema,
@@ -1353,6 +1399,44 @@ mod tests {
         let err = operation_describe(&json!({ "operation": ["filter-rows"] })).unwrap_err();
         assert!(err.contains("must be a string"), "message: {err}");
         assert!(err.contains("[\"filter-rows\"]"), "message: {err}");
+    }
+
+    #[test]
+    fn operation_search_answers_the_search_under_one_key() {
+        let result = operation_search(&json!({ "text": "keep only" })).expect("search succeeds");
+        let found = result.structured.as_ref().expect("a structured answer");
+        assert_eq!(
+            found,
+            &json!({ "operations": crate::words::search_json("keep only") })
+        );
+        assert!(
+            found["operations"].as_array().unwrap().contains(&json!({
+                "long_name": "filter-rows",
+                "title": "Filter rows",
+                "tier": 3,
+                "matched": "alias",
+                "word": "Keep Only",
+            })),
+            "{found}"
+        );
+        let from_text: Value = serde_json::from_str(&result.text).expect("text is JSON");
+        assert_eq!(&from_text, found);
+    }
+
+    #[test]
+    fn operation_search_with_no_hit_answers_an_empty_list() {
+        let result = operation_search(&json!({ "text": "zzzzqqqq" })).expect("search succeeds");
+        assert_eq!(result.structured, Some(json!({ "operations": [] })));
+    }
+
+    #[test]
+    fn operation_search_refuses_a_missing_or_non_string_text() {
+        for args in [json!({}), json!({ "text": null })] {
+            let err = operation_search(&args).unwrap_err();
+            assert!(err.contains("`text` is required"), "message: {err}");
+        }
+        let err = operation_search(&json!({ "text": ["filter"] })).unwrap_err();
+        assert!(err.contains("must be a string"), "message: {err}");
     }
 
     #[test]

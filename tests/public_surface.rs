@@ -1132,6 +1132,11 @@ fn the_words_module_declares_only_contracted_items() {
             "normalise",
             "rank",
             "search",
+            // The search as `arc operation search` and `operation_search` give
+            // it: each hit's detail line and JSON, and the array of them.
+            "detail",
+            "to_json",
+            "search_json",
         ]),
         "`arcform::words` is published. A new `pub` item there widens the contract: \
          add it here deliberately, or make it `pub(crate)`"

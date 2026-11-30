@@ -387,3 +387,42 @@ fn help_and_instructions_each_name_operation_describe_beside_the_tools_they_name
         }
     }
 }
+
+#[test]
+fn operation_search_returns_what_arc_operation_search_json_prints_under_one_key() {
+    let from_cli = arc_json(&["operation", "search", "--json", "keep only"]);
+    assert!(
+        from_cli.as_array().unwrap().contains(&json!({
+            "long_name": "filter-rows",
+            "title": "Filter rows",
+            "tier": 3,
+            "matched": "alias",
+            "word": "Keep Only",
+        })),
+        "{from_cli}"
+    );
+    let responses = mcp_session(&[
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": { "name": "operation_search", "arguments": { "text": "keep only" } },
+        }),
+    ]);
+    let listed = response_to(&responses, 1)["result"]["tools"]
+        .as_array()
+        .expect("tools/list returns an array");
+    let tool = listed
+        .iter()
+        .find(|t| t["name"] == "operation_search")
+        .expect("tools/list holds operation_search");
+    assert_eq!(tool["inputSchema"]["required"], json!(["text"]));
+    let result = &response_to(&responses, 2)["result"];
+    assert_eq!(result["isError"], false, "result: {result}");
+    assert_eq!(
+        result["structuredContent"],
+        json!({ "operations": from_cli }),
+        "the tool's answer is not the command line's"
+    );
+}
