@@ -68,7 +68,8 @@ const INSTRUCTIONS: &str = "Use arc when you analyse data over DuckDB and the wo
     Record serves Build, Run and Check serve Check, and Present serves Present.\n\n\
     Work in this order. Discover: table_describe shows what a table in a Protocol's database \
     holds, sql_query runs SELECTs against it, table_profile types its columns with FineType, \
-    operation_describe and operator_describe say what arc's operations and operators take, and \
+    operation_describe and operator_describe say what arc's operations and operators take, \
+    operation_search finds an operation from a word for it, such as another tool's name, and \
     sql_recognise says what arc reads a SQL statement as, and operation_read what a recorded \
     step's operation and arguments were. Record: protocol_create makes a \
     Protocol, then sql_record, operation_record and operator_record add a step each, an \
@@ -427,6 +428,7 @@ mod tests {
             "generate",
             "operator_describe",
             "operation_describe",
+            "operation_search",
             "operation_read",
             "sql_recognise",
             "panel_check",
@@ -549,6 +551,7 @@ mod tests {
             "protocol_run",
             "operator_describe",
             "operation_describe",
+            "operation_search",
             "operation_record",
             "operation_read",
             "operator_record",
@@ -571,7 +574,7 @@ mod tests {
                 "missing tool `{expected}` in {names:?}"
             );
         }
-        assert_eq!(names.len(), 24, "unexpected tool set: {names:?}");
+        assert_eq!(names.len(), 25, "unexpected tool set: {names:?}");
         // Every tool advertises an object input schema.
         for tool in listed["tools"].as_array().unwrap() {
             assert!(tool["description"].is_string());

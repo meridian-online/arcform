@@ -147,6 +147,7 @@ Through these tools an agent can start a Protocol, look at its tables, query the
 | `sql_recognise` | Say what arc reads a SQL statement as: an operation it holds, or none. |
 | `sql_record` | Record a SQL statement as a new step. Runs nothing. |
 | `operation_describe` | List the SQL operations arc holds, or describe what one takes. |
+| `operation_search` | Find the operations a word names, such as `keep only` or another tool's `fill_null`, best first, with how each matched. |
 | `operation_record` | Record an operation, such as `filter-rows`, as a new step. Runs nothing. |
 | `operator_describe` | List the operator catalogue, or give an operator's `with:` JSON Schema. |
 | `operator_record` | Record an operator as a new step, its `with:` checked against the operator's schema. Runs nothing. |

@@ -214,7 +214,56 @@ impl<'a> From<&'a OperationWords> for Candidate<'a> {
 pub struct Hit {
     pub long_name: &'static str,
     pub title: &'static str,
+    /// The operation's one sentence, which [`Hit::detail`] reads for a title or
+    /// sentence match.
+    pub sentence: &'static str,
     pub rank: Rank,
+}
+
+impl Hit {
+    /// How the hit matched, as a palette words it beside the title: the
+    /// sentence for a title or sentence match, the long name for a long-name
+    /// match, `<word> in <source>` for an alias whose tool is named, and
+    /// `also known as “<word>”` for one whose tool is not.
+    pub fn detail(&self) -> String {
+        match &self.rank.matched {
+            Matched::Title | Matched::Sentence => self.sentence.to_string(),
+            Matched::LongName => self.long_name.to_string(),
+            Matched::Alias {
+                word,
+                source: Some(source),
+            } => format!("{word} in {source}"),
+            Matched::Alias { word, source: None } => {
+                format!("also known as \u{201c}{word}\u{201d}")
+            }
+        }
+    }
+
+    /// The hit as `arc operation search --json` and `arc mcp`'s
+    /// `operation_search` give it: `long_name`, `title`, `tier` and `matched`
+    /// (`title`, `long_name`, `alias` or `sentence`), and for an alias its
+    /// `word`, with `source` only where the alias has one.
+    pub fn to_json(&self) -> serde_json::Value {
+        let matched = match &self.rank.matched {
+            Matched::Title => "title",
+            Matched::LongName => "long_name",
+            Matched::Alias { .. } => "alias",
+            Matched::Sentence => "sentence",
+        };
+        let mut hit = serde_json::json!({
+            "long_name": self.long_name,
+            "title": self.title,
+            "tier": self.rank.tier,
+            "matched": matched,
+        });
+        if let Matched::Alias { word, source } = &self.rank.matched {
+            hit["word"] = word.as_str().into();
+            if let Some(source) = source {
+                hit["source"] = source.as_str().into();
+            }
+        }
+        hit
+    }
 }
 
 /// A query or a name as the matcher compares it: trimmed, case-folded, with a
@@ -338,9 +387,16 @@ pub fn search(query: &str) -> Vec<Hit> {
         .map(|(words, rank)| Hit {
             long_name: &words.long_name,
             title: &words.title,
+            sentence: &words.sentence,
             rank,
         })
         .collect()
+}
+
+/// [`search`]'s hits as a JSON array of [`Hit::to_json`], best first: the one
+/// answer `arc operation search --json` and `arc mcp`'s `operation_search` give.
+pub fn search_json(query: &str) -> serde_json::Value {
+    search(query).iter().map(Hit::to_json).collect()
 }
 
 /// [`search`] over any list of operations' words.

@@ -13,6 +13,7 @@ In the CLI column, `--dir` defaults to the current directory; for `arc edit-prot
 | Say what arc reads a SQL statement as: an operation it holds, or none | `arc sql recognise "<statement>"` | `sql_recognise` with `sql` |
 | Say what a recorded step was recorded as: its operation, tables and arguments | `arc operation read <step> --dir <dir>` | `operation_read` with `step`, `dir` |
 | List the SQL operations arc holds | `arc operation list --json` | `operation_describe` (no arguments) |
+| Find an operation by a word for it: its title, another tool's name for it, or its sentence | `arc operation search --json "<words>"` | `operation_search` with `text` |
 | Say what one operation takes | `arc operation describe <long-name>` | `operation_describe` with `operation` |
 | List the operators | None: the CLI has no operator listing | `operator_describe` with no arguments |
 | Give one operator's `with:` JSON Schema | `arc operation describe <operator>` | `operator_describe` with `operator` |
