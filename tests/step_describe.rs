@@ -83,13 +83,19 @@ fn bin_dir(project: &Path) -> PathBuf {
     bin
 }
 
-/// One `arc` command in `project` with PATH set to the stand-in bin directory,
+/// One `arc` command in `project` with the stand-in bin directory first on PATH,
 /// returning (exit code, stdout, stderr).
 fn arc(project: &Path, args: &[&str]) -> (Option<i32>, String, String) {
     let out = Command::new(env!("CARGO_BIN_EXE_arc"))
         .current_dir(project)
         .env("ARCFORM_DB_DIR", std::env::temp_dir().join("arc-tests-db"))
-        .env("PATH", bin_dir(project))
+        .env("PATH", {
+            // The system's own tools for a precondition's shell, after the stand-ins;
+            // no `uv` is installed there.
+            let mut path = bin_dir(project).into_os_string();
+            path.push(":/usr/bin:/bin");
+            path
+        })
         .args(args)
         .output()
         .expect("spawn arc");
@@ -224,6 +230,36 @@ fn a_stale_writer_is_said() {
     assert_eq!(bound["at_most"], 47, "{bound:#}");
     assert_eq!(bound["writer"], "write_input");
     assert_eq!(bound["writer_stale"], true, "{bound:#}");
+}
+
+/// Describing a step evaluates no precondition, since one can run a command, ask the
+/// network or discard a fetch's sidecar. A writer that only its precondition could
+/// decide is said to be undecided: `writer_stale` is `null`.
+#[test]
+fn a_writers_precondition_is_not_evaluated() {
+    let tmp = tempfile::tempdir().unwrap();
+    let project = tmp.path();
+    protocol(project, 48, WITH);
+    let manifest = std::fs::read_to_string(project.join("arcform.yaml")).unwrap();
+    std::fs::write(
+        project.join("arcform.yaml"),
+        manifest.replace(
+            "    sql: models/write_input.sql\n",
+            "    sql: models/write_input.sql\n    preconditions:\n      - command: \"touch evaluated\"\n",
+        ),
+    )
+    .unwrap();
+    run(project);
+    std::fs::remove_file(project.join("evaluated")).expect("the run evaluated it");
+
+    let bound = &describe(project, "project")["values"]["neighbors"]["bound"];
+    assert!(
+        !project.join("evaluated").exists(),
+        "describing a step ran a precondition"
+    );
+    assert_eq!(bound["writer"], "write_input");
+    assert_eq!(bound["writer_stale"], serde_json::Value::Null, "{bound:#}");
+    assert_eq!(bound["at_most"], 47);
 }
 
 #[test]

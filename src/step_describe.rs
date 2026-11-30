@@ -25,8 +25,9 @@ use crate::record::refused;
 /// take is refused there, in the loader's words), when it has no step called `step`,
 /// and when that step is not an operator's.
 ///
-/// Reads and writes nothing but the Protocol's files and its run state, read-only: a
-/// Protocol that has never run is described as one whose every step would run.
+/// Runs nothing and writes nothing: it reads the Protocol's files, the input a bound
+/// counts and the run state, read-only, and evaluates no precondition. A Protocol that
+/// has never run is described as one whose every step would run.
 pub(crate) fn step_describe(dir: &Path, step: &str) -> Result<serde_json::Value> {
     let manifest = Manifest::load(dir)?;
     let Some(found) = manifest.steps.iter().find(|s| s.name == step) else {
@@ -113,7 +114,7 @@ pub(crate) fn step_describe(dir: &Path, step: &str) -> Result<serde_json::Value>
                     "path": worked.path,
                     "rows": worked.rows,
                     "writer": writer,
-                    "writer_stale": writer.is_some_and(|w| writers.stale.contains(w)),
+                    "writer_stale": writer.map(|w| writers.would_run(w)),
                     "reason": worked.reason,
                 })
             }
@@ -144,16 +145,30 @@ struct Writers {
     graph: AssetGraph,
     /// The steps in the manifest's order, so the first of two writers is named.
     order: Vec<String>,
-    stale: std::collections::HashSet<String>,
+    would_run: crate::runner::WouldRun,
 }
 
 impl Writers {
     fn read(manifest: &Manifest, dir: &Path) -> Result<Self> {
+        let graph = AssetGraph::build(manifest, dir);
+        let would_run = crate::runner::would_run(manifest, dir, &graph)?;
         Ok(Writers {
-            graph: AssetGraph::build(manifest, dir),
+            graph,
             order: manifest.steps.iter().map(|s| s.name.clone()).collect(),
-            stale: crate::runner::stale_steps(manifest, dir)?,
+            would_run,
         })
+    }
+
+    /// Whether `arc run` would run `step` now: `true` or `false`, or `null` when only
+    /// a precondition, which describing a step does not evaluate, could say.
+    fn would_run(&self, step: &str) -> serde_json::Value {
+        if self.would_run.stale.contains(step) {
+            true.into()
+        } else if self.would_run.undecided.contains(step) {
+            serde_json::Value::Null
+        } else {
+            false.into()
+        }
     }
 
     /// The first step other than `reader` that produces `path`, by the asset graph's

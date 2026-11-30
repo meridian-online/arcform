@@ -561,8 +561,6 @@ pub enum OperationCmd {
     },
 }
 
-/// The operator verbs. Operator names come from `arc operation describe` with an
-/// operator's name, or the `operator_describe` tool with no arguments.
 /// The `arc step` verbs.
 #[derive(Subcommand)]
 pub enum StepCmd {
@@ -581,6 +579,8 @@ pub enum StepCmd {
     },
 }
 
+/// The operator verbs. Operator names come from `arc operation describe` with an
+/// operator's name, or the `operator_describe` tool with no arguments.
 #[derive(Subcommand)]
 pub enum OperatorCmd {
     /// Record an operator as a new step at the end of a protocol: a step in

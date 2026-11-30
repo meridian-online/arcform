@@ -589,7 +589,7 @@ pub fn run_with_publish(
         &asset_graph,
         &all_produced,
         force,
-        &env_map,
+        Some(&env_map),
     )?;
 
     // The shared fetch cache, resolved once for the run and handed to every operator
@@ -1718,6 +1718,9 @@ fn public_record(
 struct Staleness {
     stale: std::collections::HashSet<String>,
     skip_reasons: HashMap<String, SkipReason>,
+    /// Steps whose verdict only their preconditions could give, when they were not
+    /// evaluated, and the fresh steps downstream of one. Always empty for a run.
+    undecided: std::collections::HashSet<String>,
 }
 
 /// Pick the typed skip reason for a step whose preconditions all evaluated fresh: a
@@ -1761,6 +1764,10 @@ fn precondition_skip_reason(preconditions: &[Precondition]) -> SkipReason {
 ///
 /// For every step that stays fresh, a typed [`SkipReason`] is recorded so the run
 /// contract can distinguish a hash-clean skip from a precondition-driven one.
+///
+/// `env` is what a precondition is evaluated with. With `None` no precondition is
+/// evaluated: a hash-clean step that has them, and each fresh step downstream of one,
+/// is put in `undecided` rather than judged. A run always passes its environment.
 fn compute_staleness(
     manifest: &Manifest,
     dir: &Path,
@@ -1768,9 +1775,10 @@ fn compute_staleness(
     asset_graph: &AssetGraph,
     all_produced: &std::collections::HashSet<String>,
     force: bool,
-    env: &HashMap<String, String>,
+    env: Option<&HashMap<String, String>>,
 ) -> Result<Staleness> {
     let mut stale: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut undecided: std::collections::HashSet<String> = std::collections::HashSet::new();
 
     if force {
         // Force mode: everything is stale — nothing is skipped, so no reasons.
@@ -1780,6 +1788,7 @@ fn compute_staleness(
         return Ok(Staleness {
             stale,
             skip_reasons: HashMap::new(),
+            undecided,
         });
     }
 
@@ -1833,7 +1842,7 @@ fn compute_staleness(
             } else {
                 reasons.insert(step.name.clone(), SkipReason::HashClean);
             }
-        } else {
+        } else if let Some(env) = env {
             // AND: hash AND preconditions must both be fresh to skip.
             let preconditions_fresh =
                 precondition::evaluate_all(&step.preconditions, dir, &step.name, env)?;
@@ -1846,6 +1855,13 @@ fn compute_staleness(
                     precondition_skip_reason(&step.preconditions),
                 );
             }
+        } else if hash_stale {
+            stale.insert(step.name.clone());
+        } else {
+            // Evaluating a precondition can run a command, ask the network or discard
+            // a fetch's sidecar, so with no environment none is evaluated, and only they
+            // could say whether this hash-clean step would run.
+            undecided.insert(step.name.clone());
         }
     }
 
@@ -1860,40 +1876,60 @@ fn compute_staleness(
     // is no longer skipped — drop its provisional reason.
     reasons.retain(|name, _| !stale.contains(name));
 
+    // A fresh step downstream of an undecided one is undecided too: it runs exactly
+    // when that one does.
+    let undecided_roots: Vec<String> = undecided.iter().cloned().collect();
+    for step_name in asset_graph.downstream_steps(&undecided_roots) {
+        if !stale.contains(&step_name) {
+            undecided.insert(step_name);
+        }
+    }
+
     Ok(Staleness {
         stale,
         skip_reasons: reasons,
+        undecided,
     })
 }
 
-/// The steps `arc run` would run now, without `--force`: the staleness a run works
-/// out before its first step, on the Protocol's recorded state as it stands.
+/// Which steps `arc run` would run now, without `--force`, as far as can be said
+/// without running anything: `stale`, the steps it would run, and `undecided`, the
+/// steps only a precondition could decide, with the fresh steps downstream of one.
+/// Every other step would be skipped.
 ///
-/// Read-only. The state is read from a [`state::StateSnapshot`], so a Protocol that
-/// has never run creates no database here and reads as every step stale. Parameters
-/// resolve as a run's do with no `--param`: the dotenv files, then the manifest's
-/// defaults. A run's own checks before staleness (the engine, the extensions, the
-/// order of steps) are not made: this says which steps are stale, not whether the run
-/// would start.
-pub(crate) fn stale_steps(
+/// Runs nothing and writes nothing. The staleness is the run's own, with two
+/// differences. No precondition is evaluated, because evaluating one can run a
+/// command, ask the network or discard a fetch's sidecar. And the state is read from
+/// a [`state::StateSnapshot`], so a Protocol that has never run creates no database
+/// here and reads as every step stale. A run's checks before staleness (the engine,
+/// the extensions, the order of steps) are not made: this says which steps would run,
+/// not whether the run would start.
+pub(crate) struct WouldRun {
+    pub stale: std::collections::HashSet<String>,
+    pub undecided: std::collections::HashSet<String>,
+}
+
+/// [`WouldRun`] for `manifest` in `dir`, on the asset graph its caller built.
+pub(crate) fn would_run(
     manifest: &Manifest,
     dir: &Path,
-) -> Result<std::collections::HashSet<String>> {
-    let asset_graph = AssetGraph::build(manifest, dir);
-    let all_produced = all_produced_assets(&asset_graph);
-    let dotenv_vars = load_dotenv_files(dir, &manifest.dotenv);
-    let env = resolve_params(&manifest.params, &dotenv_vars, &[])?;
+    asset_graph: &AssetGraph,
+) -> Result<WouldRun> {
+    let all_produced = all_produced_assets(asset_graph);
     let snapshot = state::DuckDbStateBackend::for_protocol(manifest, dir)?.snapshot()?;
     let staleness = compute_staleness(
         manifest,
         dir,
         &snapshot,
-        &asset_graph,
+        asset_graph,
         &all_produced,
         false,
-        &env,
+        None,
     )?;
-    Ok(staleness.stale)
+    Ok(WouldRun {
+        stale: staleness.stale,
+        undecided: staleness.undecided,
+    })
 }
 
 /// Staleness hash for a `command:` step: its command line, exactly as written.
@@ -8756,7 +8792,7 @@ steps:
             &asset_graph,
             &all_produced,
             false,
-            &env,
+            Some(&env),
         )
         .unwrap()
         .stale
