@@ -23,6 +23,7 @@ Before recording anything, know what the Protocol already makes and what arc can
 | --- | --- | --- |
 | Read the spec and its models | Read `arcform.yaml` and `models/` in the Protocol folder | `sql_query` with `sql`, `dir`: `SELECT content FROM read_text('<dir>/arcform.yaml')`, with the absolute path. Before the first run there is no database to query: the replies of the record tools you called are the spec |
 | List the operations arc holds | `arc operation list --json` | `operation_describe` (no arguments) |
+| Find an operation by another tool's word for it, such as `keep only` | `arc operation search --json "<words>"` | `operation_search` with `text` |
 | List the operators | None: the CLI has no listing; `arc operation describe <operator>` describes one | `operator_describe` with no arguments |
 | One operator's `with:` | `arc operation describe <operator>` | `operator_describe` with `operator` |
 | Each input table: rows, types, nulls | `arc table describe <table> --dir <dir>` | `table_describe` with `table`, `dir` |
