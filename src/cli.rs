@@ -189,6 +189,13 @@ pub enum Commands {
         cmd: OperatorCmd,
     },
 
+    /// Describe a step of a protocol: for a step an operator makes, what the
+    /// operator takes and what the step gives it.
+    Step {
+        #[command(subcommand)]
+        cmd: StepCmd,
+    },
+
     /// Read SQL as arc reads it, record a statement as a step, and query a
     /// protocol's database read-only: whether a statement is an operation arc
     /// holds, the step that records it, and what a SELECT returns.
@@ -556,6 +563,24 @@ pub enum OperationCmd {
 
 /// The operator verbs. Operator names come from `arc operation describe` with an
 /// operator's name, or the `operator_describe` tool with no arguments.
+/// The `arc step` verbs.
+#[derive(Subcommand)]
+pub enum StepCmd {
+    /// Print, as JSON, what a step an operator makes is given: the operator's
+    /// description, the path or columns the step names for each role, and for each
+    /// value the operator takes, the value the step sets, the value in force when it
+    /// runs and any bound worked out on the data the step reads. Runs nothing and
+    /// writes nothing.
+    Describe {
+        /// The step's name, as arcform.yaml gives it.
+        step: String,
+
+        /// Protocol directory (where arcform.yaml lives).
+        #[arg(long, default_value = ".")]
+        dir: PathBuf,
+    },
+}
+
 #[derive(Subcommand)]
 pub enum OperatorCmd {
     /// Record an operator as a new step at the end of a protocol: a step in
@@ -1420,6 +1445,7 @@ pub fn dispatch(cli: Cli) -> Result<()> {
         Commands::Lake { cmd } => dispatch_lake(cmd, &mut std::io::stdout()),
         Commands::Operation { cmd } => dispatch_operation(cmd, &mut std::io::stdout()),
         Commands::Operator { cmd } => dispatch_operator(cmd, &mut std::io::stdout()),
+        Commands::Step { cmd } => dispatch_step(cmd, &mut std::io::stdout()),
         Commands::Sql { cmd } => dispatch_sql(cmd, &mut std::io::stdout()),
         #[cfg(feature = "mcp")]
         Commands::Mcp => crate::mcp::serve(),
@@ -1724,6 +1750,18 @@ fn dispatch_operation(cmd: OperationCmd, out: &mut impl Write) -> Result<()> {
         }
         OperationCmd::Read { step, dir } => {
             let answer = crate::record::read_step(&dir, &step)?;
+            writeln!(out, "{answer:#}")?;
+            Ok(())
+        }
+    }
+}
+
+/// Execute an `arc step` verb. `describe` prints its answer whole, or nothing
+/// when it is refused.
+fn dispatch_step(cmd: StepCmd, out: &mut impl Write) -> Result<()> {
+    match cmd {
+        StepCmd::Describe { step, dir } => {
+            let answer = crate::step_describe::step_describe(&dir, &step)?;
             writeln!(out, "{answer:#}")?;
             Ok(())
         }

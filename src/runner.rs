@@ -1866,6 +1866,36 @@ fn compute_staleness(
     })
 }
 
+/// The steps `arc run` would run now, without `--force`: the staleness a run works
+/// out before its first step, on the Protocol's recorded state as it stands.
+///
+/// Read-only. The state is read from a [`state::StateSnapshot`], so a Protocol that
+/// has never run creates no database here and reads as every step stale. Parameters
+/// resolve as a run's do with no `--param`: the dotenv files, then the manifest's
+/// defaults. A run's own checks before staleness (the engine, the extensions, the
+/// order of steps) are not made: this says which steps are stale, not whether the run
+/// would start.
+pub(crate) fn stale_steps(
+    manifest: &Manifest,
+    dir: &Path,
+) -> Result<std::collections::HashSet<String>> {
+    let asset_graph = AssetGraph::build(manifest, dir);
+    let all_produced = all_produced_assets(&asset_graph);
+    let dotenv_vars = load_dotenv_files(dir, &manifest.dotenv);
+    let env = resolve_params(&manifest.params, &dotenv_vars, &[])?;
+    let snapshot = state::DuckDbStateBackend::for_protocol(manifest, dir)?.snapshot()?;
+    let staleness = compute_staleness(
+        manifest,
+        dir,
+        &snapshot,
+        &asset_graph,
+        &all_produced,
+        false,
+        &env,
+    )?;
+    Ok(staleness.stale)
+}
+
 /// Staleness hash for a `command:` step: its command line, exactly as written.
 ///
 /// The counterpart of a `sql:` step's file hash and an `op:` step's

@@ -71,6 +71,8 @@ mod report;
 mod runner;
 mod skills;
 mod state;
+#[cfg(feature = "cli")]
+mod step_describe;
 mod working_db;
 
 pub mod spec;
