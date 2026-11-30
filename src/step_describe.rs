@@ -13,7 +13,7 @@
 use std::path::Path;
 
 use crate::asset::AssetGraph;
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::manifest::Manifest;
 use crate::operator::bound;
 use crate::record::refused;
@@ -151,7 +151,16 @@ struct Writers {
 impl Writers {
     fn read(manifest: &Manifest, dir: &Path) -> Result<Self> {
         let graph = AssetGraph::build(manifest, dir);
-        let would_run = crate::runner::would_run(manifest, dir, &graph)?;
+        // The run state is in the Protocol's database, which a run in progress may hold
+        // locked. The values and the bound do not need it, so a state that cannot be
+        // read leaves every writer undecided rather than refusing the description.
+        let would_run = match crate::runner::would_run(manifest, dir, &graph) {
+            Err(Error::StateBackend(_)) => crate::runner::WouldRun {
+                stale: Default::default(),
+                undecided: manifest.steps.iter().map(|s| s.name.clone()).collect(),
+            },
+            answer => answer?,
+        };
         Ok(Writers {
             graph,
             order: manifest.steps.iter().map(|s| s.name.clone()).collect(),
@@ -160,7 +169,8 @@ impl Writers {
     }
 
     /// Whether `arc run` would run `step` now: `true` or `false`, or `null` when only
-    /// a precondition, which describing a step does not evaluate, could say.
+    /// a precondition, which describing a step does not evaluate, could say, or the run
+    /// state could not be read.
     fn would_run(&self, step: &str) -> serde_json::Value {
         if self.would_run.stale.contains(step) {
             true.into()

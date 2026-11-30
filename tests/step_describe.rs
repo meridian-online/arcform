@@ -262,6 +262,25 @@ fn a_writers_precondition_is_not_evaluated() {
     assert_eq!(bound["at_most"], 47);
 }
 
+/// A run in progress holds the Protocol's database, where the run state is. The values
+/// and the bound do not need the state, so the step is still described, and only
+/// whether the writer would run is left unsaid.
+#[test]
+fn a_locked_state_database_leaves_the_writer_undecided() {
+    let tmp = tempfile::tempdir().unwrap();
+    let project = tmp.path();
+    protocol(project, 48, WITH);
+    run(project);
+
+    // A writing connection holds DuckDB's lock on the file, as a run's SQL step does.
+    let _held = duckdb::Connection::open(project.join("build/fixture.duckdb")).unwrap();
+    let neighbors = &describe(project, "project")["values"]["neighbors"];
+    assert_eq!(neighbors["in_force"], 15, "{neighbors:#}");
+    assert_eq!(neighbors["bound"]["at_most"], 47);
+    assert_eq!(neighbors["bound"]["writer"], "write_input");
+    assert_eq!(neighbors["bound"]["writer_stale"], serde_json::Value::Null);
+}
+
 #[test]
 fn roles_carry_what_the_step_names() {
     let tmp = tempfile::tempdir().unwrap();
