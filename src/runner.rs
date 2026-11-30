@@ -1877,13 +1877,10 @@ fn compute_staleness(
     reasons.retain(|name, _| !stale.contains(name));
 
     // A fresh step downstream of an undecided one is undecided too: it runs exactly
-    // when that one does.
+    // when that one does. A step already stale, itself or from upstream, is not.
     let undecided_roots: Vec<String> = undecided.iter().cloned().collect();
-    for step_name in asset_graph.downstream_steps(&undecided_roots) {
-        if !stale.contains(&step_name) {
-            undecided.insert(step_name);
-        }
-    }
+    undecided.extend(asset_graph.downstream_steps(&undecided_roots));
+    undecided.retain(|name| !stale.contains(name));
 
     Ok(Staleness {
         stale,
