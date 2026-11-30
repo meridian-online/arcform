@@ -8776,6 +8776,73 @@ steps:
         }
     }
 
+    /// With no environment, no precondition is evaluated: a hash-clean step that has one
+    /// is undecided, as is a fresh step downstream of it, but a step a stale upstream
+    /// step makes stale is stale and not undecided, since it would run whatever its
+    /// preconditions say.
+    #[test]
+    fn without_an_environment_a_precondition_leaves_a_step_undecided_unless_it_is_stale() {
+        let dir = tempfile::tempdir().unwrap();
+        setup_project(
+            dir.path(),
+            "name: undecided\nengine: duckdb\nsteps:\n\
+             \x20 - name: upstream\n    command: \"true\"\n    produces: [up]\n\
+             \x20 - name: writer\n    command: \"true\"\n    depends_on: [up]\n    produces: [written]\n\
+             \x20   preconditions:\n      - command: \"touch evaluated\"\n\
+             \x20 - name: after\n    command: \"true\"\n    depends_on: [written]\n\
+             \x20   preconditions:\n      - command: \"touch evaluated\"\n\
+             \x20 - name: alone\n    command: \"true\"\n    produces: [apart]\n\
+             \x20   preconditions:\n      - command: \"touch evaluated\"\n\
+             \x20 - name: below_alone\n    sql: models/below.sql\n    depends_on: [apart]\n",
+            &[("models/below.sql", "SELECT 1;\n")],
+        );
+        let manifest = crate::manifest::Manifest::load(dir.path()).unwrap();
+        let asset_graph = AssetGraph::build(&manifest, dir.path());
+        let all_produced = all_produced_assets(&asset_graph);
+        // Every step but `upstream` (which has no preconditions, so always runs) is left
+        // as a successful run leaves it: hash-clean.
+        let state = MockStateBackend::new();
+        for step in &manifest.steps {
+            let config = match step.sql_file() {
+                Some(sql) => state::content_hash(&fs::read(dir.path().join(sql)).unwrap()),
+                None => command_config_hash(step),
+            };
+            let artifact = produced_artifact_hash(
+                step,
+                dir.path(),
+                &asset_graph,
+                &all_produced,
+                Unreadable::for_step(step),
+            )
+            .unwrap_or_default();
+            state
+                .record_step(&step.name, &config, &artifact, StepStatus::Success)
+                .unwrap();
+        }
+
+        let staleness = compute_staleness(
+            &manifest,
+            dir.path(),
+            &state,
+            &asset_graph,
+            &all_produced,
+            false,
+            None,
+        )
+        .unwrap();
+        let sorted = |set: &std::collections::HashSet<String>| {
+            let mut names: Vec<String> = set.iter().cloned().collect();
+            names.sort();
+            names
+        };
+        assert_eq!(sorted(&staleness.stale), ["after", "upstream", "writer"]);
+        assert_eq!(sorted(&staleness.undecided), ["alone", "below_alone"]);
+        assert!(
+            !dir.path().join("evaluated").exists(),
+            "no precondition is evaluated without an environment"
+        );
+    }
+
     /// Is the `project` step stale right now?
     fn project_is_stale(dir: &Path, state: &MockStateBackend) -> bool {
         let manifest = crate::manifest::Manifest::load(dir).unwrap();
