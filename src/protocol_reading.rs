@@ -163,10 +163,8 @@ pub fn read_protocol(dir: &Path, options: &ReadOptions) -> Result<ProtocolReadin
     crate::check::refuse_check_shapes_with_sql(&manifest, dir, &graph, Some(&built.sql_steps))?;
     crate::check::refuse_publish_before_error_check(&manifest, &graph)?;
     graph.validate_no_case_collisions()?;
-    if graph.has_assets() {
-        let step_order: Vec<String> = manifest.steps.iter().map(|s| s.name.clone()).collect();
-        graph.validate_order(&step_order)?;
-    }
+    let step_order: Vec<String> = manifest.steps.iter().map(|s| s.name.clone()).collect();
+    graph.validate_order(&step_order)?;
 
     let mut steps = Vec::with_capacity(manifest.steps.len() + 4);
     if let Some(ref hook) = manifest.hooks.on_init {

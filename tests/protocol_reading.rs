@@ -632,6 +632,63 @@ fn the_command_line_prints_the_reading() {
     assert!(summary.contains("create-then-upsert"), "{summary}");
     assert!(summary.contains("step_1"), "{summary}");
     assert!(summary.contains("orders"), "{summary}");
+
+    // Declared dependencies appear in plain-text output when explicitly set, while omitted/null
+    // declarations stay silent.
+    let decl_out = Command::new(env!("CARGO_BIN_EXE_arc"))
+        .args(["protocol", "read", "--dir"])
+        .arg(fixture("declarations"))
+        .output()
+        .expect("spawn arc protocol read on declarations");
+    assert!(
+        decl_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&decl_out.stderr)
+    );
+    let decl_summary = String::from_utf8(decl_out.stdout).unwrap();
+    assert_eq!(
+        decl_summary,
+        "\
+protocol: declarations
+steps (4):
+  empty_deps [command]: depends_on []
+  absent_deps [command]
+  null_deps [command]
+  writes_csv [command]: creates out.csv; produces out.csv
+assets (1):
+  out.csv (file): created by writes_csv
+"
+    );
+
+    let named_deps_dir = tempfile::tempdir().unwrap();
+    write_protocol(
+        named_deps_dir.path(),
+        "name: named-deps\nengine: duckdb\nsteps:\n  \
+         - name: use_inputs\n    command: echo ok\n    depends_on: [a.csv, b.csv]\n    produces: []\n",
+        &[],
+    );
+    let named_out = Command::new(env!("CARGO_BIN_EXE_arc"))
+        .args(["protocol", "read", "--dir"])
+        .arg(named_deps_dir.path())
+        .output()
+        .expect("spawn arc protocol read on named_deps");
+    assert!(
+        named_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&named_out.stderr)
+    );
+    let named_summary = String::from_utf8(named_out.stdout).unwrap();
+    assert_eq!(
+        named_summary,
+        "\
+protocol: named-deps
+steps (1):
+  use_inputs [command]: reads a.csv, b.csv; depends_on a.csv, b.csv; produces []
+assets (2):
+  a.csv (file)
+  b.csv (file)
+"
+    );
 }
 
 #[test]

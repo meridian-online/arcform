@@ -301,7 +301,8 @@ jobs:
       # ARC_DUCKDB_RECORD_BIN set, the refusal tests here read live tokens instead, and one
       # compares the captured tokens with them. The `arc run` tests in
       # tests/duckdb_reader_switch.rs ran above on the duckdb on PATH, and run again here on
-      # the one ARC_DUCKDB_RECORD_BIN names.
+      # the one ARC_DUCKDB_RECORD_BIN names, alongside tests/protocol_reading.rs's explicit
+      # ReadOptions::duckdb check.
       - name: test (DuckDB lineage reader and tokens, on the DuckDB 2.0 command line)
         run: |
           set -euo pipefail
@@ -310,6 +311,7 @@ jobs:
           cargo test --workspace --lib duckdb_lineage -- --include-ignored --nocapture
           cargo test --workspace --lib -- --include-ignored duckdb_tokens engine::extension_tests
           cargo test --workspace --test duckdb_reader_switch -- --include-ignored
+          cargo test --workspace --test protocol_reading
           cargo test --workspace --test reader_parity -- --include-ignored
           cargo test --workspace --test vetted_extensions -- --include-ignored a_file_read_again_unchanged_is_not_asked_again
           cargo test --workspace --lib protocol_test -- --include-ignored

@@ -1034,7 +1034,10 @@ impl Words<'_> {
     /// A name, bare or double-quoted.
     fn ident(&mut self) -> Option<String> {
         let name = match self.word(0) {
-            Some(word) if word.starts_with('"') => word[1..word.len() - 1].replace("\"\"", "\""),
+            Some(word) if word.starts_with('"') => word
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))?
+                .replace("\"\"", "\""),
             Some(word) if word.starts_with(|c: char| c.is_alphabetic() || c == '_') => {
                 word.to_string()
             }
@@ -1068,13 +1071,26 @@ impl Words<'_> {
     /// double-quoted name, a number or a bare word when they are one token, and an
     /// expression otherwise.
     fn value(&self, tokens: &[Token]) -> ArgValue {
-        let unquote =
-            |word: &str, quote: &str| word[1..word.len() - 1].replace(&quote.repeat(2), quote);
+        let unquote = |word: &str, quote: &str| {
+            word.strip_prefix(quote)
+                .and_then(|s| s.strip_suffix(quote))
+                .map(|s| s.replace(&quote.repeat(2), quote))
+        };
         match tokens {
-            [one] if one.word.starts_with('\'') => ArgValue::String(unquote(&one.word, "'")),
-            [one] if one.word.starts_with('"') => {
-                ArgValue::QuotedIdentifier(unquote(&one.word, "\""))
-            }
+            [one] if one.word.starts_with('\'') => match unquote(&one.word, "'") {
+                Some(s) => ArgValue::String(s),
+                None => ArgValue::Expression {
+                    text: one.word.clone(),
+                    quotes: true,
+                },
+            },
+            [one] if one.word.starts_with('"') => match unquote(&one.word, "\"") {
+                Some(q) => ArgValue::QuotedIdentifier(q),
+                None => ArgValue::Expression {
+                    text: one.word.clone(),
+                    quotes: true,
+                },
+            },
             [one]
                 if one
                     .word
@@ -1097,7 +1113,10 @@ impl Words<'_> {
     /// A single-quoted string, without its quotes.
     fn string(&mut self) -> Option<String> {
         let value = match self.word(0) {
-            Some(word) if word.starts_with('\'') => word[1..word.len() - 1].replace("''", "'"),
+            Some(word) if word.starts_with('\'') => word
+                .strip_prefix('\'')
+                .and_then(|s| s.strip_suffix('\''))?
+                .replace("''", "'"),
             _ => return None,
         };
         self.at += 1;
@@ -2818,6 +2837,89 @@ mod tests {
                 matches!(&refusal, Refusal::Unreadable(r) if r.contains(reason)),
                 "expected a refusal holding {reason:?}, got {refusal:?}"
             );
+        }
+    }
+
+    /// Unclosed or single-character quote tokens in malformed SQL do not panic.
+    #[test]
+    fn dangling_quotes_do_not_panic() {
+        for raw in ["\"", "\"unclosed", "'", "'unclosed"] {
+            let tok = [token(0, raw)];
+            let mut words = Words {
+                tokens: &tok,
+                text: raw,
+                at: 0,
+            };
+            assert_eq!(words.ident(), None, "ident({raw:?})");
+            words.at = 0;
+            assert_eq!(words.string(), None, "string({raw:?})");
+            assert_eq!(
+                words.value(&tok),
+                ArgValue::Expression {
+                    text: raw.to_string(),
+                    quotes: true,
+                }
+            );
+        }
+
+        let mut ok_ident_tok = [token(0, "\"a\"\"b\"")];
+        let mut w_ident = Words {
+            tokens: &ok_ident_tok,
+            text: "\"a\"\"b\"",
+            at: 0,
+        };
+        assert_eq!(w_ident.ident().as_deref(), Some("a\"b"));
+        assert_eq!(
+            w_ident.value(&ok_ident_tok),
+            ArgValue::QuotedIdentifier("a\"b".to_string())
+        );
+
+        ok_ident_tok = [token(0, "'a''b'")];
+        let mut w_str = Words {
+            tokens: &ok_ident_tok,
+            text: "'a''b'",
+            at: 0,
+        };
+        assert_eq!(w_str.string().as_deref(), Some("a'b"));
+        assert_eq!(
+            w_str.value(&ok_ident_tok),
+            ArgValue::String("a'b".to_string())
+        );
+
+        // Exercise framing paths directly on malformed SQL with a dangling quote token.
+        let parser_err = serde_json::json!({
+            "error": true,
+            "error_type": "parser",
+            "error_message": "unterminated quoted identifier"
+        });
+        let cases = [
+            ("UPDATE \"", vec![token(0, "UPDATE"), token(7, "\"")]),
+            (
+                "DELETE FROM \"",
+                vec![token(0, "DELETE"), token(7, "FROM"), token(12, "\"")],
+            ),
+            (
+                "COPY (SELECT 1) TO '",
+                vec![
+                    token(0, "COPY"),
+                    token(5, "("),
+                    token(6, "SELECT"),
+                    token(13, "1"),
+                    token(14, ")"),
+                    token(16, "TO"),
+                    token(19, "'"),
+                ],
+            ),
+        ];
+        for (sql, tokens) in cases {
+            let mut ask = Scripted {
+                tokens: Ok(tokens),
+                trees: Ok(vec![parser_err.clone()]),
+                sentinel: None,
+            };
+            let reading = read_step_with(&mut ask, sql).expect("malformed quote does not fail");
+            assert_eq!(reading.statements.len(), 1);
+            assert!(matches!(reading.statements[0].form, Form::NotParsed(_)));
         }
     }
 

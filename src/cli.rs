@@ -1708,6 +1708,16 @@ fn protocol_read(dir: &Path, json: bool, out: &mut impl Write) -> Result<()> {
     Ok(())
 }
 
+fn format_declared(label: &str, declared: &crate::protocol_reading::Declared) -> Option<String> {
+    use crate::protocol_reading::Declared;
+
+    match declared {
+        Declared::Absent => None,
+        Declared::Empty => Some(format!("{label} []")),
+        Declared::Names(names) => Some(format!("{label} {}", names.join(", "))),
+    }
+}
+
 fn format_protocol_reading_summary(reading: &crate::protocol_reading::ProtocolReading) -> String {
     use std::fmt::Write as _;
 
@@ -1741,6 +1751,12 @@ fn format_protocol_reading_summary(reading: &crate::protocol_reading::ProtocolRe
         }
         if !step.changes.is_empty() {
             details.push(format!("changes {}", step.changes.join(", ")));
+        }
+        if let Some(deps) = format_declared("depends_on", &step.depends_on) {
+            details.push(deps);
+        }
+        if let Some(prod) = format_declared("produces", &step.produces) {
+            details.push(prod);
         }
         if details.is_empty() {
             let _ = writeln!(out, "  {} [{}]", step.name, kind);
@@ -3340,8 +3356,11 @@ mod tests {
                     reads: Vec::new(),
                     creates: Vec::new(),
                     changes: vec!["orders".to_string()],
-                    depends_on: Declared::Absent,
-                    produces: Declared::Absent,
+                    depends_on: Declared::Names(vec![
+                        "raw_orders".to_string(),
+                        "items".to_string(),
+                    ]),
+                    produces: Declared::Empty,
                 },
                 StepReading {
                     name: "export".to_string(),
@@ -3356,7 +3375,7 @@ mod tests {
                     creates: vec!["orders.parquet".to_string()],
                     changes: Vec::new(),
                     depends_on: Declared::Absent,
-                    produces: Declared::Absent,
+                    produces: Declared::Names(vec!["orders.parquet".to_string()]),
                 },
                 StepReading {
                     name: "note".to_string(),
@@ -3415,9 +3434,9 @@ protocol: shop
 steps (7):
   init [hook]
   load [sql]: 2 statements; reads raw_orders; creates orders
-  patch [sql]: 1 statement; changes orders
-  export [op]: parquet_export@1.0.0; reads orders; creates orders.parquet
-  note [command]
+  patch [sql]: 1 statement; changes orders; depends_on raw_orders, items; produces []
+  export [op]: parquet_export@1.0.0; reads orders; creates orders.parquet; produces orders.parquet
+  note [command]: depends_on []
   verify [check]: 1 statement; reads orders
   count [measure]: 1 statement; reads orders
 assets (2):
