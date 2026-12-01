@@ -28,7 +28,9 @@ pub struct ReadOptions {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ProtocolReading {
     pub name: String,
-    /// Steps in manifest (run) order, including any lifecycle hooks.
+    /// Steps in run order: `on_init` hook (if any), pipeline `steps`, then `on_success`,
+    /// `on_failure`, and `on_exit` hooks (listed with empty statements, assets, and
+    /// `Declared::Absent`).
     pub steps: Vec<StepReading>,
     /// Assets touched by the pipeline, sorted by lowercased name.
     pub assets: Vec<AssetReading>,
@@ -43,7 +45,8 @@ pub struct StepReading {
     pub kind: StepKind,
     /// Resolved operator details for `op:` steps.
     pub operator: Option<OperatorRef>,
-    /// Per-statement lineage for SQL-backed steps.
+    /// Per-statement lineage for `sql:`, `check:`, and `measure:` pipeline steps;
+    /// empty for hooks, `op:`, and `command:` steps.
     pub statements: Vec<StatementReading>,
     /// Assets read by this step, lowercased and sorted.
     pub reads: Vec<String>,
@@ -61,11 +64,19 @@ pub struct StepReading {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum StepKind {
+    /// A `sql:` pipeline step.
     Sql,
+    /// An `op:` pipeline step.
     Op,
+    /// A `command:` pipeline step.
     Command,
+    /// A `check:` pipeline step.
     Check,
+    /// A `measure:` pipeline step.
     Measure,
+    /// A lifecycle hook (`on_init`, `on_success`, `on_failure`, or `on_exit`), listed in
+    /// run order with empty `statements`, `reads`, `creates`, `changes`, and
+    /// `Declared::Absent`, consistent with `AssetGraph::build` which only graphs `steps`.
     Hook,
 }
 
@@ -82,7 +93,8 @@ pub struct OperatorRef {
 pub struct StatementReading {
     /// 1-based statement index within the step's SQL file.
     pub index: usize,
-    /// 1-based starting line number in the SQL file.
+    /// 1-based starting line number in the SQL file. Falls back to `1` when the
+    /// statement's start cannot be placed in the file (`byte_range` is `None`).
     pub line: usize,
     /// `[start, end)` byte offsets in the SQL file, if placeable.
     pub byte_range: Option<(usize, usize)>,
@@ -122,8 +134,8 @@ pub struct AssetReading {
 ///
 /// Refuses the same manifests and graph defects that `arc run` refuses before
 /// running: missing or invalid `arcform.yaml`, unknown operators, invalid
-/// `ARC_SQL_READER`, unreadable DuckDB parses, case collisions, and dependency
-/// order violations.
+/// `ARC_SQL_READER`, unreadable DuckDB parses, invalid check/measure shapes or
+/// publish-before-check order, case collisions, and dependency order violations.
 pub fn read_protocol(dir: &Path, options: &ReadOptions) -> Result<ProtocolReading> {
     let path = dir.join(MANIFEST_FILENAME);
     if !path.exists() {
@@ -148,6 +160,8 @@ pub fn read_protocol(dir: &Path, options: &ReadOptions) -> Result<ProtocolReadin
         let refusals: Vec<String> = graph.unreadable.iter().map(|u| u.refusal()).collect();
         return Err(Error::SqlReader(refusals.join("\n")));
     }
+    crate::check::refuse_check_shapes_with_sql(&manifest, dir, &graph, Some(&built.sql_steps))?;
+    crate::check::refuse_publish_before_error_check(&manifest, &graph)?;
     graph.validate_no_case_collisions()?;
     if graph.has_assets() {
         let step_order: Vec<String> = manifest.steps.iter().map(|s| s.name.clone()).collect();

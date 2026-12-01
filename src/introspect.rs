@@ -310,7 +310,8 @@ pub struct StepSql {
     /// `statements`: where DuckDB's tokens place it when DuckDB read the step, else where
     /// [`statement_byte_ranges`] cuts it. `None` for a statement that cannot be placed.
     pub byte_ranges: Vec<Option<(usize, usize)>>,
-    /// The 1-based line of the file where each statement starts, in the order of `statements`.
+    /// The 1-based line of the file where each statement starts, in the order of `statements`
+    /// (falling back to `1` when a statement's start cannot be placed in the file).
     pub(crate) lines: Vec<usize>,
     /// Each statement neither reader could read, as it reads nothing; see [`unread_warning`].
     pub unread: Vec<UnreadStatement>,
@@ -727,6 +728,7 @@ fn sqlparser_step(sql: &str) -> StepSql {
         } else {
             None
         };
+        // Falls back to byte 0 (line 1) when neither byte-range pass places statement `i`.
         let lines = (0..statements.len())
             .map(|i| {
                 let start = byte_ranges[i]

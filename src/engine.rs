@@ -914,15 +914,16 @@ impl Engine for DuckDbEngine {
                     printed: stdout.trim().to_string(),
                 })
             }
-            (output, DuckDbProgram::Told(path) | DuckDbProgram::Given(path)) => {
-                Err(Error::EngineBinInvalid {
-                    var: DUCKDB_BIN_ENV,
-                    path,
-                    reason: match output {
-                        Ok(o) => format!("`--version` exited with {}", o.status),
-                        Err(e) => format!("`--version` could not start: {e}"),
-                    },
-                })
+            (output, DuckDbProgram::Told(path)) => Err(Error::EngineBinInvalid {
+                var: DUCKDB_BIN_ENV,
+                path,
+                reason: match output {
+                    Ok(o) => format!("`--version` exited with {}", o.status),
+                    Err(e) => format!("`--version` could not start: {e}"),
+                },
+            }),
+            (_, DuckDbProgram::Given(_)) => {
+                unreachable!("DuckDbProgram::Given is not returned by duckdb_program")
             }
             (_, DuckDbProgram::SearchPath) => Err(Error::EngineNotFound {
                 engine: "duckdb".to_string(),

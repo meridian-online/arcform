@@ -2,7 +2,7 @@
 //! names one file, read here as Protocol SQL: through the same reader as any other step, and
 //! refused before a run starts unless it holds exactly one query.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 use std::time::Duration;
 
@@ -578,6 +578,16 @@ pub(crate) fn refuse_check_shapes(
     dir: &Path,
     graph: &AssetGraph,
 ) -> Result<()> {
+    refuse_check_shapes_with_sql(manifest, dir, graph, None)
+}
+
+/// [`refuse_check_shapes`], reusing pre-parsed `StepSql` readings when already built.
+pub(crate) fn refuse_check_shapes_with_sql(
+    manifest: &Manifest,
+    dir: &Path,
+    graph: &AssetGraph,
+    sql_steps: Option<&BTreeMap<String, crate::introspect::StepSql>>,
+) -> Result<()> {
     // A Protocol with no check or measure may keep any table it likes, `measures` included.
     let has_checks = manifest
         .steps
@@ -597,12 +607,42 @@ pub(crate) fn refuse_check_shapes(
         if !(step.is_check() || step.is_measure()) {
             continue;
         }
-        // A file that is not there is the run's own refusal, as for any SQL step.
-        if step.sql_file().is_some_and(|file| dir.join(file).exists()) {
+        let Some(file) = step.sql_file() else {
+            continue;
+        };
+        if let Some(read) = sql_steps.and_then(|steps| steps.get(&step.name)) {
+            check_sql_shape(step, file, read)?;
+        } else if dir.join(file).exists() {
+            // A file that is not there is the run's own refusal, as for any SQL step.
             check_query(dir, step)?;
         }
     }
     Ok(())
+}
+
+fn check_sql_shape(
+    step: &Step,
+    file: &str,
+    read: &crate::introspect::StepSql,
+) -> Result<(usize, usize)> {
+    let refuse = |why: String| {
+        Err(Error::ManifestValidation(format!(
+            "step '{}': {file} {why}; {} holds exactly one query",
+            step.name,
+            what(step)
+        )))
+    };
+    let count = read.statements.len();
+    if count != 1 {
+        return refuse(format!("holds {count} statements"));
+    }
+    if !read.is_query[0] {
+        return refuse("holds a statement that is not a query".to_string());
+    }
+    let Some((start, end)) = read.byte_ranges[0] else {
+        return refuse("holds a statement arc cannot place in the file".to_string());
+    };
+    Ok((start, end))
 }
 
 /// The one query of a check or measure step's file, as written, without its trailing `;`,
@@ -614,24 +654,8 @@ pub(crate) fn check_query(dir: &Path, step: &Step) -> Result<StepQuery> {
         path: path.clone(),
         source,
     })?;
-    let refuse = |why: String| {
-        Err(Error::ManifestValidation(format!(
-            "step '{}': {file} {why}; {} holds exactly one query",
-            step.name,
-            what(step)
-        )))
-    };
     let read = crate::introspect::read_sql(&text).map_err(Error::SqlReader)?;
-    let count = read.statements.len();
-    if count != 1 {
-        return refuse(format!("holds {count} statements"));
-    }
-    if !read.is_query[0] {
-        return refuse("holds a statement that is not a query".to_string());
-    }
-    let Some((start, end)) = read.byte_ranges[0] else {
-        return refuse("holds a statement arc cannot place in the file".to_string());
-    };
+    let (start, end) = check_sql_shape(step, file, &read)?;
     Ok(query_at(&text, start, end))
 }
 

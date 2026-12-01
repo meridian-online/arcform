@@ -258,6 +258,63 @@ fn a_refused_order_returns_arcs_words() {
 }
 
 #[test]
+fn a_two_query_check_is_refused_in_arcs_words() {
+    let root = tempfile::tempdir().unwrap();
+    let project = root.path().join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    write_protocol(
+        &project,
+        "name: bad-check\nengine: duckdb\nsteps:\n  \
+         - name: load\n    sql: models/load.sql\n  \
+         - name: two_queries\n    check: checks/two.sql\n    risk: bad rows\n",
+        &[
+            (
+                "models/load.sql",
+                "CREATE TABLE orders AS SELECT 1 AS id;\n",
+            ),
+            ("checks/two.sql", "SELECT 1;\nSELECT 2;\n"),
+        ],
+    );
+
+    let err = read_protocol(&project, &default_options()).unwrap_err();
+    let run_err = arc_run_refusal(&project, &root.path().join("db"));
+    assert_eq!(err.to_string(), run_err);
+}
+
+#[test]
+fn a_publish_before_error_check_is_refused_in_arcs_words() {
+    let root = tempfile::tempdir().unwrap();
+    let project = root.path().join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    write_protocol(
+        &project,
+        "name: publish-before-check\nengine: duckdb\nsteps:\n  \
+         - name: load\n    sql: models/load.sql\n  \
+         - name: export\n    sql: models/export.sql\n  \
+         - name: publish\n    op: ducklake_publish@1\n    with:\n      file: build/orders.parquet\n      catalog: build/lake/test.ducklake\n      table: demo.orders\n  \
+         - name: check_orders\n    check: checks/positive.sql\n    risk: negative totals\n",
+        &[
+            (
+                "models/load.sql",
+                "CREATE TABLE orders AS SELECT 1 AS total;\n",
+            ),
+            (
+                "models/export.sql",
+                "COPY orders TO 'build/orders.parquet' (FORMAT parquet);\n",
+            ),
+            (
+                "checks/positive.sql",
+                "SELECT total FROM orders WHERE total < 0;\n",
+            ),
+        ],
+    );
+
+    let err = read_protocol(&project, &default_options()).unwrap_err();
+    let run_err = arc_run_refusal(&project, &root.path().join("db"));
+    assert_eq!(err.to_string(), run_err);
+}
+
+#[test]
 fn reading_runs_nothing() {
     for name in [
         "several_statements",
@@ -422,6 +479,15 @@ fn hooks_checks_and_measures_carry_their_kinds_and_run_order() {
     let measure_step = step(&reading, "measure_orders");
     assert_eq!(measure_step.reads, vec!["orders"]);
     assert_eq!(measure_step.statements[0].reads, vec!["orders"]);
+
+    let exit_hook = step(&reading, "exit_hook");
+    assert_eq!(exit_hook.kind, StepKind::Hook);
+    assert!(exit_hook.statements.is_empty());
+    assert!(exit_hook.reads.is_empty());
+    assert!(exit_hook.creates.is_empty());
+    assert!(exit_hook.changes.is_empty());
+    assert_eq!(exit_hook.depends_on, Declared::Absent);
+    assert_eq!(exit_hook.produces, Declared::Absent);
 }
 
 #[test]
