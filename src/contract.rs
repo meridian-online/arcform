@@ -206,6 +206,32 @@ pub struct EngineInfo {
     /// included, in the order the run first found it, except one built into DuckDB, whose
     /// `install_path` reads `(BUILT-IN)`.
     pub extensions: Option<Vec<ExtensionEntry>>,
+    /// Each `INSTALL <name>` or `INSTALL <name> FROM core` statement arc skipped before running
+    /// a SQL step or hook because the DuckDB running it reported that extension compiled in
+    /// (`STATICALLY_LINKED`), in the order the run executed them. Omitted when nothing was
+    /// skipped; a record written before this field reads with the list empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped_installs: Vec<SkippedInstall>,
+}
+
+/// An `INSTALL` statement arc skipped before running a SQL step or hook because the DuckDB
+/// running it reported that extension compiled in (`STATICALLY_LINKED`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkippedInstall {
+    /// Where the statement sits: `step '<name>'` or `hook <slot> '<name>'`.
+    pub place: String,
+    /// The step's name, or `null` for a lifecycle hook.
+    pub step: Option<String>,
+    /// The SQL file as the manifest names it.
+    pub file: String,
+    /// The lower-cased extension name the statement named.
+    pub extension: String,
+    /// The skipped statement's bytes from the file, as written.
+    pub statement: String,
+    /// The 1-based line in `file` where the statement starts.
+    pub line: usize,
+    /// `[start, end)` byte offsets of the statement in `file`.
+    pub byte_range: [usize; 2],
 }
 
 /// An extension a run's SQL installs, as the DuckDB the steps ran on reports it when the run
@@ -520,12 +546,13 @@ pub struct StepOutcome {
 }
 
 /// What a run records of the DuckDB its SQL steps ran on: [`EngineInfo`]'s `duckdb_cli`,
-/// `platform` and `extensions`.
+/// `platform`, `extensions` and `skipped_installs`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct StepsEngine {
     pub duckdb_cli: Option<String>,
     pub platform: Option<String>,
     pub extensions: Vec<ExtensionEntry>,
+    pub skipped_installs: Vec<SkippedInstall>,
 }
 
 /// What the run records of the DuckDB its SQL steps ran on, from `report`, its answer when
@@ -533,10 +560,12 @@ pub struct StepsEngine {
 /// then an entry for each extension in `loaded` that is not one of `names` and whose file
 /// DuckDB does not report as [`BUILT_IN`](crate::engine::BUILT_IN), with what the process that
 /// loaded it reported. Each entry has the SHA-256 of the file DuckDB names, hashed now.
+/// `skipped_installs` carries each `INSTALL` statement skipped for a statically linked extension.
 pub fn steps_engine(
     report: crate::engine::EngineReport,
     names: &[String],
     loaded: &crate::engine::LoadedExtensions,
+    skipped_installs: &[SkippedInstall],
 ) -> StepsEngine {
     let built_in = Path::new(crate::engine::BUILT_IN);
     let installed = names.iter().map(|name| {
@@ -564,6 +593,7 @@ pub fn steps_engine(
         duckdb_cli: report.version,
         platform: report.platform,
         extensions,
+        skipped_installs: skipped_installs.to_vec(),
     }
 }
 
@@ -622,9 +652,14 @@ pub fn build_contract(inp: ContractInputs) -> Contract {
                 possible_copies: inp.possible_copies,
             },
             engine: {
-                let (duckdb_cli, platform, extensions) = match inp.steps_engine {
-                    Some(e) => (e.duckdb_cli, e.platform, Some(e.extensions)),
-                    None => (None, None, None),
+                let (duckdb_cli, platform, extensions, skipped_installs) = match inp.steps_engine {
+                    Some(e) => (
+                        e.duckdb_cli,
+                        e.platform,
+                        Some(e.extensions),
+                        e.skipped_installs,
+                    ),
+                    None => (None, None, None, Vec::new()),
                 };
                 EngineInfo {
                     arc: env!("CARGO_PKG_VERSION").to_string(),
@@ -632,6 +667,7 @@ pub fn build_contract(inp: ContractInputs) -> Contract {
                     duckdb_cli,
                     platform,
                     extensions,
+                    skipped_installs,
                 }
             },
             params: inp.params,
@@ -1708,6 +1744,7 @@ steps:
         assert_eq!(engine.duckdb_cli, None);
         assert_eq!(engine.platform, None);
         assert_eq!(engine.extensions, None);
+        assert!(engine.skipped_installs.is_empty());
         assert_eq!(contract.run.protocol.possible_copies, Vec::new());
     }
 
@@ -1823,7 +1860,7 @@ steps:
                 }
             };
         assert_eq!(
-            steps_engine(report, &names, &Default::default()),
+            steps_engine(report, &names, &Default::default(), &[]),
             StepsEngine {
                 duckdb_cli: Some("v1.5.3".into()),
                 platform: Some("osx_arm64".into()),
@@ -1835,16 +1872,23 @@ steps:
                     // DuckDB lists nothing for it.
                     entry("spatial", None, None, None),
                 ],
+                skipped_installs: Vec::new(),
             }
         );
 
         // DuckDB could not be asked.
         assert_eq!(
-            steps_engine(EngineReport::default(), &names[..1], &Default::default()),
+            steps_engine(
+                EngineReport::default(),
+                &names[..1],
+                &Default::default(),
+                &[]
+            ),
             StepsEngine {
                 duckdb_cli: None,
                 platform: None,
                 extensions: vec![entry("mlpack", None, None, None)],
+                skipped_installs: Vec::new(),
             }
         );
     }
@@ -1907,7 +1951,7 @@ steps:
             };
         let names = vec!["httpfs".to_string(), "spatial".to_string()];
         assert_eq!(
-            steps_engine(report, &names, &loaded).extensions,
+            steps_engine(report, &names, &loaded, &[]).extensions,
             vec![
                 entry("httpfs", Some("core"), Some("v1.5.5"), Some(&httpfs_hash)),
                 entry("spatial", None, None, None),
