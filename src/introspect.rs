@@ -310,6 +310,8 @@ pub struct StepSql {
     /// `statements`: where DuckDB's tokens place it when DuckDB read the step, else where
     /// [`statement_byte_ranges`] cuts it. `None` for a statement that cannot be placed.
     pub byte_ranges: Vec<Option<(usize, usize)>>,
+    /// The 1-based line of the file where each statement starts, in the order of `statements`.
+    pub(crate) lines: Vec<usize>,
     /// Each statement neither reader could read, as it reads nothing; see [`unread_warning`].
     pub unread: Vec<UnreadStatement>,
     /// Why DuckDB's answer for the step could not be read, when a DuckDB 2 answered and
@@ -394,31 +396,59 @@ pub fn unread_warning(step: &str, file: &str, unread: &UnreadStatement) -> Strin
 /// When a DuckDB 2 answered and its answer for this step could not be read, sqlparser-rs
 /// reads the step and [`StepSql::unreadable`] says why; see [`from_duckdb`].
 pub fn read_sql(sql: &str) -> Result<StepSql, String> {
+    read_sql_with(sql, None)
+}
+
+/// [`read_sql`], using `duckdb` when given instead of `ARC_DUCKDB_BIN`/PATH.
+pub(crate) fn read_sql_with(
+    sql: &str,
+    duckdb: Option<&std::path::Path>,
+) -> Result<StepSql, String> {
     match reader()? {
         Reader::Sqlparser => Ok(sqlparser_step(sql)),
         #[cfg(test)]
         Reader::DuckDb if !test_reading::is_set() => Ok(sqlparser_step(sql)),
-        Reader::DuckDb => Ok(from_duckdb(sql, duckdb_reading(sql))),
+        Reader::DuckDb => Ok(from_duckdb(sql, duckdb_reading(sql, duckdb), duckdb)),
     }
 }
 
-/// DuckDB's reading of `sql`, from the DuckDB arc runs.
 #[cfg(not(test))]
-fn duckdb_reading(sql: &str) -> Result<duckdb_lineage::StepReading, duckdb_lineage::Refusal> {
-    let program =
-        crate::engine::duckdb_program().map_err(|e| duckdb_lineage::Refusal::NotStarted {
+fn resolve_duckdb_program(
+    duckdb: Option<&std::path::Path>,
+) -> Result<crate::engine::DuckDbProgram, duckdb_lineage::Refusal> {
+    match duckdb {
+        Some(path) => crate::engine::validate_duckdb_path(path)
+            .map(crate::engine::DuckDbProgram::Given)
+            .map_err(|reason| duckdb_lineage::Refusal::NotStarted {
+                program: path.display().to_string(),
+                reason,
+            }),
+        None => crate::engine::duckdb_program().map_err(|e| duckdb_lineage::Refusal::NotStarted {
             program: std::env::var_os(crate::engine::DUCKDB_BIN_ENV).map_or_else(
                 || "duckdb".to_string(),
                 |bin| bin.to_string_lossy().into_owned(),
             ),
             reason: e.to_string(),
-        })?;
+        }),
+    }
+}
+
+/// DuckDB's reading of `sql`, from the DuckDB arc runs or `duckdb` when given.
+#[cfg(not(test))]
+fn duckdb_reading(
+    sql: &str,
+    duckdb: Option<&std::path::Path>,
+) -> Result<duckdb_lineage::StepReading, duckdb_lineage::Refusal> {
+    let program = resolve_duckdb_program(duckdb)?;
     duckdb_lineage::read_step(&program, sql)
 }
 
 /// DuckDB's reading of `sql`, as the test running gives it with [`test_reading::with`].
 #[cfg(test)]
-fn duckdb_reading(sql: &str) -> Result<duckdb_lineage::StepReading, duckdb_lineage::Refusal> {
+fn duckdb_reading(
+    sql: &str,
+    _duckdb: Option<&std::path::Path>,
+) -> Result<duckdb_lineage::StepReading, duckdb_lineage::Refusal> {
     test_reading::read(sql)
 }
 
@@ -469,6 +499,7 @@ pub(crate) mod test_reading {
 fn from_duckdb(
     sql: &str,
     reading: Result<duckdb_lineage::StepReading, duckdb_lineage::Refusal>,
+    duckdb: Option<&std::path::Path>,
 ) -> StepSql {
     use duckdb_lineage::Refusal;
     match reading {
@@ -482,7 +513,7 @@ fn from_duckdb(
             | Refusal::NotRun { .. }
             | Refusal::NotDuckDb2 { .. }),
         ) => {
-            warn_once_no_duckdb(&no_duckdb);
+            warn_once_no_duckdb(&no_duckdb, duckdb);
             sqlparser_step(sql)
         }
     }
@@ -512,7 +543,7 @@ pub fn unreadable_refusal(step: &str, file: &str, reason: &str) -> String {
 /// changes or persists. When DuckDB ran and failed, it is asked whether it tokenises at
 /// all, and a DuckDB that does not, as one built without its autocomplete extension, is
 /// named with the fix.
-fn warn_once_no_duckdb(refusal: &duckdb_lineage::Refusal) {
+fn warn_once_no_duckdb(refusal: &duckdb_lineage::Refusal, duckdb: Option<&std::path::Path>) {
     use owo_colors::OwoColorize;
     static SAID: std::sync::Mutex<Option<(String, std::time::Instant)>> =
         std::sync::Mutex::new(None);
@@ -533,7 +564,7 @@ fn warn_once_no_duckdb(refusal: &duckdb_lineage::Refusal) {
         *said = Some((cause, now));
     }
     let warning = match refusal {
-        duckdb_lineage::Refusal::NotRun { .. } => no_tokenizer_named(),
+        duckdb_lineage::Refusal::NotRun { .. } => no_tokenizer_named(duckdb),
         _ => None,
     }
     .unwrap_or_else(|| no_duckdb_warning(&refusal.to_string()));
@@ -568,8 +599,8 @@ fn no_duckdb_warning_due(
 
 /// [`no_tokenizer_warning`] for the DuckDB arc runs, when its tokenizer does not answer.
 #[cfg(not(test))]
-fn no_tokenizer_named() -> Option<String> {
-    let program = crate::engine::duckdb_program().ok()?;
+fn no_tokenizer_named(duckdb: Option<&std::path::Path>) -> Option<String> {
+    let program = resolve_duckdb_program(duckdb).ok()?;
     let error = crate::duckdb_tokens::tokenizer_failure(&program)?;
     let printed = crate::engine::printed_version(&program);
     Some(no_tokenizer_warning(
@@ -580,7 +611,7 @@ fn no_tokenizer_named() -> Option<String> {
 
 /// The lib's tests start no DuckDB, so none is found to lack a tokenizer.
 #[cfg(test)]
-fn no_tokenizer_named() -> Option<String> {
+fn no_tokenizer_named(_duckdb: Option<&std::path::Path>) -> Option<String> {
     None
 }
 
@@ -641,8 +672,15 @@ fn duckdb_step(reading: &duckdb_lineage::StepReading) -> StepSql {
         step.read_by.push(read_by);
         step.is_query.push(is_query);
         step.byte_ranges.push(statement.byte_range);
+        step.lines.push(statement.line);
     }
     step
+}
+
+/// 1-based line number of `byte` in `sql`.
+fn line_at(sql: &str, byte: usize) -> usize {
+    sql.get(..byte)
+        .map_or(1, |prefix| prefix.matches('\n').count() + 1)
 }
 
 /// [`statement_byte_ranges`] on each batch the DuckDB command line cuts from `sql`, mapped
@@ -682,9 +720,26 @@ fn lexical_ranges(sql: &str, count: usize) -> Vec<Option<(usize, usize)>> {
 fn sqlparser_step(sql: &str) -> StepSql {
     if let Ok(read) = sqlparser_read(sql) {
         let (statements, is_query): (Vec<_>, Vec<_>) = read.into_iter().unzip();
+        let byte_ranges = lexical_ranges(sql, statements.len());
+        let fallback_ranges = if byte_ranges.iter().any(Option::is_none) {
+            let r = statement_byte_ranges(sql);
+            (r.len() == statements.len()).then_some(r)
+        } else {
+            None
+        };
+        let lines = (0..statements.len())
+            .map(|i| {
+                let start = byte_ranges[i]
+                    .or_else(|| fallback_ranges.as_ref().map(|r| r[i]))
+                    .map(|(s, _)| s)
+                    .unwrap_or(0);
+                line_at(sql, start)
+            })
+            .collect();
         return StepSql {
             read_by: vec![ReadBy::Sqlparser; statements.len()],
-            byte_ranges: lexical_ranges(sql, statements.len()),
+            byte_ranges,
+            lines,
             is_query,
             statements,
             ..StepSql::default()
@@ -698,7 +753,9 @@ fn sqlparser_step(sql: &str) -> StepSql {
         None => (statement_byte_ranges(sql), false),
     };
     for (n, (start, end)) in cut.into_iter().enumerate() {
+        let line = line_at(sql, start);
         step.byte_ranges.push(placed.then_some((start, end)));
+        step.lines.push(line);
         match sql
             .get(start..end)
             .ok_or_else(Vec::new)
@@ -719,7 +776,7 @@ fn sqlparser_step(sql: &str) -> StepSql {
                 step.is_query.push(false);
                 step.unread.push(UnreadStatement {
                     statement: n + 1,
-                    line: sql[..start].matches('\n').count() + 1,
+                    line,
                 });
             }
         }
@@ -1994,7 +2051,7 @@ mod tests {
                 version: "v1.5.6".to_string(),
             },
         ] {
-            let step = from_duckdb(sql, Err(refusal.clone()));
+            let step = from_duckdb(sql, Err(refusal.clone()), None);
             assert_eq!(step, sqlparser_step(sql), "{refusal:?}");
             assert_eq!(step.unreadable, None, "{refusal:?}: no DuckDB 2 answered");
         }
@@ -2008,6 +2065,7 @@ mod tests {
             Err(crate::duckdb_lineage::Refusal::Unreadable(
                 "binder: m".to_string(),
             )),
+            None,
         );
         assert_eq!(step.unreadable.as_deref(), Some("binder: m"));
         assert_eq!(step.statements, sqlparser_step(sql).statements);

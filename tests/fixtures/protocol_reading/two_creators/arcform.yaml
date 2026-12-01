@@ -1,0 +1,7 @@
+name: two-creators
+engine: duckdb
+steps:
+  - name: step_1
+    sql: models/first.sql
+  - name: step_2
+    sql: models/second.sql

@@ -23,6 +23,12 @@ pub struct StepAssets {
     /// table have to land on one graph node; this is the identity every other
     /// consumer (propagation, `all_produced`, the printed graph) matches on.
     pub produces: BTreeSet<String>,
+    /// Asset names this step creates (`CREATE ...`, `COPY ... TO`, operator/declared
+    /// `produces:`), lowercased.
+    pub(crate) creates: BTreeSet<String>,
+    /// Asset names this step modifies (`INSERT`, `UPDATE`, `DELETE`, `MERGE`, `ALTER`,
+    /// `COPY ... FROM`), lowercased.
+    pub(crate) changes: BTreeSet<String>,
     /// Asset names this step reads data from (external dependencies) — lowercased,
     /// same reasoning as `produces`.
     pub reads: BTreeSet<String>,
@@ -86,6 +92,36 @@ impl StepAssets {
         declared_kind.entry(lowered.clone()).or_insert(kind);
         set.insert(lowered);
     }
+
+    fn record_output(&mut self, raw: &str, kind: AssetKind, is_change: bool) {
+        let target = if is_change {
+            &mut self.changes
+        } else {
+            &mut self.creates
+        };
+        Self::record(
+            target,
+            &mut self.declared_case,
+            &mut self.declared_kind,
+            raw,
+            kind,
+        );
+        self.produces.insert(raw.to_lowercase());
+    }
+
+    fn record_created(&mut self, raw: &str, kind: AssetKind) {
+        self.record_output(raw, kind, false);
+    }
+
+    fn record_changed(&mut self, raw: &str, kind: AssetKind) {
+        self.record_output(raw, kind, true);
+    }
+}
+
+/// The asset graph together with the per-step SQL readings computed while building it.
+pub(crate) struct BuiltAssetGraph {
+    pub(crate) graph: AssetGraph,
+    pub(crate) sql_steps: BTreeMap<String, introspect::StepSql>,
 }
 
 /// The complete asset graph for a pipeline.
@@ -132,11 +168,22 @@ impl AssetGraph {
     /// `manifest_dir` is the directory containing arcform.yaml, used to
     /// resolve relative SQL file paths.
     pub fn build(manifest: &Manifest, manifest_dir: &Path) -> Self {
+        Self::build_with_sql(manifest, manifest_dir, None).graph
+    }
+
+    /// Build the asset graph and retain each SQL step's introspection reading, using
+    /// `duckdb` when given instead of `ARC_DUCKDB_BIN`/PATH.
+    pub(crate) fn build_with_sql(
+        manifest: &Manifest,
+        manifest_dir: &Path,
+        duckdb: Option<&Path>,
+    ) -> BuiltAssetGraph {
         let mut graph = AssetGraph {
             steps: BTreeMap::new(),
             warnings: Vec::new(),
             unreadable: Vec::new(),
         };
+        let mut sql_steps = BTreeMap::new();
 
         // Each (step, table function) pair where a SQL step calls a function with
         // arguments arc does not read — warned about after Phase 3, once everything the
@@ -155,7 +202,7 @@ impl AssetGraph {
             if let Some(sql_path) = step.sql_file() {
                 let full_path = manifest_dir.join(sql_path);
                 match std::fs::read_to_string(&full_path) {
-                    Ok(sql_content) => match introspect::read_sql(&sql_content) {
+                    Ok(sql_content) => match introspect::read_sql_with(&sql_content, duckdb) {
                         Ok(step_sql) => {
                             if let Some(reason) = &step_sql.unreadable {
                                 graph.unreadable.push(UnreadableStep {
@@ -171,19 +218,21 @@ impl AssetGraph {
                                     .push(introspect::unread_warning(&step.name, sql_path, unread));
                             }
                             let sql_assets = step_sql.merged();
-                            for asset in &sql_assets.outputs {
+                            for asset in &sql_assets.creates {
                                 let kind = sql_assets
                                     .kinds
                                     .get(asset)
                                     .copied()
                                     .unwrap_or(AssetKind::Table);
-                                StepAssets::record(
-                                    &mut step_assets.produces,
-                                    &mut step_assets.declared_case,
-                                    &mut step_assets.declared_kind,
-                                    asset,
-                                    kind,
-                                );
+                                step_assets.record_created(asset, kind);
+                            }
+                            for asset in &sql_assets.changes {
+                                let kind = sql_assets
+                                    .kinds
+                                    .get(asset)
+                                    .copied()
+                                    .unwrap_or(AssetKind::Table);
+                                step_assets.record_changed(asset, kind);
                             }
                             for asset in &sql_assets.inputs {
                                 // The tables a run's checks and measures read of arc's own
@@ -214,6 +263,7 @@ impl AssetGraph {
                                     .into_iter()
                                     .map(|function| (step.name.as_str(), function)),
                             );
+                            sql_steps.insert(step.name.clone(), step_sql);
                         }
                         Err(reason) => {
                             // `ARC_SQL_READER` names no reader: `arc run` refuses before
@@ -247,13 +297,7 @@ impl AssetGraph {
                                 .get(asset)
                                 .copied()
                                 .unwrap_or_else(|| default_kind_for_declared_name(asset));
-                            StepAssets::record(
-                                &mut step_assets.produces,
-                                &mut step_assets.declared_case,
-                                &mut step_assets.declared_kind,
-                                asset,
-                                kind,
-                            );
+                            step_assets.record_created(asset, kind);
                         }
                         for asset in &op_assets.reads {
                             let kind = op_assets
@@ -286,13 +330,7 @@ impl AssetGraph {
             // for what a separator-free `produces:` token costs and why that cost
             // is the one taken.
             for asset in &step.produces {
-                StepAssets::record(
-                    &mut step_assets.produces,
-                    &mut step_assets.declared_case,
-                    &mut step_assets.declared_kind,
-                    asset,
-                    default_kind_for_declared_name(asset),
-                );
+                step_assets.record_created(asset, default_kind_for_declared_name(asset));
             }
             for asset in &step.depends_on {
                 StepAssets::record(
@@ -311,13 +349,7 @@ impl AssetGraph {
         for (asset_name, override_entry) in &manifest.assets {
             if let Some(step_assets) = graph.steps.get_mut(&override_entry.produced_by) {
                 // Override: ensure this step produces the asset.
-                StepAssets::record(
-                    &mut step_assets.produces,
-                    &mut step_assets.declared_case,
-                    &mut step_assets.declared_kind,
-                    asset_name,
-                    default_kind_for_declared_name(asset_name),
-                );
+                step_assets.record_created(asset_name, default_kind_for_declared_name(asset_name));
 
                 // Add override dependencies as reads for the producing step.
                 for dep in &override_entry.depends_on {
@@ -361,7 +393,7 @@ impl AssetGraph {
             }
         }
 
-        graph
+        BuiltAssetGraph { graph, sql_steps }
     }
 
     /// Refuse a manifest where two declarations collapse onto the same graph node

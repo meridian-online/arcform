@@ -49,7 +49,7 @@ use std::path::{Path, PathBuf};
 
 /// Every type, constant and function `arcform::spec` re-exports, and the module that
 /// owns it. An `impl` on any of these names may only appear in its owning file.
-const EXPORTED: [(&str, &str); 51] = [
+const EXPORTED: [(&str, &str); 60] = [
     ("Manifest", "manifest.rs"),
     ("Step", "manifest.rs"),
     ("Severity", "manifest.rs"),
@@ -114,6 +114,16 @@ const EXPORTED: [(&str, &str); 51] = [
     ("run_tables", "protocol_read.rs"),
     ("report_run", "protocol_read.rs"),
     ("read_log", "protocol_read.rs"),
+    // Reading a Protocol without running it: steps, statements, declarations, and assets.
+    ("ReadOptions", "protocol_reading.rs"),
+    ("read_protocol", "protocol_reading.rs"),
+    ("ProtocolReading", "protocol_reading.rs"),
+    ("StepReading", "protocol_reading.rs"),
+    ("StepKind", "protocol_reading.rs"),
+    ("OperatorRef", "protocol_reading.rs"),
+    ("StatementReading", "protocol_reading.rs"),
+    ("Declared", "protocol_reading.rs"),
+    ("AssetReading", "protocol_reading.rs"),
     ("Error", "error.rs"),
     ("Result", "error.rs"),
 ];
@@ -133,7 +143,7 @@ const WORDS_EXPORTED: [(&str, &str); 7] = [
 
 /// Every module file in the crate. Frozen so a new one cannot be added without
 /// passing under the checks below.
-const MODULE_FILES: [&str; 61] = [
+const MODULE_FILES: [&str; 62] = [
     "asset.rs",
     "asset_kind.rs",
     "bridge.rs",
@@ -194,6 +204,8 @@ const MODULE_FILES: [&str; 61] = [
     "protocol_files.rs",
     // What an application reads from a Protocol it did not write.
     "protocol_read.rs",
+    // Reading a Protocol without running it: steps, statements, declarations, and assets.
+    "protocol_reading.rs",
     // `arc test`: a Protocol run against checked-in fixtures in place of its fetches.
     // Private to the crate.
     "protocol_test/fixture.rs",
@@ -242,7 +254,7 @@ const MODULE_FILES: [&str; 61] = [
 /// `src/spec.rs`: editing an existing spec goes through the write path, which splices
 /// original bytes and never re-serialises. This freeze keeps any change to that
 /// arrangement a deliberate, version-visible act instead of a silent drift.
-const FROZEN_DERIVES: [(&str, &str, &[&str]); 34] = [
+const FROZEN_DERIVES: [(&str, &str, &[&str]); 42] = [
     (
         "words.rs",
         "Alias",
@@ -407,6 +419,46 @@ const FROZEN_DERIVES: [(&str, &str, &[&str]); 34] = [
         "protocol_read.rs",
         "RunTables",
         &["Debug", "Clone", "PartialEq", "Eq"],
+    ),
+    (
+        "protocol_reading.rs",
+        "ReadOptions",
+        &["Debug", "Clone", "Default", "PartialEq", "Eq", "Serialize"],
+    ),
+    (
+        "protocol_reading.rs",
+        "ProtocolReading",
+        &["Debug", "Clone", "PartialEq", "Eq", "Serialize"],
+    ),
+    (
+        "protocol_reading.rs",
+        "StepReading",
+        &["Debug", "Clone", "PartialEq", "Eq", "Serialize"],
+    ),
+    (
+        "protocol_reading.rs",
+        "StepKind",
+        &["Debug", "Clone", "Copy", "PartialEq", "Eq", "Serialize"],
+    ),
+    (
+        "protocol_reading.rs",
+        "OperatorRef",
+        &["Debug", "Clone", "PartialEq", "Eq", "Serialize"],
+    ),
+    (
+        "protocol_reading.rs",
+        "StatementReading",
+        &["Debug", "Clone", "PartialEq", "Eq", "Serialize"],
+    ),
+    (
+        "protocol_reading.rs",
+        "Declared",
+        &["Debug", "Clone", "PartialEq", "Eq", "Serialize"],
+    ),
+    (
+        "protocol_reading.rs",
+        "AssetReading",
+        &["Debug", "Clone", "PartialEq", "Eq", "Serialize"],
     ),
     ("error.rs", "Error", &["Debug", "thiserror::Error"]),
 ];
@@ -1314,6 +1366,23 @@ fn exported_modules_declare_only_contracted_items() {
     );
 
     assert_eq!(
+        pub_items(&src("protocol_reading.rs")),
+        frozen(&[
+            "ReadOptions",
+            "read_protocol",
+            "ProtocolReading",
+            "StepReading",
+            "StepKind",
+            "OperatorRef",
+            "StatementReading",
+            "Declared",
+            "AssetReading",
+        ]),
+        "a `pub` item in `protocol_reading.rs` is public API once its types are re-exported; \
+         use `pub(crate)` unless you mean to promise it"
+    );
+
+    assert_eq!(
         pub_items(&src("record.rs")),
         frozen(&[
             // Re-exported types and the ownership marker.
@@ -1350,6 +1419,7 @@ fn the_schema_types_derive_exactly_what_is_recorded() {
         "history.rs",
         "panel_check.rs",
         "protocol_read.rs",
+        "protocol_reading.rs",
         "error.rs",
         "words.rs",
     ] {

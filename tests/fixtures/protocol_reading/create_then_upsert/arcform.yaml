@@ -1,0 +1,7 @@
+name: create-then-upsert
+engine: duckdb
+steps:
+  - name: step_1
+    sql: models/create.sql
+  - name: step_2
+    sql: models/upsert.sql

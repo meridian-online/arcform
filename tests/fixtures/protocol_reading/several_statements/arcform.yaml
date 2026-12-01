@@ -1,0 +1,5 @@
+name: several-statements
+engine: duckdb
+steps:
+  - name: build
+    sql: models/build.sql

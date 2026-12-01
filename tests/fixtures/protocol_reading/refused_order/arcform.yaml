@@ -1,0 +1,7 @@
+name: refused-order
+engine: duckdb
+steps:
+  - name: reader
+    sql: models/read.sql
+  - name: creator
+    sql: models/create.sql

@@ -1,0 +1,516 @@
+//! Reading a Protocol without running it through `arcform::spec::read_protocol`.
+
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use arcform::spec::{
+    AssetReading, Declared, OperatorRef, ProtocolReading, ReadOptions, StatementReading, StepKind,
+    StepReading, read_protocol,
+};
+
+fn fixture(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/protocol_reading")
+        .join(name)
+}
+
+fn copy_dir(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let dest = to.join(entry.file_name());
+        if entry.path().is_dir() {
+            copy_dir(&entry.path(), &dest);
+        } else {
+            std::fs::copy(entry.path(), dest).unwrap();
+        }
+    }
+}
+
+fn walk_files(dir: &Path) -> BTreeSet<PathBuf> {
+    fn walk(base: &Path, current: &Path, out: &mut BTreeSet<PathBuf>) {
+        for entry in std::fs::read_dir(current).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                walk(base, &path, out);
+            } else {
+                out.insert(path.strip_prefix(base).unwrap().to_path_buf());
+            }
+        }
+    }
+    let mut out = BTreeSet::new();
+    walk(dir, dir, &mut out);
+    out
+}
+
+fn arc_run_refusal(project: &Path, db_dir: &Path) -> String {
+    let out = Command::new(env!("CARGO_BIN_EXE_arc"))
+        .current_dir(project)
+        .env("ARCFORM_DB_DIR", db_dir)
+        .arg("run")
+        .output()
+        .expect("spawn arc run");
+    assert!(
+        !out.status.success(),
+        "expected arc run to refuse, got exit {:?}\nstdout:\n{}\nstderr:\n{}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    stderr
+        .trim()
+        .strip_prefix("error: ")
+        .unwrap_or_else(|| panic!("expected `error: ` prefix on stderr, got: {stderr:?}"))
+        .to_string()
+}
+
+fn default_options() -> ReadOptions {
+    ReadOptions { duckdb: None }
+}
+
+fn write_protocol(dir: &Path, yaml: &str, files: &[(&str, &str)]) {
+    std::fs::write(dir.join("arcform.yaml"), yaml).unwrap();
+    for (rel, content) in files {
+        let path = dir.join(rel);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(path, content).unwrap();
+    }
+}
+
+fn asset<'a>(reading: &'a ProtocolReading, name: &str) -> &'a AssetReading {
+    reading
+        .assets
+        .iter()
+        .find(|a| a.name == name)
+        .unwrap_or_else(|| panic!("no asset `{name}` in {:?}", reading.assets))
+}
+
+fn step<'a>(reading: &'a ProtocolReading, name: &str) -> &'a StepReading {
+    reading
+        .steps
+        .iter()
+        .find(|s| s.name == name)
+        .unwrap_or_else(|| panic!("no step `{name}` in {:?}", reading.steps))
+}
+
+#[test]
+fn statements_are_read_one_by_one() {
+    let dir = fixture("several_statements");
+    let reading = read_protocol(&dir, &default_options()).unwrap();
+    assert_eq!(reading.name, "several-statements");
+    assert_eq!(reading.steps.len(), 1);
+    let build = &reading.steps[0];
+    assert_eq!(build.kind, StepKind::Sql);
+    assert_eq!(build.statements.len(), 2);
+
+    let sql_text = std::fs::read_to_string(dir.join("models/build.sql")).unwrap();
+
+    let s1: &StatementReading = &build.statements[0];
+    assert_eq!(s1.index, 1);
+    assert_eq!(s1.line, 1);
+    let r1 = s1.byte_range.expect("first statement byte range");
+    assert_eq!(&sql_text[r1.0..r1.1], "CREATE TABLE a AS SELECT 1 AS id;");
+    assert_eq!(s1.creates, vec!["a"]);
+    assert!(s1.changes.is_empty());
+    assert!(s1.reads.is_empty());
+    assert!(s1.unread.is_none());
+
+    let s2: &StatementReading = &build.statements[1];
+    assert_eq!(s2.index, 2);
+    assert_eq!(s2.line, 2);
+    let r2 = s2.byte_range.expect("second statement byte range");
+    assert_eq!(
+        &sql_text[r2.0..r2.1],
+        "CREATE TABLE b AS SELECT a.id FROM a JOIN c ON a.id = c.id;"
+    );
+    assert_eq!(s2.reads, vec!["a", "c"]);
+    assert_eq!(s2.creates, vec!["b"]);
+    assert!(s2.changes.is_empty());
+    assert!(s2.unread.is_none());
+}
+
+#[test]
+fn a_change_is_not_a_second_creator() {
+    let reading = read_protocol(&fixture("create_then_upsert"), &default_options()).unwrap();
+    let orders = asset(&reading, "orders");
+    assert_eq!(orders.kind, "table");
+    assert_eq!(orders.created_by, vec!["step_1"]);
+    assert_eq!(orders.changed_by, vec!["step_2"]);
+}
+
+#[test]
+fn two_creators_are_both_named() {
+    let reading = read_protocol(&fixture("two_creators"), &default_options()).unwrap();
+    let orders = asset(&reading, "orders");
+    assert_eq!(orders.created_by, vec!["step_1", "step_2"]);
+    assert!(orders.changed_by.is_empty());
+}
+
+#[test]
+fn a_change_with_no_creator_is_listed_as_such() {
+    let reading = read_protocol(&fixture("change_before_create"), &default_options()).unwrap();
+    let orders = asset(&reading, "orders");
+    assert!(orders.created_by.is_empty());
+    assert_eq!(orders.changed_by, vec!["step_1"]);
+}
+
+#[test]
+fn a_change_matches_its_creator_whatever_the_case() {
+    let dir = tempfile::tempdir().unwrap();
+    write_protocol(
+        dir.path(),
+        "name: case-and-schema\nengine: duckdb\nsteps:\n  \
+         - name: step_1\n    sql: models/create.sql\n  \
+         - name: step_2\n    sql: models/change_case.sql\n  \
+         - name: step_3\n    sql: models/change_schema.sql\n",
+        &[
+            (
+                "models/create.sql",
+                "CREATE TABLE orders AS SELECT 1 AS id;\n",
+            ),
+            ("models/change_case.sql", "INSERT INTO Orders VALUES (2);\n"),
+            (
+                "models/change_schema.sql",
+                "INSERT INTO main.orders VALUES (3);\n",
+            ),
+        ],
+    );
+
+    let reading = read_protocol(dir.path(), &default_options()).unwrap();
+    assert_eq!(reading.assets.len(), 1, "{:?}", reading.assets);
+    let orders = &reading.assets[0];
+    assert_eq!(orders.name, "orders");
+    assert_eq!(orders.created_by, vec!["step_1"]);
+    assert_eq!(orders.changed_by, vec!["step_2", "step_3"]);
+}
+
+#[test]
+fn explicit_empty_is_not_absent() {
+    let reading = read_protocol(&fixture("declarations"), &default_options()).unwrap();
+    assert_eq!(reading.steps.len(), 4);
+
+    let empty = step(&reading, "empty_deps");
+    assert_eq!(empty.kind, StepKind::Command);
+    assert_eq!(empty.depends_on, Declared::Empty);
+    assert_eq!(empty.produces, Declared::Absent);
+
+    let absent = step(&reading, "absent_deps");
+    assert_eq!(absent.depends_on, Declared::Absent);
+    assert_eq!(absent.produces, Declared::Absent);
+
+    let null_decl = step(&reading, "null_deps");
+    assert_eq!(null_decl.depends_on, Declared::Absent);
+    assert_eq!(null_decl.produces, Declared::Absent);
+
+    let writes = step(&reading, "writes_csv");
+    assert_eq!(writes.depends_on, Declared::Absent);
+    assert_eq!(
+        writes.produces,
+        Declared::Names(vec!["out.csv".to_string()])
+    );
+    assert_eq!(writes.creates, vec!["out.csv"]);
+    assert!(writes.changes.is_empty());
+}
+
+#[test]
+fn a_null_declaration_is_no_declaration() {
+    let dir = tempfile::tempdir().unwrap();
+    write_protocol(
+        dir.path(),
+        "name: null-declarations\nengine: duckdb\nsteps:\n  \
+         - name: bare_null\n    command: echo a\n    depends_on:\n    produces:\n  \
+         - name: explicit_null\n    command: echo b\n    depends_on: null\n    produces: null\n",
+        &[],
+    );
+
+    let reading = read_protocol(dir.path(), &default_options()).unwrap();
+    for name in ["bare_null", "explicit_null"] {
+        let s = step(&reading, name);
+        assert_eq!(s.depends_on, Declared::Absent, "{name}");
+        assert_eq!(s.produces, Declared::Absent, "{name}");
+    }
+}
+
+#[test]
+fn an_unknown_operator_is_refused_in_arcs_words() {
+    let root = tempfile::tempdir().unwrap();
+    let project = root.path().join("project");
+    copy_dir(&fixture("unknown_operator"), &project);
+
+    let err = read_protocol(&project, &default_options()).unwrap_err();
+    let run_err = arc_run_refusal(&project, &root.path().join("db"));
+    assert_eq!(err.to_string(), run_err);
+}
+
+#[test]
+fn a_refused_order_returns_arcs_words() {
+    let root = tempfile::tempdir().unwrap();
+    let project = root.path().join("project");
+    copy_dir(&fixture("refused_order"), &project);
+
+    let err = read_protocol(&project, &default_options()).unwrap_err();
+    let run_err = arc_run_refusal(&project, &root.path().join("db"));
+    assert_eq!(err.to_string(), run_err);
+}
+
+#[test]
+fn reading_runs_nothing() {
+    for name in [
+        "several_statements",
+        "create_then_upsert",
+        "two_creators",
+        "change_before_create",
+        "declarations",
+        "unknown_operator",
+        "refused_order",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("protocol");
+        copy_dir(&fixture(name), &project);
+        let before = walk_files(&project);
+
+        let _ = read_protocol(&project, &default_options());
+
+        let after = walk_files(&project);
+        assert_eq!(after, before, "fixture {name} changed on disk");
+        assert!(!project.join(".arc").exists(), "{name}: .arc created");
+        assert!(!project.join("build").exists(), "{name}: build created");
+        assert!(
+            !before
+                .iter()
+                .any(|p| p.extension().is_some_and(|e| e == "duckdb")),
+            "{name}: unexpected duckdb file"
+        );
+    }
+}
+
+#[test]
+fn valid_operator_and_fallback_duckdb_option_work() {
+    let dir = tempfile::tempdir().unwrap();
+    write_protocol(
+        dir.path(),
+        "name: op-and-sql\nengine: duckdb\nsteps:\n  \
+         - name: make_orders\n    sql: models/orders.sql\n  \
+         - name: export_orders\n    op: parquet_export@1\n    with:\n      input: orders\n      dest: build/orders.parquet\n",
+        &[(
+            "models/orders.sql",
+            "CREATE TABLE orders AS SELECT 1 AS id;\n",
+        )],
+    );
+
+    let reading = read_protocol(
+        dir.path(),
+        &ReadOptions {
+            duckdb: Some(PathBuf::from("/nonexistent/duckdb")),
+        },
+    )
+    .unwrap();
+
+    let sql_step = step(&reading, "make_orders");
+    assert_eq!(sql_step.statements[0].read_by, "sqlparser");
+
+    let op_step = step(&reading, "export_orders");
+    assert_eq!(op_step.kind, StepKind::Op);
+    assert!(op_step.statements.is_empty());
+    let op = op_step.operator.as_ref().expect("operator ref");
+    assert_eq!(
+        op,
+        &OperatorRef {
+            name: "parquet_export".to_string(),
+            version: "1.0.0".to_string(),
+            known: true,
+        }
+    );
+    assert_eq!(op_step.reads, vec!["orders"]);
+    assert_eq!(op_step.creates, vec!["build/orders.parquet"]);
+    assert!(op_step.changes.is_empty());
+}
+
+#[test]
+fn unreadable_duckdb_answer_is_refused_in_arcs_words() {
+    let dir = tempfile::tempdir().unwrap();
+    write_protocol(
+        dir.path(),
+        "name: bad-duckdb\nengine: duckdb\nsteps:\n  \
+         - name: s\n    sql: models/s.sql\n",
+        &[("models/s.sql", "CREATE TABLE t AS SELECT 1;\n")],
+    );
+
+    // Stub executable that pretends to be DuckDB 2.0 on tokenization, then emits unreadable
+    // output for json_serialize_sql.
+    let stub = dir.path().join("fake-duckdb");
+    std::fs::write(
+        &stub,
+        "#!/bin/sh\n\
+         case \"$*\" in\n\
+           *-list*) printf 'arc-tokens:version:v2.0.0\\narc-tokens:text:0\\n0,6\\n7,5\\n13,1\\n15,2\\n18,6\\n25,1\\n26,1\\n' ;;\n\
+           *-json*) printf 'not json\\n' ;;\n\
+         esac\n",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let err = read_protocol(dir.path(), &ReadOptions { duckdb: Some(stub) }).unwrap_err();
+    let msg = err.to_string();
+    assert!(
+        msg.contains("step 's' (models/s.sql)")
+            && msg.contains("DuckDB's answer for it could not be read"),
+        "expected UnreadableStep::refusal words, got: {msg}"
+    );
+}
+
+#[test]
+fn hooks_checks_and_measures_carry_their_kinds_and_run_order() {
+    let dir = tempfile::tempdir().unwrap();
+    write_protocol(
+        dir.path(),
+        "name: hooks-and-checks\nengine: duckdb\n\
+         hooks:\n  on_init:\n    name: init_hook\n    command: echo init\n  \
+         on_success:\n    name: success_hook\n    command: echo ok\n  \
+         on_exit:\n    name: exit_hook\n    sql: models/exit.sql\n\
+         steps:\n  \
+         - name: load\n    sql: models/load.sql\n  \
+         - name: check_orders\n    check: checks/positive.sql\n    risk: negative totals\n  \
+         - name: measure_orders\n    measure: measures/count.sql\n",
+        &[
+            (
+                "models/load.sql",
+                "CREATE TABLE orders AS SELECT 1 AS total;\n",
+            ),
+            ("models/exit.sql", "SELECT 1;\n"),
+            (
+                "checks/positive.sql",
+                "SELECT o.total FROM orders o, measures m WHERE o.total < 0;\n",
+            ),
+            (
+                "measures/count.sql",
+                "SELECT count(*) AS n FROM orders, measure_history;\n",
+            ),
+        ],
+    );
+
+    let reading = read_protocol(dir.path(), &default_options()).unwrap();
+    let names_and_kinds: Vec<(&str, StepKind)> = reading
+        .steps
+        .iter()
+        .map(|s| (s.name.as_str(), s.kind))
+        .collect();
+    assert_eq!(
+        names_and_kinds,
+        vec![
+            ("init_hook", StepKind::Hook),
+            ("load", StepKind::Sql),
+            ("check_orders", StepKind::Check),
+            ("measure_orders", StepKind::Measure),
+            ("success_hook", StepKind::Hook),
+            ("exit_hook", StepKind::Hook),
+        ]
+    );
+
+    let check_step = step(&reading, "check_orders");
+    assert_eq!(check_step.reads, vec!["orders"]);
+    assert_eq!(check_step.statements[0].reads, vec!["orders"]);
+
+    let measure_step = step(&reading, "measure_orders");
+    assert_eq!(measure_step.reads, vec!["orders"]);
+    assert_eq!(measure_step.statements[0].reads, vec!["orders"]);
+}
+
+#[test]
+fn unread_statement_carries_warning_and_text_while_other_statements_still_read() {
+    let dir = tempfile::tempdir().unwrap();
+    write_protocol(
+        dir.path(),
+        "name: unread-stmt\nengine: duckdb\nsteps:\n  \
+         - name: mixed\n    sql: models/mixed.sql\n",
+        &[(
+            "models/mixed.sql",
+            "CREATE TABL broken AS SELECT 1;\nCREATE TABLE kept AS SELECT 1 AS id;\n",
+        )],
+    );
+
+    let reading = read_protocol(dir.path(), &default_options()).unwrap();
+    let mixed = step(&reading, "mixed");
+    assert_eq!(mixed.statements.len(), 2);
+
+    assert_eq!(mixed.statements[0].index, 1);
+    assert_eq!(mixed.statements[0].line, 1);
+    assert_eq!(mixed.statements[0].read_by, "nothing");
+    let unread = mixed.statements[0]
+        .unread
+        .as_ref()
+        .expect("unread warning on statement 1");
+    assert!(reading.warnings.contains(unread), "{:?}", reading.warnings);
+
+    assert_eq!(mixed.statements[1].index, 2);
+    assert_eq!(mixed.statements[1].line, 2);
+    assert_eq!(mixed.statements[1].creates, vec!["kept"]);
+    assert!(mixed.statements[1].unread.is_none());
+}
+
+#[test]
+fn case_collision_and_cte_and_mixed_statements_match_contract() {
+    let dir = tempfile::tempdir().unwrap();
+    write_protocol(
+        dir.path(),
+        "name: collision\nengine: duckdb\nsteps:\n  \
+         - name: a\n    command: echo a\n    produces: [build/Report.csv]\n  \
+         - name: b\n    command: echo b\n    produces: [build/report.csv]\n",
+        &[],
+    );
+    let err = read_protocol(dir.path(), &default_options()).unwrap_err();
+    let run_err = arc_run_refusal(dir.path(), &dir.path().join(".test-db"));
+    assert_eq!(err.to_string(), run_err);
+
+    let mixed_dir = tempfile::tempdir().unwrap();
+    write_protocol(
+        mixed_dir.path(),
+        "name: cte-and-mixed\nengine: duckdb\nsteps:\n  \
+         - name: build\n    sql: models/build.sql\n",
+        &[(
+            "models/build.sql",
+            "CREATE TABLE orders AS WITH prep AS (SELECT * FROM raw_orders) SELECT * FROM prep;\n\
+             INSERT INTO Orders SELECT * FROM extra_orders;\n\
+             UPDATE main.orders SET id = 0;\n",
+        )],
+    );
+    let reading = read_protocol(mixed_dir.path(), &default_options()).unwrap();
+    let build = step(&reading, "build");
+    assert_eq!(build.statements.len(), 3);
+    assert_eq!(build.statements[0].internal, vec!["prep"]);
+    assert_eq!(build.statements[0].reads, vec!["raw_orders"]);
+    assert_eq!(build.statements[0].creates, vec!["orders"]);
+    assert_eq!(build.statements[1].changes, vec!["orders"]);
+    assert_eq!(build.statements[1].reads, vec!["extra_orders"]);
+    assert_eq!(build.statements[2].changes, vec!["orders"]);
+    assert_eq!(build.creates, vec!["orders"]);
+    assert_eq!(build.changes, vec!["orders"]);
+
+    let orders = asset(&reading, "orders");
+    assert_eq!(orders.created_by, vec!["build"]);
+    assert_eq!(orders.changed_by, vec!["build"]);
+}
+
+#[test]
+fn explicit_duckdb_option_uses_given_binary_without_env() {
+    let Ok(bin) = std::env::var("ARC_DUCKDB_RECORD_BIN") else {
+        return;
+    };
+    let reading = read_protocol(
+        &fixture("several_statements"),
+        &ReadOptions {
+            duckdb: Some(PathBuf::from(bin)),
+        },
+    )
+    .unwrap();
+    assert_eq!(reading.steps[0].statements[0].read_by, "duckdb");
+    assert_eq!(reading.steps[0].statements[1].read_by, "duckdb");
+}
