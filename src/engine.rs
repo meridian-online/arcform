@@ -1,12 +1,13 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
+use crate::contract::SkippedInstall;
 use crate::duckdb_lineage::Refusal;
-use crate::duckdb_tokens::{FileTokens, Token, TokenCache, to_tok};
+use crate::duckdb_tokens::{BatchTokens, FileTokens, Token, TokenCache, to_tok};
 use crate::error::{Error, Result};
 use crate::manifest::{Manifest, Step};
 
@@ -238,6 +239,12 @@ pub trait Engine {
     /// loads nothing. A question DuckDB does not answer gives a report with each value absent,
     /// since recording refuses no run.
     fn report(&self, extensions: &[String]) -> EngineReport;
+
+    /// The lower-cased names and aliases of the extensions the DuckDB the steps run on reports
+    /// compiled in (`install_mode = 'STATICALLY_LINKED'` in `duckdb_extensions()`). It
+    /// installs and loads nothing. A question DuckDB does not answer gives an empty set, so
+    /// arc skips an `INSTALL` only when the engine confirms the extension is compiled in.
+    fn statically_linked_extensions(&self) -> BTreeSet<String>;
 
     /// The tokens the DuckDB the steps run on reads in the SQL file holding `file`, as
     /// [`crate::duckdb_tokens::tokenize_file`] asks for them. The refusals read a SQL file
@@ -703,7 +710,11 @@ const ANSWER_MARK: &str = "arc-answer:";
 /// database, and return each value it printed after [`ANSWER_MARK`]. `what` names the
 /// question in the error when DuckDB exits non-zero.
 fn ask_duckdb(sql: &str, what: &str) -> Result<Vec<String>> {
-    let output = duckdb_program()?
+    ask_duckdb_with(&duckdb_program()?, sql, what)
+}
+
+fn ask_duckdb_with(program: &DuckDbProgram, sql: &str, what: &str) -> Result<Vec<String>> {
+    let output = program
         .command()
         .args(["-noheader", "-list", "-c", sql])
         .stdin(Stdio::null())
@@ -724,6 +735,28 @@ fn ask_duckdb(sql: &str, what: &str) -> Result<Vec<String>> {
         .filter_map(|line| line.strip_prefix(ANSWER_MARK))
         .map(str::to_string)
         .collect())
+}
+
+/// The lower-cased names and aliases of the extensions `program` reports compiled in
+/// (`install_mode = 'STATICALLY_LINKED'` in `duckdb_extensions()`).
+fn statically_linked_extensions_of(program: &DuckDbProgram) -> BTreeSet<String> {
+    let sql = format!(
+        "SELECT '{ANSWER_MARK}' || lower(name) FROM (\
+            SELECT extension_name AS name FROM system.main.duckdb_extensions() \
+            WHERE install_mode = 'STATICALLY_LINKED' \
+            UNION \
+            SELECT unnest(aliases) AS name FROM system.main.duckdb_extensions() \
+            WHERE install_mode = 'STATICALLY_LINKED'\
+        ) ORDER BY name;"
+    );
+    ask_duckdb_with(program, &sql, "report its statically linked extensions")
+        .map(|answers| {
+            answers
+                .into_iter()
+                .filter(|name| !name.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// DuckDB CLI engine implementation. It resolves its executable on every call through
@@ -931,6 +964,12 @@ impl Engine for DuckDbEngine {
         )
         .map(|answers| read_report(&answers))
         .unwrap_or_default()
+    }
+
+    fn statically_linked_extensions(&self) -> BTreeSet<String> {
+        duckdb_program()
+            .map(|program| statically_linked_extensions_of(&program))
+            .unwrap_or_default()
     }
 
     fn tokenize(&self, file: &[u8]) -> std::result::Result<FileTokens, Refusal> {
@@ -2215,12 +2254,243 @@ fn not_read(source: &ProtocolSql, refusal: Refusal) -> Error {
     }
 }
 
+/// One `INSTALL <name>` or `INSTALL <name> FROM core` statement in a SQL file that may be
+/// skipped if the DuckDB running the step reports `<name>` statically linked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CoreInstallCandidate {
+    /// Lower-cased extension name as written in the statement.
+    extension: String,
+    /// 1-based line in the file where the statement starts.
+    line: usize,
+    /// `[start, end)` byte offsets of the statement in the file.
+    byte_range: (usize, usize),
+}
+
+/// Every standalone `INSTALL <name>` or `INSTALL <name> FROM core` statement in `file`, read
+/// from `tokens` (DuckDB's own tokenization of each CLI batch), with its file byte range.
+///
+/// Not matched: `FORCE INSTALL`, any `FROM` repository other than `core`, an address or file
+/// path (`INSTALL '<path>'`), a statement with `VERSION` or other clauses, or an `INSTALL`
+/// inside a comment, string, dot command, `#` line or runtime SQL such as `query(...)`.
+fn core_install_candidates(file: &[u8], tokens: &FileTokens) -> Vec<CoreInstallCandidate> {
+    let mut found = Vec::new();
+    for batch in &tokens.batches {
+        let mut stmt_start = 0;
+        let mut words: Vec<&Token> = Vec::new();
+        for (i, token) in batch.tokens.iter().enumerate() {
+            if token.word == ";" {
+                if let Some(candidate) = match_core_install(
+                    batch,
+                    &batch.tokens[stmt_start..i],
+                    &words,
+                    token.start,
+                    true,
+                    file,
+                ) {
+                    found.push(candidate);
+                }
+                words.clear();
+                stmt_start = i + 1;
+            } else if !token.is_comment() {
+                words.push(token);
+            }
+        }
+        if let Some(candidate) = match_core_install(
+            batch,
+            &batch.tokens[stmt_start..],
+            &words,
+            batch.text.len(),
+            false,
+            file,
+        ) {
+            found.push(candidate);
+        }
+    }
+    found
+}
+
+/// Match one statement of `batch` as a standalone `INSTALL <name>` or `INSTALL <name> FROM core`,
+/// returning its lower-cased extension name, 1-based file line and `[start, end)` byte range in
+/// `file`. `end` is the byte offset of the terminating `;` when `terminated` is true.
+fn match_core_install(
+    batch: &BatchTokens,
+    stmt_tokens: &[Token],
+    words: &[&Token],
+    end: usize,
+    terminated: bool,
+    file: &[u8],
+) -> Option<CoreInstallCandidate> {
+    let (first, last) = (*words.first()?, *words.last()?);
+    let toks = to_tok(batch.text.as_bytes(), stmt_tokens);
+    let name_tok = match toks.as_slice() {
+        [
+            (
+                Tok::Word {
+                    text: kw,
+                    quoted: false,
+                },
+                _,
+            ),
+            (name, _),
+        ] if kw.eq_ignore_ascii_case("install") => name,
+        [
+            (
+                Tok::Word {
+                    text: kw,
+                    quoted: false,
+                },
+                _,
+            ),
+            (name, _),
+            (
+                Tok::Word {
+                    text: from_kw,
+                    quoted: false,
+                },
+                _,
+            ),
+            (Tok::Word { text: repo, .. }, _),
+        ] if kw.eq_ignore_ascii_case("install")
+            && from_kw.eq_ignore_ascii_case("from")
+            && repo == "core" =>
+        {
+            name
+        }
+        _ => return None,
+    };
+    let raw_name = match name_tok {
+        Tok::Word { text, quoted } if *quoted || !text.eq_ignore_ascii_case("from") => text,
+        Tok::Str { raw, .. } => raw,
+        _ => return None,
+    };
+    if raw_name.contains(['.', '/', '\\']) {
+        return None;
+    }
+    let batch_start = first.start;
+    let batch_end = if terminated {
+        end.checked_add(1)?
+    } else {
+        last.start.checked_add(last.word.len())?
+    };
+    let file_start = batch.origin.at(batch_start)?;
+    let file_end = batch.origin.at(batch_end.checked_sub(1)?)?.checked_add(1)?;
+    if file_start >= file_end || file_end > file.len() {
+        return None;
+    }
+    if let Ok(text) = std::str::from_utf8(file)
+        && (!text.is_char_boundary(file_start) || !text.is_char_boundary(file_end))
+    {
+        return None;
+    }
+    let batch_line = batch.text.get(..batch_start)?.matches('\n').count();
+    let line = batch
+        .lines
+        .get(batch_line)
+        .copied()
+        .unwrap_or_else(|| batch.lines.last().copied().unwrap_or(1));
+    Some(CoreInstallCandidate {
+        extension: raw_name.to_lowercase(),
+        line,
+        byte_range: (file_start, file_end),
+    })
+}
+
+/// Blank out each candidate in `candidates` whose extension is in `statically_linked`, returning
+/// the rewritten SQL bytes and the recorded [`SkippedInstall`] entries, or `None` when none match.
+///
+/// Each skipped statement's bytes are replaced with ASCII spaces, keeping `\n`, `\r` and `\0`
+/// intact so line numbers, column offsets and CLI line reading of every following statement stay
+/// identical to the Protocol's file.
+fn strip_statically_linked_installs(
+    source: &ProtocolSql,
+    file: &[u8],
+    candidates: Vec<CoreInstallCandidate>,
+    statically_linked: &BTreeSet<String>,
+) -> Option<(Vec<u8>, Vec<SkippedInstall>)> {
+    let matched: Vec<CoreInstallCandidate> = candidates
+        .into_iter()
+        .filter(|c| statically_linked.contains(&c.extension))
+        .collect();
+    if matched.is_empty() {
+        return None;
+    }
+    let mut rewritten = file.to_vec();
+    let mut skipped = Vec::with_capacity(matched.len());
+    for candidate in matched {
+        let (start, end) = candidate.byte_range;
+        let statement = String::from_utf8_lossy(&file[start..end]).into_owned();
+        for b in &mut rewritten[start..end] {
+            if !matches!(*b, b'\n' | b'\r' | 0) {
+                *b = b' ';
+            }
+        }
+        skipped.push(SkippedInstall {
+            place: source.place.clone(),
+            step: source.step.clone(),
+            file: source.file.clone(),
+            extension: candidate.extension,
+            statement,
+            line: candidate.line,
+            byte_range: [start, end],
+        });
+    }
+    Some((rewritten, skipped))
+}
+
+/// The SQL file `execute_sql` runs for a step or hook: either the Protocol's own file, or a
+/// temporary copy with skipped `INSTALL` statements blanked out (removed when this is dropped).
+pub(crate) struct PreparedSql {
+    path: PathBuf,
+    _temp: Option<AnswerDir>,
+}
+
+impl PreparedSql {
+    fn original(path: &Path) -> Self {
+        PreparedSql {
+            path: path.to_path_buf(),
+            _temp: None,
+        }
+    }
+
+    /// Write `bytes` into a fresh temporary directory under the original file's name so the
+    /// Protocol's file on disk stays unchanged.
+    fn copy(original: &Path, bytes: &[u8]) -> Result<Self> {
+        let failed = |source: std::io::Error| Error::StepExecution {
+            step: original.display().to_string(),
+            source,
+        };
+        let temp = AnswerDir::new().ok_or_else(|| {
+            failed(std::io::Error::other(
+                "arc could not make a temporary directory for the step's SQL",
+            ))
+        })?;
+        let file_name = original
+            .file_name()
+            .unwrap_or_else(|| std::ffi::OsStr::new("step.sql"));
+        let copy_path = temp.path().join(file_name);
+        std::fs::write(&copy_path, bytes).map_err(failed)?;
+        Ok(PreparedSql {
+            path: copy_path,
+            _temp: Some(temp),
+        })
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub(crate) fn is_copy(&self) -> bool {
+        self._temp.is_some()
+    }
+}
+
 /// The check of each SQL step's and hook's file just before it runs, for a file a step
 /// earlier in the run wrote over or wrote where there was none. It holds what the checks
 /// before the run found, and what each check since has found, so a file that has not changed
 /// since the check before the run read it draws nothing: it holds no statement that check
 /// refused, each extension it installs has been compared with its pin, and each warning it
-/// draws has been printed.
+/// draws has been printed. It also caches which extensions the DuckDB CLI reports statically
+/// linked and records any `INSTALL` statements skipped for them.
 #[derive(Default)]
 pub(crate) struct ExtensionRecheck {
     /// Each vetted community extension a check has found.
@@ -2233,6 +2503,11 @@ pub(crate) struct ExtensionRecheck {
     /// Each extension DuckDB reported loaded in the process of a SQL step or hook that passed,
     /// which the run record names after `recorded`.
     loaded: LoadedExtensions,
+    /// The extensions (names and aliases, lower-cased) the DuckDB CLI reports statically
+    /// linked, asked lazily once per run only when a file holds a candidate `INSTALL`.
+    statically_linked: Option<BTreeSet<String>>,
+    /// Each `INSTALL` statement skipped for a statically linked extension, in execution order.
+    skipped_installs: Vec<SkippedInstall>,
     /// Each warning printed so far.
     warned: HashSet<String>,
     /// The tokens of each file a check has read, shared with the check before the run.
@@ -2257,6 +2532,8 @@ impl ExtensionRecheck {
             recorded: installs.recorded,
             pinned,
             loaded: LoadedExtensions::default(),
+            statically_linked: None,
+            skipped_installs: Vec::new(),
             warned: installs.warnings.into_iter().chain(pin_warnings).collect(),
             tokens: installs.tokens,
             pins: pins.clone(),
@@ -2288,6 +2565,11 @@ impl ExtensionRecheck {
         &mut self.loaded
     }
 
+    /// Each `INSTALL` statement skipped for a statically linked extension during this run.
+    pub(crate) fn skipped_installs(&self) -> &[SkippedInstall] {
+        &self.skipped_installs
+    }
+
     /// Just before the step or hook `source` names runs: read its file again, refuse it on
     /// what [`check_extension_installs`] refuses in a file, and check each vetted community
     /// extension it installs that no check has found against its pin, as
@@ -2303,7 +2585,59 @@ impl ExtensionRecheck {
         let Ok(bytes) = std::fs::read(&source.path) else {
             return Ok(Vec::new());
         };
-        let found = match self.tokens.get(&bytes, |file| engine.tokenize(file)) {
+        self.check_bytes(engine, source, &bytes)
+    }
+
+    /// [`Self::check`], plus preparing the SQL file to hand to DuckDB: if the file contains any
+    /// standalone `INSTALL <name>` or `INSTALL <name> FROM core` for an extension `engine`
+    /// reports statically linked, writes a temporary copy with those statements blanked out and
+    /// records each skip. Otherwise returns the Protocol's original path unchanged.
+    pub(crate) fn check_and_prepare(
+        &mut self,
+        engine: &dyn Engine,
+        source: &ProtocolSql,
+    ) -> Result<(Vec<String>, PreparedSql)> {
+        let Ok(bytes) = std::fs::read(&source.path) else {
+            self.skipped_installs
+                .retain(|entry| entry.place != source.place);
+            return Ok((Vec::new(), PreparedSql::original(&source.path)));
+        };
+        let warnings = self.check_bytes(engine, source, &bytes)?;
+        let candidates = {
+            let file_tokens = self
+                .tokens
+                .get(&bytes, |file| engine.tokenize(file))
+                .map_err(|refusal| not_read(source, refusal))?;
+            core_install_candidates(&bytes, file_tokens)
+        };
+        // Replace any skips recorded by an earlier retry attempt of this same step/hook.
+        self.skipped_installs
+            .retain(|entry| entry.place != source.place);
+        let prepared = if candidates.is_empty() {
+            PreparedSql::original(&source.path)
+        } else {
+            let statically_linked = self
+                .statically_linked
+                .get_or_insert_with(|| engine.statically_linked_extensions());
+            match strip_statically_linked_installs(source, &bytes, candidates, statically_linked) {
+                Some((rewritten, skipped)) => {
+                    let copy = PreparedSql::copy(&source.path, &rewritten)?;
+                    self.skipped_installs.extend(skipped);
+                    copy
+                }
+                None => PreparedSql::original(&source.path),
+            }
+        };
+        Ok((warnings, prepared))
+    }
+
+    fn check_bytes(
+        &mut self,
+        engine: &dyn Engine,
+        source: &ProtocolSql,
+        bytes: &[u8],
+    ) -> Result<Vec<String>> {
+        let found = match self.tokens.get(bytes, |file| engine.tokenize(file)) {
             Ok(file_tokens) => check_file(source, file_tokens),
             Err(refusal) => return Err(not_read(source, refusal)),
         };
@@ -2562,6 +2896,11 @@ pub mod mock {
         pub tokenizer_failure: RefCell<Option<String>>,
         /// How many times `tokenizer_failure` was asked.
         pub probed: RefCell<usize>,
+        /// The lower-cased extension names and aliases `statically_linked_extensions` reports.
+        /// Asking it is not one of `calls`, which tests in `runner.rs` count.
+        pub statically_linked: RefCell<BTreeSet<String>>,
+        /// How many times `statically_linked_extensions` was asked.
+        pub statically_linked_asks: RefCell<usize>,
     }
 
     #[derive(Debug, Clone)]
@@ -2603,6 +2942,8 @@ pub mod mock {
                 tokens_failure: RefCell::new(None),
                 tokenizer_failure: RefCell::new(None),
                 probed: RefCell::new(0),
+                statically_linked: RefCell::new(BTreeSet::new()),
+                statically_linked_asks: RefCell::new(0),
             }
         }
 
@@ -2819,6 +3160,11 @@ pub mod mock {
         fn report(&self, extensions: &[String]) -> EngineReport {
             self.reported.borrow_mut().push(extensions.to_vec());
             self.report.borrow().clone()
+        }
+
+        fn statically_linked_extensions(&self) -> BTreeSet<String> {
+            *self.statically_linked_asks.borrow_mut() += 1;
+            self.statically_linked.borrow().clone()
         }
     }
 }
@@ -4601,5 +4947,230 @@ mod extension_tests {
         drop(first);
         assert!(!dir.exists(), "{} is removed", dir.display());
         assert!(second.0.is_dir());
+    }
+
+    #[test]
+    fn skips_core_installs_of_statically_linked_extensions_and_preserves_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = mock::MockEngine::new();
+        engine
+            .statically_linked
+            .borrow_mut()
+            .insert("spatial".into());
+        engine
+            .statically_linked
+            .borrow_mut()
+            .insert("sqlite".into());
+
+        let cases = [
+            (
+                "same line",
+                "INSTALL spatial; LOAD spatial; SELECT ST_Point(1, 2);\n",
+                "                 LOAD spatial; SELECT ST_Point(1, 2);\n",
+                vec![("spatial", "INSTALL spatial;", 1usize, [0usize, 16usize])],
+            ),
+            (
+                "from core and comments",
+                "-- setup\nINSTALL /* ext */ SPATIAL FROM core; -- ok\nLOAD spatial;\n",
+                "-- setup\n                                     -- ok\nLOAD spatial;\n",
+                vec![(
+                    "spatial",
+                    "INSTALL /* ext */ SPATIAL FROM core;",
+                    2,
+                    [9, 45],
+                )],
+            ),
+            (
+                "quoted and single-quoted names",
+                "INSTALL \"spatial\";\nINSTALL `sqlite`;\nINSTALL 'spatial' FROM core;\nSELECT 1;\n",
+                "                  \n                 \n                            \nSELECT 1;\n",
+                vec![
+                    ("spatial", "INSTALL \"spatial\";", 1, [0, 18]),
+                    ("sqlite", "INSTALL `sqlite`;", 2, [19, 36]),
+                    ("spatial", "INSTALL 'spatial' FROM core;", 3, [37, 65]),
+                ],
+            ),
+            (
+                "mixed statically linked and external",
+                "INSTALL spatial;\nINSTALL excel;\nLOAD spatial;\n",
+                "                \nINSTALL excel;\nLOAD spatial;\n",
+                vec![("spatial", "INSTALL spatial;", 1, [0, 16])],
+            ),
+            (
+                "unterminated last statement",
+                "SELECT 1;\nINSTALL spatial",
+                "SELECT 1;\n               ",
+                vec![("spatial", "INSTALL spatial", 2, [10, 25])],
+            ),
+        ];
+
+        for (i, (label, sql, expected_sql, expected_skips)) in cases.into_iter().enumerate() {
+            let file = format!("s{i}.sql");
+            let path = dir.path().join(&file);
+            std::fs::write(&path, sql).unwrap();
+            let source = ProtocolSql {
+                place: format!("step 's{i}'"),
+                step: Some(format!("s{i}")),
+                file: file.clone(),
+                path: path.clone(),
+            };
+            let mut recheck = ExtensionRecheck::default();
+            let (warnings, prepared) = recheck.check_and_prepare(&engine, &source).unwrap();
+            assert!(warnings.is_empty(), "[{label}] {warnings:?}");
+            assert!(prepared.is_copy(), "[{label}] should run a copy");
+            assert_eq!(
+                std::fs::read_to_string(prepared.path()).unwrap(),
+                expected_sql,
+                "[{label}] rewritten SQL"
+            );
+            assert_eq!(
+                std::fs::read_to_string(&path).unwrap(),
+                sql,
+                "[{label}] Protocol file stays unchanged"
+            );
+            let actual: Vec<(&str, &str, usize, [usize; 2])> = recheck
+                .skipped_installs()
+                .iter()
+                .map(|s| {
+                    (
+                        s.extension.as_str(),
+                        s.statement.as_str(),
+                        s.line,
+                        s.byte_range,
+                    )
+                })
+                .collect();
+            assert_eq!(actual, expected_skips, "[{label}] recorded skips");
+            for skip in recheck.skipped_installs() {
+                assert_eq!(skip.place, source.place, "[{label}]");
+                assert_eq!(skip.step, source.step, "[{label}]");
+                assert_eq!(skip.file, source.file, "[{label}]");
+            }
+            let copy_path = prepared.path().to_path_buf();
+            drop(prepared);
+            assert!(!copy_path.exists(), "[{label}] temp copy removed on drop");
+        }
+    }
+
+    #[test]
+    fn does_not_skip_force_other_repo_version_non_builtin_or_runtime_installs() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = mock::MockEngine::new();
+        engine
+            .statically_linked
+            .borrow_mut()
+            .insert("spatial".into());
+        engine.statically_linked.borrow_mut().insert("zipfs".into());
+
+        // Statements that pass check_extension_installs and must NOT be skipped.
+        let kept = [
+            ("force install", "FORCE INSTALL spatial;\n"),
+            (
+                "force install from core",
+                "FORCE INSTALL spatial FROM core;\n",
+            ),
+            ("from community", "INSTALL zipfs FROM community;\n"),
+            ("versioned install", "INSTALL spatial VERSION 'v1.0.0';\n"),
+            (
+                "versioned install from core",
+                "INSTALL spatial FROM core VERSION 'v1.0.0';\n",
+            ),
+            ("not statically linked", "INSTALL excel;\n"),
+            ("inside comment", "-- INSTALL spatial;\nSELECT 1;\n"),
+            ("inside string", "SELECT 'INSTALL spatial;';\n"),
+            ("inside query()", "FROM query('INSTALL spatial');\n"),
+            ("after explain", "EXPLAIN INSTALL spatial;\n"),
+        ];
+
+        for (i, (label, sql)) in kept.into_iter().enumerate() {
+            let file = format!("k{i}.sql");
+            let path = dir.path().join(&file);
+            std::fs::write(&path, sql).unwrap();
+            let source = ProtocolSql {
+                place: format!("step 'k{i}'"),
+                step: Some(format!("k{i}")),
+                file,
+                path: path.clone(),
+            };
+            let mut recheck = ExtensionRecheck::default();
+            let (_, prepared) = recheck.check_and_prepare(&engine, &source).unwrap();
+            assert!(!prepared.is_copy(), "[{label}] must not skip");
+            assert_eq!(prepared.path(), path.as_path(), "[{label}]");
+            assert!(recheck.skipped_installs().is_empty(), "[{label}]");
+        }
+
+        // Statements that check_extension_installs refuses must also never match as candidates.
+        for (label, sql) in [
+            ("unvetted community", "INSTALL spatial FROM community;\n"),
+            ("other repo alias", "INSTALL spatial FROM core_nightly;\n"),
+            (
+                "address",
+                "INSTALL spatial FROM 'https://example.org/ext';\n",
+            ),
+            ("path", "INSTALL '/tmp/spatial.duckdb_extension';\n"),
+        ] {
+            let tokens = engine.tokenize(sql.as_bytes()).unwrap();
+            assert!(
+                core_install_candidates(sql.as_bytes(), &tokens).is_empty(),
+                "[{label}] must not be a candidate"
+            );
+        }
+    }
+
+    #[test]
+    fn statically_linked_extensions_is_asked_lazily_and_cached_across_steps_and_retries() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = mock::MockEngine::new();
+        engine
+            .statically_linked
+            .borrow_mut()
+            .insert("spatial".into());
+
+        let sql = sources(
+            dir.path(),
+            &[
+                ("step 'plain'", "SELECT 1;"),
+                ("step 'a'", "INSTALL spatial; LOAD spatial;"),
+                ("step 'b'", "INSTALL spatial FROM core; LOAD spatial;"),
+            ],
+        );
+        let mut recheck = ExtensionRecheck::default();
+
+        // A step with no INSTALL asks nothing.
+        let (_, prepared) = recheck.check_and_prepare(&engine, &sql[0]).unwrap();
+        assert!(!prepared.is_copy());
+        assert_eq!(*engine.statically_linked_asks.borrow(), 0);
+
+        // First step with a candidate INSTALL asks once; second step reuses the cached answer.
+        let (_, prepared_a) = recheck.check_and_prepare(&engine, &sql[1]).unwrap();
+        assert!(prepared_a.is_copy());
+        assert_eq!(*engine.statically_linked_asks.borrow(), 1);
+        let (_, prepared_b) = recheck.check_and_prepare(&engine, &sql[2]).unwrap();
+        assert!(prepared_b.is_copy());
+        assert_eq!(*engine.statically_linked_asks.borrow(), 1);
+        assert_eq!(recheck.skipped_installs().len(), 2);
+
+        // Retrying step 'a' replaces its skip entry rather than duplicating it.
+        let (_, prepared_a2) = recheck.check_and_prepare(&engine, &sql[1]).unwrap();
+        assert!(prepared_a2.is_copy());
+        assert_eq!(*engine.statically_linked_asks.borrow(), 1);
+        assert_eq!(recheck.skipped_installs().len(), 2);
+    }
+
+    #[test]
+    #[ignore = "starts the DuckDB 2.0 build ARC_DUCKDB_RECORD_BIN names; ci.yml's build job runs it"]
+    fn real_duckdb_reports_statically_linked_extensions() {
+        let set = statically_linked_extensions_of(&record_program());
+        for built_in in ["autocomplete", "core_functions", "icu", "json", "parquet"] {
+            assert!(set.contains(built_in), "{built_in} in {set:?}");
+        }
+        assert!(
+            !set.contains("spatial"),
+            "spatial is not statically linked on release: {set:?}"
+        );
+        assert!(
+            !set.contains("httpfs"),
+            "httpfs is not statically linked on release: {set:?}"
+        );
     }
 }

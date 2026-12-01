@@ -8,7 +8,9 @@ use std::path::Path;
 
 use regex::Regex;
 
-use crate::engine::{Engine, LoadedExtensions, ProtocolSql, check_extension_installs};
+use crate::engine::{
+    Engine, ExtensionRecheck, LoadedExtensions, ProtocolSql, check_extension_installs,
+};
 use crate::error::Error;
 
 use super::plan::Placement;
@@ -134,8 +136,8 @@ fn rewrite(
         file: format!("{WORK_DIR}/break.sql"),
         path: sql_path.clone(),
     };
-    match check_extension_installs(std::slice::from_ref(&source), None, engine) {
-        Ok(_) => {}
+    let installs = match check_extension_installs(std::slice::from_ref(&source), None, engine) {
+        Ok(installs) => installs,
         Err(Error::ExtensionRefused { refusals }) => {
             return Err(format!(
                 "the break of {fixture} was refused: it installs a DuckDB extension arc has \
@@ -144,7 +146,12 @@ fn rewrite(
             ));
         }
         Err(other) => return Err(format!("the break of {fixture} was refused: {other}")),
-    }
+    };
+    let mut recheck =
+        ExtensionRecheck::new(installs, Vec::new(), Vec::new(), &Default::default(), None);
+    let (_, prepared) = recheck
+        .check_and_prepare(engine, &source)
+        .map_err(|other| format!("the break of {fixture} was refused: {other}"))?;
 
     // A fresh scratch database for each break, so one fixture's table is not another's.
     let db = work.join("break.duckdb");
@@ -152,7 +159,7 @@ fn rewrite(
     let _ = std::fs::remove_file(work.join("break.duckdb.wal"));
     let ran = engine.execute_sql(
         &db,
-        &sql_path,
+        prepared.path(),
         &HashMap::new(),
         None,
         &mut LoadedExtensions::default(),

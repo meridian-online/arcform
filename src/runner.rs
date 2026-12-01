@@ -10,7 +10,7 @@ use crate::asset_kind::AssetKind;
 use crate::check;
 use crate::contract;
 use crate::engine::{
-    ALLOW_UNTESTED_ENGINE_ENV, Engine, ExtensionRecheck, OLDEST_ENGINE, ProtocolSql,
+    ALLOW_UNTESTED_ENGINE_ENV, Engine, ExtensionRecheck, OLDEST_ENGINE, PreparedSql, ProtocolSql,
     SUPPORTED_ENGINE_RANGE, StepOutput, check_extension_installs, check_extension_pins,
     protocol_sql, recheck_extension_pins,
 };
@@ -103,8 +103,8 @@ fn execute_hook(
     env: &HashMap<String, String>,
 ) -> Result<()> {
     if let Some(source) = ProtocolSql::hook(slot, hook, dir) {
-        check_again(extensions, engine, &source)?;
-        engine.execute_sql(db_path, &source.path, env, None, extensions.loaded_mut())?;
+        let prepared = check_and_prepare(extensions, engine, &source)?;
+        execute_prepared_sql(engine, db_path, &source, &prepared, env, None, extensions)?;
     } else if let Some(ref command) = hook.command {
         engine.execute_command(command, env, false, None)?;
     }
@@ -178,6 +178,57 @@ fn check_again(
         eprintln!("{} {}", "warning:".yellow(), warning);
     }
     Ok(())
+}
+
+/// Check a SQL step's or hook's file again just before it runs, print each new warning, and
+/// prepare the SQL file to hand to DuckDB (a temporary copy with statically linked `INSTALL`
+/// statements blanked out when any apply, otherwise the Protocol's original file).
+fn check_and_prepare(
+    extensions: &mut ExtensionRecheck,
+    engine: &dyn Engine,
+    source: &ProtocolSql,
+) -> Result<PreparedSql> {
+    let (warnings, prepared) = extensions.check_and_prepare(engine, source)?;
+    for warning in warnings {
+        eprintln!("{} {}", "warning:".yellow(), warning);
+    }
+    Ok(prepared)
+}
+
+/// Run `prepared` on `engine`, keeping `source.path` as the path named in any timeout or
+/// execution error when `prepared` is a temporary copy.
+fn execute_prepared_sql(
+    engine: &dyn Engine,
+    db_path: &Path,
+    source: &ProtocolSql,
+    prepared: &PreparedSql,
+    env: &HashMap<String, String>,
+    timeout: Option<Duration>,
+    extensions: &mut ExtensionRecheck,
+) -> Result<StepOutput> {
+    engine
+        .execute_sql(
+            db_path,
+            prepared.path(),
+            env,
+            timeout,
+            extensions.loaded_mut(),
+        )
+        .map_err(|e| {
+            if !prepared.is_copy() {
+                return e;
+            }
+            match e {
+                Error::StepTimeout { .. } => Error::StepTimeout {
+                    step: source.path.display().to_string(),
+                },
+                Error::StepExecution { source: err, .. } => Error::StepExecution {
+                    step: source.path.display().to_string(),
+                    source: err,
+                },
+                other => other,
+            }
+        })
 }
 
 /// Report the hook in `slot` that failed where its failure leaves the run's result as it is:
@@ -906,13 +957,15 @@ pub fn run_with_publish(
                 } else if let Some(source) = ProtocolSql::step(step, dir) {
                     // Before each attempt: a step earlier in the run, or an earlier attempt of
                     // this one, can have written over the file since a check read it.
-                    check_again(&mut extensions, engine, &source).and_then(|()| {
-                        engine.execute_sql(
+                    check_and_prepare(&mut extensions, engine, &source).and_then(|prepared| {
+                        execute_prepared_sql(
+                            engine,
                             &db_path,
-                            &source.path,
+                            &source,
+                            &prepared,
                             &env_map,
                             step_timeout,
-                            extensions.loaded_mut(),
+                            &mut extensions,
                         )
                     })
                 } else if let Some(ref op_ref) = step.op {
@@ -1353,6 +1406,7 @@ pub fn run_with_publish(
             engine.report(extensions.recorded()),
             extensions.recorded(),
             extensions.loaded(),
+            extensions.skipped_installs(),
         )
     });
     #[cfg_attr(not(feature = "http-fetch"), allow(unused_mut))]
@@ -9587,6 +9641,110 @@ steps:
                 entry("spatial", "in t"),
                 entry("excel", "in bye"),
             ])
+        );
+    }
+
+    #[test]
+    fn statically_linked_installs_are_skipped_in_steps_and_hooks_and_recorded_in_the_contract() {
+        use crate::contract::SkippedInstall;
+
+        let dir = tempfile::tempdir().unwrap();
+        let hook_sql = "INSTALL spatial;\nLOAD spatial;\n";
+        let step_sql = "INSTALL spatial FROM core; LOAD spatial;\nCREATE TABLE pts AS SELECT ST_Point(1, 2) AS p;\n";
+        setup_project(
+            dir.path(),
+            "name: geo\ndb: geo.duckdb\nhooks:\n  on_init:\n    name: setup\n    sql: models/setup.sql\nsteps:\n  - name: geo\n    sql: models/geo.sql\n",
+            &[("models/setup.sql", hook_sql), ("models/geo.sql", step_sql)],
+        );
+
+        let engine = MockEngine::new();
+        engine
+            .statically_linked
+            .borrow_mut()
+            .insert("spatial".into());
+        let state = MockStateBackend::new();
+        run(dir.path(), &engine, &state, false).unwrap();
+
+        // DuckDB was asked once for its statically linked extensions.
+        assert_eq!(*engine.statically_linked_asks.borrow(), 1);
+
+        // Both the hook and the step received copies with their INSTALL statements blanked out.
+        let sql_ran: Vec<String> = engine
+            .calls
+            .borrow()
+            .iter()
+            .filter_map(|call| match call {
+                MockCall::Sql { sql_content, .. } => Some(sql_content.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            sql_ran,
+            vec![
+                "                \nLOAD spatial;\n".to_string(),
+                "                           LOAD spatial;\nCREATE TABLE pts AS SELECT ST_Point(1, 2) AS p;\n".to_string(),
+            ]
+        );
+
+        // Protocol files on disk stay untouched.
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("models/setup.sql")).unwrap(),
+            hook_sql
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("models/geo.sql")).unwrap(),
+            step_sql
+        );
+
+        // Run record carries both skipped statements in execution order.
+        let contract = only_contract(dir.path());
+        assert_eq!(
+            contract.run.engine.skipped_installs,
+            vec![
+                SkippedInstall {
+                    place: "hook on_init 'setup'".into(),
+                    step: None,
+                    file: "models/setup.sql".into(),
+                    extension: "spatial".into(),
+                    statement: "INSTALL spatial;".into(),
+                    line: 1,
+                    byte_range: [0, 16],
+                },
+                SkippedInstall {
+                    place: "step 'geo'".into(),
+                    step: Some("geo".into()),
+                    file: "models/geo.sql".into(),
+                    extension: "spatial".into(),
+                    statement: "INSTALL spatial FROM core;".into(),
+                    line: 1,
+                    byte_range: [0, 26],
+                },
+            ]
+        );
+
+        // Without statically linked extensions, nothing is skipped and skipped_installs is omitted.
+        let plain_dir = tempfile::tempdir().unwrap();
+        setup_project(
+            plain_dir.path(),
+            "name: geo\ndb: geo.duckdb\nsteps:\n  - name: geo\n    sql: models/geo.sql\n",
+            &[("models/geo.sql", step_sql)],
+        );
+        let release_engine = MockEngine::new();
+        let release_state = MockStateBackend::new();
+        run(plain_dir.path(), &release_engine, &release_state, false).unwrap();
+        let raw_json = std::fs::read_to_string(
+            std::fs::read_dir(crate::contract::runs_dir(plain_dir.path()))
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .find(|p| p.extension().is_some_and(|e| e == "json"))
+                .unwrap(),
+        )
+        .unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&raw_json).unwrap();
+        assert!(
+            parsed["run"]["engine"].get("skipped_installs").is_none(),
+            "skipped_installs should be omitted when empty: {}",
+            parsed["run"]["engine"]
         );
     }
 }

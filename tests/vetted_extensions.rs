@@ -3995,3 +3995,334 @@ fn a_step_that_gives_no_answer_or_fails_is_recorded_as_it_was_before() {
         }
     });
 }
+
+// ---- skipping INSTALL for statically linked extensions ----
+
+/// On the real DuckDB v2.0.0 CLI, `json` is statically linked (`install_mode =
+/// 'STATICALLY_LINKED'`) while `httpfs` is not. `arc run` skips `INSTALL json;` (leaving the
+/// Protocol file untouched and recording the skip in `run.engine.skipped_installs`), and does not
+/// skip `INSTALL httpfs;`.
+#[test]
+fn a_real_duckdb_skips_install_of_a_statically_linked_extension_and_records_it() {
+    let duckdb = real_duckdb();
+    let home = tempfile::tempdir().unwrap();
+    let sql =
+        "INSTALL json; LOAD json;\nCREATE TABLE out AS SELECT json_valid('{\"a\":1}') AS ok;\n";
+    let protocol = Protocol::with(
+        "name: builtin\ndb: builtin.duckdb\nsteps:\n  - name: parse\n    sql: models/parse.sql\n",
+        &[("models/parse.sql".to_string(), sql)],
+    );
+    let out = Command::new(env!("CARGO_BIN_EXE_arc"))
+        .current_dir(protocol.project())
+        .arg("run")
+        .env("ARC_DUCKDB_BIN", &duckdb)
+        .env("HOME", home.path())
+        .env("ARCFORM_HISTORY_DIR", protocol.root.path().join("history"))
+        .env("ARCFORM_DB_DIR", protocol.root.path().join("db"))
+        .env_remove("ARC_ALLOW_UNTESTED_ENGINE")
+        .output()
+        .expect("spawn arc run");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
+
+    // The Protocol file on disk stays unchanged.
+    assert_eq!(
+        fs::read_to_string(protocol.project().join("models/parse.sql")).unwrap(),
+        sql
+    );
+
+    // The query actually ran on DuckDB and wrote `out`.
+    let conn = duckdb::Connection::open(protocol.project().join("builtin.duckdb")).unwrap();
+    let ok: bool = conn
+        .query_row("SELECT ok FROM out", [], |r| r.get(0))
+        .unwrap();
+    assert!(ok);
+
+    // The run record records the skipped statement under run.engine.skipped_installs.
+    let record = protocol.record();
+    assert_eq!(
+        record["run"]["engine"]["skipped_installs"],
+        serde_json::json!([{
+            "place": "step 'parse'",
+            "step": "parse",
+            "file": "models/parse.sql",
+            "extension": "json",
+            "statement": "INSTALL json;",
+            "line": 1,
+            "byte_range": [0, 13],
+        }])
+    );
+
+    // For a non-statically-linked extension (`httpfs`), nothing is skipped and skipped_installs
+    // is omitted from the run record.
+    let loaded_home = LoadedHome::new();
+    let httpfs_protocol = Protocol::with(
+        "name: repo\ndb: repo.duckdb\nsteps:\n  - name: s\n    sql: models/s.sql\n",
+        &[(
+            "models/s.sql".to_string(),
+            "INSTALL httpfs;\nLOAD httpfs;\nCREATE TABLE t AS SELECT 1 AS ok;\n",
+        )],
+    );
+    let ran = loaded_home.run(&httpfs_protocol, false);
+    assert_eq!(ran.code, Some(0), "{}", ran.stderr);
+    let httpfs_record = httpfs_protocol.record();
+    assert!(
+        httpfs_record["run"]["engine"]
+            .get("skipped_installs")
+            .is_none(),
+        "httpfs is not statically linked, so nothing should be skipped: {}",
+        httpfs_record["run"]["engine"]
+    );
+}
+
+/// Against a DuckDB reporting `spatial` (and `sqlite_scanner` alias `sqlite`) as
+/// `STATICALLY_LINKED` and refusing every `INSTALL` (as a build with `ENABLE_EXTENSION_LOAD=OFF`
+/// does):
+/// - `INSTALL spatial; LOAD spatial; SELECT ST_Point(1, 2);` and `INSTALL spatial FROM core;`
+///   and `INSTALL sqlite;` succeed, with each skip recorded in `run.engine.skipped_installs` and
+///   the Protocol files unchanged;
+/// - `FORCE INSTALL spatial;` is not skipped and fails with DuckDB's installer-disabled error;
+/// - `INSTALL spatial FROM community;` is refused as unvetted and never skipped;
+/// - `INSTALL excel;` (not statically linked) is not skipped and fails with DuckDB's error;
+/// - on the release DuckDB (where spatial is not statically linked), the same spatial step does
+///   not skip `INSTALL spatial;`.
+#[test]
+fn a_duckdb_with_spatial_statically_linked_skips_install_spatial_and_keeps_force_and_community() {
+    let duckdb = real_duckdb();
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+
+    // Check if the ambient DuckDB already has `spatial.duckdb_extension` installed; if so, copy
+    // it into our isolated HOME so real `LOAD spatial; SELECT ST_Point(1, 2);` executes offline.
+    let ask_ambient = |sql: &str| {
+        let out = Command::new(&duckdb)
+            .env("DUCKDB_AGENT_MODE", "0")
+            .args(["-init", "/dev/null", "-noheader", "-list", "-c", sql])
+            .output()
+            .expect("real duckdb");
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    let spatial_path = PathBuf::from(ask_ambient(
+        "SELECT install_path FROM duckdb_extensions() WHERE extension_name = 'spatial' AND installed AND install_path <> '(BUILT-IN)';",
+    ));
+    let has_spatial = spatial_path.is_file();
+    if has_spatial {
+        let version = ask_ambient("SELECT version();");
+        let platform = ask_ambient("SELECT platform FROM pragma_platform();");
+        let keep = home.join(format!(".duckdb/extensions/{version}/{platform}"));
+        fs::create_dir_all(&keep).unwrap();
+        fs::copy(&spatial_path, keep.join("spatial.duckdb_extension")).unwrap();
+        let info = PathBuf::from(format!("{}.info", spatial_path.display()));
+        if info.is_file() {
+            fs::copy(&info, keep.join("spatial.duckdb_extension.info")).unwrap();
+        }
+    }
+
+    // Wrapper around real DuckDB v2.0.0 simulating a build with `spatial` and `sqlite` compiled
+    // in and `ENABLE_EXTENSION_LOAD=OFF` (every INSTALL reaching `-f` fails).
+    let managed = dir.path().join("duckdb-managed");
+    let seen_dir = dir.path().join("seen");
+    fs::create_dir_all(&seen_dir).unwrap();
+    let run_real_spatial = if has_spatial { "1" } else { "0" };
+    fs::write(
+        &managed,
+        format!(
+            r#"#!/bin/sh
+if [ "$1" = "-no-init" ]; then
+  exec '{duckdb}' "$@"
+fi
+if [ "$1" = "-noheader" ]; then
+  case "$4" in
+    *STATICALLY_LINKED*)
+      printf 'arc-answer:spatial\narc-answer:sqlite\narc-answer:sqlite_scanner\n'
+      exit 0
+      ;;
+  esac
+  exec '{duckdb}' "$@"
+fi
+if [ "$2" = "-f" ]; then
+  base=$(basename "$3")
+  cp "$3" '{seen}'/"$base"
+  if grep -qiE '(^|[;[:space:]])(force[[:space:]]+)?install[[:space:]]' "$3"; then
+    echo 'Invalid Input Error: Installing external extensions is not supported: this build does not link the loadable_extensions library' >&2
+    exit 1
+  fi
+  if [ "{run_real_spatial}" = "1" ]; then
+    exec '{duckdb}' "$@"
+  fi
+  exit 0
+fi
+exec '{duckdb}' "$@"
+"#,
+            duckdb = duckdb.display(),
+            seen = seen_dir.display(),
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&managed, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let run_with = |bin: &Path, protocol: &Protocol| {
+        Command::new(env!("CARGO_BIN_EXE_arc"))
+            .current_dir(protocol.project())
+            .arg("run")
+            .env("ARC_DUCKDB_BIN", bin)
+            .env("HOME", &home)
+            .env("ARCFORM_HISTORY_DIR", protocol.root.path().join("history"))
+            .env("ARCFORM_DB_DIR", protocol.root.path().join("db"))
+            .env_remove("ARC_ALLOW_UNTESTED_ENGINE")
+            .output()
+            .expect("spawn arc run")
+    };
+
+    // 1. INSTALL spatial, INSTALL spatial FROM core, INSTALL sqlite (alias), and an on_init hook.
+    let geo_sql = "INSTALL spatial; LOAD spatial;\nCREATE TABLE pts AS SELECT ST_AsText(ST_Point(1, 2)) AS wkt;\n";
+    let core_sql =
+        "INSTALL spatial FROM core;\nINSTALL sqlite;\nCREATE TABLE ok AS SELECT 1 AS v;\n";
+    let hook_sql = "INSTALL spatial;\n";
+    let protocol = Protocol::with(
+        "name: managed\ndb: managed.duckdb\nhooks:\n  on_init:\n    name: init\n    sql: models/init.sql\nsteps:\n  - name: geo\n    sql: models/geo.sql\n  - name: more\n    sql: models/more.sql\n",
+        &[
+            ("models/init.sql".into(), hook_sql),
+            ("models/geo.sql".into(), geo_sql),
+            ("models/more.sql".into(), core_sql),
+        ],
+    );
+    let out = run_with(&managed, &protocol);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "managed run failed:\n{stderr}");
+
+    // Protocol files on disk are unchanged.
+    assert_eq!(
+        fs::read_to_string(protocol.project().join("models/geo.sql")).unwrap(),
+        geo_sql
+    );
+    assert_eq!(
+        fs::read_to_string(protocol.project().join("models/more.sql")).unwrap(),
+        core_sql
+    );
+    assert_eq!(
+        fs::read_to_string(protocol.project().join("models/init.sql")).unwrap(),
+        hook_sql
+    );
+
+    // The copies handed to DuckDB had the INSTALL statements blanked out while preserving lines.
+    assert_eq!(
+        fs::read_to_string(seen_dir.join("geo.sql")).unwrap(),
+        "                 LOAD spatial;\nCREATE TABLE pts AS SELECT ST_AsText(ST_Point(1, 2)) AS wkt;\n"
+    );
+
+    // When spatial is installed locally, real DuckDB executed ST_Point(1, 2).
+    if has_spatial {
+        let conn = duckdb::Connection::open(protocol.project().join("managed.duckdb")).unwrap();
+        let wkt: String = conn
+            .query_row("SELECT wkt FROM pts", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(wkt, "POINT (1 2)");
+    }
+
+    // All four skips are recorded in execution order.
+    let record = protocol.record();
+    assert_eq!(
+        record["run"]["engine"]["skipped_installs"],
+        serde_json::json!([
+            {
+                "place": "hook on_init 'init'",
+                "step": null,
+                "file": "models/init.sql",
+                "extension": "spatial",
+                "statement": "INSTALL spatial;",
+                "line": 1,
+                "byte_range": [0, 16],
+            },
+            {
+                "place": "step 'geo'",
+                "step": "geo",
+                "file": "models/geo.sql",
+                "extension": "spatial",
+                "statement": "INSTALL spatial;",
+                "line": 1,
+                "byte_range": [0, 16],
+            },
+            {
+                "place": "step 'more'",
+                "step": "more",
+                "file": "models/more.sql",
+                "extension": "spatial",
+                "statement": "INSTALL spatial FROM core;",
+                "line": 1,
+                "byte_range": [0, 26],
+            },
+            {
+                "place": "step 'more'",
+                "step": "more",
+                "file": "models/more.sql",
+                "extension": "sqlite",
+                "statement": "INSTALL sqlite;",
+                "line": 2,
+                "byte_range": [27, 42],
+            },
+        ])
+    );
+
+    // 2. FORCE INSTALL spatial is NOT skipped and fails on the managed build.
+    let force_protocol = Protocol::steps(&[("f", "FORCE INSTALL spatial;\n")]);
+    let force_out = run_with(&managed, &force_protocol);
+    let force_stderr = String::from_utf8_lossy(&force_out.stderr);
+    assert_eq!(force_out.status.code(), Some(2), "{force_stderr}");
+    assert!(
+        force_stderr.contains("Installing external extensions is not supported"),
+        "FORCE INSTALL must reach DuckDB unskipped:\n{force_stderr}"
+    );
+    assert!(
+        force_protocol.record()["run"]["engine"]
+            .get("skipped_installs")
+            .is_none()
+    );
+
+    // 3. INSTALL spatial FROM community is refused as unvetted, never skipped.
+    let community_protocol = Protocol::steps(&[("c", "INSTALL spatial FROM community;\n")]);
+    let community_out = run_with(&managed, &community_protocol);
+    let community_stderr = String::from_utf8_lossy(&community_out.stderr);
+    assert_eq!(community_out.status.code(), Some(1), "{community_stderr}");
+    assert!(
+        community_stderr.contains("is not on the vetted list"),
+        "INSTALL spatial FROM community must be refused:\n{community_stderr}"
+    );
+
+    // 4. An extension that is NOT statically linked (`excel`) is NOT skipped.
+    let other_protocol = Protocol::steps(&[("e", "INSTALL excel;\n")]);
+    let other_out = run_with(&managed, &other_protocol);
+    let other_stderr = String::from_utf8_lossy(&other_out.stderr);
+    assert_eq!(other_out.status.code(), Some(2), "{other_stderr}");
+    assert!(
+        other_stderr.contains("Installing external extensions is not supported"),
+        "non-statically-linked INSTALL must reach DuckDB unskipped:\n{other_stderr}"
+    );
+
+    // 5. On the release DuckDB (where spatial is NOT statically linked), INSTALL spatial runs
+    //    unskipped and `skipped_installs` is absent from the run record.
+    if has_spatial {
+        let release_protocol = Protocol::with(
+            "name: release\ndb: release.duckdb\nsteps:\n  - name: geo\n    sql: models/geo.sql\n",
+            &[("models/geo.sql".into(), geo_sql)],
+        );
+        let rel_out = run_with(&duckdb, &release_protocol);
+        let rel_stderr = String::from_utf8_lossy(&rel_out.stderr);
+        assert_eq!(rel_out.status.code(), Some(0), "{rel_stderr}");
+        let rel_record = release_protocol.record();
+        assert!(
+            rel_record["run"]["engine"]
+                .get("skipped_installs")
+                .is_none(),
+            "release DuckDB must not skip INSTALL spatial: {}",
+            rel_record["run"]["engine"]
+        );
+        let conn =
+            duckdb::Connection::open(release_protocol.project().join("release.duckdb")).unwrap();
+        let wkt: String = conn
+            .query_row("SELECT wkt FROM pts", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(wkt, "POINT (1 2)");
+    }
+}
