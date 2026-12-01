@@ -551,11 +551,12 @@ fn one_line(text: &str) -> String {
 /// "the duckdb on PATH, `/usr/bin/duckdb`, which prints `v2.0.0 (Cyanoptera) d54cbbe3df`,".
 pub(crate) fn which_duckdb(program: &DuckDbProgram, printed: &str) -> String {
     let path = match program {
-        DuckDbProgram::Told(path) => Some(path.clone()),
+        DuckDbProgram::Told(path) | DuckDbProgram::Given(path) => Some(path.clone()),
         DuckDbProgram::SearchPath => on_search_path("duckdb"),
     };
     let mut which = match program {
         DuckDbProgram::Told(_) => format!("the DuckDB {DUCKDB_BIN_ENV} names"),
+        DuckDbProgram::Given(_) => "the named DuckDB".to_string(),
         DuckDbProgram::SearchPath => "the duckdb on PATH".to_string(),
     };
     if let Some(path) = &path {
@@ -623,6 +624,27 @@ pub(crate) fn untested_engine_allowed() -> bool {
     std::env::var_os(ALLOW_UNTESTED_ENGINE_ENV).is_some_and(|v| !v.is_empty())
 }
 
+/// Validates an explicit DuckDB path (`ARC_DUCKDB_BIN` or `ReadOptions::duckdb`),
+/// making a relative path absolute and checking that it is an executable file.
+pub(crate) fn validate_duckdb_path(path: &Path) -> std::result::Result<PathBuf, String> {
+    if path.as_os_str().is_empty() {
+        return Err("it is empty".to_string());
+    }
+    let path_abs = std::path::absolute(path).map_err(|e| e.to_string())?;
+    let meta = std::fs::metadata(&path_abs).map_err(|e| e.to_string())?;
+    if !meta.is_file() {
+        return Err("not a file".to_string());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o111 == 0 {
+            return Err("not executable".to_string());
+        }
+    }
+    Ok(path_abs)
+}
+
 /// The DuckDB executable arc runs: the one `ARC_DUCKDB_BIN` names when it is set, else
 /// `duckdb` found on the search path.
 ///
@@ -635,26 +657,12 @@ pub(crate) fn duckdb_program() -> Result<DuckDbProgram> {
         None => Ok(DuckDbProgram::SearchPath),
         Some(raw) => {
             let path = PathBuf::from(raw);
-            let invalid = |reason: String| Error::EngineBinInvalid {
-                var: DUCKDB_BIN_ENV,
-                path: path.clone(),
-                reason,
-            };
-            if path.as_os_str().is_empty() {
-                return Err(invalid("it is empty".to_string()));
-            }
-            let path_abs = std::path::absolute(&path).map_err(|e| invalid(e.to_string()))?;
-            let meta = std::fs::metadata(&path_abs).map_err(|e| invalid(e.to_string()))?;
-            if !meta.is_file() {
-                return Err(invalid("not a file".to_string()));
-            }
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                if meta.permissions().mode() & 0o111 == 0 {
-                    return Err(invalid("not executable".to_string()));
-                }
-            }
+            let path_abs =
+                validate_duckdb_path(&path).map_err(|reason| Error::EngineBinInvalid {
+                    var: DUCKDB_BIN_ENV,
+                    path,
+                    reason,
+                })?;
             Ok(DuckDbProgram::Told(path_abs))
         }
     }
@@ -665,6 +673,10 @@ pub(crate) fn duckdb_program() -> Result<DuckDbProgram> {
 pub(crate) enum DuckDbProgram {
     /// `ARC_DUCKDB_BIN`, made absolute.
     Told(PathBuf),
+    /// An explicit path passed by a caller (such as `ReadOptions::duckdb`), made absolute.
+    // Constructed by `introspect::resolve_duckdb_program`, which only runs outside lib tests.
+    #[cfg_attr(test, allow(dead_code))]
+    Given(PathBuf),
     /// `duckdb`, resolved on PATH by the operating system.
     SearchPath,
 }
@@ -680,7 +692,7 @@ impl DuckDbProgram {
     /// process arc starts itself is built here.
     pub(crate) fn command(&self) -> Command {
         let mut command = match self {
-            DuckDbProgram::Told(path) => Command::new(path),
+            DuckDbProgram::Told(path) | DuckDbProgram::Given(path) => Command::new(path),
             DuckDbProgram::SearchPath => Command::new("duckdb"),
         };
         command.env(AGENT_MODE_ENV, "0");
@@ -690,7 +702,9 @@ impl DuckDbProgram {
     /// The program as a person reads it: the path told, else `duckdb`.
     pub(crate) fn display_name(&self) -> String {
         match self {
-            DuckDbProgram::Told(path) => path.to_string_lossy().into_owned(),
+            DuckDbProgram::Told(path) | DuckDbProgram::Given(path) => {
+                path.to_string_lossy().into_owned()
+            }
             DuckDbProgram::SearchPath => "duckdb".to_string(),
         }
     }
@@ -908,6 +922,9 @@ impl Engine for DuckDbEngine {
                     Err(e) => format!("`--version` could not start: {e}"),
                 },
             }),
+            (_, DuckDbProgram::Given(_)) => {
+                unreachable!("DuckDbProgram::Given is not returned by duckdb_program")
+            }
             (_, DuckDbProgram::SearchPath) => Err(Error::EngineNotFound {
                 engine: "duckdb".to_string(),
             }),

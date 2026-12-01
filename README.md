@@ -65,6 +65,8 @@ arc sql query "SELECT * FROM revenue ORDER BY revenue DESC"
 
 Beyond recording and running, the rest of the analyst's loop has a verb each, and each has a matching `arc mcp` tool. `arc operator record <operator> --name <step> --with '<json>'` records an operator step, its `with:` checked against the operator's schema. `arc edit-protocol` makes one edit to `arcform.yaml`, and `arc history list --json` and `arc history restore` list and roll back its versions. `arc protocol write-file <path>` writes `schemas/<name>.json`, `panels/<name>.yaml` or `README.md` from standard input, and keeps what it replaces in history. `arc table profile <table>` types a table's columns with FineType (`--format json-schema` gives a schema its rows pass), and `arc table validate <table> --schema <file>` checks a table against such a schema in DuckDB with FineType's extension, which `FINETYPE_DUCKDB_EXT` names. `arc panel check` reports a panel that names a table or column the Protocol does not make. `arc report write` takes your prose on standard input and writes `report.md` with how the answer was derived, the charts and the run; it refuses a Protocol that has not run.
 
+`arc protocol read [--dir <dir>] [--json]` reads a Protocol without running it, opening its database or writing to the folder: each step's kind, resolved operator, SQL statements, reads, creates, changes and declared dependencies, together with the pipeline's assets and any graph warnings, and refuses the same graph and manifest defects `arc run` refuses before running. With `--json` it prints the reading as JSON, matching the `protocol_read` tool.
+
 `arc test` runs the Protocol's tests from `tests.yaml` beside `arcform.yaml`. Each test runs the real steps in a temporary copy of the Protocol, with checked-in files in place of what its fetch steps would download and its publishing steps left out, and asserts either that the run succeeds with its checks passing or that it fails with a given message. A `break:` changes a fixture with SQL first, so you can show a loader refuses a bad file without keeping one; arc also runs the test once without the break, to prove the failure comes from it. `arc test --junit <file>` writes JUnit XML for CI, and the command exits 1 when any test fails.
 
 ```yaml
@@ -141,6 +143,7 @@ Through these tools an agent can start a Protocol, look at its tables, query the
 | Tool | What it does |
 | --- | --- |
 | `protocol_create` | Make a new Protocol, as `arc create-protocol` does. |
+| `protocol_read` | Read a Protocol without running it: each step's kind, statements and asset dependencies, plus the pipeline's assets and warnings. |
 | `protocol_run` | Run a Protocol and return its run record: each step's outcome, the assets and the engine. |
 | `table_describe` | A table's row count, columns, types, null counts and five sample rows, read-only. |
 | `sql_query` | Run SELECT statements against a Protocol's database, read-only, and return the rows. |

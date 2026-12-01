@@ -24,8 +24,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::ControlFlow;
 
 use sqlparser::ast::{
-    CopyOption, CopySource, CopyTarget, Expr, FunctionArg, FunctionArgExpr, Insert, ObjectName,
-    Statement, TableFactor, TableFunctionArgs, TableObject, Value, visit_expressions,
+    CopyOption, CopySource, CopyTarget, Expr, FromTable, FunctionArg, FunctionArgExpr, Insert,
+    MergeAction, MergeInsertKind, ObjectName, Statement, TableFactor, TableFunctionArgs,
+    TableObject, TableWithJoins, UpdateTableFromKind, Value, visit_expressions,
 };
 use sqlparser::dialect::DuckDbDialect;
 use sqlparser::parser::Parser;
@@ -33,11 +34,18 @@ use sqlparser::parser::Parser;
 use crate::asset_kind::AssetKind;
 use crate::duckdb_lineage::{self, ArgValue, Relation, TableCall};
 
-/// Assets discovered from parsing a SQL file — four-set model.
+/// Assets discovered from parsing a SQL file.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SqlAssets {
-    /// Tables/views this SQL creates, writes to, or modifies (ALTER).
+    /// Tables/views or files this SQL creates, writes to, or modifies (the union of
+    /// `creates` and `changes`).
     pub outputs: BTreeSet<String>,
+    /// Tables/views or files this SQL creates (`CREATE TABLE`, `CREATE OR REPLACE`,
+    /// `CREATE VIEW`, `COPY … TO`).
+    pub creates: BTreeSet<String>,
+    /// Tables/views this SQL modifies (`INSERT`, `UPDATE`, `DELETE`, `MERGE`, `ALTER`,
+    /// `COPY … FROM`).
+    pub changes: BTreeSet<String>,
     /// External tables this SQL reads data from (CTEs excluded).
     pub inputs: BTreeSet<String>,
     /// CTE names — step-internal assets visible in lineage but not cross-step dependencies.
@@ -62,10 +70,25 @@ pub struct SqlAssets {
     pub unread_table_functions: BTreeSet<String>,
 }
 
+/// Whether a statement's write creates an asset or modifies an existing one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OutputVerb {
+    Create,
+    Change,
+}
+
 impl SqlAssets {
-    fn record_output(&mut self, name: String, kind: AssetKind) {
+    fn record_output(&mut self, name: String, kind: AssetKind, verb: OutputVerb) {
         self.kinds.insert(name.clone(), kind);
-        self.outputs.insert(name);
+        self.outputs.insert(name.clone());
+        match verb {
+            OutputVerb::Create => {
+                self.creates.insert(name);
+            }
+            OutputVerb::Change => {
+                self.changes.insert(name);
+            }
+        }
     }
 
     fn record_input(&mut self, name: String, kind: AssetKind) {
@@ -287,6 +310,9 @@ pub struct StepSql {
     /// `statements`: where DuckDB's tokens place it when DuckDB read the step, else where
     /// [`statement_byte_ranges`] cuts it. `None` for a statement that cannot be placed.
     pub byte_ranges: Vec<Option<(usize, usize)>>,
+    /// The 1-based line of the file where each statement starts, in the order of `statements`
+    /// (falling back to `1` when a statement's start cannot be placed in the file).
+    pub(crate) lines: Vec<usize>,
     /// Each statement neither reader could read, as it reads nothing; see [`unread_warning`].
     pub unread: Vec<UnreadStatement>,
     /// Why DuckDB's answer for the step could not be read, when a DuckDB 2 answered and
@@ -341,6 +367,8 @@ impl StepSql {
 
 fn merge(into: &mut SqlAssets, from: SqlAssets) {
     into.outputs.extend(from.outputs);
+    into.creates.extend(from.creates);
+    into.changes.extend(from.changes);
     into.inputs.extend(from.inputs);
     into.internal.extend(from.internal);
     into.destroys.extend(from.destroys);
@@ -369,31 +397,59 @@ pub fn unread_warning(step: &str, file: &str, unread: &UnreadStatement) -> Strin
 /// When a DuckDB 2 answered and its answer for this step could not be read, sqlparser-rs
 /// reads the step and [`StepSql::unreadable`] says why; see [`from_duckdb`].
 pub fn read_sql(sql: &str) -> Result<StepSql, String> {
+    read_sql_with(sql, None)
+}
+
+/// [`read_sql`], using `duckdb` when given instead of `ARC_DUCKDB_BIN`/PATH.
+pub(crate) fn read_sql_with(
+    sql: &str,
+    duckdb: Option<&std::path::Path>,
+) -> Result<StepSql, String> {
     match reader()? {
         Reader::Sqlparser => Ok(sqlparser_step(sql)),
         #[cfg(test)]
         Reader::DuckDb if !test_reading::is_set() => Ok(sqlparser_step(sql)),
-        Reader::DuckDb => Ok(from_duckdb(sql, duckdb_reading(sql))),
+        Reader::DuckDb => Ok(from_duckdb(sql, duckdb_reading(sql, duckdb), duckdb)),
     }
 }
 
-/// DuckDB's reading of `sql`, from the DuckDB arc runs.
 #[cfg(not(test))]
-fn duckdb_reading(sql: &str) -> Result<duckdb_lineage::StepReading, duckdb_lineage::Refusal> {
-    let program =
-        crate::engine::duckdb_program().map_err(|e| duckdb_lineage::Refusal::NotStarted {
+fn resolve_duckdb_program(
+    duckdb: Option<&std::path::Path>,
+) -> Result<crate::engine::DuckDbProgram, duckdb_lineage::Refusal> {
+    match duckdb {
+        Some(path) => crate::engine::validate_duckdb_path(path)
+            .map(crate::engine::DuckDbProgram::Given)
+            .map_err(|reason| duckdb_lineage::Refusal::NotStarted {
+                program: path.display().to_string(),
+                reason,
+            }),
+        None => crate::engine::duckdb_program().map_err(|e| duckdb_lineage::Refusal::NotStarted {
             program: std::env::var_os(crate::engine::DUCKDB_BIN_ENV).map_or_else(
                 || "duckdb".to_string(),
                 |bin| bin.to_string_lossy().into_owned(),
             ),
             reason: e.to_string(),
-        })?;
+        }),
+    }
+}
+
+/// DuckDB's reading of `sql`, from the DuckDB arc runs or `duckdb` when given.
+#[cfg(not(test))]
+fn duckdb_reading(
+    sql: &str,
+    duckdb: Option<&std::path::Path>,
+) -> Result<duckdb_lineage::StepReading, duckdb_lineage::Refusal> {
+    let program = resolve_duckdb_program(duckdb)?;
     duckdb_lineage::read_step(&program, sql)
 }
 
 /// DuckDB's reading of `sql`, as the test running gives it with [`test_reading::with`].
 #[cfg(test)]
-fn duckdb_reading(sql: &str) -> Result<duckdb_lineage::StepReading, duckdb_lineage::Refusal> {
+fn duckdb_reading(
+    sql: &str,
+    _duckdb: Option<&std::path::Path>,
+) -> Result<duckdb_lineage::StepReading, duckdb_lineage::Refusal> {
     test_reading::read(sql)
 }
 
@@ -444,6 +500,7 @@ pub(crate) mod test_reading {
 fn from_duckdb(
     sql: &str,
     reading: Result<duckdb_lineage::StepReading, duckdb_lineage::Refusal>,
+    duckdb: Option<&std::path::Path>,
 ) -> StepSql {
     use duckdb_lineage::Refusal;
     match reading {
@@ -457,7 +514,7 @@ fn from_duckdb(
             | Refusal::NotRun { .. }
             | Refusal::NotDuckDb2 { .. }),
         ) => {
-            warn_once_no_duckdb(&no_duckdb);
+            warn_once_no_duckdb(&no_duckdb, duckdb);
             sqlparser_step(sql)
         }
     }
@@ -487,7 +544,7 @@ pub fn unreadable_refusal(step: &str, file: &str, reason: &str) -> String {
 /// changes or persists. When DuckDB ran and failed, it is asked whether it tokenises at
 /// all, and a DuckDB that does not, as one built without its autocomplete extension, is
 /// named with the fix.
-fn warn_once_no_duckdb(refusal: &duckdb_lineage::Refusal) {
+fn warn_once_no_duckdb(refusal: &duckdb_lineage::Refusal, duckdb: Option<&std::path::Path>) {
     use owo_colors::OwoColorize;
     static SAID: std::sync::Mutex<Option<(String, std::time::Instant)>> =
         std::sync::Mutex::new(None);
@@ -508,7 +565,7 @@ fn warn_once_no_duckdb(refusal: &duckdb_lineage::Refusal) {
         *said = Some((cause, now));
     }
     let warning = match refusal {
-        duckdb_lineage::Refusal::NotRun { .. } => no_tokenizer_named(),
+        duckdb_lineage::Refusal::NotRun { .. } => no_tokenizer_named(duckdb),
         _ => None,
     }
     .unwrap_or_else(|| no_duckdb_warning(&refusal.to_string()));
@@ -543,8 +600,8 @@ fn no_duckdb_warning_due(
 
 /// [`no_tokenizer_warning`] for the DuckDB arc runs, when its tokenizer does not answer.
 #[cfg(not(test))]
-fn no_tokenizer_named() -> Option<String> {
-    let program = crate::engine::duckdb_program().ok()?;
+fn no_tokenizer_named(duckdb: Option<&std::path::Path>) -> Option<String> {
+    let program = resolve_duckdb_program(duckdb).ok()?;
     let error = crate::duckdb_tokens::tokenizer_failure(&program)?;
     let printed = crate::engine::printed_version(&program);
     Some(no_tokenizer_warning(
@@ -555,7 +612,7 @@ fn no_tokenizer_named() -> Option<String> {
 
 /// The lib's tests start no DuckDB, so none is found to lack a tokenizer.
 #[cfg(test)]
-fn no_tokenizer_named() -> Option<String> {
+fn no_tokenizer_named(_duckdb: Option<&std::path::Path>) -> Option<String> {
     None
 }
 
@@ -616,8 +673,15 @@ fn duckdb_step(reading: &duckdb_lineage::StepReading) -> StepSql {
         step.read_by.push(read_by);
         step.is_query.push(is_query);
         step.byte_ranges.push(statement.byte_range);
+        step.lines.push(statement.line);
     }
     step
+}
+
+/// 1-based line number of `byte` in `sql`.
+fn line_at(sql: &str, byte: usize) -> usize {
+    sql.get(..byte)
+        .map_or(1, |prefix| prefix.matches('\n').count() + 1)
 }
 
 /// [`statement_byte_ranges`] on each batch the DuckDB command line cuts from `sql`, mapped
@@ -657,9 +721,27 @@ fn lexical_ranges(sql: &str, count: usize) -> Vec<Option<(usize, usize)>> {
 fn sqlparser_step(sql: &str) -> StepSql {
     if let Ok(read) = sqlparser_read(sql) {
         let (statements, is_query): (Vec<_>, Vec<_>) = read.into_iter().unzip();
+        let byte_ranges = lexical_ranges(sql, statements.len());
+        let fallback_ranges = if byte_ranges.iter().any(Option::is_none) {
+            let r = statement_byte_ranges(sql);
+            (r.len() == statements.len()).then_some(r)
+        } else {
+            None
+        };
+        // Falls back to byte 0 (line 1) when neither byte-range pass places statement `i`.
+        let lines = (0..statements.len())
+            .map(|i| {
+                let start = byte_ranges[i]
+                    .or_else(|| fallback_ranges.as_ref().map(|r| r[i]))
+                    .map(|(s, _)| s)
+                    .unwrap_or(0);
+                line_at(sql, start)
+            })
+            .collect();
         return StepSql {
             read_by: vec![ReadBy::Sqlparser; statements.len()],
-            byte_ranges: lexical_ranges(sql, statements.len()),
+            byte_ranges,
+            lines,
             is_query,
             statements,
             ..StepSql::default()
@@ -673,7 +755,9 @@ fn sqlparser_step(sql: &str) -> StepSql {
         None => (statement_byte_ranges(sql), false),
     };
     for (n, (start, end)) in cut.into_iter().enumerate() {
+        let line = line_at(sql, start);
         step.byte_ranges.push(placed.then_some((start, end)));
+        step.lines.push(line);
         match sql
             .get(start..end)
             .ok_or_else(Vec::new)
@@ -694,7 +778,7 @@ fn sqlparser_step(sql: &str) -> StepSql {
                 step.is_query.push(false);
                 step.unread.push(UnreadStatement {
                     statement: n + 1,
-                    line: sql[..start].matches('\n').count() + 1,
+                    line,
                 });
             }
         }
@@ -728,6 +812,36 @@ fn sqlparser_read(sql: &str) -> Result<Vec<(SqlAssets, bool)>, Vec<String>> {
     Ok(per_statement)
 }
 
+/// Whether a target written by `statement` is created or changed.
+fn duckdb_output_verb(statement: &duckdb_lineage::Statement, produced: &Relation) -> OutputVerb {
+    use duckdb_lineage::Form;
+    match (&statement.form, produced) {
+        (Form::CreateTable | Form::CreateView, _) => OutputVerb::Create,
+        (Form::Copy, Relation::File(_)) => OutputVerb::Create,
+        (Form::Copy, Relation::Table(_)) => OutputVerb::Change,
+        (Form::Insert | Form::Update | Form::Delete | Form::Merge, _) => OutputVerb::Change,
+        (Form::Unread(word), _) => match (word.as_str(), produced) {
+            ("CREATE", _) => OutputVerb::Create,
+            ("COPY", Relation::File(_)) => OutputVerb::Create,
+            _ => OutputVerb::Change,
+        },
+        (Form::NotParsed(_), Relation::File(_)) => OutputVerb::Create,
+        (Form::NotParsed(_), Relation::Table(_)) => {
+            if statement
+                .text
+                .split_whitespace()
+                .next()
+                .is_some_and(|w| w.eq_ignore_ascii_case("create"))
+            {
+                OutputVerb::Create
+            } else {
+                OutputVerb::Change
+            }
+        }
+        (Form::Query | Form::Pivot | Form::SetVariable | Form::NoData, _) => OutputVerb::Change,
+    }
+}
+
 /// One statement of DuckDB's reading, through the rules sqlparser's statements pass
 /// through. A table is named by its last part, lowercased, as [`object_name_to_string`]
 /// names one. A statement the reader could not read keeps what its words made certain.
@@ -739,13 +853,14 @@ fn duckdb_statement(statement: &duckdb_lineage::Statement) -> SqlAssets {
         .map(|option| (option.name.clone(), duckdb_copy_option(&option.value)))
         .collect();
     for produced in &statement.produces {
+        let verb = duckdb_output_verb(statement, produced);
         match produced {
             Relation::Table(table) => {
-                assets.record_output(table.name.to_lowercase(), AssetKind::Table)
+                assets.record_output(table.name.to_lowercase(), AssetKind::Table, verb)
             }
             // The one file a statement produces is a `COPY … TO` target.
             Relation::File(path) => {
-                assets.record_output(path.clone(), copy_to_target_kind(path, &options))
+                assets.record_output(path.clone(), copy_to_target_kind(path, &options), verb)
             }
         }
     }
@@ -1020,7 +1135,7 @@ fn extract_from_statement(stmt: &Statement, assets: &mut SqlAssets) {
         // CREATE TABLE foo AS SELECT ...
         Statement::CreateTable(create) => {
             let name = object_name_to_string(&create.name);
-            assets.record_output(name, AssetKind::Table);
+            assets.record_output(name, AssetKind::Table, OutputVerb::Create);
 
             // If it's a CTAS, the query's FROM tables are inputs.
             if let Some(ref query) = create.query {
@@ -1030,17 +1145,102 @@ fn extract_from_statement(stmt: &Statement, assets: &mut SqlAssets) {
 
         // CREATE VIEW foo AS SELECT ...
         Statement::CreateView { name, query, .. } => {
-            assets.record_output(object_name_to_string(name), AssetKind::Table);
+            assets.record_output(
+                object_name_to_string(name),
+                AssetKind::Table,
+                OutputVerb::Create,
+            );
             extract_inputs_from_query(query, assets);
         }
 
         // INSERT INTO foo SELECT ...
         Statement::Insert(Insert { table, source, .. }) => {
             if let TableObject::TableName(name) = table {
-                assets.record_output(object_name_to_string(name), AssetKind::Table);
+                assets.record_output(
+                    object_name_to_string(name),
+                    AssetKind::Table,
+                    OutputVerb::Change,
+                );
             }
             if let Some(src) = source {
                 extract_inputs_from_query(src.as_ref(), assets);
+            }
+        }
+
+        // UPDATE target SET ... FROM ... WHERE ...
+        Statement::Update {
+            table,
+            assignments,
+            from,
+            selection,
+            ..
+        } => {
+            if let TableFactor::Table { name, .. } = &table.relation {
+                assets.record_output(
+                    object_name_to_string(name),
+                    AssetKind::Table,
+                    OutputVerb::Change,
+                );
+            }
+            for join in &table.joins {
+                extract_inputs_from_table_factor(&join.relation, assets);
+            }
+            if let Some(
+                UpdateTableFromKind::BeforeSet(tables) | UpdateTableFromKind::AfterSet(tables),
+            ) = from
+            {
+                for twj in tables {
+                    extract_inputs_from_table_with_joins(twj, assets);
+                }
+            }
+            for assignment in assignments {
+                extract_inputs_from_expr(&assignment.value, assets);
+            }
+            if let Some(expr) = selection {
+                extract_inputs_from_expr(expr, assets);
+            }
+        }
+
+        // DELETE FROM target USING ... WHERE ...
+        Statement::Delete(delete) => {
+            let from_tables = match &delete.from {
+                FromTable::WithFromKeyword(tables) | FromTable::WithoutKeyword(tables) => tables,
+            };
+            if delete.tables.is_empty() {
+                if let Some(first) = from_tables.first() {
+                    if let TableFactor::Table { name, .. } = &first.relation {
+                        assets.record_output(
+                            object_name_to_string(name),
+                            AssetKind::Table,
+                            OutputVerb::Change,
+                        );
+                    }
+                    for join in &first.joins {
+                        extract_inputs_from_table_factor(&join.relation, assets);
+                    }
+                }
+                for twj in from_tables.iter().skip(1) {
+                    extract_inputs_from_table_with_joins(twj, assets);
+                }
+            } else {
+                for name in &delete.tables {
+                    assets.record_output(
+                        object_name_to_string(name),
+                        AssetKind::Table,
+                        OutputVerb::Change,
+                    );
+                }
+                for twj in from_tables {
+                    extract_inputs_from_table_with_joins(twj, assets);
+                }
+            }
+            if let Some(using) = &delete.using {
+                for twj in using {
+                    extract_inputs_from_table_with_joins(twj, assets);
+                }
+            }
+            if let Some(expr) = &delete.selection {
+                extract_inputs_from_expr(expr, assets);
             }
         }
 
@@ -1058,12 +1258,15 @@ fn extract_from_statement(stmt: &Statement, assets: &mut SqlAssets) {
                     // COPY <table> ... — table is the source being read/written
                     match target {
                         CopyTarget::File { filename } if !*to => {
-                            // COPY table FROM 'path' — reading the path, producing the
-                            // table. The path is one file, or a pattern when it is a glob,
-                            // classified as a file reader's path is.
+                            // COPY table FROM 'path' — reading the path, loading into the
+                            // existing table. The path is one file, or a pattern when it is
+                            // a glob, classified as a file reader's path is.
                             assets.record_input(filename.clone(), read_path_kind(filename));
-                            assets
-                                .record_output(object_name_to_string(table_name), AssetKind::Table);
+                            assets.record_output(
+                                object_name_to_string(table_name),
+                                AssetKind::Table,
+                                OutputVerb::Change,
+                            );
                         }
                         CopyTarget::File { filename } => {
                             // COPY table TO 'file' — reading the table, producing the file.
@@ -1077,6 +1280,7 @@ fn extract_from_statement(stmt: &Statement, assets: &mut SqlAssets) {
                             assets.record_output(
                                 filename.clone(),
                                 copy_to_target_kind(filename, &sqlparser_copy_options(options)),
+                                OutputVerb::Create,
                             );
                         }
                         CopyTarget::Stdout => {
@@ -1086,8 +1290,11 @@ fn extract_from_statement(stmt: &Statement, assets: &mut SqlAssets) {
                         }
                         CopyTarget::Stdin => {
                             // COPY table FROM STDIN — writing to the table
-                            assets
-                                .record_output(object_name_to_string(table_name), AssetKind::Table);
+                            assets.record_output(
+                                object_name_to_string(table_name),
+                                AssetKind::Table,
+                                OutputVerb::Change,
+                            );
                         }
                         _ => {}
                     }
@@ -1103,6 +1310,7 @@ fn extract_from_statement(stmt: &Statement, assets: &mut SqlAssets) {
                         assets.record_output(
                             filename.clone(),
                             copy_to_target_kind(filename, &sqlparser_copy_options(options)),
+                            OutputVerb::Create,
                         );
                     }
                 }
@@ -1116,25 +1324,64 @@ fn extract_from_statement(stmt: &Statement, assets: &mut SqlAssets) {
             }
         }
 
-        // ALTER TABLE — modifies the asset (output), does not read data from it
+        // ALTER TABLE — modifies the asset (change), does not read data from it
         Statement::AlterTable { name, .. } => {
-            assets.record_output(object_name_to_string(name), AssetKind::Table);
+            assets.record_output(
+                object_name_to_string(name),
+                AssetKind::Table,
+                OutputVerb::Change,
+            );
         }
 
-        // ALTER VIEW — modifies the view (output), new query reads from tables (inputs)
+        // ALTER VIEW — modifies the view (change), new query reads from tables (inputs)
         Statement::AlterView { name, query, .. } => {
-            assets.record_output(object_name_to_string(name), AssetKind::Table);
+            assets.record_output(
+                object_name_to_string(name),
+                AssetKind::Table,
+                OutputVerb::Change,
+            );
             extract_inputs_from_query(query, assets);
         }
 
-        // MERGE INTO target USING source — target is written, source is read
-        Statement::Merge { table, source, .. } => {
-            // Target table → outputs
+        // MERGE INTO target USING source — target is changed, source/ON/WHEN clauses are read
+        Statement::Merge {
+            table,
+            source,
+            on,
+            clauses,
+            ..
+        } => {
             if let TableFactor::Table { name, .. } = table {
-                assets.record_output(object_name_to_string(name), AssetKind::Table);
+                assets.record_output(
+                    object_name_to_string(name),
+                    AssetKind::Table,
+                    OutputVerb::Change,
+                );
             }
-            // Source table → inputs
             extract_inputs_from_table_factor(source, assets);
+            extract_inputs_from_expr(on, assets);
+            for clause in clauses {
+                if let Some(pred) = &clause.predicate {
+                    extract_inputs_from_expr(pred, assets);
+                }
+                match &clause.action {
+                    MergeAction::Update { assignments } => {
+                        for assignment in assignments {
+                            extract_inputs_from_expr(&assignment.value, assets);
+                        }
+                    }
+                    MergeAction::Insert(insert) => {
+                        if let MergeInsertKind::Values(values) = &insert.kind {
+                            for row in &values.rows {
+                                for expr in row {
+                                    extract_inputs_from_expr(expr, assets);
+                                }
+                            }
+                        }
+                    }
+                    MergeAction::Delete => {}
+                }
+            }
         }
 
         // SELECT ... FROM — standalone select, extract inputs
@@ -1170,10 +1417,7 @@ fn extract_inputs_from_set_expr(set_expr: &sqlparser::ast::SetExpr, assets: &mut
     match set_expr {
         sqlparser::ast::SetExpr::Select(select) => {
             for table in &select.from {
-                extract_inputs_from_table_factor(&table.relation, assets);
-                for join in &table.joins {
-                    extract_inputs_from_table_factor(&join.relation, assets);
-                }
+                extract_inputs_from_table_with_joins(table, assets);
             }
         }
         sqlparser::ast::SetExpr::SetOperation { left, right, .. } => {
@@ -1196,6 +1440,29 @@ fn extract_inputs_from_set_expr(set_expr: &sqlparser::ast::SetExpr, assets: &mut
         // Values, Insert, Update, Table — no table references to extract.
         _ => {}
     }
+}
+
+fn extract_inputs_from_table_with_joins(twj: &TableWithJoins, assets: &mut SqlAssets) {
+    extract_inputs_from_table_factor(&twj.relation, assets);
+    for join in &twj.joins {
+        extract_inputs_from_table_factor(&join.relation, assets);
+    }
+}
+
+fn extract_inputs_from_expr(expr: &Expr, assets: &mut SqlAssets) {
+    let _ = visit_expressions(expr, |node| {
+        match node {
+            Expr::Subquery(query)
+            | Expr::InSubquery {
+                subquery: query, ..
+            }
+            | Expr::Exists {
+                subquery: query, ..
+            } => extract_inputs_from_query(query, assets),
+            _ => {}
+        }
+        ControlFlow::<()>::Continue(())
+    });
 }
 
 /// Extract a table name from a table factor (FROM clause item).
@@ -1233,10 +1500,7 @@ fn extract_inputs_from_table_factor(factor: &TableFactor, assets: &mut SqlAssets
         TableFactor::NestedJoin {
             table_with_joins, ..
         } => {
-            extract_inputs_from_table_factor(&table_with_joins.relation, assets);
-            for join in &table_with_joins.joins {
-                extract_inputs_from_table_factor(&join.relation, assets);
-            }
+            extract_inputs_from_table_with_joins(table_with_joins, assets);
         }
         // PIVOT wraps a source table — extract the inner table as an input.
         TableFactor::Pivot { table, .. } => {
@@ -1715,7 +1979,7 @@ mod tests {
         let sql = "SET VARIABLE m = (SELECT max(d) FROM events);\n\
                    SET threads TO 4;\n\
                    FORCE INSTALL spatial;\n\
-                   DELETE FROM t USING u WHERE t.k = u.k;\n\
+                   ALTER TABLE u ADD COLUMN c INT;\n\
                    CREATE TABLE r AS PIVOT t ON c USING sum(v);";
         let step = read_by_default(sql);
         assert_eq!(
@@ -1726,7 +1990,7 @@ mod tests {
         let by_sqlparser = read_by_sqlparser(sql);
         assert_eq!(
             step.statements[3], by_sqlparser[3],
-            "the DELETE, which DuckDB's reading does not frame, is sqlparser-rs's reading"
+            "the ALTER TABLE, which DuckDB's reading does not frame, is sqlparser-rs's reading"
         );
         assert_eq!(step.statements[4].outputs, set(&["r"]));
         assert_eq!(
@@ -1789,7 +2053,7 @@ mod tests {
                 version: "v1.5.6".to_string(),
             },
         ] {
-            let step = from_duckdb(sql, Err(refusal.clone()));
+            let step = from_duckdb(sql, Err(refusal.clone()), None);
             assert_eq!(step, sqlparser_step(sql), "{refusal:?}");
             assert_eq!(step.unreadable, None, "{refusal:?}: no DuckDB 2 answered");
         }
@@ -1803,6 +2067,7 @@ mod tests {
             Err(crate::duckdb_lineage::Refusal::Unreadable(
                 "binder: m".to_string(),
             )),
+            None,
         );
         assert_eq!(step.unreadable.as_deref(), Some("binder: m"));
         assert_eq!(step.statements, sqlparser_step(sql).statements);
@@ -1815,7 +2080,7 @@ mod tests {
             "SET VARIABLE m = (SELECT max(d) FROM events);\n\
              SET threads TO 4;\n\
              FORCE INSTALL spatial;\n\
-             DELETE FROM t USING u WHERE t.k = u.k;\n\
+             ALTER TABLE u ADD COLUMN c INT;\n\
              CREATE TABLE r AS PIVOT t ON c USING sum(v);",
         );
         use ReadBy::{DuckDb, Sqlparser};
@@ -3115,5 +3380,143 @@ mod tests {
         let assets = sqlparser_assets(sql).expect("multi-param lambda colon syntax must parse");
         assert!(assets.outputs.contains("totals"));
         assert!(assets.inputs.contains("source_table"));
+    }
+
+    /// Reads `sql` under both readers (DuckDB's recorded reading and sqlparser-rs), asserts
+    /// they give the same `SqlAssets`, and returns the statement list.
+    fn read_under_both(sql: &str) -> Vec<SqlAssets> {
+        let duckdb = read_by_duckdb(sql);
+        let sqlparser = read_by_sqlparser(sql);
+        assert_eq!(duckdb, sqlparser, "readers disagree on {sql}");
+        duckdb
+    }
+
+    #[test]
+    fn create_table_creates() {
+        let stmts = read_under_both("CREATE TABLE t AS SELECT * FROM a");
+        assert_eq!(stmts.len(), 1);
+        assert_eq!(stmts[0].creates, set(&["t"]));
+        assert!(stmts[0].changes.is_empty());
+        assert_eq!(stmts[0].outputs, set(&["t"]));
+        assert_eq!(stmts[0].inputs, set(&["a"]));
+    }
+
+    #[test]
+    fn create_or_replace_creates() {
+        let stmts = read_under_both("CREATE OR REPLACE TABLE t AS SELECT 1");
+        assert_eq!(stmts.len(), 1);
+        assert_eq!(stmts[0].creates, set(&["t"]));
+        assert!(stmts[0].changes.is_empty());
+        assert_eq!(stmts[0].outputs, set(&["t"]));
+    }
+
+    #[test]
+    fn copy_to_creates_the_file() {
+        let stmts = read_under_both("COPY (SELECT 1) TO 'out.parquet'");
+        assert_eq!(stmts.len(), 1);
+        assert_eq!(stmts[0].creates, set(&["out.parquet"]));
+        assert!(stmts[0].changes.is_empty());
+        assert_eq!(stmts[0].outputs, set(&["out.parquet"]));
+    }
+
+    #[test]
+    fn insert_changes() {
+        for (sql, expected_inputs) in [
+            ("INSERT INTO t SELECT * FROM a", &["a"][..]),
+            ("INSERT OR REPLACE INTO t SELECT * FROM a", &["a"][..]),
+            (
+                "INSERT INTO t SELECT * FROM a ON CONFLICT DO UPDATE SET x = excluded.x",
+                &["a"][..],
+            ),
+            (
+                "INSERT INTO t (id, x) VALUES (1, 2) ON CONFLICT (id) DO UPDATE SET x = excluded.x",
+                &[][..],
+            ),
+        ] {
+            let stmts = read_under_both(sql);
+            assert_eq!(stmts.len(), 1, "{sql}");
+            assert_eq!(stmts[0].changes, set(&["t"]), "{sql}");
+            assert!(stmts[0].creates.is_empty(), "{sql}");
+            assert_eq!(stmts[0].outputs, set(&["t"]), "{sql}");
+            assert_eq!(stmts[0].inputs, set(expected_inputs), "{sql}");
+        }
+    }
+
+    #[test]
+    fn update_changes() {
+        let stmts = read_under_both("UPDATE t SET x = s.x FROM s WHERE t.id = s.id");
+        assert_eq!(stmts.len(), 1);
+        assert_eq!(stmts[0].changes, set(&["t"]));
+        assert!(stmts[0].creates.is_empty());
+        assert_eq!(stmts[0].outputs, set(&["t"]));
+        assert_eq!(stmts[0].inputs, set(&["s"]));
+    }
+
+    #[test]
+    fn delete_changes() {
+        let stmts = read_under_both("DELETE FROM t WHERE id IN (SELECT id FROM gone)");
+        assert_eq!(stmts.len(), 1);
+        assert_eq!(stmts[0].changes, set(&["t"]));
+        assert!(stmts[0].creates.is_empty());
+        assert_eq!(stmts[0].outputs, set(&["t"]));
+        assert_eq!(stmts[0].inputs, set(&["gone"]));
+    }
+
+    #[test]
+    fn merge_changes() {
+        let stmts = read_under_both(
+            "MERGE INTO t USING s ON t.id = s.id \
+             WHEN MATCHED THEN UPDATE SET x = s.x \
+             WHEN NOT MATCHED THEN INSERT VALUES (s.id, s.x)",
+        );
+        assert_eq!(stmts.len(), 1);
+        assert_eq!(stmts[0].changes, set(&["t"]));
+        assert!(stmts[0].creates.is_empty());
+        assert_eq!(stmts[0].outputs, set(&["t"]));
+        assert_eq!(stmts[0].inputs, set(&["s"]));
+    }
+
+    #[test]
+    fn one_step_that_creates_then_changes_is_one_creator() {
+        let sql = "CREATE TABLE t AS SELECT 1 AS x; INSERT INTO t VALUES (2); UPDATE t SET x = 3;";
+        let by_duckdb = test_reading::with(test_reading::recorded, || read_sql(sql).unwrap());
+        let by_sqlparser = read_sql(sql).unwrap();
+        for step in [&by_duckdb, &by_sqlparser] {
+            assert_eq!(step.statements.len(), 3);
+            assert_eq!(step.statements[0].creates, set(&["t"]));
+            assert!(step.statements[0].changes.is_empty());
+            assert!(step.statements[1].creates.is_empty());
+            assert_eq!(step.statements[1].changes, set(&["t"]));
+            assert!(step.statements[2].creates.is_empty());
+            assert_eq!(step.statements[2].changes, set(&["t"]));
+
+            let merged = step.merged();
+            assert_eq!(merged.creates, set(&["t"]));
+            assert_eq!(merged.changes, set(&["t"]));
+            assert_eq!(merged.outputs, set(&["t"]));
+        }
+    }
+
+    #[test]
+    fn alter_and_copy_from_change_and_create_view_creates() {
+        let alter = sqlparser_assets("ALTER TABLE customers ADD COLUMN email TEXT;").unwrap();
+        assert!(alter.creates.is_empty());
+        assert_eq!(alter.changes, set(&["customers"]));
+        assert_eq!(alter.outputs, set(&["customers"]));
+
+        let alter_view = sqlparser_assets("ALTER VIEW v AS SELECT * FROM customers;").unwrap();
+        assert!(alter_view.creates.is_empty());
+        assert_eq!(alter_view.changes, set(&["v"]));
+        assert_eq!(alter_view.outputs, set(&["v"]));
+
+        let view = read_under_both("CREATE VIEW v AS SELECT * FROM a");
+        assert_eq!(view[0].creates, set(&["v"]));
+        assert!(view[0].changes.is_empty());
+        assert_eq!(view[0].outputs, set(&["v"]));
+
+        let copy_from = read_under_both("COPY t FROM 'in.csv'");
+        assert!(copy_from[0].creates.is_empty());
+        assert_eq!(copy_from[0].changes, set(&["t"]));
+        assert_eq!(copy_from[0].outputs, set(&["t"]));
     }
 }

@@ -1,0 +1,2 @@
+CREATE TABLE a AS SELECT 1 AS id;
+CREATE TABLE b AS SELECT a.id FROM a JOIN c ON a.id = c.id;

@@ -129,6 +129,9 @@ pub(crate) enum Form {
     CreateTable,
     CreateView,
     Insert,
+    Update,
+    Delete,
+    Merge,
     Copy,
     Pivot,
     /// `SET VARIABLE`: it reads what its value's expression reads.
@@ -462,6 +465,12 @@ fn frame(piece: &Piece) -> Frame {
         create(&mut w)
     } else if w.eat("insert") {
         insert(&mut w)
+    } else if w.eat("update") {
+        update(&mut w)
+    } else if w.eat("delete") {
+        delete(&mut w)
+    } else if w.eat("merge") {
+        merge(&mut w)
     } else if w.eat("copy") {
         copy(&mut w)
     } else if ["pivot", "unpivot", "pivot_wider", "pivot_longer"]
@@ -572,6 +581,187 @@ fn insert(w: &mut Words) -> Option<Frame> {
         reads: Vec::new(),
         produces: vec![Relation::Table(name)],
         query,
+        options: Vec::new(),
+    })
+}
+
+/// `UPDATE name [[AS] alias] SET col = expr, … [FROM …] [WHERE …] [RETURNING …]`
+fn update(w: &mut Words) -> Option<Frame> {
+    let name = w.name()?;
+    if !w.eat_optional_alias(&["set"]) || !w.eat("set") {
+        return None;
+    }
+    let body = w.rest_until_clause(&["returning"]);
+    if body.is_empty() {
+        return None;
+    }
+    Some(Frame {
+        form: Form::Update,
+        reads: Vec::new(),
+        produces: vec![Relation::Table(name)],
+        query: Some(format!("SELECT {body}")),
+        options: Vec::new(),
+    })
+}
+
+/// `DELETE FROM name [[AS] alias] [USING …] [WHERE …] [RETURNING …]`
+fn delete(w: &mut Words) -> Option<Frame> {
+    if !w.eat("from") {
+        return None;
+    }
+    let name = w.name()?;
+    if !w.eat_optional_alias(&["using", "where", "returning"]) {
+        return None;
+    }
+    let query = if w.eat("using") {
+        let rest = w.rest_until_clause(&["returning"]);
+        if rest.is_empty() {
+            return None;
+        }
+        Some(format!("SELECT 1 FROM {rest}"))
+    } else if w.eat("where") {
+        let rest = w.rest_until_clause(&["returning"]);
+        if rest.is_empty() {
+            return None;
+        }
+        Some(format!("SELECT 1 WHERE {rest}"))
+    } else if w.word(0).is_none() || w.is(0, "returning") {
+        None
+    } else {
+        return None;
+    };
+    Some(Frame {
+        form: Form::Delete,
+        reads: Vec::new(),
+        produces: vec![Relation::Table(name)],
+        query,
+        options: Vec::new(),
+    })
+}
+
+/// `MERGE INTO name [[AS] alias] USING source (ON cond | USING (cols)) WHEN … [RETURNING …]`
+fn merge(w: &mut Words) -> Option<Frame> {
+    if !w.eat("into") {
+        return None;
+    }
+    let name = w.name()?;
+    if !w.eat_optional_alias(&["using"]) || !w.eat("using") {
+        return None;
+    }
+    let using_start = w.at;
+    let mut paren_depth = 0usize;
+    let mut case_depth = 0usize;
+    let mut last_join_kw: Option<(usize, bool)> = None;
+    while let Some(word) = w.word(0) {
+        if paren_depth == 0 && case_depth == 0 {
+            if w.is(0, "when") {
+                break;
+            }
+            if w.is(0, "on") {
+                last_join_kw = Some((w.at, true));
+            } else if w.is(0, "using") {
+                last_join_kw = Some((w.at, false));
+            }
+        }
+        match word {
+            "(" => paren_depth += 1,
+            ")" => paren_depth = paren_depth.saturating_sub(1),
+            _ if paren_depth == 0 && w.is(0, "case") => case_depth += 1,
+            _ if paren_depth == 0 && w.is(0, "end") => case_depth = case_depth.saturating_sub(1),
+            _ => {}
+        }
+        w.at += 1;
+    }
+    if !w.is(0, "when") {
+        return None;
+    }
+    let first_when = w.at;
+    let (join_at, is_on) = last_join_kw?;
+    let source = w.slice(using_start, join_at).to_string();
+    if source.is_empty() {
+        return None;
+    }
+    let on_cond = if is_on {
+        let cond = w.slice(join_at + 1, first_when);
+        if cond.is_empty() {
+            return None;
+        }
+        Some(cond.to_string())
+    } else {
+        None
+    };
+
+    let mut exprs = Vec::new();
+    while w.eat("when") {
+        let _ = w.eat("not");
+        if !w.eat("matched") {
+            return None;
+        }
+        if w.eat("by") && !(w.eat("source") || w.eat("target")) {
+            return None;
+        }
+        if w.eat("and") {
+            let pred = w.rest_until_clause(&["then"]);
+            if pred.is_empty() {
+                return None;
+            }
+            exprs.push(pred.to_string());
+        }
+        if !w.eat("then") {
+            return None;
+        }
+        if w.eat("update") {
+            if w.eat("set") {
+                let set = w.rest_until_clause(&["when", "returning"]);
+                if set.is_empty() {
+                    return None;
+                }
+                exprs.push(set.to_string());
+            } else {
+                w.rest_until_clause(&["when", "returning"]);
+            }
+        } else if w.eat("insert") {
+            if w.is(0, "(") {
+                w.group();
+            }
+            if w.eat("values") {
+                let vals = w.rest_until_clause(&["when", "returning"]);
+                if vals.is_empty() {
+                    return None;
+                }
+                exprs.push(vals.to_string());
+            } else {
+                w.rest_until_clause(&["when", "returning"]);
+            }
+        } else if w.eat("delete") || w.eat_all(&["do", "nothing"]) {
+            // No expressions to inspect.
+        } else if w.eat("error") {
+            let msg = w.rest_until_clause(&["when", "returning"]);
+            if !msg.is_empty() {
+                exprs.push(msg.to_string());
+            }
+        } else {
+            return None;
+        }
+    }
+    if w.word(0).is_some() && !w.is(0, "returning") {
+        return None;
+    }
+
+    let select_list = if exprs.is_empty() {
+        "1".to_string()
+    } else {
+        exprs.join(", ")
+    };
+    let query = match on_cond {
+        Some(cond) => format!("SELECT {select_list} FROM {source} WHERE {cond}"),
+        None => format!("SELECT {select_list} FROM {source}"),
+    };
+    Some(Frame {
+        form: Form::Merge,
+        reads: Vec::new(),
+        produces: vec![Relation::Table(name)],
+        query: Some(query),
         options: Vec::new(),
     })
 }
@@ -794,10 +984,60 @@ impl Words<'_> {
         self.text[start..self.offset()].trim_end()
     }
 
+    /// The text from the cursor up to the next token matching any keyword in `stops`
+    /// outside parentheses and `CASE … END`.
+    fn rest_until_clause(&mut self, stops: &[&str]) -> &str {
+        let start = self.offset();
+        let mut paren_depth = 0usize;
+        let mut case_depth = 0usize;
+        while let Some(word) = self.word(0) {
+            if paren_depth == 0 && case_depth == 0 && stops.iter().any(|kw| self.is(0, kw)) {
+                break;
+            }
+            match word {
+                "(" => paren_depth += 1,
+                ")" => paren_depth = paren_depth.saturating_sub(1),
+                _ if paren_depth == 0 && self.is(0, "case") => case_depth += 1,
+                _ if paren_depth == 0 && self.is(0, "end") => {
+                    case_depth = case_depth.saturating_sub(1);
+                }
+                _ => {}
+            }
+            self.at += 1;
+        }
+        self.text[start..self.offset()].trim_end()
+    }
+
+    /// The text spanning tokens `[from..to)`, trimmed at the end.
+    fn slice(&self, from: usize, to: usize) -> &str {
+        if from >= to {
+            return "";
+        }
+        let start = self.tokens.get(from).map_or(self.text.len(), |t| t.start);
+        let end = self.tokens.get(to).map_or(self.text.len(), |t| t.start);
+        self.text.get(start..end).unwrap_or_default().trim_end()
+    }
+
+    /// Eats an optional `[AS] alias` when the cursor has not reached a keyword in `stops`.
+    /// Returns `false` if `AS` is written with no identifier after it, or if an unexpected
+    /// non-identifier token appears before `stops`.
+    fn eat_optional_alias(&mut self, stops: &[&str]) -> bool {
+        if self.eat("as") {
+            return self.ident().is_some();
+        }
+        if !stops.iter().any(|kw| self.is(0, kw)) && self.word(0).is_some() {
+            return self.ident().is_some();
+        }
+        true
+    }
+
     /// A name, bare or double-quoted.
     fn ident(&mut self) -> Option<String> {
         let name = match self.word(0) {
-            Some(word) if word.starts_with('"') => word[1..word.len() - 1].replace("\"\"", "\""),
+            Some(word) if word.starts_with('"') => word
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))?
+                .replace("\"\"", "\""),
             Some(word) if word.starts_with(|c: char| c.is_alphabetic() || c == '_') => {
                 word.to_string()
             }
@@ -831,13 +1071,26 @@ impl Words<'_> {
     /// double-quoted name, a number or a bare word when they are one token, and an
     /// expression otherwise.
     fn value(&self, tokens: &[Token]) -> ArgValue {
-        let unquote =
-            |word: &str, quote: &str| word[1..word.len() - 1].replace(&quote.repeat(2), quote);
+        let unquote = |word: &str, quote: &str| {
+            word.strip_prefix(quote)
+                .and_then(|s| s.strip_suffix(quote))
+                .map(|s| s.replace(&quote.repeat(2), quote))
+        };
         match tokens {
-            [one] if one.word.starts_with('\'') => ArgValue::String(unquote(&one.word, "'")),
-            [one] if one.word.starts_with('"') => {
-                ArgValue::QuotedIdentifier(unquote(&one.word, "\""))
-            }
+            [one] if one.word.starts_with('\'') => match unquote(&one.word, "'") {
+                Some(s) => ArgValue::String(s),
+                None => ArgValue::Expression {
+                    text: one.word.clone(),
+                    quotes: true,
+                },
+            },
+            [one] if one.word.starts_with('"') => match unquote(&one.word, "\"") {
+                Some(q) => ArgValue::QuotedIdentifier(q),
+                None => ArgValue::Expression {
+                    text: one.word.clone(),
+                    quotes: true,
+                },
+            },
             [one]
                 if one
                     .word
@@ -860,7 +1113,10 @@ impl Words<'_> {
     /// A single-quoted string, without its quotes.
     fn string(&mut self) -> Option<String> {
         let value = match self.word(0) {
-            Some(word) if word.starts_with('\'') => word[1..word.len() - 1].replace("''", "'"),
+            Some(word) if word.starts_with('\'') => word
+                .strip_prefix('\'')
+                .and_then(|s| s.strip_suffix('\''))?
+                .replace("''", "'"),
             _ => return None,
         };
         self.at += 1;
@@ -1276,10 +1532,12 @@ mod tests {
     const RECORDED: &str = r##"{"version":"v2.0.0",
 "trees":{
 "(SELECT * FROM c)":{"error":false,"statements":[{"named_param_map":[],"node":{"aggregate_handling":"STANDARD_HANDLING","cte_map":{"map":[]},"from_table":{"alias":"","at_clause":null,"catalog_name":"","column_name_alias":[],"qualified_name":{"path":["c"]},"query_location":15,"query_location_length":1,"sample":null,"schema_name":"","table_name":"c","type":"BASE_TABLE"},"group_expressions":[],"group_sets":[],"having":null,"modifiers":[],"qualify":null,"sample":null,"select_list":[{"alias":"","class":"STAR","columns":false,"exclude_list":[],"expr":null,"qualified_exclude_list":[],"query_location":8,"query_location_length":1,"relation_name":"","rename_list":[],"replace_list":[],"type":"STAR"}],"type":"SELECT_NODE","where_clause":null}}]},
+"ALTER TABLE u ADD COLUMN c INT":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
 "COPY (SELECT * FROM a WHERE x > 1) TO 'out.csv' (HEADER)":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
 "COPY (SELECT * FROM a) TO 'e' WITH (PARTITION_BY (), PER_THREAD_OUTPUT 0)":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
 "COPY (SELECT * FROM a) TO 'parts' (FORMAT parquet, PARTITION_BY (region))":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
 "COPY (SELECT * FROM a) TO out_csv":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
+"COPY (SELECT 1) TO 'out.parquet'":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
 "COPY FROM DATABASE a TO b":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
 "COPY a TO 'one.parquet' (FORMAT parquet, PER_THREAD_OUTPUT false)":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
 "COPY a TO 'out.csv' (HEADER)":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
@@ -1291,6 +1549,7 @@ mod tests {
 "COPY t TO 's3://b/out.parquet'":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
 "COPY t TO out_csv":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
 "CREATE MACRO m() AS 1":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
+"CREATE OR REPLACE TABLE t AS SELECT 1":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
 "CREATE OR REPLACE TEMP TABLE \"R \"\"x\"\"\" AS SELECT * FROM a":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
 "CREATE TABL r AS SELECT 1":{"error":true,"error_message":"syntax error at or near \"TABL\"","error_subtype":"SYNTAX_ERROR","error_type":"parser","location":"[7,4]","position":"7"},
 "CREATE TABLE IF NOT EXISTS db.s.r2 (a INT)":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
@@ -1312,23 +1571,36 @@ mod tests {
 "CREATE TABLE t AS\n  SELECT 2":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
 "CREATE TABLE t AS\r\nSELECT 2":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
 "CREATE TABLE t AS SELECT * FROM 'https://x.org/a.csv'":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
+"CREATE TABLE t AS SELECT * FROM a":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
 "CREATE TABLE t AS SELECT * FROM read_csv('s3://b/*.csv')":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
 "CREATE TABLE t AS SELECT 1":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
+"CREATE TABLE t AS SELECT 1 AS x":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
 "CREATE TABLE w AS SELECT * FROM recent(7 * 2)":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
 "CREATE TEMPORARY VIEW w AS FROM c":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
 "CREATE VIEW v (x) AS SELECT * FROM b":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
 "CREATE VIEW v AS SELECT * FROM a":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
+"DELETE FROM t":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
+"DELETE FROM t AS tgt USING (SELECT * FROM u) sub WHERE tgt.id = sub.id RETURNING *":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
 "DELETE FROM t USING u WHERE t.k = u.k":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
+"DELETE FROM t WHERE id IN (SELECT id FROM gone)":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
 "FORCE INSTALL spatial":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
 "FROM c":{"error":false,"statements":[{"named_param_map":[],"node":{"aggregate_handling":"STANDARD_HANDLING","cte_map":{"map":[]},"from_table":{"alias":"","at_clause":null,"catalog_name":"","column_name_alias":[],"qualified_name":{"path":["c"]},"query_location":5,"query_location_length":1,"sample":null,"schema_name":"","table_name":"c","type":"BASE_TABLE"},"group_expressions":[],"group_sets":[],"having":null,"modifiers":[],"qualify":null,"sample":null,"select_list":[{"alias":"","class":"STAR","columns":false,"exclude_list":[],"expr":null,"qualified_exclude_list":[],"query_location":18446744073709551615,"query_location_length":0,"relation_name":"","rename_list":[],"replace_list":[],"type":"STAR"}],"type":"SELECT_NODE","where_clause":null}}]},
 "INSERT INTO s.t AS x (a, b) SELECT * FROM a ON CONFLICT DO NOTHING RETURNING *":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
 "INSERT INTO t (SELECT * FROM c)":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
+"INSERT INTO t (id, x) VALUES (1, 2) ON CONFLICT (id) DO UPDATE SET x = excluded.x":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
 "INSERT INTO t DEFAULT VALUES":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
 "INSERT INTO t SELECT * FROM a":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
+"INSERT INTO t SELECT * FROM a ON CONFLICT DO UPDATE SET x = excluded.x":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
+"INSERT INTO t VALUES (2)":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
 "INSERT OR IGNORE INTO t BY NAME SELECT * FROM b RETURNING (SELECT 1 FROM z)":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
 "INSERT OR REPLACE INTO t BY POSITION VALUES (1)":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
+"INSERT OR REPLACE INTO t SELECT * FROM a":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
 "INSTALL mlpack FROM community":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
 "LOAD mlpack":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
+"MERGE INTO t AS tgt USING (SELECT * FROM s) src ON tgt.id = src.id WHEN MATCHED AND EXISTS (SELECT 1 FROM f) THEN UPDATE SET x = (SELECT max(y) FROM u) WHEN NOT MATCHED THEN INSERT (id, x) VALUES (src.id, (SELECT max(y) FROM v))":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
+"MERGE INTO t USING s JOIN u ON s.id = u.id ON t.id = s.id WHEN MATCHED THEN DELETE":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
+"MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN UPDATE SET x = s.x WHEN NOT MATCHED THEN INSERT VALUES (s.id, s.x)":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
+"MERGE INTO t USING s USING (id) WHEN MATCHED THEN DELETE":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
 "PIVOT 'p.csv' JOIN u USING (k) ON c USING sum(v)":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
 "PIVOT 'p.csv' ON c USING sum(v)":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
 "PIVOT (FROM t) JOIN u USING (k) ON c USING sum(v)":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
@@ -1367,15 +1639,33 @@ mod tests {
 "SELECT * FROM recent(7 * 2)":{"error":false,"statements":[{"named_param_map":[],"node":{"aggregate_handling":"STANDARD_HANDLING","cte_map":{"map":[]},"from_table":{"alias":"","column_name_alias":[],"function":{"alias":"","arguments":[{"expression":{"alias":"","arguments":[{"expression":{"alias":"","class":"CONSTANT","literal":{"kind":"INTEGER","text":"7"},"query_location":21,"query_location_length":1,"type":"VALUE_CONSTANT"},"name":""},{"expression":{"alias":"","class":"CONSTANT","literal":{"kind":"INTEGER","text":"2"},"query_location":25,"query_location_length":1,"type":"VALUE_CONSTANT"},"name":""}],"catalog":"","class":"FUNCTION","distinct":false,"export_state":false,"filter":null,"function_name":"*","is_operator":true,"order_bys":{"orders":[],"type":"ORDER_MODIFIER"},"qualified_name":{"path":["*"]},"query_location":21,"query_location_length":5,"schema":"","type":"FUNCTION"},"name":""}],"catalog":"","class":"FUNCTION","distinct":false,"export_state":false,"filter":null,"function_name":"recent","is_operator":false,"order_bys":{"orders":[],"type":"ORDER_MODIFIER"},"qualified_name":{"path":["recent"]},"query_location":18446744073709551615,"query_location_length":0,"schema":"","type":"FUNCTION"},"query_location":14,"query_location_length":13,"sample":null,"type":"TABLE_FUNCTION","with_ordinality":"WITHOUT_ORDINALITY"},"group_expressions":[],"group_sets":[],"having":null,"modifiers":[],"qualify":null,"sample":null,"select_list":[{"alias":"","class":"STAR","columns":false,"exclude_list":[],"expr":null,"qualified_exclude_list":[],"query_location":7,"query_location_length":1,"relation_name":"","rename_list":[],"replace_list":[],"type":"STAR"}],"type":"SELECT_NODE","where_clause":null}}]},
 "SELECT * FROM summary((SELECT src, dst FROM edges WHERE kind = 'road'))":{"error":false,"statements":[{"named_param_map":[],"node":{"aggregate_handling":"STANDARD_HANDLING","cte_map":{"map":[]},"from_table":{"alias":"","column_name_alias":[],"function":{"alias":"","arguments":[{"expression":{"alias":"","child":null,"class":"SUBQUERY","comparison_type":"INVALID","query_location":22,"query_location_length":48,"subquery":{"named_param_map":[],"node":{"aggregate_handling":"STANDARD_HANDLING","cte_map":{"map":[]},"from_table":{"alias":"","at_clause":null,"catalog_name":"","column_name_alias":[],"qualified_name":{"path":["edges"]},"query_location":44,"query_location_length":5,"sample":null,"schema_name":"","table_name":"edges","type":"BASE_TABLE"},"group_expressions":[],"group_sets":[],"having":null,"modifiers":[],"qualify":null,"sample":null,"select_list":[{"alias":"","class":"COLUMN_REF","column_names":["src"],"query_location":30,"query_location_length":3,"type":"COLUMN_REF"},{"alias":"","class":"COLUMN_REF","column_names":["dst"],"query_location":35,"query_location_length":3,"type":"COLUMN_REF"}],"type":"SELECT_NODE","where_clause":{"alias":"","class":"COMPARISON","left":{"alias":"","class":"COLUMN_REF","column_names":["kind"],"query_location":56,"query_location_length":4,"type":"COLUMN_REF"},"query_location":56,"query_location_length":13,"right":{"alias":"","class":"CONSTANT","literal":{"kind":"STRING","text":"road"},"query_location":63,"query_location_length":6,"type":"VALUE_CONSTANT"},"type":"COMPARE_EQUAL"}}},"subquery_type":"SCALAR","type":"SUBQUERY"},"name":""}],"catalog":"","class":"FUNCTION","distinct":false,"export_state":false,"filter":null,"function_name":"summary","is_operator":false,"order_bys":{"orders":[],"type":"ORDER_MODIFIER"},"qualified_name":{"path":["summary"]},"query_location":18446744073709551615,"query_location_length":0,"schema":"","type":"FUNCTION"},"query_location":14,"query_location_length":57,"sample":null,"type":"TABLE_FUNCTION","with_ordinality":"WITHOUT_ORDINALITY"},"group_expressions":[],"group_sets":[],"having":null,"modifiers":[],"qualify":null,"sample":null,"select_list":[{"alias":"","class":"STAR","columns":false,"exclude_list":[],"expr":null,"qualified_exclude_list":[],"query_location":7,"query_location_length":1,"relation_name":"","rename_list":[],"replace_list":[],"type":"STAR"}],"type":"SELECT_NODE","where_clause":null}}]},
 "SELECT 1":{"error":false,"statements":[{"named_param_map":[],"node":{"aggregate_handling":"STANDARD_HANDLING","cte_map":{"map":[]},"from_table":{"alias":"","query_location":18446744073709551615,"query_location_length":0,"sample":null,"type":"EMPTY"},"group_expressions":[],"group_sets":[],"having":null,"modifiers":[],"qualify":null,"sample":null,"select_list":[{"alias":"","class":"CONSTANT","literal":{"kind":"INTEGER","text":"1"},"query_location":7,"query_location_length":1,"type":"VALUE_CONSTANT"}],"type":"SELECT_NODE","where_clause":null}}]},
+"SELECT 1 AS x":{"error":false,"statements":[{"named_param_map":[],"node":{"aggregate_handling":"STANDARD_HANDLING","cte_map":{"map":[]},"from_table":{"alias":"","query_location":18446744073709551615,"query_location_length":0,"sample":null,"type":"EMPTY"},"group_expressions":[],"group_sets":[],"having":null,"modifiers":[],"qualify":null,"sample":null,"select_list":[{"alias":"x","class":"CONSTANT","literal":{"kind":"INTEGER","text":"1"},"query_location":7,"query_location_length":1,"type":"VALUE_CONSTANT"}],"type":"SELECT_NODE","where_clause":null}}]},
+"SELECT 1 FROM (SELECT * FROM u) sub WHERE tgt.id = sub.id":{"error":false,"statements":[{"named_param_map":[],"node":{"aggregate_handling":"STANDARD_HANDLING","cte_map":{"map":[]},"from_table":{"alias":"sub","column_name_alias":[],"query_location":14,"query_location_length":17,"sample":null,"subquery":{"named_param_map":[],"node":{"aggregate_handling":"STANDARD_HANDLING","cte_map":{"map":[]},"from_table":{"alias":"","at_clause":null,"catalog_name":"","column_name_alias":[],"qualified_name":{"path":["u"]},"query_location":29,"query_location_length":1,"sample":null,"schema_name":"","table_name":"u","type":"BASE_TABLE"},"group_expressions":[],"group_sets":[],"having":null,"modifiers":[],"qualify":null,"sample":null,"select_list":[{"alias":"","class":"STAR","columns":false,"exclude_list":[],"expr":null,"qualified_exclude_list":[],"query_location":22,"query_location_length":1,"relation_name":"","rename_list":[],"replace_list":[],"type":"STAR"}],"type":"SELECT_NODE","where_clause":null}},"type":"SUBQUERY"},"group_expressions":[],"group_sets":[],"having":null,"modifiers":[],"qualify":null,"sample":null,"select_list":[{"alias":"","class":"CONSTANT","literal":{"kind":"INTEGER","text":"1"},"query_location":7,"query_location_length":1,"type":"VALUE_CONSTANT"}],"type":"SELECT_NODE","where_clause":{"alias":"","class":"COMPARISON","left":{"alias":"","class":"COLUMN_REF","column_names":["tgt","id"],"query_location":42,"query_location_length":6,"type":"COLUMN_REF"},"query_location":42,"query_location_length":15,"right":{"alias":"","class":"COLUMN_REF","column_names":["sub","id"],"query_location":51,"query_location_length":6,"type":"COLUMN_REF"},"type":"COMPARE_EQUAL"}}}]},
+"SELECT 1 FROM s":{"error":false,"statements":[{"named_param_map":[],"node":{"aggregate_handling":"STANDARD_HANDLING","cte_map":{"map":[]},"from_table":{"alias":"","at_clause":null,"catalog_name":"","column_name_alias":[],"qualified_name":{"path":["s"]},"query_location":14,"query_location_length":1,"sample":null,"schema_name":"","table_name":"s","type":"BASE_TABLE"},"group_expressions":[],"group_sets":[],"having":null,"modifiers":[],"qualify":null,"sample":null,"select_list":[{"alias":"","class":"CONSTANT","literal":{"kind":"INTEGER","text":"1"},"query_location":7,"query_location_length":1,"type":"VALUE_CONSTANT"}],"type":"SELECT_NODE","where_clause":null}}]},
+"SELECT 1 FROM s JOIN u ON s.id = u.id WHERE t.id = s.id":{"error":false,"statements":[{"named_param_map":[],"node":{"aggregate_handling":"STANDARD_HANDLING","cte_map":{"map":[]},"from_table":{"alias":"","condition":{"alias":"","class":"COMPARISON","left":{"alias":"","class":"COLUMN_REF","column_names":["s","id"],"query_location":26,"query_location_length":4,"type":"COLUMN_REF"},"query_location":26,"query_location_length":11,"right":{"alias":"","class":"COLUMN_REF","column_names":["u","id"],"query_location":33,"query_location_length":4,"type":"COLUMN_REF"},"type":"COMPARE_EQUAL"},"delim_flipped":false,"duplicate_eliminated_columns":[],"is_implicit":false,"join_type":"INNER","left":{"alias":"","at_clause":null,"catalog_name":"","column_name_alias":[],"qualified_name":{"path":["s"]},"query_location":14,"query_location_length":1,"sample":null,"schema_name":"","table_name":"s","type":"BASE_TABLE"},"nearest_approx":false,"nearest_count":1,"nearest_order_type":"ASCENDING","query_location":16,"query_location_length":21,"ranking_expression":null,"ref_type":"REGULAR","right":{"alias":"","at_clause":null,"catalog_name":"","column_name_alias":[],"qualified_name":{"path":["u"]},"query_location":21,"query_location_length":1,"sample":null,"schema_name":"","table_name":"u","type":"BASE_TABLE"},"sample":null,"type":"JOIN","using_columns":[]},"group_expressions":[],"group_sets":[],"having":null,"modifiers":[],"qualify":null,"sample":null,"select_list":[{"alias":"","class":"CONSTANT","literal":{"kind":"INTEGER","text":"1"},"query_location":7,"query_location_length":1,"type":"VALUE_CONSTANT"}],"type":"SELECT_NODE","where_clause":{"alias":"","class":"COMPARISON","left":{"alias":"","class":"COLUMN_REF","column_names":["t","id"],"query_location":44,"query_location_length":4,"type":"COLUMN_REF"},"query_location":44,"query_location_length":11,"right":{"alias":"","class":"COLUMN_REF","column_names":["s","id"],"query_location":51,"query_location_length":4,"type":"COLUMN_REF"},"type":"COMPARE_EQUAL"}}}]},
+"SELECT 1 FROM u WHERE t.k = u.k":{"error":false,"statements":[{"named_param_map":[],"node":{"aggregate_handling":"STANDARD_HANDLING","cte_map":{"map":[]},"from_table":{"alias":"","at_clause":null,"catalog_name":"","column_name_alias":[],"qualified_name":{"path":["u"]},"query_location":14,"query_location_length":1,"sample":null,"schema_name":"","table_name":"u","type":"BASE_TABLE"},"group_expressions":[],"group_sets":[],"having":null,"modifiers":[],"qualify":null,"sample":null,"select_list":[{"alias":"","class":"CONSTANT","literal":{"kind":"INTEGER","text":"1"},"query_location":7,"query_location_length":1,"type":"VALUE_CONSTANT"}],"type":"SELECT_NODE","where_clause":{"alias":"","class":"COMPARISON","left":{"alias":"","class":"COLUMN_REF","column_names":["t","k"],"query_location":22,"query_location_length":3,"type":"COLUMN_REF"},"query_location":22,"query_location_length":9,"right":{"alias":"","class":"COLUMN_REF","column_names":["u","k"],"query_location":28,"query_location_length":3,"type":"COLUMN_REF"},"type":"COMPARE_EQUAL"}}}]},
+"SELECT 1 WHERE id IN (SELECT id FROM gone)":{"error":false,"statements":[{"named_param_map":[],"node":{"aggregate_handling":"STANDARD_HANDLING","cte_map":{"map":[]},"from_table":{"alias":"","query_location":18446744073709551615,"query_location_length":0,"sample":null,"type":"EMPTY"},"group_expressions":[],"group_sets":[],"having":null,"modifiers":[],"qualify":null,"sample":null,"select_list":[{"alias":"","class":"CONSTANT","literal":{"kind":"INTEGER","text":"1"},"query_location":7,"query_location_length":1,"type":"VALUE_CONSTANT"}],"type":"SELECT_NODE","where_clause":{"alias":"","child":{"alias":"","class":"COLUMN_REF","column_names":["id"],"query_location":15,"query_location_length":2,"type":"COLUMN_REF"},"class":"SUBQUERY","comparison_type":"COMPARE_EQUAL","query_location":21,"query_location_length":21,"subquery":{"named_param_map":[],"node":{"aggregate_handling":"STANDARD_HANDLING","cte_map":{"map":[]},"from_table":{"alias":"","at_clause":null,"catalog_name":"","column_name_alias":[],"qualified_name":{"path":["gone"]},"query_location":37,"query_location_length":4,"sample":null,"schema_name":"","table_name":"gone","type":"BASE_TABLE"},"group_expressions":[],"group_sets":[],"having":null,"modifiers":[],"qualify":null,"sample":null,"select_list":[{"alias":"","class":"COLUMN_REF","column_names":["id"],"query_location":29,"query_location_length":2,"type":"COLUMN_REF"}],"type":"SELECT_NODE","where_clause":null}},"subquery_type":"ANY","type":"SUBQUERY"}}}]},
 "SELECT 2":{"error":false,"statements":[{"named_param_map":[],"node":{"aggregate_handling":"STANDARD_HANDLING","cte_map":{"map":[]},"from_table":{"alias":"","query_location":18446744073709551615,"query_location_length":0,"sample":null,"type":"EMPTY"},"group_expressions":[],"group_sets":[],"having":null,"modifiers":[],"qualify":null,"sample":null,"select_list":[{"alias":"","class":"CONSTANT","literal":{"kind":"INTEGER","text":"2"},"query_location":7,"query_location_length":1,"type":"VALUE_CONSTANT"}],"type":"SELECT_NODE","where_clause":null}}]},
 "SELECT 2 /* ; */":{"error":false,"statements":[{"named_param_map":[],"node":{"aggregate_handling":"STANDARD_HANDLING","cte_map":{"map":[]},"from_table":{"alias":"","query_location":18446744073709551615,"query_location_length":0,"sample":null,"type":"EMPTY"},"group_expressions":[],"group_sets":[],"having":null,"modifiers":[],"qualify":null,"sample":null,"select_list":[{"alias":"","class":"CONSTANT","literal":{"kind":"INTEGER","text":"2"},"query_location":7,"query_location_length":1,"type":"VALUE_CONSTANT"}],"type":"SELECT_NODE","where_clause":null}}]},
 "SELECT DATE '2026-01-01'":{"error":false,"statements":[{"named_param_map":[],"node":{"aggregate_handling":"STANDARD_HANDLING","cte_map":{"map":[]},"from_table":{"alias":"","query_location":18446744073709551615,"query_location_length":0,"sample":null,"type":"EMPTY"},"group_expressions":[],"group_sets":[],"having":null,"modifiers":[],"qualify":null,"sample":null,"select_list":[{"alias":"","child":{"alias":"","class":"CONSTANT","literal":{"kind":"STRING","text":"2026-01-01"},"query_location":18446744073709551615,"query_location_length":0,"type":"VALUE_CONSTANT"},"class":"CAST","query_location":7,"query_location_length":17,"try_cast":false,"type":"OPERATOR_CAST","type_expr":{"alias":"","catalog":"","children":[],"class":"TYPE","qualified_name":{"path":["DATE"]},"query_location":7,"query_location_length":4,"schema":"","type":"TYPE","type_name":"DATE"}}],"type":"SELECT_NODE","where_clause":null}}]},
+"SELECT EXISTS (SELECT 1 FROM f), x = (SELECT max(y) FROM u), (src.id, (SELECT max(y) FROM v)) FROM (SELECT * FROM s) src WHERE tgt.id = src.id":{"error":false,"statements":[{"named_param_map":[],"node":{"aggregate_handling":"STANDARD_HANDLING","cte_map":{"map":[]},"from_table":{"alias":"src","column_name_alias":[],"query_location":99,"query_location_length":17,"sample":null,"subquery":{"named_param_map":[],"node":{"aggregate_handling":"STANDARD_HANDLING","cte_map":{"map":[]},"from_table":{"alias":"","at_clause":null,"catalog_name":"","column_name_alias":[],"qualified_name":{"path":["s"]},"query_location":114,"query_location_length":1,"sample":null,"schema_name":"","table_name":"s","type":"BASE_TABLE"},"group_expressions":[],"group_sets":[],"having":null,"modifiers":[],"qualify":null,"sample":null,"select_list":[{"alias":"","class":"STAR","columns":false,"exclude_list":[],"expr":null,"qualified_exclude_list":[],"query_location":107,"query_location_length":1,"relation_name":"","rename_list":[],"replace_list":[],"type":"STAR"}],"type":"SELECT_NODE","where_clause":null}},"type":"SUBQUERY"},"group_expressions":[],"group_sets":[],"having":null,"modifiers":[],"qualify":null,"sample":null,"select_list":[{"alias":"","child":null,"class":"SUBQUERY","comparison_type":"INVALID","query_location":7,"query_location_length":24,"subquery":{"named_param_map":[],"node":{"aggregate_handling":"STANDARD_HANDLING","cte_map":{"map":[]},"from_table":{"alias":"","at_clause":null,"catalog_name":"","column_name_alias":[],"qualified_name":{"path":["f"]},"query_location":29,"query_location_length":1,"sample":null,"schema_name":"","table_name":"f","type":"BASE_TABLE"},"group_expressions":[],"group_sets":[],"having":null,"modifiers":[],"qualify":null,"sample":null,"select_list":[{"alias":"","class":"CONSTANT","literal":{"kind":"INTEGER","text":"1"},"query_location":22,"query_location_length":1,"type":"VALUE_CONSTANT"}],"type":"SELECT_NODE","where_clause":null}},"subquery_type":"EXISTS","type":"SUBQUERY"},{"alias":"","class":"COMPARISON","left":{"alias":"","class":"COLUMN_REF","column_names":["x"],"query_location":33,"query_location_length":1,"type":"COLUMN_REF"},"query_location":33,"query_location_length":26,"right":{"alias":"","child":null,"class":"SUBQUERY","comparison_type":"INVALID","query_location":37,"query_location_length":22,"subquery":{"named_param_map":[],"node":{"aggregate_handling":"STANDARD_HANDLING","cte_map":{"map":[]},"from_table":{"alias":"","at_clause":null,"catalog_name":"","column_name_alias":[],"qualified_name":{"path":["u"]},"query_location":57,"query_location_length":1,"sample":null,"schema_name":"","table_name":"u","type":"BASE_TABLE"},"group_expressions":[],"group_sets":[],"having":null,"modifiers":[],"qualify":null,"sample":null,"select_list":[{"alias":"","arguments":[{"expression":{"alias":"","class":"COLUMN_REF","column_names":["y"],"query_location":49,"query_location_length":1,"type":"COLUMN_REF"},"name":""}],"catalog":"","class":"FUNCTION","distinct":false,"export_state":false,"filter":null,"function_name":"max","is_operator":false,"order_bys":{"orders":[],"type":"ORDER_MODIFIER"},"qualified_name":{"path":["max"]},"query_location":45,"query_location_length":6,"schema":"","type":"FUNCTION"}],"type":"SELECT_NODE","where_clause":null}},"subquery_type":"SCALAR","type":"SUBQUERY"},"type":"COMPARE_EQUAL"},{"alias":"","arguments":[{"expression":{"alias":"","class":"COLUMN_REF","column_names":["src","id"],"query_location":62,"query_location_length":6,"type":"COLUMN_REF"},"name":""},{"expression":{"alias":"","child":null,"class":"SUBQUERY","comparison_type":"INVALID","query_location":70,"query_location_length":22,"subquery":{"named_param_map":[],"node":{"aggregate_handling":"STANDARD_HANDLING","cte_map":{"map":[]},"from_table":{"alias":"","at_clause":null,"catalog_name":"","column_name_alias":[],"qualified_name":{"path":["v"]},"query_location":90,"query_location_length":1,"sample":null,"schema_name":"","table_name":"v","type":"BASE_TABLE"},"group_expressions":[],"group_sets":[],"having":null,"modifiers":[],"qualify":null,"sample":null,"select_list":[{"alias":"","arguments":[{"expression":{"alias":"","class":"COLUMN_REF","column_names":["y"],"query_location":82,"query_location_length":1,"type":"COLUMN_REF"},"name":""}],"catalog":"","class":"FUNCTION","distinct":false,"export_state":false,"filter":null,"function_name":"max","is_operator":false,"order_bys":{"orders":[],"type":"ORDER_MODIFIER"},"qualified_name":{"path":["max"]},"query_location":78,"query_location_length":6,"schema":"","type":"FUNCTION"}],"type":"SELECT_NODE","where_clause":null}},"subquery_type":"SCALAR","type":"SUBQUERY"},"name":""}],"catalog":"","class":"FUNCTION","distinct":false,"export_state":false,"filter":null,"function_name":"row","is_operator":false,"order_bys":{"orders":[],"type":"ORDER_MODIFIER"},"qualified_name":{"path":["row"]},"query_location":61,"query_location_length":32,"schema":"","type":"FUNCTION"}],"type":"SELECT_NODE","where_clause":{"alias":"","class":"COMPARISON","left":{"alias":"","class":"COLUMN_REF","column_names":["tgt","id"],"query_location":127,"query_location_length":6,"type":"COLUMN_REF"},"query_location":127,"query_location_length":15,"right":{"alias":"","class":"COLUMN_REF","column_names":["src","id"],"query_location":136,"query_location_length":6,"type":"COLUMN_REF"},"type":"COMPARE_EQUAL"}}}]},
+"SELECT x = (SELECT max(y) FROM u) FROM s WHERE tgt.id = s.id":{"error":false,"statements":[{"named_param_map":[],"node":{"aggregate_handling":"STANDARD_HANDLING","cte_map":{"map":[]},"from_table":{"alias":"","at_clause":null,"catalog_name":"","column_name_alias":[],"qualified_name":{"path":["s"]},"query_location":39,"query_location_length":1,"sample":null,"schema_name":"","table_name":"s","type":"BASE_TABLE"},"group_expressions":[],"group_sets":[],"having":null,"modifiers":[],"qualify":null,"sample":null,"select_list":[{"alias":"","class":"COMPARISON","left":{"alias":"","class":"COLUMN_REF","column_names":["x"],"query_location":7,"query_location_length":1,"type":"COLUMN_REF"},"query_location":7,"query_location_length":26,"right":{"alias":"","child":null,"class":"SUBQUERY","comparison_type":"INVALID","query_location":11,"query_location_length":22,"subquery":{"named_param_map":[],"node":{"aggregate_handling":"STANDARD_HANDLING","cte_map":{"map":[]},"from_table":{"alias":"","at_clause":null,"catalog_name":"","column_name_alias":[],"qualified_name":{"path":["u"]},"query_location":31,"query_location_length":1,"sample":null,"schema_name":"","table_name":"u","type":"BASE_TABLE"},"group_expressions":[],"group_sets":[],"having":null,"modifiers":[],"qualify":null,"sample":null,"select_list":[{"alias":"","arguments":[{"expression":{"alias":"","class":"COLUMN_REF","column_names":["y"],"query_location":23,"query_location_length":1,"type":"COLUMN_REF"},"name":""}],"catalog":"","class":"FUNCTION","distinct":false,"export_state":false,"filter":null,"function_name":"max","is_operator":false,"order_bys":{"orders":[],"type":"ORDER_MODIFIER"},"qualified_name":{"path":["max"]},"query_location":19,"query_location_length":6,"schema":"","type":"FUNCTION"}],"type":"SELECT_NODE","where_clause":null}},"subquery_type":"SCALAR","type":"SUBQUERY"},"type":"COMPARE_EQUAL"}],"type":"SELECT_NODE","where_clause":{"alias":"","class":"COMPARISON","left":{"alias":"","class":"COLUMN_REF","column_names":["tgt","id"],"query_location":47,"query_location_length":6,"type":"COLUMN_REF"},"query_location":47,"query_location_length":13,"right":{"alias":"","class":"COLUMN_REF","column_names":["s","id"],"query_location":56,"query_location_length":4,"type":"COLUMN_REF"},"type":"COMPARE_EQUAL"}}}]},
+"SELECT x = 1 WHERE id IN (SELECT id FROM gone)":{"error":false,"statements":[{"named_param_map":[],"node":{"aggregate_handling":"STANDARD_HANDLING","cte_map":{"map":[]},"from_table":{"alias":"","query_location":18446744073709551615,"query_location_length":0,"sample":null,"type":"EMPTY"},"group_expressions":[],"group_sets":[],"having":null,"modifiers":[],"qualify":null,"sample":null,"select_list":[{"alias":"","class":"COMPARISON","left":{"alias":"","class":"COLUMN_REF","column_names":["x"],"query_location":7,"query_location_length":1,"type":"COLUMN_REF"},"query_location":7,"query_location_length":5,"right":{"alias":"","class":"CONSTANT","literal":{"kind":"INTEGER","text":"1"},"query_location":11,"query_location_length":1,"type":"VALUE_CONSTANT"},"type":"COMPARE_EQUAL"}],"type":"SELECT_NODE","where_clause":{"alias":"","child":{"alias":"","class":"COLUMN_REF","column_names":["id"],"query_location":19,"query_location_length":2,"type":"COLUMN_REF"},"class":"SUBQUERY","comparison_type":"COMPARE_EQUAL","query_location":25,"query_location_length":21,"subquery":{"named_param_map":[],"node":{"aggregate_handling":"STANDARD_HANDLING","cte_map":{"map":[]},"from_table":{"alias":"","at_clause":null,"catalog_name":"","column_name_alias":[],"qualified_name":{"path":["gone"]},"query_location":41,"query_location_length":4,"sample":null,"schema_name":"","table_name":"gone","type":"BASE_TABLE"},"group_expressions":[],"group_sets":[],"having":null,"modifiers":[],"qualify":null,"sample":null,"select_list":[{"alias":"","class":"COLUMN_REF","column_names":["id"],"query_location":33,"query_location_length":2,"type":"COLUMN_REF"}],"type":"SELECT_NODE","where_clause":null}},"subquery_type":"ANY","type":"SUBQUERY"}}}]},
+"SELECT x = 3":{"error":false,"statements":[{"named_param_map":[],"node":{"aggregate_handling":"STANDARD_HANDLING","cte_map":{"map":[]},"from_table":{"alias":"","query_location":18446744073709551615,"query_location_length":0,"sample":null,"type":"EMPTY"},"group_expressions":[],"group_sets":[],"having":null,"modifiers":[],"qualify":null,"sample":null,"select_list":[{"alias":"","class":"COMPARISON","left":{"alias":"","class":"COLUMN_REF","column_names":["x"],"query_location":7,"query_location_length":1,"type":"COLUMN_REF"},"query_location":7,"query_location_length":5,"right":{"alias":"","class":"CONSTANT","literal":{"kind":"INTEGER","text":"3"},"query_location":11,"query_location_length":1,"type":"VALUE_CONSTANT"},"type":"COMPARE_EQUAL"}],"type":"SELECT_NODE","where_clause":null}}]},
+"SELECT x = s.x FROM s WHERE t.id = s.id":{"error":false,"statements":[{"named_param_map":[],"node":{"aggregate_handling":"STANDARD_HANDLING","cte_map":{"map":[]},"from_table":{"alias":"","at_clause":null,"catalog_name":"","column_name_alias":[],"qualified_name":{"path":["s"]},"query_location":20,"query_location_length":1,"sample":null,"schema_name":"","table_name":"s","type":"BASE_TABLE"},"group_expressions":[],"group_sets":[],"having":null,"modifiers":[],"qualify":null,"sample":null,"select_list":[{"alias":"","class":"COMPARISON","left":{"alias":"","class":"COLUMN_REF","column_names":["x"],"query_location":7,"query_location_length":1,"type":"COLUMN_REF"},"query_location":7,"query_location_length":7,"right":{"alias":"","class":"COLUMN_REF","column_names":["s","x"],"query_location":11,"query_location_length":3,"type":"COLUMN_REF"},"type":"COMPARE_EQUAL"}],"type":"SELECT_NODE","where_clause":{"alias":"","class":"COMPARISON","left":{"alias":"","class":"COLUMN_REF","column_names":["t","id"],"query_location":28,"query_location_length":4,"type":"COLUMN_REF"},"query_location":28,"query_location_length":11,"right":{"alias":"","class":"COLUMN_REF","column_names":["s","id"],"query_location":35,"query_location_length":4,"type":"COLUMN_REF"},"type":"COMPARE_EQUAL"}}}]},
+"SELECT x = s.x, (s.id, s.x) FROM s WHERE t.id = s.id":{"error":false,"statements":[{"named_param_map":[],"node":{"aggregate_handling":"STANDARD_HANDLING","cte_map":{"map":[]},"from_table":{"alias":"","at_clause":null,"catalog_name":"","column_name_alias":[],"qualified_name":{"path":["s"]},"query_location":33,"query_location_length":1,"sample":null,"schema_name":"","table_name":"s","type":"BASE_TABLE"},"group_expressions":[],"group_sets":[],"having":null,"modifiers":[],"qualify":null,"sample":null,"select_list":[{"alias":"","class":"COMPARISON","left":{"alias":"","class":"COLUMN_REF","column_names":["x"],"query_location":7,"query_location_length":1,"type":"COLUMN_REF"},"query_location":7,"query_location_length":7,"right":{"alias":"","class":"COLUMN_REF","column_names":["s","x"],"query_location":11,"query_location_length":3,"type":"COLUMN_REF"},"type":"COMPARE_EQUAL"},{"alias":"","arguments":[{"expression":{"alias":"","class":"COLUMN_REF","column_names":["s","id"],"query_location":17,"query_location_length":4,"type":"COLUMN_REF"},"name":""},{"expression":{"alias":"","class":"COLUMN_REF","column_names":["s","x"],"query_location":23,"query_location_length":3,"type":"COLUMN_REF"},"name":""}],"catalog":"","class":"FUNCTION","distinct":false,"export_state":false,"filter":null,"function_name":"row","is_operator":false,"order_bys":{"orders":[],"type":"ORDER_MODIFIER"},"qualified_name":{"path":["row"]},"query_location":16,"query_location_length":11,"schema":"","type":"FUNCTION"}],"type":"SELECT_NODE","where_clause":{"alias":"","class":"COMPARISON","left":{"alias":"","class":"COLUMN_REF","column_names":["t","id"],"query_location":41,"query_location_length":4,"type":"COLUMN_REF"},"query_location":41,"query_location_length":11,"right":{"alias":"","class":"COLUMN_REF","column_names":["s","id"],"query_location":48,"query_location_length":4,"type":"COLUMN_REF"},"type":"COMPARE_EQUAL"}}}]},
 "SET VARIABLE cutoff = DATE '2026-01-01'":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
 "SET VARIABLE m = (SELECT max(d) FROM events)":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
 "SET threads TO 4":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
 "SUMMARIZE t":{"error":false,"statements":[{"named_param_map":[],"node":{"aggregate_handling":"STANDARD_HANDLING","cte_map":{"map":[]},"from_table":{"alias":"","catalog_name":"","qualified_name":{"path":[]},"query":{"aggregate_handling":"STANDARD_HANDLING","cte_map":{"map":[]},"from_table":{"alias":"","at_clause":null,"catalog_name":"","column_name_alias":[],"qualified_name":{"path":["t"]},"query_location":18446744073709551615,"query_location_length":0,"sample":null,"schema_name":"","table_name":"t","type":"BASE_TABLE"},"group_expressions":[],"group_sets":[],"having":null,"modifiers":[],"qualify":null,"sample":null,"select_list":[{"alias":"","class":"STAR","columns":false,"exclude_list":[],"expr":null,"qualified_exclude_list":[],"query_location":18446744073709551615,"query_location_length":0,"relation_name":"","rename_list":[],"replace_list":[],"type":"STAR"}],"type":"SELECT_NODE","where_clause":null},"query_location":18446744073709551615,"query_location_length":0,"sample":null,"schema_name":"","show_type":"SUMMARY","table_name":"","type":"SHOW_REF"},"group_expressions":[],"group_sets":[],"having":null,"modifiers":[],"qualify":null,"sample":null,"select_list":[{"alias":"","class":"STAR","columns":false,"exclude_list":[],"expr":null,"qualified_exclude_list":[],"query_location":18446744073709551615,"query_location_length":0,"relation_name":"","rename_list":[],"replace_list":[],"type":"STAR"}],"type":"SELECT_NODE","where_clause":null}}]},
 "UNPIVOT u ON a, b INTO NAME n VALUE v":{"error":false,"statements":[{"named_param_map":[],"node":{"aggregate_handling":"STANDARD_HANDLING","cte_map":{"map":[]},"from_table":{"aggregates":[],"alias":"","column_name_alias":[],"groups":[],"include_nulls":false,"pivots":[{"entries":[{"alias":"","star_expr":{"alias":"","class":"COLUMN_REF","column_names":["a"],"query_location":13,"query_location_length":1,"type":"COLUMN_REF"},"values":[]},{"alias":"","star_expr":{"alias":"","class":"COLUMN_REF","column_names":["b"],"query_location":16,"query_location_length":1,"type":"COLUMN_REF"},"values":[]}],"pivot_enum":"","pivot_expressions":[],"unpivot_names":["n"]}],"query_location":18446744073709551615,"query_location_length":0,"sample":null,"source":{"alias":"","at_clause":null,"catalog_name":"","column_name_alias":[],"qualified_name":{"path":["u"]},"query_location":8,"query_location_length":1,"sample":null,"schema_name":"","table_name":"u","type":"BASE_TABLE"},"type":"PIVOT","unpivot_names":["v"]},"group_expressions":[],"group_sets":[],"having":null,"modifiers":[],"qualify":null,"sample":null,"select_list":[{"alias":"","class":"STAR","columns":false,"exclude_list":[],"expr":null,"qualified_exclude_list":[],"query_location":18446744073709551615,"query_location_length":0,"relation_name":"","rename_list":[],"replace_list":[],"type":"STAR"}],"type":"SELECT_NODE","where_clause":null}}]},
+"UPDATE t AS tgt SET x = (SELECT max(y) FROM u) FROM s WHERE tgt.id = s.id":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
+"UPDATE t SET x = 1 WHERE id IN (SELECT id FROM gone) RETURNING *":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
+"UPDATE t SET x = 3":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
+"UPDATE t SET x = s.x FROM s WHERE t.id = s.id":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
 "VALUES (1)":{"error":false,"statements":[{"named_param_map":[],"node":{"aggregate_handling":"STANDARD_HANDLING","cte_map":{"map":[]},"from_table":{"alias":"valueslist","expected_names":[],"expected_types":[],"query_location":18446744073709551615,"query_location_length":0,"sample":null,"type":"EXPRESSION_LIST","values":[[{"alias":"","class":"CONSTANT","literal":{"kind":"INTEGER","text":"1"},"query_location":8,"query_location_length":1,"type":"VALUE_CONSTANT"}]]},"group_expressions":[],"group_sets":[],"having":null,"modifiers":[],"qualify":null,"sample":null,"select_list":[{"alias":"","class":"STAR","columns":false,"exclude_list":[],"expr":null,"qualified_exclude_list":[],"query_location":18446744073709551615,"query_location_length":0,"relation_name":"","rename_list":[],"replace_list":[],"type":"STAR"}],"type":"SELECT_NODE","where_clause":null}}]},
+"VALUES (1, 2)":{"error":false,"statements":[{"named_param_map":[],"node":{"aggregate_handling":"STANDARD_HANDLING","cte_map":{"map":[]},"from_table":{"alias":"valueslist","expected_names":[],"expected_types":[],"query_location":18446744073709551615,"query_location_length":0,"sample":null,"type":"EXPRESSION_LIST","values":[[{"alias":"","class":"CONSTANT","literal":{"kind":"INTEGER","text":"1"},"query_location":8,"query_location_length":1,"type":"VALUE_CONSTANT"},{"alias":"","class":"CONSTANT","literal":{"kind":"INTEGER","text":"2"},"query_location":11,"query_location_length":1,"type":"VALUE_CONSTANT"}]]},"group_expressions":[],"group_sets":[],"having":null,"modifiers":[],"qualify":null,"sample":null,"select_list":[{"alias":"","class":"STAR","columns":false,"exclude_list":[],"expr":null,"qualified_exclude_list":[],"query_location":18446744073709551615,"query_location_length":0,"relation_name":"","rename_list":[],"replace_list":[],"type":"STAR"}],"type":"SELECT_NODE","where_clause":null}}]},
+"VALUES (2)":{"error":false,"statements":[{"named_param_map":[],"node":{"aggregate_handling":"STANDARD_HANDLING","cte_map":{"map":[]},"from_table":{"alias":"valueslist","expected_names":[],"expected_types":[],"query_location":18446744073709551615,"query_location_length":0,"sample":null,"type":"EXPRESSION_LIST","values":[[{"alias":"","class":"CONSTANT","literal":{"kind":"INTEGER","text":"2"},"query_location":8,"query_location_length":1,"type":"VALUE_CONSTANT"}]]},"group_expressions":[],"group_sets":[],"having":null,"modifiers":[],"qualify":null,"sample":null,"select_list":[{"alias":"","class":"STAR","columns":false,"exclude_list":[],"expr":null,"qualified_exclude_list":[],"query_location":18446744073709551615,"query_location_length":0,"relation_name":"","rename_list":[],"replace_list":[],"type":"STAR"}],"type":"SELECT_NODE","where_clause":null}}]},
 "WITH C AS (SELECT 1) SELECT * FROM main.c, c":{"error":false,"statements":[{"named_param_map":[],"node":{"aggregate_handling":"STANDARD_HANDLING","cte_map":{"map":[{"key":"C","value":{"aliases":[],"key_targets":[],"materialized":"CTE_MATERIALIZE_DEFAULT","payload_aggregates":[],"query_node":{"aggregate_handling":"STANDARD_HANDLING","cte_map":{"map":[]},"from_table":{"alias":"","query_location":18446744073709551615,"query_location_length":0,"sample":null,"type":"EMPTY"},"group_expressions":[],"group_sets":[],"having":null,"modifiers":[],"qualify":null,"sample":null,"select_list":[{"alias":"","class":"CONSTANT","literal":{"kind":"INTEGER","text":"1"},"query_location":18,"query_location_length":1,"type":"VALUE_CONSTANT"}],"type":"SELECT_NODE","where_clause":null}}}]},"from_table":{"alias":"","condition":null,"delim_flipped":false,"duplicate_eliminated_columns":[],"is_implicit":true,"join_type":"INNER","left":{"alias":"","at_clause":null,"catalog_name":"","column_name_alias":[],"qualified_name":{"path":["main","c"]},"query_location":35,"query_location_length":6,"sample":null,"schema_name":"main","table_name":"c","type":"BASE_TABLE"},"nearest_approx":false,"nearest_count":1,"nearest_order_type":"ASCENDING","query_location":30,"query_location_length":14,"ranking_expression":null,"ref_type":"CROSS","right":{"alias":"","at_clause":null,"catalog_name":"","column_name_alias":[],"qualified_name":{"path":["c"]},"query_location":43,"query_location_length":1,"sample":null,"schema_name":"","table_name":"c","type":"BASE_TABLE"},"sample":null,"type":"JOIN","using_columns":[]},"group_expressions":[],"group_sets":[],"having":null,"modifiers":[],"qualify":null,"sample":null,"select_list":[{"alias":"","class":"STAR","columns":false,"exclude_list":[],"expr":null,"qualified_exclude_list":[],"query_location":28,"query_location_length":1,"relation_name":"","rename_list":[],"replace_list":[],"type":"STAR"}],"type":"SELECT_NODE","where_clause":null}}]},
 "WITH RECURSIVE r AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM r WHERE n < 3) SELECT * FROM r":{"error":false,"statements":[{"named_param_map":[],"node":{"aggregate_handling":"STANDARD_HANDLING","cte_map":{"map":[{"key":"r","value":{"aliases":[],"key_targets":[],"materialized":"CTE_MATERIALIZE_DEFAULT","payload_aggregates":[],"query_node":{"aliases":[],"cte_map":{"map":[]},"cte_name":"r","key_targets":[],"left":{"aggregate_handling":"STANDARD_HANDLING","cte_map":{"map":[]},"from_table":{"alias":"","query_location":18446744073709551615,"query_location_length":0,"sample":null,"type":"EMPTY"},"group_expressions":[],"group_sets":[],"having":null,"modifiers":[],"qualify":null,"sample":null,"select_list":[{"alias":"n","class":"CONSTANT","literal":{"kind":"INTEGER","text":"1"},"query_location":28,"query_location_length":1,"type":"VALUE_CONSTANT"}],"type":"SELECT_NODE","where_clause":null},"modifiers":[],"right":{"aggregate_handling":"STANDARD_HANDLING","cte_map":{"map":[]},"from_table":{"alias":"","at_clause":null,"catalog_name":"","column_name_alias":[],"qualified_name":{"path":["r"]},"query_location":63,"query_location_length":1,"sample":null,"schema_name":"","table_name":"r","type":"BASE_TABLE"},"group_expressions":[],"group_sets":[],"having":null,"modifiers":[],"qualify":null,"sample":null,"select_list":[{"alias":"","arguments":[{"expression":{"alias":"","class":"COLUMN_REF","column_names":["n"],"query_location":52,"query_location_length":1,"type":"COLUMN_REF"},"name":""},{"expression":{"alias":"","class":"CONSTANT","literal":{"kind":"INTEGER","text":"1"},"query_location":56,"query_location_length":1,"type":"VALUE_CONSTANT"},"name":""}],"catalog":"","class":"FUNCTION","distinct":false,"export_state":false,"filter":null,"function_name":"+","is_operator":true,"order_bys":{"orders":[],"type":"ORDER_MODIFIER"},"qualified_name":{"path":["+"]},"query_location":54,"query_location_length":0,"schema":"","type":"FUNCTION"}],"type":"SELECT_NODE","where_clause":{"alias":"","class":"COMPARISON","left":{"alias":"","class":"COLUMN_REF","column_names":["n"],"query_location":71,"query_location_length":1,"type":"COLUMN_REF"},"query_location":71,"query_location_length":5,"right":{"alias":"","class":"CONSTANT","literal":{"kind":"INTEGER","text":"3"},"query_location":75,"query_location_length":1,"type":"VALUE_CONSTANT"},"type":"COMPARE_LESSTHAN"}},"type":"RECURSIVE_CTE_NODE","union_all":true}}}]},"from_table":{"alias":"","at_clause":null,"catalog_name":"","column_name_alias":[],"qualified_name":{"path":["r"]},"query_location":92,"query_location_length":1,"sample":null,"schema_name":"","table_name":"r","type":"BASE_TABLE"},"group_expressions":[],"group_sets":[],"having":null,"modifiers":[],"qualify":null,"sample":null,"select_list":[{"alias":"","class":"STAR","columns":false,"exclude_list":[],"expr":null,"qualified_exclude_list":[],"query_location":85,"query_location_length":1,"relation_name":"","rename_list":[],"replace_list":[],"type":"STAR"}],"type":"SELECT_NODE","where_clause":null}}]},
 "WITH a AS (SELECT * FROM a) SELECT * FROM a":{"error":false,"statements":[{"named_param_map":[],"node":{"aggregate_handling":"STANDARD_HANDLING","cte_map":{"map":[{"key":"a","value":{"aliases":[],"key_targets":[],"materialized":"CTE_MATERIALIZE_DEFAULT","payload_aggregates":[],"query_node":{"aggregate_handling":"STANDARD_HANDLING","cte_map":{"map":[]},"from_table":{"alias":"","at_clause":null,"catalog_name":"","column_name_alias":[],"qualified_name":{"path":["a"]},"query_location":25,"query_location_length":1,"sample":null,"schema_name":"","table_name":"a","type":"BASE_TABLE"},"group_expressions":[],"group_sets":[],"having":null,"modifiers":[],"qualify":null,"sample":null,"select_list":[{"alias":"","class":"STAR","columns":false,"exclude_list":[],"expr":null,"qualified_exclude_list":[],"query_location":18,"query_location_length":1,"relation_name":"","rename_list":[],"replace_list":[],"type":"STAR"}],"type":"SELECT_NODE","where_clause":null}}}]},"from_table":{"alias":"","at_clause":null,"catalog_name":"","column_name_alias":[],"qualified_name":{"path":["a"]},"query_location":42,"query_location_length":1,"sample":null,"schema_name":"","table_name":"a","type":"BASE_TABLE"},"group_expressions":[],"group_sets":[],"having":null,"modifiers":[],"qualify":null,"sample":null,"select_list":[{"alias":"","class":"STAR","columns":false,"exclude_list":[],"expr":null,"qualified_exclude_list":[],"query_location":35,"query_location_length":1,"relation_name":"","rename_list":[],"replace_list":[],"type":"STAR"}],"type":"SELECT_NODE","where_clause":null}}]},
@@ -1927,7 +2217,7 @@ mod tests {
             "SET VARIABLE m = (SELECT max(d) FROM events);\n\
              SET threads TO 4;\n\
              FORCE INSTALL spatial;\n\
-             DELETE FROM t USING u WHERE t.k = u.k;\n\
+             ALTER TABLE u ADD COLUMN c INT;\n\
              CREATE TABLE r AS PIVOT t ON c USING sum(v);",
         );
         let shapes: Vec<_> = s.iter().map(shape).collect();
@@ -1937,7 +2227,7 @@ mod tests {
                 expect(Form::SetVariable, &["events"], &[]),
                 expect(Form::NoData, &[], &[]),
                 expect(Form::NoData, &[], &[]),
-                expect(Form::Unread("DELETE".to_string()), &[], &[]),
+                expect(Form::Unread("ALTER".to_string()), &[], &[]),
                 expect(Form::Unread("CREATE".to_string()), &[], &["r"]),
             ],
             "SET VARIABLE reads what its value reads; a form the reader does not frame, or \
@@ -2055,6 +2345,105 @@ mod tests {
         }
     }
 
+    fn updates_are_framed_around_their_reads(ask: &mut dyn Ask) {
+        let s = read(
+            ask,
+            "UPDATE t SET x = s.x FROM s WHERE t.id = s.id;\n\
+             UPDATE t AS tgt SET x = (SELECT max(y) FROM u) FROM s WHERE tgt.id = s.id;\n\
+             UPDATE t SET x = 3;\n\
+             UPDATE t SET x = 1 WHERE id IN (SELECT id FROM gone) RETURNING *;",
+        );
+        let shapes: Vec<_> = s.iter().map(shape).collect();
+        assert_eq!(
+            shapes,
+            [
+                expect(Form::Update, &["s"], &["t"]),
+                expect(Form::Update, &["u", "s"], &["t"]),
+                expect(Form::Update, &[], &["t"]),
+                expect(Form::Update, &["gone"], &["t"]),
+            ],
+            "UPDATE produces its target and reads its SET, FROM and WHERE"
+        );
+    }
+
+    fn deletes_are_framed_around_their_reads(ask: &mut dyn Ask) {
+        let s = read(
+            ask,
+            "DELETE FROM t WHERE id IN (SELECT id FROM gone);\n\
+             DELETE FROM t USING u WHERE t.k = u.k;\n\
+             DELETE FROM t AS tgt USING (SELECT * FROM u) sub WHERE tgt.id = sub.id RETURNING *;\n\
+             DELETE FROM t;",
+        );
+        let shapes: Vec<_> = s.iter().map(shape).collect();
+        assert_eq!(
+            shapes,
+            [
+                expect(Form::Delete, &["gone"], &["t"]),
+                expect(Form::Delete, &["u"], &["t"]),
+                expect(Form::Delete, &["u"], &["t"]),
+                expect(Form::Delete, &[], &["t"]),
+            ],
+            "DELETE produces its target and reads its USING and WHERE"
+        );
+    }
+
+    fn merges_are_framed_around_their_reads(ask: &mut dyn Ask) {
+        let s = read(
+            ask,
+            "MERGE INTO t USING s ON t.id = s.id \
+             WHEN MATCHED THEN UPDATE SET x = s.x \
+             WHEN NOT MATCHED THEN INSERT VALUES (s.id, s.x);\n\
+             MERGE INTO t AS tgt USING (SELECT * FROM s) src ON tgt.id = src.id \
+             WHEN MATCHED AND EXISTS (SELECT 1 FROM f) THEN UPDATE SET x = (SELECT max(y) FROM u) \
+             WHEN NOT MATCHED THEN INSERT (id, x) VALUES (src.id, (SELECT max(y) FROM v));\n\
+             MERGE INTO t USING s JOIN u ON s.id = u.id ON t.id = s.id WHEN MATCHED THEN DELETE;\n\
+             MERGE INTO t USING s USING (id) WHEN MATCHED THEN DELETE;",
+        );
+        let shapes: Vec<_> = s.iter().map(shape).collect();
+        assert_eq!(
+            shapes,
+            [
+                expect(Form::Merge, &["s"], &["t"]),
+                expect(Form::Merge, &["f", "u", "v", "s"], &["t"]),
+                expect(Form::Merge, &["s", "u"], &["t"]),
+                expect(Form::Merge, &["s"], &["t"]),
+            ],
+            "MERGE produces its target and reads its USING, ON and WHEN clauses"
+        );
+    }
+
+    fn statements_introspect_splits_creates_and_changes_on(ask: &mut dyn Ask) {
+        let s = read(
+            ask,
+            "CREATE TABLE t AS SELECT * FROM a;\n\
+             CREATE OR REPLACE TABLE t AS SELECT 1;\n\
+             COPY (SELECT 1) TO 'out.parquet';\n\
+             INSERT INTO t SELECT * FROM a;\n\
+             INSERT OR REPLACE INTO t SELECT * FROM a;\n\
+             INSERT INTO t SELECT * FROM a ON CONFLICT DO UPDATE SET x = excluded.x;\n\
+             INSERT INTO t (id, x) VALUES (1, 2) ON CONFLICT (id) DO UPDATE SET x = excluded.x;\n\
+             CREATE VIEW v AS SELECT * FROM a;\n\
+             COPY t FROM 'in.csv';\n\
+             CREATE TABLE t AS SELECT 1 AS x; INSERT INTO t VALUES (2); UPDATE t SET x = 3;",
+        );
+        assert_eq!(s.len(), 12);
+        assert_eq!(shape(&s[0]), expect(Form::CreateTable, &["a"], &["t"]));
+        assert_eq!(shape(&s[1]), expect(Form::CreateTable, &[], &["t"]));
+        assert_eq!(
+            shape(&s[2]),
+            expect(Form::Copy, &[], &["file 'out.parquet'"])
+        );
+        assert_eq!(shape(&s[3]), expect(Form::Insert, &["a"], &["t"]));
+        assert_eq!(shape(&s[4]), expect(Form::Insert, &["a"], &["t"]));
+        assert_eq!(shape(&s[5]), expect(Form::Insert, &["a"], &["t"]));
+        assert_eq!(shape(&s[6]), expect(Form::Insert, &[], &["t"]));
+        assert_eq!(shape(&s[7]), expect(Form::CreateView, &["a"], &["v"]));
+        assert_eq!(shape(&s[8]), expect(Form::Copy, &["file 'in.csv'"], &["t"]));
+        assert_eq!(shape(&s[9]), expect(Form::CreateTable, &[], &["t"]));
+        assert_eq!(shape(&s[10]), expect(Form::Insert, &[], &["t"]));
+        assert_eq!(shape(&s[11]), expect(Form::Update, &[], &["t"]));
+    }
+
     /// Each check runs twice: from the recorded answers in every `cargo test`, and
     /// against the DuckDB `ARC_DUCKDB_RECORD_BIN` names when it is set.
     macro_rules! checks {
@@ -2111,6 +2500,10 @@ mod tests {
         copy_to_options_are_read,
         lists_and_quoted_expressions_are_told_apart,
         the_steps_introspect_reads_are_read,
+        updates_are_framed_around_their_reads,
+        deletes_are_framed_around_their_reads,
+        merges_are_framed_around_their_reads,
+        statements_introspect_splits_creates_and_changes_on,
     );
 
     #[test]
@@ -2444,6 +2837,89 @@ mod tests {
                 matches!(&refusal, Refusal::Unreadable(r) if r.contains(reason)),
                 "expected a refusal holding {reason:?}, got {refusal:?}"
             );
+        }
+    }
+
+    /// Unclosed or single-character quote tokens in malformed SQL do not panic.
+    #[test]
+    fn dangling_quotes_do_not_panic() {
+        for raw in ["\"", "\"unclosed", "'", "'unclosed"] {
+            let tok = [token(0, raw)];
+            let mut words = Words {
+                tokens: &tok,
+                text: raw,
+                at: 0,
+            };
+            assert_eq!(words.ident(), None, "ident({raw:?})");
+            words.at = 0;
+            assert_eq!(words.string(), None, "string({raw:?})");
+            assert_eq!(
+                words.value(&tok),
+                ArgValue::Expression {
+                    text: raw.to_string(),
+                    quotes: true,
+                }
+            );
+        }
+
+        let mut ok_ident_tok = [token(0, "\"a\"\"b\"")];
+        let mut w_ident = Words {
+            tokens: &ok_ident_tok,
+            text: "\"a\"\"b\"",
+            at: 0,
+        };
+        assert_eq!(w_ident.ident().as_deref(), Some("a\"b"));
+        assert_eq!(
+            w_ident.value(&ok_ident_tok),
+            ArgValue::QuotedIdentifier("a\"b".to_string())
+        );
+
+        ok_ident_tok = [token(0, "'a''b'")];
+        let mut w_str = Words {
+            tokens: &ok_ident_tok,
+            text: "'a''b'",
+            at: 0,
+        };
+        assert_eq!(w_str.string().as_deref(), Some("a'b"));
+        assert_eq!(
+            w_str.value(&ok_ident_tok),
+            ArgValue::String("a'b".to_string())
+        );
+
+        // Exercise framing paths directly on malformed SQL with a dangling quote token.
+        let parser_err = serde_json::json!({
+            "error": true,
+            "error_type": "parser",
+            "error_message": "unterminated quoted identifier"
+        });
+        let cases = [
+            ("UPDATE \"", vec![token(0, "UPDATE"), token(7, "\"")]),
+            (
+                "DELETE FROM \"",
+                vec![token(0, "DELETE"), token(7, "FROM"), token(12, "\"")],
+            ),
+            (
+                "COPY (SELECT 1) TO '",
+                vec![
+                    token(0, "COPY"),
+                    token(5, "("),
+                    token(6, "SELECT"),
+                    token(13, "1"),
+                    token(14, ")"),
+                    token(16, "TO"),
+                    token(19, "'"),
+                ],
+            ),
+        ];
+        for (sql, tokens) in cases {
+            let mut ask = Scripted {
+                tokens: Ok(tokens),
+                trees: Ok(vec![parser_err.clone()]),
+                sentinel: None,
+            };
+            let reading = read_step_with(&mut ask, sql).expect("malformed quote does not fail");
+            assert_eq!(reading.statements.len(), 1);
+            assert!(matches!(reading.statements[0].form, Form::NotParsed(_)));
         }
     }
 

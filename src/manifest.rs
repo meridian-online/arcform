@@ -243,6 +243,15 @@ fn default_engine() -> String {
     "duckdb".to_string()
 }
 
+/// Deserialises a sequence field that may be written as YAML null (for example `depends_on:`
+/// with no value) as an empty list.
+fn null_as_empty<'de, D>(d: D) -> std::result::Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<Vec<String>>::deserialize(d)?.unwrap_or_default())
+}
+
 /// A single step in the pipeline.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Step {
@@ -278,12 +287,12 @@ pub struct Step {
 
     /// Assets this step produces (primarily for command steps).
     /// SQL steps auto-discover their outputs via sqlparser-rs.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_empty")]
     pub produces: Vec<String>,
 
     /// Assets this step depends on (primarily for command steps).
     /// SQL steps auto-discover their inputs via sqlparser-rs.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_empty")]
     pub depends_on: Vec<String>,
 
     /// Typed preconditions for freshness checks.
@@ -357,7 +366,7 @@ pub struct AssetOverride {
     pub produced_by: String,
 
     /// Asset names this asset depends on.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_empty")]
     pub depends_on: Vec<String>,
 }
 
@@ -1532,5 +1541,20 @@ assets:
         assert!(load_err(measure).contains("hooks cannot be a check or measure"));
         let risk = "name: p\nhooks:\n  on_exit:\n    name: h\n    sql: a.sql\n    risk: x\n";
         assert!(load_err(risk).contains("hooks.on_exit: hooks cannot have risk or severity"));
+    }
+
+    #[test]
+    fn null_declarations_load_as_empty() {
+        let yaml = "\
+name: p
+steps:
+  - name: s
+    command: echo hi
+    depends_on:
+    produces: null
+";
+        let m = Manifest::from_yaml_str(yaml).unwrap();
+        assert!(m.steps[0].depends_on.is_empty());
+        assert!(m.steps[0].produces.is_empty());
     }
 }

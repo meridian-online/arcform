@@ -1,0 +1,5 @@
+name: unknown-operator
+engine: duckdb
+steps:
+  - name: step_1
+    op: no_such_op@1

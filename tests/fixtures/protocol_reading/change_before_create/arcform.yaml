@@ -1,0 +1,5 @@
+name: change-before-create
+engine: duckdb
+steps:
+  - name: step_1
+    sql: models/upsert.sql

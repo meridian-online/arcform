@@ -71,8 +71,9 @@ const INSTRUCTIONS: &str = "Use arc when you analyse data over DuckDB and the wo
     operation_describe and operator_describe say what arc's operations and operators take, \
     operation_search finds an operation from a word for it, such as another tool's name, \
     sql_recognise says what arc reads a SQL statement as, operation_read says what a recorded \
-    step's operation and arguments were, and step_describe shows what an operator step is given \
-    beside its operator's description and data bounds. Record: protocol_create makes a \
+    step's operation and arguments were, step_describe shows what an operator step is given \
+    beside its operator's description and data bounds, and protocol_read reads a Protocol's \
+    steps, statements and asset graph without running anything. Record: protocol_create makes a \
     Protocol, then sql_record, operation_record and operator_record add a step each, an \
     operator's `with:` checked against its schema; protocol_edit changes one thing in the spec, \
     and protocol_write_file writes a table schema, a panel or the README. Run: protocol_run \
@@ -432,6 +433,7 @@ mod tests {
             "operation_describe",
             "operation_search",
             "operation_read",
+            "protocol_read",
             "sql_recognise",
             "panel_check",
             "table_describe",
@@ -463,6 +465,18 @@ mod tests {
             true
         );
         assert_eq!(tool(&list, "infer")["annotations"]["openWorldHint"], false);
+        assert_eq!(
+            tool(&list, "protocol_read")["annotations"]["openWorldHint"],
+            false
+        );
+        assert_eq!(
+            tool(&list, "protocol_read")["annotations"]["destructiveHint"],
+            false
+        );
+        assert_eq!(
+            tool(&list, "protocol_read")["inputSchema"]["properties"]["dir"]["type"],
+            "string"
+        );
         for name in ["operation_record", "sql_record", "operator_record"] {
             assert_eq!(
                 tool(&list, name)["annotations"]["destructiveHint"],
@@ -564,6 +578,7 @@ mod tests {
             "history_restore",
             "sql_record",
             "protocol_create",
+            "protocol_read",
             "protocol_write_file",
             "report_write",
             "table_describe",
@@ -577,7 +592,7 @@ mod tests {
                 "missing tool `{expected}` in {names:?}"
             );
         }
-        assert_eq!(names.len(), 26, "unexpected tool set: {names:?}");
+        assert_eq!(names.len(), 27, "unexpected tool set: {names:?}");
         // Every tool advertises an object input schema.
         for tool in listed["tools"].as_array().unwrap() {
             assert!(tool["description"].is_string());
@@ -660,6 +675,7 @@ mod tests {
             "history_restore",
             "sql_recognise",
             "operation_read",
+            "protocol_read",
             "sql_record",
         ] {
             assert!(instructions.contains(tool), "instructions omit `{tool}`");
@@ -692,5 +708,63 @@ mod tests {
         let response = handle_line("not json").unwrap();
         assert_eq!(response["id"], Value::Null);
         assert_eq!(response["error"]["code"], INVALID_REQUEST);
+    }
+
+    #[test]
+    fn protocol_read_tool_matches_the_library() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/protocol_reading/several_statements");
+        let expected = serde_json::to_value(
+            crate::protocol_reading::read_protocol(
+                &dir,
+                &crate::protocol_reading::ReadOptions::default(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+
+        let result = tools_call(&json!({
+            "name": "protocol_read",
+            "arguments": { "dir": dir.to_str().unwrap() },
+        }))
+        .expect("protocol_read is registered");
+        assert_eq!(result["isError"], false, "{result}");
+        assert_eq!(result["structuredContent"], expected);
+        let from_text: Value = serde_json::from_str(result["content"][0]["text"].as_str().unwrap())
+            .expect("content text is JSON");
+        assert_eq!(from_text, expected);
+    }
+
+    #[test]
+    fn protocol_read_tool_refuses_in_arcs_words_and_non_string_dir() {
+        let err = tools_call(&json!({
+            "name": "protocol_read",
+            "arguments": { "dir": 7 },
+        }))
+        .expect("non-string dir is an isError result, not a protocol error");
+        assert_eq!(err["isError"], true, "{err}");
+        assert!(
+            err["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("`dir` must be a string, not 7"),
+            "{err}"
+        );
+
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/protocol_reading/refused_order");
+        let expected = crate::protocol_reading::read_protocol(
+            &dir,
+            &crate::protocol_reading::ReadOptions::default(),
+        )
+        .unwrap_err()
+        .to_string();
+        let refused = tools_call(&json!({
+            "name": "protocol_read",
+            "arguments": { "dir": dir.to_str().unwrap() },
+        }))
+        .expect("refused protocol is an isError result");
+        assert_eq!(refused["isError"], true, "{refused}");
+        assert_eq!(refused["content"][0]["text"].as_str().unwrap(), expected);
     }
 }

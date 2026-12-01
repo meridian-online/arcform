@@ -129,6 +129,15 @@
 //! - [`report_run`] — the run `report.md` names
 //! - [`read_log`] — the lines of the log, in file order
 //!
+//! Reading a Protocol without running it (the `protocol_reading` module's docs
+//! carry the detail; reads the folder and writes nothing):
+//!
+//! - [`read_protocol`], [`ReadOptions`]: read a Protocol's steps, statements,
+//!   declarations, and assets without running anything
+//! - [`ProtocolReading`], [`StepReading`], [`StepKind`], [`OperatorRef`],
+//!   [`StatementReading`], [`Declared`], [`AssetReading`]: the read step and
+//!   asset shapes
+//!
 //! Exported error types:
 //!
 //! - [`Error`] — `#[non_exhaustive]`; new variants are not a breaking change
@@ -138,14 +147,16 @@
 //!
 //! # What is deliberately not here
 //!
-//! Execution. There is no way through this surface to run a pipeline, open a DuckDB
-//! connection, introspect SQL, evaluate a precondition, build an asset graph, reach
-//! the operator catalog, or touch the registry. [`operation_model`] writes an
-//! operation's SQL and runs none of it: the in-memory DuckDB it parses arguments on
-//! is the record path's, not a connection a caller reaches. Of the database and the run contract
-//! it gives the database's path and the tables a run made with their hashes, and
-//! reads neither further. Those are the engine's business and they move; the spec
-//! does not.
+//! Execution. There is no way through this surface to run a pipeline, open a Protocol's
+//! DuckDB database, evaluate a precondition, or touch the registry. [`read_protocol`]
+//! reads a Protocol's SQL (asking the DuckDB CLI to parse it when reachable, and falling
+//! back to sqlparser-rs) and builds its asset graph as `arc` does, without running any
+//! step, opening any database, or writing to the Protocol's folder. [`operation_model`]
+//! writes an operation's SQL and runs none of it: the in-memory DuckDB it parses arguments
+//! on is the record path's, not a connection a caller reaches. Of the database and the run
+//! contract, [`protocol_db_path`] and [`run_tables`] give the database's path and the tables
+//! a run made with their hashes, and read neither further. Those internals are the engine's
+//! business and they move; the spec does not.
 //!
 //! The crate root carries one further item, `cli_main`, the `arc` binary's entry
 //! point. It is `#[doc(hidden)]` and gated behind the default `cli` feature, and it
@@ -233,6 +244,24 @@
 //! # Ok(())
 //! # }
 //! ```
+//!
+//! Reading a Protocol's steps, statements, and assets without running it:
+//!
+//! ```no_run
+//! use arcform::spec::{ReadOptions, Result, read_protocol};
+//!
+//! # fn main() -> Result<()> {
+//! let dir = std::path::Path::new("examples/almanac");
+//! let reading = read_protocol(dir, &ReadOptions { duckdb: None })?;
+//! println!(
+//!     "{}: {} steps, {} assets",
+//!     reading.name,
+//!     reading.steps.len(),
+//!     reading.assets.len()
+//! );
+//! # Ok(())
+//! # }
+//! ```
 
 pub use crate::edit::{
     PathPart, SpecEdit, ValidatedSpec, apply_edits, apply_yaml_edits, create_spec, edit_spec,
@@ -250,6 +279,10 @@ pub use crate::manifest::{
 pub use crate::panel_check::{CheckedPanels, PanelFinding, check_panel, check_panels};
 pub use crate::precondition::{FreshConfig, ModifiedAfterConfig, Precondition, ToolConfig};
 pub use crate::protocol_read::{RunTables, protocol_db_path, read_log, report_run, run_tables};
+pub use crate::protocol_reading::{
+    AssetReading, Declared, OperatorRef, ProtocolReading, ReadOptions, StatementReading, StepKind,
+    StepReading, read_protocol,
+};
 pub use crate::record::{
     GENERATED_MARKER, OperationModel, OperationRequest, RecordedStep, amend_step_sql,
     operation_model, record_step, sql_is_generated,

@@ -1,0 +1,15 @@
+name: declarations
+engine: duckdb
+steps:
+  - name: empty_deps
+    command: echo empty
+    depends_on: []
+  - name: absent_deps
+    command: echo absent
+  - name: null_deps
+    command: echo null
+    depends_on:
+  - name: writes_csv
+    command: echo write > out.csv
+    produces:
+      - out.csv
