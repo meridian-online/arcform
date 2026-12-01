@@ -49,6 +49,8 @@
 //! - `protocol_create` makes a new Protocol in a directory, through the same
 //!   creation `arc create-protocol` takes, so the same request writes the same files
 //!   from either.
+//! - `protocol_read` reads a Protocol without running it, through `read_protocol`,
+//!   returning the same JSON `arc protocol read --json` prints.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -934,6 +936,36 @@ fn protocol_create_schema() -> Value {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
+// protocol_read
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// Read a Protocol without running it, as `arc protocol read --json` prints it:
+/// each step's kind, operator, statements, reads, creates, changes and declared
+/// dependencies, and the pipeline's assets and warnings. Runs no step, opens no
+/// database and writes nothing.
+fn protocol_read(args: &Value) -> ToolResult {
+    let dir = dir_arg(args)?;
+    let reading = crate::protocol_reading::read_protocol(
+        &dir,
+        &crate::protocol_reading::ReadOptions::default(),
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(ToolOutput::json(json!(reading)))
+}
+
+fn protocol_read_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "dir": {
+                "type": "string",
+                "description": "Protocol directory (where arcform.yaml lives). Defaults to the server's working directory."
+            }
+        }
+    })
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
 // protocol_write_file
 // ─────────────────────────────────────────────────────────────────────────────
 
@@ -1278,6 +1310,13 @@ pub(super) fn tools() -> Vec<ToolDef> {
             input_schema: protocol_create_schema,
             handler: protocol_create,
             annotations: Annotations::WRITES,
+        },
+        ToolDef {
+            name: "protocol_read",
+            description: "Read a Protocol without running it, as `arc protocol read --json` does: each step's kind, resolved operator, per-statement SQL lineage, reads, creates, changes and declared dependencies, plus the pipeline's assets and any graph warnings. Refuses the same defects `arc run` refuses before running; runs no step, opens no database and writes nothing.",
+            input_schema: protocol_read_schema,
+            handler: protocol_read,
+            annotations: Annotations::READ_ONLY,
         },
         ToolDef {
             name: "protocol_write_file",

@@ -580,3 +580,94 @@ fn explicit_duckdb_option_uses_given_binary_without_env() {
     assert_eq!(reading.steps[0].statements[0].read_by, "duckdb");
     assert_eq!(reading.steps[0].statements[1].read_by, "duckdb");
 }
+
+#[test]
+fn the_command_line_prints_the_reading() {
+    let dir = fixture("create_then_upsert");
+    let expected = serde_json::to_value(read_protocol(&dir, &default_options()).unwrap()).unwrap();
+
+    let out = Command::new(env!("CARGO_BIN_EXE_arc"))
+        .args(["protocol", "read", "--dir"])
+        .arg(&dir)
+        .arg("--json")
+        .output()
+        .expect("spawn arc protocol read --json");
+    assert!(
+        out.status.success(),
+        "expected arc protocol read to succeed, got {:?}\nstdout:\n{}\nstderr:\n{}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("arc protocol read --json prints JSON");
+    assert_eq!(parsed, expected);
+
+    // `--dir` defaults to the current directory.
+    let from_cwd = Command::new(env!("CARGO_BIN_EXE_arc"))
+        .current_dir(&dir)
+        .args(["protocol", "read", "--json"])
+        .output()
+        .expect("spawn arc protocol read --json from cwd");
+    assert!(
+        from_cwd.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&from_cwd.stderr)
+    );
+    let parsed_cwd: serde_json::Value = serde_json::from_slice(&from_cwd.stdout).unwrap();
+    assert_eq!(parsed_cwd, expected);
+
+    // Without `--json`, a human-readable summary is printed.
+    let plain = Command::new(env!("CARGO_BIN_EXE_arc"))
+        .args(["protocol", "read", "--dir"])
+        .arg(&dir)
+        .output()
+        .expect("spawn arc protocol read");
+    assert!(
+        plain.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&plain.stderr)
+    );
+    let summary = String::from_utf8(plain.stdout).unwrap();
+    assert!(summary.contains("create-then-upsert"), "{summary}");
+    assert!(summary.contains("step_1"), "{summary}");
+    assert!(summary.contains("orders"), "{summary}");
+}
+
+#[test]
+fn the_command_line_refuses_in_arcs_words() {
+    let root = tempfile::tempdir().unwrap();
+    let project = root.path().join("project");
+    copy_dir(&fixture("refused_order"), &project);
+    let before = walk_files(&project);
+
+    let expected = read_protocol(&project, &default_options())
+        .unwrap_err()
+        .to_string();
+
+    let out = Command::new(env!("CARGO_BIN_EXE_arc"))
+        .args(["protocol", "read", "--dir"])
+        .arg(&project)
+        .arg("--json")
+        .output()
+        .expect("spawn arc protocol read on refused_order");
+    assert!(
+        !out.status.success(),
+        "expected arc protocol read to refuse, got exit {:?}\nstdout:\n{}\nstderr:\n{}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(
+        out.stdout.is_empty(),
+        "expected empty stdout on refusal, got: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let message = stderr
+        .trim()
+        .strip_prefix("error: ")
+        .unwrap_or_else(|| panic!("expected `error: ` prefix on stderr, got: {stderr:?}"));
+    assert_eq!(message, expected);
+    assert_eq!(walk_files(&project), before, "refusal touched files");
+}

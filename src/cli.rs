@@ -218,6 +218,7 @@ pub enum Commands {
     /// operator's schema), `sql_recognise` (what arc reads a SQL statement as),
     /// `sql_record` (record a SQL statement as a step of a Protocol),
     /// `protocol_create` (make a new Protocol, as `arc create-protocol` does),
+    /// `protocol_read` (read a Protocol without running it),
     /// `protocol_edit` (one edit to a Protocol's spec, as `arc edit-protocol` does),
     /// `history_list` and `history_restore` (list and roll back the recorded states
     /// of a spec or of a file beside it), `protocol_write_file` (write a Protocol's
@@ -231,7 +232,8 @@ pub enum Commands {
     #[cfg(feature = "mcp")]
     Mcp,
 
-    /// Write a file of a protocol: its table schemas, panels and README.
+    /// Read a protocol without running it, or write one of its files: table
+    /// schemas, panels and README.
     Protocol {
         #[command(subcommand)]
         cmd: ProtocolCmd,
@@ -289,6 +291,19 @@ pub enum SkillsCmd {
 /// The `arc protocol` verbs.
 #[derive(Subcommand)]
 pub enum ProtocolCmd {
+    /// Read a protocol without running it: each step's kind, resolved operator,
+    /// SQL statements, reads, creates and changes, its declared dependencies, and
+    /// the assets in the graph. Runs no step, opens no database and writes
+    /// nothing.
+    Read {
+        /// Protocol directory (where arcform.yaml lives).
+        #[arg(long, default_value = ".")]
+        dir: PathBuf,
+
+        /// Print the reading as JSON instead of a summary.
+        #[arg(long)]
+        json: bool,
+    },
     /// Write a file of the protocol from standard input: `schemas/<name>.json`
     /// (JSON), `panels/<name>.yaml` (YAML with a `plot` key) or `README.md`.
     /// The file is written whole, replacing one already there, and recorded in
@@ -1645,14 +1660,15 @@ fn dispatch_panel(cmd: PanelCmd, out: &mut impl Write) -> Result<()> {
     }
 }
 
-/// Execute an `arc protocol` verb: the file's content is read from `input`
-/// whole, and a refusal is the error with nothing written.
+/// Execute an `arc protocol` verb: `read` inspects the protocol without running
+/// anything, and `write-file` reads the file's content from `input` whole.
 fn dispatch_protocol(
     cmd: ProtocolCmd,
     input: &mut impl std::io::Read,
     out: &mut impl Write,
 ) -> Result<()> {
     match cmd {
+        ProtocolCmd::Read { dir, json } => protocol_read(&dir, json, out),
         ProtocolCmd::WriteFile { path, dir } => {
             let mut content = String::new();
             input.read_to_string(&mut content)?;
@@ -1675,6 +1691,90 @@ fn dispatch_protocol(
             Ok(())
         }
     }
+}
+
+/// Execute `arc protocol read`: read the protocol in `dir` without running it
+/// and write either JSON (`--json`) or a plain-text summary to `out`.
+fn protocol_read(dir: &Path, json: bool, out: &mut impl Write) -> Result<()> {
+    let reading = crate::protocol_reading::read_protocol(
+        dir,
+        &crate::protocol_reading::ReadOptions::default(),
+    )?;
+    if json {
+        writeln!(out, "{:#}", serde_json::json!(reading))?;
+    } else {
+        write!(out, "{}", format_protocol_reading_summary(&reading))?;
+    }
+    Ok(())
+}
+
+fn format_protocol_reading_summary(reading: &crate::protocol_reading::ProtocolReading) -> String {
+    use std::fmt::Write as _;
+
+    use crate::protocol_reading::StepKind;
+
+    let mut out = String::new();
+    let _ = writeln!(out, "protocol: {}", reading.name);
+    let _ = writeln!(out, "steps ({}):", reading.steps.len());
+    for step in &reading.steps {
+        let kind = match step.kind {
+            StepKind::Sql => "sql",
+            StepKind::Op => "op",
+            StepKind::Command => "command",
+            StepKind::Check => "check",
+            StepKind::Measure => "measure",
+            StepKind::Hook => "hook",
+        };
+        let mut details = Vec::new();
+        if let Some(op) = &step.operator {
+            details.push(format!("{}@{}", op.name, op.version));
+        }
+        if !step.statements.is_empty() {
+            let suffix = if step.statements.len() == 1 { "" } else { "s" };
+            details.push(format!("{} statement{suffix}", step.statements.len()));
+        }
+        if !step.reads.is_empty() {
+            details.push(format!("reads {}", step.reads.join(", ")));
+        }
+        if !step.creates.is_empty() {
+            details.push(format!("creates {}", step.creates.join(", ")));
+        }
+        if !step.changes.is_empty() {
+            details.push(format!("changes {}", step.changes.join(", ")));
+        }
+        if details.is_empty() {
+            let _ = writeln!(out, "  {} [{}]", step.name, kind);
+        } else {
+            let _ = writeln!(out, "  {} [{}]: {}", step.name, kind, details.join("; "));
+        }
+    }
+    if !reading.assets.is_empty() {
+        let _ = writeln!(out, "assets ({}):", reading.assets.len());
+        for asset in &reading.assets {
+            let mut parts = Vec::new();
+            if !asset.created_by.is_empty() {
+                parts.push(format!("created by {}", asset.created_by.join(", ")));
+            }
+            if !asset.changed_by.is_empty() {
+                parts.push(format!("changed by {}", asset.changed_by.join(", ")));
+            }
+            if parts.is_empty() {
+                let _ = writeln!(out, "  {} ({})", asset.name, asset.kind);
+            } else {
+                let _ = writeln!(
+                    out,
+                    "  {} ({}): {}",
+                    asset.name,
+                    asset.kind,
+                    parts.join("; ")
+                );
+            }
+        }
+    }
+    for warning in &reading.warnings {
+        let _ = writeln!(out, "warning: {warning}");
+    }
+    out
 }
 
 /// Execute an `arc report` verb: the prose is read from `input` whole, and a
@@ -3158,6 +3258,173 @@ mod tests {
             err.to_string()
                 .contains("`--arg where` is given more than once"),
             "{err}"
+        );
+    }
+
+    #[test]
+    fn protocol_read_reports_a_failed_write_in_both_forms() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("arcform.yaml"),
+            "name: p\nengine: duckdb\nsteps: []\n",
+        )
+        .unwrap();
+        for json in [false, true] {
+            let err = protocol_read(dir.path(), json, &mut FailingWriter).unwrap_err();
+            assert!(
+                err.to_string().contains("stdout is closed"),
+                "json={json}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn write_protocol_reading_summary_renders_all_step_kinds_assets_and_warnings() {
+        use crate::protocol_reading::{
+            AssetReading, Declared, OperatorRef, ProtocolReading, StatementReading, StepKind,
+            StepReading,
+        };
+
+        let empty = ProtocolReading {
+            name: "empty".to_string(),
+            steps: Vec::new(),
+            assets: Vec::new(),
+            warnings: Vec::new(),
+        };
+        assert_eq!(
+            format_protocol_reading_summary(&empty),
+            "protocol: empty\nsteps (0):\n"
+        );
+
+        let stmt = |index: usize| StatementReading {
+            index,
+            line: index,
+            byte_range: None,
+            reads: Vec::new(),
+            creates: Vec::new(),
+            changes: Vec::new(),
+            internal: Vec::new(),
+            read_by: "sqlparser".to_string(),
+            unread: None,
+        };
+        let full = ProtocolReading {
+            name: "shop".to_string(),
+            steps: vec![
+                StepReading {
+                    name: "init".to_string(),
+                    kind: StepKind::Hook,
+                    operator: None,
+                    statements: Vec::new(),
+                    reads: Vec::new(),
+                    creates: Vec::new(),
+                    changes: Vec::new(),
+                    depends_on: Declared::Absent,
+                    produces: Declared::Absent,
+                },
+                StepReading {
+                    name: "load".to_string(),
+                    kind: StepKind::Sql,
+                    operator: None,
+                    statements: vec![stmt(1), stmt(2)],
+                    reads: vec!["raw_orders".to_string()],
+                    creates: vec!["orders".to_string()],
+                    changes: Vec::new(),
+                    depends_on: Declared::Absent,
+                    produces: Declared::Absent,
+                },
+                StepReading {
+                    name: "patch".to_string(),
+                    kind: StepKind::Sql,
+                    operator: None,
+                    statements: vec![stmt(1)],
+                    reads: Vec::new(),
+                    creates: Vec::new(),
+                    changes: vec!["orders".to_string()],
+                    depends_on: Declared::Absent,
+                    produces: Declared::Absent,
+                },
+                StepReading {
+                    name: "export".to_string(),
+                    kind: StepKind::Op,
+                    operator: Some(OperatorRef {
+                        name: "parquet_export".to_string(),
+                        version: "1.0.0".to_string(),
+                        known: true,
+                    }),
+                    statements: Vec::new(),
+                    reads: vec!["orders".to_string()],
+                    creates: vec!["orders.parquet".to_string()],
+                    changes: Vec::new(),
+                    depends_on: Declared::Absent,
+                    produces: Declared::Absent,
+                },
+                StepReading {
+                    name: "note".to_string(),
+                    kind: StepKind::Command,
+                    operator: None,
+                    statements: Vec::new(),
+                    reads: Vec::new(),
+                    creates: Vec::new(),
+                    changes: Vec::new(),
+                    depends_on: Declared::Empty,
+                    produces: Declared::Absent,
+                },
+                StepReading {
+                    name: "verify".to_string(),
+                    kind: StepKind::Check,
+                    operator: None,
+                    statements: vec![stmt(1)],
+                    reads: vec!["orders".to_string()],
+                    creates: Vec::new(),
+                    changes: Vec::new(),
+                    depends_on: Declared::Absent,
+                    produces: Declared::Absent,
+                },
+                StepReading {
+                    name: "count".to_string(),
+                    kind: StepKind::Measure,
+                    operator: None,
+                    statements: vec![stmt(1)],
+                    reads: vec!["orders".to_string()],
+                    creates: Vec::new(),
+                    changes: Vec::new(),
+                    depends_on: Declared::Absent,
+                    produces: Declared::Absent,
+                },
+            ],
+            assets: vec![
+                AssetReading {
+                    name: "orders".to_string(),
+                    kind: "table".to_string(),
+                    created_by: vec!["load".to_string()],
+                    changed_by: vec!["patch".to_string()],
+                },
+                AssetReading {
+                    name: "raw_orders".to_string(),
+                    kind: "source".to_string(),
+                    created_by: Vec::new(),
+                    changed_by: Vec::new(),
+                },
+            ],
+            warnings: vec!["step 'load': unread statement".to_string()],
+        };
+        assert_eq!(
+            format_protocol_reading_summary(&full),
+            "\
+protocol: shop
+steps (7):
+  init [hook]
+  load [sql]: 2 statements; reads raw_orders; creates orders
+  patch [sql]: 1 statement; changes orders
+  export [op]: parquet_export@1.0.0; reads orders; creates orders.parquet
+  note [command]
+  verify [check]: 1 statement; reads orders
+  count [measure]: 1 statement; reads orders
+assets (2):
+  orders (table): created by load; changed by patch
+  raw_orders (source)
+warning: step 'load': unread statement
+"
         );
     }
 }
