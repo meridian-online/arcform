@@ -26,6 +26,7 @@ Before recording anything, know what the Protocol already makes and what arc can
 | Find an operation by another tool's word for it, such as `keep only` | `arc operation search --json "<words>"` | `operation_search` with `text` |
 | List the operators | None: the CLI has no listing; `arc operation describe <operator>` describes one | `operator_describe` with no arguments |
 | One operator's `with:` | `arc operation describe <operator>` | `operator_describe` with `operator` |
+| One operator step's values as set, in force and bounded by its input | `arc step describe <step> --dir <dir>` | `step_describe` with `step`, `dir` |
 | Each input table: rows, types, nulls | `arc table describe <table> --dir <dir>` | `table_describe` with `table`, `dir` |
 
 ## 2. Layer the steps
