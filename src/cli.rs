@@ -208,6 +208,8 @@ pub enum Commands {
     /// integration. Federates the `finetype` CLI as tools (infer / profile / taxonomy
     /// / validate / generate) and adds `protocol_run` (run a Protocol, return its
     /// Protocol+Run contract), `operator_describe` (an operator's `with:` schema),
+    /// `step_describe` (what an operator step is given beside its operator's
+    /// description and data bounds),
     /// `operation_describe` (the SQL operations arc holds, and what one takes),
     /// `operation_search` (the operations a word finds, and how each matched),
     /// `operation_record` (record an operation as a step of a Protocol),

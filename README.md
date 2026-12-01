@@ -150,6 +150,7 @@ Through these tools an agent can start a Protocol, look at its tables, query the
 | `operation_search` | Find the operations a word names, such as `keep only` or another tool's `fill_null`, best first, with how each matched. |
 | `operation_record` | Record an operation, such as `filter-rows`, as a new step. Runs nothing. |
 | `operator_describe` | List the operator catalogue, or give an operator's `with:` JSON Schema. |
+| `step_describe` | Describe one operator step: the operator's description, each role's path or columns, each value as set and in force, and any bound worked out on the input it reads. Runs nothing. |
 | `operator_record` | Record an operator as a new step, its `with:` checked against the operator's schema. Runs nothing. |
 | `protocol_edit` | Make one edit to a Protocol's `arcform.yaml`, as `arc edit-protocol` does. The previous text stays in history. |
 | `history_list` | List the recorded versions of `arcform.yaml`, or of one file beside it. |

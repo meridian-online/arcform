@@ -11,6 +11,9 @@
 //!   standard output carries JSON-RPC alone.
 //! - `operator_describe` emits an operator's `with:` JSON Schema (or lists the
 //!   catalog) so an agent or authoring UI can build and check a `with:` block.
+//! - `step_describe` answers what an operator step of a Protocol is given beside
+//!   what its operator takes: the same JSON `arc step describe` prints, read
+//!   through `step_describe::step_describe`.
 //! - `operation_describe` lists the SQL operations arc holds, or describes an
 //!   operation or an operator by its name: the same JSON `arc operation list --json`
 //!   and `arc operation describe` print, both read through the one lookup in
@@ -325,6 +328,44 @@ fn operator_describe_schema() -> Value {
                 "description": "Operator name (e.g. parquet_export). Omit to list every operator in the catalog."
             }
         }
+    })
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// step_describe
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// Describe one operator step of a Protocol: the operator's description, what
+/// the step's `with:` names for each role, and for each value the operator takes,
+/// the value set, the value in force when it runs and any bound worked out on
+/// the data the step reads.
+///
+/// The answer is `arc step describe`'s own, read through the same function;
+/// nothing here works out a default or a bound of its own. `dir` defaults to
+/// `.`, the server's working directory, as `--dir` does. Runs nothing and
+/// writes nothing.
+fn step_describe(args: &Value) -> ToolResult {
+    let dir = dir_arg(args)?;
+    let step = required_string(args, "step")?;
+    crate::step_describe::step_describe(&dir, step)
+        .map(ToolOutput::json)
+        .map_err(|e| e.to_string())
+}
+
+fn step_describe_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "step": {
+                "type": "string",
+                "description": "The step's name, as arcform.yaml gives it."
+            },
+            "dir": {
+                "type": "string",
+                "description": "Protocol directory (where arcform.yaml lives). Defaults to the server's working directory."
+            }
+        },
+        "required": ["step"]
     })
 }
 
@@ -1155,6 +1196,13 @@ pub(super) fn tools() -> Vec<ToolDef> {
             annotations: Annotations::READ_ONLY,
         },
         ToolDef {
+            name: "step_describe",
+            description: "Describe one operator step of a Protocol, as `arc step describe` does: the operator's description, the path or columns the step names for each role, and for each value the operator takes, the value the step sets, the value in force when it runs and any bound worked out on the data the step reads (with the step that writes the input and whether a run would run it now, and the run's refusal sentence when a set value is past its bound). Runs nothing, evaluates no precondition and writes nothing.",
+            input_schema: step_describe_schema,
+            handler: step_describe,
+            annotations: Annotations::READ_ONLY,
+        },
+        ToolDef {
             name: "operation_describe",
             description: "List the SQL operations arc holds when called with no operation — or describe one operation or operator (what it does, what its step reads and writes by role, and the JSON Schema of what it takes) by its name.",
             input_schema: operation_describe_schema,
@@ -1322,6 +1370,24 @@ mod tests {
     fn operator_describe_unknown_operator_errors() {
         let err = operator_describe(&json!({ "operator": "nope" })).unwrap_err();
         assert!(err.contains("unknown operator"), "message: {err}");
+    }
+
+    #[test]
+    fn step_describe_refuses_missing_or_non_string_arguments() {
+        for args in [json!({}), json!({ "step": null })] {
+            let err = step_describe(&args).unwrap_err();
+            assert!(err.contains("`step` is required"), "message: {err}");
+        }
+        let err = step_describe(&json!({ "step": 7 })).unwrap_err();
+        assert!(
+            err.contains("`step` must be a string, not 7"),
+            "message: {err}"
+        );
+        let err = step_describe(&json!({ "step": "project", "dir": 7 })).unwrap_err();
+        assert!(
+            err.contains("`dir` must be a string, not 7"),
+            "message: {err}"
+        );
     }
 
     #[test]

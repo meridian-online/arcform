@@ -69,9 +69,10 @@ const INSTRUCTIONS: &str = "Use arc when you analyse data over DuckDB and the wo
     Work in this order. Discover: table_describe shows what a table in a Protocol's database \
     holds, sql_query runs SELECTs against it, table_profile types its columns with FineType, \
     operation_describe and operator_describe say what arc's operations and operators take, \
-    operation_search finds an operation from a word for it, such as another tool's name, and \
-    sql_recognise says what arc reads a SQL statement as, and operation_read what a recorded \
-    step's operation and arguments were. Record: protocol_create makes a \
+    operation_search finds an operation from a word for it, such as another tool's name, \
+    sql_recognise says what arc reads a SQL statement as, operation_read says what a recorded \
+    step's operation and arguments were, and step_describe shows what an operator step is given \
+    beside its operator's description and data bounds. Record: protocol_create makes a \
     Protocol, then sql_record, operation_record and operator_record add a step each, an \
     operator's `with:` checked against its schema; protocol_edit changes one thing in the spec, \
     and protocol_write_file writes a table schema, a panel or the README. Run: protocol_run \
@@ -427,6 +428,7 @@ mod tests {
             "validate",
             "generate",
             "operator_describe",
+            "step_describe",
             "operation_describe",
             "operation_search",
             "operation_read",
@@ -550,6 +552,7 @@ mod tests {
             "generate",
             "protocol_run",
             "operator_describe",
+            "step_describe",
             "operation_describe",
             "operation_search",
             "operation_record",
@@ -574,7 +577,7 @@ mod tests {
                 "missing tool `{expected}` in {names:?}"
             );
         }
-        assert_eq!(names.len(), 25, "unexpected tool set: {names:?}");
+        assert_eq!(names.len(), 26, "unexpected tool set: {names:?}");
         // Every tool advertises an object input schema.
         for tool in listed["tools"].as_array().unwrap() {
             assert!(tool["description"].is_string());
@@ -648,6 +651,7 @@ mod tests {
         for tool in [
             "protocol_run",
             "operator_describe",
+            "step_describe",
             "operation_describe",
             "operation_record",
             "operator_record",
