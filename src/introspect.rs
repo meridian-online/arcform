@@ -757,6 +757,11 @@ fn duckdb_statement(statement: &duckdb_lineage::Statement) -> SqlAssets {
             Relation::File(path) => assets.record_input(path.clone(), read_path_kind(path)),
         }
     }
+    for destroyed in &statement.destroys {
+        if let Relation::Table(table) = destroyed {
+            assets.destroys.insert(table.name.to_lowercase());
+        }
+    }
     for call in &statement.calls {
         record_table_call(&duckdb_call(call), &mut assets);
     }
@@ -1635,6 +1640,53 @@ mod tests {
     }
 
     #[test]
+    fn duckdb_reads_with_pivot_and_hides_ctes_without_fallback() {
+        let ctas = read_by_default(recorded_steps::WITH_PIVOT_CTAS);
+        assert_eq!(ctas.read_by, [ReadBy::DuckDb]);
+        assert_eq!(ctas.statements.len(), 1);
+        assert_eq!(ctas.statements[0].outputs, set(&["installs"]));
+        assert_eq!(ctas.statements[0].inputs, set(&["categories"]));
+        assert_eq!(ctas.statements[0].internal, set(&["install_counts"]));
+
+        let multi = read_by_default(recorded_steps::WITH_MULTI_CTE_PIVOT);
+        assert_eq!(multi.read_by, [ReadBy::DuckDb]);
+        assert_eq!(multi.is_query, [true]);
+        assert_eq!(multi.statements.len(), 1);
+        assert_eq!(multi.statements[0].outputs, set(&[]));
+        assert_eq!(multi.statements[0].inputs, set(&["raw"]));
+        assert_eq!(multi.statements[0].internal, set(&["a", "b"]));
+    }
+
+    #[test]
+    fn duckdb_reads_drop_destroys_and_utility_ddl_without_fallback() {
+        let drop_tables = read_by_default(recorded_steps::DROP_TABLES_CASCADE);
+        assert_eq!(drop_tables.read_by, [ReadBy::DuckDb]);
+        assert_eq!(
+            drop_tables.statements[0].destroys,
+            set(&["naics", "icd10cm"])
+        );
+        assert!(drop_tables.statements[0].inputs.is_empty());
+        assert!(drop_tables.statements[0].outputs.is_empty());
+
+        let drop_view = read_by_default(recorded_steps::DROP_VIEW);
+        assert_eq!(drop_view.read_by, [ReadBy::DuckDb]);
+        assert_eq!(drop_view.statements[0].destroys, set(&["v"]));
+
+        let drop_macro = read_by_default(recorded_steps::DROP_MACRO);
+        assert_eq!(drop_macro.read_by, [ReadBy::DuckDb]);
+        assert!(drop_macro.statements[0].destroys.is_empty());
+
+        let utility = read_by_default(recorded_steps::UTILITY_DDL);
+        assert_eq!(utility.read_by, vec![ReadBy::DuckDb; 5]);
+        assert!(utility.unread.is_empty());
+        for stmt in &utility.statements {
+            assert!(stmt.inputs.is_empty());
+            assert!(stmt.outputs.is_empty());
+            assert!(stmt.destroys.is_empty());
+        }
+    }
+
+    #[test]
     fn a_step_duckdb_did_not_answer_keeps_the_lexical_ranges() {
         let sql = "SELECT 1;\nCREATE TABLE t AS SELECT 2;\n";
         let step = test_reading::with(
@@ -1819,7 +1871,7 @@ mod tests {
              CREATE TABLE r AS PIVOT t ON c USING sum(v);",
         );
         use ReadBy::{DuckDb, Sqlparser};
-        assert_eq!(step.read_by, [DuckDb, DuckDb, DuckDb, Sqlparser, Sqlparser]);
+        assert_eq!(step.read_by, [DuckDb, DuckDb, DuckDb, Sqlparser, DuckDb]);
         let step = read_by_default("SELECT 1;\nCREATE TABL r AS SELECT 1;");
         assert_eq!(step.read_by, [DuckDb, ReadBy::Nothing]);
     }
