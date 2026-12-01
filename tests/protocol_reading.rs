@@ -258,6 +258,39 @@ fn a_refused_order_returns_arcs_words() {
 }
 
 #[test]
+fn a_reader_before_a_later_update_or_delete_is_refused_in_arcs_words() {
+    for (label, sql) in [
+        ("update", "UPDATE orders SET total = total + 1;\n"),
+        ("delete", "DELETE FROM orders WHERE total < 0;\n"),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        write_protocol(
+            &project,
+            "name: reader-before-change\nengine: duckdb\nsteps:\n  \
+             - name: read_first\n    sql: models/read_first.sql\n  \
+             - name: mutate_later\n    sql: models/mutate_later.sql\n",
+            &[
+                (
+                    "models/read_first.sql",
+                    "CREATE TABLE summary AS SELECT * FROM orders;\n",
+                ),
+                ("models/mutate_later.sql", sql),
+            ],
+        );
+
+        let err = read_protocol(&project, &default_options()).unwrap_err();
+        let run_err = arc_run_refusal(&project, &root.path().join("db"));
+        assert_eq!(err.to_string(), run_err, "case: {label}");
+        assert!(
+            run_err.contains("orders") && run_err.contains("mutate_later"),
+            "case {label}: unexpected refusal: {run_err}"
+        );
+    }
+}
+
+#[test]
 fn a_two_query_check_is_refused_in_arcs_words() {
     let root = tempfile::tempdir().unwrap();
     let project = root.path().join("project");

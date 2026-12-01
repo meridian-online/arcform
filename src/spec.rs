@@ -154,9 +154,9 @@
 //! step, opening any database, or writing to the Protocol's folder. [`operation_model`]
 //! writes an operation's SQL and runs none of it: the in-memory DuckDB it parses arguments
 //! on is the record path's, not a connection a caller reaches. Of the database and the run
-//! contract `protocol_read` gives the database's path and the tables a run made with their
-//! hashes, and reads neither further. Those internals are the engine's business and they
-//! move; the spec does not.
+//! contract, [`protocol_db_path`] and [`run_tables`] give the database's path and the tables
+//! a run made with their hashes, and read neither further. Those internals are the engine's
+//! business and they move; the spec does not.
 //!
 //! The crate root carries one further item, `cli_main`, the `arc` binary's entry
 //! point. It is `#[doc(hidden)]` and gated behind the default `cli` feature, and it
