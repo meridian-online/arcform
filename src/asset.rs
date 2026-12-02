@@ -798,16 +798,20 @@ mod tests {
     // not by the time something later stats the filesystem.
     #[test]
     fn test_sql_copy_partition_by_kind_reaches_declared_kind() {
+        // A `COPY`'s options are DuckDB's to parse: read from its recorded answers.
+        use crate::introspect::test_reading;
         let dir = tempfile::tempdir().unwrap();
-        let graph = build_graph(
-            dir.path(),
-            vec![sql_step("export", "models/export.sql")],
-            HashMap::new(),
-            &[(
-                "models/export.sql",
-                "COPY orders TO 'build/orders' (FORMAT parquet, PARTITION_BY (year));",
-            )],
-        );
+        let graph = test_reading::with(test_reading::recorded, || {
+            build_graph(
+                dir.path(),
+                vec![sql_step("export", "models/export.sql")],
+                HashMap::new(),
+                &[(
+                    "models/export.sql",
+                    "COPY orders TO 'build/orders' (FORMAT parquet, PARTITION_BY (year));",
+                )],
+            )
+        });
 
         let step = graph.steps.get("export").unwrap();
         assert!(step.produces.contains("build/orders"));

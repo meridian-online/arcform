@@ -17,6 +17,7 @@ Rationale for each change is recorded in the project's design notes and commit h
 
 ### Changed
 
+- **arcform depends on the published `sqlparser` crate, version 0.64, and no longer ships its own fork of it.** A DuckDB step is read from DuckDB's own parse, so the fork's additions had one use left: reading a statement when no `duckdb` command could be asked, or under `ARC_SQL_READER=sqlparser`. There, a statement in a form only DuckDB parses is now listed as unread: a statement-form `PIVOT` or `UNPIVOT`, a `COPY` with DuckDB's options such as `PARTITION_BY`, `SET VARIABLE`, `FORCE INSTALL` and `INSTALL … FROM`. With a DuckDB 2 on `PATH`, which `arc run` needs anyway, DuckDB's reading takes each of these, and the fallback is asked only about a statement that reading does not frame. `arcform-sqlparser` gets no further releases, and a crate that links arcform resolves `sqlparser` from crates.io like any other dependency.
 - **A failed `command:` step, or an `op:` step that runs a process such as `uv`, now ends arc's error with the last 20 lines of that step's standard error, as a failed SQL step's error already holds DuckDB's.** A refusal test of a Python check script could only match `failed (exit code 1)`, so it passed on any crash, a traceback included. Now `arc test`'s `fails_with:` matches the script's own refusal. The step's standard error still streams to the terminal as it runs, now through a pipe, so a tool that colours or animates its output only on a terminal prints it plainly.
 
 ### Added

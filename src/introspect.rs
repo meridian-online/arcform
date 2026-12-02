@@ -24,8 +24,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::ControlFlow;
 
 use sqlparser::ast::{
-    CopyOption, CopySource, CopyTarget, Expr, FunctionArg, FunctionArgExpr, Insert, ObjectName,
-    Statement, TableFactor, TableFunctionArgs, TableObject, Value, visit_expressions,
+    AlterTable, AlterView, AlterViewOperation, CopySource, CopyTarget, CreateView, Expr,
+    FunctionArg, FunctionArgExpr, Insert, Merge, ObjectName, Statement, TableFactor,
+    TableFunctionArgs, TableObject, Value, visit_expressions,
 };
 use sqlparser::dialect::DuckDbDialect;
 use sqlparser::parser::Parser;
@@ -148,31 +149,6 @@ fn copy_to_target_kind(target: &str, options: &[(String, CopyOptionValue)]) -> A
     } else {
         AssetKind::File
     }
-}
-
-/// sqlparser's `COPY` options, as [`copy_to_target_kind`] reads them.
-fn sqlparser_copy_options(options: &[CopyOption]) -> Vec<(String, CopyOptionValue)> {
-    let value = |value: &Option<Expr>| match value {
-        None => CopyOptionValue::Absent,
-        Some(Expr::Tuple(items)) if items.is_empty() => CopyOptionValue::EmptyList,
-        Some(Expr::Value(v)) => match &v.value {
-            Value::Boolean(b) => CopyOptionValue::Boolean(*b),
-            Value::Number(n, _) => CopyOptionValue::Number(n.clone()),
-            Value::SingleQuotedString(s)
-            | Value::DoubleQuotedString(s)
-            | Value::TripleSingleQuotedString(s)
-            | Value::TripleDoubleQuotedString(s) => CopyOptionValue::String(s.clone()),
-            _ => CopyOptionValue::Other,
-        },
-        Some(_) => CopyOptionValue::Other,
-    };
-    options
-        .iter()
-        .filter_map(|opt| match opt {
-            CopyOption::DuckDbOption { name, value: v } => Some((name.value.clone(), value(v))),
-            _ => None,
-        })
-        .collect()
 }
 
 /// Whether an option carrying one of those names is actually switched on. DuckDB's
@@ -1034,7 +1010,7 @@ fn extract_from_statement(stmt: &Statement, assets: &mut SqlAssets) {
         }
 
         // CREATE VIEW foo AS SELECT ...
-        Statement::CreateView { name, query, .. } => {
+        Statement::CreateView(CreateView { name, query, .. }) => {
             assets.record_output(object_name_to_string(name), AssetKind::Table);
             extract_inputs_from_query(query, assets);
         }
@@ -1052,11 +1028,7 @@ fn extract_from_statement(stmt: &Statement, assets: &mut SqlAssets) {
         // COPY foo TO 'file.csv'
         // COPY foo FROM 'file.csv'
         Statement::Copy {
-            source,
-            to,
-            target,
-            options,
-            ..
+            source, to, target, ..
         } => {
             match source {
                 CopySource::Table { table_name, .. } => {
@@ -1074,14 +1046,14 @@ fn extract_from_statement(stmt: &Statement, assets: &mut SqlAssets) {
                             // COPY table TO 'file' — reading the table, producing the file.
                             // The file path is a first-class produced asset (file-path
                             // lineage). Whether that name is one file or a directory of
-                            // files is decided by the COPY's own options — see
-                            // `copy_to_target_kind` for the enumeration and where it came
-                            // from — so it is known here rather than guessed later.
+                            // files is decided by the COPY's own options, which only
+                            // DuckDB's reader reads (`copy_to_target_kind`): sqlparser-rs
+                            // parses no DuckDB option list, so what it reads is one file.
                             assets
                                 .record_input(object_name_to_string(table_name), AssetKind::Table);
                             assets.record_output(
                                 filename.clone(),
-                                copy_to_target_kind(filename, &sqlparser_copy_options(options)),
+                                copy_to_target_kind(filename, &[]),
                             );
                         }
                         CopyTarget::Stdout => {
@@ -1105,10 +1077,7 @@ fn extract_from_statement(stmt: &Statement, assets: &mut SqlAssets) {
                     // always a `TO`.
                     extract_inputs_from_query(query, assets);
                     if let CopyTarget::File { filename } = target {
-                        assets.record_output(
-                            filename.clone(),
-                            copy_to_target_kind(filename, &sqlparser_copy_options(options)),
-                        );
+                        assets.record_output(filename.clone(), copy_to_target_kind(filename, &[]));
                     }
                 }
             }
@@ -1122,18 +1091,22 @@ fn extract_from_statement(stmt: &Statement, assets: &mut SqlAssets) {
         }
 
         // ALTER TABLE — modifies the asset (output), does not read data from it
-        Statement::AlterTable { name, .. } => {
+        Statement::AlterTable(AlterTable { name, .. }) => {
             assets.record_output(object_name_to_string(name), AssetKind::Table);
         }
 
         // ALTER VIEW — modifies the view (output), new query reads from tables (inputs)
-        Statement::AlterView { name, query, .. } => {
+        Statement::AlterView(AlterView {
+            name, operation, ..
+        }) => {
             assets.record_output(object_name_to_string(name), AssetKind::Table);
-            extract_inputs_from_query(query, assets);
+            if let AlterViewOperation::As { query, .. } = operation {
+                extract_inputs_from_query(query, assets);
+            }
         }
 
         // MERGE INTO target USING source — target is written, source is read
-        Statement::Merge { table, source, .. } => {
+        Statement::Merge(Merge { table, source, .. }) => {
             // Target table → outputs
             if let TableFactor::Table { name, .. } = table {
                 assets.record_output(object_name_to_string(name), AssetKind::Table);
@@ -1187,16 +1160,6 @@ fn extract_inputs_from_set_expr(set_expr: &sqlparser::ast::SetExpr, assets: &mut
         }
         sqlparser::ast::SetExpr::Query(query) => {
             extract_inputs_from_query(query, assets);
-        }
-        // DuckDB statement-form PIVOT/UNPIVOT (`PIVOT t ON … USING …`): the source
-        // relation being (un)pivoted is a real input, exactly as a FROM table is.
-        // (Needs the vendored sqlparser fork; the SQL-standard `FROM t PIVOT (…)`
-        // table-factor form is handled in `extract_inputs_from_table_factor`.)
-        sqlparser::ast::SetExpr::Pivot(pivot) => {
-            extract_inputs_from_table_factor(&pivot.source, assets);
-        }
-        sqlparser::ast::SetExpr::Unpivot(unpivot) => {
-            extract_inputs_from_table_factor(&unpivot.source, assets);
         }
         // Values, Insert, Update, Table — no table references to extract.
         _ => {}
@@ -1464,6 +1427,16 @@ mod tests {
         Ok(assets)
     }
 
+    /// [`read_by_duckdb`], as one set: for the forms sqlparser-rs does not parse. `sql` is
+    /// one of the steps DuckDB v2.0.0's answers are recorded for.
+    fn duckdb_assets(sql: &str) -> SqlAssets {
+        let mut assets = SqlAssets::default();
+        for statement in read_by_duckdb(sql) {
+            merge(&mut assets, statement);
+        }
+        assets
+    }
+
     fn read_by_sqlparser(sql: &str) -> Vec<SqlAssets> {
         sqlparser_per_statement(sql).unwrap_or_else(|e| panic!("sqlparser refused {sql:?}: {e:?}"))
     }
@@ -1543,8 +1516,10 @@ mod tests {
         }
     }
 
+    /// sqlparser-rs parses a `COPY`'s options only where they are PostgreSQL's, so the
+    /// two readers are compared on the one `COPY` here it parses.
     #[test]
-    fn a_copy_is_read_by_the_same_rules_under_either_reader() {
+    fn duckdb_reads_a_copy_its_target_and_its_options() {
         for (sql, file, kind) in [
             (recorded_steps::COPY_QUERY, "out.csv", AssetKind::File),
             (
@@ -1559,11 +1534,12 @@ mod tests {
             ),
         ] {
             let read = read_by_duckdb(sql);
-            assert_eq!(read, read_by_sqlparser(sql), "{sql}");
             assert_eq!(read[0].outputs, set(&[file]), "{sql}");
             assert_eq!(read[0].kinds.get(file), Some(&kind), "{sql}");
             assert_eq!(read[0].inputs, set(&["a"]), "{sql}");
         }
+        let sql = recorded_steps::COPY_QUERY;
+        assert_eq!(read_by_duckdb(sql), read_by_sqlparser(sql), "{sql}");
     }
 
     #[test]
@@ -1775,16 +1751,17 @@ mod tests {
             [],
             "sqlparser-rs reads each statement DuckDB's cannot"
         );
-        let by_sqlparser = read_by_sqlparser(sql);
+        let by_sqlparser = read_by_sqlparser("DELETE FROM t USING u WHERE t.k = u.k;");
         assert_eq!(
-            step.statements[3], by_sqlparser[3],
+            step.statements[3], by_sqlparser[0],
             "the DELETE, which DuckDB's reading does not frame, is sqlparser-rs's reading"
         );
+        assert_eq!(step.read_by[3], ReadBy::Sqlparser);
         assert_eq!(step.statements[4].outputs, set(&["r"]));
         assert_eq!(
             step.statements[4].inputs,
             set(&["t"]),
-            "the PIVOT DuckDB gives no tree for reads its table, as sqlparser-rs reads it"
+            "the PIVOT DuckDB gives no tree for reads its table"
         );
     }
 
@@ -2236,7 +2213,6 @@ mod tests {
     // PIVOT source table is extracted as input.
     #[test]
     fn test_pivot_source_table() {
-        // sqlparser-rs 0.55 supports PIVOT syntax
         let sql =
             "SELECT * FROM monthly_sales PIVOT (SUM(amount) FOR month IN ('Jan', 'Feb', 'Mar'));";
         let result = sqlparser_assets(sql);
@@ -2762,9 +2738,8 @@ mod tests {
                 AssetKind::Directory,
             ),
         ] {
-            let from_table = sqlparser_assets(&format!("COPY a TO 'out' {options};")).unwrap();
-            let from_query =
-                sqlparser_assets(&format!("COPY (SELECT * FROM a) TO 'out' {options};")).unwrap();
+            let from_table = duckdb_assets(&format!("COPY a TO 'out' {options};"));
+            let from_query = duckdb_assets(&format!("COPY (SELECT * FROM a) TO 'out' {options};"));
             assert_eq!(
                 from_table.kinds.get("out"),
                 Some(&expected),
@@ -2898,8 +2873,9 @@ mod tests {
     }
 
     // ---- DuckDB statement-form PIVOT/UNPIVOT + multi-option COPY. ----
-    // These forms need the vendored sqlparser fork; without it the parse fails and the
-    // whole step degrades to an opaque node (see AssetGraph::build), defeating the
+    // sqlparser-rs parses none of these, so they are read as `arc run` reads them: from
+    // DuckDB's own parse, here its recorded answers. Without that reading the whole step
+    // degrades to an opaque node (see AssetGraph::build), defeating the
     // structural-transparency principle.
 
     // Statement-form PIVOT over a real table lifts the source as an input, not an
@@ -2907,7 +2883,7 @@ mod tests {
     #[test]
     fn test_pivot_statement_lifts_source() {
         let sql = "PIVOT monthly_sales ON month USING SUM(amount) GROUP BY country;";
-        let assets = sqlparser_assets(sql).expect("statement-form PIVOT must parse");
+        let assets = duckdb_assets(sql);
         assert!(
             assets.inputs.contains("monthly_sales"),
             "pivot source should be an input, got {:?}",
@@ -2920,7 +2896,7 @@ mod tests {
     fn test_pivot_statement_as_ctas_body() {
         let sql =
             "CREATE OR REPLACE TABLE installs AS PIVOT wide_sales ON days USING SUM(installs);";
-        let assets = sqlparser_assets(sql).expect("CTAS over a PIVOT must parse");
+        let assets = duckdb_assets(sql);
         assert!(
             assets.outputs.contains("installs"),
             "CTAS output discovered"
@@ -2936,10 +2912,7 @@ mod tests {
     // out of inputs; the CTE's own source table is the real input.
     #[test]
     fn test_pivot_ctas_with_cte_shape() {
-        let sql = "CREATE OR REPLACE TABLE installs AS \
-                   WITH install_counts AS (SELECT category, name, days, installs FROM categories) \
-                   PIVOT install_counts ON days USING SUM(installs);";
-        let assets = sqlparser_assets(sql).expect("brewtrend-shape PIVOT must parse");
+        let assets = duckdb_assets(recorded_steps::WITH_PIVOT_CTAS);
         assert!(assets.outputs.contains("installs"), "output discovered");
         assert!(
             assets.inputs.contains("categories"),
@@ -2960,7 +2933,7 @@ mod tests {
     #[test]
     fn test_unpivot_statement_lifts_source() {
         let sql = "UNPIVOT quarterly_report ON q1, q2, q3, q4 INTO NAME quarter VALUE amount;";
-        let assets = sqlparser_assets(sql).expect("statement-form UNPIVOT must parse");
+        let assets = duckdb_assets(sql);
         assert!(
             assets.inputs.contains("quarterly_report"),
             "unpivot source should be an input, got {:?}",
@@ -2972,7 +2945,7 @@ mod tests {
     #[test]
     fn test_unpivot_statement_shorthand() {
         let sql = "UNPIVOT sensor_readings ON temp, humidity, pressure;";
-        let assets = sqlparser_assets(sql).expect("shorthand UNPIVOT must parse");
+        let assets = duckdb_assets(sql);
         assert!(assets.inputs.contains("sensor_readings"), "source lifted");
     }
 
@@ -2981,7 +2954,7 @@ mod tests {
     #[test]
     fn test_multi_option_copy() {
         let sql = "COPY ranking TO 'data/ranking.parquet' (FORMAT parquet, COMPRESSION zstd);";
-        let assets = sqlparser_assets(sql).expect("multi-option COPY must parse");
+        let assets = duckdb_assets(sql);
         assert!(assets.inputs.contains("ranking"), "table is read");
         assert!(
             assets.outputs.contains("data/ranking.parquet"),
@@ -2994,7 +2967,7 @@ mod tests {
     #[test]
     fn test_copy_partition_by() {
         let sql = "COPY orders TO 'out/orders' (FORMAT parquet, PARTITION_BY (year, month), OVERWRITE_OR_IGNORE);";
-        let assets = sqlparser_assets(sql).expect("COPY with PARTITION_BY must parse");
+        let assets = duckdb_assets(sql);
         assert!(assets.inputs.contains("orders"), "table is read");
         assert!(
             assets.outputs.contains("out/orders"),
@@ -3016,7 +2989,7 @@ mod tests {
     #[test]
     fn test_copy_without_a_directory_writing_option_is_a_file() {
         let sql = "COPY orders TO 'out/orders.parquet' (FORMAT parquet);";
-        let assets = sqlparser_assets(sql).expect("plain COPY must parse");
+        let assets = duckdb_assets(sql);
         assert_eq!(
             assets.kinds.get("out/orders.parquet"),
             Some(&AssetKind::File)
@@ -3032,14 +3005,14 @@ mod tests {
     #[test]
     fn test_per_thread_output_target_is_a_directory() {
         let sql = "COPY orders TO 'out/pto' (FORMAT parquet, PER_THREAD_OUTPUT true);";
-        let assets = sqlparser_assets(sql).expect("PER_THREAD_OUTPUT COPY must parse");
+        let assets = duckdb_assets(sql);
         assert_eq!(assets.kinds.get("out/pto"), Some(&AssetKind::Directory));
     }
 
     #[test]
     fn test_per_thread_output_bare_flag_is_a_directory() {
         let sql = "COPY orders TO 'out/pto' (FORMAT parquet, PER_THREAD_OUTPUT);";
-        let assets = sqlparser_assets(sql).expect("bare-flag COPY must parse");
+        let assets = duckdb_assets(sql);
         assert_eq!(assets.kinds.get("out/pto"), Some(&AssetKind::Directory));
     }
 
@@ -3049,7 +3022,7 @@ mod tests {
     #[test]
     fn test_per_thread_output_false_is_a_file() {
         let sql = "COPY orders TO 'out/one.parquet' (FORMAT parquet, PER_THREAD_OUTPUT false);";
-        let assets = sqlparser_assets(sql).expect("PER_THREAD_OUTPUT false COPY must parse");
+        let assets = duckdb_assets(sql);
         assert_eq!(assets.kinds.get("out/one.parquet"), Some(&AssetKind::File));
     }
 
@@ -3065,7 +3038,7 @@ mod tests {
             let sql = format!(
                 "COPY orders TO 'out/one.parquet' (FORMAT parquet, PER_THREAD_OUTPUT {arg});"
             );
-            let assets = sqlparser_assets(&sql).expect("COPY must parse");
+            let assets = duckdb_assets(&sql);
             assert_eq!(
                 assets.kinds.get("out/one.parquet"),
                 Some(&AssetKind::File),
@@ -3082,7 +3055,7 @@ mod tests {
         for arg in ["1", "'true'", "'yes'", "'t'", "'Y'"] {
             let sql =
                 format!("COPY orders TO 'out/pto' (FORMAT parquet, PER_THREAD_OUTPUT {arg});");
-            let assets = sqlparser_assets(&sql).expect("COPY must parse");
+            let assets = duckdb_assets(&sql);
             assert_eq!(
                 assets.kinds.get("out/pto"),
                 Some(&AssetKind::Directory),
@@ -3098,21 +3071,21 @@ mod tests {
     #[test]
     fn test_file_size_bytes_zero_is_still_a_directory() {
         let sql = "COPY orders TO 'out/sized' (FORMAT parquet, FILE_SIZE_BYTES 0);";
-        let assets = sqlparser_assets(sql).expect("FILE_SIZE_BYTES 0 COPY must parse");
+        let assets = duckdb_assets(sql);
         assert_eq!(assets.kinds.get("out/sized"), Some(&AssetKind::Directory));
     }
 
     #[test]
     fn test_file_size_bytes_target_is_a_directory() {
         let sql = "COPY orders TO 'out/sized' (FORMAT parquet, FILE_SIZE_BYTES '1MB');";
-        let assets = sqlparser_assets(sql).expect("FILE_SIZE_BYTES COPY must parse");
+        let assets = duckdb_assets(sql);
         assert_eq!(assets.kinds.get("out/sized"), Some(&AssetKind::Directory));
     }
 
     #[test]
     fn test_row_groups_per_file_target_is_a_directory() {
         let sql = "COPY orders TO 'out/rgpf' (FORMAT parquet, ROW_GROUPS_PER_FILE 1);";
-        let assets = sqlparser_assets(sql).expect("ROW_GROUPS_PER_FILE COPY must parse");
+        let assets = duckdb_assets(sql);
         assert_eq!(assets.kinds.get("out/rgpf"), Some(&AssetKind::Directory));
     }
 
@@ -3128,7 +3101,7 @@ mod tests {
             "COPY orders TO 'out/o.parquet' (FORMAT parquet, OVERWRITE_OR_IGNORE);",
             "COPY orders TO 'out/o.parquet' (FORMAT parquet, ROW_GROUP_SIZE 100000);",
         ] {
-            let assets = sqlparser_assets(sql).expect("COPY must parse");
+            let assets = duckdb_assets(sql);
             assert_eq!(
                 assets.kinds.get("out/o.parquet"),
                 Some(&AssetKind::File),
@@ -3138,9 +3111,8 @@ mod tests {
     }
 
     // ---- DuckDB's Python-style `lambda x: expr` lambda syntax. ----
-    // DuckDB is retiring the single-arrow lambda; without this the fork, a model
-    // using the new form fails to parse and the whole step degrades to an opaque
-    // node (see AssetGraph::build), contributing no assets to the lineage graph.
+    // DuckDB is retiring the single-arrow lambda. sqlparser-rs parses the new form too,
+    // so a statement that falls back to it still contributes its assets to the graph.
 
     // A CTAS whose SELECT list uses `lambda c: ...` still parses and still
     // discovers both the output and the FROM-clause input — the lambda sits in

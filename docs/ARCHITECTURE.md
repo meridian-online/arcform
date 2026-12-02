@@ -82,7 +82,7 @@ arc reads each SQL file twice over for two purposes, from one answer: the refusa
 
 The refusals fail closed: a DuckDB that fails, answers in a form arc cannot read, or answers from a version other than 2.x (with `ARC_ALLOW_UNTESTED_ENGINE` set, one before 2) stops the run with exit 2, naming the step or hook. An empty token list (no SQL in the file) is a valid answer and asks nothing. `PARSER_SWITCHES` is `allow_parser_override_extension` and `current_dialect`; `enable_peg_parser` is gone in 2.0. `docs/VETTED_EXTENSIONS.md` is the user-facing statement of what is refused and what is not read.
 
-The asset graph is read by `src/duckdb_lineage.rs` by default: statements split at DuckDB's `;` tokens, then `json_serialize_sql` gives the tree of each query, and what a non-query statement creates, inserts into or copies comes from its tokens. A keyword is matched by its text, never by the token type, which on 2.0 changes with context. sqlparser-rs (the vendored `arcform-sqlparser` fork) reads, per statement, any statement DuckDB gives no tree for; `ARC_SQL_READER=sqlparser` has it read every statement, and any value other than `duckdb` or `sqlparser` is refused. A statement neither reader can read draws a warning and reads nothing; the rest of the step is still read. A bare-name statement (`tbl;`, which the 2.0 shell runs as `SELECT * FROM tbl`) reads its table.
+The asset graph is read by `src/duckdb_lineage.rs` by default: statements split at DuckDB's `;` tokens, then `json_serialize_sql` gives the tree of each query, and what a non-query statement creates, inserts into or copies comes from its tokens. A keyword is matched by its text, never by the token type, which on 2.0 changes with context. sqlparser-rs (the published crate, with its DuckDB dialect) reads, per statement, any statement DuckDB gives no tree for; `ARC_SQL_READER=sqlparser` has it read every statement, and any value other than `duckdb` or `sqlparser` is refused. A statement neither reader can read draws a warning and reads nothing; the rest of the step is still read. A bare-name statement (`tbl;`, which the 2.0 shell runs as `SELECT * FROM tbl`) reads its table.
 
 When no DuckDB 2 answers, `arc run` refuses before any step runs, and a DuckDB 2 whose answer for a file cannot be read refuses that step by name, also before any step runs and before the run's state is set up, so a refused Protocol leaves no run behind. Every question for a step's trees ends with the tree of `SELECT 1`, so a DuckDB that gives tokens and no trees refuses each step that holds a statement as unreadable, with no process of its own; a trees question that could not start or run the DuckDB that just gave the tokens is unreadable too. Outside a run (`arc sql record`, `arc operation record`, the MCP tools), no DuckDB 2 means sqlparser-rs reads the whole graph, with one warning for each cause (the failure and the program, or the version), said again when the same cause outlasts `NOT_STARTED_LIFETIME`, and an unreadable answer draws a per-file warning. A quoted DuckDB error is put on one line in the refusal and the warning that quote it.
 
@@ -420,7 +420,7 @@ Before anything is written, each table's new descriptor is compared with the one
 
 ### Release and distribution
 
-The package and library are `arcform` and the binary is `arc`. The vendored sqlparser fork is published as its own crate, `arcform-sqlparser`, pinned exactly, because Cargo drops `[patch.crates-io]` on publish. A release binary is built with `mcp,bundled-duckdb`, so it carries DuckDB and starts on a machine with no DuckDB library; SQL steps still run through the `duckdb` command. A pushed `vX.Y.Z` tag builds four targets, publishes the GitHub release with the tag's `CHANGELOG.md` section as its notes, publishes both crates and updates the install script, behind a guard that refuses a tag not matching `Cargo.toml` and the changelog. `docs/RELEASE.md` describes the machinery.
+The package and library are `arcform` and the binary is `arc`. Every dependency is a published crate, so there is one crate to publish. A release binary is built with `mcp,bundled-duckdb`, so it carries DuckDB and starts on a machine with no DuckDB library; SQL steps still run through the `duckdb` command. A pushed `vX.Y.Z` tag builds four targets, publishes the GitHub release with the tag's `CHANGELOG.md` section as its notes, publishes the crate and updates the install script, behind a guard that refuses a tag not matching `Cargo.toml` and the changelog. `docs/RELEASE.md` describes the machinery.
 
 ### The runner image
 
@@ -577,7 +577,7 @@ The structural test proves a skill names only what arc has, not that an agent pi
 
 - **clap** — CLI argument parsing
 - **serde / serde_yaml** — manifest (de)serialization
-- **sqlparser** — SQL introspection fallback (the vendored `arcform-sqlparser` fork), for statements DuckDB's reading cannot take or when `ARC_SQL_READER=sqlparser`
+- **sqlparser** — SQL introspection fallback (the published crate, 0.64, with its DuckDB dialect), for statements DuckDB's reading cannot take or when `ARC_SQL_READER=sqlparser`
 - **duckdb** — DuckDB 2.0 Rust bindings (state backend; reads the database the command line writes)
 - **semver** — engine version constraint checking
 - **sha2** — SQL/op config hashing AND produced/read artifact content hashing, both for staleness detection

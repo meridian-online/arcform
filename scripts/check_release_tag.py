@@ -699,7 +699,7 @@ def self_test() -> int:
 
     manifest = (
         '[package]\nname = "arcform"\nversion = "0.2.0"\nedition = "2024"\n\n'
-        '[dependencies]\nsqlparser = { package = "arcform-sqlparser", version = "=0.55.0" }\n'
+        '[dependencies]\nsqlparser = { version = "0.64", features = ["visitor"] }\n'
     )
     changelog = (
         "# Changelog\n\n## [Unreleased]\n\n## [0.2.0] - 2026-10-14\n\n### Fixed\n\n- A thing.\n\n"

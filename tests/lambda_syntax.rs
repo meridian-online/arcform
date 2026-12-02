@@ -2,10 +2,9 @@
 //! assets in the lineage graph, instead of degrading the whole step to an
 //! opaque node.
 //!
-//! Before the parser fork learned this syntax, `arc run` on this exact manifest
+//! When arc could not read this syntax, `arc run` on this exact manifest
 //! printed `could not parse … — treating as opaque step` on stderr and the
-//! transform step's output/input never appeared in the asset graph (see
-//! `vendor/sqlparser-0.55.0/MERIDIAN_PATCH.md`, addition #3). This test pins
+//! transform step's output/input never appeared in the asset graph. This test pins
 //! both the negative (no opaque warning) and the positive (both assets show up,
 //! wired together) outcome against a real `arc run`.
 

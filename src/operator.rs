@@ -8204,25 +8204,6 @@ mod tests {
         );
     }
 
-    /// The generated statement stays legible to SQL introspection: the vendored
-    /// sqlparser fork parses the open-ended `KV_METADATA` option and its struct
-    /// literal under the DuckDB dialect. Upstream 0.55.0 rejects the option list
-    /// outright, so this pins the fork's reach over the new syntax.
-    #[test]
-    fn parquet_export_sql_parses_under_the_duckdb_dialect() {
-        let cfg = pq_cfg(
-            "input: t\ndest: o.parquet\nrow_group_size: 122880\norder_by: id\nmetadata:\n  descriptor: '{\"name\":\"x\"}'",
-        );
-        let sql = parquet_export_sql(&cfg, Path::new("/tmp/o.parquet"));
-        let parsed =
-            sqlparser::parser::Parser::parse_sql(&sqlparser::dialect::DuckDbDialect {}, &sql);
-        assert!(
-            parsed.is_ok(),
-            "the stamped COPY must parse under the DuckDB dialect, else introspection \
-             degrades the step to an opaque node; got: {parsed:?}\nsql: {sql}"
-        );
-    }
-
     /// A pipeline DB with a two-column table, for the byte-level tests below.
     ///
     /// The rows are **stored out of key order** — `(i * 7919) % 1000` is a

@@ -1433,6 +1433,64 @@ pub(crate) mod recorded_steps {
         (URL_COPY, "COPY", &["t"], &["file 's3://b/out.parquet'"]),
     ];
 
+    /// The `COPY`, `PIVOT` and `UNPIVOT` steps the tests of the other modules read from the
+    /// recorded answers: forms only DuckDB parses, each one statement. A test
+    /// that reads a step this does not list fails, naming the text to add here and record.
+    pub(crate) const READ_ELSEWHERE: [&str; 52] = [
+        "COPY a TO 'out' (HEADER);",
+        "COPY (SELECT * FROM a) TO 'out' (HEADER);",
+        "COPY a TO 'out' (FORMAT parquet);",
+        "COPY (SELECT * FROM a) TO 'out' (FORMAT parquet);",
+        "COPY a TO 'out' (FORMAT parquet, PARTITION_BY (region));",
+        "COPY (SELECT * FROM a) TO 'out' (FORMAT parquet, PARTITION_BY (region));",
+        "COPY a TO 'out' (PER_THREAD_OUTPUT);",
+        "COPY (SELECT * FROM a) TO 'out' (PER_THREAD_OUTPUT);",
+        "COPY a TO 'out' (PER_THREAD_OUTPUT false);",
+        "COPY (SELECT * FROM a) TO 'out' (PER_THREAD_OUTPUT false);",
+        "COPY a TO 'out' (FORMAT csv, FILE_SIZE_BYTES '1GB');",
+        "COPY (SELECT * FROM a) TO 'out' (FORMAT csv, FILE_SIZE_BYTES '1GB');",
+        "COPY a TO 'out' (FORMAT parquet, ROW_GROUPS_PER_FILE 2);",
+        "COPY (SELECT * FROM a) TO 'out' (FORMAT parquet, ROW_GROUPS_PER_FILE 2);",
+        "PIVOT monthly_sales ON month USING SUM(amount) GROUP BY country;",
+        "CREATE OR REPLACE TABLE installs AS PIVOT wide_sales ON days USING SUM(installs);",
+        "UNPIVOT quarterly_report ON q1, q2, q3, q4 INTO NAME quarter VALUE amount;",
+        "UNPIVOT sensor_readings ON temp, humidity, pressure;",
+        "COPY ranking TO 'data/ranking.parquet' (FORMAT parquet, COMPRESSION zstd);",
+        "COPY orders TO 'out/orders' (FORMAT parquet, PARTITION_BY (year, month), OVERWRITE_OR_IGNORE);",
+        "COPY orders TO 'out/orders.parquet' (FORMAT parquet);",
+        "COPY orders TO 'out/pto' (FORMAT parquet, PER_THREAD_OUTPUT true);",
+        "COPY orders TO 'out/pto' (FORMAT parquet, PER_THREAD_OUTPUT);",
+        "COPY orders TO 'out/one.parquet' (FORMAT parquet, PER_THREAD_OUTPUT false);",
+        "COPY orders TO 'out/one.parquet' (FORMAT parquet, PER_THREAD_OUTPUT 0);",
+        "COPY orders TO 'out/one.parquet' (FORMAT parquet, PER_THREAD_OUTPUT 'false');",
+        "COPY orders TO 'out/one.parquet' (FORMAT parquet, PER_THREAD_OUTPUT 'FALSE');",
+        "COPY orders TO 'out/one.parquet' (FORMAT parquet, PER_THREAD_OUTPUT 'no');",
+        "COPY orders TO 'out/one.parquet' (FORMAT parquet, PER_THREAD_OUTPUT 'f');",
+        "COPY orders TO 'out/pto' (FORMAT parquet, PER_THREAD_OUTPUT 1);",
+        "COPY orders TO 'out/pto' (FORMAT parquet, PER_THREAD_OUTPUT 'true');",
+        "COPY orders TO 'out/pto' (FORMAT parquet, PER_THREAD_OUTPUT 'yes');",
+        "COPY orders TO 'out/pto' (FORMAT parquet, PER_THREAD_OUTPUT 't');",
+        "COPY orders TO 'out/pto' (FORMAT parquet, PER_THREAD_OUTPUT 'Y');",
+        "COPY orders TO 'out/sized' (FORMAT parquet, FILE_SIZE_BYTES 0);",
+        "COPY orders TO 'out/sized' (FORMAT parquet, FILE_SIZE_BYTES '1MB');",
+        "COPY orders TO 'out/rgpf' (FORMAT parquet, ROW_GROUPS_PER_FILE 1);",
+        "COPY orders TO 'out/o.parquet' (FORMAT parquet, FILENAME_PATTERN 'part_{i}');",
+        "COPY orders TO 'out/o.parquet' (FORMAT parquet, FILE_EXTENSION 'pq');",
+        "COPY orders TO 'out/o.parquet' (FORMAT parquet, OVERWRITE_OR_IGNORE);",
+        "COPY orders TO 'out/o.parquet' (FORMAT parquet, ROW_GROUP_SIZE 100000);",
+        "COPY orders TO 'build/orders' (FORMAT parquet, PARTITION_BY (year));",
+        "COPY orders TO 'build/out' (FORMAT parquet, PARTITION_BY (year));",
+        "COPY orders TO 'build/out' (FORMAT parquet, PER_THREAD_OUTPUT true);",
+        "COPY orders TO 'build/out' (FORMAT parquet, FILE_SIZE_BYTES '1MB');",
+        "COPY orders TO 'build/out' (FORMAT parquet, ROW_GROUPS_PER_FILE 1);",
+        "COPY orders TO 'build/one.parquet' (FORMAT parquet, PER_THREAD_OUTPUT false);",
+        "COPY orders TO 'build/one.parquet' (FORMAT parquet, PER_THREAD_OUTPUT 0);",
+        "COPY orders TO 'build/one.parquet' (FORMAT parquet, PER_THREAD_OUTPUT 'false');",
+        "COPY orders TO 'build/one.parquet' (FORMAT parquet, PER_THREAD_OUTPUT 'no');",
+        "COPY orders TO 'build/parts' (FORMAT parquet, PARTITION_BY (year));",
+        "COPY orders TO 'build/parts' (FORMAT parquet, PARTITION_BY (year, month));",
+    ];
+
     /// The reading of `sql`, one of the steps above, from the recorded answers.
     pub(crate) fn read(sql: &str) -> Vec<super::Statement> {
         reading(sql).statements
@@ -1469,11 +1527,59 @@ mod tests {
 "CALL ducklake_add_data_files('open', 'naics', 'dist/naics.parquet')":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
 "COPY (SELECT * FROM a WHERE x > 1) TO 'out.csv' (HEADER)":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
 "COPY (SELECT * FROM a) TO 'e' WITH (PARTITION_BY (), PER_THREAD_OUTPUT 0)":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
+"COPY (SELECT * FROM a) TO 'out' (FORMAT csv, FILE_SIZE_BYTES '1GB')":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
+"COPY (SELECT * FROM a) TO 'out' (FORMAT parquet)":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
+"COPY (SELECT * FROM a) TO 'out' (FORMAT parquet, PARTITION_BY (region))":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
+"COPY (SELECT * FROM a) TO 'out' (FORMAT parquet, ROW_GROUPS_PER_FILE 2)":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
+"COPY (SELECT * FROM a) TO 'out' (HEADER)":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
+"COPY (SELECT * FROM a) TO 'out' (PER_THREAD_OUTPUT false)":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
+"COPY (SELECT * FROM a) TO 'out' (PER_THREAD_OUTPUT)":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
 "COPY (SELECT * FROM a) TO 'parts' (FORMAT parquet, PARTITION_BY (region))":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
 "COPY (SELECT * FROM a) TO out_csv":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
 "COPY FROM DATABASE a TO b":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
 "COPY a TO 'one.parquet' (FORMAT parquet, PER_THREAD_OUTPUT false)":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
+"COPY a TO 'out' (FORMAT csv, FILE_SIZE_BYTES '1GB')":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
+"COPY a TO 'out' (FORMAT parquet)":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
+"COPY a TO 'out' (FORMAT parquet, PARTITION_BY (region))":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
+"COPY a TO 'out' (FORMAT parquet, ROW_GROUPS_PER_FILE 2)":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
+"COPY a TO 'out' (HEADER)":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
+"COPY a TO 'out' (PER_THREAD_OUTPUT false)":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
+"COPY a TO 'out' (PER_THREAD_OUTPUT)":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
 "COPY a TO 'out.csv' (HEADER)":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
+"COPY orders TO 'build/one.parquet' (FORMAT parquet, PER_THREAD_OUTPUT 'false')":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
+"COPY orders TO 'build/one.parquet' (FORMAT parquet, PER_THREAD_OUTPUT 'no')":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
+"COPY orders TO 'build/one.parquet' (FORMAT parquet, PER_THREAD_OUTPUT 0)":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
+"COPY orders TO 'build/one.parquet' (FORMAT parquet, PER_THREAD_OUTPUT false)":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
+"COPY orders TO 'build/orders' (FORMAT parquet, PARTITION_BY (year))":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
+"COPY orders TO 'build/out' (FORMAT parquet, FILE_SIZE_BYTES '1MB')":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
+"COPY orders TO 'build/out' (FORMAT parquet, PARTITION_BY (year))":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
+"COPY orders TO 'build/out' (FORMAT parquet, PER_THREAD_OUTPUT true)":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
+"COPY orders TO 'build/out' (FORMAT parquet, ROW_GROUPS_PER_FILE 1)":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
+"COPY orders TO 'build/parts' (FORMAT parquet, PARTITION_BY (year))":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
+"COPY orders TO 'build/parts' (FORMAT parquet, PARTITION_BY (year, month))":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
+"COPY orders TO 'out/o.parquet' (FORMAT parquet, FILENAME_PATTERN 'part_{i}')":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
+"COPY orders TO 'out/o.parquet' (FORMAT parquet, FILE_EXTENSION 'pq')":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
+"COPY orders TO 'out/o.parquet' (FORMAT parquet, OVERWRITE_OR_IGNORE)":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
+"COPY orders TO 'out/o.parquet' (FORMAT parquet, ROW_GROUP_SIZE 100000)":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
+"COPY orders TO 'out/one.parquet' (FORMAT parquet, PER_THREAD_OUTPUT 'FALSE')":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
+"COPY orders TO 'out/one.parquet' (FORMAT parquet, PER_THREAD_OUTPUT 'f')":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
+"COPY orders TO 'out/one.parquet' (FORMAT parquet, PER_THREAD_OUTPUT 'false')":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
+"COPY orders TO 'out/one.parquet' (FORMAT parquet, PER_THREAD_OUTPUT 'no')":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
+"COPY orders TO 'out/one.parquet' (FORMAT parquet, PER_THREAD_OUTPUT 0)":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
+"COPY orders TO 'out/one.parquet' (FORMAT parquet, PER_THREAD_OUTPUT false)":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
+"COPY orders TO 'out/orders' (FORMAT parquet, PARTITION_BY (year, month), OVERWRITE_OR_IGNORE)":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
+"COPY orders TO 'out/orders.parquet' (FORMAT parquet)":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
+"COPY orders TO 'out/pto' (FORMAT parquet, PER_THREAD_OUTPUT 'Y')":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
+"COPY orders TO 'out/pto' (FORMAT parquet, PER_THREAD_OUTPUT 't')":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
+"COPY orders TO 'out/pto' (FORMAT parquet, PER_THREAD_OUTPUT 'true')":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
+"COPY orders TO 'out/pto' (FORMAT parquet, PER_THREAD_OUTPUT 'yes')":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
+"COPY orders TO 'out/pto' (FORMAT parquet, PER_THREAD_OUTPUT 1)":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
+"COPY orders TO 'out/pto' (FORMAT parquet, PER_THREAD_OUTPUT true)":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
+"COPY orders TO 'out/pto' (FORMAT parquet, PER_THREAD_OUTPUT)":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
+"COPY orders TO 'out/rgpf' (FORMAT parquet, ROW_GROUPS_PER_FILE 1)":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
+"COPY orders TO 'out/sized' (FORMAT parquet, FILE_SIZE_BYTES '1MB')":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
+"COPY orders TO 'out/sized' (FORMAT parquet, FILE_SIZE_BYTES 0)":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
+"COPY ranking TO 'data/ranking.parquet' (FORMAT parquet, COMPRESSION zstd)":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
 "COPY s.t (a) FROM 'in.csv' (HEADER)":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
 "COPY t FROM 'in.csv'":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
 "COPY t FROM 'in.csv' (HEADER)":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
@@ -1485,6 +1591,7 @@ mod tests {
 "CREATE MACRO m() AS 1":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
 "CREATE MACRO m(x) AS x * 2":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
 "CREATE OR REPLACE FUNCTION f(v) AS v + 1":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
+"CREATE OR REPLACE TABLE installs AS PIVOT wide_sales ON days USING SUM(installs)":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
 "CREATE OR REPLACE TABLE installs AS WITH install_counts AS (SELECT category, name, days, installs FROM categories) PIVOT install_counts ON days USING SUM(installs)":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
 "CREATE OR REPLACE TEMP TABLE \"R \"\"x\"\"\" AS SELECT * FROM a":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
 "CREATE TABL r AS SELECT 1":{"error":true,"error_message":"syntax error at or near \"TABL\"","error_subtype":"SYNTAX_ERROR","error_type":"parser","location":"[7,4]","position":"7"},
@@ -1542,6 +1649,7 @@ mod tests {
 "PIVOT 'p.csv' ON c USING sum(v)":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
 "PIVOT (FROM t) JOIN u USING (k) ON c USING sum(v)":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
 "PIVOT (SELECT * FROM a) ON c USING sum(v)":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
+"PIVOT monthly_sales ON month USING SUM(amount) GROUP BY country":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
 "PIVOT read_csv('p.csv') ON c USING sum(v)":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
 "PIVOT t AS x JOIN u USING (k) ON c USING sum(v)":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
 "PIVOT t AS x ON c USING sum(v)":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
@@ -1588,6 +1696,8 @@ mod tests {
 "SET VARIABLE m = (SELECT max(d) FROM events)":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
 "SET threads TO 4":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
 "SUMMARIZE t":{"error":false,"statements":[{"named_param_map":[],"node":{"aggregate_handling":"STANDARD_HANDLING","cte_map":{"map":[]},"from_table":{"alias":"","catalog_name":"","qualified_name":{"path":[]},"query":{"aggregate_handling":"STANDARD_HANDLING","cte_map":{"map":[]},"from_table":{"alias":"","at_clause":null,"catalog_name":"","column_name_alias":[],"qualified_name":{"path":["t"]},"query_location":18446744073709551615,"query_location_length":0,"sample":null,"schema_name":"","table_name":"t","type":"BASE_TABLE"},"group_expressions":[],"group_sets":[],"having":null,"modifiers":[],"qualify":null,"sample":null,"select_list":[{"alias":"","class":"STAR","columns":false,"exclude_list":[],"expr":null,"qualified_exclude_list":[],"query_location":18446744073709551615,"query_location_length":0,"relation_name":"","rename_list":[],"replace_list":[],"type":"STAR"}],"type":"SELECT_NODE","where_clause":null},"query_location":18446744073709551615,"query_location_length":0,"sample":null,"schema_name":"","show_type":"SUMMARY","table_name":"","type":"SHOW_REF"},"group_expressions":[],"group_sets":[],"having":null,"modifiers":[],"qualify":null,"sample":null,"select_list":[{"alias":"","class":"STAR","columns":false,"exclude_list":[],"expr":null,"qualified_exclude_list":[],"query_location":18446744073709551615,"query_location_length":0,"relation_name":"","rename_list":[],"replace_list":[],"type":"STAR"}],"type":"SELECT_NODE","where_clause":null}}]},
+"UNPIVOT quarterly_report ON q1, q2, q3, q4 INTO NAME quarter VALUE amount":{"error":false,"statements":[{"named_param_map":[],"node":{"aggregate_handling":"STANDARD_HANDLING","cte_map":{"map":[]},"from_table":{"aggregates":[],"alias":"","column_name_alias":[],"groups":[],"include_nulls":false,"pivots":[{"entries":[{"alias":"","star_expr":{"alias":"","class":"COLUMN_REF","column_names":["q1"],"query_location":28,"query_location_length":2,"type":"COLUMN_REF"},"values":[]},{"alias":"","star_expr":{"alias":"","class":"COLUMN_REF","column_names":["q2"],"query_location":32,"query_location_length":2,"type":"COLUMN_REF"},"values":[]},{"alias":"","star_expr":{"alias":"","class":"COLUMN_REF","column_names":["q3"],"query_location":36,"query_location_length":2,"type":"COLUMN_REF"},"values":[]},{"alias":"","star_expr":{"alias":"","class":"COLUMN_REF","column_names":["q4"],"query_location":40,"query_location_length":2,"type":"COLUMN_REF"},"values":[]}],"pivot_enum":"","pivot_expressions":[],"unpivot_names":["quarter"]}],"query_location":18446744073709551615,"query_location_length":0,"sample":null,"source":{"alias":"","at_clause":null,"catalog_name":"","column_name_alias":[],"qualified_name":{"path":["quarterly_report"]},"query_location":8,"query_location_length":16,"sample":null,"schema_name":"","table_name":"quarterly_report","type":"BASE_TABLE"},"type":"PIVOT","unpivot_names":["amount"]},"group_expressions":[],"group_sets":[],"having":null,"modifiers":[],"qualify":null,"sample":null,"select_list":[{"alias":"","class":"STAR","columns":false,"exclude_list":[],"expr":null,"qualified_exclude_list":[],"query_location":18446744073709551615,"query_location_length":0,"relation_name":"","rename_list":[],"replace_list":[],"type":"STAR"}],"type":"SELECT_NODE","where_clause":null}}]},
+"UNPIVOT sensor_readings ON temp, humidity, pressure":{"error":false,"statements":[{"named_param_map":[],"node":{"aggregate_handling":"STANDARD_HANDLING","cte_map":{"map":[]},"from_table":{"aggregates":[],"alias":"","column_name_alias":[],"groups":[],"include_nulls":false,"pivots":[{"entries":[{"alias":"","star_expr":{"alias":"","class":"COLUMN_REF","column_names":["temp"],"query_location":27,"query_location_length":4,"type":"COLUMN_REF"},"values":[]},{"alias":"","star_expr":{"alias":"","class":"COLUMN_REF","column_names":["humidity"],"query_location":33,"query_location_length":8,"type":"COLUMN_REF"},"values":[]},{"alias":"","star_expr":{"alias":"","class":"COLUMN_REF","column_names":["pressure"],"query_location":43,"query_location_length":8,"type":"COLUMN_REF"},"values":[]}],"pivot_enum":"","pivot_expressions":[],"unpivot_names":["name"]}],"query_location":18446744073709551615,"query_location_length":0,"sample":null,"source":{"alias":"","at_clause":null,"catalog_name":"","column_name_alias":[],"qualified_name":{"path":["sensor_readings"]},"query_location":8,"query_location_length":15,"sample":null,"schema_name":"","table_name":"sensor_readings","type":"BASE_TABLE"},"type":"PIVOT","unpivot_names":["value"]},"group_expressions":[],"group_sets":[],"having":null,"modifiers":[],"qualify":null,"sample":null,"select_list":[{"alias":"","class":"STAR","columns":false,"exclude_list":[],"expr":null,"qualified_exclude_list":[],"query_location":18446744073709551615,"query_location_length":0,"relation_name":"","rename_list":[],"replace_list":[],"type":"STAR"}],"type":"SELECT_NODE","where_clause":null}}]},
 "UNPIVOT u ON a, b INTO NAME n VALUE v":{"error":false,"statements":[{"named_param_map":[],"node":{"aggregate_handling":"STANDARD_HANDLING","cte_map":{"map":[]},"from_table":{"aggregates":[],"alias":"","column_name_alias":[],"groups":[],"include_nulls":false,"pivots":[{"entries":[{"alias":"","star_expr":{"alias":"","class":"COLUMN_REF","column_names":["a"],"query_location":13,"query_location_length":1,"type":"COLUMN_REF"},"values":[]},{"alias":"","star_expr":{"alias":"","class":"COLUMN_REF","column_names":["b"],"query_location":16,"query_location_length":1,"type":"COLUMN_REF"},"values":[]}],"pivot_enum":"","pivot_expressions":[],"unpivot_names":["n"]}],"query_location":18446744073709551615,"query_location_length":0,"sample":null,"source":{"alias":"","at_clause":null,"catalog_name":"","column_name_alias":[],"qualified_name":{"path":["u"]},"query_location":8,"query_location_length":1,"sample":null,"schema_name":"","table_name":"u","type":"BASE_TABLE"},"type":"PIVOT","unpivot_names":["v"]},"group_expressions":[],"group_sets":[],"having":null,"modifiers":[],"qualify":null,"sample":null,"select_list":[{"alias":"","class":"STAR","columns":false,"exclude_list":[],"expr":null,"qualified_exclude_list":[],"query_location":18446744073709551615,"query_location_length":0,"relation_name":"","rename_list":[],"replace_list":[],"type":"STAR"}],"type":"SELECT_NODE","where_clause":null}}]},
 "VALUES (1)":{"error":false,"statements":[{"named_param_map":[],"node":{"aggregate_handling":"STANDARD_HANDLING","cte_map":{"map":[]},"from_table":{"alias":"valueslist","expected_names":[],"expected_types":[],"query_location":18446744073709551615,"query_location_length":0,"sample":null,"type":"EXPRESSION_LIST","values":[[{"alias":"","class":"CONSTANT","literal":{"kind":"INTEGER","text":"1"},"query_location":8,"query_location_length":1,"type":"VALUE_CONSTANT"}]]},"group_expressions":[],"group_sets":[],"having":null,"modifiers":[],"qualify":null,"sample":null,"select_list":[{"alias":"","class":"STAR","columns":false,"exclude_list":[],"expr":null,"qualified_exclude_list":[],"query_location":18446744073709551615,"query_location_length":0,"relation_name":"","rename_list":[],"replace_list":[],"type":"STAR"}],"type":"SELECT_NODE","where_clause":null}}]},
 "WITH C AS (SELECT 1) SELECT * FROM main.c, c":{"error":false,"statements":[{"named_param_map":[],"node":{"aggregate_handling":"STANDARD_HANDLING","cte_map":{"map":[{"key":"C","value":{"aliases":[],"key_targets":[],"materialized":"CTE_MATERIALIZE_DEFAULT","payload_aggregates":[],"query_node":{"aggregate_handling":"STANDARD_HANDLING","cte_map":{"map":[]},"from_table":{"alias":"","query_location":18446744073709551615,"query_location_length":0,"sample":null,"type":"EMPTY"},"group_expressions":[],"group_sets":[],"having":null,"modifiers":[],"qualify":null,"sample":null,"select_list":[{"alias":"","class":"CONSTANT","literal":{"kind":"INTEGER","text":"1"},"query_location":18,"query_location_length":1,"type":"VALUE_CONSTANT"}],"type":"SELECT_NODE","where_clause":null}}}]},"from_table":{"alias":"","condition":null,"delim_flipped":false,"duplicate_eliminated_columns":[],"is_implicit":true,"join_type":"INNER","left":{"alias":"","at_clause":null,"catalog_name":"","column_name_alias":[],"qualified_name":{"path":["main","c"]},"query_location":35,"query_location_length":6,"sample":null,"schema_name":"main","table_name":"c","type":"BASE_TABLE"},"nearest_approx":false,"nearest_count":1,"nearest_order_type":"ASCENDING","query_location":30,"query_location_length":14,"ranking_expression":null,"ref_type":"CROSS","right":{"alias":"","at_clause":null,"catalog_name":"","column_name_alias":[],"qualified_name":{"path":["c"]},"query_location":43,"query_location_length":1,"sample":null,"schema_name":"","table_name":"c","type":"BASE_TABLE"},"sample":null,"type":"JOIN","using_columns":[]},"group_expressions":[],"group_sets":[],"having":null,"modifiers":[],"qualify":null,"sample":null,"select_list":[{"alias":"","class":"STAR","columns":false,"exclude_list":[],"expr":null,"qualified_exclude_list":[],"query_location":28,"query_location_length":1,"relation_name":"","rename_list":[],"replace_list":[],"type":"STAR"}],"type":"SELECT_NODE","where_clause":null}}]},
@@ -2387,6 +2497,18 @@ mod tests {
         }
     }
 
+    fn the_steps_other_modules_tests_read_are_framed(ask: &mut dyn Ask) {
+        for sql in recorded_steps::READ_ELSEWHERE {
+            let s = read(ask, sql);
+            assert_eq!(s.len(), 1, "one statement in {sql:?}");
+            assert!(
+                !matches!(s[0].form, Form::Unread(_) | Form::NoData),
+                "{sql}: {:?}",
+                s[0].form
+            );
+        }
+    }
+
     /// Each check runs twice: from the recorded answers in every `cargo test`, and
     /// against the DuckDB `ARC_DUCKDB_RECORD_BIN` names when it is set.
     macro_rules! checks {
@@ -2447,6 +2569,7 @@ mod tests {
         utility_and_ddl_forms_frame_without_fallback,
         drop_table_and_view_record_destroys_while_drop_macro_is_no_data,
         the_steps_introspect_reads_are_read,
+        the_steps_other_modules_tests_read_are_framed,
     );
 
     #[test]

@@ -181,11 +181,9 @@
 //! Two build-time facts a consumer inherits, recorded here because they bite at
 //! resolve or link time rather than in this API:
 //!
-//! - `arcform` parses SQL with its **`sqlparser` fork**, published as
-//!   `arcform-sqlparser` and pinned to an exact version, so a consumer resolves it like
-//!   any other dependency and carries no patch entry. Its library is still named
-//!   `sqlparser`; a workspace that also depends on upstream `sqlparser` gets two
-//!   distinct crates, and their AST types do not mix.
+//! - `arcform` depends on the published **`sqlparser`** crate, version 0.64, so a
+//!   workspace that also depends on `sqlparser` resolves one crate when its own
+//!   requirement is compatible with that, and two when it is not.
 //! - The private engine still compiles into the library, so the **DuckDB C library**
 //!   must be present to build (`DUCKDB_LIB_DIR`/`DUCKDB_INCLUDE_DIR`, or a system
 //!   install the linker finds), even for a consumer that only loads specs.

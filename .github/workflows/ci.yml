@@ -118,8 +118,6 @@ jobs:
         run: python3 scripts/check_release_tag.py --release-rehearsal
       - name: The tag guard detects each defect it exists for
         run: python3 scripts/check_release_tag.py --self-test
-      - name: The published-fork check detects a changed source
-        run: python3 scripts/check_fork_published.py --self-test
       - name: Every pinned DuckDB version is the one Cargo.lock links
         run: python3 -I scripts/check_duckdb_version.py
       - name: The DuckDB version check detects each pin that disagrees
@@ -399,17 +397,11 @@ jobs:
         run: cargo test --workspace --features mcp
 
   # What crates.io would receive, checked on every pull request so a packaging fault
-  # shows before a tag. arcform is published as `arcform`, and depends on its sqlparser
-  # fork published as `arcform-sqlparser`. The fork is not a workspace member (that
-  # would put upstream's code under this repo's `--workspace` clippy and test gates),
-  # so it is addressed by its manifest path rather than `-p`.
-  #
-  # Until `arcform-sqlparser` is on crates.io, `cargo publish --dry-run -p arcform`
-  # cannot resolve it, so the last step builds what `cargo package` produces for
-  # arcform against what it produces for the fork: both .crate files unpacked, the
-  # fork patched in for the crates.io dependency, and `cargo check` run on the
-  # unpacked arcform. That catches an `include` list that leaves out a file the
-  # source embeds with `include_str!`, which the `--list` step alone would not.
+  # shows before a tag. arcform is published as `arcform`, and every dependency of it
+  # is on crates.io. The last step builds what `cargo package` produces: the .crate
+  # file unpacked and `cargo check` run on it. That catches an `include` list that
+  # leaves out a file the source embeds with `include_str!`, which the `--list` step
+  # alone would not.
   package:
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -436,40 +428,9 @@ jobs:
             echo "DUCKDB_INCLUDE_DIR=$HOME/duckdb"
           } >> "$GITHUB_ENV"
 
-      # arcform pins the fork with `=x.y.z`, and the path dependency builds this
-      # checkout whatever that says, so a fork bumped in one manifest and not the other
-      # would pass every other job and fail only at publish. This step enforces that
-      # the two manifests agree; it does not notice a source edit without a bump. The
-      # next step does.
-      - name: The fork's version is the one arcform pins
-        run: |
-          python3 - <<'PY'
-          import sys, tomllib
-          with open("Cargo.toml", "rb") as f:
-              wanted = tomllib.load(f)["dependencies"]["sqlparser"]["version"].removeprefix("=")
-          with open("vendor/sqlparser-0.55.0/Cargo.toml", "rb") as f:
-              have = tomllib.load(f)["package"]["version"]
-          if have != wanted:
-              print(f"::error::arcform pins arcform-sqlparser ={wanted} but the fork is {have}; "
-                    "bump both together: the fork's [package] version and arcform's sqlparser dependency")
-              sys.exit(1)
-          print(f"arcform-sqlparser {have} matches arcform's pin")
-          PY
-
-      # When the fork's version is already on crates.io, the published crate must be
-      # this tree's fork, file for file (the files cargo writes itself aside), or the
-      # release would skip publishing it and ship arcform against the old source.
-      # Before the version is published there is nothing to compare, and it passes.
-      - name: A published fork version is this tree's fork source
-        run: python3 scripts/check_fork_published.py --manifest-path vendor/sqlparser-0.55.0/Cargo.toml
-
-      - name: arcform-sqlparser publishes (dry run)
-        run: cargo publish --dry-run --manifest-path vendor/sqlparser-0.55.0/Cargo.toml --features visitor
-
       # The list is printed for the log, then held to the `include` rule: the source,
       # the embedded operator scripts, build.rs and the skills it embeds, and the
-      # top-level documents, and nothing else — no fixture, no example database, no
-      # vendored fork.
+      # top-level documents, and nothing else — no fixture and no example database.
       - name: arcform's package contents
         run: |
           set -euo pipefail
@@ -479,21 +440,22 @@ jobs:
             exit 1
           fi
 
-      - name: Packaged arcform builds against the packaged fork
+      # The release's own publish command, stopped before the upload: the manifest is
+      # one crates.io accepts and every dependency resolves from the registry.
+      - name: arcform publishes (dry run)
+        run: cargo publish --dry-run --locked --no-verify -p arcform
+
+      - name: Packaged arcform builds
         run: |
           set -euo pipefail
-          cargo package --manifest-path vendor/sqlparser-0.55.0/Cargo.toml --no-verify
           cargo package -p arcform --no-verify --exclude-lockfile
           size=$(wc -c < target/package/arcform-*.crate)
           echo "arcform .crate: $size bytes"
           test "$size" -lt 10000000
           work="$RUNNER_TEMP/packaged"
           mkdir -p "$work"
-          tar -xzf vendor/sqlparser-0.55.0/target/package/arcform-sqlparser-*.crate -C "$work"
           tar -xzf target/package/arcform-*.crate -C "$work"
-          fork=$(ls -d "$work"/arcform-sqlparser-*)
           crate=$(ls -d "$work"/arcform-[0-9]*)
-          printf '\n[patch.crates-io]\narcform-sqlparser = { path = "%s" }\n' "$fork" >> "$crate/Cargo.toml"
           cp Cargo.lock "$crate/"
           cargo check --manifest-path "$crate/Cargo.toml" --features mcp --target-dir target/packaged
           cargo check --manifest-path "$crate/Cargo.toml" --no-default-features --target-dir target/packaged
