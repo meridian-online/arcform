@@ -7,7 +7,6 @@
 !src/
 !skills/
 !operators/
-!vendor/
 !tests/fixtures/
 !runner/entrypoint.sh
 **/target/
