@@ -1,8 +1,9 @@
 //! End-to-end: `arc run` takes what each SQL step reads and produces from DuckDB's own
-//! parse of it, through the real `arc` binary; `ARC_SQL_READER=sqlparser` makes it take
-//! them from arc's own parser; a statement DuckDB's reading cannot take is read by arc's
-//! own, and one neither can read draws a warning naming the step; and a command that reads
-//! the graph with no DuckDB 2 to ask reads it with arc's own parser and says so once.
+//! parse of it, through the real `arc` binary; `ARC_SQL_READER`, which once chose the reader,
+//! is ignored whatever it is set to; a statement DuckDB's reading cannot take is read by
+//! arc's own parser, and one neither can read draws a warning naming the step; and a command
+//! that reads the graph with no DuckDB 2 to ask reads it with arc's own parser and says so
+//! once.
 //!
 //! The runs ask the DuckDB 2.0 command line `ARC_DUCKDB_RECORD_BIN` names when it is set,
 //! and the `duckdb` on PATH otherwise, as `ci.yml`'s build job and any `arc run` do.
@@ -17,14 +18,13 @@ use common::strip_ansi;
 
 const RECORD_ENV: &str = "ARC_DUCKDB_RECORD_BIN";
 
-/// Which reader a run is told to use, and so which DuckDB it runs.
+/// The environment a run is given, and so which DuckDB it runs.
 enum Reader {
     /// `ARC_SQL_READER` unset, on [`duckdb`].
     Default,
-    /// `ARC_SQL_READER=sqlparser`, on [`duckdb`].
-    Sqlparser,
-    /// `ARC_SQL_READER` set to `value`, on the `duckdb` found on PATH.
-    Told(&'static str),
+    /// `ARC_SQL_READER` set to `value`, as a shell that still exports it has it, on
+    /// [`duckdb`].
+    Stale(&'static str),
     /// `ARC_SQL_READER` unset, on the executable at this path.
     Program(PathBuf),
 }
@@ -65,7 +65,7 @@ fn project(steps: &[(&str, &str)]) -> tempfile::TempDir {
     dir
 }
 
-/// One `arc run` of `project` with `reader`. The variables this file sets are cleared
+/// One `arc run` of `project` in the environment `reader` names. The variables this file sets are cleared
 /// first, so the environment the tests run in does not choose for them.
 fn arc_run(project: &Path, reader: Reader) -> Run {
     let mut command = Command::new(env!("CARGO_BIN_EXE_arc"));
@@ -78,16 +78,13 @@ fn arc_run(project: &Path, reader: Reader) -> Run {
         command.env_remove(var);
     }
     match reader {
-        Reader::Default | Reader::Sqlparser => {
+        Reader::Default | Reader::Stale(_) => {
             if let Some(bin) = duckdb() {
                 command.env("ARC_DUCKDB_BIN", bin);
             }
-            if matches!(reader, Reader::Sqlparser) {
-                command.env("ARC_SQL_READER", "sqlparser");
+            if let Reader::Stale(value) = reader {
+                command.env("ARC_SQL_READER", value);
             }
-        }
-        Reader::Told(value) => {
-            command.env("ARC_SQL_READER", value);
         }
         Reader::Program(path) => {
             command.env("ARC_DUCKDB_BIN", path);
@@ -139,21 +136,19 @@ fn statements(contract: &serde_json::Value, step: &str) -> Vec<(Vec<String>, Vec
         .collect()
 }
 
-/// The contract's assets, each as its name, kind, producer and consumers, sorted.
-fn assets(contract: &serde_json::Value) -> Vec<String> {
-    let mut assets: Vec<String> = contract["assets"]
+/// Which reader the contract names for each statement of `step`.
+fn read_by(contract: &serde_json::Value, step: &str) -> Vec<String> {
+    contract["steps"]
         .as_array()
-        .expect("assets array")
+        .expect("steps array")
         .iter()
-        .map(|a| {
-            format!(
-                "{} [{}] produced_by={} consumed_by={}",
-                a["name"], a["kind"], a["produced_by"], a["consumed_by"]
-            )
-        })
-        .collect();
-    assets.sort();
-    assets
+        .find(|s| s["name"] == step)
+        .unwrap_or_else(|| panic!("no step {step:?} in the contract"))["sql"]["statements"]
+        .as_array()
+        .expect("statements array")
+        .iter()
+        .map(|s| s["read_by"].as_str().unwrap_or("absent").to_string())
+        .collect()
 }
 
 /// The printed asset graph's entry for `asset`: its header line and the lines under it,
@@ -229,42 +224,53 @@ fn with_the_reader_unset_a_step_is_read_from_duckdbs_parse() {
     );
 }
 
+/// `ARC_SQL_READER` chose the reader while DuckDB's was on trial. A shell that still
+/// exports it, with either value it took or one it never did, runs as one without it: the
+/// step is read from DuckDB's parse, which reads the table inside the `EXISTS` and the
+/// `ASOF` join arc's own parser reads neither of.
 #[test]
-fn sqlparser_forces_arcs_own_reading() {
-    let dir = project(&[("load", LOAD), ("exists", EXISTS), ("asof", ASOF)]);
-    let by_duckdb = arc_run(dir.path(), Reader::Default);
-    assert_eq!(by_duckdb.code, Some(0), "{}", by_duckdb.printed());
-    assert_eq!(
-        statements(&read_contract(dir.path()), "exists"),
-        [(
-            vec!["e".to_string()],
-            vec!["t".to_string(), "u".to_string()]
-        )],
-        "DuckDB's parse reads the table inside the EXISTS"
-    );
-
-    let dir = project(&[("load", LOAD), ("exists", EXISTS), ("asof", ASOF)]);
-    let run = arc_run(dir.path(), Reader::Sqlparser);
-    assert_eq!(run.code, Some(0), "arc run must exit 0:\n{}", run.printed());
-    let contract = read_contract(dir.path());
-    assert_eq!(
-        statements(&contract, "exists"),
-        [(vec!["e".to_string()], vec!["t".to_string()])],
-        "arc's own parser reads no table inside an EXISTS"
-    );
-    assert_eq!(
-        statements(&contract, "asof"),
-        [(Vec::new(), Vec::new())],
-        "arc's own parser cannot parse the ASOF join, which reads nothing"
-    );
-    assert_eq!(
-        warnings(&run),
-        [
-            "warning: could not read statement 1 of asof (asof.sql:1) \u{2014} treating it as \
-          reading nothing"
-        ],
-        "the statement arc's own parser cannot read is named"
-    );
+fn stale_arc_sql_reader_env_is_ignored() {
+    for value in ["sqlparser", "duckdb", "sqlparser-rs", ""] {
+        let dir = project(&[("load", LOAD), ("exists", EXISTS), ("asof", ASOF)]);
+        let run = arc_run(dir.path(), Reader::Stale(value));
+        assert_eq!(
+            run.code,
+            Some(0),
+            "ARC_SQL_READER={value:?}: arc run must exit 0:\n{}",
+            run.printed()
+        );
+        assert_eq!(
+            warnings(&run),
+            [] as [&str; 0],
+            "ARC_SQL_READER={value:?}: {}",
+            run.printed()
+        );
+        let contract = read_contract(dir.path());
+        assert_eq!(
+            statements(&contract, "exists"),
+            [(
+                vec!["e".to_string()],
+                vec!["t".to_string(), "u".to_string()]
+            )],
+            "ARC_SQL_READER={value:?}: DuckDB's parse reads the table inside the EXISTS"
+        );
+        assert_eq!(
+            statements(&contract, "asof"),
+            [(
+                vec!["r".to_string()],
+                vec!["t".to_string(), "u".to_string()]
+            )],
+            "ARC_SQL_READER={value:?}: DuckDB's parse reads the ASOF join"
+        );
+        for step in ["load", "exists", "asof"] {
+            let read_by = read_by(&contract, step);
+            assert!(
+                !read_by.is_empty() && read_by.iter().all(|by| by == "duckdb"),
+                "ARC_SQL_READER={value:?}: every statement of {step} is read by DuckDB: \
+                 {read_by:?}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -343,7 +349,6 @@ fn arc_sql_record_without_duckdb_on_path_reads_with_sqlparser_and_warns_once() {
         .current_dir(&dir)
         .env("PATH", &empty)
         .env("ARCFORM_HISTORY_DIR", root.path().join("history"))
-        .env_remove("ARC_SQL_READER")
         .env_remove("ARC_DUCKDB_BIN")
         .args([
             "sql",
@@ -426,7 +431,7 @@ fn arc_run_without_a_duckdb_2_is_refused_before_a_step_runs() {
 }
 
 #[test]
-fn table_functions_are_read_alike_by_either_reader() {
+fn table_functions_are_read_by_the_rules_arc_keeps_for_them() {
     let steps = [
         (
             "xlsx",
@@ -440,22 +445,15 @@ fn table_functions_are_read_alike_by_either_reader() {
         ),
     ];
     for (step, sql) in steps {
-        let mut read = Vec::new();
-        for reader in [Reader::Sqlparser, Reader::Default] {
-            let dir = project(&[(step, sql)]);
-            let run = arc_run(dir.path(), reader);
-            let contract = read_contract(dir.path());
-            read.push((
-                statements(&contract, step),
-                assets(&contract),
-                run.unread_warnings(),
-            ));
-        }
+        let dir = project(&[(step, sql)]);
+        let run = arc_run(dir.path(), Reader::Default);
+        let contract = read_contract(dir.path());
         assert_eq!(
-            read[1], read[0],
-            "{step}: DuckDB's parse (right) against arc's own (left)"
+            read_by(&contract, step),
+            ["duckdb"],
+            "{step}: read from DuckDB's parse"
         );
-        let (statements, _, warnings) = &read[1];
+        let statements = statements(&contract, step);
         match step {
             "xlsx" => assert_eq!(
                 statements[0].1,
@@ -463,10 +461,18 @@ fn table_functions_are_read_alike_by_either_reader() {
                 "read_xlsx records its file"
             ),
             "range" => assert_eq!(statements[0].1, [] as [&str; 0], "range reads no table"),
-            _ => assert_eq!(
-                *warnings, 1,
-                "one warning asks for depends_on: and produces:"
-            ),
+            _ => {
+                assert_eq!(
+                    statements[0].1,
+                    [] as [&str; 0],
+                    "a table function arc does not read records no table"
+                );
+                assert_eq!(
+                    run.unread_warnings(),
+                    1,
+                    "one warning asks for depends_on: and produces:"
+                );
+            }
         }
     }
 }
@@ -500,31 +506,6 @@ fn a_copy_from_a_query_records_its_file_and_the_querys_table() {
         file.contains(&"produced by export".to_string()),
         "the printed graph does not show export producing out.csv: {file:?}"
     );
-}
-
-#[test]
-fn a_reader_arc_does_not_have_is_refused_naming_the_ones_it_has() {
-    for value in ["DuckDB", "sqlparser-rs", ""] {
-        let dir = project(&[("load", LOAD)]);
-        let run = arc_run(dir.path(), Reader::Told(value));
-        assert_eq!(
-            run.code,
-            Some(1),
-            "ARC_SQL_READER={value:?}: arc run must refuse:\n{}",
-            run.printed()
-        );
-        assert!(
-            run.stderr.contains(&format!("ARC_SQL_READER is '{value}'"))
-                && run.stderr.contains("`duckdb`")
-                && run.stderr.contains("`sqlparser`"),
-            "ARC_SQL_READER={value:?}: the refusal must name the value and the two it takes:\n{}",
-            run.stderr
-        );
-        assert!(
-            !dir.path().join("reader.duckdb").exists(),
-            "ARC_SQL_READER={value:?}: a step ran"
-        );
-    }
 }
 
 #[test]

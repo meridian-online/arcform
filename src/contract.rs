@@ -348,9 +348,8 @@ pub struct StatementInfo {
     /// statement could not be placed: DuckDB's tokens place it when DuckDB read the step, and the
     /// lexical split does when sqlparser-rs did and the two count the statements alike.
     pub byte_range: Option<[usize; 2]>,
-    /// Which reader read the statement: `duckdb`, `sqlparser` (chosen with
-    /// `ARC_SQL_READER=sqlparser`, or reading a statement DuckDB's reading could not take),
-    /// or `nothing`. Absent in a contract written before arc recorded it.
+    /// Which reader read the statement: `duckdb`, `sqlparser` (reading a statement DuckDB's
+    /// reading could not take, or a step no DuckDB 2 answered for), or `nothing`. Absent in a contract written before arc recorded it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub read_by: Option<String>,
 }
@@ -1067,26 +1066,23 @@ fn build_step(
             Ok(bytes) => {
                 let text = String::from_utf8_lossy(&bytes).to_string();
                 let hash = crate::state::content_hash(&bytes);
-                let statements = match crate::introspect::read_sql(&text) {
-                    Ok(step_sql) => {
-                        let read_by = step_sql.read_by;
-                        let ranges = step_sql.byte_ranges;
-                        let list = step_sql.statements;
-                        // Each statement's source byte range comes with its reading: from
-                        // DuckDB's tokens when DuckDB read the step, else from the lexical
-                        // cut, dropped when that cut counts the statements differently.
-                        list.into_iter()
-                            .enumerate()
-                            .map(|(i, a)| StatementInfo {
-                                produces: a.outputs.into_iter().collect(),
-                                reads: a.inputs.into_iter().collect(),
-                                byte_range: ranges.get(i).copied().flatten().map(|(s, e)| [s, e]),
-                                read_by: read_by.get(i).map(|r| r.as_str().to_string()),
-                            })
-                            .collect()
-                    }
-                    Err(_) => Vec::new(),
-                };
+                let step_sql = crate::introspect::read_sql(&text);
+                let read_by = step_sql.read_by;
+                let ranges = step_sql.byte_ranges;
+                // Each statement's source byte range comes with its reading: from DuckDB's
+                // tokens when DuckDB read the step, else from the lexical cut, dropped when
+                // that cut counts the statements differently.
+                let statements = step_sql
+                    .statements
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, a)| StatementInfo {
+                        produces: a.outputs.into_iter().collect(),
+                        reads: a.inputs.into_iter().collect(),
+                        byte_range: ranges.get(i).copied().flatten().map(|(s, e)| [s, e]),
+                        read_by: read_by.get(i).map(|r| r.as_str().to_string()),
+                    })
+                    .collect();
                 (text, hash, statements)
             }
             Err(_) => (String::new(), String::new(), Vec::new()),

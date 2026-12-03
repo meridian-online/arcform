@@ -155,75 +155,66 @@ impl AssetGraph {
             if let Some(sql_path) = step.sql_file() {
                 let full_path = manifest_dir.join(sql_path);
                 match std::fs::read_to_string(&full_path) {
-                    Ok(sql_content) => match introspect::read_sql(&sql_content) {
-                        Ok(step_sql) => {
-                            if let Some(reason) = &step_sql.unreadable {
-                                graph.unreadable.push(UnreadableStep {
-                                    step: step.name.clone(),
-                                    file: sql_path.to_string(),
-                                    reason: reason.clone(),
-                                });
-                            }
-                            // A statement no reader could read reads nothing, and says so.
-                            for unread in &step_sql.unread {
-                                graph
-                                    .warnings
-                                    .push(introspect::unread_warning(&step.name, sql_path, unread));
-                            }
-                            let sql_assets = step_sql.merged();
-                            for asset in &sql_assets.outputs {
-                                let kind = sql_assets
-                                    .kinds
-                                    .get(asset)
-                                    .copied()
-                                    .unwrap_or(AssetKind::Table);
-                                StepAssets::record(
-                                    &mut step_assets.produces,
-                                    &mut step_assets.declared_case,
-                                    &mut step_assets.declared_kind,
-                                    asset,
-                                    kind,
-                                );
-                            }
-                            for asset in &sql_assets.inputs {
-                                // The tables a run's checks and measures read of arc's own
-                                // are not graph assets: a step cannot make them.
-                                if (step.is_check() || step.is_measure())
-                                    && crate::check::is_reserved_table(asset)
-                                {
-                                    continue;
-                                }
-                                let kind = sql_assets
-                                    .kinds
-                                    .get(asset)
-                                    .copied()
-                                    .unwrap_or(AssetKind::Table);
-                                StepAssets::record(
-                                    &mut step_assets.reads,
-                                    &mut step_assets.declared_case,
-                                    &mut step_assets.declared_kind,
-                                    asset,
-                                    kind,
-                                );
-                            }
-                            step_assets.internal.extend(sql_assets.internal);
-                            step_assets.destroys.extend(sql_assets.destroys);
-                            unread_calls.extend(
-                                sql_assets
-                                    .unread_table_functions
-                                    .into_iter()
-                                    .map(|function| (step.name.as_str(), function)),
+                    Ok(sql_content) => {
+                        let step_sql = introspect::read_sql(&sql_content);
+                        if let Some(reason) = &step_sql.unreadable {
+                            graph.unreadable.push(UnreadableStep {
+                                step: step.name.clone(),
+                                file: sql_path.to_string(),
+                                reason: reason.clone(),
+                            });
+                        }
+                        // A statement no reader could read reads nothing, and says so.
+                        for unread in &step_sql.unread {
+                            graph
+                                .warnings
+                                .push(introspect::unread_warning(&step.name, sql_path, unread));
+                        }
+                        let sql_assets = step_sql.merged();
+                        for asset in &sql_assets.outputs {
+                            let kind = sql_assets
+                                .kinds
+                                .get(asset)
+                                .copied()
+                                .unwrap_or(AssetKind::Table);
+                            StepAssets::record(
+                                &mut step_assets.produces,
+                                &mut step_assets.declared_case,
+                                &mut step_assets.declared_kind,
+                                asset,
+                                kind,
                             );
                         }
-                        Err(reason) => {
-                            // `ARC_SQL_READER` names no reader: `arc run` refuses before
-                            // this, and a command that reads the graph alone says so.
-                            graph.warnings.push(format!(
-                                "could not read {}: {} \u{2014} treating as opaque step",
-                                sql_path, reason
-                            ));
+                        for asset in &sql_assets.inputs {
+                            // The tables a run's checks and measures read of arc's own
+                            // are not graph assets: a step cannot make them.
+                            if (step.is_check() || step.is_measure())
+                                && crate::check::is_reserved_table(asset)
+                            {
+                                continue;
+                            }
+                            let kind = sql_assets
+                                .kinds
+                                .get(asset)
+                                .copied()
+                                .unwrap_or(AssetKind::Table);
+                            StepAssets::record(
+                                &mut step_assets.reads,
+                                &mut step_assets.declared_case,
+                                &mut step_assets.declared_kind,
+                                asset,
+                                kind,
+                            );
                         }
-                    },
+                        step_assets.internal.extend(sql_assets.internal);
+                        step_assets.destroys.extend(sql_assets.destroys);
+                        unread_calls.extend(
+                            sql_assets
+                                .unread_table_functions
+                                .into_iter()
+                                .map(|function| (step.name.as_str(), function)),
+                        );
+                    }
                     Err(e) => {
                         // File read errors are not asset graph errors — the
                         // runner will catch missing files during execution.

@@ -289,8 +289,8 @@ jobs:
 
       # The reader in src/duckdb_lineage.rs asks a DuckDB 2.0 command line for its parse of
       # a step, and the refusals in src/engine.rs read each SQL file's tokens from one
-      # (src/duckdb_tokens.rs). Their tests that start a named DuckDB, the parity gate in
-      # tests/reader_parity.rs, which reads every SQL file in the repo with both readers,
+      # (src/duckdb_tokens.rs). Their tests that start a named DuckDB, the reader gate in
+      # tests/reader_parity.rs, which holds that DuckDB's parse reads every SQL file in the repo,
       # the token-cache test in tests/vetted_extensions.rs, and `arc test`'s fixture round
       # trips in src/protocol_test/fixture.rs are #[ignore]d so the step
       # above reports them as ignored; run them here on the v2.0.0 release command line

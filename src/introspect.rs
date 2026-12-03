@@ -1,10 +1,10 @@
 //! SQL introspection: what a SQL step reads and produces.
 //!
-//! Two readers take a step apart. By default DuckDB's own parse is read, through
+//! Two readers take a step apart. DuckDB's own parse is read, through
 //! [`crate::duckdb_lineage`], from the DuckDB arc runs, which has to be a 2.x build; a
-//! statement that reading cannot read is parsed by sqlparser-rs with its DuckDB dialect.
-//! `ARC_SQL_READER=sqlparser` has sqlparser-rs read every statement. Either reader's
-//! statements pass through the same rules here: which table function reads a
+//! statement that reading cannot read is parsed by sqlparser-rs with its DuckDB dialect, as
+//! is a whole step when no DuckDB 2 answers. Either reader's statements pass through the
+//! same rules here: which table function reads a
 //! file, which reads no table, which one's arguments arc does not read, and whether a
 //! `COPY … TO` writes a file or a directory.
 //!
@@ -208,47 +208,6 @@ fn cast_string_to_bool(s: &str) -> Option<bool> {
     }
 }
 
-/// Names the reader that takes a SQL step's reads and produces. Unset or `duckdb`, DuckDB's
-/// own parse is read, with sqlparser-rs reading each statement DuckDB's reading cannot;
-/// `sqlparser` has sqlparser-rs read every statement, a way round a mapping bug in DuckDB's
-/// reading while it is fixed.
-pub(crate) const SQL_READER_ENV: &str = "ARC_SQL_READER";
-
-/// The value of [`SQL_READER_ENV`] that chooses DuckDB's parse, as unset does.
-const DUCKDB_READER: &str = "duckdb";
-
-/// The value of [`SQL_READER_ENV`] that chooses sqlparser-rs for every statement.
-const SQLPARSER_READER: &str = "sqlparser";
-
-/// Which reader [`SQL_READER_ENV`] chooses.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Reader {
-    DuckDb,
-    Sqlparser,
-}
-
-fn reader() -> Result<Reader, String> {
-    match std::env::var_os(SQL_READER_ENV) {
-        None => Ok(Reader::DuckDb),
-        Some(value) if value == DUCKDB_READER => Ok(Reader::DuckDb),
-        Some(value) if value == SQLPARSER_READER => Ok(Reader::Sqlparser),
-        Some(value) => Err(format!(
-            "{SQL_READER_ENV} is '{}', and the values it takes are `{DUCKDB_READER}`, which \
-             reads a SQL step with DuckDB's own parser as arc does with it unset, and \
-             `{SQLPARSER_READER}`, which reads it with arc's own",
-            value.to_string_lossy()
-        )),
-    }
-}
-
-/// Refuses a run, before a step runs, when [`SQL_READER_ENV`] names no reader. Whether the
-/// DuckDB arc runs gives a parse is asked in the asset graph's own questions, which `arc run`
-/// asks before its first step: a DuckDB 2 that gives no tree refuses each SQL step that holds
-/// a statement as unreadable (see [`StepSql::unreadable`]), and starts no process of its own.
-pub(crate) fn check_reader() -> Result<(), String> {
-    reader().map(|_| ())
-}
-
 /// What each statement of a SQL step reads and produces, in source order, and the
 /// statements no reader could read.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -275,8 +234,8 @@ pub struct StepSql {
 pub enum ReadBy {
     /// DuckDB's reading.
     DuckDb,
-    /// sqlparser-rs's: the reader chosen, or the one that read a statement DuckDB's reading
-    /// could not take.
+    /// sqlparser-rs's: it read a statement DuckDB's reading could not take, or a step no
+    /// DuckDB 2 answered for.
     Sqlparser,
     /// Neither: the statement reads nothing, and draws [`unread_warning`].
     Nothing,
@@ -335,22 +294,20 @@ pub fn unread_warning(step: &str, file: &str, unread: &UnreadStatement) -> Strin
     )
 }
 
-/// What each statement of `sql` reads and produces, by the reader [`SQL_READER_ENV`]
-/// chooses. `Err` only when it names no reader.
+/// What each statement of `sql` reads and produces, from DuckDB's parse of it.
 ///
-/// With DuckDB's reader, a statement it cannot read is read by sqlparser-rs. When the
-/// DuckDB arc runs does not answer, or is not a 2.x build, the whole step is read by
-/// sqlparser-rs, and arc says so once in the process: `arc run` refuses before reading
-/// (see [`check_reader`]), so this is a command that reads the graph without running it.
-/// When a DuckDB 2 answered and its answer for this step could not be read, sqlparser-rs
-/// reads the step and [`StepSql::unreadable`] says why; see [`from_duckdb`].
-pub fn read_sql(sql: &str) -> Result<StepSql, String> {
-    match reader()? {
-        Reader::Sqlparser => Ok(sqlparser_step(sql)),
-        #[cfg(test)]
-        Reader::DuckDb if !test_reading::is_set() => Ok(sqlparser_step(sql)),
-        Reader::DuckDb => Ok(from_duckdb(sql, duckdb_reading(sql))),
+/// A statement DuckDB's reading cannot read is read by sqlparser-rs. When the DuckDB arc
+/// runs does not answer, or is not a 2.x build, the whole step is read by sqlparser-rs, and
+/// arc says so once in the process: `arc run` refuses such an engine before it reads a
+/// step, so this is a command that reads the graph without running it. When a DuckDB 2
+/// answered and its answer for this step could not be read, sqlparser-rs reads the step and
+/// [`StepSql::unreadable`] says why; see [`from_duckdb`].
+pub fn read_sql(sql: &str) -> StepSql {
+    #[cfg(test)]
+    if !test_reading::is_set() {
+        return sqlparser_step(sql);
     }
+    from_duckdb(sql, duckdb_reading(sql))
 }
 
 /// DuckDB's reading of `sql`, from the DuckDB arc runs.
@@ -452,8 +409,7 @@ pub fn unreadable_warning(step: &str, file: &str, reason: &str) -> String {
 pub fn unreadable_refusal(step: &str, file: &str, reason: &str) -> String {
     format!(
         "step '{step}' ({file}): arc reads what each SQL step reads and produces from DuckDB \
-         2's own parse, and DuckDB's answer for it could not be read: {reason}; \
-         {SQL_READER_ENV}={SQLPARSER_READER} reads the steps with arc's own parser instead"
+         2's own parse, and DuckDB's answer for it could not be read: {reason}"
     )
 }
 
@@ -1667,7 +1623,7 @@ mod tests {
         let sql = "SELECT 1;\nCREATE TABLE t AS SELECT 2;\n";
         let step = test_reading::with(
             |_| Err(duckdb_lineage::Refusal::Unreadable("no answer".to_string())),
-            || read_sql(sql).unwrap(),
+            || read_sql(sql),
         );
         assert_eq!(step.unreadable.as_deref(), Some("no answer"));
         assert_eq!(
@@ -1677,12 +1633,12 @@ mod tests {
         );
     }
 
-    /// `ARC_SQL_READER=sqlparser` reads through `sqlparser_step`, as a lib test with no
-    /// recorded reading does.
+    /// A lib test with no recorded reading reads through `sqlparser_step`, as a step no
+    /// DuckDB 2 answered for does.
     #[test]
     fn the_sqlparser_reader_places_ranges_past_the_lines_the_command_line_drops() {
         let sql = ".mode list\n# note\nSELECT 1;\r\n.print x\nSELECT 2;\n";
-        let step = read_sql(sql).unwrap();
+        let step = read_sql(sql);
         let slices: Vec<_> = step
             .byte_ranges
             .iter()

@@ -276,13 +276,11 @@ pub(crate) fn plan_test(
         let Some(path) = hook.as_ref().and_then(|h| h.sql.as_deref()) else {
             continue;
         };
-        // A file that cannot be read or parsed is the run's to report, not the plan's.
+        // A file that cannot be read is the run's to report, not the plan's.
         let Ok(sql) = std::fs::read_to_string(dir.join(path)) else {
             continue;
         };
-        let Ok(read) = crate::introspect::read_sql(&sql) else {
-            continue;
-        };
+        let read = crate::introspect::read_sql(&sql);
         let assets = read.merged();
         let who = format!("hook '{slot}'");
         refuse_remote(
@@ -301,9 +299,7 @@ pub(crate) fn plan_test(
 
     // A break is SQL DuckDB runs too, so it is read and refused the same way.
     for (key, statements) in &test.breaks {
-        let Ok(read) = crate::introspect::read_sql(statements) else {
-            continue;
-        };
+        let read = crate::introspect::read_sql(statements);
         let assets = read.merged();
         let who = format!("the break of {key}");
         refuse_remote(

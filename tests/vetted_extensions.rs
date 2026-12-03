@@ -2949,7 +2949,6 @@ fn run_on_engine(protocol: &Protocol, engine: &Path) -> Outcome {
         .env("ARCFORM_DB_DIR", protocol.root.path().join("db"))
         .env("HOME", protocol.root.path())
         .env_remove("ARC_ALLOW_UNTESTED_ENGINE")
-        .env_remove("ARC_SQL_READER")
         .output()
         .expect("spawn arc");
     let log = protocol.root.path().join("duckdb.log");

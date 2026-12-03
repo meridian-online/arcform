@@ -621,7 +621,7 @@ pub(crate) fn check_query(dir: &Path, step: &Step) -> Result<StepQuery> {
             what(step)
         )))
     };
-    let read = crate::introspect::read_sql(&text).map_err(Error::SqlReader)?;
+    let read = crate::introspect::read_sql(&text);
     let count = read.statements.len();
     if count != 1 {
         return refuse(format!("holds {count} statements"));
