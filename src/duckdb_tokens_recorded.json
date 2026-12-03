@@ -172,6 +172,8 @@
 "CREATE TABLE z AS SELECT * FROM y;":[[0,"CREATE"],[7,"TABLE"],[13,"z"],[15,"AS"],[18,"SELECT"],[25,"*"],[27,"FROM"],[32,"y"],[33,";"]],
 "CREATE TEMP TABLE wide AS SELECT * FROM (PIVOT crosstab ON region USING sum(n) GROUP BY product) ORDER BY product;":[[0,"CREATE"],[7,"TEMP"],[12,"TABLE"],[18,"wide"],[23,"AS"],[26,"SELECT"],[33,"*"],[35,"FROM"],[40,"("],[41,"PIVOT"],[47,"crosstab"],[56,"ON"],[59,"region"],[66,"USING"],[72,"sum"],[75,"("],[76,"n"],[77,")"],[79,"GROUP"],[85,"BY"],[88,"product"],[95,")"],[97,"ORDER"],[103,"BY"],[106,"product"],[113,";"]],
 "CREATE TEMPORARY VIEW w AS FROM c;":[[0,"CREATE"],[7,"TEMPORARY"],[17,"VIEW"],[22,"w"],[24,"AS"],[27,"FROM"],[32,"c"],[33,";"]],
+"CREATE TYPE IF NOT EXISTS empty AS ENUM ();":[[0,"CREATE"],[7,"TYPE"],[12,"IF"],[15,"NOT"],[19,"EXISTS"],[26,"empty"],[32,"AS"],[35,"ENUM"],[40,"("],[41,")"],[42,";"]],
+"CREATE TYPE birds AS ENUM (SELECT v FROM inputs);":[[0,"CREATE"],[7,"TYPE"],[12,"birds"],[18,"AS"],[21,"ENUM"],[26,"("],[27,"SELECT"],[34,"v"],[36,"FROM"],[41,"inputs"],[47,")"],[48,";"]],
 "CREATE TYPE mood AS ENUM ('ok', 'sad');":[[0,"CREATE"],[7,"TYPE"],[12,"mood"],[17,"AS"],[20,"ENUM"],[25,"("],[26,"'ok'"],[30,","],[32,"'sad'"],[37,")"],[38,";"]],
 "CREATE UNIQUE INDEX emp_id ON emp (id);":[[0,"CREATE"],[7,"UNIQUE"],[14,"INDEX"],[20,"emp_id"],[27,"ON"],[30,"emp"],[34,"("],[35,"id"],[37,")"],[38,";"]],
 "CREATE VIEW query (a) AS SELECT 1;":[[0,"CREATE"],[7,"VIEW"],[12,"query"],[18,"("],[19,"a"],[20,")"],[22,"AS"],[25,"SELECT"],[32,"1"],[33,";"]],

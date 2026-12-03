@@ -136,6 +136,9 @@ pub struct AssetReading {
 /// running: missing or invalid `arcform.yaml`, unknown operators,
 /// unreadable DuckDB parses, invalid check/measure shapes or
 /// publish-before-check order, case collisions, and dependency order violations.
+/// It does not refuse a Protocol whose `engine:` is not `duckdb`, which `arc run` and
+/// `arc test` refuse when it holds SQL: such a Protocol is read in its engine's dialect,
+/// and arc cannot run it.
 pub fn read_protocol(dir: &Path, options: &ReadOptions) -> Result<ProtocolReading> {
     let path = dir.join(MANIFEST_FILENAME);
     if !path.exists() {
