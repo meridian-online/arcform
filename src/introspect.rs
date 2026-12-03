@@ -28,7 +28,10 @@ use sqlparser::ast::{
     FunctionArg, FunctionArgExpr, Insert, Merge, ObjectName, Statement, TableFactor,
     TableFunctionArgs, TableObject, Value, visit_expressions,
 };
-use sqlparser::dialect::DuckDbDialect;
+use sqlparser::dialect::{
+    BigQueryDialect, Dialect, DuckDbDialect, GenericDialect, MySqlDialect, PostgreSqlDialect,
+    RedshiftSqlDialect, SQLiteDialect, SnowflakeDialect,
+};
 use sqlparser::parser::Parser;
 
 use crate::asset_kind::AssetKind;
@@ -294,20 +297,61 @@ pub fn unread_warning(step: &str, file: &str, unread: &UnreadStatement) -> Strin
     )
 }
 
-/// What each statement of `sql` reads and produces, from DuckDB's parse of it.
+/// What each statement of `sql` reads and produces, for a Protocol whose `engine:` is
+/// `engine`.
 ///
-/// A statement DuckDB's reading cannot read is read by sqlparser-rs. When the DuckDB arc
-/// runs does not answer, or is not a 2.x build, the whole step is read by sqlparser-rs, and
-/// arc says so once in the process: `arc run` refuses such an engine before it reads a
-/// step, so this is a command that reads the graph without running it. When a DuckDB 2
-/// answered and its answer for this step could not be read, sqlparser-rs reads the step and
-/// [`StepSql::unreadable`] says why; see [`from_duckdb`].
-pub fn read_sql(sql: &str) -> StepSql {
+/// A DuckDB Protocol's step is read from DuckDB's parse of it. A statement DuckDB's reading
+/// cannot read is read by sqlparser-rs. When the DuckDB arc runs does not answer, or is not
+/// a 2.x build, the whole step is read by sqlparser-rs, and arc says so once in the process:
+/// `arc run` refuses such an engine before it reads a step, so this is a command that reads
+/// the graph without running it. When a DuckDB 2 answered and its answer for this step could
+/// not be read, sqlparser-rs reads the step and [`StepSql::unreadable`] says why; see
+/// [`from_duckdb`].
+///
+/// Any other engine's step is read by sqlparser-rs alone, in the dialect
+/// [`dialect_for_engine`] gives for the name: DuckDB is not asked and no warning about it is
+/// printed, and the file is cut into statements as it is written, without the lines the
+/// DuckDB command line would drop from it.
+pub fn read_sql_for_engine(sql: &str, engine: &str) -> StepSql {
+    if !engine_is_duckdb(engine) {
+        return sqlparser_step_with_dialect(sql, dialect_for_engine(engine).as_ref(), false);
+    }
     #[cfg(test)]
     if !test_reading::is_set() {
         return sqlparser_step(sql);
     }
     from_duckdb(sql, duckdb_reading(sql))
+}
+
+/// [`read_sql_for_engine`] for a DuckDB step, for the tests that read SQL with no manifest.
+#[cfg(test)]
+pub fn read_sql(sql: &str) -> StepSql {
+    read_sql_for_engine(sql, "duckdb")
+}
+
+/// The manifest's `engine:` as it is matched: without the space around it, in lower case.
+fn engine_name(engine: &str) -> String {
+    engine.trim().to_ascii_lowercase()
+}
+
+/// Whether `engine` names DuckDB, in any case.
+fn engine_is_duckdb(engine: &str) -> bool {
+    engine_name(engine) == "duckdb"
+}
+
+/// The sqlparser-rs dialect a step of `engine` is read in, the name matched in any case. An
+/// engine sqlparser-rs has no dialect for is read in its generic one.
+fn dialect_for_engine(engine: &str) -> Box<dyn Dialect> {
+    match engine_name(engine).as_str() {
+        "duckdb" => Box::new(DuckDbDialect {}),
+        "postgres" | "postgresql" => Box::new(PostgreSqlDialect {}),
+        "bigquery" => Box::new(BigQueryDialect {}),
+        "redshift" => Box::new(RedshiftSqlDialect {}),
+        "sqlite" | "sqlite3" => Box::new(SQLiteDialect {}),
+        "snowflake" => Box::new(SnowflakeDialect {}),
+        "mysql" => Box::new(MySqlDialect {}),
+        _ => Box::new(GenericDialect {}),
+    }
 }
 
 /// DuckDB's reading of `sql`, from the DuckDB arc runs.
@@ -552,6 +596,18 @@ fn duckdb_step(reading: &duckdb_lineage::StepReading) -> StepSql {
     step
 }
 
+/// Where a step sqlparser-rs reads is cut into statements: where the DuckDB command line
+/// would cut it ([`batched_byte_ranges`]) when `cli_batches`, for a DuckDB step, and where
+/// [`statement_byte_ranges`] cuts the file as written otherwise, for another engine's.
+/// `None` when the command line's batches cannot be placed in `sql`.
+fn cut_byte_ranges(sql: &str, cli_batches: bool) -> Option<Vec<(usize, usize)>> {
+    if cli_batches {
+        batched_byte_ranges(sql)
+    } else {
+        Some(statement_byte_ranges(sql))
+    }
+}
+
 /// [`statement_byte_ranges`] on each batch the DuckDB command line cuts from `sql`, mapped
 /// back to `sql`'s bytes, so a dot command, a `#` line or any other line the command line
 /// drops is in no range. `None` when a batch or a statement cannot be placed in `sql`.
@@ -571,11 +627,11 @@ fn batched_byte_ranges(sql: &str) -> Option<Vec<(usize, usize)>> {
     Some(ranges)
 }
 
-/// The ranges [`batched_byte_ranges`] cuts in `sql`, one per statement of a step that has
+/// The ranges [`cut_byte_ranges`] cuts in `sql`, one per statement of a step that has
 /// `count`. A cut that counts statements differently from the reader gives none, rather than
 /// ranges misaligned with the statements.
-fn lexical_ranges(sql: &str, count: usize) -> Vec<Option<(usize, usize)>> {
-    let ranges = batched_byte_ranges(sql).unwrap_or_default();
+fn lexical_ranges(sql: &str, count: usize, cli_batches: bool) -> Vec<Option<(usize, usize)>> {
+    let ranges = cut_byte_ranges(sql, cli_batches).unwrap_or_default();
     if ranges.len() == count {
         ranges.into_iter().map(Some).collect()
     } else {
@@ -583,15 +639,21 @@ fn lexical_ranges(sql: &str, count: usize) -> Vec<Option<(usize, usize)>> {
     }
 }
 
-/// sqlparser-rs's reading of a step. A step it cannot parse whole is cut where
-/// [`statement_byte_ranges`] cuts it and each statement is read alone, so a statement it
-/// cannot parse reads nothing and the others are still read.
+/// sqlparser-rs's reading of a DuckDB step: in DuckDB's dialect, cut into statements where
+/// the DuckDB command line would cut it. See [`sqlparser_step_with_dialect`].
 fn sqlparser_step(sql: &str) -> StepSql {
-    if let Ok(read) = sqlparser_read(sql) {
+    sqlparser_step_with_dialect(sql, &DuckDbDialect {}, true)
+}
+
+/// sqlparser-rs's reading of a step in `dialect`. A step it cannot parse whole is cut where
+/// [`cut_byte_ranges`] cuts it and each statement is read alone, so a statement it cannot
+/// parse reads nothing and the others are still read.
+fn sqlparser_step_with_dialect(sql: &str, dialect: &dyn Dialect, cli_batches: bool) -> StepSql {
+    if let Ok(read) = sqlparser_read_with_dialect(sql, dialect) {
         let (statements, is_query): (Vec<_>, Vec<_>) = read.into_iter().unzip();
         return StepSql {
             read_by: vec![ReadBy::Sqlparser; statements.len()],
-            byte_ranges: lexical_ranges(sql, statements.len()),
+            byte_ranges: lexical_ranges(sql, statements.len(), cli_batches),
             is_query,
             statements,
             ..StepSql::default()
@@ -600,7 +662,7 @@ fn sqlparser_step(sql: &str) -> StepSql {
     let mut step = StepSql::default();
     // A step the command line's batches cannot place is still cut where the plain lexical cut
     // cuts it, so no statement goes unread; its statements have no range.
-    let (cut, placed) = match batched_byte_ranges(sql) {
+    let (cut, placed) = match cut_byte_ranges(sql, cli_batches) {
         Some(ranges) => (ranges, true),
         None => (statement_byte_ranges(sql), false),
     };
@@ -609,7 +671,7 @@ fn sqlparser_step(sql: &str) -> StepSql {
         match sql
             .get(start..end)
             .ok_or_else(Vec::new)
-            .and_then(sqlparser_read)
+            .and_then(|statement| sqlparser_read_with_dialect(statement, dialect))
         {
             Ok(read) => {
                 let mut assets = SqlAssets::default();
@@ -643,8 +705,15 @@ fn sqlparser_per_statement(sql: &str) -> Result<Vec<SqlAssets>, Vec<String>> {
 
 /// [`sqlparser_per_statement`], each statement with whether sqlparser-rs parsed it as a query.
 fn sqlparser_read(sql: &str) -> Result<Vec<(SqlAssets, bool)>, Vec<String>> {
-    let dialect = DuckDbDialect {};
-    let statements = Parser::parse_sql(&dialect, sql).map_err(|e| vec![e.to_string()])?;
+    sqlparser_read_with_dialect(sql, &DuckDbDialect {})
+}
+
+/// [`sqlparser_read`] in `dialect`.
+fn sqlparser_read_with_dialect(
+    sql: &str,
+    dialect: &dyn Dialect,
+) -> Result<Vec<(SqlAssets, bool)>, Vec<String>> {
+    let statements = Parser::parse_sql(dialect, sql).map_err(|e| vec![e.to_string()])?;
 
     let mut per_statement = Vec::with_capacity(statements.len());
     for stmt in &statements {
@@ -810,11 +879,11 @@ fn record_table_call(call: &FunctionCall, assets: &mut SqlAssets) {
 /// skipping over single-quoted strings, double-quoted identifiers, `--` line comments,
 /// `/* … */` block comments, and `$tag$ … $tag$` dollar-quoted bodies so a `;` inside
 /// any of those never splits. Comment-only / whitespace-only segments are dropped, so
-/// on well-formed SQL the count matches [`read_sql`]'s; the caller zips the
+/// on well-formed SQL the count matches [`read_sql_for_engine`]'s; the caller zips the
 /// two and falls back to no ranges if they ever disagree. Ranges are trimmed of leading
 /// whitespace/comments and trailing whitespace.
 ///
-/// This is the fallback cut: [`read_sql`] places a statement by DuckDB's own tokens when
+/// This is the fallback cut: [`read_sql_for_engine`] places a statement by DuckDB's own tokens when
 /// DuckDB answers, and otherwise cuts each batch of the command line with this and maps the
 /// ranges back to the file ([`batched_byte_ranges`]).
 pub fn statement_byte_ranges(sql: &str) -> Vec<(usize, usize)> {
@@ -1365,7 +1434,7 @@ mod tests {
     }
 
     /// What the rules make of DuckDB's reading of `sql`, from the answers DuckDB v2.0.0
-    /// gave for it: what [`read_sql`] reads by default, before the fallback.
+    /// gave for it: what [`read_sql_for_engine`] reads by default, before the fallback.
     fn read_by_duckdb(sql: &str) -> Vec<SqlAssets> {
         recorded_steps::read(sql)
             .iter()
@@ -1618,6 +1687,187 @@ mod tests {
         }
     }
 
+    /// The answer a test gives for DuckDB when a reading must not ask it.
+    fn must_not_ask_duckdb(
+        _: &str,
+    ) -> Result<duckdb_lineage::StepReading, duckdb_lineage::Refusal> {
+        panic!("a step of another engine must not be read by DuckDB")
+    }
+
+    #[test]
+    fn each_engine_name_picks_its_sqlparser_dialect() {
+        use sqlparser::dialect::{
+            BigQueryDialect, GenericDialect, MySqlDialect, PostgreSqlDialect, RedshiftSqlDialect,
+            SQLiteDialect, SnowflakeDialect,
+        };
+        assert!(dialect_for_engine("postgres").is::<PostgreSqlDialect>());
+        assert!(dialect_for_engine("postgresql").is::<PostgreSqlDialect>());
+        assert!(dialect_for_engine("PostgreSQL").is::<PostgreSqlDialect>());
+        assert!(dialect_for_engine("bigquery").is::<BigQueryDialect>());
+        assert!(dialect_for_engine(" BigQuery\n").is::<BigQueryDialect>());
+        assert!(dialect_for_engine("redshift").is::<RedshiftSqlDialect>());
+        assert!(dialect_for_engine("sqlite").is::<SQLiteDialect>());
+        assert!(dialect_for_engine("sqlite3").is::<SQLiteDialect>());
+        assert!(dialect_for_engine("snowflake").is::<SnowflakeDialect>());
+        assert!(dialect_for_engine("mysql").is::<MySqlDialect>());
+        assert!(dialect_for_engine("custom").is::<GenericDialect>());
+        assert!(dialect_for_engine("").is::<GenericDialect>());
+    }
+
+    #[test]
+    fn duckdb_is_named_in_any_case_and_with_spaces_around() {
+        for engine in ["duckdb", "DuckDB", " duckdb\n"] {
+            assert!(engine_is_duckdb(engine), "{engine:?}");
+        }
+        for engine in ["postgres", "duck db", "duckdb2", ""] {
+            assert!(!engine_is_duckdb(engine), "{engine:?}");
+        }
+    }
+
+    #[test]
+    fn non_duckdb_engines_route_to_matching_sqlparser_dialects() {
+        let distinct_on = "SELECT DISTINCT ON (k) k, v::text FROM raw_events";
+        let three_parts = "SELECT * FROM `my_project`.`my_dataset`.`orders`";
+        let ctas = "CREATE TABLE out AS SELECT * FROM src";
+        let cases: &[(&str, &str, &[&str], &[&str])] = &[
+            ("postgres", distinct_on, &["raw_events"], &[]),
+            ("PostgreSQL", distinct_on, &["raw_events"], &[]),
+            ("bigquery", three_parts, &["orders"], &[]),
+            ("BigQuery", three_parts, &["orders"], &[]),
+            (
+                "bigquery",
+                "SELECT STRUCT<a INT64, b STRING>(1, 'x') AS s FROM orders",
+                &["orders"],
+                &[],
+            ),
+            ("redshift", ctas, &["src"], &["out"]),
+            (
+                "sqlite",
+                "SELECT * FROM [order items]",
+                &["order items"],
+                &[],
+            ),
+            (
+                "sqlite3",
+                "SELECT * FROM [order items]",
+                &["order items"],
+                &[],
+            ),
+            (
+                "snowflake",
+                "SELECT v:a::string FROM events",
+                &["events"],
+                &[],
+            ),
+            ("mysql", "SELECT * FROM `orders`", &["orders"], &[]),
+            ("custom", ctas, &["src"], &["out"]),
+        ];
+        for (engine, sql, inputs, outputs) in cases {
+            let step = test_reading::with(must_not_ask_duckdb, || read_sql_for_engine(sql, engine));
+            assert_eq!(step.read_by, vec![ReadBy::Sqlparser], "{engine}: {sql}");
+            assert_eq!(step.statements.len(), 1, "{engine}: {sql}");
+            assert_eq!(step.statements[0].inputs, set(inputs), "{engine}: {sql}");
+            assert_eq!(step.statements[0].outputs, set(outputs), "{engine}: {sql}");
+            assert!(step.unread.is_empty(), "{engine}: {sql}");
+            assert_eq!(step.unreadable, None, "{engine}: {sql}");
+            assert_eq!(
+                step.byte_ranges,
+                vec![Some((0, sql.len()))],
+                "{engine}: {sql}"
+            );
+        }
+    }
+
+    /// The dialect is the engine's, not one that takes every engine's SQL: a statement only
+    /// another engine's dialect parses is read by nothing.
+    #[test]
+    fn a_non_duckdb_engine_does_not_read_another_engines_sql() {
+        let sql = "SELECT * FROM [order items]";
+        let step = read_sql_for_engine(sql, "postgres");
+        assert_eq!(step.read_by, vec![ReadBy::Nothing]);
+        assert_eq!(
+            step.unread,
+            vec![UnreadStatement {
+                statement: 1,
+                line: 1
+            }]
+        );
+    }
+
+    #[test]
+    fn postgres_hash_operator_keeps_exact_byte_range_without_duckdb_cli_stripping() {
+        let sql = "SELECT data #>> '{a,b}' FROM events;";
+        let step = read_sql_for_engine(sql, "postgres");
+        assert_eq!(step.read_by, vec![ReadBy::Sqlparser]);
+        assert_eq!(step.statements[0].inputs, set(&["events"]));
+        assert_eq!(step.byte_ranges, vec![Some((0, sql.len()))]);
+    }
+
+    /// The DuckDB command line drops a line that starts with `#` or `.`; another engine's SQL
+    /// keeps it, so a statement that continues on such a line is read whole and placed whole.
+    #[test]
+    fn a_non_duckdb_step_keeps_the_lines_the_duckdb_command_line_drops() {
+        let sql = "SELECT a\n#>> '{b}' AS b FROM events;\nSELECT t\n.c FROM t;\n";
+        let step = read_sql_for_engine(sql, "postgres");
+        assert_eq!(step.read_by, vec![ReadBy::Sqlparser; 2]);
+        assert_eq!(step.statements[0].inputs, set(&["events"]));
+        assert_eq!(step.statements[1].inputs, set(&["t"]));
+        let slices: Vec<_> = step
+            .byte_ranges
+            .iter()
+            .map(|r| r.map(|(start, end)| &sql[start..end]))
+            .collect();
+        assert_eq!(
+            slices,
+            [
+                Some("SELECT a\n#>> '{b}' AS b FROM events;"),
+                Some("SELECT t\n.c FROM t;")
+            ]
+        );
+    }
+
+    /// A statement the engine's dialect cannot parse reads nothing, and the others of the
+    /// step are still read and placed.
+    #[test]
+    fn a_non_duckdb_step_is_read_statement_by_statement_when_one_does_not_parse() {
+        let sql = "CREATE TABLE a AS SELECT * FROM raw;\nNOT SQL AT ALL;\nSELECT * FROM a;\n";
+        let step = read_sql_for_engine(sql, "postgres");
+        assert_eq!(
+            step.read_by,
+            vec![ReadBy::Sqlparser, ReadBy::Nothing, ReadBy::Sqlparser]
+        );
+        assert_eq!(
+            step.unread,
+            vec![UnreadStatement {
+                statement: 2,
+                line: 2
+            }]
+        );
+        assert_eq!(step.statements[0].outputs, set(&["a"]));
+        assert_eq!(step.statements[2].inputs, set(&["a"]));
+        assert_eq!(
+            step.byte_ranges,
+            vec![Some((0, 36)), Some((37, 52)), Some((53, 69))]
+        );
+    }
+
+    #[test]
+    fn non_duckdb_engine_never_calls_duckdb_reader() {
+        let sql = "CREATE TABLE out AS SELECT * FROM src;";
+        let step = test_reading::with(must_not_ask_duckdb, || read_sql_for_engine(sql, "postgres"));
+        assert_eq!(step.read_by, vec![ReadBy::Sqlparser]);
+        assert_eq!(step.statements[0].outputs, set(&["out"]));
+    }
+
+    #[test]
+    fn a_duckdb_engine_named_in_another_case_is_read_by_duckdb() {
+        let sql = recorded_steps::WITH_PIVOT_CTAS;
+        let step = test_reading::with(test_reading::recorded, || {
+            read_sql_for_engine(sql, " DuckDB ")
+        });
+        assert_eq!(step.read_by, [ReadBy::DuckDb]);
+    }
+
     #[test]
     fn a_step_duckdb_did_not_answer_keeps_the_lexical_ranges() {
         let sql = "SELECT 1;\nCREATE TABLE t AS SELECT 2;\n";
@@ -1666,9 +1916,9 @@ mod tests {
 
     #[test]
     fn lexical_ranges_are_dropped_when_the_cut_counts_statements_differently() {
-        assert_eq!(lexical_ranges("SELECT 1; SELECT 2;", 3), [None; 3]);
+        assert_eq!(lexical_ranges("SELECT 1; SELECT 2;", 3, true), [None; 3]);
         assert_eq!(
-            lexical_ranges("SELECT 1; SELECT 2;", 2),
+            lexical_ranges("SELECT 1; SELECT 2;", 2, true),
             [Some((0, 9)), Some((10, 19))]
         );
     }

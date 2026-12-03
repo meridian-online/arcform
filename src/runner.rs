@@ -145,6 +145,7 @@ fn run_step_query<T>(
     source: &ProtocolSql,
     dir: &Path,
     engine: &dyn Engine,
+    engine_name: &str,
     extensions: &mut ExtensionRecheck,
     db_path: &Path,
     env: &HashMap<String, String>,
@@ -154,7 +155,7 @@ fn run_step_query<T>(
     run: impl FnOnce(&check::StepQuery, &mut check::QueryContext) -> Result<T>,
 ) -> Result<T> {
     check_again(extensions, engine, source)?;
-    let query = check::check_query(dir, step)?;
+    let query = check::check_query(dir, step, engine_name)?;
     let mut ctx = check::QueryContext {
         engine,
         db_path,
@@ -841,6 +842,7 @@ pub fn run_with_publish(
                         &source,
                         dir,
                         engine,
+                        &manifest.engine,
                         &mut extensions,
                         &db_path,
                         &env_map,
@@ -883,6 +885,7 @@ pub fn run_with_publish(
                         &source,
                         dir,
                         engine,
+                        &manifest.engine,
                         &mut extensions,
                         &db_path,
                         &env_map,

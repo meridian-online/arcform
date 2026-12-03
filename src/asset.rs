@@ -156,7 +156,8 @@ impl AssetGraph {
                 let full_path = manifest_dir.join(sql_path);
                 match std::fs::read_to_string(&full_path) {
                     Ok(sql_content) => {
-                        let step_sql = introspect::read_sql(&sql_content);
+                        let step_sql =
+                            introspect::read_sql_for_engine(&sql_content, &manifest.engine);
                         if let Some(reason) = &step_sql.unreadable {
                             graph.unreadable.push(UnreadableStep {
                                 step: step.name.clone(),
@@ -700,6 +701,17 @@ mod tests {
         assets: HashMap<String, AssetOverride>,
         sql_files: &[(&str, &str)],
     ) -> AssetGraph {
+        build_graph_for_engine("duckdb", dir, steps, assets, sql_files)
+    }
+
+    /// [`build_graph`] for a manifest whose `engine:` is `engine`.
+    fn build_graph_for_engine(
+        engine: &str,
+        dir: &Path,
+        steps: Vec<Step>,
+        assets: HashMap<String, AssetOverride>,
+        sql_files: &[(&str, &str)],
+    ) -> AssetGraph {
         for (path, content) in sql_files {
             let full = dir.join(path);
             if let Some(parent) = full.parent() {
@@ -710,7 +722,7 @@ mod tests {
 
         let manifest = Manifest {
             name: "test".to_string(),
-            engine: "duckdb".to_string(),
+            engine: engine.to_string(),
             engine_version: None,
             extensions: Default::default(),
             db: None,
@@ -727,6 +739,57 @@ mod tests {
         };
 
         AssetGraph::build(&manifest, dir)
+    }
+
+    // A Protocol of another engine is read in that engine's dialect, by sqlparser-rs alone:
+    // DuckDB is not asked, and the graph still joins the steps on what they read and produce.
+    #[test]
+    fn a_non_duckdb_manifest_is_read_in_its_engines_dialect_without_duckdb() {
+        let dir = tempfile::tempdir().unwrap();
+        let graph = introspect::test_reading::with(
+            |_| panic!("a step of another engine must not be read by DuckDB"),
+            || {
+                build_graph_for_engine(
+                    "postgres",
+                    dir.path(),
+                    vec![
+                        sql_step("latest", "models/latest.sql"),
+                        sql_step("paths", "models/paths.sql"),
+                    ],
+                    HashMap::new(),
+                    &[
+                        (
+                            "models/latest.sql",
+                            "CREATE TABLE latest AS\n\
+                             SELECT DISTINCT ON (k) k, v::text FROM raw_events;\n",
+                        ),
+                        (
+                            "models/paths.sql",
+                            "CREATE TABLE paths AS\n\
+                             SELECT data\n#>> '{a,b}' AS p FROM latest;\n",
+                        ),
+                    ],
+                )
+            },
+        );
+
+        assert!(graph.unreadable.is_empty(), "{:?}", graph.unreadable);
+        assert_eq!(
+            graph.steps["latest"].produces,
+            BTreeSet::from(["latest".to_string()])
+        );
+        assert_eq!(
+            graph.steps["latest"].reads,
+            BTreeSet::from(["raw_events".to_string()])
+        );
+        assert_eq!(
+            graph.steps["paths"].produces,
+            BTreeSet::from(["paths".to_string()])
+        );
+        assert_eq!(
+            graph.steps["paths"].reads,
+            BTreeSet::from(["latest".to_string()])
+        );
     }
 
     // The tables arc keeps its measures in are not graph assets for a check or a measure,

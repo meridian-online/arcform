@@ -1066,7 +1066,7 @@ fn build_step(
             Ok(bytes) => {
                 let text = String::from_utf8_lossy(&bytes).to_string();
                 let hash = crate::state::content_hash(&bytes);
-                let step_sql = crate::introspect::read_sql(&text);
+                let step_sql = crate::introspect::read_sql_for_engine(&text, &manifest.engine);
                 let read_by = step_sql.read_by;
                 let ranges = step_sql.byte_ranges;
                 // Each statement's source byte range comes with its reading: from DuckDB's
@@ -1450,6 +1450,53 @@ steps:
             },
         );
         entry.sql.expect("a SQL step").statements
+    }
+
+    // A step of another engine is recorded as sqlparser-rs read it in that engine's dialect,
+    // with each statement's range in the file as written; DuckDB is not asked.
+    #[test]
+    fn a_non_duckdb_manifests_statements_are_read_in_its_dialect_without_duckdb() {
+        let sql = "CREATE TABLE paths AS\nSELECT data\n#>> '{a,b}' AS p FROM events;\n\
+                   SELECT DISTINCT ON (p) p FROM paths;\n";
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("models")).unwrap();
+        std::fs::write(dir.path().join("models/load.sql"), sql).unwrap();
+        let manifest = Manifest::from_yaml_str(
+            "name: test\nengine: PostgreSQL\nsteps:\n  - name: load\n    sql: models/load.sql\n",
+        )
+        .unwrap();
+        let entry = crate::introspect::test_reading::with(
+            |_| panic!("a step of another engine must not be read by DuckDB"),
+            || {
+                let graph = AssetGraph::build(&manifest, dir.path());
+                build_step(
+                    &manifest.steps[0],
+                    dir.path(),
+                    &graph,
+                    &manifest,
+                    &HashMap::new(),
+                )
+            },
+        );
+        let statements = entry.sql.expect("a SQL step").statements;
+        assert_eq!(statements.len(), 2);
+        assert_eq!(statements[0].produces, ["paths"]);
+        assert_eq!(statements[0].reads, ["events"]);
+        assert_eq!(statements[1].reads, ["paths"]);
+        for statement in &statements {
+            assert_eq!(statement.read_by.as_deref(), Some("sqlparser"));
+        }
+        let slices: Vec<Option<&str>> = statements
+            .iter()
+            .map(|s| s.byte_range.map(|[start, end]| &sql[start..end]))
+            .collect();
+        assert_eq!(
+            slices,
+            [
+                Some("CREATE TABLE paths AS\nSELECT data\n#>> '{a,b}' AS p FROM events;"),
+                Some("SELECT DISTINCT ON (p) p FROM paths;")
+            ]
+        );
     }
 
     #[test]
