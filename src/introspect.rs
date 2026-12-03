@@ -822,7 +822,9 @@ fn duckdb_output_verb(statement: &duckdb_lineage::Statement, produced: &Relation
         (Form::CreateTable | Form::CreateView, _) => OutputVerb::Create,
         (Form::Copy, Relation::File(_)) => OutputVerb::Create,
         (Form::Copy, Relation::Table(_)) => OutputVerb::Change,
-        (Form::Insert | Form::Update | Form::Delete | Form::Merge, _) => OutputVerb::Change,
+        (Form::Alter | Form::Insert | Form::Update | Form::Delete | Form::Merge, _) => {
+            OutputVerb::Change
+        }
         (Form::Unread(word), _) => match (word.as_str(), produced) {
             ("CREATE", _) => OutputVerb::Create,
             ("COPY", Relation::File(_)) => OutputVerb::Create,
@@ -2223,7 +2225,7 @@ mod tests {
         let sql = "SET VARIABLE m = (SELECT max(d) FROM events);\n\
                    SET threads TO 4;\n\
                    FORCE INSTALL spatial;\n\
-                   ALTER TABLE u ADD COLUMN c INT;\n\
+                   ALTER VIEW u RENAME TO c;\n\
                    CREATE TABLE r AS PIVOT t ON c USING sum(v);";
         let step = read_by_default(sql);
         assert_eq!(
@@ -2231,10 +2233,10 @@ mod tests {
             [],
             "sqlparser-rs reads each statement DuckDB's cannot"
         );
-        let by_sqlparser = read_by_sqlparser("ALTER TABLE u ADD COLUMN c INT;");
+        let by_sqlparser = read_by_sqlparser("ALTER VIEW u RENAME TO c;");
         assert_eq!(
             step.statements[3], by_sqlparser[0],
-            "the ALTER TABLE, which DuckDB's reading does not frame, is sqlparser-rs's reading"
+            "the ALTER VIEW, which DuckDB's reading does not frame, is sqlparser-rs's reading"
         );
         assert_eq!(step.read_by[3], ReadBy::Sqlparser);
         assert_eq!(step.statements[4].outputs, set(&["r"]));
@@ -2325,7 +2327,7 @@ mod tests {
             "SET VARIABLE m = (SELECT max(d) FROM events);\n\
              SET threads TO 4;\n\
              FORCE INSTALL spatial;\n\
-             ALTER TABLE u ADD COLUMN c INT;\n\
+             ALTER VIEW u RENAME TO c;\n\
              CREATE TABLE r AS PIVOT t ON c USING sum(v);",
         );
         use ReadBy::{DuckDb, Sqlparser};
