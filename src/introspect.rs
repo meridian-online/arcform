@@ -335,7 +335,7 @@ fn engine_name(engine: &str) -> String {
 }
 
 /// Whether `engine` names DuckDB, in any case.
-fn engine_is_duckdb(engine: &str) -> bool {
+pub(crate) fn engine_is_duckdb(engine: &str) -> bool {
     engine_name(engine) == "duckdb"
 }
 

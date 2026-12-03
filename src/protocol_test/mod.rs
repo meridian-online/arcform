@@ -42,6 +42,8 @@ pub(crate) fn run_tests(
         tests.retain(|t| t.name == name);
     }
     let manifest = Manifest::load(dir)?;
+    // A break is SQL arc runs on DuckDB too, so a test with one is refused as a run is.
+    manifest.refuse_engine_arc_cannot_run(tests.iter().any(|t| !t.breaks.is_empty()))?;
     let graph = AssetGraph::build(&manifest, dir);
     let mut results = Vec::with_capacity(tests.len());
     for test in &tests {

@@ -411,6 +411,8 @@ pub fn run_with_publish(
     publish: bool,
 ) -> Result<()> {
     let manifest = Manifest::load(dir)?;
+    // Before DuckDB is asked anything: a Protocol of another engine is not DuckDB's to run.
+    manifest.refuse_engine_arc_cannot_run(false)?;
 
     // Before anything else is checked, so a run refused below still names the file.
     let possible_copies = possible_copies(dir);
@@ -3059,6 +3061,67 @@ mod tests {
         let engine = MockEngine::new();
         run(dir.path(), &engine, &MockStateBackend::new(), false).unwrap();
         assert_eq!(*engine.probed.borrow(), 0);
+    }
+
+    // arc runs SQL on DuckDB only, and reads another engine's SQL in that engine's dialect,
+    // so it does not run a Protocol of another engine that holds SQL: DuckDB is not asked.
+    #[test]
+    fn a_protocol_of_another_engine_that_holds_sql_is_refused_before_duckdb_is_asked() {
+        for (engine_line, named) in [
+            ("engine: postgres\n", "postgres"),
+            ("engine: ' BigQuery '\n", "BigQuery"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            setup_project(
+                dir.path(),
+                &ONE_SQL_STEP.replacen("steps:", &format!("{engine_line}steps:"), 1),
+                &[("s.sql", "SELECT 1;")],
+            );
+            let engine = MockEngine::new();
+            let refused = run(dir.path(), &engine, &MockStateBackend::new(), false).unwrap_err();
+            assert_eq!(refused.exit_code(), 1);
+            assert_eq!(
+                refused.to_string(),
+                format!(
+                    "invalid manifest: engine '{named}': arc runs SQL on DuckDB only. It reads \
+                     this Protocol's SQL in that engine's dialect and does not run it"
+                )
+            );
+            assert!(engine.calls.borrow().is_empty(), "DuckDB was asked");
+        }
+    }
+
+    // A Protocol with no SQL runs whatever its engine line says, and DuckDB named in another
+    // case is DuckDB.
+    #[test]
+    fn a_protocol_with_no_sql_or_naming_duckdb_in_another_case_still_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        setup_project(
+            dir.path(),
+            "name: t\nengine: postgres\nsteps:\n  - name: s\n    command: \"true\"\n",
+            &[],
+        );
+        run(
+            dir.path(),
+            &MockEngine::new(),
+            &MockStateBackend::new(),
+            false,
+        )
+        .unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        setup_project(
+            dir.path(),
+            &ONE_SQL_STEP.replacen("steps:", "engine: DuckDB\nsteps:", 1),
+            &[("s.sql", "SELECT 1;")],
+        );
+        run(
+            dir.path(),
+            &MockEngine::new(),
+            &MockStateBackend::new(),
+            false,
+        )
+        .unwrap();
     }
 
     #[test]

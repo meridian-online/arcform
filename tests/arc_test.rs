@@ -283,6 +283,26 @@ fn the_publish_step_never_runs() {
     assert!(!lake.exists(), "the publish step wrote {}", lake.display());
 }
 
+// arc runs SQL on DuckDB only, so it runs no test of a Protocol of another engine: the
+// refusal comes once, before any test, and not as each test's failure.
+#[test]
+fn a_protocol_of_another_engine_is_refused_before_any_test_runs() {
+    let p = Protocol::with(
+        &test_yaml("the codes load", ""),
+        "http://127.0.0.1:9/never",
+        LOAD,
+        "engine: postgres\n",
+    );
+    let (code, stdout, stderr) = p.arc_test();
+    assert_eq!(code, Some(1), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(
+        stderr.contains("engine 'postgres': arc runs SQL on DuckDB only"),
+        "{stderr}"
+    );
+    assert!(!stdout.contains("the codes load"), "{stdout}");
+    assert!(copies_in(p.root.path()).is_empty(), "a copy was made");
+}
+
 #[test]
 fn a_run_refused_before_any_step_still_reports() {
     let p = Protocol::with(
