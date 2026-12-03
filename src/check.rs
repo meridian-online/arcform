@@ -614,7 +614,7 @@ pub(crate) fn refuse_check_shapes_with_sql(
             check_sql_shape(step, file, read)?;
         } else if dir.join(file).exists() {
             // A file that is not there is the run's own refusal, as for any SQL step.
-            check_query(dir, step)?;
+            check_query(dir, step, &manifest.engine)?;
         }
     }
     Ok(())
@@ -646,15 +646,16 @@ fn check_sql_shape(
 }
 
 /// The one query of a check or measure step's file, as written, without its trailing `;`,
-/// and how many lines of the file come before it.
-pub(crate) fn check_query(dir: &Path, step: &Step) -> Result<StepQuery> {
+/// and how many lines of the file come before it. The file is read as a step of a Protocol
+/// whose `engine:` is `engine`.
+pub(crate) fn check_query(dir: &Path, step: &Step, engine: &str) -> Result<StepQuery> {
     let file = step.sql_file().unwrap_or_default();
     let path = dir.join(file);
     let text = std::fs::read_to_string(&path).map_err(|source| Error::FileRead {
         path: path.clone(),
         source,
     })?;
-    let read = crate::introspect::read_sql(&text).map_err(Error::SqlReader)?;
+    let read = crate::introspect::read_sql_for_engine(&text, engine);
     let (start, end) = check_sql_shape(step, file, &read)?;
     Ok(query_at(&text, start, end))
 }
@@ -714,6 +715,33 @@ pub(crate) fn refuse_publish_before_error_check(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // A check of another engine's Protocol is read in that engine's dialect, as written:
+    // DuckDB is not asked, and a line its command line would drop stays in the query.
+    #[test]
+    fn a_non_duckdb_protocols_check_is_read_in_its_dialect_without_duckdb() {
+        let dir = tempfile::tempdir().unwrap();
+        let sql = "-- none missing\nSELECT DISTINCT ON (k) k, data\n#>> '{a}' AS a FROM events;\n";
+        std::fs::write(dir.path().join("c.sql"), sql).unwrap();
+        let manifest = crate::manifest::Manifest::from_yaml_str(
+            "name: t\nengine: postgres\nsteps:\n  - name: c\n    check: c.sql\n    risk: rows go missing\n",
+        )
+        .unwrap();
+        let query = crate::introspect::test_reading::with(
+            |_| panic!("a step of another engine must not be read by DuckDB"),
+            || check_query(dir.path(), &manifest.steps[0], &manifest.engine),
+        )
+        .unwrap();
+        assert_eq!(
+            query.sql,
+            "SELECT DISTINCT ON (k) k, data\n#>> '{a}' AS a FROM events"
+        );
+        assert_eq!(query.lines_before, 1);
+
+        std::fs::write(dir.path().join("c.sql"), "SELECT 1; SELECT 2;").unwrap();
+        let err = check_query(dir.path(), &manifest.steps[0], "postgres").unwrap_err();
+        assert!(err.to_string().contains("holds 2 statements"), "{err}");
+    }
 
     #[test]
     fn history_from_a_csv_is_every_row_as_given() {

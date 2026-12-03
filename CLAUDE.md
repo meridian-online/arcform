@@ -17,7 +17,7 @@ Catalogue path beyond M1: M2 (3–5 pipelines + settled entry convention) → M3
 
 1. **Asset-centric, not step-centric.** Nodes are data outputs; edges are data dependencies. The engine understands what data flows where, not just what commands run when.
 2. **Local-first.** Single binary, no cloud dependencies, no ops overhead.
-3. **Structurally transparent.** SQL steps are not black boxes — sqlparser-rs decomposes queries into load operations, CTE dependencies, and export targets.
+3. **Structurally transparent.** SQL steps are not black boxes — arc reads what each statement loads, depends on and exports from DuckDB's own parse of it (sqlparser-rs for a Protocol on another engine).
 4. **Composable by design.** YAML manifests, discrete reusable steps, clear input/output contracts.
 
 ## Decisions

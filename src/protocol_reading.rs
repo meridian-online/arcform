@@ -133,8 +133,8 @@ pub struct AssetReading {
 /// to the folder.
 ///
 /// Refuses the same manifests and graph defects that `arc run` refuses before
-/// running: missing or invalid `arcform.yaml`, unknown operators, invalid
-/// `ARC_SQL_READER`, unreadable DuckDB parses, invalid check/measure shapes or
+/// running: missing or invalid `arcform.yaml`, unknown operators,
+/// unreadable DuckDB parses, invalid check/measure shapes or
 /// publish-before-check order, case collisions, and dependency order violations.
 pub fn read_protocol(dir: &Path, options: &ReadOptions) -> Result<ProtocolReading> {
     let path = dir.join(MANIFEST_FILENAME);
@@ -146,7 +146,6 @@ pub fn read_protocol(dir: &Path, options: &ReadOptions) -> Result<ProtocolReadin
         source: e,
     })?;
     let manifest = Manifest::from_yaml_str(&contents)?;
-    crate::introspect::check_reader().map_err(Error::SqlReader)?;
 
     let raw_yaml: serde_yaml::Value = serde_yaml::from_str(&contents)?;
     let raw_steps = raw_yaml

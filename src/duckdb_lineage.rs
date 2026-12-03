@@ -128,6 +128,7 @@ pub(crate) enum Form {
     Query,
     CreateTable,
     CreateView,
+    Drop,
     Insert,
     Update,
     Delete,
@@ -161,6 +162,7 @@ pub(crate) struct Statement {
     pub(crate) form: Form,
     pub(crate) reads: Vec<Relation>,
     pub(crate) produces: Vec<Relation>,
+    pub(crate) destroys: Vec<Relation>,
     pub(crate) calls: Vec<TableCall>,
     /// The names its `WITH` clauses declare, lowercased, in the order the tree gives them.
     pub(crate) with: Vec<String>,
@@ -292,7 +294,9 @@ fn read_step_with(ask: &mut dyn Ask, sql: &str) -> Result<StepReading, Refusal> 
     let frames: Vec<Frame> = pieces.iter().map(frame).collect();
 
     let mut texts: Vec<String> = pieces.iter().map(|p| p.text.clone()).collect();
-    texts.extend(frames.iter().filter_map(|f| f.query.clone()));
+    for frame in &frames {
+        texts.extend(frame.queries.iter().cloned());
+    }
     // A step with no statement asks nothing. One with any also asks for the tree of
     // `GIVES_A_TREE`, so a DuckDB that answered the step's tokens and gives no trees is
     // refused here, before any step runs, in the same process.
@@ -332,12 +336,14 @@ fn read_step_with(ask: &mut dyn Ask, sql: &str) -> Result<StepReading, Refusal> 
         }
     }
     let (own, held) = trees.split_at(pieces.len());
-    let mut held = held.iter();
+    let mut held_offset = 0usize;
 
     let mut statements = Vec::new();
     for ((piece, frame), tree) in pieces.iter().zip(frames).zip(own) {
-        let query = frame.query.clone().map(|text| (text, held.next()));
-        statements.push(read_statement(piece, frame, tree, query)?);
+        let count = frame.queries.len();
+        let held_trees = &held[held_offset..held_offset + count];
+        held_offset += count;
+        statements.push(read_statement(piece, frame, tree, held_trees)?);
     }
     // Defensive: a range ends on the `;` or on trimmed text, so it ends on a character
     // boundary. If a mapping ever ends one inside a character, the range keeps it whole.
@@ -450,8 +456,15 @@ struct Frame {
     form: Form,
     reads: Vec<Relation>,
     produces: Vec<Relation>,
-    /// A query the statement holds, to be asked for its tree.
-    query: Option<String>,
+    destroys: Vec<Relation>,
+    /// Queries the statement holds, to be asked for their trees. When `with` is non-empty,
+    /// the first `with.len()` queries are the CTE bodies in declaration order, and any query
+    /// after them runs with all `with` names in scope.
+    queries: Vec<String>,
+    /// CTE names declared by this frame, lowercased, in declaration order.
+    with: Vec<String>,
+    /// Whether the frame's `WITH` clause carried `RECURSIVE`.
+    recursive: bool,
     options: Vec<CopyOption>,
 }
 
@@ -463,6 +476,8 @@ fn frame(piece: &Piece) -> Frame {
     };
     let framed = if w.eat("create") {
         create(&mut w)
+    } else if w.eat("drop") {
+        drop_stmt(&mut w)
     } else if w.eat("insert") {
         insert(&mut w)
     } else if w.eat("update") {
@@ -473,10 +488,9 @@ fn frame(piece: &Piece) -> Frame {
         merge(&mut w)
     } else if w.eat("copy") {
         copy(&mut w)
-    } else if ["pivot", "unpivot", "pivot_wider", "pivot_longer"]
-        .iter()
-        .any(|kw| w.eat(kw))
-    {
+    } else if w.is(0, "with") {
+        with_pivot(&mut w)
+    } else if eat_pivot(&mut w) {
         pivot(&mut w)
     } else if w.eat("set") {
         set(&mut w)
@@ -486,18 +500,12 @@ fn frame(piece: &Piece) -> Frame {
     } else {
         NO_DATA.iter().any(|kw| w.is(0, kw)).then(Frame::no_data)
     };
-    framed.unwrap_or_else(|| Frame {
-        form: Form::Unread(piece.tokens[0].word.to_uppercase()),
-        reads: Vec::new(),
-        produces: Vec::new(),
-        query: None,
-        options: Vec::new(),
-    })
+    framed.unwrap_or_else(|| Frame::empty(Form::Unread(piece.tokens[0].word.to_uppercase())))
 }
 
 /// First words of a statement that reads and produces no table. `SET` is framed on its
 /// own, because `SET VARIABLE` can read one.
-const NO_DATA: [&str; 10] = [
+const NO_DATA: [&str; 13] = [
     "install",
     "load",
     "pragma",
@@ -508,24 +516,44 @@ const NO_DATA: [&str; 10] = [
     "commit",
     "rollback",
     "abort",
+    "attach",
+    "detach",
+    "call",
 ];
 
 impl Frame {
-    fn no_data() -> Frame {
+    fn empty(form: Form) -> Frame {
         Frame {
-            form: Form::NoData,
+            form,
             reads: Vec::new(),
             produces: Vec::new(),
-            query: None,
+            destroys: Vec::new(),
+            queries: Vec::new(),
+            with: Vec::new(),
+            recursive: false,
             options: Vec::new(),
         }
     }
+
+    fn no_data() -> Frame {
+        Frame::empty(Form::NoData)
+    }
 }
 
-/// `CREATE [OR REPLACE] [TEMP] TABLE|VIEW [IF NOT EXISTS] name [(…)] [AS query]`
+fn eat_pivot(w: &mut Words) -> bool {
+    ["pivot", "unpivot", "pivot_wider", "pivot_longer"]
+        .iter()
+        .any(|kw| w.eat(kw))
+}
+
+/// `CREATE [OR REPLACE] [LOCAL|GLOBAL] [TEMP|TEMPORARY|PERSISTENT] TABLE|VIEW|FUNCTION|MACRO …`
 fn create(w: &mut Words) -> Option<Frame> {
     w.eat_all(&["or", "replace"]);
+    let _ = w.eat("local") || w.eat("global");
     let _ = w.eat("temp") || w.eat("temporary") || w.eat("persistent");
+    if w.eat("function") || w.eat("macro") {
+        return Some(Frame::no_data());
+    }
     let form = if w.eat("table") {
         Form::CreateTable
     } else if w.eat("view") {
@@ -538,13 +566,129 @@ fn create(w: &mut Words) -> Option<Frame> {
     if w.is(0, "(") {
         w.group();
     }
-    let query = w.eat("as").then(|| w.rest().to_string());
+    if !w.eat("as") {
+        return Some(Frame {
+            produces: vec![Relation::Table(name)],
+            ..Frame::empty(form)
+        });
+    }
+    let body_at = w.at;
+    let body = if w.is(0, "with") {
+        with_pivot(w)
+    } else if eat_pivot(w) {
+        pivot(w)
+    } else {
+        None
+    };
+    if let Some(body) = body {
+        return Some(Frame {
+            form,
+            produces: vec![Relation::Table(name)],
+            ..body
+        });
+    }
+    w.at = body_at;
     Some(Frame {
-        form,
-        reads: Vec::new(),
         produces: vec![Relation::Table(name)],
-        query,
-        options: Vec::new(),
+        queries: vec![w.rest().to_string()],
+        ..Frame::empty(form)
+    })
+}
+
+/// `DROP TABLE|VIEW [IF EXISTS] name [, name …] [CASCADE|RESTRICT]`, or a `DROP` of a
+/// non-table object (`MACRO`, `FUNCTION`, `INDEX`, `SCHEMA`, `SEQUENCE`, `TYPE`, `SECRET`,
+/// `DATABASE`), which drops no table or view asset.
+fn drop_stmt(w: &mut Words) -> Option<Frame> {
+    let _ = w.eat("temp") || w.eat("temporary") || w.eat("persistent");
+    if w.eat("table") || w.eat("view") {
+        w.eat_all(&["if", "exists"]);
+        let mut destroys = vec![Relation::Table(w.name()?)];
+        while w.eat(",") {
+            destroys.push(Relation::Table(w.name()?));
+        }
+        let _ = w.eat("cascade") || w.eat("restrict");
+        if w.word(0).is_some() {
+            return None;
+        }
+        return Some(Frame {
+            destroys,
+            ..Frame::empty(Form::Drop)
+        });
+    }
+    const NON_TABLE_DROPS: [&str; 8] = [
+        "macro", "function", "index", "schema", "sequence", "type", "secret", "database",
+    ];
+    NON_TABLE_DROPS
+        .iter()
+        .any(|kw| w.eat(kw))
+        .then(Frame::no_data)
+}
+
+/// `WITH [RECURSIVE] name [(cols)] [USING KEY (cols)] AS [[NOT] MATERIALIZED] (query) [, …]
+/// PIVOT|UNPIVOT|PIVOT_WIDER|PIVOT_LONGER …`.
+///
+/// Only frames `WITH` clauses followed by a `PIVOT` form; a `WITH … SELECT` returns `None`
+/// so DuckDB's own `json_serialize_sql` tree reads it directly.
+fn with_pivot(w: &mut Words) -> Option<Frame> {
+    if !w.eat("with") {
+        return None;
+    }
+    let recursive = w.eat("recursive");
+    let mut with = Vec::new();
+    let mut queries = Vec::new();
+    loop {
+        let name = w.ident()?;
+        if w.is(0, "(") {
+            w.group();
+        }
+        if w.eat_all(&["using", "key"]) && w.is(0, "(") {
+            w.group();
+        }
+        if !w.eat("as") {
+            return None;
+        }
+        if w.eat("not") {
+            if !w.eat("materialized") {
+                return None;
+            }
+        } else {
+            w.eat("materialized");
+        }
+        if !w.is(0, "(") {
+            return None;
+        }
+        let inner = w.group();
+        let query = w.text[inner].trim();
+        if query.is_empty() {
+            return None;
+        }
+        with.push(name.to_lowercase());
+        queries.push(query.to_string());
+        if !w.eat(",") {
+            break;
+        }
+    }
+    if !eat_pivot(w) {
+        return None;
+    }
+    let mut body = pivot(w)?;
+    // Drop unqualified references to a CTE declared above, keeping schema-qualified tables.
+    body.reads.retain(|rel| {
+        !matches!(
+            rel,
+            Relation::Table(t)
+                if t.catalog.is_none()
+                    && t.schema.is_none()
+                    && with.contains(&t.name.to_lowercase())
+        )
+    });
+    queries.extend(body.queries);
+    Some(Frame {
+        reads: body.reads,
+        queries,
+        with,
+        recursive,
+        ..Frame::empty(Form::Pivot)
     })
 }
 
@@ -571,17 +715,15 @@ fn insert(w: &mut Words) -> Option<Frame> {
     if w.eat("by") && !(w.eat("name") || w.eat("position")) {
         return None;
     }
-    let query = if w.eat_all(&["default", "values"]) {
-        None
+    let queries = if w.eat_all(&["default", "values"]) {
+        Vec::new()
     } else {
-        Some(w.rest_until_insert_tail().to_string())
+        vec![w.rest_until_insert_tail().to_string()]
     };
     Some(Frame {
-        form: Form::Insert,
-        reads: Vec::new(),
         produces: vec![Relation::Table(name)],
-        query,
-        options: Vec::new(),
+        queries,
+        ..Frame::empty(Form::Insert)
     })
 }
 
@@ -596,11 +738,9 @@ fn update(w: &mut Words) -> Option<Frame> {
         return None;
     }
     Some(Frame {
-        form: Form::Update,
-        reads: Vec::new(),
         produces: vec![Relation::Table(name)],
-        query: Some(format!("SELECT {body}")),
-        options: Vec::new(),
+        queries: vec![format!("SELECT {body}")],
+        ..Frame::empty(Form::Update)
     })
 }
 
@@ -631,11 +771,9 @@ fn delete(w: &mut Words) -> Option<Frame> {
         return None;
     };
     Some(Frame {
-        form: Form::Delete,
-        reads: Vec::new(),
         produces: vec![Relation::Table(name)],
-        query,
-        options: Vec::new(),
+        queries: query.into_iter().collect(),
+        ..Frame::empty(Form::Delete)
     })
 }
 
@@ -758,11 +896,9 @@ fn merge(w: &mut Words) -> Option<Frame> {
         None => format!("SELECT {select_list} FROM {source}"),
     };
     Some(Frame {
-        form: Form::Merge,
-        reads: Vec::new(),
         produces: vec![Relation::Table(name)],
-        query: Some(query),
-        options: Vec::new(),
+        queries: vec![query],
+        ..Frame::empty(Form::Merge)
     })
 }
 
@@ -777,11 +913,10 @@ fn copy(w: &mut Words) -> Option<Frame> {
         }
         let file = w.string()?;
         return Some(Frame {
-            form: Form::Copy,
-            reads: Vec::new(),
             produces: vec![Relation::File(file)],
-            query: Some(w.text[inner].to_string()),
+            queries: vec![w.text[inner].to_string()],
             options: copy_options(w),
+            ..Frame::empty(Form::Copy)
         });
     };
     let table = Relation::Table(name);
@@ -797,11 +932,10 @@ fn copy(w: &mut Words) -> Option<Frame> {
         return None;
     };
     Some(Frame {
-        form: Form::Copy,
         reads: vec![reads],
         produces: vec![produces],
-        query: None,
         options,
+        ..Frame::empty(Form::Copy)
     })
 }
 
@@ -876,16 +1010,16 @@ fn items(tokens: &[Token]) -> Vec<&[Token]> {
 /// ON …` pivots the rows of both tables, and a frame reading the first alone would
 /// under-read it.
 fn pivot(w: &mut Words) -> Option<Frame> {
-    let (reads, query) = if let Some(name) = w.name() {
+    let (reads, queries) = if let Some(name) = w.name() {
         if w.is(0, "(") {
             return None;
         }
-        (vec![Relation::Table(name)], None)
+        (vec![Relation::Table(name)], Vec::new())
     } else if let Some(file) = w.string() {
-        (vec![Relation::File(file)], None)
+        (vec![Relation::File(file)], Vec::new())
     } else {
         let inner = w.group();
-        (Vec::new(), Some(w.text[inner].to_string()))
+        (Vec::new(), vec![w.text[inner].to_string()])
     };
     if !w.eat("on") {
         w.eat("as");
@@ -895,11 +1029,9 @@ fn pivot(w: &mut Words) -> Option<Frame> {
         }
     }
     Some(Frame {
-        form: Form::Pivot,
         reads,
-        produces: Vec::new(),
-        query,
-        options: Vec::new(),
+        queries,
+        ..Frame::empty(Form::Pivot)
     })
 }
 
@@ -914,11 +1046,8 @@ fn set(w: &mut Words) -> Option<Frame> {
         return None;
     }
     Some(Frame {
-        form: Form::SetVariable,
-        reads: Vec::new(),
-        produces: Vec::new(),
-        query: Some(format!("SELECT {}", w.rest())),
-        options: Vec::new(),
+        queries: vec![format!("SELECT {}", w.rest())],
+        ..Frame::empty(Form::SetVariable)
     })
 }
 
@@ -1169,7 +1298,7 @@ fn read_statement(
     piece: &Piece,
     frame: Frame,
     tree: &Value,
-    query: Option<(String, Option<&Value>)>,
+    held_trees: &[Value],
 ) -> Result<Statement, Refusal> {
     let mut statement = Statement {
         text: piece.text.clone(),
@@ -1178,42 +1307,78 @@ fn read_statement(
         form: frame.form,
         reads: frame.reads,
         produces: frame.produces,
+        destroys: frame.destroys,
         calls: Vec::new(),
         with: Vec::new(),
         options: frame.options,
     };
-    let (tree, text) = match answer(tree) {
+    match answer(tree) {
         Answer::Tree(tree) => {
             statement.form = Form::Query;
             statement.reads.clear();
             statement.produces.clear();
+            statement.destroys.clear();
             statement.options.clear();
-            (tree, piece.text.as_str())
+            let found = walk(tree, piece.text.as_str());
+            statement.reads = found.reads;
+            statement.calls = found.calls;
+            statement.with = found.with;
+            return Ok(statement);
         }
         Answer::Parser(message) => {
             statement.form = Form::NotParsed(message);
             return Ok(statement);
         }
-        Answer::NotImplemented => match &query {
-            None => return Ok(statement),
-            Some((text, held)) => match answer(held.unwrap_or(&Value::Null)) {
-                Answer::Tree(tree) => (tree, text.as_str()),
-                _ => {
-                    statement.form = Form::Unread(piece.tokens[0].word.to_uppercase());
-                    return Ok(statement);
-                }
-            },
-        },
         Answer::Other(reason) => return Err(Refusal::Unreadable(reason)),
-    };
-    let found = walk(tree, text);
-    for read in found.reads {
+        Answer::NotImplemented => {}
+    }
+
+    let mut parsed_trees = Vec::with_capacity(frame.queries.len());
+    for (text, held) in frame.queries.iter().zip(held_trees) {
+        match answer(held) {
+            Answer::Tree(tree) => parsed_trees.push((tree, text.as_str())),
+            _ => {
+                statement.form = Form::Unread(piece.tokens[0].word.to_uppercase());
+                return Ok(statement);
+            }
+        }
+    }
+
+    for name in &frame.with {
+        if !statement.with.contains(name) {
+            statement.with.push(name.clone());
+        }
+    }
+
+    let frame_reads = std::mem::take(&mut statement.reads);
+    for (i, (tree, text)) in parsed_trees.into_iter().enumerate() {
+        let scope: &[String] = if i < frame.with.len() {
+            if frame.recursive {
+                &frame.with[..=i]
+            } else {
+                &frame.with[..i]
+            }
+        } else {
+            &frame.with[..]
+        };
+        let found = walk_in_scope(tree, text, scope);
+        for read in found.reads {
+            if !statement.reads.contains(&read) {
+                statement.reads.push(read);
+            }
+        }
+        statement.calls.extend(found.calls);
+        for name in found.with {
+            if !statement.with.contains(&name) {
+                statement.with.push(name);
+            }
+        }
+    }
+    for read in frame_reads {
         if !statement.reads.contains(&read) {
             statement.reads.push(read);
         }
     }
-    statement.calls = found.calls;
-    statement.with = found.with;
     Ok(statement)
 }
 
@@ -1225,10 +1390,14 @@ struct Found {
 }
 
 fn walk(tree: &Value, text: &str) -> Found {
+    walk_in_scope(tree, text, &[])
+}
+
+fn walk_in_scope(tree: &Value, text: &str, scope: &[String]) -> Found {
     let mut reads = Vec::new();
     let mut calls = Vec::new();
     let mut with = Vec::new();
-    visit(tree, text, &[], &mut reads, &mut calls, &mut with);
+    visit(tree, text, scope, &mut reads, &mut calls, &mut with);
     reads.sort_by(by_location);
     calls.sort_by(by_location);
     let mut found = Found {
@@ -1468,6 +1637,20 @@ pub(crate) mod recorded_steps {
     pub(crate) const URL_COPY: &str = "COPY t TO 's3://b/out.parquet';";
     /// DuckDB 2.0 reads a statement of a bare name as `FROM tbl`.
     pub(crate) const BARE_NAME: &str = "tbl;";
+    pub(crate) const WITH_PIVOT_CTAS: &str = "CREATE OR REPLACE TABLE installs AS \
+         WITH install_counts AS (SELECT category, name, days, installs FROM categories) \
+         PIVOT install_counts ON days USING SUM(installs);";
+    pub(crate) const WITH_MULTI_CTE_PIVOT: &str =
+        "WITH a AS (SELECT * FROM raw), b AS (SELECT * FROM a) PIVOT b ON k USING sum(v);";
+    pub(crate) const DROP_TABLES_CASCADE: &str =
+        "DROP TABLE IF EXISTS open.naics, open.icd10cm CASCADE;";
+    pub(crate) const DROP_VIEW: &str = "DROP VIEW IF EXISTS v;";
+    pub(crate) const DROP_MACRO: &str = "DROP MACRO IF EXISTS m;";
+    pub(crate) const UTILITY_DDL: &str = "CREATE OR REPLACE FUNCTION f(v) AS v + 1;\n\
+         CREATE MACRO m(x) AS x * 2;\n\
+         CALL ducklake_add_data_files('open', 'naics', 'dist/naics.parquet');\n\
+         ATTACH 'ducklake:dist/open.ducklake' AS open (DATA_PATH 'dist/', READ_ONLY);\n\
+         DETACH open;";
 
     /// The steps above, each with the form, reads and produces of its one statement.
     /// The form is the statement's first word, or `QUERY` for one DuckDB gives a tree.
@@ -1498,6 +1681,64 @@ pub(crate) mod recorded_steps {
         (URL_BARE, "CREATE", &["file 'https://x.org/a.csv'"], &["t"]),
         (URL_READER_GLOB, "CREATE", &[], &["t"]),
         (URL_COPY, "COPY", &["t"], &["file 's3://b/out.parquet'"]),
+    ];
+
+    /// The `COPY`, `PIVOT` and `UNPIVOT` steps the tests of the other modules read from the
+    /// recorded answers: forms only DuckDB parses, each one statement. A test
+    /// that reads a step this does not list fails, naming the text to add here and record.
+    pub(crate) const READ_ELSEWHERE: [&str; 52] = [
+        "COPY a TO 'out' (HEADER);",
+        "COPY (SELECT * FROM a) TO 'out' (HEADER);",
+        "COPY a TO 'out' (FORMAT parquet);",
+        "COPY (SELECT * FROM a) TO 'out' (FORMAT parquet);",
+        "COPY a TO 'out' (FORMAT parquet, PARTITION_BY (region));",
+        "COPY (SELECT * FROM a) TO 'out' (FORMAT parquet, PARTITION_BY (region));",
+        "COPY a TO 'out' (PER_THREAD_OUTPUT);",
+        "COPY (SELECT * FROM a) TO 'out' (PER_THREAD_OUTPUT);",
+        "COPY a TO 'out' (PER_THREAD_OUTPUT false);",
+        "COPY (SELECT * FROM a) TO 'out' (PER_THREAD_OUTPUT false);",
+        "COPY a TO 'out' (FORMAT csv, FILE_SIZE_BYTES '1GB');",
+        "COPY (SELECT * FROM a) TO 'out' (FORMAT csv, FILE_SIZE_BYTES '1GB');",
+        "COPY a TO 'out' (FORMAT parquet, ROW_GROUPS_PER_FILE 2);",
+        "COPY (SELECT * FROM a) TO 'out' (FORMAT parquet, ROW_GROUPS_PER_FILE 2);",
+        "PIVOT monthly_sales ON month USING SUM(amount) GROUP BY country;",
+        "CREATE OR REPLACE TABLE installs AS PIVOT wide_sales ON days USING SUM(installs);",
+        "UNPIVOT quarterly_report ON q1, q2, q3, q4 INTO NAME quarter VALUE amount;",
+        "UNPIVOT sensor_readings ON temp, humidity, pressure;",
+        "COPY ranking TO 'data/ranking.parquet' (FORMAT parquet, COMPRESSION zstd);",
+        "COPY orders TO 'out/orders' (FORMAT parquet, PARTITION_BY (year, month), OVERWRITE_OR_IGNORE);",
+        "COPY orders TO 'out/orders.parquet' (FORMAT parquet);",
+        "COPY orders TO 'out/pto' (FORMAT parquet, PER_THREAD_OUTPUT true);",
+        "COPY orders TO 'out/pto' (FORMAT parquet, PER_THREAD_OUTPUT);",
+        "COPY orders TO 'out/one.parquet' (FORMAT parquet, PER_THREAD_OUTPUT false);",
+        "COPY orders TO 'out/one.parquet' (FORMAT parquet, PER_THREAD_OUTPUT 0);",
+        "COPY orders TO 'out/one.parquet' (FORMAT parquet, PER_THREAD_OUTPUT 'false');",
+        "COPY orders TO 'out/one.parquet' (FORMAT parquet, PER_THREAD_OUTPUT 'FALSE');",
+        "COPY orders TO 'out/one.parquet' (FORMAT parquet, PER_THREAD_OUTPUT 'no');",
+        "COPY orders TO 'out/one.parquet' (FORMAT parquet, PER_THREAD_OUTPUT 'f');",
+        "COPY orders TO 'out/pto' (FORMAT parquet, PER_THREAD_OUTPUT 1);",
+        "COPY orders TO 'out/pto' (FORMAT parquet, PER_THREAD_OUTPUT 'true');",
+        "COPY orders TO 'out/pto' (FORMAT parquet, PER_THREAD_OUTPUT 'yes');",
+        "COPY orders TO 'out/pto' (FORMAT parquet, PER_THREAD_OUTPUT 't');",
+        "COPY orders TO 'out/pto' (FORMAT parquet, PER_THREAD_OUTPUT 'Y');",
+        "COPY orders TO 'out/sized' (FORMAT parquet, FILE_SIZE_BYTES 0);",
+        "COPY orders TO 'out/sized' (FORMAT parquet, FILE_SIZE_BYTES '1MB');",
+        "COPY orders TO 'out/rgpf' (FORMAT parquet, ROW_GROUPS_PER_FILE 1);",
+        "COPY orders TO 'out/o.parquet' (FORMAT parquet, FILENAME_PATTERN 'part_{i}');",
+        "COPY orders TO 'out/o.parquet' (FORMAT parquet, FILE_EXTENSION 'pq');",
+        "COPY orders TO 'out/o.parquet' (FORMAT parquet, OVERWRITE_OR_IGNORE);",
+        "COPY orders TO 'out/o.parquet' (FORMAT parquet, ROW_GROUP_SIZE 100000);",
+        "COPY orders TO 'build/orders' (FORMAT parquet, PARTITION_BY (year));",
+        "COPY orders TO 'build/out' (FORMAT parquet, PARTITION_BY (year));",
+        "COPY orders TO 'build/out' (FORMAT parquet, PER_THREAD_OUTPUT true);",
+        "COPY orders TO 'build/out' (FORMAT parquet, FILE_SIZE_BYTES '1MB');",
+        "COPY orders TO 'build/out' (FORMAT parquet, ROW_GROUPS_PER_FILE 1);",
+        "COPY orders TO 'build/one.parquet' (FORMAT parquet, PER_THREAD_OUTPUT false);",
+        "COPY orders TO 'build/one.parquet' (FORMAT parquet, PER_THREAD_OUTPUT 0);",
+        "COPY orders TO 'build/one.parquet' (FORMAT parquet, PER_THREAD_OUTPUT 'false');",
+        "COPY orders TO 'build/one.parquet' (FORMAT parquet, PER_THREAD_OUTPUT 'no');",
+        "COPY orders TO 'build/parts' (FORMAT parquet, PARTITION_BY (year));",
+        "COPY orders TO 'build/parts' (FORMAT parquet, PARTITION_BY (year, month));",
     ];
 
     /// The reading of `sql`, one of the steps above, from the recorded answers.
@@ -1533,14 +1774,64 @@ mod tests {
 "trees":{
 "(SELECT * FROM c)":{"error":false,"statements":[{"named_param_map":[],"node":{"aggregate_handling":"STANDARD_HANDLING","cte_map":{"map":[]},"from_table":{"alias":"","at_clause":null,"catalog_name":"","column_name_alias":[],"qualified_name":{"path":["c"]},"query_location":15,"query_location_length":1,"sample":null,"schema_name":"","table_name":"c","type":"BASE_TABLE"},"group_expressions":[],"group_sets":[],"having":null,"modifiers":[],"qualify":null,"sample":null,"select_list":[{"alias":"","class":"STAR","columns":false,"exclude_list":[],"expr":null,"qualified_exclude_list":[],"query_location":8,"query_location_length":1,"relation_name":"","rename_list":[],"replace_list":[],"type":"STAR"}],"type":"SELECT_NODE","where_clause":null}}]},
 "ALTER TABLE u ADD COLUMN c INT":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
+"ATTACH 'ducklake:dist/open.ducklake' AS open (DATA_PATH 'dist/', READ_ONLY)":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
+"CALL ducklake_add_data_files('open', 'naics', 'dist/naics.parquet')":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
 "COPY (SELECT * FROM a WHERE x > 1) TO 'out.csv' (HEADER)":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
 "COPY (SELECT * FROM a) TO 'e' WITH (PARTITION_BY (), PER_THREAD_OUTPUT 0)":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
+"COPY (SELECT * FROM a) TO 'out' (FORMAT csv, FILE_SIZE_BYTES '1GB')":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
+"COPY (SELECT * FROM a) TO 'out' (FORMAT parquet)":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
+"COPY (SELECT * FROM a) TO 'out' (FORMAT parquet, PARTITION_BY (region))":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
+"COPY (SELECT * FROM a) TO 'out' (FORMAT parquet, ROW_GROUPS_PER_FILE 2)":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
+"COPY (SELECT * FROM a) TO 'out' (HEADER)":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
+"COPY (SELECT * FROM a) TO 'out' (PER_THREAD_OUTPUT false)":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
+"COPY (SELECT * FROM a) TO 'out' (PER_THREAD_OUTPUT)":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
 "COPY (SELECT * FROM a) TO 'parts' (FORMAT parquet, PARTITION_BY (region))":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
 "COPY (SELECT * FROM a) TO out_csv":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
 "COPY (SELECT 1) TO 'out.parquet'":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
 "COPY FROM DATABASE a TO b":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
 "COPY a TO 'one.parquet' (FORMAT parquet, PER_THREAD_OUTPUT false)":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
+"COPY a TO 'out' (FORMAT csv, FILE_SIZE_BYTES '1GB')":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
+"COPY a TO 'out' (FORMAT parquet)":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
+"COPY a TO 'out' (FORMAT parquet, PARTITION_BY (region))":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
+"COPY a TO 'out' (FORMAT parquet, ROW_GROUPS_PER_FILE 2)":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
+"COPY a TO 'out' (HEADER)":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
+"COPY a TO 'out' (PER_THREAD_OUTPUT false)":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
+"COPY a TO 'out' (PER_THREAD_OUTPUT)":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
 "COPY a TO 'out.csv' (HEADER)":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
+"COPY orders TO 'build/one.parquet' (FORMAT parquet, PER_THREAD_OUTPUT 'false')":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
+"COPY orders TO 'build/one.parquet' (FORMAT parquet, PER_THREAD_OUTPUT 'no')":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
+"COPY orders TO 'build/one.parquet' (FORMAT parquet, PER_THREAD_OUTPUT 0)":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
+"COPY orders TO 'build/one.parquet' (FORMAT parquet, PER_THREAD_OUTPUT false)":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
+"COPY orders TO 'build/orders' (FORMAT parquet, PARTITION_BY (year))":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
+"COPY orders TO 'build/out' (FORMAT parquet, FILE_SIZE_BYTES '1MB')":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
+"COPY orders TO 'build/out' (FORMAT parquet, PARTITION_BY (year))":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
+"COPY orders TO 'build/out' (FORMAT parquet, PER_THREAD_OUTPUT true)":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
+"COPY orders TO 'build/out' (FORMAT parquet, ROW_GROUPS_PER_FILE 1)":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
+"COPY orders TO 'build/parts' (FORMAT parquet, PARTITION_BY (year))":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
+"COPY orders TO 'build/parts' (FORMAT parquet, PARTITION_BY (year, month))":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
+"COPY orders TO 'out/o.parquet' (FORMAT parquet, FILENAME_PATTERN 'part_{i}')":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
+"COPY orders TO 'out/o.parquet' (FORMAT parquet, FILE_EXTENSION 'pq')":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
+"COPY orders TO 'out/o.parquet' (FORMAT parquet, OVERWRITE_OR_IGNORE)":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
+"COPY orders TO 'out/o.parquet' (FORMAT parquet, ROW_GROUP_SIZE 100000)":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
+"COPY orders TO 'out/one.parquet' (FORMAT parquet, PER_THREAD_OUTPUT 'FALSE')":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
+"COPY orders TO 'out/one.parquet' (FORMAT parquet, PER_THREAD_OUTPUT 'f')":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
+"COPY orders TO 'out/one.parquet' (FORMAT parquet, PER_THREAD_OUTPUT 'false')":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
+"COPY orders TO 'out/one.parquet' (FORMAT parquet, PER_THREAD_OUTPUT 'no')":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
+"COPY orders TO 'out/one.parquet' (FORMAT parquet, PER_THREAD_OUTPUT 0)":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
+"COPY orders TO 'out/one.parquet' (FORMAT parquet, PER_THREAD_OUTPUT false)":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
+"COPY orders TO 'out/orders' (FORMAT parquet, PARTITION_BY (year, month), OVERWRITE_OR_IGNORE)":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
+"COPY orders TO 'out/orders.parquet' (FORMAT parquet)":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
+"COPY orders TO 'out/pto' (FORMAT parquet, PER_THREAD_OUTPUT 'Y')":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
+"COPY orders TO 'out/pto' (FORMAT parquet, PER_THREAD_OUTPUT 't')":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
+"COPY orders TO 'out/pto' (FORMAT parquet, PER_THREAD_OUTPUT 'true')":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
+"COPY orders TO 'out/pto' (FORMAT parquet, PER_THREAD_OUTPUT 'yes')":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
+"COPY orders TO 'out/pto' (FORMAT parquet, PER_THREAD_OUTPUT 1)":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
+"COPY orders TO 'out/pto' (FORMAT parquet, PER_THREAD_OUTPUT true)":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
+"COPY orders TO 'out/pto' (FORMAT parquet, PER_THREAD_OUTPUT)":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
+"COPY orders TO 'out/rgpf' (FORMAT parquet, ROW_GROUPS_PER_FILE 1)":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
+"COPY orders TO 'out/sized' (FORMAT parquet, FILE_SIZE_BYTES '1MB')":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
+"COPY orders TO 'out/sized' (FORMAT parquet, FILE_SIZE_BYTES 0)":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
+"COPY ranking TO 'data/ranking.parquet' (FORMAT parquet, COMPRESSION zstd)":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
 "COPY s.t (a) FROM 'in.csv' (HEADER)":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
 "COPY t FROM 'in.csv'":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
 "COPY t FROM 'in.csv' (HEADER)":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
@@ -1548,7 +1839,12 @@ mod tests {
 "COPY t TO 'it''s.csv'":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
 "COPY t TO 's3://b/out.parquet'":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
 "COPY t TO out_csv":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
+"CREATE INDEX idx ON a (x)":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
 "CREATE MACRO m() AS 1":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
+"CREATE MACRO m(x) AS x * 2":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
+"CREATE OR REPLACE FUNCTION f(v) AS v + 1":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
+"CREATE OR REPLACE TABLE installs AS PIVOT wide_sales ON days USING SUM(installs)":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
+"CREATE OR REPLACE TABLE installs AS WITH install_counts AS (SELECT category, name, days, installs FROM categories) PIVOT install_counts ON days USING SUM(installs)":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
 "CREATE OR REPLACE TABLE t AS SELECT 1":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
 "CREATE OR REPLACE TEMP TABLE \"R \"\"x\"\"\" AS SELECT * FROM a":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
 "CREATE TABL r AS SELECT 1":{"error":true,"error_message":"syntax error at or near \"TABL\"","error_subtype":"SYNTAX_ERROR","error_type":"parser","location":"[7,4]","position":"7"},
@@ -1556,6 +1852,7 @@ mod tests {
 "CREATE TABLE Out AS SELECT * FROM \"MyTable\" JOIN Other USING (k)":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
 "CREATE TABLE b AS SELECT * FROM read_xlsx('build/budget.xlsx')":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
 "CREATE TABLE c AS SELECT * FROM read_csv('x.csv', sep := ',')":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
+"CREATE TABLE c AS WITH a AS (SELECT * FROM raw) SELECT * FROM a":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
 "CREATE TABLE d AS SELECT * FROM read_csv('data/*.csv')":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
 "CREATE TABLE g AS SELECT * FROM range(10)":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
 "CREATE TABLE j AS SELECT * FROM read_json(['a.json', 'b.json'])":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
@@ -1563,6 +1860,7 @@ mod tests {
 "CREATE TABLE m AS SELECT * FROM my_ext_fit((SELECT x, y FROM train), 'model')":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
 "CREATE TABLE p AS SELECT * FROM read_parquet('data/in.parquet')":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
 "CREATE TABLE paths AS SELECT * FROM onager_pth_dijkstra((SELECT src, dst, w FROM edges))":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
+"CREATE TABLE r AS PIVOT t JOIN u USING (k) ON c USING sum(v)":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
 "CREATE TABLE r AS PIVOT t ON c USING sum(v)":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
 "CREATE TABLE r AS SELECT * EXCLUDE (a) FROM t ASOF LEFT JOIN u USING (k)":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
 "CREATE TABLE r AS SELECT * FROM a":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
@@ -1579,10 +1877,22 @@ mod tests {
 "CREATE TEMPORARY VIEW w AS FROM c":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
 "CREATE VIEW v (x) AS SELECT * FROM b":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
 "CREATE VIEW v AS SELECT * FROM a":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
+"CREATE VIEW v AS WITH a AS (SELECT * FROM raw) PIVOT a ON k IN ('x', 'y') USING sum(v)":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
 "DELETE FROM t":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
 "DELETE FROM t AS tgt USING (SELECT * FROM u) sub WHERE tgt.id = sub.id RETURNING *":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
 "DELETE FROM t USING u WHERE t.k = u.k":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
 "DELETE FROM t WHERE id IN (SELECT id FROM gone)":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
+"DETACH open":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
+"DROP FUNCTION IF EXISTS f":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
+"DROP INDEX IF EXISTS idx":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
+"DROP MACRO IF EXISTS m":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
+"DROP MACRO TABLE IF EXISTS tm":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
+"DROP SCHEMA IF EXISTS s":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
+"DROP SEQUENCE IF EXISTS seq":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
+"DROP TABLE IF EXISTS open.naics, open.icd10cm CASCADE":{"error":true,"error_message":"Can only drop one object at a time","error_type":"not implemented"},
+"DROP TEMPORARY SECRET IF EXISTS sec":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
+"DROP TYPE IF EXISTS my_type":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
+"DROP VIEW IF EXISTS v":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
 "FORCE INSTALL spatial":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
 "FROM c":{"error":false,"statements":[{"named_param_map":[],"node":{"aggregate_handling":"STANDARD_HANDLING","cte_map":{"map":[]},"from_table":{"alias":"","at_clause":null,"catalog_name":"","column_name_alias":[],"qualified_name":{"path":["c"]},"query_location":5,"query_location_length":1,"sample":null,"schema_name":"","table_name":"c","type":"BASE_TABLE"},"group_expressions":[],"group_sets":[],"having":null,"modifiers":[],"qualify":null,"sample":null,"select_list":[{"alias":"","class":"STAR","columns":false,"exclude_list":[],"expr":null,"qualified_exclude_list":[],"query_location":18446744073709551615,"query_location_length":0,"relation_name":"","rename_list":[],"replace_list":[],"type":"STAR"}],"type":"SELECT_NODE","where_clause":null}}]},
 "INSERT INTO s.t AS x (a, b) SELECT * FROM a ON CONFLICT DO NOTHING RETURNING *":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
@@ -1605,6 +1915,7 @@ mod tests {
 "PIVOT 'p.csv' ON c USING sum(v)":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
 "PIVOT (FROM t) JOIN u USING (k) ON c USING sum(v)":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
 "PIVOT (SELECT * FROM a) ON c USING sum(v)":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
+"PIVOT monthly_sales ON month USING SUM(amount) GROUP BY country":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
 "PIVOT read_csv('p.csv') ON c USING sum(v)":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
 "PIVOT t AS x JOIN u USING (k) ON c USING sum(v)":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
 "PIVOT t AS x ON c USING sum(v)":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
@@ -1620,14 +1931,17 @@ mod tests {
 "SELECT * FROM 'https://x.org/a.csv'":{"error":false,"statements":[{"named_param_map":[],"node":{"aggregate_handling":"STANDARD_HANDLING","cte_map":{"map":[]},"from_table":{"alias":"","at_clause":null,"catalog_name":"","column_name_alias":[],"qualified_name":{"path":["https://x.org/a.csv"]},"query_location":14,"query_location_length":21,"sample":null,"schema_name":"","table_name":"https://x.org/a.csv","type":"BASE_TABLE"},"group_expressions":[],"group_sets":[],"having":null,"modifiers":[],"qualify":null,"sample":null,"select_list":[{"alias":"","class":"STAR","columns":false,"exclude_list":[],"expr":null,"qualified_exclude_list":[],"query_location":7,"query_location_length":1,"relation_name":"","rename_list":[],"replace_list":[],"type":"STAR"}],"type":"SELECT_NODE","where_clause":null}}]},
 "SELECT * FROM a":{"error":false,"statements":[{"named_param_map":[],"node":{"aggregate_handling":"STANDARD_HANDLING","cte_map":{"map":[]},"from_table":{"alias":"","at_clause":null,"catalog_name":"","column_name_alias":[],"qualified_name":{"path":["a"]},"query_location":14,"query_location_length":1,"sample":null,"schema_name":"","table_name":"a","type":"BASE_TABLE"},"group_expressions":[],"group_sets":[],"having":null,"modifiers":[],"qualify":null,"sample":null,"select_list":[{"alias":"","class":"STAR","columns":false,"exclude_list":[],"expr":null,"qualified_exclude_list":[],"query_location":7,"query_location_length":1,"relation_name":"","rename_list":[],"replace_list":[],"type":"STAR"}],"type":"SELECT_NODE","where_clause":null}}]},
 "SELECT * FROM a JOIN b USING (k) WHERE x IN (SELECT x FROM c)":{"error":false,"statements":[{"named_param_map":[],"node":{"aggregate_handling":"STANDARD_HANDLING","cte_map":{"map":[]},"from_table":{"alias":"","condition":null,"delim_flipped":false,"duplicate_eliminated_columns":[],"is_implicit":false,"join_type":"INNER","left":{"alias":"","at_clause":null,"catalog_name":"","column_name_alias":[],"qualified_name":{"path":["a"]},"query_location":14,"query_location_length":1,"sample":null,"schema_name":"","table_name":"a","type":"BASE_TABLE"},"nearest_approx":false,"nearest_count":1,"nearest_order_type":"ASCENDING","query_location":16,"query_location_length":16,"ranking_expression":null,"ref_type":"REGULAR","right":{"alias":"","at_clause":null,"catalog_name":"","column_name_alias":[],"qualified_name":{"path":["b"]},"query_location":21,"query_location_length":1,"sample":null,"schema_name":"","table_name":"b","type":"BASE_TABLE"},"sample":null,"type":"JOIN","using_columns":["k"]},"group_expressions":[],"group_sets":[],"having":null,"modifiers":[],"qualify":null,"sample":null,"select_list":[{"alias":"","class":"STAR","columns":false,"exclude_list":[],"expr":null,"qualified_exclude_list":[],"query_location":7,"query_location_length":1,"relation_name":"","rename_list":[],"replace_list":[],"type":"STAR"}],"type":"SELECT_NODE","where_clause":{"alias":"","child":{"alias":"","class":"COLUMN_REF","column_names":["x"],"query_location":39,"query_location_length":1,"type":"COLUMN_REF"},"class":"SUBQUERY","comparison_type":"COMPARE_EQUAL","query_location":44,"query_location_length":17,"subquery":{"named_param_map":[],"node":{"aggregate_handling":"STANDARD_HANDLING","cte_map":{"map":[]},"from_table":{"alias":"","at_clause":null,"catalog_name":"","column_name_alias":[],"qualified_name":{"path":["c"]},"query_location":59,"query_location_length":1,"sample":null,"schema_name":"","table_name":"c","type":"BASE_TABLE"},"group_expressions":[],"group_sets":[],"having":null,"modifiers":[],"qualify":null,"sample":null,"select_list":[{"alias":"","class":"COLUMN_REF","column_names":["x"],"query_location":52,"query_location_length":1,"type":"COLUMN_REF"}],"type":"SELECT_NODE","where_clause":null}},"subquery_type":"ANY","type":"SUBQUERY"}}}]},
+"SELECT * FROM a JOIN other USING (k)":{"error":false,"statements":[{"named_param_map":[],"node":{"aggregate_handling":"STANDARD_HANDLING","cte_map":{"map":[]},"from_table":{"alias":"","condition":null,"delim_flipped":false,"duplicate_eliminated_columns":[],"is_implicit":false,"join_type":"INNER","left":{"alias":"","at_clause":null,"catalog_name":"","column_name_alias":[],"qualified_name":{"path":["a"]},"query_location":14,"query_location_length":1,"sample":null,"schema_name":"","table_name":"a","type":"BASE_TABLE"},"nearest_approx":false,"nearest_count":1,"nearest_order_type":"ASCENDING","query_location":16,"query_location_length":20,"ranking_expression":null,"ref_type":"REGULAR","right":{"alias":"","at_clause":null,"catalog_name":"","column_name_alias":[],"qualified_name":{"path":["other"]},"query_location":21,"query_location_length":5,"sample":null,"schema_name":"","table_name":"other","type":"BASE_TABLE"},"sample":null,"type":"JOIN","using_columns":["k"]},"group_expressions":[],"group_sets":[],"having":null,"modifiers":[],"qualify":null,"sample":null,"select_list":[{"alias":"","class":"STAR","columns":false,"exclude_list":[],"expr":null,"qualified_exclude_list":[],"query_location":7,"query_location_length":1,"relation_name":"","rename_list":[],"replace_list":[],"type":"STAR"}],"type":"SELECT_NODE","where_clause":null}}]},
 "SELECT * FROM a WHERE x > 1":{"error":false,"statements":[{"named_param_map":[],"node":{"aggregate_handling":"STANDARD_HANDLING","cte_map":{"map":[]},"from_table":{"alias":"","at_clause":null,"catalog_name":"","column_name_alias":[],"qualified_name":{"path":["a"]},"query_location":14,"query_location_length":1,"sample":null,"schema_name":"","table_name":"a","type":"BASE_TABLE"},"group_expressions":[],"group_sets":[],"having":null,"modifiers":[],"qualify":null,"sample":null,"select_list":[{"alias":"","class":"STAR","columns":false,"exclude_list":[],"expr":null,"qualified_exclude_list":[],"query_location":7,"query_location_length":1,"relation_name":"","rename_list":[],"replace_list":[],"type":"STAR"}],"type":"SELECT_NODE","where_clause":{"alias":"","class":"COMPARISON","left":{"alias":"","class":"COLUMN_REF","column_names":["x"],"query_location":22,"query_location_length":1,"type":"COLUMN_REF"},"query_location":22,"query_location_length":5,"right":{"alias":"","class":"CONSTANT","literal":{"kind":"INTEGER","text":"1"},"query_location":26,"query_location_length":1,"type":"VALUE_CONSTANT"},"type":"COMPARE_GREATERTHAN"}}}]},
 "SELECT * FROM b":{"error":false,"statements":[{"named_param_map":[],"node":{"aggregate_handling":"STANDARD_HANDLING","cte_map":{"map":[]},"from_table":{"alias":"","at_clause":null,"catalog_name":"","column_name_alias":[],"qualified_name":{"path":["b"]},"query_location":14,"query_location_length":1,"sample":null,"schema_name":"","table_name":"b","type":"BASE_TABLE"},"group_expressions":[],"group_sets":[],"having":null,"modifiers":[],"qualify":null,"sample":null,"select_list":[{"alias":"","class":"STAR","columns":false,"exclude_list":[],"expr":null,"qualified_exclude_list":[],"query_location":7,"query_location_length":1,"relation_name":"","rename_list":[],"replace_list":[],"type":"STAR"}],"type":"SELECT_NODE","where_clause":null}}]},
 "SELECT * FROM mlpack_random_forest_train(\"X\", \"Y\", \"params\", \"model\")":{"error":false,"statements":[{"named_param_map":[],"node":{"aggregate_handling":"STANDARD_HANDLING","cte_map":{"map":[]},"from_table":{"alias":"","column_name_alias":[],"function":{"alias":"","arguments":[{"expression":{"alias":"","class":"COLUMN_REF","column_names":["X"],"query_location":41,"query_location_length":3,"type":"COLUMN_REF"},"name":""},{"expression":{"alias":"","class":"COLUMN_REF","column_names":["Y"],"query_location":46,"query_location_length":3,"type":"COLUMN_REF"},"name":""},{"expression":{"alias":"","class":"COLUMN_REF","column_names":["params"],"query_location":51,"query_location_length":8,"type":"COLUMN_REF"},"name":""},{"expression":{"alias":"","class":"COLUMN_REF","column_names":["model"],"query_location":61,"query_location_length":7,"type":"COLUMN_REF"},"name":""}],"catalog":"","class":"FUNCTION","distinct":false,"export_state":false,"filter":null,"function_name":"mlpack_random_forest_train","is_operator":false,"order_bys":{"orders":[],"type":"ORDER_MODIFIER"},"qualified_name":{"path":["mlpack_random_forest_train"]},"query_location":18446744073709551615,"query_location_length":0,"schema":"","type":"FUNCTION"},"query_location":14,"query_location_length":55,"sample":null,"type":"TABLE_FUNCTION","with_ordinality":"WITHOUT_ORDINALITY"},"group_expressions":[],"group_sets":[],"having":null,"modifiers":[],"qualify":null,"sample":null,"select_list":[{"alias":"","class":"STAR","columns":false,"exclude_list":[],"expr":null,"qualified_exclude_list":[],"query_location":7,"query_location_length":1,"relation_name":"","rename_list":[],"replace_list":[],"type":"STAR"}],"type":"SELECT_NODE","where_clause":null}}]},
 "SELECT * FROM my_ext_fit((SELECT x, y FROM train), 'model')":{"error":false,"statements":[{"named_param_map":[],"node":{"aggregate_handling":"STANDARD_HANDLING","cte_map":{"map":[]},"from_table":{"alias":"","column_name_alias":[],"function":{"alias":"","arguments":[{"expression":{"alias":"","child":null,"class":"SUBQUERY","comparison_type":"INVALID","query_location":25,"query_location_length":24,"subquery":{"named_param_map":[],"node":{"aggregate_handling":"STANDARD_HANDLING","cte_map":{"map":[]},"from_table":{"alias":"","at_clause":null,"catalog_name":"","column_name_alias":[],"qualified_name":{"path":["train"]},"query_location":43,"query_location_length":5,"sample":null,"schema_name":"","table_name":"train","type":"BASE_TABLE"},"group_expressions":[],"group_sets":[],"having":null,"modifiers":[],"qualify":null,"sample":null,"select_list":[{"alias":"","class":"COLUMN_REF","column_names":["x"],"query_location":33,"query_location_length":1,"type":"COLUMN_REF"},{"alias":"","class":"COLUMN_REF","column_names":["y"],"query_location":36,"query_location_length":1,"type":"COLUMN_REF"}],"type":"SELECT_NODE","where_clause":null}},"subquery_type":"SCALAR","type":"SUBQUERY"},"name":""},{"expression":{"alias":"","class":"CONSTANT","literal":{"kind":"STRING","text":"model"},"query_location":51,"query_location_length":7,"type":"VALUE_CONSTANT"},"name":""}],"catalog":"","class":"FUNCTION","distinct":false,"export_state":false,"filter":null,"function_name":"my_ext_fit","is_operator":false,"order_bys":{"orders":[],"type":"ORDER_MODIFIER"},"qualified_name":{"path":["my_ext_fit"]},"query_location":18446744073709551615,"query_location_length":0,"schema":"","type":"FUNCTION"},"query_location":14,"query_location_length":45,"sample":null,"type":"TABLE_FUNCTION","with_ordinality":"WITHOUT_ORDINALITY"},"group_expressions":[],"group_sets":[],"having":null,"modifiers":[],"qualify":null,"sample":null,"select_list":[{"alias":"","class":"STAR","columns":false,"exclude_list":[],"expr":null,"qualified_exclude_list":[],"query_location":7,"query_location_length":1,"relation_name":"","rename_list":[],"replace_list":[],"type":"STAR"}],"type":"SELECT_NODE","where_clause":null}}]},
 "SELECT * FROM onager_pth_dijkstra((SELECT src FROM edges), directed := false), f(name := (SELECT 1)), g(1 IN (SELECT x FROM t)), h((SELECT 1) + 1)":{"error":false,"statements":[{"named_param_map":[],"node":{"aggregate_handling":"STANDARD_HANDLING","cte_map":{"map":[]},"from_table":{"alias":"","condition":null,"delim_flipped":false,"duplicate_eliminated_columns":[],"is_implicit":true,"join_type":"INNER","left":{"alias":"","condition":null,"delim_flipped":false,"duplicate_eliminated_columns":[],"is_implicit":true,"join_type":"INNER","left":{"alias":"","condition":null,"delim_flipped":false,"duplicate_eliminated_columns":[],"is_implicit":true,"join_type":"INNER","left":{"alias":"","column_name_alias":[],"function":{"alias":"","arguments":[{"expression":{"alias":"","child":null,"class":"SUBQUERY","comparison_type":"INVALID","query_location":34,"query_location_length":23,"subquery":{"named_param_map":[],"node":{"aggregate_handling":"STANDARD_HANDLING","cte_map":{"map":[]},"from_table":{"alias":"","at_clause":null,"catalog_name":"","column_name_alias":[],"qualified_name":{"path":["edges"]},"query_location":51,"query_location_length":5,"sample":null,"schema_name":"","table_name":"edges","type":"BASE_TABLE"},"group_expressions":[],"group_sets":[],"having":null,"modifiers":[],"qualify":null,"sample":null,"select_list":[{"alias":"","class":"COLUMN_REF","column_names":["src"],"query_location":42,"query_location_length":3,"type":"COLUMN_REF"}],"type":"SELECT_NODE","where_clause":null}},"subquery_type":"SCALAR","type":"SUBQUERY"},"name":""},{"expression":{"alias":"directed","class":"CONSTANT","literal":{"kind":"BOOLEAN","text":"false"},"query_location":71,"query_location_length":5,"type":"VALUE_CONSTANT"},"name":"directed"}],"catalog":"","class":"FUNCTION","distinct":false,"export_state":false,"filter":null,"function_name":"onager_pth_dijkstra","is_operator":false,"order_bys":{"orders":[],"type":"ORDER_MODIFIER"},"qualified_name":{"path":["onager_pth_dijkstra"]},"query_location":18446744073709551615,"query_location_length":0,"schema":"","type":"FUNCTION"},"query_location":14,"query_location_length":63,"sample":null,"type":"TABLE_FUNCTION","with_ordinality":"WITHOUT_ORDINALITY"},"nearest_approx":false,"nearest_count":1,"nearest_order_type":"ASCENDING","query_location":18446744073709551615,"query_location_length":0,"ranking_expression":null,"ref_type":"CROSS","right":{"alias":"","column_name_alias":[],"function":{"alias":"","arguments":[{"expression":{"alias":"name","child":null,"class":"SUBQUERY","comparison_type":"INVALID","query_location":89,"query_location_length":10,"subquery":{"named_param_map":[],"node":{"aggregate_handling":"STANDARD_HANDLING","cte_map":{"map":[]},"from_table":{"alias":"","query_location":18446744073709551615,"query_location_length":0,"sample":null,"type":"EMPTY"},"group_expressions":[],"group_sets":[],"having":null,"modifiers":[],"qualify":null,"sample":null,"select_list":[{"alias":"","class":"CONSTANT","literal":{"kind":"INTEGER","text":"1"},"query_location":97,"query_location_length":1,"type":"VALUE_CONSTANT"}],"type":"SELECT_NODE","where_clause":null}},"subquery_type":"SCALAR","type":"SUBQUERY"},"name":"name"}],"catalog":"","class":"FUNCTION","distinct":false,"export_state":false,"filter":null,"function_name":"f","is_operator":false,"order_bys":{"orders":[],"type":"ORDER_MODIFIER"},"qualified_name":{"path":["f"]},"query_location":18446744073709551615,"query_location_length":0,"schema":"","type":"FUNCTION"},"query_location":79,"query_location_length":21,"sample":null,"type":"TABLE_FUNCTION","with_ordinality":"WITHOUT_ORDINALITY"},"sample":null,"type":"JOIN","using_columns":[]},"nearest_approx":false,"nearest_count":1,"nearest_order_type":"ASCENDING","query_location":18446744073709551615,"query_location_length":0,"ranking_expression":null,"ref_type":"CROSS","right":{"alias":"","column_name_alias":[],"function":{"alias":"","arguments":[{"expression":{"alias":"","child":{"alias":"","class":"CONSTANT","literal":{"kind":"INTEGER","text":"1"},"query_location":104,"query_location_length":1,"type":"VALUE_CONSTANT"},"class":"SUBQUERY","comparison_type":"COMPARE_EQUAL","query_location":109,"query_location_length":17,"subquery":{"named_param_map":[],"node":{"aggregate_handling":"STANDARD_HANDLING","cte_map":{"map":[]},"from_table":{"alias":"","at_clause":null,"catalog_name":"","column_name_alias":[],"qualified_name":{"path":["t"]},"query_location":124,"query_location_length":1,"sample":null,"schema_name":"","table_name":"t","type":"BASE_TABLE"},"group_expressions":[],"group_sets":[],"having":null,"modifiers":[],"qualify":null,"sample":null,"select_list":[{"alias":"","class":"COLUMN_REF","column_names":["x"],"query_location":117,"query_location_length":1,"type":"COLUMN_REF"}],"type":"SELECT_NODE","where_clause":null}},"subquery_type":"ANY","type":"SUBQUERY"},"name":""}],"catalog":"","class":"FUNCTION","distinct":false,"export_state":false,"filter":null,"function_name":"g","is_operator":false,"order_bys":{"orders":[],"type":"ORDER_MODIFIER"},"qualified_name":{"path":["g"]},"query_location":18446744073709551615,"query_location_length":0,"schema":"","type":"FUNCTION"},"query_location":102,"query_location_length":25,"sample":null,"type":"TABLE_FUNCTION","with_ordinality":"WITHOUT_ORDINALITY"},"sample":null,"type":"JOIN","using_columns":[]},"nearest_approx":false,"nearest_count":1,"nearest_order_type":"ASCENDING","query_location":9,"query_location_length":137,"ranking_expression":null,"ref_type":"CROSS","right":{"alias":"","column_name_alias":[],"function":{"alias":"","arguments":[{"expression":{"alias":"","arguments":[{"expression":{"alias":"","child":null,"class":"SUBQUERY","comparison_type":"INVALID","query_location":131,"query_location_length":10,"subquery":{"named_param_map":[],"node":{"aggregate_handling":"STANDARD_HANDLING","cte_map":{"map":[]},"from_table":{"alias":"","query_location":18446744073709551615,"query_location_length":0,"sample":null,"type":"EMPTY"},"group_expressions":[],"group_sets":[],"having":null,"modifiers":[],"qualify":null,"sample":null,"select_list":[{"alias":"","class":"CONSTANT","literal":{"kind":"INTEGER","text":"1"},"query_location":139,"query_location_length":1,"type":"VALUE_CONSTANT"}],"type":"SELECT_NODE","where_clause":null}},"subquery_type":"SCALAR","type":"SUBQUERY"},"name":""},{"expression":{"alias":"","class":"CONSTANT","literal":{"kind":"INTEGER","text":"1"},"query_location":144,"query_location_length":1,"type":"VALUE_CONSTANT"},"name":""}],"catalog":"","class":"FUNCTION","distinct":false,"export_state":false,"filter":null,"function_name":"+","is_operator":true,"order_bys":{"orders":[],"type":"ORDER_MODIFIER"},"qualified_name":{"path":["+"]},"query_location":142,"query_location_length":0,"schema":"","type":"FUNCTION"},"name":""}],"catalog":"","class":"FUNCTION","distinct":false,"export_state":false,"filter":null,"function_name":"h","is_operator":false,"order_bys":{"orders":[],"type":"ORDER_MODIFIER"},"qualified_name":{"path":["h"]},"query_location":18446744073709551615,"query_location_length":0,"schema":"","type":"FUNCTION"},"query_location":129,"query_location_length":17,"sample":null,"type":"TABLE_FUNCTION","with_ordinality":"WITHOUT_ORDINALITY"},"sample":null,"type":"JOIN","using_columns":[]},"group_expressions":[],"group_sets":[],"having":null,"modifiers":[],"qualify":null,"sample":null,"select_list":[{"alias":"","class":"STAR","columns":false,"exclude_list":[],"expr":null,"qualified_exclude_list":[],"query_location":7,"query_location_length":1,"relation_name":"","rename_list":[],"replace_list":[],"type":"STAR"}],"type":"SELECT_NODE","where_clause":null}}]},
 "SELECT * FROM onager_pth_dijkstra((SELECT src, dst, w FROM edges))":{"error":false,"statements":[{"named_param_map":[],"node":{"aggregate_handling":"STANDARD_HANDLING","cte_map":{"map":[]},"from_table":{"alias":"","column_name_alias":[],"function":{"alias":"","arguments":[{"expression":{"alias":"","child":null,"class":"SUBQUERY","comparison_type":"INVALID","query_location":34,"query_location_length":31,"subquery":{"named_param_map":[],"node":{"aggregate_handling":"STANDARD_HANDLING","cte_map":{"map":[]},"from_table":{"alias":"","at_clause":null,"catalog_name":"","column_name_alias":[],"qualified_name":{"path":["edges"]},"query_location":59,"query_location_length":5,"sample":null,"schema_name":"","table_name":"edges","type":"BASE_TABLE"},"group_expressions":[],"group_sets":[],"having":null,"modifiers":[],"qualify":null,"sample":null,"select_list":[{"alias":"","class":"COLUMN_REF","column_names":["src"],"query_location":42,"query_location_length":3,"type":"COLUMN_REF"},{"alias":"","class":"COLUMN_REF","column_names":["dst"],"query_location":47,"query_location_length":3,"type":"COLUMN_REF"},{"alias":"","class":"COLUMN_REF","column_names":["w"],"query_location":52,"query_location_length":1,"type":"COLUMN_REF"}],"type":"SELECT_NODE","where_clause":null}},"subquery_type":"SCALAR","type":"SUBQUERY"},"name":""}],"catalog":"","class":"FUNCTION","distinct":false,"export_state":false,"filter":null,"function_name":"onager_pth_dijkstra","is_operator":false,"order_bys":{"orders":[],"type":"ORDER_MODIFIER"},"qualified_name":{"path":["onager_pth_dijkstra"]},"query_location":18446744073709551615,"query_location_length":0,"schema":"","type":"FUNCTION"},"query_location":14,"query_location_length":52,"sample":null,"type":"TABLE_FUNCTION","with_ordinality":"WITHOUT_ORDINALITY"},"group_expressions":[],"group_sets":[],"having":null,"modifiers":[],"qualify":null,"sample":null,"select_list":[{"alias":"","class":"STAR","columns":false,"exclude_list":[],"expr":null,"qualified_exclude_list":[],"query_location":7,"query_location_length":1,"relation_name":"","rename_list":[],"replace_list":[],"type":"STAR"}],"type":"SELECT_NODE","where_clause":null}}]},
+"SELECT * FROM r":{"error":false,"statements":[{"named_param_map":[],"node":{"aggregate_handling":"STANDARD_HANDLING","cte_map":{"map":[]},"from_table":{"alias":"","at_clause":null,"catalog_name":"","column_name_alias":[],"qualified_name":{"path":["r"]},"query_location":14,"query_location_length":1,"sample":null,"schema_name":"","table_name":"r","type":"BASE_TABLE"},"group_expressions":[],"group_sets":[],"having":null,"modifiers":[],"qualify":null,"sample":null,"select_list":[{"alias":"","class":"STAR","columns":false,"exclude_list":[],"expr":null,"qualified_exclude_list":[],"query_location":7,"query_location_length":1,"relation_name":"","rename_list":[],"replace_list":[],"type":"STAR"}],"type":"SELECT_NODE","where_clause":null}}]},
 "SELECT * FROM range(10)":{"error":false,"statements":[{"named_param_map":[],"node":{"aggregate_handling":"STANDARD_HANDLING","cte_map":{"map":[]},"from_table":{"alias":"","column_name_alias":[],"function":{"alias":"","arguments":[{"expression":{"alias":"","class":"CONSTANT","literal":{"kind":"INTEGER","text":"10"},"query_location":20,"query_location_length":2,"type":"VALUE_CONSTANT"},"name":""}],"catalog":"","class":"FUNCTION","distinct":false,"export_state":false,"filter":null,"function_name":"range","is_operator":false,"order_bys":{"orders":[],"type":"ORDER_MODIFIER"},"qualified_name":{"path":["range"]},"query_location":18446744073709551615,"query_location_length":0,"schema":"","type":"FUNCTION"},"query_location":14,"query_location_length":9,"sample":null,"type":"TABLE_FUNCTION","with_ordinality":"WITHOUT_ORDINALITY"},"group_expressions":[],"group_sets":[],"having":null,"modifiers":[],"qualify":null,"sample":null,"select_list":[{"alias":"","class":"STAR","columns":false,"exclude_list":[],"expr":null,"qualified_exclude_list":[],"query_location":7,"query_location_length":1,"relation_name":"","rename_list":[],"replace_list":[],"type":"STAR"}],"type":"SELECT_NODE","where_clause":null}}]},
 "SELECT * FROM range(3), read_csv('x.csv'), mlpack_random_forest_train(\"X\", \"Y\", \"params\", \"model\")":{"error":false,"statements":[{"named_param_map":[],"node":{"aggregate_handling":"STANDARD_HANDLING","cte_map":{"map":[]},"from_table":{"alias":"","condition":null,"delim_flipped":false,"duplicate_eliminated_columns":[],"is_implicit":true,"join_type":"INNER","left":{"alias":"","condition":null,"delim_flipped":false,"duplicate_eliminated_columns":[],"is_implicit":true,"join_type":"INNER","left":{"alias":"","column_name_alias":[],"function":{"alias":"","arguments":[{"expression":{"alias":"","class":"CONSTANT","literal":{"kind":"INTEGER","text":"3"},"query_location":20,"query_location_length":1,"type":"VALUE_CONSTANT"},"name":""}],"catalog":"","class":"FUNCTION","distinct":false,"export_state":false,"filter":null,"function_name":"range","is_operator":false,"order_bys":{"orders":[],"type":"ORDER_MODIFIER"},"qualified_name":{"path":["range"]},"query_location":18446744073709551615,"query_location_length":0,"schema":"","type":"FUNCTION"},"query_location":14,"query_location_length":8,"sample":null,"type":"TABLE_FUNCTION","with_ordinality":"WITHOUT_ORDINALITY"},"nearest_approx":false,"nearest_count":1,"nearest_order_type":"ASCENDING","query_location":18446744073709551615,"query_location_length":0,"ranking_expression":null,"ref_type":"CROSS","right":{"alias":"","column_name_alias":[],"function":{"alias":"","arguments":[{"expression":{"alias":"","class":"CONSTANT","literal":{"kind":"STRING","text":"x.csv"},"query_location":33,"query_location_length":7,"type":"VALUE_CONSTANT"},"name":""}],"catalog":"","class":"FUNCTION","distinct":false,"export_state":false,"filter":null,"function_name":"read_csv","is_operator":false,"order_bys":{"orders":[],"type":"ORDER_MODIFIER"},"qualified_name":{"path":["read_csv"]},"query_location":18446744073709551615,"query_location_length":0,"schema":"","type":"FUNCTION"},"query_location":24,"query_location_length":17,"sample":null,"type":"TABLE_FUNCTION","with_ordinality":"WITHOUT_ORDINALITY"},"sample":null,"type":"JOIN","using_columns":[]},"nearest_approx":false,"nearest_count":1,"nearest_order_type":"ASCENDING","query_location":9,"query_location_length":89,"ranking_expression":null,"ref_type":"CROSS","right":{"alias":"","column_name_alias":[],"function":{"alias":"","arguments":[{"expression":{"alias":"","class":"COLUMN_REF","column_names":["X"],"query_location":70,"query_location_length":3,"type":"COLUMN_REF"},"name":""},{"expression":{"alias":"","class":"COLUMN_REF","column_names":["Y"],"query_location":75,"query_location_length":3,"type":"COLUMN_REF"},"name":""},{"expression":{"alias":"","class":"COLUMN_REF","column_names":["params"],"query_location":80,"query_location_length":8,"type":"COLUMN_REF"},"name":""},{"expression":{"alias":"","class":"COLUMN_REF","column_names":["model"],"query_location":90,"query_location_length":7,"type":"COLUMN_REF"},"name":""}],"catalog":"","class":"FUNCTION","distinct":false,"export_state":false,"filter":null,"function_name":"mlpack_random_forest_train","is_operator":false,"order_bys":{"orders":[],"type":"ORDER_MODIFIER"},"qualified_name":{"path":["mlpack_random_forest_train"]},"query_location":18446744073709551615,"query_location_length":0,"schema":"","type":"FUNCTION"},"query_location":43,"query_location_length":55,"sample":null,"type":"TABLE_FUNCTION","with_ordinality":"WITHOUT_ORDINALITY"},"sample":null,"type":"JOIN","using_columns":[]},"group_expressions":[],"group_sets":[],"having":null,"modifiers":[],"qualify":null,"sample":null,"select_list":[{"alias":"","class":"STAR","columns":false,"exclude_list":[],"expr":null,"qualified_exclude_list":[],"query_location":7,"query_location_length":1,"relation_name":"","rename_list":[],"replace_list":[],"type":"STAR"}],"type":"SELECT_NODE","where_clause":null}}]},
+"SELECT * FROM raw":{"error":false,"statements":[{"named_param_map":[],"node":{"aggregate_handling":"STANDARD_HANDLING","cte_map":{"map":[]},"from_table":{"alias":"","at_clause":null,"catalog_name":"","column_name_alias":[],"qualified_name":{"path":["raw"]},"query_location":14,"query_location_length":3,"sample":null,"schema_name":"","table_name":"raw","type":"BASE_TABLE"},"group_expressions":[],"group_sets":[],"having":null,"modifiers":[],"qualify":null,"sample":null,"select_list":[{"alias":"","class":"STAR","columns":false,"exclude_list":[],"expr":null,"qualified_exclude_list":[],"query_location":7,"query_location_length":1,"relation_name":"","rename_list":[],"replace_list":[],"type":"STAR"}],"type":"SELECT_NODE","where_clause":null}}]},
 "SELECT * FROM read_csv('data/*.csv')":{"error":false,"statements":[{"named_param_map":[],"node":{"aggregate_handling":"STANDARD_HANDLING","cte_map":{"map":[]},"from_table":{"alias":"","column_name_alias":[],"function":{"alias":"","arguments":[{"expression":{"alias":"","class":"CONSTANT","literal":{"kind":"STRING","text":"data/*.csv"},"query_location":23,"query_location_length":12,"type":"VALUE_CONSTANT"},"name":""}],"catalog":"","class":"FUNCTION","distinct":false,"export_state":false,"filter":null,"function_name":"read_csv","is_operator":false,"order_bys":{"orders":[],"type":"ORDER_MODIFIER"},"qualified_name":{"path":["read_csv"]},"query_location":18446744073709551615,"query_location_length":0,"schema":"","type":"FUNCTION"},"query_location":14,"query_location_length":22,"sample":null,"type":"TABLE_FUNCTION","with_ordinality":"WITHOUT_ORDINALITY"},"group_expressions":[],"group_sets":[],"having":null,"modifiers":[],"qualify":null,"sample":null,"select_list":[{"alias":"","class":"STAR","columns":false,"exclude_list":[],"expr":null,"qualified_exclude_list":[],"query_location":7,"query_location_length":1,"relation_name":"","rename_list":[],"replace_list":[],"type":"STAR"}],"type":"SELECT_NODE","where_clause":null}}]},
 "SELECT * FROM read_csv('s3://b/*.csv')":{"error":false,"statements":[{"named_param_map":[],"node":{"aggregate_handling":"STANDARD_HANDLING","cte_map":{"map":[]},"from_table":{"alias":"","column_name_alias":[],"function":{"alias":"","arguments":[{"expression":{"alias":"","class":"CONSTANT","literal":{"kind":"STRING","text":"s3://b/*.csv"},"query_location":23,"query_location_length":14,"type":"VALUE_CONSTANT"},"name":""}],"catalog":"","class":"FUNCTION","distinct":false,"export_state":false,"filter":null,"function_name":"read_csv","is_operator":false,"order_bys":{"orders":[],"type":"ORDER_MODIFIER"},"qualified_name":{"path":["read_csv"]},"query_location":18446744073709551615,"query_location_length":0,"schema":"","type":"FUNCTION"},"query_location":14,"query_location_length":24,"sample":null,"type":"TABLE_FUNCTION","with_ordinality":"WITHOUT_ORDINALITY"},"group_expressions":[],"group_sets":[],"having":null,"modifiers":[],"qualify":null,"sample":null,"select_list":[{"alias":"","class":"STAR","columns":false,"exclude_list":[],"expr":null,"qualified_exclude_list":[],"query_location":7,"query_location_length":1,"relation_name":"","rename_list":[],"replace_list":[],"type":"STAR"}],"type":"SELECT_NODE","where_clause":null}}]},
 "SELECT * FROM read_csv('x.csv', header = true, sep := ',', \"quote\" = 'q'), f(bare, 1 + 2, t.col, 1.5, NULL)":{"error":false,"statements":[{"named_param_map":[],"node":{"aggregate_handling":"STANDARD_HANDLING","cte_map":{"map":[]},"from_table":{"alias":"","condition":null,"delim_flipped":false,"duplicate_eliminated_columns":[],"is_implicit":true,"join_type":"INNER","left":{"alias":"","column_name_alias":[],"function":{"alias":"","arguments":[{"expression":{"alias":"","class":"CONSTANT","literal":{"kind":"STRING","text":"x.csv"},"query_location":23,"query_location_length":7,"type":"VALUE_CONSTANT"},"name":""},{"expression":{"alias":"","class":"COMPARISON","left":{"alias":"","class":"COLUMN_REF","column_names":["header"],"query_location":32,"query_location_length":6,"type":"COLUMN_REF"},"query_location":32,"query_location_length":13,"right":{"alias":"","class":"CONSTANT","literal":{"kind":"BOOLEAN","text":"true"},"query_location":41,"query_location_length":4,"type":"VALUE_CONSTANT"},"type":"COMPARE_EQUAL"},"name":""},{"expression":{"alias":"sep","class":"CONSTANT","literal":{"kind":"STRING","text":","},"query_location":54,"query_location_length":3,"type":"VALUE_CONSTANT"},"name":"sep"},{"expression":{"alias":"","class":"COMPARISON","left":{"alias":"","class":"COLUMN_REF","column_names":["quote"],"query_location":59,"query_location_length":7,"type":"COLUMN_REF"},"query_location":59,"query_location_length":13,"right":{"alias":"","class":"CONSTANT","literal":{"kind":"STRING","text":"q"},"query_location":69,"query_location_length":3,"type":"VALUE_CONSTANT"},"type":"COMPARE_EQUAL"},"name":""}],"catalog":"","class":"FUNCTION","distinct":false,"export_state":false,"filter":null,"function_name":"read_csv","is_operator":false,"order_bys":{"orders":[],"type":"ORDER_MODIFIER"},"qualified_name":{"path":["read_csv"]},"query_location":18446744073709551615,"query_location_length":0,"schema":"","type":"FUNCTION"},"query_location":14,"query_location_length":59,"sample":null,"type":"TABLE_FUNCTION","with_ordinality":"WITHOUT_ORDINALITY"},"nearest_approx":false,"nearest_count":1,"nearest_order_type":"ASCENDING","query_location":9,"query_location_length":98,"ranking_expression":null,"ref_type":"CROSS","right":{"alias":"","column_name_alias":[],"function":{"alias":"","arguments":[{"expression":{"alias":"","class":"COLUMN_REF","column_names":["bare"],"query_location":77,"query_location_length":4,"type":"COLUMN_REF"},"name":""},{"expression":{"alias":"","arguments":[{"expression":{"alias":"","class":"CONSTANT","literal":{"kind":"INTEGER","text":"1"},"query_location":83,"query_location_length":1,"type":"VALUE_CONSTANT"},"name":""},{"expression":{"alias":"","class":"CONSTANT","literal":{"kind":"INTEGER","text":"2"},"query_location":87,"query_location_length":1,"type":"VALUE_CONSTANT"},"name":""}],"catalog":"","class":"FUNCTION","distinct":false,"export_state":false,"filter":null,"function_name":"+","is_operator":true,"order_bys":{"orders":[],"type":"ORDER_MODIFIER"},"qualified_name":{"path":["+"]},"query_location":85,"query_location_length":0,"schema":"","type":"FUNCTION"},"name":""},{"expression":{"alias":"","class":"COLUMN_REF","column_names":["t","col"],"query_location":90,"query_location_length":5,"type":"COLUMN_REF"},"name":""},{"expression":{"alias":"","class":"CONSTANT","literal":{"kind":"NUMERIC","text":"1.5"},"query_location":97,"query_location_length":3,"type":"VALUE_CONSTANT"},"name":""},{"expression":{"alias":"","class":"CONSTANT","literal":{"kind":"NULL_LITERAL","text":""},"query_location":102,"query_location_length":4,"type":"VALUE_CONSTANT"},"name":""}],"catalog":"","class":"FUNCTION","distinct":false,"export_state":false,"filter":null,"function_name":"f","is_operator":false,"order_bys":{"orders":[],"type":"ORDER_MODIFIER"},"qualified_name":{"path":["f"]},"query_location":18446744073709551615,"query_location_length":0,"schema":"","type":"FUNCTION"},"query_location":75,"query_location_length":32,"sample":null,"type":"TABLE_FUNCTION","with_ordinality":"WITHOUT_ORDINALITY"},"sample":null,"type":"JOIN","using_columns":[]},"group_expressions":[],"group_sets":[],"having":null,"modifiers":[],"qualify":null,"sample":null,"select_list":[{"alias":"","class":"STAR","columns":false,"exclude_list":[],"expr":null,"qualified_exclude_list":[],"query_location":7,"query_location_length":1,"relation_name":"","rename_list":[],"replace_list":[],"type":"STAR"}],"type":"SELECT_NODE","where_clause":null}}]},
@@ -1639,6 +1953,7 @@ mod tests {
 "SELECT * FROM recent(7 * 2)":{"error":false,"statements":[{"named_param_map":[],"node":{"aggregate_handling":"STANDARD_HANDLING","cte_map":{"map":[]},"from_table":{"alias":"","column_name_alias":[],"function":{"alias":"","arguments":[{"expression":{"alias":"","arguments":[{"expression":{"alias":"","class":"CONSTANT","literal":{"kind":"INTEGER","text":"7"},"query_location":21,"query_location_length":1,"type":"VALUE_CONSTANT"},"name":""},{"expression":{"alias":"","class":"CONSTANT","literal":{"kind":"INTEGER","text":"2"},"query_location":25,"query_location_length":1,"type":"VALUE_CONSTANT"},"name":""}],"catalog":"","class":"FUNCTION","distinct":false,"export_state":false,"filter":null,"function_name":"*","is_operator":true,"order_bys":{"orders":[],"type":"ORDER_MODIFIER"},"qualified_name":{"path":["*"]},"query_location":21,"query_location_length":5,"schema":"","type":"FUNCTION"},"name":""}],"catalog":"","class":"FUNCTION","distinct":false,"export_state":false,"filter":null,"function_name":"recent","is_operator":false,"order_bys":{"orders":[],"type":"ORDER_MODIFIER"},"qualified_name":{"path":["recent"]},"query_location":18446744073709551615,"query_location_length":0,"schema":"","type":"FUNCTION"},"query_location":14,"query_location_length":13,"sample":null,"type":"TABLE_FUNCTION","with_ordinality":"WITHOUT_ORDINALITY"},"group_expressions":[],"group_sets":[],"having":null,"modifiers":[],"qualify":null,"sample":null,"select_list":[{"alias":"","class":"STAR","columns":false,"exclude_list":[],"expr":null,"qualified_exclude_list":[],"query_location":7,"query_location_length":1,"relation_name":"","rename_list":[],"replace_list":[],"type":"STAR"}],"type":"SELECT_NODE","where_clause":null}}]},
 "SELECT * FROM summary((SELECT src, dst FROM edges WHERE kind = 'road'))":{"error":false,"statements":[{"named_param_map":[],"node":{"aggregate_handling":"STANDARD_HANDLING","cte_map":{"map":[]},"from_table":{"alias":"","column_name_alias":[],"function":{"alias":"","arguments":[{"expression":{"alias":"","child":null,"class":"SUBQUERY","comparison_type":"INVALID","query_location":22,"query_location_length":48,"subquery":{"named_param_map":[],"node":{"aggregate_handling":"STANDARD_HANDLING","cte_map":{"map":[]},"from_table":{"alias":"","at_clause":null,"catalog_name":"","column_name_alias":[],"qualified_name":{"path":["edges"]},"query_location":44,"query_location_length":5,"sample":null,"schema_name":"","table_name":"edges","type":"BASE_TABLE"},"group_expressions":[],"group_sets":[],"having":null,"modifiers":[],"qualify":null,"sample":null,"select_list":[{"alias":"","class":"COLUMN_REF","column_names":["src"],"query_location":30,"query_location_length":3,"type":"COLUMN_REF"},{"alias":"","class":"COLUMN_REF","column_names":["dst"],"query_location":35,"query_location_length":3,"type":"COLUMN_REF"}],"type":"SELECT_NODE","where_clause":{"alias":"","class":"COMPARISON","left":{"alias":"","class":"COLUMN_REF","column_names":["kind"],"query_location":56,"query_location_length":4,"type":"COLUMN_REF"},"query_location":56,"query_location_length":13,"right":{"alias":"","class":"CONSTANT","literal":{"kind":"STRING","text":"road"},"query_location":63,"query_location_length":6,"type":"VALUE_CONSTANT"},"type":"COMPARE_EQUAL"}}},"subquery_type":"SCALAR","type":"SUBQUERY"},"name":""}],"catalog":"","class":"FUNCTION","distinct":false,"export_state":false,"filter":null,"function_name":"summary","is_operator":false,"order_bys":{"orders":[],"type":"ORDER_MODIFIER"},"qualified_name":{"path":["summary"]},"query_location":18446744073709551615,"query_location_length":0,"schema":"","type":"FUNCTION"},"query_location":14,"query_location_length":57,"sample":null,"type":"TABLE_FUNCTION","with_ordinality":"WITHOUT_ORDINALITY"},"group_expressions":[],"group_sets":[],"having":null,"modifiers":[],"qualify":null,"sample":null,"select_list":[{"alias":"","class":"STAR","columns":false,"exclude_list":[],"expr":null,"qualified_exclude_list":[],"query_location":7,"query_location_length":1,"relation_name":"","rename_list":[],"replace_list":[],"type":"STAR"}],"type":"SELECT_NODE","where_clause":null}}]},
 "SELECT 1":{"error":false,"statements":[{"named_param_map":[],"node":{"aggregate_handling":"STANDARD_HANDLING","cte_map":{"map":[]},"from_table":{"alias":"","query_location":18446744073709551615,"query_location_length":0,"sample":null,"type":"EMPTY"},"group_expressions":[],"group_sets":[],"having":null,"modifiers":[],"qualify":null,"sample":null,"select_list":[{"alias":"","class":"CONSTANT","literal":{"kind":"INTEGER","text":"1"},"query_location":7,"query_location_length":1,"type":"VALUE_CONSTANT"}],"type":"SELECT_NODE","where_clause":null}}]},
+"SELECT 1 AS n UNION ALL SELECT n + 1 FROM r WHERE n < 3":{"error":false,"statements":[{"named_param_map":[],"node":{"children":[{"aggregate_handling":"STANDARD_HANDLING","cte_map":{"map":[]},"from_table":{"alias":"","query_location":18446744073709551615,"query_location_length":0,"sample":null,"type":"EMPTY"},"group_expressions":[],"group_sets":[],"having":null,"modifiers":[],"qualify":null,"sample":null,"select_list":[{"alias":"n","class":"CONSTANT","literal":{"kind":"INTEGER","text":"1"},"query_location":7,"query_location_length":1,"type":"VALUE_CONSTANT"}],"type":"SELECT_NODE","where_clause":null},{"aggregate_handling":"STANDARD_HANDLING","cte_map":{"map":[]},"from_table":{"alias":"","at_clause":null,"catalog_name":"","column_name_alias":[],"qualified_name":{"path":["r"]},"query_location":42,"query_location_length":1,"sample":null,"schema_name":"","table_name":"r","type":"BASE_TABLE"},"group_expressions":[],"group_sets":[],"having":null,"modifiers":[],"qualify":null,"sample":null,"select_list":[{"alias":"","arguments":[{"expression":{"alias":"","class":"COLUMN_REF","column_names":["n"],"query_location":31,"query_location_length":1,"type":"COLUMN_REF"},"name":""},{"expression":{"alias":"","class":"CONSTANT","literal":{"kind":"INTEGER","text":"1"},"query_location":35,"query_location_length":1,"type":"VALUE_CONSTANT"},"name":""}],"catalog":"","class":"FUNCTION","distinct":false,"export_state":false,"filter":null,"function_name":"+","is_operator":true,"order_bys":{"orders":[],"type":"ORDER_MODIFIER"},"qualified_name":{"path":["+"]},"query_location":33,"query_location_length":0,"schema":"","type":"FUNCTION"}],"type":"SELECT_NODE","where_clause":{"alias":"","class":"COMPARISON","left":{"alias":"","class":"COLUMN_REF","column_names":["n"],"query_location":50,"query_location_length":1,"type":"COLUMN_REF"},"query_location":50,"query_location_length":5,"right":{"alias":"","class":"CONSTANT","literal":{"kind":"INTEGER","text":"3"},"query_location":54,"query_location_length":1,"type":"VALUE_CONSTANT"},"type":"COMPARE_LESSTHAN"}}],"cte_map":{"map":[]},"left":null,"modifiers":[],"right":null,"setop_all":true,"setop_type":"UNION","type":"SET_OPERATION_NODE"}}]},
 "SELECT 1 AS x":{"error":false,"statements":[{"named_param_map":[],"node":{"aggregate_handling":"STANDARD_HANDLING","cte_map":{"map":[]},"from_table":{"alias":"","query_location":18446744073709551615,"query_location_length":0,"sample":null,"type":"EMPTY"},"group_expressions":[],"group_sets":[],"having":null,"modifiers":[],"qualify":null,"sample":null,"select_list":[{"alias":"x","class":"CONSTANT","literal":{"kind":"INTEGER","text":"1"},"query_location":7,"query_location_length":1,"type":"VALUE_CONSTANT"}],"type":"SELECT_NODE","where_clause":null}}]},
 "SELECT 1 FROM (SELECT * FROM u) sub WHERE tgt.id = sub.id":{"error":false,"statements":[{"named_param_map":[],"node":{"aggregate_handling":"STANDARD_HANDLING","cte_map":{"map":[]},"from_table":{"alias":"sub","column_name_alias":[],"query_location":14,"query_location_length":17,"sample":null,"subquery":{"named_param_map":[],"node":{"aggregate_handling":"STANDARD_HANDLING","cte_map":{"map":[]},"from_table":{"alias":"","at_clause":null,"catalog_name":"","column_name_alias":[],"qualified_name":{"path":["u"]},"query_location":29,"query_location_length":1,"sample":null,"schema_name":"","table_name":"u","type":"BASE_TABLE"},"group_expressions":[],"group_sets":[],"having":null,"modifiers":[],"qualify":null,"sample":null,"select_list":[{"alias":"","class":"STAR","columns":false,"exclude_list":[],"expr":null,"qualified_exclude_list":[],"query_location":22,"query_location_length":1,"relation_name":"","rename_list":[],"replace_list":[],"type":"STAR"}],"type":"SELECT_NODE","where_clause":null}},"type":"SUBQUERY"},"group_expressions":[],"group_sets":[],"having":null,"modifiers":[],"qualify":null,"sample":null,"select_list":[{"alias":"","class":"CONSTANT","literal":{"kind":"INTEGER","text":"1"},"query_location":7,"query_location_length":1,"type":"VALUE_CONSTANT"}],"type":"SELECT_NODE","where_clause":{"alias":"","class":"COMPARISON","left":{"alias":"","class":"COLUMN_REF","column_names":["tgt","id"],"query_location":42,"query_location_length":6,"type":"COLUMN_REF"},"query_location":42,"query_location_length":15,"right":{"alias":"","class":"COLUMN_REF","column_names":["sub","id"],"query_location":51,"query_location_length":6,"type":"COLUMN_REF"},"type":"COMPARE_EQUAL"}}}]},
 "SELECT 1 FROM s":{"error":false,"statements":[{"named_param_map":[],"node":{"aggregate_handling":"STANDARD_HANDLING","cte_map":{"map":[]},"from_table":{"alias":"","at_clause":null,"catalog_name":"","column_name_alias":[],"qualified_name":{"path":["s"]},"query_location":14,"query_location_length":1,"sample":null,"schema_name":"","table_name":"s","type":"BASE_TABLE"},"group_expressions":[],"group_sets":[],"having":null,"modifiers":[],"qualify":null,"sample":null,"select_list":[{"alias":"","class":"CONSTANT","literal":{"kind":"INTEGER","text":"1"},"query_location":7,"query_location_length":1,"type":"VALUE_CONSTANT"}],"type":"SELECT_NODE","where_clause":null}}]},
@@ -1649,6 +1964,7 @@ mod tests {
 "SELECT 2 /* ; */":{"error":false,"statements":[{"named_param_map":[],"node":{"aggregate_handling":"STANDARD_HANDLING","cte_map":{"map":[]},"from_table":{"alias":"","query_location":18446744073709551615,"query_location_length":0,"sample":null,"type":"EMPTY"},"group_expressions":[],"group_sets":[],"having":null,"modifiers":[],"qualify":null,"sample":null,"select_list":[{"alias":"","class":"CONSTANT","literal":{"kind":"INTEGER","text":"2"},"query_location":7,"query_location_length":1,"type":"VALUE_CONSTANT"}],"type":"SELECT_NODE","where_clause":null}}]},
 "SELECT DATE '2026-01-01'":{"error":false,"statements":[{"named_param_map":[],"node":{"aggregate_handling":"STANDARD_HANDLING","cte_map":{"map":[]},"from_table":{"alias":"","query_location":18446744073709551615,"query_location_length":0,"sample":null,"type":"EMPTY"},"group_expressions":[],"group_sets":[],"having":null,"modifiers":[],"qualify":null,"sample":null,"select_list":[{"alias":"","child":{"alias":"","class":"CONSTANT","literal":{"kind":"STRING","text":"2026-01-01"},"query_location":18446744073709551615,"query_location_length":0,"type":"VALUE_CONSTANT"},"class":"CAST","query_location":7,"query_location_length":17,"try_cast":false,"type":"OPERATOR_CAST","type_expr":{"alias":"","catalog":"","children":[],"class":"TYPE","qualified_name":{"path":["DATE"]},"query_location":7,"query_location_length":4,"schema":"","type":"TYPE","type_name":"DATE"}}],"type":"SELECT_NODE","where_clause":null}}]},
 "SELECT EXISTS (SELECT 1 FROM f), x = (SELECT max(y) FROM u), (src.id, (SELECT max(y) FROM v)) FROM (SELECT * FROM s) src WHERE tgt.id = src.id":{"error":false,"statements":[{"named_param_map":[],"node":{"aggregate_handling":"STANDARD_HANDLING","cte_map":{"map":[]},"from_table":{"alias":"src","column_name_alias":[],"query_location":99,"query_location_length":17,"sample":null,"subquery":{"named_param_map":[],"node":{"aggregate_handling":"STANDARD_HANDLING","cte_map":{"map":[]},"from_table":{"alias":"","at_clause":null,"catalog_name":"","column_name_alias":[],"qualified_name":{"path":["s"]},"query_location":114,"query_location_length":1,"sample":null,"schema_name":"","table_name":"s","type":"BASE_TABLE"},"group_expressions":[],"group_sets":[],"having":null,"modifiers":[],"qualify":null,"sample":null,"select_list":[{"alias":"","class":"STAR","columns":false,"exclude_list":[],"expr":null,"qualified_exclude_list":[],"query_location":107,"query_location_length":1,"relation_name":"","rename_list":[],"replace_list":[],"type":"STAR"}],"type":"SELECT_NODE","where_clause":null}},"type":"SUBQUERY"},"group_expressions":[],"group_sets":[],"having":null,"modifiers":[],"qualify":null,"sample":null,"select_list":[{"alias":"","child":null,"class":"SUBQUERY","comparison_type":"INVALID","query_location":7,"query_location_length":24,"subquery":{"named_param_map":[],"node":{"aggregate_handling":"STANDARD_HANDLING","cte_map":{"map":[]},"from_table":{"alias":"","at_clause":null,"catalog_name":"","column_name_alias":[],"qualified_name":{"path":["f"]},"query_location":29,"query_location_length":1,"sample":null,"schema_name":"","table_name":"f","type":"BASE_TABLE"},"group_expressions":[],"group_sets":[],"having":null,"modifiers":[],"qualify":null,"sample":null,"select_list":[{"alias":"","class":"CONSTANT","literal":{"kind":"INTEGER","text":"1"},"query_location":22,"query_location_length":1,"type":"VALUE_CONSTANT"}],"type":"SELECT_NODE","where_clause":null}},"subquery_type":"EXISTS","type":"SUBQUERY"},{"alias":"","class":"COMPARISON","left":{"alias":"","class":"COLUMN_REF","column_names":["x"],"query_location":33,"query_location_length":1,"type":"COLUMN_REF"},"query_location":33,"query_location_length":26,"right":{"alias":"","child":null,"class":"SUBQUERY","comparison_type":"INVALID","query_location":37,"query_location_length":22,"subquery":{"named_param_map":[],"node":{"aggregate_handling":"STANDARD_HANDLING","cte_map":{"map":[]},"from_table":{"alias":"","at_clause":null,"catalog_name":"","column_name_alias":[],"qualified_name":{"path":["u"]},"query_location":57,"query_location_length":1,"sample":null,"schema_name":"","table_name":"u","type":"BASE_TABLE"},"group_expressions":[],"group_sets":[],"having":null,"modifiers":[],"qualify":null,"sample":null,"select_list":[{"alias":"","arguments":[{"expression":{"alias":"","class":"COLUMN_REF","column_names":["y"],"query_location":49,"query_location_length":1,"type":"COLUMN_REF"},"name":""}],"catalog":"","class":"FUNCTION","distinct":false,"export_state":false,"filter":null,"function_name":"max","is_operator":false,"order_bys":{"orders":[],"type":"ORDER_MODIFIER"},"qualified_name":{"path":["max"]},"query_location":45,"query_location_length":6,"schema":"","type":"FUNCTION"}],"type":"SELECT_NODE","where_clause":null}},"subquery_type":"SCALAR","type":"SUBQUERY"},"type":"COMPARE_EQUAL"},{"alias":"","arguments":[{"expression":{"alias":"","class":"COLUMN_REF","column_names":["src","id"],"query_location":62,"query_location_length":6,"type":"COLUMN_REF"},"name":""},{"expression":{"alias":"","child":null,"class":"SUBQUERY","comparison_type":"INVALID","query_location":70,"query_location_length":22,"subquery":{"named_param_map":[],"node":{"aggregate_handling":"STANDARD_HANDLING","cte_map":{"map":[]},"from_table":{"alias":"","at_clause":null,"catalog_name":"","column_name_alias":[],"qualified_name":{"path":["v"]},"query_location":90,"query_location_length":1,"sample":null,"schema_name":"","table_name":"v","type":"BASE_TABLE"},"group_expressions":[],"group_sets":[],"having":null,"modifiers":[],"qualify":null,"sample":null,"select_list":[{"alias":"","arguments":[{"expression":{"alias":"","class":"COLUMN_REF","column_names":["y"],"query_location":82,"query_location_length":1,"type":"COLUMN_REF"},"name":""}],"catalog":"","class":"FUNCTION","distinct":false,"export_state":false,"filter":null,"function_name":"max","is_operator":false,"order_bys":{"orders":[],"type":"ORDER_MODIFIER"},"qualified_name":{"path":["max"]},"query_location":78,"query_location_length":6,"schema":"","type":"FUNCTION"}],"type":"SELECT_NODE","where_clause":null}},"subquery_type":"SCALAR","type":"SUBQUERY"},"name":""}],"catalog":"","class":"FUNCTION","distinct":false,"export_state":false,"filter":null,"function_name":"row","is_operator":false,"order_bys":{"orders":[],"type":"ORDER_MODIFIER"},"qualified_name":{"path":["row"]},"query_location":61,"query_location_length":32,"schema":"","type":"FUNCTION"}],"type":"SELECT_NODE","where_clause":{"alias":"","class":"COMPARISON","left":{"alias":"","class":"COLUMN_REF","column_names":["tgt","id"],"query_location":127,"query_location_length":6,"type":"COLUMN_REF"},"query_location":127,"query_location_length":15,"right":{"alias":"","class":"COLUMN_REF","column_names":["src","id"],"query_location":136,"query_location_length":6,"type":"COLUMN_REF"},"type":"COMPARE_EQUAL"}}}]},
+"SELECT category, name, days, installs FROM categories":{"error":false,"statements":[{"named_param_map":[],"node":{"aggregate_handling":"STANDARD_HANDLING","cte_map":{"map":[]},"from_table":{"alias":"","at_clause":null,"catalog_name":"","column_name_alias":[],"qualified_name":{"path":["categories"]},"query_location":43,"query_location_length":10,"sample":null,"schema_name":"","table_name":"categories","type":"BASE_TABLE"},"group_expressions":[],"group_sets":[],"having":null,"modifiers":[],"qualify":null,"sample":null,"select_list":[{"alias":"","class":"COLUMN_REF","column_names":["category"],"query_location":7,"query_location_length":8,"type":"COLUMN_REF"},{"alias":"","class":"COLUMN_REF","column_names":["name"],"query_location":17,"query_location_length":4,"type":"COLUMN_REF"},{"alias":"","class":"COLUMN_REF","column_names":["days"],"query_location":23,"query_location_length":4,"type":"COLUMN_REF"},{"alias":"","class":"COLUMN_REF","column_names":["installs"],"query_location":29,"query_location_length":8,"type":"COLUMN_REF"}],"type":"SELECT_NODE","where_clause":null}}]},
 "SELECT x = (SELECT max(y) FROM u) FROM s WHERE tgt.id = s.id":{"error":false,"statements":[{"named_param_map":[],"node":{"aggregate_handling":"STANDARD_HANDLING","cte_map":{"map":[]},"from_table":{"alias":"","at_clause":null,"catalog_name":"","column_name_alias":[],"qualified_name":{"path":["s"]},"query_location":39,"query_location_length":1,"sample":null,"schema_name":"","table_name":"s","type":"BASE_TABLE"},"group_expressions":[],"group_sets":[],"having":null,"modifiers":[],"qualify":null,"sample":null,"select_list":[{"alias":"","class":"COMPARISON","left":{"alias":"","class":"COLUMN_REF","column_names":["x"],"query_location":7,"query_location_length":1,"type":"COLUMN_REF"},"query_location":7,"query_location_length":26,"right":{"alias":"","child":null,"class":"SUBQUERY","comparison_type":"INVALID","query_location":11,"query_location_length":22,"subquery":{"named_param_map":[],"node":{"aggregate_handling":"STANDARD_HANDLING","cte_map":{"map":[]},"from_table":{"alias":"","at_clause":null,"catalog_name":"","column_name_alias":[],"qualified_name":{"path":["u"]},"query_location":31,"query_location_length":1,"sample":null,"schema_name":"","table_name":"u","type":"BASE_TABLE"},"group_expressions":[],"group_sets":[],"having":null,"modifiers":[],"qualify":null,"sample":null,"select_list":[{"alias":"","arguments":[{"expression":{"alias":"","class":"COLUMN_REF","column_names":["y"],"query_location":23,"query_location_length":1,"type":"COLUMN_REF"},"name":""}],"catalog":"","class":"FUNCTION","distinct":false,"export_state":false,"filter":null,"function_name":"max","is_operator":false,"order_bys":{"orders":[],"type":"ORDER_MODIFIER"},"qualified_name":{"path":["max"]},"query_location":19,"query_location_length":6,"schema":"","type":"FUNCTION"}],"type":"SELECT_NODE","where_clause":null}},"subquery_type":"SCALAR","type":"SUBQUERY"},"type":"COMPARE_EQUAL"}],"type":"SELECT_NODE","where_clause":{"alias":"","class":"COMPARISON","left":{"alias":"","class":"COLUMN_REF","column_names":["tgt","id"],"query_location":47,"query_location_length":6,"type":"COLUMN_REF"},"query_location":47,"query_location_length":13,"right":{"alias":"","class":"COLUMN_REF","column_names":["s","id"],"query_location":56,"query_location_length":4,"type":"COLUMN_REF"},"type":"COMPARE_EQUAL"}}}]},
 "SELECT x = 1 WHERE id IN (SELECT id FROM gone)":{"error":false,"statements":[{"named_param_map":[],"node":{"aggregate_handling":"STANDARD_HANDLING","cte_map":{"map":[]},"from_table":{"alias":"","query_location":18446744073709551615,"query_location_length":0,"sample":null,"type":"EMPTY"},"group_expressions":[],"group_sets":[],"having":null,"modifiers":[],"qualify":null,"sample":null,"select_list":[{"alias":"","class":"COMPARISON","left":{"alias":"","class":"COLUMN_REF","column_names":["x"],"query_location":7,"query_location_length":1,"type":"COLUMN_REF"},"query_location":7,"query_location_length":5,"right":{"alias":"","class":"CONSTANT","literal":{"kind":"INTEGER","text":"1"},"query_location":11,"query_location_length":1,"type":"VALUE_CONSTANT"},"type":"COMPARE_EQUAL"}],"type":"SELECT_NODE","where_clause":{"alias":"","child":{"alias":"","class":"COLUMN_REF","column_names":["id"],"query_location":19,"query_location_length":2,"type":"COLUMN_REF"},"class":"SUBQUERY","comparison_type":"COMPARE_EQUAL","query_location":25,"query_location_length":21,"subquery":{"named_param_map":[],"node":{"aggregate_handling":"STANDARD_HANDLING","cte_map":{"map":[]},"from_table":{"alias":"","at_clause":null,"catalog_name":"","column_name_alias":[],"qualified_name":{"path":["gone"]},"query_location":41,"query_location_length":4,"sample":null,"schema_name":"","table_name":"gone","type":"BASE_TABLE"},"group_expressions":[],"group_sets":[],"having":null,"modifiers":[],"qualify":null,"sample":null,"select_list":[{"alias":"","class":"COLUMN_REF","column_names":["id"],"query_location":33,"query_location_length":2,"type":"COLUMN_REF"}],"type":"SELECT_NODE","where_clause":null}},"subquery_type":"ANY","type":"SUBQUERY"}}}]},
 "SELECT x = 3":{"error":false,"statements":[{"named_param_map":[],"node":{"aggregate_handling":"STANDARD_HANDLING","cte_map":{"map":[]},"from_table":{"alias":"","query_location":18446744073709551615,"query_location_length":0,"sample":null,"type":"EMPTY"},"group_expressions":[],"group_sets":[],"having":null,"modifiers":[],"qualify":null,"sample":null,"select_list":[{"alias":"","class":"COMPARISON","left":{"alias":"","class":"COLUMN_REF","column_names":["x"],"query_location":7,"query_location_length":1,"type":"COLUMN_REF"},"query_location":7,"query_location_length":5,"right":{"alias":"","class":"CONSTANT","literal":{"kind":"INTEGER","text":"3"},"query_location":11,"query_location_length":1,"type":"VALUE_CONSTANT"},"type":"COMPARE_EQUAL"}],"type":"SELECT_NODE","where_clause":null}}]},
@@ -1658,6 +1974,8 @@ mod tests {
 "SET VARIABLE m = (SELECT max(d) FROM events)":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
 "SET threads TO 4":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
 "SUMMARIZE t":{"error":false,"statements":[{"named_param_map":[],"node":{"aggregate_handling":"STANDARD_HANDLING","cte_map":{"map":[]},"from_table":{"alias":"","catalog_name":"","qualified_name":{"path":[]},"query":{"aggregate_handling":"STANDARD_HANDLING","cte_map":{"map":[]},"from_table":{"alias":"","at_clause":null,"catalog_name":"","column_name_alias":[],"qualified_name":{"path":["t"]},"query_location":18446744073709551615,"query_location_length":0,"sample":null,"schema_name":"","table_name":"t","type":"BASE_TABLE"},"group_expressions":[],"group_sets":[],"having":null,"modifiers":[],"qualify":null,"sample":null,"select_list":[{"alias":"","class":"STAR","columns":false,"exclude_list":[],"expr":null,"qualified_exclude_list":[],"query_location":18446744073709551615,"query_location_length":0,"relation_name":"","rename_list":[],"replace_list":[],"type":"STAR"}],"type":"SELECT_NODE","where_clause":null},"query_location":18446744073709551615,"query_location_length":0,"sample":null,"schema_name":"","show_type":"SUMMARY","table_name":"","type":"SHOW_REF"},"group_expressions":[],"group_sets":[],"having":null,"modifiers":[],"qualify":null,"sample":null,"select_list":[{"alias":"","class":"STAR","columns":false,"exclude_list":[],"expr":null,"qualified_exclude_list":[],"query_location":18446744073709551615,"query_location_length":0,"relation_name":"","rename_list":[],"replace_list":[],"type":"STAR"}],"type":"SELECT_NODE","where_clause":null}}]},
+"UNPIVOT quarterly_report ON q1, q2, q3, q4 INTO NAME quarter VALUE amount":{"error":false,"statements":[{"named_param_map":[],"node":{"aggregate_handling":"STANDARD_HANDLING","cte_map":{"map":[]},"from_table":{"aggregates":[],"alias":"","column_name_alias":[],"groups":[],"include_nulls":false,"pivots":[{"entries":[{"alias":"","star_expr":{"alias":"","class":"COLUMN_REF","column_names":["q1"],"query_location":28,"query_location_length":2,"type":"COLUMN_REF"},"values":[]},{"alias":"","star_expr":{"alias":"","class":"COLUMN_REF","column_names":["q2"],"query_location":32,"query_location_length":2,"type":"COLUMN_REF"},"values":[]},{"alias":"","star_expr":{"alias":"","class":"COLUMN_REF","column_names":["q3"],"query_location":36,"query_location_length":2,"type":"COLUMN_REF"},"values":[]},{"alias":"","star_expr":{"alias":"","class":"COLUMN_REF","column_names":["q4"],"query_location":40,"query_location_length":2,"type":"COLUMN_REF"},"values":[]}],"pivot_enum":"","pivot_expressions":[],"unpivot_names":["quarter"]}],"query_location":18446744073709551615,"query_location_length":0,"sample":null,"source":{"alias":"","at_clause":null,"catalog_name":"","column_name_alias":[],"qualified_name":{"path":["quarterly_report"]},"query_location":8,"query_location_length":16,"sample":null,"schema_name":"","table_name":"quarterly_report","type":"BASE_TABLE"},"type":"PIVOT","unpivot_names":["amount"]},"group_expressions":[],"group_sets":[],"having":null,"modifiers":[],"qualify":null,"sample":null,"select_list":[{"alias":"","class":"STAR","columns":false,"exclude_list":[],"expr":null,"qualified_exclude_list":[],"query_location":18446744073709551615,"query_location_length":0,"relation_name":"","rename_list":[],"replace_list":[],"type":"STAR"}],"type":"SELECT_NODE","where_clause":null}}]},
+"UNPIVOT sensor_readings ON temp, humidity, pressure":{"error":false,"statements":[{"named_param_map":[],"node":{"aggregate_handling":"STANDARD_HANDLING","cte_map":{"map":[]},"from_table":{"aggregates":[],"alias":"","column_name_alias":[],"groups":[],"include_nulls":false,"pivots":[{"entries":[{"alias":"","star_expr":{"alias":"","class":"COLUMN_REF","column_names":["temp"],"query_location":27,"query_location_length":4,"type":"COLUMN_REF"},"values":[]},{"alias":"","star_expr":{"alias":"","class":"COLUMN_REF","column_names":["humidity"],"query_location":33,"query_location_length":8,"type":"COLUMN_REF"},"values":[]},{"alias":"","star_expr":{"alias":"","class":"COLUMN_REF","column_names":["pressure"],"query_location":43,"query_location_length":8,"type":"COLUMN_REF"},"values":[]}],"pivot_enum":"","pivot_expressions":[],"unpivot_names":["name"]}],"query_location":18446744073709551615,"query_location_length":0,"sample":null,"source":{"alias":"","at_clause":null,"catalog_name":"","column_name_alias":[],"qualified_name":{"path":["sensor_readings"]},"query_location":8,"query_location_length":15,"sample":null,"schema_name":"","table_name":"sensor_readings","type":"BASE_TABLE"},"type":"PIVOT","unpivot_names":["value"]},"group_expressions":[],"group_sets":[],"having":null,"modifiers":[],"qualify":null,"sample":null,"select_list":[{"alias":"","class":"STAR","columns":false,"exclude_list":[],"expr":null,"qualified_exclude_list":[],"query_location":18446744073709551615,"query_location_length":0,"relation_name":"","rename_list":[],"replace_list":[],"type":"STAR"}],"type":"SELECT_NODE","where_clause":null}}]},
 "UNPIVOT u ON a, b INTO NAME n VALUE v":{"error":false,"statements":[{"named_param_map":[],"node":{"aggregate_handling":"STANDARD_HANDLING","cte_map":{"map":[]},"from_table":{"aggregates":[],"alias":"","column_name_alias":[],"groups":[],"include_nulls":false,"pivots":[{"entries":[{"alias":"","star_expr":{"alias":"","class":"COLUMN_REF","column_names":["a"],"query_location":13,"query_location_length":1,"type":"COLUMN_REF"},"values":[]},{"alias":"","star_expr":{"alias":"","class":"COLUMN_REF","column_names":["b"],"query_location":16,"query_location_length":1,"type":"COLUMN_REF"},"values":[]}],"pivot_enum":"","pivot_expressions":[],"unpivot_names":["n"]}],"query_location":18446744073709551615,"query_location_length":0,"sample":null,"source":{"alias":"","at_clause":null,"catalog_name":"","column_name_alias":[],"qualified_name":{"path":["u"]},"query_location":8,"query_location_length":1,"sample":null,"schema_name":"","table_name":"u","type":"BASE_TABLE"},"type":"PIVOT","unpivot_names":["v"]},"group_expressions":[],"group_sets":[],"having":null,"modifiers":[],"qualify":null,"sample":null,"select_list":[{"alias":"","class":"STAR","columns":false,"exclude_list":[],"expr":null,"qualified_exclude_list":[],"query_location":18446744073709551615,"query_location_length":0,"relation_name":"","rename_list":[],"replace_list":[],"type":"STAR"}],"type":"SELECT_NODE","where_clause":null}}]},
 "UPDATE t AS tgt SET x = (SELECT max(y) FROM u) FROM s WHERE tgt.id = s.id":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
 "UPDATE t SET x = 1 WHERE id IN (SELECT id FROM gone) RETURNING *":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
@@ -1668,7 +1986,13 @@ mod tests {
 "VALUES (2)":{"error":false,"statements":[{"named_param_map":[],"node":{"aggregate_handling":"STANDARD_HANDLING","cte_map":{"map":[]},"from_table":{"alias":"valueslist","expected_names":[],"expected_types":[],"query_location":18446744073709551615,"query_location_length":0,"sample":null,"type":"EXPRESSION_LIST","values":[[{"alias":"","class":"CONSTANT","literal":{"kind":"INTEGER","text":"2"},"query_location":8,"query_location_length":1,"type":"VALUE_CONSTANT"}]]},"group_expressions":[],"group_sets":[],"having":null,"modifiers":[],"qualify":null,"sample":null,"select_list":[{"alias":"","class":"STAR","columns":false,"exclude_list":[],"expr":null,"qualified_exclude_list":[],"query_location":18446744073709551615,"query_location_length":0,"relation_name":"","rename_list":[],"replace_list":[],"type":"STAR"}],"type":"SELECT_NODE","where_clause":null}}]},
 "WITH C AS (SELECT 1) SELECT * FROM main.c, c":{"error":false,"statements":[{"named_param_map":[],"node":{"aggregate_handling":"STANDARD_HANDLING","cte_map":{"map":[{"key":"C","value":{"aliases":[],"key_targets":[],"materialized":"CTE_MATERIALIZE_DEFAULT","payload_aggregates":[],"query_node":{"aggregate_handling":"STANDARD_HANDLING","cte_map":{"map":[]},"from_table":{"alias":"","query_location":18446744073709551615,"query_location_length":0,"sample":null,"type":"EMPTY"},"group_expressions":[],"group_sets":[],"having":null,"modifiers":[],"qualify":null,"sample":null,"select_list":[{"alias":"","class":"CONSTANT","literal":{"kind":"INTEGER","text":"1"},"query_location":18,"query_location_length":1,"type":"VALUE_CONSTANT"}],"type":"SELECT_NODE","where_clause":null}}}]},"from_table":{"alias":"","condition":null,"delim_flipped":false,"duplicate_eliminated_columns":[],"is_implicit":true,"join_type":"INNER","left":{"alias":"","at_clause":null,"catalog_name":"","column_name_alias":[],"qualified_name":{"path":["main","c"]},"query_location":35,"query_location_length":6,"sample":null,"schema_name":"main","table_name":"c","type":"BASE_TABLE"},"nearest_approx":false,"nearest_count":1,"nearest_order_type":"ASCENDING","query_location":30,"query_location_length":14,"ranking_expression":null,"ref_type":"CROSS","right":{"alias":"","at_clause":null,"catalog_name":"","column_name_alias":[],"qualified_name":{"path":["c"]},"query_location":43,"query_location_length":1,"sample":null,"schema_name":"","table_name":"c","type":"BASE_TABLE"},"sample":null,"type":"JOIN","using_columns":[]},"group_expressions":[],"group_sets":[],"having":null,"modifiers":[],"qualify":null,"sample":null,"select_list":[{"alias":"","class":"STAR","columns":false,"exclude_list":[],"expr":null,"qualified_exclude_list":[],"query_location":28,"query_location_length":1,"relation_name":"","rename_list":[],"replace_list":[],"type":"STAR"}],"type":"SELECT_NODE","where_clause":null}}]},
 "WITH RECURSIVE r AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM r WHERE n < 3) SELECT * FROM r":{"error":false,"statements":[{"named_param_map":[],"node":{"aggregate_handling":"STANDARD_HANDLING","cte_map":{"map":[{"key":"r","value":{"aliases":[],"key_targets":[],"materialized":"CTE_MATERIALIZE_DEFAULT","payload_aggregates":[],"query_node":{"aliases":[],"cte_map":{"map":[]},"cte_name":"r","key_targets":[],"left":{"aggregate_handling":"STANDARD_HANDLING","cte_map":{"map":[]},"from_table":{"alias":"","query_location":18446744073709551615,"query_location_length":0,"sample":null,"type":"EMPTY"},"group_expressions":[],"group_sets":[],"having":null,"modifiers":[],"qualify":null,"sample":null,"select_list":[{"alias":"n","class":"CONSTANT","literal":{"kind":"INTEGER","text":"1"},"query_location":28,"query_location_length":1,"type":"VALUE_CONSTANT"}],"type":"SELECT_NODE","where_clause":null},"modifiers":[],"right":{"aggregate_handling":"STANDARD_HANDLING","cte_map":{"map":[]},"from_table":{"alias":"","at_clause":null,"catalog_name":"","column_name_alias":[],"qualified_name":{"path":["r"]},"query_location":63,"query_location_length":1,"sample":null,"schema_name":"","table_name":"r","type":"BASE_TABLE"},"group_expressions":[],"group_sets":[],"having":null,"modifiers":[],"qualify":null,"sample":null,"select_list":[{"alias":"","arguments":[{"expression":{"alias":"","class":"COLUMN_REF","column_names":["n"],"query_location":52,"query_location_length":1,"type":"COLUMN_REF"},"name":""},{"expression":{"alias":"","class":"CONSTANT","literal":{"kind":"INTEGER","text":"1"},"query_location":56,"query_location_length":1,"type":"VALUE_CONSTANT"},"name":""}],"catalog":"","class":"FUNCTION","distinct":false,"export_state":false,"filter":null,"function_name":"+","is_operator":true,"order_bys":{"orders":[],"type":"ORDER_MODIFIER"},"qualified_name":{"path":["+"]},"query_location":54,"query_location_length":0,"schema":"","type":"FUNCTION"}],"type":"SELECT_NODE","where_clause":{"alias":"","class":"COMPARISON","left":{"alias":"","class":"COLUMN_REF","column_names":["n"],"query_location":71,"query_location_length":1,"type":"COLUMN_REF"},"query_location":71,"query_location_length":5,"right":{"alias":"","class":"CONSTANT","literal":{"kind":"INTEGER","text":"3"},"query_location":75,"query_location_length":1,"type":"VALUE_CONSTANT"},"type":"COMPARE_LESSTHAN"}},"type":"RECURSIVE_CTE_NODE","union_all":true}}}]},"from_table":{"alias":"","at_clause":null,"catalog_name":"","column_name_alias":[],"qualified_name":{"path":["r"]},"query_location":92,"query_location_length":1,"sample":null,"schema_name":"","table_name":"r","type":"BASE_TABLE"},"group_expressions":[],"group_sets":[],"having":null,"modifiers":[],"qualify":null,"sample":null,"select_list":[{"alias":"","class":"STAR","columns":false,"exclude_list":[],"expr":null,"qualified_exclude_list":[],"query_location":85,"query_location_length":1,"relation_name":"","rename_list":[],"replace_list":[],"type":"STAR"}],"type":"SELECT_NODE","where_clause":null}}]},
+"WITH RECURSIVE r AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM r WHERE n < 3), b AS (SELECT * FROM r) PIVOT b ON n USING count(*)":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
+"WITH a (x) AS NOT MATERIALIZED (SELECT * FROM raw) PIVOT a ON x USING count(*)":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
 "WITH a AS (SELECT * FROM a) SELECT * FROM a":{"error":false,"statements":[{"named_param_map":[],"node":{"aggregate_handling":"STANDARD_HANDLING","cte_map":{"map":[{"key":"a","value":{"aliases":[],"key_targets":[],"materialized":"CTE_MATERIALIZE_DEFAULT","payload_aggregates":[],"query_node":{"aggregate_handling":"STANDARD_HANDLING","cte_map":{"map":[]},"from_table":{"alias":"","at_clause":null,"catalog_name":"","column_name_alias":[],"qualified_name":{"path":["a"]},"query_location":25,"query_location_length":1,"sample":null,"schema_name":"","table_name":"a","type":"BASE_TABLE"},"group_expressions":[],"group_sets":[],"having":null,"modifiers":[],"qualify":null,"sample":null,"select_list":[{"alias":"","class":"STAR","columns":false,"exclude_list":[],"expr":null,"qualified_exclude_list":[],"query_location":18,"query_location_length":1,"relation_name":"","rename_list":[],"replace_list":[],"type":"STAR"}],"type":"SELECT_NODE","where_clause":null}}}]},"from_table":{"alias":"","at_clause":null,"catalog_name":"","column_name_alias":[],"qualified_name":{"path":["a"]},"query_location":42,"query_location_length":1,"sample":null,"schema_name":"","table_name":"a","type":"BASE_TABLE"},"group_expressions":[],"group_sets":[],"having":null,"modifiers":[],"qualify":null,"sample":null,"select_list":[{"alias":"","class":"STAR","columns":false,"exclude_list":[],"expr":null,"qualified_exclude_list":[],"query_location":35,"query_location_length":1,"relation_name":"","rename_list":[],"replace_list":[],"type":"STAR"}],"type":"SELECT_NODE","where_clause":null}}]},
+"WITH a AS (SELECT * FROM raw) PIVOT (SELECT * FROM a JOIN other USING (k)) ON c USING sum(v)":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
+"WITH a AS (SELECT * FROM raw) PIVOT main.a ON k USING sum(v)":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
+"WITH a AS (SELECT * FROM raw) SELECT * FROM a":{"error":false,"statements":[{"named_param_map":[],"node":{"aggregate_handling":"STANDARD_HANDLING","cte_map":{"map":[{"key":"a","value":{"aliases":[],"key_targets":[],"materialized":"CTE_MATERIALIZE_DEFAULT","payload_aggregates":[],"query_node":{"aggregate_handling":"STANDARD_HANDLING","cte_map":{"map":[]},"from_table":{"alias":"","at_clause":null,"catalog_name":"","column_name_alias":[],"qualified_name":{"path":["raw"]},"query_location":25,"query_location_length":3,"sample":null,"schema_name":"","table_name":"raw","type":"BASE_TABLE"},"group_expressions":[],"group_sets":[],"having":null,"modifiers":[],"qualify":null,"sample":null,"select_list":[{"alias":"","class":"STAR","columns":false,"exclude_list":[],"expr":null,"qualified_exclude_list":[],"query_location":18,"query_location_length":1,"relation_name":"","rename_list":[],"replace_list":[],"type":"STAR"}],"type":"SELECT_NODE","where_clause":null}}}]},"from_table":{"alias":"","at_clause":null,"catalog_name":"","column_name_alias":[],"qualified_name":{"path":["a"]},"query_location":44,"query_location_length":1,"sample":null,"schema_name":"","table_name":"a","type":"BASE_TABLE"},"group_expressions":[],"group_sets":[],"having":null,"modifiers":[],"qualify":null,"sample":null,"select_list":[{"alias":"","class":"STAR","columns":false,"exclude_list":[],"expr":null,"qualified_exclude_list":[],"query_location":37,"query_location_length":1,"relation_name":"","rename_list":[],"replace_list":[],"type":"STAR"}],"type":"SELECT_NODE","where_clause":null}}]},
+"WITH a AS (SELECT * FROM raw), b AS (SELECT * FROM a) PIVOT b ON k USING sum(v)":{"error":true,"error_message":"Only SELECT statements can be serialized to json!","error_type":"not implemented"},
 "WITH c AS (SELECT * FROM a) SELECT * FROM c":{"error":false,"statements":[{"named_param_map":[],"node":{"aggregate_handling":"STANDARD_HANDLING","cte_map":{"map":[{"key":"c","value":{"aliases":[],"key_targets":[],"materialized":"CTE_MATERIALIZE_DEFAULT","payload_aggregates":[],"query_node":{"aggregate_handling":"STANDARD_HANDLING","cte_map":{"map":[]},"from_table":{"alias":"","at_clause":null,"catalog_name":"","column_name_alias":[],"qualified_name":{"path":["a"]},"query_location":25,"query_location_length":1,"sample":null,"schema_name":"","table_name":"a","type":"BASE_TABLE"},"group_expressions":[],"group_sets":[],"having":null,"modifiers":[],"qualify":null,"sample":null,"select_list":[{"alias":"","class":"STAR","columns":false,"exclude_list":[],"expr":null,"qualified_exclude_list":[],"query_location":18,"query_location_length":1,"relation_name":"","rename_list":[],"replace_list":[],"type":"STAR"}],"type":"SELECT_NODE","where_clause":null}}}]},"from_table":{"alias":"","at_clause":null,"catalog_name":"","column_name_alias":[],"qualified_name":{"path":["c"]},"query_location":42,"query_location_length":1,"sample":null,"schema_name":"","table_name":"c","type":"BASE_TABLE"},"group_expressions":[],"group_sets":[],"having":null,"modifiers":[],"qualify":null,"sample":null,"select_list":[{"alias":"","class":"STAR","columns":false,"exclude_list":[],"expr":null,"qualified_exclude_list":[],"query_location":35,"query_location_length":1,"relation_name":"","rename_list":[],"replace_list":[],"type":"STAR"}],"type":"SELECT_NODE","where_clause":null}}]},
 "WITH x AS (SELECT * FROM y), y AS (SELECT * FROM x) SELECT * FROM y":{"error":false,"statements":[{"named_param_map":[],"node":{"aggregate_handling":"STANDARD_HANDLING","cte_map":{"map":[{"key":"x","value":{"aliases":[],"key_targets":[],"materialized":"CTE_MATERIALIZE_DEFAULT","payload_aggregates":[],"query_node":{"aggregate_handling":"STANDARD_HANDLING","cte_map":{"map":[]},"from_table":{"alias":"","at_clause":null,"catalog_name":"","column_name_alias":[],"qualified_name":{"path":["y"]},"query_location":25,"query_location_length":1,"sample":null,"schema_name":"","table_name":"y","type":"BASE_TABLE"},"group_expressions":[],"group_sets":[],"having":null,"modifiers":[],"qualify":null,"sample":null,"select_list":[{"alias":"","class":"STAR","columns":false,"exclude_list":[],"expr":null,"qualified_exclude_list":[],"query_location":18,"query_location_length":1,"relation_name":"","rename_list":[],"replace_list":[],"type":"STAR"}],"type":"SELECT_NODE","where_clause":null}}},{"key":"y","value":{"aliases":[],"key_targets":[],"materialized":"CTE_MATERIALIZE_DEFAULT","payload_aggregates":[],"query_node":{"aggregate_handling":"STANDARD_HANDLING","cte_map":{"map":[]},"from_table":{"alias":"","at_clause":null,"catalog_name":"","column_name_alias":[],"qualified_name":{"path":["x"]},"query_location":49,"query_location_length":1,"sample":null,"schema_name":"","table_name":"x","type":"BASE_TABLE"},"group_expressions":[],"group_sets":[],"having":null,"modifiers":[],"qualify":null,"sample":null,"select_list":[{"alias":"","class":"STAR","columns":false,"exclude_list":[],"expr":null,"qualified_exclude_list":[],"query_location":42,"query_location_length":1,"relation_name":"","rename_list":[],"replace_list":[],"type":"STAR"}],"type":"SELECT_NODE","where_clause":null}}}]},"from_table":{"alias":"","at_clause":null,"catalog_name":"","column_name_alias":[],"qualified_name":{"path":["y"]},"query_location":66,"query_location_length":1,"sample":null,"schema_name":"","table_name":"y","type":"BASE_TABLE"},"group_expressions":[],"group_sets":[],"having":null,"modifiers":[],"qualify":null,"sample":null,"select_list":[{"alias":"","class":"STAR","columns":false,"exclude_list":[],"expr":null,"qualified_exclude_list":[],"query_location":59,"query_location_length":1,"relation_name":"","rename_list":[],"replace_list":[],"type":"STAR"}],"type":"SELECT_NODE","where_clause":null}}]},
 "tbl":{"error":false,"statements":[{"named_param_map":[],"node":{"aggregate_handling":"STANDARD_HANDLING","cte_map":{"map":[]},"from_table":{"alias":"","at_clause":null,"catalog_name":"","column_name_alias":[],"qualified_name":{"path":["tbl"]},"query_location":18446744073709551615,"query_location_length":0,"sample":null,"schema_name":"","table_name":"tbl","type":"BASE_TABLE"},"group_expressions":[],"group_sets":[],"having":null,"modifiers":[],"qualify":null,"sample":null,"select_list":[{"alias":"","class":"STAR","columns":false,"exclude_list":[],"expr":null,"qualified_exclude_list":[],"query_location":18446744073709551615,"query_location_length":0,"relation_name":"","rename_list":[],"replace_list":[],"type":"STAR"}],"type":"SELECT_NODE","where_clause":null}}]}}}"##;
@@ -2146,7 +2470,8 @@ mod tests {
              CREATE TABLE IF NOT EXISTS db.s.r2 (a INT);\n\
              CREATE VIEW v (x) AS SELECT * FROM b;\n\
              CREATE TEMPORARY VIEW w AS FROM c;\n\
-             CREATE MACRO m() AS 1;",
+             CREATE MACRO m() AS 1;\n\
+             CREATE INDEX idx ON a (x);",
         );
         let shapes: Vec<_> = s.iter().map(shape).collect();
         assert_eq!(
@@ -2156,10 +2481,11 @@ mod tests {
                 expect(Form::CreateTable, &[], &["db.s.r2"]),
                 expect(Form::CreateView, &["b"], &["v"]),
                 expect(Form::CreateView, &["c"], &["w"]),
+                expect(Form::NoData, &[], &[]),
                 expect(Form::Unread("CREATE".to_string()), &[], &[]),
             ],
-            "CREATE TABLE and CREATE VIEW produce their name and read their query; a CREATE \
-             of anything else is unread"
+            "CREATE TABLE and CREATE VIEW produce their name and read their query; \
+             CREATE MACRO frames as no-data; a CREATE of anything else is unread"
         );
     }
 
@@ -2218,7 +2544,8 @@ mod tests {
              SET threads TO 4;\n\
              FORCE INSTALL spatial;\n\
              ALTER TABLE u ADD COLUMN c INT;\n\
-             CREATE TABLE r AS PIVOT t ON c USING sum(v);",
+             CREATE TABLE r AS PIVOT t ON c USING sum(v);\n\
+             CREATE TABLE r AS PIVOT t JOIN u USING (k) ON c USING sum(v);",
         );
         let shapes: Vec<_> = s.iter().map(shape).collect();
         assert_eq!(
@@ -2228,6 +2555,7 @@ mod tests {
                 expect(Form::NoData, &[], &[]),
                 expect(Form::NoData, &[], &[]),
                 expect(Form::Unread("ALTER".to_string()), &[], &[]),
+                expect(Form::CreateTable, &["t"], &["r"]),
                 expect(Form::Unread("CREATE".to_string()), &[], &["r"]),
             ],
             "SET VARIABLE reads what its value reads; a form the reader does not frame, or \
@@ -2329,6 +2657,114 @@ mod tests {
             "a list holds its values; an expression says whether it holds a string or a \
              quoted name"
         );
+    }
+
+    fn with_pivot_inside_create_table_reads_base_table_and_hides_cte(ask: &mut dyn Ask) {
+        let s = read(ask, recorded_steps::WITH_PIVOT_CTAS);
+        assert_eq!(s.len(), 1);
+        assert_eq!(
+            shape(&s[0]),
+            expect(Form::CreateTable, &["categories"], &["installs"]),
+            "CREATE TABLE ... AS WITH ... PIVOT reads the CTE's base table and hides the CTE"
+        );
+        assert_eq!(s[0].with, ["install_counts"]);
+
+        let more = read(
+            ask,
+            "CREATE VIEW v AS WITH a AS (SELECT * FROM raw) PIVOT a ON k IN ('x', 'y') USING sum(v);\n\
+             CREATE TABLE c AS WITH a AS (SELECT * FROM raw) SELECT * FROM a;",
+        );
+        assert_eq!(
+            more.iter().map(shape).collect::<Vec<_>>(),
+            [
+                expect(Form::CreateView, &["raw"], &["v"]),
+                expect(Form::CreateTable, &["raw"], &["c"]),
+            ],
+            "CREATE VIEW ... AS WITH ... PIVOT frames the pivot while WITH ... SELECT keeps \
+             its single query"
+        );
+        assert_eq!(more[0].with, ["a"]);
+        assert_eq!(more[1].with, ["a"]);
+    }
+
+    fn with_recursive_multi_cte_pivot_reads_only_base_tables(ask: &mut dyn Ask) {
+        let s = read(ask, recorded_steps::WITH_MULTI_CTE_PIVOT);
+        assert_eq!(s.len(), 1);
+        assert_eq!(
+            shape(&s[0]),
+            expect(Form::Pivot, &["raw"], &[]),
+            "multi-CTE WITH ... PIVOT hides both CTEs and reads only the base table"
+        );
+        assert_eq!(s[0].with, ["a", "b"]);
+
+        let more = read(
+            ask,
+            "WITH RECURSIVE r AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM r WHERE n < 3), \
+             b AS (SELECT * FROM r) PIVOT b ON n USING count(*);\n\
+             WITH a AS (SELECT * FROM raw) PIVOT (SELECT * FROM a JOIN other USING (k)) ON c USING sum(v);\n\
+             WITH a (x) AS NOT MATERIALIZED (SELECT * FROM raw) PIVOT a ON x USING count(*);\n\
+             WITH a AS (SELECT * FROM raw) PIVOT main.a ON k USING sum(v);",
+        );
+        assert_eq!(
+            more.iter().map(shape).collect::<Vec<_>>(),
+            [
+                expect(Form::Pivot, &[], &[]),
+                expect(Form::Pivot, &["raw", "other"], &[]),
+                expect(Form::Pivot, &["raw"], &[]),
+                expect(Form::Pivot, &["raw", "main.a"], &[]),
+            ],
+            "WITH RECURSIVE, parenthesised PIVOT subquery, column list + NOT MATERIALIZED, \
+             and schema-qualified PIVOT target are all scoped as DuckDB binds them"
+        );
+        assert_eq!(more[0].with, ["r", "b"]);
+        assert_eq!(more[1].with, ["a"]);
+        assert_eq!(more[2].with, ["a"]);
+        assert_eq!(more[3].with, ["a"]);
+    }
+
+    fn utility_and_ddl_forms_frame_without_fallback(ask: &mut dyn Ask) {
+        let s = read(ask, recorded_steps::UTILITY_DDL);
+        assert_eq!(s.len(), 5);
+        for stmt in &s {
+            assert_eq!(shape(stmt), expect(Form::NoData, &[], &[]), "{}", stmt.text);
+            assert!(stmt.destroys.is_empty(), "{}", stmt.text);
+        }
+    }
+
+    fn drop_table_and_view_record_destroys_while_drop_macro_is_no_data(ask: &mut dyn Ask) {
+        let drop_tables = read(ask, recorded_steps::DROP_TABLES_CASCADE);
+        assert_eq!(drop_tables.len(), 1);
+        assert_eq!(shape(&drop_tables[0]), expect(Form::Drop, &[], &[]));
+        assert_eq!(
+            names(&drop_tables[0].destroys),
+            ["open.naics", "open.icd10cm"]
+        );
+
+        let drop_view = read(ask, recorded_steps::DROP_VIEW);
+        assert_eq!(drop_view.len(), 1);
+        assert_eq!(shape(&drop_view[0]), expect(Form::Drop, &[], &[]));
+        assert_eq!(names(&drop_view[0].destroys), ["v"]);
+
+        let drop_macro = read(ask, recorded_steps::DROP_MACRO);
+        assert_eq!(drop_macro.len(), 1);
+        assert_eq!(shape(&drop_macro[0]), expect(Form::NoData, &[], &[]));
+        assert!(drop_macro[0].destroys.is_empty());
+
+        let other_drops = read(
+            ask,
+            "DROP FUNCTION IF EXISTS f;\n\
+             DROP INDEX IF EXISTS idx;\n\
+             DROP SCHEMA IF EXISTS s;\n\
+             DROP SEQUENCE IF EXISTS seq;\n\
+             DROP TYPE IF EXISTS my_type;\n\
+             DROP TEMPORARY SECRET IF EXISTS sec;\n\
+             DROP MACRO TABLE IF EXISTS tm;",
+        );
+        assert_eq!(other_drops.len(), 7);
+        for stmt in &other_drops {
+            assert_eq!(shape(stmt), expect(Form::NoData, &[], &[]), "{}", stmt.text);
+            assert!(stmt.destroys.is_empty(), "{}", stmt.text);
+        }
     }
 
     fn the_steps_introspect_reads_are_read(ask: &mut dyn Ask) {
@@ -2444,6 +2880,18 @@ mod tests {
         assert_eq!(shape(&s[11]), expect(Form::Update, &[], &["t"]));
     }
 
+    fn the_steps_other_modules_tests_read_are_framed(ask: &mut dyn Ask) {
+        for sql in recorded_steps::READ_ELSEWHERE {
+            let s = read(ask, sql);
+            assert_eq!(s.len(), 1, "one statement in {sql:?}");
+            assert!(
+                !matches!(s[0].form, Form::Unread(_) | Form::NoData),
+                "{sql}: {:?}",
+                s[0].form
+            );
+        }
+    }
+
     /// Each check runs twice: from the recorded answers in every `cargo test`, and
     /// against the DuckDB `ARC_DUCKDB_RECORD_BIN` names when it is set.
     macro_rules! checks {
@@ -2499,11 +2947,16 @@ mod tests {
         a_pivot_whose_source_is_joined_is_unread,
         copy_to_options_are_read,
         lists_and_quoted_expressions_are_told_apart,
+        with_pivot_inside_create_table_reads_base_table_and_hides_cte,
+        with_recursive_multi_cte_pivot_reads_only_base_tables,
+        utility_and_ddl_forms_frame_without_fallback,
+        drop_table_and_view_record_destroys_while_drop_macro_is_no_data,
         the_steps_introspect_reads_are_read,
         updates_are_framed_around_their_reads,
         deletes_are_framed_around_their_reads,
         merges_are_framed_around_their_reads,
         statements_introspect_splits_creates_and_changes_on,
+        the_steps_other_modules_tests_read_are_framed,
     );
 
     #[test]
@@ -2921,6 +3374,37 @@ mod tests {
             assert_eq!(reading.statements.len(), 1);
             assert!(matches!(reading.statements[0].form, Form::NotParsed(_)));
         }
+    }
+
+    /// Multi-CTE `WITH ... PIVOT` feeds every CTE query into the single `ask.trees` batch.
+    #[test]
+    fn with_pivot_asks_for_all_cte_trees_in_one_batch() {
+        struct CountingAsk {
+            inner: Recorded,
+            tree_calls: usize,
+        }
+        impl Ask for CountingAsk {
+            fn tokens(&mut self, file: &[u8]) -> Result<FileTokens, Refusal> {
+                self.inner.tokens(file)
+            }
+            fn trees(&mut self, texts: &[String]) -> Result<Vec<Value>, Refusal> {
+                self.tree_calls += 1;
+                self.inner.trees(texts)
+            }
+        }
+        let mut ask = CountingAsk {
+            inner: Recorded::load(),
+            tree_calls: 0,
+        };
+        let reading = read_step_with(&mut ask, recorded_steps::WITH_MULTI_CTE_PIVOT).expect("read");
+        assert_eq!(
+            ask.tree_calls, 1,
+            "all CTE queries go in one ask.trees call"
+        );
+        assert_eq!(
+            shape(&reading.statements[0]),
+            expect(Form::Pivot, &["raw"], &[])
+        );
     }
 
     /// The reader takes nothing from the parser arc reads other steps with.

@@ -202,78 +202,73 @@ impl AssetGraph {
             if let Some(sql_path) = step.sql_file() {
                 let full_path = manifest_dir.join(sql_path);
                 match std::fs::read_to_string(&full_path) {
-                    Ok(sql_content) => match introspect::read_sql_with(&sql_content, duckdb) {
-                        Ok(step_sql) => {
-                            if let Some(reason) = &step_sql.unreadable {
-                                graph.unreadable.push(UnreadableStep {
-                                    step: step.name.clone(),
-                                    file: sql_path.to_string(),
-                                    reason: reason.clone(),
-                                });
+                    Ok(sql_content) => {
+                        let step_sql = introspect::read_sql_for_engine_with(
+                            &sql_content,
+                            &manifest.engine,
+                            duckdb,
+                        );
+                        if let Some(reason) = &step_sql.unreadable {
+                            graph.unreadable.push(UnreadableStep {
+                                step: step.name.clone(),
+                                file: sql_path.to_string(),
+                                reason: reason.clone(),
+                            });
+                        }
+                        // A statement no reader could read reads nothing, and says so.
+                        for unread in &step_sql.unread {
+                            graph
+                                .warnings
+                                .push(introspect::unread_warning(&step.name, sql_path, unread));
+                        }
+                        let sql_assets = step_sql.merged();
+                        for asset in &sql_assets.creates {
+                            let kind = sql_assets
+                                .kinds
+                                .get(asset)
+                                .copied()
+                                .unwrap_or(AssetKind::Table);
+                            step_assets.record_created(asset, kind);
+                        }
+                        for asset in &sql_assets.changes {
+                            let kind = sql_assets
+                                .kinds
+                                .get(asset)
+                                .copied()
+                                .unwrap_or(AssetKind::Table);
+                            step_assets.record_changed(asset, kind);
+                        }
+                        for asset in &sql_assets.inputs {
+                            // The tables a run's checks and measures read of arc's own
+                            // are not graph assets: a step cannot make them.
+                            if (step.is_check() || step.is_measure())
+                                && crate::check::is_reserved_table(asset)
+                            {
+                                continue;
                             }
-                            // A statement no reader could read reads nothing, and says so.
-                            for unread in &step_sql.unread {
-                                graph
-                                    .warnings
-                                    .push(introspect::unread_warning(&step.name, sql_path, unread));
-                            }
-                            let sql_assets = step_sql.merged();
-                            for asset in &sql_assets.creates {
-                                let kind = sql_assets
-                                    .kinds
-                                    .get(asset)
-                                    .copied()
-                                    .unwrap_or(AssetKind::Table);
-                                step_assets.record_created(asset, kind);
-                            }
-                            for asset in &sql_assets.changes {
-                                let kind = sql_assets
-                                    .kinds
-                                    .get(asset)
-                                    .copied()
-                                    .unwrap_or(AssetKind::Table);
-                                step_assets.record_changed(asset, kind);
-                            }
-                            for asset in &sql_assets.inputs {
-                                // The tables a run's checks and measures read of arc's own
-                                // are not graph assets: a step cannot make them.
-                                if (step.is_check() || step.is_measure())
-                                    && crate::check::is_reserved_table(asset)
-                                {
-                                    continue;
-                                }
-                                let kind = sql_assets
-                                    .kinds
-                                    .get(asset)
-                                    .copied()
-                                    .unwrap_or(AssetKind::Table);
-                                StepAssets::record(
-                                    &mut step_assets.reads,
-                                    &mut step_assets.declared_case,
-                                    &mut step_assets.declared_kind,
-                                    asset,
-                                    kind,
-                                );
-                            }
-                            step_assets.internal.extend(sql_assets.internal);
-                            step_assets.destroys.extend(sql_assets.destroys);
-                            unread_calls.extend(
-                                sql_assets
-                                    .unread_table_functions
-                                    .into_iter()
-                                    .map(|function| (step.name.as_str(), function)),
+                            let kind = sql_assets
+                                .kinds
+                                .get(asset)
+                                .copied()
+                                .unwrap_or(AssetKind::Table);
+                            StepAssets::record(
+                                &mut step_assets.reads,
+                                &mut step_assets.declared_case,
+                                &mut step_assets.declared_kind,
+                                asset,
+                                kind,
                             );
-                            sql_steps.insert(step.name.clone(), step_sql);
                         }
-                        Err(reason) => {
-                            // `ARC_SQL_READER` names no reader: `arc run` refuses before
-                            // this, and a command that reads the graph alone says so.
-                            graph.warnings.push(format!(
-                                "could not read {}: {} \u{2014} treating as opaque step",
-                                sql_path, reason
-                            ));
-                        }
-                    },
+                        step_assets.internal.extend(sql_assets.internal);
+                        step_assets.destroys.extend(sql_assets.destroys);
+                        unread_calls.extend(
+                            sql_assets
+                                .unread_table_functions
+                                .into_iter()
+                                .map(|function| (step.name.as_str(), function)),
+                        );
+                        sql_steps.insert(step.name.clone(), step_sql);
+                    }
                     Err(e) => {
                         // File read errors are not asset graph errors — the
                         // runner will catch missing files during execution.
@@ -741,6 +736,17 @@ mod tests {
         assets: HashMap<String, AssetOverride>,
         sql_files: &[(&str, &str)],
     ) -> AssetGraph {
+        build_graph_for_engine("duckdb", dir, steps, assets, sql_files)
+    }
+
+    /// [`build_graph`] for a manifest whose `engine:` is `engine`.
+    fn build_graph_for_engine(
+        engine: &str,
+        dir: &Path,
+        steps: Vec<Step>,
+        assets: HashMap<String, AssetOverride>,
+        sql_files: &[(&str, &str)],
+    ) -> AssetGraph {
         for (path, content) in sql_files {
             let full = dir.join(path);
             if let Some(parent) = full.parent() {
@@ -751,7 +757,7 @@ mod tests {
 
         let manifest = Manifest {
             name: "test".to_string(),
-            engine: "duckdb".to_string(),
+            engine: engine.to_string(),
             engine_version: None,
             extensions: Default::default(),
             db: None,
@@ -768,6 +774,57 @@ mod tests {
         };
 
         AssetGraph::build(&manifest, dir)
+    }
+
+    // A Protocol of another engine is read in that engine's dialect, by sqlparser-rs alone:
+    // DuckDB is not asked, and the graph still joins the steps on what they read and produce.
+    #[test]
+    fn a_non_duckdb_manifest_is_read_in_its_engines_dialect_without_duckdb() {
+        let dir = tempfile::tempdir().unwrap();
+        let graph = introspect::test_reading::with(
+            |_| panic!("a step of another engine must not be read by DuckDB"),
+            || {
+                build_graph_for_engine(
+                    "postgres",
+                    dir.path(),
+                    vec![
+                        sql_step("latest", "models/latest.sql"),
+                        sql_step("paths", "models/paths.sql"),
+                    ],
+                    HashMap::new(),
+                    &[
+                        (
+                            "models/latest.sql",
+                            "CREATE TABLE latest AS\n\
+                             SELECT DISTINCT ON (k) k, v::text FROM raw_events;\n",
+                        ),
+                        (
+                            "models/paths.sql",
+                            "CREATE TABLE paths AS\n\
+                             SELECT data\n#>> '{a,b}' AS p FROM latest;\n",
+                        ),
+                    ],
+                )
+            },
+        );
+
+        assert!(graph.unreadable.is_empty(), "{:?}", graph.unreadable);
+        assert_eq!(
+            graph.steps["latest"].produces,
+            BTreeSet::from(["latest".to_string()])
+        );
+        assert_eq!(
+            graph.steps["latest"].reads,
+            BTreeSet::from(["raw_events".to_string()])
+        );
+        assert_eq!(
+            graph.steps["paths"].produces,
+            BTreeSet::from(["paths".to_string()])
+        );
+        assert_eq!(
+            graph.steps["paths"].reads,
+            BTreeSet::from(["latest".to_string()])
+        );
     }
 
     // The tables arc keeps its measures in are not graph assets for a check or a measure,
@@ -830,16 +887,20 @@ mod tests {
     // not by the time something later stats the filesystem.
     #[test]
     fn test_sql_copy_partition_by_kind_reaches_declared_kind() {
+        // A `COPY`'s options are DuckDB's to parse: read from its recorded answers.
+        use crate::introspect::test_reading;
         let dir = tempfile::tempdir().unwrap();
-        let graph = build_graph(
-            dir.path(),
-            vec![sql_step("export", "models/export.sql")],
-            HashMap::new(),
-            &[(
-                "models/export.sql",
-                "COPY orders TO 'build/orders' (FORMAT parquet, PARTITION_BY (year));",
-            )],
-        );
+        let graph = test_reading::with(test_reading::recorded, || {
+            build_graph(
+                dir.path(),
+                vec![sql_step("export", "models/export.sql")],
+                HashMap::new(),
+                &[(
+                    "models/export.sql",
+                    "COPY orders TO 'build/orders' (FORMAT parquet, PARTITION_BY (year));",
+                )],
+            )
+        });
 
         let step = graph.steps.get("export").unwrap();
         assert!(step.produces.contains("build/orders"));

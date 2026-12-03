@@ -212,13 +212,8 @@ jobs:
             release-assets/arc-*.tar.gz
             release-assets/arc-*.tar.gz.sha256
 
-  # The parser fork first, because arcform depends on it by exact version and
-  # crates.io must have it before arcform can be published. A fork version that is
-  # already published must be this tree's source, file for file
-  # (scripts/check_fork_published.py), so an edit without a version bump stops here. Each crate is skipped
-  # when crates.io's API already has its version, so re-running a release whose arcform
-  # publish failed retries only what is missing. `cargo publish` waits until a
-  # crate is in the index before it returns, so arcform resolves the fork.
+  # arcform is skipped when crates.io's API already has its version, so re-running a
+  # release whose later jobs failed publishes nothing twice.
   #
   # arcform is published with --no-verify: verifying would compile it against a
   # system libduckdb this runner does not have, and the `build` job has already
@@ -235,7 +230,7 @@ jobs:
         with:
           toolchain: "1.94"
 
-      - name: Publish arcform-sqlparser if its version is new, then arcform
+      - name: Publish arcform if its version is new
         shell: bash
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
@@ -245,8 +240,6 @@ jobs:
             echo "::error::CARGO_REGISTRY_TOKEN is not set on this repository, so nothing was published to crates.io. Add the secret and re-run this job."
             exit 1
           fi
-          fork_manifest=vendor/sqlparser-0.55.0/Cargo.toml
-          fork_version="$(python3 -c 'import sys, tomllib; print(tomllib.load(open(sys.argv[1], "rb"))["package"]["version"])' "$fork_manifest")"
           arcform_version="${GITHUB_REF_NAME#v}"
 
           # crates.io's API answers 200 for a published version and 404 for one that
@@ -261,15 +254,6 @@ jobs:
               *) echo "::error::crates.io answered $status for $1 $2"; exit 1 ;;
             esac
           }
-
-          if published arcform-sqlparser "$fork_version"; then
-            # Already published: it must be this tree's fork, or arcform would
-            # ship against stale parser source under the same version number.
-            echo "arcform-sqlparser $fork_version is already on crates.io; checking it is this source."
-            python3 scripts/check_fork_published.py --manifest-path "$fork_manifest"
-          else
-            cargo publish --locked --manifest-path "$fork_manifest" --features visitor
-          fi
 
           if published arcform "$arcform_version"; then
             echo "arcform $arcform_version is already on crates.io; skipping it."
