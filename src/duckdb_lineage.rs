@@ -562,13 +562,12 @@ fn eat_pivot(w: &mut Words) -> bool {
         .any(|kw| w.eat(kw))
 }
 
-/// `CREATE [OR REPLACE] [LOCAL|GLOBAL] [TEMP|TEMPORARY|PERSISTENT] TABLE|VIEW|FUNCTION|MACRO …`,
+/// `CREATE [OR REPLACE] [TEMP|TEMPORARY|PERSISTENT] TABLE|VIEW|FUNCTION|MACRO …`,
 /// or a `CREATE` of an object that is no table or view (`SCHEMA`, `SECRET`, `SEQUENCE`,
 /// `TYPE`, `[UNIQUE] INDEX`), which makes no asset: an index changes how its table is read,
 /// not what it holds.
 fn create(w: &mut Words) -> Option<Frame> {
     w.eat_all(&["or", "replace"]);
-    let _ = w.eat("local") || w.eat("global");
     let _ = w.eat("temp") || w.eat("temporary") || w.eat("persistent");
     if w.eat("function") || w.eat("macro") {
         return Some(Frame::no_data());
