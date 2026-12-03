@@ -667,12 +667,7 @@ fn a_duckdb_that_gives_no_trees_is_refused_before_a_step_and_leaves_no_run() {
     );
     assert_eq!(code, Some(1), "refused:\n{stderr}");
     assert_eq!(told.sql_calls(), 0, "calls: {:?}", told.calls());
-    for needle in [
-        "step 's1'",
-        "could not be read",
-        "no trees",
-        "ARC_SQL_READER=sqlparser",
-    ] {
+    for needle in ["step 's1'", "could not be read", "no trees"] {
         assert!(stderr.contains(needle), "expected {needle:?}:\n{stderr}");
     }
     assert_eq!(
@@ -1023,7 +1018,6 @@ fn a_graph_only_command_on_a_duckdb_without_the_tokenizer_warns_naming_the_fix()
         .env("ARCFORM_DB_DIR", fx.project().with_file_name("db"))
         .env("ARCFORM_HISTORY_DIR", fx.dir("history"))
         .env(BIN_ENV, &told.bin)
-        .env_remove("ARC_SQL_READER")
         .env("NO_COLOR", "1")
         .args([
             "sql",

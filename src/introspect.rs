@@ -1,10 +1,10 @@
 //! SQL introspection: what a SQL step reads and produces.
 //!
-//! Two readers take a step apart. By default DuckDB's own parse is read, through
+//! Two readers take a step apart. DuckDB's own parse is read, through
 //! [`crate::duckdb_lineage`], from the DuckDB arc runs, which has to be a 2.x build; a
-//! statement that reading cannot read is parsed by sqlparser-rs with its DuckDB dialect.
-//! `ARC_SQL_READER=sqlparser` has sqlparser-rs read every statement. Either reader's
-//! statements pass through the same rules here: which table function reads a
+//! statement that reading cannot read is parsed by sqlparser-rs with its DuckDB dialect, as
+//! is a whole step when no DuckDB 2 answers. Either reader's statements pass through the
+//! same rules here: which table function reads a
 //! file, which reads no table, which one's arguments arc does not read, and whether a
 //! `COPY … TO` writes a file or a directory.
 //!
@@ -24,11 +24,15 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::ControlFlow;
 
 use sqlparser::ast::{
-    CopyOption, CopySource, CopyTarget, Expr, FromTable, FunctionArg, FunctionArgExpr, Insert,
-    MergeAction, MergeInsertKind, ObjectName, Statement, TableFactor, TableFunctionArgs,
-    TableObject, TableWithJoins, UpdateTableFromKind, Value, visit_expressions,
+    AlterTable, AlterView, AlterViewOperation, CopySource, CopyTarget, CreateView, Expr, FromTable,
+    FunctionArg, FunctionArgExpr, InTarget, Insert, Merge, MergeAction, MergeInsertKind,
+    MergeUpdateKind, ObjectName, Statement, TableFactor, TableFunctionArgs, TableObject,
+    TableWithJoins, Update, UpdateTableFromKind, Value, visit_expressions,
 };
-use sqlparser::dialect::DuckDbDialect;
+use sqlparser::dialect::{
+    BigQueryDialect, Dialect, DuckDbDialect, GenericDialect, MySqlDialect, PostgreSqlDialect,
+    RedshiftSqlDialect, SQLiteDialect, SnowflakeDialect,
+};
 use sqlparser::parser::Parser;
 
 use crate::asset_kind::AssetKind;
@@ -173,31 +177,6 @@ fn copy_to_target_kind(target: &str, options: &[(String, CopyOptionValue)]) -> A
     }
 }
 
-/// sqlparser's `COPY` options, as [`copy_to_target_kind`] reads them.
-fn sqlparser_copy_options(options: &[CopyOption]) -> Vec<(String, CopyOptionValue)> {
-    let value = |value: &Option<Expr>| match value {
-        None => CopyOptionValue::Absent,
-        Some(Expr::Tuple(items)) if items.is_empty() => CopyOptionValue::EmptyList,
-        Some(Expr::Value(v)) => match &v.value {
-            Value::Boolean(b) => CopyOptionValue::Boolean(*b),
-            Value::Number(n, _) => CopyOptionValue::Number(n.clone()),
-            Value::SingleQuotedString(s)
-            | Value::DoubleQuotedString(s)
-            | Value::TripleSingleQuotedString(s)
-            | Value::TripleDoubleQuotedString(s) => CopyOptionValue::String(s.clone()),
-            _ => CopyOptionValue::Other,
-        },
-        Some(_) => CopyOptionValue::Other,
-    };
-    options
-        .iter()
-        .filter_map(|opt| match opt {
-            CopyOption::DuckDbOption { name, value: v } => Some((name.value.clone(), value(v))),
-            _ => None,
-        })
-        .collect()
-}
-
 /// Whether an option carrying one of those names is actually switched on. DuckDB's
 /// binder applies three different rules to these four tokens, so this does too:
 ///
@@ -255,47 +234,6 @@ fn cast_string_to_bool(s: &str) -> Option<bool> {
     }
 }
 
-/// Names the reader that takes a SQL step's reads and produces. Unset or `duckdb`, DuckDB's
-/// own parse is read, with sqlparser-rs reading each statement DuckDB's reading cannot;
-/// `sqlparser` has sqlparser-rs read every statement, a way round a mapping bug in DuckDB's
-/// reading while it is fixed.
-pub(crate) const SQL_READER_ENV: &str = "ARC_SQL_READER";
-
-/// The value of [`SQL_READER_ENV`] that chooses DuckDB's parse, as unset does.
-const DUCKDB_READER: &str = "duckdb";
-
-/// The value of [`SQL_READER_ENV`] that chooses sqlparser-rs for every statement.
-const SQLPARSER_READER: &str = "sqlparser";
-
-/// Which reader [`SQL_READER_ENV`] chooses.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Reader {
-    DuckDb,
-    Sqlparser,
-}
-
-fn reader() -> Result<Reader, String> {
-    match std::env::var_os(SQL_READER_ENV) {
-        None => Ok(Reader::DuckDb),
-        Some(value) if value == DUCKDB_READER => Ok(Reader::DuckDb),
-        Some(value) if value == SQLPARSER_READER => Ok(Reader::Sqlparser),
-        Some(value) => Err(format!(
-            "{SQL_READER_ENV} is '{}', and the values it takes are `{DUCKDB_READER}`, which \
-             reads a SQL step with DuckDB's own parser as arc does with it unset, and \
-             `{SQLPARSER_READER}`, which reads it with arc's own",
-            value.to_string_lossy()
-        )),
-    }
-}
-
-/// Refuses a run, before a step runs, when [`SQL_READER_ENV`] names no reader. Whether the
-/// DuckDB arc runs gives a parse is asked in the asset graph's own questions, which `arc run`
-/// asks before its first step: a DuckDB 2 that gives no tree refuses each SQL step that holds
-/// a statement as unreadable (see [`StepSql::unreadable`]), and starts no process of its own.
-pub(crate) fn check_reader() -> Result<(), String> {
-    reader().map(|_| ())
-}
-
 /// What each statement of a SQL step reads and produces, in source order, and the
 /// statements no reader could read.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -325,8 +263,8 @@ pub struct StepSql {
 pub enum ReadBy {
     /// DuckDB's reading.
     DuckDb,
-    /// sqlparser-rs's: the reader chosen, or the one that read a statement DuckDB's reading
-    /// could not take.
+    /// sqlparser-rs's: it read a statement DuckDB's reading could not take, or a step no
+    /// DuckDB 2 answered for.
     Sqlparser,
     /// Neither: the statement reads nothing, and draws [`unread_warning`].
     Nothing,
@@ -387,29 +325,70 @@ pub fn unread_warning(step: &str, file: &str, unread: &UnreadStatement) -> Strin
     )
 }
 
-/// What each statement of `sql` reads and produces, by the reader [`SQL_READER_ENV`]
-/// chooses. `Err` only when it names no reader.
+/// What each statement of `sql` reads and produces, for a Protocol whose `engine:` is
+/// `engine`.
 ///
-/// With DuckDB's reader, a statement it cannot read is read by sqlparser-rs. When the
-/// DuckDB arc runs does not answer, or is not a 2.x build, the whole step is read by
-/// sqlparser-rs, and arc says so once in the process: `arc run` refuses before reading
-/// (see [`check_reader`]), so this is a command that reads the graph without running it.
-/// When a DuckDB 2 answered and its answer for this step could not be read, sqlparser-rs
-/// reads the step and [`StepSql::unreadable`] says why; see [`from_duckdb`].
-pub fn read_sql(sql: &str) -> Result<StepSql, String> {
-    read_sql_with(sql, None)
+/// A DuckDB Protocol's step is read from DuckDB's parse of it. A statement DuckDB's reading
+/// cannot read is read by sqlparser-rs. When the DuckDB arc runs does not answer, or is not
+/// a 2.x build, the whole step is read by sqlparser-rs, and arc says so once in the process:
+/// `arc run` refuses such an engine before it reads a step, so this is a command that reads
+/// the graph without running it. When a DuckDB 2 answered and its answer for this step could
+/// not be read, sqlparser-rs reads the step and [`StepSql::unreadable`] says why; see
+/// [`from_duckdb`].
+///
+/// Any other engine's step is read by sqlparser-rs alone, in the dialect
+/// [`dialect_for_engine`] gives for the name: DuckDB is not asked and no warning about it is
+/// printed, and the file is cut into statements as it is written, without the lines the
+/// DuckDB command line would drop from it.
+pub fn read_sql_for_engine(sql: &str, engine: &str) -> StepSql {
+    read_sql_for_engine_with(sql, engine, None)
 }
 
-/// [`read_sql`], using `duckdb` when given instead of `ARC_DUCKDB_BIN`/PATH.
-pub(crate) fn read_sql_with(
+/// [`read_sql_for_engine`], asking `duckdb` when given instead of the DuckDB `ARC_DUCKDB_BIN`
+/// or PATH names.
+pub(crate) fn read_sql_for_engine_with(
     sql: &str,
+    engine: &str,
     duckdb: Option<&std::path::Path>,
-) -> Result<StepSql, String> {
-    match reader()? {
-        Reader::Sqlparser => Ok(sqlparser_step(sql)),
-        #[cfg(test)]
-        Reader::DuckDb if !test_reading::is_set() => Ok(sqlparser_step(sql)),
-        Reader::DuckDb => Ok(from_duckdb(sql, duckdb_reading(sql, duckdb), duckdb)),
+) -> StepSql {
+    if !engine_is_duckdb(engine) {
+        return sqlparser_step_with_dialect(sql, dialect_for_engine(engine).as_ref(), false);
+    }
+    #[cfg(test)]
+    if !test_reading::is_set() {
+        return sqlparser_step(sql);
+    }
+    from_duckdb(sql, duckdb_reading(sql, duckdb), duckdb)
+}
+
+/// [`read_sql_for_engine`] for a DuckDB step, for the tests that read SQL with no manifest.
+#[cfg(test)]
+pub fn read_sql(sql: &str) -> StepSql {
+    read_sql_for_engine(sql, "duckdb")
+}
+
+/// The manifest's `engine:` as it is matched: without the space around it, in lower case.
+fn engine_name(engine: &str) -> String {
+    engine.trim().to_ascii_lowercase()
+}
+
+/// Whether `engine` names DuckDB, in any case.
+pub(crate) fn engine_is_duckdb(engine: &str) -> bool {
+    engine_name(engine) == "duckdb"
+}
+
+/// The sqlparser-rs dialect a step of `engine` is read in, the name matched in any case. An
+/// engine sqlparser-rs has no dialect for is read in its generic one.
+fn dialect_for_engine(engine: &str) -> Box<dyn Dialect> {
+    match engine_name(engine).as_str() {
+        "duckdb" => Box::new(DuckDbDialect {}),
+        "postgres" | "postgresql" => Box::new(PostgreSqlDialect {}),
+        "bigquery" => Box::new(BigQueryDialect {}),
+        "redshift" => Box::new(RedshiftSqlDialect {}),
+        "sqlite" | "sqlite3" => Box::new(SQLiteDialect {}),
+        "snowflake" => Box::new(SnowflakeDialect {}),
+        "mysql" => Box::new(MySqlDialect {}),
+        _ => Box::new(GenericDialect {}),
     }
 }
 
@@ -533,8 +512,7 @@ pub fn unreadable_warning(step: &str, file: &str, reason: &str) -> String {
 pub fn unreadable_refusal(step: &str, file: &str, reason: &str) -> String {
     format!(
         "step '{step}' ({file}): arc reads what each SQL step reads and produces from DuckDB \
-         2's own parse, and DuckDB's answer for it could not be read: {reason}; \
-         {SQL_READER_ENV}={SQLPARSER_READER} reads the steps with arc's own parser instead"
+         2's own parse, and DuckDB's answer for it could not be read: {reason}"
     )
 }
 
@@ -684,6 +662,18 @@ fn line_at(sql: &str, byte: usize) -> usize {
         .map_or(1, |prefix| prefix.matches('\n').count() + 1)
 }
 
+/// Where a step sqlparser-rs reads is cut into statements: where the DuckDB command line
+/// would cut it ([`batched_byte_ranges`]) when `cli_batches`, for a DuckDB step, and where
+/// [`statement_byte_ranges`] cuts the file as written otherwise, for another engine's.
+/// `None` when the command line's batches cannot be placed in `sql`.
+fn cut_byte_ranges(sql: &str, cli_batches: bool) -> Option<Vec<(usize, usize)>> {
+    if cli_batches {
+        batched_byte_ranges(sql)
+    } else {
+        Some(statement_byte_ranges(sql))
+    }
+}
+
 /// [`statement_byte_ranges`] on each batch the DuckDB command line cuts from `sql`, mapped
 /// back to `sql`'s bytes, so a dot command, a `#` line or any other line the command line
 /// drops is in no range. `None` when a batch or a statement cannot be placed in `sql`.
@@ -703,11 +693,11 @@ fn batched_byte_ranges(sql: &str) -> Option<Vec<(usize, usize)>> {
     Some(ranges)
 }
 
-/// The ranges [`batched_byte_ranges`] cuts in `sql`, one per statement of a step that has
+/// The ranges [`cut_byte_ranges`] cuts in `sql`, one per statement of a step that has
 /// `count`. A cut that counts statements differently from the reader gives none, rather than
 /// ranges misaligned with the statements.
-fn lexical_ranges(sql: &str, count: usize) -> Vec<Option<(usize, usize)>> {
-    let ranges = batched_byte_ranges(sql).unwrap_or_default();
+fn lexical_ranges(sql: &str, count: usize, cli_batches: bool) -> Vec<Option<(usize, usize)>> {
+    let ranges = cut_byte_ranges(sql, cli_batches).unwrap_or_default();
     if ranges.len() == count {
         ranges.into_iter().map(Some).collect()
     } else {
@@ -715,13 +705,19 @@ fn lexical_ranges(sql: &str, count: usize) -> Vec<Option<(usize, usize)>> {
     }
 }
 
-/// sqlparser-rs's reading of a step. A step it cannot parse whole is cut where
-/// [`statement_byte_ranges`] cuts it and each statement is read alone, so a statement it
-/// cannot parse reads nothing and the others are still read.
+/// sqlparser-rs's reading of a DuckDB step: in DuckDB's dialect, cut into statements where
+/// the DuckDB command line would cut it. See [`sqlparser_step_with_dialect`].
 fn sqlparser_step(sql: &str) -> StepSql {
-    if let Ok(read) = sqlparser_read(sql) {
+    sqlparser_step_with_dialect(sql, &DuckDbDialect {}, true)
+}
+
+/// sqlparser-rs's reading of a step in `dialect`. A step it cannot parse whole is cut where
+/// [`cut_byte_ranges`] cuts it and each statement is read alone, so a statement it cannot
+/// parse reads nothing and the others are still read.
+fn sqlparser_step_with_dialect(sql: &str, dialect: &dyn Dialect, cli_batches: bool) -> StepSql {
+    if let Ok(read) = sqlparser_read_with_dialect(sql, dialect) {
         let (statements, is_query): (Vec<_>, Vec<_>) = read.into_iter().unzip();
-        let byte_ranges = lexical_ranges(sql, statements.len());
+        let byte_ranges = lexical_ranges(sql, statements.len(), cli_batches);
         let fallback_ranges = if byte_ranges.iter().any(Option::is_none) {
             let r = statement_byte_ranges(sql);
             (r.len() == statements.len()).then_some(r)
@@ -750,7 +746,7 @@ fn sqlparser_step(sql: &str) -> StepSql {
     let mut step = StepSql::default();
     // A step the command line's batches cannot place is still cut where the plain lexical cut
     // cuts it, so no statement goes unread; its statements have no range.
-    let (cut, placed) = match batched_byte_ranges(sql) {
+    let (cut, placed) = match cut_byte_ranges(sql, cli_batches) {
         Some(ranges) => (ranges, true),
         None => (statement_byte_ranges(sql), false),
     };
@@ -761,7 +757,7 @@ fn sqlparser_step(sql: &str) -> StepSql {
         match sql
             .get(start..end)
             .ok_or_else(Vec::new)
-            .and_then(sqlparser_read)
+            .and_then(|statement| sqlparser_read_with_dialect(statement, dialect))
         {
             Ok(read) => {
                 let mut assets = SqlAssets::default();
@@ -795,8 +791,15 @@ fn sqlparser_per_statement(sql: &str) -> Result<Vec<SqlAssets>, Vec<String>> {
 
 /// [`sqlparser_per_statement`], each statement with whether sqlparser-rs parsed it as a query.
 fn sqlparser_read(sql: &str) -> Result<Vec<(SqlAssets, bool)>, Vec<String>> {
-    let dialect = DuckDbDialect {};
-    let statements = Parser::parse_sql(&dialect, sql).map_err(|e| vec![e.to_string()])?;
+    sqlparser_read_with_dialect(sql, &DuckDbDialect {})
+}
+
+/// [`sqlparser_read`] in `dialect`.
+fn sqlparser_read_with_dialect(
+    sql: &str,
+    dialect: &dyn Dialect,
+) -> Result<Vec<(SqlAssets, bool)>, Vec<String>> {
+    let statements = Parser::parse_sql(dialect, sql).map_err(|e| vec![e.to_string()])?;
 
     let mut per_statement = Vec::with_capacity(statements.len());
     for stmt in &statements {
@@ -819,7 +822,9 @@ fn duckdb_output_verb(statement: &duckdb_lineage::Statement, produced: &Relation
         (Form::CreateTable | Form::CreateView, _) => OutputVerb::Create,
         (Form::Copy, Relation::File(_)) => OutputVerb::Create,
         (Form::Copy, Relation::Table(_)) => OutputVerb::Change,
-        (Form::Insert | Form::Update | Form::Delete | Form::Merge, _) => OutputVerb::Change,
+        (Form::Alter | Form::Insert | Form::Update | Form::Delete | Form::Merge, _) => {
+            OutputVerb::Change
+        }
         (Form::Unread(word), _) => match (word.as_str(), produced) {
             ("CREATE", _) => OutputVerb::Create,
             ("COPY", Relation::File(_)) => OutputVerb::Create,
@@ -838,7 +843,9 @@ fn duckdb_output_verb(statement: &duckdb_lineage::Statement, produced: &Relation
                 OutputVerb::Change
             }
         }
-        (Form::Query | Form::Pivot | Form::SetVariable | Form::NoData, _) => OutputVerb::Change,
+        (Form::Query | Form::Pivot | Form::SetVariable | Form::Drop | Form::NoData, _) => {
+            OutputVerb::Change
+        }
     }
 }
 
@@ -870,6 +877,11 @@ fn duckdb_statement(statement: &duckdb_lineage::Statement) -> SqlAssets {
                 assets.record_input(table.name.to_lowercase(), AssetKind::Table)
             }
             Relation::File(path) => assets.record_input(path.clone(), read_path_kind(path)),
+        }
+    }
+    for destroyed in &statement.destroys {
+        if let Relation::Table(table) = destroyed {
+            assets.destroys.insert(table.name.to_lowercase());
         }
     }
     for call in &statement.calls {
@@ -988,11 +1000,11 @@ fn record_table_call(call: &FunctionCall, assets: &mut SqlAssets) {
 /// skipping over single-quoted strings, double-quoted identifiers, `--` line comments,
 /// `/* … */` block comments, and `$tag$ … $tag$` dollar-quoted bodies so a `;` inside
 /// any of those never splits. Comment-only / whitespace-only segments are dropped, so
-/// on well-formed SQL the count matches [`read_sql`]'s; the caller zips the
+/// on well-formed SQL the count matches [`read_sql_for_engine`]'s; the caller zips the
 /// two and falls back to no ranges if they ever disagree. Ranges are trimmed of leading
 /// whitespace/comments and trailing whitespace.
 ///
-/// This is the fallback cut: [`read_sql`] places a statement by DuckDB's own tokens when
+/// This is the fallback cut: [`read_sql_for_engine`] places a statement by DuckDB's own tokens when
 /// DuckDB answers, and otherwise cuts each batch of the command line with this and maps the
 /// ranges back to the file ([`batched_byte_ranges`]).
 pub fn statement_byte_ranges(sql: &str) -> Vec<(usize, usize)> {
@@ -1144,7 +1156,7 @@ fn extract_from_statement(stmt: &Statement, assets: &mut SqlAssets) {
         }
 
         // CREATE VIEW foo AS SELECT ...
-        Statement::CreateView { name, query, .. } => {
+        Statement::CreateView(CreateView { name, query, .. }) => {
             assets.record_output(
                 object_name_to_string(name),
                 AssetKind::Table,
@@ -1168,13 +1180,13 @@ fn extract_from_statement(stmt: &Statement, assets: &mut SqlAssets) {
         }
 
         // UPDATE target SET ... FROM ... WHERE ...
-        Statement::Update {
+        Statement::Update(Update {
             table,
             assignments,
             from,
             selection,
             ..
-        } => {
+        }) => {
             if let TableFactor::Table { name, .. } = &table.relation {
                 assets.record_output(
                     object_name_to_string(name),
@@ -1247,11 +1259,7 @@ fn extract_from_statement(stmt: &Statement, assets: &mut SqlAssets) {
         // COPY foo TO 'file.csv'
         // COPY foo FROM 'file.csv'
         Statement::Copy {
-            source,
-            to,
-            target,
-            options,
-            ..
+            source, to, target, ..
         } => {
             match source {
                 CopySource::Table { table_name, .. } => {
@@ -1272,14 +1280,14 @@ fn extract_from_statement(stmt: &Statement, assets: &mut SqlAssets) {
                             // COPY table TO 'file' — reading the table, producing the file.
                             // The file path is a first-class produced asset (file-path
                             // lineage). Whether that name is one file or a directory of
-                            // files is decided by the COPY's own options — see
-                            // `copy_to_target_kind` for the enumeration and where it came
-                            // from — so it is known here rather than guessed later.
+                            // files is decided by the COPY's own options, which only
+                            // DuckDB's reader reads (`copy_to_target_kind`): sqlparser-rs
+                            // parses no DuckDB option list, so what it reads is one file.
                             assets
                                 .record_input(object_name_to_string(table_name), AssetKind::Table);
                             assets.record_output(
                                 filename.clone(),
-                                copy_to_target_kind(filename, &sqlparser_copy_options(options)),
+                                copy_to_target_kind(filename, &[]),
                                 OutputVerb::Create,
                             );
                         }
@@ -1309,7 +1317,7 @@ fn extract_from_statement(stmt: &Statement, assets: &mut SqlAssets) {
                     if let CopyTarget::File { filename } = target {
                         assets.record_output(
                             filename.clone(),
-                            copy_to_target_kind(filename, &sqlparser_copy_options(options)),
+                            copy_to_target_kind(filename, &[]),
                             OutputVerb::Create,
                         );
                     }
@@ -1325,7 +1333,7 @@ fn extract_from_statement(stmt: &Statement, assets: &mut SqlAssets) {
         }
 
         // ALTER TABLE — modifies the asset (change), does not read data from it
-        Statement::AlterTable { name, .. } => {
+        Statement::AlterTable(AlterTable { name, .. }) => {
             assets.record_output(
                 object_name_to_string(name),
                 AssetKind::Table,
@@ -1334,23 +1342,27 @@ fn extract_from_statement(stmt: &Statement, assets: &mut SqlAssets) {
         }
 
         // ALTER VIEW — modifies the view (change), new query reads from tables (inputs)
-        Statement::AlterView { name, query, .. } => {
+        Statement::AlterView(AlterView {
+            name, operation, ..
+        }) => {
             assets.record_output(
                 object_name_to_string(name),
                 AssetKind::Table,
                 OutputVerb::Change,
             );
-            extract_inputs_from_query(query, assets);
+            if let AlterViewOperation::As { query, .. } = operation {
+                extract_inputs_from_query(query, assets);
+            }
         }
 
         // MERGE INTO target USING source — target is changed, source/ON/WHEN clauses are read
-        Statement::Merge {
+        Statement::Merge(Merge {
             table,
             source,
             on,
             clauses,
             ..
-        } => {
+        }) => {
             if let TableFactor::Table { name, .. } = table {
                 assets.record_output(
                     object_name_to_string(name),
@@ -1365,21 +1377,23 @@ fn extract_from_statement(stmt: &Statement, assets: &mut SqlAssets) {
                     extract_inputs_from_expr(pred, assets);
                 }
                 match &clause.action {
-                    MergeAction::Update { assignments } => {
-                        for assignment in assignments {
-                            extract_inputs_from_expr(&assignment.value, assets);
+                    MergeAction::Update(update) => {
+                        if let MergeUpdateKind::Set(assignments) = &update.kind {
+                            for assignment in assignments {
+                                extract_inputs_from_expr(&assignment.value, assets);
+                            }
                         }
                     }
                     MergeAction::Insert(insert) => {
                         if let MergeInsertKind::Values(values) = &insert.kind {
                             for row in &values.rows {
-                                for expr in row {
+                                for expr in &row.content {
                                     extract_inputs_from_expr(expr, assets);
                                 }
                             }
                         }
                     }
-                    MergeAction::Delete => {}
+                    MergeAction::Delete { .. } | MergeAction::DoNothing { .. } => {}
                 }
             }
         }
@@ -1427,16 +1441,6 @@ fn extract_inputs_from_set_expr(set_expr: &sqlparser::ast::SetExpr, assets: &mut
         sqlparser::ast::SetExpr::Query(query) => {
             extract_inputs_from_query(query, assets);
         }
-        // DuckDB statement-form PIVOT/UNPIVOT (`PIVOT t ON … USING …`): the source
-        // relation being (un)pivoted is a real input, exactly as a FROM table is.
-        // (Needs the vendored sqlparser fork; the SQL-standard `FROM t PIVOT (…)`
-        // table-factor form is handled in `extract_inputs_from_table_factor`.)
-        sqlparser::ast::SetExpr::Pivot(pivot) => {
-            extract_inputs_from_table_factor(&pivot.source, assets);
-        }
-        sqlparser::ast::SetExpr::Unpivot(unpivot) => {
-            extract_inputs_from_table_factor(&unpivot.source, assets);
-        }
         // Values, Insert, Update, Table — no table references to extract.
         _ => {}
     }
@@ -1453,8 +1457,9 @@ fn extract_inputs_from_expr(expr: &Expr, assets: &mut SqlAssets) {
     let _ = visit_expressions(expr, |node| {
         match node {
             Expr::Subquery(query)
-            | Expr::InSubquery {
-                subquery: query, ..
+            | Expr::In {
+                target: InTarget::Subquery(query),
+                ..
             }
             | Expr::Exists {
                 subquery: query, ..
@@ -1705,7 +1710,7 @@ mod tests {
     }
 
     /// What the rules make of DuckDB's reading of `sql`, from the answers DuckDB v2.0.0
-    /// gave for it: what [`read_sql`] reads by default, before the fallback.
+    /// gave for it: what [`read_sql_for_engine`] reads by default, before the fallback.
     fn read_by_duckdb(sql: &str) -> Vec<SqlAssets> {
         recorded_steps::read(sql)
             .iter()
@@ -1721,6 +1726,16 @@ mod tests {
             merge(&mut assets, statement);
         }
         Ok(assets)
+    }
+
+    /// [`read_by_duckdb`], as one set: for the forms sqlparser-rs does not parse. `sql` is
+    /// one of the steps DuckDB v2.0.0's answers are recorded for.
+    fn duckdb_assets(sql: &str) -> SqlAssets {
+        let mut assets = SqlAssets::default();
+        for statement in read_by_duckdb(sql) {
+            merge(&mut assets, statement);
+        }
+        assets
     }
 
     fn read_by_sqlparser(sql: &str) -> Vec<SqlAssets> {
@@ -1802,8 +1817,10 @@ mod tests {
         }
     }
 
+    /// sqlparser-rs parses a `COPY`'s options only where they are PostgreSQL's, so the
+    /// two readers are compared on the one `COPY` here it parses.
     #[test]
-    fn a_copy_is_read_by_the_same_rules_under_either_reader() {
+    fn duckdb_reads_a_copy_its_target_and_its_options() {
         for (sql, file, kind) in [
             (recorded_steps::COPY_QUERY, "out.csv", AssetKind::File),
             (
@@ -1818,11 +1835,12 @@ mod tests {
             ),
         ] {
             let read = read_by_duckdb(sql);
-            assert_eq!(read, read_by_sqlparser(sql), "{sql}");
             assert_eq!(read[0].outputs, set(&[file]), "{sql}");
             assert_eq!(read[0].kinds.get(file), Some(&kind), "{sql}");
             assert_eq!(read[0].inputs, set(&["a"]), "{sql}");
         }
+        let sql = recorded_steps::COPY_QUERY;
+        assert_eq!(read_by_duckdb(sql), read_by_sqlparser(sql), "{sql}");
     }
 
     #[test]
@@ -1899,11 +1917,239 @@ mod tests {
     }
 
     #[test]
+    fn duckdb_reads_with_pivot_and_hides_ctes_without_fallback() {
+        let ctas = read_by_default(recorded_steps::WITH_PIVOT_CTAS);
+        assert_eq!(ctas.read_by, [ReadBy::DuckDb]);
+        assert_eq!(ctas.statements.len(), 1);
+        assert_eq!(ctas.statements[0].outputs, set(&["installs"]));
+        assert_eq!(ctas.statements[0].inputs, set(&["categories"]));
+        assert_eq!(ctas.statements[0].internal, set(&["install_counts"]));
+
+        let multi = read_by_default(recorded_steps::WITH_MULTI_CTE_PIVOT);
+        assert_eq!(multi.read_by, [ReadBy::DuckDb]);
+        assert_eq!(multi.is_query, [true]);
+        assert_eq!(multi.statements.len(), 1);
+        assert_eq!(multi.statements[0].outputs, set(&[]));
+        assert_eq!(multi.statements[0].inputs, set(&["raw"]));
+        assert_eq!(multi.statements[0].internal, set(&["a", "b"]));
+    }
+
+    #[test]
+    fn duckdb_reads_drop_destroys_and_utility_ddl_without_fallback() {
+        let drop_tables = read_by_default(recorded_steps::DROP_TABLES_CASCADE);
+        assert_eq!(drop_tables.read_by, [ReadBy::DuckDb]);
+        assert_eq!(
+            drop_tables.statements[0].destroys,
+            set(&["naics", "icd10cm"])
+        );
+        assert!(drop_tables.statements[0].inputs.is_empty());
+        assert!(drop_tables.statements[0].outputs.is_empty());
+
+        let drop_view = read_by_default(recorded_steps::DROP_VIEW);
+        assert_eq!(drop_view.read_by, [ReadBy::DuckDb]);
+        assert_eq!(drop_view.statements[0].destroys, set(&["v"]));
+
+        let drop_macro = read_by_default(recorded_steps::DROP_MACRO);
+        assert_eq!(drop_macro.read_by, [ReadBy::DuckDb]);
+        assert!(drop_macro.statements[0].destroys.is_empty());
+
+        let utility = read_by_default(recorded_steps::UTILITY_DDL);
+        assert_eq!(utility.read_by, vec![ReadBy::DuckDb; 5]);
+        assert!(utility.unread.is_empty());
+        for stmt in &utility.statements {
+            assert!(stmt.inputs.is_empty());
+            assert!(stmt.outputs.is_empty());
+            assert!(stmt.destroys.is_empty());
+        }
+    }
+
+    /// The answer a test gives for DuckDB when a reading must not ask it.
+    fn must_not_ask_duckdb(
+        _: &str,
+    ) -> Result<duckdb_lineage::StepReading, duckdb_lineage::Refusal> {
+        panic!("a step of another engine must not be read by DuckDB")
+    }
+
+    #[test]
+    fn each_engine_name_picks_its_sqlparser_dialect() {
+        use sqlparser::dialect::{
+            BigQueryDialect, GenericDialect, MySqlDialect, PostgreSqlDialect, RedshiftSqlDialect,
+            SQLiteDialect, SnowflakeDialect,
+        };
+        assert!(dialect_for_engine("postgres").is::<PostgreSqlDialect>());
+        assert!(dialect_for_engine("postgresql").is::<PostgreSqlDialect>());
+        assert!(dialect_for_engine("PostgreSQL").is::<PostgreSqlDialect>());
+        assert!(dialect_for_engine("bigquery").is::<BigQueryDialect>());
+        assert!(dialect_for_engine(" BigQuery\n").is::<BigQueryDialect>());
+        assert!(dialect_for_engine("redshift").is::<RedshiftSqlDialect>());
+        assert!(dialect_for_engine("sqlite").is::<SQLiteDialect>());
+        assert!(dialect_for_engine("sqlite3").is::<SQLiteDialect>());
+        assert!(dialect_for_engine("snowflake").is::<SnowflakeDialect>());
+        assert!(dialect_for_engine("mysql").is::<MySqlDialect>());
+        assert!(dialect_for_engine("custom").is::<GenericDialect>());
+        assert!(dialect_for_engine("").is::<GenericDialect>());
+    }
+
+    #[test]
+    fn duckdb_is_named_in_any_case_and_with_spaces_around() {
+        for engine in ["duckdb", "DuckDB", " duckdb\n"] {
+            assert!(engine_is_duckdb(engine), "{engine:?}");
+        }
+        for engine in ["postgres", "duck db", "duckdb2", ""] {
+            assert!(!engine_is_duckdb(engine), "{engine:?}");
+        }
+    }
+
+    #[test]
+    fn non_duckdb_engines_route_to_matching_sqlparser_dialects() {
+        let distinct_on = "SELECT DISTINCT ON (k) k, v::text FROM raw_events";
+        let three_parts = "SELECT * FROM `my_project`.`my_dataset`.`orders`";
+        let ctas = "CREATE TABLE out AS SELECT * FROM src";
+        let cases: &[(&str, &str, &[&str], &[&str])] = &[
+            ("postgres", distinct_on, &["raw_events"], &[]),
+            ("PostgreSQL", distinct_on, &["raw_events"], &[]),
+            ("bigquery", three_parts, &["orders"], &[]),
+            ("BigQuery", three_parts, &["orders"], &[]),
+            (
+                "bigquery",
+                "SELECT STRUCT<a INT64, b STRING>(1, 'x') AS s FROM orders",
+                &["orders"],
+                &[],
+            ),
+            ("redshift", ctas, &["src"], &["out"]),
+            (
+                "sqlite",
+                "SELECT * FROM [order items]",
+                &["order items"],
+                &[],
+            ),
+            (
+                "sqlite3",
+                "SELECT * FROM [order items]",
+                &["order items"],
+                &[],
+            ),
+            (
+                "snowflake",
+                "SELECT v:a::string FROM events",
+                &["events"],
+                &[],
+            ),
+            ("mysql", "SELECT * FROM `orders`", &["orders"], &[]),
+            ("custom", ctas, &["src"], &["out"]),
+        ];
+        for (engine, sql, inputs, outputs) in cases {
+            let step = test_reading::with(must_not_ask_duckdb, || read_sql_for_engine(sql, engine));
+            assert_eq!(step.read_by, vec![ReadBy::Sqlparser], "{engine}: {sql}");
+            assert_eq!(step.statements.len(), 1, "{engine}: {sql}");
+            assert_eq!(step.statements[0].inputs, set(inputs), "{engine}: {sql}");
+            assert_eq!(step.statements[0].outputs, set(outputs), "{engine}: {sql}");
+            assert!(step.unread.is_empty(), "{engine}: {sql}");
+            assert_eq!(step.unreadable, None, "{engine}: {sql}");
+            assert_eq!(
+                step.byte_ranges,
+                vec![Some((0, sql.len()))],
+                "{engine}: {sql}"
+            );
+        }
+    }
+
+    /// The dialect is the engine's, not one that takes every engine's SQL: a statement only
+    /// another engine's dialect parses is read by nothing.
+    #[test]
+    fn a_non_duckdb_engine_does_not_read_another_engines_sql() {
+        let sql = "SELECT * FROM [order items]";
+        let step = read_sql_for_engine(sql, "postgres");
+        assert_eq!(step.read_by, vec![ReadBy::Nothing]);
+        assert_eq!(
+            step.unread,
+            vec![UnreadStatement {
+                statement: 1,
+                line: 1
+            }]
+        );
+    }
+
+    #[test]
+    fn postgres_hash_operator_keeps_exact_byte_range_without_duckdb_cli_stripping() {
+        let sql = "SELECT data #>> '{a,b}' FROM events;";
+        let step = read_sql_for_engine(sql, "postgres");
+        assert_eq!(step.read_by, vec![ReadBy::Sqlparser]);
+        assert_eq!(step.statements[0].inputs, set(&["events"]));
+        assert_eq!(step.byte_ranges, vec![Some((0, sql.len()))]);
+    }
+
+    /// The DuckDB command line drops a line that starts with `#` or `.`; another engine's SQL
+    /// keeps it, so a statement that continues on such a line is read whole and placed whole.
+    #[test]
+    fn a_non_duckdb_step_keeps_the_lines_the_duckdb_command_line_drops() {
+        let sql = "SELECT a\n#>> '{b}' AS b FROM events;\nSELECT t\n.c FROM t;\n";
+        let step = read_sql_for_engine(sql, "postgres");
+        assert_eq!(step.read_by, vec![ReadBy::Sqlparser; 2]);
+        assert_eq!(step.statements[0].inputs, set(&["events"]));
+        assert_eq!(step.statements[1].inputs, set(&["t"]));
+        let slices: Vec<_> = step
+            .byte_ranges
+            .iter()
+            .map(|r| r.map(|(start, end)| &sql[start..end]))
+            .collect();
+        assert_eq!(
+            slices,
+            [
+                Some("SELECT a\n#>> '{b}' AS b FROM events;"),
+                Some("SELECT t\n.c FROM t;")
+            ]
+        );
+    }
+
+    /// A statement the engine's dialect cannot parse reads nothing, and the others of the
+    /// step are still read and placed.
+    #[test]
+    fn a_non_duckdb_step_is_read_statement_by_statement_when_one_does_not_parse() {
+        let sql = "CREATE TABLE a AS SELECT * FROM raw;\nNOT SQL AT ALL;\nSELECT * FROM a;\n";
+        let step = read_sql_for_engine(sql, "postgres");
+        assert_eq!(
+            step.read_by,
+            vec![ReadBy::Sqlparser, ReadBy::Nothing, ReadBy::Sqlparser]
+        );
+        assert_eq!(
+            step.unread,
+            vec![UnreadStatement {
+                statement: 2,
+                line: 2
+            }]
+        );
+        assert_eq!(step.statements[0].outputs, set(&["a"]));
+        assert_eq!(step.statements[2].inputs, set(&["a"]));
+        assert_eq!(
+            step.byte_ranges,
+            vec![Some((0, 36)), Some((37, 52)), Some((53, 69))]
+        );
+    }
+
+    #[test]
+    fn non_duckdb_engine_never_calls_duckdb_reader() {
+        let sql = "CREATE TABLE out AS SELECT * FROM src;";
+        let step = test_reading::with(must_not_ask_duckdb, || read_sql_for_engine(sql, "postgres"));
+        assert_eq!(step.read_by, vec![ReadBy::Sqlparser]);
+        assert_eq!(step.statements[0].outputs, set(&["out"]));
+    }
+
+    #[test]
+    fn a_duckdb_engine_named_in_another_case_is_read_by_duckdb() {
+        let sql = recorded_steps::WITH_PIVOT_CTAS;
+        let step = test_reading::with(test_reading::recorded, || {
+            read_sql_for_engine(sql, " DuckDB ")
+        });
+        assert_eq!(step.read_by, [ReadBy::DuckDb]);
+    }
+
+    #[test]
     fn a_step_duckdb_did_not_answer_keeps_the_lexical_ranges() {
         let sql = "SELECT 1;\nCREATE TABLE t AS SELECT 2;\n";
         let step = test_reading::with(
             |_| Err(duckdb_lineage::Refusal::Unreadable("no answer".to_string())),
-            || read_sql(sql).unwrap(),
+            || read_sql(sql),
         );
         assert_eq!(step.unreadable.as_deref(), Some("no answer"));
         assert_eq!(
@@ -1913,12 +2159,12 @@ mod tests {
         );
     }
 
-    /// `ARC_SQL_READER=sqlparser` reads through `sqlparser_step`, as a lib test with no
-    /// recorded reading does.
+    /// A lib test with no recorded reading reads through `sqlparser_step`, as a step no
+    /// DuckDB 2 answered for does.
     #[test]
     fn the_sqlparser_reader_places_ranges_past_the_lines_the_command_line_drops() {
         let sql = ".mode list\n# note\nSELECT 1;\r\n.print x\nSELECT 2;\n";
-        let step = read_sql(sql).unwrap();
+        let step = read_sql(sql);
         let slices: Vec<_> = step
             .byte_ranges
             .iter()
@@ -1946,9 +2192,9 @@ mod tests {
 
     #[test]
     fn lexical_ranges_are_dropped_when_the_cut_counts_statements_differently() {
-        assert_eq!(lexical_ranges("SELECT 1; SELECT 2;", 3), [None; 3]);
+        assert_eq!(lexical_ranges("SELECT 1; SELECT 2;", 3, true), [None; 3]);
         assert_eq!(
-            lexical_ranges("SELECT 1; SELECT 2;", 2),
+            lexical_ranges("SELECT 1; SELECT 2;", 2, true),
             [Some((0, 9)), Some((10, 19))]
         );
     }
@@ -1979,7 +2225,7 @@ mod tests {
         let sql = "SET VARIABLE m = (SELECT max(d) FROM events);\n\
                    SET threads TO 4;\n\
                    FORCE INSTALL spatial;\n\
-                   ALTER TABLE u ADD COLUMN c INT;\n\
+                   ALTER VIEW u RENAME TO c;\n\
                    CREATE TABLE r AS PIVOT t ON c USING sum(v);";
         let step = read_by_default(sql);
         assert_eq!(
@@ -1987,16 +2233,17 @@ mod tests {
             [],
             "sqlparser-rs reads each statement DuckDB's cannot"
         );
-        let by_sqlparser = read_by_sqlparser(sql);
+        let by_sqlparser = read_by_sqlparser("ALTER VIEW u RENAME TO c;");
         assert_eq!(
-            step.statements[3], by_sqlparser[3],
-            "the ALTER TABLE, which DuckDB's reading does not frame, is sqlparser-rs's reading"
+            step.statements[3], by_sqlparser[0],
+            "the ALTER VIEW, which DuckDB's reading does not frame, is sqlparser-rs's reading"
         );
+        assert_eq!(step.read_by[3], ReadBy::Sqlparser);
         assert_eq!(step.statements[4].outputs, set(&["r"]));
         assert_eq!(
             step.statements[4].inputs,
             set(&["t"]),
-            "the PIVOT DuckDB gives no tree for reads its table, as sqlparser-rs reads it"
+            "the PIVOT DuckDB gives no tree for reads its table"
         );
     }
 
@@ -2080,11 +2327,11 @@ mod tests {
             "SET VARIABLE m = (SELECT max(d) FROM events);\n\
              SET threads TO 4;\n\
              FORCE INSTALL spatial;\n\
-             ALTER TABLE u ADD COLUMN c INT;\n\
+             ALTER VIEW u RENAME TO c;\n\
              CREATE TABLE r AS PIVOT t ON c USING sum(v);",
         );
         use ReadBy::{DuckDb, Sqlparser};
-        assert_eq!(step.read_by, [DuckDb, DuckDb, DuckDb, Sqlparser, Sqlparser]);
+        assert_eq!(step.read_by, [DuckDb, DuckDb, DuckDb, Sqlparser, DuckDb]);
         let step = read_by_default("SELECT 1;\nCREATE TABL r AS SELECT 1;");
         assert_eq!(step.read_by, [DuckDb, ReadBy::Nothing]);
     }
@@ -2449,7 +2696,6 @@ mod tests {
     // PIVOT source table is extracted as input.
     #[test]
     fn test_pivot_source_table() {
-        // sqlparser-rs 0.55 supports PIVOT syntax
         let sql =
             "SELECT * FROM monthly_sales PIVOT (SUM(amount) FOR month IN ('Jan', 'Feb', 'Mar'));";
         let result = sqlparser_assets(sql);
@@ -2975,9 +3221,8 @@ mod tests {
                 AssetKind::Directory,
             ),
         ] {
-            let from_table = sqlparser_assets(&format!("COPY a TO 'out' {options};")).unwrap();
-            let from_query =
-                sqlparser_assets(&format!("COPY (SELECT * FROM a) TO 'out' {options};")).unwrap();
+            let from_table = duckdb_assets(&format!("COPY a TO 'out' {options};"));
+            let from_query = duckdb_assets(&format!("COPY (SELECT * FROM a) TO 'out' {options};"));
             assert_eq!(
                 from_table.kinds.get("out"),
                 Some(&expected),
@@ -3111,8 +3356,9 @@ mod tests {
     }
 
     // ---- DuckDB statement-form PIVOT/UNPIVOT + multi-option COPY. ----
-    // These forms need the vendored sqlparser fork; without it the parse fails and the
-    // whole step degrades to an opaque node (see AssetGraph::build), defeating the
+    // sqlparser-rs parses none of these, so they are read as `arc run` reads them: from
+    // DuckDB's own parse, here its recorded answers. Without that reading the whole step
+    // degrades to an opaque node (see AssetGraph::build), defeating the
     // structural-transparency principle.
 
     // Statement-form PIVOT over a real table lifts the source as an input, not an
@@ -3120,7 +3366,7 @@ mod tests {
     #[test]
     fn test_pivot_statement_lifts_source() {
         let sql = "PIVOT monthly_sales ON month USING SUM(amount) GROUP BY country;";
-        let assets = sqlparser_assets(sql).expect("statement-form PIVOT must parse");
+        let assets = duckdb_assets(sql);
         assert!(
             assets.inputs.contains("monthly_sales"),
             "pivot source should be an input, got {:?}",
@@ -3133,7 +3379,7 @@ mod tests {
     fn test_pivot_statement_as_ctas_body() {
         let sql =
             "CREATE OR REPLACE TABLE installs AS PIVOT wide_sales ON days USING SUM(installs);";
-        let assets = sqlparser_assets(sql).expect("CTAS over a PIVOT must parse");
+        let assets = duckdb_assets(sql);
         assert!(
             assets.outputs.contains("installs"),
             "CTAS output discovered"
@@ -3149,10 +3395,7 @@ mod tests {
     // out of inputs; the CTE's own source table is the real input.
     #[test]
     fn test_pivot_ctas_with_cte_shape() {
-        let sql = "CREATE OR REPLACE TABLE installs AS \
-                   WITH install_counts AS (SELECT category, name, days, installs FROM categories) \
-                   PIVOT install_counts ON days USING SUM(installs);";
-        let assets = sqlparser_assets(sql).expect("brewtrend-shape PIVOT must parse");
+        let assets = duckdb_assets(recorded_steps::WITH_PIVOT_CTAS);
         assert!(assets.outputs.contains("installs"), "output discovered");
         assert!(
             assets.inputs.contains("categories"),
@@ -3173,7 +3416,7 @@ mod tests {
     #[test]
     fn test_unpivot_statement_lifts_source() {
         let sql = "UNPIVOT quarterly_report ON q1, q2, q3, q4 INTO NAME quarter VALUE amount;";
-        let assets = sqlparser_assets(sql).expect("statement-form UNPIVOT must parse");
+        let assets = duckdb_assets(sql);
         assert!(
             assets.inputs.contains("quarterly_report"),
             "unpivot source should be an input, got {:?}",
@@ -3185,7 +3428,7 @@ mod tests {
     #[test]
     fn test_unpivot_statement_shorthand() {
         let sql = "UNPIVOT sensor_readings ON temp, humidity, pressure;";
-        let assets = sqlparser_assets(sql).expect("shorthand UNPIVOT must parse");
+        let assets = duckdb_assets(sql);
         assert!(assets.inputs.contains("sensor_readings"), "source lifted");
     }
 
@@ -3194,7 +3437,7 @@ mod tests {
     #[test]
     fn test_multi_option_copy() {
         let sql = "COPY ranking TO 'data/ranking.parquet' (FORMAT parquet, COMPRESSION zstd);";
-        let assets = sqlparser_assets(sql).expect("multi-option COPY must parse");
+        let assets = duckdb_assets(sql);
         assert!(assets.inputs.contains("ranking"), "table is read");
         assert!(
             assets.outputs.contains("data/ranking.parquet"),
@@ -3207,7 +3450,7 @@ mod tests {
     #[test]
     fn test_copy_partition_by() {
         let sql = "COPY orders TO 'out/orders' (FORMAT parquet, PARTITION_BY (year, month), OVERWRITE_OR_IGNORE);";
-        let assets = sqlparser_assets(sql).expect("COPY with PARTITION_BY must parse");
+        let assets = duckdb_assets(sql);
         assert!(assets.inputs.contains("orders"), "table is read");
         assert!(
             assets.outputs.contains("out/orders"),
@@ -3229,7 +3472,7 @@ mod tests {
     #[test]
     fn test_copy_without_a_directory_writing_option_is_a_file() {
         let sql = "COPY orders TO 'out/orders.parquet' (FORMAT parquet);";
-        let assets = sqlparser_assets(sql).expect("plain COPY must parse");
+        let assets = duckdb_assets(sql);
         assert_eq!(
             assets.kinds.get("out/orders.parquet"),
             Some(&AssetKind::File)
@@ -3245,14 +3488,14 @@ mod tests {
     #[test]
     fn test_per_thread_output_target_is_a_directory() {
         let sql = "COPY orders TO 'out/pto' (FORMAT parquet, PER_THREAD_OUTPUT true);";
-        let assets = sqlparser_assets(sql).expect("PER_THREAD_OUTPUT COPY must parse");
+        let assets = duckdb_assets(sql);
         assert_eq!(assets.kinds.get("out/pto"), Some(&AssetKind::Directory));
     }
 
     #[test]
     fn test_per_thread_output_bare_flag_is_a_directory() {
         let sql = "COPY orders TO 'out/pto' (FORMAT parquet, PER_THREAD_OUTPUT);";
-        let assets = sqlparser_assets(sql).expect("bare-flag COPY must parse");
+        let assets = duckdb_assets(sql);
         assert_eq!(assets.kinds.get("out/pto"), Some(&AssetKind::Directory));
     }
 
@@ -3262,7 +3505,7 @@ mod tests {
     #[test]
     fn test_per_thread_output_false_is_a_file() {
         let sql = "COPY orders TO 'out/one.parquet' (FORMAT parquet, PER_THREAD_OUTPUT false);";
-        let assets = sqlparser_assets(sql).expect("PER_THREAD_OUTPUT false COPY must parse");
+        let assets = duckdb_assets(sql);
         assert_eq!(assets.kinds.get("out/one.parquet"), Some(&AssetKind::File));
     }
 
@@ -3278,7 +3521,7 @@ mod tests {
             let sql = format!(
                 "COPY orders TO 'out/one.parquet' (FORMAT parquet, PER_THREAD_OUTPUT {arg});"
             );
-            let assets = sqlparser_assets(&sql).expect("COPY must parse");
+            let assets = duckdb_assets(&sql);
             assert_eq!(
                 assets.kinds.get("out/one.parquet"),
                 Some(&AssetKind::File),
@@ -3295,7 +3538,7 @@ mod tests {
         for arg in ["1", "'true'", "'yes'", "'t'", "'Y'"] {
             let sql =
                 format!("COPY orders TO 'out/pto' (FORMAT parquet, PER_THREAD_OUTPUT {arg});");
-            let assets = sqlparser_assets(&sql).expect("COPY must parse");
+            let assets = duckdb_assets(&sql);
             assert_eq!(
                 assets.kinds.get("out/pto"),
                 Some(&AssetKind::Directory),
@@ -3311,21 +3554,21 @@ mod tests {
     #[test]
     fn test_file_size_bytes_zero_is_still_a_directory() {
         let sql = "COPY orders TO 'out/sized' (FORMAT parquet, FILE_SIZE_BYTES 0);";
-        let assets = sqlparser_assets(sql).expect("FILE_SIZE_BYTES 0 COPY must parse");
+        let assets = duckdb_assets(sql);
         assert_eq!(assets.kinds.get("out/sized"), Some(&AssetKind::Directory));
     }
 
     #[test]
     fn test_file_size_bytes_target_is_a_directory() {
         let sql = "COPY orders TO 'out/sized' (FORMAT parquet, FILE_SIZE_BYTES '1MB');";
-        let assets = sqlparser_assets(sql).expect("FILE_SIZE_BYTES COPY must parse");
+        let assets = duckdb_assets(sql);
         assert_eq!(assets.kinds.get("out/sized"), Some(&AssetKind::Directory));
     }
 
     #[test]
     fn test_row_groups_per_file_target_is_a_directory() {
         let sql = "COPY orders TO 'out/rgpf' (FORMAT parquet, ROW_GROUPS_PER_FILE 1);";
-        let assets = sqlparser_assets(sql).expect("ROW_GROUPS_PER_FILE COPY must parse");
+        let assets = duckdb_assets(sql);
         assert_eq!(assets.kinds.get("out/rgpf"), Some(&AssetKind::Directory));
     }
 
@@ -3341,7 +3584,7 @@ mod tests {
             "COPY orders TO 'out/o.parquet' (FORMAT parquet, OVERWRITE_OR_IGNORE);",
             "COPY orders TO 'out/o.parquet' (FORMAT parquet, ROW_GROUP_SIZE 100000);",
         ] {
-            let assets = sqlparser_assets(sql).expect("COPY must parse");
+            let assets = duckdb_assets(sql);
             assert_eq!(
                 assets.kinds.get("out/o.parquet"),
                 Some(&AssetKind::File),
@@ -3351,9 +3594,8 @@ mod tests {
     }
 
     // ---- DuckDB's Python-style `lambda x: expr` lambda syntax. ----
-    // DuckDB is retiring the single-arrow lambda; without this the fork, a model
-    // using the new form fails to parse and the whole step degrades to an opaque
-    // node (see AssetGraph::build), contributing no assets to the lineage graph.
+    // DuckDB is retiring the single-arrow lambda. sqlparser-rs parses the new form too,
+    // so a statement that falls back to it still contributes its assets to the graph.
 
     // A CTAS whose SELECT list uses `lambda c: ...` still parses and still
     // discovers both the output and the FROM-clause input — the lambda sits in
@@ -3479,8 +3721,8 @@ mod tests {
     #[test]
     fn one_step_that_creates_then_changes_is_one_creator() {
         let sql = "CREATE TABLE t AS SELECT 1 AS x; INSERT INTO t VALUES (2); UPDATE t SET x = 3;";
-        let by_duckdb = test_reading::with(test_reading::recorded, || read_sql(sql).unwrap());
-        let by_sqlparser = read_sql(sql).unwrap();
+        let by_duckdb = test_reading::with(test_reading::recorded, || read_sql(sql));
+        let by_sqlparser = read_sql(sql);
         for step in [&by_duckdb, &by_sqlparser] {
             assert_eq!(step.statements.len(), 3);
             assert_eq!(step.statements[0].creates, set(&["t"]));

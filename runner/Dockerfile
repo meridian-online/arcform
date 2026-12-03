@@ -42,7 +42,6 @@ COPY Cargo.toml Cargo.lock build.rs ./
 COPY src src
 COPY skills skills
 COPY operators operators
-COPY vendor vendor
 COPY tests/fixtures tests/fixtures
 RUN cargo build --release --locked --bin arc --jobs "${CARGO_BUILD_JOBS}" \
  && install -m 0755 target/release/arc /usr/local/bin/arc \

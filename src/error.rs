@@ -261,9 +261,8 @@ pub enum Error {
     #[error("DuckDB could not {what}: {reason}")]
     EngineQuery { what: String, reason: String },
 
-    // `ARC_SQL_READER` names no reader, or chooses DuckDB's parse, as it does unset, and the
-    // DuckDB arc runs is not a 2.x build that gives it. The message names the variable and
-    // what it takes.
+    // DuckDB's answer for a SQL step could not be read, so `arc run` cannot take what the
+    // step reads and produces from DuckDB's parse. The message names each such step and why.
     #[error("{0}")]
     SqlReader(String),
 

@@ -145,6 +145,7 @@ fn run_step_query<T>(
     source: &ProtocolSql,
     dir: &Path,
     engine: &dyn Engine,
+    engine_name: &str,
     extensions: &mut ExtensionRecheck,
     db_path: &Path,
     env: &HashMap<String, String>,
@@ -154,7 +155,7 @@ fn run_step_query<T>(
     run: impl FnOnce(&check::StepQuery, &mut check::QueryContext) -> Result<T>,
 ) -> Result<T> {
     check_again(extensions, engine, source)?;
-    let query = check::check_query(dir, step)?;
+    let query = check::check_query(dir, step, engine_name)?;
     let mut ctx = check::QueryContext {
         engine,
         db_path,
@@ -467,6 +468,8 @@ pub fn run_with_publish(
     for copy in &possible_copies {
         eprintln!("{} {}", "warning:".yellow(), copy.warning);
     }
+    // Before DuckDB is asked anything: a Protocol of another engine is not DuckDB's to run.
+    manifest.refuse_engine_arc_cannot_run(false)?;
 
     // What the checks before the run read and found, for the check of each SQL step's and
     // hook's file just before it runs; and the pinned extensions each check installed and
@@ -545,10 +548,6 @@ pub fn run_with_publish(
             info.version.as_ref(),
         );
     }
-    // Which reader takes a SQL step's reads and produces. Refused here, before a step
-    // runs, rather than as a warning on each step the reader cannot read.
-    crate::introspect::check_reader().map_err(Error::SqlReader)?;
-
     if manifest.steps.is_empty() {
         println!("{}", "No steps defined.".dimmed());
         return Ok(());
@@ -896,6 +895,7 @@ pub fn run_with_publish(
                         &source,
                         dir,
                         engine,
+                        &manifest.engine,
                         &mut extensions,
                         &db_path,
                         &env_map,
@@ -938,6 +938,7 @@ pub fn run_with_publish(
                         &source,
                         dir,
                         engine,
+                        &manifest.engine,
                         &mut extensions,
                         &db_path,
                         &env_map,
@@ -3177,6 +3178,67 @@ mod tests {
         let engine = MockEngine::new();
         run(dir.path(), &engine, &MockStateBackend::new(), false).unwrap();
         assert_eq!(*engine.probed.borrow(), 0);
+    }
+
+    // arc runs SQL on DuckDB only, and reads another engine's SQL in that engine's dialect,
+    // so it does not run a Protocol of another engine that holds SQL: DuckDB is not asked.
+    #[test]
+    fn a_protocol_of_another_engine_that_holds_sql_is_refused_before_duckdb_is_asked() {
+        for (engine_line, named) in [
+            ("engine: postgres\n", "postgres"),
+            ("engine: ' BigQuery '\n", "BigQuery"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            setup_project(
+                dir.path(),
+                &ONE_SQL_STEP.replacen("steps:", &format!("{engine_line}steps:"), 1),
+                &[("s.sql", "SELECT 1;")],
+            );
+            let engine = MockEngine::new();
+            let refused = run(dir.path(), &engine, &MockStateBackend::new(), false).unwrap_err();
+            assert_eq!(refused.exit_code(), 1);
+            assert_eq!(
+                refused.to_string(),
+                format!(
+                    "invalid manifest: engine '{named}': arc runs SQL on DuckDB only. It reads \
+                     this Protocol's SQL in that engine's dialect and does not run it"
+                )
+            );
+            assert!(engine.calls.borrow().is_empty(), "DuckDB was asked");
+        }
+    }
+
+    // A Protocol with no SQL runs whatever its engine line says, and DuckDB named in another
+    // case is DuckDB.
+    #[test]
+    fn a_protocol_with_no_sql_or_naming_duckdb_in_another_case_still_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        setup_project(
+            dir.path(),
+            "name: t\nengine: postgres\nsteps:\n  - name: s\n    command: \"true\"\n",
+            &[],
+        );
+        run(
+            dir.path(),
+            &MockEngine::new(),
+            &MockStateBackend::new(),
+            false,
+        )
+        .unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        setup_project(
+            dir.path(),
+            &ONE_SQL_STEP.replacen("steps:", "engine: DuckDB\nsteps:", 1),
+            &[("s.sql", "SELECT 1;")],
+        );
+        run(
+            dir.path(),
+            &MockEngine::new(),
+            &MockStateBackend::new(),
+            false,
+        )
+        .unwrap();
     }
 
     #[test]
@@ -7490,87 +7552,89 @@ steps:
     // hashes what is inside, not merely whether something is there.
     #[test]
     fn test_directory_emptied_while_kept_forces_rerun_not_perpetual_skip() {
-        let dir = tempfile::tempdir().unwrap();
-        let yaml = "name: test\nsteps:\n  - name: export\n    sql: models/export.sql\n";
-        setup_project(
-            dir.path(),
-            yaml,
-            &[(
-                "models/export.sql",
-                "COPY orders TO 'build/orders' (FORMAT parquet, PARTITION_BY (year));",
-            )],
-        );
+        reading_duckdbs_parse(|| {
+            let dir = tempfile::tempdir().unwrap();
+            let yaml = "name: test\nsteps:\n  - name: export\n    sql: models/export.sql\n";
+            setup_project(
+                dir.path(),
+                yaml,
+                &[(
+                    "models/export.sql",
+                    "COPY orders TO 'build/orders' (FORMAT parquet, PARTITION_BY (year));",
+                )],
+            );
 
-        fs::create_dir_all(dir.path().join("build/orders")).unwrap();
-        fs::write(
-            dir.path().join("build/orders/year=2024.parquet"),
-            b"partition A",
-        )
-        .unwrap();
-        fs::write(
-            dir.path().join("build/orders/year=2025.parquet"),
-            b"partition B",
-        )
-        .unwrap();
+            fs::create_dir_all(dir.path().join("build/orders")).unwrap();
+            fs::write(
+                dir.path().join("build/orders/year=2024.parquet"),
+                b"partition A",
+            )
+            .unwrap();
+            fs::write(
+                dir.path().join("build/orders/year=2025.parquet"),
+                b"partition B",
+            )
+            .unwrap();
 
-        let engine = MockEngine::new();
-        let state = MockStateBackend::new();
-        run(dir.path(), &engine, &state, false).unwrap();
-        assert_eq!(
-            engine.calls.borrow().len(),
-            2,
-            "run 1: preflight + 1 sql (no prior state, always stale)"
-        );
+            let engine = MockEngine::new();
+            let state = MockStateBackend::new();
+            run(dir.path(), &engine, &state, false).unwrap();
+            assert_eq!(
+                engine.calls.borrow().len(),
+                2,
+                "run 1: preflight + 1 sql (no prior state, always stale)"
+            );
 
-        // Run 2: nothing touched — establishes the settled-skip baseline a
-        // presence-only check and a content-manifest hash both agree on.
-        drop(engine);
-        let engine = MockEngine::new();
-        run(dir.path(), &engine, &state, false).unwrap();
-        assert_eq!(
-            engine.calls.borrow().len(),
-            1,
-            "run 2: unchanged directory, must settle to skip"
-        );
+            // Run 2: nothing touched — establishes the settled-skip baseline a
+            // presence-only check and a content-manifest hash both agree on.
+            drop(engine);
+            let engine = MockEngine::new();
+            run(dir.path(), &engine, &state, false).unwrap();
+            assert_eq!(
+                engine.calls.borrow().len(),
+                1,
+                "run 2: unchanged directory, must settle to skip"
+            );
 
-        // Corrupt: delete every partition file, keep the directory itself present.
-        fs::remove_file(dir.path().join("build/orders/year=2024.parquet")).unwrap();
-        fs::remove_file(dir.path().join("build/orders/year=2025.parquet")).unwrap();
-        drop(engine);
-        let engine = MockEngine::new();
-        run(dir.path(), &engine, &state, false).unwrap();
-        assert_eq!(
-            engine.calls.borrow().len(),
-            2,
-            "run 3: directory emptied while kept present must force a re-run, not \
+            // Corrupt: delete every partition file, keep the directory itself present.
+            fs::remove_file(dir.path().join("build/orders/year=2024.parquet")).unwrap();
+            fs::remove_file(dir.path().join("build/orders/year=2025.parquet")).unwrap();
+            drop(engine);
+            let engine = MockEngine::new();
+            run(dir.path(), &engine, &state, false).unwrap();
+            assert_eq!(
+                engine.calls.borrow().len(),
+                2,
+                "run 3: directory emptied while kept present must force a re-run, not \
              skip forever — round 7's regression, reproduced and closed"
-        );
+            );
 
-        // Restore (different) content — must also be detected, not compared against
-        // the emptied-directory baseline and called equal by coincidence.
-        fs::write(
-            dir.path().join("build/orders/year=2026.parquet"),
-            b"partition C",
-        )
-        .unwrap();
-        drop(engine);
-        let engine = MockEngine::new();
-        run(dir.path(), &engine, &state, false).unwrap();
-        assert_eq!(
-            engine.calls.borrow().len(),
-            2,
-            "run 4: restored (different) content must also force a re-run"
-        );
+            // Restore (different) content — must also be detected, not compared against
+            // the emptied-directory baseline and called equal by coincidence.
+            fs::write(
+                dir.path().join("build/orders/year=2026.parquet"),
+                b"partition C",
+            )
+            .unwrap();
+            drop(engine);
+            let engine = MockEngine::new();
+            run(dir.path(), &engine, &state, false).unwrap();
+            assert_eq!(
+                engine.calls.borrow().len(),
+                2,
+                "run 4: restored (different) content must also force a re-run"
+            );
 
-        // Run 5: unchanged again — must settle back to skip.
-        drop(engine);
-        let engine = MockEngine::new();
-        run(dir.path(), &engine, &state, false).unwrap();
-        assert_eq!(
-            engine.calls.borrow().len(),
-            1,
-            "run 5: unchanged again, must settle back to skip"
-        );
+            // Run 5: unchanged again — must settle back to skip.
+            drop(engine);
+            let engine = MockEngine::new();
+            run(dir.path(), &engine, &state, false).unwrap();
+            assert_eq!(
+                engine.calls.borrow().len(),
+                1,
+                "run 5: unchanged again, must settle back to skip"
+            );
+        });
     }
 
     // Round 8 pin #2 — round 7's regression #1, reproduced against the REAL
@@ -7682,6 +7746,14 @@ steps:
     // mutation could delete with the suite staying green, plus the two places it
     // was still inferring rather than carrying.
 
+    /// Runs `body` with each step read from DuckDB v2.0.0's recorded parse, as `arc run`
+    /// reads a step by default. A `COPY`'s options are DuckDB's own, which sqlparser-rs
+    /// does not parse, so a test of what a `COPY` writes reads this way.
+    fn reading_duckdbs_parse<T>(body: impl FnOnce() -> T) -> T {
+        use crate::introspect::test_reading;
+        test_reading::with(test_reading::recorded, body)
+    }
+
     /// Drive `run()` once and report how many engine calls it made. Every pin below
     /// asserts on this across a sequence of runs rather than on a predicate's return
     /// value: 2 is preflight plus one executed `sql:` step, 1 is preflight alone,
@@ -7720,43 +7792,45 @@ steps:
     // must still settle.
     #[test]
     fn test_every_directory_writing_copy_option_settles_and_then_notices_a_change() {
-        for option in [
-            "PARTITION_BY (year)",
-            "PER_THREAD_OUTPUT true",
-            "FILE_SIZE_BYTES '1MB'",
-            "ROW_GROUPS_PER_FILE 1",
-        ] {
-            let sql = format!("COPY orders TO 'build/out' (FORMAT parquet, {option});");
-            let dir = project_with_seeded_directory(
-                &sql,
-                &[("build/out/data_0.parquet", b"first slice")],
-            );
-            let state = MockStateBackend::new();
+        reading_duckdbs_parse(|| {
+            for option in [
+                "PARTITION_BY (year)",
+                "PER_THREAD_OUTPUT true",
+                "FILE_SIZE_BYTES '1MB'",
+                "ROW_GROUPS_PER_FILE 1",
+            ] {
+                let sql = format!("COPY orders TO 'build/out' (FORMAT parquet, {option});");
+                let dir = project_with_seeded_directory(
+                    &sql,
+                    &[("build/out/data_0.parquet", b"first slice")],
+                );
+                let state = MockStateBackend::new();
 
-            assert_eq!(
-                engine_calls_for_one_run(dir.path(), &state),
-                2,
-                "{option}: run 1 has no prior state and must execute"
-            );
-            assert_eq!(
-                engine_calls_for_one_run(dir.path(), &state),
-                1,
-                "{option}: run 2 must settle to skip — a directory-writing COPY \
+                assert_eq!(
+                    engine_calls_for_one_run(dir.path(), &state),
+                    2,
+                    "{option}: run 1 has no prior state and must execute"
+                );
+                assert_eq!(
+                    engine_calls_for_one_run(dir.path(), &state),
+                    1,
+                    "{option}: run 2 must settle to skip — a directory-writing COPY \
                  classified as a File cannot be read and never settles"
-            );
+                );
 
-            fs::write(dir.path().join("build/out/data_1.parquet"), b"second slice").unwrap();
-            assert_eq!(
-                engine_calls_for_one_run(dir.path(), &state),
-                2,
-                "{option}: run 3 must notice a file added to the produced directory"
-            );
-            assert_eq!(
-                engine_calls_for_one_run(dir.path(), &state),
-                1,
-                "{option}: run 4 must settle again"
-            );
-        }
+                fs::write(dir.path().join("build/out/data_1.parquet"), b"second slice").unwrap();
+                assert_eq!(
+                    engine_calls_for_one_run(dir.path(), &state),
+                    2,
+                    "{option}: run 3 must notice a file added to the produced directory"
+                );
+                assert_eq!(
+                    engine_calls_for_one_run(dir.path(), &state),
+                    1,
+                    "{option}: run 4 must settle again"
+                );
+            }
+        });
     }
 
     // The other half of the option enumeration — an option that is NOT in the
@@ -7772,40 +7846,42 @@ steps:
     // `false` keyword.
     #[test]
     fn test_per_thread_output_off_is_hashed_as_one_file_and_settles() {
-        for arg in ["false", "0", "'false'", "'no'"] {
-            let dir = project_with_seeded_directory(
-                &format!(
-                    "COPY orders TO 'build/one.parquet' (FORMAT parquet, PER_THREAD_OUTPUT {arg});"
-                ),
-                &[("build/one.parquet", b"one file, not a directory")],
-            );
-            let state = MockStateBackend::new();
+        reading_duckdbs_parse(|| {
+            for arg in ["false", "0", "'false'", "'no'"] {
+                let dir = project_with_seeded_directory(
+                    &format!(
+                        "COPY orders TO 'build/one.parquet' (FORMAT parquet, PER_THREAD_OUTPUT {arg});"
+                    ),
+                    &[("build/one.parquet", b"one file, not a directory")],
+                );
+                let state = MockStateBackend::new();
 
-            assert_eq!(
-                engine_calls_for_one_run(dir.path(), &state),
-                2,
-                "{arg}: run 1"
-            );
-            assert_eq!(
-                engine_calls_for_one_run(dir.path(), &state),
-                1,
-                "{arg}: run 2 must settle — this argument casts to false and writes \
+                assert_eq!(
+                    engine_calls_for_one_run(dir.path(), &state),
+                    2,
+                    "{arg}: run 1"
+                );
+                assert_eq!(
+                    engine_calls_for_one_run(dir.path(), &state),
+                    1,
+                    "{arg}: run 2 must settle — this argument casts to false and writes \
                  one file, and treating it as a directory would make the step re-run \
                  forever"
-            );
+                );
 
-            fs::write(dir.path().join("build/one.parquet"), b"different bytes").unwrap();
-            assert_eq!(
-                engine_calls_for_one_run(dir.path(), &state),
-                2,
-                "{arg}: run 3 — the file's bytes changed and it is really being hashed"
-            );
-            assert_eq!(
-                engine_calls_for_one_run(dir.path(), &state),
-                1,
-                "{arg}: run 4 must settle again"
-            );
-        }
+                fs::write(dir.path().join("build/one.parquet"), b"different bytes").unwrap();
+                assert_eq!(
+                    engine_calls_for_one_run(dir.path(), &state),
+                    2,
+                    "{arg}: run 3 — the file's bytes changed and it is really being hashed"
+                );
+                assert_eq!(
+                    engine_calls_for_one_run(dir.path(), &state),
+                    1,
+                    "{arg}: run 4 must settle again"
+                );
+            }
+        });
     }
 
     // A hand-declared `produces:` name the step's own SQL never mentions is still a
@@ -8015,59 +8091,61 @@ steps:
     // No path is created, removed or renamed anywhere in this test.
     #[test]
     fn test_directory_file_content_change_with_no_path_change_forces_rerun() {
-        let dir = project_with_seeded_directory(
-            "COPY orders TO 'build/parts' (FORMAT parquet, PARTITION_BY (year));",
-            &[
-                ("build/parts/year=2024.parquet", b"AAAA"),
-                ("build/parts/year=2025.parquet", b"BBBB"),
-            ],
-        );
-        let state = MockStateBackend::new();
-        let paths_now = || {
-            let mut v: Vec<String> = fs::read_dir(dir.path().join("build/parts"))
-                .unwrap()
-                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-                .collect();
-            v.sort();
-            v
-        };
-        let paths_at_start = paths_now();
+        reading_duckdbs_parse(|| {
+            let dir = project_with_seeded_directory(
+                "COPY orders TO 'build/parts' (FORMAT parquet, PARTITION_BY (year));",
+                &[
+                    ("build/parts/year=2024.parquet", b"AAAA"),
+                    ("build/parts/year=2025.parquet", b"BBBB"),
+                ],
+            );
+            let state = MockStateBackend::new();
+            let paths_now = || {
+                let mut v: Vec<String> = fs::read_dir(dir.path().join("build/parts"))
+                    .unwrap()
+                    .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                    .collect();
+                v.sort();
+                v
+            };
+            let paths_at_start = paths_now();
 
-        assert_eq!(engine_calls_for_one_run(dir.path(), &state), 2, "run 1");
-        assert_eq!(
-            engine_calls_for_one_run(dir.path(), &state),
-            1,
-            "run 2: unchanged directory must settle"
-        );
+            assert_eq!(engine_calls_for_one_run(dir.path(), &state), 2, "run 1");
+            assert_eq!(
+                engine_calls_for_one_run(dir.path(), &state),
+                1,
+                "run 2: unchanged directory must settle"
+            );
 
-        // Same path, same length, different bytes.
-        fs::write(dir.path().join("build/parts/year=2024.parquet"), b"ZZZZ").unwrap();
-        assert_eq!(
-            engine_calls_for_one_run(dir.path(), &state),
-            2,
-            "run 3: a partition file's BYTES changed under an unchanged set of paths \
+            // Same path, same length, different bytes.
+            fs::write(dir.path().join("build/parts/year=2024.parquet"), b"ZZZZ").unwrap();
+            assert_eq!(
+                engine_calls_for_one_run(dir.path(), &state),
+                2,
+                "run 3: a partition file's BYTES changed under an unchanged set of paths \
              — a hash over paths alone cannot see this"
-        );
-        assert_eq!(
-            engine_calls_for_one_run(dir.path(), &state),
-            1,
-            "run 4: settles again on the new content"
-        );
+            );
+            assert_eq!(
+                engine_calls_for_one_run(dir.path(), &state),
+                1,
+                "run 4: settles again on the new content"
+            );
 
-        // Same path, truncated to empty.
-        fs::write(dir.path().join("build/parts/year=2024.parquet"), b"").unwrap();
-        assert_eq!(
-            engine_calls_for_one_run(dir.path(), &state),
-            2,
-            "run 5: truncating a partition file must force a re-run"
-        );
+            // Same path, truncated to empty.
+            fs::write(dir.path().join("build/parts/year=2024.parquet"), b"").unwrap();
+            assert_eq!(
+                engine_calls_for_one_run(dir.path(), &state),
+                2,
+                "run 5: truncating a partition file must force a re-run"
+            );
 
-        assert_eq!(
-            paths_now(),
-            paths_at_start,
-            "this test must never have added or removed a path — otherwise it is \
+            assert_eq!(
+                paths_now(),
+                paths_at_start,
+                "this test must never have added or removed a path — otherwise it is \
              pinning the same thing the existing directory tests already pin"
-        );
+            );
+        });
     }
 
     // Round 9, P2 — the recursion. Real DuckDB nests: `COPY … PARTITION_BY` writes
@@ -8080,50 +8158,52 @@ steps:
     // run 3 the assertion that reddens.
     #[test]
     fn test_nested_directory_content_change_forces_rerun() {
-        let dir = project_with_seeded_directory(
-            "COPY orders TO 'build/parts' (FORMAT parquet, PARTITION_BY (year, month));",
-            &[
-                ("build/parts/year=2024/month=01/data_0.parquet", b"jan"),
-                ("build/parts/year=2024/month=02/data_0.parquet", b"feb"),
-            ],
-        );
-        let state = MockStateBackend::new();
+        reading_duckdbs_parse(|| {
+            let dir = project_with_seeded_directory(
+                "COPY orders TO 'build/parts' (FORMAT parquet, PARTITION_BY (year, month));",
+                &[
+                    ("build/parts/year=2024/month=01/data_0.parquet", b"jan"),
+                    ("build/parts/year=2024/month=02/data_0.parquet", b"feb"),
+                ],
+            );
+            let state = MockStateBackend::new();
 
-        assert_eq!(engine_calls_for_one_run(dir.path(), &state), 2, "run 1");
-        assert_eq!(
-            engine_calls_for_one_run(dir.path(), &state),
-            1,
-            "run 2: unchanged nested tree must settle"
-        );
+            assert_eq!(engine_calls_for_one_run(dir.path(), &state), 2, "run 1");
+            assert_eq!(
+                engine_calls_for_one_run(dir.path(), &state),
+                1,
+                "run 2: unchanged nested tree must settle"
+            );
 
-        fs::write(
-            dir.path()
-                .join("build/parts/year=2024/month=02/data_0.parquet"),
-            b"FEB",
-        )
-        .unwrap();
-        assert_eq!(
-            engine_calls_for_one_run(dir.path(), &state),
-            2,
-            "run 3: bytes two levels down changed — a non-recursive walk sees an \
+            fs::write(
+                dir.path()
+                    .join("build/parts/year=2024/month=02/data_0.parquet"),
+                b"FEB",
+            )
+            .unwrap();
+            assert_eq!(
+                engine_calls_for_one_run(dir.path(), &state),
+                2,
+                "run 3: bytes two levels down changed — a non-recursive walk sees an \
              empty manifest here and skips forever"
-        );
+            );
 
-        fs::remove_file(
-            dir.path()
-                .join("build/parts/year=2024/month=01/data_0.parquet"),
-        )
-        .unwrap();
-        assert_eq!(
-            engine_calls_for_one_run(dir.path(), &state),
-            2,
-            "run 4: a nested partition deleted must force a re-run too"
-        );
-        assert_eq!(
-            engine_calls_for_one_run(dir.path(), &state),
-            1,
-            "run 5: settles again"
-        );
+            fs::remove_file(
+                dir.path()
+                    .join("build/parts/year=2024/month=01/data_0.parquet"),
+            )
+            .unwrap();
+            assert_eq!(
+                engine_calls_for_one_run(dir.path(), &state),
+                2,
+                "run 4: a nested partition deleted must force a re-run too"
+            );
+            assert_eq!(
+                engine_calls_for_one_run(dir.path(), &state),
+                1,
+                "run 5: settles again"
+            );
+        });
     }
 
     // Round 9, P3 — the ordering guarantee `StepAssets::record` rests on. Phase 1
@@ -8138,36 +8218,38 @@ steps:
     // disagree.
     #[test]
     fn test_a_hand_declaration_cannot_downgrade_sql_introspections_kind() {
-        let dir = tempfile::tempdir().unwrap();
-        let yaml = "name: test\nsteps:\n  - name: export\n    sql: models/export.sql\n    produces: [build/parts]\n";
-        setup_project(
-            dir.path(),
-            yaml,
-            &[(
-                "models/export.sql",
-                "COPY orders TO 'build/parts' (FORMAT parquet, PARTITION_BY (year));",
-            )],
-        );
-        fs::create_dir_all(dir.path().join("build/parts")).unwrap();
-        fs::write(dir.path().join("build/parts/year=2024.parquet"), b"one").unwrap();
-        let state = MockStateBackend::new();
+        reading_duckdbs_parse(|| {
+            let dir = tempfile::tempdir().unwrap();
+            let yaml = "name: test\nsteps:\n  - name: export\n    sql: models/export.sql\n    produces: [build/parts]\n";
+            setup_project(
+                dir.path(),
+                yaml,
+                &[(
+                    "models/export.sql",
+                    "COPY orders TO 'build/parts' (FORMAT parquet, PARTITION_BY (year));",
+                )],
+            );
+            fs::create_dir_all(dir.path().join("build/parts")).unwrap();
+            fs::write(dir.path().join("build/parts/year=2024.parquet"), b"one").unwrap();
+            let state = MockStateBackend::new();
 
-        assert_eq!(engine_calls_for_one_run(dir.path(), &state), 2, "run 1");
-        assert_eq!(
-            engine_calls_for_one_run(dir.path(), &state),
-            1,
-            "run 2: the SQL said Directory and the later hand-declaration must not \
+            assert_eq!(engine_calls_for_one_run(dir.path(), &state), 2, "run 1");
+            assert_eq!(
+                engine_calls_for_one_run(dir.path(), &state),
+                1,
+                "run 2: the SQL said Directory and the later hand-declaration must not \
              downgrade it to File — a File read of a directory never settles"
-        );
+            );
 
-        // Still hashing it AS a directory, not merely ignoring it: emptying it while
-        // keeping it present must be noticed.
-        fs::remove_file(dir.path().join("build/parts/year=2024.parquet")).unwrap();
-        assert_eq!(
-            engine_calls_for_one_run(dir.path(), &state),
-            2,
-            "run 3: emptied directory must force a re-run"
-        );
+            // Still hashing it AS a directory, not merely ignoring it: emptying it while
+            // keeping it present must be noticed.
+            fs::remove_file(dir.path().join("build/parts/year=2024.parquet")).unwrap();
+            assert_eq!(
+                engine_calls_for_one_run(dir.path(), &state),
+                2,
+                "run 3: emptied directory must force a re-run"
+            );
+        });
     }
 
     // Round 9, P4 — rounds 1 to 3's sentinel bug, unpinned for the Directory kind.
@@ -8182,37 +8264,39 @@ steps:
     // are what redden.
     #[test]
     fn test_absent_directory_produce_never_settles_into_skip() {
-        let dir = project_with_seeded_directory(
-            "COPY orders TO 'build/parts' (FORMAT parquet, PARTITION_BY (year));",
-            &[],
-        );
-        let state = MockStateBackend::new();
+        reading_duckdbs_parse(|| {
+            let dir = project_with_seeded_directory(
+                "COPY orders TO 'build/parts' (FORMAT parquet, PARTITION_BY (year));",
+                &[],
+            );
+            let state = MockStateBackend::new();
 
-        assert!(!dir.path().join("build/parts").exists());
+            assert!(!dir.path().join("build/parts").exists());
 
-        assert_eq!(engine_calls_for_one_run(dir.path(), &state), 2, "run 1");
-        assert_eq!(
-            engine_calls_for_one_run(dir.path(), &state),
-            2,
-            "run 2: a produced directory that is not there must never read as \
+            assert_eq!(engine_calls_for_one_run(dir.path(), &state), 2, "run 1");
+            assert_eq!(
+                engine_calls_for_one_run(dir.path(), &state),
+                2,
+                "run 2: a produced directory that is not there must never read as \
              unchanged, however stable the placeholder recorded for it"
-        );
-        assert_eq!(
-            engine_calls_for_one_run(dir.path(), &state),
-            2,
-            "run 3: same again"
-        );
+            );
+            assert_eq!(
+                engine_calls_for_one_run(dir.path(), &state),
+                2,
+                "run 3: same again"
+            );
 
-        // And it stops re-running the moment the directory really is there.
-        fs::create_dir_all(dir.path().join("build/parts")).unwrap();
-        fs::write(dir.path().join("build/parts/year=2024.parquet"), b"real").unwrap();
-        assert_eq!(engine_calls_for_one_run(dir.path(), &state), 2, "run 4");
-        assert_eq!(
-            engine_calls_for_one_run(dir.path(), &state),
-            1,
-            "run 5: settles once the directory exists — the staleness above was the \
+            // And it stops re-running the moment the directory really is there.
+            fs::create_dir_all(dir.path().join("build/parts")).unwrap();
+            fs::write(dir.path().join("build/parts/year=2024.parquet"), b"real").unwrap();
+            assert_eq!(engine_calls_for_one_run(dir.path(), &state), 2, "run 4");
+            assert_eq!(
+                engine_calls_for_one_run(dir.path(), &state),
+                1,
+                "run 5: settles once the directory exists — the staleness above was the \
              absence, not a stuck step"
-        );
+            );
+        });
     }
     // ---- The glob matcher, on its own ----------------------------------------
     //

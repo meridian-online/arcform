@@ -58,9 +58,8 @@ every morning:
 ## `trending.sql`'s lineage
 
 `trending.sql` opens with `SET VARIABLE trend_threshold = CAST(getenv(…) AS
-INTEGER);` and later pivots `install_counts` on `days`. ArcForm's SQL
-introspection (a forked `sqlparser-rs` — see
-`vendor/sqlparser-0.55.0/MERIDIAN_PATCH.md`) parses both forms, so a run
+INTEGER);` and later pivots `install_counts` on `days`. ArcForm reads a
+DuckDB step from DuckDB's own parse, which takes both forms, so a run
 prints no `could not parse` warning for this file, and `categories`,
 `installs`, `measures` and `all_packages` show up in the asset graph with
 their real `produces`/`depends_on` wiring — not as one opaque step.

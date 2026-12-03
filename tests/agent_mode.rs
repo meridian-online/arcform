@@ -125,8 +125,7 @@ fn the_reader_asks_the_program_arc_duckdb_bin_names() {
     .unwrap();
     std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
     let out = arc_run_as_agent(dir.path(), |c| {
-        c.env("ARC_DUCKDB_BIN", &wrapper)
-            .env("ARC_SQL_READER", "duckdb");
+        c.env("ARC_DUCKDB_BIN", &wrapper);
     });
     let (stdout, stderr) = (text(&out.stdout), text(&out.stderr));
     assert!(out.status.success(), "stdout:\n{stdout}\nstderr:\n{stderr}");

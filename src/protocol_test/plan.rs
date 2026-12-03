@@ -276,13 +276,11 @@ pub(crate) fn plan_test(
         let Some(path) = hook.as_ref().and_then(|h| h.sql.as_deref()) else {
             continue;
         };
-        // A file that cannot be read or parsed is the run's to report, not the plan's.
+        // A file that cannot be read is the run's to report, not the plan's.
         let Ok(sql) = std::fs::read_to_string(dir.join(path)) else {
             continue;
         };
-        let Ok(read) = crate::introspect::read_sql(&sql) else {
-            continue;
-        };
+        let read = crate::introspect::read_sql_for_engine(&sql, &manifest.engine);
         let assets = read.merged();
         let who = format!("hook '{slot}'");
         refuse_remote(
@@ -299,11 +297,9 @@ pub(crate) fn plan_test(
         }
     }
 
-    // A break is SQL DuckDB runs too, so it is read and refused the same way.
+    // A break is SQL the engine runs too, so it is read and refused the same way.
     for (key, statements) in &test.breaks {
-        let Ok(read) = crate::introspect::read_sql(statements) else {
-            continue;
-        };
+        let read = crate::introspect::read_sql_for_engine(statements, &manifest.engine);
         let assets = read.merged();
         let who = format!("the break of {key}");
         refuse_remote(
@@ -547,6 +543,55 @@ mod tests {
             .unwrap_err();
             assert!(err.starts_with(&format!("hook '{hook}' {said}")), "{err}");
         }
+    }
+
+    // A hook and a break of another engine's Protocol are read in that engine's dialect, and
+    // DuckDB is not asked.
+    #[test]
+    fn a_non_duckdb_protocols_hook_and_break_are_read_without_duckdb() {
+        use crate::introspect::test_reading;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("hook.sql"),
+            "CREATE TABLE h AS SELECT DISTINCT ON (k) k, data\n#>> '{a}' AS a FROM raw;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("make.sql"),
+            "CREATE TABLE t AS SELECT 1 AS k;\n",
+        )
+        .unwrap();
+        let manifest = Manifest::from_yaml_str(&format!(
+            "name: t\nengine: postgres\nhooks:\n  on_init:\n    name: setup\n    sql: hook.sql\nsteps:\n{MAKES_TABLE}"
+        ))
+        .unwrap();
+        let test = test_with(&[], &[("t", "DELETE FROM t WHERE k::text ~ '^1';")]);
+        let planned = test_reading::with(
+            |_| panic!("a step of another engine must not be read by DuckDB"),
+            || {
+                let graph = AssetGraph::build(&manifest, dir.path());
+                plan_test(&manifest, &graph, dir.path(), &test)
+            },
+        );
+        assert!(planned.is_ok(), "{:?}", planned.err());
+    }
+
+    // What a hook of another engine's Protocol reads is refused by the same rules.
+    #[test]
+    fn a_remote_read_in_a_non_duckdb_hook_is_still_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("hook.sql"),
+            "CREATE TABLE h AS SELECT DISTINCT ON (k) k FROM read_csv('https://example.com/a.csv');\n",
+        )
+        .unwrap();
+        let manifest = Manifest::from_yaml_str(
+            "name: t\nengine: postgres\nhooks:\n  on_init:\n    name: setup\n    sql: hook.sql\nsteps:\n  - name: s\n    command: \"true\"\n",
+        )
+        .unwrap();
+        let graph = AssetGraph::build(&manifest, dir.path());
+        let err = plan_test(&manifest, &graph, dir.path(), &test_with(&[], &[])).unwrap_err();
+        assert!(err.starts_with("hook 'on_init' "), "{err}");
     }
 
     #[test]
