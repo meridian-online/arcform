@@ -411,14 +411,14 @@ pub fn run_with_publish(
     publish: bool,
 ) -> Result<()> {
     let manifest = Manifest::load(dir)?;
-    // Before DuckDB is asked anything: a Protocol of another engine is not DuckDB's to run.
-    manifest.refuse_engine_arc_cannot_run(false)?;
 
     // Before anything else is checked, so a run refused below still names the file.
     let possible_copies = possible_copies(dir);
     for copy in &possible_copies {
         eprintln!("{} {}", "warning:".yellow(), copy.warning);
     }
+    // Before DuckDB is asked anything: a Protocol of another engine is not DuckDB's to run.
+    manifest.refuse_engine_arc_cannot_run(false)?;
 
     // What the checks before the run read and found, for the check of each SQL step's and
     // hook's file just before it runs; and the pinned extensions each check installed and

@@ -303,6 +303,24 @@ fn a_protocol_of_another_engine_is_refused_before_any_test_runs() {
     assert!(copies_in(p.root.path()).is_empty(), "a copy was made");
 }
 
+// A test's inline check is SQL arc runs on DuckDB, so a Protocol of another engine with no
+// SQL of its own is refused the same way when a test has one.
+#[test]
+fn a_protocol_of_another_engine_with_only_an_inline_check_is_refused_before_any_test() {
+    let p = Protocol::new(&test_yaml("a check fails", "  checks:\n    - SELECT 1\n"));
+    p.write(
+        "arcform.yaml",
+        "name: codes\nengine: postgres\nsteps:\n  - name: s\n    command: \"true\"\n",
+    );
+    let (code, stdout, stderr) = p.arc_test();
+    assert_eq!(code, Some(1), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(
+        stderr.contains("engine 'postgres': arc runs SQL on DuckDB only"),
+        "{stderr}"
+    );
+    assert!(!stdout.contains("a check fails"), "{stdout}");
+}
+
 #[test]
 fn a_run_refused_before_any_step_still_reports() {
     let p = Protocol::with(
