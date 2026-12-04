@@ -776,6 +776,16 @@ mod tests {
         }
 
         #[test]
+        fn the_default_policy_posts_to_a_private_receiver() {
+            // Only the hosted runner asks for public addresses; on a laptop a
+            // receiver on loopback or the local network is reached.
+            let (url, handle) = receiver(vec![200]);
+            let d = deliver(&url, None, "id", b"{}", &Policy::default());
+            assert_eq!(handle.join().unwrap(), 1);
+            assert!(d.delivered, "{d:?}");
+        }
+
+        #[test]
         fn public_only_refuses_a_private_receiver_without_sending_or_naming_it() {
             let (url, handle) = receiver(vec![200]);
             let d = deliver(
