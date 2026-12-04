@@ -99,6 +99,26 @@ pub struct RunInfo {
     /// with every count zero.
     #[serde(default)]
     pub checks: ChecksSummary,
+    /// Whether the `notify:` webhook was delivered, when the run sent one. Written to the
+    /// record on disk after the webhook, so the published copy, uploaded before it, never
+    /// carries it. Added under `b5/1`; absent when no webhook was due.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notify: Option<NotifyDelivery>,
+}
+
+/// How the end-of-run webhook went. Never names the URL.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NotifyDelivery {
+    /// True when the receiver answered 2xx.
+    pub delivered: bool,
+    /// The requests sent: 0 when none could be (no URL set, a secret arc cannot use).
+    pub attempts: u32,
+    /// The last answer's HTTP status; absent when no answer came.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<u16>,
+    /// Why it was not delivered; absent when it was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 /// How many of a run's checks passed, warned and failed. A check that failed to run counts
@@ -676,6 +696,7 @@ pub fn build_contract(inp: ContractInputs) -> Contract {
             checks: ChecksSummary::count(
                 inp.step_outcomes.values().filter_map(|o| o.check.as_ref()),
             ),
+            notify: None,
         },
         assets,
         steps,

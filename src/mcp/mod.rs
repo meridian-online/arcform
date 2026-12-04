@@ -77,7 +77,8 @@ const INSTRUCTIONS: &str = "Use arc when you analyse data over DuckDB and the wo
     Protocol, then sql_record, operation_record and operator_record add a step each, an \
     operator's `with:` checked against its schema; protocol_edit changes one thing in the spec, \
     and protocol_write_file writes a table schema, a chart, a dashboard or the README. Run: protocol_run \
-    runs the Protocol and returns its Protocol+Run contract. Check: table_validate tests a \
+    runs the Protocol and returns its Protocol+Run contract, and run_checks reads a run's \
+    checks, their risks and sample rows, and its measures, so a failed check can be traced. Check: table_validate tests a \
     table against a schema file with FineType's DuckDB extension, and chart_check reports a \
     chart or dashboard that names a table, column or chart the Protocol does not make; \
     chart_move_panels moves an older Protocol's panels/ files to dashboards/, which \
@@ -589,13 +590,14 @@ mod tests {
             "sql_query",
             "chart_check",
             "chart_move_panels",
+            "run_checks",
         ] {
             assert!(
                 names.contains(&expected),
                 "missing tool `{expected}` in {names:?}"
             );
         }
-        assert_eq!(names.len(), 28, "unexpected tool set: {names:?}");
+        assert_eq!(names.len(), 29, "unexpected tool set: {names:?}");
         // Every tool advertises an object input schema.
         for tool in listed["tools"].as_array().unwrap() {
             assert!(tool["description"].is_string());
@@ -680,6 +682,7 @@ mod tests {
             "operation_read",
             "protocol_read",
             "sql_record",
+            "run_checks",
         ] {
             assert!(instructions.contains(tool), "instructions omit `{tool}`");
         }

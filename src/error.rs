@@ -393,6 +393,14 @@ pub enum Error {
     #[error("{failed} of {total} tests failed")]
     TestsFailed { failed: usize, total: usize },
 
+    /// `arc run --fail-on-warn` finished a run whose checks warned. The run itself
+    /// succeeded, and its record says so; the warnings were listed as it ended.
+    #[error(
+        "{warned} {} warned, and --fail-on-warn makes a warning fail the run",
+        if *warned == 1 { "check" } else { "checks" }
+    )]
+    ChecksWarned { warned: u32 },
+
     #[error("{0}")]
     Io(#[from] std::io::Error),
 }
@@ -423,6 +431,7 @@ impl Error {
         match self {
             Error::StepFailed { .. }
             | Error::CheckFailed { .. }
+            | Error::ChecksWarned { .. }
             | Error::OutputMissing { .. }
             | Error::StepExecution { .. }
             | Error::Precondition { .. }
@@ -732,6 +741,16 @@ mod exit_code_tests {
         ] {
             assert_eq!(e.exit_code(), 2, "expected 'found a problem' (2) for {e:?}");
         }
+    }
+
+    #[test]
+    fn warnings_under_fail_on_warn_exit_2_as_a_failed_check_does() {
+        let e = Error::ChecksWarned { warned: 1 };
+        assert_eq!(e.exit_code(), 2);
+        assert_eq!(
+            e.to_string(),
+            "1 check warned, and --fail-on-warn makes a warning fail the run"
+        );
     }
 
     #[test]

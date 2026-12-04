@@ -91,6 +91,9 @@ url = { version = "2", optional = true }
 # `src/lake/store.rs`. Sans-IO: requests are sent with ureq. Gated with it.
 rusty-s3 = { version = "0.11", default-features = false, features = ["rustcrypto"], optional = true }
 tar = "0.4"
+# The `notify:` webhook's Standard Webhooks signature, `v1,<base64>`, and its secret,
+# `whsec_<base64>`. Already in the graph through ureq and rusty-s3.
+base64 = "0.22"
 flate2 = "1"
 dirs = "5"
 # html_link_discover href-plucking + archive_extract member selection.
@@ -162,6 +165,11 @@ mcp = ["cli"]
 bundled-duckdb = ["duckdb/bundled", "duckdb/parquet", "duckdb/json"]
 
 [dev-dependencies]
+# The webhook test verifies arc's signature with the Standard Webhooks library a receiver
+# would use, rather than with arc's own signing code.
+standardwebhooks = "1"
+# The header map that library verifies against.
+http = "1"
 tempfile = "3"
 filetime = "0.2"
 # Already a dependency; named here so `tests/uv_operator.rs` can compute the digest a

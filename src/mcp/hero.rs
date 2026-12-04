@@ -29,6 +29,8 @@
 //!   record` takes, so the same request writes the same bytes from either.
 //! - `protocol_edit` makes one edit to a Protocol's spec, through the same write
 //!   path `arc edit-protocol` takes, and returns the edited step list.
+//! - `run_checks` reads a run's checks, samples and measures from its record, the JSON
+//!   `arc runs show --json` prints, both from `notify::checks_json`.
 //! - `history_list` and `history_restore` list the recorded states of a Protocol's
 //!   spec, or of one file beside it, and roll it back to one, as `arc history list
 //!   --json` and `arc history restore` do.
@@ -730,6 +732,25 @@ fn history_list(args: &Value) -> ToolResult {
         .map_err(|e| e.to_string())
 }
 
+/// A run's checks and measures, as `arc runs show --json` prints them: the newest run's,
+/// or the one `run` names.
+fn run_checks(args: &Value) -> ToolResult {
+    let dir = dir_arg(args)?;
+    let run = args.get("run").and_then(Value::as_str);
+    let contract = crate::contract::load_contract(&dir, run).map_err(|e| e.to_string())?;
+    Ok(ToolOutput::json(crate::notify::checks_json(&contract)))
+}
+
+fn run_checks_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "run": { "type": "string", "description": "The run's id, as protocol_run's contract gives it in run.run_id. Defaults to the newest run." },
+            "dir": { "type": "string", "description": "Protocol directory (where arcform.yaml lives). Defaults to the current directory." }
+        }
+    })
+}
+
 fn history_list_schema() -> Value {
     json!({
         "type": "object",
@@ -1302,6 +1323,13 @@ pub(super) fn tools() -> Vec<ToolDef> {
             input_schema: protocol_edit_schema,
             handler: protocol_edit,
             annotations: Annotations::EDITS,
+        },
+        ToolDef {
+            name: "run_checks",
+            description: "Read how a run's checks fared, from its run record: `outcome`, `status` (passed, warned or failed), `checks_summary`, every check with its `risk`, `severity`, `success`, `rows_returned`, `sample` rows and `sample_columns` (and `error` when its query did not run), every measure under the step that took it, and `notify`, how the webhook went. The newest run's unless `run` names one. Read a failed or warned check's risk and sample to see what is wrong in the data or the Protocol. Changes nothing.",
+            input_schema: run_checks_schema,
+            handler: run_checks,
+            annotations: Annotations::READ_ONLY,
         },
         ToolDef {
             name: "history_list",

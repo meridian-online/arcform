@@ -25,6 +25,8 @@ pub(crate) struct RunRecordUpload {
     /// The record's key, `<runs><run_id>.json`: `runs` is the configured prefix
     /// (default `runs/`), and a manifest entry's `run.record` is `public_base` plus this.
     pub key: String,
+    /// Where the record can be read once uploaded: `public_base` plus `key`.
+    pub url: String,
     /// The snapshot the publish committed or found, named if the upload fails.
     pub snapshot_id: i64,
 }
@@ -41,11 +43,17 @@ thread_local! {
 }
 
 /// Queue the finished run record for upload to `key` in `store`.
-pub(crate) fn queue_run_record_upload(store: Arc<dyn ObjectStore>, key: String, snapshot_id: i64) {
+pub(crate) fn queue_run_record_upload(
+    store: Arc<dyn ObjectStore>,
+    key: String,
+    url: String,
+    snapshot_id: i64,
+) {
     RUN_RECORD_UPLOADS.with_borrow_mut(|queue| {
         queue.push(RunRecordUpload {
             store,
             key,
+            url,
             snapshot_id,
         })
     });
