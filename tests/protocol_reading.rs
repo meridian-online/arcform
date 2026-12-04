@@ -411,7 +411,7 @@ fn valid_operator_and_fallback_duckdb_option_work() {
         op,
         &OperatorRef {
             name: "parquet_export".to_string(),
-            version: "1.0.0".to_string(),
+            version: "1.1.0".to_string(),
             known: true,
         }
     );
