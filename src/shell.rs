@@ -87,8 +87,9 @@ pub(crate) fn command(line: &str) -> Command {
 /// substitution, a subshell, a compound pipeline stage) on threads that dropping the shell
 /// does not reach. So every program brush starts is recorded as it starts, and on SIGTERM
 /// each one still running is killed, and this process exits 143 at once, as a shell killed
-/// by SIGTERM does. Ctrl-C (SIGINT) ends it the same way, exiting 130, so no later program
-/// of the line starts.
+/// by SIGTERM does. Ctrl-C (SIGINT) ends it too, exiting 130, so no later program of the
+/// line starts; the programs, which the terminal sent Ctrl-C as well, have two seconds to
+/// finish their own cleanup before any still running is killed.
 #[cfg(feature = "cli")]
 pub(crate) fn run(line: &str) -> i32 {
     use brush_builtins::{BuiltinSet, ShellBuilderExt};
@@ -130,12 +131,23 @@ pub(crate) fn run(line: &str) -> i32 {
                 }
             };
             // brush listens for Ctrl-C while it waits for a program, which stops SIGINT
-            // ending this process, so the line would go on to its next program.
-            let mut interrupt = match signal(SignalKind::interrupt()) {
-                Ok(interrupt) => interrupt,
-                Err(e) => {
-                    eprintln!("arc shell: could not start: {e}");
-                    return 1;
+            // ending this process, so the line would go on to its next program. A process
+            // started with SIGINT ignored (in the background of a shell) keeps ignoring it.
+            let mut interrupt = if started::ignores_interrupt() {
+                None
+            } else {
+                match signal(SignalKind::interrupt()) {
+                    Ok(interrupt) => Some(interrupt),
+                    Err(e) => {
+                        eprintln!("arc shell: could not start: {e}");
+                        return 1;
+                    }
+                }
+            };
+            let interrupted = async {
+                match interrupt.as_mut() {
+                    Some(interrupt) => interrupt.recv().await,
+                    None => std::future::pending().await,
                 }
             };
             // Exit at once on either signal: dropping the runtime would wait for the
@@ -143,11 +155,13 @@ pub(crate) fn run(line: &str) -> i32 {
             tokio::select! {
                 result = run_and_wait(&mut shell, line) => exit_status(result),
                 _ = terminate.recv() => {
-                    started::kill_running();
+                    started::kill_running(std::time::Duration::ZERO);
                     std::process::exit(128 + libc::SIGTERM)
                 }
-                _ = interrupt.recv() => {
-                    started::kill_running();
+                _ = interrupted => {
+                    // The terminal sent Ctrl-C to the line's programs too: give them time
+                    // to finish their own cleanup, as `sh` waits for its program to.
+                    started::kill_running(INTERRUPT_GRACE);
                     std::process::exit(128 + libc::SIGINT)
                 }
             }
@@ -158,6 +172,10 @@ pub(crate) fn run(line: &str) -> i32 {
     drop(runtime);
     code
 }
+
+/// How long the programs a line runs have, after Ctrl-C, to finish their own cleanup.
+#[cfg(all(feature = "cli", unix))]
+const INTERRUPT_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// The shell's extensions: brush's own, but for a launcher that records each program it
 /// starts, where a timeout can stop them.
@@ -219,23 +237,41 @@ mod started {
             .len()
     }
 
-    /// Kill each recorded program that is still a running child of this process. One that
-    /// has exited is reaped instead, and an ID that is no longer this process's child (it
-    /// was reaped, and may since name another process) is left alone. The record stays
-    /// locked afterwards, so no program starts between this and the process's exit.
-    pub(super) fn kill_running() {
+    /// Whether this process was started with SIGINT ignored.
+    pub(super) fn ignores_interrupt() -> bool {
+        // SAFETY: a null new action only reads the current one into `old`, a live local.
+        unsafe {
+            let mut old: libc::sigaction = std::mem::zeroed();
+            libc::sigaction(libc::SIGINT, std::ptr::null(), &mut old) == 0
+                && old.sa_sigaction == libc::SIG_IGN
+        }
+    }
+
+    /// Kill each recorded program that is still a running child of this process, once
+    /// `grace` has passed or as soon as none is left running. One that has exited is reaped
+    /// instead, and an ID that is no longer this process's child (it was reaped, and may
+    /// since name another process) is left alone. The record stays locked afterwards, so
+    /// no program starts between this and the process's exit.
+    pub(super) fn kill_running(grace: std::time::Duration) {
         let started = STARTED
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for &pid in started.iter() {
-            let mut status = 0;
-            // SAFETY: `waitpid` writes only to `status`, a live local; `kill` takes no
-            // pointers.
-            unsafe {
-                if libc::waitpid(pid, &mut status, libc::WNOHANG) == 0 {
-                    libc::kill(pid, libc::SIGKILL);
-                }
+        let deadline = std::time::Instant::now() + grace;
+        let mut running: Vec<libc::pid_t> = started.clone();
+        loop {
+            running.retain(|&pid| {
+                let mut status = 0;
+                // SAFETY: `waitpid` writes only to `status`, a live local.
+                unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) == 0 }
+            });
+            if running.is_empty() || std::time::Instant::now() >= deadline {
+                break;
             }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        for &pid in &running {
+            // SAFETY: `kill` takes no pointers.
+            unsafe { libc::kill(pid, libc::SIGKILL) };
         }
         std::mem::forget(started);
     }
@@ -413,16 +449,20 @@ mod tests {
         assert!(dir.path().join("a").exists() && dir.path().join("b").exists());
     }
 
-    // Ctrl-C ends the line as it ends `sh -c`: no later program of the line starts.
+    // Ctrl-C ends the line as it ends `sh -c`: the program running has time for its own
+    // cleanup, and no later program of the line starts.
     #[cfg(unix)]
     #[test]
-    fn an_interrupt_ends_the_line_before_its_next_program() {
+    fn an_interrupt_lets_the_program_clean_up_and_ends_the_line() {
+        use std::os::unix::process::CommandExt;
         let dir = tempfile::tempdir().unwrap();
-        let mut child = command("touch started; sleep 3; touch after")
-            .current_dir(dir.path())
-            .spawn()
-            .unwrap();
-        // The line runs once the handler is in place, so its first program says when.
+        let mut child = command(
+            "sh -c 'trap \"sleep 0.5; touch cleaned; exit 130\" INT; touch started; sleep 3 & wait'; touch after",
+        )
+        .current_dir(dir.path())
+        .process_group(0)
+        .spawn()
+        .unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while !dir.path().join("started").exists() {
             assert!(
@@ -432,13 +472,17 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         std::thread::sleep(std::time::Duration::from_millis(200));
-        // SAFETY: `kill` takes no pointers.
-        unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGINT) };
+        // As a terminal sends Ctrl-C: to the whole process group.
         let interrupted = std::time::Instant::now();
+        // SAFETY: `kill` takes no pointers.
+        unsafe { libc::kill(-(child.id() as libc::pid_t), libc::SIGINT) };
         let status = child.wait().unwrap();
         assert_eq!(status.code(), Some(128 + libc::SIGINT));
-        // Well before the line's `sleep 3` would have ended, and `touch after` never ran.
         assert!(interrupted.elapsed() < std::time::Duration::from_secs(2));
+        assert!(
+            dir.path().join("cleaned").exists(),
+            "the program's cleanup was cut off"
+        );
         assert!(!dir.path().join("after").exists());
     }
 
