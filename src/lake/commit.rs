@@ -502,8 +502,13 @@ fn compare_descriptors<'t, 'a>(
                         let moved = c.pointer.ends_with("/x-finetype-label")
                             && moves.iter().any(|m| field == Some(&m.field));
                         let dropped = drops.iter().any(|d| {
+                            // The constraint itself, the whole constraints object when
+                            // the field lost it, or the field's marks: each says the same
+                            // drop the line above names.
                             field == Some(&d.field)
-                                && c.pointer.ends_with(&format!("/constraints/{}", d.key))
+                                && (c.pointer.ends_with(&format!("/constraints/{}", d.key))
+                                    || c.pointer.ends_with("/constraints")
+                                    || c.pointer.ends_with("/x-curated-constraints"))
                         });
                         !(moved || dropped)
                     })
@@ -1712,6 +1717,8 @@ mod tests {
             err.contains("constraints.maxLength was 1, is now absent"),
             "{err}"
         );
+        // Named once: the whole constraints object and the marks are not listed again.
+        assert!(!err.contains("other descriptor changes"), "{err}");
 
         // Report mode lists the change and publishes, as before.
         let out = lake

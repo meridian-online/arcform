@@ -5134,8 +5134,10 @@ fn check_field_entries(
 }
 
 /// After the merge, every key of every curated field entry holds the value the entry
-/// gave it. The merge above writes each one, so this refuses only a merge that dropped
-/// one: a column listed twice, or a later change to the merge. It is the check that
+/// gave it. The merge above writes each one, so this refuses only a merge whose output
+/// lacks a value an entry set, such as one broken by a later change to the merge. (A
+/// column listed twice gets the entry on both; `descriptor_check` refuses the repeat.)
+/// It is the check that
 /// the sidecar's entries were all applied, stated on the output rather than trusted
 /// from the code that produced it.
 fn check_fields_applied(
@@ -8162,8 +8164,7 @@ mod tests {
 
     #[test]
     fn merge_datapackage_refuses_a_merge_that_dropped_an_entry() {
-        // A column listed twice gets the entry on both, so it applies; the check is on
-        // the output, so a field it cannot find a value on is named.
+        // The check is on the output, so a field lacking a value its entry set is named.
         let fields = vec![serde_json::json!({"name": "id", "type": "string"})];
         let overrides = serde_json::json!({"id": {"description": "the id"}});
         let err = check_fields_applied(&fields, overrides.as_object().unwrap())
