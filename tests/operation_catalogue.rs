@@ -636,7 +636,19 @@ fn describe_names_what_each_operators_step_reads_and_writes_by_role() {
     let export = arc_json(&["operation", "describe", "parquet_export"]);
     assert_eq!(
         roles(&export, "reads"),
-        [entry("input", "table", None)],
+        [
+            entry("input", "table", None),
+            entry("descriptor", "file", None),
+            entry("carry_created_from", "file", None)
+        ],
+        "{export}"
+    );
+    assert_eq!(
+        roles(&export, "writes"),
+        [
+            entry("dest", "file", None),
+            entry("descriptor_out", "file", None)
+        ],
         "{export}"
     );
 

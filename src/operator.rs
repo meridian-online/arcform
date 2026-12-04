@@ -291,7 +291,11 @@ pub(crate) fn with_schema(op_name: &str) -> Option<serde_json::Value> {
                     "type": "object",
                     "additionalProperties": { "type": "string" },
                     "description": "Key-value metadata stamped into the Parquet footer. Keys and values are strings, written as UTF-8 bytes; read them back with decode(key)/decode(value) over parquet_kv_metadata(), since Parquet stores them untyped and DuckDB returns BLOB. Entries are emitted in sorted key order. Declaring any metadata changes the file's bytes and so its hash; declaring none leaves the output unchanged."
-                }
+                },
+                "descriptor": { "type": "string", "description": "A Data Package descriptor (datapackage.json) to write into the footer under the key `datapackage.json`, so the file describes itself. The footer copy leaves out the package's `created` and each resource's `bytes` and `hash`, which a file cannot state about itself without changing them, so unchanged input gives the same bytes on every run." },
+                "descriptor_out": { "type": "string", "description": "Where to write the finished descriptor: `descriptor` with the chosen resource's `bytes` and `hash` measured off the written file, and `created` carried over when the file is unchanged. Needs `descriptor`, and must name a different file from it." },
+                "resource": { "type": "string", "description": "The resource `descriptor_out` measures, by name. Needed only when the descriptor declares more than one." },
+                "carry_created_from": { "type": "string", "description": "A descriptor of the copy published before, read for its `created`: when its resource's `hash` equals the written file's, the finished descriptor keeps that `created`. Omitted, the step reads `descriptor_out` as the last run left it. Absent on disk, the descriptor's own `created` stands." }
             }),
             &["input", "dest"],
         ),
@@ -775,16 +779,35 @@ const DESCRIBED: &[Described] = &[
     dest: build/brewery_trend.parquet
     order_by: year, state
 "#,
-        reads: &[role(
-            "input",
-            "table",
-            "The table or view in the pipeline's database to export.",
-        )],
-        writes: &[role(
-            "dest",
-            "file",
-            "The Parquet file written, relative to the protocol directory.",
-        )],
+        reads: &[
+            role(
+                "input",
+                "table",
+                "The table or view in the pipeline's database to export.",
+            ),
+            role(
+                "descriptor",
+                "file",
+                "The Data Package descriptor written into the file's footer.",
+            ),
+            role(
+                "carry_created_from",
+                "file",
+                "A descriptor of the copy published before, whose `created` is kept when the file is unchanged.",
+            ),
+        ],
+        writes: &[
+            role(
+                "dest",
+                "file",
+                "The Parquet file written, relative to the protocol directory.",
+            ),
+            role(
+                "descriptor_out",
+                "file",
+                "The finished descriptor, with the file's measured `bytes` and `hash`.",
+            ),
+        ],
     },
     Described {
         name: "http_fetch",
@@ -3812,7 +3835,30 @@ struct ParquetExportConfig {
     /// the output bytes between runs. See [`parquet_export_sql`].
     #[serde(default)]
     metadata: BTreeMap<String, String>,
+    /// A Data Package descriptor to write into the footer under
+    /// [`DESCRIPTOR_KEY`], in its [`embedded_descriptor`] form, so the file
+    /// describes itself from its own address.
+    #[serde(default)]
+    descriptor: Option<String>,
+    /// Where the finished descriptor goes: `descriptor` with the chosen
+    /// resource's `bytes` and `hash` measured off the written file, and `created`
+    /// carried over when the file is the one published before.
+    #[serde(default)]
+    descriptor_out: Option<String>,
+    /// The resource `descriptor_out` measures, by name; needed only when the
+    /// descriptor declares more than one.
+    #[serde(default)]
+    resource: Option<String>,
+    /// A descriptor of the copy published before, read for its `created`.
+    /// Omitted: `descriptor_out` as the last run left it.
+    #[serde(default)]
+    carry_created_from: Option<String>,
 }
+
+/// The footer key a self-describing Parquet carries its descriptor under: the
+/// filename the Data Package standard gives it, so a reader looking for it
+/// needs nothing else to know.
+const DESCRIPTOR_KEY: &str = "datapackage.json";
 
 fn default_zstd() -> String {
     "zstd".to_string()
@@ -3820,10 +3866,260 @@ fn default_zstd() -> String {
 
 impl ParquetExportConfig {
     fn parse(with: &Value) -> Result<Self> {
-        serde_yaml::from_value(with.clone()).map_err(|e| {
+        let cfg: Self = serde_yaml::from_value(with.clone()).map_err(|e| {
             Error::ManifestValidation(format!("parquet_export: invalid `with:` config: {}", e))
-        })
+        })?;
+        cfg.check_descriptor_keys()?;
+        Ok(cfg)
     }
+
+    /// The descriptor keys hang together: each of the others needs the one it
+    /// serves, no key names a file another key writes, and `metadata` leaves the
+    /// descriptor's footer key to `descriptor`.
+    fn check_descriptor_keys(&self) -> Result<()> {
+        let invalid =
+            |msg: String| Err(Error::ManifestValidation(format!("parquet_export: {msg}")));
+        if self.descriptor.is_none() {
+            for (key, set) in [
+                ("descriptor_out", self.descriptor_out.is_some()),
+                ("resource", self.resource.is_some()),
+                ("carry_created_from", self.carry_created_from.is_some()),
+            ] {
+                if set {
+                    return invalid(format!(
+                        "`{key}` needs `descriptor`, the descriptor it finishes"
+                    ));
+                }
+            }
+        }
+        if self.descriptor_out.is_none() {
+            for (key, set) in [
+                ("resource", self.resource.is_some()),
+                ("carry_created_from", self.carry_created_from.is_some()),
+            ] {
+                if set {
+                    return invalid(format!(
+                        "`{key}` needs `descriptor_out`, the finished descriptor it goes into"
+                    ));
+                }
+            }
+        }
+        if let Some(out) = &self.descriptor_out {
+            if Some(out) == self.descriptor.as_ref() {
+                return invalid(format!(
+                    "`descriptor_out` names `descriptor`'s own file ({out}); a step that \
+                     writes what it reads rewrites its own input, so name another file"
+                ));
+            }
+            if out == &self.dest {
+                return invalid(format!("`descriptor_out` and `dest` both name {out}"));
+            }
+        }
+        if self.descriptor.is_some() && self.metadata.contains_key(DESCRIPTOR_KEY) {
+            return invalid(format!(
+                "`metadata` declares `{DESCRIPTOR_KEY}`, the key `descriptor` writes; \
+                 drop one of them"
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// A JSON value that keeps each object's keys in the order they were read.
+///
+/// arc's `serde_json` sorts object keys, so a descriptor round-tripped through
+/// `serde_json::Value` would come back reordered: `name` and `title` after
+/// `resources`, and the finished descriptor no longer diffing line by line against
+/// the one describe wrote. This keeps the author's order, and so the footer's
+/// bytes, without changing how the rest of arc writes JSON.
+#[derive(Deserialize, serde::Serialize, Clone, Debug, PartialEq)]
+#[serde(untagged)]
+enum OrderedJson {
+    Object(Descriptor),
+    Array(Vec<OrderedJson>),
+    Scalar(serde_json::Value),
+}
+
+/// A descriptor document: a JSON object, its keys in their written order.
+type Descriptor = indexmap::IndexMap<String, OrderedJson>;
+
+impl OrderedJson {
+    fn as_str(&self) -> Option<&str> {
+        match self {
+            OrderedJson::Scalar(value) => value.as_str(),
+            _ => None,
+        }
+    }
+}
+
+/// The objects of a descriptor's `resources` list; empty when it has none.
+fn resources(descriptor: &Descriptor) -> Vec<&Descriptor> {
+    match descriptor.get("resources") {
+        Some(OrderedJson::Array(list)) => list
+            .iter()
+            .filter_map(|r| match r {
+                OrderedJson::Object(o) => Some(o),
+                _ => None,
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn resource_mut(descriptor: &mut Descriptor, index: usize) -> Option<&mut Descriptor> {
+    match descriptor.get_mut("resources") {
+        Some(OrderedJson::Array(list)) => match list.get_mut(index) {
+            Some(OrderedJson::Object(o)) => Some(o),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn resource_name(resource: &Descriptor) -> Option<&str> {
+    resource.get("name").and_then(OrderedJson::as_str)
+}
+
+/// The descriptor as it travels inside the file it describes: the package less
+/// its `created`, and each resource less its `bytes` and `hash`.
+///
+/// A file cannot state its own size or digest, because stating them changes
+/// them, and `created` is the wall-clock time the descriptor was written, which
+/// would make a rerun over unchanged data a different file. All three stay in the
+/// finished descriptor beside the file. The lake's stored descriptor drops the
+/// same three ([`crate::lake::meta`]).
+fn embedded_descriptor(descriptor: &Descriptor) -> Descriptor {
+    let mut copy = descriptor.clone();
+    copy.shift_remove("created");
+    if let Some(OrderedJson::Array(list)) = copy.get_mut("resources") {
+        for resource in list.iter_mut() {
+            if let OrderedJson::Object(o) = resource {
+                o.shift_remove("bytes");
+                o.shift_remove("hash");
+            }
+        }
+    }
+    copy
+}
+
+/// A descriptor as text: two-space indent, non-ASCII written as itself, and a
+/// trailing newline, the layout `datapackage_describe` writes, so a copy read back
+/// out of a footer diffs against the file beside it line by line.
+fn descriptor_text(descriptor: &Descriptor) -> String {
+    let mut text =
+        serde_json::to_string_pretty(descriptor).expect("a JSON value always serialises");
+    text.push('\n');
+    text
+}
+
+/// A descriptor file: a JSON object declaring at least one resource, each an object.
+fn read_descriptor(path: &Path, key: &str) -> Result<Descriptor> {
+    let failed = |msg: String| Error::StepFailed {
+        step: String::new(),
+        code: 1,
+        stderr: format!("parquet_export: `{key}` {}: {msg}", path.display()),
+    };
+    let text = std::fs::read_to_string(path).map_err(|e| failed(e.to_string()))?;
+    let document: OrderedJson =
+        serde_json::from_str(&text).map_err(|e| failed(format!("not JSON: {e}")))?;
+    let OrderedJson::Object(document) = document else {
+        return Err(failed("is not a JSON object".into()));
+    };
+    match document.get("resources") {
+        Some(OrderedJson::Array(list))
+            if !list.is_empty() && list.iter().all(|r| matches!(r, OrderedJson::Object(_))) =>
+        {
+            Ok(document)
+        }
+        _ => Err(failed(
+            "must declare `resources`, a non-empty list of objects".into(),
+        )),
+    }
+}
+
+/// Which resource of `descriptor` is the written file: the one named `name`, or
+/// the only one when no name is given.
+fn chosen_resource(
+    descriptor: &Descriptor,
+    name: Option<&str>,
+) -> std::result::Result<usize, String> {
+    let resources = resources(descriptor);
+    match name {
+        Some(name) => resources
+            .iter()
+            .position(|r| resource_name(r) == Some(name))
+            .ok_or_else(|| format!("declares no resource named `{name}`")),
+        None if resources.len() == 1 => Ok(0),
+        None => {
+            let names: Vec<&str> = resources
+                .iter()
+                .map(|r| resource_name(r).unwrap_or("?"))
+                .collect();
+            Err(format!(
+                "declares {} resources ({}); name the one `dest` is with `resource`",
+                resources.len(),
+                names.join(", ")
+            ))
+        }
+    }
+}
+
+/// The `created` a descriptor of an earlier copy vouches for: its own, when its
+/// resource (by `name`, or its only one) declares `hash`. `None` when it declares
+/// neither, or when the hashes differ, in which case the fresh `created` is the
+/// truthful one.
+fn carried_created(previous: &Descriptor, name: Option<&str>, hash: &str) -> Option<String> {
+    let resources = resources(previous);
+    let resource = match name {
+        Some(name) => *resources.iter().find(|r| resource_name(r) == Some(name))?,
+        None if resources.len() == 1 => resources[0],
+        None => return None,
+    };
+    if resource.get("hash").and_then(OrderedJson::as_str) != Some(hash) {
+        return None;
+    }
+    previous
+        .get("created")
+        .and_then(OrderedJson::as_str)
+        .filter(|created| !created.is_empty())
+        .map(str::to_string)
+}
+
+/// `(size, "sha256:<hex>")` of a whole file, the form a Data Package resource
+/// declares its `bytes` and `hash` in.
+fn measure_file(path: &Path) -> std::io::Result<(u64, String)> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)?;
+    let mut digest = Sha256::new();
+    let mut buffer = vec![0u8; 1 << 20];
+    let mut size = 0u64;
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        digest.update(&buffer[..read]);
+        size += read as u64;
+    }
+    Ok((size, format!("sha256:{:x}", digest.finalize())))
+}
+
+/// Write `text` to `path` through a temporary file beside it, so a reader never
+/// sees half a descriptor.
+fn write_atomically(path: &Path, text: &str) -> std::io::Result<()> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let staged = parent.join(format!(".{name}.{}.tmp", std::process::id()));
+    let written = std::fs::write(&staged, text).and_then(|()| std::fs::rename(&staged, path));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&staged);
+    }
+    written
 }
 
 /// A DuckDB single-quoted string literal: wrap in `'` and double any interior `'`.
@@ -3835,7 +4131,9 @@ pub(crate) fn sql_string_literal(s: &str) -> String {
     format!("'{}'", s.replace('\'', "''"))
 }
 
-/// Build the `COPY … TO … (…)` statement a `parquet_export` step executes.
+/// Build the `COPY … TO … (…)` statement a `parquet_export` step executes, with
+/// `metadata` as the footer's key-value map: the step's `metadata`, plus its
+/// descriptor under [`DESCRIPTOR_KEY`] when it embeds one.
 ///
 /// Split out of [`Operator::run`] so the statement — and above all its option list,
 /// which is where the output bytes are decided — is testable without a DuckDB
@@ -3849,7 +4147,11 @@ pub(crate) fn sql_string_literal(s: &str) -> String {
 /// does, because the entries are emitted in sorted key order. An empty map takes the
 /// no-metadata path for the same reason it must: DuckDB rejects `KV_METADATA {}` as a
 /// syntax error.
-fn parquet_export_sql(cfg: &ParquetExportConfig, dest: &Path) -> String {
+fn parquet_export_sql(
+    cfg: &ParquetExportConfig,
+    metadata: &BTreeMap<String, String>,
+    dest: &Path,
+) -> String {
     let order = cfg
         .order_by
         .as_deref()
@@ -3859,9 +4161,8 @@ fn parquet_export_sql(cfg: &ParquetExportConfig, dest: &Path) -> String {
     if let Some(rg) = cfg.row_group_size {
         opts.push_str(&format!(", ROW_GROUP_SIZE {}", rg));
     }
-    if !cfg.metadata.is_empty() {
-        let entries: Vec<String> = cfg
-            .metadata
+    if !metadata.is_empty() {
+        let entries: Vec<String> = metadata
             .iter()
             .map(|(k, v)| format!("{}: {}", sql_string_literal(k), sql_string_literal(v)))
             .collect();
@@ -3882,14 +4183,23 @@ impl Operator for ParquetExport {
     }
 
     fn version(&self) -> semver::Version {
-        semver::Version::new(1, 0, 0)
+        semver::Version::new(1, 1, 0)
     }
 
     fn assets(&self, with: &Value) -> Result<OpAssets> {
         let cfg = ParquetExportConfig::parse(with)?;
         let mut assets = OpAssets::default();
         assets.record_reads(cfg.input.clone(), crate::asset_kind::AssetKind::Table);
+        if let Some(descriptor) = &cfg.descriptor {
+            assets.record_reads(descriptor.clone(), crate::asset_kind::AssetKind::File);
+        }
+        if let Some(previous) = &cfg.carry_created_from {
+            assets.record_reads(previous.clone(), crate::asset_kind::AssetKind::File);
+        }
         assets.record_produces(cfg.dest.clone(), crate::asset_kind::AssetKind::File);
+        if let Some(out) = &cfg.descriptor_out {
+            assets.record_produces(out.clone(), crate::asset_kind::AssetKind::File);
+        }
         Ok(assets)
     }
 
@@ -3899,8 +4209,49 @@ impl Operator for ParquetExport {
         if let Some(parent) = dest.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
+        let failed = |msg: String| Error::StepFailed {
+            step: String::new(),
+            code: 1,
+            stderr: format!("parquet_export: {msg}"),
+        };
 
-        let sql = parquet_export_sql(&cfg, &dest);
+        let descriptor = match &cfg.descriptor {
+            Some(path) => Some(read_descriptor(&ctx.dir.join(path), "descriptor")?),
+            None => None,
+        };
+        let resource = match (&descriptor, &cfg.descriptor_out) {
+            (Some(descriptor), Some(_)) => Some(
+                chosen_resource(descriptor, cfg.resource.as_deref())
+                    .map_err(|e| failed(format!("`descriptor` {e}")))?,
+            ),
+            _ => None,
+        };
+        // Read before the export, since by default it is the finished descriptor
+        // this step is about to replace.
+        let previous = match &cfg.descriptor_out {
+            Some(out) => {
+                let (key, path) = match &cfg.carry_created_from {
+                    Some(from) => ("carry_created_from", from),
+                    None => ("descriptor_out", out),
+                };
+                let path = ctx.dir.join(path);
+                if path.exists() {
+                    Some(read_descriptor(&path, key)?)
+                } else {
+                    None
+                }
+            }
+            None => None,
+        };
+
+        let mut metadata = cfg.metadata.clone();
+        if let Some(descriptor) = &descriptor {
+            metadata.insert(
+                DESCRIPTOR_KEY.to_string(),
+                descriptor_text(&embedded_descriptor(descriptor)),
+            );
+        }
+        let sql = parquet_export_sql(&cfg, &metadata, &dest);
 
         let conn = duckdb::Connection::open(ctx.db_path).map_err(|e| Error::StepFailed {
             step: String::new(),
@@ -3913,8 +4264,33 @@ impl Operator for ParquetExport {
             stderr: format!("parquet_export: {}", e),
         })?;
 
+        let mut said = String::new();
+        if let (Some(mut finished), Some(out), Some(index)) =
+            (descriptor, &cfg.descriptor_out, resource)
+        {
+            let (size, hash) = measure_file(&dest)
+                .map_err(|e| failed(format!("measure {}: {e}", dest.display())))?;
+            let name = resources(&finished)[index]
+                .get("name")
+                .and_then(OrderedJson::as_str)
+                .map(str::to_string);
+            if let Some(created) = previous
+                .as_ref()
+                .and_then(|previous| carried_created(previous, name.as_deref(), &hash))
+            {
+                said = format!("{} is unchanged; {out} keeps created {created}\n", cfg.dest);
+                finished.insert("created".into(), OrderedJson::Scalar(created.into()));
+            }
+            let entry = resource_mut(&mut finished, index)
+                .expect("read_descriptor admits only object resources");
+            entry.insert("bytes".into(), OrderedJson::Scalar(size.into()));
+            entry.insert("hash".into(), OrderedJson::Scalar(hash.into()));
+            write_atomically(&ctx.dir.join(out), &descriptor_text(&finished))
+                .map_err(|e| failed(format!("write `descriptor_out` {out}: {e}")))?;
+        }
+
         Ok(StepOutput {
-            stderr: String::new(),
+            stderr: said,
             stdout: None,
             report: None,
         })
@@ -8134,7 +8510,7 @@ mod tests {
             "input: t\ndest: o.parquet\ncompression: zstd\nrow_group_size: 122880\norder_by: id",
         );
         assert_eq!(
-            parquet_export_sql(&absent, Path::new("/tmp/o.parquet")),
+            parquet_export_sql(&absent, &absent.metadata, Path::new("/tmp/o.parquet")),
             UNSTAMPED,
             "an export with no `metadata:` must emit the pre-change statement"
         );
@@ -8145,7 +8521,7 @@ mod tests {
             "input: t\ndest: o.parquet\ncompression: zstd\nrow_group_size: 122880\norder_by: id\nmetadata: {}",
         );
         assert_eq!(
-            parquet_export_sql(&empty, Path::new("/tmp/o.parquet")),
+            parquet_export_sql(&empty, &empty.metadata, Path::new("/tmp/o.parquet")),
             UNSTAMPED,
             "an empty `metadata:` map must not emit a KV_METADATA option"
         );
@@ -8156,7 +8532,7 @@ mod tests {
     #[test]
     fn parquet_export_sql_stamps_declared_metadata() {
         let cfg = pq_cfg("input: t\ndest: o.parquet\nmetadata:\n  descriptor: '{\"name\":\"x\"}'");
-        let sql = parquet_export_sql(&cfg, Path::new("/tmp/o.parquet"));
+        let sql = parquet_export_sql(&cfg, &cfg.metadata, Path::new("/tmp/o.parquet"));
         assert_eq!(
             sql,
             "COPY (SELECT * FROM t) TO '/tmp/o.parquet' \
@@ -8175,7 +8551,7 @@ mod tests {
         assert_eq!(sql_string_literal(r#"{"a":"b\c"}"#), r#"'{"a":"b\c"}'"#);
 
         let cfg = pq_cfg("input: t\ndest: o.parquet\nmetadata:\n  \"it's\": \"o'clock\"");
-        let sql = parquet_export_sql(&cfg, Path::new("/tmp/o.parquet"));
+        let sql = parquet_export_sql(&cfg, &cfg.metadata, Path::new("/tmp/o.parquet"));
         assert!(
             sql.contains("KV_METADATA {'it''s': 'o''clock'}"),
             "quotes must be doubled in both key and value; got: {sql}"
@@ -8192,8 +8568,16 @@ mod tests {
             pq_cfg("input: t\ndest: o.parquet\nmetadata:\n  aaa: '1'\n  zzz: '2'");
         let declared_backwards =
             pq_cfg("input: t\ndest: o.parquet\nmetadata:\n  zzz: '2'\n  aaa: '1'");
-        let forwards = parquet_export_sql(&declared_forwards, Path::new("/tmp/o.parquet"));
-        let backwards = parquet_export_sql(&declared_backwards, Path::new("/tmp/o.parquet"));
+        let forwards = parquet_export_sql(
+            &declared_forwards,
+            &declared_forwards.metadata,
+            Path::new("/tmp/o.parquet"),
+        );
+        let backwards = parquet_export_sql(
+            &declared_backwards,
+            &declared_backwards.metadata,
+            Path::new("/tmp/o.parquet"),
+        );
         assert_eq!(
             forwards, backwards,
             "declaration order must not reach the statement"
@@ -8398,6 +8782,336 @@ mod tests {
             "the stamped file must be the larger one: {} vs {}",
             s.len(),
             u.len()
+        );
+    }
+
+    // ── parquet_export descriptor ────────────────────────────────────────────
+
+    /// A one-resource descriptor as `datapackage_describe` leaves it: `created`
+    /// from the wall clock, and `bytes`/`hash` measured off the staged export.
+    fn pq_descriptor(created: &str) -> String {
+        // Literal text rather than `json!`, which would sort the keys: the order
+        // here is the one the step must keep.
+        format!(
+            r#"{{
+  "name": "t",
+  "title": "Café codes",
+  "created": "{created}",
+  "resources": [
+    {{
+      "name": "t",
+      "path": "t.parquet",
+      "bytes": 1,
+      "hash": "sha256:stale",
+      "schema": {{
+        "fields": [
+          {{
+            "name": "id"
+          }},
+          {{
+            "name": "name"
+          }}
+        ]
+      }}
+    }}
+  ]
+}}
+"#
+        )
+    }
+
+    fn pq_run_output(dir: &Path, db: &Path, with_yaml: &str) -> Result<StepOutput> {
+        let with: Value = serde_yaml::from_str(with_yaml).unwrap();
+        let env = HashMap::new();
+        let ctx = OpContext {
+            dir,
+            db_path: db,
+            env: &env,
+            dotenv: no_dotenv(),
+            timeout: None,
+            cache: None,
+        };
+        ParquetExport.run(&with, &ctx)
+    }
+
+    fn footer_descriptor(path: &Path) -> Option<String> {
+        let conn = duckdb::Connection::open_in_memory().unwrap();
+        conn.query_row(
+            &format!(
+                "SELECT decode(value) FROM parquet_kv_metadata('{}') WHERE decode(key) = 'datapackage.json'",
+                path.display()
+            ),
+            [],
+            |r| r.get::<_, String>(0),
+        )
+        .ok()
+    }
+
+    fn read_json(path: &Path) -> serde_json::Value {
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+    }
+
+    const PQ_DESCRIBED: &str = "input: t\ndest: build/t.parquet\norder_by: id\n\
+        descriptor: stage/described.json\ndescriptor_out: build/datapackage.json";
+
+    #[test]
+    fn parquet_export_descriptor_keys_must_hang_together() {
+        let refused = |yaml: &str, needle: &str| {
+            let with: Value = serde_yaml::from_str(yaml).unwrap();
+            let err = assets_for("parquet_export", Some(&with))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains(needle),
+                "{yaml}: expected `{needle}` in: {err}"
+            );
+        };
+        refused(
+            "input: t\ndest: o.parquet\ndescriptor_out: d.json",
+            "needs `descriptor`",
+        );
+        refused(
+            "input: t\ndest: o.parquet\nresource: t",
+            "needs `descriptor`",
+        );
+        refused(
+            "input: t\ndest: o.parquet\ndescriptor: d.json\ncarry_created_from: p.json",
+            "needs `descriptor_out`",
+        );
+        refused(
+            "input: t\ndest: o.parquet\ndescriptor: d.json\ndescriptor_out: d.json",
+            "rewrites its own input",
+        );
+        refused(
+            "input: t\ndest: o.parquet\ndescriptor: d.json\ndescriptor_out: o.parquet",
+            "both name",
+        );
+        refused(
+            "input: t\ndest: o.parquet\ndescriptor: d.json\nmetadata:\n  datapackage.json: x",
+            "drop one of them",
+        );
+    }
+
+    #[test]
+    fn parquet_export_descriptor_declares_its_files() {
+        let with: Value = serde_yaml::from_str(&format!(
+            "{PQ_DESCRIBED}\ncarry_created_from: build/lake.json"
+        ))
+        .unwrap();
+        let assets = assets_for("parquet_export", Some(&with)).unwrap();
+        assert_eq!(
+            assets.reads,
+            vec!["t", "stage/described.json", "build/lake.json"]
+        );
+        assert_eq!(
+            assets.produces,
+            vec!["build/t.parquet", "build/datapackage.json"]
+        );
+    }
+
+    /// The footer carries the descriptor less `created`, `bytes` and `hash`, and
+    /// the finished descriptor beside the file declares the file's own size and
+    /// digest.
+    #[test]
+    fn parquet_export_writes_the_descriptor_into_the_footer_and_measures_the_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let db = pq_fixture(dir);
+        std::fs::create_dir_all(dir.join("stage")).unwrap();
+        std::fs::write(
+            dir.join("stage/described.json"),
+            pq_descriptor("2026-01-01T00:00:00Z"),
+        )
+        .unwrap();
+
+        pq_run_output(dir, &db, PQ_DESCRIBED).unwrap();
+
+        let parquet = dir.join("build/t.parquet");
+        let embedded = footer_descriptor(&parquet).expect("the footer carries datapackage.json");
+        // The described text less three lines, in its own layout and key order.
+        let expected: String = pq_descriptor("2026-01-01T00:00:00Z")
+            .lines()
+            .filter(|l| {
+                !l.contains("\"created\"") && !l.contains("\"bytes\"") && !l.contains("\"hash\"")
+            })
+            .map(|l| format!("{l}\n"))
+            .collect();
+        assert_eq!(
+            embedded, expected,
+            "the footer copy keeps the descriptor's layout and key order"
+        );
+        let embedded: serde_json::Value = serde_json::from_str(&embedded).unwrap();
+        assert!(embedded.get("created").is_none(), "{embedded}");
+        assert!(embedded["resources"][0].get("bytes").is_none());
+        assert!(embedded["resources"][0].get("hash").is_none());
+        assert_eq!(
+            embedded["resources"][0]["schema"]["fields"][1]["name"],
+            "name"
+        );
+
+        let finished = read_json(&dir.join("build/datapackage.json"));
+        let bytes = std::fs::read(&parquet).unwrap();
+        let (size, hash) = measure_file(&parquet).unwrap();
+        assert_eq!(finished["resources"][0]["bytes"], bytes.len() as u64);
+        assert_eq!(size, bytes.len() as u64);
+        assert_eq!(finished["resources"][0]["hash"], hash.as_str());
+        assert_eq!(
+            hash,
+            format!("sha256:{}", crate::state::content_hash(&bytes)),
+            "the declared hash is the whole file's sha256"
+        );
+        assert_eq!(finished["created"], "2026-01-01T00:00:00Z");
+        // Keys keep their place: `bytes` and `hash` are rewritten where they stood.
+        let text = std::fs::read_to_string(dir.join("build/datapackage.json")).unwrap();
+        let expected = pq_descriptor("2026-01-01T00:00:00Z")
+            .replace("\"bytes\": 1,", &format!("\"bytes\": {size},"))
+            .replace("sha256:stale", &hash);
+        assert_eq!(
+            text, expected,
+            "the finished descriptor keeps the described layout"
+        );
+    }
+
+    /// Two runs over unchanged input write the same bytes, though describe gave
+    /// each a different `created`, and the second keeps the first's `created`.
+    #[test]
+    fn parquet_export_rerun_is_byte_identical_and_keeps_created() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let db = pq_fixture(dir);
+        std::fs::create_dir_all(dir.join("stage")).unwrap();
+        let described = dir.join("stage/described.json");
+
+        std::fs::write(&described, pq_descriptor("2026-01-01T00:00:00Z")).unwrap();
+        pq_run_output(dir, &db, PQ_DESCRIBED).unwrap();
+        let first = std::fs::read(dir.join("build/t.parquet")).unwrap();
+
+        std::fs::write(&described, pq_descriptor("2026-02-02T00:00:00Z")).unwrap();
+        let output = pq_run_output(dir, &db, PQ_DESCRIBED).unwrap();
+        let second = std::fs::read(dir.join("build/t.parquet")).unwrap();
+
+        assert_eq!(first, second, "unchanged input must give the same bytes");
+        let finished = read_json(&dir.join("build/datapackage.json"));
+        assert_eq!(
+            finished["created"], "2026-01-01T00:00:00Z",
+            "an unchanged file keeps the created it was first published with"
+        );
+        assert!(
+            output.stderr.contains("keeps created 2026-01-01T00:00:00Z"),
+            "{}",
+            output.stderr
+        );
+    }
+
+    /// Changed rows make a different file, which takes describe's fresh `created`.
+    #[test]
+    fn parquet_export_changed_data_takes_the_fresh_created() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let db = pq_fixture(dir);
+        std::fs::create_dir_all(dir.join("stage")).unwrap();
+        let described = dir.join("stage/described.json");
+
+        std::fs::write(&described, pq_descriptor("2026-01-01T00:00:00Z")).unwrap();
+        pq_run_output(dir, &db, PQ_DESCRIBED).unwrap();
+
+        duckdb::Connection::open(&db)
+            .unwrap()
+            .execute_batch("INSERT INTO t VALUES (1000, 'name1000');")
+            .unwrap();
+        std::fs::write(&described, pq_descriptor("2026-02-02T00:00:00Z")).unwrap();
+        let output = pq_run_output(dir, &db, PQ_DESCRIBED).unwrap();
+
+        let finished = read_json(&dir.join("build/datapackage.json"));
+        assert_eq!(finished["created"], "2026-02-02T00:00:00Z");
+        assert!(output.stderr.is_empty(), "{}", output.stderr);
+    }
+
+    /// `carry_created_from` names the published copy's descriptor: its `created`
+    /// is kept when its hash is the written file's, and absent it is no error.
+    #[test]
+    fn parquet_export_carries_created_from_a_named_descriptor() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let db = pq_fixture(dir);
+        std::fs::create_dir_all(dir.join("stage")).unwrap();
+        std::fs::write(
+            dir.join("stage/described.json"),
+            pq_descriptor("2026-03-03T00:00:00Z"),
+        )
+        .unwrap();
+        let with = format!("{PQ_DESCRIBED}\ncarry_created_from: lake/t.json");
+
+        // A first publish: nothing to carry from.
+        pq_run_output(dir, &db, &with).unwrap();
+        let finished = read_json(&dir.join("build/datapackage.json"));
+        assert_eq!(finished["created"], "2026-03-03T00:00:00Z");
+
+        // The lake holds this very file, published earlier.
+        let mut lake = finished.clone();
+        lake["created"] = "2025-12-25T00:00:00Z".into();
+        std::fs::create_dir_all(dir.join("lake")).unwrap();
+        std::fs::write(dir.join("lake/t.json"), lake.to_string()).unwrap();
+        pq_run_output(dir, &db, &with).unwrap();
+        assert_eq!(
+            read_json(&dir.join("build/datapackage.json"))["created"],
+            "2025-12-25T00:00:00Z"
+        );
+
+        // A lake copy with another hash vouches for nothing.
+        lake["resources"][0]["hash"] = "sha256:other".into();
+        std::fs::write(dir.join("lake/t.json"), lake.to_string()).unwrap();
+        pq_run_output(dir, &db, &with).unwrap();
+        assert_eq!(
+            read_json(&dir.join("build/datapackage.json"))["created"],
+            "2026-03-03T00:00:00Z"
+        );
+    }
+
+    /// A descriptor of several resources must say which one `dest` is.
+    #[test]
+    fn parquet_export_descriptor_with_several_resources_needs_resource() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let db = pq_fixture(dir);
+        std::fs::create_dir_all(dir.join("stage")).unwrap();
+        let mut two: serde_json::Value =
+            serde_json::from_str(&pq_descriptor("2026-01-01T00:00:00Z")).unwrap();
+        let mut other = two["resources"][0].clone();
+        other["name"] = "u".into();
+        two["resources"].as_array_mut().unwrap().push(other);
+        std::fs::write(dir.join("stage/described.json"), two.to_string()).unwrap();
+
+        let err = pq_run_output(dir, &db, PQ_DESCRIBED)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("2 resources (t, u)"), "{err}");
+
+        pq_run_output(dir, &db, &format!("{PQ_DESCRIBED}\nresource: u")).unwrap();
+        let finished = read_json(&dir.join("build/datapackage.json"));
+        assert!(finished["resources"][0]["hash"] == "sha256:stale");
+        assert!(
+            finished["resources"][1]["hash"]
+                .as_str()
+                .unwrap()
+                .starts_with("sha256:")
+        );
+        assert_ne!(finished["resources"][1]["hash"], "sha256:stale");
+    }
+
+    /// Without `descriptor_out` the step only embeds; the descriptor is unchanged.
+    #[test]
+    fn parquet_export_descriptor_alone_only_embeds() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let db = pq_fixture(dir);
+        let described = pq_descriptor("2026-01-01T00:00:00Z");
+        std::fs::write(dir.join("d.json"), &described).unwrap();
+        pq_run_output(dir, &db, "input: t\ndest: o.parquet\ndescriptor: d.json").unwrap();
+        assert!(footer_descriptor(&dir.join("o.parquet")).is_some());
+        assert_eq!(
+            std::fs::read_to_string(dir.join("d.json")).unwrap(),
+            described
         );
     }
 
