@@ -605,8 +605,12 @@ if [[ $arc_status != 0 ]]; then
   failed_step=$(grep -o "step '[^']*' failed" "$LOG" | tail -n 1 || true)
   # A run that failed still tells the control plane which checks failed, when
   # arc got as far as writing its record and nothing is left running.
-  if [[ $left_running == 0 ]] && take_record >/dev/null; then
+  if [[ $left_running == 1 ]]; then
+    say "checks.json not written: processes the Protocol left running could not be stopped"
+  elif why=$(take_record); then
     upload_checks || say "could not upload checks.json"
+  else
+    say "checks.json not written: $why"
   fi
   finish 13 run "${failed_step:+$failed_step; }arc exited $arc_status"
 fi
