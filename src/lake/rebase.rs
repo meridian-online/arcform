@@ -155,7 +155,7 @@ pub fn rebase(from: &str, out: &Path, data_path: &str) -> Result<RebaseReport> {
     let scratch = Scratch::beside(out)?;
     let old_file = local_catalogue(from, scratch.path())?;
 
-    let conn = duckdb::Connection::open_in_memory().map_err(db("open duckdb"))?;
+    let conn = crate::scratch_duckdb::open_in_memory().map_err(db("open duckdb"))?;
     conn.execute_batch("INSTALL ducklake; LOAD ducklake; INSTALL httpfs; LOAD httpfs;")
         .map_err(db("load ducklake"))?;
     conn.execute_batch(&format!(
@@ -706,7 +706,7 @@ mod tests {
     const NEW_DATA_PATH: &str = "https://example.invalid/lake/";
 
     fn exec(sql: &str) {
-        let conn = duckdb::Connection::open_in_memory().unwrap();
+        let conn = crate::scratch_duckdb::open_in_memory().unwrap();
         conn.execute_batch(&format!("LOAD ducklake; {sql}"))
             .unwrap();
     }
@@ -717,7 +717,7 @@ mod tests {
         let p = dir.path();
         let files = p.join("files");
         std::fs::create_dir_all(&files).unwrap();
-        let conn = duckdb::Connection::open_in_memory().unwrap();
+        let conn = crate::scratch_duckdb::open_in_memory().unwrap();
         conn.execute_batch(&format!(
             "COPY (SELECT range AS id, 'a' || range AS v FROM range(0, 3)) TO '{f}/a1.parquet'; \
              COPY (SELECT range AS id, 'a' || range AS v FROM range(3, 5)) TO '{f}/a2.parquet'; \
@@ -744,7 +744,7 @@ mod tests {
     }
 
     fn query_i64(catalog: &Path, data_path: &str, sql: &str) -> i64 {
-        let conn = duckdb::Connection::open_in_memory().unwrap();
+        let conn = crate::scratch_duckdb::open_in_memory().unwrap();
         conn.execute_batch(&format!(
             "LOAD ducklake; ATTACH 'ducklake:{}' AS n (DATA_PATH '{data_path}', OVERRIDE_DATA_PATH true);",
             catalog.display()
@@ -808,7 +808,7 @@ mod tests {
         let out = p.join("new.ducklake");
         rebase(old.to_str().unwrap(), &out, &new_path).unwrap();
 
-        let conn = duckdb::Connection::open_in_memory().unwrap();
+        let conn = crate::scratch_duckdb::open_in_memory().unwrap();
         conn.execute_batch(&format!(
             "INSTALL httpfs; LOAD httpfs; LOAD ducklake; \
              ATTACH 'ducklake:{c}' AS n (DATA_PATH '{new_path}', READ_ONLY);",
@@ -907,7 +907,7 @@ mod tests {
         rebase(old.to_str().unwrap(), &out, NEW_DATA_PATH).unwrap();
 
         let changed = dir.path().join("changed.parquet");
-        let conn = duckdb::Connection::open_in_memory().unwrap();
+        let conn = crate::scratch_duckdb::open_in_memory().unwrap();
         conn.execute_batch(&format!(
             "COPY (SELECT range::BIGINT AS id, 'new' AS v FROM range(0, 20)) TO '{}';",
             changed.display()
