@@ -184,11 +184,11 @@ pub(crate) fn write_run(
                 notify.error.as_deref().unwrap_or("no reason recorded")
             )
         };
-        writeln!(
-            out,
-            "notify    {how} ({} attempts{answer})",
-            notify.attempts
-        )?;
+        let attempts = match notify.attempts {
+            1 => "1 attempt".to_string(),
+            n => format!("{n} attempts"),
+        };
+        writeln!(out, "notify    {how} ({attempts}{answer})")?;
     }
     if !checks {
         return Ok(());
