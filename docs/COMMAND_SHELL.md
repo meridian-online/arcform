@@ -7,7 +7,9 @@ A `command:` step stays the less preferred way to write a step. An `op:` operato
 ## What arc does with a line
 
 - **Before a run.** `arc run` (and `arc test`, which runs the same path) parses every command line in `arcform.yaml` with brush's parser and refuses the run, before its first step, when any line does not parse. The refusal names each line's place (`step 'fetch', command`, `hook on_exit, command`, `step 'load', tool version`) and the parser's reason, and exits 2.
-- **When it runs.** Each line runs in a process of its own, `arc shell -c <line>`, started from the arc executable running the Protocol. A timeout stops that process, standard output and error are pipes as before, and a line that changes directory or sets a variable changes nothing in arc. No profile or rc file is read.
+- **When it runs.** Each line runs in a process of its own, `arc shell -c <line>`, started from the arc executable running the Protocol. Standard output and error are pipes as before, and a line that changes directory or sets a variable changes nothing in arc. No profile or rc file is read.
+- **Background jobs.** A line waits for the jobs it started in the background (`cmd &`) before it exits, and its own exit status stands. `sh -c` exits at once and leaves them running; brush runs a backgrounded group such as `{ sleep 1; touch x; } &` inside its own process, so exiting at once would drop the group unrun. Waiting also means a step's work is finished before the next step starts.
+- **Timeouts.** A step's `timeout:` asks `arc shell` to stop (SIGTERM), and it stops every program the line started, in the foreground, the background or a pipeline, then exits; whatever is still running two seconds later is killed. Brush never replaces itself with the line's program, as `sh` often does for a one-program line, so killing the shell alone would leave the program running.
 - **Trying a line.** `arc shell -c '<line>'` runs a line exactly as `arc run` will, and exits with the line's status.
 
 The shell pins itself, not the programs a line calls: `curl`, `awk`, `jq` and `python3` still come from the machine's `PATH`. A `tool:` precondition is how a step says which of those it depends on and records the identity it ran with.
@@ -28,7 +30,7 @@ The criteria the shell had to meet, and how each candidate met them (checked 202
 
 **What brush costs.** It is pre-1.0 and its API has broken at each minor release, so a brush upgrade is a deliberate change: move all three crates together, move `BRUSH_VERSION` in `src/shell.rs`, and note it in the CHANGELOG, since a new brush can read or run a line differently. It adds about 95 crates to the build (tokio, futures, nix and parts of uucore among them) under the `cli` feature. A library build with `default-features = false` gets only `brush-parser`.
 
-**Differences from `sh` an author may meet.** brush's own messages replace `sh`'s (`error: command not found: x`, not `sh: x: not found`), and bash syntax such as `[[ … ]]` and `${x^^}` now works on every machine. A line that relied on dash or BusyBox behaviour where bash differs (for example `echo` interpreting backslashes) now gets bash's.
+**Differences from `sh` an author may meet.** brush's own messages replace `sh`'s (`error: command not found: x`, not `sh: x: not found`), bash syntax such as `[[ … ]]` and `${x^^}` now works on every machine, a line waits for its background jobs (above), and `$!` is empty after `cmd &` in brush 0.6.0, so a line cannot read a background job's process ID. A line that relied on dash or BusyBox behaviour where bash differs (for example `echo` interpreting backslashes) now gets bash's.
 
 ## Still to settle
 

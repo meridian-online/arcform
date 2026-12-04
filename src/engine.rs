@@ -441,6 +441,29 @@ impl Drop for AnswerDir {
 /// Polls try_wait() at ~100ms intervals. On timeout, kills the child.
 /// `pub(crate)` so the operator subprocess substrate shares the identical
 /// kill-on-deadline semantics (the uv-run operators: splink, gleif).
+/// How long a timed-out process has to stop after it is asked before it is killed.
+const STOP_GRACE: Duration = Duration::from_secs(2);
+
+/// Stop a timed-out `child` and reap it. It is asked first (SIGTERM), so `arc shell` can
+/// stop the programs its line started, which a kill of the shell alone would leave
+/// running; whatever has not exited after [`STOP_GRACE`] is killed.
+fn stop(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    if let Ok(pid) = libc::pid_t::try_from(child.id()) {
+        // SAFETY: `kill` takes no pointers; `pid` is this child's, not yet reaped.
+        unsafe { libc::kill(pid, libc::SIGTERM) };
+        let asked = Instant::now();
+        while asked.elapsed() < STOP_GRACE {
+            if let Ok(Some(_)) = child.try_wait() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait(); // Reap the killed process.
+}
+
 pub(crate) fn wait_with_timeout(
     child: &mut std::process::Child,
     timeout: Option<Duration>,
@@ -461,8 +484,7 @@ pub(crate) fn wait_with_timeout(
             Ok(Some(status)) => return Ok(status),
             Ok(None) => {
                 if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait(); // Reap the killed process.
+                    stop(child);
                     return Err(Error::StepTimeout {
                         step: step_name.to_string(),
                     });
@@ -3204,9 +3226,11 @@ mod tests {
             other => panic!("expected StepFailed, got {:?}", other.map(|_| ())),
         }
         // A process left behind holds the pipe open; a step that passed does not wait on it.
+        // arc's shell waits for its own background jobs, so the process here is left by a
+        // program the line runs.
         let started = Instant::now();
         let out = DuckDbEngine
-            .execute_command("sleep 5 >/dev/null & echo done", &env, true, None)
+            .execute_command("sh -c 'sleep 5 >/dev/null &'; echo done", &env, true, None)
             .unwrap();
         assert_eq!(out.stdout.as_deref(), Some("done"));
         assert!(
@@ -3214,6 +3238,44 @@ mod tests {
             "{:?}",
             started.elapsed()
         );
+    }
+
+    // A timeout stops the programs a line started, not only the shell running it: brush
+    // never replaces itself with the line's program, so killing it alone would leave the
+    // program running.
+    #[test]
+    fn a_timeout_stops_the_programs_a_command_line_started() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = HashMap::new();
+        let pid_file = |name: &str| dir.path().join(name).display().to_string();
+        for (name, line) in [
+            ("alone", "sh -c 'echo $$ > {}; exec sleep 30'"),
+            (
+                "in_background",
+                "sh -c 'echo $$ > {}; exec sleep 30' & echo started; wait",
+            ),
+            ("in_a_pipeline", "sh -c 'echo $$ > {}; exec sleep 30' | cat"),
+        ] {
+            let file = pid_file(name);
+            let line = line.replace("{}", &file);
+            let started = Instant::now();
+            match DuckDbEngine.execute_command(&line, &env, false, Some(Duration::from_secs(1))) {
+                Err(Error::StepTimeout { .. }) => {}
+                other => panic!("{name}: expected StepTimeout, got {:?}", other.map(|_| ())),
+            }
+            assert!(started.elapsed() < Duration::from_secs(5), "{name}");
+            let pid = std::fs::read_to_string(&file).unwrap();
+            let alive = Command::new("kill")
+                .args(["-0", pid.trim()])
+                .stderr(Stdio::null())
+                .status()
+                .unwrap()
+                .success();
+            if alive {
+                let _ = Command::new("kill").arg(pid.trim()).status();
+            }
+            assert!(!alive, "{name}: the line's program outlived its timeout");
+        }
     }
 
     #[test]

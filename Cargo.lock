@@ -135,6 +135,7 @@ dependencies = [
  "flate2",
  "humantime",
  "indexmap",
+ "libc",
  "opendal",
  "opendal-http-transport-reqwest",
  "owo-colors",
