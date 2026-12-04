@@ -1,0 +1,72 @@
+name: segv-hunt
+
+# Temporary: runs the library tests repeatedly on Linux with core dumps on, to
+# catch the intermittent SIGSEGV with a backtrace. Removed before merge.
+
+on:
+  push:
+    branches: [arc-s-bundled-duckdb-release-tests-crash-now]
+
+env:
+  DUCKDB_VERSION: v2.0.0
+
+jobs:
+  hunt:
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.94"
+      - uses: Swatinem/rust-cache@v2
+      - name: Install DuckDB (C library + CLI) and gdb
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq && sudo apt-get install -y -qq gdb
+          base="https://github.com/duckdb/duckdb/releases/download/${DUCKDB_VERSION}"
+          mkdir -p "$HOME/duckdb"
+          curl -fsSL -o /tmp/l.tar.gz "$base/duckdb-shared-libs-linux-amd64.tar.gz"
+          tar -xzf /tmp/l.tar.gz -C "$HOME/duckdb"
+          curl -fsSL -o /tmp/c.tar.gz "$base/duckdb-cli-linux-amd64.tar.gz"
+          tar -xzf /tmp/c.tar.gz -C "$HOME/duckdb"
+          chmod +x "$HOME/duckdb/duckdb"
+          {
+            echo "DUCKDB_LIB_DIR=$HOME/duckdb"
+            echo "DUCKDB_INCLUDE_DIR=$HOME/duckdb"
+            echo "LD_LIBRARY_PATH=$HOME/duckdb"
+          } >> "$GITHUB_ENV"
+          echo "$HOME/duckdb" >> "$GITHUB_PATH"
+          "$HOME/duckdb/duckdb" -c "INSTALL ducklake; INSTALL httpfs; INSTALL excel;"
+      - name: Build the library test binary
+        run: |
+          set -euo pipefail
+          cargo test --lib --no-run --message-format=json 2>/dev/null \
+            | jq -r 'select(.profile.test == true and .target.kind == ["lib"]) | .executable' \
+            | grep . | tail -1 > /tmp/bin
+          cat /tmp/bin
+      - name: Run the library tests until a crash or 45 minutes pass
+        run: |
+          set -uo pipefail
+          bin=$(cat /tmp/bin)
+          sudo sysctl -w kernel.core_pattern=/tmp/core.%p
+          ulimit -c unlimited
+          end=$((SECONDS + 2700))
+          i=0
+          while [ $SECONDS -lt $end ]; do
+            i=$((i + 1))
+            RUST_BACKTRACE=1 "$bin" -q > /tmp/run.log 2>&1
+            code=$?
+            echo "iteration $i exit $code"
+            if [ $code -gt 128 ]; then
+              tail -40 /tmp/run.log
+              for core in /tmp/core.*; do
+                gdb -batch -q -ex "info threads" -ex "thread apply all bt 40" "$bin" "$core" 2>&1 | tail -n 3000
+              done
+              exit 1
+            fi
+          done
