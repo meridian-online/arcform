@@ -147,6 +147,7 @@ output_rewritten=$(state | jq -r '.commits["output-rewritten"][0]')
 output_space=$(state | jq -r '.commits["output-space"][0]')
 two_records=$(state | jq -r '.commits["two-records"][0]')
 slow_upload=$(state | jq -r '.commits["slow-upload"][0]')
+open_dataset_tools=$(state | jq -r '.commits["open-dataset-tools"][0]')
 
 # ---------------------------------------------------------------------------
 begin runs_pinned_protocol
@@ -164,6 +165,21 @@ expect "the branch head did not run" lacks "$log" "the branch head ran"
 expect "the head commit differs from the pinned one" lacks "$pinned" "$head_commit"
 expect "the log names the run and the reference" contains "$log" "run $run: test/sample@$pinned"
 expect "the log holds no terminal colour codes" lacks "$log" $'\e['
+end
+
+# ---------------------------------------------------------------------------
+begin runs_open_dataset_tools
+run="run-tools-1"
+token=$(openssl rand -hex 24)
+start_stub "$run" "$token" 900
+code=$(run_image "$run" "$token" "test/open-dataset-tools@$open_dataset_tools")
+log=$(uploaded_log "$run")
+expect "exit code 0, not $code" equals "$code" 0
+expect "python3 is on the step's PATH" contains "$log" "Python 3."
+expect "uv is on the step's PATH" contains "$log" "uv 0."
+expect "finetype is on the step's PATH" contains "$log" "finetype 0."
+expect "the finetype extension loads from FINETYPE_DUCKDB_EXT" contains "$log" "tools - finetype extension v"
+expect "an op: uv@1 step ran its script" contains "$log" "tools - uv ran the script: hello from the uv step on python 3."
 end
 
 # ---------------------------------------------------------------------------
