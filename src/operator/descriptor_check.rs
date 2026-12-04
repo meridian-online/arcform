@@ -32,7 +32,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-use super::sql_lit;
+use super::sql_string_literal as quote_str;
 
 /// The constraint keywords this check evaluates. Anything else on a field is refused.
 const SUPPORTED: &[&str] = &[
@@ -106,10 +106,6 @@ fn quote_ident(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
 
-fn quote_str(s: &str) -> String {
-    format!("'{}'", sql_lit(s))
-}
-
 /// A JSON value as the text DuckDB's `CAST(<col> AS VARCHAR)` would render for it, so
 /// an `enum` member compares with the column's own rendering.
 fn as_text(v: &Value) -> String {
@@ -129,6 +125,18 @@ fn names_of(v: &Value) -> Option<Vec<String>> {
             .collect::<Option<Vec<_>>>(),
         _ => None,
     }
+}
+
+/// The columns of `cols` that `physical` lacks, quoted and listed, or `None` when it has
+/// them all. A key may name its columns as one string, which the merge's relational
+/// check does not read, so the check here does not count on it.
+fn missing_columns(cols: &[String], physical: &BTreeMap<String, String>) -> Option<String> {
+    let missing: Vec<String> = cols
+        .iter()
+        .filter(|c| !physical.contains_key(*c))
+        .map(|c| format!("'{c}'"))
+        .collect();
+    (!missing.is_empty()).then(|| missing.join(", "))
 }
 
 /// One probe in the single constraint scan: a SQL predicate that is true of a row
@@ -217,9 +225,10 @@ pub(super) fn hold(
         let Some(name) = f.get("name").and_then(Value::as_str) else {
             continue;
         };
-        let Some(phys) = physical.get(name) else {
+        let Some(full_type) = physical.get(name) else {
             continue;
         };
+        let phys = normalise_physical(full_type);
         let declared_type = f.get("type").and_then(Value::as_str).unwrap_or("any");
         let readable = if declared_type == "any" {
             true
@@ -252,6 +261,7 @@ pub(super) fn hold(
             &conn,
             name,
             declared_type,
+            full_type,
             readable,
             constraints,
             &mut probes,
@@ -291,10 +301,13 @@ pub(super) fn hold(
             None => found.push(format!(
                 "primaryKey {pk}: neither a field name nor a non-empty array of field names"
             )),
-            Some(cols) if cols.iter().all(|c| physical.contains_key(c)) => {
-                found.extend(primary_key(&conn, &cols));
-            }
-            Some(_) => {} // a missing column is already reported, and by the merge before this
+            Some(cols) => match missing_columns(&cols, &physical) {
+                None => found.extend(primary_key(&conn, &cols)),
+                Some(missing) => found.push(format!(
+                    "primaryKey [{}]: names {missing}, not a column of the Parquet",
+                    cols.join(", ")
+                )),
+            },
         }
     }
 
@@ -313,14 +326,13 @@ pub(super) fn hold(
     if found.is_empty() { Ok(()) } else { Err(found) }
 }
 
-/// Each column of `relation` with its normalised physical type.
+/// Each column of `relation` with its physical type as DuckDB states it.
 fn columns(conn: &duckdb::Connection, relation: &str) -> duckdb::Result<BTreeMap<String, String>> {
     let mut stmt = conn.prepare(&format!(
         "SELECT column_name, column_type FROM (DESCRIBE SELECT * FROM {relation})"
     ))?;
     let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
-    rows.map(|r| r.map(|(n, t)| (n, normalise_physical(&t))))
-        .collect()
+    rows.collect()
 }
 
 /// Turn one field's constraints into probes, and report any it cannot evaluate.
@@ -329,6 +341,7 @@ fn field_probes(
     conn: &duckdb::Connection,
     name: &str,
     declared_type: &str,
+    full_type: &str,
     readable: bool,
     constraints: &serde_json::Map<String, Value>,
     probes: &mut Vec<Probe>,
@@ -436,6 +449,17 @@ fn field_probes(
                 };
                 let predicate = if members.is_empty() {
                     format!("{col} IS NOT NULL")
+                } else if normalise_physical(full_type) != "VARCHAR" {
+                    // In the column's own type, so the member `1` matches a DOUBLE's 1.0
+                    // and a DECIMAL's 1.000, which render differently as text. A member
+                    // that does not cast is NULL, and `list_contains` skips a NULL rather
+                    // than making the whole test unknown as `NOT IN` would.
+                    let list = members
+                        .iter()
+                        .map(|m| format!("TRY_CAST({} AS {full_type})", quote_str(&as_text(m))))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    format!("{col} IS NOT NULL AND NOT list_contains([{list}], {col})")
                 } else {
                     let list = members
                         .iter()
@@ -634,8 +658,10 @@ fn foreign_key(
             right.len()
         )];
     }
-    if left.iter().any(|c| !physical.contains_key(c)) {
-        return Vec::new(); // reported by the merge's relational check before this ran
+    if let Some(missing) = missing_columns(&left, physical) {
+        return vec![format!(
+            "{at}: names {missing}, not a column of the Parquet"
+        )];
     }
     let resource = reference
         .get("resource")
@@ -717,7 +743,7 @@ mod tests {
         let conn = duckdb::Connection::open_in_memory().unwrap();
         conn.execute_batch(&format!(
             "COPY ({select}) TO '{}' (FORMAT parquet);",
-            sql_lit(&path.display().to_string())
+            path.display().to_string().replace('\'', "''")
         ))
         .unwrap();
         (dir, path)
@@ -907,6 +933,46 @@ mod tests {
             err[0].contains("1 row(s) hold a key the referenced fields do not; e.g. '9'"),
             "{err:?}"
         );
+    }
+
+    #[test]
+    fn a_key_naming_a_missing_column_as_one_string_is_refused() {
+        let err = hold_one(
+            &descriptor(fields(), json!({ "primaryKey": "ghost" })),
+            ROWS,
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            ["primaryKey [ghost]: names 'ghost', not a column of the Parquet"]
+        );
+        let fk = json!({ "foreignKeys": [{ "fields": "ghost", "reference": { "resource": "", "fields": "id" } }] });
+        let err = hold_one(&descriptor(fields(), fk), ROWS).unwrap_err();
+        assert_eq!(
+            err,
+            ["foreignKeys[0]: names 'ghost', not a column of the Parquet"]
+        );
+    }
+
+    #[test]
+    fn an_enum_compares_in_the_columns_own_type() {
+        // 10.5, 20.0 and 30.0 render as text as "10.5", "20.0" and "30.0"; the members
+        // 20 and 30 must still match them.
+        let keeps = with_constraints(2, json!({ "enum": [10.5, 20, 30] }));
+        assert_eq!(hold_one(&keeps, ROWS), Ok(()));
+        let breaks = with_constraints(2, json!({ "enum": [10.5, 20, "not a number"] }));
+        let err = hold_one(&breaks, ROWS).unwrap_err();
+        assert_eq!(err.len(), 1, "{err:?}");
+        assert!(
+            err[0].contains("1 of 3 non-null value(s) outside the enum of 3 member(s)"),
+            "{err:?}"
+        );
+        let decimal = "SELECT CAST(1.5 AS DECIMAL(18,3)) AS amount";
+        let d = descriptor(
+            json!([{ "name": "amount", "type": "number", "constraints": { "enum": [1.5] } }]),
+            json!({}),
+        );
+        assert_eq!(hold_one(&d, decimal), Ok(()));
     }
 
     #[test]

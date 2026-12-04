@@ -484,7 +484,8 @@ fn compare_descriptors<'t, 'a>(
                     reasons.push(format!(
                         "drops a constraint a person set in the descriptor overrides: {list}; \
                          restore the overrides entry, or set the new value there if the \
-                         change is meant"
+                         change is meant; to remove the constraint on purpose, publish \
+                         this once with on_descriptor_change: report"
                     ));
                 }
                 // The refusal is the only report a refused publish makes, so it
@@ -1690,6 +1691,7 @@ mod tests {
             "'v'",
             "constraints.maxLength was 1, is now 8",
             "overrides",
+            "on_descriptor_change: report",
         ] {
             assert!(err.contains(part), "{part} missing from: {err}");
         }
