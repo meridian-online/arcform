@@ -269,6 +269,41 @@ class FrictionlessValidateE2E(unittest.TestCase):
         self.assertEqual(res.returncode, EXIT_OK, res.stderr)
         self.assertIn("0 fault(s)", res.stderr)
 
+    def test_relative_sibling_schema_resolves_from_descriptor_directory(self) -> None:
+        sub = self.root / "build"
+        sub.mkdir()
+        (sub / "breweries.schema.json").write_text(
+            json.dumps({"fields": [field("id"), field("opened", "date")]}),
+            encoding="utf-8",
+        )
+        desc = sub / "datapackage.json"
+        desc.write_text(
+            json.dumps(
+                {
+                    "name": "breweries",
+                    "resources": [
+                        {
+                            "name": "breweries",
+                            "path": "breweries.parquet",
+                            "schema": "breweries.schema.json",
+                        }
+                    ],
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        # Run from a directory other than `sub` to verify relative lookup uses
+        # the descriptor's own directory rather than the process working dir.
+        res = subprocess.run(
+            [sys.executable, str(SCRIPT), "--descriptor", str(desc)],
+            cwd=str(self.root),
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(res.returncode, EXIT_OK, res.stderr)
+        self.assertIn("ACCEPTED  breweries", res.stderr)
+
     def test_unreadable_or_non_object_descriptor_exits_2(self) -> None:
         res = self.run_script(self.root / "missing.json")
         self.assertEqual(res.returncode, EXIT_ERROR, res.stderr)

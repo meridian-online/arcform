@@ -39,7 +39,12 @@ class FakeFrictionlessError(Exception):
 class FakePackage:
     """Minimal stand-in that mirrors Frictionless's refusal shapes without importing it."""
 
-    def __init__(self, descriptor: dict[str, Any]) -> None:
+    seen_basepaths: list[str | None] = []
+
+    def __init__(
+        self, descriptor: dict[str, Any], *, basepath: str | None = None
+    ) -> None:
+        self.__class__.seen_basepaths.append(basepath)
         reasons: list[str] = []
         if "resources" not in descriptor:
             reasons.append("'resources' is a required property")
@@ -483,6 +488,16 @@ class ValidateTests(unittest.TestCase):
                 status, _, output = self.run_validate(desc, rej)
                 self.assertEqual(status, fv.EXIT_OK, output)
                 self.assertIn("0 fault(s)", output)
+
+    def test_validate_passes_descriptor_parent_as_basepath(self) -> None:
+        sub = self.root / "nested"
+        sub.mkdir()
+        desc = sub / "datapackage.json"
+        desc.write_text(json.dumps(make_descriptor()) + "\n", encoding="utf-8")
+        FakePackage.seen_basepaths.clear()
+        status, _, output = self.run_validate(desc)
+        self.assertEqual(status, fv.EXIT_OK, output)
+        self.assertEqual(FakePackage.seen_basepaths, [str(sub)])
 
     def test_fallback_to_error_note_when_reasons_empty(self) -> None:
         class SummaryOnlyPackage:

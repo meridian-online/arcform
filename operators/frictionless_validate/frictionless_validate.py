@@ -214,15 +214,22 @@ def refusal_notes(
     package_cls: Any,
     exception_cls: type[BaseException],
     descriptor: dict[str, Any],
+    *,
+    basepath: str | None = None,
 ) -> list[str]:
     """Every note the reference implementation raises for `descriptor`; empty if accepted.
 
     `FrictionlessException` carries the per-field reasons on `.reasons` and the
     package-level summary on `.error`. When `.reasons` is empty, `.error.note`
-    is used so a refusal never turns into silence.
+    is used so a refusal never turns into silence. `basepath`, when supplied,
+    lets Frictionless resolve relative external references (such as a sibling
+    `"schema": "table.schema.json"`) from the descriptor's own directory.
     """
     try:
-        package_cls(copy.deepcopy(descriptor))
+        if basepath is not None:
+            package_cls(copy.deepcopy(descriptor), basepath=basepath)
+        else:
+            package_cls(copy.deepcopy(descriptor))
     except exception_cls as exc:
         reasons = [
             reason.note
@@ -251,6 +258,8 @@ def measure(
     package_cls: Any,
     exception_cls: type[BaseException],
     document: dict[str, Any],
+    *,
+    basepath: str | None = None,
 ) -> tuple[dict[str, list[str]], list[str]]:
     """Refusals for one descriptor, keyed by the pointer that names what drew them.
 
@@ -258,7 +267,9 @@ def measure(
     reports read down the descriptor rather than by hash order. Any refusal not
     attributable to a uniquely named field stays at `""` (package level).
     """
-    whole = Counter(refusal_notes(package_cls, exception_cls, document))
+    whole = Counter(
+        refusal_notes(package_cls, exception_cls, document, basepath=basepath)
+    )
     by_pointer: dict[str, list[str]] = {}
     order: list[str] = []
     attributed: Counter[str] = Counter()
@@ -438,7 +449,12 @@ def validate(
                 entry for entry in all_entries if entry["package"] == declared_name
             ]
 
-    measured, order = measure(package_cls, exception_cls, document)
+    measured, order = measure(
+        package_cls,
+        exception_cls,
+        document,
+        basepath=str(descriptor_path.parent),
+    )
     stated = {canonical_pointer(entry["pointer"]): entry for entry in entries}
     faults: list[str] = []
 
