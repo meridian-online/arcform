@@ -4,18 +4,18 @@
 //! appends what it knows from the newest run contract (or the one a run id
 //! names): how the answer was derived, the charts and the run. Row counts and
 //! content hashes are the contract's own, so the database is never read for them.
-//! The panel check reads the Protocol's current database, read-only, when one
+//! The chart check reads the Protocol's current database, read-only, when one
 //! exists, and otherwise the tables its steps make; the Charts section says which.
 
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use crate::chart_check::{CheckedCharts, check_charts};
 use crate::contract::{Contract, load_contract};
 use crate::error::Result;
 use crate::history::LocalHistory;
 use crate::manifest::{MANIFEST_FILENAME, Manifest};
-use crate::panel_check::{CheckedPanels, check_panels};
 use crate::protocol_files::replace_file_with_history;
 
 /// The report's place in the Protocol's folder.
@@ -61,7 +61,7 @@ pub(crate) fn write_report(
         ),
         Err(e) => (Default::default(), Some(e.to_string())),
     };
-    let panels = check_panels(dir).map_err(|e| e.to_string());
+    let checked = check_charts(dir).map_err(|e| e.to_string());
 
     let mut text = String::from(prose.trim_end());
     text.push_str("\n\n");
@@ -71,7 +71,7 @@ pub(crate) fn write_report(
         &descriptions,
         manifest_note.as_deref(),
     );
-    charts(&mut text, dir, &panels);
+    charts(&mut text, dir, &checked);
     run_section(&mut text, &contract);
 
     let path = dir.join(REPORT_FILENAME);
@@ -142,17 +142,17 @@ fn derivation(
     text.push('\n');
 }
 
-fn charts(text: &mut String, dir: &Path, panels: &std::result::Result<CheckedPanels, String>) {
+fn charts(text: &mut String, dir: &Path, checked: &std::result::Result<CheckedCharts, String>) {
     text.push_str("## Charts\n\n");
-    let (from_database, panels) = match panels {
-        Ok((from_database, panels)) => (*from_database, panels),
+    let (from_database, files) = match checked {
+        Ok((from_database, files)) => (*from_database, files),
         Err(reason) => {
-            let _ = writeln!(text, "Panels not checked: {}\n", one_line(reason));
+            let _ = writeln!(text, "Charts not checked: {}\n", one_line(reason));
             return;
         }
     };
-    if panels.is_empty() {
-        text.push_str("The Protocol has no panels.\n\n");
+    if files.is_empty() {
+        text.push_str("The Protocol has no charts or dashboards.\n\n");
         return;
     }
     text.push_str(if from_database {
@@ -160,7 +160,7 @@ fn charts(text: &mut String, dir: &Path, panels: &std::result::Result<CheckedPan
     } else {
         "Findings are checked against the tables the Protocol's steps make; it has no database yet.\n\n"
     });
-    for (path, findings) in panels {
+    for (path, findings) in files {
         let title = fs::read_to_string(dir.join(path))
             .ok()
             .and_then(|s| serde_yaml::from_str::<serde_yaml::Value>(&s).ok())

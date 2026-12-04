@@ -1,0 +1,22 @@
+# The tools open-dataset Protocols run beside arc: python3, uv, finetype and
+# finetype's DuckDB extension, which finetype_validate finds through
+# FINETYPE_DUCKDB_EXT.
+name: open_dataset_tools
+db: tools.duckdb
+steps:
+  - name: tools
+    command: |
+      set -e
+      python3 --version
+      uv --version
+      finetype --version
+      test -f "$FINETYPE_DUCKDB_EXT"
+      duckdb -unsigned -noheader -list -c "LOAD '$FINETYPE_DUCKDB_EXT'; SELECT 'tools - finetype extension ' || extension_version FROM duckdb_extensions() WHERE extension_name = 'finetype'"
+  - name: hello
+    op: uv@1
+    with:
+      script: scripts/hello.py
+      sha256: 17e4651b3555273086d48eedfe2e82de9206123c94da7f9de0aeeaf803aab9f6
+      args: [data/input.txt, build/hello.txt]
+      reads: [data/input.txt]
+      produces: [build/hello.txt]

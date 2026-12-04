@@ -5,7 +5,7 @@
 //!   1. **a recorded step** — `arc operation record` writes a checkpoint line and
 //!      a save line naming the step it added, with the times and ids `arc history`
 //!      holds; through `arc mcp` the lines name `mcp`;
-//!   2. **one log per folder** — a chart file's versions, under `panels/` or
+//!   2. **one log per folder** — a chart file's versions, under `charts/` or
 //!      beside the spec, land in the same log as the spec's, each line naming its
 //!      file, and a save with no earlier state names no step;
 //!   3. **no contents** — no line holds a byte of a file, and a line is as long
@@ -18,7 +18,7 @@
 //!      `arcform.yaml` and nothing a run records, and a folder that is no
 //!      repository gets its log with no `git` to run;
 //!   6. **the list** — `arc history list` ends by saying where the log is, for
-//!      the spec and for a file under `panels/`;
+//!      the spec and for a file under `charts/`;
 //!   7. **a plain save's step** — a save of the spec names each step it added,
 //!      removed or changed, found by comparing the saved text with the state the
 //!      store held before it, and names the file alone when no step changed, when
@@ -419,8 +419,8 @@ fn a_chart_files_versions_go_to_the_spec_folders_one_log_and_a_save_with_no_earl
  {
     let protocol = Protocol::new();
     let app = protocol.history(HistoryWay::new("app").unwrap());
-    fs::create_dir_all(protocol.dir.join("panels")).unwrap();
-    let nested = protocol.dir.join("panels/sales.yaml");
+    fs::create_dir_all(protocol.dir.join("charts")).unwrap();
+    let nested = protocol.dir.join("charts/sales.yaml");
     let beside = protocol.dir.join("trend.yaml");
 
     let chart = app
@@ -462,7 +462,7 @@ fn a_chart_files_versions_go_to_the_spec_folders_one_log_and_a_save_with_no_earl
         summary,
         [
             (
-                "panels/sales.yaml",
+                "charts/sales.yaml",
                 "save",
                 Some("app"),
                 chart.id.as_str(),
@@ -477,7 +477,7 @@ fn a_chart_files_versions_go_to_the_spec_folders_one_log_and_a_save_with_no_earl
                 None
             ),
             (
-                "panels/sales.yaml",
+                "charts/sales.yaml",
                 "unsaved",
                 Some("app"),
                 unsaved.id.as_str(),
@@ -643,9 +643,9 @@ fn every_line_is_one_json_object_with_the_readme_keys_and_odd_names_read_back_as
 
     let protocol = Protocol::new();
     let history = protocol.history(HistoryWay::new("app").unwrap());
-    fs::create_dir_all(protocol.dir.join("panels")).unwrap();
-    let odd = protocol.dir.join("panels/q3 \"sales\", by region.yaml");
-    let plain = protocol.dir.join("panels/q3_sales-v2.yaml");
+    fs::create_dir_all(protocol.dir.join("charts")).unwrap();
+    let odd = protocol.dir.join("charts/q3 \"sales\", by region.yaml");
+    let plain = protocol.dir.join("charts/q3_sales-v2.yaml");
     history
         .record_save_for_file(&odd, "mark: bar\n")
         .unwrap()
@@ -670,8 +670,8 @@ fn every_line_is_one_json_object_with_the_readme_keys_and_odd_names_read_back_as
     }
 
     let lines = protocol.lines();
-    assert_eq!(lines[0].file, "panels/q3 \"sales\", by region.yaml");
-    assert_eq!(lines[1].file, "panels/q3_sales-v2.yaml");
+    assert_eq!(lines[0].file, "charts/q3 \"sales\", by region.yaml");
+    assert_eq!(lines[1].file, "charts/q3_sales-v2.yaml");
     assert_eq!(
         (
             lines[2].kind.as_str(),
@@ -890,11 +890,11 @@ fn history_list_ends_saying_where_the_folders_log_is_for_the_spec_and_a_chart_fi
         "{before}"
     );
 
-    fs::create_dir_all(protocol.dir.join("panels")).unwrap();
+    fs::create_dir_all(protocol.dir.join("charts")).unwrap();
     record_big_orders(&protocol);
     for args in [
         &["history", "list"][..],
-        &["history", "list", "--file", "panels/sales.yaml"][..],
+        &["history", "list", "--file", "charts/sales.yaml"][..],
     ] {
         let listed = protocol.arc_ok(args);
         let lines: Vec<&str> = listed.lines().collect();
@@ -1179,8 +1179,8 @@ fn a_save_equal_to_the_last_recorded_state_records_no_version_and_writes_no_line
 fn a_save_of_a_file_that_is_not_the_spec_names_the_file_and_no_step() {
     let protocol = Protocol::new();
     let history = protocol.history(HistoryWay::new("app").unwrap());
-    fs::create_dir_all(protocol.dir.join("panels")).unwrap();
-    let chart = protocol.dir.join("panels/sales.yaml");
+    fs::create_dir_all(protocol.dir.join("charts")).unwrap();
+    let chart = protocol.dir.join("charts/sales.yaml");
     // The second text holds a `steps:` list that differs from the first's, so
     // only the file's name says it is not a spec.
     let texts = [
@@ -1196,7 +1196,7 @@ fn a_save_of_a_file_that_is_not_the_spec_names_the_file_and_no_step() {
     let lines = protocol.lines();
     assert_eq!(lines.len(), texts.len(), "{lines:?}");
     for line in &lines {
-        assert_eq!(line.file, "panels/sales.yaml");
+        assert_eq!(line.file, "charts/sales.yaml");
         assert_eq!(line.named(), [] as [(&str, &str); 0], "{line:?}");
     }
 }

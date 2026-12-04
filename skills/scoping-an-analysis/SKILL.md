@@ -41,7 +41,7 @@ Before anything is built, tell the user three things: the data source (the file,
 
 ## 4. Create the Protocol, and for a project write the requirements
 
-Create the Protocol in its own folder, named for the question, with the data inside it, so that it runs on any machine. If you have no file access of your own (an agent reaching arc only through `arc mcp`), you cannot copy the data in: ask the user to put the data file in a new folder named for the question and give you that folder's absolute path, then create the Protocol there and load the file by a path relative to it (`sales.csv`, not its absolute path). Do not create the Protocol in a folder that already holds other files, such as Downloads: sharing the Protocol would share them too. A step that reads a file by its absolute path ties the Protocol to this machine. Then, for a project only, write the requirements into its `README.md`: the question, the end state, the data sources, what is in and out of scope, the checks the answer must pass, and who will read it. Show the user the README and have it agreed before profiling. If they change it, write it again: each write is kept in history.
+Create the Protocol in its own folder, named for the question, with the data inside it, so that it runs on any machine. A Protocol's name is a lowercase letter followed by lowercase letters, digits or underscores (`monthly_sales`, not `monthly-sales`), and arc refuses any other; without `--name` it takes the folder's name. If you have no file access of your own (an agent reaching arc only through `arc mcp`), you cannot copy the data in: ask the user to put the data file in a new folder named for the question and give you that folder's absolute path, then create the Protocol there and load the file by a path relative to it (`sales.csv`, not its absolute path). Do not create the Protocol in a folder that already holds other files, such as Downloads: sharing the Protocol would share them too. A step that reads a file by its absolute path ties the Protocol to this machine. Then, for a project only, write the requirements into its `README.md`: the question, the end state, the data sources, what is in and out of scope, the checks the answer must pass, and who will read it. Show the user the README and have it agreed before profiling. If they change it, write it again: each write is kept in history.
 
 | Step | CLI | MCP |
 | --- | --- | --- |
@@ -52,14 +52,14 @@ Create the Protocol in its own folder, named for the question, with the data ins
 Over MCP, pass `dir` as the folder's absolute path and the README's text as `content`:
 
 ```json tool=protocol_write_file
-{"path": "README.md", "content": "# Monthly sales by category\n\n...", "dir": "/Users/me/work/monthly-sales"}
+{"path": "README.md", "content": "# Monthly sales by category\n\n...", "dir": "/Users/me/work/monthly_sales"}
 ```
 
 The same two steps from a shell, run in a folder that already holds another Protocol:
 
 ```sh arc-example
-arc create-protocol monthly-sales --name monthly-sales
-arc protocol write-file README.md --dir monthly-sales <<'EOF'
+arc create-protocol monthly_sales --name monthly_sales
+arc protocol write-file README.md --dir monthly_sales <<'EOF'
 # Monthly sales by category
 
 Question: how do sales move month to month in each category?
@@ -71,7 +71,7 @@ EOF
 ```
 
 ```text expect
-wrote README.md as a readme in monthly-sales
+wrote README.md as a readme in monthly_sales
 ```
 
 ## Worked examples
@@ -96,7 +96,7 @@ wrote README.md as a readme in monthly-sales
 | You sized the work up because the data looked messy | Size by the question, not the data. Profiling deals with the mess |
 | `a spec already exists at <dir>/arcform.yaml` | A Protocol is already there. Use it, or create the new one in its own folder |
 | `<dir> holds no arcform.yaml; make the Protocol first` | Create the Protocol before writing its README |
-| `<path> is not a file arc writes` | `protocol_write_file` (`arc protocol write-file`) accepts only `README.md`, `schemas/<name>.json` and `panels/<name>.yaml`. The requirements go in `README.md` at the Protocol's top level |
+| `<path> is not a file arc writes` | `protocol_write_file` (`arc protocol write-file`) accepts only `README.md`, `schemas/<name>.json`, `charts/<name>.yaml` and `dashboards/<name>.yaml`. The requirements go in `README.md` at the Protocol's top level |
 | `report.md is written by the report_write tool, not this one` | The report goes through `report_write` (`arc report write`), at the present stage, not through `protocol_write_file` |
 | The README landed in the wrong Protocol | `--dir` defaults to the current folder; pass the new Protocol's folder. Over MCP, `dir` must be absolute |
 | The user rewrote the requirements and wants the old ones back | `history_restore` with `id`, `file` set to `README.md`, and `dir` (`arc history restore <id> --file README.md --dir <dir>`) |

@@ -137,7 +137,7 @@ fn read_log_parses_every_line_kind() {
     let lines = [
         r#"{"at":"2026-10-17T01:02:03.004Z","file":"arcform.yaml","kind":"save","interface":"mcp","version":"v1","step":"load","change":"added"}"#,
         r#"{"at":"2026-10-17T01:02:04.004Z","file":"arcform.yaml","kind":"checkpoint","interface":"terminal","version":"v2","steps":[{"step":"a","change":"edited"},{"step":"b","change":"removed"}]}"#,
-        r#"{"at":"2026-10-17T01:02:05.004Z","file":"panels/a.yaml","kind":"save","version":"v3"}"#,
+        r#"{"at":"2026-10-17T01:02:05.004Z","file":"charts/a.yaml","kind":"save","version":"v3"}"#,
         "this is not a log line",
         r#"{"at":"2026-10-17T01:02:06.004Z","file":"report.md","kind":"save","interface":"brightfield","version":"v4"}"#,
     ];
@@ -180,7 +180,7 @@ fn read_log_parses_every_line_kind() {
             ),
             line(
                 "2026-10-17T01:02:05.004Z",
-                "panels/a.yaml",
+                "charts/a.yaml",
                 "save",
                 None,
                 "v3",

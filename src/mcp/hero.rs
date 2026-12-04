@@ -927,7 +927,7 @@ fn protocol_create_schema() -> Value {
         "type": "object",
         "properties": {
             "dir": { "type": "string", "description": "The directory to make the Protocol in; arcform.yaml is written there. Made if absent." },
-            "name": { "type": "string", "description": "The Protocol's name. Defaults to the directory's name." },
+            "name": { "type": "string", "description": "The Protocol's name: a lowercase letter, then lowercase letters, digits or underscores ([a-z][a-z0-9_]*). Defaults to the directory's name." },
             "engine": { "type": "string", "description": "The SQL engine the Protocol targets. Defaults to duckdb." },
             "db": { "type": "string", "description": "The Protocol's working database file, relative to the directory. Defaults to none." }
         },
@@ -969,7 +969,7 @@ fn protocol_read_schema() -> Value {
 // protocol_write_file
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Write a schema, panel or README file of a Protocol, as `arc protocol
+/// Write a schema, chart, dashboard or README file of a Protocol, as `arc protocol
 /// write-file` does: both call `write_protocol_file`. `dir` defaults to `.`.
 /// The result names the file's `path`, its `kind` and any `warnings`; a refusal
 /// is an error result with the folder untouched.
@@ -992,8 +992,8 @@ fn protocol_write_file_schema() -> Value {
     json!({
         "type": "object",
         "properties": {
-            "path": { "type": "string", "description": "The file's path relative to the Protocol directory: schemas/<name>.json, panels/<name>.yaml or README.md." },
-            "content": { "type": "string", "description": "The whole file. A schema must be JSON and a panel YAML with a `plot` key." },
+            "path": { "type": "string", "description": "The file's path relative to the Protocol directory: schemas/<name>.json, charts/<name>.yaml, dashboards/<name>.yaml or README.md." },
+            "content": { "type": "string", "description": "The whole file. A schema must be JSON; a chart YAML with one `plot` at its top level; a dashboard YAML holding a `plot` or naming charts with `chart: <name>` entries in a `hconcat` or `vconcat` list." },
             "dir": { "type": "string", "description": "Protocol directory (where arcform.yaml lives). Defaults to the current directory." }
         },
         "required": ["path", "content"]
@@ -1060,32 +1060,59 @@ fn table_describe_schema() -> Value {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// panel_check
+// chart_check and chart_move_panels
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// What each panel of a Protocol names that the Protocol does not make, as `arc
-/// panel check` prints it. A panel with findings is a result, not an error.
-fn panel_check(args: &Value) -> ToolResult {
+/// What each chart and dashboard of a Protocol names that the Protocol does not
+/// make, as `arc chart check` prints it. A file with findings is a result, not
+/// an error. Each file of an old `panels/` folder is also listed under
+/// `to_move`, with the place `chart_move_panels` would move it to.
+fn chart_check(args: &Value) -> ToolResult {
     let dir = dir_arg(args)?;
-    let checked = crate::panel_check::check_panels(&dir)
+    let checked = crate::chart_check::check_charts(&dir)
         .map_err(|e| e.to_string())?
         .1;
-    let panels: Vec<Value> = checked
+    let files: Vec<Value> = checked
         .iter()
-        .map(|(panel, findings)| {
+        .map(|(file, findings)| {
             json!({
-                "panel": panel.display().to_string(),
+                "file": file.display().to_string(),
                 "findings": findings.iter().map(ToString::to_string).collect::<Vec<_>>(),
+            })
+        })
+        .collect();
+    let to_move: Vec<Value> = checked
+        .iter()
+        .filter(|(file, _)| file.starts_with(crate::chart_check::PANELS_DIR))
+        .map(|(file, _)| {
+            json!({
+                "from": file.display().to_string(),
+                "to": crate::chart_check::dashboard_for_panel(file).display().to_string(),
             })
         })
         .collect();
     let clean = checked.iter().all(|(_, findings)| findings.is_empty());
     Ok(ToolOutput::json(
-        json!({ "clean": clean, "panels": panels }),
+        json!({ "clean": clean, "files": files, "to_move": to_move }),
     ))
 }
 
-fn panel_check_schema() -> Value {
+/// Move each file of a Protocol's old `panels/` folder to `dashboards/`, as `arc
+/// chart move-panels` does: both call `move_panels`.
+fn chart_move_panels(args: &Value) -> ToolResult {
+    let dir = dir_arg(args)?;
+    let history = open_history()?;
+    let moves = crate::protocol_files::move_panels(&dir, &history).map_err(|e| e.to_string())?;
+    let moved: Vec<Value> = moves
+        .iter()
+        .map(|(from, to)| {
+            json!({ "from": from.display().to_string(), "to": to.display().to_string() })
+        })
+        .collect();
+    Ok(ToolOutput::json(json!({ "moved": moved })))
+}
+
+fn chart_check_schema() -> Value {
     json!({
         "type": "object",
         "properties": {
@@ -1320,24 +1347,31 @@ pub(super) fn tools() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "protocol_write_file",
-            description: "Write one file of a Protocol, as `arc protocol write-file` does: a table's schema (schemas/<name>.json, JSON), a panel (panels/<name>.yaml, YAML with a `plot` key) or README.md. The file is written whole, replacing one already there, and the state it replaces is kept in its history. A path outside the Protocol's folder, any other place and content that does not read as its kind are refused with nothing written; report.md has a tool of its own, report_write. Runs nothing.",
+            description: "Write one file of a Protocol, as `arc protocol write-file` does: a table's schema (schemas/<name>.json, JSON), a chart (charts/<name>.yaml, YAML with one `plot` at its top level), a dashboard (dashboards/<name>.yaml, YAML holding a `plot`, or arranging charts by name with `chart: <name>` entries in a `hconcat` or `vconcat` list) or README.md. panels/ is kept for the Panel and refused. The file is written whole, replacing one already there, and the state it replaces is kept in its history. A path outside the Protocol's folder, any other place and content that does not read as its kind are refused with nothing written; report.md has a tool of its own, report_write. Runs nothing.",
             input_schema: protocol_write_file_schema,
             handler: protocol_write_file,
             annotations: Annotations::EDITS,
         },
         ToolDef {
             name: "report_write",
-            description: "Write report.md beside a Protocol, as `arc report write` does: your `prose` (the answer, its caveats and the next steps) first, then three sections arc writes from the run's contract. \"How this was derived\" lists each step in order with its description, status and the tables it made with their row counts; \"Charts\" lists each panel with its title and anything panel_check would say of it; \"Run\" gives the run id, when it finished, its outcome and each asset's content hash. Uses the newest run unless `run` names one; arc's sections follow your prose, so leave your own headings out of it. The panel findings are checked against the Protocol's current database, not the run's (or, before it has one, against the tables its steps make), and a database that cannot be opened is noted in the section instead of stopping the report. Replaces a report already there, and the state it replaces is kept in its history. A Protocol that has not run, or a `run` with no contract, is refused with nothing written: run the Protocol first with protocol_run. Runs nothing.",
+            description: "Write report.md beside a Protocol, as `arc report write` does: your `prose` (the answer, its caveats and the next steps) first, then three sections arc writes from the run's contract. \"How this was derived\" lists each step in order with its description, status and the tables it made with their row counts; \"Charts\" lists each chart and dashboard with its title and anything chart_check would say of it; \"Run\" gives the run id, when it finished, its outcome and each asset's content hash. Uses the newest run unless `run` names one; arc's sections follow your prose, so leave your own headings out of it. The chart findings are checked against the Protocol's current database, not the run's (or, before it has one, against the tables its steps make), and a database that cannot be opened is noted in the section instead of stopping the report. Replaces a report already there, and the state it replaces is kept in its history. A Protocol that has not run, or a `run` with no contract, is refused with nothing written: run the Protocol first with protocol_run. Runs nothing.",
             input_schema: report_write_schema,
             handler: report_write,
             annotations: Annotations::EDITS,
         },
         ToolDef {
-            name: "panel_check",
-            description: "Check each panel (panels/<name>.yaml) of a Protocol against what the Protocol makes, as `arc panel check` does. A mark's `data.from` must be a key of the panel's own `data:` or a table in the Protocol's database, and a channel written as a bare string (`x: name`) must be a column of that table; marks nested under `hconcat`/`vconcat` are checked too. Not checked: object-valued channels (expressions and aggregates), a `data:` that is a bare string, and three-part `catalog.schema.table` names. A file that is not YAML or holds no `plot` is reported as a finding. Returns `clean` and, for each panel, its `findings` as plain sentences. Before the Protocol has run there is no database, so a table is checked against the relations its steps produce and columns are not checked. Opens the database read-only. protocol_write_file reports the same findings as `warnings` when it writes a panel.",
-            input_schema: panel_check_schema,
-            handler: panel_check,
+            name: "chart_check",
+            description: "Check each chart (charts/<name>.yaml) and dashboard (dashboards/<name>.yaml) of a Protocol against what the Protocol makes, as `arc chart check` does. A mark's `data.from` must be a key of the file's own `data:` (for a dashboard, also of a chart it names) or a table in the Protocol's database, and a channel written as a bare string (`x: name`) must be a column of that table; marks nested under `hconcat`/`vconcat` are checked too. A dashboard's `chart: <name>` entry must name a file charts/<name>.yaml. Not checked: object-valued channels (expressions and aggregates), a `data:` that is a bare string, and three-part `catalog.schema.table` names. A file that is not YAML, a chart with no `plot` at its top level, and a dashboard with no `plot` that names no chart are reported as findings. Returns `clean` and, for each file, its `findings` as plain sentences. Files under panels/, from a Protocol written before charts/ and dashboards/, are checked as dashboards and listed in `to_move` with where chart_move_panels would put them (Brightfield v0.1.9 and earlier draw only panels/, so move them only for a newer Brightfield). Before the Protocol has run there is no database, so a table is checked against the relations its steps produce and columns are not checked. Opens the database read-only. protocol_write_file reports the same findings as `warnings` when it writes a chart or dashboard.",
+            input_schema: chart_check_schema,
+            handler: chart_check,
             annotations: Annotations::READS_OPEN,
+        },
+        ToolDef {
+            name: "chart_move_panels",
+            description: "Move each file under panels/ of a Protocol written before charts/ and dashboards/ to dashboards/ under the same name, as `arc chart move-panels` does, so panels/ is left for the Panel. Brightfield draws dashboards/ from its first release after v0.1.9; v0.1.9 and earlier draw only panels/, so move only for a user with a newer Brightfield. Each moved file is recorded in its history, and panels/ is removed once empty. Refused with nothing moved when a name is already taken in dashboards/. Returns `moved`, each move's `from` and `to`. Runs nothing.",
+            input_schema: chart_check_schema,
+            handler: chart_move_panels,
+            annotations: Annotations::EDITS,
         },
         ToolDef {
             name: "table_describe",

@@ -1,12 +1,12 @@
-# Composing one linked panel
+# Composing one linked dashboard
 
-A dashboard is one panel: a Mosaic spec at `panels/<name>.yaml`, written with `protocol_write_file` (`arc protocol write-file`), that Brightfield draws as linked views. This page says how the views link, which one leads, how the data's quality sits beside them, and what Brightfield cannot draw. `../presenting-findings/references/panels.md` has the chart kinds Brightfield draws, one example of each, and where it departs from Mosaic; read it first, and come back here to put them together.
+A dashboard is a Mosaic spec at `dashboards/<name>.yaml`, written with `protocol_write_file` (`arc protocol write-file`), that Brightfield draws as linked views. This page says how the views link, which one leads, how the data's quality sits beside them, and what Brightfield cannot draw. `../presenting-findings/references/charts.md` has the chart kinds Brightfield draws, one example of each, and where it departs from Mosaic; read it first, and come back here to put them together.
 
 The views follow from the claim you found in `references/exploring.md`. Nothing on this page says which views to use or how many: a two-view dashboard can be right, and so can a six-view one.
 
-## One panel, one table, one selection
+## One dashboard, one table, one selection
 
-- **One panel.** Lay the views out as a `hconcat` or `vconcat` list of plots, nested as deep as the layout needs. Each plot has its own `plot` list of marks and its own attributes (`title`, `xLabel`, `width`, `height`), as siblings of its `plot` key.
+- **One dashboard.** Lay the views out as a `hconcat` or `vconcat` list of plots, nested as deep as the layout needs. Each plot has its own `plot` list of marks and its own attributes (`title`, `xLabel`, `width`, `height`), as siblings of its `plot` key.
 - **One table.** Every view reads the same table, through `data: { from: <table> }`. A crossfilter can only isolate rows that every view shares. When the views need columns from several sources, or a derived column (a status flag, a bucket), record one step that makes a table holding all of them, run, and point every view at it.
 - **One selection.** Declare it once at the top level, `params: { sel: { select: crossfilter } }`, and have every interactor publish into it (`as: $sel`) and every responder read it. Without the declaration Brightfield draws the views and puts a banner over them saying the interaction had no effect.
 
@@ -23,7 +23,7 @@ How a responder reads the selection depends on its kind:
 
 You decide which views drive and which respond. Usually the focal view drives; when the claim is about a category ("vans are the slow ones"), the bars of that category may lead and the distribution respond.
 
-**Colour.** For a magnitude, Brightfield's default is `viridis`; a single-hue ramp is also fine; never a rainbow such as `turbo`. Prefer `viridis`: a single-hue ramp whose dark end is near a dark background loses its top values. You cannot render the panel, so when you use a single-hue ramp, ask the user to check the largest values in Brightfield's dark mode. Colour a dimension of eight values or fewer by identity (see the limits below).
+**Colour.** For a magnitude, Brightfield's default is `viridis`; a single-hue ramp is also fine; never a rainbow such as `turbo`. Prefer `viridis`: a single-hue ramp whose dark end is near a dark background loses its top values. You cannot render the dashboard, so when you use a single-hue ramp, ask the user to check the largest values in Brightfield's dark mode. Colour a dimension of eight values or fewer by identity (see the limits below).
 
 ## The data's quality, beside the views
 
@@ -46,11 +46,11 @@ When the profile found other problems (rows that fail the schema, a column typed
 
 ## The grid
 
-Every dashboard rests on the grid of its table, so the user can answer their row-level questions. Brightfield draws that grid itself, for the table the panel reads, and a brush in the panel filters it. Do not draw one in the panel: Brightfield draws no Mosaic `table` input.
+Every dashboard rests on the grid of its table, so the user can answer their row-level questions. Brightfield draws that grid itself, for the table the dashboard reads, and a brush in the dashboard filters it. Do not draw one in the dashboard: Brightfield draws no Mosaic `table` input.
 
 ## The claim and the credit, in a drawn title
 
-A concat panel's (`hconcat` or `vconcat`) top-level `title` is not drawn: not in the chart document, not in the tiles, not in `export-png`. The report uses it as a caption, both arc's `report_write` and Brightfield's PDF. In a single-`plot` panel the top-level title is the plot's own title. A title that is drawn is a plot's own `title`, so:
+A concat dashboard's (`hconcat` or `vconcat`) top-level `title` is not drawn: not in the chart document, not in the tiles, not in `export-png`. The report uses it as a caption, both arc's `report_write` and Brightfield's PDF. In a single-`plot` file the top-level title is the plot's own title. A title that is drawn is a plot's own `title`, so:
 
 - Keep the claim in the top-level `title`, for Mosaic and for the report's caption.
 - Put the claim as the focal plot's `title` as well, so the person looking at the dashboard, or at its exported picture, reads it.
@@ -60,15 +60,15 @@ A concat panel's (`hconcat` or `vconcat`) top-level `title` is not drawn: not in
 
 A composition that reaches past these draws wrongly or not at all.
 
-- **At most eight colours.** Brightfield's palette has eight and repeats past them. Colour by a dimension of eight values or fewer, or highlight the few the claim is about and grey the rest (`panels.md`, "Past eight series").
+- **At most eight colours.** Brightfield's palette has eight and repeats past them. Colour by a dimension of eight values or fewer, or highlight the few the claim is about and grey the rest (`charts.md`, "Past eight series").
 - **At most 60 categories** on an axis. Past that, aggregate or fold the tail into `Other` in a step.
 - **No facets.** `fx` and `fy` are not drawn: every row lands on one plot. Use separate plots in the `hconcat`/`vconcat` instead.
-- **No `table` input.** The grid is Brightfield's, outside the panel.
+- **No `table` input.** The grid is Brightfield's, outside the dashboard.
 - **No `text` mark for a count.** It does not aggregate.
 - **No hexbin through a map projection.** For a dense point map, draw a hexbin over plain longitude and latitude, which is an equirectangular map, and label the axes `longitude` and `latitude`.
 - **`opacity` and `r` on dots are not drawn.** Overplotting cannot be thinned by opacity or sized by radius: bin it (a hexbin) or colour it.
 - **No log, sqrt or symlog colour scale.** The colour of a skewed count is linear. See "Colour for a skewed count" below.
-- **`colorScale: quantize` on a hexbin fill does not match its legend, and `colorLabel` is not drawn.** Do not use either; say in the plot's title what the colour counts. `panels.md`'s quantize rule holds for ordinary fills; only a hexbin fill mismatches its legend.
+- **`colorScale: quantize` on a hexbin fill does not match its legend, and `colorLabel` is not drawn.** Do not use either; say in the plot's title what the colour counts. `charts.md`'s quantize rule holds for ordinary fills; only a hexbin fill mismatches its legend.
 
 ### Colour for a skewed count
 
@@ -78,7 +78,7 @@ When most bins hold a few rows and a handful hold very many, a linear ramp spend
 
 Before you hand over:
 
-1. `panel_check` (`arc panel check`) is clean, and `protocol_write_file` gave no `warnings`. It checks tables and bare-string columns; it does not look inside `{ bin: … }` or `{ count: }`, so check those column names with `table_describe`.
+1. `chart_check` (`arc chart check`) is clean, and `protocol_write_file` gave no `warnings`. It checks tables and bare-string columns; it does not look inside `{ bin: … }` or `{ count: }`, so check those column names with `table_describe`.
 2. The takeaway fits in one sentence, and the top-level `title` and the focal plot's `title` say it. For CC BY data, the focal plot's `title` also carries the credit.
 3. The dashboard reads without hover: every plot has a title or axis labels that say what it shows.
 4. Nothing is claimed as causal that is only associated.
@@ -89,12 +89,12 @@ Before you hand over:
 
 This is the composition for one dataset's story, not a layout to copy. The fixture holds 180 delivery jobs; exploring found that delivery time has two peaks, bikes and vans, and that `minutes` is missing in 9 jobs. The bikes' and vans' median times were 14 and 47 minutes, while within each type the zone medians ran from 12.5 to 15.5 minutes for bikes and from 42.5 to 52 for vans, so courier type matters far more than zone. So the focal view is the distribution of `minutes`, brushed; the responders are the jobs' distances against their times, the courier types and the zones; and the quality view counts the jobs the other views select with and without a time.
 
-A step makes the one table the dashboard reads, with the quality split as a column; the run makes it; the panel is written and checked:
+A step makes the one table the dashboard reads, with the quality split as a column; the run makes it; the dashboard is written and checked:
 
 ```sh arc-example fixture=dashboard-from-data
 arc sql record "SELECT *, CASE WHEN minutes IS NULL THEN 'missing' ELSE 'complete' END AS minutes_status FROM jobs" --name jobs_dashboard --description "The jobs the dashboard reads, with whether each has a recorded time"
 arc run
-arc protocol write-file panels/overview.yaml <<'YAML'
+arc protocol write-file dashboards/overview.yaml <<'YAML'
 title: Delivery time is two populations, bikes and vans; courier type matters far more than zone
 params:
   sel: { select: crossfilter }
@@ -182,11 +182,11 @@ hconcat:
       height: 100
       marginLeft: 90
 YAML
-arc panel check
+arc chart check
 ```
 
 ```text expect
-wrote panels/overview.yaml as a panel
+wrote dashboards/overview.yaml as a dashboard
 ```
 
-`arc panel check` printing nothing, and exiting 0, is the clean result. Over MCP, `panel_check` returns `clean` as true.
+`arc chart check` printing nothing, and exiting 0, is the clean result. Over MCP, `chart_check` returns `clean` as true.

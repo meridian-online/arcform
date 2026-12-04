@@ -341,6 +341,7 @@ protocol_cmd=(
   --no-new-privs --inh-caps=-all --bounding-set=-all
   env -i HOME="$PROTOCOL_HOME" PATH="$SAFE_PATH" LANG=C.UTF-8 NO_COLOR=1
   RUN_ID="$RUN_ID" PROTOCOL_REF="$PROTOCOL_REF"
+  FINETYPE_DUCKDB_EXT="${FINETYPE_DUCKDB_EXT:-}"
 )
 
 # ---- exchange -----------------------------------------------------------------

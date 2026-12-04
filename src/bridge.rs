@@ -275,11 +275,7 @@ pub fn init_from_descriptor(name: &str, descriptor_path: &Path) -> Result<()> {
 /// Generate a project from a descriptor under `base`. Separated from
 /// [`init_from_descriptor`] for testability — tests pass a tempdir as `base`.
 pub fn init_from_descriptor_at(name: &str, descriptor_path: &Path, base: &Path) -> Result<()> {
-    if name.trim().is_empty() {
-        return Err(Error::ManifestValidation(
-            "project name cannot be empty".to_string(),
-        ));
-    }
+    crate::manifest::check_protocol_name(name)?;
 
     let bytes = std::fs::read(descriptor_path).map_err(|source| Error::FileRead {
         path: descriptor_path.to_path_buf(),
@@ -531,6 +527,21 @@ mod tests {
         let d = parse(json);
         let err = generate("demo", &d, Path::new("tests/fixtures")).unwrap_err();
         assert!(err.to_string().contains("no duckdb"), "got: {err}");
+    }
+
+    // The Protocol name rule is checked before the descriptor is read: a name outside
+    // [a-z][a-z0-9_]* is refused with the rule, and no project folder appears.
+    #[test]
+    fn a_name_outside_the_rule_is_refused_before_the_descriptor_is_read() {
+        let base = tempfile::tempdir().unwrap();
+        // No file here: a refusal naming the rule, not a read error, shows the name was
+        // checked first.
+        let descriptor = base.path().join("missing.datapackage.json");
+        let err = init_from_descriptor_at("palmer-penguins", &descriptor, base.path())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("[a-z][a-z0-9_]*"), "{err}");
+        assert!(!base.path().join("palmer-penguins").exists());
     }
 
     #[test]

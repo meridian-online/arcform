@@ -678,7 +678,7 @@ fn a_way_a_caller_names_is_on_every_entry_its_calls_record() {
     // A restore checkpoints what it replaces, through the same handle; the
     // file changes by hand first, so the state replaced is not the newest
     // entry's and is not skipped as a duplicate.
-    fs::write(dir.join(MANIFEST_FILENAME), "name: by-hand\n").unwrap();
+    fs::write(dir.join(MANIFEST_FILENAME), "name: by_hand\n").unwrap();
     history.restore(&dir, &saved.id).unwrap();
 
     let kinds: Vec<HistoryKind> = history

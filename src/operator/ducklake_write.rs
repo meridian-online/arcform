@@ -543,7 +543,7 @@ fn parquet_shape(path: &Path) -> Result<(Vec<String>, u64)> {
         let what = format!("{what} {}", path.display());
         move |e: duckdb::Error| failed(format!("{what}: {e}"))
     };
-    let conn = duckdb::Connection::open_in_memory().map_err(context("open duckdb for"))?;
+    let conn = crate::scratch_duckdb::open_in_memory().map_err(context("open duckdb for"))?;
     let file = sql_string_literal(&path.display().to_string());
     let mut stmt = conn
         .prepare(&format!("DESCRIBE SELECT * FROM read_parquet({file})"))
@@ -942,7 +942,7 @@ fn file_digest(path: &Path) -> Result<(u64, String)> {
 /// DuckDB database (DuckLake keeps its snapshots in `ducklake_snapshot`).
 fn snapshot_time(catalog_file: &Path, snapshot: i64) -> Result<String> {
     let context = |e: duckdb::Error| failed(format!("read the snapshot's commit time: {e}"));
-    let conn = duckdb::Connection::open_in_memory().map_err(context)?;
+    let conn = crate::scratch_duckdb::open_in_memory().map_err(context)?;
     conn.execute_batch(&format!(
         "ATTACH {} AS arc_catalog (READ_ONLY);",
         sql_string_literal(&catalog_file.display().to_string())
@@ -1261,7 +1261,7 @@ credential:
         let queued = crate::lake::take_run_record_uploads();
         assert_eq!(queued.len(), 1);
         assert_eq!(queued[0].key, "lake-test/runs/run-3.json");
-        let conn = duckdb::Connection::open_in_memory().unwrap();
+        let conn = crate::scratch_duckdb::open_in_memory().unwrap();
         conn.execute_batch(&format!(
             "LOAD ducklake; ATTACH {} AS l (READ_ONLY);",
             sql_string_literal(&format!(
@@ -1365,7 +1365,7 @@ credential:
         };
         for (credential, kind) in [(&r2, "r2"), (&s3, "s3")] {
             let lake = cfg.live_lake(credential);
-            let conn = duckdb::Connection::open_in_memory().unwrap();
+            let conn = crate::scratch_duckdb::open_in_memory().unwrap();
             conn.execute_batch("INSTALL httpfs; LOAD httpfs;").unwrap();
             conn.execute_batch(&credential.secret_sql()).unwrap();
             let file = format!("{}ab/cd.parquet", lake.write_path);
@@ -1384,7 +1384,7 @@ credential:
     /// Three codes at `data/codes.parquet`, with their descriptor beside them.
     fn write_codes(p: &Path) {
         std::fs::create_dir_all(p.join("data")).unwrap();
-        let conn = duckdb::Connection::open_in_memory().unwrap();
+        let conn = crate::scratch_duckdb::open_in_memory().unwrap();
         conn.execute_batch(&format!(
             "COPY (SELECT printf('c%03d', range) AS code, 'label' AS label FROM range(3)) TO {} (FORMAT parquet);",
             sql_string_literal(&p.join("data/codes.parquet").display().to_string())
@@ -1646,7 +1646,7 @@ credential:
 
         // The snapshot names the run and its record.
         let info: String = {
-            let conn = duckdb::Connection::open_in_memory().unwrap();
+            let conn = crate::scratch_duckdb::open_in_memory().unwrap();
             conn.execute_batch(&format!(
                 "LOAD ducklake; ATTACH {} AS l (READ_ONLY);",
                 sql_string_literal(&format!(

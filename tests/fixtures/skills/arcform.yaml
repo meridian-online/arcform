@@ -1,4 +1,4 @@
-name: skills-fixture
+name: skills_fixture
 engine: duckdb
 engine_version: '>=1.0'
 steps:

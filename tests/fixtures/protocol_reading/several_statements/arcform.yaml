@@ -1,4 +1,4 @@
-name: several-statements
+name: several_statements
 engine: duckdb
 steps:
   - name: build

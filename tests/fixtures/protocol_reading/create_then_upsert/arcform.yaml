@@ -1,4 +1,4 @@
-name: create-then-upsert
+name: create_then_upsert
 engine: duckdb
 steps:
   - name: step_1

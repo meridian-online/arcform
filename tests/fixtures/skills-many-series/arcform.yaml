@@ -1,4 +1,4 @@
-name: skills-many-series-fixture
+name: skills_many_series_fixture
 engine: duckdb
 engine_version: '>=1.0'
 steps:

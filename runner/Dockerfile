@@ -48,6 +48,39 @@ RUN cargo build --release --locked --bin arc --jobs "${CARGO_BUILD_JOBS}" \
  && /usr/local/bin/arc --version \
  && rm -rf target
 
+# ---- tools: what open-dataset Protocols run beside arc ------------------------
+FROM --platform=linux/arm64 ${BASE_IMAGE} AS tools
+
+# uv runs the Python scripts `op: uv@1` steps carry; finetype types and checks
+# columns for `datapackage_describe` and `finetype_validate`, the second loading
+# finetype's DuckDB extension, built for the same DuckDB release arc links. Each
+# download is checked against the digest GitHub publishes for the release asset.
+ARG UV_VERSION=0.13.12
+ARG UV_SHA256=33566e9a9736a658745e843cae59e9d749c46b370ec1a96394a1bbae4cfc64bc
+ARG FINETYPE_VERSION=v0.6.68
+ARG FINETYPE_SHA256=ef897da7e7c19d482ca947c86d1956ee408e73798807f2016c1c2f5e33abc1f3
+ARG FINETYPE_EXTENSION_SHA256=6c831e3736d7c6b2dea469a43650cdf07baa0890bf0276b4520df982602d9ae7
+
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates curl \
+ && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /tools
+RUN set -eu; \
+    curl -fsSL -o uv.tar.gz \
+      "https://github.com/astral-sh/uv/releases/download/${UV_VERSION}/uv-aarch64-unknown-linux-gnu.tar.gz"; \
+    echo "${UV_SHA256}  uv.tar.gz" | sha256sum -c -; \
+    tar -xzf uv.tar.gz --strip-components=1 uv-aarch64-unknown-linux-gnu/uv; \
+    base="https://github.com/meridian-online/finetype/releases/download/${FINETYPE_VERSION}"; \
+    curl -fsSL -o finetype.tar.gz "$base/finetype-${FINETYPE_VERSION}-aarch64-unknown-linux-gnu.tar.gz"; \
+    echo "${FINETYPE_SHA256}  finetype.tar.gz" | sha256sum -c -; \
+    tar -xzf finetype.tar.gz finetype; \
+    curl -fsSL -o finetype.duckdb_extension \
+      "$base/finetype-${FINETYPE_VERSION}-aarch64-unknown-linux-gnu.duckdb_extension"; \
+    echo "${FINETYPE_EXTENSION_SHA256}  finetype.duckdb_extension" | sha256sum -c -; \
+    rm uv.tar.gz finetype.tar.gz; \
+    chmod 0755 uv finetype; chmod 0644 finetype.duckdb_extension
+
 # ---- runtime ----------------------------------------------------------------
 FROM --platform=linux/arm64 ${BASE_IMAGE}
 
@@ -55,15 +88,24 @@ FROM --platform=linux/arm64 ${BASE_IMAGE}
 # --aws-sigv4), jq reads the exchange's replies, git fetches the pinned commit,
 # setpriv (util-linux) runs the Protocol as an unprivileged user, and pkill and
 # pgrep (procps) stop what it leaves running before its outputs are uploaded.
+# python3 is the interpreter uv runs a Protocol's scripts with, so a run needs
+# no Python download.
 RUN apt-get update \
- && apt-get install -y --no-install-recommends ca-certificates curl git jq procps util-linux \
+ && apt-get install -y --no-install-recommends ca-certificates curl git jq procps python3 util-linux \
  && rm -rf /var/lib/apt/lists/* \
  && useradd --create-home --uid 10001 --user-group --shell /usr/sbin/nologin protocol
 
 COPY --from=build /duckdb/libduckdb.so /usr/local/lib/libduckdb.so
 COPY --from=build /duckdb/duckdb /usr/local/bin/duckdb
 COPY --from=build /usr/local/bin/arc /usr/local/bin/arc
-RUN ldconfig && arc --version && duckdb --version && command -v setpriv pkill pgrep
+COPY --from=tools /tools/uv /tools/finetype /usr/local/bin/
+COPY --from=tools /tools/finetype.duckdb_extension /usr/local/lib/finetype/finetype.duckdb_extension
+# Where `finetype_validate` finds the extension. The entrypoint passes it on to
+# the Protocol's steps, whose environment is otherwise built from nothing.
+ENV FINETYPE_DUCKDB_EXT=/usr/local/lib/finetype/finetype.duckdb_extension
+RUN ldconfig && arc --version && duckdb --version && command -v setpriv pkill pgrep \
+ && python3 --version && uv --version && finetype --version \
+ && duckdb -unsigned -c "LOAD '${FINETYPE_DUCKDB_EXT}'"
 COPY runner/entrypoint.sh /usr/local/bin/arc-runner
 
 # The entrypoint starts as root so the credential it holds is out of the

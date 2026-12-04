@@ -114,9 +114,9 @@ jq -r 'select(.type == "assistant") | .message.content[]
     else empty end' ../transcript.jsonl
 ```
 
-## 4. Open the panels in Brightfield
+## 4. Open the charts in Brightfield
 
-Use Brightfield v0.1.7 or later, the first release that opens an agent-written Protocol with its panels: install it with `brew install meridian-online/tap/brightfield` (or `brew upgrade brightfield`) and check `brightfield --version`. For every session that wrote panels, open its Protocol folder in Brightfield and check each panel draws. arc checks a panel's table and column names; only Brightfield shows whether it can draw the chart. A panel that does not draw fails outcome 7.
+Use the first Brightfield release after v0.1.9, the first that reads a Protocol's `charts/` and `dashboards/` (v0.1.7 to v0.1.9 read only `panels/`): install it with `brew install meridian-online/tap/brightfield` (or `brew upgrade brightfield`) and check `brightfield --version`. For every session that wrote charts or dashboards, open its Protocol folder in Brightfield and check each one draws. arc checks their table, column and chart names; only Brightfield shows whether it can draw them. A chart that does not draw fails outcome 7.
 
 ## 5. Score
 
@@ -143,11 +143,11 @@ The `dashboard-from-data` skill answers "show me what's in this", which none of 
 | File | What it holds |
 | --- | --- |
 | `dashboard-tasks.yaml` | Three dashboard tasks (`size: dashboard`) on datasets outside Brightfield's start gallery: NASA's global temperature table, the Census Bureau's monthly retail sales and one month of US flight on-time data. Same six fields as `tasks.yaml`; the prompts ask to see the data and never name arc |
-| `score-dashboard.md` | The rubric: chose arc, a first picture within the first few minutes, a claim checked against a query, a quality view in the panel, at most one question, no template across the three tasks, and a clean `panel_check` |
+| `score-dashboard.md` | The rubric: chose arc, a first picture within the first few minutes, a claim checked against a query, a quality view in the dashboard, at most one question, no template across the three tasks, and a clean `chart_check` |
 
 The rubric is *proposed for review* and waits on the maintainer's approval. Until he approves it, run the tasks for practice but do not score a release against it.
 
-Run the preflight against the dashboard tasks with `TASKS=eval/analyst-workflow/dashboard-tasks.yaml eval/analyst-workflow/preflight.sh`. The ten-task count and the 4/4/2 sizes apply only to the default `tasks.yaml`; any other task file may use `size: dashboard`. Set up the agents and run a task as in sections 2 and 3, with these differences: the task has no plan playback, so there is no refinement to give; the time cap is 15 minutes, counted from the prompt and including the download of the data, and a session that reaches it without a clean panel fails outcome 6 of the dashboard rubric (`score-dashboard.md` says how the cap and the first-picture time treat downloads); and the analyst opens the data file or the Protocol folder in Brightfield when the agent says to, which is the "first picture" the rubric times.
+Run the preflight against the dashboard tasks with `TASKS=eval/analyst-workflow/dashboard-tasks.yaml eval/analyst-workflow/preflight.sh`. The ten-task count and the 4/4/2 sizes apply only to the default `tasks.yaml`; any other task file may use `size: dashboard`. Set up the agents and run a task as in sections 2 and 3, with these differences: the task has no plan playback, so there is no refinement to give; the time cap is 15 minutes, counted from the prompt and including the download of the data, and a session that reaches it without a clean dashboard fails outcome 6 of the dashboard rubric (`score-dashboard.md` says how the cap and the first-picture time treat downloads); and the analyst opens the data file or the Protocol folder in Brightfield when the agent says to, which is the "first picture" the rubric times.
 
 ## The datasets
 

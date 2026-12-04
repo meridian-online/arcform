@@ -850,7 +850,7 @@ pub fn commit(
     commit_info: &serde_json::Value,
 ) -> Result<CommitOutcome> {
     let targets = targets(tables)?;
-    let mut conn = duckdb::Connection::open_in_memory().map_err(db("open duckdb"))?;
+    let mut conn = crate::scratch_duckdb::open_in_memory().map_err(db("open duckdb"))?;
     conn.execute_batch("INSTALL ducklake; LOAD ducklake;")
         .map_err(db("load ducklake"))?;
     let remote = write_path.contains("://");
@@ -977,7 +977,7 @@ mod tests {
         fn parquet(&self, name: &str, select: &str) -> PathBuf {
             let path = self.dir.path().join("in").join(name);
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            let conn = duckdb::Connection::open_in_memory().unwrap();
+            let conn = crate::scratch_duckdb::open_in_memory().unwrap();
             conn.execute_batch(&format!(
                 "COPY ({select}) TO {} (FORMAT parquet);",
                 sql_string_literal(&path.display().to_string())
@@ -1004,7 +1004,7 @@ mod tests {
         /// Read the catalogue through a connection of the test's own, reading data
         /// files from the write path, closed before the next commit opens it.
         fn read<T>(&self, f: impl FnOnce(&duckdb::Connection) -> T) -> T {
-            let conn = duckdb::Connection::open_in_memory().unwrap();
+            let conn = crate::scratch_duckdb::open_in_memory().unwrap();
             conn.execute_batch(&format!(
                 "LOAD ducklake; ATTACH {} AS lake (DATA_PATH {}, OVERRIDE_DATA_PATH true);",
                 sql_string_literal(&format!("ducklake:{}", self.catalog().display())),

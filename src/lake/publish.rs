@@ -309,7 +309,7 @@ fn newer_change_in(
     place_catalogue(&file, Some(bytes))?;
 
     let context = |what: &'static str| move |e: duckdb::Error| failed(format!("{what}: {e}"));
-    let conn = duckdb::Connection::open_in_memory().map_err(context("open duckdb"))?;
+    let conn = crate::scratch_duckdb::open_in_memory().map_err(context("open duckdb"))?;
     let mut setup = String::from("INSTALL ducklake; LOAD ducklake;");
     if lake.data_path.starts_with("http://") || lake.data_path.starts_with("https://") {
         setup.push_str(" INSTALL httpfs; LOAD httpfs;");
@@ -804,7 +804,7 @@ mod tests {
         fn parquet(&self, name: &str, select: &str) -> PathBuf {
             let path = self.dir.path().join("in").join(name);
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            let conn = duckdb::Connection::open_in_memory().unwrap();
+            let conn = crate::scratch_duckdb::open_in_memory().unwrap();
             conn.execute_batch(&format!(
                 "COPY ({select}) TO {} (FORMAT parquet);",
                 sql_string_literal(&path.display().to_string())
@@ -878,7 +878,7 @@ mod tests {
 
         /// Attach the published catalogue over http, as a reader does.
         fn http<T>(&self, f: impl FnOnce(&duckdb::Connection) -> T) -> T {
-            let conn = duckdb::Connection::open_in_memory().unwrap();
+            let conn = crate::scratch_duckdb::open_in_memory().unwrap();
             conn.execute_batch(&format!(
                 "INSTALL httpfs; LOAD httpfs; LOAD ducklake; \
                  ATTACH {} AS lake (READ_ONLY, DATA_PATH {});",
