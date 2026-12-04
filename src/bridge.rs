@@ -529,6 +529,24 @@ mod tests {
         assert!(err.to_string().contains("no duckdb"), "got: {err}");
     }
 
+    // The Protocol name rule is checked before the descriptor is read: a name outside
+    // [a-z][a-z0-9_]* is refused with the rule, and no project folder appears.
+    #[test]
+    fn a_name_outside_the_rule_is_refused_before_the_descriptor_is_read() {
+        let base = tempfile::tempdir().unwrap();
+        let descriptor = base.path().join("d.datapackage.json");
+        std::fs::write(
+            &descriptor,
+            r#"{"resources": [{"name": "t", "path": "t.csv", "format": "csv", "schema": {"fields": []}}]}"#,
+        )
+        .unwrap();
+        let err = init_from_descriptor_at("palmer-penguins", &descriptor, base.path())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("[a-z][a-z0-9_]*"), "{err}");
+        assert!(!base.path().join("palmer-penguins").exists());
+    }
+
     #[test]
     fn split_duckdb_path_parses_and_rejects() {
         assert_eq!(
