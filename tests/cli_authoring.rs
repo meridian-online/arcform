@@ -375,6 +375,15 @@ fn a_protocol_name_outside_the_rule_is_refused_with_the_rule() {
         !base.path().join("monthly-sales").exists(),
         "a refused create leaves nothing behind"
     );
+
+    // A directory that gives no name at all is refused with that, not as an empty name.
+    let empty = tempfile::tempdir().unwrap();
+    let stderr = arc_refused(empty.path(), &["create-protocol", "."]);
+    assert!(stderr.contains("cannot derive a protocol name"), "{stderr}");
+    assert!(
+        !empty.path().join(MANIFEST_FILENAME).exists(),
+        "a refused create leaves nothing behind"
+    );
 }
 
 // ------------------------------------------------- where the database lives
