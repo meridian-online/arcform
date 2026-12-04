@@ -350,7 +350,7 @@ notify:
 - *A thin, versioned payload:* `{"version": "v1", "run_id", "protocol", "outcome", "checks": {"passed", "warned", "failed"}, "failed_checks": [{"name", "severity", "risk", "rows_returned"}], "record"}`, where `failed_checks` lists every check that warned or failed and `record` is the published record's address (`public_base` plus its key) when the run uploaded one, else `null`. No data rows, and no per-service body templates.
 - *Delivery never changes the run's outcome or exit code.* Each request has a 10-second timeout and follows no redirect. A 429 or 5xx answer is retried, three attempts in all, one and then two seconds apart; any other answer, a redirect, a refused connection and a timeout are not, so a dead receiver costs at most one timeout. A 2xx answer is delivered.
 - *Delivery is recorded* as `run.notify`: `delivered`, `attempts` (0 when nothing could be sent), `status` (the last answer's code, absent when none came) and `error` (absent when delivered), and an undelivered webhook prints `warning: the notify webhook was not delivered: <error>`. A run whose status is not in `on` sends nothing and records no `notify`. `arc test` takes `notify:` out of its copy, so a test never sends one.
-- *Egress filtering* (private, link-local and cloud-metadata addresses refused after DNS resolution) is the hosted runner's work; on a laptop arc posts wherever the variable says.
+- *Egress filtering.* With `ARC_NOTIFY_PUBLIC_ONLY=1` in arc's environment, which the hosted runner sets, the webhook refuses a receiver whose host resolves to any address that is not public (`notify::public_address`): unspecified, loopback, private (RFC 1918 and IPv6 unique local), shared (`100.64.0.0/10`, which holds a cloud's metadata address), link-local (which holds `169.254.169.254`), `192.0.0.0/24`, benchmarking, multicast, reserved, broadcast, or Azure's `168.63.129.16`, with an IPv4 address mapped or translated into IPv6 judged as that address. The check is a ureq resolver, so the addresses checked are the ones connected to and a name cannot answer differently for the check and the connection. A refused receiver is sent nothing and recorded as `the receiver's address is private, loopback, link-local or a cloud metadata address, which this run may not post to`, which names no address. Without the variable, on a laptop, arc posts wherever the URL says.
 
 **Rulings and their reasons.** The design compared how other pipeline tools and the CloudEvents and Standard Webhooks specifications report a run, and chose an end-of-run list, a status for hooks and one signed webhook over per-service integrations. The calls made while building it:
 
@@ -524,17 +524,24 @@ Both URLs must be `https`. `ARC_RUNNER_INSECURE_HTTP=1` allows `http`, for the t
      "run_log": {"prefix": "<subscriber>/runs/<RUN_ID>/"}
    }
    ```
-   `storage.region` defaults to `auto`. The renewal token lasts the run. The token is good for one exchange, so the request is sent again only when curl could not reach the host at all; after a timeout or an error answer the step fails, since the token may already be spent. The log's prefix must be a folder ending `runs/<RUN_ID>/`, either `runs/<RUN_ID>/` itself or under another folder; any other prefix is refused, so a reply meant for another run cannot direct this run's log there.
+   `storage.region` defaults to `auto`. The reply may also carry `"history": {"records": ["https://…", …]}`, at most 100 URLs of the Protocol's earlier run records, which the **history** step restores; a URL may carry a signature in its query, so none is ever printed. The renewal token lasts the run. The token is good for one exchange, so the request is sent again only when curl could not reach the host at all; after a timeout or an error answer the step fails, since the token may already be spent. The log's prefix must be a folder ending `runs/<RUN_ID>/`, either `runs/<RUN_ID>/` itself or under another folder; any other prefix is refused, so a reply meant for another run cannot direct this run's log there.
 3. **fetch**: fetches the pinned commit alone (`git fetch --depth 1 <repo> <commit>`) into an empty repository, failing if the transfer stays under 1 KB/s for a minute, checks it out, and checks that `HEAD` is that commit and that `arcform.yaml` is at the root. A commit the server does not hold fails here.
-4. **run**: `arc run` in the checkout. Its output goes to the run log and is streamed to standard output, which the operator's logs keep.
-5. **outputs**, after a run that succeeded: uploads the Protocol's declared outputs (see "Declared outputs") and the run record, reading arc's record and never `arcform.yaml`:
-   1. Kills every process left running as `protocol` (`pkill -KILL -u protocol`, repeated every tenth of a second for up to five seconds until `pgrep` finds none), so nothing rewrites a file between the check of its hash and its upload.
-   2. Reads the one run record under `build/.arcform/runs/`; none, or more than one (a Protocol that committed its own), fails the step, naming them. The record must itself pass the file check below, and a copy is taken into the runner's state directory.
+4. **history**, when the exchange's reply lists earlier run records: fetches each with a plain `GET` (the URL on curl's standard input, never an argument; at most 16 MiB; tried again on a transient error) and writes it into `build/.arcform/runs/<run_id>.json`, named by the record's own `run.run_id`, so `measure_history` reads it as it reads any earlier run (see "Checks and measures"). The write runs as `protocol` and never replaces a file, so a link the Protocol committed cannot steer it, and a checkout that already holds a record of that name fails the step. A record listed twice is restored once. A `404` or `410` is passed over with a line in the log, since a gone record should not stop every later run; any other answer, a failed fetch, or a body that is not a JSON object with a `run.run_id` fails the step (exit 16), because a comparison over missing history would pass unseen. The log says how many it restored and how many were gone, and names no URL.
+5. **run**: `arc run` in the checkout. Its output goes to the run log and is streamed to standard output, which the operator's logs keep. When it ends, every process left running as `protocol` is killed (`pkill -KILL -u protocol`, repeated every tenth of a second for up to five seconds until `pgrep` finds none), so nothing rewrites the record or an output from here on. The record arc wrote is the one record under `build/.arcform/runs/` that the history step did not restore; none, or more than one (a Protocol that committed its own), is an error naming them, and the record must itself pass the file check below before a copy is taken into the runner's state directory. Whenever that record is there, after a failed run too, the runner uploads `<prefix>checks.json`:
+   ```json
+   {"version": "v1", "run_id": "…", "protocol": "…", "outcome": "failure", "status": "failed",
+    "checks": {"passed": 0, "warned": 0, "failed": 1},
+    "failed_checks": [{"name": "halved", "severity": "error", "risk": "…", "rows_returned": 1}]}
+   ```
+   `status` is the run's status as arc's webhook names it (see "Telling the analyst"), and `failed_checks` lists every check that warned or failed, with no sample rows. It is the thin shape of the webhook's payload, so the control plane emails a managed Protocol's owner from it when the status is `warned` or `failed`, without reading the record. After a failed run, a missing record or a failed upload of `checks.json` is logged and the run still exits 13; after one that succeeded, either fails the outputs step.
+6. **outputs**, after a run that succeeded: uploads the Protocol's declared outputs (see "Declared outputs") and the run record, reading arc's record and never `arcform.yaml`:
+   1. Fails the step if the run step could not stop every process left running as `protocol`.
+   2. Uploads `checks.json` as above.
    3. For each file the record lists, in its order: refuses a path that is absolute, has a `.`, `..` or empty segment or a control character, so a key never leaves the run's prefix; refuses the file unless it is no symlink and resolves (`realpath -e`) to a regular file inside the checkout, so a link to the runner's own state is never read; refuses it over 5 GiB, the most one `PUT` carries; and refuses it when its size or SHA-256 differs from the record's.
    4. Uploads each file to `<prefix>outputs/<path>`, keeping its path, each segment percent-encoded once, signed as the log is with a fresh copy of the current credential.
    5. Uploads the record to `<prefix>run.json`, last. **`run.json` is the completion marker: it is uploaded only once every output has been, so a run folder without it holds no finished set.**
    6. Says how many declared outputs, files and bytes it wrote (`wrote 2 outputs: 3 files, 1234 bytes`), in the log and the container's output, so a hosted run's bytes out can be measured.
-6. **upload**: puts the log at `<prefix>run.log` in the bucket with an S3 `PUT`, signed with AWS Signature Version 4 by curl's `--aws-sigv4` using the current credential and its session token, and with the body's SHA-256 as `x-amz-content-sha256`. Terminal colour codes are taken out of the uploaded copy.
+7. **upload**: puts the log at `<prefix>run.log` in the bucket with an S3 `PUT`, signed with AWS Signature Version 4 by curl's `--aws-sigv4` using the current credential and its session token, and with the body's SHA-256 as `x-amz-content-sha256`. Terminal colour codes are taken out of the uploaded copy.
 
 Once the exchange has succeeded, every later failure still uploads the log, an unexpected one included (an `EXIT` trap ends in the same path, naming the step under way). The exit code names the first step that failed, and so does the last line of output (`arc-runner: failed at <step>: …`); for a failed Protocol step, that line also names the step arc reported, as `step '<name>' failed`:
 
@@ -546,17 +553,19 @@ Once the exchange has succeeded, every later failure still uploads the log, an u
 | 12 | fetch |
 | 13 | run: a Protocol step failed |
 | 14 | outputs or upload, after a run that succeeded: an output or the record was refused or did not upload, or the log did not upload |
-| 15 | interrupted: a `SIGTERM` or `SIGINT` reached the entrypoint; the git command or `arc run` under way is stopped, given ten seconds, and the log uploaded. A stop during the outputs step stops the upload under way, abandons the rest and `run.json`, and goes straight to the log |
+| 15 | interrupted: a `SIGTERM` or `SIGINT` reached the entrypoint; the git command, history fetch or `arc run` under way is stopped, given ten seconds, and the log uploaded. A stop during the outputs step stops the upload under way, abandons the rest and `run.json`, and goes straight to the log |
+| 16 | history: an earlier run record listed in the exchange's reply could not be fetched or is not a run record |
 
 What each outcome leaves under the prefix:
 
 | Case | Uploaded | Exit |
 |---|---|---|
-| the run succeeds and its outputs upload | the outputs, `run.json`, `run.log` | 0 |
-| the run succeeds and declares no outputs | `run.json`, `run.log` | 0 |
-| a step fails, or a declared output is missing | `run.log` | 13 |
-| an output is refused or its upload fails | the outputs before it, `run.log`; no `run.json` | 14 |
-| stopped during the output upload | the outputs before the stop, `run.log`; no `run.json` | 15 |
+| the run succeeds and its outputs upload | `checks.json`, the outputs, `run.json`, `run.log` | 0 |
+| the run succeeds and declares no outputs | `checks.json`, `run.json`, `run.log` | 0 |
+| a step or an `error` check fails, or a declared output is missing | `checks.json` when arc wrote its record, `run.log` | 13 |
+| an output is refused or its upload fails | `checks.json`, the outputs before it, `run.log`; no `run.json` | 14 |
+| stopped during the output upload | what was uploaded before the stop, `run.log`; no `run.json` | 15 |
+| an earlier run record could not be restored | `run.log` | 16 |
 
 The rulings behind the outputs step, from the design approved on 2026-11-13: outputs keep their paths under `<prefix>outputs/` and the record sits beside the log as `run.json`; a failed or interrupted run never uploads `run.json`, so a reader can tell a complete set from a partial one without trusting timing; a stop abandons the outputs for the log, because a Spot interruption gives two minutes and the log matters more than a partial dataset; and a file over 5 GiB is refused rather than split, since multipart upload is not needed for any open dataset today. The exchange's reply did not change: outputs go under the log's prefix.
 
@@ -567,7 +576,7 @@ Each git command and `arc run` run in the background while the entrypoint waits 
 **What a Protocol step can reach.** The whole run is treated as hostile; these rules keep the token and the credential out of the run's environment and its log:
 
 - The entrypoint starts as root. The credential, the renewal token and the log live in `/run/arc-runner`, which only root can read.
-- Every git command and `arc run` itself run as the user `protocol`, through `setpriv` with no capabilities and `no_new_privs`, under `env -i`: a step's environment holds `HOME`, `PATH`, `LANG`, `NO_COLOR`, `RUN_ID`, `PROTOCOL_REF` and `FINETYPE_DUCKDB_EXT`, and what arc adds. Running as another user also keeps a step from reading the entrypoint's environment through `/proc/1/environ`.
+- Every git command and `arc run` itself run as the user `protocol`, through `setpriv` with no capabilities and `no_new_privs`, under `env -i`: a step's environment holds `HOME`, `PATH`, `LANG`, `NO_COLOR`, `RUN_ID`, `PROTOCOL_REF`, `FINETYPE_DUCKDB_EXT` and `ARC_NOTIFY_PUBLIC_ONLY=1` (so a `notify:` webhook refuses private, link-local and cloud-metadata addresses; see "Telling the analyst"), and what arc adds. arc reads that variable from its own environment, which a Protocol's dotenv files do not change. Running as another user also keeps a step from reading the entrypoint's environment through `/proc/1/environ`.
 - Tokens and credentials reach curl on standard input, as a `--config` file, never as arguments, which any process can read from `/proc/<pid>/cmdline`. A value that could break out of that file's quoting is refused when it is read.
 
 **Tests.** `runner/tests/run.sh [IMAGE]` runs the image's acceptance tests. Each test starts a fresh stub on a private Docker network and runs the image once with `docker run --platform linux/arm64`. The stub (`runner/tests/stub/stub.py`) stands in for the credential exchange, minting throwaway credentials and refusing a spent token; for the S3 endpoint, verifying each upload's Signature Version 4 against the credential it names and refusing an expired one; and for the forge, serving the repositories `stub/make-forge.sh` commits from `runner/tests/protocols/` through `git http-backend`. The tests:
@@ -589,6 +598,19 @@ Each git command and `arc run` run in the background while the entrypoint waits 
 - `uploads_an_output_with_a_space_in_its_name`: `build/my out.csv` lands at `outputs/build/my out.csv`, its signature checked.
 - `refuses_more_than_one_run_record`: a Protocol that committed a run record of its own exits 14, naming both.
 - `stopped_during_output_upload`: with each output's `PUT` held five seconds, `docker stop` two seconds into the upload exits 15 and writes `run.log` without `run.json` or the second output.
+- `restores_history_and_fails_a_halved_count`: the exchange lists an earlier record that counted 200 rows and one the store no longer holds; the Protocol counts 50, its comparison check fails, and the run exits 13 having restored one record and passed over the other, writing `checks.json` (status `failed`, the check's name, severity, risk and row count, no samples) and `run.log` and naming no record URL.
+- `restores_history_and_uploads_its_own_record`: with an earlier record of 60 rows the check passes, the run exits 0, and `run.json` is this run's record, not the restored one.
+- `refuses_a_webhook_to_a_metadata_address`: a Protocol whose warn check finds rows and whose dotenv points `notify:` at `169.254.169.254` exits 0; the log and the record say the webhook was refused and nothing was sent, without naming the address, and `checks.json` says `warned`.
+
+The stub also serves the earlier run records under `/records/` from `runner/tests/records/`, and lists those a test names in the exchange's reply.
+
+**Rulings and their reasons** (2026-12-05, the hosted runner's side of the checks design):
+
+- *History arrives as URLs in the exchange's reply.* The control plane knows which runs of a Protocol are earlier and where their published records are, whether a public lake (a plain URL) or a private bucket (a URL it signs), so one list of URLs serves both, and the runner needs no listing permission or second credential.
+- *A gone record is passed over; any other failure stops the run.* A record deleted from the store should not block every later run, while a store that cannot be reached would leave `measure_history` short and a comparison passing silently.
+- *The runner does not send email.* It holds no address and no mail credential, and the run is treated as hostile. It uploads `checks.json` to the run's folder, failed runs included, and the control plane, which knows the owner, emails from it. That upload is the runner's half of "email a managed Protocol's owner on warnings and failures".
+- *`checks.json` is the webhook's thin payload plus `status`, built with `jq` from the record*, so the email path reads no sample rows or DuckDB messages, which can quote data.
+- *The webhook's egress filter lives in arc, switched on by the runner*, as a resolver, so it judges the addresses after DNS resolution and connects to exactly those. A network-level block for the whole run remains the infrastructure's (outbound rules and DNS firewall); this covers the one request arc itself makes for the Protocol.
 
 CI's `runner-image` job builds the image on an arm64 runner, shellchecks the scripts and runs these tests.
 

@@ -4,8 +4,12 @@
 #   inputs    read RUN_ID, RUN_TOKEN, PROTOCOL_REF and the two service URLs
 #   exchange  trade the one-time token for a short-lived storage credential
 #   fetch     fetch the Protocol's repository at its pinned commit
+#   history   restore the earlier run records the exchange's reply names into
+#             the checkout's runs folder, so measure_history reads them
 #   run       `arc run` as the unprivileged user `protocol`, renewing the
-#             credential in the background while it runs
+#             credential in the background while it runs; then, whenever arc
+#             wrote a run record, upload checks.json, the run's status and the
+#             checks that warned or failed, which the control plane emails from
 #   outputs   after a run that succeeded, upload each file arc's run record
 #             lists under the Protocol's declared outputs, then the record
 #             itself as run.json, the sign that every output arrived
@@ -15,7 +19,7 @@
 # code of the first step that failed, and its last line names that step:
 #
 #   10 inputs   11 exchange   12 fetch   13 run   14 outputs or upload
-#   15 interrupted
+#   15 interrupted   16 history
 #
 # The credential, the renewal token and the run log stay in a directory only
 # root can read. No Protocol step sees them: steps run as `protocol`, with an
@@ -40,6 +44,11 @@ readonly REF_RE="^($NAME_RE)/($NAME_RE)@([0-9a-f]{40})\$"
 readonly BUCKET_RE='^[a-z0-9][a-z0-9.-]{1,62}$'
 readonly REGION_RE='^[a-z0-9-]{1,32}$'
 readonly PREFIX_RE='^([A-Za-z0-9_.-]+/)+$'
+# A run id as arc names its record <run_id>.json.
+readonly RECORD_ID_RE='^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$'
+# The most earlier run records one run restores, and the largest one it takes.
+readonly MAX_HISTORY=100
+readonly MAX_HISTORY_BYTES=16777216
 # One PUT carries up to 5 GiB; a larger output is refused, not split.
 readonly MAX_OUTPUT_BYTES=5368709120
 
@@ -342,6 +351,9 @@ protocol_cmd=(
   env -i HOME="$PROTOCOL_HOME" PATH="$SAFE_PATH" LANG=C.UTF-8 NO_COLOR=1
   RUN_ID="$RUN_ID" PROTOCOL_REF="$PROTOCOL_REF"
   FINETYPE_DUCKDB_EXT="${FINETYPE_DUCKDB_EXT:-}"
+  # arc's notify webhook refuses private, link-local and cloud-metadata
+  # addresses, judged after DNS resolution.
+  ARC_NOTIFY_PUBLIC_ONLY=1
 )
 
 # ---- exchange -----------------------------------------------------------------
@@ -363,7 +375,23 @@ STORAGE_ENDPOINT=$(jq -r '.storage.endpoint // empty' "$reply")
 STORAGE_BUCKET=$(jq -r '.storage.bucket // empty' "$reply")
 STORAGE_REGION=$(jq -r '.storage.region // "auto"' "$reply")
 LOG_PREFIX=$(jq -r '.run_log.prefix // empty' "$reply")
+# The earlier run records to restore, one URL a line. A URL may carry a
+# signature in its query, so it is never printed.
+history_list="$STATE/history.txt"
+if ! jq -r --argjson max "$MAX_HISTORY" '
+    (.history.records // []) as $r
+    | if ($r | type) != "array" then error("history.records is not a list")
+      elif ($r | length) > $max then error("history.records lists more than \($max)")
+      else $r[] | if type == "string" then . else error("a history record is not a URL") end end
+  ' "$reply" >"$history_list" 2>/dev/null; then
+  rm -f "$reply"
+  say "failed at exchange: history.records must be a list of at most $MAX_HISTORY URLs"
+  exit 11
+fi
 rm -f "$reply"
+while IFS= read -r url; do
+  require_url history.records "$url" || { say "failed at exchange: a history.records entry is not an https URL"; exit 11; }
+done <"$history_list"
 require_url storage.endpoint "$STORAGE_ENDPOINT" || { say "failed at exchange: storage.endpoint is missing or not https"; exit 11; }
 STORAGE_ENDPOINT=${STORAGE_ENDPOINT%/}
 [[ $STORAGE_BUCKET =~ $BUCKET_RE ]] || { say "failed at exchange: storage.bucket is missing or malformed"; exit 11; }
@@ -438,6 +466,70 @@ head=$(as_protocol git -C "$WORK" rev-parse 'HEAD^{commit}') || finish 12 fetch 
 [[ -f $WORK/arcform.yaml ]] || finish 12 fetch "no arcform.yaml at the repository's root"
 say "fetched $namespace/$name at $commit"
 
+# ---- history ------------------------------------------------------------------
+
+runs_dir="$WORK/build/.arcform/runs"
+restored_list="$STATE/restored.txt"
+: >"$restored_list"
+
+# fetch_record URL OUT: GET URL into OUT, which may hold at most
+# MAX_HISTORY_BYTES, and set fetch_status to the HTTP status, or `curl <code>`
+# when curl failed; curl's own messages, which can quote the URL, go nowhere.
+# The URL reaches curl on standard input, not as an argument. curl runs in the
+# background, as child_pid, so a stop is handled at once; for that this runs in
+# the entrypoint's own shell, never in a command substitution.
+fetch_status=""
+fetch_record() {
+  local url=$1 out=$2 rc=0
+  printf 'url = "%s"\n' "$url" |
+    curl --config - --silent --globoff --output "$out" --write-out '%{http_code}' \
+      --connect-timeout 10 --max-time 60 --max-filesize "$MAX_HISTORY_BYTES" \
+      --retry 3 -H 'Accept: application/json' >"$STATE/history.status" 2>/dev/null &
+  child_pid=$!
+  wait_child || rc=$?
+  if ((rc == 0)); then fetch_status=$(<"$STATE/history.status"); else fetch_status="curl $rc"; fi
+}
+
+if [[ -s $history_list ]]; then
+  step=history
+  step_code=16
+  total=$(wc -l <"$history_list")
+  as_protocol mkdir -p "$runs_dir" || finish 16 history "could not make build/.arcform/runs/ in the checkout"
+  restored=0
+  missing=0
+  n=0
+  while IFS= read -r url; do
+    n=$((n + 1))
+    got="$STATE/history.json"
+    rm -f "$got"
+    fetch_record "$url" "$got"
+    case $fetch_status in
+      200) ;;
+      404 | 410)
+        say "earlier run record $n of $total is gone; carrying on without it"
+        missing=$((missing + 1))
+        continue ;;
+      curl*) finish 16 history "could not fetch earlier run record $n of $total: $fetch_status failed" ;;
+      *) finish 16 history "could not fetch earlier run record $n of $total: the store answered $fetch_status" ;;
+    esac
+    id=$(jq -r 'if type == "object" and (.run.run_id | type) == "string" then .run.run_id else empty end' "$got" 2>/dev/null) || id=""
+    [[ $id =~ $RECORD_ID_RE ]] || finish 16 history "earlier run record $n of $total is not a run record"
+    if grep -qxF -- "$id" "$restored_list"; then continue; fi
+    # Written as `protocol`, and never over a file the checkout holds, so a
+    # link the Protocol committed cannot steer the write.
+    # shellcheck disable=SC2016 # $1 is expanded by the inner shell
+    if ! as_protocol sh -c 'set -C; cat >"$1"' sh "$runs_dir/$id.json" <"$got" 2>/dev/null; then
+      finish 16 history "could not restore earlier run $id: the checkout already holds build/.arcform/runs/$id.json"
+    fi
+    printf '%s\n' "$id" >>"$restored_list"
+    restored=$((restored + 1))
+  done <"$history_list"
+  rm -f "$STATE/history.json" "$STATE/history.status"
+  summary="restored $restored earlier run records"
+  ((missing > 0)) && summary+="; $missing were gone"
+  say "$summary"
+fi
+
 # ---- run ----------------------------------------------------------------------
 
 step=run
@@ -453,8 +545,69 @@ protocol_ran=1
 wait "$tail_pid" 2>/dev/null || true
 tail_pid=""
 
+# Nothing the Protocol left running may rewrite the record, or a file between
+# the check of its hash and its upload. Kill on every pass, so a process forked
+# during one kill dies on the next.
+for _ in $(seq 1 50); do
+  pkill -KILL -u "$PROTOCOL_USER" 2>/dev/null || true
+  pgrep -u "$PROTOCOL_USER" >/dev/null || break
+  sleep 0.1
+done
+left_running=0
+pgrep -u "$PROTOCOL_USER" >/dev/null && left_running=1
+
+# The run record arc wrote: every record under build/.arcform/runs/ but those
+# the history step restored. More than one would leave the wrong run's list to
+# upload; so would a record a Protocol step replaced with a link out of the
+# checkout. Prints why when there is not exactly one usable record.
+record="$STATE/run.json"
+take_record() {
+  local found=() path why names
+  shopt -s nullglob
+  for path in "$runs_dir"/*.json; do
+    grep -qxF -- "$(basename "$path" .json)" "$restored_list" || found+=("$path")
+  done
+  shopt -u nullglob
+  if ((${#found[@]} != 1)); then
+    names=$(printf '%s ' "${found[@]##*/}")
+    echo "expected one run record under build/.arcform/runs/, found ${#found[@]}${names:+: ${names% }}"
+    return 1
+  fi
+  why=$(inside_checkout "${found[0]}") || { echo "the run record ${found[0]##*/} is refused: $why"; return 1; }
+  cp -- "${found[0]}" "$record" || { echo "could not copy the run record"; return 1; }
+}
+
+# upload_checks: put checks.json beside the log: the run's status as arc's
+# notify webhook names it (failed for any outcome but success or when a check
+# failed, else warned when a check warned, else passed), its check counts and
+# each check that warned or failed, with no sample rows. The control plane
+# emails a managed Protocol's owner from it.
+upload_checks() {
+  local summary="$STATE/checks.json" hash
+  jq '{
+      version: "v1",
+      run_id: .run.run_id,
+      protocol: .run.protocol.name,
+      outcome: .run.outcome,
+      status: (if .run.outcome != "success" or (.run.checks.failed // 0) > 0 then "failed"
+               elif (.run.checks.warned // 0) > 0 then "warned" else "passed" end),
+      checks: {passed: (.run.checks.passed // 0), warned: (.run.checks.warned // 0),
+               failed: (.run.checks.failed // 0)},
+      failed_checks: [.steps[]?.check | select(. != null and .success == false)
+                      | {name, severity, risk, rows_returned}]
+    }' "$record" >"$summary" 2>/dev/null || return 1
+  hash=$(sha256sum "$summary" | cut -d' ' -f1) || return 1
+  upload_file checks.json "$summary" application/json "$hash" || return 1
+  say "wrote checks.json: $(jq -r '"\(.status); \(.checks.passed) passed, \(.checks.warned) warned, \(.checks.failed) failed"' "$summary")"
+}
+
 if [[ $arc_status != 0 ]]; then
   failed_step=$(grep -o "step '[^']*' failed" "$LOG" | tail -n 1 || true)
+  # A run that failed still tells the control plane which checks failed, when
+  # arc got as far as writing its record and nothing is left running.
+  if [[ $left_running == 0 ]] && take_record >/dev/null; then
+    upload_checks || say "could not upload checks.json"
+  fi
   finish 13 run "${failed_step:+$failed_step; }arc exited $arc_status"
 fi
 
@@ -462,35 +615,19 @@ fi
 
 step=outputs
 step_code=14
-uploading_outputs=1
-say "uploading the run's outputs"
-
-# Nothing the Protocol left running may rewrite a file between the check of its
-# hash and its upload.
-# Kill on every pass, so a process forked during one kill dies on the next.
-for _ in $(seq 1 50); do
-  pkill -KILL -u "$PROTOCOL_USER" 2>/dev/null || true
-  pgrep -u "$PROTOCOL_USER" >/dev/null || break
-  sleep 0.1
-done
-if pgrep -u "$PROTOCOL_USER" >/dev/null; then
+if [[ $left_running == 1 ]]; then
   finish 14 outputs "processes the Protocol left running could not be stopped"
 fi
 stop_if_interrupted
-
-# The run record arc wrote. More than one would leave the wrong run's list to
-# upload, so that fails the step; so does a record a Protocol step replaced
-# with a link out of the checkout.
-shopt -s nullglob
-records=("$WORK"/build/.arcform/runs/*.json)
-shopt -u nullglob
-if ((${#records[@]} != 1)); then
-  names=$(printf '%s ' "${records[@]##*/}")
-  finish 14 outputs "expected one run record under build/.arcform/runs/, found ${#records[@]}${names:+: ${names% }}"
+why=$(take_record) || finish 14 outputs "$why"
+# From here a stop abandons the uploads for the log (see on_signal).
+uploading_outputs=1
+if ! upload_checks; then
+  stop_if_interrupted
+  finish 14 outputs "could not upload checks.json"
 fi
-why=$(inside_checkout "${records[0]}") || finish 14 outputs "the run record ${records[0]##*/} is refused: $why"
-record="$STATE/run.json"
-cp -- "${records[0]}" "$record" || finish 14 outputs "could not copy the run record"
+stop_if_interrupted
+say "uploading the run's outputs"
 
 # Each file as "<sha256>\t<bytes>\t<path>", one per line, tab-separated so a
 # path keeps any leading or trailing space. Paths with a control

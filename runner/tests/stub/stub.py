@@ -8,7 +8,9 @@
   the percent-decoded key, the body's size, its SHA-256 and its text when it
   decodes as UTF-8 (`{"bytes", "sha256", "text"}`, `text` null otherwise);
 - a git forge (/git/<namespace>/<name>.git), served by `git http-backend`,
-  and one that never answers (/stall/...), for a stop during the fetch.
+  and one that never answers (/stall/...), for a stop during the fetch;
+- a store of earlier run records (GET /records/<name>, from /stub/records/),
+  which the exchange's reply names as `history.records`.
 
 GET /_stub/state returns everything the stub saw and issued, so a test can
 assert on it. `stub.py --state` prints that from inside the container.
@@ -16,8 +18,10 @@ assert on it. `stub.py --state` prints that from inside the container.
 Configuration: STUB_RUN_ID, STUB_RUN_TOKEN, STUB_LIFETIME (seconds a
 credential lasts, default 900), STUB_EXCHANGE_FAILS (an HTTP status the
 exchange answers with after spending the token), STUB_ENDPOINT (the storage endpoint the
-exchange names, default http://stub:8080) and STUB_PUT_DELAY (seconds each PUT of a key
-under outputs/ waits before it is answered, default 0).
+exchange names, default http://stub:8080), STUB_PUT_DELAY (seconds each PUT of a key
+under outputs/ waits before it is answered, default 0) and STUB_HISTORY (the names under
+/records/ the exchange's reply lists as earlier run records, space-separated; a name with
+no file there answers 404).
 """
 
 import hashlib
@@ -53,6 +57,8 @@ LIFETIME = int(os.environ.get("STUB_LIFETIME", "900"))
 EXCHANGE_FAILS = int(os.environ.get("STUB_EXCHANGE_FAILS", "0"))
 ENDPOINT = os.environ.get("STUB_ENDPOINT", f"http://stub:{PORT}")
 PUT_DELAY = float(os.environ.get("STUB_PUT_DELAY", "0"))
+HISTORY = os.environ.get("STUB_HISTORY", "").split()
+RECORDS = "/stub/records"
 PREFIX = f"sub_test/runs/{RUN_ID}/"
 
 with open(os.path.join(FORGE, "commits.json")) as f:
@@ -72,6 +78,7 @@ state = {
     "puts": [],
     "rejected_puts": [],
     "objects": {},
+    "record_gets": [],
 }
 credentials = {}  # access key id -> (secret, session token, expiry)
 current = {"renewal_token": None, "token_spent": False}
@@ -191,6 +198,14 @@ class Handler(BaseHTTPRequestHandler):
             return self.git()
         if self.path.startswith("/stall/"):
             time.sleep(3600)
+        if self.path.startswith("/records/"):
+            name = self.path[len("/records/"):]
+            with lock:
+                state["record_gets"].append(name)
+            path = os.path.join(RECORDS, name)
+            if "/" not in name and os.path.isfile(path):
+                with open(path, "rb") as f:
+                    return self.reply(200, f.read())
         self.reply(404, {"error": "not found"})
 
     def do_POST(self):
@@ -215,6 +230,7 @@ class Handler(BaseHTTPRequestHandler):
                         "renewal_token": new_renewal_token(),
                         "storage": {"endpoint": ENDPOINT, "bucket": BUCKET, "region": REGION},
                         "run_log": {"prefix": PREFIX},
+                        "history": {"records": [f"{ENDPOINT}/records/{n}" for n in HISTORY]},
                     },
                 )
             if self.path == f"/v1/runs/{RUN_ID}/credentials/renew":

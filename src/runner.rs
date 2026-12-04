@@ -1705,7 +1705,10 @@ fn send_notify(
             secret.as_deref(),
             &format!("arc_{}", record.run.run_id),
             &body,
-            &notify::Policy::default(),
+            &notify::Policy {
+                public_only: std::env::var(notify::PUBLIC_ONLY_ENV).is_ok_and(|v| v == "1"),
+                ..notify::Policy::default()
+            },
         )
     }
     #[cfg(not(feature = "http-fetch"))]

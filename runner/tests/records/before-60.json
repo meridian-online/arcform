@@ -1,0 +1,204 @@
+{
+  "contract_version": "b5/1",
+  "run": {
+    "run_id": "20260102-000000-before",
+    "attempt_id": "20260102-000000-before",
+    "protocol": {
+      "name": "compares_history",
+      "manifest_sha256": "00d2d975daa5995ae9cf8fbdbd2345bb6d3810f5a1e774ffebe237cd68f5f1e3",
+      "dir": ".",
+      "possible_copies": []
+    },
+    "engine": {
+      "arc": "0.2.0",
+      "duckdb": "v2.0.0",
+      "duckdb_cli": "v2.0.0",
+      "platform": "osx_arm64",
+      "extensions": []
+    },
+    "params": [],
+    "started_at": "2026-01-02T00:00:00Z",
+    "finished_at": "2026-01-02T00:00:00Z",
+    "outcome": "success",
+    "checks": {
+      "passed": 1,
+      "warned": 0,
+      "failed": 0
+    }
+  },
+  "assets": [
+    {
+      "id": "table:codes",
+      "kind": "table",
+      "name": "codes",
+      "path": null,
+      "bytes": 50,
+      "row_count": 50,
+      "content_hash": "9f96efbada41ccea2007a9d057c6918402d95a03f3d32561e7568a17af734187",
+      "produced_by": "load",
+      "consumed_by": [
+        "size"
+      ]
+    }
+  ],
+  "steps": [
+    {
+      "name": "load",
+      "kind": "sql",
+      "op_ref": null,
+      "resolved_with": null,
+      "sql": {
+        "model_path": "models/codes.sql",
+        "sql_text": "CREATE OR REPLACE TABLE codes AS SELECT range AS code FROM range(50);\n",
+        "sql_hash": "691265742dde90416e88fb2f8b96f6accfd95e49172142b5902b46125b53a1ea",
+        "statements": [
+          {
+            "produces": [
+              "codes"
+            ],
+            "reads": [],
+            "byte_range": [
+              0,
+              69
+            ],
+            "read_by": "duckdb"
+          }
+        ]
+      },
+      "status": {
+        "state": "success",
+        "skip_reason": null
+      },
+      "attempts": 1,
+      "start_sec": 0.000085,
+      "duration_sec": 0.120315292,
+      "retry": null,
+      "timeout_sec": null,
+      "io": {
+        "stdout_path": null,
+        "stderr_path": null
+      },
+      "ingress_meta": null,
+      "report": null,
+      "narrative": {
+        "label": null,
+        "stage": null,
+        "doc": null
+      },
+      "measure": {
+        "values": {
+          "table:codes.row_count": 50.0,
+          "table:codes.bytes": 262144.0
+        }
+      }
+    },
+    {
+      "name": "size",
+      "kind": "measure",
+      "op_ref": null,
+      "resolved_with": null,
+      "sql": {
+        "model_path": "measures/size.sql",
+        "sql_text": "SELECT count(*) AS codes FROM codes;\n",
+        "sql_hash": "9dbc6bc7499b3d9acca27a0816f2711e0063bc6bf3aa633ba7b84a6076b9efdd",
+        "statements": [
+          {
+            "produces": [],
+            "reads": [
+              "codes"
+            ],
+            "byte_range": [
+              0,
+              36
+            ],
+            "read_by": "duckdb"
+          }
+        ]
+      },
+      "status": {
+        "state": "success",
+        "skip_reason": null
+      },
+      "attempts": 1,
+      "start_sec": 0.120551292,
+      "duration_sec": 0.0932805,
+      "retry": null,
+      "timeout_sec": null,
+      "io": {
+        "stdout_path": null,
+        "stderr_path": null
+      },
+      "ingress_meta": null,
+      "report": null,
+      "narrative": {
+        "label": null,
+        "stage": null,
+        "doc": null
+      },
+      "measure": {
+        "values": {
+          "size.codes": 60
+        }
+      }
+    },
+    {
+      "name": "halved",
+      "kind": "check",
+      "op_ref": null,
+      "resolved_with": null,
+      "sql": {
+        "model_path": "checks/halved.sql",
+        "sql_text": "SELECT name, m.value, p.prev FROM measures m JOIN (\n  SELECT name, last(value ORDER BY run_at, run_id) AS prev FROM measure_history GROUP BY name\n) p USING (name)\nWHERE name = 'size.codes' AND m.value < p.prev * 0.5;\n",
+        "sql_hash": "a8f707582afee9383e8342fc063235ab35fe8d73dbf5069964018082b4ee0157",
+        "statements": [
+          {
+            "produces": [],
+            "reads": [
+              "measure_history",
+              "measures"
+            ],
+            "byte_range": [
+              0,
+              216
+            ],
+            "read_by": "duckdb"
+          }
+        ]
+      },
+      "status": {
+        "state": "success",
+        "skip_reason": null
+      },
+      "attempts": 1,
+      "start_sec": 0.21397225,
+      "duration_sec": 0.094615417,
+      "retry": null,
+      "timeout_sec": null,
+      "io": {
+        "stdout_path": null,
+        "stderr_path": null
+      },
+      "ingress_meta": null,
+      "report": null,
+      "narrative": {
+        "label": null,
+        "stage": null,
+        "doc": null
+      },
+      "check": {
+        "name": "halved",
+        "risk": "a row count under half the previous run's means rows went missing",
+        "severity": "error",
+        "success": true,
+        "rows_returned": 0,
+        "sample": [],
+        "sample_columns": [
+          "name",
+          "value",
+          "prev"
+        ]
+      }
+    }
+  ],
+  "outputs": []
+}
