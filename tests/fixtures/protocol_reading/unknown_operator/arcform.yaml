@@ -1,4 +1,4 @@
-name: unknown-operator
+name: unknown_operator
 engine: duckdb
 steps:
   - name: step_1

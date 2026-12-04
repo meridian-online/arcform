@@ -927,7 +927,7 @@ fn protocol_create_schema() -> Value {
         "type": "object",
         "properties": {
             "dir": { "type": "string", "description": "The directory to make the Protocol in; arcform.yaml is written there. Made if absent." },
-            "name": { "type": "string", "description": "The Protocol's name. Defaults to the directory's name." },
+            "name": { "type": "string", "description": "The Protocol's name: a lowercase letter, then lowercase letters, digits or underscores ([a-z][a-z0-9_]*). Defaults to the directory's name." },
             "engine": { "type": "string", "description": "The SQL engine the Protocol targets. Defaults to duckdb." },
             "db": { "type": "string", "description": "The Protocol's working database file, relative to the directory. Defaults to none." }
         },

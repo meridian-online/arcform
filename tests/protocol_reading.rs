@@ -101,7 +101,7 @@ fn step<'a>(reading: &'a ProtocolReading, name: &str) -> &'a StepReading {
 fn statements_are_read_one_by_one() {
     let dir = fixture("several_statements");
     let reading = read_protocol(&dir, &default_options()).unwrap();
-    assert_eq!(reading.name, "several-statements");
+    assert_eq!(reading.name, "several_statements");
     assert_eq!(reading.steps.len(), 1);
     let build = &reading.steps[0];
     assert_eq!(build.kind, StepKind::Sql);
@@ -163,7 +163,7 @@ fn a_change_matches_its_creator_whatever_the_case() {
     let dir = tempfile::tempdir().unwrap();
     write_protocol(
         dir.path(),
-        "name: case-and-schema\nengine: duckdb\nsteps:\n  \
+        "name: case_and_schema\nengine: duckdb\nsteps:\n  \
          - name: step_1\n    sql: models/create.sql\n  \
          - name: step_2\n    sql: models/change_case.sql\n  \
          - name: step_3\n    sql: models/change_schema.sql\n",
@@ -221,7 +221,7 @@ fn a_null_declaration_is_no_declaration() {
     let dir = tempfile::tempdir().unwrap();
     write_protocol(
         dir.path(),
-        "name: null-declarations\nengine: duckdb\nsteps:\n  \
+        "name: null_declarations\nengine: duckdb\nsteps:\n  \
          - name: bare_null\n    command: echo a\n    depends_on:\n    produces:\n  \
          - name: explicit_null\n    command: echo b\n    depends_on: null\n    produces: null\n",
         &[],
@@ -268,7 +268,7 @@ fn a_reader_before_a_later_update_or_delete_is_refused_in_arcs_words() {
         std::fs::create_dir_all(&project).unwrap();
         write_protocol(
             &project,
-            "name: reader-before-change\nengine: duckdb\nsteps:\n  \
+            "name: reader_before_change\nengine: duckdb\nsteps:\n  \
              - name: read_first\n    sql: models/read_first.sql\n  \
              - name: mutate_later\n    sql: models/mutate_later.sql\n",
             &[
@@ -297,7 +297,7 @@ fn a_two_query_check_is_refused_in_arcs_words() {
     std::fs::create_dir_all(&project).unwrap();
     write_protocol(
         &project,
-        "name: bad-check\nengine: duckdb\nsteps:\n  \
+        "name: bad_check\nengine: duckdb\nsteps:\n  \
          - name: load\n    sql: models/load.sql\n  \
          - name: two_queries\n    check: checks/two.sql\n    risk: bad rows\n",
         &[
@@ -321,7 +321,7 @@ fn a_publish_before_error_check_is_refused_in_arcs_words() {
     std::fs::create_dir_all(&project).unwrap();
     write_protocol(
         &project,
-        "name: publish-before-check\nengine: duckdb\nsteps:\n  \
+        "name: publish_before_check\nengine: duckdb\nsteps:\n  \
          - name: load\n    sql: models/load.sql\n  \
          - name: export\n    sql: models/export.sql\n  \
          - name: publish\n    op: ducklake_publish@1\n    with:\n      file: build/orders.parquet\n      catalog: build/lake/test.ducklake\n      table: demo.orders\n  \
@@ -383,7 +383,7 @@ fn valid_operator_and_fallback_duckdb_option_work() {
     let dir = tempfile::tempdir().unwrap();
     write_protocol(
         dir.path(),
-        "name: op-and-sql\nengine: duckdb\nsteps:\n  \
+        "name: op_and_sql\nengine: duckdb\nsteps:\n  \
          - name: make_orders\n    sql: models/orders.sql\n  \
          - name: export_orders\n    op: parquet_export@1\n    with:\n      input: orders\n      dest: build/orders.parquet\n",
         &[(
@@ -425,7 +425,7 @@ fn unreadable_duckdb_answer_is_refused_in_arcs_words() {
     let dir = tempfile::tempdir().unwrap();
     write_protocol(
         dir.path(),
-        "name: bad-duckdb\nengine: duckdb\nsteps:\n  \
+        "name: bad_duckdb\nengine: duckdb\nsteps:\n  \
          - name: s\n    sql: models/s.sql\n",
         &[("models/s.sql", "CREATE TABLE t AS SELECT 1;\n")],
     );
@@ -462,7 +462,7 @@ fn hooks_checks_and_measures_carry_their_kinds_and_run_order() {
     let dir = tempfile::tempdir().unwrap();
     write_protocol(
         dir.path(),
-        "name: hooks-and-checks\nengine: duckdb\n\
+        "name: hooks_and_checks\nengine: duckdb\n\
          hooks:\n  on_init:\n    name: init_hook\n    command: echo init\n  \
          on_success:\n    name: success_hook\n    command: echo ok\n  \
          on_exit:\n    name: exit_hook\n    sql: models/exit.sql\n\
@@ -528,7 +528,7 @@ fn unread_statement_carries_warning_and_text_while_other_statements_still_read()
     let dir = tempfile::tempdir().unwrap();
     write_protocol(
         dir.path(),
-        "name: unread-stmt\nengine: duckdb\nsteps:\n  \
+        "name: unread_stmt\nengine: duckdb\nsteps:\n  \
          - name: mixed\n    sql: models/mixed.sql\n",
         &[(
             "models/mixed.sql",
@@ -572,7 +572,7 @@ fn case_collision_and_cte_and_mixed_statements_match_contract() {
     let mixed_dir = tempfile::tempdir().unwrap();
     write_protocol(
         mixed_dir.path(),
-        "name: cte-and-mixed\nengine: duckdb\nsteps:\n  \
+        "name: cte_and_mixed\nengine: duckdb\nsteps:\n  \
          - name: build\n    sql: models/build.sql\n",
         &[(
             "models/build.sql",
@@ -662,7 +662,7 @@ fn the_command_line_prints_the_reading() {
         String::from_utf8_lossy(&plain.stderr)
     );
     let summary = String::from_utf8(plain.stdout).unwrap();
-    assert!(summary.contains("create-then-upsert"), "{summary}");
+    assert!(summary.contains("create_then_upsert"), "{summary}");
     assert!(summary.contains("step_1"), "{summary}");
     assert!(summary.contains("orders"), "{summary}");
 
@@ -696,7 +696,7 @@ assets (1):
     let named_deps_dir = tempfile::tempdir().unwrap();
     write_protocol(
         named_deps_dir.path(),
-        "name: named-deps\nengine: duckdb\nsteps:\n  \
+        "name: named_deps\nengine: duckdb\nsteps:\n  \
          - name: use_inputs\n    command: echo ok\n    depends_on: [a.csv, b.csv]\n    produces: []\n",
         &[],
     );
@@ -714,7 +714,7 @@ assets (1):
     assert_eq!(
         named_summary,
         "\
-protocol: named-deps
+protocol: named_deps
 steps (1):
   use_inputs [command]: reads a.csv, b.csv; depends_on a.csv, b.csv; produces []
 assets (2):

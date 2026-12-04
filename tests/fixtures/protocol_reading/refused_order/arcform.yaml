@@ -1,4 +1,4 @@
-name: refused-order
+name: refused_order
 engine: duckdb
 steps:
   - name: reader

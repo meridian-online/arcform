@@ -1,4 +1,4 @@
-name: skills-empty-filter
+name: skills_empty_filter
 engine: duckdb
 engine_version: '>=1.0'
 steps:

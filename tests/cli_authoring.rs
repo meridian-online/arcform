@@ -340,6 +340,52 @@ fn create_refuses_an_existing_spec_and_an_invalid_manifest() {
     );
 }
 
+/// A Protocol's name is a URL segment, a SQL identifier, a file name and a forge
+/// account or repository name at once, so arc refuses one outside `[a-z][a-z0-9_]*`
+/// and its refusal names the rule, whether the name arrives in a manifest or on the
+/// command line.
+#[test]
+fn a_protocol_name_outside_the_rule_is_refused_with_the_rule() {
+    let base = tempfile::tempdir().unwrap();
+    std::fs::write(
+        base.path().join(MANIFEST_FILENAME),
+        "name: palmer-penguins\nsteps:\n  - name: one\n    sql: SELECT 1\n",
+    )
+    .unwrap();
+    let stderr = arc_refused(base.path(), &["run"]);
+    assert!(stderr.contains("[a-z][a-z0-9_]*"), "{stderr}");
+    assert!(stderr.contains("'palmer_penguins'"), "{stderr}");
+
+    let stderr = arc_refused(
+        base.path(),
+        &["create-protocol", "penguins", "--name", "Penguins"],
+    );
+    assert!(stderr.contains("[a-z][a-z0-9_]*"), "{stderr}");
+    assert!(
+        !base.path().join("penguins").exists(),
+        "a refused create leaves nothing behind"
+    );
+
+    // A name taken from the folder says where it came from and that --name sets another.
+    let stderr = arc_refused(base.path(), &["create-protocol", "monthly-sales"]);
+    assert!(stderr.contains("'monthly_sales'"), "{stderr}");
+    assert!(stderr.contains("taken from the directory"), "{stderr}");
+    assert!(stderr.contains("--name"), "{stderr}");
+    assert!(
+        !base.path().join("monthly-sales").exists(),
+        "a refused create leaves nothing behind"
+    );
+
+    // A directory that gives no name at all is refused with that, not as an empty name.
+    let empty = tempfile::tempdir().unwrap();
+    let stderr = arc_refused(empty.path(), &["create-protocol", "."]);
+    assert!(stderr.contains("cannot derive a protocol name"), "{stderr}");
+    assert!(
+        !empty.path().join(MANIFEST_FILENAME).exists(),
+        "a refused create leaves nothing behind"
+    );
+}
+
 // ------------------------------------------------- where the database lives
 
 /// The lines of an `arcform.yaml` that begin `db`, the way an author reading the file

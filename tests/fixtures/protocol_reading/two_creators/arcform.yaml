@@ -1,4 +1,4 @@
-name: two-creators
+name: two_creators
 engine: duckdb
 steps:
   - name: step_1
