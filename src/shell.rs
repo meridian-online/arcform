@@ -172,12 +172,14 @@ mod started {
 
     impl ProcessLauncher for Launcher {
         fn spawn(&self, request: LaunchRequest) -> Result<ChildProcess, std::io::Error> {
+            // Held while the program starts, so it is either started and recorded before
+            // `kill_running` looks, or not started at all.
+            let mut started = STARTED
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let child = DefaultProcessLauncher.spawn(request)?;
             if let Some(pid) = child.pid() {
-                STARTED
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .push(pid);
+                started.push(pid);
             }
             Ok(child)
         }
@@ -189,7 +191,8 @@ mod started {
 
     /// Kill each recorded program that is still a running child of this process. One that
     /// has exited is reaped instead, and an ID that is no longer this process's child (it
-    /// was reaped, and may since name another process) is left alone.
+    /// was reaped, and may since name another process) is left alone. The record stays
+    /// locked afterwards, so no program starts between this and the process's exit.
     pub(super) fn kill_running() {
         let started = STARTED
             .lock()
@@ -204,6 +207,7 @@ mod started {
                 }
             }
         }
+        std::mem::forget(started);
     }
 }
 
