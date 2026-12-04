@@ -261,6 +261,17 @@ pub enum Error {
     #[error("DuckDB could not {what}: {reason}")]
     EngineQuery { what: String, reason: String },
 
+    // A `command:` line, or a tool precondition's `version:`, that arc's shell cannot
+    // parse. Found before the first step runs; each entry names the line's place in
+    // arcform.yaml and the parser's reason.
+    #[error(
+        "arc's shell cannot parse {} in arcform.yaml, so nothing ran:\n{}\n\
+         `arc shell -c '<line>'` runs a line on the same shell",
+        if refusals.len() == 1 { "a command line" } else { "these command lines" },
+        indented(refusals)
+    )]
+    CommandNotParsed { refusals: Vec<String> },
+
     // DuckDB's answer for a SQL step could not be read, so `arc run` cannot take what the
     // step reads and produces from DuckDB's parse. The message names each such step and why.
     #[error("{0}")]
@@ -442,7 +453,8 @@ impl Error {
             | Error::ExtensionRefusedBeforeItRan { .. }
             | Error::ExtensionPinRefusedBeforeItRan { .. }
             | Error::SqlNotRead { .. }
-            | Error::NoTokenizer { .. } => 2,
+            | Error::NoTokenizer { .. }
+            | Error::CommandNotParsed { .. } => 2,
             _ => 1,
         }
     }

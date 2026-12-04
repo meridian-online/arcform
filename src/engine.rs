@@ -437,10 +437,34 @@ impl Drop for AnswerDir {
     }
 }
 
+/// How long a timed-out process has to stop after it is asked before it is killed.
+const STOP_GRACE: Duration = Duration::from_secs(2);
+
+/// Stop a timed-out `child` and reap it. It is asked first (SIGTERM), so `arc shell` can
+/// stop the programs its line started, which a kill of the shell alone would leave
+/// running; whatever has not exited after [`STOP_GRACE`] is killed.
+fn stop(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    if let Ok(pid) = libc::pid_t::try_from(child.id()) {
+        // SAFETY: `kill` takes no pointers; `pid` is this child's, not yet reaped.
+        unsafe { libc::kill(pid, libc::SIGTERM) };
+        let asked = Instant::now();
+        while asked.elapsed() < STOP_GRACE {
+            if let Ok(Some(_)) = child.try_wait() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait(); // Reap the killed process.
+}
+
 /// Wait for a child process with an optional timeout.
-/// Polls try_wait() at ~100ms intervals. On timeout, kills the child.
+/// Polls try_wait() at ~100ms intervals. On timeout, asks the child to stop (SIGTERM) and
+/// kills it if it has not exited after [`STOP_GRACE`].
 /// `pub(crate)` so the operator subprocess substrate shares the identical
-/// kill-on-deadline semantics (the uv-run operators: splink, gleif).
+/// stop-on-deadline semantics (the uv-run operators: splink, gleif).
 pub(crate) fn wait_with_timeout(
     child: &mut std::process::Child,
     timeout: Option<Duration>,
@@ -461,8 +485,7 @@ pub(crate) fn wait_with_timeout(
             Ok(Some(status)) => return Ok(status),
             Ok(None) => {
                 if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait(); // Reap the killed process.
+                    stop(child);
                     return Err(Error::StepTimeout {
                         step: step_name.to_string(),
                     });
@@ -853,9 +876,7 @@ impl Engine for DuckDbEngine {
         // Stderr streams to the terminal as it arrives, and its last lines are kept for
         // the error of a step that fails, so `arc test`'s `fails_with` can match a
         // script's own refusal and not only its exit code.
-        let mut child = Command::new("sh")
-            .arg("-c")
-            .arg(command)
+        let mut child = crate::shell::command(command)
             .envs(env)
             .stdout(stdout_cfg)
             .stderr(Stdio::piped())
@@ -3216,6 +3237,66 @@ mod tests {
             "{:?}",
             started.elapsed()
         );
+    }
+
+    // A timeout stops the programs a line started, not only the shell running it: brush
+    // never replaces itself with the line's program, so killing it alone would leave the
+    // program running.
+    #[test]
+    fn a_timeout_stops_the_programs_a_command_line_started() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = HashMap::new();
+        let pid_file = |name: &str| dir.path().join(name).display().to_string();
+        for (name, line) in [
+            ("alone", "sh -c 'echo $$ > {}; exec sleep 30'"),
+            (
+                "in_background",
+                "sh -c 'echo $$ > {}; exec sleep 30' & echo started; wait",
+            ),
+            ("in_a_pipeline", "sh -c 'echo $$ > {}; exec sleep 30' | cat"),
+            // These run on threads of brush's own, which dropping the shell does not reach.
+            (
+                "in_a_substitution",
+                "x=$(sh -c 'echo $$ > {}; exec sleep 30')",
+            ),
+            ("in_a_subshell", "( sh -c 'echo $$ > {}; exec sleep 30' )"),
+            (
+                "in_a_loop_stage",
+                "echo a | while read l; do sh -c 'echo $$ > {}; exec sleep 30'; done",
+            ),
+        ] {
+            let file = pid_file(name);
+            let line = line.replace("{}", &file);
+            // Long enough for the line to start its program on a loaded machine.
+            let timeout = Duration::from_secs(3);
+            let started = Instant::now();
+            match DuckDbEngine.execute_command(&line, &env, false, Some(timeout)) {
+                Err(Error::StepTimeout { .. }) => {}
+                other => panic!("{name}: expected StepTimeout, got {:?}", other.map(|_| ())),
+            }
+            assert!(started.elapsed() < Duration::from_secs(15), "{name}");
+            let pid = std::fs::read_to_string(&file)
+                .unwrap_or_else(|e| panic!("{name}: the program never started: {e}"));
+            let pid = pid.trim();
+            // A killed program is gone once reaped; its new parent may take a moment.
+            let alive = || {
+                Command::new("kill")
+                    .args(["-0", pid])
+                    .stderr(Stdio::null())
+                    .status()
+                    .unwrap()
+                    .success()
+            };
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while alive() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            let outlived = alive();
+            if outlived {
+                let _ = Command::new("kill").arg(pid).status();
+            }
+            assert!(!outlived, "{name}: the line's program outlived its timeout");
+        }
     }
 
     #[test]

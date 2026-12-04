@@ -72,6 +72,7 @@ mod registry;
 mod report;
 mod runner;
 mod scratch_duckdb;
+mod shell;
 mod skills;
 mod state;
 #[cfg(feature = "cli")]

@@ -120,6 +120,16 @@ pub enum Commands {
         cmd: RunsCmd,
     },
 
+    /// Run one command line on the shell arc runs every `command:` on: brush, a
+    /// bash-compatible shell built into arc at a pinned version. No profile or rc file is
+    /// read. Exits with the line's own status. Use it to try a step's command as `arc run`
+    /// will run it.
+    Shell {
+        /// The command line to run.
+        #[arg(short = 'c', value_name = "LINE")]
+        command: String,
+    },
+
     /// Run the pipeline defined in arcform.yaml.
     Run {
         /// Force re-execution of all steps, ignoring staleness.
@@ -1520,6 +1530,7 @@ fn open_history() -> Result<LocalHistory> {
 pub fn dispatch(cli: Cli) -> Result<()> {
     let verbose = cli.verbose || std::env::var_os(VERBOSE_ENV).is_some();
     match cli.command {
+        Commands::Shell { command } => std::process::exit(crate::shell::run(&command)),
         Commands::Init {
             name,
             from_descriptor,

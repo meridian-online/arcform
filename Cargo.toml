@@ -114,13 +114,27 @@ opendal = { version = "0.58", features = ["services-http", "services-s3", "block
 # ReqwestTransport. reqwest 0.13 is version-matched to OpenDAL's transport.
 opendal-http-transport-reqwest = { version = "0.58", optional = true }
 reqwest = { version = "0.13", default-features = false, optional = true }
-tokio = { version = "1", features = ["rt-multi-thread", "net", "time"], optional = true }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "signal"], optional = true }
 # The spec write path's span source: format-preserving YAML feature extraction on
 # tree-sitter node byte-spans (`src/edit.rs` splices raw bytes at those spans and
 # never re-serialises, which is how a hand-authored spec survives a machine edit).
 # Pinned exact: 1.28.0 pulls a transitive dep whose MSRV (1.97) is above the CI
 # toolchain pin — bump both together, deliberately.
 yamlpath = "=1.27.0"
+# The shell every `command:` runs on (src/shell.rs): brush, a bash-compatible shell in
+# Rust, so a line behaves the same wherever arc runs. Pinned exact, all three together:
+# a new brush can read or run a line differently, so moving it is a deliberate change
+# with its own CHANGELOG entry. `BRUSH_VERSION` in src/shell.rs names the same release.
+# The parser is always built, for the check before a run; the shell itself, and the
+# tokio runtime it runs on, only with `cli`, which owns `arc shell`.
+brush-parser = "=0.5.0"
+brush-core = { version = "=0.6.0", optional = true }
+brush-builtins = { version = "=0.3.0", optional = true }
+
+# A step's timeout asks its process to stop (SIGTERM) before killing it, so `arc shell`
+# can stop every program its line started rather than leave them running.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [features]
 default = ["cli"]
@@ -131,7 +145,7 @@ default = ["cli"]
 # crate that only wants the spec loader. Pulls in `http-fetch`: the engine only ever
 # runs a pipeline via the CLI, so the ingress operators ride with it and the shipped
 # binary is always whole.
-cli = ["dep:clap", "http-fetch"]
+cli = ["dep:clap", "http-fetch", "dep:brush-core", "dep:brush-builtins", "dep:tokio"]
 # The ureq-backed HTTP ingress path — the `http_fetch` + `html_link_discover`
 # operators and the `fresh` precondition's HEAD probe — and the lake publish step,
 # `ducklake_write`, whose object store sends its requests with ureq. Enabled via `cli` (never
