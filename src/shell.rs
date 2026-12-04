@@ -247,7 +247,11 @@ mod started {
             if !IGNORES_INTERRUPT.load(Ordering::Relaxed) {
                 return DefaultProcessLauncher.exec(request);
             }
-            // As in `spawn`: the program replacing this process inherits the ignore.
+            // As in `spawn`: the program replacing this process inherits the ignore, and
+            // the lock keeps a `spawn` elsewhere from restoring the handler meanwhile.
+            let _started = STARTED
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             // SAFETY: each `sigaction` reads and writes only live locals.
             unsafe {
                 let mut ignore: libc::sigaction = std::mem::zeroed();
@@ -529,7 +533,7 @@ mod tests {
     fn a_line_started_with_an_interrupt_ignored_keeps_ignoring_it() {
         use std::os::unix::process::CommandExt;
         for (name, line) in [
-            ("spawned", "touch started; sleep 0.3; sleep 1; touch done"),
+            ("spawned", "touch started; sleep 0.3; sleep 1 && touch done"),
             (
                 "execed",
                 "touch started; sleep 0.3; exec sh -c 'sleep 1; touch done'",
