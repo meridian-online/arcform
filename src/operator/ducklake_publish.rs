@@ -567,7 +567,7 @@ impl Operator for DucklakePublish {
             }
         };
 
-        let mut conn = duckdb::Connection::open_in_memory().map_err(db("open duckdb"))?;
+        let mut conn = crate::scratch_duckdb::open_in_memory().map_err(db("open duckdb"))?;
         if let Some(sql) = secret {
             conn.execute_batch(&sql)
                 .map_err(db("create the credential's secret"))?;
@@ -640,7 +640,7 @@ mod tests {
 
     fn write_parquet(path: &Path, select: &str) {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        let conn = duckdb::Connection::open_in_memory().unwrap();
+        let conn = crate::scratch_duckdb::open_in_memory().unwrap();
         conn.execute_batch(&format!(
             "COPY ({select}) TO {} (FORMAT parquet);",
             sql_string_literal(&path.display().to_string())
@@ -692,7 +692,7 @@ mod tests {
     /// Read the catalog through a connection of the test's own, closed again before
     /// the next publish opens it.
     fn lake<T>(dir: &Path, read: impl FnOnce(&duckdb::Connection) -> T) -> T {
-        let conn = duckdb::Connection::open_in_memory().unwrap();
+        let conn = crate::scratch_duckdb::open_in_memory().unwrap();
         conn.execute_batch(&format!(
             "LOAD ducklake; ATTACH {} AS lake;",
             sql_string_literal(&format!("ducklake:{}", dir.join("lake.ducklake").display()))
