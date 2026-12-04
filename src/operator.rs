@@ -28,6 +28,7 @@ use crate::engine::StepOutput;
 use crate::error::{Error, Result};
 
 pub(crate) mod bound;
+mod descriptor_check;
 mod ducklake_publish;
 #[cfg(feature = "http-fetch")]
 mod ducklake_write;
@@ -340,7 +341,20 @@ pub(crate) fn with_schema(op_name: &str) -> Option<serde_json::Value> {
                 "overrides": { "type": "string", "description": "Curated descriptor sidecar (JSON) overlaid onto FineType's base." },
                 "out": { "type": "string", "description": "datapackage.json to write." },
                 "expect_finetype_version": { "type": "string", "description": "Pin the run to one exact finetype release. Refuses, naming both versions, unless the resolved `finetype` on PATH reports exactly this version." },
-                "nominations": { "type": "string", "description": "Declared column types (conventionally `nominations.finetype.json`) passed to `finetype profile --nominations`. Needs a finetype that carries the flag; the step refuses before profiling when the one on PATH is older." }
+                "nominations": { "type": "string", "description": "Declared column types (conventionally `nominations.finetype.json`) passed to `finetype profile --nominations`. Needs a finetype that carries the flag; the step refuses before profiling when the one on PATH is older." },
+                "references": {
+                    "type": "array",
+                    "description": "The Parquet file holding each resource a foreign key in the descriptor references, other than the described one. The step reads each to check the key's values exist there, and refuses a foreign key whose resource is not listed here.",
+                    "items": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                            "resource": { "type": "string", "description": "The resource name a foreign key's `reference.resource` gives." },
+                            "parquet": { "type": "string", "description": "The Parquet file holding that resource, relative to the protocol directory." }
+                        },
+                        "required": ["resource", "parquet"]
+                    }
+                }
             }),
             &["parquet", "overrides", "out"],
         ),
@@ -472,7 +486,7 @@ pub(crate) fn with_schema(op_name: &str) -> Option<serde_json::Value> {
                             "descriptor": { "type": "string", "description": "The table's Frictionless descriptor, one resource, relative to the protocol directory. Written into the lake's meta.descriptors and meta.fields in the same snapshot; its fields must name exactly the file's columns." },
                             "readable_copy": { "type": "string", "description": "The key the file itself is uploaded to, byte for byte, for readers who download rather than attach, e.g. `bls/soc_2018.parquet`. Uploaded only once the catalogue holds the snapshot." },
                             "on_schema_change": { "type": "string", "enum": ["fail", "replace"], "default": "fail", "description": "What a change to the table's columns, other than a column added at the end, does: fail the step naming the difference, or drop and recreate the table in the same snapshot." },
-                            "on_descriptor_change": { "type": "string", "enum": ["report", "fail"], "default": "report", "description": "What a difference between the table's descriptor and the one the lake holds does, ignoring the package's created, the resource's bytes and hash and each field's x-finetype-confidence. report: print each changed value by JSON Pointer, old and new, and list them in the step's report under the table's descriptor_changes. fail: report them too, but refuse the publish, writing nothing, when a field's x-finetype-label changed and the new field is not marked \"x-finetype-nominated\": true. A table the lake does not hold yet reports nothing." },
+                            "on_descriptor_change": { "type": "string", "enum": ["report", "fail"], "default": "report", "description": "What a difference between the table's descriptor and the one the lake holds does, ignoring the package's created, the resource's bytes and hash and each field's x-finetype-confidence. report: print each changed value by JSON Pointer, old and new, and list them in the step's report under the table's descriptor_changes. fail: report them too, but refuse the publish, writing nothing, when a field's x-finetype-label changed and the new field is not marked \"x-finetype-nominated\": true, or when a constraint the held descriptor's field lists under x-curated-constraints (a value a person set in the overrides, as datapackage_describe marks it) changed or went and the new field does not list that key. A table the lake does not hold yet reports nothing." },
                             "manifest_extra": { "type": "object", "additionalProperties": { "description": "Any JSON value." }, "description": "Further keys for the table's entry in the compatible manifest. They never replace a key the step writes itself." }
                         },
                         "required": ["table", "from", "descriptor"]
@@ -919,6 +933,11 @@ const DESCRIBED: &[Described] = &[
                 "nominations",
                 "file",
                 "The declared column types FineType takes as given instead of inferring them.",
+            ),
+            role(
+                "references.parquet",
+                "file",
+                "The Parquet file holding a resource the descriptor's foreign keys reference.",
             ),
         ],
         writes: &[role(
@@ -4908,6 +4927,14 @@ const MERGE_STRUCTURAL: &[&str] = &["resource", "fields", "primaryKey", "foreign
 /// leaving a reader to infer from this guard that the whole class is closed.
 const NOMINATED_KEY: &str = "x-finetype-nominated";
 
+/// The per-field key describe writes on a field whose `constraints` came from the curated
+/// sidecar: the constraint keys the sidecar set on it, sorted. A later publish reads it
+/// from the descriptor the lake holds, so a constraint a person set cannot be dropped
+/// from the next descriptor without the publish noticing, whether or not the sidecar
+/// that set it, or its history, is still to hand. Like [`NOMINATED_KEY`], it is the
+/// step's to write and never the sidecar's.
+const CURATED_KEY: &str = "x-curated-constraints";
+
 /// The per-field keys that state a typing verdict: the type itself, the taxonomy
 /// label behind it and the engine's confidence in it. On a nominated field these are
 /// the nomination's to set; on any field the sidecar setting one is pre-empting
@@ -4961,7 +4988,14 @@ fn merge_datapackage(
         .ok_or_else(|| {
             fetch_failed("datapackage_describe: finetype's output has no resources[0]".to_string())
         })?;
-    if let Some(res_overrides) = overrides_obj.get("resource").and_then(|v| v.as_object()) {
+    if let Some(res_overrides) = overrides_obj.get("resource") {
+        let res_overrides = res_overrides.as_object().ok_or_else(|| {
+            fetch_failed(
+                "datapackage_describe: descriptor.overrides.json's `resource` must be a JSON \
+                 object; nothing in it was applied"
+                    .to_string(),
+            )
+        })?;
         for (key, value) in res_overrides {
             resource_obj.insert(key.clone(), value.clone());
         }
@@ -5006,20 +5040,24 @@ fn merge_datapackage(
     // 3) Per-field overrides, matched by column name (adds `description`, or
     //    corrects a `x-finetype-label`, etc.). A sidecar field that does not exist
     //    in the Parquet is a stale override — warn so it gets cleaned up.
-    if let Some(field_overrides) = overrides_obj.get("fields").and_then(|v| v.as_object()) {
+    if let Some(field_overrides) = overrides_obj.get("fields") {
+        let field_overrides = field_overrides.as_object().ok_or_else(|| {
+            fetch_failed(
+                "datapackage_describe: descriptor.overrides.json's `fields` must be a JSON \
+                 object keyed by column name; nothing in it was applied"
+                    .to_string(),
+            )
+        })?;
+        // Every entry must land: an entry that names no column, or is not an object,
+        // is one the step would not apply, and a constraint a person set there would
+        // silently be finetype's again. Refused before anything else, so it is named
+        // even when the sidecar has other problems.
+        check_field_entries(field_overrides, &present)?;
         // Before any copying: a sidecar may curate around finetype's typing, never
         // over it. Refuses on a forged or contradicted nomination; warns on a claim
         // that merely pre-empts one.
         for line in check_field_claims(field_overrides, &nominated)? {
             eprintln!("{line}");
-        }
-        for name in field_overrides.keys() {
-            if !present.contains(name) {
-                eprintln!(
-                    "datapackage_describe: WARNING field override '{name}' is not in the \
-                     Parquet (stale sidecar entry?)"
-                );
-            }
         }
         for field in fields.iter_mut() {
             let name = field
@@ -5034,8 +5072,19 @@ fn merge_datapackage(
                 for (key, value) in field_over {
                     field_obj.insert(key.clone(), value.clone());
                 }
+                // Mark the constraint keys the sidecar set, so a publish can hold the
+                // next descriptor to them from the lake's copy alone.
+                let curated: Vec<serde_json::Value> = field_over
+                    .get("constraints")
+                    .and_then(|c| c.as_object())
+                    .map(|c| c.keys().cloned().map(serde_json::Value::String).collect())
+                    .unwrap_or_default();
+                if !curated.is_empty() {
+                    field_obj.insert(CURATED_KEY.to_string(), serde_json::Value::Array(curated));
+                }
             }
         }
+        check_fields_applied(fields, field_overrides)?;
     }
 
     // 4) Relational metadata. These are hand-curated and cannot be inferred, but
@@ -5048,6 +5097,74 @@ fn merge_datapackage(
     check_relations(schema, &present)?;
 
     Ok(base)
+}
+
+/// Refuse a curated `fields` block the merge would not apply: one naming a column the
+/// Parquet does not have (a column renamed past its entry, or a stale one), one that is
+/// not a JSON object, and one that writes [`CURATED_KEY`], which only this step writes.
+fn check_field_entries(
+    field_overrides: &serde_json::Map<String, serde_json::Value>,
+    present: &std::collections::BTreeSet<String>,
+) -> Result<()> {
+    let mut found = Vec::new();
+    for (name, block) in field_overrides {
+        if !present.contains(name) {
+            found.push(format!(
+                "'{name}' names no column of the Parquet (renamed, or a stale entry?)"
+            ));
+        } else if !block.is_object() {
+            found.push(format!("'{name}' is not a JSON object"));
+        } else if block.get(CURATED_KEY).is_some() {
+            found.push(format!(
+                "'{name}' sets '{CURATED_KEY}', which describe writes itself from the \
+                 constraints the entry sets"
+            ));
+        }
+    }
+    if found.is_empty() {
+        return Ok(());
+    }
+    let cols = present.iter().cloned().collect::<Vec<_>>().join(", ");
+    Err(fetch_failed(format!(
+        "datapackage_describe: descriptor.overrides.json has field entries the step would \
+         not apply; a constraint set in one would silently be finetype's again. Rename or \
+         remove each entry.\n  {}\n  columns: {cols}",
+        found.join("\n  ")
+    )))
+}
+
+/// After the merge, every key of every curated field entry holds the value the entry
+/// gave it. The merge above writes each one, so this refuses only a merge that dropped
+/// one: a column listed twice, or a later change to the merge. It is the check that
+/// the sidecar's entries were all applied, stated on the output rather than trusted
+/// from the code that produced it.
+fn check_fields_applied(
+    fields: &[serde_json::Value],
+    field_overrides: &serde_json::Map<String, serde_json::Value>,
+) -> Result<()> {
+    let mut dropped = Vec::new();
+    for (name, block) in field_overrides {
+        let Some(block) = block.as_object() else {
+            continue;
+        };
+        let matching: Vec<&serde_json::Value> = fields
+            .iter()
+            .filter(|f| f.get("name").and_then(|n| n.as_str()) == Some(name.as_str()))
+            .collect();
+        for (key, value) in block {
+            if matching.is_empty() || matching.iter().any(|f| f.get(key) != Some(value)) {
+                dropped.push(format!("'{name}' → '{key}'"));
+            }
+        }
+    }
+    if dropped.is_empty() {
+        return Ok(());
+    }
+    Err(fetch_failed(format!(
+        "datapackage_describe: the merge did not apply these descriptor.overrides.json \
+         entries, so the descriptor would not say what the sidecar says: {}",
+        dropped.join(", ")
+    )))
 }
 
 /// Decide, for every field block in the curated sidecar, whether it is curating
@@ -5248,6 +5365,21 @@ struct DatapackageDescribeConfig {
     /// `MIN_FINETYPE_NOMINATIONS_VERSION`.
     #[serde(default)]
     nominations: Option<String>,
+    /// The Parquet holding each resource a foreign key references, other than the
+    /// described one. Each is a `reads` asset, resolved against ctx.dir.
+    #[serde(default)]
+    references: Vec<DescribeReference>,
+}
+
+/// One referenced resource a describe step reads to hold a foreign key to.
+#[derive(Deserialize)]
+#[cfg_attr(test, derive(Debug))]
+#[serde(deny_unknown_fields)]
+struct DescribeReference {
+    /// The name a foreign key's `reference.resource` gives.
+    resource: String,
+    /// The Parquet holding it.
+    parquet: String,
 }
 
 impl DatapackageDescribeConfig {
@@ -5267,7 +5399,7 @@ impl Operator for DatapackageDescribe {
     }
 
     fn version(&self) -> semver::Version {
-        semver::Version::new(1, 1, 0)
+        semver::Version::new(1, 2, 0)
     }
 
     fn assets(&self, with: &Value) -> Result<OpAssets> {
@@ -5281,6 +5413,9 @@ impl Operator for DatapackageDescribe {
         assets.record_reads(cfg.overrides.clone(), crate::asset_kind::AssetKind::File);
         if let Some(nominations) = &cfg.nominations {
             assets.record_reads(nominations.clone(), crate::asset_kind::AssetKind::File);
+        }
+        for r in &cfg.references {
+            assets.record_reads(r.parquet.clone(), crate::asset_kind::AssetKind::File);
         }
         assets.record_produces(cfg.out.clone(), crate::asset_kind::AssetKind::File);
         Ok(assets)
@@ -5319,6 +5454,22 @@ impl Operator for DatapackageDescribe {
         })?;
 
         let mut descriptor = merge_datapackage(base, &overrides)?;
+        // Hold what the descriptor now claims to the rows it describes, before writing
+        // it: a constraint, key or foreign key the data breaks stops the run here.
+        let references = cfg
+            .references
+            .iter()
+            .map(|r| (r.resource.clone(), ctx.dir.join(&r.parquet)))
+            .collect();
+        if let Err(found) = descriptor_check::hold(&descriptor, &parquet, &references) {
+            return Err(fetch_failed(format!(
+                "datapackage_describe: the descriptor does not hold over the data in {}; \
+                 nothing was written. Fix the data, or the descriptor.overrides.json entry \
+                 that claims more than it keeps.\n  {}",
+                parquet.display(),
+                found.join("\n  ")
+            )));
+        }
         // Stamped AFTER the merge, so a sidecar override cannot supply (or clobber)
         // the identity of the engine that actually ran — this field is machine-derived
         // like the rest of finetype's half of the descriptor, not hand-curated, and it
@@ -7874,6 +8025,14 @@ mod tests {
         serde_json::Value::Object(obj)
     }
 
+    /// A base with two plain columns, `id` and `name`.
+    fn describe_base() -> serde_json::Value {
+        base_descriptor(vec![
+            field("id", serde_json::json!({"type": "string"})),
+            field("name", serde_json::json!({"type": "string"})),
+        ])
+    }
+
     fn base_descriptor(fields: Vec<serde_json::Value>) -> serde_json::Value {
         serde_json::json!({
             "name": "widgets",
@@ -7942,6 +8101,77 @@ mod tests {
         let err = merge_datapackage(base, &overrides)
             .expect_err("a foreignKey naming an absent column must be refused");
         assert!(err.to_string().contains("ghost_column"));
+    }
+
+    #[test]
+    fn merge_datapackage_refuses_an_entry_naming_no_column() {
+        let base = describe_base();
+        let overrides =
+            serde_json::json!({"fields": {"renamed": {"constraints": {"maxLength": 4}}}});
+        let err = merge_datapackage(base, &overrides).unwrap_err().to_string();
+        assert!(
+            err.contains("'renamed' names no column of the Parquet"),
+            "{err}"
+        );
+        // The same entry under the column's real name applies.
+        let overrides = serde_json::json!({"fields": {"id": {"constraints": {"maxLength": 4}}}});
+        assert!(merge_datapackage(describe_base(), &overrides).is_ok());
+    }
+
+    #[test]
+    fn merge_datapackage_refuses_entries_it_could_not_apply() {
+        for (overrides, want) in [
+            (
+                serde_json::json!({"fields": {"id": "a description"}}),
+                "'id' is not a JSON object",
+            ),
+            (
+                serde_json::json!({"fields": [{"name": "id"}]}),
+                "`fields` must be a JSON object",
+            ),
+            (
+                serde_json::json!({"resource": "x.parquet"}),
+                "`resource` must be a JSON object",
+            ),
+            (
+                serde_json::json!({"fields": {"id": {"x-curated-constraints": ["maxLength"]}}}),
+                "sets 'x-curated-constraints'",
+            ),
+        ] {
+            let err = merge_datapackage(describe_base(), &overrides)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(want), "{overrides}: {err}");
+        }
+    }
+
+    #[test]
+    fn merge_datapackage_marks_the_constraint_keys_the_sidecar_set() {
+        let overrides = serde_json::json!({"fields": {
+            "id": {"constraints": {"pattern": "[0-9]+", "maxLength": 4}},
+            "name": {"description": "prose only"}
+        }});
+        let merged = merge_datapackage(describe_base(), &overrides).unwrap();
+        let fields = &merged["resources"][0]["schema"]["fields"];
+        assert_eq!(
+            fields[0]["x-curated-constraints"],
+            serde_json::json!(["maxLength", "pattern"])
+        );
+        assert_eq!(fields[1].get("x-curated-constraints"), None);
+    }
+
+    #[test]
+    fn merge_datapackage_refuses_a_merge_that_dropped_an_entry() {
+        // A column listed twice gets the entry on both, so it applies; the check is on
+        // the output, so a field it cannot find a value on is named.
+        let fields = vec![serde_json::json!({"name": "id", "type": "string"})];
+        let overrides = serde_json::json!({"id": {"description": "the id"}});
+        let err = check_fields_applied(&fields, overrides.as_object().unwrap())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("'id' → 'description'"), "{err}");
+        let applied = vec![serde_json::json!({"name": "id", "description": "the id"})];
+        assert!(check_fields_applied(&applied, overrides.as_object().unwrap()).is_ok());
     }
 
     #[test]
@@ -8967,15 +9197,14 @@ out: build/records.jsonl
             ]}}]
         });
         let overrides = serde_json::json!({"fields": {"": {"type": "integer"}}});
-        let merged = merge_datapackage(base, &overrides)
-            .expect("a nameless base field must not lend its nomination to the '' block");
-        let fields = merged["resources"][0]["schema"]["fields"]
-            .as_array()
-            .expect("fields survive the merge");
-        // The nameless field is skipped by the per-field loop too, so the `""` block
-        // reaches nothing: no `type` was applied to either field.
-        assert_eq!(fields[0].get("type"), None);
-        assert_eq!(fields[1]["type"], "string");
+        // The nameless field is not a column, so the `""` block names none and is
+        // refused as an entry the step would not apply, never as a contradiction of a
+        // nomination it could only have inherited by being filed under `""`.
+        let err = merge_datapackage(base, &overrides)
+            .expect_err("a block naming no column is refused")
+            .to_string();
+        assert!(err.contains("'' names no column of the Parquet"), "{err}");
+        assert!(!err.contains("nominat"), "{err}");
     }
 
     #[test]
@@ -8990,13 +9219,14 @@ out: build/records.jsonl
         );
     }
 
-    /// 1.1.0 added `nominations:`. `@1` must still resolve, which is what keeps the
+    /// 1.1.0 added `nominations:`; 1.2.0 holds the descriptor to the data, refuses an
+    /// overrides entry it did not apply and marks curated constraints. `@1` must still resolve, which is what keeps the
     /// four published Protocols and every manifest string in the tests loading.
     #[test]
     fn datapackage_describe_is_in_catalog_and_versioned() {
         let op = resolve("datapackage_describe@1").expect("datapackage_describe@1 resolves");
         assert_eq!(op.name(), "datapackage_describe");
-        assert_eq!(op.version(), semver::Version::new(1, 1, 0));
+        assert_eq!(op.version(), semver::Version::new(1, 2, 0));
     }
 
     #[test]

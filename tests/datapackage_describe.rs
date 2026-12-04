@@ -23,7 +23,7 @@ mod common;
 use common::step_outcome;
 
 fn base_profile_json() -> &'static str {
-    r#"{"name":"widgets","resources":[{"name":"widgets","path":"widgets.parquet","schema":{"fields":[{"name":"id","type":"integer","x-finetype-label":"identifier"},{"name":"note","type":"string","x-finetype-label":"representation.text.plain_text"}]}}]}"#
+    r#"{"name":"widgets","resources":[{"name":"widgets","path":"widgets.parquet","schema":{"fields":[{"name":"id","type":"string","x-finetype-label":"identifier"},{"name":"note","type":"string","x-finetype-label":"representation.text.plain_text"}]}}]}"#
 }
 
 /// A base descriptor in which `id` carries finetype's NOMINATION mark and the bounds
@@ -95,15 +95,28 @@ fn duckdb_dir() -> PathBuf {
     panic!("no `duckdb` CLI found on PATH — required by every `arc run`, independent of this test");
 }
 
-/// A minimal Protocol: one `describe` step, a placeholder Parquet (never opened by
-/// the fake finetype), and the given overrides sidecar.
+/// The rows every `write_project` Protocol describes: an `id` that satisfies the
+/// nominated bounds (`minLength` 4, `maxLength` 16) and a free-text `note`. The fake
+/// finetype never opens the file; the step's own check of the descriptor against the
+/// data does.
+const WIDGETS: &str = "SELECT * FROM (VALUES ('W0001', 'first'), ('W0002', 'second'), \
+                       ('W0003', NULL)) AS t(id, note)";
+
+/// Write the rows `select` returns to `path` as Parquet.
+fn write_parquet(path: &Path, select: &str) {
+    let conn = duckdb::Connection::open_in_memory().unwrap();
+    conn.execute_batch(&format!(
+        "COPY ({select}) TO '{}' (FORMAT parquet);",
+        path.display().to_string().replace('\'', "''")
+    ))
+    .unwrap();
+}
+
+/// A minimal Protocol: one `describe` step, a real Parquet of [`WIDGETS`], and the
+/// given overrides sidecar.
 fn write_project(project: &Path, overrides_json: &str) {
     std::fs::create_dir_all(project).unwrap();
-    std::fs::write(
-        project.join("widgets.parquet"),
-        b"not a real parquet file -- the fake finetype never opens it",
-    )
-    .unwrap();
+    write_parquet(&project.join("widgets.parquet"), WIDGETS);
     std::fs::write(project.join("descriptor.overrides.json"), overrides_json).unwrap();
     std::fs::write(
         project.join("arcform.yaml"),
@@ -128,11 +141,7 @@ fn write_project(project: &Path, overrides_json: &str) {
 /// `arc run`).
 fn write_project_with_expect_version(project: &Path, overrides_json: &str, expect_version: &str) {
     std::fs::create_dir_all(project).unwrap();
-    std::fs::write(
-        project.join("widgets.parquet"),
-        b"not a real parquet file -- the fake finetype never opens it",
-    )
-    .unwrap();
+    write_parquet(&project.join("widgets.parquet"), WIDGETS);
     std::fs::write(project.join("descriptor.overrides.json"), overrides_json).unwrap();
     std::fs::write(
         project.join("arcform.yaml"),
@@ -296,34 +305,188 @@ fn missing_finetype_is_refused() {
 }
 
 #[test]
-fn stale_field_override_warns_but_does_not_fail() {
-    // A sidecar field override naming a column absent from the Parquet is a stale
-    // entry — it warns (stderr), it does not stop the run. Regression-proofs the
-    // warning branch: silently dropping this check would not break the descriptor,
-    // only the operator's ability to say "this sidecar entry is dead, clean it up".
+fn a_field_override_naming_a_renamed_column_stops_the_run() {
+    // An entry naming no column would not be applied, so a constraint a person set in
+    // it would silently become finetype's again. A column renamed past its entry is
+    // the common way to get one, so the step refuses and writes nothing.
     let tmp = tempfile::tempdir().unwrap();
     let project = tmp.path().join("project");
     write_project(
         &project,
-        r#"{"fields": {"ghost_column": {"description": "does not exist"}}}"#,
+        r#"{"fields": {"remark": {"constraints": {"maxLength": 6}}}}"#,
     );
 
     let finetype_dir = tempfile::tempdir().unwrap();
     write_fake_finetype(finetype_dir.path(), "9.9.9", base_profile_json());
 
     let out = run_arc_with_fake_finetype(&project, finetype_dir.path());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "stderr: {stderr}");
+    assert!(
+        stderr.contains("'remark' names no column of the Parquet"),
+        "stderr: {stderr}"
+    );
+    assert!(stderr.contains("columns: id, note"), "stderr: {stderr}");
+    assert!(
+        !project.join("datapackage.json").exists(),
+        "a refused descriptor must not be written"
+    );
+
+    // The same entry under the column's current name applies, and the data keeps it.
+    write_project(
+        &project,
+        r#"{"fields": {"note": {"constraints": {"maxLength": 6}}}}"#,
+    );
+    let out = run_arc_with_fake_finetype(&project, finetype_dir.path());
     assert!(
         out.status.success(),
-        "a stale field override must warn, not fail:\nstderr: {}",
+        "stderr: {}",
         String::from_utf8_lossy(&out.stderr)
     );
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("WARNING"), "stderr: {stderr}");
-    assert!(stderr.contains("ghost_column"), "stderr: {stderr}");
-    assert!(
-        project.join("datapackage.json").exists(),
-        "a merely-stale override must not stop the descriptor being written"
+}
+
+/// Describe `WIDGETS` with `overrides_json`, returning the run and the project.
+fn describe_widgets(overrides_json: &str) -> (tempfile::TempDir, PathBuf, std::process::Output) {
+    let tmp = tempfile::tempdir().unwrap();
+    let project = tmp.path().join("project");
+    write_project(&project, overrides_json);
+    let finetype_dir = tempfile::tempdir().unwrap();
+    write_fake_finetype(finetype_dir.path(), "9.9.9", base_profile_json());
+    let out = run_arc_with_fake_finetype(&project, finetype_dir.path());
+    (tmp, project, out)
+}
+
+#[test]
+fn a_constraint_or_key_the_data_breaks_stops_the_run_and_writes_nothing() {
+    // Each pair is a claim the rows break and the nearest claim they keep: the
+    // refusal comes from the break, not from the claim being there.
+    for (breaks, keeps, says) in [
+        (
+            r#"{"fields": {"note": {"constraints": {"maxLength": 5}}}}"#,
+            r#"{"fields": {"note": {"constraints": {"maxLength": 6}}}}"#,
+            "field 'note': constraints.maxLength: 1 of 2 non-null value(s) longer than maxLength 5; e.g. 'second'",
+        ),
+        (
+            r#"{"fields": {"note": {"constraints": {"required": true}}}}"#,
+            r#"{"fields": {"id": {"constraints": {"required": true}}}}"#,
+            "field 'note': constraints.required: 1 of 3 row(s) missing though declared required",
+        ),
+        (
+            r#"{"primaryKey": ["note"]}"#,
+            r#"{"primaryKey": ["id"]}"#,
+            "primaryKey [note]: 1 row(s) have a NULL in the key",
+        ),
+        (
+            r#"{"foreignKeys": [{"fields": ["note"], "reference": {"resource": "", "fields": ["id"]}}]}"#,
+            r#"{"foreignKeys": [{"fields": ["id"], "reference": {"resource": "", "fields": ["id"]}}]}"#,
+            "foreignKeys[0] [note] -> this resource [id]: 2 row(s) hold a key the referenced fields do not",
+        ),
+    ] {
+        let (_tmp, project, out) = describe_widgets(breaks);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success(),
+            "{breaks} must stop the run: {stderr}"
+        );
+        assert!(stderr.contains("does not hold over the data"), "{stderr}");
+        assert!(stderr.contains(says), "{breaks}: {stderr}");
+        assert!(
+            !project.join("datapackage.json").exists(),
+            "a refused descriptor must not be written"
+        );
+
+        let (_tmp, project, out) = describe_widgets(keeps);
+        assert!(
+            out.status.success(),
+            "{keeps} must pass: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(project.join("datapackage.json").exists());
+    }
+}
+
+#[test]
+fn a_foreign_key_to_another_resource_reads_the_file_references_lists() {
+    let fk = r#"{"foreignKeys": [{"fields": ["id"], "reference": {"resource": "registry", "fields": ["code"]}}]}"#;
+    let tmp = tempfile::tempdir().unwrap();
+    let project = tmp.path().join("project");
+    let finetype_dir = tempfile::tempdir().unwrap();
+    write_fake_finetype(finetype_dir.path(), "9.9.9", base_profile_json());
+    let with_references = |project: &Path, rows: &str| {
+        write_project(project, fk);
+        write_parquet(&project.join("registry.parquet"), rows);
+        let manifest = std::fs::read_to_string(project.join("arcform.yaml")).unwrap();
+        std::fs::write(
+            project.join("arcform.yaml"),
+            format!(
+                "{manifest}\x20     references:\n\x20       - resource: registry\n\x20         parquet: registry.parquet\n"
+            ),
+        )
+        .unwrap();
+    };
+
+    // The registry lacks W0003.
+    with_references(
+        &project,
+        "SELECT * FROM (VALUES ('W0001'), ('W0002')) AS t(code)",
     );
+    let out = run_arc_with_fake_finetype(&project, finetype_dir.path());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "stderr: {stderr}");
+    assert!(
+        stderr.contains("1 row(s) hold a key the referenced fields do not; e.g. 'W0003'"),
+        "stderr: {stderr}"
+    );
+
+    // A registry holding every id passes.
+    with_references(
+        &project,
+        "SELECT * FROM (VALUES ('W0001'), ('W0002'), ('W0003')) AS t(code)",
+    );
+    let out = run_arc_with_fake_finetype(&project, finetype_dir.path());
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // Without `references:`, the key is refused rather than passed unread.
+    let (_tmp, _project, out) = describe_widgets(fk);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "stderr: {stderr}");
+    assert!(
+        stderr.contains("references resource 'registry', which the step cannot read"),
+        "stderr: {stderr}"
+    );
+}
+
+#[test]
+fn the_written_descriptor_marks_the_constraints_the_sidecar_set() {
+    let (_tmp, project, out) = describe_widgets(
+        r#"{"fields": {"note": {"constraints": {"maxLength": 6, "minLength": 1}}, "id": {"description": "the id"}}}"#,
+    );
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let descriptor: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(project.join("datapackage.json")).unwrap()).unwrap();
+    let fields = &descriptor["resources"][0]["schema"]["fields"];
+    let by = |name: &str| {
+        fields
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["name"] == name)
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(
+        by("note")["x-curated-constraints"],
+        serde_json::json!(["maxLength", "minLength"])
+    );
+    assert_eq!(by("id").get("x-curated-constraints"), None);
 }
 
 #[test]
@@ -655,7 +818,9 @@ fn type_claim_on_a_field_nobody_nominated_warns_and_still_writes() {
     // the warning from rotting into silence: dropping the `eprintln!` leaves a green
     // run either way.
     for (key, value, merged) in [
-        ("type", r#""integer""#, serde_json::json!("integer")),
+        // `any` reads every column, so the descriptor still holds over the data and
+        // only the warning is under test.
+        ("type", r#""any""#, serde_json::json!("any")),
         (
             "x-finetype-label",
             r#""identifier""#,
@@ -711,7 +876,7 @@ fn replacing_a_nominated_fields_constraints_warns_and_still_writes() {
     let project = tmp.path().join("project");
     write_project(
         &project,
-        r#"{"fields": {"id": {"constraints": {"minLength": 8}}}}"#,
+        r#"{"fields": {"id": {"constraints": {"minLength": 5}}}}"#,
     );
 
     let finetype_dir = tempfile::tempdir().unwrap();
@@ -734,7 +899,7 @@ fn replacing_a_nominated_fields_constraints_warns_and_still_writes() {
         "must name the nominated constraints: {stderr}"
     );
     assert!(
-        stderr.contains("\"minLength\":8"),
+        stderr.contains("\"minLength\":5"),
         "must name the sidecar's constraints: {stderr}"
     );
 
@@ -746,7 +911,7 @@ fn replacing_a_nominated_fields_constraints_warns_and_still_writes() {
     let id = fields.iter().find(|f| f["name"] == "id").unwrap();
     assert_eq!(
         id["constraints"],
-        serde_json::json!({"minLength": 8}),
+        serde_json::json!({"minLength": 5}),
         "the replacement is still applied — the warning is a notice, not a veto"
     );
     // And the nomination itself survives the merge untouched.
@@ -1008,7 +1173,7 @@ fn write_two_step_project(project: &Path) {
     std::fs::create_dir_all(project.join("models")).unwrap();
     std::fs::write(
         project.join("models/package.sql"),
-        "COPY (SELECT 1 AS id, 'a' AS note) TO 'widgets.parquet' (FORMAT parquet);\n",
+        "COPY (SELECT 'W0001' AS id, 'a' AS note) TO 'widgets.parquet' (FORMAT parquet);\n",
     )
     .unwrap();
     std::fs::write(
