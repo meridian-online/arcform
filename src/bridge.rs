@@ -534,12 +534,9 @@ mod tests {
     #[test]
     fn a_name_outside_the_rule_is_refused_before_the_descriptor_is_read() {
         let base = tempfile::tempdir().unwrap();
-        let descriptor = base.path().join("d.datapackage.json");
-        std::fs::write(
-            &descriptor,
-            r#"{"resources": [{"name": "t", "path": "t.csv", "format": "csv", "schema": {"fields": []}}]}"#,
-        )
-        .unwrap();
+        // No file here: a refusal naming the rule, not a read error, shows the name was
+        // checked first.
+        let descriptor = base.path().join("missing.datapackage.json");
         let err = init_from_descriptor_at("palmer-penguins", &descriptor, base.path())
             .unwrap_err()
             .to_string();
