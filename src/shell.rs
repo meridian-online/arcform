@@ -244,7 +244,20 @@ mod started {
         }
 
         fn exec(&self, request: LaunchRequest) -> std::io::Error {
-            DefaultProcessLauncher.exec(request)
+            if !IGNORES_INTERRUPT.load(Ordering::Relaxed) {
+                return DefaultProcessLauncher.exec(request);
+            }
+            // As in `spawn`: the program replacing this process inherits the ignore.
+            // SAFETY: each `sigaction` reads and writes only live locals.
+            unsafe {
+                let mut ignore: libc::sigaction = std::mem::zeroed();
+                ignore.sa_sigaction = libc::SIG_IGN;
+                let mut handler: libc::sigaction = std::mem::zeroed();
+                libc::sigaction(libc::SIGINT, &ignore, &mut handler);
+                let error = DefaultProcessLauncher.exec(request);
+                libc::sigaction(libc::SIGINT, &handler, std::ptr::null_mut());
+                error
+            }
         }
     }
 
@@ -507,6 +520,48 @@ mod tests {
             "the program's cleanup was cut off"
         );
         assert!(!dir.path().join("after").exists());
+    }
+
+    // A line started with Ctrl-C ignored, as in the background of a script, keeps
+    // ignoring it, and so does every program it starts or `exec`s, as under `sh`.
+    #[cfg(unix)]
+    #[test]
+    fn a_line_started_with_an_interrupt_ignored_keeps_ignoring_it() {
+        use std::os::unix::process::CommandExt;
+        for (name, line) in [
+            ("spawned", "touch started; sleep 0.3; sleep 1; touch done"),
+            (
+                "execed",
+                "touch started; sleep 0.3; exec sh -c 'sleep 1; touch done'",
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut cmd = command(line);
+            cmd.current_dir(dir.path()).process_group(0);
+            // SAFETY: `signal` is async-signal-safe and takes no pointers.
+            unsafe {
+                cmd.pre_exec(|| {
+                    libc::signal(libc::SIGINT, libc::SIG_IGN);
+                    Ok(())
+                });
+            }
+            let mut child = cmd.spawn().unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while !dir.path().join("started").exists() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "{name}: never started"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            // During the second program, after brush has waited for the first.
+            std::thread::sleep(std::time::Duration::from_millis(700));
+            // SAFETY: `kill` takes no pointers.
+            unsafe { libc::kill(-(child.id() as libc::pid_t), libc::SIGINT) };
+            let status = child.wait().unwrap();
+            assert_eq!(status.code(), Some(0), "{name}");
+            assert!(dir.path().join("done").exists(), "{name}");
+        }
     }
 
     // A background job that only runs programs is left running, as `sh -c` leaves it: a
