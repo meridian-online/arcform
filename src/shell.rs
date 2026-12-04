@@ -200,11 +200,13 @@ mod started {
 #[cfg(all(feature = "cli", unix))]
 mod started {
     use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     use brush_core::extensions::{DefaultProcessLauncher, ProcessLauncher};
     use brush_core::processes::{ChildProcess, LaunchRequest};
 
     static STARTED: Mutex<Vec<libc::pid_t>> = Mutex::new(Vec::new());
+    static IGNORES_INTERRUPT: AtomicBool = AtomicBool::new(false);
 
     /// brush's own launcher, recording the process ID of each program it starts.
     #[derive(Clone, Default)]
@@ -217,7 +219,24 @@ mod started {
             let mut started = STARTED
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let child = DefaultProcessLauncher.spawn(request)?;
+            let child = if IGNORES_INTERRUPT.load(Ordering::Relaxed) {
+                // brush's wait for a program replaces an inherited ignore of Ctrl-C with
+                // a handler, which a program does not inherit; ignore it again while the
+                // program starts, so it inherits the ignore as under `sh`. The lock keeps
+                // any other program from starting meanwhile.
+                // SAFETY: each `sigaction` reads and writes only live locals.
+                unsafe {
+                    let mut ignore: libc::sigaction = std::mem::zeroed();
+                    ignore.sa_sigaction = libc::SIG_IGN;
+                    let mut handler: libc::sigaction = std::mem::zeroed();
+                    libc::sigaction(libc::SIGINT, &ignore, &mut handler);
+                    let child = DefaultProcessLauncher.spawn(request);
+                    libc::sigaction(libc::SIGINT, &handler, std::ptr::null_mut());
+                    child?
+                }
+            } else {
+                DefaultProcessLauncher.spawn(request)?
+            };
             if let Some(pid) = child.pid() {
                 started.push(pid);
             }
@@ -237,14 +256,17 @@ mod started {
             .len()
     }
 
-    /// Whether this process was started with SIGINT ignored.
+    /// Whether this process was started with SIGINT ignored, so the programs it starts
+    /// ignore it too. Read once, before any handler replaces the ignore.
     pub(super) fn ignores_interrupt() -> bool {
         // SAFETY: a null new action only reads the current one into `old`, a live local.
-        unsafe {
+        let ignored = unsafe {
             let mut old: libc::sigaction = std::mem::zeroed();
             libc::sigaction(libc::SIGINT, std::ptr::null(), &mut old) == 0
                 && old.sa_sigaction == libc::SIG_IGN
-        }
+        };
+        IGNORES_INTERRUPT.store(ignored, Ordering::Relaxed);
+        ignored
     }
 
     /// Kill each recorded program that is still a running child of this process, once
@@ -282,7 +304,8 @@ mod started {
 ///
 /// A job that only runs programs (`cmd &`, `nohup cmd >log &`, `a | b &`) is left running
 /// once its programs have started, as `sh -c` leaves it. Any other job (a group, a list, a
-/// function) runs inside this process, so it is waited for, or it would be dropped unrun.
+/// function, a timed pipeline such as `time cmd &`) runs inside this process, so it is
+/// waited for, or it would be dropped unrun.
 #[cfg(feature = "cli")]
 async fn run_and_wait(
     shell: &mut brush_core::Shell<Extensions>,
