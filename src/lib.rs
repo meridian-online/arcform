@@ -39,6 +39,7 @@
 mod asset;
 mod asset_kind;
 mod bridge;
+mod chart_check;
 mod check;
 #[cfg(feature = "cli")]
 mod cli;
@@ -60,7 +61,6 @@ mod manifest;
 #[cfg(feature = "mcp")]
 mod mcp;
 mod operator;
-mod panel_check;
 mod precondition;
 mod protocol_files;
 mod protocol_read;

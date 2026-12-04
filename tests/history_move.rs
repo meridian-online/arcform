@@ -4,7 +4,7 @@
 //!
 //!   1. **a rename** — `arc history list` in the renamed folder prints what it
 //!      printed before, line for line, for the spec and for a chart file under
-//!      `panels/`, and `arc history restore` writes the bytes it wrote before;
+//!      `charts/`, and `arc history restore` writes the bytes it wrote before;
 //!   2. **a move and back** — the same holds in another directory, and a
 //!      version recorded there is listed once the folder is back;
 //!   3. **a copy** — the copy and its original list the same versions, a copy
@@ -41,7 +41,7 @@ fn named(name: &str) -> String {
 }
 
 /// The chart file whose versions follow the spec's.
-const CHART: &str = "panels/a.yaml";
+const CHART: &str = "charts/a.yaml";
 
 /// The words the policy line uses for where the snapshots live.
 const KEYED: &str = "the snapshots are stored outside the protocol at ";
@@ -71,7 +71,7 @@ impl Machine {
     fn fresh(&self, name: &str) -> PathBuf {
         let dir = self.at(name);
         fs::create_dir_all(dir.join("models")).unwrap();
-        fs::create_dir_all(dir.join("panels")).unwrap();
+        fs::create_dir_all(dir.join("charts")).unwrap();
         fs::write(dir.join(MANIFEST_FILENAME), MANIFEST).unwrap();
         fs::write(dir.join("models/01_orders.sql"), ORDERS_SQL).unwrap();
         fs::write(dir.join(CHART), "mark: bar\n").unwrap();

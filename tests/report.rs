@@ -165,9 +165,9 @@ fn stderr(out: &Output) -> String {
 fn report_has_prose_then_generated_sections() {
     let protocol = Protocol::new();
     protocol.arc_run();
-    std::fs::create_dir(protocol.dir.join("panels")).unwrap();
+    std::fs::create_dir(protocol.dir.join("charts")).unwrap();
     std::fs::write(
-        protocol.dir.join("panels/top.yaml"),
+        protocol.dir.join("charts/top.yaml"),
         "plot:\n  - mark: barY\n    data: { from: top }\n    x: id\n    y: nothing\n",
     )
     .unwrap();
@@ -187,7 +187,7 @@ fn report_has_prose_then_generated_sections() {
         at("## How this was derived") < at("## Charts") && at("## Charts") < at("## Run"),
         "{report}"
     );
-    assert!(report.contains("panels/top.yaml"), "{report}");
+    assert!(report.contains("charts/top.yaml"), "{report}");
     assert!(
         report.contains("current database, not the run's"),
         "{report}"
@@ -354,9 +354,9 @@ fn newest_run_is_the_greatest_id_not_the_latest_file() {
 fn a_locked_database_does_not_stop_the_report() {
     let protocol = Protocol::new();
     protocol.arc_run();
-    std::fs::create_dir(protocol.dir.join("panels")).unwrap();
+    std::fs::create_dir(protocol.dir.join("dashboards")).unwrap();
     std::fs::write(
-        protocol.dir.join("panels/top.yaml"),
+        protocol.dir.join("dashboards/top.yaml"),
         "title: Top\nplot:\n  - mark: barY\n    data: { from: top }\n    x: id\n",
     )
     .unwrap();
@@ -375,13 +375,13 @@ fn a_locked_database_does_not_stop_the_report() {
     let out = protocol.write("Prose.\n");
     assert!(out.status.success(), "{}", stderr(&out));
     let report = protocol.report();
-    assert!(report.contains("Panels not checked"), "{report}");
+    assert!(report.contains("Charts not checked"), "{report}");
     assert!(!report.contains("no database yet"), "{report}");
     assert!(report.contains("## Run"), "{report}");
 }
 
 #[test]
-fn panels_without_a_database_still_write() {
+fn charts_from_an_old_panels_folder_without_a_database_still_write() {
     let protocol = Protocol::new();
     protocol.arc_run();
     std::fs::create_dir(protocol.dir.join("panels")).unwrap();

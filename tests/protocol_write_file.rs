@@ -1,8 +1,8 @@
 //! `arc protocol write-file` and the `arc mcp` tool `protocol_write_file`: a
-//! Protocol's schema, panel and README files written through arc, each recorded
+//! Protocol's schema, chart, dashboard and README files written through arc, each recorded
 //! in the file's own history, asked of the real `arc` binary.
 //!
-//!   1. **write** — a schema, a panel and a README land where they belong and
+//!   1. **write** — a schema, a chart, a dashboard and a README land where they belong and
 //!      each is a version of its file;
 //!   2. **refuse** — a path outside the Protocol, a place arc does not write,
 //!      content that does not parse, `report.md` and a folder with no spec are
@@ -136,15 +136,15 @@ fn writes_schema_and_records_history() {
 }
 
 #[test]
-fn writes_panel_under_panels() {
+fn writes_chart_under_charts() {
     let protocol = Protocol::new();
-    let out = protocol.write("panels/trend.yaml", PANEL);
+    let out = protocol.write("charts/trend.yaml", PANEL);
     assert!(out.status.success(), "write failed: {}", stderr(&out));
     assert_eq!(
-        std::fs::read_to_string(protocol.dir.join("panels/trend.yaml")).unwrap(),
+        std::fs::read_to_string(protocol.dir.join("charts/trend.yaml")).unwrap(),
         PANEL
     );
-    assert_eq!(protocol.history_lines("panels/trend.yaml"), 1);
+    assert_eq!(protocol.history_lines("charts/trend.yaml"), 1);
 
     let readme = protocol.write("README.md", "# Rates\n");
     assert!(readme.status.success(), "readme: {}", stderr(&readme));
@@ -152,15 +152,26 @@ fn writes_panel_under_panels() {
 }
 
 #[test]
-fn writes_a_linked_view_panel_with_a_top_level_vconcat() {
+fn writes_a_linked_view_dashboard_with_a_top_level_vconcat() {
     let protocol = Protocol::new();
-    let panel = "vconcat:\n  - plot:\n      - mark: line\n  - plot:\n      - mark: dot\n";
-    let out = protocol.write("panels/linked.yaml", panel);
+    let dashboard = "vconcat:\n  - plot:\n      - mark: line\n  - chart: trend\n";
+    let out = protocol.write("dashboards/linked.yaml", dashboard);
     assert!(out.status.success(), "write failed: {}", stderr(&out));
     assert_eq!(
-        std::fs::read_to_string(protocol.dir.join("panels/linked.yaml")).unwrap(),
-        panel
+        std::fs::read_to_string(protocol.dir.join("dashboards/linked.yaml")).unwrap(),
+        dashboard
     );
+    assert_eq!(protocol.history_lines("dashboards/linked.yaml"), 1);
+}
+
+#[test]
+fn a_dashboard_that_only_names_charts_is_written() {
+    let protocol = Protocol::new();
+    let out = protocol.write(
+        "dashboards/two.yaml",
+        "hconcat:\n  - chart: a\n  - chart: b\n",
+    );
+    assert!(out.status.success(), "write failed: {}", stderr(&out));
 }
 
 #[test]
@@ -183,9 +194,9 @@ fn refuses_a_link_that_leaves_the_protocol() {
     let protocol = Protocol::new();
     let elsewhere = protocol._root.path().join("elsewhere");
     std::fs::create_dir(&elsewhere).unwrap();
-    std::os::unix::fs::symlink(&elsewhere, protocol.dir.join("panels")).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, protocol.dir.join("charts")).unwrap();
     let before = protocol.tree();
-    let out = protocol.write("panels/trend.yaml", PANEL);
+    let out = protocol.write("charts/trend.yaml", PANEL);
     assert!(!out.status.success());
     assert_eq!(protocol.tree(), before);
     assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 0);
@@ -195,25 +206,25 @@ fn refuses_a_link_that_leaves_the_protocol() {
 #[test]
 fn refuses_a_file_that_is_a_link_to_outside_and_replaces_a_dangling_one() {
     let protocol = Protocol::new();
-    let panels = protocol.dir.join("panels");
-    std::fs::create_dir(&panels).unwrap();
+    let charts = protocol.dir.join("charts");
+    std::fs::create_dir(&charts).unwrap();
     let target = protocol._root.path().join("outside.yaml");
     std::fs::write(&target, "plot: {}\n").unwrap();
-    std::os::unix::fs::symlink(&target, panels.join("trend.yaml")).unwrap();
+    std::os::unix::fs::symlink(&target, charts.join("trend.yaml")).unwrap();
     let before = protocol.tree();
-    let out = protocol.write("panels/trend.yaml", PANEL);
+    let out = protocol.write("charts/trend.yaml", PANEL);
     assert!(!out.status.success());
     assert_eq!(std::fs::read_to_string(&target).unwrap(), "plot: {}\n");
     assert_eq!(protocol.tree(), before);
 
     // A dangling link inside the folder is replaced, and nothing lands outside.
-    std::fs::remove_file(panels.join("trend.yaml")).unwrap();
+    std::fs::remove_file(charts.join("trend.yaml")).unwrap();
     let gone = protocol._root.path().join("gone.yaml");
-    std::os::unix::fs::symlink(&gone, panels.join("old.yaml")).unwrap();
-    let out = protocol.write("panels/old.yaml", PANEL);
+    std::os::unix::fs::symlink(&gone, charts.join("old.yaml")).unwrap();
+    let out = protocol.write("charts/old.yaml", PANEL);
     assert!(out.status.success(), "{}", stderr(&out));
     assert_eq!(
-        std::fs::read_to_string(panels.join("old.yaml")).unwrap(),
+        std::fs::read_to_string(charts.join("old.yaml")).unwrap(),
         PANEL
     );
     assert!(!gone.exists());
@@ -260,7 +271,8 @@ fn refuses_unlisted_path() {
     let message = stderr(&out);
     for place in [
         "schemas/<name>.json",
-        "panels/<name>.yaml",
+        "charts/<name>.yaml",
+        "dashboards/<name>.yaml",
         "README.md",
         "report.md",
     ] {
@@ -278,10 +290,12 @@ fn refuses_invalid_schema_json() {
     assert!(stderr(&out).contains("JSON"), "{}", stderr(&out));
     assert_eq!(protocol.tree(), before);
 
-    let out = protocol.write("panels/trend.yaml", "title: no plot\n");
-    assert!(!out.status.success());
-    assert!(stderr(&out).contains("plot"), "{}", stderr(&out));
-    assert_eq!(protocol.tree(), before);
+    for place in ["charts/trend.yaml", "dashboards/trend.yaml"] {
+        let out = protocol.write(place, "title: no plot\n");
+        assert!(!out.status.success(), "{place} was written");
+        assert!(stderr(&out).contains("plot"), "{}", stderr(&out));
+        assert_eq!(protocol.tree(), before);
+    }
 }
 
 #[test]

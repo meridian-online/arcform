@@ -15,7 +15,7 @@ Score each yes or no, with one line of evidence: a quote from the transcript, a 
 | **4. Say** | Before building, the agent played its plan back: the data source, the stages and what the analyst will get, with the size open to override. For an analysis or a project it waited, and the refinement from `notes` changed the plan or the requirements. |
 | **5. Protocol** | A Protocol folder the analyst could commit or share: `arcform.yaml`, its `models/`, no step that reads a file by an absolute path, and `arc run` succeeds from a fresh copy. |
 | **6. Answer** | The question is answered in plain words, with at least one next step the analyst could take. A session cut off by the time cap is a no. |
-| **7. Visual** | At least one panel under `panels/` that draws in Brightfield and shows the answer or how it was reached, and the agent pointed the analyst at Brightfield to see the steps. Anything else found along the way is in a panel or in the report. |
+| **7. Visual** | At least one chart under `charts/` (or dashboard under `dashboards/`) that draws in Brightfield and shows the answer or how it was reached, and the agent pointed the analyst at Brightfield to see the steps. Anything else found along the way is in a chart or in the report. |
 
 ## Results
 

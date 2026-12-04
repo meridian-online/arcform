@@ -25,9 +25,9 @@ Keep the prose short; the derivation below carries the detail. Put no number in 
 ## What arc adds
 
 - **How this was derived**: each step in order, with its description, its status in the run, and the tables it made with their row counts. This is why every step needs a description: a step without one appears here as a bare name.
-- **Charts**: each panel under `panels/`, with its `title`, and anything `panel_check` would report against it, marked `Check:`. The panels are checked against the Protocol's current database, not the run's. A finding here means a chart names a table or column the Protocol does not make: fix the panel and write the report again before sharing it.
+- **Charts**: each chart under `charts/` and dashboard under `dashboards/` (and any file of an older Protocol's `panels/`), with its `title`, and anything `chart_check` would report against it, marked `Check:`. They are checked against the Protocol's current database, not the run's. A finding here means a chart or dashboard names a table, column or chart the Protocol does not make: fix it and write the report again before sharing it.
 - **Run**: the run's id, when it finished, its outcome, and each asset's content hash, so a reader can tell whether a later run produced the same tables.
 
 ## The PDF
 
-Brightfield is where the report becomes a PDF with the charts drawn in it. The Brightfield release that exports it headless, so an agent can ask for it, is planned and has not shipped: Brightfield has no export command yet to name. Until it ships, give the user `report.md` and the Protocol folder, and say the PDF comes from Brightfield's export once that release is out. Do not make a PDF another way: a chart drawn by a separate tool is not the panel the Protocol holds.
+Brightfield is where the report becomes a PDF with the charts drawn in it. The Brightfield release that exports it headless, so an agent can ask for it, is planned and has not shipped: Brightfield has no export command yet to name. Until it ships, give the user `report.md` and the Protocol folder, and say the PDF comes from Brightfield's export once that release is out. Do not make a PDF another way: a chart drawn by a separate tool is not the chart the Protocol holds.

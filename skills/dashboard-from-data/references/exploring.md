@@ -13,7 +13,7 @@ There is no fixed checklist. The drivers below are what to look for, not a list 
 
 **The budget is four to twenty queries.** Fewer than four is a guess; past twenty, you are describing the data rather than finding its story. Say the budget to yourself at the start, and if you reach twenty without a claim, the data may have no story to tell (below).
 
-Every number you state, in the chat or in a panel's title, comes from a query you ran. For a well-known dataset you may bring what is known about it to choose where to look ("penguin species differ in bill shape"), and say that you did; the figures still come from your queries.
+Every number you state, in the chat or in a chart's title, comes from a query you ran. For a well-known dataset you may bring what is known about it to choose where to look ("penguin species differ in bill shape"), and say that you did; the figures still come from your queries.
 
 ## What drives a dataset
 
@@ -61,7 +61,7 @@ Some data has nothing to compose. Make no dashboard when the data has:
 - **under about 30 rows**, too few for a distribution or a split to mean anything, or
 - **only identifiers**: codes, keys, names with nothing measured about them.
 
-Then write no panel. Hand the profile over and say why, in a sentence the user can act on: "This file is one column of 20 part codes, with nothing measured about them, so there is no dashboard to compose. Here is the profile; a file with a measure per code, such as stock or price, would give one."
+Then write no dashboard. Hand the profile over and say why, in a sentence the user can act on: "This file is one column of 20 part codes, with nothing measured about them, so there is no dashboard to compose. Here is the profile; a file with a measure per code, such as stock or price, would give one."
 
 Here the fixture's `codes.csv` is loaded, described and profiled. The example shows the profile behind the decision, not the decision itself: one column, 20 rows, every value typed as an identifier. That is what you hand over, with the sentence saying why there is no dashboard.
 

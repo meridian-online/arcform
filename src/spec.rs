@@ -122,8 +122,8 @@
 //! carry the detail; each call reads the filesystem and writes nothing):
 //!
 //! - [`protocol_db_path`] — where the Protocol's database is, by arc's own rule
-//! - [`check_panels`], [`check_panel`], [`PanelFinding`], [`CheckedPanels`] — what a
-//!   panel names that the Protocol does not make
+//! - [`check_charts`], [`check_chart`], [`ChartFinding`], [`CheckedCharts`] — what a
+//!   chart or dashboard names that the Protocol does not make
 //! - [`run_tables`], [`RunTables`] — the tables a run made, with their content hashes,
 //!   from the run's contract (sources it only read are not included)
 //! - [`report_run`] — the run `report.md` names
@@ -226,14 +226,14 @@
 //! Reading a Protocol an agent wrote, with arc's own rules:
 //!
 //! ```no_run
-//! use arcform::spec::{Result, check_panels, protocol_db_path, report_run, run_tables};
+//! use arcform::spec::{Result, check_charts, protocol_db_path, report_run, run_tables};
 //!
 //! # fn main() -> Result<()> {
 //! let dir = std::path::Path::new("examples/almanac");
 //! println!("database: {}", protocol_db_path(dir)?.display());
-//! let (_from_database, panels) = check_panels(dir)?;
-//! for (panel, findings) in panels {
-//!     println!("{}: {} findings", panel.display(), findings.len());
+//! let (_from_database, charts) = check_charts(dir)?;
+//! for (file, findings) in charts {
+//!     println!("{}: {} findings", file.display(), findings.len());
 //! }
 //! let newest = run_tables(dir, None)?;
 //! println!("{} made {} tables", newest.run_id, newest.tables.len());
@@ -261,6 +261,7 @@
 //! # }
 //! ```
 
+pub use crate::chart_check::{ChartFinding, CheckedCharts, check_chart, check_charts};
 pub use crate::edit::{
     PathPart, SpecEdit, ValidatedSpec, apply_edits, apply_yaml_edits, create_spec, edit_spec,
 };
@@ -274,7 +275,6 @@ pub use crate::manifest::{
     AssetOverride, Defaults, Hooks, MANIFEST_FILENAME, Manifest, MeasureHistory, Param,
     RetryPolicy, Severity, Step,
 };
-pub use crate::panel_check::{CheckedPanels, PanelFinding, check_panel, check_panels};
 pub use crate::precondition::{FreshConfig, ModifiedAfterConfig, Precondition, ToolConfig};
 pub use crate::protocol_read::{RunTables, protocol_db_path, read_log, report_run, run_tables};
 pub use crate::protocol_reading::{

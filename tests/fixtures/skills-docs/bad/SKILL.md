@@ -1,6 +1,6 @@
 ---
 name: bad
-description: A test-only skill that the checks must reject, line by line, writing panels/<name>.yaml.
+description: A test-only skill that the checks must reject, line by line, writing charts/<name>.yaml.
 metadata:
   arc_version: "0.0.0"
 ---

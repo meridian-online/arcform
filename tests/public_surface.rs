@@ -102,13 +102,13 @@ const EXPORTED: [(&str, &str); 60] = [
     ("HISTORY_WAY_ENV", "history.rs"),
     ("edit_spec_with_history", "history.rs"),
     ("record_step_with_history", "history.rs"),
-    // Reading a Protocol an agent wrote, with arc's own rules: the panel check,
+    // Reading a Protocol an agent wrote, with arc's own rules: the chart check,
     // where its database is, what its newest run made, the run its report
     // names, and its version log.
-    ("PanelFinding", "panel_check.rs"),
-    ("CheckedPanels", "panel_check.rs"),
-    ("check_panel", "panel_check.rs"),
-    ("check_panels", "panel_check.rs"),
+    ("ChartFinding", "chart_check.rs"),
+    ("CheckedCharts", "chart_check.rs"),
+    ("check_chart", "chart_check.rs"),
+    ("check_charts", "chart_check.rs"),
     ("RunTables", "protocol_read.rs"),
     ("protocol_db_path", "protocol_read.rs"),
     ("run_tables", "protocol_read.rs"),
@@ -147,6 +147,7 @@ const MODULE_FILES: [&str; 63] = [
     "asset.rs",
     "asset_kind.rs",
     "bridge.rs",
+    "chart_check.rs",
     // Reads a check or measure step's file as one query. Private to the crate.
     "check.rs",
     "cli.rs",
@@ -199,7 +200,6 @@ const MODULE_FILES: [&str; 63] = [
     // The generated Reference section of each operator's README, and the test that
     // holds the READMEs to it. Compiled only for tests; it exports nothing.
     "operator/reference.rs",
-    "panel_check.rs",
     "precondition.rs",
     "protocol_files.rs",
     // What an application reads from a Protocol it did not write.
@@ -414,8 +414,8 @@ const FROZEN_DERIVES: [(&str, &str, &[&str]); 42] = [
         &["Debug", "Clone", "PartialEq", "Eq"],
     ),
     (
-        "panel_check.rs",
-        "PanelFinding",
+        "chart_check.rs",
+        "ChartFinding",
         &["Debug", "Clone", "PartialEq", "Eq"],
     ),
     (
@@ -1342,15 +1342,15 @@ fn exported_modules_declare_only_contracted_items() {
     );
 
     assert_eq!(
-        pub_items(&src("panel_check.rs")),
+        pub_items(&src("chart_check.rs")),
         frozen(&[
             // Re-exported types and entry points.
-            "PanelFinding",
-            "CheckedPanels",
-            "check_panel",
-            "check_panels",
+            "ChartFinding",
+            "CheckedCharts",
+            "check_chart",
+            "check_charts",
         ]),
-        "a `pub` item in `panel_check.rs` is public API once its types are re-exported; \
+        "a `pub` item in `chart_check.rs` is public API once its types are re-exported; \
          use `pub(crate)` unless you mean to promise it"
     );
 
@@ -1420,7 +1420,7 @@ fn the_schema_types_derive_exactly_what_is_recorded() {
         "edit.rs",
         "record.rs",
         "history.rs",
-        "panel_check.rs",
+        "chart_check.rs",
         "protocol_read.rs",
         "protocol_reading.rs",
         "error.rs",

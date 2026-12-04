@@ -1,13 +1,13 @@
 ---
 name: dashboard-from-data
-description: "Use when the user wants to see what is in a dataset or a folder of related files, or asks for a dashboard, rather than having a specific question answered. Sizes the work from the data instead of by interview, profiles it through arc, explores it with queries each chosen from the last result to find what drives it, states that story as a claim, and composes one linked, crossfiltered dashboard in a Protocol panel that Brightfield draws: a focal view that carries the claim, the views that let the user test it by brushing, the data's quality beside them and the table's grid within reach. The views follow from what the data says; no view type or count is fixed. Hands a dataset with no story back as its profile. Do not use it for a specific question, which goes to scoping-an-analysis."
+description: "Use when the user wants to see what is in a dataset or a folder of related files, or asks for a dashboard, rather than having a specific question answered. Sizes the work from the data instead of by interview, profiles it through arc, explores it with queries each chosen from the last result to find what drives it, states that story as a claim, and composes one linked, crossfiltered dashboard in the Protocol's dashboards/ folder that Brightfield draws: a focal view that carries the claim, the views that let the user test it by brushing, the data's quality beside them and the table's grid within reach. The views follow from what the data says; no view type or count is fixed. Hands a dataset with no story back as its profile. Do not use it for a specific question, which goes to scoping-an-analysis."
 metadata:
   arc_version: "0.2.0"
 ---
 
 # Dashboard from data
 
-This skill answers "show me what's in this". It takes one data file or a folder of related files to a Protocol whose panel is a composed, linked dashboard: one focal view that carries a claim about the data, and around it the views that let the user test that claim by brushing. `presenting-findings` writes one chart per question; this skill composes views that work together, which is the opposite job. When the user asks a specific question ("which region grew fastest?"), use `scoping-an-analysis` instead.
+This skill answers "show me what's in this". It takes one data file or a folder of related files to a Protocol holding a composed, linked dashboard: one focal view that carries a claim about the data, and around it the views that let the user test that claim by brushing. `presenting-findings` writes one chart per question; this skill composes views that work together, which is the opposite job. When the user asks a specific question ("which region grew fastest?"), use `scoping-an-analysis` instead.
 
 **No template.** Nothing here requires a view type or a number of views. A dashboard that is a KPI row, a trend and a table for every dataset has failed, and so has a histogram per column with a scatter on top. The views follow from what this data says, found by querying it.
 
@@ -15,7 +15,7 @@ This skill answers "show me what's in this". It takes one data file or a folder 
 
 Every number you state comes from a query you ran. Every view reads a table the Protocol makes.
 
-Load `references/exploring.md` at step 4: the query loop, the drivers to look for, when to stop, and when there is no story to tell. Load `references/composing.md` at step 6: the focal view and its responders, how they link, the quality view, the grid, Brightfield's limits and the checks, with a worked panel. Load `references/sources.md` when you want the method behind a rule.
+Load `references/exploring.md` at step 4: the query loop, the drivers to look for, when to stop, and when there is no story to tell. Load `references/composing.md` at step 6: the focal view and its responders, how they link, the quality view, the grid, Brightfield's limits and the checks, with a worked dashboard. Load `references/sources.md` when you want the method behind a rule.
 
 | Step | CLI | MCP |
 | --- | --- | --- |
@@ -26,8 +26,8 @@ Load `references/exploring.md` at step 4: the query loop, the drivers to look fo
 | Type every column | `arc table profile <table> --sample-size <n> --dir <dir>` | `table_profile` with `table`, `sample_size`, `dir` |
 | Rows, types and nulls | `arc table describe <table> --dir <dir>` | `table_describe` with `table`, `dir` |
 | Explore: read-only queries | `arc sql query "<select>" --limit 100 --dir <dir>` | `sql_query` with `sql`, `limit`, `dir` |
-| Write the panel | `arc protocol write-file panels/<name>.yaml --dir <dir> < panel.yaml` | `protocol_write_file` with `path`, `content`, `dir` |
-| Check the panel | `arc panel check --dir <dir>` | `panel_check` with `dir` |
+| Write the dashboard | `arc protocol write-file dashboards/<name>.yaml --dir <dir> < dashboard.yaml` | `protocol_write_file` with `path`, `content`, `dir` |
+| Check the dashboard | `arc chart check --dir <dir>` | `chart_check` with `dir` |
 
 ## 1. Size from the data and the ask, not by interview
 
@@ -59,7 +59,7 @@ arc table describe jobs
 
 ## 3. Show something good fast
 
-The first thing the user sees is a result, not a question. Brightfield draws a dashboard of its own for a data file opened in it: tell the user to open the file, or the Protocol folder, in Brightfield now, while you explore. If you write a first panel early, Brightfield draws each panel as it arrives. What matters is the time to the first picture, not which picture.
+The first thing the user sees is a result, not a question. Brightfield draws a dashboard of its own for a data file opened in it: tell the user to open the file, or the Protocol folder, in Brightfield now, while you explore. If you write a first dashboard early, Brightfield draws each one as it arrives. What matters is the time to the first picture, not which picture.
 
 ## 4. Explore to find the story
 
@@ -91,22 +91,22 @@ Bikes took 6 to 24 minutes and vans 25 to 71: two populations that do not overla
 
 Write the story as one claim the views can test: "Delivery time is two populations, bikes and vans; courier type matters far more than zone." Then run every view you plan as a query before you compose it. A view that comes out flat, empty or uninformative is dropped, not shown. If two claims are equally credible, this is the moment for your one question.
 
-## 6. Compose one linked panel
+## 6. Compose one linked dashboard
 
-Load `references/composing.md`. One panel holds every view, over one table and one shared crossfilter selection, so brushing one view isolates the mechanism in the others. A focal view carries the claim and drives the selection; the views around it respond. You decide which views drive and which respond, which views there are, and how many.
+Load `references/composing.md`. One dashboard holds every view, over one table and one shared crossfilter selection, so brushing one view isolates the mechanism in the others. A focal view carries the claim and drives the selection; the views around it respond. You decide which views drive and which respond, which views there are, and how many.
 
 Two things are always within reach, though not necessarily on the first screen:
 
-- **The grid** of the table the dashboard reads, so the user can answer their row-level questions. Brightfield draws that grid itself. A brush in the panel filters the grid, and a filter typed in the grid narrows the views, given the panel declares `sel`; tell the user both at hand-over. Do not try to draw it in the panel.
+- **The grid** of the table the dashboard reads, so the user can answer their row-level questions. Brightfield draws that grid itself. A brush in the dashboard filters the grid, and a filter typed in the grid narrows the views, given the dashboard declares `sel`; tell the user both at hand-over. Do not try to draw it in the dashboard.
 - **The data's quality**, as a view over the same table and the same selection: how many of the rows the other views select are complete, and how many are missing the column the claim rests on. When that column is complete, the flat split is dropped and the view shows the weakness that bears most on the claim instead (mixed scales in the measure, say). A brush on that column itself can never select its missing rows, so under such a brush the quality view shows none missing; it speaks for the selections made in the other views, and for the whole table when nothing is selected.
 
 A claim that rests on a weak column says so in its own words, in the focal plot's title or the claim you state.
 
-A concat panel's top-level `title` is not drawn. Keep the claim there for Mosaic and the report (arc's `report_write` and Brightfield's PDF), and put it as the focal plot's `title` too; for CC BY data, append the credit line to that plot title, since only a drawn title reaches an exported picture.
+A concat dashboard's top-level `title` is not drawn. Keep the claim there for Mosaic and the report (arc's `report_write` and Brightfield's PDF), and put it as the focal plot's `title` too; for CC BY data, append the credit line to that plot title, since only a drawn title reaches an exported picture.
 
 ## 7. Check what was made
 
-- `panel_check` (`arc panel check`) comes back clean. Act on every warning as `presenting-findings` says, and write the panel again.
+- `chart_check` (`arc chart check`) comes back clean. Act on every warning as `presenting-findings` says, and write the dashboard again.
 - **The story test**: the takeaway fits in one sentence, and that sentence is the claim.
 - **The intuition test**: the dashboard reads without hover. Titles and axis labels say what each view shows.
 - **The honesty test**: nothing is claimed as causal that is only associated, every number in a title came from a query you ran, and the quality view is there for the column the claim rests on, or for the data's main weakness when that column is complete.
@@ -132,11 +132,11 @@ Follow `presenting-findings`' route: the user opens the Protocol folder in Brigh
 | Every view has the same size and weight, and no title states a claim | A chart gallery, not a story. Choose the focal view, make it the largest, and put the claim in the top-level `title` and in the focal plot's `title`, which is the one that is drawn |
 | A number in a title or in the chat came from what you know about the dataset | Run the query that gives it, and quote that |
 | A planned view comes out flat or empty when you query it | Drop it. Do not show a view that says nothing |
-| The claim rests on a column with missing values and nothing on the panel says so | Add the quality view for that column (`references/composing.md`) |
+| The claim rests on a column with missing values and nothing on the dashboard says so | Add the quality view for that column (`references/composing.md`) |
 | The quality view would be a complete/missing bar with nothing missing | It is flat, so drop it. Show the weakness that bears most on the claim instead (`references/composing.md`) |
 | The claim or the CC BY credit sits only in the top-level `title`, and the exported picture lacks it | Brightfield does not draw that title. Put the claim in the focal plot's `title`, and append the credit to it |
 | A hexbin on a map projection, `r` or `opacity` on dots, or a log colour scale is not drawn | Brightfield cannot draw them. Use a hexbin over longitude and latitude, and clamp a skewed count with `colorDomain` (`references/composing.md`) |
-| `warning:` lines from `arc protocol write-file`, or `arc panel check` exits 1 | The panel names a table or column the Protocol does not make. Fix it from `table_describe` and write it again |
+| `warning:` lines from `arc protocol write-file`, or `arc chart check` exits 1 | The dashboard names a table or column the Protocol does not make. Fix it from `table_describe` and write it again |
 | Brushing one view changes nothing in the others | Each responder must read `data: { from: <table>, filterBy: $sel }`, and `params` must declare `sel`. See `references/composing.md` |
 | Ranked bars reorder, or their totals vanish, under a brush | They carry `filterBy`. Ranked bars and counts over time use `toggleY` and `highlight` instead |
 | The data has one usable column, a handful of rows or only identifiers | No story to tell. Hand over the profile and say why |
