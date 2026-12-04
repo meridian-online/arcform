@@ -508,7 +508,8 @@ fn compare_descriptors<'t, 'a>(
                             field == Some(&d.field)
                                 && (c.pointer.ends_with(&format!("/constraints/{}", d.key))
                                     || c.pointer.ends_with("/constraints")
-                                    || c.pointer.ends_with("/x-curated-constraints"))
+                                    || c.pointer.ends_with("/x-curated-constraints")
+                                    || c.pointer.contains("/x-curated-constraints/"))
                         });
                         !(moved || dropped)
                     })
@@ -1718,6 +1719,29 @@ mod tests {
             "{err}"
         );
         // Named once: the whole constraints object and the marks are not listed again.
+        assert!(!err.contains("other descriptor changes"), "{err}");
+
+        // Nor are the marks when they shrink rather than go.
+        let two = |marks: Value| {
+            id_v_with(
+                json!({"constraints": {"maxLength": 1, "minLength": 1}, CURATED: marks}),
+                json!({}),
+            )
+        };
+        lake.commit(&[input(
+            "s.t",
+            p.clone(),
+            two(json!(["maxLength", "minLength"])),
+        )])
+        .unwrap();
+        let err = lake
+            .commit(&[failing("s.t", p.clone(), two(json!(["minLength"])))])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("constraints.maxLength 1 is no longer marked"),
+            "{err}"
+        );
         assert!(!err.contains("other descriptor changes"), "{err}");
 
         // Report mode lists the change and publishes, as before.

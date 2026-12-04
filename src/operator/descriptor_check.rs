@@ -177,6 +177,9 @@ pub(super) fn hold(
 ) -> Result<(), Vec<String>> {
     let conn = duckdb::Connection::open_in_memory()
         .map_err(|e| vec![format!("could not open DuckDB to read the data: {e}")])?;
+    // An offset-free datetime bound or enum member means the same instant on every host.
+    // Without ICU there is no TimeZone setting and DuckDB already reads them as UTC.
+    let _ = conn.execute_batch("SET TimeZone = 'UTC';");
     let source = format!(
         "read_parquet({})",
         quote_str(&parquet.display().to_string())
