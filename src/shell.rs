@@ -434,9 +434,11 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(200));
         // SAFETY: `kill` takes no pointers.
         unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGINT) };
+        let interrupted = std::time::Instant::now();
         let status = child.wait().unwrap();
         assert_eq!(status.code(), Some(128 + libc::SIGINT));
-        std::thread::sleep(std::time::Duration::from_secs(4));
+        // Well before the line's `sleep 3` would have ended, and `touch after` never ran.
+        assert!(interrupted.elapsed() < std::time::Duration::from_secs(2));
         assert!(!dir.path().join("after").exists());
     }
 

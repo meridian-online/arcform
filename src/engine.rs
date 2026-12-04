@@ -3227,11 +3227,9 @@ mod tests {
             other => panic!("expected StepFailed, got {:?}", other.map(|_| ())),
         }
         // A process left behind holds the pipe open; a step that passed does not wait on it.
-        // arc's shell waits for its own background jobs, so the process here is left by a
-        // program the line runs.
         let started = Instant::now();
         let out = DuckDbEngine
-            .execute_command("sh -c 'sleep 5 >/dev/null &'; echo done", &env, true, None)
+            .execute_command("sleep 5 >/dev/null & echo done", &env, true, None)
             .unwrap();
         assert_eq!(out.stdout.as_deref(), Some("done"));
         assert!(

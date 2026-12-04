@@ -353,9 +353,8 @@ fn protocol_run_carries_a_param_key_that_starts_with_a_dash() {
 fn protocol_run_answers_when_a_step_leaves_a_process_holding_its_output() {
     let dir = copy_fixture("mcp_stdout");
     // The background `sleep` inherits the run's standard output and standard error and
-    // keeps both open for 30 seconds after `arc run` has exited. A program the line runs
-    // leaves it behind: arc's shell waits for its own background jobs.
-    with_command(dir.path(), "sh -c 'sleep 30 &'");
+    // keeps both open for 30 seconds after `arc run` has exited.
+    with_command(dir.path(), "sleep 30 &");
     let started = std::time::Instant::now();
     let result = protocol_run(dir.path(), json!({}));
     let elapsed = started.elapsed();
