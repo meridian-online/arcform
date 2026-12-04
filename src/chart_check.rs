@@ -250,10 +250,13 @@ pub enum ChartFinding {
         /// The column it names.
         column: String,
     },
-    /// A dashboard names a chart that has no file under `charts/`.
+    /// A dashboard names a chart that has no file under `charts/`, or whose
+    /// file is not a YAML mapping.
     MissingChart {
         /// The name the dashboard gives.
         name: String,
+        /// Whether a file of that name is there but does not read as a chart.
+        unreadable: bool,
     },
     /// The file is not YAML, or is not the shape of its kind: nothing in it
     /// could be checked.
@@ -277,9 +280,19 @@ impl fmt::Display for ChartFinding {
                     "a mark reads the column {column} of {from}, which {from} does not have"
                 )
             }
-            Self::MissingChart { name } => write!(
+            Self::MissingChart {
+                name,
+                unreadable: false,
+            } => write!(
                 f,
                 "the dashboard names the chart {name}, which has no file {CHARTS_DIR}/{name}.yaml"
+            ),
+            Self::MissingChart {
+                name,
+                unreadable: true,
+            } => write!(
+                f,
+                "the dashboard names the chart {name}, whose file {CHARTS_DIR}/{name}.yaml does not read as a chart"
             ),
         }
     }
@@ -296,7 +309,10 @@ impl Kind {
     /// The kind of the file at `rel`, a path relative to the Protocol's folder:
     /// a chart under `charts/`, and a dashboard under `dashboards/` or `panels/`.
     fn of(rel: &Path) -> Self {
-        match rel.components().next() {
+        match rel
+            .components()
+            .find(|c| !matches!(c, std::path::Component::CurDir))
+        {
             Some(std::path::Component::Normal(first)) if first == CHARTS_DIR => Self::Chart,
             _ => Self::Dashboard,
         }
@@ -509,16 +525,19 @@ fn data_keys(file: &Value) -> impl Iterator<Item = String> + '_ {
         .flat_map(|m| m.keys().filter_map(Value::as_str).map(str::to_string))
 }
 
-/// The chart `name` names under `dir`, read, when the name is a file name and
-/// the file is a YAML mapping.
-fn read_chart(dir: &Path, name: &str) -> Option<Value> {
+/// The chart `name` names under `dir`: `Ok` with it when the name is a file
+/// name and the file is a YAML mapping, and otherwise `Err` saying whether a
+/// file is there that does not read as one.
+fn read_chart(dir: &Path, name: &str) -> std::result::Result<Value, bool> {
     if name.is_empty() || name.contains(['/', '\\']) || name == ".." || name == "." {
-        return None;
+        return Err(false);
     }
-    let text = fs::read_to_string(dir.join(CHARTS_DIR).join(format!("{name}.yaml"))).ok()?;
+    let path = dir.join(CHARTS_DIR).join(format!("{name}.yaml"));
+    let text = fs::read_to_string(&path).map_err(|_| path.exists())?;
     serde_yaml::from_str::<Value>(&text)
         .ok()
         .filter(Value::is_mapping)
+        .ok_or(true)
 }
 
 /// The file's findings against `catalogue`. `dir` is the Protocol's folder,
@@ -532,14 +551,25 @@ fn findings_in(file: &Value, kind: Kind, dir: &Path, catalogue: &Catalogue) -> V
         // A chart's own `data:` joins the dashboard's when it is drawn there.
         for name in &named {
             match read_chart(dir, name) {
-                Some(chart) => inline.extend(data_keys(&chart)),
-                None => findings.push(ChartFinding::MissingChart { name: name.clone() }),
+                Ok(chart) => inline.extend(data_keys(&chart)),
+                Err(unreadable) => findings.push(ChartFinding::MissingChart {
+                    name: name.clone(),
+                    unreadable,
+                }),
             }
         }
     }
     let (mut all, mut plots) = (Vec::new(), 0);
     marks(file, &mut all, &mut plots);
     match kind {
+        Kind::Chart if layout(file).next().is_some() => {
+            findings.push(ChartFinding::Unreadable {
+                reason: format!(
+                    "a chart holds one plot, with no `hconcat` or `vconcat`; arrange \
+                     several in a dashboard under {DASHBOARDS_DIR}/"
+                ),
+            });
+        }
         Kind::Chart if file.get("plot").is_none() => findings.push(ChartFinding::Unreadable {
             reason: "it has no `plot` at its top level".to_string(),
         }),
@@ -596,7 +626,9 @@ fn check_file(dir: &Path, rel: &Path, catalogue: &Catalogue) -> Result<Vec<Chart
 /// chart, and any other as a dashboard.
 pub fn check_chart(dir: &Path, file: &Path) -> Result<Vec<ChartFinding>> {
     let catalogue = Catalogue::load(dir)?;
-    check_file(dir, file, &catalogue)
+    // A path given under `dir` is read relative to it, so its folder decides its kind.
+    let rel = file.strip_prefix(dir).unwrap_or(file);
+    check_file(dir, rel, &catalogue)
 }
 
 /// Whether the tables came from the database, and each chart or dashboard file

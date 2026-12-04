@@ -555,3 +555,40 @@ fn the_tools_offer_and_make_the_move() {
     );
     assert!(dir.path().join("dashboards/old.yaml").is_file());
 }
+
+#[test]
+fn a_chart_with_a_layout_or_an_unreadable_named_chart_is_a_finding() {
+    let dir = protocol_with_database();
+    put_chart(dir.path(), "two.yaml", "plot: []\nhconcat:\n  - plot: []\n");
+    put_chart(dir.path(), "broken.yaml", "plot: [unclosed\n");
+    put_dashboard(dir.path(), "d.yaml", "hconcat:\n  - chart: broken\n");
+    let out = arc(dir.path(), &["chart", "check"], None);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let text = stdout(&out);
+    assert!(
+        text.contains("charts/two.yaml: the file could not be checked: a chart holds one plot"),
+        "{text}"
+    );
+    assert!(
+        text.contains("dashboards/d.yaml: the dashboard names the chart broken, whose file charts/broken.yaml does not read as a chart"),
+        "{text}"
+    );
+}
+
+#[test]
+fn the_library_reads_a_path_under_the_protocol_by_its_folder() {
+    let dir = protocol_with_database();
+    put_chart(dir.path(), "two.yaml", "plot: []\nhconcat:\n  - plot: []\n");
+    for path in [
+        dir.path().join("charts/two.yaml"),
+        std::path::PathBuf::from("./charts/two.yaml"),
+    ] {
+        let findings = arcform::spec::check_chart(dir.path(), &path).unwrap();
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.to_string().contains("a chart holds one plot")),
+            "{path:?}: {findings:?}"
+        );
+    }
+}
