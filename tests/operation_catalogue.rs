@@ -44,13 +44,14 @@ const JOIN_TABLES: &str = "join-tables";
 const APPEND_ROWS: &str = "append-rows";
 const READ_FILE: &str = "read-file";
 
-/// The operators the default build holds: the ten every build holds and the three
+/// The operators the default build holds: the eleven every build holds and the three
 /// `http-fetch` adds, which `cli` turns on.
-const OPERATORS: [&str; 13] = [
+const OPERATORS: [&str; 14] = [
     "parquet_export",
     "archive_extract",
     "datapackage_describe",
     "finetype_validate",
+    "frictionless_validate",
     "splink",
     "dlt",
     "umap_project",
@@ -690,7 +691,12 @@ fn a_fetcher_reads_nothing_and_a_check_or_a_publish_writes_nothing() {
             "`{op}` writes what it fetches:\n{description}"
         );
     }
-    for op in ["finetype_validate", "ducklake_publish", "ducklake_write"] {
+    for op in [
+        "finetype_validate",
+        "frictionless_validate",
+        "ducklake_publish",
+        "ducklake_write",
+    ] {
         let description = arc_json(&["operation", "describe", op]);
         assert_eq!(
             description["writes"],
