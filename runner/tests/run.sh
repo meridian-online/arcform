@@ -468,6 +468,33 @@ expect "checks.json, run.json and run.log are written" equals "$(keys_under "$ru
 end
 
 # ---------------------------------------------------------------------------
+begin fails_history_the_store_cannot_serve
+run="run-history-3"
+token=$(openssl rand -hex 24)
+# The second record's store answers 500, which curl tries again and gives up on.
+start_stub "$run" "$token" 900 0 0 "before-60.json fails-500.json"
+code=$(run_image "$run" "$token" "test/compares-history@$compares_history")
+log=$(uploaded_log "$run")
+expect "exit code 16 (history), not $code" equals "$code" 16
+expect "the log names the record and the answer" contains "$log" "failed at history: could not fetch earlier run record 2 of 2: the store answered 500"
+expect "the Protocol did not run" lacks "$log" "check 'halved'"
+expect "the log names no record URL" lacks "$log" "/records/"
+expect "only run.log is written" equals "$(keys_under "$run")" "run.log"
+end
+
+# ---------------------------------------------------------------------------
+begin fails_history_that_is_not_a_run_record
+run="run-history-4"
+token=$(openssl rand -hex 24)
+start_stub "$run" "$token" 900 0 0 "not-a-record.json"
+code=$(run_image "$run" "$token" "test/compares-history@$compares_history")
+log=$(uploaded_log "$run")
+expect "exit code 16 (history), not $code" equals "$code" 16
+expect "the log says the record is not a run record" contains "$log" "failed at history: earlier run record 1 of 1 is not a run record"
+expect "only run.log is written" equals "$(keys_under "$run")" "run.log"
+end
+
+# ---------------------------------------------------------------------------
 begin refuses_a_webhook_to_a_metadata_address
 run="run-webhook-1"
 token=$(openssl rand -hex 24)
@@ -478,7 +505,7 @@ record=$(uploaded "$run" run.json)
 expect "exit code 0, not $code" equals "$code" 0
 expect "the log says the webhook was refused" contains "$log" \
   "the notify webhook was not delivered: the receiver's address is private, loopback, link-local or a cloud metadata address"
-expect "the record says nothing was sent" equals "$(jq -c '.run.notify | {delivered, attempts}' <<<"$record")" '{"delivered":false,"attempts":1}'
+expect "the record says nothing was sent" equals "$(jq -c '.run.notify | {delivered, attempts}' <<<"$record")" '{"delivered":false,"attempts":0}'
 expect "the log does not name the address" lacks "$log" "169.254.169.254"
 expect "checks.json says the run warned" equals "$(uploaded "$run" checks.json | jq -r .status)" warned
 expect "checks.json names the warning" equals "$(uploaded "$run" checks.json | jq -r '.failed_checks[].name')" odd

@@ -21,7 +21,7 @@ exchange answers with after spending the token), STUB_ENDPOINT (the storage endp
 exchange names, default http://stub:8080), STUB_PUT_DELAY (seconds each PUT of a key
 under outputs/ waits before it is answered, default 0) and STUB_HISTORY (the names under
 /records/ the exchange's reply lists as earlier run records, space-separated; a name with
-no file there answers 404).
+no file there answers 404, and one starting `fails-500` answers 500).
 """
 
 import hashlib
@@ -203,6 +203,8 @@ class Handler(BaseHTTPRequestHandler):
             with lock:
                 state["record_gets"].append(name)
             path = os.path.join(RECORDS, name)
+            if name.startswith("fails-500"):
+                return self.reply(500, {"error": "the store failed"})
             if "/" not in name and os.path.isfile(path):
                 with open(path, "rb") as f:
                     return self.reply(200, f.read())

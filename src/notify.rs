@@ -492,11 +492,13 @@ pub(crate) fn deliver(
             Err(ureq::Error::Status(code, _)) => (code, code == 429 || code >= 500),
             Err(ureq::Error::Transport(transport)) => {
                 delivery.status = None;
-                delivery.error = Some(if refused.load(std::sync::atomic::Ordering::SeqCst) {
-                    REFUSED_ADDRESS.to_string()
+                if refused.load(std::sync::atomic::Ordering::SeqCst) {
+                    // Nothing was sent, so nothing counts as an attempt.
+                    delivery.attempts = 0;
+                    delivery.error = Some(REFUSED_ADDRESS.to_string());
                 } else {
-                    transport_failure(&transport, policy)
-                });
+                    delivery.error = Some(transport_failure(&transport, policy));
+                }
                 return delivery;
             }
         };
@@ -788,7 +790,7 @@ mod tests {
             );
             assert_eq!(handle.join().unwrap(), 0, "nothing reached the receiver");
             assert!(!d.delivered);
-            assert_eq!((d.attempts, d.status), (1, None));
+            assert_eq!((d.attempts, d.status), (0, None));
             let error = d.error.unwrap();
             assert_eq!(error, REFUSED_ADDRESS);
             assert!(!error.contains("127.0.0.1"), "{error}");

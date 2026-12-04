@@ -334,7 +334,7 @@ fn a_run_told_to_post_only_to_public_addresses_refuses_a_private_receiver() {
     assert_eq!(
         record["run"]["notify"],
         serde_json::json!({
-            "delivered": false, "attempts": 1,
+            "delivered": false, "attempts": 0,
             "error": "the receiver's address is private, loopback, link-local or a cloud metadata address, which this run may not post to"
         })
     );
