@@ -16,6 +16,7 @@ use crate::engine::{
 };
 use crate::error::{Error, Result};
 use crate::manifest::{MANIFEST_FILENAME, Manifest, Param, RetryPolicy};
+use crate::notify;
 use crate::operator;
 use crate::precondition;
 use crate::precondition::Precondition;
@@ -460,6 +461,21 @@ pub fn run_with_publish(
     force: bool,
     cli_params: &[(String, String)],
     publish: bool,
+) -> Result<()> {
+    run_with_options(dir, engine, state, force, cli_params, publish, false)
+}
+
+/// Run a pipeline as `arc run` does: `publish` is `--publish`, and `fail_on_warn` is
+/// `--fail-on-warn`, under which a run whose checks warned fails with
+/// [`Error::ChecksWarned`] once everything else is done, its record still saying `success`.
+pub fn run_with_options(
+    dir: &Path,
+    engine: &dyn Engine,
+    state: &dyn StateBackend,
+    force: bool,
+    cli_params: &[(String, String)],
+    publish: bool,
+    fail_on_warn: bool,
 ) -> Result<()> {
     let manifest = Manifest::load(dir)?;
 
@@ -1281,11 +1297,113 @@ pub fn run_with_publish(
         }
     }
 
-    // --- on_exit hook (try/finally) ---
+    // --- The end of the run: record, on_exit, record again, upload, webhook ---
+    // arc writes the run record, then runs `on_exit`, which can read it through
+    // `ARC_RUN_RECORD`, then writes it again with what the hook changed (a refused hook
+    // fails a run that had succeeded, as before), then uploads the published copy, then
+    // sends the webhook, so the webhook always reports the final outcome.
     // on_exit runs if on_init was attempted OR if any steps ran (even without on_init).
     let should_run_exit = init_attempted || !manifest.steps.is_empty();
-    if should_run_exit && let Some(ref exit_hook) = manifest.hooks.on_exit {
+    let exit_hook = manifest.hooks.on_exit.as_ref().filter(|_| should_run_exit);
+
+    // Declared outputs are hashed after the last hook and the pin recheck, so the record
+    // holds each file as the run left it; one a hook removed fails the run. With an
+    // `on_exit` hook they are hashed for the record it reads, and again after it.
+    let record_outputs = |result: &mut Result<()>, failed: &mut bool| {
+        if result.is_err() || manifest.outputs.is_empty() {
+            return Vec::new();
+        }
+        match contract::record_outputs(dir, &manifest.outputs) {
+            Ok(outputs) => outputs,
+            Err(e) => {
+                *result = Err(e);
+                *failed = true;
+                Vec::new()
+            }
+        }
+    };
+    // The record as the run stands. What the DuckDB the steps ran on reports is read here,
+    // after the last step and hook so far, so the record names the build each extension the
+    // SQL installs was then, and each other extension a step's or hook's own process
+    // reported loaded. A question DuckDB does not answer leaves each value absent.
+    let build_record = |result: &Result<()>,
+                        outputs: Vec<contract::OutputEntry>,
+                        extensions: &ExtensionRecheck| {
+        let finished_at = contract::now_iso();
+        let outcome = match result {
+            Ok(()) => "success",
+            Err(_) if succeeded > 0 => "partial",
+            Err(_) => "error",
+        };
+        let steps_engine = manifest.has_sql_steps().then(|| {
+            contract::steps_engine(
+                engine.report(extensions.recorded()),
+                extensions.recorded(),
+                extensions.loaded(),
+                extensions.skipped_installs(),
+            )
+        });
+        contract::build_contract(contract::ContractInputs {
+            manifest: &manifest,
+            dir,
+            db_path: &db_path,
+            graph: &asset_graph,
+            run_id: &run_id,
+            started_at: &started_at,
+            finished_at: &finished_at,
+            outcome,
+            params: contract_params.clone(),
+            step_outcomes: &step_outcomes,
+            steps_engine,
+            possible_copies: possible_copies.clone(),
+            outputs,
+        })
+    };
+    let write_record = |record: &contract::Contract, again: bool| {
+        if let Err(e) = contract::write_contract(&runs_dir, &run_id, record) {
+            let verb = if again { "rewrite" } else { "write" };
+            eprintln!(
+                "{} could not {verb} run contract: {}",
+                "warning:".yellow(),
+                e
+            );
+        }
+    };
+
+    // Each pinned extension is hashed again after the last step and hook: a step can replace
+    // a pinned file with `FORCE INSTALL`, `UPDATE EXTENSIONS` or a command. A run that failed
+    // already keeps its own error and prints this one beside it.
+    let mut changed_after_success = false;
+    if exit_hook.is_none() {
+        (step_loop_result, changed_after_success) = settle_pin_recheck(
+            step_loop_result,
+            recheck_extension_pins(extensions.pinned()),
+        );
+    }
+    let mut outputs_failed = false;
+    let outputs = record_outputs(&mut step_loop_result, &mut outputs_failed);
+    #[cfg_attr(not(feature = "http-fetch"), allow(unused_mut))]
+    let mut run_contract = build_record(&step_loop_result, outputs, &extensions);
+    write_record(&run_contract, false);
+
+    // --- on_exit hook (try/finally) ---
+    if let Some(exit_hook) = exit_hook {
         let mut exit_env = env_map.clone();
+        exit_env.insert(
+            RUN_RECORD_ENV.to_string(),
+            runs_dir
+                .join(format!("{run_id}.json"))
+                .display()
+                .to_string(),
+        );
+        exit_env.insert(
+            CHECKS_STATUS_ENV.to_string(),
+            notify::status_word(notify::status(
+                &run_contract.run.outcome,
+                &run_contract.run.checks,
+            ))
+            .to_string(),
+        );
         match &step_loop_result {
             Ok(()) => {
                 exit_env.insert("ARC_PIPELINE_STATUS".to_string(), "success".to_string());
@@ -1344,135 +1462,93 @@ pub fn run_with_publish(
                 report_hook_failure("on_exit", exit_hook, &exit_err);
             }
         }
+
+        // The record again, as the hook left the run: its outcome, the outputs hashed once
+        // more and the time the run finished.
+        (step_loop_result, changed_after_success) = settle_pin_recheck(
+            step_loop_result,
+            recheck_extension_pins(extensions.pinned()),
+        );
+        let outputs = record_outputs(&mut step_loop_result, &mut outputs_failed);
+        run_contract = build_record(&step_loop_result, outputs, &extensions);
+        write_record(&run_contract, true);
     }
 
-    // --- Each pinned extension, hashed again ---
-    // After the last step and hook: a step can replace a pinned file with `FORCE INSTALL`,
-    // `UPDATE EXTENSIONS` or a command. A run that failed already keeps its own error and
-    // prints this one beside it.
-    let (step_loop_result, changed_after_success) = match (
-        step_loop_result,
-        recheck_extension_pins(extensions.pinned()),
-    ) {
-        (result, Ok(())) => (result, false),
-        (Ok(()), Err(changed)) => (Err(changed), true),
-        (Err(e), Err(changed)) => {
-            eprintln!("{} {}", "error:".red(), changed);
-            (Err(e), false)
-        }
-    };
-
-    // --- Declared outputs, recorded after the last hook ---
-    // Hashed here, after the hooks and the pin recheck, so the record holds each file as the
-    // run left it. One that a hook removed fails the run.
-    let mut step_loop_result = step_loop_result;
-    let mut outputs_failed = false;
-    let outputs = if step_loop_result.is_ok() && !manifest.outputs.is_empty() {
-        match contract::record_outputs(dir, &manifest.outputs) {
-            Ok(outputs) => outputs,
-            Err(e) => {
-                step_loop_result = Err(e);
-                outputs_failed = true;
-                Vec::new()
-            }
-        }
-    } else {
-        Vec::new()
-    };
-
-    // --- Finalize the live Protocol+Run contract ---
-    // Assemble the full contract (assets, per-table row counts, steps), write it to
-    // `<run_id>.json`, mark the status stream complete, and render the asset DAG to
-    // the terminal. Best-effort: a contract-write failure warns but never fails the
-    // run itself.
-    let finished_at = contract::now_iso();
-    let outcome = match &step_loop_result {
-        Ok(()) => "success",
-        Err(_) if succeeded > 0 => "partial",
-        Err(_) => "error",
-    };
+    let outcome = run_contract.run.outcome.clone();
     // The step loop recorded `success` in the state backend before the recheck and the hooks,
     // so a run the recheck or a refused hook failed records the outcome its contract gives in
     // its place.
     if changed_after_success || refused_after_success || outputs_failed {
-        let _ = state.finish_run(&run_id, executed, outcome, total_retries);
+        let _ = state.finish_run(&run_id, executed, &outcome, total_retries);
     }
-    // What the DuckDB the steps ran on reports, after the last step and hook, so the record
-    // names the build each extension the SQL installs was when the run ended; and each other
-    // extension a step's or hook's own process reported loaded, as that process reported it. A
-    // question DuckDB does not answer leaves each value absent: recording refuses no run and
-    // prints nothing.
-    let steps_engine = manifest.has_sql_steps().then(|| {
-        contract::steps_engine(
-            engine.report(extensions.recorded()),
-            extensions.recorded(),
-            extensions.loaded(),
-            extensions.skipped_installs(),
-        )
-    });
-    #[cfg_attr(not(feature = "http-fetch"), allow(unused_mut))]
-    let mut run_contract = contract::build_contract(contract::ContractInputs {
-        manifest: &manifest,
-        dir,
-        db_path: &db_path,
-        graph: &asset_graph,
-        run_id: &run_id,
-        started_at: &started_at,
-        finished_at: &finished_at,
-        outcome,
-        params: contract_params,
-        step_outcomes: &step_outcomes,
-        steps_engine,
-        possible_copies,
-        outputs,
-    });
-    if let Err(e) = contract::write_contract(&runs_dir, &run_id, &run_contract) {
-        eprintln!(
-            "{} could not write run contract: {}",
-            "warning:".yellow(),
-            e
-        );
-    }
-    stream.complete(outcome);
+    stream.complete(&outcome);
     print!("{}", contract::render_dag(&run_contract));
 
     // A live publish's run record, uploaded beside its snapshot now the record is
     // complete. The snapshot is already committed, so a failed upload fails the run
     // and names both.
     #[cfg(feature = "http-fetch")]
-    let step_loop_result = match (
-        step_loop_result,
-        upload_run_records(
-            dir,
-            &runs_dir,
-            &run_id,
-            crate::lake::take_run_record_uploads(),
-            &record_secrets(&manifest, &dotenv_vars),
-            manifest.check_samples,
-        ),
-    ) {
-        (result, Ok(())) => result,
-        (Ok(()), Err(e)) => {
-            // The run recorded `success` before the upload; the exit code is an error.
-            let _ = state.finish_run(&run_id, executed, "error", total_retries);
-            // The record on disk says the same, so history, the record and the exit
-            // code agree.
-            run_contract.run.outcome = "error".to_string();
-            stream.complete("error");
-            if let Err(w) = contract::write_contract(&runs_dir, &run_id, &run_contract) {
-                eprintln!(
-                    "{} could not rewrite run contract: {}",
-                    "warning:".yellow(),
-                    w
-                );
+    let (step_loop_result, record_address) = {
+        let uploads = crate::lake::take_run_record_uploads();
+        let address = uploads.first().map(|upload| upload.url.clone());
+        match (
+            step_loop_result,
+            upload_run_records(
+                dir,
+                &runs_dir,
+                &run_id,
+                uploads,
+                &record_secrets(&manifest, &dotenv_vars),
+                manifest.check_samples,
+            ),
+        ) {
+            (result, Ok(())) => (result, address),
+            (Ok(()), Err(e)) => {
+                // The run recorded `success` before the upload; the exit code is an error.
+                let _ = state.finish_run(&run_id, executed, "error", total_retries);
+                // The record on disk says the same, so history, the record and the exit
+                // code agree.
+                run_contract.run.outcome = "error".to_string();
+                stream.complete("error");
+                write_record(&run_contract, true);
+                (Err(e), None)
             }
-            Err(e)
-        }
-        (Err(e), Err(upload)) => {
-            eprintln!("{} {}", "error:".red(), upload);
-            Err(e)
+            (Err(e), Err(upload)) => {
+                eprintln!("{} {}", "error:".red(), upload);
+                (Err(e), None)
+            }
         }
     };
+    #[cfg(not(feature = "http-fetch"))]
+    let record_address: Option<String> = None;
+
+    // --- The webhook, last, so it reports the final outcome ---
+    // Its delivery never changes the run's outcome; how it went is written to the record
+    // on disk.
+    if let Some(notify) = &manifest.notify
+        && notify.on.contains(&notify::status(
+            &run_contract.run.outcome,
+            &run_contract.run.checks,
+        ))
+    {
+        let delivery = send_notify(
+            notify,
+            &run_contract,
+            record_address.as_deref(),
+            &dotenv_vars,
+        );
+        if let Some(error) = &delivery.error {
+            eprintln!(
+                "{} the notify webhook was not delivered: {error}",
+                "warning:".yellow()
+            );
+        }
+        run_contract.run.notify = Some(delivery);
+        write_record(&run_contract, true);
+    }
+
+    // Every warning and failure among the checks, with its risk and first rows.
+    let _ = notify::write_flagged(&mut std::io::stdout(), &run_contract);
 
     // Print summary and return the pipeline result (not hook result).
     match step_loop_result {
@@ -1488,9 +1564,96 @@ pub fn run_with_publish(
             } else {
                 println!("\n{} {}/{} steps succeeded.", "✓".green(), succeeded, total,);
             }
+            let warned = run_contract.run.checks.warned;
+            if fail_on_warn && warned > 0 {
+                return Err(Error::ChecksWarned { warned });
+            }
             Ok(())
         }
         Err(e) => Err(e),
+    }
+}
+
+/// The run's result after each pinned extension is hashed again, and whether the recheck
+/// failed a run that had succeeded. A run that failed already keeps its own error and
+/// prints the recheck's beside it.
+fn settle_pin_recheck(result: Result<()>, recheck: Result<()>) -> (Result<()>, bool) {
+    match (result, recheck) {
+        (result, Ok(())) => (result, false),
+        (Ok(()), Err(changed)) => (Err(changed), true),
+        (Err(e), Err(changed)) => {
+            eprintln!("{} {}", "error:".red(), changed);
+            (Err(e), false)
+        }
+    }
+}
+
+/// The variable `on_exit` reads the run record's path from.
+pub(crate) const RUN_RECORD_ENV: &str = "ARC_RUN_RECORD";
+/// The variable `on_exit` reads the run's status from: `passed`, `warned` or `failed`.
+pub(crate) const CHECKS_STATUS_ENV: &str = "ARC_CHECKS_STATUS";
+
+/// The value of the variable `name`: from the manifest's dotenv files when one sets it, else
+/// from the process's environment; `None` when neither holds a value.
+fn notify_var(name: &str, dotenv: &HashMap<String, String>) -> Option<String> {
+    dotenv
+        .get(name)
+        .cloned()
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var(name).ok().filter(|v| !v.is_empty()))
+}
+
+/// Send the `notify:` webhook for `record`, naming `address` as the published record's.
+/// Nothing is sent, and the delivery says why, when the URL's variable holds nothing or
+/// a secret is named and its variable holds nothing (an unsigned post where a signed one was
+/// asked for would let a receiver accept anyone's).
+fn send_notify(
+    notify: &crate::manifest::Notify,
+    record: &contract::Contract,
+    address: Option<&str>,
+    dotenv: &HashMap<String, String>,
+) -> contract::NotifyDelivery {
+    let undelivered = |error: String| contract::NotifyDelivery {
+        delivered: false,
+        attempts: 0,
+        status: None,
+        error: Some(error),
+    };
+    let Some(url) = notify_var(&notify.webhook, dotenv) else {
+        return undelivered(format!(
+            "{} is not set, so the webhook was not sent",
+            notify.webhook
+        ));
+    };
+    let secret = match &notify.secret {
+        Some(name) => match notify_var(name, dotenv) {
+            Some(secret) => Some(secret),
+            None => {
+                return undelivered(format!(
+                    "{name} is not set, so the webhook was not sent unsigned"
+                ));
+            }
+        },
+        None => None,
+    };
+    let body = match serde_json::to_vec(&notify::payload(record, address)) {
+        Ok(body) => body,
+        Err(e) => return undelivered(format!("the payload could not be written: {e}")),
+    };
+    #[cfg(feature = "http-fetch")]
+    {
+        notify::deliver(
+            &url,
+            secret.as_deref(),
+            &format!("arc_{}", record.run.run_id),
+            &body,
+            &notify::Policy::default(),
+        )
+    }
+    #[cfg(not(feature = "http-fetch"))]
+    {
+        let _ = (url, secret, body);
+        undelivered("this build of arc cannot send webhooks".to_string())
     }
 }
 
@@ -2676,6 +2839,7 @@ mod run_record_upload_tests {
         RunRecordUpload {
             store: Arc::clone(store) as Arc<dyn ObjectStore>,
             key: key.to_string(),
+            url: format!("https://lake.example/{key}"),
             snapshot_id: 7,
         }
     }
@@ -9604,10 +9768,12 @@ steps:
         let state = MockStateBackend::new();
         run(dir.path(), &engine, &state, false).unwrap();
 
+        let asked = vec!["httpfs".to_string(), "spatial".to_string()];
         assert_eq!(
             *engine.reported.borrow(),
-            vec![vec!["httpfs".to_string(), "spatial".to_string()]],
-            "asked once, about each extension the SQL installs"
+            vec![asked.clone(), asked],
+            "asked for the record written before `on_exit` and again for the one after, \
+             each time about each extension the SQL installs"
         );
         let contract = only_contract(dir.path());
         let engine_info = &contract.run.engine;

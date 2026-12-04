@@ -616,6 +616,7 @@ fn create_spec_serialises_directly_and_the_result_runs() {
         outputs: Vec::new(),
         measure_history: Default::default(),
         check_samples: true,
+        notify: None,
     };
     manifest.steps.push(Step {
         name: "hello".into(),

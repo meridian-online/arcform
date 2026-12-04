@@ -128,6 +128,80 @@ pub struct Manifest {
     /// Whether a failing check records a sample of the rows it returned (default true).
     #[serde(default = "default_true", skip_serializing_if = "is_true")]
     pub check_samples: bool,
+
+    /// A webhook arc posts to when a run ends: the environment variables holding its URL
+    /// and its signing secret, and which outcomes it is sent for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notify: Option<Notify>,
+}
+
+/// `notify:`: where and when `arc run` posts its end-of-run webhook. `webhook` and `secret`
+/// name environment variables (read from the process or the manifest's dotenv files), never
+/// the values themselves, since the URL is a credential.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Notify {
+    /// The variable holding the webhook's URL.
+    pub webhook: String,
+    /// The variable holding the Standard Webhooks signing secret; unsigned when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret: Option<String>,
+    /// The run statuses the webhook is sent for; `[warn, fail]` by default.
+    #[serde(default = "default_notify_on")]
+    pub on: Vec<NotifyOn>,
+}
+
+/// A run's status as `notify.on` and `ARC_CHECKS_STATUS` name it: `pass` for a run that
+/// succeeded with no warnings, `warn` for one that succeeded with a warning, `fail` for one
+/// that did not succeed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum NotifyOn {
+    Pass,
+    Warn,
+    Fail,
+}
+
+fn default_notify_on() -> Vec<NotifyOn> {
+    vec![NotifyOn::Warn, NotifyOn::Fail]
+}
+
+/// Whether `name` can be an environment variable's name: a letter or `_`, then letters,
+/// digits and `_`.
+fn is_env_var_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+impl Notify {
+    /// Refuse a `webhook` or `secret` that is not a variable's name. The refusal never
+    /// repeats the value, which may be the URL or secret itself written inline.
+    fn validate(&self) -> Result<()> {
+        for (field, value) in [
+            ("webhook", Some(&self.webhook)),
+            ("secret", self.secret.as_ref()),
+        ] {
+            let Some(value) = value else { continue };
+            if !is_env_var_name(value) {
+                return Err(Error::ManifestValidation(format!(
+                    "notify.{field} must name the environment variable that holds it, such as \
+                     ARC_NOTIFY_{}, not the value itself: the value is a credential and stays \
+                     out of arcform.yaml",
+                    if field == "webhook" { "URL" } else { "SECRET" }
+                )));
+            }
+        }
+        if self.on.is_empty() {
+            return Err(Error::ManifestValidation(
+                "notify.on is empty: list pass, warn or fail, or leave it out for [warn, fail]"
+                    .to_string(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 fn default_true() -> bool {
@@ -550,6 +624,10 @@ impl Manifest {
     fn validate(&self) -> Result<()> {
         check_protocol_name(&self.name)?;
 
+        if let Some(notify) = &self.notify {
+            notify.validate()?;
+        }
+
         // Validate defaults.retry if present.
         if let Some(ref defaults) = self.defaults
             && let Some(ref retry) = defaults.retry
@@ -839,6 +917,7 @@ impl Manifest {
             outputs: Vec::new(),
             measure_history: Default::default(),
             check_samples: true,
+            notify: None,
         }
     }
 
@@ -1018,6 +1097,7 @@ mod tests {
             outputs: Vec::new(),
             measure_history: Default::default(),
             check_samples: true,
+            notify: None,
         }
     }
 
@@ -1612,6 +1692,55 @@ assets:
             let again = Manifest::from_yaml_str(&yaml).unwrap();
             assert_eq!(again.measure_history, m.measure_history, "{yaml}");
         }
+    }
+
+    #[test]
+    fn notify_names_its_variables_and_sends_on_warn_and_fail_by_default() {
+        let m = Manifest::from_yaml_str("name: p\nnotify:\n  webhook: ARC_NOTIFY_URL\n").unwrap();
+        assert_eq!(
+            m.notify,
+            Some(Notify {
+                webhook: "ARC_NOTIFY_URL".into(),
+                secret: None,
+                on: vec![NotifyOn::Warn, NotifyOn::Fail],
+            })
+        );
+        let m = Manifest::from_yaml_str(
+            "name: p\nnotify:\n  webhook: HOOK\n  secret: SIGN\n  on: [pass, fail]\n",
+        )
+        .unwrap();
+        let notify = m.notify.unwrap();
+        assert_eq!(notify.secret.as_deref(), Some("SIGN"));
+        assert_eq!(notify.on, vec![NotifyOn::Pass, NotifyOn::Fail]);
+    }
+
+    #[test]
+    fn notify_refuses_a_value_in_place_of_a_variable_without_repeating_it() {
+        for (yaml, field) in [
+            ("webhook: https://hooks.example/abc", "webhook"),
+            ("webhook: HOOK\n  secret: whsec_c2VjcmV0+/=", "secret"),
+        ] {
+            let err = Manifest::from_yaml_str(&format!("name: p\nnotify:\n  {yaml}\n"))
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(&format!("notify.{field} must name")), "{err}");
+            assert!(
+                !err.contains("hooks.example") && !err.contains("whsec_"),
+                "{err}"
+            );
+        }
+    }
+
+    #[test]
+    fn notify_refuses_an_empty_on_and_an_unknown_status() {
+        let err = Manifest::from_yaml_str("name: p\nnotify:\n  webhook: H\n  on: []\n")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("notify.on is empty"), "{err}");
+        assert!(
+            Manifest::from_yaml_str("name: p\nnotify:\n  webhook: H\n  on: [always]\n").is_err()
+        );
+        assert!(Manifest::from_yaml_str("name: p\nnotify:\n  webhook: H\n  url: x\n").is_err());
     }
 
     #[test]

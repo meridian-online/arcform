@@ -23,6 +23,7 @@ src/
   protocol_files.rs # Writes a Protocol's schemas/, charts/, dashboards/ and README.md, each recorded in its own history: `arc protocol write-file`; moves an old panels/ folder to dashboards/: `arc chart move-panels`
   protocol_reading.rs # Reads a Protocol without running it: steps, statements, reads, creates, changes, declarations and assets (`arcform::spec::read_protocol`, `arc protocol read`)
   chart_check.rs  # Finds charts and dashboards that name a table, column or chart the Protocol does not make: `arc chart check`
+  notify.rs       # Telling the analyst: a run's status, the end-of-run list of flagged checks, `arc runs show`, `run_checks`, the signed `notify:` webhook
   report.rs       # Writes report.md from an agent's prose and a run's contract: `arc report write`
   skills.rs       # `arc skills`: lists the agent skills `build.rs` embeds from `skills/`, and installs them into agents' skills folders
   finetype_cli.rs # Runs the `finetype` command and holds its version floor, `MIN_VERSION`; shared by the CLI verbs and the MCP tools
@@ -37,7 +38,7 @@ src/
   mcp/            # `arc mcp`: a Model Context Protocol server over stdio (feature `mcp`)
     mod.rs        #   JSON-RPC transport, protocol-version negotiation, the tool registry, each tool's read-only, open-world and destructive annotations
     finetype.rs   #   The five FineType tools, each running the `finetype` command
-    hero.rs       #   arc's own tools: protocol_run, protocol_create, protocol_read, the record, edit, history, describe, query, check and report tools
+    hero.rs       #   arc's own tools: protocol_run, protocol_create, protocol_read, run_checks, the record, edit, history, describe, query, check and report tools
   protocol_test/  # `arc test`: a Protocol run against checked-in fixtures in place of its fetches (see "Protocol tests")
     mod.rs        #   runs each test in tests.yaml order and hands back the results
     spec.rs       #   reads and checks tests.yaml: `ProtocolTest`
@@ -278,7 +279,7 @@ measure_history: { runs: 30 }           # the default; or { since: 90d }
 check_samples: false                    # optional; keep samples out of the published record
 ```
 
-**What a check does.** `risk:` is required: one line saying what would go wrong in published data without the check, which every failure leads with. A check that returns no rows succeeds. One that returns rows with `severity: error` (the default) fails its step with `check '<name>' failed: <risk> (<n> rows returned)`, and the run stops as it does for any failed step: exit code 2, every later step left unreached, `on_failure` and `on_exit` given `ARC_FAILED_STEP=<check>` and `ARC_EXIT_CODE=check`. A failed error check is not retried, since the same data gives the same rows. One that returns rows with `severity: warn` leaves its step succeeded, prints `warning: check '<name>' found <n> rows: <risk>` on stderr, and the run carries on and can finish green. A check whose SQL fails to run (a missing table, a type error) fails its step whatever its severity, and is retried as `retry:` says.
+**What a check does.** `risk:` is required: one line saying what would go wrong in published data without the check, which every failure leads with. A check that returns no rows succeeds. One that returns rows with `severity: error` (the default) fails its step with `check '<name>' failed: <risk> (<n> rows returned)`, and the run stops as it does for any failed step: exit code 2, every later step left unreached, `on_failure` and `on_exit` given `ARC_FAILED_STEP=<check>` and `ARC_EXIT_CODE=check`. A failed error check is not retried, since the same data gives the same rows. One that returns rows with `severity: warn` leaves its step succeeded, prints `warning: check '<name>' found <n> rows: <risk>` on stderr, and the run carries on and can finish green. A check whose SQL fails to run (a missing table, a type error) fails its step whatever its severity, and is retried as `retry:` says. Write a "value missing from another table" check with `NOT EXISTS` or an anti join, not `NOT IN (SELECT …)`: SQL's `NOT IN` is never true when the subquery holds a `NULL`, so such a check returns no rows and passes silently.
 
 **What a measure does.** Its query returns exactly one row, and every column is a number: an integer of any width, signed or not, `FLOAT`, `DOUBLE` or `DECIMAL`. Each column becomes a measure named `<step>.<column>`, recorded as a double; SQL `NULL` is recorded as JSON `null`, and an infinity or NaN is refused. A column name may not contain `.`. Anything else fails the step, naming the column and the rule. DuckDB renames duplicate column names as it stores the rows (`SELECT 1 AS a, 2 AS a` gives `a` and `a_1`), so such a query records `<step>.a` and `<step>.a_1`; give each column its own name.
 
@@ -312,7 +313,7 @@ WHERE m.value < p.prev * 0.5;
 - *The ordering rule reaches through the graph.* An error check after a publish is refused when anything it reads is something the publish reads or an ancestor of one, because a publish usually reads a file an export wrote from the checked table, not the table itself.
 - *`measures` and `measure_history` are reserved only in a Protocol that declares a check or measure step*, where a table of either name would hide arc's own. A Protocol without checks keeps any table name, so an existing Protocol with a `measures` table, such as the `brewtrend` example, still loads.
 - *Step names may not contain `:`*, which the `table:` prefix relies on to keep built-in measure names from colliding with a step's.
-- *A failed error check exits 2, as a failed step does.* Distinct exit codes for failed checks and for warnings belong to the work on telling the analyst, which should settle them all together.
+- *A failed error check exits 2, as a failed step does.* "Telling the analyst" below settles the exit codes for failures and warnings together.
 - *Check and measure steps refuse `produces:`, `output:` and `preconditions:`*, since they produce nothing and are never skipped, and `risk:` and `severity:` are refused on any other step, so a misplaced line is caught rather than ignored.
 - *History compares like with like.* `measure_history` keeps only earlier runs whose recorded parameters, key and value, equal this run's, so a run for another release is not a baseline. Where a value came from (default, dotenv, command line) does not matter, only what it was.
 - *A check that fails to run counts as failed in `run.checks`*, with its section's `error` set, so the summary never reports a broken check as passing or as a warning.
@@ -320,6 +321,48 @@ WHERE m.value < p.prev * 0.5;
 - *`measures` and `measure_history` are not graph assets.* No step makes them, so a dependency on them could never be satisfied; a check's reads of them are left out of the graph.
 - *`measure_history: { runs: N }` counts earlier runs that recorded measures*, so records written before this change, which hold none, do not push useful baselines out of the window.
 - *When two steps produce one table, the latest measurement wins in `measures`*, one row per name, so a comparison sees the table as it now stands; each step's entry keeps what it measured.
+
+### Telling the analyst
+
+A run tells the analyst how its checks fared in five places: the end of `arc run`, its exit code, `arc runs show`, the `run_checks` MCP tool, and the `on_exit` hook and `notify:` webhook (`src/notify.rs`, and the end of `run_with_options` in `src/runner.rs`).
+
+**The end of `arc run`** lists every check that warned or failed, after the asset graph and before the closing line: `Checks: <p> passed, <w> warned, <f> failed`, then for each one its name and severity, what happened (`warned, 3 rows`, `failed, 3 rows` or `did not run: <DuckDB's message>`), its `risk:` line, and its column names over its first five sample rows, `NULL` for SQL `NULL`, with `… <n> more` when it returned more. A run whose checks all passed prints nothing extra. The `warning: check …` line a warn check prints on stderr as it runs is unchanged.
+
+**Exit codes.** A run that succeeded exits 0, with or without warnings; a run that failed exits 2, whether a step or an `error` check failed it; arc refusing before it attempts anything (a manifest that does not load, a missing input) exits 1, as before. `arc run --fail-on-warn` makes a run whose checks warned exit 2 once everything else is done (record, hooks, upload, webhook), with `N check(s) warned, and --fail-on-warn makes a warning fail the run` (`Error::ChecksWarned`); the record still says `success`, since the data is what it was.
+
+**A run's status** is what `ARC_CHECKS_STATUS`, `notify.on` and `arc runs show` name it: `failed` (`fail` in `notify.on`) for any outcome but `success`, else `warned` (`warn`) when a check warned, else `passed` (`pass`) (`notify::status`).
+
+**`arc runs show [<run>] [--checks] [--json] [--dir <dir>]`** prints a run from its record under `build/.arcform/runs/`, the newest when `<run>` is left out: its id, Protocol, outcome and status, start and finish, check counts, and how the webhook went. `--checks` adds every check, passed ones included, with all its sample rows, then every measure under the step that took it. `--json` prints the object the `run_checks` MCP tool returns (`notify::checks_json`): `run_id`, `protocol`, `outcome`, `status`, `started_at`, `finished_at`, `checks_summary`, `checks` (each check's record section as it is), `measures` (`{step: {name: value}}`) and `notify`. An agent reads a failed check's risk and sample there and fixes the Protocol or the data.
+
+**The order at the end of a run.** After the last step, `on_success` or `on_failure` runs as before. Then arc writes the run record; runs `on_exit`, which reads `ARC_RUN_RECORD` (the record's path) and `ARC_CHECKS_STATUS` besides `ARC_PIPELINE_STATUS` and the failure variables; writes the record again with what the hook changed; uploads the published copy if the run published; and sends the webhook, so the webhook always reports the final outcome and the published record's address. With no `on_exit` hook the record is written once. With one, the pinned extensions are hashed again and the declared outputs hashed once more after it, as "after the last hook" has always meant, and the second write carries the hook's effects: a refused hook that fails a run that had succeeded, an output it removed, the later finish time. The record the hook reads therefore has outputs hashed before the hook ran and no `notify` section. The webhook's delivery is written to the record on disk last of all, after the upload, so the published copy never carries it.
+
+**The webhook.**
+
+```yaml
+notify:
+  webhook: ARC_NOTIFY_URL        # the environment variable holding the URL
+  secret: ARC_NOTIFY_SECRET      # optional: the variable holding the signing secret
+  on: [warn, fail]               # the default; any of pass, warn, fail
+```
+
+- *The URL is a credential.* `webhook` and `secret` name environment variables, read from the manifest's dotenv files when one sets them and else from the process; load refuses a value that is not a variable's name, without repeating it. The URL is never printed, recorded or put in an error: a transport failure is described by its kind alone, since ureq's own message quotes the URL.
+- *Signed with the Standard Webhooks scheme* when `secret` is set: `webhook-id` (`arc_<run_id>`, the same on every retry), `webhook-timestamp` (Unix seconds) and `webhook-signature` (`v1,` and the base64 HMAC-SHA256 of `<id>.<timestamp>.<body>`, keyed by the secret's bytes). The secret is base64, with or without the `whsec_` prefix the scheme's libraries write. A named secret whose variable is empty or unset sends nothing rather than an unsigned post, and so does a secret that is not base64. The HMAC is written over `sha2` in `notify::hmac_sha256` and tested against RFC 4231 and the scheme's own example; the end-to-end test verifies a real run's post with the `standardwebhooks` crate.
+- *A thin, versioned payload:* `{"version": "v1", "run_id", "protocol", "outcome", "checks": {"passed", "warned", "failed"}, "failed_checks": [{"name", "severity", "risk", "rows_returned"}], "record"}`, where `failed_checks` lists every check that warned or failed and `record` is the published record's address (`public_base` plus its key) when the run uploaded one, else `null`. No data rows, and no per-service body templates.
+- *Delivery never changes the run's outcome or exit code.* Each request has a 10-second timeout and follows no redirect. A 429 or 5xx answer is retried, three attempts in all, one and then two seconds apart; any other answer, a redirect, a refused connection and a timeout are not, so a dead receiver costs at most one timeout. A 2xx answer is delivered.
+- *Delivery is recorded* as `run.notify`: `delivered`, `attempts` (0 when nothing could be sent), `status` (the last answer's code, absent when none came) and `error` (absent when delivered), and an undelivered webhook prints `warning: the notify webhook was not delivered: <error>`. A run whose status is not in `on` sends nothing and records no `notify`. `arc test` takes `notify:` out of its copy, so a test never sends one.
+- *Egress filtering* (private, link-local and cloud-metadata addresses refused after DNS resolution) is the hosted runner's work; on a laptop arc posts wherever the variable says.
+
+**Rulings and their reasons.** The design compared how other pipeline tools and the CloudEvents and Standard Webhooks specifications report a run, and chose an end-of-run list, a status for hooks and one signed webhook over per-service integrations. The calls made while building it:
+
+- *A failed run exits 2, not 1.* The design said 1 for a failed run, before arc's two buckets were settled: 1 is "arc could not attempt the work" and 2 is "arc attempted it and it failed", which the runner image, the docs and the tests already rely on. A failed `error` check stays 2, as a failed step is, and `--fail-on-warn` joins them at 2, so a script needs one test for "the data is not fit to use".
+- *`--fail-on-warn` fails the exit, not the record.* The record keeps `success` and the webhook reports `warn`, so history, measure baselines and receivers see the run as it was; only the caller who asked for strictness sees a failure.
+- *`on_exit` reads a record written before it runs, and the record is written again after it whenever the hook ran,* not only when the outcome changed, so the record always holds the outputs as the hook left them and the time the run really finished.
+- *The webhook's delivery is recorded only in the local record.* The published copy is uploaded before the webhook is sent, and uploading it twice would need an overwrite the store's conditional put refuses.
+- *A timeout and a refused connection are not retried; 429 and 5xx are, three attempts in all.* A receiver that is down or hanging should cost a run at most ten seconds, and one that is briefly overloaded gets two more tries within three seconds.
+- *A named secret that is unset sends nothing.* An unsigned post where a signed one was asked for would teach a receiver to accept unsigned posts.
+- *The end of `arc run` shows five sample rows of each flagged check; `arc runs show --checks` shows every row the record holds* (at most 20). The terminal list is a pointer, the record the full account.
+- *The MCP tool is `run_checks` and returns exactly what `arc runs show --json` prints,* from one function, so an agent and a person read the same thing.
+- *A run whose `on_init` fails writes no record, so it sends no webhook and sets no `ARC_RUN_RECORD`,* as before this work. Its `on_exit` still runs with `ARC_PIPELINE_STATUS=init_failed`.
 
 ### Protocol tests
 
@@ -340,7 +383,7 @@ WHERE m.value < p.prev * 0.5;
   fixtures:
     fetch_definitions: testdata/definitions.xlsx
   checks:
-    - SELECT code FROM codes WHERE parent IS NOT NULL AND parent NOT IN (SELECT code FROM codes)
+    - SELECT c.code FROM codes c WHERE c.parent IS NOT NULL AND NOT EXISTS (SELECT 1 FROM codes p WHERE p.code = c.parent)
   params:
     release: "2018"
   measure_history: testdata/history.csv   # optional: run_id,run_at,name,value

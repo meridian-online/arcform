@@ -60,6 +60,7 @@ mod lake;
 mod manifest;
 #[cfg(feature = "mcp")]
 mod mcp;
+mod notify;
 mod operator;
 mod precondition;
 mod protocol_files;
