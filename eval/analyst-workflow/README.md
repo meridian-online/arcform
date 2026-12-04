@@ -116,7 +116,7 @@ jq -r 'select(.type == "assistant") | .message.content[]
 
 ## 4. Open the charts in Brightfield
 
-Use Brightfield v0.1.7 or later, the first release that opens an agent-written Protocol with its charts: install it with `brew install meridian-online/tap/brightfield` (or `brew upgrade brightfield`) and check `brightfield --version`. For every session that wrote charts or dashboards, open its Protocol folder in Brightfield and check each one draws. arc checks their table, column and chart names; only Brightfield shows whether it can draw them. A chart that does not draw fails outcome 7.
+Use the first Brightfield release after v0.1.9, the first that reads a Protocol's `charts/` and `dashboards/` (v0.1.7 to v0.1.9 read only `panels/`): install it with `brew install meridian-online/tap/brightfield` (or `brew upgrade brightfield`) and check `brightfield --version`. For every session that wrote charts or dashboards, open its Protocol folder in Brightfield and check each one draws. arc checks their table, column and chart names; only Brightfield shows whether it can draw them. A chart that does not draw fails outcome 7.
 
 ## 5. Score
 
