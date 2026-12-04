@@ -1,0 +1,10 @@
+name: compares_history
+db: compares_history.duckdb
+steps:
+  - name: load
+    sql: models/codes.sql
+  - name: size
+    measure: measures/size.sql
+  - name: halved
+    check: checks/halved.sql
+    risk: a row count under half the previous run's means rows went missing

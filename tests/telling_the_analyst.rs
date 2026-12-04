@@ -319,6 +319,36 @@ fn a_receiver_that_times_out_leaves_the_run_green_and_the_failure_recorded() {
 }
 
 #[test]
+fn a_run_told_to_post_only_to_public_addresses_refuses_a_private_receiver() {
+    // The hosted runner sets ARC_NOTIFY_PUBLIC_ONLY=1; the receiver here is on loopback.
+    let (url, handle) = receiver(vec![]);
+    let dir = project("notify:\n  webhook: ARC_NOTIFY_URL\n");
+    let (code, stdout, stderr) = arc(
+        dir.path(),
+        &["run"],
+        &[("ARC_NOTIFY_URL", &url), ("ARC_NOTIFY_PUBLIC_ONLY", "1")],
+    );
+    assert_eq!(code, Some(0), "{stdout}\n{stderr}");
+    let (record, text) = read_record(dir.path());
+    assert_eq!(record["run"]["outcome"], "success");
+    assert_eq!(
+        record["run"]["notify"],
+        serde_json::json!({
+            "delivered": false, "attempts": 0,
+            "error": "the receiver's address is private, loopback, link-local or a cloud metadata address, which this run may not post to"
+        })
+    );
+    assert!(
+        stderr.contains(
+            "warning: the notify webhook was not delivered: the receiver's address is private"
+        ),
+        "{stderr}"
+    );
+    assert!(handle.join().unwrap().is_empty(), "nothing was posted");
+    assert_never_names(&url, &[&stdout, &stderr, &text]);
+}
+
+#[test]
 fn a_webhook_only_for_failures_is_not_sent_for_a_warning() {
     let dir = project("notify:\n  webhook: ARC_NOTIFY_URL\n  on: [fail]\n");
     // Nothing listens here: a post would be recorded as undelivered.

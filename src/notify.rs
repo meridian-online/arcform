@@ -325,6 +325,92 @@ pub(crate) struct Policy {
     pub timeout: std::time::Duration,
     pub attempts: u32,
     pub backoff: Vec<std::time::Duration>,
+    /// Refuse a receiver whose host resolves to an address no public post should reach
+    /// (see [`public_address`]). The hosted runner asks for this through
+    /// [`PUBLIC_ONLY_ENV`]; on a laptop arc posts wherever the URL says.
+    pub public_only: bool,
+}
+
+/// The variable that, set to `1`, makes the webhook refuse private, loopback, link-local
+/// and cloud-metadata addresses, judged on the addresses its host resolves to.
+pub(crate) const PUBLIC_ONLY_ENV: &str = "ARC_NOTIFY_PUBLIC_ONLY";
+
+/// Why a receiver was refused under [`Policy::public_only`]. Names no address.
+#[cfg(feature = "http-fetch")]
+const REFUSED_ADDRESS: &str = "the receiver's address is private, loopback, link-local or a cloud metadata address, which this run may not post to";
+
+/// Whether `ip` is an address a hosted run may post a webhook to: not unspecified,
+/// loopback, private (RFC 1918, IPv6 unique local), shared (RFC 6598, which holds a cloud
+/// metadata address), link-local (which holds the usual one, `169.254.169.254`), an IETF
+/// protocol assignment, benchmarking, multicast, reserved or broadcast, nor Azure's
+/// metadata address `168.63.129.16`. An IPv4 address mapped or translated into IPv6 is
+/// judged as that IPv4 address.
+pub(crate) fn public_address(ip: std::net::IpAddr) -> bool {
+    use std::net::{IpAddr, Ipv4Addr};
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, c, _] = v4.octets();
+            !(v4.is_unspecified()
+                || v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_multicast()
+                || v4.is_broadcast()
+                || a == 0
+                || a >= 240
+                || (a == 100 && (64..128).contains(&b))
+                || (a == 192 && b == 0 && c == 0)
+                || (a == 198 && (b == 18 || b == 19))
+                || v4 == Ipv4Addr::new(168, 63, 129, 16))
+        }
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return public_address(IpAddr::V4(v4));
+            }
+            let segments = v6.segments();
+            // NAT64's well-known prefix, 64:ff9b::/96, carries an IPv4 address.
+            if segments[..6] == [0x64, 0xff9b, 0, 0, 0, 0] {
+                let [.., hi, lo] = segments;
+                let v4 = Ipv4Addr::new((hi >> 8) as u8, hi as u8, (lo >> 8) as u8, lo as u8);
+                return public_address(IpAddr::V4(v4));
+            }
+            !(v6.is_unspecified()
+                || v6.is_loopback()
+                || v6.is_multicast()
+                || v6.is_unique_local()
+                || v6.is_unicast_link_local()
+                // IPv4-compatible addresses, ::/96, long deprecated.
+                || segments[..6] == [0; 6])
+        }
+    }
+}
+
+/// Resolves a receiver's host as the system does, and refuses it when any address it
+/// resolves to is not [`public_address`]. ureq connects only to the addresses a resolver
+/// returns, so the addresses checked are the addresses connected to: a name cannot
+/// resolve to a public address for the check and a private one for the connection.
+/// `refused` records that a refusal happened, since ureq reports a resolver's error as a
+/// failed lookup.
+#[cfg(feature = "http-fetch")]
+struct PublicOnly {
+    refused: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[cfg(feature = "http-fetch")]
+impl ureq::Resolver for PublicOnly {
+    fn resolve(&self, netloc: &str) -> std::io::Result<Vec<std::net::SocketAddr>> {
+        let addresses: Vec<_> = std::net::ToSocketAddrs::to_socket_addrs(netloc)?.collect();
+        if addresses.iter().all(|a| public_address(a.ip())) {
+            Ok(addresses)
+        } else {
+            self.refused
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                REFUSED_ADDRESS,
+            ))
+        }
+    }
 }
 
 impl Default for Policy {
@@ -337,6 +423,7 @@ impl Default for Policy {
                 std::time::Duration::from_secs(1),
                 std::time::Duration::from_secs(2),
             ],
+            public_only: false,
         }
     }
 }
@@ -359,11 +446,17 @@ pub(crate) fn deliver(
         status: None,
         error: None,
     };
-    let agent = ureq::AgentBuilder::new()
+    let refused = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut builder = ureq::AgentBuilder::new()
         .redirects(0)
         .timeout(policy.timeout)
-        .user_agent(concat!("arc/", env!("CARGO_PKG_VERSION")))
-        .build();
+        .user_agent(concat!("arc/", env!("CARGO_PKG_VERSION")));
+    if policy.public_only {
+        builder = builder.resolver(PublicOnly {
+            refused: refused.clone(),
+        });
+    }
+    let agent = builder.build();
     for attempt in 0..policy.attempts.max(1) {
         if attempt > 0 {
             let pause = policy
@@ -399,7 +492,13 @@ pub(crate) fn deliver(
             Err(ureq::Error::Status(code, _)) => (code, code == 429 || code >= 500),
             Err(ureq::Error::Transport(transport)) => {
                 delivery.status = None;
-                delivery.error = Some(transport_failure(&transport, policy));
+                if refused.load(std::sync::atomic::Ordering::SeqCst) {
+                    // Nothing was sent, so nothing counts as an attempt.
+                    delivery.attempts = 0;
+                    delivery.error = Some(REFUSED_ADDRESS.to_string());
+                } else {
+                    delivery.error = Some(transport_failure(&transport, policy));
+                }
                 return delivery;
             }
         };
@@ -501,6 +600,61 @@ mod tests {
         assert_eq!(status("partial", &checks(0, 0, 1)), NotifyOn::Fail);
     }
 
+    #[test]
+    fn public_address_refuses_private_link_local_and_metadata_addresses() {
+        let refused = [
+            "0.0.0.0",
+            "0.1.2.3",
+            "127.0.0.1",
+            "10.0.0.1",
+            "172.16.0.1",
+            "172.31.255.255",
+            "192.168.1.1",
+            "169.254.169.254",
+            "169.254.170.2",
+            "100.64.0.1",
+            "100.100.100.200",
+            "168.63.129.16",
+            "192.0.0.1",
+            "198.18.0.1",
+            "224.0.0.1",
+            "240.0.0.1",
+            "255.255.255.255",
+            "::",
+            "::1",
+            "fc00::1",
+            "fd00:ec2::254",
+            "fe80::1",
+            "ff02::1",
+            "::ffff:169.254.169.254",
+            "::ffff:10.1.2.3",
+            "64:ff9b::a9fe:a9fe",
+            "::7f00:1",
+        ];
+        for ip in refused {
+            assert!(
+                !public_address(ip.parse().unwrap()),
+                "{ip} should be refused"
+            );
+        }
+        let allowed = [
+            "1.1.1.1",
+            "8.8.8.8",
+            "172.32.0.1",
+            "100.128.0.1",
+            "169.253.0.1",
+            "2606:4700::1111",
+            "::ffff:1.1.1.1",
+            "64:ff9b::808:808",
+        ];
+        for ip in allowed {
+            assert!(
+                public_address(ip.parse().unwrap()),
+                "{ip} should be allowed"
+            );
+        }
+    }
+
     #[cfg(feature = "http-fetch")]
     mod delivery {
         use super::super::*;
@@ -513,6 +667,7 @@ mod tests {
                 timeout: Duration::from_millis(300),
                 attempts: 3,
                 backoff: vec![Duration::from_millis(10)],
+                public_only: false,
             }
         }
 
@@ -618,6 +773,53 @@ mod tests {
             let error = d.error.unwrap();
             assert!(!error.contains("127.0.0.1"), "{error}");
             assert!(error.contains("did not answer"), "{error}");
+        }
+
+        #[test]
+        fn the_default_policy_posts_to_a_private_receiver() {
+            // Only the hosted runner asks for public addresses; on a laptop a
+            // receiver on loopback or the local network is reached.
+            let (url, handle) = receiver(vec![200]);
+            let d = deliver(&url, None, "id", b"{}", &Policy::default());
+            assert_eq!(handle.join().unwrap(), 1);
+            assert!(d.delivered, "{d:?}");
+        }
+
+        #[test]
+        fn public_only_refuses_a_private_receiver_without_sending_or_naming_it() {
+            let (url, handle) = receiver(vec![200]);
+            let d = deliver(
+                &url,
+                None,
+                "id",
+                b"{}",
+                &Policy {
+                    public_only: true,
+                    ..quick()
+                },
+            );
+            assert_eq!(handle.join().unwrap(), 0, "nothing reached the receiver");
+            assert!(!d.delivered);
+            assert_eq!((d.attempts, d.status), (0, None));
+            let error = d.error.unwrap();
+            assert_eq!(error, REFUSED_ADDRESS);
+            assert!(!error.contains("127.0.0.1"), "{error}");
+        }
+
+        #[test]
+        fn public_only_refuses_a_name_resolving_to_loopback() {
+            // `localhost` resolves through the system, as a webhook host would.
+            let d = deliver(
+                "http://localhost:9/hook",
+                None,
+                "id",
+                b"{}",
+                &Policy {
+                    public_only: true,
+                    ..quick()
+                },
+            );
+            assert_eq!(d.error.as_deref(), Some(REFUSED_ADDRESS));
         }
 
         #[test]

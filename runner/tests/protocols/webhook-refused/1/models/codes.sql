@@ -1,0 +1,1 @@
+CREATE OR REPLACE TABLE codes AS SELECT range AS code FROM range(5);
