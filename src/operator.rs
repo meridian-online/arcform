@@ -5012,8 +5012,8 @@ fn merge_datapackage(
 
     // The columns the built Parquet actually has, per finetype — computed BEFORE
     // the per-field override loop below mutates field contents (it never touches
-    // `name`), so this set stays valid for both the stale-override warning and the
-    // relational drift check after it.
+    // `name`), so this set stays valid for both `check_field_entries`, which refuses
+    // an entry naming no column, and the relational drift check after it.
     let present: std::collections::BTreeSet<String> = fields
         .iter()
         .filter_map(|f| f.get("name").and_then(|n| n.as_str()).map(str::to_string))
@@ -5039,7 +5039,7 @@ fn merge_datapackage(
 
     // 3) Per-field overrides, matched by column name (adds `description`, or
     //    corrects a `x-finetype-label`, etc.). A sidecar field that does not exist
-    //    in the Parquet is a stale override — warn so it gets cleaned up.
+    //    in the Parquet is a stale or renamed entry, which `check_field_entries` refuses.
     if let Some(field_overrides) = overrides_obj.get("fields") {
         let field_overrides = field_overrides.as_object().ok_or_else(|| {
             fetch_failed(

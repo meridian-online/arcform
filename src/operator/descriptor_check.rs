@@ -427,13 +427,14 @@ fn field_probes(
                 );
             }
             "minimum" | "maximum" => {
-                let bound = match range_literal(declared_type, value) {
-                    Ok(b) => b,
-                    Err(why) => {
-                        found.push(format!("{at}: {why}"));
-                        continue;
-                    }
-                };
+                let bound =
+                    match range_literal(declared_type, &normalise_physical(full_type), value) {
+                        Ok(b) => b,
+                        Err(why) => {
+                            found.push(format!("{at}: {why}"));
+                            continue;
+                        }
+                    };
                 if !readable {
                     continue; // the type disagreement is reported; comparing would fail the scan
                 }
@@ -462,13 +463,14 @@ fn field_probes(
                     // integer column would round it. A member that is not a number is
                     // NULL, and `list_contains` skips a NULL rather than making the whole
                     // test unknown as `NOT IN` would.
+                    let num = numeric_compare_type(&normalise_physical(full_type));
                     let list = members
                         .iter()
-                        .map(|m| format!("TRY_CAST({} AS DOUBLE)", quote_str(&as_text(m))))
+                        .map(|m| format!("TRY_CAST({} AS {num})", quote_str(&as_text(m))))
                         .collect::<Vec<_>>()
                         .join(", ");
                     format!(
-                        "{col} IS NOT NULL AND NOT list_contains([{list}], CAST({col} AS DOUBLE))"
+                        "{col} IS NOT NULL AND NOT list_contains([{list}], CAST({col} AS {num}))"
                     )
                 } else if normalise_physical(full_type) != "VARCHAR" {
                     // In the column's own type, so a date or boolean member matches however
@@ -505,10 +507,17 @@ fn field_probes(
 
 /// The SQL literal a `minimum` or `maximum` compares the column with, for the
 /// declared type, or why there is none.
-fn range_literal(declared_type: &str, value: &Value) -> Result<String, String> {
+/// The type a numeric column compares in: FLOAT for a FLOAT column, whose stored 0.1
+/// widened to DOUBLE is 0.10000000149…, and DOUBLE for every other number, so a bound
+/// of 1.5 is not rounded into an integer column.
+fn numeric_compare_type(phys: &str) -> &'static str {
+    if phys == "FLOAT" { "FLOAT" } else { "DOUBLE" }
+}
+
+fn range_literal(declared_type: &str, phys: &str, value: &Value) -> Result<String, String> {
     match declared_type {
         "integer" | "number" | "year" => match value {
-            Value::Number(n) => Ok(format!("CAST({n} AS DOUBLE)")),
+            Value::Number(n) => Ok(format!("CAST({n} AS {})", numeric_compare_type(phys))),
             other => Err(format!("{other} is not a number")),
         },
         "date" | "time" | "datetime" => {
@@ -1008,6 +1017,27 @@ mod tests {
             json!({}),
         );
         assert_eq!(hold_one(&d, "SELECT DATE '2026-01-02' AS d"), Ok(()));
+    }
+
+    #[test]
+    fn a_float_column_compares_in_float() {
+        let rows = "SELECT CAST(0.1 AS FLOAT) AS x";
+        for c in [
+            json!({ "maximum": 0.1 }),
+            json!({ "minimum": 0.1 }),
+            json!({ "enum": [0.1] }),
+        ] {
+            let d = descriptor(
+                json!([{ "name": "x", "type": "number", "constraints": c.clone() }]),
+                json!({}),
+            );
+            assert_eq!(hold_one(&d, rows), Ok(()), "{c}");
+        }
+        let d = descriptor(
+            json!([{ "name": "x", "type": "number", "constraints": { "maximum": 0.05 } }]),
+            json!({}),
+        );
+        assert!(hold_one(&d, rows).is_err());
     }
 
     #[test]
