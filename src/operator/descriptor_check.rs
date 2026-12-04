@@ -72,7 +72,9 @@ const DATETIME_PHYSICAL: &[&str] = &[
 fn coercible(declared: &str) -> Option<Vec<&'static str>> {
     let mut v: Vec<&'static str> = Vec::new();
     match declared {
-        "string" => v.push("VARCHAR"),
+        // A UUID reads as one canonical text without parsing, and Table Schema has no
+        // uuid type, so `string` is the honest description of one.
+        "string" => v.extend(["VARCHAR", "UUID"]),
         "integer" | "year" => v.extend(INTEGER_PHYSICAL),
         "number" => {
             v.extend(INTEGER_PHYSICAL);
@@ -91,6 +93,11 @@ fn coercible(declared: &str) -> Option<Vec<&'static str>> {
         _ => return None,
     }
     Some(v)
+}
+
+/// Whether a normalised physical type is a number.
+fn is_numeric(phys: &str) -> bool {
+    INTEGER_PHYSICAL.contains(&phys) || ["FLOAT", "DOUBLE", "DECIMAL"].contains(&phys)
 }
 
 /// `DECIMAL(18,3)` → `DECIMAL`, `STRUCT(...)` → `STRUCT`, `VARCHAR[]` → `LIST`.
@@ -449,11 +456,23 @@ fn field_probes(
                 };
                 let predicate = if members.is_empty() {
                     format!("{col} IS NOT NULL")
+                } else if is_numeric(&normalise_physical(full_type)) {
+                    // As DOUBLE on both sides: the member `1` matches a DOUBLE's 1.0 and a
+                    // DECIMAL's 1.000, and `1.5` is not rounded to 2 as a cast into an
+                    // integer column would round it. A member that is not a number is
+                    // NULL, and `list_contains` skips a NULL rather than making the whole
+                    // test unknown as `NOT IN` would.
+                    let list = members
+                        .iter()
+                        .map(|m| format!("TRY_CAST({} AS DOUBLE)", quote_str(&as_text(m))))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    format!(
+                        "{col} IS NOT NULL AND NOT list_contains([{list}], CAST({col} AS DOUBLE))"
+                    )
                 } else if normalise_physical(full_type) != "VARCHAR" {
-                    // In the column's own type, so the member `1` matches a DOUBLE's 1.0
-                    // and a DECIMAL's 1.000, which render differently as text. A member
-                    // that does not cast is NULL, and `list_contains` skips a NULL rather
-                    // than making the whole test unknown as `NOT IN` would.
+                    // In the column's own type, so a date or boolean member matches however
+                    // the column renders as text.
                     let list = members
                         .iter()
                         .map(|m| format!("TRY_CAST({} AS {full_type})", quote_str(&as_text(m))))
@@ -973,6 +992,28 @@ mod tests {
             json!({}),
         );
         assert_eq!(hold_one(&d, decimal), Ok(()));
+        // A fractional member is not rounded into an integer column.
+        let d = descriptor(
+            json!([{ "name": "n", "type": "number", "constraints": { "enum": [1.5] } }]),
+            json!({}),
+        );
+        let err = hold_one(&d, "SELECT CAST(2 AS BIGINT) AS n").unwrap_err();
+        assert!(
+            err[0].contains("1 of 1 non-null value(s) outside the enum"),
+            "{err:?}"
+        );
+        // A date member matches in the column's type.
+        let d = descriptor(
+            json!([{ "name": "d", "type": "date", "constraints": { "enum": ["2026-01-02"] } }]),
+            json!({}),
+        );
+        assert_eq!(hold_one(&d, "SELECT DATE '2026-01-02' AS d"), Ok(()));
+    }
+
+    #[test]
+    fn a_uuid_column_reads_as_a_string() {
+        let d = descriptor(json!([{ "name": "id", "type": "string" }]), json!({}));
+        assert_eq!(hold_one(&d, "SELECT gen_random_uuid() AS id"), Ok(()));
     }
 
     #[test]
