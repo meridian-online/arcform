@@ -51,7 +51,7 @@ jobs:
           cat /tmp/bin
       - name: Run the library tests until a crash or 45 minutes pass
         run: |
-          set -uo pipefail
+          set +e
           bin=$(cat /tmp/bin)
           sudo sysctl -w kernel.core_pattern=/tmp/core.%p
           ulimit -c unlimited
@@ -67,6 +67,13 @@ jobs:
               for core in /tmp/core.*; do
                 gdb -batch -q -ex "info threads" -ex "thread apply all bt 40" "$bin" "$core" 2>&1 | tail -n 3000
               done
+              mkdir -p /tmp/crash && cp /tmp/core.* /tmp/run.log "$bin" /tmp/crash/
               exit 1
             fi
           done
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: crash-${{ matrix.shard }}
+          path: /tmp/crash/
+          retention-days: 3
