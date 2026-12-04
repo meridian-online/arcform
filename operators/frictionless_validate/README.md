@@ -8,7 +8,7 @@ arcform puts a capability in a DuckDB extension first, then in Rust, and reaches
 
 ## Field attribution and expected rejections
 
-`frictionless` often reports field-level refusals (such as `constraint "pattern" is not supported by type "date"`) without naming the field that caused them. When the whole descriptor is refused, `frictionless_validate@1` re-offers each uniquely named field in a minimal skeleton package and attributes the notes it draws to `resources[name=<resource>].schema.fields[name=<field>]`. Any refusal note not accounted for by a single field stays on the package itself (`(package)`), so nothing is dropped.
+`frictionless` often reports field-level refusals (such as `constraint "pattern" is not supported by type "date"`) without naming the field that caused them. When the whole descriptor is refused, `frictionless_validate@1` re-offers each uniquely named field in a minimal skeleton package and attributes the notes it draws to `resources[name=<resource>].schema.fields[name=<field>]` (JSON-quoting any name that contains `.`, `[`, `]`, `"`, `\` or whitespace as `[name="..."]`). Any refusal note not accounted for by a single field stays on the package itself (`(package)`), so nothing is dropped.
 
 An optional `rejections` JSON file lists known refusals that are waiting on an upstream fix or republish:
 

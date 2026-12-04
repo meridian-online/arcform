@@ -58,7 +58,9 @@ EXIT_ERROR = 2
 # never opens `path`.
 PROBE_RESOURCE_NAME = "r"
 
-POINTER_STEP = re.compile(r"^([^.\[\]]+)(?:\[name=([^.\[\]]+)\])?$")
+BARE_KEY = re.compile(r"[^.\[\]\"\\\s]+")
+BARE_SELECTOR = re.compile(r"[^.\[\]\"\\\s]+")
+_JSON_DECODER = json.JSONDecoder()
 
 
 class CheckError(Exception):
@@ -80,28 +82,89 @@ def parse_pointer(pointer: str) -> list[Step]:
 
     List steps are addressed by the `name` their element carries, never by
     index: a field inserted above the target shifts every index below it, which
-    would silently retarget a pinned rejection onto its neighbour.
+    would silently retarget a pinned rejection onto its neighbour. Names that
+    contain `.`, `[`, `]`, `"`, `\\` or whitespace are JSON-quoted as
+    `[name="..."]`.
     """
-    if not pointer.strip():
+    if not pointer or not pointer.strip():
         raise CheckError("a pointer must name at least one step")
     steps: list[Step] = []
-    for raw in pointer.split("."):
-        match = POINTER_STEP.match(raw)
-        if match is None:
+    pos = 0
+    n = len(pointer)
+    while True:
+        key_match = BARE_KEY.match(pointer, pos)
+        if key_match is None:
             raise CheckError(
-                f"{pointer!r}: step {raw!r} is not `key` or `key[name=value]`. "
-                "A list step is addressed by the `name` its element carries; "
-                "there is no index form"
+                f"{pointer!r}: expected `key` or `key[name=value]` at offset "
+                f"{pos}. A list step is addressed by the `name` its element "
+                "carries; there is no index form"
             )
-        steps.append(Step(match.group(1), match.group(2)))
-    return steps
+        key = key_match.group(0)
+        pos = key_match.end()
+        select: str | None = None
+        if pos < n and pointer[pos] == "[":
+            if not pointer.startswith("[name=", pos):
+                raise CheckError(
+                    f"{pointer!r}: selector at offset {pos} must use "
+                    "`[name=value]`. A list step is addressed by the `name` "
+                    "its element carries; there is no index form"
+                )
+            pos += len("[name=")
+            if pos < n and pointer[pos] == '"':
+                try:
+                    select, pos = _JSON_DECODER.raw_decode(pointer, pos)
+                except json.JSONDecodeError as exc:
+                    raise CheckError(
+                        f"{pointer!r}: invalid quoted selector at offset {pos}: {exc}"
+                    ) from exc
+                if not isinstance(select, str) or not select:
+                    raise CheckError(
+                        f"{pointer!r}: selector `name` must be a non-empty string"
+                    )
+            else:
+                val_match = BARE_SELECTOR.match(pointer, pos)
+                if val_match is None:
+                    raise CheckError(
+                        f"{pointer!r}: empty or unquoted special selector at "
+                        f"offset {pos}; quote names containing '.', '[', ']', "
+                        'whitespace or quotes as `[name="..."]`'
+                    )
+                select = val_match.group(0)
+                pos = val_match.end()
+            if pos >= n or pointer[pos] != "]":
+                raise CheckError(
+                    f"{pointer!r}: selector at offset {pos} is missing closing `]`"
+                )
+            pos += 1
+        steps.append(Step(key, select))
+        if pos == n:
+            return steps
+        if pointer[pos] != ".":
+            raise CheckError(
+                f"{pointer!r}: expected `.` between steps at offset {pos}"
+            )
+        pos += 1
+        if pos == n:
+            raise CheckError(f"{pointer!r}: trailing `.` with no following step")
+
+
+def _render_selector(value: str) -> str:
+    if BARE_SELECTOR.fullmatch(value):
+        return value
+    return json.dumps(value, ensure_ascii=False)
 
 
 def render_pointer(steps: list[Step]) -> str:
     return ".".join(
-        step.key if step.select is None else f"{step.key}[name={step.select}]"
+        step.key
+        if step.select is None
+        else f"{step.key}[name={_render_selector(step.select)}]"
         for step in steps
     )
+
+
+def canonical_pointer(pointer: str) -> str:
+    return render_pointer(parse_pointer(pointer)) if pointer else ""
 
 
 def resolve(document: Any, steps: list[Step]) -> Any:
@@ -249,9 +312,12 @@ def measure(
                 )
                 if not notes:
                     continue
-                pointer = (
-                    f"resources[name={resource_name}]"
-                    f".schema.fields[name={field_name}]"
+                pointer = render_pointer(
+                    [
+                        Step("resources", resource_name),
+                        Step("schema", None),
+                        Step("fields", field_name),
+                    ]
                 )
                 by_pointer[pointer] = notes
                 order.append(pointer)
@@ -324,15 +390,15 @@ def read_rejections(path: Path, installed_version: str) -> list[dict[str, Any]]:
             raise CheckError(
                 f"{path}: rejection {index}: `pointer` is not a string"
             )
-        if pointer:
-            # Refused here rather than at match time: a malformed pointer must
-            # not read as a pointer that names nothing.
-            parse_pointer(pointer)
-        key = (entry["package"], pointer)
+        # Refused here rather than at match time: a malformed pointer must not
+        # read as a pointer that names nothing. Canonicalise so `[name=a]` and
+        # `[name="a"]` compare equal for duplicate detection and matching.
+        canonical = canonical_pointer(pointer)
+        key = (entry["package"], canonical)
         if key in seen:
             raise CheckError(
                 f"{path}: rejection {index}: "
-                f"{entry['package']}:{pointer or '(package)'} is stated twice, "
+                f"{entry['package']}:{canonical or '(package)'} is stated twice, "
                 "and two entries for one refusal cannot both be checked"
             )
         seen.add(key)
@@ -373,7 +439,7 @@ def validate(
             ]
 
     measured, order = measure(package_cls, exception_cls, document)
-    stated = {entry["pointer"]: entry for entry in entries}
+    stated = {canonical_pointer(entry["pointer"]): entry for entry in entries}
     faults: list[str] = []
 
     # 1) Every refusal the reference implementation raises must match an entry.
@@ -404,7 +470,7 @@ def validate(
 
     # 2) Every entry for this package must still match a live refusal.
     for entry in entries:
-        pointer = entry["pointer"]
+        pointer = canonical_pointer(entry["pointer"])
         where = f"{label}:{pointer}" if pointer else f"{label}: (package)"
         if not measured:
             faults.append(

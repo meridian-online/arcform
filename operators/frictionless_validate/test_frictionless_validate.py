@@ -111,8 +111,37 @@ class PointerTests(unittest.TestCase):
         steps = fv.parse_pointer(ptr)
         self.assertEqual(fv.render_pointer(steps), ptr)
 
+    def test_parse_and_render_quoted_selectors_for_special_names(self) -> None:
+        for res_name, field_name in [
+            ("brew.v2", "opened"),
+            ("alpha", "geo.lat"),
+            ("brew.v2", "arr[0]"),
+            ("alpha", 'a "quoted" \\ name'),
+        ]:
+            with self.subTest(res_name=res_name, field_name=field_name):
+                steps = [
+                    fv.Step("resources", res_name),
+                    fv.Step("schema", None),
+                    fv.Step("fields", field_name),
+                ]
+                rendered = fv.render_pointer(steps)
+                self.assertEqual(fv.parse_pointer(rendered), steps)
+                self.assertEqual(fv.canonical_pointer(rendered), rendered)
+
     def test_rejects_empty_and_index_form_pointers(self) -> None:
-        for bad in ("", "   ", "resources[0].schema.fields[0]", "fields[id=1]", "a..b"):
+        for bad in (
+            "",
+            "   ",
+            "resources[0].schema.fields[0]",
+            "fields[id=1]",
+            "a..b",
+            "resources[name=].schema",
+            'resources[name=""].schema',
+            'resources[name="unterminated].schema',
+            "resources[name=brew.v2].schema",
+            "resources[name=alpha].",
+            "resources[name=alpha]extra",
+        ):
             with self.subTest(bad=bad):
                 with self.assertRaises(fv.CheckError):
                     fv.parse_pointer(bad)
@@ -200,7 +229,12 @@ class RejectionsFileTests(unittest.TestCase):
             "r.json",
             {
                 "frictionless_version": INSTALLED,
-                "rejections": [make_entry(), make_entry()],
+                "rejections": [
+                    make_entry(),
+                    make_entry(
+                        pointer='resources[name="alpha"].schema.fields[name="opened"]'
+                    ),
+                ],
             },
         )
         with self.assertRaises(fv.CheckError) as ctx:
@@ -396,6 +430,59 @@ class ValidateTests(unittest.TestCase):
         )
         with self.assertRaises(fv.CheckError):
             self.run_validate(desc, rej_bad)
+
+    def test_dotted_resource_and_field_names_match_rejection_entries(self) -> None:
+        for res_name, field_name, expected_ptr in [
+            (
+                "brew.v2",
+                "opened",
+                'resources[name="brew.v2"].schema.fields[name=opened]',
+            ),
+            (
+                "alpha",
+                "geo.lat",
+                'resources[name=alpha].schema.fields[name="geo.lat"]',
+            ),
+            (
+                "brew.v2",
+                "arr[0]",
+                'resources[name="brew.v2"].schema.fields[name="arr[0]"]',
+            ),
+        ]:
+            with self.subTest(res_name=res_name, field_name=field_name):
+                doc = {
+                    "name": "alpha",
+                    "resources": [
+                        {
+                            "name": res_name,
+                            "path": f"{res_name}.parquet",
+                            "schema": {
+                                "fields": [
+                                    {
+                                        "name": field_name,
+                                        "type": "date",
+                                        "constraints": {"pattern": "^[0-9]+$"},
+                                    }
+                                ]
+                            },
+                        }
+                    ],
+                }
+                desc = self.write_json("datapackage.json", doc)
+                status, findings, output = self.run_validate(desc)
+                self.assertEqual(status, fv.EXIT_REFUSED, output)
+                self.assertIn(expected_ptr, findings["refused"])
+
+                rej = self.write_json(
+                    "rejections.json",
+                    {
+                        "frictionless_version": INSTALLED,
+                        "rejections": [make_entry(pointer=expected_ptr)],
+                    },
+                )
+                status, _, output = self.run_validate(desc, rej)
+                self.assertEqual(status, fv.EXIT_OK, output)
+                self.assertIn("0 fault(s)", output)
 
     def test_fallback_to_error_note_when_reasons_empty(self) -> None:
         class SummaryOnlyPackage:

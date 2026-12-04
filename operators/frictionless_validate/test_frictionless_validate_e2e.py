@@ -233,6 +233,42 @@ class FrictionlessValidateE2E(unittest.TestCase):
         self.assertEqual(res.returncode, EXIT_REFUSED, res.stderr)
         self.assertIn("'resources' is a required property", res.stderr)
 
+    def test_dotted_resource_and_field_names_can_be_listed_in_rejections(self) -> None:
+        doc = {
+            "name": "alpha",
+            "resources": [
+                {
+                    "name": "brew.v2",
+                    "path": "https://example.invalid/brew.v2.parquet",
+                    "schema": {
+                        "fields": [
+                            field(
+                                "geo.date",
+                                "date",
+                                constraints={"pattern": DATE_PATTERN},
+                            )
+                        ]
+                    },
+                }
+            ],
+        }
+        desc = self.write_json("datapackage.json", doc)
+        expected_ptr = 'resources[name="brew.v2"].schema.fields[name="geo.date"]'
+        res = self.run_script(desc)
+        self.assertEqual(res.returncode, EXIT_REFUSED, res.stderr)
+        self.assertIn(expected_ptr, res.stderr)
+
+        rej = self.write_json(
+            "rejections.json",
+            {
+                "frictionless_version": INSTALLED,
+                "rejections": [rejection_entry(pointer=expected_ptr)],
+            },
+        )
+        res = self.run_script(desc, rej)
+        self.assertEqual(res.returncode, EXIT_OK, res.stderr)
+        self.assertIn("0 fault(s)", res.stderr)
+
     def test_unreadable_or_non_object_descriptor_exits_2(self) -> None:
         res = self.run_script(self.root / "missing.json")
         self.assertEqual(res.returncode, EXIT_ERROR, res.stderr)

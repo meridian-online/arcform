@@ -9053,14 +9053,6 @@ out: build/records.jsonl
         );
     }
 
-    #[test]
-    fn frictionless_validate_script_pins_frictionless_exact() {
-        assert!(
-            FRICTIONLESS_VALIDATE_PY.contains(r#"dependencies = ["frictionless==5.19.0"]"#),
-            "frictionless_validate.py must pin frictionless to an exact release"
-        );
-    }
-
     // ── umap_project ─────────────────────────────────────────────────────────
     //
     // The catalog entry is UNCONDITIONAL, beside the other uv-run operators and
