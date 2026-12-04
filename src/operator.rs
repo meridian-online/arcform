@@ -151,6 +151,7 @@ static HTML_LINK_DISCOVER: HtmlLinkDiscover = HtmlLinkDiscover;
 static ARCHIVE_EXTRACT: ArchiveExtract = ArchiveExtract;
 static DATAPACKAGE_DESCRIBE: DatapackageDescribe = DatapackageDescribe;
 static FINETYPE_VALIDATE: FinetypeValidate = FinetypeValidate;
+static FRICTIONLESS_VALIDATE: FrictionlessValidate = FrictionlessValidate;
 static SPLINK: Splink = Splink;
 static DLT: Dlt = Dlt;
 static UMAP_PROJECT: UmapProject = UmapProject;
@@ -175,6 +176,7 @@ fn catalog() -> Vec<&'static dyn Operator> {
         &ARCHIVE_EXTRACT,
         &DATAPACKAGE_DESCRIBE,
         &FINETYPE_VALIDATE,
+        &FRICTIONLESS_VALIDATE,
         &SPLINK,
         &DLT,
         &UMAP_PROJECT,
@@ -292,7 +294,11 @@ pub(crate) fn with_schema(op_name: &str) -> Option<serde_json::Value> {
                     "type": "object",
                     "additionalProperties": { "type": "string" },
                     "description": "Key-value metadata stamped into the Parquet footer. Keys and values are strings, written as UTF-8 bytes; read them back with decode(key)/decode(value) over parquet_kv_metadata(), since Parquet stores them untyped and DuckDB returns BLOB. Entries are emitted in sorted key order. Declaring any metadata changes the file's bytes and so its hash; declaring none leaves the output unchanged."
-                }
+                },
+                "descriptor": { "type": "string", "description": "A Data Package descriptor (datapackage.json) to write into the footer under the key `datapackage.json`, so the file describes itself. The footer copy leaves out the package's `created` and each resource's `bytes` and `hash`, which a file cannot state about itself without changing them, so unchanged input gives the same bytes on every run." },
+                "descriptor_out": { "type": "string", "description": "Where to write the finished descriptor: `descriptor` with the chosen resource's `bytes` and `hash` measured off the written file, and `created` carried over when the file is unchanged. Needs `descriptor`, and must name a different file from it." },
+                "resource": { "type": "string", "description": "The resource `descriptor_out` measures, by name. Needed only when the descriptor declares more than one." },
+                "carry_created_from": { "type": "string", "description": "The finished descriptor of the copy published before, read for its `created`: when its resource's `hash` equals the written file's, the finished descriptor keeps that `created`. It must declare both, as `arc lake descriptor` writes for a lake table; one stripped of them carries nothing. Omitted, the step reads `descriptor_out` as the last run left it. Absent on disk, the descriptor's own `created` stands." }
             }),
             &["input", "dest"],
         ),
@@ -331,7 +337,8 @@ pub(crate) fn with_schema(op_name: &str) -> Option<serde_json::Value> {
                     "description": "Explicit member names to extract (exact match). Supply this or `pattern`."
                 },
                 "pattern": { "type": "string", "description": "Regex tested (unanchored) against each member name; matches are extracted. Supply this or `members`." },
-                "dest": { "type": "string", "description": "Destination directory, relative to the protocol dir." }
+                "dest": { "type": "string", "description": "Destination directory, relative to the protocol dir." },
+                "dates": { "type": "string", "description": "Optional JSON file path, relative to the protocol dir, recording each extracted member's zip-recorded date (local YYYY-MM-DD with no time zone) as `{\"member\", \"date\"}` rows." }
             }),
             &["archive", "dest"],
         ),
@@ -365,6 +372,13 @@ pub(crate) fn with_schema(op_name: &str) -> Option<serde_json::Value> {
                 "extension": { "type": "string", "description": "Optional per-step override for the FineType DuckDB extension path (else FINETYPE_DUCKDB_EXT)." }
             }),
             &["parquet", "schema"],
+        ),
+        "frictionless_validate" => object(
+            json!({
+                "descriptor": { "type": "string", "description": "Data Package descriptor (JSON) to validate, relative to the protocol directory." },
+                "rejections": { "type": "string", "description": "Optional JSON file listing expected Frictionless rejections pinned to `frictionless_version`, relative to the protocol directory." }
+            }),
+            &["descriptor"],
         ),
         "splink" => {
             let mut schema = object(
@@ -789,16 +803,35 @@ const DESCRIBED: &[Described] = &[
     dest: build/brewery_trend.parquet
     order_by: year, state
 "#,
-        reads: &[role(
-            "input",
-            "table",
-            "The table or view in the pipeline's database to export.",
-        )],
-        writes: &[role(
-            "dest",
-            "file",
-            "The Parquet file written, relative to the protocol directory.",
-        )],
+        reads: &[
+            role(
+                "input",
+                "table",
+                "The table or view in the pipeline's database to export.",
+            ),
+            role(
+                "descriptor",
+                "file",
+                "The Data Package descriptor written into the file's footer.",
+            ),
+            role(
+                "carry_created_from",
+                "file",
+                "A descriptor of the copy published before, whose `created` is kept when the file is unchanged.",
+            ),
+        ],
+        writes: &[
+            role(
+                "dest",
+                "file",
+                "The Parquet file written, relative to the protocol directory.",
+            ),
+            role(
+                "descriptor_out",
+                "file",
+                "The finished descriptor, with the file's measured `bytes` and `hash`.",
+            ),
+        ],
     },
     Described {
         name: "http_fetch",
@@ -896,11 +929,18 @@ const DESCRIBED: &[Described] = &[
             "file",
             "The zip archive to extract, relative to the protocol directory.",
         )],
-        writes: &[role(
-            "dest",
-            "directory",
-            "The directory the members are extracted into, recorded as each file under it when `members` names them.",
-        )],
+        writes: &[
+            role(
+                "dest",
+                "directory",
+                "The directory the members are extracted into, recorded as each file under it when `members` names them.",
+            ),
+            role(
+                "dates",
+                "file",
+                "Optional JSON file recording each extracted member's zip-recorded date (local `YYYY-MM-DD`, no time zone) as `{\"member\", \"date\"}` rows for a `sql:` step to read.",
+            ),
+        ],
     },
     Described {
         name: "datapackage_describe",
@@ -975,6 +1015,34 @@ const DESCRIBED: &[Described] = &[
                 "schema",
                 "file",
                 "The JSON Schema contract the file is checked against.",
+            ),
+        ],
+        writes: &[],
+    },
+    Described {
+        name: "frictionless_validate",
+        summary: "Checks a Data Package descriptor with the Frictionless reference implementation, failing the step on any unaccounted refusal or mismatched rejections list.",
+        wraps: &[Wraps {
+            id: "frictionless",
+            name: "Frictionless",
+            url: "https://framework.frictionlessdata.io/",
+            use_: "Loads the descriptor through the Frictionless reference implementation in Python, pinning expected rejections to the installed Frictionless version.",
+        }],
+        example: r#"- name: validate_descriptor
+  op: frictionless_validate@1
+  with:
+    descriptor: datapackage.json
+"#,
+        reads: &[
+            role(
+                "descriptor",
+                "file",
+                "The Data Package descriptor JSON file to validate, relative to the protocol directory.",
+            ),
+            role(
+                "rejections",
+                "file",
+                "Optional JSON file listing expected Frictionless rejections pinned to `frictionless_version`.",
             ),
         ],
         writes: &[],
@@ -1663,6 +1731,7 @@ mod with_schema_tests {
             "archive_extract" => configuration_fields::<ArchiveExtractConfig>(),
             "datapackage_describe" => configuration_fields::<DatapackageDescribeConfig>(),
             "finetype_validate" => configuration_fields::<FinetypeValidateConfig>(),
+            "frictionless_validate" => configuration_fields::<FrictionlessValidateConfig>(),
             "splink" => configuration_fields::<SplinkConfig>(),
             "dlt" => configuration_fields::<DltConfig>(),
             "umap_project" => configuration_fields::<UmapProjectConfig>(),
@@ -2556,7 +2625,13 @@ mod with_schema_tests {
     }
 
     /// The operators that run a frozen Python script.
-    const SCRIPT_OPERATORS: [&str; 4] = ["splink", "dlt", "umap_project", "text_embed"];
+    const SCRIPT_OPERATORS: [&str; 5] = [
+        "frictionless_validate",
+        "splink",
+        "dlt",
+        "umap_project",
+        "text_embed",
+    ];
 
     /// Options a frozen script declares that no `with:` key reaches, each with the
     /// reason arc never passes it. Every run through arc takes the script's default for
@@ -2567,6 +2642,9 @@ mod with_schema_tests {
     /// function `run` calls, without spawning `uv`.
     fn script_invocation(op: &str, with: &Value, dir: &Path) -> Result<Vec<String>> {
         match op {
+            "frictionless_validate" => {
+                frictionless_validate_invocation(&FrictionlessValidateConfig::parse(with)?, dir)
+            }
             "splink" => {
                 let cfg = SplinkConfig::parse(with)?;
                 cfg.validate()?;
@@ -3378,6 +3456,7 @@ ap.add_argument("--nowhere", default=NOWHERE)
             "archive_extract" => read_as::<ArchiveExtractConfig>(with),
             "datapackage_describe" => read_as::<DatapackageDescribeConfig>(with),
             "finetype_validate" => read_as::<FinetypeValidateConfig>(with),
+            "frictionless_validate" => read_as::<FrictionlessValidateConfig>(with),
             "splink" => read_as::<SplinkConfig>(with),
             "dlt" => read_as::<DltConfig>(with),
             "umap_project" => read_as::<UmapProjectConfig>(with),
@@ -3831,7 +3910,30 @@ struct ParquetExportConfig {
     /// the output bytes between runs. See [`parquet_export_sql`].
     #[serde(default)]
     metadata: BTreeMap<String, String>,
+    /// A Data Package descriptor to write into the footer under
+    /// [`DESCRIPTOR_KEY`], in its [`embedded_descriptor`] form, so the file
+    /// describes itself from its own address.
+    #[serde(default)]
+    descriptor: Option<String>,
+    /// Where the finished descriptor goes: `descriptor` with the chosen
+    /// resource's `bytes` and `hash` measured off the written file, and `created`
+    /// carried over when the file is the one published before.
+    #[serde(default)]
+    descriptor_out: Option<String>,
+    /// The resource `descriptor_out` measures, by name; needed only when the
+    /// descriptor declares more than one.
+    #[serde(default)]
+    resource: Option<String>,
+    /// A descriptor of the copy published before, read for its `created`.
+    /// Omitted: `descriptor_out` as the last run left it.
+    #[serde(default)]
+    carry_created_from: Option<String>,
 }
+
+/// The footer key a self-describing Parquet carries its descriptor under: the
+/// filename the Data Package standard gives it, so a reader looking for it
+/// needs nothing else to know.
+const DESCRIPTOR_KEY: &str = "datapackage.json";
 
 fn default_zstd() -> String {
     "zstd".to_string()
@@ -3839,10 +3941,243 @@ fn default_zstd() -> String {
 
 impl ParquetExportConfig {
     fn parse(with: &Value) -> Result<Self> {
-        serde_yaml::from_value(with.clone()).map_err(|e| {
+        let cfg: Self = serde_yaml::from_value(with.clone()).map_err(|e| {
             Error::ManifestValidation(format!("parquet_export: invalid `with:` config: {}", e))
-        })
+        })?;
+        cfg.check_descriptor_keys()?;
+        Ok(cfg)
     }
+
+    /// The descriptor keys hang together: each of the others needs the one it
+    /// serves, no key names a file another key writes, and `metadata` leaves the
+    /// descriptor's footer key to `descriptor`.
+    fn check_descriptor_keys(&self) -> Result<()> {
+        let invalid =
+            |msg: String| Err(Error::ManifestValidation(format!("parquet_export: {msg}")));
+        if self.descriptor.is_none() {
+            for (key, set) in [
+                ("descriptor_out", self.descriptor_out.is_some()),
+                ("resource", self.resource.is_some()),
+                ("carry_created_from", self.carry_created_from.is_some()),
+            ] {
+                if set {
+                    return invalid(format!(
+                        "`{key}` needs `descriptor`, the descriptor it finishes"
+                    ));
+                }
+            }
+        }
+        if self.descriptor_out.is_none() {
+            for (key, set) in [
+                ("resource", self.resource.is_some()),
+                ("carry_created_from", self.carry_created_from.is_some()),
+            ] {
+                if set {
+                    return invalid(format!(
+                        "`{key}` needs `descriptor_out`, the finished descriptor it goes into"
+                    ));
+                }
+            }
+        }
+        if let Some(out) = &self.descriptor_out {
+            if Some(out) == self.descriptor.as_ref() {
+                return invalid(format!(
+                    "`descriptor_out` names `descriptor`'s own file ({out}); a step that \
+                     writes what it reads rewrites its own input, so name another file"
+                ));
+            }
+            if out == &self.dest {
+                return invalid(format!("`descriptor_out` and `dest` both name {out}"));
+            }
+        }
+        if self.descriptor.is_some() && self.metadata.contains_key(DESCRIPTOR_KEY) {
+            return invalid(format!(
+                "`metadata` declares `{DESCRIPTOR_KEY}`, the key `descriptor` writes; \
+                 drop one of them"
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// A JSON value that keeps each object's keys in the order they were read.
+///
+/// arc's `serde_json` sorts object keys, so a descriptor round-tripped through
+/// `serde_json::Value` would come back reordered: `name` and `title` after
+/// `resources`, and the finished descriptor no longer diffing line by line against
+/// the one describe wrote. This keeps the author's order, and so the footer's
+/// bytes, without changing how the rest of arc writes JSON.
+#[derive(Deserialize, serde::Serialize, Clone, Debug, PartialEq)]
+#[serde(untagged)]
+enum OrderedJson {
+    Object(Descriptor),
+    Array(Vec<OrderedJson>),
+    Scalar(serde_json::Value),
+}
+
+/// A descriptor document: a JSON object, its keys in their written order.
+type Descriptor = indexmap::IndexMap<String, OrderedJson>;
+
+impl OrderedJson {
+    fn as_str(&self) -> Option<&str> {
+        match self {
+            OrderedJson::Scalar(value) => value.as_str(),
+            _ => None,
+        }
+    }
+}
+
+/// The objects of a descriptor's `resources` list; empty when it has none.
+fn resources(descriptor: &Descriptor) -> Vec<&Descriptor> {
+    match descriptor.get("resources") {
+        Some(OrderedJson::Array(list)) => list
+            .iter()
+            .filter_map(|r| match r {
+                OrderedJson::Object(o) => Some(o),
+                _ => None,
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn resource_mut(descriptor: &mut Descriptor, index: usize) -> Option<&mut Descriptor> {
+    match descriptor.get_mut("resources") {
+        Some(OrderedJson::Array(list)) => match list.get_mut(index) {
+            Some(OrderedJson::Object(o)) => Some(o),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn resource_name(resource: &Descriptor) -> Option<&str> {
+    resource.get("name").and_then(OrderedJson::as_str)
+}
+
+/// The descriptor as it travels inside the file it describes: the package less
+/// its `created`, and each resource less its `bytes` and `hash`.
+///
+/// A file cannot state its own size or digest, because stating them changes
+/// them, and `created` is the wall-clock time the descriptor was written, which
+/// would make a rerun over unchanged data a different file. All three stay in the
+/// finished descriptor beside the file. The lake's stored descriptor drops the
+/// same three ([`crate::lake::meta`]).
+fn embedded_descriptor(descriptor: &Descriptor) -> Descriptor {
+    let mut copy = descriptor.clone();
+    copy.shift_remove("created");
+    if let Some(OrderedJson::Array(list)) = copy.get_mut("resources") {
+        for resource in list.iter_mut() {
+            if let OrderedJson::Object(o) = resource {
+                o.shift_remove("bytes");
+                o.shift_remove("hash");
+            }
+        }
+    }
+    copy
+}
+
+/// A descriptor as text: two-space indent, non-ASCII written as itself, and a
+/// trailing newline, the layout `datapackage_describe` writes, so a copy read back
+/// out of a footer diffs against the file beside it line by line.
+fn descriptor_text(descriptor: &Descriptor) -> String {
+    let mut text =
+        serde_json::to_string_pretty(descriptor).expect("a JSON value always serialises");
+    text.push('\n');
+    text
+}
+
+/// A descriptor file: a JSON object declaring at least one resource, each an object.
+fn read_descriptor(path: &Path, key: &str) -> Result<Descriptor> {
+    let failed = |msg: String| Error::StepFailed {
+        step: String::new(),
+        code: 1,
+        stderr: format!("parquet_export: `{key}` {}: {msg}", path.display()),
+    };
+    let text = std::fs::read_to_string(path).map_err(|e| failed(e.to_string()))?;
+    let document: OrderedJson =
+        serde_json::from_str(&text).map_err(|e| failed(format!("not JSON: {e}")))?;
+    let OrderedJson::Object(document) = document else {
+        return Err(failed("is not a JSON object".into()));
+    };
+    match document.get("resources") {
+        Some(OrderedJson::Array(list))
+            if !list.is_empty() && list.iter().all(|r| matches!(r, OrderedJson::Object(_))) =>
+        {
+            Ok(document)
+        }
+        _ => Err(failed(
+            "must declare `resources`, a non-empty list of objects".into(),
+        )),
+    }
+}
+
+/// Which resource of `descriptor` is the written file: the one named `name`, or
+/// the only one when no name is given.
+fn chosen_resource(
+    descriptor: &Descriptor,
+    name: Option<&str>,
+) -> std::result::Result<usize, String> {
+    let resources = resources(descriptor);
+    match name {
+        Some(name) => resources
+            .iter()
+            .position(|r| resource_name(r) == Some(name))
+            .ok_or_else(|| format!("declares no resource named `{name}`")),
+        None if resources.len() == 1 => Ok(0),
+        None => {
+            let names: Vec<&str> = resources
+                .iter()
+                .map(|r| resource_name(r).unwrap_or("?"))
+                .collect();
+            Err(format!(
+                "declares {} resources ({}); name the one `dest` is with `resource`",
+                resources.len(),
+                names.join(", ")
+            ))
+        }
+    }
+}
+
+/// The `created` a descriptor of an earlier copy vouches for: its own, when its
+/// resource (by `name`, or its only one) declares `hash`. `None` when it declares
+/// neither, or when the hashes differ, in which case the fresh `created` is the
+/// truthful one.
+fn carried_created(previous: &Descriptor, name: Option<&str>, hash: &str) -> Option<String> {
+    let resources = resources(previous);
+    let resource = match name {
+        Some(name) => *resources.iter().find(|r| resource_name(r) == Some(name))?,
+        None if resources.len() == 1 => resources[0],
+        None => return None,
+    };
+    if resource.get("hash").and_then(OrderedJson::as_str) != Some(hash) {
+        return None;
+    }
+    previous
+        .get("created")
+        .and_then(OrderedJson::as_str)
+        .filter(|created| !created.is_empty())
+        .map(str::to_string)
+}
+
+/// `(size, "sha256:<hex>")` of a whole file, the form a Data Package resource
+/// declares its `bytes` and `hash` in.
+fn measure_file(path: &Path) -> std::io::Result<(u64, String)> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)?;
+    let mut digest = Sha256::new();
+    let mut buffer = vec![0u8; 1 << 20];
+    let mut size = 0u64;
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        digest.update(&buffer[..read]);
+        size += read as u64;
+    }
+    Ok((size, format!("sha256:{:x}", digest.finalize())))
 }
 
 /// A DuckDB single-quoted string literal: wrap in `'` and double any interior `'`.
@@ -3854,7 +4189,9 @@ pub(crate) fn sql_string_literal(s: &str) -> String {
     format!("'{}'", s.replace('\'', "''"))
 }
 
-/// Build the `COPY … TO … (…)` statement a `parquet_export` step executes.
+/// Build the `COPY … TO … (…)` statement a `parquet_export` step executes, with
+/// `metadata` as the footer's key-value map: the step's `metadata`, plus its
+/// descriptor under [`DESCRIPTOR_KEY`] when it embeds one.
 ///
 /// Split out of [`Operator::run`] so the statement — and above all its option list,
 /// which is where the output bytes are decided — is testable without a DuckDB
@@ -3868,7 +4205,11 @@ pub(crate) fn sql_string_literal(s: &str) -> String {
 /// does, because the entries are emitted in sorted key order. An empty map takes the
 /// no-metadata path for the same reason it must: DuckDB rejects `KV_METADATA {}` as a
 /// syntax error.
-fn parquet_export_sql(cfg: &ParquetExportConfig, dest: &Path) -> String {
+fn parquet_export_sql(
+    cfg: &ParquetExportConfig,
+    metadata: &BTreeMap<String, String>,
+    dest: &Path,
+) -> String {
     let order = cfg
         .order_by
         .as_deref()
@@ -3878,9 +4219,8 @@ fn parquet_export_sql(cfg: &ParquetExportConfig, dest: &Path) -> String {
     if let Some(rg) = cfg.row_group_size {
         opts.push_str(&format!(", ROW_GROUP_SIZE {}", rg));
     }
-    if !cfg.metadata.is_empty() {
-        let entries: Vec<String> = cfg
-            .metadata
+    if !metadata.is_empty() {
+        let entries: Vec<String> = metadata
             .iter()
             .map(|(k, v)| format!("{}: {}", sql_string_literal(k), sql_string_literal(v)))
             .collect();
@@ -3901,14 +4241,23 @@ impl Operator for ParquetExport {
     }
 
     fn version(&self) -> semver::Version {
-        semver::Version::new(1, 0, 0)
+        semver::Version::new(1, 1, 0)
     }
 
     fn assets(&self, with: &Value) -> Result<OpAssets> {
         let cfg = ParquetExportConfig::parse(with)?;
         let mut assets = OpAssets::default();
         assets.record_reads(cfg.input.clone(), crate::asset_kind::AssetKind::Table);
+        if let Some(descriptor) = &cfg.descriptor {
+            assets.record_reads(descriptor.clone(), crate::asset_kind::AssetKind::File);
+        }
+        if let Some(previous) = &cfg.carry_created_from {
+            assets.record_reads(previous.clone(), crate::asset_kind::AssetKind::File);
+        }
         assets.record_produces(cfg.dest.clone(), crate::asset_kind::AssetKind::File);
+        if let Some(out) = &cfg.descriptor_out {
+            assets.record_produces(out.clone(), crate::asset_kind::AssetKind::File);
+        }
         Ok(assets)
     }
 
@@ -3918,8 +4267,49 @@ impl Operator for ParquetExport {
         if let Some(parent) = dest.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
+        let failed = |msg: String| Error::StepFailed {
+            step: String::new(),
+            code: 1,
+            stderr: format!("parquet_export: {msg}"),
+        };
 
-        let sql = parquet_export_sql(&cfg, &dest);
+        let descriptor = match &cfg.descriptor {
+            Some(path) => Some(read_descriptor(&ctx.dir.join(path), "descriptor")?),
+            None => None,
+        };
+        let resource = match (&descriptor, &cfg.descriptor_out) {
+            (Some(descriptor), Some(_)) => Some(
+                chosen_resource(descriptor, cfg.resource.as_deref())
+                    .map_err(|e| failed(format!("`descriptor` {e}")))?,
+            ),
+            _ => None,
+        };
+        // Read before the export, since by default it is the finished descriptor
+        // this step is about to replace.
+        let previous = match &cfg.descriptor_out {
+            Some(out) => {
+                let (key, path) = match &cfg.carry_created_from {
+                    Some(from) => ("carry_created_from", from),
+                    None => ("descriptor_out", out),
+                };
+                let path = ctx.dir.join(path);
+                if path.exists() {
+                    Some(read_descriptor(&path, key)?)
+                } else {
+                    None
+                }
+            }
+            None => None,
+        };
+
+        let mut metadata = cfg.metadata.clone();
+        if let Some(descriptor) = &descriptor {
+            metadata.insert(
+                DESCRIPTOR_KEY.to_string(),
+                descriptor_text(&embedded_descriptor(descriptor)),
+            );
+        }
+        let sql = parquet_export_sql(&cfg, &metadata, &dest);
 
         let conn = duckdb::Connection::open(ctx.db_path).map_err(|e| Error::StepFailed {
             step: String::new(),
@@ -3932,8 +4322,37 @@ impl Operator for ParquetExport {
             stderr: format!("parquet_export: {}", e),
         })?;
 
+        let mut said = String::new();
+        if let (Some(mut finished), Some(out), Some(index)) =
+            (descriptor, &cfg.descriptor_out, resource)
+        {
+            let (size, hash) = measure_file(&dest)
+                .map_err(|e| failed(format!("measure {}: {e}", dest.display())))?;
+            let name = resources(&finished)[index]
+                .get("name")
+                .and_then(OrderedJson::as_str)
+                .map(str::to_string);
+            if let Some(created) = previous
+                .as_ref()
+                .and_then(|previous| carried_created(previous, name.as_deref(), &hash))
+            {
+                said = format!("{} is unchanged; {out} keeps created {created}\n", cfg.dest);
+                finished.insert("created".into(), OrderedJson::Scalar(created.into()));
+            }
+            let entry = resource_mut(&mut finished, index)
+                .expect("read_descriptor admits only object resources");
+            entry.insert("bytes".into(), OrderedJson::Scalar(size.into()));
+            entry.insert("hash".into(), OrderedJson::Scalar(hash.into()));
+            let out_path = ctx.dir.join(out);
+            if let Some(parent) = out_path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            crate::edit::write_atomic(&out_path, descriptor_text(&finished).as_bytes())
+                .map_err(|e| failed(format!("write `descriptor_out` {out}: {e}")))?;
+        }
+
         Ok(StepOutput {
-            stderr: String::new(),
+            stderr: said,
             stdout: None,
             report: None,
         })
@@ -6199,6 +6618,10 @@ struct ArchiveExtractConfig {
     /// Destination directory, relative to the manifest dir. Members are written under
     /// it preserving their real-case relative path.
     dest: String,
+    /// Optional JSON file path, relative to the manifest dir, recording each extracted
+    /// member's zip-recorded date as `[{"member": "<name>", "date": "YYYY-MM-DD"}]`.
+    #[serde(default)]
+    dates: Option<String>,
 }
 
 impl ArchiveExtractConfig {
@@ -6209,6 +6632,13 @@ impl ArchiveExtractConfig {
         if cfg.members.is_empty() && cfg.pattern.is_none() {
             return Err(Error::ManifestValidation(
                 "archive_extract: specify at least one of `members` or `pattern`".to_string(),
+            ));
+        }
+        if let Some(dates) = &cfg.dates
+            && (dates.trim().is_empty() || dates.ends_with('/') || dates.ends_with('\\'))
+        {
+            return Err(Error::ManifestValidation(
+                "archive_extract: `dates` must be a non-empty file path".to_string(),
             ));
         }
         Ok(cfg)
@@ -6258,21 +6688,223 @@ fn safe_relative(name: &str) -> Option<PathBuf> {
     Some(rel)
 }
 
+/// One row written into the `dates` JSON file: the zip member's name and the local
+/// date (`YYYY-MM-DD`, no time zone) its central-directory entry records.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+struct ExtractedMemberDate {
+    member: String,
+    date: String,
+}
+
+/// IEEE 802.3 CRC-32, used to verify Info-ZIP Unicode Path (`0x7075`) extra fields
+/// when scanning central directory entries directly.
+fn ieee_crc32(bytes: &[u8]) -> u32 {
+    let mut crc = 0xffff_ffffu32;
+    for &b in bytes {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+/// Decode a CP437 byte sequence (used by zip central directory entries when the UTF-8
+/// flag bit 11 is unset and no Unicode Path extra field applies).
+fn decode_cp437(bytes: &[u8]) -> String {
+    #[rustfmt::skip]
+    const UPPER: [char; 128] = [
+        'Ç', 'ü', 'é', 'â', 'ä', 'à', 'å', 'ç', 'ê', 'ë', 'è', 'ï', 'î', 'ì', 'Ä', 'Å',
+        'É', 'æ', 'Æ', 'ô', 'ö', 'ò', 'û', 'ù', 'ÿ', 'Ö', 'Ü', '¢', '£', '¥', '₧', 'ƒ',
+        'á', 'í', 'ó', 'ú', 'ñ', 'Ñ', 'ª', 'º', '¿', '⌐', '¬', '½', '¼', '¡', '«', '»',
+        '░', '▒', '▓', '│', '┤', '╡', '╢', '╖', '╕', '╣', '║', '╗', '╝', '╜', '╛', '┐',
+        '└', '┴', '┬', '├', '─', '┼', '╞', '╟', '╚', '╔', '╩', '╦', '╠', '═', '╬', '╧',
+        '╨', '╤', '╥', '╙', '╘', '╒', '╓', '╫', '╪', '┘', '┌', '█', '▄', '▌', '▐', '▀',
+        'α', 'ß', 'Γ', 'π', 'Σ', 'σ', 'µ', 'τ', 'Φ', 'Θ', 'Ω', 'δ', '∞', 'φ', 'ε', '∩',
+        '≡', '±', '≥', '≤', '⌠', '⌡', '÷', '≈', '°', '∙', '·', '√', 'ⁿ', '²', '■', '\u{00a0}',
+    ];
+    bytes
+        .iter()
+        .map(|&b| {
+            if b < 0x80 {
+                b as char
+            } else {
+                UPPER[(b - 0x80) as usize]
+            }
+        })
+        .collect()
+}
+
+/// Look up an Info-ZIP Unicode Path extra field (`0x7075`) matching `name_raw`'s CRC-32.
+fn unicode_path_from_extra(extra: &[u8], name_raw: &[u8]) -> Option<String> {
+    let mut pos = 0;
+    while pos + 4 <= extra.len() {
+        let id = u16::from_le_bytes([extra[pos], extra[pos + 1]]);
+        let len = u16::from_le_bytes([extra[pos + 2], extra[pos + 3]]) as usize;
+        pos += 4;
+        if pos + len > extra.len() {
+            break;
+        }
+        let data = &extra[pos..pos + len];
+        pos += len;
+        if id == 0x7075 && data.len() >= 5 && data[0] == 1 {
+            let expected_crc = u32::from_le_bytes([data[1], data[2], data[3], data[4]]);
+            if expected_crc == ieee_crc32(name_raw)
+                && let Ok(s) = std::str::from_utf8(&data[5..])
+            {
+                return Some(s.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Walk the zip's central directory from `cd_start` and return every non-directory
+/// entry's name in archive order, preserving duplicates.
+///
+/// `zip::ZipArchive` indexes entries into a map keyed by name, silently collapsing
+/// duplicate central-directory entries to the last one. Scanning the central directory
+/// records directly lets `archive_extract` detect and refuse a selected member that
+/// appears more than once before extracting or writing anything.
+fn read_central_directory_file_names<R: std::io::Read + std::io::Seek>(
+    reader: &mut R,
+    cd_start: u64,
+) -> Result<Vec<String>> {
+    use std::io::SeekFrom;
+    const CD_MAGIC: [u8; 4] = [0x50, 0x4b, 0x01, 0x02];
+
+    reader
+        .seek(SeekFrom::Start(cd_start))
+        .map_err(|e| fetch_failed(format!("archive_extract: seek central directory: {}", e)))?;
+
+    let mut names = Vec::new();
+    let mut sig = [0u8; 4];
+    loop {
+        if let Err(e) = reader.read_exact(&mut sig) {
+            if e.kind() == std::io::ErrorKind::UnexpectedEof {
+                break;
+            }
+            return Err(fetch_failed(format!(
+                "archive_extract: read central directory: {}",
+                e
+            )));
+        }
+        if sig != CD_MAGIC {
+            break;
+        }
+        let mut rest = [0u8; 42];
+        reader
+            .read_exact(&mut rest)
+            .map_err(|e| fetch_failed(format!("archive_extract: read central header: {}", e)))?;
+        // Offsets relative to the 46-byte header, shifted by 4 bytes for `sig`.
+        let flags = u16::from_le_bytes([rest[4], rest[5]]);
+        let name_len = u16::from_le_bytes([rest[24], rest[25]]) as usize;
+        let extra_len = u16::from_le_bytes([rest[26], rest[27]]) as usize;
+        let comment_len = u16::from_le_bytes([rest[28], rest[29]]) as usize;
+
+        let mut name_raw = vec![0u8; name_len];
+        reader.read_exact(&mut name_raw).map_err(|e| {
+            fetch_failed(format!("archive_extract: read central header name: {}", e))
+        })?;
+        let mut extra_raw = vec![0u8; extra_len];
+        reader.read_exact(&mut extra_raw).map_err(|e| {
+            fetch_failed(format!("archive_extract: read central header extra: {}", e))
+        })?;
+        if comment_len > 0 {
+            reader
+                .seek(SeekFrom::Current(comment_len as i64))
+                .map_err(|e| {
+                    fetch_failed(format!(
+                        "archive_extract: skip central header comment: {}",
+                        e
+                    ))
+                })?;
+        }
+
+        let name = unicode_path_from_extra(&extra_raw, &name_raw).unwrap_or_else(|| {
+            if flags & (1 << 11) != 0 {
+                String::from_utf8_lossy(&name_raw).into_owned()
+            } else {
+                decode_cp437(&name_raw)
+            }
+        });
+        if name.ends_with('/') || name.ends_with('\\') {
+            continue;
+        }
+        names.push(name);
+    }
+    Ok(names)
+}
+
 /// Extract the selected members of a zip `reader` into `dest`: case-preserving on
-/// disk, zip-slip guarded, atomic per-file write. Returns the written paths. Factored
-/// out of `run` so the extraction is unit-testable against an in-memory zip.
+/// disk, zip-slip guarded, atomic per-file write. When `dates_out` is set, also writes
+/// each extracted member's zip-recorded local date (`YYYY-MM-DD`, no time zone) as a
+/// JSON array of `{"member", "date"}` objects sorted by `member`.
+///
+/// Validates all selected members before creating or writing any output: every explicit
+/// entry in `members` must appear in the archive exactly once, no selected member may
+/// appear more than once, and when `dates_out` is set every selected member must carry
+/// a valid date in the archive. Returns the written member paths. Factored out of `run`
+/// so extraction is unit-testable against an in-memory zip.
 fn extract_members<R: std::io::Read + std::io::Seek>(
     reader: R,
     dest: &Path,
     members: &[String],
     pattern: Option<&regex::Regex>,
+    dates_out: Option<&Path>,
 ) -> Result<Vec<PathBuf>> {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    // First validate the zip and read every central-directory file name (preserving
+    // duplicates, which `zip::ZipArchive` collapses into an IndexMap).
+    let archive = zip::ZipArchive::new(reader)
+        .map_err(|e| fetch_failed(format!("archive_extract: open zip: {}", e)))?;
+    let cd_start = archive.central_directory_start();
+    let mut reader = archive.into_inner();
+    let cd_names = read_central_directory_file_names(&mut reader, cd_start)?;
+
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    for name in &cd_names {
+        if member_selected(name, members, pattern) {
+            *counts.entry(name.clone()).or_insert(0) += 1;
+        }
+    }
+    for m in members {
+        let count = counts.get(m).copied().unwrap_or(0);
+        if count != 1 {
+            return Err(fetch_failed(format!(
+                "archive_extract: archive holds {} members named '{}'; expected 1",
+                count, m
+            )));
+        }
+    }
+    for (name, count) in &counts {
+        if *count > 1 {
+            return Err(fetch_failed(format!(
+                "archive_extract: archive holds {} members named '{}'; expected 1",
+                count, name
+            )));
+        }
+    }
+
+    // Re-open the archive (every selected name is now known to be unique) and
+    // pre-validate paths and recorded dates before touching the filesystem.
     let mut archive = zip::ZipArchive::new(reader)
         .map_err(|e| fetch_failed(format!("archive_extract: open zip: {}", e)))?;
-    let mut written = Vec::new();
+
+    struct PlannedMember {
+        index: usize,
+        name: String,
+        rel: PathBuf,
+        date: Option<String>,
+    }
+
+    let mut plan: Vec<PlannedMember> = Vec::new();
+    let mut seen_rel: BTreeSet<PathBuf> = BTreeSet::new();
     for i in 0..archive.len() {
-        let mut entry = archive
-            .by_index(i)
+        let entry = archive
+            .by_index_raw(i)
             .map_err(|e| fetch_failed(format!("archive_extract: read entry {}: {}", i, e)))?;
         if entry.is_dir() {
             continue;
@@ -6287,8 +6919,58 @@ fn extract_members<R: std::io::Read + std::io::Seek>(
                 name
             ))
         })?;
-        let target = dest.join(&rel);
-        if let Some(parent) = target.parent() {
+        if !seen_rel.insert(rel.clone()) {
+            return Err(fetch_failed(format!(
+                "archive_extract: multiple selected members resolve to '{}'",
+                rel.display()
+            )));
+        }
+        if let Some(dp) = dates_out
+            && dest.join(&rel) == dp
+        {
+            return Err(fetch_failed(format!(
+                "archive_extract: dates path '{}' collides with extracted member '{}'",
+                dp.display(),
+                name
+            )));
+        }
+        let date = if dates_out.is_some() {
+            let dt = entry.last_modified().ok_or_else(|| {
+                fetch_failed(format!(
+                    "archive_extract: member '{}' carries no valid date in the archive",
+                    name
+                ))
+            })?;
+            Some(format!(
+                "{:04}-{:02}-{:02}",
+                dt.year(),
+                dt.month(),
+                dt.day()
+            ))
+        } else {
+            None
+        };
+        plan.push(PlannedMember {
+            index: i,
+            name,
+            rel,
+            date,
+        });
+    }
+
+    std::fs::create_dir_all(dest)
+        .map_err(|e| fetch_failed(format!("archive_extract: mkdir {}: {}", dest.display(), e)))?;
+
+    let mut written = Vec::with_capacity(plan.len());
+    let mut recorded_dates = Vec::with_capacity(plan.len());
+    for item in plan {
+        let mut entry = archive.by_index(item.index).map_err(|e| {
+            fetch_failed(format!("archive_extract: read entry {}: {}", item.index, e))
+        })?;
+        let target = dest.join(&item.rel);
+        if let Some(parent) = target.parent()
+            && !parent.as_os_str().is_empty()
+        {
             std::fs::create_dir_all(parent).map_err(|e| {
                 fetch_failed(format!(
                     "archive_extract: mkdir {}: {}",
@@ -6304,8 +6986,9 @@ fn extract_members<R: std::io::Read + std::io::Seek>(
         let mut f = std::fs::File::create(&tmp).map_err(|e| {
             fetch_failed(format!("archive_extract: create {}: {}", tmp.display(), e))
         })?;
-        std::io::copy(&mut entry, &mut f)
-            .map_err(|e| fetch_failed(format!("archive_extract: extract '{}': {}", name, e)))?;
+        std::io::copy(&mut entry, &mut f).map_err(|e| {
+            fetch_failed(format!("archive_extract: extract '{}': {}", item.name, e))
+        })?;
         let _ = f.sync_all();
         drop(f);
         std::fs::rename(&tmp, &target).map_err(|e| {
@@ -6316,7 +6999,50 @@ fn extract_members<R: std::io::Read + std::io::Seek>(
             ))
         })?;
         written.push(target);
+        if let Some(date) = item.date {
+            recorded_dates.push(ExtractedMemberDate {
+                member: item.name,
+                date,
+            });
+        }
     }
+
+    if let Some(dates_path) = dates_out {
+        recorded_dates.sort_by(|a, b| a.member.cmp(&b.member));
+        let mut payload = serde_json::to_string_pretty(&recorded_dates)
+            .map_err(|e| fetch_failed(format!("archive_extract: serialize dates: {}", e)))?;
+        payload.push('\n');
+        if let Some(parent) = dates_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                fetch_failed(format!(
+                    "archive_extract: mkdir {}: {}",
+                    parent.display(),
+                    e
+                ))
+            })?;
+        }
+        let mut tmp_os = dates_path.as_os_str().to_os_string();
+        tmp_os.push(".part");
+        let tmp = PathBuf::from(tmp_os);
+        let mut f = std::fs::File::create(&tmp).map_err(|e| {
+            fetch_failed(format!("archive_extract: create {}: {}", tmp.display(), e))
+        })?;
+        std::io::Write::write_all(&mut f, payload.as_bytes()).map_err(|e| {
+            fetch_failed(format!("archive_extract: write {}: {}", tmp.display(), e))
+        })?;
+        let _ = f.sync_all();
+        drop(f);
+        std::fs::rename(&tmp, dates_path).map_err(|e| {
+            fetch_failed(format!(
+                "archive_extract: rename {}: {}",
+                dates_path.display(),
+                e
+            ))
+        })?;
+    }
+
     Ok(written)
 }
 
@@ -6358,6 +7084,9 @@ impl Operator for ArchiveExtract {
                 );
             }
         }
+        if let Some(dates) = &cfg.dates {
+            assets.record_produces(dates.clone(), crate::asset_kind::AssetKind::File);
+        }
         Ok(assets)
     }
 
@@ -6366,9 +7095,7 @@ impl Operator for ArchiveExtract {
         let pattern = cfg.compiled_pattern()?;
         let archive_path = ctx.dir.join(&cfg.archive);
         let dest = ctx.dir.join(&cfg.dest);
-        std::fs::create_dir_all(&dest).map_err(|e| {
-            fetch_failed(format!("archive_extract: mkdir {}: {}", dest.display(), e))
-        })?;
+        let dates_path = cfg.dates.as_deref().map(|d| ctx.dir.join(d));
         let file = std::fs::File::open(&archive_path).map_err(|e| {
             fetch_failed(format!(
                 "archive_extract: open {}: {}",
@@ -6376,7 +7103,13 @@ impl Operator for ArchiveExtract {
                 e
             ))
         })?;
-        extract_members(file, &dest, &cfg.members, pattern.as_ref())?;
+        extract_members(
+            file,
+            &dest,
+            &cfg.members,
+            pattern.as_ref(),
+            dates_path.as_deref(),
+        )?;
         Ok(StepOutput {
             stderr: String::new(),
             stdout: None,
@@ -6753,6 +7486,122 @@ fn dlt_invocation(cfg: &DltConfig, dir: &Path) -> Result<Vec<String>> {
     if let Some(d) = cfg.page_delay_seconds {
         extra.push("--page-delay-seconds".to_string());
         extra.push(d.to_string());
+    }
+    Ok(uv_run_args(&script.to_string_lossy(), &extra))
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// frictionless_validate (gate) — puts a Data Package descriptor through the
+// Frictionless reference implementation in Python, rather than arc's own
+// reading of it.
+//
+// THE TIER: DuckDB extension first, then Rust, and a managed Python environment
+// (`uv`) only when the tiers above cannot carry the work. Frictionless's
+// reference implementation is a Python library; reimplementing its validation
+// in Rust or DuckDB would validate against arc's reading rather than the
+// standard's own implementation.
+//
+// The script is named `frictionless_validate.py` (never `frictionless.py`,
+// which would shadow `import frictionless` because `uv run --script` puts the
+// script's directory first on `sys.path`). It runs with `OutputMode::Capture`
+// so its refusal notes and version-mismatch errors land in `StepFailed.stderr`
+// on failure and accounted refusals are printed once the step succeeds.
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// The validation script, pinned into the binary. `@1` == these exact bytes.
+const FRICTIONLESS_VALIDATE_PY: &str =
+    include_str!("../operators/frictionless_validate/frictionless_validate.py");
+
+/// The script cache directory `materialize_frozen_script` builds for this
+/// operator. Test-only, for the same reason [`UMAP_PROJECT_CACHE_DIR`] is.
+#[cfg(test)]
+const FRICTIONLESS_VALIDATE_CACHE_DIR: &str = "arcform-op-frictionless_validate-1.0.0";
+
+struct FrictionlessValidate;
+
+#[derive(Deserialize)]
+#[cfg_attr(test, derive(Debug))]
+#[serde(deny_unknown_fields)]
+struct FrictionlessValidateConfig {
+    /// Data Package descriptor JSON file to validate (a `reads` asset).
+    descriptor: String,
+    /// Optional JSON file listing version-pinned expected rejections (a `reads`
+    /// asset when set).
+    #[serde(default)]
+    rejections: Option<String>,
+}
+
+impl FrictionlessValidateConfig {
+    fn parse(with: &Value) -> Result<Self> {
+        let cfg: Self = serde_yaml::from_value(with.clone()).map_err(|e| {
+            Error::ManifestValidation(format!(
+                "frictionless_validate: invalid `with:` config: {}",
+                e
+            ))
+        })?;
+        if cfg.descriptor.trim().is_empty() {
+            return Err(Error::ManifestValidation(
+                "frictionless_validate: `descriptor` must be a non-empty path".to_string(),
+            ));
+        }
+        if let Some(rejections) = &cfg.rejections
+            && rejections.trim().is_empty()
+        {
+            return Err(Error::ManifestValidation(
+                "frictionless_validate: `rejections` must be a non-empty path when set".to_string(),
+            ));
+        }
+        Ok(cfg)
+    }
+}
+
+impl Operator for FrictionlessValidate {
+    fn name(&self) -> &'static str {
+        "frictionless_validate"
+    }
+
+    fn version(&self) -> semver::Version {
+        semver::Version::new(1, 0, 0)
+    }
+
+    fn assets(&self, with: &Value) -> Result<OpAssets> {
+        let cfg = FrictionlessValidateConfig::parse(with)?;
+        let mut assets = OpAssets::default();
+        assets.record_reads(cfg.descriptor.clone(), crate::asset_kind::AssetKind::File);
+        if let Some(rejections) = &cfg.rejections {
+            assets.record_reads(rejections.clone(), crate::asset_kind::AssetKind::File);
+        }
+        Ok(assets)
+    }
+
+    fn run(&self, with: &Value, ctx: &OpContext) -> Result<StepOutput> {
+        let cfg = FrictionlessValidateConfig::parse(with)?;
+        let args = frictionless_validate_invocation(&cfg, ctx.dir)?;
+        run_process(
+            "uv",
+            &args,
+            ctx,
+            OutputMode::Capture,
+            "frictionless_validate",
+        )
+    }
+}
+
+/// The full argv `run` hands `uv`: materialise the frozen script and pass
+/// `--descriptor` plus `--rejections` when configured.
+fn frictionless_validate_invocation(
+    cfg: &FrictionlessValidateConfig,
+    dir: &Path,
+) -> Result<Vec<String>> {
+    let script =
+        materialize_frozen_script("frictionless_validate", "1.0.0", FRICTIONLESS_VALIDATE_PY)?;
+    let mut extra = vec![
+        "--descriptor".to_string(),
+        dir.join(&cfg.descriptor).display().to_string(),
+    ];
+    if let Some(rejections) = &cfg.rejections {
+        extra.push("--rejections".to_string());
+        extra.push(dir.join(rejections).display().to_string());
     }
     Ok(uv_run_args(&script.to_string_lossy(), &extra))
 }
@@ -8365,7 +9214,7 @@ mod tests {
             "input: t\ndest: o.parquet\ncompression: zstd\nrow_group_size: 122880\norder_by: id",
         );
         assert_eq!(
-            parquet_export_sql(&absent, Path::new("/tmp/o.parquet")),
+            parquet_export_sql(&absent, &absent.metadata, Path::new("/tmp/o.parquet")),
             UNSTAMPED,
             "an export with no `metadata:` must emit the pre-change statement"
         );
@@ -8376,7 +9225,7 @@ mod tests {
             "input: t\ndest: o.parquet\ncompression: zstd\nrow_group_size: 122880\norder_by: id\nmetadata: {}",
         );
         assert_eq!(
-            parquet_export_sql(&empty, Path::new("/tmp/o.parquet")),
+            parquet_export_sql(&empty, &empty.metadata, Path::new("/tmp/o.parquet")),
             UNSTAMPED,
             "an empty `metadata:` map must not emit a KV_METADATA option"
         );
@@ -8387,7 +9236,7 @@ mod tests {
     #[test]
     fn parquet_export_sql_stamps_declared_metadata() {
         let cfg = pq_cfg("input: t\ndest: o.parquet\nmetadata:\n  descriptor: '{\"name\":\"x\"}'");
-        let sql = parquet_export_sql(&cfg, Path::new("/tmp/o.parquet"));
+        let sql = parquet_export_sql(&cfg, &cfg.metadata, Path::new("/tmp/o.parquet"));
         assert_eq!(
             sql,
             "COPY (SELECT * FROM t) TO '/tmp/o.parquet' \
@@ -8406,7 +9255,7 @@ mod tests {
         assert_eq!(sql_string_literal(r#"{"a":"b\c"}"#), r#"'{"a":"b\c"}'"#);
 
         let cfg = pq_cfg("input: t\ndest: o.parquet\nmetadata:\n  \"it's\": \"o'clock\"");
-        let sql = parquet_export_sql(&cfg, Path::new("/tmp/o.parquet"));
+        let sql = parquet_export_sql(&cfg, &cfg.metadata, Path::new("/tmp/o.parquet"));
         assert!(
             sql.contains("KV_METADATA {'it''s': 'o''clock'}"),
             "quotes must be doubled in both key and value; got: {sql}"
@@ -8423,8 +9272,16 @@ mod tests {
             pq_cfg("input: t\ndest: o.parquet\nmetadata:\n  aaa: '1'\n  zzz: '2'");
         let declared_backwards =
             pq_cfg("input: t\ndest: o.parquet\nmetadata:\n  zzz: '2'\n  aaa: '1'");
-        let forwards = parquet_export_sql(&declared_forwards, Path::new("/tmp/o.parquet"));
-        let backwards = parquet_export_sql(&declared_backwards, Path::new("/tmp/o.parquet"));
+        let forwards = parquet_export_sql(
+            &declared_forwards,
+            &declared_forwards.metadata,
+            Path::new("/tmp/o.parquet"),
+        );
+        let backwards = parquet_export_sql(
+            &declared_backwards,
+            &declared_backwards.metadata,
+            Path::new("/tmp/o.parquet"),
+        );
         assert_eq!(
             forwards, backwards,
             "declaration order must not reach the statement"
@@ -8629,6 +9486,336 @@ mod tests {
             "the stamped file must be the larger one: {} vs {}",
             s.len(),
             u.len()
+        );
+    }
+
+    // ── parquet_export descriptor ────────────────────────────────────────────
+
+    /// A one-resource descriptor as `datapackage_describe` leaves it: `created`
+    /// from the wall clock, and `bytes`/`hash` measured off the staged export.
+    fn pq_descriptor(created: &str) -> String {
+        // Literal text rather than `json!`, which would sort the keys: the order
+        // here is the one the step must keep.
+        format!(
+            r#"{{
+  "name": "t",
+  "title": "Café codes",
+  "created": "{created}",
+  "resources": [
+    {{
+      "name": "t",
+      "path": "t.parquet",
+      "bytes": 1,
+      "hash": "sha256:stale",
+      "schema": {{
+        "fields": [
+          {{
+            "name": "id"
+          }},
+          {{
+            "name": "name"
+          }}
+        ]
+      }}
+    }}
+  ]
+}}
+"#
+        )
+    }
+
+    fn pq_run_output(dir: &Path, db: &Path, with_yaml: &str) -> Result<StepOutput> {
+        let with: Value = serde_yaml::from_str(with_yaml).unwrap();
+        let env = HashMap::new();
+        let ctx = OpContext {
+            dir,
+            db_path: db,
+            env: &env,
+            dotenv: no_dotenv(),
+            timeout: None,
+            cache: None,
+        };
+        ParquetExport.run(&with, &ctx)
+    }
+
+    fn footer_descriptor(path: &Path) -> Option<String> {
+        let conn = duckdb::Connection::open_in_memory().unwrap();
+        conn.query_row(
+            &format!(
+                "SELECT decode(value) FROM parquet_kv_metadata('{}') WHERE decode(key) = 'datapackage.json'",
+                path.display()
+            ),
+            [],
+            |r| r.get::<_, String>(0),
+        )
+        .ok()
+    }
+
+    fn read_json(path: &Path) -> serde_json::Value {
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+    }
+
+    const PQ_DESCRIBED: &str = "input: t\ndest: build/t.parquet\norder_by: id\n\
+        descriptor: stage/described.json\ndescriptor_out: build/datapackage.json";
+
+    #[test]
+    fn parquet_export_descriptor_keys_must_hang_together() {
+        let refused = |yaml: &str, needle: &str| {
+            let with: Value = serde_yaml::from_str(yaml).unwrap();
+            let err = assets_for("parquet_export", Some(&with))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains(needle),
+                "{yaml}: expected `{needle}` in: {err}"
+            );
+        };
+        refused(
+            "input: t\ndest: o.parquet\ndescriptor_out: d.json",
+            "needs `descriptor`",
+        );
+        refused(
+            "input: t\ndest: o.parquet\nresource: t",
+            "needs `descriptor`",
+        );
+        refused(
+            "input: t\ndest: o.parquet\ndescriptor: d.json\ncarry_created_from: p.json",
+            "needs `descriptor_out`",
+        );
+        refused(
+            "input: t\ndest: o.parquet\ndescriptor: d.json\ndescriptor_out: d.json",
+            "rewrites its own input",
+        );
+        refused(
+            "input: t\ndest: o.parquet\ndescriptor: d.json\ndescriptor_out: o.parquet",
+            "both name",
+        );
+        refused(
+            "input: t\ndest: o.parquet\ndescriptor: d.json\nmetadata:\n  datapackage.json: x",
+            "drop one of them",
+        );
+    }
+
+    #[test]
+    fn parquet_export_descriptor_declares_its_files() {
+        let with: Value = serde_yaml::from_str(&format!(
+            "{PQ_DESCRIBED}\ncarry_created_from: build/lake.json"
+        ))
+        .unwrap();
+        let assets = assets_for("parquet_export", Some(&with)).unwrap();
+        assert_eq!(
+            assets.reads,
+            vec!["t", "stage/described.json", "build/lake.json"]
+        );
+        assert_eq!(
+            assets.produces,
+            vec!["build/t.parquet", "build/datapackage.json"]
+        );
+    }
+
+    /// The footer carries the descriptor less `created`, `bytes` and `hash`, and
+    /// the finished descriptor beside the file declares the file's own size and
+    /// digest.
+    #[test]
+    fn parquet_export_writes_the_descriptor_into_the_footer_and_measures_the_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let db = pq_fixture(dir);
+        std::fs::create_dir_all(dir.join("stage")).unwrap();
+        std::fs::write(
+            dir.join("stage/described.json"),
+            pq_descriptor("2026-01-01T00:00:00Z"),
+        )
+        .unwrap();
+
+        pq_run_output(dir, &db, PQ_DESCRIBED).unwrap();
+
+        let parquet = dir.join("build/t.parquet");
+        let embedded = footer_descriptor(&parquet).expect("the footer carries datapackage.json");
+        // The described text less three lines, in its own layout and key order.
+        let expected: String = pq_descriptor("2026-01-01T00:00:00Z")
+            .lines()
+            .filter(|l| {
+                !l.contains("\"created\"") && !l.contains("\"bytes\"") && !l.contains("\"hash\"")
+            })
+            .map(|l| format!("{l}\n"))
+            .collect();
+        assert_eq!(
+            embedded, expected,
+            "the footer copy keeps the descriptor's layout and key order"
+        );
+        let embedded: serde_json::Value = serde_json::from_str(&embedded).unwrap();
+        assert!(embedded.get("created").is_none(), "{embedded}");
+        assert!(embedded["resources"][0].get("bytes").is_none());
+        assert!(embedded["resources"][0].get("hash").is_none());
+        assert_eq!(
+            embedded["resources"][0]["schema"]["fields"][1]["name"],
+            "name"
+        );
+
+        let finished = read_json(&dir.join("build/datapackage.json"));
+        let bytes = std::fs::read(&parquet).unwrap();
+        let (size, hash) = measure_file(&parquet).unwrap();
+        assert_eq!(finished["resources"][0]["bytes"], bytes.len() as u64);
+        assert_eq!(size, bytes.len() as u64);
+        assert_eq!(finished["resources"][0]["hash"], hash.as_str());
+        assert_eq!(
+            hash,
+            format!("sha256:{}", crate::state::content_hash(&bytes)),
+            "the declared hash is the whole file's sha256"
+        );
+        assert_eq!(finished["created"], "2026-01-01T00:00:00Z");
+        // Keys keep their place: `bytes` and `hash` are rewritten where they stood.
+        let text = std::fs::read_to_string(dir.join("build/datapackage.json")).unwrap();
+        let expected = pq_descriptor("2026-01-01T00:00:00Z")
+            .replace("\"bytes\": 1,", &format!("\"bytes\": {size},"))
+            .replace("sha256:stale", &hash);
+        assert_eq!(
+            text, expected,
+            "the finished descriptor keeps the described layout"
+        );
+    }
+
+    /// Two runs over unchanged input write the same bytes, though describe gave
+    /// each a different `created`, and the second keeps the first's `created`.
+    #[test]
+    fn parquet_export_rerun_is_byte_identical_and_keeps_created() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let db = pq_fixture(dir);
+        std::fs::create_dir_all(dir.join("stage")).unwrap();
+        let described = dir.join("stage/described.json");
+
+        std::fs::write(&described, pq_descriptor("2026-01-01T00:00:00Z")).unwrap();
+        pq_run_output(dir, &db, PQ_DESCRIBED).unwrap();
+        let first = std::fs::read(dir.join("build/t.parquet")).unwrap();
+
+        std::fs::write(&described, pq_descriptor("2026-02-02T00:00:00Z")).unwrap();
+        let output = pq_run_output(dir, &db, PQ_DESCRIBED).unwrap();
+        let second = std::fs::read(dir.join("build/t.parquet")).unwrap();
+
+        assert_eq!(first, second, "unchanged input must give the same bytes");
+        let finished = read_json(&dir.join("build/datapackage.json"));
+        assert_eq!(
+            finished["created"], "2026-01-01T00:00:00Z",
+            "an unchanged file keeps the created it was first published with"
+        );
+        assert!(
+            output.stderr.contains("keeps created 2026-01-01T00:00:00Z"),
+            "{}",
+            output.stderr
+        );
+    }
+
+    /// Changed rows make a different file, which takes describe's fresh `created`.
+    #[test]
+    fn parquet_export_changed_data_takes_the_fresh_created() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let db = pq_fixture(dir);
+        std::fs::create_dir_all(dir.join("stage")).unwrap();
+        let described = dir.join("stage/described.json");
+
+        std::fs::write(&described, pq_descriptor("2026-01-01T00:00:00Z")).unwrap();
+        pq_run_output(dir, &db, PQ_DESCRIBED).unwrap();
+
+        duckdb::Connection::open(&db)
+            .unwrap()
+            .execute_batch("INSERT INTO t VALUES (1000, 'name1000');")
+            .unwrap();
+        std::fs::write(&described, pq_descriptor("2026-02-02T00:00:00Z")).unwrap();
+        let output = pq_run_output(dir, &db, PQ_DESCRIBED).unwrap();
+
+        let finished = read_json(&dir.join("build/datapackage.json"));
+        assert_eq!(finished["created"], "2026-02-02T00:00:00Z");
+        assert!(output.stderr.is_empty(), "{}", output.stderr);
+    }
+
+    /// `carry_created_from` names the published copy's descriptor: its `created`
+    /// is kept when its hash is the written file's, and absent it is no error.
+    #[test]
+    fn parquet_export_carries_created_from_a_named_descriptor() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let db = pq_fixture(dir);
+        std::fs::create_dir_all(dir.join("stage")).unwrap();
+        std::fs::write(
+            dir.join("stage/described.json"),
+            pq_descriptor("2026-03-03T00:00:00Z"),
+        )
+        .unwrap();
+        let with = format!("{PQ_DESCRIBED}\ncarry_created_from: lake/t.json");
+
+        // A first publish: nothing to carry from.
+        pq_run_output(dir, &db, &with).unwrap();
+        let finished = read_json(&dir.join("build/datapackage.json"));
+        assert_eq!(finished["created"], "2026-03-03T00:00:00Z");
+
+        // The lake holds this very file, published earlier.
+        let mut lake = finished.clone();
+        lake["created"] = "2025-12-25T00:00:00Z".into();
+        std::fs::create_dir_all(dir.join("lake")).unwrap();
+        std::fs::write(dir.join("lake/t.json"), lake.to_string()).unwrap();
+        pq_run_output(dir, &db, &with).unwrap();
+        assert_eq!(
+            read_json(&dir.join("build/datapackage.json"))["created"],
+            "2025-12-25T00:00:00Z"
+        );
+
+        // A lake copy with another hash vouches for nothing.
+        lake["resources"][0]["hash"] = "sha256:other".into();
+        std::fs::write(dir.join("lake/t.json"), lake.to_string()).unwrap();
+        pq_run_output(dir, &db, &with).unwrap();
+        assert_eq!(
+            read_json(&dir.join("build/datapackage.json"))["created"],
+            "2026-03-03T00:00:00Z"
+        );
+    }
+
+    /// A descriptor of several resources must say which one `dest` is.
+    #[test]
+    fn parquet_export_descriptor_with_several_resources_needs_resource() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let db = pq_fixture(dir);
+        std::fs::create_dir_all(dir.join("stage")).unwrap();
+        let mut two: serde_json::Value =
+            serde_json::from_str(&pq_descriptor("2026-01-01T00:00:00Z")).unwrap();
+        let mut other = two["resources"][0].clone();
+        other["name"] = "u".into();
+        two["resources"].as_array_mut().unwrap().push(other);
+        std::fs::write(dir.join("stage/described.json"), two.to_string()).unwrap();
+
+        let err = pq_run_output(dir, &db, PQ_DESCRIBED)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("2 resources (t, u)"), "{err}");
+
+        pq_run_output(dir, &db, &format!("{PQ_DESCRIBED}\nresource: u")).unwrap();
+        let finished = read_json(&dir.join("build/datapackage.json"));
+        assert!(finished["resources"][0]["hash"] == "sha256:stale");
+        assert!(
+            finished["resources"][1]["hash"]
+                .as_str()
+                .unwrap()
+                .starts_with("sha256:")
+        );
+        assert_ne!(finished["resources"][1]["hash"], "sha256:stale");
+    }
+
+    /// Without `descriptor_out` the step only embeds; the descriptor is unchanged.
+    #[test]
+    fn parquet_export_descriptor_alone_only_embeds() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let db = pq_fixture(dir);
+        let described = pq_descriptor("2026-01-01T00:00:00Z");
+        std::fs::write(dir.join("d.json"), &described).unwrap();
+        pq_run_output(dir, &db, "input: t\ndest: o.parquet\ndescriptor: d.json").unwrap();
+        assert!(footer_descriptor(&dir.join("o.parquet")).is_some());
+        assert_eq!(
+            std::fs::read_to_string(dir.join("d.json")).unwrap(),
+            described
         );
     }
 
@@ -8993,6 +10180,131 @@ out: build/records.jsonl
         assert_eq!(script.file_name().unwrap(), "rest_fetch.py");
         assert_eq!(std::fs::read_to_string(script).unwrap(), DLT_PY);
         assert!(!script.with_file_name("dlt.py").exists());
+    }
+
+    // ── frictionless_validate ────────────────────────────────────────────────
+
+    fn frictionless_validate_refusal(yaml: &str) -> String {
+        let with: Value = serde_yaml::from_str(yaml).unwrap();
+        let at_load = match assets_for("frictionless_validate@1", Some(&with)) {
+            Err(Error::ManifestValidation(m)) => m,
+            other => panic!("manifest load must refuse {yaml}: {other:?}"),
+        };
+        assert!(at_load.starts_with("frictionless_validate: "), "{at_load}");
+        let dir = tempfile::tempdir().unwrap();
+        let env = HashMap::new();
+        let ctx = test_ctx(dir.path(), &env);
+        match FrictionlessValidate.run(&with, &ctx) {
+            Err(Error::ManifestValidation(m)) => assert_eq!(m, at_load),
+            other => panic!("run must refuse {yaml} before spawning uv: {other:?}"),
+        }
+        at_load
+    }
+
+    #[test]
+    fn frictionless_validate_is_in_catalog_and_versioned() {
+        let op = resolve("frictionless_validate@1").unwrap();
+        assert_eq!(op.name(), "frictionless_validate");
+        assert_eq!(op.version(), semver::Version::new(1, 0, 0));
+        assert!(!op.ingress());
+        assert!(!op.publishes());
+        assert!(!op.always_runs());
+        assert!(resolve("frictionless_validate").is_ok());
+        assert!(resolve("frictionless_validate@^1.0").is_ok());
+        assert!(resolve("frictionless_validate@2").is_err());
+    }
+
+    #[test]
+    fn frictionless_validate_declares_reads_and_no_produces() {
+        let minimal: Value = serde_yaml::from_str("descriptor: build/datapackage.json").unwrap();
+        let a = assets_for("frictionless_validate@1", Some(&minimal)).unwrap();
+        assert_eq!(a.reads, vec!["build/datapackage.json".to_string()]);
+        assert_eq!(
+            a.kinds["build/datapackage.json"],
+            crate::asset_kind::AssetKind::File
+        );
+        assert!(a.produces.is_empty());
+
+        let with_rej: Value = serde_yaml::from_str(
+            "descriptor: build/datapackage.json\nrejections: frictionless-rejections.json",
+        )
+        .unwrap();
+        let a = assets_for("frictionless_validate@1", Some(&with_rej)).unwrap();
+        assert_eq!(
+            a.reads,
+            vec![
+                "build/datapackage.json".to_string(),
+                "frictionless-rejections.json".to_string(),
+            ]
+        );
+        assert_eq!(
+            a.kinds["frictionless-rejections.json"],
+            crate::asset_kind::AssetKind::File
+        );
+        assert!(a.produces.is_empty());
+    }
+
+    #[test]
+    fn frictionless_validate_refuses_bad_config() {
+        frictionless_validate_refusal("{}");
+        frictionless_validate_refusal("descriptor: datapackage.json\nextra: 1");
+        let empty_desc = frictionless_validate_refusal("descriptor: '   '");
+        assert!(empty_desc.contains("`descriptor`"), "{empty_desc}");
+        let empty_rej =
+            frictionless_validate_refusal("descriptor: datapackage.json\nrejections: '   '");
+        assert!(empty_rej.contains("`rejections`"), "{empty_rej}");
+    }
+
+    #[test]
+    fn frictionless_validate_invocation_passes_descriptor_and_optional_rejections() {
+        let dir = tempfile::tempdir().unwrap();
+        let minimal = FrictionlessValidateConfig::parse(
+            &serde_yaml::from_str("descriptor: build/datapackage.json").unwrap(),
+        )
+        .unwrap();
+        let argv = frictionless_validate_invocation(&minimal, dir.path()).unwrap();
+        assert_eq!(&argv[0..2], ["run", "--script"]);
+        let script = Path::new(&argv[2]);
+        assert_eq!(script.file_name().unwrap(), "frictionless_validate.py");
+        assert_eq!(
+            std::fs::read_to_string(script).unwrap(),
+            FRICTIONLESS_VALIDATE_PY
+        );
+        assert!(!script.with_file_name("frictionless.py").exists());
+        assert_eq!(
+            &argv[3..],
+            [
+                "--descriptor",
+                &dir.path()
+                    .join("build/datapackage.json")
+                    .display()
+                    .to_string(),
+            ]
+        );
+
+        let with_rej = FrictionlessValidateConfig::parse(
+            &serde_yaml::from_str(
+                "descriptor: build/datapackage.json\nrejections: ../../datasets/frictionless-rejections.json",
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let argv = frictionless_validate_invocation(&with_rej, dir.path()).unwrap();
+        assert_eq!(
+            &argv[3..],
+            [
+                "--descriptor",
+                &dir.path()
+                    .join("build/datapackage.json")
+                    .display()
+                    .to_string(),
+                "--rejections",
+                &dir.path()
+                    .join("../../datasets/frictionless-rejections.json")
+                    .display()
+                    .to_string(),
+            ]
+        );
     }
 
     // ── umap_project ─────────────────────────────────────────────────────────
@@ -9780,6 +11092,15 @@ out: build/records.jsonl
                         DLT_CACHE_DIR,
                     )
                 }
+                "frictionless_validate" => {
+                    let with: Value = serde_yaml::from_str("descriptor: datapackage.json").unwrap();
+                    (
+                        FrictionlessValidate
+                            .run(&with, &ctx)
+                            .expect_err("a script cache that cannot be written must stop the step"),
+                        FRICTIONLESS_VALIDATE_CACHE_DIR,
+                    )
+                }
                 other => panic!("no operator called `{other}` to drive"),
             };
             let msg = err.to_string();
@@ -9808,6 +11129,11 @@ out: build/records.jsonl
             ("text_embed", TEXT_EMBED_CACHE_DIR, "text_embed.py"),
             ("splink", SPLINK_CACHE_DIR, "splink.py"),
             ("dlt", DLT_CACHE_DIR, DLT_SCRIPT_FILE),
+            (
+                "frictionless_validate",
+                FRICTIONLESS_VALIDATE_CACHE_DIR,
+                "frictionless_validate.py",
+            ),
         ] {
             let block_the_directory = tempfile::tempdir().unwrap();
             std::fs::write(block_the_directory.path().join(cache_dir), b"in the way").unwrap();
@@ -11127,6 +12453,13 @@ out: build/records.jsonl
         // invalid `pattern` regex
         let bad: Value = serde_yaml::from_str("archive: a.zip\npattern: '('\ndest: out").unwrap();
         assert!(assets_for("archive_extract", Some(&bad)).is_err());
+        // blank or directory-shaped `dates` path
+        let bad: Value =
+            serde_yaml::from_str("archive: a.zip\nmembers: [x]\ndest: out\ndates: ''").unwrap();
+        assert!(assets_for("archive_extract", Some(&bad)).is_err());
+        let bad: Value =
+            serde_yaml::from_str("archive: a.zip\nmembers: [x]\ndest: out\ndates: build/").unwrap();
+        assert!(assets_for("archive_extract", Some(&bad)).is_err());
     }
 
     #[test]
@@ -11181,8 +12514,14 @@ out: build/records.jsonl
             "REGISTRANT.tsv".to_string(),
             "FUND_REPORTED_INFO.tsv".to_string(),
         ];
-        let written =
-            extract_members(std::io::Cursor::new(&zip_bytes), dir.path(), &members, None).unwrap();
+        let written = extract_members(
+            std::io::Cursor::new(&zip_bytes),
+            dir.path(),
+            &members,
+            None,
+            None,
+        )
+        .unwrap();
         assert_eq!(written.len(), 2);
 
         // Real (upper) case preserved on disk; content round-trips through DEFLATE.
@@ -11210,8 +12549,14 @@ out: build/records.jsonl
             zip::CompressionMethod::Deflated,
         );
         let re = regex::Regex::new(r"\.tsv$").unwrap();
-        let written =
-            extract_members(std::io::Cursor::new(&zip_bytes), dir.path(), &[], Some(&re)).unwrap();
+        let written = extract_members(
+            std::io::Cursor::new(&zip_bytes),
+            dir.path(),
+            &[],
+            Some(&re),
+            None,
+        )
+        .unwrap();
         assert_eq!(written.len(), 2);
         assert!(dir.path().join("REGISTRANT.tsv").exists());
         assert!(!dir.path().join("readme.txt").exists());
@@ -11223,7 +12568,13 @@ out: build/records.jsonl
         // A hostile member named `../evil.txt`.
         let zip_bytes = build_zip(&[("../evil.txt", b"pwned")], zip::CompressionMethod::Stored);
         let re = regex::Regex::new("evil").unwrap();
-        let res = extract_members(std::io::Cursor::new(&zip_bytes), dir.path(), &[], Some(&re));
+        let res = extract_members(
+            std::io::Cursor::new(&zip_bytes),
+            dir.path(),
+            &[],
+            Some(&re),
+            None,
+        );
         // Invariant: whether the writer stored `../evil.txt` verbatim (→ guard rejects,
         // `Err`) or normalised it (→ lands safely inside `dest`), nothing is ever
         // written to the traversal target outside `dest`.
@@ -11233,6 +12584,397 @@ out: build/records.jsonl
             "zip-slip must never write outside dest (res_ok={})",
             res.is_ok()
         );
+    }
+
+    type DosStamp = (u16, u8, u8, u8, u8, u8);
+
+    struct DatedZipEntry<'a> {
+        name: &'a str,
+        bytes: &'a [u8],
+        dos_time: DosStamp,
+        utc_mtime: Option<u32>,
+    }
+
+    /// Build an in-memory zip whose entries carry explicit MS-DOS dates and optional
+    /// extended-timestamp (`0x5455`) UTC mtimes.
+    fn build_dated_zip(entries: &[DatedZipEntry<'_>]) -> Vec<u8> {
+        use std::io::{Cursor, Write};
+        let mut buf = Vec::new();
+        {
+            let mut zw = zip::ZipWriter::new(Cursor::new(&mut buf));
+            for entry in entries {
+                let (y, m, d, hh, mm, ss) = entry.dos_time;
+                let dt = zip::DateTime::from_date_and_time(y, m, d, hh, mm, ss).unwrap();
+                let mut opts = zip::write::FullFileOptions::default()
+                    .compression_method(zip::CompressionMethod::Deflated)
+                    .last_modified_time(dt);
+                if let Some(utc) = entry.utc_mtime {
+                    let mut payload = [0u8; 5];
+                    payload[0] = 1; // flags: modification time present
+                    payload[1..5].copy_from_slice(&utc.to_le_bytes());
+                    opts.add_extra_data(0x5455, payload, false).unwrap();
+                }
+                zw.start_file(entry.name, opts).unwrap();
+                zw.write_all(entry.bytes).unwrap();
+            }
+            zw.finish().unwrap();
+        }
+        buf
+    }
+
+    /// Build a valid zip containing duplicate central-directory entries with the same
+    /// name by writing distinct placeholder names of equal byte length and rewriting
+    /// them to `duplicate_name` (CRC-32 covers file content only, not the filename).
+    fn build_duplicate_member_zip(
+        duplicate_name: &str,
+        first: (&[u8], DosStamp),
+        second: (&[u8], DosStamp),
+        extra: &[DatedZipEntry<'_>],
+    ) -> Vec<u8> {
+        let mut alt = duplicate_name.as_bytes().to_vec();
+        alt[0] = if alt[0] == b'X' { b'Y' } else { b'X' };
+        let alt_name = String::from_utf8(alt).unwrap();
+
+        let mut entries = vec![
+            DatedZipEntry {
+                name: duplicate_name,
+                bytes: first.0,
+                dos_time: first.1,
+                utc_mtime: None,
+            },
+            DatedZipEntry {
+                name: alt_name.as_str(),
+                bytes: second.0,
+                dos_time: second.1,
+                utc_mtime: None,
+            },
+        ];
+        for e in extra {
+            entries.push(DatedZipEntry {
+                name: e.name,
+                bytes: e.bytes,
+                dos_time: e.dos_time,
+                utc_mtime: e.utc_mtime,
+            });
+        }
+        let mut bytes = build_dated_zip(&entries);
+        let needle = alt_name.as_bytes();
+        let replacement = duplicate_name.as_bytes();
+        let mut hits = 0;
+        for i in 0..=bytes.len().saturating_sub(needle.len()) {
+            if &bytes[i..i + needle.len()] == needle {
+                bytes[i..i + needle.len()].copy_from_slice(replacement);
+                hits += 1;
+            }
+        }
+        assert!(
+            hits >= 2,
+            "expected local + central header hits, got {hits}"
+        );
+        bytes
+    }
+
+    #[test]
+    fn archive_extract_declares_dates_as_produced_file() {
+        let with_members: Value = serde_yaml::from_str(
+            "archive: build/sbsdf.zip\nmembers: [econcord.txt]\ndest: build/sbsdf\ndates: build/sbsdf_dates.json",
+        )
+        .unwrap();
+        let a = assets_for("archive_extract", Some(&with_members)).unwrap();
+        assert_eq!(a.reads, vec!["build/sbsdf.zip".to_string()]);
+        assert_eq!(
+            a.produces,
+            vec![
+                "build/sbsdf/econcord.txt".to_string(),
+                "build/sbsdf_dates.json".to_string(),
+            ]
+        );
+        assert_eq!(
+            a.kinds.get("build/sbsdf_dates.json"),
+            Some(&crate::asset_kind::AssetKind::File)
+        );
+
+        let with_pattern: Value = serde_yaml::from_str(
+            "archive: build/sbsdf.zip\npattern: '\\.txt$'\ndest: build/sbsdf\ndates: build/sbsdf_dates.json",
+        )
+        .unwrap();
+        let a = assets_for("archive_extract", Some(&with_pattern)).unwrap();
+        assert_eq!(
+            a.produces,
+            vec![
+                "build/sbsdf".to_string(),
+                "build/sbsdf_dates.json".to_string(),
+            ]
+        );
+        assert_eq!(
+            a.kinds.get("build/sbsdf"),
+            Some(&crate::asset_kind::AssetKind::Directory)
+        );
+        assert_eq!(
+            a.kinds.get("build/sbsdf_dates.json"),
+            Some(&crate::asset_kind::AssetKind::File)
+        );
+    }
+
+    #[test]
+    fn extract_members_writes_dates_for_present_member_and_ignores_extended_utc_timestamp() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("out");
+        let dates_path = dir.path().join("meta/dates.json");
+        // DOS local date/time 2026-07-27 12:38:06 paired with an extended-timestamp
+        // UTC mtime of 2026-07-27 16:38:06Z (which converts to 2026-07-28 in UTC+10),
+        // plus a late-at-night local entry (2026-12-31 23:59:58) and an unselected
+        // neighbour with a different date.
+        let utc_2026_07_27_16_38_06: u32 = 1_785_170_286;
+        let zip_bytes = build_dated_zip(&[
+            DatedZipEntry {
+                name: "iconcord.txt",
+                bytes: b"neighbour",
+                dos_time: (2026, 10, 22, 0, 54, 0),
+                utc_mtime: None,
+            },
+            DatedZipEntry {
+                name: "econcord.txt",
+                bytes: b"codes",
+                dos_time: (2026, 7, 27, 12, 38, 6),
+                utc_mtime: Some(utc_2026_07_27_16_38_06),
+            },
+            DatedZipEntry {
+                name: "late.txt",
+                bytes: b"year-end",
+                dos_time: (2026, 12, 31, 23, 59, 58),
+                utc_mtime: None,
+            },
+        ]);
+        let members = vec!["econcord.txt".to_string(), "late.txt".to_string()];
+        let written = extract_members(
+            std::io::Cursor::new(&zip_bytes),
+            &dest,
+            &members,
+            None,
+            Some(&dates_path),
+        )
+        .unwrap();
+        assert_eq!(written.len(), 2);
+        assert!(dest.join("econcord.txt").is_file());
+        assert!(dest.join("late.txt").is_file());
+        assert!(!dest.join("iconcord.txt").exists());
+        assert!(dates_path.is_file());
+        assert!(!dir.path().join("meta/dates.json.part").exists());
+
+        let parsed: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&dates_path).unwrap()).unwrap();
+        assert_eq!(
+            parsed,
+            serde_json::json!([
+                { "member": "econcord.txt", "date": "2026-07-27" },
+                { "member": "late.txt", "date": "2026-12-31" }
+            ])
+        );
+    }
+
+    #[test]
+    fn extract_members_fails_when_named_member_is_absent_and_writes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("out");
+        let dates_path = dir.path().join("dates.json");
+        let zip_bytes = build_dated_zip(&[
+            DatedZipEntry {
+                name: "iconcord.txt",
+                bytes: b"other",
+                dos_time: (2026, 10, 22, 0, 54, 0),
+                utc_mtime: None,
+            },
+            DatedZipEntry {
+                name: "old/econcord.txt",
+                bytes: b"nested",
+                dos_time: (2025, 7, 1, 0, 0, 0),
+                utc_mtime: None,
+            },
+        ]);
+        let members = vec!["econcord.txt".to_string()];
+        let err = extract_members(
+            std::io::Cursor::new(&zip_bytes),
+            &dest,
+            &members,
+            None,
+            Some(&dates_path),
+        )
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("0 members named 'econcord.txt'"), "got: {msg}");
+        assert!(!dest.exists(), "dest must not be created on absent member");
+        assert!(
+            !dates_path.exists(),
+            "dates file must not be written on absent member"
+        );
+    }
+
+    #[test]
+    fn extract_members_fails_when_selected_member_is_present_twice_and_writes_nothing() {
+        let zip_bytes = build_duplicate_member_zip(
+            "econcord.txt",
+            (b"first", (2026, 7, 27, 12, 0, 0)),
+            (b"second", (2026, 8, 1, 12, 0, 0)),
+            &[DatedZipEntry {
+                name: "keep.txt",
+                bytes: b"ok",
+                dos_time: (2026, 7, 20, 0, 0, 0),
+                utc_mtime: None,
+            }],
+        );
+
+        // Explicit `members` naming the duplicated entry fails and writes nothing.
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("out");
+        let dates_path = dir.path().join("dates.json");
+        let members = vec!["econcord.txt".to_string()];
+        let err = extract_members(
+            std::io::Cursor::new(&zip_bytes),
+            &dest,
+            &members,
+            None,
+            Some(&dates_path),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("2 members named 'econcord.txt'"),
+            "got: {err}"
+        );
+        assert!(!dest.exists());
+        assert!(!dates_path.exists());
+
+        // `pattern` matching the duplicated entry also fails and writes nothing.
+        let dir2 = tempfile::tempdir().unwrap();
+        let dest2 = dir2.path().join("out");
+        let dates2 = dir2.path().join("dates.json");
+        let re = regex::Regex::new(r"\.txt$").unwrap();
+        let err2 = extract_members(
+            std::io::Cursor::new(&zip_bytes),
+            &dest2,
+            &[],
+            Some(&re),
+            Some(&dates2),
+        )
+        .unwrap_err();
+        assert!(
+            err2.to_string().contains("2 members named 'econcord.txt'"),
+            "got: {err2}"
+        );
+        assert!(!dest2.exists());
+        assert!(!dates2.exists());
+
+        // Selecting only the non-duplicated neighbour ignores the unselected duplicate.
+        let dir3 = tempfile::tempdir().unwrap();
+        let dest3 = dir3.path().join("out");
+        let dates3 = dir3.path().join("dates.json");
+        let members3 = vec!["keep.txt".to_string()];
+        extract_members(
+            std::io::Cursor::new(&zip_bytes),
+            &dest3,
+            &members3,
+            None,
+            Some(&dates3),
+        )
+        .unwrap();
+        let parsed: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&dates3).unwrap()).unwrap();
+        assert_eq!(
+            parsed,
+            serde_json::json!([{ "member": "keep.txt", "date": "2026-07-20" }])
+        );
+    }
+
+    #[test]
+    fn extract_members_writes_sorted_dates_for_pattern_matches() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("out");
+        let dates_path = dir.path().join("dates.json");
+        let zip_bytes = build_dated_zip(&[
+            DatedZipEntry {
+                name: "z.csv",
+                bytes: b"1",
+                dos_time: (2026, 3, 15, 9, 0, 0),
+                utc_mtime: None,
+            },
+            DatedZipEntry {
+                name: "a.csv",
+                bytes: b"2",
+                dos_time: (2026, 1, 5, 18, 30, 0),
+                utc_mtime: None,
+            },
+            DatedZipEntry {
+                name: "notes.txt",
+                bytes: b"3",
+                dos_time: (2025, 12, 1, 0, 0, 0),
+                utc_mtime: None,
+            },
+        ]);
+        let re = regex::Regex::new(r"\.csv$").unwrap();
+        extract_members(
+            std::io::Cursor::new(&zip_bytes),
+            &dest,
+            &[],
+            Some(&re),
+            Some(&dates_path),
+        )
+        .unwrap();
+        let parsed: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&dates_path).unwrap()).unwrap();
+        assert_eq!(
+            parsed,
+            serde_json::json!([
+                { "member": "a.csv", "date": "2026-01-05" },
+                { "member": "z.csv", "date": "2026-03-15" }
+            ])
+        );
+    }
+
+    #[test]
+    fn extract_members_rejects_invalid_dos_date_only_when_dates_requested() {
+        // Patch the central-directory MS-DOS date field to 0x0000 (invalid: month 0, day 0).
+        let mut zip_bytes = build_dated_zip(&[DatedZipEntry {
+            name: "a.txt",
+            bytes: b"hi",
+            dos_time: (2026, 7, 27, 12, 0, 0),
+            utc_mtime: None,
+        }]);
+        let cd_pos = zip_bytes
+            .windows(4)
+            .position(|w| w == [0x50, 0x4b, 0x01, 0x02])
+            .expect("central directory header");
+        // MS-DOS last_mod_date sits at bytes 14..16 of the central directory header.
+        zip_bytes[cd_pos + 14] = 0;
+        zip_bytes[cd_pos + 15] = 0;
+
+        let dir_with = tempfile::tempdir().unwrap();
+        let dates_path = dir_with.path().join("dates.json");
+        let err = extract_members(
+            std::io::Cursor::new(&zip_bytes),
+            &dir_with.path().join("out"),
+            &["a.txt".to_string()],
+            None,
+            Some(&dates_path),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("carries no valid date"),
+            "got: {err}"
+        );
+        assert!(!dir_with.path().join("out").exists());
+        assert!(!dates_path.exists());
+
+        // Without `dates:`, extraction still succeeds.
+        let dir_without = tempfile::tempdir().unwrap();
+        let written = extract_members(
+            std::io::Cursor::new(&zip_bytes),
+            &dir_without.path().join("out"),
+            &["a.txt".to_string()],
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(written.len(), 1);
     }
 
     #[cfg(feature = "opendal")]

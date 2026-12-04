@@ -23,6 +23,7 @@ include = [
     "/build.rs",
     "/skills/**",
     "/operators/dlt/rest_fetch.py",
+    "/operators/frictionless_validate/frictionless_validate.py",
     "/operators/splink/splink.py",
     "/operators/text_embed/text_embed.py",
     "/operators/umap_project/umap_project.py",
