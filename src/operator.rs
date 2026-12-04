@@ -4105,23 +4105,6 @@ fn measure_file(path: &Path) -> std::io::Result<(u64, String)> {
     Ok((size, format!("sha256:{:x}", digest.finalize())))
 }
 
-/// Write `text` to `path` through a temporary file beside it, so a reader never
-/// sees half a descriptor.
-fn write_atomically(path: &Path, text: &str) -> std::io::Result<()> {
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    std::fs::create_dir_all(parent)?;
-    let name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let staged = parent.join(format!(".{name}.{}.tmp", std::process::id()));
-    let written = std::fs::write(&staged, text).and_then(|()| std::fs::rename(&staged, path));
-    if written.is_err() {
-        let _ = std::fs::remove_file(&staged);
-    }
-    written
-}
-
 /// A DuckDB single-quoted string literal: wrap in `'` and double any interior `'`.
 ///
 /// That is the whole escape — a plain `'…'` literal in DuckDB processes no backslash
@@ -4285,7 +4268,11 @@ impl Operator for ParquetExport {
                 .expect("read_descriptor admits only object resources");
             entry.insert("bytes".into(), OrderedJson::Scalar(size.into()));
             entry.insert("hash".into(), OrderedJson::Scalar(hash.into()));
-            write_atomically(&ctx.dir.join(out), &descriptor_text(&finished))
+            let out_path = ctx.dir.join(out);
+            if let Some(parent) = out_path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            crate::edit::write_atomic(&out_path, descriptor_text(&finished).as_bytes())
                 .map_err(|e| failed(format!("write `descriptor_out` {out}: {e}")))?;
         }
 
