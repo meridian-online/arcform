@@ -82,9 +82,12 @@ pub(crate) fn command(line: &str) -> Command {
 /// as a task inside this process, so exiting at once would drop it unrun; waiting means a
 /// step's work is finished when the step is.
 ///
-/// A step's timeout asks this process to stop with SIGTERM. Brush starts each program as
-/// a process of its own and never replaces itself with one, so on SIGTERM it stops every
-/// program the line started, then exits 143 as a shell killed by SIGTERM does.
+/// A step's timeout asks this process to stop with SIGTERM. Brush never replaces itself
+/// with the line's program, as `sh` often does, and runs parts of a line (a command
+/// substitution, a subshell, a compound pipeline stage) on threads that dropping the shell
+/// does not reach. So every program brush starts is recorded as it starts, and on SIGTERM
+/// each one still running is killed, and this process exits 143 at once, as a shell killed
+/// by SIGTERM does.
 #[cfg(feature = "cli")]
 pub(crate) fn run(line: &str) -> i32 {
     use brush_builtins::{BuiltinSet, ShellBuilderExt};
@@ -100,13 +103,12 @@ pub(crate) fn run(line: &str) -> i32 {
         }
     };
     let code = runtime.block_on(async move {
-        let shell = brush_core::Shell::builder()
+        let shell = brush_core::Shell::builder_with_extensions::<Extensions>()
             .default_builtins(BuiltinSet::BashMode)
             .profile(brush_core::ProfileLoadBehavior::Skip)
             .rc(brush_core::RcLoadBehavior::Skip)
             .shell_name("arc shell".to_string())
             .shell_product_display_str(format!("brush {BRUSH_VERSION}, built into arc"))
-            .kill_external_commands_on_drop(true)
             .build()
             .await;
         let mut shell = match shell {
@@ -126,33 +128,90 @@ pub(crate) fn run(line: &str) -> i32 {
                     return 1;
                 }
             };
-            let finished = tokio::select! {
-                result = run_and_wait(&mut shell, line) => Some(result),
-                _ = terminate.recv() => None,
-            };
-            match finished {
-                Some(result) => exit_status(result),
-                None => {
-                    // Dropping the line's run, then the shell, kills the programs they hold.
-                    drop(shell);
-                    128 + libc::SIGTERM
+            tokio::select! {
+                result = run_and_wait(&mut shell, line) => exit_status(result),
+                _ = terminate.recv() => {
+                    started::kill_running();
+                    // Exit now: dropping the runtime would wait for the threads brush runs
+                    // parts of a line on.
+                    std::process::exit(128 + libc::SIGTERM)
                 }
             }
         }
         #[cfg(not(unix))]
         exit_status(run_and_wait(&mut shell, line).await)
     });
-    // Tasks the line spawned, such as the stages of a pipeline, go with the runtime, and
-    // the programs they hold with them.
     drop(runtime);
     code
+}
+
+/// The shell's extensions: brush's own, but for a launcher that records each program it
+/// starts, where a timeout can stop them.
+#[cfg(all(feature = "cli", unix))]
+type Extensions = brush_core::extensions::ShellExtensionsImpl<
+    brush_core::extensions::DefaultErrorFormatter,
+    started::Launcher,
+    brush_core::extensions::DefaultTaskSpawner,
+>;
+#[cfg(all(feature = "cli", not(unix)))]
+type Extensions = brush_core::extensions::DefaultShellExtensions;
+
+/// The programs `arc shell` has started, so a timeout can stop them.
+#[cfg(all(feature = "cli", unix))]
+mod started {
+    use std::sync::Mutex;
+
+    use brush_core::extensions::{DefaultProcessLauncher, ProcessLauncher};
+    use brush_core::processes::{ChildProcess, LaunchRequest};
+
+    static STARTED: Mutex<Vec<libc::pid_t>> = Mutex::new(Vec::new());
+
+    /// brush's own launcher, recording the process ID of each program it starts.
+    #[derive(Clone, Default)]
+    pub(super) struct Launcher;
+
+    impl ProcessLauncher for Launcher {
+        fn spawn(&self, request: LaunchRequest) -> Result<ChildProcess, std::io::Error> {
+            let child = DefaultProcessLauncher.spawn(request)?;
+            if let Some(pid) = child.pid() {
+                STARTED
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(pid);
+            }
+            Ok(child)
+        }
+
+        fn exec(&self, request: LaunchRequest) -> std::io::Error {
+            DefaultProcessLauncher.exec(request)
+        }
+    }
+
+    /// Kill each recorded program that is still a running child of this process. One that
+    /// has exited is reaped instead, and an ID that is no longer this process's child (it
+    /// was reaped, and may since name another process) is left alone.
+    pub(super) fn kill_running() {
+        let started = STARTED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for &pid in started.iter() {
+            let mut status = 0;
+            // SAFETY: `waitpid` writes only to `status`, a live local; `kill` takes no
+            // pointers.
+            unsafe {
+                if libc::waitpid(pid, &mut status, libc::WNOHANG) == 0 {
+                    libc::kill(pid, libc::SIGKILL);
+                }
+            }
+        }
+    }
 }
 
 /// Run `line`, then wait for the jobs it left in the background. The line's own result
 /// stands, whatever the jobs exit with.
 #[cfg(feature = "cli")]
 async fn run_and_wait(
-    shell: &mut brush_core::Shell,
+    shell: &mut brush_core::Shell<Extensions>,
     line: &str,
 ) -> std::result::Result<brush_core::ExecutionResult, brush_core::Error> {
     let result = shell.run_dash_c_command(line.to_string()).await;

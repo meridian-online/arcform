@@ -437,10 +437,6 @@ impl Drop for AnswerDir {
     }
 }
 
-/// Wait for a child process with an optional timeout.
-/// Polls try_wait() at ~100ms intervals. On timeout, kills the child.
-/// `pub(crate)` so the operator subprocess substrate shares the identical
-/// kill-on-deadline semantics (the uv-run operators: splink, gleif).
 /// How long a timed-out process has to stop after it is asked before it is killed.
 const STOP_GRACE: Duration = Duration::from_secs(2);
 
@@ -464,6 +460,11 @@ fn stop(child: &mut std::process::Child) {
     let _ = child.wait(); // Reap the killed process.
 }
 
+/// Wait for a child process with an optional timeout.
+/// Polls try_wait() at ~100ms intervals. On timeout, asks the child to stop (SIGTERM) and
+/// kills it if it has not exited after [`STOP_GRACE`].
+/// `pub(crate)` so the operator subprocess substrate shares the identical
+/// stop-on-deadline semantics (the uv-run operators: splink, gleif).
 pub(crate) fn wait_with_timeout(
     child: &mut std::process::Child,
     timeout: Option<Duration>,
@@ -3255,6 +3256,16 @@ mod tests {
                 "sh -c 'echo $$ > {}; exec sleep 30' & echo started; wait",
             ),
             ("in_a_pipeline", "sh -c 'echo $$ > {}; exec sleep 30' | cat"),
+            // These run on threads of brush's own, which dropping the shell does not reach.
+            (
+                "in_a_substitution",
+                "x=$(sh -c 'echo $$ > {}; exec sleep 30')",
+            ),
+            ("in_a_subshell", "( sh -c 'echo $$ > {}; exec sleep 30' )"),
+            (
+                "in_a_loop_stage",
+                "echo a | while read l; do sh -c 'echo $$ > {}; exec sleep 30'; done",
+            ),
         ] {
             let file = pid_file(name);
             let line = line.replace("{}", &file);
