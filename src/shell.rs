@@ -77,10 +77,10 @@ pub(crate) fn command(line: &str) -> Command {
 /// `arc shell -c <line>`. No profile or rc file is read, so the machine's shell
 /// configuration does not reach the line.
 ///
-/// The line's background jobs are waited for before it exits, unlike `sh -c`, which
-/// leaves them running. Brush runs a backgrounded group such as `{ sleep 1; touch x; } &`
-/// as a task inside this process, so exiting at once would drop it unrun; waiting means a
-/// step's work is finished when the step is.
+/// A background job that only runs programs (`nohup cmd >log &`) is left running once
+/// they start, as `sh -c` leaves it. Brush runs any other background job, such as the group
+/// `{ sleep 1; touch x; } &`, as a task inside this process, so exiting at once would drop
+/// it unrun: the line waits for it.
 ///
 /// A step's timeout asks this process to stop with SIGTERM. Brush never replaces itself
 /// with the line's program, as `sh` often does, and runs parts of a line (a command
@@ -156,6 +156,14 @@ type Extensions = brush_core::extensions::ShellExtensionsImpl<
 #[cfg(all(feature = "cli", not(unix)))]
 type Extensions = brush_core::extensions::DefaultShellExtensions;
 
+/// Elsewhere no program is recorded, and every background job is waited for.
+#[cfg(all(feature = "cli", not(unix)))]
+mod started {
+    pub(super) fn count() -> usize {
+        0
+    }
+}
+
 /// The programs `arc shell` has started, so a timeout can stop them.
 #[cfg(all(feature = "cli", unix))]
 mod started {
@@ -189,6 +197,14 @@ mod started {
         }
     }
 
+    /// How many programs have been started.
+    pub(super) fn count() -> usize {
+        STARTED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
+    }
+
     /// Kill each recorded program that is still a running child of this process. One that
     /// has exited is reaped instead, and an ID that is no longer this process's child (it
     /// was reaped, and may since name another process) is left alone. The record stays
@@ -211,16 +227,88 @@ mod started {
     }
 }
 
-/// Run `line`, then wait for the jobs it left in the background. The line's own result
+/// Run `line`, then finish the jobs it left in the background. The line's own result
 /// stands, whatever the jobs exit with.
+///
+/// A job that only runs programs (`cmd &`, `nohup cmd >log &`, `a | b &`) is left running
+/// once its programs have started, as `sh -c` leaves it. Any other job (a group, a list, a
+/// function) runs inside this process, so it is waited for, or it would be dropped unrun.
 #[cfg(feature = "cli")]
 async fn run_and_wait(
     shell: &mut brush_core::Shell<Extensions>,
     line: &str,
 ) -> std::result::Result<brush_core::ExecutionResult, brush_core::Error> {
     let result = shell.run_dash_c_command(line.to_string()).await;
-    let _ = shell.jobs_mut().wait_all().await;
+    let jobs = std::mem::take(&mut shell.jobs_mut().jobs);
+    let (mut finish, leave): (Vec<_>, Vec<_>) = jobs
+        .into_iter()
+        .partition(|job| !runs_programs_alone(shell, &job.command_line));
+    if !leave.is_empty() {
+        programs_started().await;
+    }
+    for job in &mut finish {
+        let _ = job.wait().await;
+    }
     result
+}
+
+/// Whether a background job's command line only runs programs: one pipeline (or one
+/// command) whose every stage is a simple command naming, in plain characters, neither a
+/// function nor a builtin. Under `sh` such a job is the programs themselves.
+#[cfg(feature = "cli")]
+fn runs_programs_alone(shell: &brush_core::Shell<Extensions>, job: &str) -> bool {
+    use brush_parser::ast::Command;
+    // A substitution runs on a thread of brush's own before the program starts, where
+    // `programs_started` cannot see it finish; such a job is waited for.
+    if !cfg!(unix) || ["$(", "`", "<(", ">("].iter().any(|s| job.contains(s)) {
+        return false;
+    }
+    let Ok(program) = brush_parser::Parser::new(job.as_bytes(), &parser_options()).parse_program()
+    else {
+        return false;
+    };
+    let [complete] = program.complete_commands.as_slice() else {
+        return false;
+    };
+    let [item] = complete.0.as_slice() else {
+        return false;
+    };
+    let pipeline = &item.0.first;
+    item.0.additional.is_empty()
+        && !pipeline.seq.is_empty()
+        && pipeline.seq.iter().all(|stage| {
+            let Command::Simple(simple) = stage else {
+                return false;
+            };
+            simple.word_or_name.as_ref().is_some_and(|name| {
+                let name = name.value.as_str();
+                !name.is_empty()
+                    && name
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || "-_./+:@".contains(c))
+                    && shell.funcs().get(name).is_none()
+                    && shell.builtins().get(name).is_none()
+            })
+        })
+}
+
+/// Let each background job run until it waits on the programs it started. Brush runs a
+/// job as a task on this thread, so a line that ends at once has not yet started it; a
+/// job's task starts its programs and then waits, so the count of programs started stops
+/// rising once every job has reached its programs.
+#[cfg(feature = "cli")]
+async fn programs_started() {
+    let mut before = started::count();
+    for _ in 0..1000 {
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        let now = started::count();
+        if now == before {
+            return;
+        }
+        before = now;
+    }
 }
 
 /// The exit status of a finished line.
@@ -299,14 +387,38 @@ mod tests {
     // Brush runs a backgrounded group inside its own process: the line waits for it, so
     // its work is done when the line is, and the line's own status stands.
     #[test]
-    fn a_line_waits_for_its_background_jobs_and_keeps_its_own_status() {
+    fn a_line_waits_for_its_background_groups_and_keeps_its_own_status() {
         let dir = tempfile::tempdir().unwrap();
-        let out = command("touch a & { sleep 0.2; touch b; } & echo done; exit 3")
+        let out = command("{ sleep 0.2; touch a; } & true && touch b & echo done; exit 3")
             .current_dir(dir.path())
             .output()
             .unwrap();
         assert_eq!(out.status.code(), Some(3));
         assert_eq!(String::from_utf8_lossy(&out.stdout), "done\n");
         assert!(dir.path().join("a").exists() && dir.path().join("b").exists());
+    }
+
+    // A background job that only runs programs is left running, as `sh -c` leaves it: a
+    // line that detaches a long-running program does not wait for it to end.
+    #[test]
+    fn a_background_program_on_its_own_outlives_the_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let started = std::time::Instant::now();
+        let out = command("nohup sh -c 'sleep 3; touch late' >/dev/null 2>&1 & echo done")
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+        assert!(started.elapsed() < std::time::Duration::from_millis(2500));
+        assert_eq!(out.status.code(), Some(0));
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "done\n");
+        assert!(!dir.path().join("late").exists());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !dir.path().join("late").exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the program never ran"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
     }
 }
