@@ -143,7 +143,7 @@ const WORDS_EXPORTED: [(&str, &str); 7] = [
 
 /// Every module file in the crate. Frozen so a new one cannot be added without
 /// passing under the checks below.
-const MODULE_FILES: [&str; 62] = [
+const MODULE_FILES: [&str; 63] = [
     "asset.rs",
     "asset_kind.rs",
     "bridge.rs",
@@ -224,6 +224,9 @@ const MODULE_FILES: [&str; 62] = [
     // The report `arc report write` writes beside a Protocol. Private to the crate.
     "report.rs",
     "runner.rs",
+    // The in-memory DuckDB the DuckLake code opens, with scan read-ahead off.
+    // Private to the crate.
+    "scratch_duckdb.rs",
     // `arc skills`: the agent skills embedded by `build.rs`, listed and installed.
     // Private to the crate.
     "skills.rs",
