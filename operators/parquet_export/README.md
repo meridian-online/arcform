@@ -29,7 +29,7 @@ Writes a table or view from a Protocol's DuckDB database to a Parquet file, the 
     order_by: code
     descriptor: build/stage/described.json
     descriptor_out: build/datapackage.json
-    carry_created_from: build/lake/codes.json
+    carry_created_from: build/published/datapackage.json
 ```
 
 The footer holds the descriptor under the key `datapackage.json`. A reader needs only the file's address:
@@ -39,7 +39,7 @@ SELECT decode(value) FROM parquet_kv_metadata('https://example.org/codes.parquet
 WHERE decode(key) = 'datapackage.json';
 ```
 
-The footer copy leaves out three things a file cannot say about itself without changing: each resource's `bytes` and `hash`, and the package's `created`, which `describe` takes from the clock. So the same rows and the same descriptor give the same file on every run. The finished descriptor at `descriptor_out` keeps all three: `bytes` and `hash` measured off the written file, and `created` carried from the copy published before when that copy's `hash` is the new file's. Name that copy with `carry_created_from` (for a lake, its stored descriptor of the table); left out, the step reads `descriptor_out` as the last run left it. A changed file takes the fresh `created`.
+The footer copy leaves out three things a file cannot say about itself without changing: each resource's `bytes` and `hash`, and the package's `created`, which `describe` takes from the clock. So the same rows and the same descriptor give the same file on every run. The finished descriptor at `descriptor_out` keeps all three: `bytes` and `hash` measured off the written file, and `created` carried from the copy published before when that copy's `hash` is the new file's. Name that copy with `carry_created_from`: the finished descriptor published with the file, fetched before this step from where it is served, since a fresh checkout has no earlier `descriptor_out`. It must declare the resource's `hash` and the package's `created`, so a descriptor stripped of them, such as the one a DuckLake catalogue stores in its `meta` schema, carries nothing. Left out, the step reads `descriptor_out` as the last run left it. A changed file, or a copy that does not declare both, takes the fresh `created`.
 
 <!-- arc:reference:start -->
 
