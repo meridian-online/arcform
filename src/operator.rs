@@ -150,6 +150,7 @@ static HTML_LINK_DISCOVER: HtmlLinkDiscover = HtmlLinkDiscover;
 static ARCHIVE_EXTRACT: ArchiveExtract = ArchiveExtract;
 static DATAPACKAGE_DESCRIBE: DatapackageDescribe = DatapackageDescribe;
 static FINETYPE_VALIDATE: FinetypeValidate = FinetypeValidate;
+static FRICTIONLESS_VALIDATE: FrictionlessValidate = FrictionlessValidate;
 static SPLINK: Splink = Splink;
 static DLT: Dlt = Dlt;
 static UMAP_PROJECT: UmapProject = UmapProject;
@@ -174,6 +175,7 @@ fn catalog() -> Vec<&'static dyn Operator> {
         &ARCHIVE_EXTRACT,
         &DATAPACKAGE_DESCRIBE,
         &FINETYPE_VALIDATE,
+        &FRICTIONLESS_VALIDATE,
         &SPLINK,
         &DLT,
         &UMAP_PROJECT,
@@ -351,6 +353,13 @@ pub(crate) fn with_schema(op_name: &str) -> Option<serde_json::Value> {
                 "extension": { "type": "string", "description": "Optional per-step override for the FineType DuckDB extension path (else FINETYPE_DUCKDB_EXT)." }
             }),
             &["parquet", "schema"],
+        ),
+        "frictionless_validate" => object(
+            json!({
+                "descriptor": { "type": "string", "description": "Data Package descriptor (JSON) to validate, relative to the protocol directory." },
+                "rejections": { "type": "string", "description": "Optional JSON file listing expected Frictionless rejections pinned to `frictionless_version`, relative to the protocol directory." }
+            }),
+            &["descriptor"],
         ),
         "splink" => {
             let mut schema = object(
@@ -956,6 +965,34 @@ const DESCRIBED: &[Described] = &[
                 "schema",
                 "file",
                 "The JSON Schema contract the file is checked against.",
+            ),
+        ],
+        writes: &[],
+    },
+    Described {
+        name: "frictionless_validate",
+        summary: "Checks a Data Package descriptor with the Frictionless reference implementation, failing the step on any unaccounted refusal or mismatched rejections list.",
+        wraps: &[Wraps {
+            id: "frictionless",
+            name: "Frictionless",
+            url: "https://framework.frictionlessdata.io/",
+            use_: "Loads the descriptor through the Frictionless reference implementation in Python, pinning expected rejections to the installed Frictionless version.",
+        }],
+        example: r#"- name: validate_descriptor
+  op: frictionless_validate@1
+  with:
+    descriptor: datapackage.json
+"#,
+        reads: &[
+            role(
+                "descriptor",
+                "file",
+                "The Data Package descriptor JSON file to validate, relative to the protocol directory.",
+            ),
+            role(
+                "rejections",
+                "file",
+                "Optional JSON file listing expected Frictionless rejections pinned to `frictionless_version`.",
             ),
         ],
         writes: &[],
@@ -1644,6 +1681,7 @@ mod with_schema_tests {
             "archive_extract" => configuration_fields::<ArchiveExtractConfig>(),
             "datapackage_describe" => configuration_fields::<DatapackageDescribeConfig>(),
             "finetype_validate" => configuration_fields::<FinetypeValidateConfig>(),
+            "frictionless_validate" => configuration_fields::<FrictionlessValidateConfig>(),
             "splink" => configuration_fields::<SplinkConfig>(),
             "dlt" => configuration_fields::<DltConfig>(),
             "umap_project" => configuration_fields::<UmapProjectConfig>(),
@@ -2537,7 +2575,13 @@ mod with_schema_tests {
     }
 
     /// The operators that run a frozen Python script.
-    const SCRIPT_OPERATORS: [&str; 4] = ["splink", "dlt", "umap_project", "text_embed"];
+    const SCRIPT_OPERATORS: [&str; 5] = [
+        "frictionless_validate",
+        "splink",
+        "dlt",
+        "umap_project",
+        "text_embed",
+    ];
 
     /// Options a frozen script declares that no `with:` key reaches, each with the
     /// reason arc never passes it. Every run through arc takes the script's default for
@@ -2548,6 +2592,9 @@ mod with_schema_tests {
     /// function `run` calls, without spawning `uv`.
     fn script_invocation(op: &str, with: &Value, dir: &Path) -> Result<Vec<String>> {
         match op {
+            "frictionless_validate" => {
+                frictionless_validate_invocation(&FrictionlessValidateConfig::parse(with)?, dir)
+            }
             "splink" => {
                 let cfg = SplinkConfig::parse(with)?;
                 cfg.validate()?;
@@ -3359,6 +3406,7 @@ ap.add_argument("--nowhere", default=NOWHERE)
             "archive_extract" => read_as::<ArchiveExtractConfig>(with),
             "datapackage_describe" => read_as::<DatapackageDescribeConfig>(with),
             "finetype_validate" => read_as::<FinetypeValidateConfig>(with),
+            "frictionless_validate" => read_as::<FrictionlessValidateConfig>(with),
             "splink" => read_as::<SplinkConfig>(with),
             "dlt" => read_as::<DltConfig>(with),
             "umap_project" => read_as::<UmapProjectConfig>(with),
@@ -6605,6 +6653,122 @@ fn dlt_invocation(cfg: &DltConfig, dir: &Path) -> Result<Vec<String>> {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
+// frictionless_validate (gate) — puts a Data Package descriptor through the
+// Frictionless reference implementation in Python, rather than arc's own
+// reading of it.
+//
+// THE TIER: DuckDB extension first, then Rust, and a managed Python environment
+// (`uv`) only when the tiers above cannot carry the work. Frictionless's
+// reference implementation is a Python library; reimplementing its validation
+// in Rust or DuckDB would validate against arc's reading rather than the
+// standard's own implementation.
+//
+// The script is named `frictionless_validate.py` (never `frictionless.py`,
+// which would shadow `import frictionless` because `uv run --script` puts the
+// script's directory first on `sys.path`). It runs with `OutputMode::Capture`
+// so its refusal notes and version-mismatch errors land in `StepFailed.stderr`
+// on failure and accounted refusals are printed once the step succeeds.
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// The validation script, pinned into the binary. `@1` == these exact bytes.
+const FRICTIONLESS_VALIDATE_PY: &str =
+    include_str!("../operators/frictionless_validate/frictionless_validate.py");
+
+/// The script cache directory `materialize_frozen_script` builds for this
+/// operator. Test-only, for the same reason [`UMAP_PROJECT_CACHE_DIR`] is.
+#[cfg(test)]
+const FRICTIONLESS_VALIDATE_CACHE_DIR: &str = "arcform-op-frictionless_validate-1.0.0";
+
+struct FrictionlessValidate;
+
+#[derive(Deserialize)]
+#[cfg_attr(test, derive(Debug))]
+#[serde(deny_unknown_fields)]
+struct FrictionlessValidateConfig {
+    /// Data Package descriptor JSON file to validate (a `reads` asset).
+    descriptor: String,
+    /// Optional JSON file listing version-pinned expected rejections (a `reads`
+    /// asset when set).
+    #[serde(default)]
+    rejections: Option<String>,
+}
+
+impl FrictionlessValidateConfig {
+    fn parse(with: &Value) -> Result<Self> {
+        let cfg: Self = serde_yaml::from_value(with.clone()).map_err(|e| {
+            Error::ManifestValidation(format!(
+                "frictionless_validate: invalid `with:` config: {}",
+                e
+            ))
+        })?;
+        if cfg.descriptor.trim().is_empty() {
+            return Err(Error::ManifestValidation(
+                "frictionless_validate: `descriptor` must be a non-empty path".to_string(),
+            ));
+        }
+        if let Some(rejections) = &cfg.rejections
+            && rejections.trim().is_empty()
+        {
+            return Err(Error::ManifestValidation(
+                "frictionless_validate: `rejections` must be a non-empty path when set".to_string(),
+            ));
+        }
+        Ok(cfg)
+    }
+}
+
+impl Operator for FrictionlessValidate {
+    fn name(&self) -> &'static str {
+        "frictionless_validate"
+    }
+
+    fn version(&self) -> semver::Version {
+        semver::Version::new(1, 0, 0)
+    }
+
+    fn assets(&self, with: &Value) -> Result<OpAssets> {
+        let cfg = FrictionlessValidateConfig::parse(with)?;
+        let mut assets = OpAssets::default();
+        assets.record_reads(cfg.descriptor.clone(), crate::asset_kind::AssetKind::File);
+        if let Some(rejections) = &cfg.rejections {
+            assets.record_reads(rejections.clone(), crate::asset_kind::AssetKind::File);
+        }
+        Ok(assets)
+    }
+
+    fn run(&self, with: &Value, ctx: &OpContext) -> Result<StepOutput> {
+        let cfg = FrictionlessValidateConfig::parse(with)?;
+        let args = frictionless_validate_invocation(&cfg, ctx.dir)?;
+        run_process(
+            "uv",
+            &args,
+            ctx,
+            OutputMode::Capture,
+            "frictionless_validate",
+        )
+    }
+}
+
+/// The full argv `run` hands `uv`: materialise the frozen script and pass
+/// `--descriptor` plus `--rejections` when configured.
+fn frictionless_validate_invocation(
+    cfg: &FrictionlessValidateConfig,
+    dir: &Path,
+) -> Result<Vec<String>> {
+    let script =
+        materialize_frozen_script("frictionless_validate", "1.0.0", FRICTIONLESS_VALIDATE_PY)?;
+    let mut extra = vec![
+        "--descriptor".to_string(),
+        dir.join(&cfg.descriptor).display().to_string(),
+    ];
+    if let Some(rejections) = &cfg.rejections {
+        extra.push("--rejections".to_string());
+        extra.push(dir.join(rejections).display().to_string());
+    }
+    Ok(uv_run_args(&script.to_string_lossy(), &extra))
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
 // umap_project (transform) — reduce numeric columns that ALREADY EXIST to the two
 // coordinates a map is drawn from. Reads one Parquet, builds a feature matrix from
 // the named columns, reduces it to two dimensions with UMAP, and writes a Parquet
@@ -8764,6 +8928,139 @@ out: build/records.jsonl
         assert!(!script.with_file_name("dlt.py").exists());
     }
 
+    // ── frictionless_validate ────────────────────────────────────────────────
+
+    fn frictionless_validate_refusal(yaml: &str) -> String {
+        let with: Value = serde_yaml::from_str(yaml).unwrap();
+        let at_load = match assets_for("frictionless_validate@1", Some(&with)) {
+            Err(Error::ManifestValidation(m)) => m,
+            other => panic!("manifest load must refuse {yaml}: {other:?}"),
+        };
+        assert!(at_load.starts_with("frictionless_validate: "), "{at_load}");
+        let dir = tempfile::tempdir().unwrap();
+        let env = HashMap::new();
+        let ctx = test_ctx(dir.path(), &env);
+        match FrictionlessValidate.run(&with, &ctx) {
+            Err(Error::ManifestValidation(m)) => assert_eq!(m, at_load),
+            other => panic!("run must refuse {yaml} before spawning uv: {other:?}"),
+        }
+        at_load
+    }
+
+    #[test]
+    fn frictionless_validate_is_in_catalog_and_versioned() {
+        let op = resolve("frictionless_validate@1").unwrap();
+        assert_eq!(op.name(), "frictionless_validate");
+        assert_eq!(op.version(), semver::Version::new(1, 0, 0));
+        assert!(!op.ingress());
+        assert!(!op.publishes());
+        assert!(!op.always_runs());
+        assert!(resolve("frictionless_validate").is_ok());
+        assert!(resolve("frictionless_validate@^1.0").is_ok());
+        assert!(resolve("frictionless_validate@2").is_err());
+    }
+
+    #[test]
+    fn frictionless_validate_declares_reads_and_no_produces() {
+        let minimal: Value = serde_yaml::from_str("descriptor: build/datapackage.json").unwrap();
+        let a = assets_for("frictionless_validate@1", Some(&minimal)).unwrap();
+        assert_eq!(a.reads, vec!["build/datapackage.json".to_string()]);
+        assert_eq!(
+            a.kinds["build/datapackage.json"],
+            crate::asset_kind::AssetKind::File
+        );
+        assert!(a.produces.is_empty());
+
+        let with_rej: Value = serde_yaml::from_str(
+            "descriptor: build/datapackage.json\nrejections: frictionless-rejections.json",
+        )
+        .unwrap();
+        let a = assets_for("frictionless_validate@1", Some(&with_rej)).unwrap();
+        assert_eq!(
+            a.reads,
+            vec![
+                "build/datapackage.json".to_string(),
+                "frictionless-rejections.json".to_string(),
+            ]
+        );
+        assert_eq!(
+            a.kinds["frictionless-rejections.json"],
+            crate::asset_kind::AssetKind::File
+        );
+        assert!(a.produces.is_empty());
+    }
+
+    #[test]
+    fn frictionless_validate_refuses_bad_config() {
+        frictionless_validate_refusal("{}");
+        frictionless_validate_refusal("descriptor: datapackage.json\nextra: 1");
+        let empty_desc = frictionless_validate_refusal("descriptor: '   '");
+        assert!(empty_desc.contains("`descriptor`"), "{empty_desc}");
+        let empty_rej =
+            frictionless_validate_refusal("descriptor: datapackage.json\nrejections: '   '");
+        assert!(empty_rej.contains("`rejections`"), "{empty_rej}");
+    }
+
+    #[test]
+    fn frictionless_validate_invocation_passes_descriptor_and_optional_rejections() {
+        let dir = tempfile::tempdir().unwrap();
+        let minimal = FrictionlessValidateConfig::parse(
+            &serde_yaml::from_str("descriptor: build/datapackage.json").unwrap(),
+        )
+        .unwrap();
+        let argv = frictionless_validate_invocation(&minimal, dir.path()).unwrap();
+        assert_eq!(&argv[0..2], ["run", "--script"]);
+        let script = Path::new(&argv[2]);
+        assert_eq!(script.file_name().unwrap(), "frictionless_validate.py");
+        assert_eq!(
+            std::fs::read_to_string(script).unwrap(),
+            FRICTIONLESS_VALIDATE_PY
+        );
+        assert!(!script.with_file_name("frictionless.py").exists());
+        assert_eq!(
+            &argv[3..],
+            [
+                "--descriptor",
+                &dir.path()
+                    .join("build/datapackage.json")
+                    .display()
+                    .to_string(),
+            ]
+        );
+
+        let with_rej = FrictionlessValidateConfig::parse(
+            &serde_yaml::from_str(
+                "descriptor: build/datapackage.json\nrejections: ../../datasets/frictionless-rejections.json",
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let argv = frictionless_validate_invocation(&with_rej, dir.path()).unwrap();
+        assert_eq!(
+            &argv[3..],
+            [
+                "--descriptor",
+                &dir.path()
+                    .join("build/datapackage.json")
+                    .display()
+                    .to_string(),
+                "--rejections",
+                &dir.path()
+                    .join("../../datasets/frictionless-rejections.json")
+                    .display()
+                    .to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn frictionless_validate_script_pins_frictionless_exact() {
+        assert!(
+            FRICTIONLESS_VALIDATE_PY.contains(r#"dependencies = ["frictionless==5.19.0"]"#),
+            "frictionless_validate.py must pin frictionless to an exact release"
+        );
+    }
+
     // ── umap_project ─────────────────────────────────────────────────────────
     //
     // The catalog entry is UNCONDITIONAL, beside the other uv-run operators and
@@ -9549,6 +9846,15 @@ out: build/records.jsonl
                         DLT_CACHE_DIR,
                     )
                 }
+                "frictionless_validate" => {
+                    let with: Value = serde_yaml::from_str("descriptor: datapackage.json").unwrap();
+                    (
+                        FrictionlessValidate
+                            .run(&with, &ctx)
+                            .expect_err("a script cache that cannot be written must stop the step"),
+                        FRICTIONLESS_VALIDATE_CACHE_DIR,
+                    )
+                }
                 other => panic!("no operator called `{other}` to drive"),
             };
             let msg = err.to_string();
@@ -9577,6 +9883,11 @@ out: build/records.jsonl
             ("text_embed", TEXT_EMBED_CACHE_DIR, "text_embed.py"),
             ("splink", SPLINK_CACHE_DIR, "splink.py"),
             ("dlt", DLT_CACHE_DIR, DLT_SCRIPT_FILE),
+            (
+                "frictionless_validate",
+                FRICTIONLESS_VALIDATE_CACHE_DIR,
+                "frictionless_validate.py",
+            ),
         ] {
             let block_the_directory = tempfile::tempdir().unwrap();
             std::fs::write(block_the_directory.path().join(cache_dir), b"in the way").unwrap();

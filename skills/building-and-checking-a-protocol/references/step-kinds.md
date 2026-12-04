@@ -54,7 +54,7 @@ Use an operator for work that is not a query over tables already in the database
 | Fetching | `http_fetch` (one file at an address), `html_link_discover` (the links on an index page), `archive_extract` (members of a zip), `dlt` (one resource of a paginated REST API, configured by dlt's `rest_api` source in `with: source:`) |
 | Entity resolution | `splink` (scores record pairs with a Splink model the Protocol supplies, for any dataset) |
 | Embedding and projection | `text_embed`, `umap_project` |
-| Export and description | `parquet_export`, `datapackage_describe`, `finetype_validate` |
+| Export and description | `parquet_export`, `datapackage_describe`, `finetype_validate`, `frictionless_validate` |
 | Publishing | `ducklake_write` (tables into a DuckLake on object storage, upserted on their keys as one snapshot; without the write credential it publishes into a local lake and the run stays green, and `arc run --publish` makes the live publish required), `ducklake_publish` (one Parquet file into a DuckLake catalog whose data path is local) |
 | A pinned Python script | `uv` (a script pinned by its digest, run with uv) |
 
