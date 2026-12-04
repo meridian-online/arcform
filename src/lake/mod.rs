@@ -10,6 +10,8 @@ pub(crate) mod meta;
 
 pub(crate) mod commit;
 
+pub(crate) mod descriptor;
+
 pub(crate) mod manifest;
 
 pub(crate) mod publish;
