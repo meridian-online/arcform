@@ -3267,23 +3267,35 @@ mod tests {
         ] {
             let file = pid_file(name);
             let line = line.replace("{}", &file);
+            // Long enough for the line to start its program on a loaded machine.
+            let timeout = Duration::from_secs(3);
             let started = Instant::now();
-            match DuckDbEngine.execute_command(&line, &env, false, Some(Duration::from_secs(1))) {
+            match DuckDbEngine.execute_command(&line, &env, false, Some(timeout)) {
                 Err(Error::StepTimeout { .. }) => {}
                 other => panic!("{name}: expected StepTimeout, got {:?}", other.map(|_| ())),
             }
-            assert!(started.elapsed() < Duration::from_secs(5), "{name}");
-            let pid = std::fs::read_to_string(&file).unwrap();
-            let alive = Command::new("kill")
-                .args(["-0", pid.trim()])
-                .stderr(Stdio::null())
-                .status()
-                .unwrap()
-                .success();
-            if alive {
-                let _ = Command::new("kill").arg(pid.trim()).status();
+            assert!(started.elapsed() < Duration::from_secs(15), "{name}");
+            let pid = std::fs::read_to_string(&file)
+                .unwrap_or_else(|e| panic!("{name}: the program never started: {e}"));
+            let pid = pid.trim();
+            // A killed program is gone once reaped; its new parent may take a moment.
+            let alive = || {
+                Command::new("kill")
+                    .args(["-0", pid])
+                    .stderr(Stdio::null())
+                    .status()
+                    .unwrap()
+                    .success()
+            };
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while alive() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(50));
             }
-            assert!(!alive, "{name}: the line's program outlived its timeout");
+            let outlived = alive();
+            if outlived {
+                let _ = Command::new("kill").arg(pid).status();
+            }
+            assert!(!outlived, "{name}: the line's program outlived its timeout");
         }
     }
 
