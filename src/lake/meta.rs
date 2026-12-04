@@ -274,11 +274,13 @@ pub struct CuratedDrop {
 }
 
 /// The constraints the stored descriptor marks as set by a person (`x-curated-constraints`)
-/// whose value the new descriptor changed or dropped while not marking that key itself:
-/// the sidecar entry that held the constraint is gone, and finetype's value, or none,
-/// has replaced it. A key the new field marks again was moved in the sidecar on
-/// purpose; a field the new descriptor drops is a schema change, which the publish's
-/// own column check reads.
+/// that the new descriptor no longer marks: the sidecar entry that held the constraint
+/// is gone, and finetype's value, or none, stands in its place. That holds even when
+/// finetype's value is the same today: passing it would store a descriptor with no mark,
+/// and the next re-inference could then move the value with nothing to stop it. A key
+/// the new field marks again, with any value, was moved in the sidecar on purpose; a
+/// field the new descriptor drops is a schema change, which the publish's own column
+/// check reads.
 pub fn dropped_curated_constraints(stored: &Value, new: &Value) -> Vec<CuratedDrop> {
     let marked = |f: &serde_json::Map<String, Value>| -> Vec<String> {
         f.get(CURATED_KEY)
@@ -306,7 +308,7 @@ pub fn dropped_curated_constraints(stored: &Value, new: &Value) -> Vec<CuratedDr
                 continue;
             };
             let now = constraint(new_field, &key);
-            if now.as_ref() != Some(&old) && !remarked.contains(&key) {
+            if !remarked.contains(&key) {
                 out.push(CuratedDrop {
                     field: name.to_string(),
                     key,
@@ -474,9 +476,21 @@ mod tests {
             }]
         );
         assert_eq!(drops(json!({"name": "c"}))[0].new, None);
+        // Same value, no longer marked: the protection would lapse, so it is a drop.
+        assert_eq!(
+            drops(json!({"name": "c", "constraints": {"pattern": "[A-Z]+"}})),
+            [CuratedDrop {
+                field: "c".into(),
+                key: "pattern".into(),
+                old: json!("[A-Z]+"),
+                new: Some(json!("[A-Z]+")),
+            }]
+        );
         // An unmarked constraint (maxLength) moving is not a drop.
         assert_eq!(
-            drops(json!({"name": "c", "constraints": {"pattern": "[A-Z]+", "maxLength": 9}})),
+            drops(
+                json!({"name": "c", "constraints": {"pattern": "[A-Z]+", "maxLength": 9}, "x-curated-constraints": ["pattern"]})
+            ),
             []
         );
         // Marked again: moved in the sidecar on purpose.

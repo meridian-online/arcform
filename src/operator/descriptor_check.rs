@@ -95,6 +95,16 @@ fn coercible(declared: &str) -> Option<Vec<&'static str>> {
     Some(v)
 }
 
+/// What `minLength` and `maxLength` measure: the element count of a LIST or MAP, as Table
+/// Schema reads them on a collection, and the length of the text of anything else.
+fn size_of(col: &str, full_type: &str) -> String {
+    match normalise_physical(full_type).as_str() {
+        "LIST" => format!("len({col})"),
+        "MAP" => format!("cardinality({col})"),
+        _ => format!("length(CAST({col} AS VARCHAR))"),
+    }
+}
+
 /// Whether a normalised physical type is a number.
 fn is_numeric(phys: &str) -> bool {
     INTEGER_PHYSICAL.contains(&phys) || ["FLOAT", "DOUBLE", "DECIMAL"].contains(&phys)
@@ -422,7 +432,10 @@ fn field_probes(
                 probe(
                     key,
                     format!("{word} {key} {n}"),
-                    format!("{col} IS NOT NULL AND length({text}) {op} {n}"),
+                    format!(
+                        "{col} IS NOT NULL AND {} {op} {n}",
+                        size_of(&col, full_type)
+                    ),
                     false,
                 );
             }
@@ -472,7 +485,7 @@ fn field_probes(
                     format!(
                         "{col} IS NOT NULL AND NOT list_contains([{list}], CAST({col} AS {num}))"
                     )
-                } else if normalise_physical(full_type) != "VARCHAR" {
+                } else if !matches!(normalise_physical(full_type).as_str(), "VARCHAR" | "UUID") {
                     // In the column's own type, so a date or boolean member matches however
                     // the column renders as text.
                     let list = members
@@ -1044,6 +1057,35 @@ mod tests {
     fn a_uuid_column_reads_as_a_string() {
         let d = descriptor(json!([{ "name": "id", "type": "string" }]), json!({}));
         assert_eq!(hold_one(&d, "SELECT gen_random_uuid() AS id"), Ok(()));
+        // Its enum compares the text a reader sees, so case counts.
+        let rows = "SELECT CAST('0f8fad5b-d9cb-469f-a165-70867728950e' AS UUID) AS id";
+        let enum_of = |m: &str| {
+            descriptor(
+                json!([{ "name": "id", "type": "string", "constraints": { "enum": [m] } }]),
+                json!({}),
+            )
+        };
+        assert_eq!(
+            hold_one(&enum_of("0f8fad5b-d9cb-469f-a165-70867728950e"), rows),
+            Ok(())
+        );
+        assert!(hold_one(&enum_of("0F8FAD5B-D9CB-469F-A165-70867728950E"), rows).is_err());
+    }
+
+    #[test]
+    fn a_list_length_counts_its_elements() {
+        let rows = "SELECT [1, 2] AS xs";
+        let with = |c: Value| {
+            descriptor(
+                json!([{ "name": "xs", "type": "array", "constraints": c }]),
+                json!({}),
+            )
+        };
+        assert_eq!(
+            hold_one(&with(json!({ "maxLength": 2, "minLength": 2 })), rows),
+            Ok(())
+        );
+        assert!(hold_one(&with(json!({ "maxLength": 1 })), rows).is_err());
     }
 
     #[test]

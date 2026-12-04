@@ -467,17 +467,22 @@ fn compare_descriptors<'t, 'a>(
                 if !drops.is_empty() {
                     let list = drops
                         .iter()
-                        .map(|d| {
-                            format!(
+                        .map(|d| match &d.new {
+                            Some(new) if *new == d.old => format!(
+                                "field '{}' constraints.{} {} is no longer marked as set in \
+                                 the overrides",
+                                d.field, d.key, d.old
+                            ),
+                            new => format!(
                                 "field '{}' constraints.{} was {}, is now {}",
                                 d.field,
                                 d.key,
                                 d.old,
-                                d.new.as_ref().map_or_else(
+                                new.as_ref().map_or_else(
                                     || "absent".to_string(),
                                     serde_json::Value::to_string
                                 )
-                            )
+                            ),
                         })
                         .collect::<Vec<_>>()
                         .join("; ");
@@ -1716,7 +1721,7 @@ mod tests {
     }
 
     #[test]
-    fn fail_accepts_a_curated_constraint_kept_or_moved_in_the_sidecar() {
+    fn fail_holds_a_curated_constraint_until_it_is_removed_under_report() {
         let lake = Lake::new();
         let p = lake.parquet("t.parquet", TWENTY);
         let held = |n: u32, marked: bool| {
@@ -1733,12 +1738,22 @@ mod tests {
             .commit(&[failing("s.t", p.clone(), held(2, true))])
             .unwrap();
         assert!(out.committed);
-        // Same value, no longer marked: nothing a person set was lost.
-        let out = lake
+        // Same value, no longer marked: the entry is gone, so it is refused, or the
+        // next re-inference could move the value with no mark left to stop it.
+        let err = lake
             .commit(&[failing("s.t", p.clone(), held(2, false))])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("constraints.maxLength 2 is no longer marked as set in the overrides"),
+            "{err}"
+        );
+        // Removed on purpose: one publish under report, after which the lake holds no
+        // mark and a later change is finetype's to make.
+        let out = lake
+            .commit(&[input("s.t", p.clone(), held(2, false))])
             .unwrap();
         assert!(out.committed);
-        // Unmarked in the lake now, so a later change is finetype's to make.
         let out = lake.commit(&[failing("s.t", p, held(9, false))]).unwrap();
         assert!(out.committed);
     }
