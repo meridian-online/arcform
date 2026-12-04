@@ -771,6 +771,7 @@ mod tests {
             outputs: Vec::new(),
             measure_history: Default::default(),
             check_samples: true,
+            notify: None,
         };
 
         AssetGraph::build(&manifest, dir)

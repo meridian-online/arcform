@@ -635,6 +635,7 @@ fn a_spec_grown_by_recording_runs_under_the_bare_binary() {
         outputs: Vec::new(),
         measure_history: Default::default(),
         check_samples: true,
+        notify: None,
     };
     manifest.steps.push(Step {
         name: "fetch".into(),

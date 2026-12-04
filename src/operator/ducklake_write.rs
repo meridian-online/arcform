@@ -808,6 +808,7 @@ impl Job<'_> {
         })?;
         let record_key = self.cfg.record_key(&run_id);
         let record_url = format!("{}{record_key}", self.cfg.public_base);
+        let queued_url = record_url.clone();
         let work = Work::new()?;
         let mut queued = false;
         let mut on_landed = |outcome: &CommitOutcome| {
@@ -817,6 +818,7 @@ impl Job<'_> {
                 crate::lake::queue_run_record_upload(
                     Arc::clone(&store),
                     record_key.clone(),
+                    queued_url.clone(),
                     outcome.snapshot_id,
                 );
                 queued = true;
@@ -847,6 +849,7 @@ impl Job<'_> {
             crate::lake::queue_run_record_upload(
                 Arc::clone(&store),
                 record_key.clone(),
+                queued_url.clone(),
                 published.outcome.snapshot_id,
             );
             queued = true;

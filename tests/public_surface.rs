@@ -49,7 +49,7 @@ use std::path::{Path, PathBuf};
 
 /// Every type, constant and function `arcform::spec` re-exports, and the module that
 /// owns it. An `impl` on any of these names may only appear in its owning file.
-const EXPORTED: [(&str, &str); 60] = [
+const EXPORTED: [(&str, &str); 62] = [
     ("Manifest", "manifest.rs"),
     ("Step", "manifest.rs"),
     ("Severity", "manifest.rs"),
@@ -58,6 +58,8 @@ const EXPORTED: [(&str, &str); 60] = [
     ("Defaults", "manifest.rs"),
     ("RetryPolicy", "manifest.rs"),
     ("Hooks", "manifest.rs"),
+    ("Notify", "manifest.rs"),
+    ("NotifyOn", "manifest.rs"),
     ("AssetOverride", "manifest.rs"),
     ("MANIFEST_FILENAME", "manifest.rs"),
     ("Precondition", "precondition.rs"),
@@ -143,7 +145,7 @@ const WORDS_EXPORTED: [(&str, &str); 7] = [
 
 /// Every module file in the crate. Frozen so a new one cannot be added without
 /// passing under the checks below.
-const MODULE_FILES: [&str; 64] = [
+const MODULE_FILES: [&str; 65] = [
     "asset.rs",
     "asset_kind.rs",
     "bridge.rs",
@@ -187,6 +189,9 @@ const MODULE_FILES: [&str; 64] = [
     "mcp/finetype.rs",
     "mcp/hero.rs",
     "mcp/mod.rs",
+    // The end-of-run summary, `arc runs show`, and the signed webhook. Private to the
+    // crate: it exports nothing.
+    "notify.rs",
     "operator.rs",
     // Works out a parameter's `x-at-most` bound on the data a step reads, for the run's
     // refusal and for a description. Private to the crate: it exports nothing.
@@ -260,7 +265,7 @@ const MODULE_FILES: [&str; 64] = [
 /// `src/spec.rs`: editing an existing spec goes through the write path, which splices
 /// original bytes and never re-serialises. This freeze keeps any change to that
 /// arrangement a deliberate, version-visible act instead of a silent drift.
-const FROZEN_DERIVES: [(&str, &str, &[&str]); 42] = [
+const FROZEN_DERIVES: [(&str, &str, &[&str]); 44] = [
     (
         "words.rs",
         "Alias",
@@ -303,6 +308,31 @@ const FROZEN_DERIVES: [(&str, &str, &[&str]); 42] = [
         "manifest.rs",
         "Manifest",
         &["Debug", "Clone", "Serialize", "Deserialize"],
+    ),
+    (
+        "manifest.rs",
+        "Notify",
+        &[
+            "Debug",
+            "Clone",
+            "PartialEq",
+            "Eq",
+            "Serialize",
+            "Deserialize",
+        ],
+    ),
+    (
+        "manifest.rs",
+        "NotifyOn",
+        &[
+            "Debug",
+            "Clone",
+            "Copy",
+            "PartialEq",
+            "Eq",
+            "Serialize",
+            "Deserialize",
+        ],
     ),
     (
         "manifest.rs",
@@ -1225,6 +1255,8 @@ fn exported_modules_declare_only_contracted_items() {
             "RetryPolicy",
             "Hooks",
             "AssetOverride",
+            "Notify",
+            "NotifyOn",
             "MANIFEST_FILENAME",
             // Re-exported entry points. Everything else on these types —
             // `new_project`, `has_sql_steps`, `Step::new`, `Step::is_sql` —

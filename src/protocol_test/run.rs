@@ -366,6 +366,8 @@ fn rewrite_manifest(
         |db| db.to_string_lossy().into_owned(),
     );
     map.insert("db".into(), db.into());
+    // A test never tells anyone: its webhook would report a run on fixtures as the real one.
+    map.remove("notify");
     let Some(steps) = map.get_mut("steps").and_then(Value::as_sequence_mut) else {
         return Err(cannot("it has no list of steps".into()));
     };

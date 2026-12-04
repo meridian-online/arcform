@@ -114,6 +114,12 @@ pub enum Commands {
         cmd: HistoryCmd,
     },
 
+    /// Read the record of a run: what it did, how its checks fared, what it measured.
+    Runs {
+        #[command(subcommand)]
+        cmd: RunsCmd,
+    },
+
     /// Run one command line on the shell arc runs every `command:` on: brush, a
     /// bash-compatible shell built into arc at a pinned version. No profile or rc file is
     /// read. Exits with the line's own status. Use it to try a step's command as `arc run`
@@ -138,6 +144,11 @@ pub enum Commands {
         /// Require the publish steps to publish live; fail if a write credential is missing
         #[arg(long)]
         publish: bool,
+
+        /// Exit 2, as a failed run does, when a check warned. Without it a run whose checks
+        /// only warned exits 0; either way its record says it succeeded.
+        #[arg(long)]
+        fail_on_warn: bool,
     },
 
     /// Run the Protocol's tests in tests.yaml against their fixture files, in a temporary copy
@@ -817,6 +828,31 @@ pub enum EditOp {
     },
 }
 
+/// The run-record verbs.
+#[derive(Subcommand)]
+pub enum RunsCmd {
+    /// Print a run's outcome, its check counts and how its webhook went; with `--checks`,
+    /// every check with its risk and sample rows, and every measure.
+    Show {
+        /// The run's id, as its record under build/.arcform/runs/ is named; the newest run
+        /// when left out.
+        run: Option<String>,
+
+        /// Protocol directory (where arcform.yaml lives).
+        #[arg(long, default_value = ".")]
+        dir: PathBuf,
+
+        /// Print every check with its risk and sample rows, and every measure.
+        #[arg(long)]
+        checks: bool,
+
+        /// Print the run's checks and measures as JSON, as the run_checks MCP tool returns
+        /// them, and nothing else.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
 /// The local-history verbs. Entry ids come from `arc history list`, and a
 /// file's ids from `arc history list --file` for that same file.
 #[derive(Subcommand)]
@@ -1320,13 +1356,26 @@ pub fn init_at(name: &str, base: &std::path::Path) -> Result<()> {
 }
 
 /// Execute the `arc run` command.
-pub fn run_pipeline(force: bool, publish: bool, raw_params: &[String]) -> Result<()> {
+pub fn run_pipeline(
+    force: bool,
+    publish: bool,
+    fail_on_warn: bool,
+    raw_params: &[String],
+) -> Result<()> {
     let cli_params = crate::runner::parse_params(raw_params)?;
     let cwd = std::env::current_dir()?;
     let manifest = Manifest::load(&cwd)?;
     let engine = DuckDbEngine;
     let state = DuckDbStateBackend::for_protocol(&manifest, &cwd)?;
-    crate::runner::run_with_publish(&cwd, &engine, &state, force, &cli_params, publish)
+    crate::runner::run_with_options(
+        &cwd,
+        &engine,
+        &state,
+        force,
+        &cli_params,
+        publish,
+        fail_on_warn,
+    )
 }
 
 /// Execute `arc test`: run every test (or the one `name`), writing each result to `out` as it
@@ -1501,7 +1550,9 @@ pub fn dispatch(cli: Cli) -> Result<()> {
             force,
             params,
             publish,
-        } => run_pipeline(force, publish, &params),
+            fail_on_warn,
+        } => run_pipeline(force, publish, fail_on_warn, &params),
+        Commands::Runs { cmd } => dispatch_runs(cmd, &mut std::io::stdout()),
         Commands::Test { name, dir, junit } => test_protocol(
             &dir,
             name.as_deref(),
@@ -1528,6 +1579,28 @@ pub fn dispatch(cli: Cli) -> Result<()> {
         }
         Commands::Table { cmd } => dispatch_table(cmd, &mut std::io::stdout()),
         Commands::Skills { cmd } => dispatch_skills(cmd, &mut std::io::stdout()),
+    }
+}
+
+/// Execute an `arc runs` verb.
+fn dispatch_runs(cmd: RunsCmd, out: &mut impl Write) -> Result<()> {
+    match cmd {
+        RunsCmd::Show {
+            run,
+            dir,
+            checks,
+            json,
+        } => {
+            let contract = crate::contract::load_contract(&dir, run.as_deref())?;
+            if json {
+                let text = serde_json::to_string_pretty(&crate::notify::checks_json(&contract))
+                    .map_err(std::io::Error::other)?;
+                writeln!(out, "{text}")?;
+            } else {
+                crate::notify::write_run(out, &contract, checks)?;
+            }
+            Ok(())
+        }
     }
 }
 
