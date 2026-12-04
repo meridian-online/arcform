@@ -548,11 +548,7 @@ impl Manifest {
 
     /// Validate manifest constraints.
     fn validate(&self) -> Result<()> {
-        if self.name.is_empty() {
-            return Err(Error::ManifestValidation(
-                "project name cannot be empty".to_string(),
-            ));
-        }
+        check_protocol_name(&self.name)?;
 
         // Validate defaults.retry if present.
         if let Some(ref defaults) = self.defaults
@@ -878,10 +874,87 @@ impl Manifest {
     }
 }
 
+/// Refuse a Protocol name outside `[a-z][a-z0-9_]*`.
+///
+/// One name serves as a URL segment, a SQL identifier, a file name and a forge
+/// account or repository name, so it starts with a lowercase letter and holds only
+/// lowercase letters, digits and underscores. An empty or blank name is refused as
+/// empty; any other name outside the pattern is refused with the rule spelt out.
+pub(crate) fn check_protocol_name(name: &str) -> Result<()> {
+    if name.trim().is_empty() {
+        return Err(Error::ManifestValidation(
+            "project name cannot be empty".to_string(),
+        ));
+    }
+    let mut chars = name.chars();
+    let starts_with_letter = chars.next().is_some_and(|c| c.is_ascii_lowercase());
+    let rest_allowed = chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
+    if starts_with_letter && rest_allowed {
+        return Ok(());
+    }
+    Err(Error::ManifestValidation(format!(
+        "protocol name '{name}' must match [a-z][a-z0-9_]*: a lowercase letter, then \
+         lowercase letters, digits or underscores (for example '{}')",
+        suggested_name(name)
+    )))
+}
+
+/// A name close to `name` that follows the Protocol name rule, offered in the refusal:
+/// lowercased, with each run of other characters made one underscore, and a `p_`
+/// prefix when what is left does not start with a letter.
+fn suggested_name(name: &str) -> String {
+    let mut out = String::new();
+    for c in name.chars().flat_map(char::to_lowercase) {
+        if c.is_ascii_lowercase() || c.is_ascii_digit() {
+            out.push(c);
+        } else if !out.ends_with('_') {
+            out.push('_');
+        }
+    }
+    let out = out.trim_matches('_').to_string();
+    match out.chars().next() {
+        Some(c) if c.is_ascii_lowercase() => out,
+        Some(_) => format!("p_{out}"),
+        None => "protocol".to_string(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::fs;
+
+    // A Protocol name follows [a-z][a-z0-9_]*; anything else is refused with the rule
+    // and a nearby name that follows it.
+    #[test]
+    fn protocol_names_follow_the_rule() {
+        for ok in [
+            "p",
+            "palmer_penguins",
+            "earthquakes_2025",
+            "naics_2022",
+            "a_",
+        ] {
+            check_protocol_name(ok).unwrap_or_else(|e| panic!("{ok} refused: {e}"));
+        }
+        for (bad, suggested) in [
+            ("palmer-penguins", "palmer_penguins"),
+            ("Penguins", "penguins"),
+            ("2025_quakes", "p_2025_quakes"),
+            ("_hidden", "hidden"),
+            ("my project", "my_project"),
+            ("nyc.yellow--taxi", "nyc_yellow_taxi"),
+            ("é", "protocol"),
+        ] {
+            let err = check_protocol_name(bad).unwrap_err().to_string();
+            assert!(err.contains("[a-z][a-z0-9_]*"), "{bad}: {err}");
+            assert!(err.contains(&format!("'{suggested}'")), "{bad}: {err}");
+        }
+        for blank in ["", "   "] {
+            let err = check_protocol_name(blank).unwrap_err().to_string();
+            assert!(err.contains("cannot be empty"), "{blank:?}: {err}");
+        }
+    }
 
     /// Helper: create a SQL step with no asset declarations.
     fn sql_step(name: &str, sql: &str) -> Step {

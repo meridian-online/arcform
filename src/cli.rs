@@ -1248,11 +1248,7 @@ pub fn init(name: &str) -> Result<()> {
 /// Execute the `arc init` command in a given base directory.
 /// Separated from `init` for testability — tests pass a tempdir as `base`.
 pub fn init_at(name: &str, base: &std::path::Path) -> Result<()> {
-    if name.trim().is_empty() {
-        return Err(Error::ManifestValidation(
-            "project name cannot be empty".to_string(),
-        ));
-    }
+    crate::manifest::check_protocol_name(name)?;
 
     let project_dir = base.join(name);
     if project_dir.exists() {
@@ -2236,9 +2232,9 @@ mod tests {
     #[test]
     fn test_init_creates_project_structure() {
         let base = tempfile::tempdir().unwrap();
-        init_at("my-project", base.path()).unwrap();
+        init_at("my_project", base.path()).unwrap();
 
-        let project = base.path().join("my-project");
+        let project = base.path().join("my_project");
         assert!(
             project.join("arcform.yaml").is_file(),
             "arcform.yaml should exist"
@@ -2304,8 +2300,8 @@ mod tests {
     #[test]
     fn test_init_project_already_exists() {
         let base = tempfile::tempdir().unwrap();
-        init_at("my-project", base.path()).unwrap();
-        let err = init_at("my-project", base.path()).unwrap_err();
+        init_at("my_project", base.path()).unwrap();
+        let err = init_at("my_project", base.path()).unwrap_err();
         assert!(
             err.to_string().contains("already exists"),
             "should reject existing project: {err}"

@@ -1,4 +1,4 @@
-name: change-before-create
+name: change_before_create
 engine: duckdb
 steps:
   - name: step_1

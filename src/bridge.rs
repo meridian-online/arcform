@@ -275,11 +275,7 @@ pub fn init_from_descriptor(name: &str, descriptor_path: &Path) -> Result<()> {
 /// Generate a project from a descriptor under `base`. Separated from
 /// [`init_from_descriptor`] for testability — tests pass a tempdir as `base`.
 pub fn init_from_descriptor_at(name: &str, descriptor_path: &Path, base: &Path) -> Result<()> {
-    if name.trim().is_empty() {
-        return Err(Error::ManifestValidation(
-            "project name cannot be empty".to_string(),
-        ));
-    }
+    crate::manifest::check_protocol_name(name)?;
 
     let bytes = std::fs::read(descriptor_path).map_err(|source| Error::FileRead {
         path: descriptor_path.to_path_buf(),

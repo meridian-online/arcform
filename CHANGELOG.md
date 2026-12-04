@@ -9,6 +9,10 @@ Rationale for each change is recorded in the project's design notes and commit h
 
 ## [Unreleased]
 
+### Changed
+
+- **A Protocol's name must be a lowercase letter followed by lowercase letters, digits or underscores (`[a-z][a-z0-9_]*`).** One name serves as a URL segment, a SQL identifier, a file name and a forge account or repository name, so arc now refuses an `arcform.yaml` `name:` outside that pattern, and `arc init`, `arc init --from-descriptor` and `arc create-protocol` refuse one on the command line or taken from the folder's name. The refusal names the rule and suggests a name that follows it, such as `palmer_penguins` for `palmer-penguins`. Before, arc checked only that the name was not empty; a Protocol named with a hyphen, a capital or a leading digit needs its `name:` changed.
+
 ### Fixed
 
 - **For a statement DuckDB's reading cannot take, and when no DuckDB 2 answers, `COPY t FROM 'path'` now records the path as read and the table as produced.** This fallback reader had it backwards, recording the table as read and the path as produced, so a step that loads raw files with `COPY … FROM` showed its files as outputs and its table as an input, unlike under DuckDB's reading. The path is a file, or a pattern when it is a glob such as `in/*.csv`, as a file reader's path is. `COPY t TO 'path'` and DuckDB's reading are unchanged.

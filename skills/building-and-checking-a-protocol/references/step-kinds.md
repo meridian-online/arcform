@@ -106,5 +106,5 @@ Only when no operation, SQL step or operator can do the work: a tool arc has no 
 Give it a `description:`, and declare what it reads (`depends_on:`) and writes (`produces:`), because arc cannot see either. Without a precondition a command step runs on every run.
 
 ```json tool=protocol_edit
-{"edit": "append", "path": "steps", "item": "  - name: bundle_outputs\n    description: Zip the exported file for the user to send\n    command: zip -qj build/outputs.zip build/sales.parquet\n    depends_on: [build/sales.parquet]\n    produces: [build/outputs.zip]\n", "dir": "/Users/me/work/monthly-sales"}
+{"edit": "append", "path": "steps", "item": "  - name: bundle_outputs\n    description: Zip the exported file for the user to send\n    command: zip -qj build/outputs.zip build/sales.parquet\n    depends_on: [build/sales.parquet]\n    produces: [build/outputs.zip]\n", "dir": "/Users/me/work/monthly_sales"}
 ```

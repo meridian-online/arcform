@@ -33,8 +33,8 @@ use arcform::spec::{
 };
 
 const SPEC_V1: &str = "name: fixture\nsteps: []\n";
-const SPEC_V2: &str = "name: fixture-renamed\nsteps: []\n";
-const SPEC_NOW: &str = "name: fixture-now\nsteps: []\n";
+const SPEC_V2: &str = "name: fixture_renamed\nsteps: []\n";
+const SPEC_NOW: &str = "name: fixture_now\nsteps: []\n";
 const A_V1: &str = "# chart a\nmark: lineY\n";
 const A_V2: &str = "# chart a\nmark: areaY\n";
 const A_NOW: &str = "# chart a\nmark: dot\n";
