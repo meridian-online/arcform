@@ -25,6 +25,7 @@ Extracts members of a zip archive into a directory.
 | Key | Names | Required | Description |
 |---|---|---|---|
 | `dest` | directory | yes | The directory the members are extracted into, recorded as each file under it when `members` names them. |
+| `dates` | file | no | Optional JSON file recording each extracted member's zip-recorded date (local `YYYY-MM-DD`, no time zone) as `{"member", "date"}` rows for a `sql:` step to read. |
 
 ### Parameters
 

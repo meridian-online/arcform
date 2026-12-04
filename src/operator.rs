@@ -330,7 +330,8 @@ pub(crate) fn with_schema(op_name: &str) -> Option<serde_json::Value> {
                     "description": "Explicit member names to extract (exact match). Supply this or `pattern`."
                 },
                 "pattern": { "type": "string", "description": "Regex tested (unanchored) against each member name; matches are extracted. Supply this or `members`." },
-                "dest": { "type": "string", "description": "Destination directory, relative to the protocol dir." }
+                "dest": { "type": "string", "description": "Destination directory, relative to the protocol dir." },
+                "dates": { "type": "string", "description": "Optional JSON file path, relative to the protocol dir, recording each extracted member's zip-recorded date (local YYYY-MM-DD with no time zone) as `{\"member\", \"date\"}` rows." }
             }),
             &["archive", "dest"],
         ),
@@ -882,11 +883,18 @@ const DESCRIBED: &[Described] = &[
             "file",
             "The zip archive to extract, relative to the protocol directory.",
         )],
-        writes: &[role(
-            "dest",
-            "directory",
-            "The directory the members are extracted into, recorded as each file under it when `members` names them.",
-        )],
+        writes: &[
+            role(
+                "dest",
+                "directory",
+                "The directory the members are extracted into, recorded as each file under it when `members` names them.",
+            ),
+            role(
+                "dates",
+                "file",
+                "Optional JSON file recording each extracted member's zip-recorded date (local `YYYY-MM-DD`, no time zone) as `{\"member\", \"date\"}` rows for a `sql:` step to read.",
+            ),
+        ],
     },
     Described {
         name: "datapackage_describe",
@@ -6046,6 +6054,10 @@ struct ArchiveExtractConfig {
     /// Destination directory, relative to the manifest dir. Members are written under
     /// it preserving their real-case relative path.
     dest: String,
+    /// Optional JSON file path, relative to the manifest dir, recording each extracted
+    /// member's zip-recorded date as `[{"member": "<name>", "date": "YYYY-MM-DD"}]`.
+    #[serde(default)]
+    dates: Option<String>,
 }
 
 impl ArchiveExtractConfig {
@@ -6056,6 +6068,13 @@ impl ArchiveExtractConfig {
         if cfg.members.is_empty() && cfg.pattern.is_none() {
             return Err(Error::ManifestValidation(
                 "archive_extract: specify at least one of `members` or `pattern`".to_string(),
+            ));
+        }
+        if let Some(dates) = &cfg.dates
+            && (dates.trim().is_empty() || dates.ends_with('/') || dates.ends_with('\\'))
+        {
+            return Err(Error::ManifestValidation(
+                "archive_extract: `dates` must be a non-empty file path".to_string(),
             ));
         }
         Ok(cfg)
@@ -6105,21 +6124,223 @@ fn safe_relative(name: &str) -> Option<PathBuf> {
     Some(rel)
 }
 
+/// One row written into the `dates` JSON file: the zip member's name and the local
+/// date (`YYYY-MM-DD`, no time zone) its central-directory entry records.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+struct ExtractedMemberDate {
+    member: String,
+    date: String,
+}
+
+/// IEEE 802.3 CRC-32, used to verify Info-ZIP Unicode Path (`0x7075`) extra fields
+/// when scanning central directory entries directly.
+fn ieee_crc32(bytes: &[u8]) -> u32 {
+    let mut crc = 0xffff_ffffu32;
+    for &b in bytes {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+/// Decode a CP437 byte sequence (used by zip central directory entries when the UTF-8
+/// flag bit 11 is unset and no Unicode Path extra field applies).
+fn decode_cp437(bytes: &[u8]) -> String {
+    #[rustfmt::skip]
+    const UPPER: [char; 128] = [
+        'Ç', 'ü', 'é', 'â', 'ä', 'à', 'å', 'ç', 'ê', 'ë', 'è', 'ï', 'î', 'ì', 'Ä', 'Å',
+        'É', 'æ', 'Æ', 'ô', 'ö', 'ò', 'û', 'ù', 'ÿ', 'Ö', 'Ü', '¢', '£', '¥', '₧', 'ƒ',
+        'á', 'í', 'ó', 'ú', 'ñ', 'Ñ', 'ª', 'º', '¿', '⌐', '¬', '½', '¼', '¡', '«', '»',
+        '░', '▒', '▓', '│', '┤', '╡', '╢', '╖', '╕', '╣', '║', '╗', '╝', '╜', '╛', '┐',
+        '└', '┴', '┬', '├', '─', '┼', '╞', '╟', '╚', '╔', '╩', '╦', '╠', '═', '╬', '╧',
+        '╨', '╤', '╥', '╙', '╘', '╒', '╓', '╫', '╪', '┘', '┌', '█', '▄', '▌', '▐', '▀',
+        'α', 'ß', 'Γ', 'π', 'Σ', 'σ', 'µ', 'τ', 'Φ', 'Θ', 'Ω', 'δ', '∞', 'φ', 'ε', '∩',
+        '≡', '±', '≥', '≤', '⌠', '⌡', '÷', '≈', '°', '∙', '·', '√', 'ⁿ', '²', '■', '\u{00a0}',
+    ];
+    bytes
+        .iter()
+        .map(|&b| {
+            if b < 0x80 {
+                b as char
+            } else {
+                UPPER[(b - 0x80) as usize]
+            }
+        })
+        .collect()
+}
+
+/// Look up an Info-ZIP Unicode Path extra field (`0x7075`) matching `name_raw`'s CRC-32.
+fn unicode_path_from_extra(extra: &[u8], name_raw: &[u8]) -> Option<String> {
+    let mut pos = 0;
+    while pos + 4 <= extra.len() {
+        let id = u16::from_le_bytes([extra[pos], extra[pos + 1]]);
+        let len = u16::from_le_bytes([extra[pos + 2], extra[pos + 3]]) as usize;
+        pos += 4;
+        if pos + len > extra.len() {
+            break;
+        }
+        let data = &extra[pos..pos + len];
+        pos += len;
+        if id == 0x7075 && data.len() >= 5 && data[0] == 1 {
+            let expected_crc = u32::from_le_bytes([data[1], data[2], data[3], data[4]]);
+            if expected_crc == ieee_crc32(name_raw)
+                && let Ok(s) = std::str::from_utf8(&data[5..])
+            {
+                return Some(s.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Walk the zip's central directory from `cd_start` and return every non-directory
+/// entry's name in archive order, preserving duplicates.
+///
+/// `zip::ZipArchive` indexes entries into a map keyed by name, silently collapsing
+/// duplicate central-directory entries to the last one. Scanning the central directory
+/// records directly lets `archive_extract` detect and refuse a selected member that
+/// appears more than once before extracting or writing anything.
+fn read_central_directory_file_names<R: std::io::Read + std::io::Seek>(
+    reader: &mut R,
+    cd_start: u64,
+) -> Result<Vec<String>> {
+    use std::io::SeekFrom;
+    const CD_MAGIC: [u8; 4] = [0x50, 0x4b, 0x01, 0x02];
+
+    reader
+        .seek(SeekFrom::Start(cd_start))
+        .map_err(|e| fetch_failed(format!("archive_extract: seek central directory: {}", e)))?;
+
+    let mut names = Vec::new();
+    let mut sig = [0u8; 4];
+    loop {
+        if let Err(e) = reader.read_exact(&mut sig) {
+            if e.kind() == std::io::ErrorKind::UnexpectedEof {
+                break;
+            }
+            return Err(fetch_failed(format!(
+                "archive_extract: read central directory: {}",
+                e
+            )));
+        }
+        if sig != CD_MAGIC {
+            break;
+        }
+        let mut rest = [0u8; 42];
+        reader
+            .read_exact(&mut rest)
+            .map_err(|e| fetch_failed(format!("archive_extract: read central header: {}", e)))?;
+        // Offsets relative to the 46-byte header, shifted by 4 bytes for `sig`.
+        let flags = u16::from_le_bytes([rest[4], rest[5]]);
+        let name_len = u16::from_le_bytes([rest[24], rest[25]]) as usize;
+        let extra_len = u16::from_le_bytes([rest[26], rest[27]]) as usize;
+        let comment_len = u16::from_le_bytes([rest[28], rest[29]]) as usize;
+
+        let mut name_raw = vec![0u8; name_len];
+        reader.read_exact(&mut name_raw).map_err(|e| {
+            fetch_failed(format!("archive_extract: read central header name: {}", e))
+        })?;
+        let mut extra_raw = vec![0u8; extra_len];
+        reader.read_exact(&mut extra_raw).map_err(|e| {
+            fetch_failed(format!("archive_extract: read central header extra: {}", e))
+        })?;
+        if comment_len > 0 {
+            reader
+                .seek(SeekFrom::Current(comment_len as i64))
+                .map_err(|e| {
+                    fetch_failed(format!(
+                        "archive_extract: skip central header comment: {}",
+                        e
+                    ))
+                })?;
+        }
+
+        let name = unicode_path_from_extra(&extra_raw, &name_raw).unwrap_or_else(|| {
+            if flags & (1 << 11) != 0 {
+                String::from_utf8_lossy(&name_raw).into_owned()
+            } else {
+                decode_cp437(&name_raw)
+            }
+        });
+        if name.ends_with('/') || name.ends_with('\\') {
+            continue;
+        }
+        names.push(name);
+    }
+    Ok(names)
+}
+
 /// Extract the selected members of a zip `reader` into `dest`: case-preserving on
-/// disk, zip-slip guarded, atomic per-file write. Returns the written paths. Factored
-/// out of `run` so the extraction is unit-testable against an in-memory zip.
+/// disk, zip-slip guarded, atomic per-file write. When `dates_out` is set, also writes
+/// each extracted member's zip-recorded local date (`YYYY-MM-DD`, no time zone) as a
+/// JSON array of `{"member", "date"}` objects sorted by `member`.
+///
+/// Validates all selected members before creating or writing any output: every explicit
+/// entry in `members` must appear in the archive exactly once, no selected member may
+/// appear more than once, and when `dates_out` is set every selected member must carry
+/// a valid date in the archive. Returns the written member paths. Factored out of `run`
+/// so extraction is unit-testable against an in-memory zip.
 fn extract_members<R: std::io::Read + std::io::Seek>(
     reader: R,
     dest: &Path,
     members: &[String],
     pattern: Option<&regex::Regex>,
+    dates_out: Option<&Path>,
 ) -> Result<Vec<PathBuf>> {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    // First validate the zip and read every central-directory file name (preserving
+    // duplicates, which `zip::ZipArchive` collapses into an IndexMap).
+    let archive = zip::ZipArchive::new(reader)
+        .map_err(|e| fetch_failed(format!("archive_extract: open zip: {}", e)))?;
+    let cd_start = archive.central_directory_start();
+    let mut reader = archive.into_inner();
+    let cd_names = read_central_directory_file_names(&mut reader, cd_start)?;
+
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    for name in &cd_names {
+        if member_selected(name, members, pattern) {
+            *counts.entry(name.clone()).or_insert(0) += 1;
+        }
+    }
+    for m in members {
+        let count = counts.get(m).copied().unwrap_or(0);
+        if count != 1 {
+            return Err(fetch_failed(format!(
+                "archive_extract: archive holds {} members named '{}'; expected 1",
+                count, m
+            )));
+        }
+    }
+    for (name, count) in &counts {
+        if *count > 1 {
+            return Err(fetch_failed(format!(
+                "archive_extract: archive holds {} members named '{}'; expected 1",
+                count, name
+            )));
+        }
+    }
+
+    // Re-open the archive (every selected name is now known to be unique) and
+    // pre-validate paths and recorded dates before touching the filesystem.
     let mut archive = zip::ZipArchive::new(reader)
         .map_err(|e| fetch_failed(format!("archive_extract: open zip: {}", e)))?;
-    let mut written = Vec::new();
+
+    struct PlannedMember {
+        index: usize,
+        name: String,
+        rel: PathBuf,
+        date: Option<String>,
+    }
+
+    let mut plan: Vec<PlannedMember> = Vec::new();
+    let mut seen_rel: BTreeSet<PathBuf> = BTreeSet::new();
     for i in 0..archive.len() {
-        let mut entry = archive
-            .by_index(i)
+        let entry = archive
+            .by_index_raw(i)
             .map_err(|e| fetch_failed(format!("archive_extract: read entry {}: {}", i, e)))?;
         if entry.is_dir() {
             continue;
@@ -6134,8 +6355,58 @@ fn extract_members<R: std::io::Read + std::io::Seek>(
                 name
             ))
         })?;
-        let target = dest.join(&rel);
-        if let Some(parent) = target.parent() {
+        if !seen_rel.insert(rel.clone()) {
+            return Err(fetch_failed(format!(
+                "archive_extract: multiple selected members resolve to '{}'",
+                rel.display()
+            )));
+        }
+        if let Some(dp) = dates_out
+            && dest.join(&rel) == dp
+        {
+            return Err(fetch_failed(format!(
+                "archive_extract: dates path '{}' collides with extracted member '{}'",
+                dp.display(),
+                name
+            )));
+        }
+        let date = if dates_out.is_some() {
+            let dt = entry.last_modified().ok_or_else(|| {
+                fetch_failed(format!(
+                    "archive_extract: member '{}' carries no valid date in the archive",
+                    name
+                ))
+            })?;
+            Some(format!(
+                "{:04}-{:02}-{:02}",
+                dt.year(),
+                dt.month(),
+                dt.day()
+            ))
+        } else {
+            None
+        };
+        plan.push(PlannedMember {
+            index: i,
+            name,
+            rel,
+            date,
+        });
+    }
+
+    std::fs::create_dir_all(dest)
+        .map_err(|e| fetch_failed(format!("archive_extract: mkdir {}: {}", dest.display(), e)))?;
+
+    let mut written = Vec::with_capacity(plan.len());
+    let mut recorded_dates = Vec::with_capacity(plan.len());
+    for item in plan {
+        let mut entry = archive.by_index(item.index).map_err(|e| {
+            fetch_failed(format!("archive_extract: read entry {}: {}", item.index, e))
+        })?;
+        let target = dest.join(&item.rel);
+        if let Some(parent) = target.parent()
+            && !parent.as_os_str().is_empty()
+        {
             std::fs::create_dir_all(parent).map_err(|e| {
                 fetch_failed(format!(
                     "archive_extract: mkdir {}: {}",
@@ -6151,8 +6422,9 @@ fn extract_members<R: std::io::Read + std::io::Seek>(
         let mut f = std::fs::File::create(&tmp).map_err(|e| {
             fetch_failed(format!("archive_extract: create {}: {}", tmp.display(), e))
         })?;
-        std::io::copy(&mut entry, &mut f)
-            .map_err(|e| fetch_failed(format!("archive_extract: extract '{}': {}", name, e)))?;
+        std::io::copy(&mut entry, &mut f).map_err(|e| {
+            fetch_failed(format!("archive_extract: extract '{}': {}", item.name, e))
+        })?;
         let _ = f.sync_all();
         drop(f);
         std::fs::rename(&tmp, &target).map_err(|e| {
@@ -6163,7 +6435,50 @@ fn extract_members<R: std::io::Read + std::io::Seek>(
             ))
         })?;
         written.push(target);
+        if let Some(date) = item.date {
+            recorded_dates.push(ExtractedMemberDate {
+                member: item.name,
+                date,
+            });
+        }
     }
+
+    if let Some(dates_path) = dates_out {
+        recorded_dates.sort_by(|a, b| a.member.cmp(&b.member));
+        let mut payload = serde_json::to_string_pretty(&recorded_dates)
+            .map_err(|e| fetch_failed(format!("archive_extract: serialize dates: {}", e)))?;
+        payload.push('\n');
+        if let Some(parent) = dates_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                fetch_failed(format!(
+                    "archive_extract: mkdir {}: {}",
+                    parent.display(),
+                    e
+                ))
+            })?;
+        }
+        let mut tmp_os = dates_path.as_os_str().to_os_string();
+        tmp_os.push(".part");
+        let tmp = PathBuf::from(tmp_os);
+        let mut f = std::fs::File::create(&tmp).map_err(|e| {
+            fetch_failed(format!("archive_extract: create {}: {}", tmp.display(), e))
+        })?;
+        std::io::Write::write_all(&mut f, payload.as_bytes()).map_err(|e| {
+            fetch_failed(format!("archive_extract: write {}: {}", tmp.display(), e))
+        })?;
+        let _ = f.sync_all();
+        drop(f);
+        std::fs::rename(&tmp, dates_path).map_err(|e| {
+            fetch_failed(format!(
+                "archive_extract: rename {}: {}",
+                dates_path.display(),
+                e
+            ))
+        })?;
+    }
+
     Ok(written)
 }
 
@@ -6205,6 +6520,9 @@ impl Operator for ArchiveExtract {
                 );
             }
         }
+        if let Some(dates) = &cfg.dates {
+            assets.record_produces(dates.clone(), crate::asset_kind::AssetKind::File);
+        }
         Ok(assets)
     }
 
@@ -6213,9 +6531,7 @@ impl Operator for ArchiveExtract {
         let pattern = cfg.compiled_pattern()?;
         let archive_path = ctx.dir.join(&cfg.archive);
         let dest = ctx.dir.join(&cfg.dest);
-        std::fs::create_dir_all(&dest).map_err(|e| {
-            fetch_failed(format!("archive_extract: mkdir {}: {}", dest.display(), e))
-        })?;
+        let dates_path = cfg.dates.as_deref().map(|d| ctx.dir.join(d));
         let file = std::fs::File::open(&archive_path).map_err(|e| {
             fetch_failed(format!(
                 "archive_extract: open {}: {}",
@@ -6223,7 +6539,13 @@ impl Operator for ArchiveExtract {
                 e
             ))
         })?;
-        extract_members(file, &dest, &cfg.members, pattern.as_ref())?;
+        extract_members(
+            file,
+            &dest,
+            &cfg.members,
+            pattern.as_ref(),
+            dates_path.as_deref(),
+        )?;
         Ok(StepOutput {
             stderr: String::new(),
             stdout: None,
@@ -10896,6 +11218,13 @@ out: build/records.jsonl
         // invalid `pattern` regex
         let bad: Value = serde_yaml::from_str("archive: a.zip\npattern: '('\ndest: out").unwrap();
         assert!(assets_for("archive_extract", Some(&bad)).is_err());
+        // blank or directory-shaped `dates` path
+        let bad: Value =
+            serde_yaml::from_str("archive: a.zip\nmembers: [x]\ndest: out\ndates: ''").unwrap();
+        assert!(assets_for("archive_extract", Some(&bad)).is_err());
+        let bad: Value =
+            serde_yaml::from_str("archive: a.zip\nmembers: [x]\ndest: out\ndates: build/").unwrap();
+        assert!(assets_for("archive_extract", Some(&bad)).is_err());
     }
 
     #[test]
@@ -10950,8 +11279,14 @@ out: build/records.jsonl
             "REGISTRANT.tsv".to_string(),
             "FUND_REPORTED_INFO.tsv".to_string(),
         ];
-        let written =
-            extract_members(std::io::Cursor::new(&zip_bytes), dir.path(), &members, None).unwrap();
+        let written = extract_members(
+            std::io::Cursor::new(&zip_bytes),
+            dir.path(),
+            &members,
+            None,
+            None,
+        )
+        .unwrap();
         assert_eq!(written.len(), 2);
 
         // Real (upper) case preserved on disk; content round-trips through DEFLATE.
@@ -10979,8 +11314,14 @@ out: build/records.jsonl
             zip::CompressionMethod::Deflated,
         );
         let re = regex::Regex::new(r"\.tsv$").unwrap();
-        let written =
-            extract_members(std::io::Cursor::new(&zip_bytes), dir.path(), &[], Some(&re)).unwrap();
+        let written = extract_members(
+            std::io::Cursor::new(&zip_bytes),
+            dir.path(),
+            &[],
+            Some(&re),
+            None,
+        )
+        .unwrap();
         assert_eq!(written.len(), 2);
         assert!(dir.path().join("REGISTRANT.tsv").exists());
         assert!(!dir.path().join("readme.txt").exists());
@@ -10992,7 +11333,13 @@ out: build/records.jsonl
         // A hostile member named `../evil.txt`.
         let zip_bytes = build_zip(&[("../evil.txt", b"pwned")], zip::CompressionMethod::Stored);
         let re = regex::Regex::new("evil").unwrap();
-        let res = extract_members(std::io::Cursor::new(&zip_bytes), dir.path(), &[], Some(&re));
+        let res = extract_members(
+            std::io::Cursor::new(&zip_bytes),
+            dir.path(),
+            &[],
+            Some(&re),
+            None,
+        );
         // Invariant: whether the writer stored `../evil.txt` verbatim (→ guard rejects,
         // `Err`) or normalised it (→ lands safely inside `dest`), nothing is ever
         // written to the traversal target outside `dest`.
@@ -11002,6 +11349,397 @@ out: build/records.jsonl
             "zip-slip must never write outside dest (res_ok={})",
             res.is_ok()
         );
+    }
+
+    type DosStamp = (u16, u8, u8, u8, u8, u8);
+
+    struct DatedZipEntry<'a> {
+        name: &'a str,
+        bytes: &'a [u8],
+        dos_time: DosStamp,
+        utc_mtime: Option<u32>,
+    }
+
+    /// Build an in-memory zip whose entries carry explicit MS-DOS dates and optional
+    /// extended-timestamp (`0x5455`) UTC mtimes.
+    fn build_dated_zip(entries: &[DatedZipEntry<'_>]) -> Vec<u8> {
+        use std::io::{Cursor, Write};
+        let mut buf = Vec::new();
+        {
+            let mut zw = zip::ZipWriter::new(Cursor::new(&mut buf));
+            for entry in entries {
+                let (y, m, d, hh, mm, ss) = entry.dos_time;
+                let dt = zip::DateTime::from_date_and_time(y, m, d, hh, mm, ss).unwrap();
+                let mut opts = zip::write::FullFileOptions::default()
+                    .compression_method(zip::CompressionMethod::Deflated)
+                    .last_modified_time(dt);
+                if let Some(utc) = entry.utc_mtime {
+                    let mut payload = [0u8; 5];
+                    payload[0] = 1; // flags: modification time present
+                    payload[1..5].copy_from_slice(&utc.to_le_bytes());
+                    opts.add_extra_data(0x5455, payload, false).unwrap();
+                }
+                zw.start_file(entry.name, opts).unwrap();
+                zw.write_all(entry.bytes).unwrap();
+            }
+            zw.finish().unwrap();
+        }
+        buf
+    }
+
+    /// Build a valid zip containing duplicate central-directory entries with the same
+    /// name by writing distinct placeholder names of equal byte length and rewriting
+    /// them to `duplicate_name` (CRC-32 covers file content only, not the filename).
+    fn build_duplicate_member_zip(
+        duplicate_name: &str,
+        first: (&[u8], DosStamp),
+        second: (&[u8], DosStamp),
+        extra: &[DatedZipEntry<'_>],
+    ) -> Vec<u8> {
+        let mut alt = duplicate_name.as_bytes().to_vec();
+        alt[0] = if alt[0] == b'X' { b'Y' } else { b'X' };
+        let alt_name = String::from_utf8(alt).unwrap();
+
+        let mut entries = vec![
+            DatedZipEntry {
+                name: duplicate_name,
+                bytes: first.0,
+                dos_time: first.1,
+                utc_mtime: None,
+            },
+            DatedZipEntry {
+                name: alt_name.as_str(),
+                bytes: second.0,
+                dos_time: second.1,
+                utc_mtime: None,
+            },
+        ];
+        for e in extra {
+            entries.push(DatedZipEntry {
+                name: e.name,
+                bytes: e.bytes,
+                dos_time: e.dos_time,
+                utc_mtime: e.utc_mtime,
+            });
+        }
+        let mut bytes = build_dated_zip(&entries);
+        let needle = alt_name.as_bytes();
+        let replacement = duplicate_name.as_bytes();
+        let mut hits = 0;
+        for i in 0..=bytes.len().saturating_sub(needle.len()) {
+            if &bytes[i..i + needle.len()] == needle {
+                bytes[i..i + needle.len()].copy_from_slice(replacement);
+                hits += 1;
+            }
+        }
+        assert!(
+            hits >= 2,
+            "expected local + central header hits, got {hits}"
+        );
+        bytes
+    }
+
+    #[test]
+    fn archive_extract_declares_dates_as_produced_file() {
+        let with_members: Value = serde_yaml::from_str(
+            "archive: build/sbsdf.zip\nmembers: [econcord.txt]\ndest: build/sbsdf\ndates: build/sbsdf_dates.json",
+        )
+        .unwrap();
+        let a = assets_for("archive_extract", Some(&with_members)).unwrap();
+        assert_eq!(a.reads, vec!["build/sbsdf.zip".to_string()]);
+        assert_eq!(
+            a.produces,
+            vec![
+                "build/sbsdf/econcord.txt".to_string(),
+                "build/sbsdf_dates.json".to_string(),
+            ]
+        );
+        assert_eq!(
+            a.kinds.get("build/sbsdf_dates.json"),
+            Some(&crate::asset_kind::AssetKind::File)
+        );
+
+        let with_pattern: Value = serde_yaml::from_str(
+            "archive: build/sbsdf.zip\npattern: '\\.txt$'\ndest: build/sbsdf\ndates: build/sbsdf_dates.json",
+        )
+        .unwrap();
+        let a = assets_for("archive_extract", Some(&with_pattern)).unwrap();
+        assert_eq!(
+            a.produces,
+            vec![
+                "build/sbsdf".to_string(),
+                "build/sbsdf_dates.json".to_string(),
+            ]
+        );
+        assert_eq!(
+            a.kinds.get("build/sbsdf"),
+            Some(&crate::asset_kind::AssetKind::Directory)
+        );
+        assert_eq!(
+            a.kinds.get("build/sbsdf_dates.json"),
+            Some(&crate::asset_kind::AssetKind::File)
+        );
+    }
+
+    #[test]
+    fn extract_members_writes_dates_for_present_member_and_ignores_extended_utc_timestamp() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("out");
+        let dates_path = dir.path().join("meta/dates.json");
+        // DOS local date/time 2026-07-27 12:38:06 paired with an extended-timestamp
+        // UTC mtime of 2026-07-27 16:38:06Z (which converts to 2026-07-28 in UTC+10),
+        // plus a late-at-night local entry (2026-12-31 23:59:58) and an unselected
+        // neighbour with a different date.
+        let utc_2026_07_27_16_38_06: u32 = 1_785_170_286;
+        let zip_bytes = build_dated_zip(&[
+            DatedZipEntry {
+                name: "iconcord.txt",
+                bytes: b"neighbour",
+                dos_time: (2026, 10, 22, 0, 54, 0),
+                utc_mtime: None,
+            },
+            DatedZipEntry {
+                name: "econcord.txt",
+                bytes: b"codes",
+                dos_time: (2026, 7, 27, 12, 38, 6),
+                utc_mtime: Some(utc_2026_07_27_16_38_06),
+            },
+            DatedZipEntry {
+                name: "late.txt",
+                bytes: b"year-end",
+                dos_time: (2026, 12, 31, 23, 59, 58),
+                utc_mtime: None,
+            },
+        ]);
+        let members = vec!["econcord.txt".to_string(), "late.txt".to_string()];
+        let written = extract_members(
+            std::io::Cursor::new(&zip_bytes),
+            &dest,
+            &members,
+            None,
+            Some(&dates_path),
+        )
+        .unwrap();
+        assert_eq!(written.len(), 2);
+        assert!(dest.join("econcord.txt").is_file());
+        assert!(dest.join("late.txt").is_file());
+        assert!(!dest.join("iconcord.txt").exists());
+        assert!(dates_path.is_file());
+        assert!(!dir.path().join("meta/dates.json.part").exists());
+
+        let parsed: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&dates_path).unwrap()).unwrap();
+        assert_eq!(
+            parsed,
+            serde_json::json!([
+                { "member": "econcord.txt", "date": "2026-07-27" },
+                { "member": "late.txt", "date": "2026-12-31" }
+            ])
+        );
+    }
+
+    #[test]
+    fn extract_members_fails_when_named_member_is_absent_and_writes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("out");
+        let dates_path = dir.path().join("dates.json");
+        let zip_bytes = build_dated_zip(&[
+            DatedZipEntry {
+                name: "iconcord.txt",
+                bytes: b"other",
+                dos_time: (2026, 10, 22, 0, 54, 0),
+                utc_mtime: None,
+            },
+            DatedZipEntry {
+                name: "old/econcord.txt",
+                bytes: b"nested",
+                dos_time: (2025, 7, 1, 0, 0, 0),
+                utc_mtime: None,
+            },
+        ]);
+        let members = vec!["econcord.txt".to_string()];
+        let err = extract_members(
+            std::io::Cursor::new(&zip_bytes),
+            &dest,
+            &members,
+            None,
+            Some(&dates_path),
+        )
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("0 members named 'econcord.txt'"), "got: {msg}");
+        assert!(!dest.exists(), "dest must not be created on absent member");
+        assert!(
+            !dates_path.exists(),
+            "dates file must not be written on absent member"
+        );
+    }
+
+    #[test]
+    fn extract_members_fails_when_selected_member_is_present_twice_and_writes_nothing() {
+        let zip_bytes = build_duplicate_member_zip(
+            "econcord.txt",
+            (b"first", (2026, 7, 27, 12, 0, 0)),
+            (b"second", (2026, 8, 1, 12, 0, 0)),
+            &[DatedZipEntry {
+                name: "keep.txt",
+                bytes: b"ok",
+                dos_time: (2026, 7, 20, 0, 0, 0),
+                utc_mtime: None,
+            }],
+        );
+
+        // Explicit `members` naming the duplicated entry fails and writes nothing.
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("out");
+        let dates_path = dir.path().join("dates.json");
+        let members = vec!["econcord.txt".to_string()];
+        let err = extract_members(
+            std::io::Cursor::new(&zip_bytes),
+            &dest,
+            &members,
+            None,
+            Some(&dates_path),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("2 members named 'econcord.txt'"),
+            "got: {err}"
+        );
+        assert!(!dest.exists());
+        assert!(!dates_path.exists());
+
+        // `pattern` matching the duplicated entry also fails and writes nothing.
+        let dir2 = tempfile::tempdir().unwrap();
+        let dest2 = dir2.path().join("out");
+        let dates2 = dir2.path().join("dates.json");
+        let re = regex::Regex::new(r"\.txt$").unwrap();
+        let err2 = extract_members(
+            std::io::Cursor::new(&zip_bytes),
+            &dest2,
+            &[],
+            Some(&re),
+            Some(&dates2),
+        )
+        .unwrap_err();
+        assert!(
+            err2.to_string().contains("2 members named 'econcord.txt'"),
+            "got: {err2}"
+        );
+        assert!(!dest2.exists());
+        assert!(!dates2.exists());
+
+        // Selecting only the non-duplicated neighbour ignores the unselected duplicate.
+        let dir3 = tempfile::tempdir().unwrap();
+        let dest3 = dir3.path().join("out");
+        let dates3 = dir3.path().join("dates.json");
+        let members3 = vec!["keep.txt".to_string()];
+        extract_members(
+            std::io::Cursor::new(&zip_bytes),
+            &dest3,
+            &members3,
+            None,
+            Some(&dates3),
+        )
+        .unwrap();
+        let parsed: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&dates3).unwrap()).unwrap();
+        assert_eq!(
+            parsed,
+            serde_json::json!([{ "member": "keep.txt", "date": "2026-07-20" }])
+        );
+    }
+
+    #[test]
+    fn extract_members_writes_sorted_dates_for_pattern_matches() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("out");
+        let dates_path = dir.path().join("dates.json");
+        let zip_bytes = build_dated_zip(&[
+            DatedZipEntry {
+                name: "z.csv",
+                bytes: b"1",
+                dos_time: (2026, 3, 15, 9, 0, 0),
+                utc_mtime: None,
+            },
+            DatedZipEntry {
+                name: "a.csv",
+                bytes: b"2",
+                dos_time: (2026, 1, 5, 18, 30, 0),
+                utc_mtime: None,
+            },
+            DatedZipEntry {
+                name: "notes.txt",
+                bytes: b"3",
+                dos_time: (2025, 12, 1, 0, 0, 0),
+                utc_mtime: None,
+            },
+        ]);
+        let re = regex::Regex::new(r"\.csv$").unwrap();
+        extract_members(
+            std::io::Cursor::new(&zip_bytes),
+            &dest,
+            &[],
+            Some(&re),
+            Some(&dates_path),
+        )
+        .unwrap();
+        let parsed: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&dates_path).unwrap()).unwrap();
+        assert_eq!(
+            parsed,
+            serde_json::json!([
+                { "member": "a.csv", "date": "2026-01-05" },
+                { "member": "z.csv", "date": "2026-03-15" }
+            ])
+        );
+    }
+
+    #[test]
+    fn extract_members_rejects_invalid_dos_date_only_when_dates_requested() {
+        // Patch the central-directory MS-DOS date field to 0x0000 (invalid: month 0, day 0).
+        let mut zip_bytes = build_dated_zip(&[DatedZipEntry {
+            name: "a.txt",
+            bytes: b"hi",
+            dos_time: (2026, 7, 27, 12, 0, 0),
+            utc_mtime: None,
+        }]);
+        let cd_pos = zip_bytes
+            .windows(4)
+            .position(|w| w == [0x50, 0x4b, 0x01, 0x02])
+            .expect("central directory header");
+        // MS-DOS last_mod_date sits at bytes 14..16 of the central directory header.
+        zip_bytes[cd_pos + 14] = 0;
+        zip_bytes[cd_pos + 15] = 0;
+
+        let dir_with = tempfile::tempdir().unwrap();
+        let dates_path = dir_with.path().join("dates.json");
+        let err = extract_members(
+            std::io::Cursor::new(&zip_bytes),
+            &dir_with.path().join("out"),
+            &["a.txt".to_string()],
+            None,
+            Some(&dates_path),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("carries no valid date"),
+            "got: {err}"
+        );
+        assert!(!dir_with.path().join("out").exists());
+        assert!(!dates_path.exists());
+
+        // Without `dates:`, extraction still succeeds.
+        let dir_without = tempfile::tempdir().unwrap();
+        let written = extract_members(
+            std::io::Cursor::new(&zip_bytes),
+            &dir_without.path().join("out"),
+            &["a.txt".to_string()],
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(written.len(), 1);
     }
 
     #[cfg(feature = "opendal")]
