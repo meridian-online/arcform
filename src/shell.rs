@@ -87,7 +87,8 @@ pub(crate) fn command(line: &str) -> Command {
 /// substitution, a subshell, a compound pipeline stage) on threads that dropping the shell
 /// does not reach. So every program brush starts is recorded as it starts, and on SIGTERM
 /// each one still running is killed, and this process exits 143 at once, as a shell killed
-/// by SIGTERM does.
+/// by SIGTERM does. Ctrl-C (SIGINT) ends it the same way, exiting 130, so no later program
+/// of the line starts.
 #[cfg(feature = "cli")]
 pub(crate) fn run(line: &str) -> i32 {
     use brush_builtins::{BuiltinSet, ShellBuilderExt};
@@ -128,13 +129,26 @@ pub(crate) fn run(line: &str) -> i32 {
                     return 1;
                 }
             };
+            // brush listens for Ctrl-C while it waits for a program, which stops SIGINT
+            // ending this process, so the line would go on to its next program.
+            let mut interrupt = match signal(SignalKind::interrupt()) {
+                Ok(interrupt) => interrupt,
+                Err(e) => {
+                    eprintln!("arc shell: could not start: {e}");
+                    return 1;
+                }
+            };
+            // Exit at once on either signal: dropping the runtime would wait for the
+            // threads brush runs parts of a line on.
             tokio::select! {
                 result = run_and_wait(&mut shell, line) => exit_status(result),
                 _ = terminate.recv() => {
                     started::kill_running();
-                    // Exit now: dropping the runtime would wait for the threads brush runs
-                    // parts of a line on.
                     std::process::exit(128 + libc::SIGTERM)
+                }
+                _ = interrupt.recv() => {
+                    started::kill_running();
+                    std::process::exit(128 + libc::SIGINT)
                 }
             }
         }
@@ -396,6 +410,33 @@ mod tests {
         assert_eq!(out.status.code(), Some(3));
         assert_eq!(String::from_utf8_lossy(&out.stdout), "done\n");
         assert!(dir.path().join("a").exists() && dir.path().join("b").exists());
+    }
+
+    // Ctrl-C ends the line as it ends `sh -c`: no later program of the line starts.
+    #[cfg(unix)]
+    #[test]
+    fn an_interrupt_ends_the_line_before_its_next_program() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut child = command("touch started; sleep 3; touch after")
+            .current_dir(dir.path())
+            .spawn()
+            .unwrap();
+        // The line runs once the handler is in place, so its first program says when.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !dir.path().join("started").exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the line never started"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        // SAFETY: `kill` takes no pointers.
+        unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGINT) };
+        let status = child.wait().unwrap();
+        assert_eq!(status.code(), Some(128 + libc::SIGINT));
+        std::thread::sleep(std::time::Duration::from_secs(4));
+        assert!(!dir.path().join("after").exists());
     }
 
     // A background job that only runs programs is left running, as `sh -c` leaves it: a
