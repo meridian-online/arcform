@@ -40,7 +40,8 @@ pub struct Cli {
 pub enum Commands {
     /// Initialize a new ArcForm project.
     Init {
-        /// Project name (used as directory name).
+        /// Project name, also used as the directory name: a lowercase letter, then
+        /// lowercase letters, digits or underscores ([a-z][a-z0-9_]*).
         name: String,
 
         /// Generate a runnable Protocol from a Frictionless Data Package
@@ -57,7 +58,8 @@ pub enum Commands {
         /// Directory the protocol lives in (created if absent).
         dir: PathBuf,
 
-        /// Protocol name. Defaults to the directory's file name.
+        /// Protocol name: a lowercase letter, then lowercase letters, digits or
+        /// underscores ([a-z][a-z0-9_]*). Defaults to the directory's file name.
         #[arg(long)]
         name: Option<String>,
 
@@ -863,15 +865,26 @@ pub(crate) fn create_protocol_files(
 ) -> Result<CreatedProtocol> {
     let name = match name {
         Some(name) => name,
-        None => dir
-            .file_name()
-            .and_then(|n| n.to_str())
-            .map(str::to_string)
-            .ok_or_else(|| {
-                Error::ManifestValidation(
-                    "cannot derive a protocol name from that directory; pass --name".to_string(),
-                )
-            })?,
+        None => {
+            let name = dir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(str::to_string)
+                .ok_or_else(|| {
+                    Error::ManifestValidation(
+                        "cannot derive a protocol name from that directory; pass --name"
+                            .to_string(),
+                    )
+                })?;
+            // A name taken from the folder says so, and that --name sets another.
+            crate::manifest::check_protocol_name(&name).map_err(|e| match e {
+                Error::ManifestValidation(msg) => Error::ManifestValidation(format!(
+                    "{msg}; the name was taken from the directory, so pass --name to set one"
+                )),
+                other => other,
+            })?;
+            name
+        }
     };
 
     let mut manifest = Manifest::new_project(&name);

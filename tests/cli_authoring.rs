@@ -365,6 +365,16 @@ fn a_protocol_name_outside_the_rule_is_refused_with_the_rule() {
         !base.path().join("penguins").exists(),
         "a refused create leaves nothing behind"
     );
+
+    // A name taken from the folder says where it came from and that --name sets another.
+    let stderr = arc_refused(base.path(), &["create-protocol", "monthly-sales"]);
+    assert!(stderr.contains("'monthly_sales'"), "{stderr}");
+    assert!(stderr.contains("taken from the directory"), "{stderr}");
+    assert!(stderr.contains("--name"), "{stderr}");
+    assert!(
+        !base.path().join("monthly-sales").exists(),
+        "a refused create leaves nothing behind"
+    );
 }
 
 // ------------------------------------------------- where the database lives
