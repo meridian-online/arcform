@@ -445,6 +445,63 @@ pub fn run_with_params(
     run_with_publish(dir, engine, state, force, cli_params, false)
 }
 
+/// Every shell line `manifest` runs, with its place in `arcform.yaml`: each step's and
+/// hook's `command:`, and each precondition's `command:` and tool `version:`.
+fn command_lines(manifest: &Manifest) -> Vec<(String, &str)> {
+    let mut lines = Vec::new();
+    let hooks = [
+        ("on_init", &manifest.hooks.on_init),
+        ("on_success", &manifest.hooks.on_success),
+        ("on_failure", &manifest.hooks.on_failure),
+        ("on_exit", &manifest.hooks.on_exit),
+    ];
+    let steps = manifest
+        .steps
+        .iter()
+        .map(|step| (format!("step '{}'", step.name), step))
+        .chain(
+            hooks
+                .into_iter()
+                .filter_map(|(slot, hook)| hook.as_ref().map(|h| (format!("hook {slot}"), h))),
+        );
+    for (place, step) in steps {
+        if let Some(command) = &step.command {
+            lines.push((format!("{place}, command"), command.as_str()));
+        }
+        for precondition in &step.preconditions {
+            match precondition {
+                crate::precondition::Precondition::Command { command } => {
+                    lines.push((format!("{place}, precondition command"), command.as_str()));
+                }
+                crate::precondition::Precondition::Tool { tool } => {
+                    if let Some(version) = &tool.version {
+                        lines.push((format!("{place}, tool version"), version.as_str()));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    lines
+}
+
+/// Refuse a run with a shell line arc's shell cannot parse, before anything runs.
+fn refuse_unparsed_commands(manifest: &Manifest) -> Result<()> {
+    let refusals: Vec<String> = command_lines(manifest)
+        .into_iter()
+        .filter_map(|(place, line)| {
+            crate::shell::parse(line)
+                .err()
+                .map(|reason| format!("{place}: {reason}"))
+        })
+        .collect();
+    if refusals.is_empty() {
+        Ok(())
+    } else {
+        Err(Error::CommandNotParsed { refusals })
+    }
+}
+
 /// The variable each step's environment holds the run's id in.
 pub(crate) const RUN_ID_ENV: &str = "ARC_RUN_ID";
 /// The variable `arc run --publish` sets to `required` in each step's environment: a
@@ -470,6 +527,7 @@ pub fn run_with_publish(
     }
     // Before DuckDB is asked anything: a Protocol of another engine is not DuckDB's to run.
     manifest.refuse_engine_arc_cannot_run(false)?;
+    refuse_unparsed_commands(&manifest)?;
 
     // What the checks before the run read and found, for the check of each SQL step's and
     // hook's file just before it runs; and the pinned extensions each check installed and
@@ -3180,6 +3238,44 @@ mod tests {
         assert_eq!(*engine.probed.borrow(), 0);
     }
 
+    // A command line arc's shell cannot parse is refused before the first step, wherever
+    // it sits: a step, a hook or a precondition. Each is named with the parser's reason.
+    #[test]
+    fn a_command_line_the_shell_cannot_parse_is_refused_before_anything_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        setup_project(
+            dir.path(),
+            "name: t\n\
+             hooks:\n  on_exit:\n    name: bye\n    command: echo done\n\
+             \x20 on_failure:\n    name: alert\n    command: \"if true; then echo x\"\n\
+             steps:\n\
+             \x20 - name: first\n    command: echo fine\n\
+             \x20 - name: second\n    command: \"echo 'unterminated\"\n\
+             \x20   preconditions:\n      - command: \"test -f x &&\"\n",
+            &[],
+        );
+        let engine = MockEngine::new();
+        let refused = run(dir.path(), &engine, &MockStateBackend::new(), false).unwrap_err();
+        let message = refused.to_string();
+        assert_eq!(refused.exit_code(), 2, "{message}");
+        assert!(
+            message.starts_with("arc's shell cannot parse these command lines"),
+            "{message}"
+        );
+        for place in [
+            "step 'second', command: ",
+            "step 'second', precondition command: ",
+            "hook on_failure, command: ",
+        ] {
+            assert!(message.contains(place), "{place} not in {message}");
+        }
+        assert!(
+            !message.contains("'first'") && !message.contains("on_exit"),
+            "{message}"
+        );
+        assert!(engine.calls.borrow().is_empty(), "a step ran: {message}");
+    }
+
     // arc runs SQL on DuckDB only, and reads another engine's SQL in that engine's dialect,
     // so it does not run a Protocol of another engine that holds SQL: DuckDB is not asked.
     #[test]
@@ -3464,7 +3560,7 @@ mod tests {
         );
     }
 
-    // Command steps execute via sh -c, preflight skipped for command-only.
+    // Command steps run on arc's shell, preflight skipped for command-only.
     #[test]
     fn test_run_command_step() {
         let dir = tempfile::tempdir().unwrap();

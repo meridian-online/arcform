@@ -143,7 +143,7 @@ const WORDS_EXPORTED: [(&str, &str); 7] = [
 
 /// Every module file in the crate. Frozen so a new one cannot be added without
 /// passing under the checks below.
-const MODULE_FILES: [&str; 62] = [
+const MODULE_FILES: [&str; 63] = [
     "asset.rs",
     "asset_kind.rs",
     "bridge.rs",
@@ -224,6 +224,9 @@ const MODULE_FILES: [&str; 62] = [
     // The report `arc report write` writes beside a Protocol. Private to the crate.
     "report.rs",
     "runner.rs",
+    // The shell every `command:` runs on (brush, pinned) and `arc shell`. Private to
+    // the crate.
+    "shell.rs",
     // `arc skills`: the agent skills embedded by `build.rs`, listed and installed.
     // Private to the crate.
     "skills.rs",
@@ -1042,11 +1045,15 @@ fn cargo_toml_gates_the_binary_entry_point() {
         "`cli` must be a default feature or `cargo build` stops producing the binary"
     );
     assert!(
-        manifest.contains("\ncli = [\"dep:clap\", \"http-fetch\"]"),
+        manifest.contains(
+            "\ncli = [\"dep:clap\", \"http-fetch\", \"dep:brush-core\", \
+             \"dep:brush-builtins\", \"dep:tokio\"]"
+        ),
         "the `cli` feature must be declared and own `clap`; it also pulls in \
-         `http-fetch` so the CLI-driven engine always ships the ingress operators. With \
-         the feature off, neither the argv parser nor ureq is in a library consumer's \
-         dependency graph"
+         `http-fetch` so the CLI-driven engine always ships the ingress operators, and \
+         the shell `arc shell` runs a command line on. With the feature off, neither \
+         the argv parser, nor ureq, nor the shell and its runtime is in a library \
+         consumer's dependency graph"
     );
     assert!(
         manifest.contains("clap = { version = \"4\", features = [\"derive\"], optional = true }"),

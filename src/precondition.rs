@@ -55,7 +55,7 @@ pub struct FreshConfig {
 ///   keeps its path *and* its version and changes only its bytes, so contents is the
 ///   only term that moves for it.
 ///
-/// The `version` command runs under `sh -c` in the manifest directory with the step's
+/// The `version` command runs on arc's shell (`arc shell -c`) in the manifest directory with the step's
 /// resolved parameters in its environment, plus `ARC_TOOL` bound to the path that was
 /// resolved. Writing `version: "$ARC_TOOL --version"` is what ties the reported identity
 /// to the file this precondition resolved; a command naming the binary again is free to
@@ -258,9 +258,7 @@ impl Precondition {
                 }
             }
             Precondition::Command { command: cmd } => {
-                let output = std::process::Command::new("sh")
-                    .arg("-c")
-                    .arg(cmd)
+                let output = crate::shell::command(cmd)
                     .current_dir(manifest_dir)
                     .envs(env)
                     .output();
@@ -500,9 +498,7 @@ impl ToolConfig {
         }
 
         let command = non_empty(&self.version).unwrap_or_default();
-        let output = std::process::Command::new("sh")
-            .arg("-c")
-            .arg(command)
+        let output = crate::shell::command(command)
             .current_dir(manifest_dir)
             .envs(env)
             .env("ARC_TOOL", &resolved)

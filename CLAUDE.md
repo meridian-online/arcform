@@ -41,6 +41,8 @@ The build track is maintained in the project's private planning repo. In plain t
 
 **Before modifying the runner, manifest parser, SQL introspection, or asset dependency graph:** Read `docs/ARCHITECTURE.md`.
 
+**Before changing how a `command:` line runs, or moving the pinned brush version:** Read `docs/COMMAND_SHELL.md`. Unit tests that run a command start the `arc` binary Cargo builds beside the test harness, so run them through `cargo test`, which builds it, rather than `cargo test --lib` alone.
+
 ## Prose style — how to talk to the author
 
 British English. Direct, warm, never chatty. Lead with the answer or the recommendation — don't restate the question, apologise, or bury the lede behind context. Recommendations are imperative and singular ("Run X on Y"), not a menu; if two paths genuinely matter, lay them out *and* pick one. Keep it short: name any load-bearing assumption inline rather than sanding the call into mush, and keep detail available on request instead of dumping it. Use plain words a peer outside the project would understand; define a term of art the first time you reach for it. No corporate hedging, no stacked qualifiers, no apologetic preambles.

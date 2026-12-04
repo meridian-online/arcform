@@ -853,9 +853,7 @@ impl Engine for DuckDbEngine {
         // Stderr streams to the terminal as it arrives, and its last lines are kept for
         // the error of a step that fails, so `arc test`'s `fails_with` can match a
         // script's own refusal and not only its exit code.
-        let mut child = Command::new("sh")
-            .arg("-c")
-            .arg(command)
+        let mut child = crate::shell::command(command)
             .envs(env)
             .stdout(stdout_cfg)
             .stderr(Stdio::piped())

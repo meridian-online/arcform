@@ -203,11 +203,13 @@ Arcform runs your steps on your machine, as you. There is no sandbox and no cont
 
 | Field | How Arcform runs it |
 | --- | --- |
-| `command:` on a step | `sh -c <command>` |
-| `command:` on a precondition | `sh -c <command>`, evaluated while Arcform works out what is stale — so it runs even when the step it guards is then skipped |
-| `command:` on a hook (`on_init`, `on_success`, `on_failure`, `on_exit`) | `sh -c <command>`, the same path as a step |
+| `command:` on a step | `arc shell -c <command>`: arc's own shell (below), in a process of its own |
+| `command:` on a precondition, and a `tool:` precondition's `version:` | `arc shell -c <command>`, evaluated while Arcform works out what is stale — so it runs even when the step it guards is then skipped |
+| `command:` on a hook (`on_init`, `on_success`, `on_failure`, `on_exit`) | `arc shell -c <command>`, the same path as a step |
 | `sql:` on a step or hook | passed to the DuckDB CLI arc was told to run or found on `PATH` (see [Engine](#engine)), which reads and writes whatever the SQL directs |
 | `op:` on a step | a catalog operator: in this process — which may itself spawn a tool (`datapackage_describe` runs `finetype`) — or `uv run --script` on a script embedded in the `arc` binary, which may spawn tools of its own too. No shell, and no confinement either |
+
+A command line runs on brush, a bash-compatible shell built into arc at a pinned version, not on the machine's `sh`, so a line behaves the same on every machine arc runs on; the programs it calls still come from `PATH`. `arc run` parses every command line in `arcform.yaml` before its first step and refuses the run, exit 2, naming each line it cannot parse. `arc shell -c '<line>'` runs a line as a step would. A `command:` step is the less preferred way to write a step: use an operator or a SQL step where one does the work. [docs/COMMAND_SHELL.md](docs/COMMAND_SHELL.md) says why brush, and what differs from `sh`.
 
 Each of those inherits the environment Arcform assembled, including the `ARC_PARAM_*` values from `params:`, your dotenv files and `--param` — and the stdout of any earlier step that declared `output:`, which is captured into `ARC_PARAM_<OUTPUT>` for everything that runs after it. `arc registry run` fetches a Protocol and runs it through the same path, so read one before you run it.
 
