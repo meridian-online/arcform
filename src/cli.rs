@@ -1683,7 +1683,9 @@ fn dispatch_chart(cmd: ChartCmd, out: &mut impl Write) -> Result<()> {
             }
             for file in &old {
                 eprintln!(
-                    "note: {} is read as a dashboard; `arc chart move-panels` moves it to {}",
+                    "note: {} is read as a dashboard; `arc chart move-panels` moves it to {}, \
+                     which Brightfield draws from its first release after v0.1.9 (earlier \
+                     releases draw only panels/)",
                     file.display(),
                     crate::chart_check::dashboard_for_panel(file).display()
                 );

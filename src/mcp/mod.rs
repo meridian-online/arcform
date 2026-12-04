@@ -80,7 +80,8 @@ const INSTRUCTIONS: &str = "Use arc when you analyse data over DuckDB and the wo
     runs the Protocol and returns its Protocol+Run contract. Check: table_validate tests a \
     table against a schema file with FineType's DuckDB extension, and chart_check reports a \
     chart or dashboard that names a table, column or chart the Protocol does not make; \
-    chart_move_panels moves an older Protocol's panels/ files to dashboards/. Present: report_write writes \
+    chart_move_panels moves an older Protocol's panels/ files to dashboards/, which \
+    Brightfield draws only after v0.1.9. Present: report_write writes \
     report.md from your prose and the newest run's contract.\n\n\
     Recording runs nothing and a run runs: it can write tables and files and reach the \
     network. history_list shows the recorded states of the spec, or of one file beside it, and \
