@@ -266,8 +266,8 @@ async fn run_and_wait(
     result
 }
 
-/// Whether a background job's command line only runs programs: one pipeline (or one
-/// command) whose every stage is a simple command naming, in plain characters, neither a
+/// Whether a background job's command line only runs programs: one untimed pipeline (or
+/// one command) whose every stage is a simple command naming, in plain characters, neither a
 /// function nor a builtin. Under `sh` such a job is the programs themselves.
 #[cfg(feature = "cli")]
 fn runs_programs_alone(shell: &brush_core::Shell<Extensions>, job: &str) -> bool {
@@ -289,6 +289,7 @@ fn runs_programs_alone(shell: &brush_core::Shell<Extensions>, job: &str) -> bool
     };
     let pipeline = &item.0.first;
     item.0.additional.is_empty()
+        && pipeline.timed.is_none()
         && !pipeline.seq.is_empty()
         && pipeline.seq.iter().all(|stage| {
             let Command::Simple(simple) = stage else {
