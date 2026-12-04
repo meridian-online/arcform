@@ -145,7 +145,7 @@ const WORDS_EXPORTED: [(&str, &str); 7] = [
 
 /// Every module file in the crate. Frozen so a new one cannot be added without
 /// passing under the checks below.
-const MODULE_FILES: [&str; 66] = [
+const MODULE_FILES: [&str; 67] = [
     "asset.rs",
     "asset_kind.rs",
     "bridge.rs",
@@ -173,6 +173,7 @@ const MODULE_FILES: [&str; 66] = [
     "inspect.rs",
     "introspect.rs",
     "lake/commit.rs",
+    "lake/descriptor.rs",
     "lake/manifest.rs",
     "lake/meta.rs",
     "lake/mod.rs",

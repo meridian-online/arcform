@@ -727,6 +727,36 @@ pub enum LakeCmd {
         #[arg(long = "credential-env", value_name = "SPEC", requires = "upload")]
         credential_env: Option<String>,
     },
+    /// Write a table's full Data Package descriptor, or every table's, from a lake.
+    ///
+    /// The lake's `meta.descriptors` holds each table's descriptor without the
+    /// package's `created` and its resource's `bytes` and `hash`, which change on
+    /// every republish. This fills them from the lake's `manifest.json` entry for the
+    /// table (`published`, `bytes`, `sha256`) and writes the descriptor a reader
+    /// downloads, as JSON with sorted keys. With `--all` it writes one JSON object
+    /// mapping each table to its descriptor. Both addresses may be files or http(s)
+    /// URLs; nothing needs a credential.
+    Descriptor {
+        /// The table, as `schema.table`.
+        #[arg(required_unless_present = "all", conflicts_with = "all")]
+        table: Option<String>,
+
+        /// Every table the lake stores a descriptor for.
+        #[arg(long)]
+        all: bool,
+
+        /// The catalogue: a file, or an http(s) URL.
+        #[arg(long)]
+        catalog: String,
+
+        /// The lake's `manifest.json`: a file, or an http(s) URL.
+        #[arg(long)]
+        manifest: String,
+
+        /// Write to this file instead of standard output.
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1645,6 +1675,26 @@ fn dispatch_lake(cmd: LakeCmd, out: &mut impl Write) -> Result<()> {
             if let (Some(url), Some(store)) = (upload, store) {
                 let key = rebase::upload_catalogue(&catalogue, &url, &store)?;
                 writeln!(out, "uploaded {key}")?;
+            }
+            Ok(())
+        }
+        LakeCmd::Descriptor {
+            table,
+            all: _,
+            catalog,
+            manifest,
+            out: file,
+        } => {
+            use crate::lake::descriptor;
+            let found = descriptor::descriptors(&catalog, &manifest, table.as_deref())?;
+            let value = match table {
+                Some(t) => found[&t].clone(),
+                None => serde_json::Value::Object(found.into_iter().collect()),
+            };
+            let text = descriptor::encode(&value);
+            match file {
+                Some(path) => std::fs::write(&path, text)?,
+                None => out.write_all(text.as_bytes())?,
             }
             Ok(())
         }
