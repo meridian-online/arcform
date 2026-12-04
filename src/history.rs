@@ -147,7 +147,7 @@
 //! log names for the file that is newer than the newest entry the file's own
 //! key holds is copied under that key from another key of the store that
 //! holds a version with that id for a file of the same name inside its folder:
-//! `arcform.yaml` for the spec, `panels/a.yaml` for a chart file there. Then
+//! `arcform.yaml` for the spec, `charts/a.yaml` for a chart file there. Then
 //! the key is held to the bound. `arc history list` in a renamed folder prints
 //! what it printed before, and the first save there is compared with the state
 //! the folder had.
@@ -193,7 +193,7 @@
 //!
 //! The calls above take a protocol directory and keep the history of the
 //! `arcform.yaml` inside it. A file a tool writes beside the spec — a chart
-//! file under `panels/`, say — keeps a history of its own through the twin
+//! file under `charts/`, say — keeps a history of its own through the twin
 //! calls that take a file: [`LocalHistory::record_save_for_file`],
 //! [`LocalHistory::record_save_unmerged_for_file`],
 //! [`LocalHistory::record_checkpoint_for_file`],
@@ -2005,8 +2005,8 @@ mod tests {
     fn a_version_of_another_file_with_the_same_id_is_not_taken() {
         let (tmp, history) = store();
         let dir = protocol(&tmp);
-        std::fs::create_dir_all(dir.join("panels")).unwrap();
-        let chart = Path::new("panels").join("a.yaml");
+        std::fs::create_dir_all(dir.join("charts")).unwrap();
+        let chart = Path::new("charts").join("a.yaml");
         // One millisecond, so the spec's version and the chart's share an id.
         history
             .record(&dir, "spec\n", HistoryKind::Save, at(T0), false)

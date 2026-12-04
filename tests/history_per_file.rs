@@ -36,7 +36,7 @@ const CHART_A: &str = "# chart a\nmark: lineY\n";
 const CHART_B: &str = "# chart b\nmark: barY\n";
 
 /// A protocol directory holding the spec and two chart files under
-/// `panels/`, and a history store beside it — never inside it.
+/// `charts/`, and a history store beside it — never inside it.
 struct Fixture {
     _tmp: tempfile::TempDir,
     dir: PathBuf,
@@ -48,10 +48,10 @@ struct Fixture {
 fn setup() -> Fixture {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("protocol");
-    fs::create_dir_all(dir.join("panels")).unwrap();
+    fs::create_dir_all(dir.join("charts")).unwrap();
     fs::write(dir.join(MANIFEST_FILENAME), SPEC).unwrap();
-    let a = dir.join("panels").join("a.yaml");
-    let b = dir.join("panels").join("b.yaml");
+    let a = dir.join("charts").join("a.yaml");
+    let b = dir.join("charts").join("b.yaml");
     fs::write(&a, CHART_A).unwrap();
     fs::write(&b, CHART_B).unwrap();
     let history = LocalHistory::at_root(tmp.path().join("history"));
@@ -191,7 +191,7 @@ fn a_protocols_history_recorded_before_the_file_calls_is_read_through_them() {
     );
 
     // A path that reaches the spec another way is the same file.
-    let roundabout = f.dir.join("panels").join("..").join(MANIFEST_FILENAME);
+    let roundabout = f.dir.join("charts").join("..").join(MANIFEST_FILENAME);
     assert_eq!(f.history.entries_for_file(&roundabout).unwrap(), by_dir);
 
     // And a save through the file call lands in the directory's history.
@@ -338,7 +338,7 @@ fn a_path_naming_a_directory_or_no_file_is_refused_by_every_file_call() {
     // it names no file, and it is not a directory either.
     for path in [
         f.dir.clone(),
-        f.dir.join("panels").join(".."),
+        f.dir.join("charts").join(".."),
         PathBuf::new(),
     ] {
         let refusals = [
@@ -584,7 +584,7 @@ fn recording_an_unsaved_text_leaves_its_file_as_it_was_and_creates_none() {
     assert_eq!(fs::read(&f.a).unwrap(), CHART_A.as_bytes());
 
     // A file never written at all keeps a history, and stays unwritten.
-    let never = f.dir.join("panels").join("never.yaml");
+    let never = f.dir.join("charts").join("never.yaml");
     let recorded = f
         .history
         .record_unsaved_for_file(&never, UNSAVED)
@@ -596,13 +596,13 @@ fn recording_an_unsaved_text_leaves_its_file_as_it_was_and_creates_none() {
         UNSAVED
     );
 
-    let mut panels: Vec<String> = fs::read_dir(f.dir.join("panels"))
+    let mut charts: Vec<String> = fs::read_dir(f.dir.join("charts"))
         .unwrap()
         .map(|e| e.unwrap().file_name().into_string().unwrap())
         .collect();
-    panels.sort();
+    charts.sort();
     assert_eq!(
-        panels,
+        charts,
         ["a.yaml", "b.yaml"],
         "nothing else lands beside them"
     );

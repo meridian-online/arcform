@@ -104,7 +104,7 @@ pub enum Commands {
     /// protocol's folder, which goes with the folder and which `git add`
     /// stages. A folder renamed, moved or copied on this machine finds its
     /// snapshots again through that log. Each file keeps a history
-    /// of its own: `--file panels/a.yaml` lists, shows and restores that
+    /// of its own: `--file charts/a.yaml` lists, shows and restores that
     /// file's entries and no other's, and a relative `--file` is read from
     /// `--dir`. At most 50 snapshots are kept per spec and per file, oldest
     /// pruned first, and saves within 10 seconds of the newest save merge
@@ -224,8 +224,10 @@ pub enum Commands {
     /// `protocol_edit` (one edit to a Protocol's spec, as `arc edit-protocol` does),
     /// `history_list` and `history_restore` (list and roll back the recorded states
     /// of a spec or of a file beside it), `protocol_write_file` (write a Protocol's
-    /// schema, panel or README file), `panel_check` (find panels that name a table or
-    /// column the Protocol does not make), `report_write` (write the report of a
+    /// schema, chart, dashboard or README file), `chart_check` (find charts and
+    /// dashboards that name a table, column or chart the Protocol does not make),
+    /// `chart_move_panels` (move the files of an old `panels/` folder to
+    /// `dashboards/`), `report_write` (write the report of a
     /// run), `table_describe` (what a table in a Protocol's database holds,
     /// read-only), `table_profile` (a table's column types, or a JSON Schema, from
     /// FineType), `table_validate` (check a table against a schema file with
@@ -235,16 +237,18 @@ pub enum Commands {
     Mcp,
 
     /// Read a protocol without running it, or write one of its files: table
-    /// schemas, panels and README.
+    /// schemas, charts, dashboards and README.
     Protocol {
         #[command(subcommand)]
         cmd: ProtocolCmd,
     },
 
-    /// Check the protocol's panels against what the protocol makes.
-    Panel {
+    /// Check the protocol's charts and dashboards against what the protocol
+    /// makes.
+    #[command(alias = "panel")]
+    Chart {
         #[command(subcommand)]
-        cmd: PanelCmd,
+        cmd: ChartCmd,
     },
 
     /// Write the report of the protocol's newest run.
@@ -307,7 +311,10 @@ pub enum ProtocolCmd {
         json: bool,
     },
     /// Write a file of the protocol from standard input: `schemas/<name>.json`
-    /// (JSON), `panels/<name>.yaml` (YAML with a `plot` key) or `README.md`.
+    /// (JSON), `charts/<name>.yaml` (a chart: YAML with one `plot` at its top
+    /// level), `dashboards/<name>.yaml` (a dashboard: YAML holding a `plot` or
+    /// naming charts with `chart: <name>` in a `hconcat` or `vconcat` list) or
+    /// `README.md`. `panels/` is kept for the Panel and refused.
     /// The file is written whole, replacing one already there, and recorded in
     /// its own history. A path outside the protocol's folder, any other place,
     /// and content that does not read as its kind are refused with nothing
@@ -341,16 +348,28 @@ pub enum ReportCmd {
     },
 }
 
-/// The `arc panel` verbs.
+/// The `arc chart` verbs.
 #[derive(Subcommand)]
-pub enum PanelCmd {
-    /// Report each panel under panels/ whose marks read a table or a column the
-    /// protocol does not make, one line per finding, and exit 1 when there is any.
-    /// A table is one in the protocol's database, or the panel's own `data:`; before
-    /// the first run it is one a step produces, and columns are not checked. Not
-    /// checked: object-valued channels, a bare-string `data:`, and three-part
-    /// `catalog.schema.table` names.
+pub enum ChartCmd {
+    /// Report each chart under charts/ and each dashboard under dashboards/
+    /// whose marks read a table or a column the protocol does not make, and
+    /// each dashboard that names a chart with no file under charts/, one line
+    /// per finding, and exit 1 when there is any. A table is one in the
+    /// protocol's database, or the file's own `data:`; before the first run it
+    /// is one a step produces, and columns are not checked. Not checked:
+    /// object-valued channels, a bare-string `data:`, and three-part
+    /// `catalog.schema.table` names. Files under panels/, from a protocol
+    /// written before charts/ and dashboards/, are checked as dashboards, and a
+    /// note on standard error offers `arc chart move-panels`.
     Check {
+        /// Directory the protocol lives in.
+        #[arg(long, default_value = ".")]
+        dir: PathBuf,
+    },
+    /// Move each file under panels/, from a protocol written before charts/ and
+    /// dashboards/, to dashboards/ under the same name, recording each in its
+    /// history. Refused with nothing moved when a name is taken in dashboards/.
+    MovePanels {
         /// Directory the protocol lives in.
         #[arg(long, default_value = ".")]
         dir: PathBuf,
@@ -1492,7 +1511,7 @@ pub fn dispatch(cli: Cli) -> Result<()> {
         Commands::Protocol { cmd } => {
             dispatch_protocol(cmd, &mut std::io::stdin(), &mut std::io::stdout())
         }
-        Commands::Panel { cmd } => dispatch_panel(cmd, &mut std::io::stdout()),
+        Commands::Chart { cmd } => dispatch_chart(cmd, &mut std::io::stdout()),
         Commands::Report { cmd } => {
             dispatch_report(cmd, &mut std::io::stdin(), &mut std::io::stdout())
         }
@@ -1645,26 +1664,48 @@ fn dispatch_skills(cmd: SkillsCmd, out: &mut impl Write) -> Result<()> {
     }
 }
 
-/// Execute an `arc panel` verb: each finding on its own line, and an error when
-/// there is any.
-fn dispatch_panel(cmd: PanelCmd, out: &mut impl Write) -> Result<()> {
+/// Execute an `arc chart` verb. `check` prints each finding on its own line and
+/// errs when there is any, with a note on standard error for each file of an
+/// old `panels/` folder; `move-panels` prints each move.
+fn dispatch_chart(cmd: ChartCmd, out: &mut impl Write) -> Result<()> {
     match cmd {
-        PanelCmd::Check { dir } => {
+        ChartCmd::Check { dir } => {
             let mut found = 0;
-            for (panel, findings) in crate::panel_check::check_panels(&dir)?.1 {
+            let mut old = Vec::new();
+            for (file, findings) in crate::chart_check::check_charts(&dir)?.1 {
                 for finding in &findings {
-                    writeln!(out, "{}: {finding}", panel.display())?;
+                    writeln!(out, "{}: {finding}", file.display())?;
                 }
                 found += findings.len();
+                if file.starts_with(crate::chart_check::PANELS_DIR) {
+                    old.push(file);
+                }
+            }
+            for file in &old {
+                eprintln!(
+                    "note: {} is read as a dashboard; `arc chart move-panels` moves it to {}",
+                    file.display(),
+                    crate::chart_check::dashboard_for_panel(file).display()
+                );
             }
             if found == 0 {
                 Ok(())
             } else {
                 Err(Error::Io(std::io::Error::other(format!(
-                    "{found} thing{} in the panels the protocol does not make",
+                    "{found} thing{} in the charts and dashboards the protocol does not make",
                     if found == 1 { "" } else { "s" }
                 ))))
             }
+        }
+        ChartCmd::MovePanels { dir } => {
+            let moves = crate::protocol_files::move_panels(&dir, &open_history()?)?;
+            if moves.is_empty() {
+                writeln!(out, "{} has no files under panels/ to move", dir.display())?;
+            }
+            for (from, to) in moves {
+                writeln!(out, "moved {} to {}", from.display(), to.display())?;
+            }
+            Ok(())
         }
     }
 }
@@ -2733,11 +2774,11 @@ mod tests {
         }
 
         let cli =
-            Cli::try_parse_from(["arc", "history", "list", "--file", "panels/a.yaml"]).unwrap();
+            Cli::try_parse_from(["arc", "history", "list", "--file", "charts/a.yaml"]).unwrap();
         match cli.command {
             Commands::History {
                 cmd: HistoryCmd::List { file, .. },
-            } => assert_eq!(file, Some(PathBuf::from("panels/a.yaml"))),
+            } => assert_eq!(file, Some(PathBuf::from("charts/a.yaml"))),
             _ => panic!("expected History/List"),
         }
 
@@ -2747,7 +2788,7 @@ mod tests {
             "show",
             "1700000000000-000-save",
             "--file",
-            "panels/a.yaml",
+            "charts/a.yaml",
         ])
         .unwrap();
         match cli.command {
@@ -2755,7 +2796,7 @@ mod tests {
                 cmd: HistoryCmd::Show { id, file, .. },
             } => {
                 assert_eq!(id, "1700000000000-000-save");
-                assert_eq!(file, Some(PathBuf::from("panels/a.yaml")));
+                assert_eq!(file, Some(PathBuf::from("charts/a.yaml")));
             }
             _ => panic!("expected History/Show"),
         }
@@ -2786,13 +2827,13 @@ mod tests {
             "restore",
             "1700000000000-000-save",
             "--file",
-            "panels/a.yaml",
+            "charts/a.yaml",
         ])
         .unwrap();
         match cli.command {
             Commands::History {
                 cmd: HistoryCmd::Restore { file, .. },
-            } => assert_eq!(file, Some(PathBuf::from("panels/a.yaml"))),
+            } => assert_eq!(file, Some(PathBuf::from("charts/a.yaml"))),
             _ => panic!("expected History/Restore"),
         }
     }

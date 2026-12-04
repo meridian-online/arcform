@@ -1,12 +1,21 @@
-//! Check a Protocol's panels against what the Protocol makes.
+//! Check a Protocol's charts and dashboards against what the Protocol makes.
 //!
-//! A panel is a Brightfield spec (a Mosaic spec) at `panels/<name>.yaml`. Each mark
-//! under `plot` reads a table through `data: {from: T}` and binds columns of it to
-//! channels (`x: count`). `T` is either a key of the panel's own top-level `data:`
-//! (inline rows) or a table in the Protocol's database, and a channel written as a
-//! bare string names a column of it. This module reports a mark that reads a table
-//! or a column the Protocol does not make, and nothing else: an object channel (an
-//! expression or an aggregate) is not looked into.
+//! A chart is a Mosaic spec holding one plot, at `charts/<name>.yaml`. A
+//! dashboard, at `dashboards/<name>.yaml`, arranges charts by name (a layout
+//! entry `chart: <name>` inside `hconcat:` or `vconcat:` names
+//! `charts/<name>.yaml`) and may hold plots written into its own file. A
+//! Protocol written before the two folders kept its charts under `panels/`;
+//! those files are read as dashboards. `panels/` is otherwise kept for the
+//! Panel, a dashboard that ends in an action, and arc writes nothing there.
+//!
+//! Each mark under `plot` reads a table through `data: {from: T}` and binds
+//! columns of it to channels (`x: count`). `T` is either a key of the file's
+//! own top-level `data:` (inline rows; for a dashboard, also those of a chart it
+//! names) or a table in the Protocol's database, and a channel written as a
+//! bare string names a column of it. This module reports a mark that reads a
+//! table or a column the Protocol does not make, and a dashboard that names a
+//! chart with no file, and nothing else: an object channel (an expression or an
+//! aggregate) is not looked into.
 //!
 //! Once the database exists the tables and columns are read from it, read-only. Before
 //! the first run there is no database, so a table is checked against the relations
@@ -216,10 +225,20 @@ const COLOUR_NAMES: [&str; 151] = [
     "currentcolor",
 ];
 
-/// What a panel names that the Protocol does not make.
+/// The folder of a Protocol that holds its charts, one plot each.
+pub(crate) const CHARTS_DIR: &str = "charts";
+
+/// The folder of a Protocol that holds its dashboards.
+pub(crate) const DASHBOARDS_DIR: &str = "dashboards";
+
+/// The folder a Protocol written before `charts/` and `dashboards/` kept its
+/// charts in. Its files are read as dashboards; arc writes nothing there.
+pub(crate) const PANELS_DIR: &str = "panels";
+
+/// What a chart or dashboard names that the Protocol does not make.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PanelFinding {
-    /// A mark reads a table that is neither in the panel's own data nor made by the Protocol.
+pub enum ChartFinding {
+    /// A mark reads a table that is neither in the file's own data nor made by the Protocol.
     MissingTable {
         /// The table the mark names.
         from: String,
@@ -231,27 +250,55 @@ pub enum PanelFinding {
         /// The column it names.
         column: String,
     },
-    /// The file is not YAML, or holds no `plot`: nothing in it could be checked.
+    /// A dashboard names a chart that has no file under `charts/`.
+    MissingChart {
+        /// The name the dashboard gives.
+        name: String,
+    },
+    /// The file is not YAML, or is not the shape of its kind: nothing in it
+    /// could be checked.
     Unreadable {
         /// Why nothing could be checked.
         reason: String,
     },
 }
 
-impl fmt::Display for PanelFinding {
+impl fmt::Display for ChartFinding {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::MissingTable { from } => write!(
                 f,
-                "a mark reads {from}, which is neither in the panel's data nor a table the Protocol makes"
+                "a mark reads {from}, which is neither in the file's data nor a table the Protocol makes"
             ),
-            Self::Unreadable { reason } => write!(f, "the panel could not be checked: {reason}"),
+            Self::Unreadable { reason } => write!(f, "the file could not be checked: {reason}"),
             Self::MissingColumn { from, column } => {
                 write!(
                     f,
                     "a mark reads the column {column} of {from}, which {from} does not have"
                 )
             }
+            Self::MissingChart { name } => write!(
+                f,
+                "the dashboard names the chart {name}, which has no file {CHARTS_DIR}/{name}.yaml"
+            ),
+        }
+    }
+}
+
+/// Whether a file under a Protocol is a chart or a dashboard, by its folder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Chart,
+    Dashboard,
+}
+
+impl Kind {
+    /// The kind of the file at `rel`, a path relative to the Protocol's folder:
+    /// a chart under `charts/`, and a dashboard under `dashboards/` or `panels/`.
+    fn of(rel: &Path) -> Self {
+        match rel.components().next() {
+            Some(std::path::Component::Normal(first)) if first == CHARTS_DIR => Self::Chart,
+            _ => Self::Dashboard,
         }
     }
 }
@@ -306,7 +353,7 @@ impl Catalogue {
     }
 
     /// Findings for one mark's `from` and bare-string channels.
-    fn check(&self, from: &str, channels: &[String], into: &mut Vec<PanelFinding>) {
+    fn check(&self, from: &str, channels: &[String], into: &mut Vec<ChartFinding>) {
         let wanted = from.to_lowercase();
         // `catalog.schema.table` is not looked into, whether or not the Protocol has run.
         if wanted.matches('.').count() >= 2 {
@@ -315,7 +362,7 @@ impl Catalogue {
         match self {
             Self::Produced(names) => {
                 if !names.contains(&bare(&wanted)) {
-                    push_once(into, PanelFinding::MissingTable { from: from.into() });
+                    push_once(into, ChartFinding::MissingTable { from: from.into() });
                 }
             }
             Self::Database(tables) => {
@@ -330,13 +377,13 @@ impl Catalogue {
                     })
                 };
                 match found {
-                    None => push_once(into, PanelFinding::MissingTable { from: from.into() }),
+                    None => push_once(into, ChartFinding::MissingTable { from: from.into() }),
                     Some(columns) => {
                         for column in channels {
                             if !columns.contains(&column.to_lowercase()) {
                                 push_once(
                                     into,
-                                    PanelFinding::MissingColumn {
+                                    ChartFinding::MissingColumn {
                                         from: from.into(),
                                         column: column.clone(),
                                     },
@@ -355,7 +402,7 @@ fn bare(name: &str) -> String {
     name.rsplit('.').next().unwrap_or(name).to_string()
 }
 
-fn push_once(into: &mut Vec<PanelFinding>, finding: PanelFinding) {
+fn push_once(into: &mut Vec<ChartFinding>, finding: ChartFinding) {
     if !into.contains(&finding) {
         into.push(finding);
     }
@@ -372,7 +419,7 @@ fn is_colour(value: &str) -> bool {
         || COLOUR_NAMES.contains(&lowered.as_str())
 }
 
-/// Every mark of the panel: those under `plot`, and those of a plot nested in
+/// Every mark of the file: those under `plot`, and those of a plot nested in
 /// `hconcat`/`vconcat` lists (or any mapping holding a `plot`), as Brightfield's
 /// examples lay out linked views. Counts the `plot` keys met.
 fn marks<'a>(node: &'a Value, into: &mut Vec<&'a Value>, plots: &mut usize) {
@@ -380,44 +427,128 @@ fn marks<'a>(node: &'a Value, into: &mut Vec<&'a Value>, plots: &mut usize) {
         *plots += 1;
         into.extend(list);
     }
-    for key in ["hconcat", "vconcat"] {
-        for child in node
-            .get(key)
+    for child in layout(node) {
+        marks(child, into, plots);
+    }
+}
+
+/// The components a layout node arranges: its `hconcat` and `vconcat` lists.
+fn layout(node: &Value) -> impl Iterator<Item = &Value> {
+    ["hconcat", "vconcat"].into_iter().flat_map(|key| {
+        node.get(key)
             .and_then(Value::as_sequence)
             .into_iter()
             .flatten()
-        {
-            marks(child, into, plots);
+    })
+}
+
+/// The names of the charts a dashboard arranges, in layout order, each once: a
+/// `chart: <name>` entry anywhere in its `hconcat`/`vconcat` lists.
+fn chart_names(node: &Value, into: &mut Vec<String>) {
+    for child in layout(node) {
+        if let Some(name) = child.get("chart").and_then(Value::as_str) {
+            if !into.iter().any(|n| n == name) {
+                into.push(name.to_string());
+            }
+        } else {
+            chart_names(child, into);
         }
     }
 }
 
-/// Whether the panel holds a plot anywhere `marks` looks: under `plot`, or in
+/// Whether `file` holds a plot anywhere `marks` looks: under `plot`, or in
 /// a `hconcat`/`vconcat` child.
-pub(crate) fn has_plot(panel: &Value) -> bool {
-    panel.get("plot").is_some()
-        || ["hconcat", "vconcat"].iter().any(|key| {
-            panel
-                .get(key)
-                .and_then(Value::as_sequence)
-                .is_some_and(|list| list.iter().any(has_plot))
-        })
+fn has_plot(file: &Value) -> bool {
+    file.get("plot").is_some() || layout(file).any(has_plot)
 }
 
-/// The panel's findings against `catalogue`.
-fn findings_in(panel: &Value, catalogue: &Catalogue) -> Vec<PanelFinding> {
-    let inline: BTreeSet<&str> = panel
-        .get("data")
+/// Why `content`, written as a chart, is not one: `None` when it is YAML whose
+/// top level holds a `plot` and no layout.
+pub(crate) fn not_a_chart(content: &str) -> Option<String> {
+    let chart: Value = match serde_yaml::from_str(content) {
+        Ok(chart) => chart,
+        Err(e) => return Some(format!("the chart is not valid YAML: {e}")),
+    };
+    if layout(&chart).next().is_some() {
+        return Some(format!(
+            "a chart holds one plot, with no `hconcat` or `vconcat`; arrange several in \
+             a dashboard under {DASHBOARDS_DIR}/"
+        ));
+    }
+    if chart.get("plot").is_none() {
+        return Some("the chart has no `plot` key at its top level".to_string());
+    }
+    None
+}
+
+/// Why `content`, written as a dashboard, is not one: `None` when it is YAML
+/// holding a plot or naming a chart.
+pub(crate) fn not_a_dashboard(content: &str) -> Option<String> {
+    let dashboard: Value = match serde_yaml::from_str(content) {
+        Ok(dashboard) => dashboard,
+        Err(e) => return Some(format!("the dashboard is not valid YAML: {e}")),
+    };
+    let mut named = Vec::new();
+    chart_names(&dashboard, &mut named);
+    if has_plot(&dashboard) || !named.is_empty() {
+        None
+    } else {
+        Some(
+            "the dashboard has no `plot` key and names no chart (`chart: <name>` in a \
+             `hconcat` or `vconcat` list)"
+                .to_string(),
+        )
+    }
+}
+
+/// The top-level `data:` keys of `file`.
+fn data_keys(file: &Value) -> impl Iterator<Item = String> + '_ {
+    file.get("data")
         .and_then(Value::as_mapping)
-        .map(|m| m.keys().filter_map(Value::as_str).collect())
-        .unwrap_or_default();
+        .into_iter()
+        .flat_map(|m| m.keys().filter_map(Value::as_str).map(str::to_string))
+}
+
+/// The chart `name` names under `dir`, read, when the name is a file name and
+/// the file is a YAML mapping.
+fn read_chart(dir: &Path, name: &str) -> Option<Value> {
+    if name.is_empty() || name.contains(['/', '\\']) || name == ".." || name == "." {
+        return None;
+    }
+    let text = fs::read_to_string(dir.join(CHARTS_DIR).join(format!("{name}.yaml"))).ok()?;
+    serde_yaml::from_str::<Value>(&text)
+        .ok()
+        .filter(Value::is_mapping)
+}
+
+/// The file's findings against `catalogue`. `dir` is the Protocol's folder,
+/// where a dashboard's chart names are looked up.
+fn findings_in(file: &Value, kind: Kind, dir: &Path, catalogue: &Catalogue) -> Vec<ChartFinding> {
+    let mut inline: BTreeSet<String> = data_keys(file).collect();
     let mut findings = Vec::new();
+    let mut named = Vec::new();
+    if kind == Kind::Dashboard {
+        chart_names(file, &mut named);
+        // A chart's own `data:` joins the dashboard's when it is drawn there.
+        for name in &named {
+            match read_chart(dir, name) {
+                Some(chart) => inline.extend(data_keys(&chart)),
+                None => findings.push(ChartFinding::MissingChart { name: name.clone() }),
+            }
+        }
+    }
     let (mut all, mut plots) = (Vec::new(), 0);
-    marks(panel, &mut all, &mut plots);
-    if plots == 0 {
-        findings.push(PanelFinding::Unreadable {
-            reason: "it has no `plot`".to_string(),
-        });
+    marks(file, &mut all, &mut plots);
+    match kind {
+        Kind::Chart if file.get("plot").is_none() => findings.push(ChartFinding::Unreadable {
+            reason: "it has no `plot` at its top level".to_string(),
+        }),
+        Kind::Dashboard if plots == 0 && named.is_empty() => {
+            findings.push(ChartFinding::Unreadable {
+                reason: "it has no `plot` and names no chart".to_string(),
+            });
+        }
+        _ => {}
     }
     for mark in all {
         let Some(from) = mark
@@ -444,53 +575,78 @@ fn findings_in(panel: &Value, catalogue: &Catalogue) -> Vec<PanelFinding> {
     findings
 }
 
-/// The panel at `path` read and checked; a file that is not YAML is a finding.
-fn check_file(path: &Path, catalogue: &Catalogue) -> Result<Vec<PanelFinding>> {
-    let text = fs::read_to_string(path).map_err(|e| Error::FileRead {
-        path: path.to_path_buf(),
+/// The file at `rel` under `dir` read and checked as its folder says; a file
+/// that is not YAML is a finding.
+fn check_file(dir: &Path, rel: &Path, catalogue: &Catalogue) -> Result<Vec<ChartFinding>> {
+    let path = dir.join(rel);
+    let text = fs::read_to_string(&path).map_err(|e| Error::FileRead {
+        path: path.clone(),
         source: e,
     })?;
     Ok(match serde_yaml::from_str::<Value>(&text) {
-        Ok(panel) => findings_in(&panel, catalogue),
-        Err(e) => vec![PanelFinding::Unreadable {
+        Ok(file) => findings_in(&file, Kind::of(rel), dir, catalogue),
+        Err(e) => vec![ChartFinding::Unreadable {
             reason: format!("it is not valid YAML: {e}"),
         }],
     })
 }
 
-/// What the panel at `panel` (a path under `dir`, or relative to it) names that the
-/// Protocol in `dir` does not make.
-pub fn check_panel(dir: &Path, panel: &Path) -> Result<Vec<PanelFinding>> {
+/// What the chart or dashboard at `file` (a path relative to `dir`) names that
+/// the Protocol in `dir` does not make. A file under `charts/` is checked as a
+/// chart, and any other as a dashboard.
+pub fn check_chart(dir: &Path, file: &Path) -> Result<Vec<ChartFinding>> {
     let catalogue = Catalogue::load(dir)?;
-    check_file(&dir.join(panel), &catalogue)
+    check_file(dir, file, &catalogue)
 }
 
-/// Whether the tables came from the database, and each panel with its findings.
-pub type CheckedPanels = (bool, Vec<(PathBuf, Vec<PanelFinding>)>);
+/// Whether the tables came from the database, and each chart or dashboard file
+/// with its findings.
+pub type CheckedCharts = (bool, Vec<(PathBuf, Vec<ChartFinding>)>);
 
-/// Every `panels/*.yaml` of the Protocol in `dir` with its findings, in name order, and
-/// whether the tables were read from the Protocol's database
-/// (true) or taken from what its steps produce because it has none yet (false). With
-/// no `panels/` folder nothing is loaded and the answer is false.
-pub fn check_panels(dir: &Path) -> Result<CheckedPanels> {
-    let folder = dir.join("panels");
-    if !folder.is_dir() {
-        return Ok((false, Vec::new()));
+/// The `*.yaml` files directly in `dir/folder`, relative to `dir`, in name order.
+pub(crate) fn yaml_files(dir: &Path, folder: &str) -> Result<Vec<PathBuf>> {
+    let path = dir.join(folder);
+    if !path.is_dir() {
+        return Ok(Vec::new());
     }
-    let mut paths: Vec<PathBuf> = fs::read_dir(&folder)?
+    let mut files: Vec<PathBuf> = fs::read_dir(&path)?
         .filter_map(|entry| entry.ok().map(|e| e.path()))
         .filter(|p| p.is_file() && p.extension().is_some_and(|e| e == "yaml"))
+        .filter_map(|p| p.file_name().map(|name| Path::new(folder).join(name)))
         .collect();
-    paths.sort();
+    files.sort();
+    Ok(files)
+}
+
+/// Every chart and dashboard of the Protocol in `dir` with its findings: the
+/// `charts/*.yaml`, then the `dashboards/*.yaml`, then any `panels/*.yaml` a
+/// Protocol written before those folders holds, read as dashboards, each folder
+/// in name order. Also whether the tables were read from the Protocol's
+/// database (true) or taken from what its steps produce because it has none
+/// yet (false). With none of those files nothing is loaded and the answer is
+/// false.
+pub fn check_charts(dir: &Path) -> Result<CheckedCharts> {
+    let mut files = Vec::new();
+    for folder in [CHARTS_DIR, DASHBOARDS_DIR, PANELS_DIR] {
+        files.extend(yaml_files(dir, folder)?);
+    }
+    if files.is_empty() {
+        return Ok((false, Vec::new()));
+    }
     let catalogue = Catalogue::load(dir)?;
     let from_database = matches!(catalogue, Catalogue::Database(_));
-    let panels = paths
+    let checked = files
         .into_iter()
-        .map(|path| {
-            let findings = check_file(&path, &catalogue)?;
-            let rel = path.strip_prefix(dir).unwrap_or(&path).to_path_buf();
+        .map(|rel| {
+            let findings = check_file(dir, &rel, &catalogue)?;
             Ok((rel, findings))
         })
         .collect::<Result<Vec<_>>>()?;
-    Ok((from_database, panels))
+    Ok((from_database, checked))
+}
+
+/// Where a file of `panels/`, read as a dashboard, goes when it is moved:
+/// `dashboards/` with the same name.
+pub(crate) fn dashboard_for_panel(rel: &Path) -> PathBuf {
+    Path::new(DASHBOARDS_DIR).join(rel.file_name().unwrap_or(rel.as_os_str()))
 }

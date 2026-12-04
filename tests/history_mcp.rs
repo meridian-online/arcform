@@ -287,30 +287,30 @@ fn history_restore_undoes_record() {
 }
 
 #[test]
-fn history_restore_for_panel_file() {
+fn history_restore_for_chart_file() {
     let protocol = Protocol::new();
-    let panel = protocol.dir.join("panels").join("x.yaml");
-    std::fs::create_dir_all(panel.parent().unwrap()).unwrap();
+    let chart = protocol.dir.join("charts").join("x.yaml");
+    std::fs::create_dir_all(chart.parent().unwrap()).unwrap();
     let store = LocalHistory::at_root(&protocol.history);
     let id = store
-        .record_save_for_file(&panel, "mark: lineY\n")
+        .record_save_for_file(&chart, "mark: lineY\n")
         .unwrap()
         .expect("recorded")
         .id;
-    std::fs::write(&panel, "mark: dot\n").unwrap();
+    std::fs::write(&chart, "mark: dot\n").unwrap();
     let spec = protocol.manifest();
 
-    let listed = protocol.call_ok("history_list", json!({ "file": "panels/x.yaml" }));
+    let listed = protocol.call_ok("history_list", json!({ "file": "charts/x.yaml" }));
     assert_eq!(listed.as_array().unwrap().len(), 1);
     assert_eq!(listed[0]["id"], id.as_str());
 
     let restored = protocol.call_ok(
         "history_restore",
-        json!({ "id": id, "file": "panels/x.yaml" }),
+        json!({ "id": id, "file": "charts/x.yaml" }),
     );
     assert_eq!(restored["restored"], id.as_str());
-    assert_eq!(restored["file"], "panels/x.yaml");
-    assert_eq!(std::fs::read_to_string(&panel).unwrap(), "mark: lineY\n");
+    assert_eq!(restored["file"], "charts/x.yaml");
+    assert_eq!(std::fs::read_to_string(&chart).unwrap(), "mark: lineY\n");
     assert_eq!(protocol.manifest(), spec, "no other file is written");
 }
 

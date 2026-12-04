@@ -15,13 +15,13 @@ Load `references/environment-check.md` at the start of a session, before the fir
 
 ## What a Protocol is
 
-A folder holding `arcform.yaml`, which lists the steps in order, and `models/`, which holds each SQL step's statement. Steps make tables; arc reads each step to know which tables it reads and writes. The folder can also hold `schemas/` (JSON Schemas for tables), `panels/` (charts Brightfield opens), a `README.md` of requirements and a `report.md`. The folder is the deliverable: the user can run it again, commit it or hand it on.
+A folder holding `arcform.yaml`, which lists the steps in order, and `models/`, which holds each SQL step's statement. Steps make tables; arc reads each step to know which tables it reads and writes. The folder can also hold `schemas/` (JSON Schemas for tables), `charts/` (charts Brightfield opens, one plot each), `dashboards/` (charts arranged together), a `README.md` of requirements and a `report.md`. The folder is the deliverable: the user can run it again, commit it or hand it on.
 
 ## The safety model
 
 - **Recording runs nothing.** `sql_record`, `operation_record` and `operator_record` write a step into the spec. Nothing touches the data.
 - **A run runs.** `protocol_run` executes the steps: it writes tables and files and may reach the network. Say so before the first run of a step that fetches.
-- **History undoes edits.** Recording a step, editing the spec, and writing a schema, panel, README or report through `protocol_write_file` or `report_write` each keep what they replaced. `history_list` and `history_restore` roll the spec, or one of those files, back.
+- **History undoes edits.** Recording a step, editing the spec, and writing a schema, chart, dashboard, README or report through `protocol_write_file` or `report_write` each keep what they replaced. `history_list` and `history_restore` roll the spec, or one of those files, back.
 - **A run keeps no versions.** History does not cover what a run writes: a run replaces its tables, and the files an export step writes, with no earlier version kept. Before re-running, say which tables and files it will overwrite.
 - **Looking is read-only.** `table_describe`, `sql_query`, `table_profile` and `table_validate` never write the database.
 
@@ -36,7 +36,7 @@ A folder holding `arcform.yaml`, which lists the steps in order, and `models/`, 
 
 - **Tables** go into the Protocol's DuckDB database, outside the folder (in `~/.arcform/db/` unless the spec names a `db:`). Read them with `table_describe` and `sql_query`, never by opening the file.
 - **The run record** is `build/.arcform/runs/<run-id>.json` in the folder; `protocol_run` returns it. Read `run.outcome`, then each step's `status.state`, then each asset's `row_count`. A run that exits 0 can still have skipped a step or made an empty table.
-- **Files arc writes** (schemas, panels, README, report) go in the folder, at the path you give.
+- **Files arc writes** (schemas, charts, dashboards, README, report) go in the folder, at the path you give.
 - **History** lives in `~/.arcform/history/`, with one line per version in the folder's `arcform-log.txt`.
 
 ## Sizes

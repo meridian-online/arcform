@@ -76,10 +76,11 @@ const INSTRUCTIONS: &str = "Use arc when you analyse data over DuckDB and the wo
     steps, statements and asset graph without running anything. Record: protocol_create makes a \
     Protocol, then sql_record, operation_record and operator_record add a step each, an \
     operator's `with:` checked against its schema; protocol_edit changes one thing in the spec, \
-    and protocol_write_file writes a table schema, a panel or the README. Run: protocol_run \
+    and protocol_write_file writes a table schema, a chart, a dashboard or the README. Run: protocol_run \
     runs the Protocol and returns its Protocol+Run contract. Check: table_validate tests a \
-    table against a schema file with FineType's DuckDB extension, and panel_check reports a \
-    panel that names a table or column the Protocol does not make. Present: report_write writes \
+    table against a schema file with FineType's DuckDB extension, and chart_check reports a \
+    chart or dashboard that names a table, column or chart the Protocol does not make; \
+    chart_move_panels moves an older Protocol's panels/ files to dashboards/. Present: report_write writes \
     report.md from your prose and the newest run's contract.\n\n\
     Recording runs nothing and a run runs: it can write tables and files and reach the \
     network. history_list shows the recorded states of the spec, or of one file beside it, and \
@@ -435,7 +436,7 @@ mod tests {
             "operation_read",
             "protocol_read",
             "sql_recognise",
-            "panel_check",
+            "chart_check",
             "table_describe",
             "table_profile",
             "table_validate",
@@ -585,14 +586,15 @@ mod tests {
             "table_profile",
             "table_validate",
             "sql_query",
-            "panel_check",
+            "chart_check",
+            "chart_move_panels",
         ] {
             assert!(
                 names.contains(&expected),
                 "missing tool `{expected}` in {names:?}"
             );
         }
-        assert_eq!(names.len(), 27, "unexpected tool set: {names:?}");
+        assert_eq!(names.len(), 28, "unexpected tool set: {names:?}");
         // Every tool advertises an object input schema.
         for tool in listed["tools"].as_array().unwrap() {
             assert!(tool["description"].is_string());

@@ -96,7 +96,7 @@ wrote README.md as a readme in monthly_sales
 | You sized the work up because the data looked messy | Size by the question, not the data. Profiling deals with the mess |
 | `a spec already exists at <dir>/arcform.yaml` | A Protocol is already there. Use it, or create the new one in its own folder |
 | `<dir> holds no arcform.yaml; make the Protocol first` | Create the Protocol before writing its README |
-| `<path> is not a file arc writes` | `protocol_write_file` (`arc protocol write-file`) accepts only `README.md`, `schemas/<name>.json` and `panels/<name>.yaml`. The requirements go in `README.md` at the Protocol's top level |
+| `<path> is not a file arc writes` | `protocol_write_file` (`arc protocol write-file`) accepts only `README.md`, `schemas/<name>.json`, `charts/<name>.yaml` and `dashboards/<name>.yaml`. The requirements go in `README.md` at the Protocol's top level |
 | `report.md is written by the report_write tool, not this one` | The report goes through `report_write` (`arc report write`), at the present stage, not through `protocol_write_file` |
 | The README landed in the wrong Protocol | `--dir` defaults to the current folder; pass the new Protocol's folder. Over MCP, `dir` must be absolute |
 | The user rewrote the requirements and wants the old ones back | `history_restore` with `id`, `file` set to `README.md`, and `dir` (`arc history restore <id> --file README.md --dir <dir>`) |

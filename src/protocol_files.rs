@@ -1,14 +1,16 @@
 //! The files beside a Protocol's spec that `arc protocol write-file` and the
-//! `protocol_write_file` tool write: a table's schema, a panel, the README.
+//! `protocol_write_file` tool write: a table's schema, a chart, a dashboard, the
+//! README; and the move of a Protocol's old `panels/` files into `dashboards/`.
 //!
 //! One function does the work for both surfaces, so the same request writes the
 //! same bytes from either. Every refusal is decided before anything is created,
-//! so a refused request leaves the folder as it was: no new `schemas/` or
-//! `panels/` folder, and no file.
+//! so a refused request leaves the folder as it was: no new `schemas/`,
+//! `charts/` or `dashboards/` folder, and no file.
 
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
+use crate::chart_check::{CHARTS_DIR, DASHBOARDS_DIR, PANELS_DIR};
 use crate::edit::write_atomic;
 use crate::error::{Error, Result};
 use crate::history::LocalHistory;
@@ -18,14 +20,16 @@ use crate::manifest::MANIFEST_FILENAME;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ProtocolFileKind {
     Schema,
-    Panel,
+    Chart,
+    Dashboard,
     Readme,
     Report,
 }
 
 impl ProtocolFileKind {
     /// The kind of the file at `rel`, a path relative to the Protocol's folder:
-    /// `schemas/<name>.json`, `panels/<name>.yaml`, `README.md` or `report.md`.
+    /// `schemas/<name>.json`, `charts/<name>.yaml`, `dashboards/<name>.yaml`,
+    /// `README.md` or `report.md`.
     /// Any other path is none.
     pub(crate) fn from_path(rel: &Path) -> Option<Self> {
         let parts: Vec<&str> = rel
@@ -44,7 +48,8 @@ impl ProtocolFileKind {
             ["README.md"] => Some(Self::Readme),
             ["report.md"] => Some(Self::Report),
             ["schemas", file] if named(file, ".json") => Some(Self::Schema),
-            ["panels", file] if named(file, ".yaml") => Some(Self::Panel),
+            [CHARTS_DIR, file] if named(file, ".yaml") => Some(Self::Chart),
+            [DASHBOARDS_DIR, file] if named(file, ".yaml") => Some(Self::Dashboard),
             _ => None,
         }
     }
@@ -53,7 +58,8 @@ impl ProtocolFileKind {
     pub(crate) fn word(self) -> &'static str {
         match self {
             Self::Schema => "schema",
-            Self::Panel => "panel",
+            Self::Chart => "chart",
+            Self::Dashboard => "dashboard",
             Self::Readme => "readme",
             Self::Report => "report",
         }
@@ -133,7 +139,8 @@ pub(crate) fn replace_file_with_history(
 /// name or through a link, a path that is none of the four places
 /// [`ProtocolFileKind::from_path`] names, `report.md` (which has a verb of its
 /// own), a folder with no `arcform.yaml`, and content that does not read as its
-/// kind: a schema is JSON and a panel is YAML with a `plot` key.
+/// kind: a schema is JSON, a chart is YAML with one `plot` at its top level, and
+/// a dashboard is YAML holding a `plot` or naming a chart.
 pub(crate) fn write_protocol_file(
     dir: &Path,
     rel: &Path,
@@ -149,9 +156,21 @@ pub(crate) fn write_protocol_file(
         )));
     }
     let kind = ProtocolFileKind::from_path(rel).ok_or_else(|| {
+        let first = rel.components().find_map(|c| match c {
+            Component::Normal(part) => Some(part),
+            _ => None,
+        });
+        if first.is_some_and(|part| part == PANELS_DIR) {
+            return refuse(format!(
+                "{} is under panels/, which is kept for the Panel; write a chart \
+                 (one plot) to charts/<name>.yaml and a dashboard (charts arranged \
+                 together) to dashboards/<name>.yaml",
+                rel.display()
+            ));
+        }
         refuse(format!(
             "{} is not a file arc writes; the places are schemas/<name>.json, \
-             panels/<name>.yaml, README.md and report.md",
+             charts/<name>.yaml, dashboards/<name>.yaml, README.md and report.md",
             rel.display()
         ))
     })?;
@@ -171,11 +190,14 @@ pub(crate) fn write_protocol_file(
             serde_json::from_str::<serde_json::Value>(content)
                 .map_err(|e| refuse(format!("the schema is not valid JSON: {e}")))?;
         }
-        ProtocolFileKind::Panel => {
-            let panel: serde_yaml::Value = serde_yaml::from_str(content)
-                .map_err(|e| refuse(format!("the panel is not valid YAML: {e}")))?;
-            if !crate::panel_check::has_plot(&panel) {
-                return Err(refuse("the panel has no `plot` key".to_string()));
+        ProtocolFileKind::Chart => {
+            if let Some(reason) = crate::chart_check::not_a_chart(content) {
+                return Err(refuse(reason));
+            }
+        }
+        ProtocolFileKind::Dashboard => {
+            if let Some(reason) = crate::chart_check::not_a_dashboard(content) {
+                return Err(refuse(reason));
             }
         }
         ProtocolFileKind::Readme | ProtocolFileKind::Report => {}
@@ -192,12 +214,13 @@ pub(crate) fn write_protocol_file(
         fs::create_dir_all(parent)?;
     }
     replace_file_with_history(&path, content, history)?;
-    // The panel is kept whatever it names; what the Protocol does not make is said.
-    let warnings = if kind == ProtocolFileKind::Panel {
-        match crate::panel_check::check_panel(dir, rel) {
+    // The file is kept whatever it names; what the Protocol does not make is said.
+    let warnings = if matches!(kind, ProtocolFileKind::Chart | ProtocolFileKind::Dashboard) {
+        match crate::chart_check::check_chart(dir, rel) {
             Ok(findings) => findings.iter().map(ToString::to_string).collect(),
             Err(e) => vec![format!(
-                "the panel was not checked against the Protocol: {e}"
+                "the {} was not checked against the Protocol: {e}",
+                kind.word()
             )],
         }
     } else {
@@ -211,4 +234,62 @@ pub(crate) fn write_protocol_file(
         kind,
         warnings,
     })
+}
+
+/// Move each `panels/*.yaml` of the Protocol in `dir`, a file from before
+/// `charts/` and `dashboards/` that arc reads as a dashboard, to
+/// `dashboards/<same name>.yaml`, and return each move as (from, to), relative
+/// to `dir`, in name order. The new file is recorded in its own history and the
+/// old one's history is kept; `panels/` is removed once it is empty.
+///
+/// Refused, with nothing moved: a folder with no `arcform.yaml`, and a file
+/// whose place under `dashboards/` is already taken.
+pub(crate) fn move_panels(dir: &Path, history: &LocalHistory) -> Result<Vec<(PathBuf, PathBuf)>> {
+    let refuse = crate::record::refused;
+    if !dir.join(MANIFEST_FILENAME).is_file() {
+        return Err(refuse(format!(
+            "{} holds no {MANIFEST_FILENAME}; make the Protocol first",
+            dir.display()
+        )));
+    }
+    let moves: Vec<(PathBuf, PathBuf)> = crate::chart_check::yaml_files(dir, PANELS_DIR)?
+        .into_iter()
+        .map(|from| {
+            let to = crate::chart_check::dashboard_for_panel(&from);
+            (from, to)
+        })
+        .collect();
+    for (from, to) in &moves {
+        if dir.join(to).exists() {
+            return Err(refuse(format!(
+                "{} cannot move to {}, which is already there; nothing was moved",
+                from.display(),
+                to.display()
+            )));
+        }
+        if !resolves_inside(dir, &dir.join(from))? || !resolves_inside(dir, &dir.join(to))? {
+            return Err(refuse(format!(
+                "{} or {} is outside the Protocol folder {}; nothing was moved",
+                from.display(),
+                to.display(),
+                dir.display()
+            )));
+        }
+    }
+    for (from, to) in &moves {
+        let source = dir.join(from);
+        let text = fs::read_to_string(&source).map_err(|e| Error::FileRead {
+            path: source.clone(),
+            source: e,
+        })?;
+        let target = dir.join(to);
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        replace_file_with_history(&target, &text, history)?;
+        fs::remove_file(&source)?;
+    }
+    // Left in place when it still holds something other than the files moved.
+    let _ = fs::remove_dir(dir.join(PANELS_DIR));
+    Ok(moves)
 }

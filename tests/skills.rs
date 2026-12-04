@@ -1029,7 +1029,7 @@ fn frontmatter_refuses_bad_names_and_angle_brackets() {
     let long = "a".repeat(65);
     assert!(problems(&long, "Use it.").contains("the limit is 64"));
     assert!(problems(&"a".repeat(64), "Use it.").is_empty());
-    assert!(problems("x", "Writes panels/<name>.yaml").contains("`<` or `>`"));
+    assert!(problems("x", "Writes charts/<name>.yaml").contains("`<` or `>`"));
     assert!(problems("x", "Goes a -> b").contains("`<` or `>`"));
 }
 

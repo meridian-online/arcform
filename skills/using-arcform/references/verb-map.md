@@ -68,7 +68,9 @@ Recording writes the step into `arcform.yaml` (and a model under `models/`) and 
 
 | What it does | CLI | MCP |
 | --- | --- | --- |
-| Write a chart as a panel Brightfield opens | `arc protocol write-file panels/<name>.yaml --dir <dir> < panel.yaml` | `protocol_write_file` with `path`, `content`, `dir` |
-| Report each panel that names a table or column the Protocol does not make | `arc panel check --dir <dir>` | `panel_check` with `dir` |
+| Write a chart Brightfield opens | `arc protocol write-file charts/<name>.yaml --dir <dir> < chart.yaml` | `protocol_write_file` with `path`, `content`, `dir` |
+| Write a dashboard that arranges charts | `arc protocol write-file dashboards/<name>.yaml --dir <dir> < dashboard.yaml` | `protocol_write_file` with `path`, `content`, `dir` |
+| Report each chart or dashboard that names a table, column or chart the Protocol does not make | `arc chart check --dir <dir>` | `chart_check` with `dir` |
+| Move the files of an older Protocol's `panels/` folder to `dashboards/` | `arc chart move-panels --dir <dir>` | `chart_move_panels` with `dir` |
 | Write `report.md` from your prose and the newest run | `arc report write --dir <dir> < prose.md` | `report_write` with `prose`, `dir` |
 | Write the report of an earlier run | `arc report write --run <run-id> --dir <dir> < prose.md` | `report_write` with `prose`, `run`, `dir` |

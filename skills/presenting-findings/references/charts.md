@@ -1,10 +1,10 @@
-# Panels: the charts Brightfield draws
+# Charts: what Brightfield draws
 
-A panel is a Mosaic spec saved as `panels/<name>.yaml` in the Protocol folder. Brightfield finds it by that place alone, with no entry in `arcform.yaml`, and joins it to the Protocol by name: a mark's `data: { from: <table> }` names a table a step makes. Write it with `protocol_write_file` (`arc protocol write-file panels/<name>.yaml`); the content must be YAML with a `plot` key, or a `hconcat`/`vconcat` list of plots.
+A chart is a Mosaic spec holding one plot, saved as `charts/<name>.yaml` in the Protocol folder. A dashboard, saved as `dashboards/<name>.yaml`, arranges charts by name and may hold plots of its own. Brightfield finds both by their folder alone, with no entry in `arcform.yaml`, and joins them to the Protocol by name: a mark's `data: { from: <table> }` names a table a step makes. Write each with `protocol_write_file` (`arc protocol write-file charts/<name>.yaml`, or `dashboards/<name>.yaml`); a chart must be YAML with a `plot` key at its top level, and a dashboard YAML holding a `plot` or naming charts. Do not write to `panels/`: it is kept for the Panel, a dashboard that ends in an action, and arc refuses it.
 
 This page is taken from Brightfield's own sources (github.com/meridian-online/brightfield): its chart-kind registry, in `crates/brightfield-shell/src/chart_kinds.rs` and `ranked_bars.rs`, and its record of departures from Mosaic, `DEVIATIONS.md`. It says only what those files show.
 
-## The shape every panel shares
+## The shape every chart shares
 
 ```yaml
 title: Spend by category
@@ -19,7 +19,7 @@ yLabel: category
 - **Marks go in the list under `plot`.** Each reads its table through `data: { from: <table> }`.
 - **Plot attributes are siblings of `plot`**, at its indent: `title`, `xLabel`, `yLabel`, `width`, `height`, `marginLeft`, `projectionType`. Indented one level further, under the last list entry, they parse as options of that mark or interactor and do something else, with no error.
 - **A channel written as a bare string is a column** (`x: total`). An object is a transform Brightfield runs in SQL: `{ count: }`, `{ sum: amount }`, `{ bin: amount }`.
-- **`title`** is the plot's title, and the line `report_write` lists the panel under.
+- **`title`** is the plot's title, and the line `report_write` lists the chart under.
 - **A selection must be declared.** An interactor that binds `as: $sel` needs `params: { sel: { select: crossfilter } }` at the top level; without it Brightfield draws the chart and puts a banner over it saying the instruction had no effect.
 
 ## The six chart kinds
@@ -144,17 +144,17 @@ yLabel: category
 marginLeft: 90
 ```
 
-Prefer this: the number on the chart is then the number in a table the Protocol makes, which `arc panel check` can check and the report lists.
+Prefer this: the number on the chart is then the number in a table the Protocol makes, which `arc chart check` can check and the report lists.
 
 ## Past eight series
 
-Brightfield colours categories from an eight-colour palette, ordered so that neighbouring colours stay distinct for colourblind readers. A ninth series takes the first colour again, and Brightfield puts a note on the panel saying the colours repeat. Two lines in the same colour cannot be told apart, so do not leave a chart there. Choose one of three ways out, by what the answer is about.
+Brightfield colours categories from an eight-colour palette, ordered so that neighbouring colours stay distinct for colourblind readers. A ninth series takes the first colour again, and Brightfield puts a note on the chart saying the colours repeat. Two lines in the same colour cannot be told apart, so do not leave a chart there. Choose one of three ways out, by what the answer is about.
 
 | The answer is about | Do this |
 | --- | --- |
 | One to three series out of many: the store that grew fastest, the one that shrank | Highlight them in colour and draw the rest in grey |
 | The biggest few categories, where the rest only add up | Fold the tail into one `Other` category in a step |
-| Every series equally, each with its own shape | Split them across panels of at most eight series each |
+| Every series equally, each with its own shape | Split them across charts of at most eight series each |
 
 ### Highlight one to three series and grey the rest
 
@@ -164,7 +164,7 @@ Here a step has loaded a year of monthly revenue for twelve stores, and the answ
 
 ```sh arc-example fixture=skills-many-series
 arc run
-arc protocol write-file panels/store_revenue.yaml <<'YAML'
+arc protocol write-file charts/store_revenue.yaml <<'YAML'
 title: Leeds grew fastest and Hull shrank
 plot:
   - mark: line
@@ -178,7 +178,7 @@ colorRange: ["#0083c4", "#cca124", "#c8c8c8", "#c8c8c8", "#c8c8c8", "#c8c8c8", "
 xLabel: month
 yLabel: revenue
 YAML
-arc panel check
+arc chart check
 ```
 
 - **List every series in `colorDomain`.** One left out is not drawn grey: it takes the palette's first colour, the same blue as the first focus series, and looks like one. Read the series from the table (`SELECT DISTINCT store FROM store_sales`) rather than from memory.
@@ -193,15 +193,36 @@ When the answer is about the largest categories and the rest only add up (a stac
 arc sql record "WITH ranked AS (SELECT category, total, row_number() OVER (ORDER BY total DESC) AS rank FROM spend_by_category) SELECT CASE WHEN rank <= 7 THEN category ELSE 'Other' END AS category, sum(total) AS total FROM ranked GROUP BY 1" --name spend_top_categories --description "Total spend in the seven largest categories, the rest summed as Other"
 ```
 
-Say in the panel's `title` or the answer what `Other` holds: how many categories, and their share of the total.
+Say in the chart's `title` or the answer what `Other` holds: how many categories, and their share of the total.
 
-### Split the series across panels
+### Split the series across charts
 
-When every series matters equally, give each group of at most eight its own panel, each reading a table a step limits to that group (by region, or by rank: the first eight stores by revenue, then the next). Do not facet with `fx` or `fy`: Brightfield does not draw facets, and the marks fall onto one plot.
+When every series matters equally, give each group of at most eight its own chart, each reading a table a step limits to that group (by region, or by rank: the first eight stores by revenue, then the next). Do not facet with `fx` or `fy`: Brightfield does not draw facets, and the marks fall onto one plot. To show the groups side by side, arrange their charts on a dashboard.
+
+## Charts on a dashboard
+
+A dashboard at `dashboards/<name>.yaml` arranges charts by name: an entry `chart: <name>` in a `hconcat` (side by side) or `vconcat` (stacked) list stands for `charts/<name>.yaml`, and the lists nest. It may also hold plots written into its own file, beside the charts it names.
+
+```yaml
+title: Store revenue, in two groups
+vconcat:
+  - chart: store_revenue_first_eight
+  - hconcat:
+      - chart: store_revenue_rest
+      - plot:
+          - mark: barX
+            data: { from: store_totals }
+            x: revenue
+            y: store
+```
+
+- **Name a chart by its file name without `.yaml`.** `chart_check` reports a name with no file under `charts/`.
+- **A chart stays usable alone.** It can sit on several dashboards, and opening or exporting it alone carries nothing of any dashboard.
+- **A chart's `data:` and `params:` join the dashboard's** when it is drawn there, and the dashboard's own entry wins a clash. Charts that brush one another each declare the same selection (`params: { sel: { select: crossfilter } }`).
 
 ## Where Brightfield departs from Mosaic
 
-Brightfield aims to draw any Mosaic spec, and records each place it does not in `DEVIATIONS.md`. Most change only a default; these are the ones that change what a panel you write will show.
+Brightfield aims to draw any Mosaic spec, and records each place it does not in `DEVIATIONS.md`. Most change only a default; these are the ones that change what a chart you write will show.
 
 | You write | Brightfield does |
 | --- | --- |
@@ -217,12 +238,12 @@ Brightfield aims to draw any Mosaic spec, and records each place it does not in 
 | `xDomain: Fixed`, `yDomain: Fixed` | Read, as in Mosaic. `xyDomain: Fixed`, `fxDomain` and `fyDomain` are not: facets are not drawn |
 | `fx` or `fy` on a mark | Not drawn as facets: every row lands on the one plot |
 | `z` on a line | Not read: a line with no colour channel joins every series into one zigzag |
-| More than eight categories on a colour | Repeats the eight palette colours and notes on the panel that colours repeat. See "Past eight series" |
+| More than eight categories on a colour | Repeats the eight palette colours and notes on the chart that colours repeat. See "Past eight series" |
 | `axis`, `facetGrid`, `facetLabel`, `padding`, `align` | Not read; the chart draws as if they were absent, and a banner names them |
 | `xTicks`, `xTickFormat`, `xGrid`, `grid`, `xZero`, `xNice`, `xReverse` (or the `y` ones) on a plot with `projectionType` | Not used: a projected plot has no axes. A banner names them |
 | `xTickFormat` or `yTickFormat` on an axis of category names | Not used; the names print as they are |
-| `stackOffset: normalize` on the plot, over a binned `rectY` with a column on `fill` | Brightfield's own key: each bin's stack is drawn as shares of that bin. Mosaic has no such option, so the panel draws differently there |
+| `stackOffset: normalize` on the plot, over a binned `rectY` with a column on `fill` | Brightfield's own key: each bin's stack is drawn as shares of that bin. Mosaic has no such option, so the chart draws differently there |
 | `colorDomain: Fixed` | Pins a numeric colour scale's ends from the first render; not a colour of category names |
 | A `dot` past an end that two numbers fixed | Brightfield adds, outside the frame, a count of the rows past each end |
 
-Brightfield opens the Protocol's database read-only, so a panel can never change the data. Its rendering is not yet checked mark for mark against Mosaic's own web renderer; when a chart must also open in Mosaic, keep to the kinds above and say so to the user.
+Brightfield opens the Protocol's database read-only, so a chart can never change the data. Its rendering is not yet checked mark for mark against Mosaic's own web renderer; when a chart must also open in Mosaic, keep to the kinds above and say so to the user.

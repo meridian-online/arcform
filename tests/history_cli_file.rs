@@ -3,11 +3,11 @@
 //! restore, and a verb given no file does what it did before files had a
 //! history of their own.
 //!
-//!   1. **list** — `arc history list --file panels/a.yaml` prints that file's
+//!   1. **list** — `arc history list --file charts/a.yaml` prints that file's
 //!      entries and none of the spec's or another file's;
-//!   2. **show** — `arc history show <id> --file panels/a.yaml` prints the
+//!   2. **show** — `arc history show <id> --file charts/a.yaml` prints the
 //!      entry's exact text;
-//!   3. **restore** — `arc history restore <id> --file panels/a.yaml` writes
+//!   3. **restore** — `arc history restore <id> --file charts/a.yaml` writes
 //!      that file alone, leaves `arcform.yaml` byte-identical and exits zero;
 //!   4. **no file** — `list`, `show` and `restore` without `--file` print and
 //!      write what they did before `--file` existed;
@@ -42,9 +42,9 @@ const B_V1: &str = "# chart b\nmark: barY\n";
 const B_NOW: &str = "# chart b\nmark: barX\n";
 const A_UNSAVED: &str = "# chart a\nmark: tickX\n";
 
-/// A Protocol directory with a spec and two chart files under `panels/`, a
+/// A Protocol directory with a spec and two chart files under `charts/`, a
 /// history store beside it, and two recorded versions each of the spec and of
-/// `panels/a.yaml`, and one of `panels/b.yaml`. Every file on disk holds text
+/// `charts/a.yaml`, and one of `charts/b.yaml`. Every file on disk holds text
 /// no entry recorded, so a restore is visible as a change.
 struct Fixture {
     _tmp: tempfile::TempDir,
@@ -80,9 +80,9 @@ fn setup() -> Fixture {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().to_path_buf();
     let dir = root.join("protocol");
-    fs::create_dir_all(dir.join("panels")).unwrap();
-    let a = dir.join("panels").join("a.yaml");
-    let b = dir.join("panels").join("b.yaml");
+    fs::create_dir_all(dir.join("charts")).unwrap();
+    let a = dir.join("charts").join("a.yaml");
+    let b = dir.join("charts").join("b.yaml");
     let history = LocalHistory::at_root(root.join("history"));
 
     // A save then a checkpoint: a checkpoint is never merged into the save
@@ -245,12 +245,12 @@ fn listed(stdout: &str) -> Vec<(String, String, String)> {
 #[test]
 fn list_given_a_file_prints_that_files_entries_and_none_of_the_protocols() {
     let fx = setup();
-    let stdout = fx.arc_ok(&["history", "list", "--file", "panels/a.yaml"]);
+    let stdout = fx.arc_ok(&["history", "list", "--file", "charts/a.yaml"]);
 
     assert_eq!(
         listed_ids(&stdout, &fx.all_ids()),
         fx.a_ids.iter().map(String::as_str).collect::<Vec<_>>(),
-        "the listing is panels/a.yaml's two entries and nothing else:\n{stdout}"
+        "the listing is charts/a.yaml's two entries and nothing else:\n{stdout}"
     );
     for id in fx.spec_ids.iter().chain([&fx.b_id]) {
         assert!(!stdout.contains(id.as_str()), "{id} is not a's:\n{stdout}");
@@ -258,7 +258,7 @@ fn list_given_a_file_prints_that_files_entries_and_none_of_the_protocols() {
     assert!(
         stdout.contains(
             "(2 recorded state(s), newest last — \
-             `arc history restore <id> --file panels/a.yaml` rolls back)"
+             `arc history restore <id> --file charts/a.yaml` rolls back)"
         ),
         "the restore hint names the file:\n{stdout}"
     );
@@ -268,10 +268,10 @@ fn list_given_a_file_prints_that_files_entries_and_none_of_the_protocols() {
 #[test]
 fn list_given_a_file_with_no_history_names_the_file() {
     let fx = setup();
-    let stdout = fx.arc_ok(&["history", "list", "--file", "panels/c.yaml"]);
+    let stdout = fx.arc_ok(&["history", "list", "--file", "charts/c.yaml"]);
     assert_eq!(
         stdout.lines().next().unwrap(),
-        "no local history for ./panels/c.yaml yet — \
+        "no local history for ./charts/c.yaml yet — \
          entries are recorded as the file is saved or machine-edited",
     );
 }
@@ -288,7 +288,7 @@ fn a_relative_file_is_read_from_the_protocol_directory() {
             "--dir",
             "protocol",
             "--file",
-            "panels/a.yaml",
+            "charts/a.yaml",
         ],
     );
     assert_eq!(out.status.code(), Some(0), "{out:?}");
@@ -305,12 +305,12 @@ fn a_relative_file_is_read_from_the_protocol_directory() {
 fn show_given_a_file_prints_that_entrys_text() {
     let fx = setup();
     for (id, text) in fx.a_ids.iter().zip([A_V1, A_V2]) {
-        let stdout = fx.arc_ok(&["history", "show", id, "--file", "panels/a.yaml"]);
+        let stdout = fx.arc_ok(&["history", "show", id, "--file", "charts/a.yaml"]);
         assert_eq!(stdout, text, "entry {id}");
     }
 }
 
-// Restore: the entry's text lands in panels/a.yaml, the spec and the other chart
+// Restore: the entry's text lands in charts/a.yaml, the spec and the other chart
 // are byte-identical, the command exits zero, and the text it replaced is
 // checkpointed in a's history rather than the spec's.
 #[test]
@@ -324,7 +324,7 @@ fn restore_given_a_file_writes_that_file_and_leaves_the_spec_alone() {
         "restore",
         &fx.a_ids[0],
         "--file",
-        "panels/a.yaml",
+        "charts/a.yaml",
     ]);
 
     assert_eq!(fs::read_to_string(&fx.a).unwrap(), A_V1);
@@ -337,7 +337,7 @@ fn restore_given_a_file_writes_that_file_and_leaves_the_spec_alone() {
     assert_eq!(
         stdout,
         format!(
-            "restored ./panels/a.yaml to {} — the replaced state was checkpointed first\n",
+            "restored ./charts/a.yaml to {} — the replaced state was checkpointed first\n",
             fx.a_ids[0]
         )
     );
@@ -465,9 +465,9 @@ fn what_a_history_does_not_hold_is_refused() {
     let a_id = fx.a_ids[0].as_str();
 
     for args in [
-        &["history", "show", spec_id, "--file", "panels/a.yaml"][..],
+        &["history", "show", spec_id, "--file", "charts/a.yaml"][..],
         &["history", "show", a_id],
-        &["history", "restore", spec_id, "--file", "panels/a.yaml"],
+        &["history", "restore", spec_id, "--file", "charts/a.yaml"],
         &["history", "restore", a_id],
         &["history", "list", "--file", "missing/a.yaml"],
         &["history", "list", "--dir", "missing"],
@@ -515,7 +515,7 @@ fn show_to_a_closed_pipe_is_not_reported_done() {
             "show",
             fx.a_ids[0].as_str(),
             "--file",
-            "panels/a.yaml",
+            "charts/a.yaml",
         ][..],
         &["history", "show", fx.spec_ids[0].as_str()],
     ] {
@@ -738,7 +738,7 @@ fn an_unsaved_text_lists_under_a_word_of_its_own_and_restores_to_its_file() {
         .expect("recorded");
     assert_eq!(fs::read_to_string(&fx.a).unwrap(), A_NOW, "recording wrote");
 
-    let stdout = fx.arc_ok(&["history", "list", "--file", "panels/a.yaml"]);
+    let stdout = fx.arc_ok(&["history", "list", "--file", "charts/a.yaml"]);
     let kinds: Vec<(String, String)> = listed(&stdout)
         .into_iter()
         .map(|(id, kind, _)| (id, kind))
@@ -777,7 +777,7 @@ fn an_unsaved_text_lists_under_a_word_of_its_own_and_restores_to_its_file() {
         );
     }
 
-    fx.arc_ok(&["history", "restore", &unsaved.id, "--file", "panels/a.yaml"]);
+    fx.arc_ok(&["history", "restore", &unsaved.id, "--file", "charts/a.yaml"]);
     assert_eq!(fs::read_to_string(&fx.a).unwrap(), A_UNSAVED);
     assert_eq!(fs::read_to_string(&fx.b).unwrap(), B_NOW);
     assert_eq!(
