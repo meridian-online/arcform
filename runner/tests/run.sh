@@ -491,6 +491,8 @@ code=$(run_image "$run" "$token" "test/compares-history@$compares_history")
 log=$(uploaded_log "$run")
 expect "exit code 16 (history), not $code" equals "$code" 16
 expect "the log says the record is not a run record" contains "$log" "failed at history: earlier run record 1 of 1 is not a run record"
+expect "the Protocol did not run" lacks "$log" "check 'halved'"
+expect "the log names no record URL" lacks "$log" "/records/"
 expect "only run.log is written" equals "$(keys_under "$run")" "run.log"
 end
 

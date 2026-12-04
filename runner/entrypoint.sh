@@ -521,6 +521,13 @@ if [[ -s $history_list ]]; then
     if ! as_protocol sh -c 'set -C; cat >"$1"' sh "$runs_dir/$id.json" <"$got" 2>/dev/null; then
       finish 16 history "could not restore earlier run $id: the checkout already holds build/.arcform/runs/$id.json"
     fi
+    # arc finds the last run by modified time, so a restored record takes its
+    # run's start, not the order the reply listed it in. A start that does not
+    # read as a time leaves the record as written.
+    started=$(jq -r '.run.started_at // empty | strings' "$got" 2>/dev/null) || started=""
+    if [[ -n $started ]] && date -u -d "$started" >/dev/null 2>&1; then
+      as_protocol touch -d "$started" "$runs_dir/$id.json" 2>/dev/null || true
+    fi
     printf '%s\n' "$id" >>"$restored_list"
     restored=$((restored + 1))
   done <"$history_list"
