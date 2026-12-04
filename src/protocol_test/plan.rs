@@ -436,6 +436,7 @@ mod tests {
             "dlt",
             "html_link_discover",
             "http_fetch",
+            "lake_descriptor",
             #[cfg(feature = "opendal")]
             "opendal_fetch",
         ];

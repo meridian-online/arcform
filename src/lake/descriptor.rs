@@ -174,13 +174,22 @@ pub fn descriptors(
             })?;
             out.insert(t.to_string(), full_descriptor(t, d, &manifest)?);
         }
-        None => {
-            for (t, d) in &stored {
-                out.insert(t.clone(), full_descriptor(t, d, &manifest)?);
-            }
-        }
+        None => out = every_descriptor(&stored, &manifest)?,
     }
     Ok(out)
+}
+
+/// The full descriptor of every table in `stored`, keyed by table name. Refuses
+/// rather than skipping a table the manifest cannot complete, so a bundle is never
+/// partial.
+pub fn every_descriptor(
+    stored: &BTreeMap<String, Value>,
+    manifest: &Value,
+) -> Result<BTreeMap<String, Value>> {
+    stored
+        .iter()
+        .map(|(t, d)| Ok((t.clone(), full_descriptor(t, d, manifest)?)))
+        .collect()
 }
 
 /// `value` with every object's keys in sorted order.
