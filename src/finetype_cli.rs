@@ -63,7 +63,11 @@ pub(crate) fn detect_version(bin: &str) -> std::result::Result<semver::Version, 
 /// The min-version gate: detect the installed version and refuse anything older than
 /// [`MIN_VERSION`]. Returns the detected version on success.
 pub(crate) fn ensure_min_version(bin: &str) -> std::result::Result<semver::Version, String> {
-    let found = detect_version(bin)?;
+    check_min_version(detect_version(bin)?)
+}
+
+/// Refuse `found` when it is older than [`MIN_VERSION`]; otherwise return it.
+fn check_min_version(found: semver::Version) -> std::result::Result<semver::Version, String> {
     let min = min_version();
     if found < min {
         return Err(format!(
@@ -88,7 +92,9 @@ pub(crate) fn ensure_nominations_version(
             "`nominations` needs finetype {floor} or newer, the first release whose `profile` takes `--nominations`, but finetype {found} is older and would reject the flag — upgrade finetype or leave `nominations` out"
         ));
     }
-    ensure_min_version(bin)
+    // The nominations floor sits above `MIN_VERSION`, so `found` clears both; the
+    // check keeps that true should either constant move, without a second spawn.
+    check_min_version(found)
 }
 
 /// Spawn `<bin> <args…>`, optionally feeding `stdin_data`, and return captured stdout.

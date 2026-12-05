@@ -9,7 +9,8 @@
 //! argument cannot reach a schema untested. finetype then rejects any flag it does
 //! not know, and the call comes back `isError: true`.
 //!
-//! Needs `finetype` at arc's version floor on PATH. It skips with a printed reason
+//! Needs `finetype` on PATH at the release `profile`'s `nominations` needs (0.6.60,
+//! above arc's general floor). It skips with a printed reason
 //! when there is none, unless `ARCFORM_REQUIRE_FINETYPE_CLI` is set, as CI sets it
 //! after installing a pinned release; then it fails.
 
@@ -109,7 +110,7 @@ fn advertised_schemas(dir: &Path) -> BTreeMap<String, Value> {
 
 #[test]
 fn every_advertised_argument_reaches_the_real_finetype() {
-    if !common::finetype_cli_present() {
+    if !common::finetype_cli_present_at(common::finetype_nominations_floor()) {
         return;
     }
     let dir = tempfile::tempdir().unwrap();
