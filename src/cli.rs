@@ -82,10 +82,10 @@ pub enum Commands {
     /// comments, key order, blank lines and quote style all survive, and no
     /// verb reformats the document as a side effect.
     ///
-    /// Every VALUE or ITEM is spliced verbatim as YAML, so a string containing
-    /// YAML syntax (such as `: `, `#`, a leading `-`, or surrounding spaces)
-    /// must carry YAML quotes inside the shell argument (for example
-    /// `'"Sorted: biggest first"'` or `"'Sorted: biggest first'"`).
+    /// Every VALUE (`replace` and `add`) is spliced verbatim as YAML, so a
+    /// string containing YAML syntax (such as `: `, `#`, a leading `-`, or
+    /// surrounding spaces) must carry YAML quotes inside the shell argument
+    /// (for example `'"Sorted: biggest first"'` or `"'Sorted: biggest first'"`).
     EditProtocol {
         /// Protocol directory (where arcform.yaml lives).
         #[arg(long, default_value = ".")]
