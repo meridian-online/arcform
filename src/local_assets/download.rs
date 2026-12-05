@@ -2305,4 +2305,76 @@ mod tests {
             Some(DownloadEvent::PackError { code, .. }) if code == "download_failed"
         ));
     }
+
+    #[test]
+    fn staging_guard_deletes_dir_on_drop_unless_disarmed() {
+        let tmp = tempfile::tempdir().unwrap();
+
+        let armed_dir = tmp.path().join("armed");
+        std::fs::create_dir_all(&armed_dir).unwrap();
+        std::fs::write(armed_dir.join("part.bin"), b"partial").unwrap();
+        {
+            let guard = StagingGuard::new(armed_dir.clone());
+            assert_eq!(guard.path(), armed_dir.as_path());
+        }
+        assert!(
+            !armed_dir.exists(),
+            "armed guard must remove staging dir on drop"
+        );
+
+        let disarmed_dir = tmp.path().join("disarmed");
+        std::fs::create_dir_all(&disarmed_dir).unwrap();
+        std::fs::write(disarmed_dir.join("kept.bin"), b"kept").unwrap();
+        {
+            let mut guard = StagingGuard::new(disarmed_dir.clone());
+            guard.disarm();
+        }
+        assert!(
+            disarmed_dir.join("kept.bin").exists(),
+            "disarmed guard must leave its directory intact on drop"
+        );
+    }
+
+    #[test]
+    fn verify_archive_contents_and_pack_digest_reject_mismatched_unpacked_payload() {
+        let actual_file = PackManifestFile {
+            rel_path: "model.bin".to_string(),
+            sha256: content_hash(b"actual-bytes"),
+            bytes: 12,
+        };
+        let rev = PackRevision {
+            rev: "2026-12".to_string(),
+            released_at: "2026-12-01".to_string(),
+            source: PackSource::Files(Vec::new()),
+            pack_sha256: compute_pack_sha256(&[(
+                "model.bin".to_string(),
+                content_hash(b"expected-bytes"),
+            )]),
+            licence: "MIT".to_string(),
+            attribution_url: "https://example.invalid/test".to_string(),
+        };
+
+        // Direct pack_sha256 mismatch is rejected.
+        assert!(matches!(
+            verify_pack_digest("test-pack", &rev, std::slice::from_ref(&actual_file)),
+            Err(Error::LocalAssetDigestMismatch { .. })
+        ));
+
+        // ExpectedFile mismatch inside archive manifest is rejected.
+        let expected = vec![ExpectedFile {
+            rel_path: "model.bin".to_string(),
+            sha256: content_hash(b"expected-bytes"),
+            bytes: 14,
+        }];
+        assert!(matches!(
+            verify_archive_contents("test-pack", &rev, &expected, &[actual_file]),
+            Err(Error::LocalAssetDigestMismatch { .. })
+        ));
+
+        // Empty archive is rejected.
+        assert!(matches!(
+            verify_archive_contents("test-pack", &rev, &expected, &[]),
+            Err(Error::LocalAssetExtract { .. })
+        ));
+    }
 }

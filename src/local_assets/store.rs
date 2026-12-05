@@ -764,11 +764,14 @@ fn available_bytes_on_fs(path: &Path) -> Result<u64> {
                 source: std::io::Error::last_os_error(),
             });
         }
+        // `libc::statvfs` field widths vary by platform (`u32` on macOS, `u64` on 64-bit Linux).
+        #[allow(clippy::unnecessary_cast)]
         let block_size = if stat.f_frsize > 0 {
             stat.f_frsize as u64
         } else {
             stat.f_bsize as u64
         };
+        #[allow(clippy::unnecessary_cast)]
         Ok((stat.f_bavail as u64).saturating_mul(block_size))
     }
     #[cfg(not(unix))]
@@ -972,6 +975,10 @@ mod tests {
                 "expected validate_pack_id to reject {bad:?}"
             );
         }
+
+        assert!(validate_pack_sha256("libpostal", &"a".repeat(64)).is_ok());
+        assert!(validate_pack_sha256("libpostal", "not-a-sha").is_err());
+        assert!(validate_pack_sha256("libpostal", &"A".repeat(64)).is_err());
     }
 
     #[test]
