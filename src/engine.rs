@@ -5,7 +5,7 @@ use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-use crate::contract::SkippedInstall;
+use crate::contract::{SkippedInstall, UnreportedExtensions};
 use crate::duckdb_lineage::Refusal;
 use crate::duckdb_tokens::{BatchTokens, FileTokens, Token, TokenCache, to_tok};
 use crate::error::{Error, Result};
@@ -190,15 +190,16 @@ pub trait Engine {
     /// Execute a SQL file against a database.
     /// `env` contains ARC_PARAM_ variables to inject into the child process environment.
     /// `timeout` is the maximum duration before the step is killed.
-    /// When the step passes, each extension DuckDB reports loaded in the step's own process
-    /// is added to `loaded`; a step that fails, or a process that gives no answer, adds none.
+    /// When the step passes and its DuckDB process answers which extensions it loaded, sets
+    /// `loaded` to `Some(extensions)` (even when empty); a step that fails, times out, or
+    /// gives no answer leaves `loaded` as `None`.
     fn execute_sql(
         &self,
         db_path: &Path,
         sql_path: &Path,
         env: &HashMap<String, String>,
         timeout: Option<Duration>,
-        loaded: &mut LoadedExtensions,
+        loaded: &mut Option<Vec<(String, ReportedExtension)>>,
     ) -> Result<StepOutput>;
 
     /// Execute a raw shell command.
@@ -290,24 +291,75 @@ pub struct ReportedExtension {
 pub const BUILT_IN: &str = "(BUILT-IN)";
 
 /// Each extension DuckDB reported loaded in the process of a SQL step or hook that passed,
-/// once, in the order the run first found it, with what that process reported of it.
+/// once, in the order the run first found it, with what that process reported of it; and each
+/// SQL step or hook whose process ran and gave no answer when asked.
 #[derive(Debug, Clone, Default, PartialEq)]
-pub struct LoadedExtensions(Vec<(String, ReportedExtension)>);
+pub struct LoadedExtensions {
+    extensions: Vec<(String, ReportedExtension)>,
+    unreported: Vec<UnreportedExtensions>,
+}
 
 impl LoadedExtensions {
     /// Add each extension in `answer` the run has not found, keeping what the process that
     /// first reported one gave for it.
     pub fn add(&mut self, answer: Vec<(String, ReportedExtension)>) {
         for (name, extension) in answer {
-            if !self.0.iter().any(|(found, _)| *found == name) {
-                self.0.push((name, extension));
+            if !self.extensions.iter().any(|(found, _)| *found == name) {
+                self.extensions.push((name, extension));
             }
+        }
+    }
+
+    /// Record the outcome of executing one SQL step or hook, ignoring errors where DuckDB
+    /// never ran the file (`StepExecution` or `FileRead`).
+    pub(crate) fn record_result(
+        &mut self,
+        source: &ProtocolSql,
+        result: &Result<StepOutput>,
+        answer: Option<Vec<(String, ReportedExtension)>>,
+    ) {
+        if !matches!(
+            result,
+            Err(Error::StepExecution { .. } | Error::FileRead { .. })
+        ) {
+            self.record(source, answer);
+        }
+    }
+
+    /// Record the outcome of asking one SQL step's or hook's process which extensions it
+    /// loaded: `Some(found)` when the process answered, or `None` when it ran and gave no
+    /// answer.
+    pub(crate) fn record(
+        &mut self,
+        source: &ProtocolSql,
+        answer: Option<Vec<(String, ReportedExtension)>>,
+    ) {
+        match answer {
+            Some(found) => self.add(found),
+            None => self.add_unreported(UnreportedExtensions {
+                place: source.place.clone(),
+                step: source.step.clone(),
+                file: source.file.clone(),
+            }),
+        }
+    }
+
+    /// Record that the SQL step or hook named by `entry` ran and gave no answer, once per
+    /// `place`, in run order.
+    pub fn add_unreported(&mut self, entry: UnreportedExtensions) {
+        if !self.unreported.iter().any(|e| e.place == entry.place) {
+            self.unreported.push(entry);
         }
     }
 
     /// Each extension found, in the order the run first found it.
     pub fn iter(&self) -> impl Iterator<Item = &(String, ReportedExtension)> {
-        self.0.iter()
+        self.extensions.iter()
+    }
+
+    /// Each SQL step or hook that ran and gave no answer, in run order.
+    pub fn unreported(&self) -> &[UnreportedExtensions] {
+        &self.unreported
     }
 }
 
@@ -372,9 +424,12 @@ fn loaded_question(answer: &Path) -> Option<Vec<String>> {
     let answer = answer.to_str().filter(|path| !path.contains('\''))?;
     // `system.main.`, so a macro named `duckdb_extensions` in the Protocol's database is not
     // what answers; and no row once a step has turned external access off, where DuckDB
-    // refuses `duckdb_extensions()` itself.
+    // refuses `duckdb_extensions()` itself. The trailing `done` sentinel proves DuckDB ran
+    // the question and read `duckdb_extensions()`, telling a step that answered and loaded
+    // nothing apart from one that gave no answer; splitting its string keeps `.echo on` from
+    // echoing a matching line when external access is off.
     let question = format!(
-        "SELECT '{ANSWER_MARK}extension' || chr(9) || extension_name || chr(9) || coalesce(installed_from, '') || chr(9) || coalesce(extension_version, '') || chr(9) || coalesce(install_path, '') FROM system.main.duckdb_extensions() WHERE loaded AND current_setting('enable_external_access')::BOOLEAN;"
+        "SELECT '{ANSWER_MARK}extension' || chr(9) || extension_name || chr(9) || coalesce(installed_from, '') || chr(9) || coalesce(extension_version, '') || chr(9) || coalesce(install_path, '') FROM system.main.duckdb_extensions() WHERE loaded AND current_setting('enable_external_access')::BOOLEAN UNION ALL SELECT '{ANSWER_MARK}' || 'done' WHERE current_setting('enable_external_access')::BOOLEAN AND (SELECT count(*) >= 0 FROM system.main.duckdb_extensions());"
     );
     let once = format!(".once '{answer}'");
     let commands = [
@@ -393,15 +448,37 @@ fn loaded_question(answer: &Path) -> Option<Vec<String>> {
     )
 }
 
-/// What [`loaded_question`] wrote: each extension DuckDB reported loaded, in the order it
-/// listed them.
-fn read_loaded(answer: &str) -> Vec<(String, ReportedExtension)> {
+/// What [`loaded_question`] wrote: `Some(extensions)` in the order DuckDB listed them when
+/// the completion sentinel is present (even if `extensions` is empty), or `None` when DuckDB
+/// gave no answer.
+fn read_loaded(answer: &str) -> Option<Vec<(String, ReportedExtension)>> {
+    let done = format!("{ANSWER_MARK}done");
     let tag = format!("{ANSWER_MARK}extension\t");
-    answer
-        .lines()
-        .filter_map(|line| line.strip_prefix(tag.as_str()))
-        .filter_map(read_extension)
-        .collect()
+    let mut answered = false;
+    let mut extensions = Vec::new();
+    for line in answer.lines() {
+        if line == done {
+            answered = true;
+        } else if let Some(fields) = line.strip_prefix(tag.as_str())
+            && let Some(ext) = read_extension(fields)
+        {
+            extensions.push(ext);
+        }
+    }
+    answered.then_some(extensions)
+}
+
+/// How many candidate names [`AnswerDir::create_unique`] tries when an earlier entry already
+/// exists at the path.
+const MAX_ANSWER_DIR_ATTEMPTS: usize = 64;
+
+/// Per-call OS-seeded 64-bit value used to make temporary directory names unpredictable and
+/// immune to stale directories left behind after a reused PID.
+fn random_nonce() -> u64 {
+    use std::hash::{BuildHasher, Hasher};
+    std::collections::hash_map::RandomState::new()
+        .build_hasher()
+        .finish()
 }
 
 /// A directory of arc's own, outside the Protocol's, that a SQL step's process writes its
@@ -411,13 +488,35 @@ pub(crate) struct AnswerDir(PathBuf);
 
 impl AnswerDir {
     /// A new, empty directory under the system's temporary directory, or `None` when arc cannot
-    /// make one. `create_dir` refuses a path that is there already, so the directory is one no
-    /// other process made, and two steps running at once in one arc each have their own.
+    /// make one. Each candidate includes a per-call random nonce and retries past any path that
+    /// already exists (such as a directory left by an earlier SIGKILLed arc whose PID was
+    /// reused), so a stale directory cannot collide with a fresh run.
     pub(crate) fn new() -> Option<Self> {
+        Self::new_in(&std::env::temp_dir())
+    }
+
+    fn new_in(parent: &Path) -> Option<Self> {
+        Self::create_unique(parent, |n| {
+            format!(
+                "arc-loaded-{}-{n}-{:016x}",
+                std::process::id(),
+                random_nonce()
+            )
+        })
+    }
+
+    fn create_unique(parent: &Path, mut make_name: impl FnMut(u64) -> String) -> Option<Self> {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("arc-loaded-{}-{n}", std::process::id()));
-        std::fs::create_dir(&dir).ok().map(|()| AnswerDir(dir))
+        for _ in 0..MAX_ANSWER_DIR_ATTEMPTS {
+            let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let dir = parent.join(make_name(n));
+            match std::fs::create_dir(&dir) {
+                Ok(()) => return Some(AnswerDir(dir)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(_) => return None,
+            }
+        }
+        None
     }
 
     /// The file the step's process writes its answer to.
@@ -807,7 +906,7 @@ impl Engine for DuckDbEngine {
         sql_path: &Path,
         env: &HashMap<String, String>,
         timeout: Option<Duration>,
-        loaded: &mut LoadedExtensions,
+        loaded: &mut Option<Vec<(String, ReportedExtension)>>,
     ) -> Result<StepOutput> {
         let step_name = sql_path.display().to_string();
         // Removed when this returns, whichever way it returns.
@@ -845,11 +944,13 @@ impl Engine for DuckDbEngine {
                 stderr,
             });
         }
-        if let Some(answer) = answer {
-            // No file, or one arc cannot read, is no answer: recording refuses no step.
-            loaded.add(read_loaded(
-                &std::fs::read_to_string(answer.file()).unwrap_or_default(),
-            ));
+        if let Some(answer) = answer
+            && let Ok(text) = std::fs::read_to_string(answer.file())
+            && let Some(found) = read_loaded(&text)
+        {
+            // No file, or one without the completion sentinel, leaves `loaded` as `None`:
+            // recording refuses no step, and the run record names the step as unreported.
+            *loaded = Some(found);
         }
 
         // `stderr` is already on the terminal: `stream_stderr` wrote it as it arrived,
@@ -2923,8 +3024,12 @@ pub mod mock {
         /// The extensions each call of `report` asked about, in order.
         pub reported: RefCell<Vec<Vec<String>>>,
         /// What a SQL step's or hook's process reports it loaded when the step passes, by the
-        /// file name of its SQL. A file not here reports nothing.
+        /// file name of its SQL. A file not here reports an empty list unless named in
+        /// `unreported_loads`.
         pub loads: RefCell<HashMap<String, Vec<(String, ReportedExtension)>>>,
+        /// SQL file names whose passing step gives no answer (simulating external access off,
+        /// `.safe_mode`, or a missing answer file).
+        pub unreported_loads: RefCell<HashSet<String>>,
         /// How many times `tokenize` was asked.
         pub tokenized: RefCell<usize>,
         /// If set, `tokenize` fails with this reason.
@@ -2976,6 +3081,7 @@ pub mod mock {
                 report: RefCell::new(EngineReport::default()),
                 reported: RefCell::new(Vec::new()),
                 loads: RefCell::new(HashMap::new()),
+                unreported_loads: RefCell::new(HashSet::new()),
                 tokenized: RefCell::new(0),
                 tokens_failure: RefCell::new(None),
                 tokenizer_failure: RefCell::new(None),
@@ -3049,7 +3155,7 @@ pub mod mock {
             sql_path: &Path,
             env: &HashMap<String, String>,
             timeout: Option<Duration>,
-            loaded: &mut LoadedExtensions,
+            loaded: &mut Option<Vec<(String, ReportedExtension)>>,
         ) -> Result<StepOutput> {
             let sql_content = fs::read_to_string(sql_path).map_err(|e| Error::FileRead {
                 path: sql_path.to_path_buf(),
@@ -3077,8 +3183,14 @@ pub mod mock {
                 });
             }
             let file = sql_path.file_name().unwrap().to_string_lossy();
-            if let Some(answer) = self.loads.borrow().get(file.as_ref()) {
-                loaded.add(answer.clone());
+            if !self.unreported_loads.borrow().contains(file.as_ref()) {
+                *loaded = Some(
+                    self.loads
+                        .borrow()
+                        .get(file.as_ref())
+                        .cloned()
+                        .unwrap_or_default(),
+                );
             }
 
             Ok(StepOutput {
@@ -4812,19 +4924,83 @@ mod extension_tests {
                       extension\tunmarked\tcore\tv1\t/x/unmarked\n\
                       arc-answer:version\tv2.0.0\n\
                       arc-answer:extension\tshort\tcore\n\
-                      arc-answer:extension\thttpfs\t\t\t/x/a\tb\n";
+                      arc-answer:extension\thttpfs\t\t\t/x/a\tb\n\
+                      arc-answer:done\n";
         assert_eq!(
             read_loaded(answer),
-            vec![
+            Some(vec![
                 (
                     "fts".to_string(),
                     reported("core", "v2.0.0", "/x/fts.duckdb_extension")
                 ),
                 ("parquet".to_string(), reported("", "", BUILT_IN)),
                 ("httpfs".to_string(), reported("", "", "/x/a\tb")),
+            ])
+        );
+        // A completion sentinel with no extensions means DuckDB answered and loaded nothing.
+        assert_eq!(read_loaded("arc-answer:done\n"), Some(Vec::new()));
+        // Without the completion sentinel (empty file, echoed SQL, or truncated output),
+        // DuckDB gave no answer.
+        assert_eq!(read_loaded(""), None);
+        assert_eq!(
+            read_loaded("SELECT 'arc-answer:' || 'done' WHERE false;\n"),
+            None
+        );
+        assert_eq!(
+            read_loaded("arc-answer:extension\tfts\tcore\tv2.0.0\t/x/fts.duckdb_extension\n"),
+            None
+        );
+    }
+
+    #[test]
+    fn loaded_extensions_records_unreported_steps_once_in_order() {
+        let mut loaded = LoadedExtensions::default();
+        let step_a = ProtocolSql {
+            place: "step 'a'".into(),
+            step: Some("a".into()),
+            file: "models/a.sql".into(),
+            path: PathBuf::from("models/a.sql"),
+        };
+        let hook = ProtocolSql {
+            place: "hook on_exit 'bye'".into(),
+            step: None,
+            file: "models/bye.sql".into(),
+            path: PathBuf::from("models/bye.sql"),
+        };
+        loaded.record(&step_a, Some(Vec::new()));
+        assert!(loaded.unreported().is_empty());
+
+        // Errors where DuckDB never started do not mark the step unreported.
+        let spawn_err: Result<StepOutput> = Err(Error::StepExecution {
+            step: "a".into(),
+            source: std::io::Error::other("not started"),
+        });
+        loaded.record_result(&step_a, &spawn_err, None);
+        let read_err: Result<StepOutput> = Err(Error::FileRead {
+            path: PathBuf::from("models/a.sql"),
+            source: std::io::Error::other("missing"),
+        });
+        loaded.record_result(&step_a, &read_err, None);
+        assert!(loaded.unreported().is_empty());
+
+        loaded.record(&step_a, None);
+        loaded.record(&step_a, None);
+        loaded.record(&hook, None);
+        assert_eq!(
+            loaded.unreported(),
+            &[
+                UnreportedExtensions {
+                    place: "step 'a'".into(),
+                    step: Some("a".into()),
+                    file: "models/a.sql".into(),
+                },
+                UnreportedExtensions {
+                    place: "hook on_exit 'bye'".into(),
+                    step: None,
+                    file: "models/bye.sql".into(),
+                },
             ]
         );
-        assert_eq!(read_loaded(""), Vec::new());
     }
 
     #[test]
@@ -4841,6 +5017,11 @@ mod extension_tests {
         assert_eq!(commands[4], ".once '/tmp/arc-loaded-1-0/loaded'");
         assert!(
             commands[5].starts_with(&format!("SELECT '{ANSWER_MARK}extension'")),
+            "{}",
+            commands[5]
+        );
+        assert!(
+            commands[5].contains(&format!("'{ANSWER_MARK}' || 'done'")),
             "{}",
             commands[5]
         );
@@ -5045,6 +5226,78 @@ mod extension_tests {
         drop(first);
         assert!(!dir.exists(), "{} is removed", dir.display());
         assert!(second.0.is_dir());
+    }
+
+    #[test]
+    fn answer_dir_skips_stale_directories_and_handles_creation_errors() {
+        let parent = tempfile::tempdir().unwrap();
+        // Pre-create stale directories matching the first two candidate names.
+        std::fs::create_dir(parent.path().join("stale-0")).unwrap();
+        std::fs::create_dir(parent.path().join("stale-1")).unwrap();
+        let mut attempt = 0usize;
+        let created = AnswerDir::create_unique(parent.path(), |_| {
+            let name = match attempt {
+                0 => "stale-0".to_string(),
+                1 => "stale-1".to_string(),
+                _ => "fresh-2".to_string(),
+            };
+            attempt += 1;
+            name
+        })
+        .expect("retries past stale directories");
+        assert_eq!(attempt, 3);
+        assert_eq!(created.path(), parent.path().join("fresh-2"));
+        assert!(created.path().is_dir());
+        drop(created);
+        assert!(!parent.path().join("fresh-2").exists());
+        // Stale directories left by another process are untouched.
+        assert!(parent.path().join("stale-0").is_dir());
+
+        // `new_in` includes a random nonce alongside the pid and counter so stale
+        // `arc-loaded-<pid>-<n>` directories cannot collide with it.
+        let pid = std::process::id();
+        for n in 0..8 {
+            std::fs::create_dir(parent.path().join(format!("arc-loaded-{pid}-{n}"))).unwrap();
+        }
+        let fresh = AnswerDir::new_in(parent.path()).expect("nonce avoids stale pid directories");
+        let second = AnswerDir::new_in(parent.path()).expect("second dir gets its own nonce");
+        let nonce_of = |dir: &AnswerDir| {
+            let name = dir.path().file_name().unwrap().to_str().unwrap();
+            assert!(name.starts_with(&format!("arc-loaded-{pid}-")), "{name}");
+            let parts: Vec<&str> = name.split('-').collect();
+            assert_eq!(
+                parts.len(),
+                5,
+                "expected arc-loaded-<pid>-<n>-<nonce>: {name}"
+            );
+            assert_eq!(parts[4].len(), 16, "16-hex-digit nonce: {name}");
+            parts[4].to_string()
+        };
+        let nonce_a = nonce_of(&fresh);
+        let nonce_b = nonce_of(&second);
+        assert_ne!(
+            nonce_a, nonce_b,
+            "each directory carries a fresh random nonce"
+        );
+
+        // Exhausting all attempts on colliding paths returns None cleanly.
+        let mut tries = 0usize;
+        let exhausted = AnswerDir::create_unique(parent.path(), |_| {
+            tries += 1;
+            "stale-0".to_string()
+        });
+        assert!(exhausted.is_none());
+        assert_eq!(tries, MAX_ANSWER_DIR_ATTEMPTS);
+
+        // A non-AlreadyExists error (missing parent) returns None on the first try.
+        let missing = parent.path().join("does-not-exist");
+        let mut missing_tries = 0usize;
+        let failed = AnswerDir::create_unique(&missing, |_| {
+            missing_tries += 1;
+            "candidate".to_string()
+        });
+        assert!(failed.is_none());
+        assert_eq!(missing_tries, 1);
     }
 
     #[test]

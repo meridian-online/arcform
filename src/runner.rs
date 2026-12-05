@@ -162,6 +162,7 @@ fn run_step_query<T>(
         db_path,
         env,
         timeout,
+        source,
         loaded: extensions.loaded_mut(),
         measures,
         history,
@@ -208,14 +209,9 @@ fn execute_prepared_sql(
     timeout: Option<Duration>,
     extensions: &mut ExtensionRecheck,
 ) -> Result<StepOutput> {
-    engine
-        .execute_sql(
-            db_path,
-            prepared.path(),
-            env,
-            timeout,
-            extensions.loaded_mut(),
-        )
+    let mut answer = None;
+    let result = engine
+        .execute_sql(db_path, prepared.path(), env, timeout, &mut answer)
         .map_err(|e| {
             if !prepared.is_copy() {
                 return e;
@@ -230,7 +226,11 @@ fn execute_prepared_sql(
                 },
                 other => other,
             }
-        })
+        });
+    extensions
+        .loaded_mut()
+        .record_result(source, &result, answer);
+    result
 }
 
 /// Report the hook in `slot` that failed where its failure leaves the run's result as it is:
@@ -10106,6 +10106,145 @@ steps:
             parsed["run"]["engine"].get("skipped_installs").is_none(),
             "skipped_installs should be omitted when empty: {}",
             parsed["run"]["engine"]
+        );
+    }
+
+    #[test]
+    fn run_record_marks_unreported_sql_steps_hooks_and_checks_and_omits_when_all_answer() {
+        use crate::contract::UnreportedExtensions;
+
+        // 1. Passing step that answers (loads nothing) omits extensions_unreported.
+        let clean = tempfile::tempdir().unwrap();
+        setup_project(
+            clean.path(),
+            "name: clean\ndb: clean.duckdb\nsteps:\n  - name: s\n    sql: models/s.sql\n",
+            &[("models/s.sql", "SELECT 1;\n")],
+        );
+        let engine = MockEngine::new();
+        let state = MockStateBackend::new();
+        run(clean.path(), &engine, &state, false).unwrap();
+        let raw_clean = std::fs::read_to_string(
+            std::fs::read_dir(crate::contract::runs_dir(clean.path()))
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .find(|p| p.extension().is_some_and(|e| e == "json"))
+                .unwrap(),
+        )
+        .unwrap();
+        let parsed_clean: serde_json::Value = serde_json::from_str(&raw_clean).unwrap();
+        assert_eq!(
+            parsed_clean["run"]["engine"]["extensions"],
+            serde_json::json!([])
+        );
+        assert!(
+            parsed_clean["run"]["engine"]
+                .get("extensions_unreported")
+                .is_none()
+        );
+
+        // 2. Passing step that answers beside a passing step and an on_exit hook that give no
+        //    answer: only the unreported step and hook appear in extensions_unreported.
+        let partial = tempfile::tempdir().unwrap();
+        setup_project(
+            partial.path(),
+            "name: unreported\ndb: u.duckdb\nsteps:\n  - name: ok\n    sql: models/ok.sql\n  - name: quiet\n    sql: models/quiet.sql\nhooks:\n  on_exit:\n    name: bye\n    sql: models/bye.sql\n",
+            &[
+                ("models/ok.sql", "SELECT 1;\n"),
+                ("models/quiet.sql", "SELECT 2;\n"),
+                ("models/bye.sql", "SELECT 3;\n"),
+            ],
+        );
+        let engine = MockEngine::new();
+        engine
+            .unreported_loads
+            .borrow_mut()
+            .insert("quiet.sql".into());
+        engine
+            .unreported_loads
+            .borrow_mut()
+            .insert("bye.sql".into());
+        let state = MockStateBackend::new();
+        run(partial.path(), &engine, &state, false).unwrap();
+        let contract = only_contract(partial.path());
+        assert_eq!(
+            contract.run.engine.extensions_unreported,
+            vec![
+                UnreportedExtensions {
+                    place: "step 'quiet'".into(),
+                    step: Some("quiet".into()),
+                    file: "models/quiet.sql".into(),
+                },
+                UnreportedExtensions {
+                    place: "hook on_exit 'bye'".into(),
+                    step: None,
+                    file: "models/bye.sql".into(),
+                },
+            ]
+        );
+
+        // 3. A SQL step that fails, and a check step that fails, are recorded as unreported.
+        let failing = tempfile::tempdir().unwrap();
+        setup_project(
+            failing.path(),
+            "name: fail\ndb: f.duckdb\nsteps:\n  - name: boom\n    sql: models/boom.sql\n",
+            &[("models/boom.sql", "SELECT 1;\n")],
+        );
+        let engine = MockEngine::new();
+        engine.set_failure(1, "boom");
+        let state = MockStateBackend::new();
+        assert!(run(failing.path(), &engine, &state, false).is_err());
+        assert_eq!(
+            only_contract(failing.path())
+                .run
+                .engine
+                .extensions_unreported,
+            vec![UnreportedExtensions {
+                place: "step 'boom'".into(),
+                step: Some("boom".into()),
+                file: "models/boom.sql".into(),
+            }]
+        );
+
+        // 4. A check step that fails inside DuckDB is recorded as unreported too.
+        let check_fail = tempfile::tempdir().unwrap();
+        setup_project(
+            check_fail.path(),
+            "name: cf\ndb: cf.duckdb\nsteps:\n  - name: c\n    check: models/c.sql\n    risk: bad\n",
+            &[("models/c.sql", "SELECT 1;\n")],
+        );
+        let engine = MockEngine::new();
+        engine.set_failure(1, "check failed");
+        let state = MockStateBackend::new();
+        assert!(run(check_fail.path(), &engine, &state, false).is_err());
+        assert_eq!(
+            only_contract(check_fail.path())
+                .run
+                .engine
+                .extensions_unreported,
+            vec![UnreportedExtensions {
+                place: "step 'c'".into(),
+                step: Some("c".into()),
+                file: "models/c.sql".into(),
+            }]
+        );
+
+        // 5. A step whose SQL file is missing (FileRead before DuckDB runs) is not unreported.
+        let missing = tempfile::tempdir().unwrap();
+        setup_project(
+            missing.path(),
+            "name: missing\ndb: m.duckdb\nsteps:\n  - name: gone\n    sql: models/gone.sql\n",
+            &[("models/gone.sql", "SELECT 1;\n")],
+        );
+        std::fs::remove_file(missing.path().join("models/gone.sql")).unwrap();
+        let engine = MockEngine::new();
+        let state = MockStateBackend::new();
+        assert!(run(missing.path(), &engine, &state, false).is_err());
+        assert!(
+            only_contract(missing.path())
+                .run
+                .engine
+                .extensions_unreported
+                .is_empty()
         );
     }
 }
