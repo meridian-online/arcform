@@ -1,6 +1,6 @@
 ---
 name: using-arcform
-description: "Use for any question about tabular data, such as a CSV, a spreadsheet, JSON records, a Parquet file or a table on a web page, and for any chart, summary, model, extract or report made from such data, even when the user never mentions arc or arcform. Works through arc (the `arc` command or the `arc mcp` tools) so every step is recorded in a Protocol the user can re-run, inspect in Brightfield, commit to git and share, instead of a throwaway script. Start here: it covers what a Protocol is, the safety model, an environment check, the size of the work, and which analyst skill to load next. Do not use it to read one value off a small table the user pasted into the chat, or for data that is not tabular (prose, images, audio, source code)."
+description: "Use instead of writing a pandas, polars or Python script whenever the user wants something worked out from rows and columns: totals, trends, comparisons, a cleaned extract, a chart, a classification or a written report, from a CSV, Excel sheet, JSON file, Parquet file, database table or a table on a website. The work goes through arc (`arc` on the command line or the `arc mcp` tools), which records each step in a Protocol the user can re-run, open in Brightfield and share. Load this first in any data-analysis session; it checks the environment and routes to the scoping, profiling, building and presenting skills. Skip it for a single figure read straight off a few pasted lines, and for anything that is not tabular data."
 metadata:
   arc_version: "0.2.0"
 ---
@@ -47,7 +47,7 @@ Choose one with `scoping-an-analysis`, say which, and let the user override.
 - **An analysis.** The default: all five stages, the plan played back after scoping and the quality findings shown after profiling.
 - **A project.** Requirements agreed and written into the Protocol's `README.md` before building, a checkpoint at each stage and a report at the end.
 
-A quick look still starts with `scoping-an-analysis` and ends with `presenting-findings`, loaded before you give the answer; only profiling and building are cut short.
+**Quick-look rule (required before creating the Protocol):** A quick look still starts with `scoping-an-analysis` and ends with `presenting-findings`, loaded before you give the answer; only profiling and building are cut short. Before calling `protocol_create` (`arc create-protocol`) or recording any step on a quick look, write a short visible message in the conversation (not silently, and not only in internal reasoning) stating: the size and reason, the data source, the stages you will run, what the user will get, and the override offer `"Say if you want more than that."` Example: "This is a quick look: one total answers it. I'll load `sales.csv` into a new Protocol, check the column types, sum `amount` for January, and hand you the figure, a chart and the Protocol. Say if you want more than that." Then carry on without waiting for a reply. Before writing the final answer, load `presenting-findings` so the Protocol ends with a checked chart under `charts/`, caveats, a concrete next step and a pointer to Brightfield.
 
 ## The stages and their skills
 
@@ -84,6 +84,8 @@ arc 0.
 | Error or symptom | Fix |
 | --- | --- |
 | You are about to answer with a pandas or Python snippet | Record the step instead (`sql_record`, or an operator through `operator_record`) and run it |
+| You are about to create a Protocol or record a step on a quick look without speaking to the user first | Write the playback sentence in visible conversation text before the tool call (not only in reasoning): size, data source, stages, expected output and override offer ("Say if you want more than that."), then carry on |
+| You have the answer to a quick look and are about to reply | Load `presenting-findings` first; do not reply with prose alone before writing and checking a chart under `charts/` |
 | `arc --version` differs from `metadata.arc_version` | Skills from `arc skills install`: run it again. Claude Code or Codex plugin: update it when arc is newer; when arc is older, upgrade arc, or remove the plugin before `arc skills install`. Gemini CLI or Cursor: reinstall at the tag matching `arc --version`. See `references/environment-check.md` |
 | `no database for this Protocol yet` | The Protocol has not run; run it, then look |
 | `only read-only SELECT statements can be queried` | `sql_query` only reads. Record the change as a step and run it |

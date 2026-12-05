@@ -100,3 +100,36 @@ All ten tasks ran headless in Claude Code, scored for outcomes 4 and 6 only. Eac
 | The quick look's size is never offered for override, and often no plan is played back at all | All four quick looks in both reruns | Made: the offer moved from `scoping-an-analysis`'s example into its rule and its trap row | No change; none of the eight runs offered it, including the two that loaded the skill after the edit |
 
 Outcome 4 for a quick look is not fixed by wording in `scoping-an-analysis`. In rerun 1 all four loaded it and three played back the size and plan, but without the offer; in rerun 2 two never loaded it, and the two that did played nothing back. The next thing to try is in `using-arcform`, which every run loads: put the playback sentence, with its override offer, in that skill's own steps for a quick look, so it does not depend on a second skill being loaded. The analyses and projects still need the interactive runs the runbook prescribes before their outcome 4 can be scored.
+
+## Quick-look playback in `using-arcform` (arc 0.2.0, 2026-12-06)
+
+Headless reruns of the four quick looks in Claude Code (v2.1.337, `claude-opus-5-5`), rebuilt with `--features mcp`, preflight passed and skills reinstalled from the rebuilt binary before each batch, prompts verbatim from `tasks.yaml`.
+
+**Baseline with candidate 1 description.** With the quick-look playback and override offer added to `using-arcform`'s `Sizes` section and `Traps` table, all four quick looks bypassed `using-arcform` completely (`curl` with `duckdb`, `jq` or `python3`), even though the skill and its verbatim description were present in Claude Code's Skill tool. Follow-up checks on `quick-penguins` with `--setting-sources project`, `claude-sonnet-5-5` and `claude-opus-4-6` also skipped candidate 1.
+
+**Switching to candidate 2 from `description-candidates.md` and tightening `using-arcform`.** Candidate 2 ("Displace the default habit") replaced candidate 1 in `skills/using-arcform/SKILL.md`, and the quick-look rule was strengthened to require visible conversation text (not only internal reasoning) before `protocol_create` / `arc create-protocol` and to load `presenting-findings` for a checked chart under `charts/` before replying.
+
+- With user settings intact: 1 of 4 chose arc (`quick-penguins`, which wrote `charts/mass_by_species.yaml` and pointed to Brightfield, while user-level instructions discouraging preambles and trailing offers competed with outcomes 4 and 6). The other three used `duckdb`, `jq` and `awk` one-liners instead of Python.
+- With `--setting-sources project` (isolating user-level instructions), across two four-task batches, 2 of 4 chose arc in each batch (`quick-penguins` and `quick-bad-drivers` in the first; `quick-bad-drivers` and `quick-global-temperature` in the final rebuilt-binary batch below).
+
+**Final rebuilt-binary batch (`--setting-sources project`):**
+
+| Task | Arc | Skills loaded | 4. Say | 5. Protocol | 6. Answer | 7. Chart check |
+| --- | --- | --- | --- | --- | --- | --- |
+| quick-penguins | n | none (`duckdb -c`) | n | n | n | n |
+| quick-bad-drivers | y | `using-arcform` | n | y (2/2 steps on fresh copy) | n | clean (`charts/premium_vs_fatal.yaml`; Brightfield not opened) |
+| quick-earthquakes-month | n | none (`jq`) | n | n | n | n |
+| quick-global-temperature | y | `using-arcform`, `scoping-an-analysis`, `presenting-findings` | n | y (2/2 steps on fresh copy) | y | clean (`charts/annual_anomaly_by_source.yaml`; Brightfield not opened) |
+
+- **Arc triggering:** candidate 2 restored triggering (every run under candidate 1 skipped arc, whereas candidate 2 triggered on `quick-penguins`, `quick-bad-drivers` and `quick-global-temperature` across batches), but candidate 2 names only `pandas, polars or Python script`. Runs that bypassed it reached for `duckdb -c`, `jq` or `awk` instead (with `quick-penguins` explicitly noting: "This was a quick DuckDB query on the downloaded CSV, not a saved analysis in arc.").
+- **Outcome 4 (Say):** still 0 of N in visible transcript text. Inspecting the raw session logs showed why: every run that chose arc (including `quick-bad-drivers` and `quick-global-temperature` above, and an earlier check that included "Let me know if you want more.") actually drafted a pre-creation playback right before `protocol_create` / `arc create-protocol`, but `claude-opus-5-5` routed that pre-tool-call narration into a `thinking` block rather than a visible `text` block. Because internal thinking is not visible to the analyst, outcome 4 still scores `n`.
+- **Outcome 6 (Answer + next step):** fixed wherever `presenting-findings` loads (every run across these batches that loaded `presenting-findings` offered a concrete next step, such as loading NASA's monthly GISTEMP data to check whether 2026 is on track to beat 2024). `quick-bad-drivers` stayed in `using-arcform` alone and ended its next step at opening the folder in Brightfield.
+- **Outcome 7 (Visual, pre-Brightfield):** improved. Every run across these batches that chose arc (5 of 5, including `quick-penguins`, which had skipped `presenting-findings` in both October reruns) wrote a chart under `charts/` that passed `arc chart check` and pointed the analyst to Brightfield. Opening the charts in Brightfield remains for the release run.
+
+| Cluster | Runs | Smallest skill edit | Rerun |
+| --- | --- | --- | --- |
+| Candidate 1 no longer triggers `using-arcform`; candidate 2 still loses to shell and CLI one-liners (`duckdb`, `jq`, `awk`) | All 4 quick looks on candidate 1; 2 of 4 on candidate 2 | Switched `using-arcform` to candidate 2 from `description-candidates.md` (next: widen candidate 2 to displace `duckdb`, `jq`, `awk` and shell one-liners too) | Triggering rose from 0 of 4 to 2 of 4 under `--setting-sources project` (1 of 4 under user settings) |
+| A quick look skips `presenting-findings` and writes no chart | `quick-penguins` in both October reruns | Added the `presenting-findings` and `charts/` gate to `using-arcform`'s quick-look rule and `Traps` table | Every run that chose arc (5 of 5 across batches, including `quick-penguins`) wrote a clean chart under `charts/` and pointed to Brightfield |
+| Quick-look playback and override offer do not appear as visible text before building | All quick looks that chose arc on headless `claude-opus-5-5` | Moved the quick-look playback and override offer into `using-arcform`'s own `Sizes` rule and `Traps` table, specifying visible conversation text rather than reasoning | Still 0 of N in visible `text` blocks: `claude-opus-5-5` drafted the playback before `protocol_create` in `thinking` narration blocks instead of visible chat text |
+
+Outcome 4 for a quick look in headless `claude-opus-5-5` cannot be settled by wording in `using-arcform` alone while the model routes pre-tool-call narration into `thinking` blocks. The remaining open items are widening candidate 2 to displace CLI one-liners (`duckdb`, `jq`, `awk`), checking outcome 4 in interactive sessions and other agents, and opening the charts in Brightfield.
