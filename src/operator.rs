@@ -6421,8 +6421,10 @@ fn resolve_finetype_ext_from(
 ///
 /// For an explicit file path, unsigned extensions are allowed at open time (a runtime
 /// `SET allow_unsigned_extensions` is rejected) so locally built extensions load. For
-/// the community extension, DuckDB runs `INSTALL finetype FROM community; LOAD finetype;`
-/// (using its local extension cache when already installed, or fetching on first use).
+/// the community extension, DuckDB first tries `LOAD finetype;` from its local cache
+/// (working offline and accepting an already-cached build regardless of its install
+/// origin) and falls back to `INSTALL finetype FROM community; LOAD finetype;` on
+/// first use.
 pub(crate) fn open_finetype_connection(
     ext: &FinetypeExtension,
 ) -> std::result::Result<duckdb::Connection, String> {
@@ -6446,11 +6448,15 @@ fn open_finetype_community() -> std::result::Result<duckdb::Connection, String> 
 }
 
 fn load_finetype_community(conn: &duckdb::Connection) -> std::result::Result<(), String> {
+    let Err(load_err) = conn.execute_batch("LOAD finetype;") else {
+        return Ok(());
+    };
     conn.execute_batch("INSTALL finetype FROM community; LOAD finetype;")
-        .map_err(|e| {
+        .map_err(|install_err| {
             format!(
                 "could not install or load the finetype DuckDB extension from the \
-                 community repository: {e}. Check your network connection, run \
+                 community repository (LOAD failed: {load_err}; INSTALL/LOAD failed: \
+                 {install_err}). Check your network connection, run \
                  `duckdb -c \"INSTALL finetype FROM community\"`, or set \
                  FINETYPE_DUCKDB_EXT (or `extension:` in a finetype_validate step) \
                  to a local finetype.duckdb_extension file"
@@ -12614,6 +12620,10 @@ out: build/records.jsonl
         .unwrap();
         let err = load_finetype_community(&conn).unwrap_err();
         assert!(
+            err.contains("LOAD failed:") && err.contains("INSTALL/LOAD failed:"),
+            "error must include both LOAD and INSTALL/LOAD errors; got:\n{err}"
+        );
+        assert!(
             err.contains("INSTALL finetype FROM community"),
             "error must name the install command; got:\n{err}"
         );
@@ -12621,6 +12631,71 @@ out: build/records.jsonl
             err.contains("FINETYPE_DUCKDB_EXT"),
             "error must name FINETYPE_DUCKDB_EXT; got:\n{err}"
         );
+    }
+
+    /// A finetype extension already cached from a non-community origin (e.g. a mirror)
+    /// must still load through `LOAD finetype;` without triggering DuckDB's origin-mismatch
+    /// refusal from `INSTALL finetype FROM community;`.
+    #[test]
+    fn load_finetype_community_loads_cached_extension_from_other_origin() {
+        let probe = duckdb::Connection::open_in_memory().unwrap();
+        if probe.execute_batch("LOAD finetype;").is_err() {
+            assert!(
+                std::env::var_os("ARCFORM_REQUIRE_FINETYPE_EXT").is_none(),
+                "ARCFORM_REQUIRE_FINETYPE_EXT is set, so finetype must be cached"
+            );
+            return;
+        }
+        let (install_path, version, platform): (String, String, String) = probe
+            .query_row(
+                "SELECT (SELECT install_path FROM duckdb_extensions() WHERE extension_name = 'finetype'), \
+                        version(), \
+                        (SELECT platform FROM pragma_platform())",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        let ext_src = PathBuf::from(&install_path);
+        let info_src = PathBuf::from(format!("{install_path}.info"));
+        if !ext_src.exists() || !info_src.exists() {
+            return;
+        }
+        let scratch = tempfile::tempdir().unwrap();
+        let cache_dir = scratch.path().join(&version).join(&platform);
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        std::fs::copy(&ext_src, cache_dir.join("finetype.duckdb_extension")).unwrap();
+        // Rewrite the repository URL in the binary `.info` sidecar with a same-length
+        // URL so DuckDB reads a valid `.info` with a non-community origin.
+        let mut info_bytes = std::fs::read(&info_src).unwrap();
+        let old_url = b"http://community-extensions.duckdb.org";
+        let new_url = b"http://other-ext-repository.duckdb.org";
+        assert_eq!(old_url.len(), new_url.len());
+        let mut replaced = 0usize;
+        while let Some(pos) = info_bytes.windows(old_url.len()).position(|w| w == old_url) {
+            info_bytes[pos..pos + old_url.len()].copy_from_slice(new_url);
+            replaced += 1;
+        }
+        assert!(replaced > 0, "expected community repository URL in .info");
+        std::fs::write(
+            cache_dir.join("finetype.duckdb_extension.info"),
+            &info_bytes,
+        )
+        .unwrap();
+
+        let conn = duckdb::Connection::open_in_memory().unwrap();
+        conn.execute_batch(&format!(
+            "SET extension_directory = '{}';",
+            sql_lit(&scratch.path().display().to_string())
+        ))
+        .unwrap();
+        // Control: raw `INSTALL finetype FROM community` refuses the different origin.
+        assert!(
+            conn.execute_batch("INSTALL finetype FROM community;")
+                .is_err(),
+            "control check: DuckDB should refuse INSTALL FROM community on a non-community origin"
+        );
+        // Our loader tries `LOAD finetype;` first, so the cached extension loads cleanly.
+        load_finetype_community(&conn).expect("cached finetype from another origin must load");
     }
 
     #[test]
