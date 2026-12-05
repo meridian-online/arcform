@@ -2392,6 +2392,13 @@ fn all_produced_assets(asset_graph: &AssetGraph) -> std::collections::HashSet<St
         .collect()
 }
 
+/// Whether `step` is an operator that runs on every run (`Operator::always_runs`).
+fn always_runs(step: &crate::manifest::Step) -> bool {
+    step.op
+        .as_deref()
+        .is_some_and(|op| operator::resolve(op).is_ok_and(|o| o.always_runs()))
+}
+
 /// Every `produces:` name (raw, case-preserved) this step declares that cannot
 /// currently be read as a file. Checked right after the step "succeeds," so this
 /// names a real gap between the manifest's claim and what the step's own work
@@ -2401,13 +2408,6 @@ fn all_produced_assets(asset_graph: &AssetGraph) -> std::collections::HashSet<St
 /// silently certifying success (see `produced_artifact_hash`) — but re-running
 /// forever is a safe outcome, not a legible one. A run that exits 0 while the asset
 /// graph asserts a file is produced and nothing is on disk needs to say so.
-/// Whether `step` is an operator that runs on every run (`Operator::always_runs`).
-fn always_runs(step: &crate::manifest::Step) -> bool {
-    step.op
-        .as_deref()
-        .is_some_and(|op| operator::resolve(op).is_ok_and(|o| o.always_runs()))
-}
-
 fn missing_declared_produces(
     step: &crate::manifest::Step,
     dir: &Path,
