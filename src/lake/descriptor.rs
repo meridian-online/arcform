@@ -174,13 +174,22 @@ pub fn descriptors(
             })?;
             out.insert(t.to_string(), full_descriptor(t, d, &manifest)?);
         }
-        None => {
-            for (t, d) in &stored {
-                out.insert(t.clone(), full_descriptor(t, d, &manifest)?);
-            }
-        }
+        None => out = every_descriptor(&stored, &manifest)?,
     }
     Ok(out)
+}
+
+/// The full descriptor of every table in `stored`, keyed by table name. Refuses
+/// rather than skipping a table the manifest cannot complete, so a bundle is never
+/// partial.
+pub fn every_descriptor(
+    stored: &BTreeMap<String, Value>,
+    manifest: &Value,
+) -> Result<BTreeMap<String, Value>> {
+    stored
+        .iter()
+        .map(|(t, d)| Ok((t.clone(), full_descriptor(t, d, manifest)?)))
+        .collect()
 }
 
 /// `value` with every object's keys in sorted order.
@@ -371,6 +380,29 @@ mod tests {
         .to_string();
         assert!(
             err.contains("census.missing") && err.contains("no row"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn every_table_refuses_rather_than_skipping_one_the_manifest_cannot_complete() {
+        let dir = TempDir::new().unwrap();
+        let mut m = manifest();
+        m["datasets"]
+            .as_object_mut()
+            .unwrap()
+            .remove("bls/soc_2018");
+        lake(dir.path(), &both(), &m);
+        let p = dir.path().display();
+        let err = descriptors(
+            &format!("{p}/open.ducklake"),
+            &format!("{p}/manifest.json"),
+            None,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("bls.soc_2018") && err.contains("no entry"),
             "{err}"
         );
     }

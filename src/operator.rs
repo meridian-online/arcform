@@ -32,6 +32,8 @@ mod descriptor_check;
 mod ducklake_publish;
 #[cfg(feature = "http-fetch")]
 mod ducklake_write;
+#[cfg(feature = "http-fetch")]
+mod lake_descriptor;
 // Only its test reads it: the generated README sections are checked, not built.
 #[cfg(test)]
 mod reference;
@@ -160,6 +162,8 @@ static UV: Uv = Uv;
 static DUCKLAKE_PUBLISH: ducklake_publish::DucklakePublish = ducklake_publish::DucklakePublish;
 #[cfg(feature = "http-fetch")]
 static DUCKLAKE_WRITE: ducklake_write::DucklakeWrite = ducklake_write::DucklakeWrite;
+#[cfg(feature = "http-fetch")]
+static LAKE_DESCRIPTOR: lake_descriptor::LakeDescriptor = lake_descriptor::LakeDescriptor;
 #[cfg(feature = "opendal")]
 static OPENDAL_FETCH: OpendalFetch = OpendalFetch;
 
@@ -189,6 +193,7 @@ fn catalog() -> Vec<&'static dyn Operator> {
         &HTTP_FETCH as &'static dyn Operator,
         &HTML_LINK_DISCOVER as &'static dyn Operator,
         &DUCKLAKE_WRITE as &'static dyn Operator,
+        &LAKE_DESCRIPTOR as &'static dyn Operator,
     ]);
     #[cfg(feature = "opendal")]
     ops.push(&OPENDAL_FETCH);
@@ -298,7 +303,7 @@ pub(crate) fn with_schema(op_name: &str) -> Option<serde_json::Value> {
                 "descriptor": { "type": "string", "description": "A Data Package descriptor (datapackage.json) to write into the footer under the key `datapackage.json`, so the file describes itself. The footer copy leaves out the package's `created` and each resource's `bytes` and `hash`, which a file cannot state about itself without changing them, so unchanged input gives the same bytes on every run." },
                 "descriptor_out": { "type": "string", "description": "Where to write the finished descriptor: `descriptor` with the chosen resource's `bytes` and `hash` measured off the written file, and `created` carried over when the file is unchanged. Needs `descriptor`, and must name a different file from it." },
                 "resource": { "type": "string", "description": "The resource `descriptor_out` measures, by name. Needed only when the descriptor declares more than one." },
-                "carry_created_from": { "type": "string", "description": "The finished descriptor of the copy published before, read for its `created`: when its resource's `hash` equals the written file's, the finished descriptor keeps that `created`. It must declare both, as `arc lake descriptor` writes for a lake table; one stripped of them carries nothing. Omitted, the step reads `descriptor_out` as the last run left it. Absent on disk, the descriptor's own `created` stands." }
+                "carry_created_from": { "type": "string", "description": "The finished descriptor of the copy published before, read for its `created`: when its resource's `hash` equals the written file's, the finished descriptor keeps that `created`. It must declare both, as `lake_descriptor` writes for a lake table; one stripped of them carries nothing. Omitted, the step reads `descriptor_out` as the last run left it. Absent on disk, the descriptor's own `created` stands." }
             }),
             &["input", "dest"],
         ),
@@ -479,6 +484,16 @@ pub(crate) fn with_schema(op_name: &str) -> Option<serde_json::Value> {
                 }
             }),
             &["file", "catalog", "table"],
+        ),
+        "lake_descriptor" => object(
+            json!({
+                "catalog": { "type": "string", "description": "The lake's DuckLake catalogue: an http(s) address, or a file relative to the protocol directory, with or without `ducklake:`. Attached read-only, so no credential is needed." },
+                "manifest": { "type": "string", "description": "The lake's `manifest.json`: an http(s) address, or a file relative to the protocol directory. Each table's entry gives its descriptor's `created`, `bytes` and `hash`." },
+                "table": { "type": "string", "pattern": "^[^.]+\\.[^.]+$", "description": "The table whose finished descriptor `out` takes, as `schema.table`. A table the lake does not hold is a first publish: the step writes nothing to `out`, removing a copy an earlier run left, so `parquet_export`'s `carry_created_from` carries nothing and the descriptor's own `created` stands." },
+                "out": { "type": "string", "description": "Where `table`'s finished descriptor is written, relative to the protocol directory. Needs `table`." },
+                "all": { "type": "string", "description": "Where every table the lake holds is written, relative to the protocol directory, as one JSON object mapping each table name to its finished descriptor." }
+            }),
+            &["catalog", "manifest"],
         ),
         "ducklake_write" => object(
             json!({
@@ -1359,6 +1374,38 @@ const DESCRIBED: &[Described] = &[
         ],
         writes: &[],
     },
+    Described {
+        name: "lake_descriptor",
+        summary: "Writes a table's finished Data Package descriptor, or every table's, from a DuckLake catalogue and its manifest, treating a table the lake does not hold as a first publish.",
+        wraps: &[Wraps {
+            id: "ducklake",
+            name: "DuckLake",
+            url: "https://ducklake.select",
+            use_: "Attaches the catalogue read-only, over https or from a file, to read each table's stored descriptor from its `meta.descriptors`.",
+        }],
+        example: r#"- name: lake_descriptors
+  op: lake_descriptor@1
+  with:
+    catalog: https://openlake.meridian.online/catalog/open.ducklake
+    manifest: https://openlake.meridian.online/manifest.json
+    table: census.fips
+    out: build/lake/fips.datapackage.json
+    all: build/lake/descriptors.json
+"#,
+        reads: &[],
+        writes: &[
+            role(
+                "out",
+                "file",
+                "The finished descriptor of `table`, with `created`, `bytes` and `hash` from the manifest, left unwritten when the lake does not hold the table.",
+            ),
+            role(
+                "all",
+                "file",
+                "Every table's finished descriptor, as one object keyed by table name.",
+            ),
+        ],
+    },
 ];
 
 /// The summary and the roles of the operator called `op_name`, or `None` for a name
@@ -1740,6 +1787,8 @@ mod with_schema_tests {
             "ducklake_publish" => configuration_fields::<ducklake_publish::DucklakePublishConfig>(),
             #[cfg(feature = "http-fetch")]
             "ducklake_write" => configuration_fields::<ducklake_write::DucklakeWriteConfig>(),
+            #[cfg(feature = "http-fetch")]
+            "lake_descriptor" => configuration_fields::<lake_descriptor::LakeDescriptorConfig>(),
             other => panic!(
                 "operator `{other}` is in the catalogue, but configuration_fields_of does \
                  not name its configuration struct — add it there"
@@ -1971,6 +2020,7 @@ mod with_schema_tests {
                     "a".repeat(64),
                     format!("probe_{key}==1.0"),
                     "https://probe.example/".to_string(),
+                    format!("probe.{key}"),
                 ];
                 let Some(pattern) = prop["pattern"].as_str() else {
                     return json!(candidates[0]);
@@ -3465,6 +3515,8 @@ ap.add_argument("--nowhere", default=NOWHERE)
             "ducklake_publish" => read_as::<ducklake_publish::DucklakePublishConfig>(with),
             #[cfg(feature = "http-fetch")]
             "ducklake_write" => read_as::<ducklake_write::DucklakeWriteConfig>(with),
+            #[cfg(feature = "http-fetch")]
+            "lake_descriptor" => read_as::<lake_descriptor::LakeDescriptorConfig>(with),
             other => panic!(
                 "operator `{other}` is in the catalogue, but configured does not name its \
                  configuration struct — add it there"

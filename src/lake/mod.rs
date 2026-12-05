@@ -19,7 +19,7 @@ pub(crate) mod publish;
 pub(crate) mod rebase;
 
 #[cfg(test)]
-mod test_server;
+pub(crate) mod test_server;
 
 /// A run record a live publish asked to have uploaded once the run ends.
 pub(crate) struct RunRecordUpload {

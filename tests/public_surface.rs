@@ -145,7 +145,7 @@ const WORDS_EXPORTED: [(&str, &str); 7] = [
 
 /// Every module file in the crate. Frozen so a new one cannot be added without
 /// passing under the checks below.
-const MODULE_FILES: [&str; 67] = [
+const MODULE_FILES: [&str; 68] = [
     "asset.rs",
     "asset_kind.rs",
     "bridge.rs",
@@ -206,6 +206,9 @@ const MODULE_FILES: [&str; 67] = [
     // `ducklake_write`, the lake publish step over `lake/`, in a file of its own for the
     // same reason. Private to the crate: it exports nothing.
     "operator/ducklake_write.rs",
+    // `lake_descriptor`, the step form of `arc lake descriptor` over `lake/descriptor.rs`.
+    // Private to the crate: it exports nothing.
+    "operator/lake_descriptor.rs",
     // The generated Reference section of each operator's README, and the test that
     // holds the READMEs to it. Compiled only for tests; it exports nothing.
     "operator/reference.rs",

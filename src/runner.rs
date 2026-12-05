@@ -1108,7 +1108,15 @@ pub fn run_with_options(
                             // command step asked outright, because there the
                             // unreadable name was left out of the hash rather than
                             // withholding it and the hash alone no longer says.
-                            if hash.is_none() || unreadable == Unreadable::LeavesTheNameOut {
+                            //
+                            // Not for an operator that always runs: the warning's
+                            // consequence, re-running, holds for it anyway, and such a
+                            // step may leave a declared output unwritten on purpose
+                            // (`lake_descriptor` writes no `out` for a table the lake
+                            // does not hold), saying so itself.
+                            if (hash.is_none() || unreadable == Unreadable::LeavesTheNameOut)
+                                && !always_runs(step)
+                            {
                                 let missing = missing_declared_produces(step, dir, &asset_graph);
                                 if !missing.is_empty() {
                                     let consequence = match unreadable {
@@ -2097,11 +2105,7 @@ fn compute_staleness(
         // An operator whose effect is outside the Protocol, such as a publish into a
         // lake, runs on every run: whether it may skip depends on where it went last
         // time and on the run's own flags, which no hash of its inputs records.
-        if step
-            .op
-            .as_deref()
-            .is_some_and(|op| operator::resolve(op).is_ok_and(|o| o.always_runs()))
-        {
+        if always_runs(step) {
             stale.insert(step.name.clone());
             continue;
         }
@@ -2386,6 +2390,13 @@ fn all_produced_assets(asset_graph: &AssetGraph) -> std::collections::HashSet<St
         .values()
         .flat_map(|sa| sa.produces.iter().cloned())
         .collect()
+}
+
+/// Whether `step` is an operator that runs on every run (`Operator::always_runs`).
+fn always_runs(step: &crate::manifest::Step) -> bool {
+    step.op
+        .as_deref()
+        .is_some_and(|op| operator::resolve(op).is_ok_and(|o| o.always_runs()))
 }
 
 /// Every `produces:` name (raw, case-preserved) this step declares that cannot
