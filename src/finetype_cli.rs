@@ -18,6 +18,15 @@ use std::process::{Command, Stdio};
 /// (`src/operator.rs`) — both gate the same binary on PATH.
 pub(crate) const MIN_VERSION: (u64, u64, u64) = (0, 6, 54);
 
+/// The first `finetype` release whose `profile` takes `--nominations <FILE>`. A call
+/// that passes nominations is held to this floor as well as [`MIN_VERSION`]: an older
+/// binary rejects the unknown flag with a usage error that says nothing about which
+/// release to install. 0.6.59 has no such flag and 0.6.60 is the tag that added it.
+///
+/// Kept in lockstep with `MIN_FINETYPE_NOMINATIONS_VERSION` in the
+/// `datapackage_describe` operator (`src/operator.rs`).
+pub(crate) const NOMINATIONS_MIN_VERSION: (u64, u64, u64) = (0, 6, 60);
+
 /// The `finetype` binary to run: `$FINETYPE_BIN` if set, else `finetype` on PATH.
 pub(crate) fn finetype_bin() -> String {
     std::env::var("FINETYPE_BIN").unwrap_or_else(|_| "finetype".to_string())
@@ -62,6 +71,24 @@ pub(crate) fn ensure_min_version(bin: &str) -> std::result::Result<semver::Versi
         ));
     }
     Ok(found)
+}
+
+/// The gate for a call that passes `--nominations`: detect the installed version and
+/// refuse one older than [`NOMINATIONS_MIN_VERSION`], naming the flag, before the
+/// general [`MIN_VERSION`] check. The nominations floor sits above the general one, so
+/// a binary below both is refused for the reason that applies to this call.
+pub(crate) fn ensure_nominations_version(
+    bin: &str,
+) -> std::result::Result<semver::Version, String> {
+    let found = detect_version(bin)?;
+    let (major, minor, patch) = NOMINATIONS_MIN_VERSION;
+    let floor = semver::Version::new(major, minor, patch);
+    if found < floor {
+        return Err(format!(
+            "`nominations` needs finetype {floor} or newer, the first release whose `profile` takes `--nominations`, but finetype {found} is older and would reject the flag — upgrade finetype or leave `nominations` out"
+        ));
+    }
+    ensure_min_version(bin)
 }
 
 /// Spawn `<bin> <args…>`, optionally feeding `stdin_data`, and return captured stdout.
