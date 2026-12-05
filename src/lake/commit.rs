@@ -17,8 +17,8 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use super::meta::{
-    DescriptorChange, META_SCHEMA, TableDescriptor, descriptor_changes, failed,
-    unnominated_label_moves,
+    DescriptorChange, META_SCHEMA, TableDescriptor, descriptor_changes,
+    dropped_curated_constraints, failed, unnominated_label_moves,
 };
 use crate::error::{Error, Result};
 use crate::operator::sql_string_literal;
@@ -439,30 +439,79 @@ fn compare_descriptors<'t, 'a>(
         let changes = descriptor_changes(&stored, new);
         if t.input.on_descriptor_change == OnDescriptorChange::Fail {
             let moves = unnominated_label_moves(&stored, new);
-            if !moves.is_empty() {
+            let drops = dropped_curated_constraints(&stored, new);
+            if !moves.is_empty() || !drops.is_empty() {
                 let label = |l: &Option<String>| {
                     l.as_deref()
                         .map_or_else(|| "no label".to_string(), |l| format!("'{l}'"))
                 };
-                let list = moves
-                    .iter()
-                    .map(|m| {
-                        format!(
-                            "field '{}' moved from {} to {}",
-                            m.field,
-                            label(&m.old),
-                            label(&m.new)
-                        )
-                    })
-                    .collect::<Vec<_>>()
-                    .join("; ");
+                let mut reasons = Vec::new();
+                if !moves.is_empty() {
+                    let list = moves
+                        .iter()
+                        .map(|m| {
+                            format!(
+                                "field '{}' moved from {} to {}",
+                                m.field,
+                                label(&m.old),
+                                label(&m.new)
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join("; ");
+                    reasons.push(format!(
+                        "has a FineType label that changed without a nomination: {list}; \
+                         nominate the label if it is right, or fix the input if it is not"
+                    ));
+                }
+                if !drops.is_empty() {
+                    let list = drops
+                        .iter()
+                        .map(|d| match &d.new {
+                            Some(new) if *new == d.old => format!(
+                                "field '{}' constraints.{} {} is no longer marked as set in \
+                                 the overrides",
+                                d.field, d.key, d.old
+                            ),
+                            new => format!(
+                                "field '{}' constraints.{} was {}, is now {}",
+                                d.field,
+                                d.key,
+                                d.old,
+                                new.as_ref().map_or_else(
+                                    || "absent".to_string(),
+                                    serde_json::Value::to_string
+                                )
+                            ),
+                        })
+                        .collect::<Vec<_>>()
+                        .join("; ");
+                    reasons.push(format!(
+                        "drops a constraint a person set in the descriptor overrides: {list}; \
+                         restore the overrides entry, or set the new value there if the \
+                         change is meant; to remove the constraint on purpose, publish \
+                         this once with on_descriptor_change: report"
+                    ));
+                }
                 // The refusal is the only report a refused publish makes, so it
                 // carries the table's other changes too.
                 let others: Vec<String> = changes
                     .iter()
                     .filter(|c| {
-                        !(c.pointer.ends_with("/x-finetype-label")
-                            && moves.iter().any(|m| c.field.as_deref() == Some(&m.field)))
+                        let field = c.field.as_deref();
+                        let moved = c.pointer.ends_with("/x-finetype-label")
+                            && moves.iter().any(|m| field == Some(&m.field));
+                        let dropped = drops.iter().any(|d| {
+                            // The constraint itself, the whole constraints object when
+                            // the field lost it, or the field's marks: each says the same
+                            // drop the line above names.
+                            field == Some(&d.field)
+                                && (c.pointer.ends_with(&format!("/constraints/{}", d.key))
+                                    || c.pointer.ends_with("/constraints")
+                                    || c.pointer.ends_with("/x-curated-constraints")
+                                    || c.pointer.contains("/x-curated-constraints/"))
+                        });
+                        !(moved || dropped)
                     })
                     .map(DescriptorChange::describe)
                     .collect();
@@ -472,10 +521,9 @@ fn compare_descriptors<'t, 'a>(
                     format!(". Its other descriptor changes: {}", others.join("; "))
                 };
                 return Err(failed(format!(
-                    "table '{}' has a FineType label that changed without a nomination: \
-                     {list}; nominate the label if it is right, or fix the input if \
-                     it is not. Nothing was published{others}",
-                    t.full
+                    "table '{}' {}. Nothing was published{others}",
+                    t.full,
+                    reasons.join(", and ")
                 )));
             }
         }
@@ -1620,6 +1668,125 @@ mod tests {
             lake.strings("SELECT finetype_label FROM lake.meta.fields WHERE column_name = 'v'"),
             ["a.b.c"]
         );
+    }
+
+    const CURATED: &str = "x-curated-constraints";
+
+    #[test]
+    fn fail_refuses_dropping_a_curated_constraint_and_writes_nothing() {
+        let lake = Lake::new();
+        let p = lake.parquet("t.parquet", TWENTY);
+        // The lake holds a field whose maxLength a person set, marked by describe.
+        lake.commit(&[input(
+            "s.t",
+            p.clone(),
+            id_v_with(
+                json!({"constraints": {"maxLength": 1}, CURATED: ["maxLength"]}),
+                json!({}),
+            ),
+        )])
+        .unwrap();
+        let snapshots = lake.snapshots();
+        // The sidecar entry is gone: finetype's own bound comes back, unmarked. No
+        // sidecar and no history of one is read; the lake's copy is the predecessor.
+        let err = lake
+            .commit(&[failing(
+                "s.t",
+                p.clone(),
+                id_v_with(json!({"constraints": {"maxLength": 8}}), json!({})),
+            )])
+            .unwrap_err()
+            .to_string();
+        for part in [
+            "s.t",
+            "'v'",
+            "constraints.maxLength was 1, is now 8",
+            "overrides",
+            "on_descriptor_change: report",
+        ] {
+            assert!(err.contains(part), "{part} missing from: {err}");
+        }
+        assert!(!err.contains("FineType label"), "{err}");
+        assert_eq!(lake.snapshots(), snapshots, "no snapshot was committed");
+
+        // Dropped outright, the refusal names it as absent.
+        let err = lake
+            .commit(&[failing("s.t", p.clone(), id_v_with(json!({}), json!({})))])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("constraints.maxLength was 1, is now absent"),
+            "{err}"
+        );
+        // Named once: the whole constraints object and the marks are not listed again.
+        assert!(!err.contains("other descriptor changes"), "{err}");
+
+        // Nor are the marks when they shrink rather than go.
+        let two = |marks: Value| {
+            id_v_with(
+                json!({"constraints": {"maxLength": 1, "minLength": 1}, CURATED: marks}),
+                json!({}),
+            )
+        };
+        lake.commit(&[input(
+            "s.t",
+            p.clone(),
+            two(json!(["maxLength", "minLength"])),
+        )])
+        .unwrap();
+        let err = lake
+            .commit(&[failing("s.t", p.clone(), two(json!(["minLength"])))])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("constraints.maxLength 1 is no longer marked"),
+            "{err}"
+        );
+        assert!(!err.contains("other descriptor changes"), "{err}");
+
+        // Report mode lists the change and publishes, as before.
+        let out = lake
+            .commit(&[input("s.t", p, id_v_with(json!({}), json!({})))])
+            .unwrap();
+        assert!(out.committed);
+    }
+
+    #[test]
+    fn fail_holds_a_curated_constraint_until_it_is_removed_under_report() {
+        let lake = Lake::new();
+        let p = lake.parquet("t.parquet", TWENTY);
+        let held = |n: u32, marked: bool| {
+            let mut v = json!({"constraints": {"maxLength": n}});
+            if marked {
+                v[CURATED] = json!(["maxLength"]);
+            }
+            id_v_with(v, json!({}))
+        };
+        lake.commit(&[input("s.t", p.clone(), held(1, true))])
+            .unwrap();
+        // Moved in the sidecar: the new field marks the key again.
+        let out = lake
+            .commit(&[failing("s.t", p.clone(), held(2, true))])
+            .unwrap();
+        assert!(out.committed);
+        // Same value, no longer marked: the entry is gone, so it is refused, or the
+        // next re-inference could move the value with no mark left to stop it.
+        let err = lake
+            .commit(&[failing("s.t", p.clone(), held(2, false))])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("constraints.maxLength 2 is no longer marked as set in the overrides"),
+            "{err}"
+        );
+        // Removed on purpose: one publish under report, after which the lake holds no
+        // mark and a later change is finetype's to make.
+        let out = lake
+            .commit(&[input("s.t", p.clone(), held(2, false))])
+            .unwrap();
+        assert!(out.committed);
+        let out = lake.commit(&[failing("s.t", p, held(9, false))]).unwrap();
+        assert!(out.committed);
     }
 
     #[test]

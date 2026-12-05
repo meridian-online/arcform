@@ -21,6 +21,7 @@ Writes a Data Package descriptor for a Parquet file, its columns typed by FineTy
 | `parquet` | file | yes | The Parquet file whose columns FineType types. |
 | `overrides` | file | yes | The curated descriptor sidecar, in JSON, overlaid onto FineType's descriptor. |
 | `nominations` | file | no | The declared column types FineType takes as given instead of inferring them. |
+| `references.parquet` | list of file | no | The Parquet file holding a resource the descriptor's foreign keys reference. |
 
 ### Writes
 
@@ -33,6 +34,7 @@ Writes a Data Package descriptor for a Parquet file, its columns typed by FineTy
 | Key | Type | Required | Default | Description |
 |---|---|---|---|---|
 | `expect_finetype_version` | string | no | none | Pin the run to one exact finetype release. Refuses, naming both versions, unless the resolved `finetype` on PATH reports exactly this version. |
+| `references` | list of mapping | no | none | The Parquet file holding each resource a foreign key in the descriptor references, other than the described one. The step reads each to check the key's values exist there, and refuses a foreign key whose resource is not listed here. |
 
 ### Example step
 
