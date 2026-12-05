@@ -666,7 +666,7 @@ pub(crate) fn validate_table(dir: &Path, table: &str, schema: &Path) -> Result<V
     // Absolute, so `ft_validate` never reads the name as inline JSON (it does for a
     // value that starts with `{`).
     let schema_path = schema_path.canonicalize()?;
-    let ext = crate::operator::resolve_finetype_ext(None).map_err(|(_, m)| refusal(m))?;
+    let ext = crate::operator::resolve_finetype_ext(None, None).map_err(|(_, m)| refusal(m))?;
 
     // The read-only open finds the table and refuses a database that is missing or
     // held by another process; it is closed before the database is attached again.

@@ -552,9 +552,10 @@ pub enum TableCmd {
     },
 
     /// Validate a table or view in the protocol's database against a JSON Schema
-    /// file inside the protocol, in DuckDB with FineType's extension (set
-    /// FINETYPE_DUCKDB_EXT to it). Prints `valid` and each column's rejects as JSON,
-    /// and exits 1 when any row is rejected.
+    /// file inside the protocol, in DuckDB with FineType's extension (loaded from
+    /// FINETYPE_DUCKDB_EXT when set, else DuckDB's community finetype extension).
+    /// Prints `valid` and each column's rejects as JSON, and exits 1 when any row
+    /// is rejected.
     Validate {
         /// The table or view to validate.
         table: String,

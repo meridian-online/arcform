@@ -424,7 +424,7 @@ pub(crate) fn with_schema(op_name: &str) -> Option<serde_json::Value> {
             json!({
                 "parquet": { "type": "string", "description": "Built Parquet to check." },
                 "schema": { "type": "string", "description": "Self-derived JSON-Schema contract to check against." },
-                "extension": { "type": "string", "description": "Optional per-step override for the FineType DuckDB extension path (else FINETYPE_DUCKDB_EXT)." }
+                "extension": { "type": "string", "description": "Optional path to a FineType DuckDB extension file, resolved relative to the protocol directory when relative (otherwise uses FINETYPE_DUCKDB_EXT or installs DuckDB's community finetype extension)." }
             }),
             &["parquet", "schema"],
         ),
@@ -6043,9 +6043,10 @@ impl Operator for DatapackageDescribe {
 // returning a per-column report {column_name, total, rejects, sample_message}. Any
 // rejecting row → the run fails closed, and the offending columns are logged first.
 // Running the extension in-process (vs shelling a `finetype` CLI) means the gate needs
-// no `finetype`/`duckdb` on PATH — only the built extension artifact, located via the
-// `FINETYPE_DUCKDB_EXT` env var (the deployment sets the per-platform build) or a
-// per-step `extension:` override.
+// no `finetype`/`duckdb` on PATH: it resolves the extension from a per-step
+// `extension:` override (joined to the Protocol folder when relative), else the
+// `FINETYPE_DUCKDB_EXT` env var, else DuckDB's vetted community `finetype` extension
+// (loaded from DuckDB's local extension cache, or installed on first use).
 //
 // The contract per dataset is derived from that dataset's OWN produced Parquet, relaxed
 // to the string-surviving keywords `ft_validate` enforces once columns are melted to
@@ -6076,11 +6077,11 @@ struct FinetypeValidateConfig {
     /// Self-derived JSON-Schema contract to check against (a `reads` asset). Resolved
     /// against ctx.dir.
     schema: String,
-    /// OPTIONAL per-step override for the finetype DuckDB extension path. Normally the
-    /// path comes from the `FINETYPE_DUCKDB_EXT` env var (the deployment sets the
-    /// per-platform build); this field lets a single Protocol pin a specific artifact.
+    /// OPTIONAL per-step override for the finetype DuckDB extension path. A relative
+    /// path resolves against `ctx.dir` (the Protocol folder). When omitted, arc checks
+    /// `FINETYPE_DUCKDB_EXT`, then falls back to DuckDB's community `finetype` extension.
     /// NOT a data asset — deliberately excluded from `assets()`, so manifests that omit
-    /// it (all of them) don't churn and lineage is unchanged.
+    /// it don't churn and lineage is unchanged.
     #[serde(default)]
     extension: Option<String>,
 }
@@ -6118,9 +6119,10 @@ impl Operator for FinetypeValidate {
         let parquet = ctx.dir.join(&cfg.parquet);
         let schema = ctx.dir.join(&cfg.schema);
 
-        // Locate the finetype DuckDB extension (per-step override, else env var).
-        // A missing/unset artifact is a deterministic misconfiguration → non-retryable.
-        let ext = finetype_ext_path(cfg.extension.as_deref())?;
+        // Locate the finetype DuckDB extension (per-step override relative to ctx.dir,
+        // else FINETYPE_DUCKDB_EXT, else DuckDB's community extension). A missing
+        // explicit file path is a deterministic misconfiguration → non-retryable.
+        let ext = finetype_ext_path(cfg.extension.as_deref(), ctx.dir)?;
 
         let conn = open_finetype_connection(&ext).map_err(gate_failed)?;
         // View the terminal Parquet — read-only, so the published bytes are untouched.
@@ -6325,59 +6327,135 @@ fn sample_offending_values(
     })
 }
 
-/// Resolve the finetype DuckDB extension path for the in-engine gate: a per-step
-/// `extension:` override wins, else the `FINETYPE_DUCKDB_EXT` env var. A missing/unset
-/// path is a deterministic misconfiguration → NON-retryable [`Error::StepExecution`]
-/// (a bad binary must never burn a 4 h job's retries — parity with the old missing
-/// `finetype` CLI case).
-fn finetype_ext_path(config_ext: Option<&str>) -> Result<PathBuf> {
-    resolve_finetype_ext(config_ext).map_err(|(kind, message)| Error::StepExecution {
-        step: "finetype_validate".to_string(),
-        source: std::io::Error::new(kind, message),
+/// Where the finetype DuckDB extension comes from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum FinetypeExtension {
+    /// An explicit extension file from `extension:` (joined to the Protocol folder
+    /// when relative) or from `FINETYPE_DUCKDB_EXT`.
+    File(PathBuf),
+    /// No explicit file path was given: load `finetype` from DuckDB's local extension
+    /// cache, or install it from DuckDB's vetted community repository on first use.
+    Community,
+}
+
+/// Resolve the finetype DuckDB extension source for the in-engine gate: a per-step
+/// `extension:` override (relative paths joined to `protocol_dir`), else the
+/// `FINETYPE_DUCKDB_EXT` env var, else DuckDB's community `finetype` extension. A
+/// missing explicit path is a deterministic misconfiguration → NON-retryable
+/// [`Error::StepExecution`] (a bad path must never burn a 4 h job's retries — parity
+/// with the old missing `finetype` CLI case).
+fn finetype_ext_path(config_ext: Option<&str>, protocol_dir: &Path) -> Result<FinetypeExtension> {
+    resolve_finetype_ext(config_ext, Some(protocol_dir)).map_err(|(kind, message)| {
+        Error::StepExecution {
+            step: "finetype_validate".to_string(),
+            source: std::io::Error::new(kind, message),
+        }
     })
 }
 
-/// The path of the finetype DuckDB extension: `config_ext` if given, else
-/// `FINETYPE_DUCKDB_EXT`. A path unset, or with nothing at it, comes back as the
-/// kind of error and the message that names it.
+/// Where to load the finetype DuckDB extension from: `config_ext` if given (joined to
+/// `protocol_dir` when relative), else `FINETYPE_DUCKDB_EXT`, else DuckDB's community
+/// `finetype` extension. An explicit path with nothing at it fails closed with the
+/// error kind and an actionable message naming the missing path (and the Protocol
+/// folder when resolved relative to it).
 pub(crate) fn resolve_finetype_ext(
     config_ext: Option<&str>,
-) -> std::result::Result<PathBuf, (std::io::ErrorKind, String)> {
-    let raw = match config_ext {
-        Some(p) if !p.trim().is_empty() => p.to_string(),
-        _ => std::env::var("FINETYPE_DUCKDB_EXT").map_err(|_| {
-            (
-                std::io::ErrorKind::NotFound,
-                "finetype DuckDB extension not configured: set FINETYPE_DUCKDB_EXT to the built \
-                 finetype.duckdb_extension (per-platform), or pass `extension:` in the step"
-                    .to_string(),
-            )
-        })?,
-    };
-    let path = PathBuf::from(raw);
-    if !path.exists() {
-        return Err((
-            std::io::ErrorKind::NotFound,
-            format!("finetype DuckDB extension not found at {}", path.display()),
-        ));
-    }
-    Ok(path)
+    protocol_dir: Option<&Path>,
+) -> std::result::Result<FinetypeExtension, (std::io::ErrorKind, String)> {
+    let env_ext = std::env::var("FINETYPE_DUCKDB_EXT").ok();
+    resolve_finetype_ext_from(config_ext, protocol_dir, env_ext.as_deref())
 }
 
-/// A throwaway in-memory DuckDB with the finetype extension at `ext` loaded.
-/// Unsigned extensions are allowed: that is an open-time flag, since a runtime
-/// `SET allow_unsigned_extensions` is rejected.
+fn resolve_finetype_ext_from(
+    config_ext: Option<&str>,
+    protocol_dir: Option<&Path>,
+    env_ext: Option<&str>,
+) -> std::result::Result<FinetypeExtension, (std::io::ErrorKind, String)> {
+    if let Some(raw) = config_ext.filter(|p| !p.trim().is_empty()) {
+        let raw_path = Path::new(raw);
+        let (path, relative_to) = match (raw_path.is_relative(), protocol_dir) {
+            (true, Some(dir)) => (dir.join(raw_path), Some(dir)),
+            _ => (raw_path.to_path_buf(), None),
+        };
+        if !path.exists() {
+            let msg = match relative_to {
+                Some(dir) => format!(
+                    "finetype DuckDB extension not found at {} (resolved relative to Protocol \
+                     folder {}); place the extension there, set FINETYPE_DUCKDB_EXT, or remove \
+                     `extension:` to use DuckDB's community finetype extension",
+                    path.display(),
+                    dir.display()
+                ),
+                None => format!(
+                    "finetype DuckDB extension not found at {}; check `extension:` in the step, \
+                     set FINETYPE_DUCKDB_EXT, or remove `extension:` to use DuckDB's community \
+                     finetype extension",
+                    path.display()
+                ),
+            };
+            return Err((std::io::ErrorKind::NotFound, msg));
+        }
+        return Ok(FinetypeExtension::File(path));
+    }
+
+    if let Some(raw) = env_ext.filter(|p| !p.trim().is_empty()) {
+        let path = PathBuf::from(raw);
+        if !path.exists() {
+            return Err((
+                std::io::ErrorKind::NotFound,
+                format!(
+                    "finetype DuckDB extension not found at {} (from FINETYPE_DUCKDB_EXT); \
+                     check FINETYPE_DUCKDB_EXT, or unset it to use DuckDB's community finetype \
+                     extension",
+                    path.display()
+                ),
+            ));
+        }
+        return Ok(FinetypeExtension::File(path));
+    }
+
+    Ok(FinetypeExtension::Community)
+}
+
+/// A throwaway in-memory DuckDB with the finetype extension loaded.
+///
+/// For an explicit file path, unsigned extensions are allowed at open time (a runtime
+/// `SET allow_unsigned_extensions` is rejected) so locally built extensions load. For
+/// the community extension, DuckDB first tries `LOAD finetype` from its local extension
+/// cache (no network required when already installed) and falls back to
+/// `INSTALL finetype FROM community; LOAD finetype;` on first use.
 pub(crate) fn open_finetype_connection(
-    ext: &Path,
+    ext: &FinetypeExtension,
 ) -> std::result::Result<duckdb::Connection, String> {
-    let config = duckdb::Config::default()
-        .allow_unsigned_extensions()
-        .map_err(|e| format!("configure duckdb: {e}"))?;
-    let conn = duckdb::Connection::open_in_memory_with_flags(config)
-        .map_err(|e| format!("open in-memory duckdb: {e}"))?;
-    conn.execute_batch(&format!("LOAD '{}';", sql_lit(&ext.display().to_string())))
-        .map_err(|e| format!("LOAD finetype extension {}: {e}", ext.display()))?;
-    Ok(conn)
+    match ext {
+        FinetypeExtension::File(path) => {
+            let config = duckdb::Config::default()
+                .allow_unsigned_extensions()
+                .map_err(|e| format!("configure duckdb: {e}"))?;
+            let conn = duckdb::Connection::open_in_memory_with_flags(config)
+                .map_err(|e| format!("open in-memory duckdb: {e}"))?;
+            conn.execute_batch(&format!("LOAD '{}';", sql_lit(&path.display().to_string())))
+                .map_err(|e| format!("LOAD finetype extension {}: {e}", path.display()))?;
+            Ok(conn)
+        }
+        FinetypeExtension::Community => {
+            let conn = duckdb::Connection::open_in_memory()
+                .map_err(|e| format!("open in-memory duckdb: {e}"))?;
+            if conn.execute_batch("LOAD finetype;").is_err() {
+                conn.execute_batch("INSTALL finetype FROM community; LOAD finetype;")
+                    .map_err(|e| {
+                        format!(
+                            "could not install or load the finetype DuckDB extension from the \
+                             community repository: {e}. Check your network connection, run \
+                             `duckdb -c \"INSTALL finetype FROM community\"`, or set \
+                             FINETYPE_DUCKDB_EXT (or `extension:` in a finetype_validate step) \
+                             to a local finetype.duckdb_extension file"
+                        )
+                    })?;
+            }
+            Ok(conn)
+        }
+    }
 }
 
 /// One column of `ft_validate`'s report.
@@ -12410,6 +12488,136 @@ out: build/records.jsonl
             "got {}",
             found.render()
         );
+    }
+
+    #[test]
+    fn resolve_finetype_ext_precedence_relative_join_and_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let rel = "ext/finetype.duckdb_extension";
+        let ext_file = dir.path().join(rel);
+        std::fs::create_dir_all(ext_file.parent().unwrap()).unwrap();
+        std::fs::write(&ext_file, b"stub").unwrap();
+
+        let env_dir = tempfile::tempdir().unwrap();
+        let env_file = env_dir.path().join("finetype.duckdb_extension");
+        std::fs::write(&env_file, b"stub").unwrap();
+
+        // Neither configured (nor blank values): falls back to DuckDB's community extension.
+        assert_eq!(
+            resolve_finetype_ext_from(None, Some(dir.path()), None).unwrap(),
+            FinetypeExtension::Community
+        );
+        assert_eq!(
+            resolve_finetype_ext_from(Some("  "), Some(dir.path()), Some("")).unwrap(),
+            FinetypeExtension::Community
+        );
+
+        // Relative `extension:` joins against the Protocol folder, not the process CWD.
+        assert_eq!(
+            resolve_finetype_ext_from(Some(rel), Some(dir.path()), None).unwrap(),
+            FinetypeExtension::File(ext_file.clone())
+        );
+
+        // `extension:` wins over `FINETYPE_DUCKDB_EXT`, even if the env var points elsewhere.
+        assert_eq!(
+            resolve_finetype_ext_from(
+                Some(rel),
+                Some(dir.path()),
+                Some("/nonexistent/finetype.duckdb_extension"),
+            )
+            .unwrap(),
+            FinetypeExtension::File(ext_file.clone())
+        );
+
+        // Absolute `extension:` works without duplicating the Protocol folder.
+        assert_eq!(
+            resolve_finetype_ext_from(Some(ext_file.to_str().unwrap()), Some(dir.path()), None)
+                .unwrap(),
+            FinetypeExtension::File(ext_file.clone())
+        );
+
+        // `FINETYPE_DUCKDB_EXT` is used when `extension:` is omitted.
+        assert_eq!(
+            resolve_finetype_ext_from(None, Some(dir.path()), Some(env_file.to_str().unwrap()))
+                .unwrap(),
+            FinetypeExtension::File(env_file)
+        );
+
+        // Missing relative `extension:` fails closed, naming the resolved path, the
+        // Protocol folder, and what to do instead.
+        let (kind, msg) =
+            resolve_finetype_ext_from(Some("ext/missing.duckdb_extension"), Some(dir.path()), None)
+                .unwrap_err();
+        assert_eq!(kind, std::io::ErrorKind::NotFound);
+        assert!(
+            msg.contains(
+                &dir.path()
+                    .join("ext/missing.duckdb_extension")
+                    .display()
+                    .to_string()
+            ),
+            "missing relative extension error must name the resolved path; got:\n{msg}"
+        );
+        assert!(
+            msg.contains(&dir.path().display().to_string()),
+            "missing relative extension error must name the Protocol folder; got:\n{msg}"
+        );
+        assert!(
+            msg.contains("FINETYPE_DUCKDB_EXT") && msg.contains("community"),
+            "missing relative extension error must say what to do; got:\n{msg}"
+        );
+
+        // Missing absolute `extension:` fails closed and says what to do.
+        let missing_abs = dir.path().join("no-such.duckdb_extension");
+        let (kind, msg) =
+            resolve_finetype_ext_from(Some(missing_abs.to_str().unwrap()), Some(dir.path()), None)
+                .unwrap_err();
+        assert_eq!(kind, std::io::ErrorKind::NotFound);
+        assert!(msg.contains(&missing_abs.display().to_string()), "{msg}");
+        assert!(
+            msg.contains("FINETYPE_DUCKDB_EXT") && msg.contains("community"),
+            "{msg}"
+        );
+
+        // Missing `FINETYPE_DUCKDB_EXT` fails closed and says what to do.
+        let (kind, msg) =
+            resolve_finetype_ext_from(None, Some(dir.path()), Some(missing_abs.to_str().unwrap()))
+                .unwrap_err();
+        assert_eq!(kind, std::io::ErrorKind::NotFound);
+        assert!(msg.contains(&missing_abs.display().to_string()), "{msg}");
+        assert!(
+            msg.contains("FINETYPE_DUCKDB_EXT") && msg.contains("community"),
+            "{msg}"
+        );
+    }
+
+    #[test]
+    fn finetype_validate_missing_relative_extension_names_protocol_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = HashMap::new();
+        let ctx = test_ctx(dir.path(), &env);
+        let op = resolve("finetype_validate").unwrap();
+        let with: Value = serde_yaml::from_str(
+            "parquet: data.parquet\nschema: schema.json\nextension: ext/missing.duckdb_extension",
+        )
+        .unwrap();
+        match op.run(&with, &ctx) {
+            Err(Error::StepExecution { source, .. }) => {
+                let msg = source.to_string();
+                assert!(
+                    msg.contains(&dir.path().display().to_string()),
+                    "missing relative extension error must name the Protocol folder; got:\n{msg}"
+                );
+                assert!(
+                    msg.contains("ext/missing.duckdb_extension"),
+                    "missing relative extension error must name the path; got:\n{msg}"
+                );
+            }
+            other => panic!(
+                "expected non-retryable StepExecution, got {:?}",
+                other.map(|_| ())
+            ),
+        }
     }
 
     #[cfg(feature = "http-fetch")]
