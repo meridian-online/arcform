@@ -1114,18 +1114,43 @@ mod mcp {
 
     #[test]
     fn the_tool_writes_the_description_the_command_writes() {
-        let terminal = Protocol::new();
-        let agent = Protocol::new();
-        ok(
-            &terminal.record_described(BY_AMOUNT, "by_amount", "Rank the big orders"),
-            "arc sql record --description",
-        );
-        let result = call(
-            &agent,
-            json!({ "sql": BY_AMOUNT, "name": "by_amount", "description": "Rank the big orders" }),
-        );
-        assert_ne!(result["isError"], true, "{}", text(&result));
-        assert_eq!(agent.files(), terminal.files());
+        // Carry a plain sentence, a leading hyphen (pins allow_hyphen_values on
+        // `--description`) and surrounding spaces (catches trimming on one side)
+        // through both ways in.
+        for description in [
+            "Rank the big orders",
+            "- rank the big orders",
+            " padded on both sides ",
+        ] {
+            let terminal = Protocol::new();
+            let agent = Protocol::new();
+            ok(
+                &terminal.record_described(BY_AMOUNT, "by_amount", description),
+                &format!("arc sql record --description {description:?}"),
+            );
+            let result = call(
+                &agent,
+                json!({ "sql": BY_AMOUNT, "name": "by_amount", "description": description }),
+            );
+            assert_ne!(
+                result["isError"],
+                true,
+                "{description:?}: {}",
+                text(&result)
+            );
+            assert_eq!(
+                agent.files(),
+                terminal.files(),
+                "{description:?}: the Protocol the agent recorded into differs from the terminal's"
+            );
+            let manifest =
+                arcform::spec::Manifest::load(&agent.dir).expect("the recorded Protocol loads");
+            assert_eq!(
+                manifest.steps.last().unwrap().description.as_deref(),
+                Some(description),
+                "{description:?}: did not read back verbatim"
+            );
+        }
     }
 
     #[test]
