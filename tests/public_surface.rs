@@ -145,7 +145,7 @@ const WORDS_EXPORTED: [(&str, &str); 7] = [
 
 /// Every module file in the crate. Frozen so a new one cannot be added without
 /// passing under the checks below.
-const MODULE_FILES: [&str; 66] = [
+const MODULE_FILES: [&str; 67] = [
     "asset.rs",
     "asset_kind.rs",
     "bridge.rs",
@@ -197,6 +197,9 @@ const MODULE_FILES: [&str; 66] = [
     // Works out a parameter's `x-at-most` bound on the data a step reads, for the run's
     // refusal and for a description. Private to the crate: it exports nothing.
     "operator/bound.rs",
+    // Holds a describe step's descriptor to the Parquet it describes, as SQL. Private to
+    // the crate: it exports nothing.
+    "operator/descriptor_check.rs",
     // `ducklake_publish`, split out of `operator.rs` because it is a module's worth of
     // code on its own. Private to the crate like every operator: it exports nothing.
     "operator/ducklake_publish.rs",
