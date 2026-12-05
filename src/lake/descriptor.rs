@@ -385,6 +385,29 @@ mod tests {
     }
 
     #[test]
+    fn every_table_refuses_rather_than_skipping_one_the_manifest_cannot_complete() {
+        let dir = TempDir::new().unwrap();
+        let mut m = manifest();
+        m["datasets"]
+            .as_object_mut()
+            .unwrap()
+            .remove("bls/soc_2018");
+        lake(dir.path(), &both(), &m);
+        let p = dir.path().display();
+        let err = descriptors(
+            &format!("{p}/open.ducklake"),
+            &format!("{p}/manifest.json"),
+            None,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("bls.soc_2018") && err.contains("no entry"),
+            "{err}"
+        );
+    }
+
+    #[test]
     fn a_manifest_without_datasets_is_refused() {
         let dir = TempDir::new().unwrap();
         lake(dir.path(), &both(), &json!({"tables": {}}));
