@@ -3800,11 +3800,20 @@ fn the_record_names_each_extension_duckdb_loaded_in_a_sql_step_or_hook() {
                     let protocol = step_or_hook(sql, hook);
                     let run = home.run(&protocol, engine == "before");
                     assert_eq!(run.code, Some(0), "[{label} / {engine}] {}", run.stderr);
+                    let record = protocol.record();
                     assert_eq!(
-                        &protocol.record()["run"]["engine"]["extensions"],
-                        expected,
+                        &record["run"]["engine"]["extensions"], expected,
                         "[{label} / {engine}]"
                     );
+                    if engine == "now" {
+                        assert!(
+                            record["run"]["engine"]
+                                .get("extensions_unreported")
+                                .is_none(),
+                            "[{label} / {engine}] every passing step answered: {}",
+                            record["run"]["engine"]
+                        );
+                    }
                 });
             }
         }
@@ -3990,9 +3999,110 @@ fn a_step_that_gives_no_answer_or_fails_is_recorded_as_it_was_before() {
                         "[{label}]"
                     );
                 }
+                // Step `i` answered (even though it loaded nothing beyond what it installed),
+                // while step `s` gave no answer and is named in `extensions_unreported`.
+                assert_eq!(
+                    now.record()["run"]["engine"]["extensions_unreported"],
+                    serde_json::json!([{
+                        "place": "step 's'",
+                        "step": "s",
+                        "file": "models/s.sql",
+                    }]),
+                    "[{label}]"
+                );
             });
         }
     });
+}
+
+/// On the real DuckDB, a step that loads nothing and answers can be told apart in the run
+/// record from one that gave no answer (external access off, even with `.echo on`, or in a
+/// hook): both leave `run.engine.extensions` empty, while `extensions_unreported` is absent
+/// when every step answered and names each step or hook that gave no answer.
+#[test]
+fn a_step_that_loads_nothing_is_told_apart_in_the_record_from_one_that_gave_no_answer() {
+    let home = LoadedHome::new();
+
+    // Passing step that loads nothing extra: answers, so extensions_unreported is absent.
+    let quiet = step_or_hook("SELECT 1 AS one;\n", false);
+    let ran_quiet = home.run(&quiet, false);
+    assert_eq!(ran_quiet.code, Some(0), "{}", ran_quiet.stderr);
+    let quiet_engine = &quiet.record()["run"]["engine"];
+    assert_eq!(quiet_engine["extensions"], serde_json::json!([]));
+    assert!(
+        quiet_engine.get("extensions_unreported").is_none(),
+        "answered step must not be marked unreported: {quiet_engine}"
+    );
+
+    // Passing step that turns external access off with `.echo on` still cannot forge the
+    // completion sentinel and is named in `extensions_unreported`.
+    let echo_off = step_or_hook(
+        ".echo on\nSET enable_external_access = false;\nSELECT 1;\n",
+        false,
+    );
+    let ran_echo = home.run(&echo_off, false);
+    assert_eq!(ran_echo.code, Some(0), "{}", ran_echo.stderr);
+    let echo_engine = &echo_off.record()["run"]["engine"];
+    assert_eq!(echo_engine["extensions"], serde_json::json!([]));
+    assert_eq!(
+        echo_engine["extensions_unreported"],
+        serde_json::json!([{
+            "place": "step 's'",
+            "step": "s",
+            "file": "models/s.sql",
+        }])
+    );
+
+    // A SQL hook that gives no answer is named in `extensions_unreported` with `step: null`.
+    let hook_off = step_or_hook("SET enable_external_access = false;\n", true);
+    let ran_hook = home.run(&hook_off, false);
+    assert_eq!(ran_hook.code, Some(0), "{}", ran_hook.stderr);
+    let hook_engine = &hook_off.record()["run"]["engine"];
+    assert_eq!(hook_engine["extensions"], serde_json::json!([]));
+    assert_eq!(
+        hook_engine["extensions_unreported"],
+        serde_json::json!([{
+            "place": "hook on_exit 'bye'",
+            "step": null,
+            "file": "models/bye.sql",
+        }])
+    );
+}
+
+/// As `docs/VETTED_EXTENSIONS.md` documents, a SQL step that switches databases with `.open`
+/// reports only the extensions loaded in the database it ends on: an extension loaded before
+/// `.open` is omitted while one loaded after `.open` is recorded, and the step still answers
+/// for the database it ends on so it is not listed in `extensions_unreported`.
+#[test]
+fn a_step_that_runs_dot_open_reports_only_the_database_it_ends_on() {
+    let home = LoadedHome::new();
+    let httpfs = home.httpfs();
+
+    let before_open = step_or_hook(
+        "LOAD httpfs;\n.open other.duckdb\nSELECT 1 AS one;\n",
+        false,
+    );
+    let ran_before = home.run(&before_open, false);
+    assert_eq!(ran_before.code, Some(0), "{}", ran_before.stderr);
+    let engine_before = &before_open.record()["run"]["engine"];
+    assert_eq!(engine_before["extensions"], serde_json::json!([]));
+    assert!(
+        engine_before.get("extensions_unreported").is_none(),
+        "step answered for the ending database: {engine_before}"
+    );
+
+    let after_open = step_or_hook(
+        ".open other.duckdb\nLOAD httpfs;\nSELECT 1 AS one;\n",
+        false,
+    );
+    let ran_after = home.run(&after_open, false);
+    assert_eq!(ran_after.code, Some(0), "{}", ran_after.stderr);
+    let engine_after = &after_open.record()["run"]["engine"];
+    assert_eq!(engine_after["extensions"], serde_json::json!([httpfs]));
+    assert!(
+        engine_after.get("extensions_unreported").is_none(),
+        "step answered for the ending database: {engine_after}"
+    );
 }
 
 // ---- skipping INSTALL for statically linked extensions ----

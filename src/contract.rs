@@ -232,6 +232,24 @@ pub struct EngineInfo {
     /// skipped; a record written before this field reads with the list empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skipped_installs: Vec<SkippedInstall>,
+    /// Each SQL step or SQL hook that ran and gave no answer when asked which extensions its
+    /// process loaded, in the order it ran. Omitted when every SQL step and hook that ran
+    /// answered; a record written before this field reads with the list empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extensions_unreported: Vec<UnreportedExtensions>,
+}
+
+/// A SQL step or SQL hook whose DuckDB process ran and gave no answer when asked which
+/// extensions it loaded (for instance because it failed, turned external access or the local
+/// filesystem off, left `.safe_mode` on, or arc could not ask it).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnreportedExtensions {
+    /// Where the SQL sits: `step '<name>'` or `hook <slot> '<name>'`.
+    pub place: String,
+    /// The step's name, or `null` for a lifecycle hook.
+    pub step: Option<String>,
+    /// The SQL file as the manifest names it.
+    pub file: String,
 }
 
 /// An `INSTALL` statement arc skipped before running a SQL step or hook because the DuckDB
@@ -565,13 +583,14 @@ pub struct StepOutcome {
 }
 
 /// What a run records of the DuckDB its SQL steps ran on: [`EngineInfo`]'s `duckdb_cli`,
-/// `platform`, `extensions` and `skipped_installs`.
+/// `platform`, `extensions`, `skipped_installs` and `extensions_unreported`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct StepsEngine {
     pub duckdb_cli: Option<String>,
     pub platform: Option<String>,
     pub extensions: Vec<ExtensionEntry>,
     pub skipped_installs: Vec<SkippedInstall>,
+    pub extensions_unreported: Vec<UnreportedExtensions>,
 }
 
 /// What the run records of the DuckDB its SQL steps ran on, from `report`, its answer when
@@ -613,6 +632,7 @@ pub fn steps_engine(
         platform: report.platform,
         extensions,
         skipped_installs: skipped_installs.to_vec(),
+        extensions_unreported: loaded.unreported().to_vec(),
     }
 }
 
@@ -671,15 +691,17 @@ pub fn build_contract(inp: ContractInputs) -> Contract {
                 possible_copies: inp.possible_copies,
             },
             engine: {
-                let (duckdb_cli, platform, extensions, skipped_installs) = match inp.steps_engine {
-                    Some(e) => (
-                        e.duckdb_cli,
-                        e.platform,
-                        Some(e.extensions),
-                        e.skipped_installs,
-                    ),
-                    None => (None, None, None, Vec::new()),
-                };
+                let (duckdb_cli, platform, extensions, skipped_installs, extensions_unreported) =
+                    match inp.steps_engine {
+                        Some(e) => (
+                            e.duckdb_cli,
+                            e.platform,
+                            Some(e.extensions),
+                            e.skipped_installs,
+                            e.extensions_unreported,
+                        ),
+                        None => (None, None, None, Vec::new(), Vec::new()),
+                    };
                 EngineInfo {
                     arc: env!("CARGO_PKG_VERSION").to_string(),
                     duckdb: duckdb_version,
@@ -687,6 +709,7 @@ pub fn build_contract(inp: ContractInputs) -> Contract {
                     platform,
                     extensions,
                     skipped_installs,
+                    extensions_unreported,
                 }
             },
             params: inp.params,
@@ -1809,6 +1832,7 @@ steps:
         assert_eq!(engine.platform, None);
         assert_eq!(engine.extensions, None);
         assert!(engine.skipped_installs.is_empty());
+        assert!(engine.extensions_unreported.is_empty());
         assert_eq!(contract.run.protocol.possible_copies, Vec::new());
     }
 
@@ -1937,6 +1961,7 @@ steps:
                     entry("spatial", None, None, None),
                 ],
                 skipped_installs: Vec::new(),
+                extensions_unreported: Vec::new(),
             }
         );
 
@@ -1953,6 +1978,7 @@ steps:
                 platform: None,
                 extensions: vec![entry("mlpack", None, None, None)],
                 skipped_installs: Vec::new(),
+                extensions_unreported: Vec::new(),
             }
         );
     }
@@ -2024,5 +2050,46 @@ steps:
                 entry("excel", Some("core"), Some("v1.5.5"), None),
             ]
         );
+    }
+
+    #[test]
+    fn steps_engine_carries_unreported_steps_and_omits_them_when_empty() {
+        use crate::engine::{EngineReport, LoadedExtensions};
+        let mut loaded = LoadedExtensions::default();
+        let entry = UnreportedExtensions {
+            place: "step 's'".into(),
+            step: Some("s".into()),
+            file: "models/s.sql".into(),
+        };
+        loaded.add_unreported(entry.clone());
+        let se = steps_engine(EngineReport::default(), &[], &loaded, &[]);
+        assert_eq!(se.extensions_unreported, vec![entry.clone()]);
+
+        let engine_with = EngineInfo {
+            arc: "0.2.0".into(),
+            duckdb: None,
+            duckdb_cli: None,
+            platform: None,
+            extensions: Some(Vec::new()),
+            skipped_installs: Vec::new(),
+            extensions_unreported: vec![entry],
+        };
+        let v = serde_json::to_value(&engine_with).unwrap();
+        assert_eq!(
+            v["extensions_unreported"],
+            serde_json::json!([{ "place": "step 's'", "step": "s", "file": "models/s.sql" }])
+        );
+
+        let engine_without = EngineInfo {
+            arc: "0.2.0".into(),
+            duckdb: None,
+            duckdb_cli: None,
+            platform: None,
+            extensions: Some(Vec::new()),
+            skipped_installs: Vec::new(),
+            extensions_unreported: Vec::new(),
+        };
+        let v_empty = serde_json::to_value(&engine_without).unwrap();
+        assert!(v_empty.get("extensions_unreported").is_none());
     }
 }

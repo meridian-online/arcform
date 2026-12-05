@@ -8,9 +8,7 @@ use std::path::Path;
 
 use regex::Regex;
 
-use crate::engine::{
-    Engine, ExtensionRecheck, LoadedExtensions, ProtocolSql, check_extension_installs,
-};
+use crate::engine::{Engine, ExtensionRecheck, ProtocolSql, check_extension_installs};
 use crate::error::Error;
 
 use super::plan::Placement;
@@ -157,13 +155,7 @@ fn rewrite(
     let db = work.join("break.duckdb");
     let _ = std::fs::remove_file(&db);
     let _ = std::fs::remove_file(work.join("break.duckdb.wal"));
-    let ran = engine.execute_sql(
-        &db,
-        prepared.path(),
-        &HashMap::new(),
-        None,
-        &mut LoadedExtensions::default(),
-    );
+    let ran = engine.execute_sql(&db, prepared.path(), &HashMap::new(), None, &mut None);
     if let Err(error) = ran {
         let _ = std::fs::remove_file(&temp);
         return Err(format!(

@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use crate::asset::AssetGraph;
 use crate::asset_kind::AssetKind;
 use crate::contract::{self, CheckSection, Contract, ParamEntry};
-use crate::engine::{AnswerDir, Engine, LoadedExtensions};
+use crate::engine::{AnswerDir, Engine, LoadedExtensions, ProtocolSql};
 use crate::error::{Error, Result};
 use crate::manifest::{Manifest, MeasureHistory, Step};
 
@@ -193,6 +193,7 @@ pub(crate) struct QueryContext<'a> {
     pub(crate) db_path: &'a Path,
     pub(crate) env: &'a HashMap<String, String>,
     pub(crate) timeout: Option<Duration>,
+    pub(crate) source: &'a ProtocolSql,
     pub(crate) loaded: &'a mut LoadedExtensions,
     /// This run's measures so far, one per name, as `measures` holds them.
     pub(crate) measures: &'a IndexMap<String, Option<f64>>,
@@ -360,13 +361,15 @@ fn run_wrapped(
         serde_json::to_string(ctx.history).map_err(|e| failed(std::io::Error::other(e)))?,
     )?;
     write("wrapper.sql", wrapper(dir, query, answer))?;
-    ctx.engine
+    let mut answer = None;
+    let result = ctx
+        .engine
         .execute_sql(
             ctx.db_path,
             &dir.join("wrapper.sql"),
             ctx.env,
             ctx.timeout,
-            ctx.loaded,
+            &mut answer,
         )
         .map_err(|e| match e {
             // The engine names the file it ran, which is arc's wrapper, not the check.
@@ -375,7 +378,9 @@ fn run_wrapped(
             },
             Error::StepExecution { source, .. } => failed(source),
             other => other,
-        })?;
+        });
+    ctx.loaded.record_result(ctx.source, &result, answer);
+    result?;
     std::fs::read_to_string(dir.join("answer.json")).map_err(failed)
 }
 
