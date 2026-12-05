@@ -61,10 +61,10 @@ Over MCP, pass the schema the profile returned, unchanged, as `content`. From a 
 
 | Step | CLI | MCP |
 | --- | --- | --- |
-| Validate a table in the Protocol (needs `FINETYPE_DUCKDB_EXT`) | `arc table validate <table> --schema schemas/<table>.json --dir <dir>` | `table_validate` with `table`, `schema`, `dir` |
+| Validate a table in the Protocol | `arc table validate <table> --schema schemas/<table>.json --dir <dir>` | `table_validate` with `table`, `schema`, `dir` |
 | Validate a local CSV or Parquet file (`file` and `schema` absolute over MCP) | `finetype validate <file> schemas/<table>.json -o json` | `validate` with `file`, `schema`, `format` |
 
-`table_validate` runs in DuckDB with FineType's extension, found through `FINETYPE_DUCKDB_EXT`. When that is unset, validate a file instead: the source CSV itself, or a Parquet export of the table (record a `parquet_export` operator step, run it, and validate the file it writes). Both validators report rejected rows, and from a shell both `arc table validate` and `finetype validate` exit 1 when there are any. That is a finding to read, not a failure to retry.
+`table_validate` runs in DuckDB with FineType's extension, loaded from `FINETYPE_DUCKDB_EXT` when set or installed from DuckDB's community repository on first use. When offline without the extension installed, validate a file instead: the source CSV itself, or a Parquet export of the table (record a `parquet_export` operator step, run it, and validate the file it writes). Both validators report rejected rows, and from a shell both `arc table validate` and `finetype validate` exit 1 when there are any. That is a finding to read, not a failure to retry.
 
 ## 5. Describe, then report
 
@@ -110,7 +110,7 @@ arc table describe sales
 "rows_profiled": 200
 ```
 
-With `FINETYPE_DUCKDB_EXT` set, validate the table in the database. The schema here is a small one written by hand, as you would write one to correct a type FineType chose wrongly; this needs only the extension, not the finetype binary:
+Validate the table in the database. The schema here is a small one written by hand, as you would write one to correct a type FineType chose wrongly; this uses FineType's DuckDB extension (installed from DuckDB's community repository on first use, or set via `FINETYPE_DUCKDB_EXT`), not the finetype binary:
 
 ```sh arc-example needs=finetype-ext
 arc run
@@ -131,7 +131,7 @@ arc table validate sales --schema schemas/sales.json
 "valid": true
 ```
 
-Without `FINETYPE_DUCKDB_EXT`, validate the table through a Parquet export of it:
+To validate a table as a file with the `finetype` CLI instead, export it to Parquet first:
 
 ```sh arc-example needs=finetype
 arc operator record parquet_export --name export_sales --with '{"input": "sales", "dest": "build/sales.parquet"}' --description "Export sales to validate it against its schema"
@@ -183,7 +183,7 @@ arc table profile raw_orders
 | `finetype <version> is older than the minimum 0.6.54` | Tell the user to upgrade finetype to 0.6.54 or later: an older one types eight-digit numbers as dates |
 | `no database for this Protocol yet` | Run the load step, then profile |
 | `<table> has no rows to infer a schema from` | The load made an empty table. Read the run record and trace it upstream before profiling again |
-| `finetype DuckDB extension not configured` | Set `FINETYPE_DUCKDB_EXT`, or validate a file: the source CSV, or a `parquet_export` of the table, with `validate` |
+| `could not install or load the finetype DuckDB extension` | Check network access to install the community extension, set `FINETYPE_DUCKDB_EXT` to a local extension file, or validate a file (the source CSV, or a `parquet_export` of the table) with `validate` |
 | `no schema file at <path>` or `<path> is outside the Protocol folder` from `table_validate` | Save the schema first, at `schemas/<table>.json`, and pass that path relative to the Protocol folder |
 | `profile` or `validate` over MCP cannot find a file that is in the Protocol | Those tools run from the server's working directory and take no `dir`. Pass `file` and `schema` as absolute paths (`<dir>/schemas/<table>.json`) |
 | `the schema is not valid JSON` when saving | The profile before it failed; read its error, not this one |

@@ -26,7 +26,7 @@ Checks a Parquet file against a JSON Schema contract with FineType, failing the 
 
 | Key | Type | Required | Default | Description |
 |---|---|---|---|---|
-| `extension` | string | no | none | Optional per-step override for the FineType DuckDB extension path (else FINETYPE_DUCKDB_EXT). |
+| `extension` | string | no | none | Optional path to a FineType DuckDB extension file, resolved relative to the protocol directory when relative (otherwise uses FINETYPE_DUCKDB_EXT or installs DuckDB's community finetype extension). |
 
 ### Example step
 

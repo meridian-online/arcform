@@ -7,12 +7,14 @@
 //!      table is refused with the tables there are;
 //!   2. **validate** — a table checked against a schema in DuckDB with FineType's
 //!      extension: its own profile passes, a schema it breaks names the column
-//!      and the rejects, a schema outside the Protocol is refused, and a missing
-//!      extension names `FINETYPE_DUCKDB_EXT`.
+//!      and the rejects, a schema outside the Protocol is refused, validating
+//!      works with `FINETYPE_DUCKDB_EXT` unset via DuckDB's community extension,
+//!      and a missing or unloadable extension says what to do.
 //!
 //! The profile tests need `finetype` at its version floor on PATH, and the
-//! validate tests need `FINETYPE_DUCKDB_EXT`; each skips with a printed reason
-//! when its tool is not there, unless `ARCFORM_REQUIRE_FINETYPE_CLI` or
+//! validate tests need FineType's DuckDB extension (via `FINETYPE_DUCKDB_EXT` or
+//! DuckDB's local extension cache); each skips with a printed reason when its
+//! tool is not there, unless `ARCFORM_REQUIRE_FINETYPE_CLI` or
 //! `ARCFORM_REQUIRE_FINETYPE_EXT` promised it, when it fails instead.
 
 use std::io::Write;
@@ -26,20 +28,28 @@ use serde_json::json;
 #[allow(dead_code)]
 mod common;
 
-/// Whether the DuckDB extension is configured; prints why when it is not.
+/// Whether the DuckDB extension is available locally (via `FINETYPE_DUCKDB_EXT` or
+/// DuckDB's local extension cache); prints why when it is not.
 fn extension_present() -> bool {
-    match std::env::var("FINETYPE_DUCKDB_EXT") {
-        Ok(path) if Path::new(&path).exists() => true,
-        found => {
-            assert!(
-                std::env::var_os("ARCFORM_REQUIRE_FINETYPE_EXT").is_none(),
-                "ARCFORM_REQUIRE_FINETYPE_EXT is set, so this run promised a finetype \
-                 extension, but FINETYPE_DUCKDB_EXT is {found:?}"
-            );
-            eprintln!("skipping: FINETYPE_DUCKDB_EXT does not name a built extension");
-            false
-        }
+    let env_val = std::env::var("FINETYPE_DUCKDB_EXT");
+    if let Ok(ref path) = env_val
+        && Path::new(path).exists()
+    {
+        return true;
     }
+    if let Ok(conn) = duckdb::Connection::open_in_memory()
+        && conn.execute_batch("LOAD finetype;").is_ok()
+    {
+        return true;
+    }
+    assert!(
+        std::env::var_os("ARCFORM_REQUIRE_FINETYPE_EXT").is_none(),
+        "ARCFORM_REQUIRE_FINETYPE_EXT is set, so this run promised a finetype \
+         extension, but FINETYPE_DUCKDB_EXT is {env_val:?} and DuckDB's local \
+         extension cache does not hold finetype"
+    );
+    eprintln!("skipping: no local finetype DuckDB extension found");
+    false
 }
 
 struct Protocol {
@@ -392,13 +402,83 @@ fn validate_refuses_schema_outside_protocol() {
     assert_eq!(protocol.tree(), before);
 }
 
+/// Whether DuckDB's local extension cache holds `finetype`, for tests that unset
+/// `FINETYPE_DUCKDB_EXT` and rely on the community fallback without requiring network.
+fn community_extension_cached() -> bool {
+    if let Ok(conn) = duckdb::Connection::open_in_memory()
+        && conn.execute_batch("LOAD finetype;").is_ok()
+    {
+        return true;
+    }
+    assert!(
+        std::env::var_os("ARCFORM_REQUIRE_FINETYPE_EXT").is_none(),
+        "ARCFORM_REQUIRE_FINETYPE_EXT is set, so this run promised the community finetype \
+         extension in DuckDB's local cache, but `LOAD finetype` failed"
+    );
+    eprintln!("skipping: finetype is not in DuckDB's local extension cache");
+    false
+}
+
 #[test]
-fn validate_without_extension_names_the_variable() {
+fn validate_table_works_without_env_var() {
+    if !community_extension_cached() {
+        return;
+    }
     let protocol = Protocol::new(CONTACTS);
-    protocol.write_schema("schemas/any.json", "{}");
+    protocol.write_schema(
+        "schemas/status.json",
+        r#"{"type":"object","properties":{"status":{"type":"string","enum":["open","closed"]}}}"#,
+    );
     let out = Command::new(env!("CARGO_BIN_EXE_arc"))
         .current_dir(&protocol.dir)
         .env("ARCFORM_HISTORY_DIR", &protocol.history)
+        .env_remove("FINETYPE_DUCKDB_EXT")
+        .args([
+            "table",
+            "validate",
+            "contacts",
+            "--schema",
+            "schemas/status.json",
+        ])
+        .output()
+        .unwrap();
+    let got = stdout_json(&out);
+    assert_eq!(got["valid"], true, "{got}");
+}
+
+#[test]
+fn validate_missing_extension_says_what_to_do() {
+    let protocol = Protocol::new(CONTACTS);
+    protocol.write_schema("schemas/any.json", "{}");
+
+    // 1. An explicit FINETYPE_DUCKDB_EXT pointing at nothing fails closed and names it.
+    let missing = protocol._root.path().join("no-such.duckdb_extension");
+    let out = Command::new(env!("CARGO_BIN_EXE_arc"))
+        .current_dir(&protocol.dir)
+        .env("ARCFORM_HISTORY_DIR", &protocol.history)
+        .env("FINETYPE_DUCKDB_EXT", &missing)
+        .args([
+            "table",
+            "validate",
+            "contacts",
+            "--schema",
+            "schemas/any.json",
+        ])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let err = stderr(&out);
+    assert!(err.contains("FINETYPE_DUCKDB_EXT"), "{err}");
+    assert!(err.contains(&missing.display().to_string()), "{err}");
+
+    // 2. With FINETYPE_DUCKDB_EXT unset and DuckDB unable to load/install the community
+    // extension, the error tells the user what to do.
+    let bad_home = protocol._root.path().join("not-a-dir");
+    std::fs::write(&bad_home, b"not a directory").unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_arc"))
+        .current_dir(&protocol.dir)
+        .env("ARCFORM_HISTORY_DIR", &protocol.history)
+        .env("HOME", &bad_home)
         .env_remove("FINETYPE_DUCKDB_EXT")
         .args([
             "table",
@@ -410,11 +490,9 @@ fn validate_without_extension_names_the_variable() {
         .output()
         .unwrap();
     assert!(!out.status.success());
-    assert!(
-        stderr(&out).contains("FINETYPE_DUCKDB_EXT"),
-        "{}",
-        stderr(&out)
-    );
+    let err = stderr(&out);
+    assert!(err.contains("INSTALL finetype FROM community"), "{err}");
+    assert!(err.contains("FINETYPE_DUCKDB_EXT"), "{err}");
 }
 
 #[test]

@@ -90,6 +90,6 @@ arc 0.
 | A run says `1 skipped (fresh)` after you changed an input | Steps whose inputs arc saw unchanged are skipped. Offer `arc run --force` (`force` on `protocol_run`); do not default to it |
 | A run exits 0 but a table is empty | Read the run record: `run.outcome`, each step's `status.state`, each asset's `row_count`. Trace the empty table upstream |
 | `finetype <version> is older than the minimum 0.6.54` | Tell the user to upgrade finetype to 0.6.54 or later; an older one mistypes columns |
-| `finetype DuckDB extension not configured` | Set `FINETYPE_DUCKDB_EXT`, or validate the source CSV, or a `parquet_export`, with `validate` |
+| `could not install or load the finetype DuckDB extension` | Check network access to install the community extension, set `FINETYPE_DUCKDB_EXT` to a local extension file, or validate the source CSV, or a `parquet_export`, with `validate` |
 | A tool reports that `duckdb` or `finetype` cannot be found from a desktop app | The app lacks the shell's `PATH`; give the MCP server one in its configuration |
 | `protocol_run` times out in Codex | Raise `tool_timeout_sec` for the `arc` server (600 seconds is enough for most runs) |

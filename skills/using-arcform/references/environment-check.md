@@ -48,7 +48,7 @@ finetype types columns for the profile stage. arc refuses any finetype older tha
 
 - **Not installed.** Tell the user: "Profiling needs finetype 0.6.54 or later; install it and I'll type the columns." Until then, describe tables with `table_describe` and say plainly that the columns are untyped.
 - **Below the floor.** arc refuses with `finetype <found> is older than the minimum 0.6.54`. Tell the user to upgrade finetype, and why: an older one can silently mistype columns.
-- **Validation in the database.** Validating a table in a Protocol (`arc table validate`, `table_validate`) also needs FineType's DuckDB extension, found through the `FINETYPE_DUCKDB_EXT` environment variable. When it is unset, say so and validate the source CSV, or a `parquet_export`, with finetype's own `validate` instead.
+- **Validation in the database.** Validating a table in a Protocol (`arc table validate`, `table_validate`) uses FineType's DuckDB extension, loaded from `FINETYPE_DUCKDB_EXT` when set or installed from DuckDB's community repository on first use. When offline without the extension installed, validate the source CSV, or a `parquet_export`, with finetype's own `validate` instead.
 
 ## What to say when all is well
 

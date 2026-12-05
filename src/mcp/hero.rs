@@ -1417,7 +1417,7 @@ pub(super) fn tools() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "table_validate",
-            description: "Validate a table or view in a Protocol's database against a JSON Schema file of the Protocol, in DuckDB with FineType's extension (the FINETYPE_DUCKDB_EXT environment variable names it; without it the call is refused). Returns `valid` and, for each column, `total`, `rejects` and a `sample_message`; rejected rows give `valid` false, not an error. A schema outside the Protocol's folder is refused. Opens the database read-only.",
+            description: "Validate a table or view in a Protocol's database against a JSON Schema file of the Protocol, in DuckDB with FineType's extension (loaded from FINETYPE_DUCKDB_EXT when set, else DuckDB's community finetype extension on first use). Returns `valid` and, for each column, `total`, `rejects` and a `sample_message`; rejected rows give `valid` false, not an error. A schema outside the Protocol's folder is refused. Opens the database read-only.",
             input_schema: table_validate_schema,
             handler: table_validate,
             annotations: Annotations::READS_OPEN,
