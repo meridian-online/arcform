@@ -346,6 +346,54 @@ pub enum Error {
     LocalAssetNotResolved { pack_id: String },
 
     #[error(
+        "local assets: no store root (set ARCFORM_ASSETS_DIR to a writable directory, \
+         or ensure a home directory exists)"
+    )]
+    LocalAssetRootMissing,
+
+    #[error("local assets: invalid pack id '{pack_id}': {reason}")]
+    LocalAssetInvalidId { pack_id: String, reason: String },
+
+    #[error(
+        "local assets: insufficient disk space for '{pack_id}' \
+         (needs {needed_bytes} bytes, {available_bytes} bytes available)"
+    )]
+    LocalAssetInsufficientSpace {
+        pack_id: String,
+        needed_bytes: u64,
+        available_bytes: u64,
+    },
+
+    #[error("local assets: failed to download '{pack_id}': {detail}")]
+    LocalAssetDownload { pack_id: String, detail: String },
+
+    #[error(
+        "local assets: SHA-256 mismatch for '{pack_id}' ({target}): \
+         expected {expected}, got {actual}"
+    )]
+    LocalAssetDigestMismatch {
+        pack_id: String,
+        target: String,
+        expected: String,
+        actual: String,
+    },
+
+    #[error("local assets: failed to extract '{pack_id}': {detail}")]
+    LocalAssetExtract { pack_id: String, detail: String },
+
+    #[error(
+        "local assets: pack '{pack_id}' is missing or corrupted ({detail}); \
+         run `arc assets pull --force {pack_id}` to re-download"
+    )]
+    LocalAssetCorrupt { pack_id: String, detail: String },
+
+    #[error("local assets: store I/O at {path}: {source}")]
+    LocalAssetStoreIo {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+
+    #[error(
         "could not upload the run record to `{key}`: {reason}; the lake's snapshot \
          {snapshot_id} or the manifest names that record"
     )]
@@ -653,6 +701,26 @@ mod format_tests {
         };
         assert_single_line_registry(&e);
         assert!(e.to_string().contains("--latest rolling resolution"));
+    }
+
+    #[test]
+    fn local_asset_errors_are_single_line_prefixed_and_name_remedies() {
+        let root_missing = Error::LocalAssetRootMissing;
+        let s = root_missing.to_string();
+        assert!(!s.contains('\n'), "{s:?}");
+        assert!(s.starts_with("local assets:"), "{s:?}");
+        assert!(s.contains("ARCFORM_ASSETS_DIR"), "{s:?}");
+        assert_eq!(root_missing.exit_code(), 1);
+
+        let corrupt = Error::LocalAssetCorrupt {
+            pack_id: "libpostal".into(),
+            detail: "truncated".into(),
+        };
+        let cs = corrupt.to_string();
+        assert!(!cs.contains('\n'), "{cs:?}");
+        assert!(cs.starts_with("local assets:"), "{cs:?}");
+        assert!(cs.contains("arc assets pull --force libpostal"), "{cs:?}");
+        assert_eq!(corrupt.exit_code(), 1);
     }
 }
 
