@@ -81,6 +81,11 @@ pub enum Commands {
     /// untouched. Every byte the edit does not target is preserved verbatim:
     /// comments, key order, blank lines and quote style all survive, and no
     /// verb reformats the document as a side effect.
+    ///
+    /// Every VALUE (`replace` and `add`) is spliced verbatim as YAML, so a
+    /// string containing YAML syntax (such as `: `, `#`, a leading `-`, or
+    /// surrounding spaces) must carry YAML quotes inside the shell argument
+    /// (for example `'"Sorted: biggest first"'` or `"'Sorted: biggest first'"`).
     EditProtocol {
         /// Protocol directory (where arcform.yaml lives).
         #[arg(long, default_value = ".")]
@@ -814,9 +819,15 @@ pub enum RegistryCmd {
 #[derive(Subcommand)]
 pub enum EditOp {
     /// Replace the value at PATH with VALUE. For `key: value` pairs the key,
-    /// separator and any trailing same-line comment are untouched.
+    /// separator and any trailing same-line comment are untouched. VALUE is
+    /// spliced verbatim as YAML, so a string containing YAML syntax (such as
+    /// `: `, `#`, a leading `-`, or surrounding spaces) must carry YAML quotes
+    /// inside the shell argument (for example `'"Sorted: biggest first"'` or
+    /// `"'Sorted: biggest first'"`).
     Replace {
         path: String,
+        /// The YAML value to splice verbatim; YAML-quote strings containing
+        /// `: `, `#`, a leading indicator, or surrounding spaces.
         #[arg(allow_hyphen_values = true)]
         value: String,
     },
@@ -831,9 +842,16 @@ pub enum EditOp {
         to: String,
     },
     /// Add `KEY: VALUE` to the mapping at PATH (`.` for the manifest root).
+    /// VALUE is spliced verbatim as YAML, so a string containing YAML syntax
+    /// (such as `: `, `#`, a leading `-`, or surrounding spaces) must carry
+    /// YAML quotes inside the shell argument (for example `'"Sorted: biggest first"'`
+    /// or `"'Sorted: biggest first'"`).
     Add {
         path: String,
         key: String,
+        /// The YAML value to splice after `KEY: `, verbatim; YAML-quote
+        /// strings containing `: `, `#`, a leading indicator, or surrounding
+        /// spaces.
         #[arg(allow_hyphen_values = true)]
         value: String,
     },

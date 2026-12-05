@@ -104,32 +104,37 @@ fn stderr(out: &Output) -> String {
 
 #[test]
 fn protocol_edit_matches_cli() {
-    let by_command = Protocol::new();
-    let by_tool = Protocol::new();
-    for protocol in [&by_command, &by_tool] {
-        protocol.record("first");
-    }
-    let out = by_command.arc(&[
-        "edit-protocol",
-        "add",
-        "steps[0]",
-        "description",
-        "The first step",
-    ]);
-    assert!(out.status.success(), "{}", stderr(&out));
+    for (yaml_value, expected) in [
+        ("The first step", "The first step"),
+        ("'Sorted: #1 first'", "Sorted: #1 first"),
+    ] {
+        let by_command = Protocol::new();
+        let by_tool = Protocol::new();
+        for protocol in [&by_command, &by_tool] {
+            protocol.record("first");
+        }
+        let out = by_command.arc(&[
+            "edit-protocol",
+            "add",
+            "steps[0]",
+            "description",
+            yaml_value,
+        ]);
+        assert!(out.status.success(), "{yaml_value:?}: {}", stderr(&out));
 
-    let steps = by_tool.call_ok(
-        "protocol_edit",
-        json!({
-            "edit": "add",
-            "path": "steps[0]",
-            "key": "description",
-            "value": "The first step",
-        }),
-    );
-    assert_eq!(by_command.manifest(), by_tool.manifest());
-    assert_eq!(steps[0]["name"], "first");
-    assert_eq!(steps[0]["description"], "The first step");
+        let steps = by_tool.call_ok(
+            "protocol_edit",
+            json!({
+                "edit": "add",
+                "path": "steps[0]",
+                "key": "description",
+                "value": yaml_value,
+            }),
+        );
+        assert_eq!(by_command.manifest(), by_tool.manifest(), "{yaml_value:?}");
+        assert_eq!(steps[0]["name"], "first");
+        assert_eq!(steps[0]["description"], expected);
+    }
 }
 
 #[test]

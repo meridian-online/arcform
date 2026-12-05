@@ -247,37 +247,50 @@ fn refuses_a_with_that_is_not_json_or_not_an_object() {
 #[test]
 #[cfg(feature = "mcp")]
 fn the_tool_writes_the_bytes_the_command_writes() {
-    let by_command = Protocol::new();
-    let by_tool = Protocol::new();
     let with = rates_with();
-    let out = by_command.arc(&[
-        "operator",
-        "record",
-        "http_fetch",
-        "--name",
-        "fetch_rates",
-        "--with",
-        &with.to_string(),
-        "--description",
-        "Fetch the rates",
-    ]);
-    assert!(out.status.success(), "{}", stderr(&out));
-    let result = by_tool.call(json!({
-        "operator": "http_fetch",
-        "name": "fetch_rates",
-        "with": with,
-        "description": "Fetch the rates",
-    }));
-    assert_ne!(result["isError"], true, "{result}");
-    let reported: Value =
-        serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
-    assert_eq!(
-        reported,
-        json!({ "step": "fetch_rates", "operator": "http_fetch" })
-    );
+    for description in ["Fetch the rates", "- fetch the rates", " fetch the rates "] {
+        let by_command = Protocol::new();
+        let by_tool = Protocol::new();
+        let out = by_command.arc(&[
+            "operator",
+            "record",
+            "http_fetch",
+            "--name",
+            "fetch_rates",
+            "--with",
+            &with.to_string(),
+            "--description",
+            description,
+        ]);
+        assert!(out.status.success(), "{description:?}: {}", stderr(&out));
+        let result = by_tool.call(json!({
+            "operator": "http_fetch",
+            "name": "fetch_rates",
+            "with": with,
+            "description": description,
+        }));
+        assert_ne!(result["isError"], true, "{description:?}: {result}");
+        let reported: Value =
+            serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            reported,
+            json!({ "step": "fetch_rates", "operator": "http_fetch" })
+        );
 
-    // The two Protocols were named alike, so their manifests agree whole.
-    assert_eq!(by_command.manifest(), by_tool.manifest());
+        // The two Protocols were named alike, so their manifests agree whole.
+        assert_eq!(
+            by_command.manifest(),
+            by_tool.manifest(),
+            "{description:?}: the manifest the tool wrote differs from the command's"
+        );
+        let manifest =
+            arcform::spec::Manifest::load(&by_tool.dir).expect("the recorded Protocol loads");
+        assert_eq!(
+            manifest.steps.last().unwrap().description.as_deref(),
+            Some(description),
+            "{description:?}: did not read back verbatim"
+        );
+    }
 }
 
 #[test]

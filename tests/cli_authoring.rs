@@ -1293,26 +1293,57 @@ fn each_edit_protocol_verb_keeps_every_description_byte_for_byte() {
 
 /// `arc edit-protocol add` gives a step without a description one, with no verb
 /// of its own: the key is added to the step's mapping and reads back as the
-/// step's description.
+/// step's description. Because `edit-protocol` splices YAML verbatim, strings
+/// holding YAML syntax (`:`, `#`, leading `-`, or surrounding spaces) carry
+/// YAML quotes in VALUE and read back verbatim.
 #[test]
 fn edit_protocol_add_gives_a_step_a_description() {
+    for (yaml_value, expected_text) in [
+        ("Every order, one row each", "Every order, one row each"),
+        ("'Sorted: biggest first'", "Sorted: biggest first"),
+        ("'Dover only # for now'", "Dover only # for now"),
+        ("'#1 by height'", "#1 by height"),
+        ("'- leading dash'", "- leading dash"),
+        ("' padded on both sides '", " padded on both sides "),
+    ] {
+        let dir = described_copy();
+        arc_ok(
+            dir.path(),
+            &[
+                "edit-protocol",
+                "--dir",
+                ".",
+                "add",
+                "steps[0]",
+                "description",
+                yaml_value,
+            ],
+        );
+        let mut expected = descriptions(described_copy().path());
+        expected.insert("orders".to_string(), Some(expected_text.to_string()));
+        assert_eq!(
+            descriptions(dir.path()),
+            expected,
+            "yaml value {yaml_value:?} did not read back as {expected_text:?}"
+        );
+    }
+}
+
+/// `arc edit-protocol` help tells callers that VALUE is spliced verbatim as
+/// YAML and must be YAML-quoted when it holds YAML syntax.
+#[test]
+fn edit_protocol_help_says_value_is_yaml_and_must_be_quoted() {
     let dir = described_copy();
-    arc_ok(
-        dir.path(),
-        &[
-            "edit-protocol",
-            "--dir",
-            ".",
-            "add",
-            "steps[0]",
-            "description",
-            "Every order, one row each",
-        ],
-    );
-    let mut expected = descriptions(described_copy().path());
-    expected.insert(
-        "orders".to_string(),
-        Some("Every order, one row each".to_string()),
-    );
-    assert_eq!(descriptions(dir.path()), expected);
+    for args in [
+        &["edit-protocol", "--help"][..],
+        &["edit-protocol", "add", "--help"][..],
+        &["edit-protocol", "replace", "--help"][..],
+    ] {
+        let out = arc_ok(dir.path(), args);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains("YAML") && stdout.contains("quote"),
+            "help for {args:?} does not explain YAML quoting:\n{stdout}"
+        );
+    }
 }

@@ -2302,40 +2302,58 @@ mod mcp {
 
     #[test]
     fn the_tool_writes_the_description_the_terminal_writes() {
-        let terminal = Protocol::new();
-        let agent = Protocol::new();
-        ok(
-            &terminal.record_filter_described("amount > 100", WORTH_CHASING),
-            "arc operation record --description",
-        );
+        // Carry a plain sentence, a leading hyphen (pins allow_hyphen_values on
+        // `--description`) and surrounding spaces (catches trimming on one side)
+        // through both ways in.
+        for description in [
+            WORTH_CHASING,
+            "- drop rows below threshold",
+            " padded on both sides ",
+        ] {
+            let terminal = Protocol::new();
+            let agent = Protocol::new();
+            ok(
+                &terminal.record_filter_described("amount > 100", description),
+                &format!("arc operation record --description {description:?}"),
+            );
 
-        let result = call_operation_record(
-            &agent.dir,
-            &agent.history,
-            json!({
-                "operation": "filter-rows",
-                "on": "orders",
-                "name": "big_orders",
-                "arguments": { "where": "amount > 100" },
-                "description": WORTH_CHASING,
-            }),
-        );
-        assert_ne!(
-            result["isError"],
-            true,
-            "the call failed: {}",
-            text(&result)
-        );
-        assert_eq!(
-            agent.files(),
-            terminal.files(),
-            "the Protocol the agent recorded into differs from the one the terminal did"
-        );
-        assert_eq!(
-            agent.read("arcform.yaml"),
-            format!("{MANIFEST}{APPENDED_DESCRIBED_STEP}")
-        );
-        assert_eq!(agent.read("models/02_big_orders.sql"), BIG_ORDERS_MODEL);
+            let result = call_operation_record(
+                &agent.dir,
+                &agent.history,
+                json!({
+                    "operation": "filter-rows",
+                    "on": "orders",
+                    "name": "big_orders",
+                    "arguments": { "where": "amount > 100" },
+                    "description": description,
+                }),
+            );
+            assert_ne!(
+                result["isError"],
+                true,
+                "the call failed for {description:?}: {}",
+                text(&result)
+            );
+            assert_eq!(
+                agent.files(),
+                terminal.files(),
+                "{description:?}: the Protocol the agent recorded into differs from the one the terminal did"
+            );
+            let manifest =
+                arcform::spec::Manifest::load(&agent.dir).expect("the recorded Protocol loads");
+            assert_eq!(
+                manifest.steps.last().unwrap().description.as_deref(),
+                Some(description),
+                "{description:?}: did not read back verbatim"
+            );
+            if description == WORTH_CHASING {
+                assert_eq!(
+                    agent.read("arcform.yaml"),
+                    format!("{MANIFEST}{APPENDED_DESCRIBED_STEP}")
+                );
+            }
+            assert_eq!(agent.read("models/02_big_orders.sql"), BIG_ORDERS_MODEL);
+        }
     }
 
     #[test]
