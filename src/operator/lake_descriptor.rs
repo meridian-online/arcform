@@ -91,6 +91,18 @@ impl LakeDescriptorConfig {
                 blank(key, v)?;
             }
         }
+        // A name of another shape can never match a row, so it would pass every run
+        // as a first publish.
+        if let Some(table) = &cfg.table {
+            let shaped = table.split_once('.').is_some_and(|(schema, name)| {
+                !schema.trim().is_empty() && !name.trim().is_empty() && !name.contains('.')
+            });
+            if !shaped {
+                return Err(refused(format!(
+                    "`table` must be `schema.table`, as the lake names it, found `{table}`"
+                )));
+            }
+        }
         match (&cfg.table, &cfg.out, &cfg.all) {
             (_, None, None) => Err(refused("set `out` (with `table`), `all`, or both")),
             (None, Some(_), _) => Err(refused("`out` needs `table`, the table it describes")),
@@ -444,6 +456,12 @@ mod tests {
                 .contains("different files")
         );
         assert!(refusal("catalog: ' '\nmanifest: m.json\nall: a.json").contains("`catalog`"));
+        for bad in ["fips", "census_fips", ".fips", "census.", "a.b.c"] {
+            assert!(
+                refusal(&format!("{LOCAL}table: '{bad}'\nout: f.json")).contains("`schema.table`"),
+                "{bad}"
+            );
+        }
         assert!(refusal(&format!("{LOCAL}all: a.json\nextra: 1")).contains("invalid"));
     }
 
