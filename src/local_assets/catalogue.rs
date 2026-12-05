@@ -4,7 +4,16 @@
 // catalogue, manifest pins, and operator hooks are wired.
 #![allow(dead_code)]
 
+use std::path::Path;
+
 use serde::{Deserialize, Serialize};
+
+use crate::error::{Error, Result};
+
+/// Optional environment variable pointing to a local JSON pack catalogue file (for
+/// integration tests and local fixtures). When unset or empty, [`PackCatalogue::from_env`]
+/// uses [`PackCatalogue::builtin`].
+pub(crate) const ASSETS_CATALOGUE_ENV: &str = "ARCFORM_ASSETS_CATALOGUE";
 
 /// Default pinning policy for a local asset pack.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -185,6 +194,32 @@ impl PackCatalogue {
     /// Construct a catalogue from an explicit list of pack definitions (for tests and fixtures).
     pub(crate) fn from_defs(packs: Vec<PackDef>) -> Self {
         Self { packs }
+    }
+
+    /// Load the active pack catalogue: reads the local JSON file named by
+    /// `$ARCFORM_ASSETS_CATALOGUE` when set and non-empty (for integration tests and
+    /// fixtures), otherwise returns [`Self::builtin`]. Never fetches over the network.
+    pub(crate) fn from_env() -> Result<Self> {
+        if let Some(path) = std::env::var_os(ASSETS_CATALOGUE_ENV)
+            && !path.is_empty()
+        {
+            return Self::from_json_file(Path::new(&path));
+        }
+        Ok(Self::builtin())
+    }
+
+    /// Load a pack catalogue from a local JSON file containing a `Vec<PackDef>`.
+    pub(crate) fn from_json_file(path: &Path) -> Result<Self> {
+        let raw = std::fs::read_to_string(path).map_err(|source| Error::LocalAssetStoreIo {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        let packs: Vec<PackDef> =
+            serde_json::from_str(&raw).map_err(|e| Error::LocalAssetStoreIo {
+                path: path.to_path_buf(),
+                source: std::io::Error::new(std::io::ErrorKind::InvalidData, e),
+            })?;
+        Ok(Self::from_defs(packs))
     }
 
     /// Look up a pack definition by its stable slug id.

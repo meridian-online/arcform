@@ -295,6 +295,117 @@ pub enum Commands {
         #[command(subcommand)]
         cmd: SkillsCmd,
     },
+
+    /// Manage machine-level local downloaded assets: operator packs, cached remote
+    /// datasets, and runtime artefacts.
+    Assets {
+        #[command(subcommand)]
+        cmd: AssetsCmd,
+    },
+}
+
+/// Disposable storage categories accepted by `arc assets clear --category`.
+#[derive(Clone, Copy, Debug, ValueEnum)]
+pub enum ClearCategoryArg {
+    /// Shared HTTP fetch cache ($ARCFORM_FETCH_CACHE / ~/.arcform/fetch-cache).
+    #[value(name = "cached-datasets")]
+    CachedDatasets,
+    /// Protocol working databases ($ARCFORM_DB_DIR / ~/.arcform/db).
+    #[value(name = "working-dbs")]
+    WorkingDbs,
+}
+
+/// The `arc assets` verbs.
+#[derive(Subcommand)]
+pub enum AssetsCmd {
+    /// List operator packs, cached datasets, runtime artefacts, and free disk space.
+    List {
+        /// Optional Protocol directory to check pack pin status against (read-only).
+        #[arg(long, value_name = "DIR")]
+        protocol: Option<PathBuf>,
+
+        /// Print the storage summary as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Download, SHA-256 verify, and install a local asset pack.
+    Pull {
+        /// Pack slug, optionally with an explicit revision (`<pack-id>` or `<pack-id>@<rev>`).
+        #[arg(value_name = "PACK[@REV]")]
+        pack: String,
+
+        /// Re-download and replace an existing installed revision even if present.
+        #[arg(long)]
+        force: bool,
+
+        /// Stream progress events as newline-delimited JSON (NDJSON).
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Update one installed pack, or all installed packs with a newer catalogue revision.
+    Update {
+        /// Pack slug to update (omit when using --all).
+        #[arg(
+            value_name = "PACK_ID",
+            conflicts_with = "all",
+            required_unless_present = "all"
+        )]
+        pack_id: Option<String>,
+
+        /// Update every installed pack that has a newer revision in this arc catalogue.
+        #[arg(long)]
+        all: bool,
+
+        /// Stream progress events as newline-delimited JSON (NDJSON).
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Remove one installed revision (`<pack-id>@<rev>`) or all revisions (`<pack-id>`).
+    Remove {
+        /// Pack slug, optionally with a revision or SHA-256 (`<pack-id>` or `<pack-id>@<rev>`).
+        #[arg(value_name = "PACK[@REV]")]
+        pack: String,
+
+        /// Print the removal summary as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Inspect one pack's installed revisions, paths, digests, licence, and upstream URLs.
+    Inspect {
+        /// Pack slug to inspect.
+        #[arg(value_name = "PACK_ID")]
+        pack_id: String,
+
+        /// Print the inspection report as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Clear a disposable cache category without touching installed operator packs.
+    Clear {
+        /// Storage category to clear (`cached-datasets` or `working-dbs`).
+        #[arg(long, value_enum)]
+        category: ClearCategoryArg,
+
+        /// Print the reclaimed-bytes summary as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Re-hash installed pack payloads against their verified `pack.json` manifests.
+    Verify {
+        /// Optional pack slug to verify (verifies all installed packs when omitted).
+        #[arg(value_name = "PACK_ID")]
+        pack_id: Option<String>,
+
+        /// Print per-revision verification results as JSON.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 /// The `arc skills` verbs.
@@ -1661,6 +1772,7 @@ pub fn dispatch(cli: Cli) -> Result<()> {
         }
         Commands::Table { cmd } => dispatch_table(cmd, &mut std::io::stdout()),
         Commands::Skills { cmd } => dispatch_skills(cmd, &mut std::io::stdout()),
+        Commands::Assets { cmd } => dispatch_assets(cmd, &mut std::io::stdout()),
     }
 }
 
@@ -1747,6 +1859,397 @@ fn dispatch_lake(cmd: LakeCmd, out: &mut impl Write) -> Result<()> {
             match file {
                 Some(path) => std::fs::write(&path, text)?,
                 None => out.write_all(text.as_bytes())?,
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Execute an `arc assets` verb.
+fn dispatch_assets(cmd: AssetsCmd, out: &mut impl Write) -> Result<()> {
+    use crate::local_assets::{
+        AssetStore, ClearCategory, DownloadEvent, InstalledVia, PackCatalogue, PackPolicy,
+        clear_category, error_code, format_bytes, inspect_pack, inspect_storage,
+        packs_with_updates, parse_pack_spec, pull_pack, remove_pack, verify_packs,
+    };
+
+    let emit_ndjson_event = |out: &mut dyn Write, event: &DownloadEvent| {
+        if let Ok(line) = serde_json::to_string(event) {
+            let _ = writeln!(out, "{line}");
+            let _ = out.flush();
+        }
+    };
+
+    let emit_human_event = |out: &mut dyn Write, event: &DownloadEvent| match event {
+        DownloadEvent::PackStart {
+            pack_id,
+            rev,
+            download_bytes,
+            ..
+        } => {
+            let _ = writeln!(
+                out,
+                "Downloading {pack_id} ({rev}, {})...",
+                format_bytes(*download_bytes)
+            );
+            let _ = out.flush();
+        }
+        DownloadEvent::PackComplete {
+            pack_id,
+            rev,
+            installed_bytes,
+            path,
+            ..
+        } => {
+            let _ = writeln!(
+                out,
+                "Installed {pack_id} ({rev}, {}) at {}",
+                format_bytes(*installed_bytes),
+                path.display()
+            );
+            let _ = out.flush();
+        }
+        DownloadEvent::PackProgress { .. }
+        | DownloadEvent::PackVerifying { .. }
+        | DownloadEvent::PackExtracting { .. }
+        | DownloadEvent::PackError { .. } => {}
+    };
+
+    let emit_lookup_error = |out: &mut dyn Write, pack_id: &str, err: &Error, json: bool| {
+        if json {
+            let ev = DownloadEvent::PackError {
+                pack_id: pack_id.to_string(),
+                code: error_code(err).to_string(),
+                message: err.to_string(),
+            };
+            emit_ndjson_event(out, &ev);
+        }
+    };
+
+    match cmd {
+        AssetsCmd::List { protocol, json } => {
+            let store = AssetStore::from_env()?;
+            let _ = store.cleanup_stale_staging();
+            let catalogue = PackCatalogue::from_env()?;
+            let summary = inspect_storage(&store, &catalogue, protocol.as_deref())?;
+            if json {
+                let text = serde_json::to_string_pretty(&summary).map_err(std::io::Error::other)?;
+                writeln!(out, "{text}")?;
+            } else {
+                writeln!(
+                    out,
+                    "Downloaded assets ({} on disk, {} free at {})",
+                    format_bytes(summary.total_bytes),
+                    format_bytes(summary.free_bytes),
+                    summary.assets_root.display()
+                )?;
+                writeln!(out, "\nOperator packs:")?;
+                if summary.operator_packs.is_empty() {
+                    writeln!(out, "  (none)")?;
+                } else {
+                    for pack in &summary.operator_packs {
+                        let size = if pack.total_installed_bytes > 0 {
+                            format_bytes(pack.total_installed_bytes)
+                        } else {
+                            format!("{} download", format_bytes(pack.download_bytes))
+                        };
+                        let rev_part = match (&pack.active_rev, &pack.latest_rev) {
+                            (Some(active), Some(latest)) if active != latest => {
+                                format!("rev {active} -> {latest}")
+                            }
+                            (Some(active), _) => format!("rev {active}"),
+                            (None, Some(latest)) => format!("latest {latest}"),
+                            (None, None) => String::new(),
+                        };
+                        writeln!(
+                            out,
+                            "  {} ({})  {}  {}  {}",
+                            pack.name,
+                            pack.id,
+                            pack.status.label(),
+                            rev_part,
+                            size
+                        )?;
+                    }
+                }
+                writeln!(
+                    out,
+                    "\nCached datasets: {} files ({})",
+                    summary.cached_datasets.file_count,
+                    format_bytes(summary.cached_datasets.bytes)
+                )?;
+                writeln!(
+                    out,
+                    "\nRuntime artefacts: {}",
+                    format_bytes(summary.runtime_artefacts.bytes)
+                )?;
+                for item in &summary.runtime_artefacts.items {
+                    let note = item
+                        .note
+                        .as_deref()
+                        .map(|n| format!(" ({n})"))
+                        .unwrap_or_default();
+                    writeln!(
+                        out,
+                        "  {:<28} {}{}",
+                        item.name,
+                        format_bytes(item.bytes),
+                        note
+                    )?;
+                }
+            }
+            Ok(())
+        }
+
+        AssetsCmd::Pull { pack, force, json } => {
+            let store = AssetStore::from_env()?;
+            let catalogue = PackCatalogue::from_env()?;
+            let (pack_id, opt_rev) = match parse_pack_spec(&pack) {
+                Ok(parsed) => parsed,
+                Err(err) => {
+                    emit_lookup_error(out, &pack, &err, json);
+                    return Err(err);
+                }
+            };
+            let Some(def) = catalogue.get(pack_id) else {
+                let err = Error::LocalAssetUnknownPack {
+                    pack_id: pack_id.to_string(),
+                };
+                emit_lookup_error(out, pack_id, &err, json);
+                return Err(err);
+            };
+            let rev = match opt_rev {
+                Some(r) => match def.find_revision(r) {
+                    Some(found) => found,
+                    None => {
+                        let err = Error::LocalAssetUnknownRevision {
+                            pack_id: pack_id.to_string(),
+                            rev: r.to_string(),
+                        };
+                        emit_lookup_error(out, pack_id, &err, json);
+                        return Err(err);
+                    }
+                },
+                None => match def.latest_revision() {
+                    Some(latest) => latest,
+                    None => {
+                        let err = Error::LocalAssetUnknownRevision {
+                            pack_id: pack_id.to_string(),
+                            rev: "latest".to_string(),
+                        };
+                        emit_lookup_error(out, pack_id, &err, json);
+                        return Err(err);
+                    }
+                },
+            };
+            let via = if opt_rev.is_some() || def.policy == PackPolicy::Pinned {
+                InstalledVia::Pinned
+            } else {
+                InstalledVia::Rolling
+            };
+
+            let mut on_event = |ev: DownloadEvent| {
+                if json {
+                    emit_ndjson_event(out, &ev);
+                } else {
+                    emit_human_event(out, &ev);
+                }
+            };
+            pull_pack(&store, def, rev, via, force, &mut on_event)?;
+            Ok(())
+        }
+
+        AssetsCmd::Update { pack_id, all, json } => {
+            let store = AssetStore::from_env()?;
+            let _ = store.cleanup_stale_staging();
+            let catalogue = PackCatalogue::from_env()?;
+            let index = store.load_index()?;
+
+            let targets: Vec<(
+                &crate::local_assets::PackDef,
+                &crate::local_assets::PackRevision,
+            )> = if all {
+                packs_with_updates(&store, &catalogue, &index)
+            } else {
+                let id = pack_id.as_deref().unwrap_or("");
+                let Some(def) = catalogue.get(id) else {
+                    let err = Error::LocalAssetUnknownPack {
+                        pack_id: id.to_string(),
+                    };
+                    emit_lookup_error(out, id, &err, json);
+                    return Err(err);
+                };
+                let Some(latest) = def.latest_revision() else {
+                    let err = Error::LocalAssetUnknownRevision {
+                        pack_id: id.to_string(),
+                        rev: "latest".to_string(),
+                    };
+                    emit_lookup_error(out, id, &err, json);
+                    return Err(err);
+                };
+                if index.packs.get(id).is_none_or(|e| e.revisions.is_empty()) {
+                    let err = Error::LocalAssetNotInstalled {
+                        pack_id: id.to_string(),
+                    };
+                    emit_lookup_error(out, id, &err, json);
+                    return Err(err);
+                }
+                vec![(def, latest)]
+            };
+
+            if targets.is_empty() && !json {
+                writeln!(out, "All installed packs are up to date.")?;
+                return Ok(());
+            }
+
+            let mut on_event = |ev: DownloadEvent| {
+                if json {
+                    emit_ndjson_event(out, &ev);
+                } else {
+                    emit_human_event(out, &ev);
+                }
+            };
+            let mut first_err: Option<Error> = None;
+            for (def, latest) in targets {
+                let via = match def.policy {
+                    PackPolicy::Rolling => InstalledVia::Rolling,
+                    PackPolicy::Pinned => InstalledVia::Pinned,
+                };
+                if let Err(err) = pull_pack(&store, def, latest, via, false, &mut on_event)
+                    && first_err.is_none()
+                {
+                    first_err = Some(err);
+                }
+            }
+            if let Some(err) = first_err {
+                return Err(err);
+            }
+            Ok(())
+        }
+
+        AssetsCmd::Remove { pack, json } => {
+            let store = AssetStore::from_env()?;
+            let _ = store.cleanup_stale_staging();
+            let (pack_id, rev) = parse_pack_spec(&pack)?;
+            let report = remove_pack(&store, pack_id, rev)?;
+            if json {
+                let text = serde_json::to_string_pretty(&report).map_err(std::io::Error::other)?;
+                writeln!(out, "{text}")?;
+            } else if report.removed_revisions.is_empty() {
+                writeln!(out, "Nothing installed to remove for {pack}.")?;
+            } else {
+                writeln!(
+                    out,
+                    "Removed {} ({}): reclaimed {}.",
+                    report.pack_id,
+                    report.removed_revisions.join(", "),
+                    format_bytes(report.reclaimed_bytes)
+                )?;
+            }
+            Ok(())
+        }
+
+        AssetsCmd::Inspect { pack_id, json } => {
+            let store = AssetStore::from_env()?;
+            let _ = store.cleanup_stale_staging();
+            let catalogue = PackCatalogue::from_env()?;
+            let report = inspect_pack(&store, &catalogue, &pack_id)?;
+            if json {
+                let text = serde_json::to_string_pretty(&report).map_err(std::io::Error::other)?;
+                writeln!(out, "{text}")?;
+            } else {
+                writeln!(out, "{} ({})", report.name, report.id)?;
+                if !report.description.is_empty() {
+                    writeln!(out, "  {}", report.description)?;
+                }
+                writeln!(
+                    out,
+                    "  Status: {}  Policy: {}",
+                    report.status.label(),
+                    report.policy.as_str()
+                )?;
+                if !report.operators.is_empty() {
+                    writeln!(out, "  Operators: {}", report.operators.join(", "))?;
+                }
+                if !report.licence.is_empty() {
+                    writeln!(out, "  Licence: {}", report.licence)?;
+                }
+                writeln!(
+                    out,
+                    "  Installed revisions ({}, {}):",
+                    report.installed_revisions.len(),
+                    format_bytes(report.total_installed_bytes)
+                )?;
+                for inst in &report.installed_revisions {
+                    let health = if inst.healthy { "ok" } else { "corrupt" };
+                    writeln!(
+                        out,
+                        "    {}  {}  {} files  {}  {}",
+                        inst.rev,
+                        format_bytes(inst.installed_bytes),
+                        inst.file_count,
+                        health,
+                        inst.path.display()
+                    )?;
+                }
+            }
+            Ok(())
+        }
+
+        AssetsCmd::Clear { category, json } => {
+            let cat = match category {
+                ClearCategoryArg::CachedDatasets => ClearCategory::CachedDatasets,
+                ClearCategoryArg::WorkingDbs => ClearCategory::WorkingDbs,
+            };
+            let report = clear_category(cat)?;
+            if json {
+                let text = serde_json::to_string_pretty(&report).map_err(std::io::Error::other)?;
+                writeln!(out, "{text}")?;
+            } else {
+                writeln!(
+                    out,
+                    "Cleared {} ({} reclaimed).",
+                    report.category,
+                    format_bytes(report.reclaimed_bytes)
+                )?;
+            }
+            Ok(())
+        }
+
+        AssetsCmd::Verify { pack_id, json } => {
+            let store = AssetStore::from_env()?;
+            let _ = store.cleanup_stale_staging();
+            let report = verify_packs(&store, pack_id.as_deref())?;
+            if json {
+                let text = serde_json::to_string_pretty(&report).map_err(std::io::Error::other)?;
+                writeln!(out, "{text}")?;
+            } else if report.results.is_empty() {
+                writeln!(out, "No installed packs to verify.")?;
+            } else {
+                for r in &report.results {
+                    if r.ok {
+                        writeln!(out, "ok   {} ({})", r.pack_id, r.rev)?;
+                    } else {
+                        writeln!(
+                            out,
+                            "FAIL {} ({}): {}",
+                            r.pack_id,
+                            r.rev,
+                            r.error.as_deref().unwrap_or("verification failed")
+                        )?;
+                    }
+                }
+            }
+            if !report.ok {
+                let first = report.results.iter().find(|r| !r.ok);
+                return Err(Error::LocalAssetCorrupt {
+                    pack_id: first
+                        .map(|r| r.pack_id.clone())
+                        .unwrap_or_else(|| "unknown".to_string()),
+                    detail: first.and_then(|r| r.error.clone()).unwrap_or_else(|| {
+                        format!("{} pack(s) failed verification", report.failed)
+                    }),
+                });
             }
             Ok(())
         }

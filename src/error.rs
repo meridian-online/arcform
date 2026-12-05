@@ -355,6 +355,22 @@ pub enum Error {
     LocalAssetInvalidId { pack_id: String, reason: String },
 
     #[error(
+        "local assets: unknown pack '{pack_id}' (run `arc assets list` to see available packs)"
+    )]
+    LocalAssetUnknownPack { pack_id: String },
+
+    #[error(
+        "local assets: pack '{pack_id}' has no revision '{rev}' in this arc catalogue \
+         (upgrade arc or Brightfield to a release that includes it)"
+    )]
+    LocalAssetUnknownRevision { pack_id: String, rev: String },
+
+    #[error(
+        "local assets: pack '{pack_id}' is not installed (run `arc assets pull {pack_id}` first)"
+    )]
+    LocalAssetNotInstalled { pack_id: String },
+
+    #[error(
         "local assets: insufficient disk space for '{pack_id}' \
          (needs {needed_bytes} bytes, {available_bytes} bytes available)"
     )]
@@ -721,6 +737,31 @@ mod format_tests {
         assert!(cs.starts_with("local assets:"), "{cs:?}");
         assert!(cs.contains("arc assets pull --force libpostal"), "{cs:?}");
         assert_eq!(corrupt.exit_code(), 1);
+
+        let unknown = Error::LocalAssetUnknownPack {
+            pack_id: "ghost".into(),
+        };
+        let us = unknown.to_string();
+        assert!(!us.contains('\n'), "{us:?}");
+        assert!(us.starts_with("local assets:"), "{us:?}");
+        assert!(us.contains("arc assets list"), "{us:?}");
+
+        let unknown_rev = Error::LocalAssetUnknownRevision {
+            pack_id: "libpostal".into(),
+            rev: "2099-01".into(),
+        };
+        let rs = unknown_rev.to_string();
+        assert!(!rs.contains('\n'), "{rs:?}");
+        assert!(rs.starts_with("local assets:"), "{rs:?}");
+        assert!(rs.contains("upgrade"), "{rs:?}");
+
+        let not_inst = Error::LocalAssetNotInstalled {
+            pack_id: "libpostal".into(),
+        };
+        let ns = not_inst.to_string();
+        assert!(!ns.contains('\n'), "{ns:?}");
+        assert!(ns.starts_with("local assets:"), "{ns:?}");
+        assert!(ns.contains("arc assets pull libpostal"), "{ns:?}");
     }
 }
 
