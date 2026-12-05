@@ -57,6 +57,7 @@ mod inspect;
 mod introspect;
 #[cfg(feature = "http-fetch")]
 mod lake;
+mod local_assets;
 mod manifest;
 #[cfg(feature = "mcp")]
 mod mcp;

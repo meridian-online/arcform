@@ -605,6 +605,7 @@ fn create_spec_serialises_directly_and_the_result_runs() {
         engine: "duckdb".into(),
         engine_version: None,
         extensions: Default::default(),
+        packs: Default::default(),
         db: None,
         params: Default::default(),
         dotenv: Vec::new(),

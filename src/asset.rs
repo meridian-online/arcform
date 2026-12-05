@@ -760,6 +760,7 @@ mod tests {
             engine: engine.to_string(),
             engine_version: None,
             extensions: Default::default(),
+            packs: Default::default(),
             db: None,
             params: indexmap::IndexMap::new(),
             dotenv: Vec::new(),

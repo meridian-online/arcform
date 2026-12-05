@@ -624,6 +624,7 @@ fn a_spec_grown_by_recording_runs_under_the_bare_binary() {
         engine: "duckdb".into(),
         engine_version: None,
         extensions: Default::default(),
+        packs: Default::default(),
         db: None,
         params: Default::default(),
         dotenv: Vec::new(),

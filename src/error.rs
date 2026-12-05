@@ -340,6 +340,11 @@ pub enum Error {
     #[error("missing required parameter '{name}' (no default, not in dotenv or CLI)")]
     MissingParam { name: String },
 
+    /// An operator asked `OpContext::pack` for a local asset pack that was not resolved
+    /// into the step's execution context.
+    #[error("local asset pack '{pack_id}' is not available in this run context")]
+    LocalAssetNotResolved { pack_id: String },
+
     #[error(
         "could not upload the run record to `{key}`: {reason}; the lake's snapshot \
          {snapshot_id} or the manifest names that record"

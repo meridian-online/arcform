@@ -274,6 +274,7 @@ mod tests {
             dotenv: super::super::no_dotenv(),
             timeout: None,
             cache: None,
+            packs: HashMap::new(),
         };
         LakeDescriptor.run(&with(yaml), &ctx)
     }
