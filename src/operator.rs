@@ -8869,10 +8869,7 @@ mod tests {
             .expect_err("absent pack must fail")
             .to_string();
         assert!(missing.contains("clip-vit-b32"), "{missing}");
-        assert!(
-            missing.contains("arc assets pull clip-vit-b32"),
-            "{missing}"
-        );
+        assert!(missing.contains("not available"), "{missing}");
 
         let resolved = ResolvedPack {
             pack_id: "clip-vit-b32".to_string(),

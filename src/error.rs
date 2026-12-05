@@ -342,10 +342,7 @@ pub enum Error {
 
     /// An operator asked `OpContext::pack` for a local asset pack that was not resolved
     /// into the step's execution context.
-    #[error(
-        "local asset pack '{pack_id}' is not available in this run context \
-         (install it with `arc assets pull {pack_id}`)"
-    )]
+    #[error("local asset pack '{pack_id}' is not available in this run context")]
     LocalAssetNotResolved { pack_id: String },
 
     #[error(

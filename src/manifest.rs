@@ -684,8 +684,7 @@ impl Manifest {
         for (pack_id, pin) in &self.packs {
             if !is_valid_pack_id(pack_id) {
                 return Err(Error::ManifestValidation(format!(
-                    "packs.{pack_id}: pack id must start with an ASCII letter or digit and \
-                     contain only ASCII letters, digits, '-', '_' or '.'"
+                    "packs.{pack_id}: {PACK_ID_RULE}"
                 )));
             }
             if pin.rev.trim().is_empty() {
@@ -1057,8 +1056,14 @@ impl Manifest {
     }
 }
 
-/// Whether `id` is a valid pack slug: starts with an ASCII letter or digit and holds only
-/// ASCII letters, digits, `-`, `_`, or `.` (never path separators, whitespace, or YAML syntax).
+/// Shared refusal wording for an invalid pack slug, used by both manifest validation
+/// and `SpecEdit::SetPackPin`.
+pub(crate) const PACK_ID_RULE: &str = "pack id must start with an ASCII letter or digit, \
+     contain only ASCII letters, digits, '-', '_' or '.', and contain no '..'";
+
+/// Whether `id` is a valid pack slug: starts with an ASCII letter or digit, holds only
+/// ASCII letters, digits, `-`, `_`, or `.`, and contains no `..` (never path separators,
+/// traversal segments, whitespace, or YAML syntax).
 pub(crate) fn is_valid_pack_id(id: &str) -> bool {
     let mut bytes = id.bytes();
     let starts_ok = bytes.next().is_some_and(|b| b.is_ascii_alphanumeric());
@@ -2042,6 +2047,18 @@ mod packs {
         assert!(
             err.contains("packs.clip-vit-b32.rev"),
             "error must name packs.clip-vit-b32.rev, got: {err}"
+        );
+
+        let dotdot_id = format!(
+            "name: p\npacks:\n  clip..v2:\n    rev: \"2026-01\"\n    sha256: \"{}\"\n",
+            "a".repeat(64)
+        );
+        let err = Manifest::from_yaml_str(&dotdot_id)
+            .expect_err("pack id containing '..' must fail")
+            .to_string();
+        assert!(
+            err.contains("packs.clip..v2") && err.contains("no '..'"),
+            "error must explain the '..' rule, got: {err}"
         );
 
         let no_packs = Manifest::from_yaml_str("name: p\n").unwrap();

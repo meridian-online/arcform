@@ -1147,9 +1147,7 @@ fn set_pack_pin(text: &str, pack_id: &str, rev: &str, sha256: &str) -> Result<St
     if !crate::manifest::is_valid_pack_id(pack_id) {
         return Err(Error::EditTarget {
             path: format!("packs.{pack_id}"),
-            detail: "pack id must start with an ASCII letter or digit and contain only \
-                     ASCII letters, digits, '-', '_' or '.'"
-                .to_string(),
+            detail: crate::manifest::PACK_ID_RULE.to_string(),
         });
     }
     let quoted_rev = serde_json::to_string(rev).map_err(|e| Error::EditTarget {
