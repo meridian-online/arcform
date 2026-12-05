@@ -311,6 +311,7 @@ fn pull_pack_inner(
                 &def.id,
                 url,
                 &archive_path,
+                *download_bytes,
                 0,
                 *download_bytes,
                 &mut throttle,
@@ -369,6 +370,7 @@ fn pull_pack_inner(
                     &def.id,
                     &spec.url,
                     &dest,
+                    spec.download_bytes,
                     downloaded_so_far,
                     total_bytes,
                     &mut throttle,
@@ -840,10 +842,12 @@ fn copy_stream_hashing<R: Read>(
 }
 
 #[cfg(feature = "http-fetch")]
+#[allow(clippy::too_many_arguments)]
 fn stream_url_to_file(
     pack_id: &str,
     url: &str,
     dest: &Path,
+    expected_bytes: u64,
     base_downloaded: u64,
     total_bytes: u64,
     throttle: &mut ProgressThrottle,
@@ -851,9 +855,14 @@ fn stream_url_to_file(
 ) -> Result<(String, u64)> {
     const MAX_ATTEMPTS: usize = 3;
     const BACKOFF_MS: [u64; 2] = [100, 300];
+    const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+    const READ_TIMEOUT: Duration = Duration::from_secs(120);
+    const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 
     let agent = ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(30))
+        .timeout_connect(CONNECT_TIMEOUT)
+        .timeout_read(READ_TIMEOUT)
+        .timeout_write(WRITE_TIMEOUT)
         .user_agent(&format!("arcform/{}", env!("CARGO_PKG_VERSION")))
         .build();
 
@@ -901,6 +910,16 @@ fn stream_url_to_file(
             match reader.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => {
+                    if expected_bytes > 0 && written.saturating_add(n as u64) > expected_bytes {
+                        drop(out);
+                        let _ = std::fs::remove_file(dest);
+                        return Err(Error::LocalAssetDownload {
+                            pack_id: pack_id.to_string(),
+                            detail: format!(
+                                "response from {url} exceeded expected size of {expected_bytes} bytes"
+                            ),
+                        });
+                    }
                     out.write_all(&buf[..n])
                         .map_err(|source| Error::LocalAssetStoreIo {
                             path: dest.to_path_buf(),
@@ -922,6 +941,7 @@ fn stream_url_to_file(
         }
 
         if let Some(e) = read_err {
+            drop(out);
             let _ = std::fs::remove_file(dest);
             last_err = format!("interrupted while reading {url}: {e}");
             if let Some(&delay_ms) = BACKOFF_MS.get(attempt) {
@@ -948,10 +968,12 @@ fn stream_url_to_file(
 }
 
 #[cfg(not(feature = "http-fetch"))]
+#[allow(clippy::too_many_arguments)]
 fn stream_url_to_file(
     pack_id: &str,
     _url: &str,
     _dest: &Path,
+    _expected_bytes: u64,
     _base_downloaded: u64,
     _total_bytes: u64,
     _throttle: &mut ProgressThrottle,
@@ -1452,7 +1474,10 @@ mod tests {
     fn pull_rejects_archive_sha256_mismatch_leaving_packs_untouched() {
         let good_members: &[(&str, &[u8])] = &[("data.bin", b"expected-bytes")];
         let good_archive = build_tar_gz(good_members);
-        let tampered_archive = build_tar_gz(&[("data.bin", b"tampered-bytes")]);
+        let mut tampered_archive = good_archive.clone();
+        // Flip a byte while preserving exact length so the SHA-256 check (not the size cap) triggers.
+        let mid = tampered_archive.len() / 2;
+        tampered_archive[mid] ^= 0xff;
 
         let server = LocalHttpServer::start(vec![("/pack.tar.gz", tampered_archive)]);
         let (def, rev) = make_archive_pack(
@@ -2121,5 +2146,163 @@ mod tests {
             err.to_string().contains("unexpected extra file"),
             "unexpected error: {err}"
         );
+    }
+
+    #[cfg(feature = "http-fetch")]
+    #[test]
+    fn shared_digest_across_revisions_keeps_fast_check_pins_and_refcounts_disk_dir() {
+        let same_members: &[(&str, &[u8])] = &[("table.bin", b"unchanged-upstream-bytes")];
+        let next_members: &[(&str, &[u8])] = &[("table.bin", b"newer-upstream-bytes")];
+        let same_arc = build_tar_gz(same_members);
+        let next_arc = build_tar_gz(next_members);
+
+        let server = LocalHttpServer::start(vec![
+            ("/same.tar.gz", same_arc.clone()),
+            ("/next.tar.gz", next_arc.clone()),
+        ]);
+
+        let (def_a, rev_a) = make_archive_pack(
+            "shared-pack",
+            "2026-01",
+            PackPolicy::Rolling,
+            ArchiveFormat::TarGz,
+            server.url("/same.tar.gz"),
+            &same_arc,
+            same_members,
+        );
+        let (def_b, rev_b) = make_archive_pack(
+            "shared-pack",
+            "2026-02",
+            PackPolicy::Rolling,
+            ArchiveFormat::TarGz,
+            server.url("/same.tar.gz"),
+            &same_arc,
+            same_members,
+        );
+        let (def_c, rev_c) = make_archive_pack(
+            "shared-pack",
+            "2026-03",
+            PackPolicy::Rolling,
+            ArchiveFormat::TarGz,
+            server.url("/next.tar.gz"),
+            &next_arc,
+            next_members,
+        );
+        assert_eq!(rev_a.pack_sha256, rev_b.pack_sha256);
+
+        let tmp = tempfile::tempdir().unwrap();
+        let store = AssetStore::at(tmp.path().join("assets"));
+
+        // Pull rev A as Pinned, then pull rev B (same digest) as Rolling.
+        let inst_a = pull_pack(
+            &store,
+            &def_a,
+            &rev_a,
+            InstalledVia::Pinned,
+            false,
+            &mut |_| {},
+        )
+        .unwrap();
+        let inst_b = pull_pack(
+            &store,
+            &def_b,
+            &rev_b,
+            InstalledVia::Rolling,
+            false,
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!(inst_a.path, inst_b.path);
+        assert_eq!(
+            server.request_count(),
+            1,
+            "second rev sharing digest must reuse verified payload without re-downloading"
+        );
+
+        // Both rev A and rev B pass fast_check and full_verify, and pin for rev A still resolves.
+        store.fast_check(&inst_a).unwrap();
+        store.fast_check(&inst_b).unwrap();
+        store.full_verify(&inst_b).unwrap();
+
+        let pin_a = PackPin {
+            rev: "2026-01".to_string(),
+            sha256: rev_a.pack_sha256.clone(),
+        };
+        let resolved_a = store
+            .resolve_installed("shared-pack", Some(&pin_a), PackPolicy::Rolling)
+            .unwrap()
+            .expect("pin for 2026-01 must still resolve after 2026-02 shares its digest");
+        assert_eq!(resolved_a.rev, "2026-01");
+        let resolved_rolling = store
+            .resolve_installed("shared-pack", None, PackPolicy::Rolling)
+            .unwrap()
+            .expect("rolling pointer must resolve to 2026-02");
+        assert_eq!(resolved_rolling.rev, "2026-02");
+
+        // Updating rolling to rev C supersedes rev B in index.json but must NOT delete the
+        // shared content-addressed directory still referenced by pinned rev A.
+        let inst_c = pull_pack(
+            &store,
+            &def_c,
+            &rev_c,
+            InstalledVia::Rolling,
+            false,
+            &mut |_| {},
+        )
+        .unwrap();
+        assert!(
+            inst_a.path.exists(),
+            "shared directory must stay on disk while pinned rev A still references it"
+        );
+        store.full_verify(&inst_a).unwrap();
+        store.full_verify(&inst_c).unwrap();
+
+        // Removing pinned rev A drops the final reference to the shared digest and deletes it.
+        let reclaimed = store.remove("shared-pack", Some("2026-01")).unwrap();
+        assert!(reclaimed > 0);
+        assert!(!inst_a.path.exists());
+        assert!(inst_c.path.exists());
+    }
+
+    #[cfg(feature = "http-fetch")]
+    #[test]
+    fn pull_aborts_immediately_when_response_exceeds_expected_download_bytes() {
+        let members: &[(&str, &[u8])] = &[("tiny.bin", b"small")];
+        let small_archive = build_tar_gz(members);
+        let oversized_body = vec![b'X'; small_archive.len() + 8192];
+
+        let server = LocalHttpServer::start(vec![("/oversized.tar.gz", oversized_body)]);
+        let (def, rev) = make_archive_pack(
+            "capped-pack",
+            "2026-12",
+            PackPolicy::Rolling,
+            ArchiveFormat::TarGz,
+            server.url("/oversized.tar.gz"),
+            &small_archive,
+            members,
+        );
+
+        let tmp = tempfile::tempdir().unwrap();
+        let store = AssetStore::at(tmp.path().join("assets"));
+        let mut events = Vec::new();
+        let err = pull_pack(&store, &def, &rev, InstalledVia::Rolling, false, &mut |e| {
+            events.push(e)
+        })
+        .unwrap_err();
+
+        assert!(
+            matches!(err, Error::LocalAssetDownload { ref detail, .. } if detail.contains("exceeded expected size")),
+            "expected oversized download error, got: {err:?}"
+        );
+        assert_eq!(
+            server.request_count(),
+            1,
+            "oversized response must abort without retrying"
+        );
+        assert!(!store.root().join("packs").exists());
+        assert!(matches!(
+            events.last(),
+            Some(DownloadEvent::PackError { code, .. }) if code == "download_failed"
+        ));
     }
 }

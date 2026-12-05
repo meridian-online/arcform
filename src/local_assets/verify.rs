@@ -151,13 +151,10 @@ pub(crate) fn fast_check_pack(rev: &InstalledRevision) -> Result<PackManifest> {
             ),
         });
     }
-    if manifest.rev != rev.rev {
+    if manifest.rev.trim().is_empty() {
         return Err(Error::LocalAssetCorrupt {
             pack_id,
-            detail: format!(
-                "pack.json rev '{}' does not match expected rev '{}'",
-                manifest.rev, rev.rev
-            ),
+            detail: "pack.json rev must not be empty".to_string(),
         });
     }
     if !is_valid_sha256_hex(&manifest.pack_sha256)

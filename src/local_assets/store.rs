@@ -391,12 +391,15 @@ impl AssetStore {
 
         let incoming_via = record.installed_via;
         let new_sha = record.pack_sha256.clone();
+        let new_rev = record.rev.clone();
 
-        // Preserve an explicit `Pinned` marker if the same digest was previously pinned.
+        // Key index records by `(rev, pack_sha256)` so two revisions sharing identical
+        // unpacked bytes (`pack_sha256`) keep their own revision records without clobbering
+        // an existing pin. Preserve an explicit `Pinned` marker on the same `(rev, sha)`.
         let existing_was_pinned = entry
             .revisions
             .iter()
-            .find(|r| r.pack_sha256.eq_ignore_ascii_case(&new_sha))
+            .find(|r| r.rev == new_rev && r.pack_sha256.eq_ignore_ascii_case(&new_sha))
             .is_some_and(|r| r.installed_via == InstalledVia::Pinned);
 
         let final_via = if existing_was_pinned || incoming_via == InstalledVia::Pinned {
@@ -412,23 +415,38 @@ impl AssetStore {
 
         entry
             .revisions
-            .retain(|r| !r.pack_sha256.eq_ignore_ascii_case(&new_sha));
+            .retain(|r| !(r.rev == new_rev && r.pack_sha256.eq_ignore_ascii_case(&new_sha)));
         entry.revisions.insert(0, stored.clone());
 
         let mut superseded_dirs = Vec::new();
         if incoming_via == InstalledVia::Rolling {
             entry.active_rolling = Some(new_sha.clone());
+            let mut removed_shas = Vec::new();
             let mut kept = Vec::with_capacity(entry.revisions.len());
             for rev in entry.revisions.drain(..) {
-                if !rev.pack_sha256.eq_ignore_ascii_case(&new_sha)
-                    && rev.installed_via == InstalledVia::Rolling
-                {
-                    superseded_dirs.push(self.pack_dir(pack_id, &rev.pack_sha256));
+                let is_incoming =
+                    rev.rev == new_rev && rev.pack_sha256.eq_ignore_ascii_case(&new_sha);
+                if !is_incoming && rev.installed_via == InstalledVia::Rolling {
+                    removed_shas.push(rev.pack_sha256);
                 } else {
                     kept.push(rev);
                 }
             }
             entry.revisions = kept;
+            // Only delete a superseded content-addressed directory if no remaining
+            // revision record still references that `pack_sha256`.
+            for sha in removed_shas {
+                let still_referenced = entry
+                    .revisions
+                    .iter()
+                    .any(|r| r.pack_sha256.eq_ignore_ascii_case(&sha));
+                if !still_referenced {
+                    let dir = self.pack_dir(pack_id, &sha);
+                    if !superseded_dirs.contains(&dir) {
+                        superseded_dirs.push(dir);
+                    }
+                }
+            }
         }
 
         self.write_index_atomic(&index)?;
@@ -471,7 +489,16 @@ impl AssetStore {
                 let found = entry
                     .revisions
                     .iter()
-                    .find(|r| r.pack_sha256.eq_ignore_ascii_case(active_sha));
+                    .find(|r| {
+                        r.pack_sha256.eq_ignore_ascii_case(active_sha)
+                            && r.installed_via == InstalledVia::Rolling
+                    })
+                    .or_else(|| {
+                        entry
+                            .revisions
+                            .iter()
+                            .find(|r| r.pack_sha256.eq_ignore_ascii_case(active_sha))
+                    });
                 Ok(found.map(|r| self.to_installed_revision(pack_id, r)))
             }
             PackPolicy::Pinned => Ok(None),
@@ -544,15 +571,28 @@ impl AssetStore {
                 return Ok(0);
             }
 
+            // Only delete content-addressed directories that no remaining index record
+            // still references (e.g. two rev labels sharing the same `pack_sha256`).
+            let mut unreferenced_dirs = Vec::new();
+            for sha in removed_shas {
+                let still_referenced = entry
+                    .revisions
+                    .iter()
+                    .any(|r| r.pack_sha256.eq_ignore_ascii_case(&sha));
+                if !still_referenced {
+                    let dir = self.pack_dir(pack_id, &sha);
+                    if !unreferenced_dirs.contains(&dir) {
+                        unreferenced_dirs.push(dir);
+                    }
+                }
+            }
+
             if entry.revisions.is_empty() {
                 index.packs.remove(pack_id);
             }
             self.write_index_atomic(&index)?;
 
-            removed_shas
-                .into_iter()
-                .map(|sha| self.pack_dir(pack_id, &sha))
-                .collect()
+            unreferenced_dirs
         };
 
         let mut reclaimed = 0u64;
