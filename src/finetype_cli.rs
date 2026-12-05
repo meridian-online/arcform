@@ -25,6 +25,7 @@ pub(crate) const MIN_VERSION: (u64, u64, u64) = (0, 6, 54);
 ///
 /// Kept in lockstep with `MIN_FINETYPE_NOMINATIONS_VERSION` in the
 /// `datapackage_describe` operator (`src/operator.rs`).
+#[cfg(feature = "mcp")]
 pub(crate) const NOMINATIONS_MIN_VERSION: (u64, u64, u64) = (0, 6, 60);
 
 /// The `finetype` binary to run: `$FINETYPE_BIN` if set, else `finetype` on PATH.
@@ -81,6 +82,7 @@ fn check_min_version(found: semver::Version) -> std::result::Result<semver::Vers
 /// refuse one older than [`NOMINATIONS_MIN_VERSION`], naming the flag, before the
 /// general [`MIN_VERSION`] check. The nominations floor sits above the general one, so
 /// a binary below both is refused for the reason that applies to this call.
+#[cfg(feature = "mcp")]
 pub(crate) fn ensure_nominations_version(
     bin: &str,
 ) -> std::result::Result<semver::Version, String> {
