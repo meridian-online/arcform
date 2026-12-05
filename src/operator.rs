@@ -1378,7 +1378,7 @@ const DESCRIBED: &[Described] = &[
             role(
                 "out",
                 "file",
-                "`table`'s finished descriptor, with `created`, `bytes` and `hash` from the manifest; not written when the lake does not hold the table.",
+                "The finished descriptor of `table`, with `created`, `bytes` and `hash` from the manifest, left unwritten when the lake does not hold the table.",
             ),
             role(
                 "all",

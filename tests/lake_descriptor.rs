@@ -117,9 +117,14 @@ fn a_first_publish_succeeds_and_a_republish_carries_created_from_the_lake() {
     let dir = project(&[("bls.soc", other.clone())], &manifest);
     let p = dir.path();
 
-    let stdout = arc_run(p);
+    let (code, stdout, stderr) = arc_run_raw(p);
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
     assert_eq!(step_outcome(&stdout, "lake"), "ran");
     assert!(!p.join("build/lake/fips.json").exists());
+    assert!(
+        stderr.contains("first publish") && !stderr.contains("does not appear to have produced"),
+        "a first publish is said once, as itself, not as a missing output:\n{stderr}"
+    );
     assert_eq!(
         read(&p.join("build/datapackage.json"))["created"],
         "2026-12-05T00:00:00Z",

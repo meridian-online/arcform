@@ -46,7 +46,7 @@ Writes a table's finished Data Package descriptor, or every table's, from a Duck
 
 | Key | Names | Required | Description |
 |---|---|---|---|
-| `out` | file | no | `table`'s finished descriptor, with `created`, `bytes` and `hash` from the manifest; not written when the lake does not hold the table. |
+| `out` | file | no | The finished descriptor of `table`, with `created`, `bytes` and `hash` from the manifest, left unwritten when the lake does not hold the table. |
 | `all` | file | no | Every table's finished descriptor, as one object keyed by table name. |
 
 ### Parameters
