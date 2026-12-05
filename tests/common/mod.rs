@@ -124,13 +124,27 @@ pub fn finetype_bin() -> String {
 /// arc's minimum finetype version, read from `MIN_VERSION` in `src/finetype_cli.rs`.
 #[allow(dead_code)]
 pub fn finetype_floor() -> semver::Version {
+    finetype_floor_named("MIN_VERSION")
+}
+
+/// The finetype release a call passing `--nominations` needs: `NOMINATIONS_MIN_VERSION`
+/// in `src/finetype_cli.rs`.
+#[allow(dead_code)]
+pub fn finetype_nominations_floor() -> semver::Version {
+    finetype_floor_named("NOMINATIONS_MIN_VERSION")
+}
+
+/// The `(u64, u64, u64)` constant `name` in `src/finetype_cli.rs`, as a version.
+fn finetype_floor_named(name: &str) -> semver::Version {
     let src =
         std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/finetype_cli.rs"))
             .unwrap();
-    let c = regex::Regex::new(r"MIN_VERSION: \(u64, u64, u64\) = \((\d+), (\d+), (\d+)\)")
-        .unwrap()
-        .captures(&src)
-        .expect("MIN_VERSION in src/finetype_cli.rs");
+    let c = regex::Regex::new(&format!(
+        r"const {name}: \(u64, u64, u64\) = \((\d+), (\d+), (\d+)\)"
+    ))
+    .unwrap()
+    .captures(&src)
+    .unwrap_or_else(|| panic!("{name} in src/finetype_cli.rs"));
     semver::Version::new(
         c[1].parse().unwrap(),
         c[2].parse().unwrap(),
@@ -141,6 +155,12 @@ pub fn finetype_floor() -> semver::Version {
 /// Why the finetype arc would run cannot be used, or None if it is at the floor.
 #[allow(dead_code)]
 pub fn finetype_unavailable() -> Option<String> {
+    finetype_unavailable_below(finetype_floor())
+}
+
+/// Why the finetype arc would run cannot be used, or None if it is at `floor`.
+#[allow(dead_code)]
+pub fn finetype_unavailable_below(floor: semver::Version) -> Option<String> {
     let bin = finetype_bin();
     let out = match Command::new(&bin).arg("--version").output() {
         Ok(o) => o,
@@ -163,13 +183,10 @@ pub fn finetype_unavailable() -> Option<String> {
             text.trim()
         ));
     };
-    let floor = finetype_floor();
     if found >= floor {
         None
     } else {
-        Some(format!(
-            "`{bin}` is {found}, older than arc's floor {floor}"
-        ))
+        Some(format!("`{bin}` is {found}, older than the floor {floor}"))
     }
 }
 
@@ -181,7 +198,14 @@ pub fn finetype_unavailable() -> Option<String> {
 /// by skipping.
 #[allow(dead_code)]
 pub fn finetype_cli_present() -> bool {
-    let Some(why) = finetype_unavailable() else {
+    finetype_cli_present_at(finetype_floor())
+}
+
+/// Whether the finetype arc would run is at `floor`, as [`finetype_cli_present`] is
+/// for arc's own floor.
+#[allow(dead_code)]
+pub fn finetype_cli_present_at(floor: semver::Version) -> bool {
+    let Some(why) = finetype_unavailable_below(floor) else {
         return true;
     };
     assert!(
