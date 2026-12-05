@@ -53,7 +53,9 @@
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, UNIX_EPOCH};
 
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::ingress_meta::FetchMeta;
@@ -68,6 +70,15 @@ const OFF: &str = "off";
 
 /// Under the home directory, when the environment says nothing.
 const DEFAULT_SUBDIR: &str = "fetch-cache";
+
+/// One cached remote dataset entry discovered in [`FetchCache`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CachedFetchEntry {
+    pub url: String,
+    pub sha256: String,
+    pub bytes: u64,
+    pub fetched_at: Option<String>,
+}
 
 /// A content-addressed store of fetched artifacts, shared by every Protocol run by
 /// this user.
@@ -89,6 +100,11 @@ impl FetchCache {
     /// A cache rooted at `root`. The directory is created lazily, on the first store.
     pub fn at(root: PathBuf) -> Self {
         Self { root }
+    }
+
+    /// Root directory of this fetch cache.
+    pub fn root(&self) -> &Path {
+        &self.root
     }
 
     /// `$ARCFORM_FETCH_CACHE` first — `off` is `None`, any other non-empty value is
@@ -276,6 +292,98 @@ impl FetchCache {
             .is_ok_and(|on_disk| on_disk.eq_ignore_ascii_case(sha256.trim()))
             .then_some(object)
     }
+
+    /// List cached remote dataset entries recorded under `<root>/urls` whose backing
+    /// content-addressed object exists under `<root>/objects`, sorted by `bytes`
+    /// descending and then by `url` ascending.
+    pub fn list_entries(&self) -> std::io::Result<Vec<CachedFetchEntry>> {
+        let urls_dir = self.root.join("urls");
+        let read_dir = match std::fs::read_dir(&urls_dir) {
+            Ok(rd) => rd,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e),
+        };
+
+        let mut entries = Vec::new();
+        for entry in read_dir {
+            let entry = entry?;
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("arcmeta") {
+                continue;
+            }
+            let Ok(raw) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            let Ok(meta) = serde_yaml::from_str::<FetchMeta>(&raw) else {
+                continue;
+            };
+            let Some(object) = self.object_path(&meta.sha256) else {
+                continue;
+            };
+            let Ok(obj_meta) = std::fs::symlink_metadata(&object) else {
+                continue;
+            };
+            if !obj_meta.file_type().is_file() {
+                continue;
+            }
+            let fetched_at = meta.fetched_unix.map(|secs| {
+                humantime::format_rfc3339_seconds(UNIX_EPOCH + Duration::from_secs(secs))
+                    .to_string()
+            });
+            entries.push(CachedFetchEntry {
+                url: meta.url,
+                sha256: meta.sha256.trim().to_ascii_lowercase(),
+                bytes: obj_meta.len(),
+                fetched_at,
+            });
+        }
+
+        entries.sort_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.url.cmp(&b.url)));
+        Ok(entries)
+    }
+
+    /// Total deduplicated bytes held under `<root>/objects`.
+    pub fn total_bytes(&self) -> u64 {
+        dir_regular_bytes(&self.root.join("objects"))
+    }
+
+    /// Remove all cached objects and URL locators under `<root>`, leaving the cache root
+    /// directory itself intact. Returns the total regular-file bytes reclaimed.
+    pub fn clear(&self) -> std::io::Result<u64> {
+        let mut reclaimed = 0u64;
+        for sub in ["objects", "urls"] {
+            let dir = self.root.join(sub);
+            match std::fs::symlink_metadata(&dir) {
+                Ok(meta) if meta.file_type().is_dir() => {
+                    reclaimed = reclaimed.saturating_add(dir_regular_bytes(&dir));
+                    std::fs::remove_dir_all(&dir)?;
+                }
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(reclaimed)
+    }
+}
+
+fn dir_regular_bytes(dir: &Path) -> u64 {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut total = 0u64;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_dir() {
+            total = total.saturating_add(dir_regular_bytes(&path));
+        } else if meta.file_type().is_file() {
+            total = total.saturating_add(meta.len());
+        }
+    }
+    total
 }
 
 /// The refusal every entry point gives a key that is not a SHA-256. The key names a
@@ -701,5 +809,90 @@ mod tests {
         assert!(parse_digest("deadbeef").is_none(), "too short");
         assert!(parse_digest(&"z".repeat(64)).is_none(), "not hex");
         assert!(parse_digest("").is_none());
+    }
+
+    #[test]
+    fn list_entries_sorts_by_bytes_desc_then_url_and_clear_reclaims_bytes() {
+        let home = tempfile::tempdir().unwrap();
+        let cache = FetchCache::at(home.path().join("cache"));
+        assert_eq!(cache.root(), home.path().join("cache"));
+        assert!(cache.list_entries().unwrap().is_empty());
+        assert_eq!(cache.total_bytes(), 0);
+        assert_eq!(cache.clear().unwrap(), 0);
+
+        let src_dir = tempfile::tempdir().unwrap();
+        let small_a = b"12345";
+        let small_b = b"abcde";
+        let big = vec![b'z'; 100];
+
+        let p_a = src_dir.path().join("a.bin");
+        let p_b = src_dir.path().join("b.bin");
+        let p_big = src_dir.path().join("big.bin");
+        std::fs::write(&p_a, small_a).unwrap();
+        std::fs::write(&p_b, small_b).unwrap();
+        std::fs::write(&p_big, &big).unwrap();
+
+        let mut m_b = meta("https://example.invalid/b.csv", small_b);
+        m_b.fetched_unix = Some(1_700_000_000);
+        cache.store(&m_b, &p_b).unwrap();
+
+        let m_a = meta("https://example.invalid/a.csv", small_a);
+        cache.store(&m_a, &p_a).unwrap();
+
+        let m_big = meta("https://example.invalid/big.parquet", &big);
+        cache.store(&m_big, &p_big).unwrap();
+
+        // A second URL sharing `big`'s bytes adds an entry without double-counting total_bytes.
+        let m_big_alias = meta("https://example.invalid/big-alias.parquet", &big);
+        cache.store(&m_big_alias, &p_big).unwrap();
+
+        // A dangling locator whose object was removed is ignored by list_entries.
+        let dangling = cache.root().join("urls").join("dangling.arcmeta");
+        std::fs::write(
+            &dangling,
+            format!(
+                "url: https://example.invalid/missing\nsha256: {}\n",
+                "0".repeat(64)
+            ),
+        )
+        .unwrap();
+        // A locator whose object path is a directory (not a regular file) is ignored.
+        let dir_sha = "1".repeat(64);
+        std::fs::create_dir_all(cache.root().join("objects").join(&dir_sha)).unwrap();
+        std::fs::write(
+            cache.root().join("urls").join("dir-obj.arcmeta"),
+            format!("url: https://example.invalid/dir\nsha256: {dir_sha}\n"),
+        )
+        .unwrap();
+        // A non-arcmeta file under urls/ is ignored.
+        std::fs::write(cache.root().join("urls").join("ignore.tmp"), b"x").unwrap();
+
+        let entries = cache.list_entries().unwrap();
+        assert_eq!(entries.len(), 4);
+        assert_eq!(entries[0].url, "https://example.invalid/big-alias.parquet");
+        assert_eq!(entries[0].bytes, 100);
+        assert_eq!(entries[1].url, "https://example.invalid/big.parquet");
+        assert_eq!(entries[1].bytes, 100);
+        assert_eq!(entries[2].url, "https://example.invalid/a.csv");
+        assert_eq!(entries[2].bytes, 5);
+        assert_eq!(entries[2].fetched_at, None);
+        assert_eq!(entries[3].url, "https://example.invalid/b.csv");
+        assert_eq!(entries[3].bytes, 5);
+        assert_eq!(
+            entries[3].fetched_at.as_deref(),
+            Some("2023-11-14T22:13:20Z")
+        );
+
+        // Deduplicated object bytes = 100 + 5 + 5 = 110.
+        assert_eq!(cache.total_bytes(), 110);
+
+        let reclaimed = cache.clear().unwrap();
+        assert!(
+            reclaimed >= 110,
+            "expected >= 110 reclaimed, got {reclaimed}"
+        );
+        assert!(cache.list_entries().unwrap().is_empty());
+        assert_eq!(cache.total_bytes(), 0);
+        assert!(cache.root().exists(), "clear preserves cache root dir");
     }
 }

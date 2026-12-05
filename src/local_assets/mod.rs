@@ -6,6 +6,7 @@
 
 pub(crate) mod catalogue;
 pub(crate) mod download;
+pub(crate) mod inspect;
 pub(crate) mod store;
 pub(crate) mod verify;
 
@@ -13,11 +14,19 @@ pub(crate) mod verify;
 pub(crate) use crate::manifest::PackPin;
 #[allow(unused_imports)]
 pub(crate) use catalogue::{
-    ArchiveFormat, ExpectedFile, PackCatalogue, PackDef, PackFileSpec, PackPolicy, PackRevision,
-    PackSource, compute_pack_sha256, is_valid_sha256_hex,
+    ASSETS_CATALOGUE_ENV, ArchiveFormat, ExpectedFile, PackCatalogue, PackDef, PackFileSpec,
+    PackPolicy, PackRevision, PackSource, compute_pack_sha256, is_valid_sha256_hex,
 };
 #[allow(unused_imports)]
-pub(crate) use download::{DownloadEvent, pull_pack};
+pub(crate) use download::{DownloadEvent, error_code, pull_pack};
+#[allow(unused_imports)]
+pub(crate) use inspect::{
+    CachedDatasetsSummary, ClearCategory, ClearReport, InstalledRevisionInspect,
+    OperatorPackStatus, OperatorPackSummary, PackInspectReport, PackRevisionInfo, ProtocolPinState,
+    ProtocolPinStatus, RemoveReport, RuntimeArtefactItem, RuntimeArtefactsSummary, StorageSummary,
+    VerifyReport, VerifyRevisionResult, clear_category, format_bytes, inspect_pack,
+    inspect_storage, packs_with_updates, parse_pack_spec, remove_pack, verify_packs,
+};
 #[allow(unused_imports)]
 pub(crate) use store::{
     ASSETS_DIR_ENV, AssetIndex, AssetStore, IndexedRevision, InstalledRevision, InstalledVia,

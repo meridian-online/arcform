@@ -985,7 +985,7 @@ fn stream_url_to_file(
     })
 }
 
-fn error_code(err: &Error) -> &'static str {
+pub(crate) fn error_code(err: &Error) -> &'static str {
     match err {
         Error::LocalAssetInsufficientSpace { .. } => "insufficient_disk_space",
         Error::LocalAssetDigestMismatch { .. } => "sha256_mismatch",
@@ -993,6 +993,9 @@ fn error_code(err: &Error) -> &'static str {
         Error::LocalAssetDownload { .. } => "download_failed",
         Error::LocalAssetCorrupt { .. } => "pack_corrupt",
         Error::LocalAssetInvalidId { .. } => "invalid_pack_id",
+        Error::LocalAssetUnknownPack { .. } => "unknown_pack",
+        Error::LocalAssetUnknownRevision { .. } => "unknown_revision",
+        Error::LocalAssetNotInstalled { .. } => "not_installed",
         _ => "store_error",
     }
 }

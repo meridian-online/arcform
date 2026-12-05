@@ -126,6 +126,11 @@ pub(crate) fn mark(db_path: &Path, dir: &Path) -> Result<()> {
 }
 
 /// `$ARCFORM_DB_DIR` when set and non-empty, else `~/.arcform/db`.
+pub(crate) fn root_from_env() -> Result<PathBuf> {
+    resolve_root(std::env::var_os(DB_DIR_ENV), dirs::home_dir())
+}
+
+/// `$ARCFORM_DB_DIR` when set and non-empty, else `~/.arcform/db`.
 fn resolve_root(env: Option<std::ffi::OsString>, home: Option<PathBuf>) -> Result<PathBuf> {
     if let Some(dir) = env
         && !dir.is_empty()
@@ -134,6 +139,67 @@ fn resolve_root(env: Option<std::ffi::OsString>, home: Option<PathBuf>) -> Resul
     }
     home.map(|home| home.join(".arcform").join("db"))
         .ok_or(Error::DbRootMissing)
+}
+
+/// Total regular-file bytes inside the working-database directory `root`.
+/// Returns `0` when `root` does not exist or cannot be read. Symlinks are not followed.
+pub(crate) fn dir_bytes(root: &Path) -> u64 {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return 0;
+    };
+    let mut total = 0u64;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_dir() {
+            total = total.saturating_add(dir_bytes(&path));
+        } else if meta.file_type().is_file() {
+            total = total.saturating_add(meta.len());
+        }
+    }
+    total
+}
+
+/// Remove every working database entry inside `root`, leaving `root` itself intact.
+/// Protocols recreate their working database on the next run. Returns the regular-file
+/// bytes reclaimed.
+pub(crate) fn clear(root: &Path) -> Result<u64> {
+    let read_dir = match std::fs::read_dir(root) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(source) => {
+            return Err(Error::DbFolderWrite {
+                path: root.to_path_buf(),
+                source,
+            });
+        }
+    };
+
+    let mut reclaimed = 0u64;
+    for entry in read_dir {
+        let entry = entry.map_err(|source| Error::DbFolderWrite {
+            path: root.to_path_buf(),
+            source,
+        })?;
+        let path = entry.path();
+        let meta = std::fs::symlink_metadata(&path).map_err(|source| Error::DbFolderWrite {
+            path: path.clone(),
+            source,
+        })?;
+        if meta.file_type().is_dir() {
+            reclaimed = reclaimed.saturating_add(dir_bytes(&path));
+            std::fs::remove_dir_all(&path)
+                .map_err(|source| Error::DbFolderWrite { path, source })?;
+        } else {
+            if meta.file_type().is_file() {
+                reclaimed = reclaimed.saturating_add(meta.len());
+            }
+            std::fs::remove_file(&path).map_err(|source| Error::DbFolderWrite { path, source })?;
+        }
+    }
+    Ok(reclaimed)
 }
 
 #[cfg(test)]
@@ -305,5 +371,32 @@ mod tests {
         std::fs::write(&marker, "something else\n").unwrap();
         mark(&db, Path::new("/work/p")).unwrap();
         assert_eq!(std::fs::read_to_string(&marker).unwrap(), "/work/p\n");
+    }
+
+    #[test]
+    fn dir_bytes_and_clear_measure_and_reclaim_working_databases() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("does-not-exist");
+        assert_eq!(dir_bytes(&missing), 0);
+        assert_eq!(clear(&missing).unwrap(), 0);
+
+        let root = dir.path().join("db");
+        let proto_a = root.join("aaaa1111bbbb2222");
+        let proto_b = root.join("cccc3333dddd4444");
+        std::fs::create_dir_all(&proto_a).unwrap();
+        std::fs::create_dir_all(&proto_b).unwrap();
+        std::fs::write(proto_a.join("a.duckdb"), vec![1u8; 400]).unwrap();
+        std::fs::write(proto_a.join("protocol-path"), b"/work/a\n").unwrap();
+        std::fs::write(proto_b.join("b.duckdb"), vec![2u8; 250]).unwrap();
+        std::fs::write(root.join("stray.tmp"), vec![3u8; 10]).unwrap();
+
+        let expected = 400 + b"/work/a\n".len() as u64 + 250 + 10;
+        assert_eq!(dir_bytes(&root), expected);
+
+        let reclaimed = clear(&root).unwrap();
+        assert_eq!(reclaimed, expected);
+        assert_eq!(dir_bytes(&root), 0);
+        assert!(root.exists(), "clear preserves the db root directory");
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
     }
 }
