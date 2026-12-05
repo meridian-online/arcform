@@ -32,6 +32,23 @@ fn write_codes_parquet(path: &Path) {
     .unwrap();
 }
 
+/// Whether DuckDB's local extension cache holds the community `finetype` extension,
+/// so tests that unset `FINETYPE_DUCKDB_EXT` can run offline without needing network.
+fn community_finetype_cached_or_skip() -> bool {
+    if let Ok(conn) = duckdb::Connection::open_in_memory()
+        && conn.execute_batch("LOAD finetype;").is_ok()
+    {
+        return true;
+    }
+    assert!(
+        std::env::var_os("ARCFORM_REQUIRE_FINETYPE_EXT").is_none(),
+        "ARCFORM_REQUIRE_FINETYPE_EXT is set, so this run promised the community finetype \
+         extension in DuckDB's local cache, but `LOAD finetype` failed"
+    );
+    eprintln!("skipping community finetype_validate test: finetype is not in DuckDB's cache");
+    false
+}
+
 /// Locate a built `finetype.duckdb_extension` file on this machine for tests that need
 /// to copy a real extension binary into a Protocol folder, or return `None` to skip
 /// when offline without one (unless `ARCFORM_REQUIRE_FINETYPE_EXT` promised it).
@@ -69,7 +86,7 @@ fn local_finetype_ext_or_skip() -> Option<PathBuf> {
 /// `FINETYPE_DUCKDB_EXT` is unset: clean data passes, drifted data fails closed.
 #[test]
 fn finetype_validate_runs_with_env_var_unset() {
-    if local_finetype_ext_or_skip().is_none() {
+    if !community_finetype_cached_or_skip() {
         return;
     }
     let root = tempfile::tempdir().unwrap();

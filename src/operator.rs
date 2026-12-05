@@ -6421,41 +6421,41 @@ fn resolve_finetype_ext_from(
 ///
 /// For an explicit file path, unsigned extensions are allowed at open time (a runtime
 /// `SET allow_unsigned_extensions` is rejected) so locally built extensions load. For
-/// the community extension, DuckDB first tries `LOAD finetype` from its local extension
-/// cache (no network required when already installed) and falls back to
-/// `INSTALL finetype FROM community; LOAD finetype;` on first use.
+/// the community extension, DuckDB runs `INSTALL finetype FROM community; LOAD finetype;`
+/// (using its local extension cache when already installed, or fetching on first use).
 pub(crate) fn open_finetype_connection(
     ext: &FinetypeExtension,
 ) -> std::result::Result<duckdb::Connection, String> {
-    match ext {
-        FinetypeExtension::File(path) => {
-            let config = duckdb::Config::default()
-                .allow_unsigned_extensions()
-                .map_err(|e| format!("configure duckdb: {e}"))?;
-            let conn = duckdb::Connection::open_in_memory_with_flags(config)
-                .map_err(|e| format!("open in-memory duckdb: {e}"))?;
-            conn.execute_batch(&format!("LOAD '{}';", sql_lit(&path.display().to_string())))
-                .map_err(|e| format!("LOAD finetype extension {}: {e}", path.display()))?;
-            Ok(conn)
-        }
-        FinetypeExtension::Community => {
-            let conn = duckdb::Connection::open_in_memory()
-                .map_err(|e| format!("open in-memory duckdb: {e}"))?;
-            if conn.execute_batch("LOAD finetype;").is_err() {
-                conn.execute_batch("INSTALL finetype FROM community; LOAD finetype;")
-                    .map_err(|e| {
-                        format!(
-                            "could not install or load the finetype DuckDB extension from the \
-                             community repository: {e}. Check your network connection, run \
-                             `duckdb -c \"INSTALL finetype FROM community\"`, or set \
-                             FINETYPE_DUCKDB_EXT (or `extension:` in a finetype_validate step) \
-                             to a local finetype.duckdb_extension file"
-                        )
-                    })?;
-            }
-            Ok(conn)
-        }
-    }
+    let FinetypeExtension::File(ext) = ext else {
+        return open_finetype_community();
+    };
+    let config = duckdb::Config::default()
+        .allow_unsigned_extensions()
+        .map_err(|e| format!("configure duckdb: {e}"))?;
+    let conn = duckdb::Connection::open_in_memory_with_flags(config)
+        .map_err(|e| format!("open in-memory duckdb: {e}"))?;
+    conn.execute_batch(&format!("LOAD '{}';", sql_lit(&ext.display().to_string())))
+        .map_err(|e| format!("LOAD finetype extension {}: {e}", ext.display()))?;
+    Ok(conn)
+}
+
+fn open_finetype_community() -> std::result::Result<duckdb::Connection, String> {
+    let conn =
+        duckdb::Connection::open_in_memory().map_err(|e| format!("open in-memory duckdb: {e}"))?;
+    load_finetype_community(&conn).map(|()| conn)
+}
+
+fn load_finetype_community(conn: &duckdb::Connection) -> std::result::Result<(), String> {
+    conn.execute_batch("INSTALL finetype FROM community; LOAD finetype;")
+        .map_err(|e| {
+            format!(
+                "could not install or load the finetype DuckDB extension from the \
+                 community repository: {e}. Check your network connection, run \
+                 `duckdb -c \"INSTALL finetype FROM community\"`, or set \
+                 FINETYPE_DUCKDB_EXT (or `extension:` in a finetype_validate step) \
+                 to a local finetype.duckdb_extension file"
+            )
+        })
 }
 
 /// One column of `ft_validate`'s report.
@@ -12588,6 +12588,38 @@ out: build/records.jsonl
         assert!(
             msg.contains("FINETYPE_DUCKDB_EXT") && msg.contains("community"),
             "{msg}"
+        );
+
+        // Process env var wiring: when FINETYPE_DUCKDB_EXT is set in this process,
+        // `resolve_finetype_ext(None, None)` reads it rather than dropping it.
+        if let Ok(env_val) = std::env::var("FINETYPE_DUCKDB_EXT")
+            && !env_val.trim().is_empty()
+            && Path::new(&env_val).exists()
+        {
+            assert_eq!(
+                resolve_finetype_ext(None, None).unwrap(),
+                FinetypeExtension::File(PathBuf::from(env_val))
+            );
+        }
+    }
+
+    #[test]
+    fn load_finetype_community_failure_says_what_to_do() {
+        let bad = tempfile::NamedTempFile::new().unwrap();
+        let conn = duckdb::Connection::open_in_memory().unwrap();
+        conn.execute_batch(&format!(
+            "SET extension_directory = '{}';",
+            sql_lit(&bad.path().display().to_string())
+        ))
+        .unwrap();
+        let err = load_finetype_community(&conn).unwrap_err();
+        assert!(
+            err.contains("INSTALL finetype FROM community"),
+            "error must name the install command; got:\n{err}"
+        );
+        assert!(
+            err.contains("FINETYPE_DUCKDB_EXT"),
+            "error must name FINETYPE_DUCKDB_EXT; got:\n{err}"
         );
     }
 

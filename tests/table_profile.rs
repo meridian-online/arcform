@@ -402,9 +402,26 @@ fn validate_refuses_schema_outside_protocol() {
     assert_eq!(protocol.tree(), before);
 }
 
+/// Whether DuckDB's local extension cache holds `finetype`, for tests that unset
+/// `FINETYPE_DUCKDB_EXT` and rely on the community fallback without requiring network.
+fn community_extension_cached() -> bool {
+    if let Ok(conn) = duckdb::Connection::open_in_memory()
+        && conn.execute_batch("LOAD finetype;").is_ok()
+    {
+        return true;
+    }
+    assert!(
+        std::env::var_os("ARCFORM_REQUIRE_FINETYPE_EXT").is_none(),
+        "ARCFORM_REQUIRE_FINETYPE_EXT is set, so this run promised the community finetype \
+         extension in DuckDB's local cache, but `LOAD finetype` failed"
+    );
+    eprintln!("skipping: finetype is not in DuckDB's local extension cache");
+    false
+}
+
 #[test]
 fn validate_table_works_without_env_var() {
-    if !extension_present() {
+    if !community_extension_cached() {
         return;
     }
     let protocol = Protocol::new(CONTACTS);
