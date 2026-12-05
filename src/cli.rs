@@ -1316,8 +1316,9 @@ pub fn history_show(
 
 /// Execute `arc history restore`: roll the spec, or given `file` that one
 /// file, back to a recorded state. The library checkpoints the state being
-/// replaced first — a restore is a machine write like any other — and
-/// recovery is byte-faithful rather than gated, so the one thing left to
+/// replaced first — a restore is a machine write like any other — and the
+/// command says so only when there was a file to replace; restoring onto a
+/// missing file says the file was created instead. Recovery is byte-faithful rather than gated, so the one thing left to
 /// check is whether a restored spec still loads; when it does not, that is
 /// said out loud instead of silently handing back a spec `arc run` will
 /// refuse. A file that is not the spec is not a spec, and is not asked to
@@ -1330,9 +1331,14 @@ pub fn history_restore(
     out: &mut impl Write,
 ) -> Result<()> {
     let restored = history_restore_files(dir, file, id, history)?;
+    let what_happened = if restored.replaced {
+        "the replaced state was checkpointed first"
+    } else {
+        "the file did not exist, so it was created and nothing was checkpointed"
+    };
     writeln!(
         out,
-        "restored {} to {id} — the replaced state was checkpointed first",
+        "restored {} to {id} — {what_happened}",
         restored.target.display()
     )?;
     if let Some(e) = restored.load_fault {
@@ -1341,10 +1347,12 @@ pub fn history_restore(
     Ok(())
 }
 
-/// What [`history_restore_files`] wrote: the file, and for a spec that no
-/// longer loads, why.
+/// What [`history_restore_files`] wrote: the file, whether it replaced a file
+/// already there (whose text the library checkpointed first), and for a spec
+/// that no longer loads, why.
 pub(crate) struct Restored {
     pub target: PathBuf,
+    pub replaced: bool,
     pub load_fault: Option<Error>,
 }
 
@@ -1356,15 +1364,19 @@ pub(crate) fn history_restore_files(
     id: &str,
     history: &LocalHistory,
 ) -> Result<Restored> {
-    let (target, text) = match file {
-        None => (
-            dir.join(crate::spec::MANIFEST_FILENAME),
-            history.restore(dir, id)?,
-        ),
+    // The library checkpoints the target only when it exists: a restore onto
+    // a missing file (an unsaved entry makes that ordinary) replaces nothing.
+    let (target, replaced, text) = match file {
+        None => {
+            let path = dir.join(crate::spec::MANIFEST_FILENAME);
+            let replaced = path.exists();
+            (path, replaced, history.restore(dir, id)?)
+        }
         Some(file) => {
             let path = history_file(dir, file)?;
+            let replaced = path.exists();
             let text = history.restore_for_file(&path, id)?;
-            (path, text)
+            (path, replaced, text)
         }
     };
     let is_spec = target.file_name() == Some(crate::spec::MANIFEST_FILENAME.as_ref());
@@ -1373,7 +1385,11 @@ pub(crate) fn history_restore_files(
     } else {
         None
     };
-    Ok(Restored { target, load_fault })
+    Ok(Restored {
+        target,
+        replaced,
+        load_fault,
+    })
 }
 
 fn kind_word(kind: HistoryKind) -> &'static str {

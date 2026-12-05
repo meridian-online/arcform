@@ -349,6 +349,38 @@ fn restore_given_a_file_writes_that_file_and_leaves_the_spec_alone() {
     assert_eq!(fx.history.entries(&fx.dir).unwrap().len(), 2);
 }
 
+// Restore onto a file that does not exist: an unsaved entry makes this
+// ordinary. The file is created with the entry's text, nothing is
+// checkpointed because nothing was replaced, and the command says the file
+// was created rather than that a replaced state was checkpointed.
+#[test]
+fn restore_onto_a_missing_file_says_it_created_the_file() {
+    let fx = setup();
+    let c = fx.dir.join("charts").join("c.yaml");
+    let unsaved = fx
+        .history
+        .record_unsaved_for_file(&c, A_UNSAVED)
+        .unwrap()
+        .expect("recorded");
+    assert!(!c.exists(), "recording an unsaved entry wrote the file");
+
+    let stdout = fx.arc_ok(&["history", "restore", &unsaved.id, "--file", "charts/c.yaml"]);
+
+    assert_eq!(fs::read_to_string(&c).unwrap(), A_UNSAVED);
+    assert_eq!(
+        stdout,
+        format!(
+            "restored ./charts/c.yaml to {} — the file did not exist, so it was created and nothing was checkpointed\n",
+            unsaved.id
+        )
+    );
+    assert_eq!(
+        fx.history.entries_for_file(&c).unwrap().len(),
+        1,
+        "nothing was replaced, so nothing is checkpointed"
+    );
+}
+
 // No file: the listing is the spec's entries in the format the
 // command has always printed, show prints the spec's text, and restore writes
 // the spec, leaves the chart files byte-identical and reports as before.
