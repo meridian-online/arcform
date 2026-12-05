@@ -344,7 +344,7 @@ impl FetchCache {
 
     /// Total deduplicated bytes held under `<root>/objects`.
     pub fn total_bytes(&self) -> u64 {
-        dir_regular_bytes(&self.root.join("objects"))
+        crate::local_assets::store::dir_size_bytes(&self.root.join("objects"))
     }
 
     /// Remove all cached objects and URL locators under `<root>`, leaving the cache root
@@ -355,7 +355,8 @@ impl FetchCache {
             let dir = self.root.join(sub);
             match std::fs::symlink_metadata(&dir) {
                 Ok(meta) if meta.file_type().is_dir() => {
-                    reclaimed = reclaimed.saturating_add(dir_regular_bytes(&dir));
+                    reclaimed =
+                        reclaimed.saturating_add(crate::local_assets::store::dir_size_bytes(&dir));
                     std::fs::remove_dir_all(&dir)?;
                 }
                 Ok(_) => {}
@@ -365,25 +366,6 @@ impl FetchCache {
         }
         Ok(reclaimed)
     }
-}
-
-fn dir_regular_bytes(dir: &Path) -> u64 {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return 0;
-    };
-    let mut total = 0u64;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let Ok(meta) = std::fs::symlink_metadata(&path) else {
-            continue;
-        };
-        if meta.file_type().is_dir() {
-            total = total.saturating_add(dir_regular_bytes(&path));
-        } else if meta.file_type().is_file() {
-            total = total.saturating_add(meta.len());
-        }
-    }
-    total
 }
 
 /// The refusal every entry point gives a key that is not a SHA-256. The key names a

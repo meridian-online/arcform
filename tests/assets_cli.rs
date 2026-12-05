@@ -912,3 +912,56 @@ fn assets_human_output_renders_all_subcommands_cleanly() {
     // Verify helper Path is used cleanly without warnings.
     assert!(Path::new(&env.assets_dir).exists());
 }
+
+#[test]
+fn assets_update_all_continues_after_one_pack_fails() {
+    // Serve v1 of both packs and v2 ONLY for fixture-addresses (v2 of fixture-embed returns 404).
+    let server = LocalHttpServer::start(vec![
+        (
+            "/embed-v1.onnx".to_string(),
+            b"model-weights-v1-payload-bytes".to_vec(),
+        ),
+        ("/addr-v1.bin".to_string(), b"address-table-v1".to_vec()),
+        (
+            "/addr-v2.bin".to_string(),
+            b"address-table-v2-updated".to_vec(),
+        ),
+    ]);
+    let (catalogue, _, _, _, _) = fixture_catalogue(&server);
+    let env = TestEnv::new(&catalogue);
+
+    env.run_ok(&["assets", "pull", "fixture-embed@2026-01", "--json"]);
+    env.run_ok(&["assets", "pull", "fixture-addresses@2026-01", "--json"]);
+
+    let out = env.cmd(&["assets", "update", "--all", "--json"]);
+    assert!(
+        !out.status.success(),
+        "update --all must exit non-zero when a pack fails"
+    );
+    let events: Vec<Value> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("valid NDJSON event"))
+        .collect();
+    assert!(
+        events
+            .iter()
+            .any(|e| e["event"] == "pack_error" && e["pack_id"] == "fixture-embed"),
+        "expected pack_error for fixture-embed in {events:?}"
+    );
+    assert!(
+        events.iter().any(|e| e["event"] == "pack_complete"
+            && e["pack_id"] == "fixture-addresses"
+            && e["rev"] == "2026-02"),
+        "expected fixture-addresses to still complete update in {events:?}"
+    );
+
+    let listed: Value = serde_json::from_str(&env.run_ok(&["assets", "list", "--json"])).unwrap();
+    let addr = listed["operator_packs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == "fixture-addresses")
+        .unwrap();
+    assert_eq!(addr["status"], "installed_current");
+    assert_eq!(addr["active_rev"], "2026-02");
+}

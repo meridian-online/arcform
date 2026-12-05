@@ -2109,12 +2109,20 @@ fn dispatch_assets(cmd: AssetsCmd, out: &mut impl Write) -> Result<()> {
                     emit_human_event(out, &ev);
                 }
             };
+            let mut first_err: Option<Error> = None;
             for (def, latest) in targets {
                 let via = match def.policy {
                     PackPolicy::Rolling => InstalledVia::Rolling,
                     PackPolicy::Pinned => InstalledVia::Pinned,
                 };
-                pull_pack(&store, def, latest, via, false, &mut on_event)?;
+                if let Err(err) = pull_pack(&store, def, latest, via, false, &mut on_event)
+                    && first_err.is_none()
+                {
+                    first_err = Some(err);
+                }
+            }
+            if let Some(err) = first_err {
+                return Err(err);
             }
             Ok(())
         }

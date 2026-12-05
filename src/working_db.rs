@@ -141,8 +141,9 @@ fn resolve_root(env: Option<std::ffi::OsString>, home: Option<PathBuf>) -> Resul
         .ok_or(Error::DbRootMissing)
 }
 
-/// Total regular-file bytes inside the working-database directory `root`.
-/// Returns `0` when `root` does not exist or cannot be read. Symlinks are not followed.
+/// Total regular-file bytes inside arc-managed Protocol database directories under `root`.
+/// Only counts `<16-hex-key>/` directories carrying a `protocol-path` marker file, matching
+/// [`clear`]. Returns `0` when `root` does not exist or cannot be read.
 pub(crate) fn dir_bytes(root: &Path) -> u64 {
     let Ok(entries) = std::fs::read_dir(root) else {
         return 0;
@@ -150,21 +151,16 @@ pub(crate) fn dir_bytes(root: &Path) -> u64 {
     let mut total = 0u64;
     for entry in entries.flatten() {
         let path = entry.path();
-        let Ok(meta) = std::fs::symlink_metadata(&path) else {
-            continue;
-        };
-        if meta.file_type().is_dir() {
-            total = total.saturating_add(dir_bytes(&path));
-        } else if meta.file_type().is_file() {
-            total = total.saturating_add(meta.len());
+        if is_managed_db_dir(&path) {
+            total = total.saturating_add(crate::local_assets::store::dir_size_bytes(&path));
         }
     }
     total
 }
 
-/// Remove every working database entry inside `root`, leaving `root` itself intact.
-/// Protocols recreate their working database on the next run. Returns the regular-file
-/// bytes reclaimed.
+/// Remove every arc-managed Protocol database directory inside `root`, leaving `root`
+/// itself and any unrelated files or folders untouched. Protocols recreate their working
+/// database on the next run. Returns the regular-file bytes reclaimed.
 pub(crate) fn clear(root: &Path) -> Result<u64> {
     let read_dir = match std::fs::read_dir(root) {
         Ok(rd) => rd,
@@ -184,22 +180,31 @@ pub(crate) fn clear(root: &Path) -> Result<u64> {
             source,
         })?;
         let path = entry.path();
-        let meta = std::fs::symlink_metadata(&path).map_err(|source| Error::DbFolderWrite {
-            path: path.clone(),
-            source,
-        })?;
-        if meta.file_type().is_dir() {
-            reclaimed = reclaimed.saturating_add(dir_bytes(&path));
-            std::fs::remove_dir_all(&path)
-                .map_err(|source| Error::DbFolderWrite { path, source })?;
-        } else {
-            if meta.file_type().is_file() {
-                reclaimed = reclaimed.saturating_add(meta.len());
-            }
-            std::fs::remove_file(&path).map_err(|source| Error::DbFolderWrite { path, source })?;
+        if !is_managed_db_dir(&path) {
+            continue;
         }
+        reclaimed = reclaimed.saturating_add(crate::local_assets::store::dir_size_bytes(&path));
+        std::fs::remove_dir_all(&path).map_err(|source| Error::DbFolderWrite { path, source })?;
     }
     Ok(reclaimed)
+}
+
+/// True when `path` is a real (non-symlink) directory whose name is a 16-hex-digit
+/// [`path_key`] and which holds a regular `protocol-path` marker file written by [`mark`].
+fn is_managed_db_dir(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    if name.len() != 16 || !name.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return false;
+    }
+    let Ok(dir_meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !dir_meta.file_type().is_dir() {
+        return false;
+    }
+    std::fs::symlink_metadata(path.join(PROTOCOL_PATH_FILE)).is_ok_and(|m| m.file_type().is_file())
 }
 
 #[cfg(test)]
@@ -374,7 +379,7 @@ mod tests {
     }
 
     #[test]
-    fn dir_bytes_and_clear_measure_and_reclaim_working_databases() {
+    fn dir_bytes_and_clear_measure_and_reclaim_only_managed_working_databases() {
         let dir = tempfile::tempdir().unwrap();
         let missing = dir.path().join("does-not-exist");
         assert_eq!(dir_bytes(&missing), 0);
@@ -386,17 +391,38 @@ mod tests {
         std::fs::create_dir_all(&proto_a).unwrap();
         std::fs::create_dir_all(&proto_b).unwrap();
         std::fs::write(proto_a.join("a.duckdb"), vec![1u8; 400]).unwrap();
-        std::fs::write(proto_a.join("protocol-path"), b"/work/a\n").unwrap();
+        std::fs::write(proto_a.join(PROTOCOL_PATH_FILE), b"/work/a\n").unwrap();
         std::fs::write(proto_b.join("b.duckdb"), vec![2u8; 250]).unwrap();
-        std::fs::write(root.join("stray.tmp"), vec![3u8; 10]).unwrap();
+        std::fs::write(proto_b.join(PROTOCOL_PATH_FILE), b"/work/b\n").unwrap();
 
-        let expected = 400 + b"/work/a\n".len() as u64 + 250 + 10;
+        // Unrelated entries inside `$ARCFORM_DB_DIR` must neither be counted nor deleted.
+        let stray = root.join("stray.tmp");
+        std::fs::write(&stray, vec![3u8; 10]).unwrap();
+        let unrelated_dir = root.join("shared-notes");
+        std::fs::create_dir_all(&unrelated_dir).unwrap();
+        let unrelated_file = unrelated_dir.join("keep.txt");
+        std::fs::write(&unrelated_file, b"keep me").unwrap();
+        let unmarked_hex = root.join("eeee5555ffff6666");
+        std::fs::create_dir_all(&unmarked_hex).unwrap();
+        let unmarked_file = unmarked_hex.join("other.duckdb");
+        std::fs::write(&unmarked_file, b"unmarked").unwrap();
+
+        let expected = 400 + b"/work/a\n".len() as u64 + 250 + b"/work/b\n".len() as u64;
         assert_eq!(dir_bytes(&root), expected);
 
         let reclaimed = clear(&root).unwrap();
         assert_eq!(reclaimed, expected);
         assert_eq!(dir_bytes(&root), 0);
         assert!(root.exists(), "clear preserves the db root directory");
-        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
+        assert!(!proto_a.exists() && !proto_b.exists());
+        assert!(stray.exists(), "stray top-level file must survive clear");
+        assert!(
+            unrelated_file.exists(),
+            "unrelated folder must survive clear"
+        );
+        assert!(
+            unmarked_file.exists(),
+            "16-hex directory without protocol-path marker must survive clear"
+        );
     }
 }
