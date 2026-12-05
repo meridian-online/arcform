@@ -78,6 +78,26 @@ impl OpAssets {
     }
 }
 
+/// A local asset pack required by an operator step at run time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PackRequirement {
+    /// Stable pack slug matching an entry in [`crate::local_assets::PackCatalogue`].
+    pub pack_id: String,
+    /// Short plain-language explanation of why the step needs this pack.
+    pub reason: String,
+}
+
+/// A verified local asset pack resolved into [`OpContext`] before an operator runs.
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ResolvedPack {
+    pub pack_id: String,
+    pub revision: String,
+    pub pack_sha256: String,
+    pub policy: crate::local_assets::PackPolicy,
+    pub data_dir: PathBuf,
+}
+
 /// Execution context handed to an operator's [`Operator::run`].
 pub struct OpContext<'a> {
     /// Manifest directory — resolve relative paths (`dest`, `out`) against this.
@@ -98,6 +118,22 @@ pub struct OpContext<'a> {
     /// Protocols want it; `None` is a run with no cache, which every other operator
     /// is anyway.
     pub cache: Option<&'a crate::fetch_cache::FetchCache>,
+    /// Resolved local asset packs available to this step, keyed by pack id.
+    #[allow(dead_code)]
+    pub packs: HashMap<String, ResolvedPack>,
+}
+
+impl<'a> OpContext<'a> {
+    /// Look up a resolved local asset pack by id. Fails cleanly if the pack was not
+    /// resolved into the step's execution context.
+    #[allow(dead_code)]
+    pub fn pack(&self, pack_id: &str) -> Result<&ResolvedPack> {
+        self.packs
+            .get(pack_id)
+            .ok_or_else(|| Error::LocalAssetNotResolved {
+                pack_id: pack_id.to_string(),
+            })
+    }
 }
 
 /// An empty `dotenv:` map, for a context built outside a run.
@@ -142,6 +178,12 @@ pub trait Operator: Sync {
     /// fixture in its place. See `protocol_test::plan_test`.
     fn ingress(&self) -> bool {
         false
+    }
+
+    /// Local asset packs this step requires at run time. Returns an empty list for
+    /// operators that need no downloaded pack; revision pins come from top-level `packs:`.
+    fn required_packs(&self, _with: &Value) -> Result<Vec<PackRequirement>> {
+        Ok(Vec::new())
     }
 }
 
@@ -240,6 +282,14 @@ pub fn resolve(op_ref: &str) -> Result<&'static dyn Operator> {
 /// validation and the asset-graph builder (which have no [`OpContext`]).
 pub fn assets_for(op_ref: &str, with: Option<&Value>) -> Result<OpAssets> {
     resolve(op_ref)?.assets(with.unwrap_or(&Value::Null))
+}
+
+/// Resolve an operator step and return the local asset packs it requires.
+pub(crate) fn required_packs_for(
+    op_ref: &str,
+    with: Option<&Value>,
+) -> Result<Vec<PackRequirement>> {
+    resolve(op_ref)?.required_packs(with.unwrap_or(&Value::Null))
 }
 
 /// Every operator in the built-in [`catalog`], by name, in catalog order.
@@ -8802,7 +8852,38 @@ mod tests {
             dotenv: no_dotenv(),
             timeout: None,
             cache: None,
+            packs: HashMap::new(),
         }
+    }
+
+    #[test]
+    fn default_operator_requires_no_packs_and_op_context_resolves_packs() {
+        let reqs = required_packs_for("parquet_export@1", None).unwrap();
+        assert!(reqs.is_empty());
+
+        let dir = Path::new(".");
+        let env = HashMap::new();
+        let mut ctx = test_ctx(dir, &env);
+        let missing = ctx
+            .pack("clip-vit-b32")
+            .expect_err("absent pack must fail")
+            .to_string();
+        assert!(missing.contains("clip-vit-b32"), "{missing}");
+        assert!(
+            missing.contains("arc assets pull clip-vit-b32"),
+            "{missing}"
+        );
+
+        let resolved = ResolvedPack {
+            pack_id: "clip-vit-b32".to_string(),
+            revision: "2026-01".to_string(),
+            pack_sha256: "a".repeat(64),
+            policy: crate::local_assets::PackPolicy::Pinned,
+            data_dir: PathBuf::from("/tmp/packs/clip-vit-b32/data"),
+        };
+        ctx.packs
+            .insert("clip-vit-b32".to_string(), resolved.clone());
+        assert_eq!(ctx.pack("clip-vit-b32").unwrap(), &resolved);
     }
 
     #[test]
@@ -9377,6 +9458,7 @@ mod tests {
             dotenv: no_dotenv(),
             timeout: None,
             cache: None,
+            packs: HashMap::new(),
         };
         ParquetExport.run(&with, &ctx).unwrap();
         let dest: String = serde_yaml::from_value::<ParquetExportConfig>(with)
@@ -9586,6 +9668,7 @@ mod tests {
             dotenv: no_dotenv(),
             timeout: None,
             cache: None,
+            packs: HashMap::new(),
         };
         ParquetExport.run(&with, &ctx)
     }
@@ -10065,6 +10148,7 @@ out: build/records.jsonl
             dotenv: no_dotenv(),
             timeout: None,
             cache: None,
+            packs: HashMap::new(),
         };
         match Dlt.run(&with, &ctx) {
             Err(Error::ManifestValidation(m)) => assert_eq!(m, at_load),
@@ -13510,6 +13594,7 @@ out: build/records.jsonl
                 dotenv: no_dotenv(),
                 timeout: None,
                 cache,
+                packs: HashMap::new(),
             },
         )
     }

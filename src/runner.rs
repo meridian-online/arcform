@@ -1056,6 +1056,7 @@ pub fn run_with_options(
                                 dotenv: &dotenv_vars,
                                 timeout: step_timeout,
                                 cache: fetch_cache.as_ref(),
+                                packs: HashMap::new(),
                             };
                             let with = step.with.clone().unwrap_or(serde_yaml::Value::Null);
                             op.run(&with, &ctx)

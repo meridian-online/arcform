@@ -49,7 +49,7 @@ use std::path::{Path, PathBuf};
 
 /// Every type, constant and function `arcform::spec` re-exports, and the module that
 /// owns it. An `impl` on any of these names may only appear in its owning file.
-const EXPORTED: [(&str, &str); 62] = [
+const EXPORTED: [(&str, &str); 63] = [
     ("Manifest", "manifest.rs"),
     ("Step", "manifest.rs"),
     ("Severity", "manifest.rs"),
@@ -61,6 +61,7 @@ const EXPORTED: [(&str, &str); 62] = [
     ("Notify", "manifest.rs"),
     ("NotifyOn", "manifest.rs"),
     ("AssetOverride", "manifest.rs"),
+    ("PackPin", "manifest.rs"),
     ("MANIFEST_FILENAME", "manifest.rs"),
     ("Precondition", "precondition.rs"),
     ("ModifiedAfterConfig", "precondition.rs"),
@@ -145,7 +146,7 @@ const WORDS_EXPORTED: [(&str, &str); 7] = [
 
 /// Every module file in the crate. Frozen so a new one cannot be added without
 /// passing under the checks below.
-const MODULE_FILES: [&str; 68] = [
+const MODULE_FILES: [&str; 70] = [
     "asset.rs",
     "asset_kind.rs",
     "bridge.rs",
@@ -182,6 +183,10 @@ const MODULE_FILES: [&str; 68] = [
     "lake/store.rs",
     "lake/test_server.rs",
     "lib.rs",
+    // Machine-level local downloaded assets: compiled-in pack catalogue and shared types.
+    // Private to the crate and kept free of `clap`.
+    "local_assets/catalogue.rs",
+    "local_assets/mod.rs",
     "main.rs",
     "manifest.rs",
     // The `arc mcp` server (behind the `mcp` feature): a stdio JSON-RPC MCP
@@ -272,7 +277,7 @@ const MODULE_FILES: [&str; 68] = [
 /// `src/spec.rs`: editing an existing spec goes through the write path, which splices
 /// original bytes and never re-serialises. This freeze keeps any change to that
 /// arrangement a deliberate, version-visible act instead of a silent drift.
-const FROZEN_DERIVES: [(&str, &str, &[&str]); 44] = [
+const FROZEN_DERIVES: [(&str, &str, &[&str]); 45] = [
     (
         "words.rs",
         "Alias",
@@ -373,6 +378,18 @@ const FROZEN_DERIVES: [(&str, &str, &[&str]); 44] = [
         "manifest.rs",
         "AssetOverride",
         &["Debug", "Clone", "Serialize", "Deserialize"],
+    ),
+    (
+        "manifest.rs",
+        "PackPin",
+        &[
+            "Debug",
+            "Clone",
+            "PartialEq",
+            "Eq",
+            "Serialize",
+            "Deserialize",
+        ],
     ),
     (
         "precondition.rs",
@@ -1262,6 +1279,7 @@ fn exported_modules_declare_only_contracted_items() {
             "RetryPolicy",
             "Hooks",
             "AssetOverride",
+            "PackPin",
             "Notify",
             "NotifyOn",
             "MANIFEST_FILENAME",

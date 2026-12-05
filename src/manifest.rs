@@ -69,6 +69,13 @@ pub struct Manifest {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub extensions: BTreeMap<String, BTreeMap<String, BTreeMap<String, String>>>,
 
+    /// Pinned local asset pack revisions required by operator steps: pack ID to
+    /// revision identifier and canonical `pack_sha256` (64 lower-case hex digits).
+    /// Required for `pinned`-policy packs; optional for `rolling`-policy packs. Left
+    /// out of a manifest serialised from this struct when empty.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub packs: BTreeMap<String, PackPin>,
+
     /// Path to the database file, relative to the manifest directory. When unset the
     /// database is `<name>.duckdb` in arc's data folder, `$ARCFORM_DB_DIR` or
     /// `~/.arcform/db`, under a key made from the Protocol directory's canonical path,
@@ -444,6 +451,17 @@ pub struct AssetOverride {
     pub depends_on: Vec<String>,
 }
 
+/// A pinned local asset pack revision in the top-level `packs:` map.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PackPin {
+    /// Revision identifier (for example `"2026-01"`).
+    pub rev: String,
+
+    /// Expected canonical `pack_sha256` digest as 64 lower-case hex digits.
+    pub sha256: String,
+}
+
 impl Step {
     /// A bare step with just a name — every other field at its empty default.
     /// Callers set `sql`/`command`/`op` and any deps they need. Used by the
@@ -662,6 +680,30 @@ impl Manifest {
             }
         }
 
+        // Validate top-level `packs:` pin syntax (pack id, non-empty rev, 64-hex sha256).
+        for (pack_id, pin) in &self.packs {
+            if !is_valid_pack_id(pack_id) {
+                return Err(Error::ManifestValidation(format!(
+                    "packs.{pack_id}: pack id must start with an ASCII letter or digit and \
+                     contain only ASCII letters, digits, '-', '_' or '.'"
+                )));
+            }
+            if pin.rev.trim().is_empty() {
+                return Err(Error::ManifestValidation(format!(
+                    "packs.{pack_id}.rev cannot be empty"
+                )));
+            }
+            if !crate::local_assets::catalogue::is_valid_sha256_hex(&pin.sha256) {
+                return Err(Error::ManifestValidation(format!(
+                    "packs.{pack_id}.sha256 is '{}', which is not a SHA-256: \
+                     a pin is 64 lower-case hex digits",
+                    pin.sha256
+                )));
+            }
+        }
+
+        let pack_catalogue = crate::local_assets::catalogue::PackCatalogue::builtin();
+
         let mut seen_names = std::collections::HashSet::new();
         for (i, step) in self.steps.iter().enumerate() {
             // Check for empty step names.
@@ -769,6 +811,11 @@ impl Manifest {
                 crate::operator::assets_for(op_ref, step.with.as_ref()).map_err(|e| {
                     Error::ManifestValidation(format!("step '{}': {}", step.name, e))
                 })?;
+                let reqs = crate::operator::required_packs_for(op_ref, step.with.as_ref())
+                    .map_err(|e| {
+                        Error::ManifestValidation(format!("step '{}': {}", step.name, e))
+                    })?;
+                self.validate_step_packs(&step.name, &reqs, &pack_catalogue)?;
             }
 
             // SQL steps cannot declare an output field.
@@ -897,6 +944,62 @@ impl Manifest {
         Ok(())
     }
 
+    /// Cross-check a step's required local asset packs against `self.packs` and `catalogue`.
+    ///
+    /// - A `PackPolicy::Pinned` pack must have a matching entry in `self.packs`; omitting it
+    ///   fails with the exact `packs:` block for the latest compiled-in revision.
+    /// - A `PackPolicy::Rolling` pack needs no `packs:` entry, and accepts an optional pin.
+    /// - When a pin names a revision present in `catalogue`, its `sha256` must match that
+    ///   revision's `pack_sha256`. An unknown revision is allowed through manifest load so
+    ///   preflight can classify it under `unknown_pins` and instruct an upgrade.
+    pub(crate) fn validate_step_packs(
+        &self,
+        step_name: &str,
+        reqs: &[crate::operator::PackRequirement],
+        catalogue: &crate::local_assets::catalogue::PackCatalogue,
+    ) -> Result<()> {
+        use crate::local_assets::catalogue::PackPolicy;
+
+        for req in reqs {
+            let Some(def) = catalogue.get(&req.pack_id) else {
+                return Err(Error::ManifestValidation(format!(
+                    "step '{step_name}': operator requires unknown local asset pack '{}'",
+                    req.pack_id
+                )));
+            };
+
+            match self.packs.get(&req.pack_id) {
+                None if def.policy == PackPolicy::Pinned => {
+                    let hint = match def.latest_revision() {
+                        Some(latest) => format!(
+                            " Add:\npacks:\n  {}:\n    rev: \"{}\"\n    sha256: \"{}\"",
+                            def.id, latest.rev, latest.pack_sha256
+                        ),
+                        None => String::new(),
+                    };
+                    return Err(Error::ManifestValidation(format!(
+                        "step '{step_name}': operator requires pinned pack '{}' ({}), \
+                         which is not pinned under top-level `packs:`.{hint}",
+                        def.id, req.reason
+                    )));
+                }
+                None => {}
+                Some(pin) => {
+                    if let Some(known) = def.find_revision(&pin.rev)
+                        && known.pack_sha256 != pin.sha256
+                    {
+                        return Err(Error::ManifestValidation(format!(
+                            "packs.{}.sha256 is '{}', which does not match revision '{}' \
+                             in the built-in pack catalogue (expected '{}')",
+                            def.id, pin.sha256, pin.rev, known.pack_sha256
+                        )));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Generate a default manifest for a new project. It names no database: `db` is
     /// unset, so the manifest is written without the key and its database is
     /// `<name>.duckdb` in arc's data folder; a caller with a path sets `db` after.
@@ -906,6 +1009,7 @@ impl Manifest {
             engine: "duckdb".to_string(),
             engine_version: Some(">=1.0".to_string()),
             extensions: BTreeMap::new(),
+            packs: BTreeMap::new(),
             db: None,
             params: IndexMap::new(),
             dotenv: Vec::new(),
@@ -951,6 +1055,16 @@ impl Manifest {
             self.engine.trim()
         )))
     }
+}
+
+/// Whether `id` is a valid pack slug: starts with an ASCII letter or digit and holds only
+/// ASCII letters, digits, `-`, `_`, or `.` (never path separators, whitespace, or YAML syntax).
+pub(crate) fn is_valid_pack_id(id: &str) -> bool {
+    let mut bytes = id.bytes();
+    let starts_ok = bytes.next().is_some_and(|b| b.is_ascii_alphanumeric());
+    starts_ok
+        && !id.contains("..")
+        && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 
 /// Refuse a Protocol name outside `[a-z][a-z0-9_]*`.
@@ -1086,6 +1200,7 @@ mod tests {
             engine: "duckdb".to_string(),
             engine_version: None,
             extensions: BTreeMap::new(),
+            packs: BTreeMap::new(),
             db: None,
             params: IndexMap::new(),
             dotenv: Vec::new(),
@@ -1776,5 +1891,413 @@ steps:
         let m = Manifest::from_yaml_str(yaml).unwrap();
         assert!(m.steps[0].depends_on.is_empty());
         assert!(m.steps[0].produces.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod packs {
+    use super::*;
+    use crate::edit::{SpecEdit, apply_edits};
+    use crate::engine::StepOutput;
+    use crate::local_assets::catalogue::{
+        PackCatalogue, PackDef, PackFileSpec, PackPolicy, PackRevision, PackSource,
+        compute_pack_sha256,
+    };
+    use crate::operator::{OpAssets, OpContext, Operator, PackRequirement};
+
+    struct TestPinnedOp;
+    impl Operator for TestPinnedOp {
+        fn name(&self) -> &'static str {
+            "test_pinned_op"
+        }
+        fn version(&self) -> semver::Version {
+            semver::Version::new(1, 0, 0)
+        }
+        fn assets(&self, _with: &serde_yaml::Value) -> Result<OpAssets> {
+            Ok(OpAssets::default())
+        }
+        fn run(&self, _with: &serde_yaml::Value, _ctx: &OpContext) -> Result<StepOutput> {
+            unreachable!("not run in validation tests")
+        }
+        fn required_packs(&self, _with: &serde_yaml::Value) -> Result<Vec<PackRequirement>> {
+            Ok(vec![PackRequirement {
+                pack_id: "clip-vit-b32".to_string(),
+                reason: "text embedding weights".to_string(),
+            }])
+        }
+    }
+
+    struct TestRollingOp;
+    impl Operator for TestRollingOp {
+        fn name(&self) -> &'static str {
+            "test_rolling_op"
+        }
+        fn version(&self) -> semver::Version {
+            semver::Version::new(1, 0, 0)
+        }
+        fn assets(&self, _with: &serde_yaml::Value) -> Result<OpAssets> {
+            Ok(OpAssets::default())
+        }
+        fn run(&self, _with: &serde_yaml::Value, _ctx: &OpContext) -> Result<StepOutput> {
+            unreachable!("not run in validation tests")
+        }
+        fn required_packs(&self, _with: &serde_yaml::Value) -> Result<Vec<PackRequirement>> {
+            Ok(vec![PackRequirement {
+                pack_id: "libpostal".to_string(),
+                reason: "international address parsing data".to_string(),
+            }])
+        }
+    }
+
+    fn sample_catalogue() -> (PackCatalogue, String, String) {
+        let clip_file_hash = "a".repeat(64);
+        let clip_pack_sha =
+            compute_pack_sha256(&[("model.onnx".to_string(), clip_file_hash.clone())]);
+        let libpostal_file_hash = "b".repeat(64);
+        let libpostal_pack_sha = compute_pack_sha256(&[(
+            "address_parser.dat".to_string(),
+            libpostal_file_hash.clone(),
+        )]);
+
+        let catalogue = PackCatalogue::from_defs(vec![
+            PackDef {
+                id: "clip-vit-b32".to_string(),
+                name: "CLIP ViT-B/32".to_string(),
+                description: "Text and image embeddings".to_string(),
+                operators: vec!["test_pinned_op".to_string()],
+                policy: PackPolicy::Pinned,
+                revisions: vec![PackRevision {
+                    rev: "2026-01".to_string(),
+                    released_at: "2026-01-15".to_string(),
+                    source: PackSource::Files(vec![PackFileSpec {
+                        rel_path: "model.onnx".to_string(),
+                        url: "https://example.invalid/clip.onnx".to_string(),
+                        sha256: clip_file_hash,
+                        download_bytes: 150_000_000,
+                    }]),
+                    pack_sha256: clip_pack_sha.clone(),
+                    licence: "MIT".to_string(),
+                    attribution_url: "https://example.invalid/clip".to_string(),
+                }],
+            },
+            PackDef {
+                id: "libpostal".to_string(),
+                name: "International addresses (libpostal)".to_string(),
+                description: "Address parsing data".to_string(),
+                operators: vec!["test_rolling_op".to_string()],
+                policy: PackPolicy::Rolling,
+                revisions: vec![PackRevision {
+                    rev: "2026-03".to_string(),
+                    released_at: "2026-03-01".to_string(),
+                    source: PackSource::Files(vec![PackFileSpec {
+                        rel_path: "address_parser.dat".to_string(),
+                        url: "https://example.invalid/libpostal.dat".to_string(),
+                        sha256: libpostal_file_hash,
+                        download_bytes: 1_800_000_000,
+                    }]),
+                    pack_sha256: libpostal_pack_sha.clone(),
+                    licence: "MIT".to_string(),
+                    attribution_url: "https://example.invalid/libpostal".to_string(),
+                }],
+            },
+        ]);
+        (catalogue, clip_pack_sha, libpostal_pack_sha)
+    }
+
+    #[test]
+    fn manifest_parses_packs_and_rejects_non_hex_sha256() {
+        let valid_sha = "a".repeat(64);
+        let yaml = format!(
+            "name: p\npacks:\n  clip-vit-b32:\n    rev: \"2026-01\"\n    sha256: \"{valid_sha}\"\n"
+        );
+        let m = Manifest::from_yaml_str(&yaml).expect("valid packs map must parse");
+        assert_eq!(
+            m.packs.get("clip-vit-b32"),
+            Some(&PackPin {
+                rev: "2026-01".to_string(),
+                sha256: valid_sha,
+            })
+        );
+
+        for bad_sha in ["not-hex", &"A".repeat(64), &"a".repeat(63), &"g".repeat(64)] {
+            let bad_yaml = format!(
+                "name: p\npacks:\n  clip-vit-b32:\n    rev: \"2026-01\"\n    sha256: \"{bad_sha}\"\n"
+            );
+            let err = Manifest::from_yaml_str(&bad_yaml)
+                .expect_err("invalid sha256 must fail")
+                .to_string();
+            assert!(
+                err.contains("packs.clip-vit-b32.sha256"),
+                "error must name packs.clip-vit-b32.sha256, got: {err}"
+            );
+        }
+
+        let empty_rev = format!(
+            "name: p\npacks:\n  clip-vit-b32:\n    rev: \"   \"\n    sha256: \"{}\"\n",
+            "a".repeat(64)
+        );
+        let err = Manifest::from_yaml_str(&empty_rev)
+            .expect_err("blank rev must fail")
+            .to_string();
+        assert!(
+            err.contains("packs.clip-vit-b32.rev"),
+            "error must name packs.clip-vit-b32.rev, got: {err}"
+        );
+
+        let no_packs = Manifest::from_yaml_str("name: p\n").unwrap();
+        assert!(no_packs.packs.is_empty());
+        let serialised = serde_yaml::to_string(&no_packs).unwrap();
+        assert!(
+            !serialised.contains("packs:"),
+            "empty packs map must be omitted when serialising: {serialised}"
+        );
+    }
+
+    #[test]
+    fn manifest_validation_rejects_omitted_pin_for_pinned_policy_pack() {
+        let (catalogue, clip_sha, libpostal_sha) = sample_catalogue();
+        let pinned_op = TestPinnedOp;
+        let rolling_op = TestRollingOp;
+
+        let mut pinned_manifest = Manifest::new_project("p");
+        let mut step = Step::new("embed");
+        step.op = Some("test_pinned_op@1".to_string());
+        pinned_manifest.steps.push(step);
+
+        // Omitting packs: for a Pinned-policy pack must fail naming pack_id and the exact YAML block.
+        let reqs = pinned_op.required_packs(&serde_yaml::Value::Null).unwrap();
+        let err = pinned_manifest
+            .validate_step_packs("embed", &reqs, &catalogue)
+            .expect_err("omitted pin for pinned-policy pack must fail")
+            .to_string();
+        assert!(err.contains("clip-vit-b32"), "{err}");
+        let expected_block =
+            format!("packs:\n  clip-vit-b32:\n    rev: \"2026-01\"\n    sha256: \"{clip_sha}\"");
+        assert!(
+            err.contains(&expected_block),
+            "error must include exact packs block:\nexpected:\n{expected_block}\ngot:\n{err}"
+        );
+
+        // Adding the matching pin passes.
+        pinned_manifest.packs.insert(
+            "clip-vit-b32".to_string(),
+            PackPin {
+                rev: "2026-01".to_string(),
+                sha256: clip_sha,
+            },
+        );
+        pinned_manifest
+            .validate_step_packs("embed", &reqs, &catalogue)
+            .expect("matching pin must pass");
+
+        // Mismatched sha256 for a known revision fails naming packs.clip-vit-b32.sha256.
+        pinned_manifest.packs.insert(
+            "clip-vit-b32".to_string(),
+            PackPin {
+                rev: "2026-01".to_string(),
+                sha256: "f".repeat(64),
+            },
+        );
+        let mismatch_err = pinned_manifest
+            .validate_step_packs("embed", &reqs, &catalogue)
+            .expect_err("mismatched digest for known rev must fail")
+            .to_string();
+        assert!(
+            mismatch_err.contains("packs.clip-vit-b32.sha256"),
+            "{mismatch_err}"
+        );
+
+        // Unknown revision passes manifest load so preflight can classify it in unknown_pins.
+        pinned_manifest.packs.insert(
+            "clip-vit-b32".to_string(),
+            PackPin {
+                rev: "2027-01".to_string(),
+                sha256: "e".repeat(64),
+            },
+        );
+        pinned_manifest
+            .validate_step_packs("embed", &reqs, &catalogue)
+            .expect("unknown rev must defer to preflight");
+
+        // Rolling-policy pack passes without any packs: entry.
+        let mut rolling_manifest = Manifest::new_project("p");
+        let mut rstep = Step::new("parse_addr");
+        rstep.op = Some("test_rolling_op@1".to_string());
+        rolling_manifest.steps.push(rstep);
+        let rreqs = rolling_op.required_packs(&serde_yaml::Value::Null).unwrap();
+        rolling_manifest
+            .validate_step_packs("parse_addr", &rreqs, &catalogue)
+            .expect("rolling pack passes without pin");
+
+        // Rolling-policy pack also accepts an optional explicit pin.
+        rolling_manifest.packs.insert(
+            "libpostal".to_string(),
+            PackPin {
+                rev: "2026-03".to_string(),
+                sha256: libpostal_sha,
+            },
+        );
+        rolling_manifest
+            .validate_step_packs("parse_addr", &rreqs, &catalogue)
+            .expect("rolling pack accepts optional explicit pin");
+    }
+
+    #[test]
+    fn edit_protocol_sets_and_removes_pack_pin_preserving_comments() {
+        let sha1 = "a".repeat(64);
+        let sha2 = "b".repeat(64);
+        let sha3 = "c".repeat(64);
+
+        let original = "\
+# Protocol header comment
+name: demo
+engine: duckdb  # keep inline comment
+
+steps:
+  # Keep step comment
+  - name: build
+    command: echo ok
+";
+
+        // Insert into manifest with no `packs:` key.
+        let inserted = apply_edits(
+            original,
+            &[SpecEdit::SetPackPin {
+                pack_id: "clip-vit-b32".to_string(),
+                rev: "2026-01".to_string(),
+                sha256: sha1.clone(),
+            }],
+        )
+        .expect("insert pack pin");
+        assert!(
+            inserted.text().starts_with(original),
+            "existing lines and comments must survive byte-for-byte:\n{}",
+            inserted.text()
+        );
+        assert_eq!(
+            inserted.manifest().packs.get("clip-vit-b32"),
+            Some(&PackPin {
+                rev: "2026-01".to_string(),
+                sha256: sha1,
+            })
+        );
+
+        // Add a second pack pin.
+        let two_packs = apply_edits(
+            inserted.text(),
+            &[SpecEdit::SetPackPin {
+                pack_id: "libpostal".to_string(),
+                rev: "2026-03".to_string(),
+                sha256: sha2.clone(),
+            }],
+        )
+        .expect("insert second pack pin");
+        assert_eq!(two_packs.manifest().packs.len(), 2);
+
+        // Update the first pack pin in place.
+        let updated = apply_edits(
+            two_packs.text(),
+            &[SpecEdit::SetPackPin {
+                pack_id: "clip-vit-b32".to_string(),
+                rev: "2026-02".to_string(),
+                sha256: sha3.clone(),
+            }],
+        )
+        .expect("update pack pin");
+        assert!(updated.text().contains("# Protocol header comment"));
+        assert!(
+            updated
+                .text()
+                .contains("engine: duckdb  # keep inline comment")
+        );
+        assert!(updated.text().contains("# Keep step comment"));
+        assert_eq!(
+            updated.manifest().packs.get("clip-vit-b32"),
+            Some(&PackPin {
+                rev: "2026-02".to_string(),
+                sha256: sha3,
+            })
+        );
+        assert_eq!(
+            updated.manifest().packs.get("libpostal"),
+            Some(&PackPin {
+                rev: "2026-03".to_string(),
+                sha256: sha2,
+            })
+        );
+
+        // Remove one of the two packs — `packs:` and the other pack remain.
+        let one_left = apply_edits(
+            updated.text(),
+            &[SpecEdit::RemovePackPin {
+                pack_id: "clip-vit-b32".to_string(),
+            }],
+        )
+        .expect("remove one pack pin");
+        assert_eq!(one_left.manifest().packs.len(), 1);
+        assert!(one_left.manifest().packs.contains_key("libpostal"));
+
+        // Remove the last pack — `packs:` itself is removed cleanly.
+        let empty = apply_edits(
+            one_left.text(),
+            &[SpecEdit::RemovePackPin {
+                pack_id: "libpostal".to_string(),
+            }],
+        )
+        .expect("remove last pack pin");
+        assert!(empty.manifest().packs.is_empty());
+        assert!(
+            !empty.text().contains("packs:"),
+            "removing the last pin should drop the empty packs: mapping:\n{}",
+            empty.text()
+        );
+        assert_eq!(empty.text(), original);
+
+        // Removing an absent pack pin fails cleanly with EditTarget.
+        assert!(matches!(
+            apply_edits(
+                original,
+                &[SpecEdit::RemovePackPin {
+                    pack_id: "missing".to_string(),
+                }]
+            ),
+            Err(Error::EditTarget { .. })
+        ));
+
+        // Setting an invalid sha256 is refused by the manifest gate.
+        let bad = apply_edits(
+            original,
+            &[SpecEdit::SetPackPin {
+                pack_id: "clip-vit-b32".to_string(),
+                rev: "2026-01".to_string(),
+                sha256: "not-hex".to_string(),
+            }],
+        )
+        .expect_err("invalid sha256 must fail manifest gate")
+        .to_string();
+        assert!(bad.contains("packs.clip-vit-b32.sha256"), "{bad}");
+
+        // Updating an existing pack pin preserves inline comments on rev/sha256.
+        let with_inline = format!(
+            "name: demo\npacks:\n  # pinned clip\n  clip-vit-b32:\n    rev: \"2026-01\"  # initial\n    sha256: \"{}\"\n",
+            "1".repeat(64)
+        );
+        let updated_inline = apply_edits(
+            &with_inline,
+            &[SpecEdit::SetPackPin {
+                pack_id: "clip-vit-b32".to_string(),
+                rev: "2026-02".to_string(),
+                sha256: "2".repeat(64),
+            }],
+        )
+        .expect("update with inline comment");
+        assert!(updated_inline.text().contains("# pinned clip"));
+        assert!(
+            updated_inline
+                .text()
+                .contains("rev: \"2026-02\"  # initial"),
+            "{}",
+            updated_inline.text()
+        );
     }
 }

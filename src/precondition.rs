@@ -1221,6 +1221,7 @@ mod tests {
                     dotenv: crate::operator::no_dotenv(),
                     timeout: None,
                     cache,
+                    packs: HashMap::new(),
                 },
             )
             .expect("the fetch succeeds");

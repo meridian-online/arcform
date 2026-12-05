@@ -233,6 +233,20 @@ pub enum SpecEdit {
     /// does not already hold. A second item would be lost, so `Delete` it
     /// first.
     Lift { path: Vec<PathPart>, key: String },
+
+    /// Insert or update `packs.<pack_id>` with `rev` and `sha256`, creating the
+    /// top-level `packs:` mapping if absent and preserving unrelated YAML lines
+    /// and comments verbatim.
+    SetPackPin {
+        pack_id: String,
+        rev: String,
+        sha256: String,
+    },
+
+    /// Remove `packs.<pack_id>` from top-level `packs:`, removing `packs:` itself
+    /// when it was the last pinned pack, and preserving unrelated YAML lines and
+    /// comments verbatim. Refused when `packs.<pack_id>` is absent.
+    RemovePackPin { pack_id: String },
 }
 
 /// The result of applying edits: candidate bytes that have already passed the
@@ -719,6 +733,12 @@ fn apply_one(text: &str, edit: &SpecEdit) -> Result<String> {
         SpecEdit::Reorder { path, from, to } => reorder_items(text, path, *from, *to),
         SpecEdit::Nest { path, keys, under } => nest_entries(text, path, keys, under),
         SpecEdit::Lift { path, key } => lift_entry(text, path, key),
+        SpecEdit::SetPackPin {
+            pack_id,
+            rev,
+            sha256,
+        } => set_pack_pin(text, pack_id, rev, sha256),
+        SpecEdit::RemovePackPin { pack_id } => remove_pack_pin(text, pack_id),
     }
 }
 
@@ -796,6 +816,7 @@ fn with_names_resolved(text: &str, edit: &SpecEdit) -> Result<SpecEdit> {
         | SpecEdit::Reorder { path, .. }
         | SpecEdit::Nest { path, .. }
         | SpecEdit::Lift { path, .. } => path,
+        SpecEdit::SetPackPin { .. } | SpecEdit::RemovePackPin { .. } => return Ok(edit),
     };
     if path.iter().any(|part| matches!(part, PathPart::Named(_))) {
         *path = names_resolved(text, path)?;
@@ -1118,6 +1139,60 @@ fn block_adds(keys: &[&str], from: usize, value: &str) -> Vec<SpecEdit> {
             },
         })
         .collect()
+}
+
+/// `SetPackPin`: insert or update `packs.<pack_id>` with `rev` and `sha256`,
+/// preserving unrelated YAML lines and comments verbatim.
+fn set_pack_pin(text: &str, pack_id: &str, rev: &str, sha256: &str) -> Result<String> {
+    if !crate::manifest::is_valid_pack_id(pack_id) {
+        return Err(Error::EditTarget {
+            path: format!("packs.{pack_id}"),
+            detail: "pack id must start with an ASCII letter or digit and contain only \
+                     ASCII letters, digits, '-', '_' or '.'"
+                .to_string(),
+        });
+    }
+    let quoted_rev = serde_json::to_string(rev).map_err(|e| Error::EditTarget {
+        path: format!("packs.{pack_id}.rev"),
+        detail: format!("failed to quote rev: {e}"),
+    })?;
+    let quoted_sha = serde_json::to_string(sha256).map_err(|e| Error::EditTarget {
+        path: format!("packs.{pack_id}.sha256"),
+        detail: format!("failed to quote sha256: {e}"),
+    })?;
+
+    let mut out = text.to_string();
+    for edit in scalar_edits(&out, &["packs", pack_id, "rev"], &quoted_rev) {
+        out = apply_one(&out, &edit)?;
+    }
+    for edit in scalar_edits(&out, &["packs", pack_id, "sha256"], &quoted_sha) {
+        out = apply_one(&out, &edit)?;
+    }
+    Ok(out)
+}
+
+/// `RemovePackPin`: remove `packs.<pack_id>`, and remove top-level `packs:` itself
+/// when it was the last pinned pack.
+fn remove_pack_pin(text: &str, pack_id: &str) -> Result<String> {
+    let pin_path = vec![PathPart::Key("packs".into()), PathPart::Key(pack_id.into())];
+    let doc = parse(text)?;
+    if !doc.query_exists(&route_of(&pin_path)) {
+        return Err(target_err(&pin_path, "pack pin not found"));
+    }
+    let parsed: serde_yaml::Value = serde_yaml::from_str(text).map_err(|e| Error::EditTarget {
+        path: "(document)".to_string(),
+        detail: format!("the spec no longer parses as YAML: {e}"),
+    })?;
+    let pack_count = parsed
+        .get("packs")
+        .and_then(|v| v.as_mapping())
+        .map(|m| m.len())
+        .ok_or_else(|| target_err(&[PathPart::Key("packs".into())], "packs is not a mapping"))?;
+    if pack_count <= 1 {
+        delete_element(text, &[PathPart::Key("packs".into())])
+    } else {
+        delete_element(text, &pin_path)
+    }
 }
 
 /// `Append`: insert `item` after the last item of the sequence at `path`.

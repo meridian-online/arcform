@@ -679,6 +679,7 @@ mod tests {
             dotenv,
             timeout: None,
             cache: None,
+            packs: HashMap::new(),
         };
         DucklakePublish
             .run(&with(yaml), &ctx)

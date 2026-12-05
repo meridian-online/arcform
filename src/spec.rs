@@ -63,6 +63,7 @@
 //! - [`Hooks`] — the lifecycle hook block
 //! - [`Notify`], [`NotifyOn`]: the end-of-run webhook block and the outcomes it sends on
 //! - [`AssetOverride`] — an entry in the top-level `assets:` block
+//! - [`PackPin`] — an entry in the top-level `packs:` block
 //! - [`Precondition`], [`ModifiedAfterConfig`], [`FreshConfig`], [`ToolConfig`] — step
 //!   freshness checks
 //!
@@ -274,7 +275,7 @@ pub use crate::history::{
 };
 pub use crate::manifest::{
     AssetOverride, Defaults, Hooks, MANIFEST_FILENAME, Manifest, MeasureHistory, Notify, NotifyOn,
-    Param, RetryPolicy, Severity, Step,
+    PackPin, Param, RetryPolicy, Severity, Step,
 };
 pub use crate::precondition::{FreshConfig, ModifiedAfterConfig, Precondition, ToolConfig};
 pub use crate::protocol_read::{RunTables, protocol_db_path, read_log, report_run, run_tables};

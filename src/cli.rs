@@ -874,6 +874,14 @@ pub enum EditOp {
         from: usize,
         to: usize,
     },
+    /// Insert or update a pack revision pin under top-level `packs:`.
+    SetPackPin {
+        pack_id: String,
+        rev: String,
+        sha256: String,
+    },
+    /// Remove a pack revision pin from top-level `packs:` (dropping `packs:` if it was the last entry).
+    RemovePackPin { pack_id: String },
 }
 
 /// The run-record verbs.
@@ -1108,6 +1116,16 @@ fn spec_edit_of(op: EditOp) -> Result<SpecEdit> {
             from,
             to,
         },
+        EditOp::SetPackPin {
+            pack_id,
+            rev,
+            sha256,
+        } => SpecEdit::SetPackPin {
+            pack_id,
+            rev,
+            sha256,
+        },
+        EditOp::RemovePackPin { pack_id } => SpecEdit::RemovePackPin { pack_id },
     })
 }
 
@@ -2824,6 +2842,28 @@ mod tests {
                 path: vec!["steps".into()],
                 from: 1,
                 to: 0
+            }
+        );
+        assert_eq!(
+            spec_edit_of(EditOp::SetPackPin {
+                pack_id: "clip-vit-b32".into(),
+                rev: "2026-01".into(),
+                sha256: "a".repeat(64),
+            })
+            .unwrap(),
+            SpecEdit::SetPackPin {
+                pack_id: "clip-vit-b32".into(),
+                rev: "2026-01".into(),
+                sha256: "a".repeat(64),
+            }
+        );
+        assert_eq!(
+            spec_edit_of(EditOp::RemovePackPin {
+                pack_id: "clip-vit-b32".into(),
+            })
+            .unwrap(),
+            SpecEdit::RemovePackPin {
+                pack_id: "clip-vit-b32".into(),
             }
         );
     }
