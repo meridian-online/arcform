@@ -79,7 +79,7 @@ fn a_url_is_a_remote_node_in_the_recorded_contract() {
 }
 
 #[test]
-fn a_step_reading_a_url_runs_every_time_without_a_missing_file_warning() {
+fn a_step_reading_an_uncheckable_url_runs_every_time_without_a_missing_file_warning() {
     let workspace = project("", "");
     let gate = workspace.path().join("gate.txt");
     for round in 1..=3 {
@@ -89,7 +89,7 @@ fn a_step_reading_a_url_runs_every_time_without_a_missing_file_warning() {
         assert!(run.status.success(), "stdout:\n{stdout}\nstderr:\n{stderr}");
         assert!(
             !stdout.contains("[skip"),
-            "run {round}: the step reads a URL, so it must not skip:\n{stdout}"
+            "run {round}: the step's remote URLs yield no validator, so it must not skip:\n{stdout}"
         );
         assert!(
             !stderr.contains("example.invalid") && !stderr.contains("example-bucket"),

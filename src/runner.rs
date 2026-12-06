@@ -983,25 +983,10 @@ pub fn run_with_options(
                     total_retries += 1;
                 }
 
-                // Compute step timeout per attempt, clamped to remaining pipeline time.
-                // Recomputed each iteration so backoff sleep + prior attempts are accounted for.
-                let step_timeout = {
-                    let step_t = step.timeout_sec.map(Duration::from_secs_f64);
-                    if let Some(pt) = pipeline_timeout {
-                        let remaining = pt.saturating_sub(pipeline_start.elapsed());
-                        match step_t {
-                            Some(st) => Some(st.min(remaining)),
-                            None => Some(remaining),
-                        }
-                    } else {
-                        step_t
-                    }
-                };
-
-                // Capture external remote read validators BEFORE execution so a source
-                // updated mid-step records the pre-read validator and triggers a rerun
-                // next time rather than skipping over stale data. Re-probed per retry
-                // attempt so a retry never reuses an earlier attempt's validator.
+                // Capture external remote read validators BEFORE execution (and before
+                // clamping `step_timeout` to the remaining pipeline time, so probe time
+                // is accounted for in the pipeline budget). Re-probed per retry attempt
+                // so a retry never reuses an earlier attempt's validator.
                 let step_remote = if step_can_skip(step) {
                     remote_freshness::step_remote_assets(
                         asset_graph.steps.get(&step.name),
@@ -1015,6 +1000,22 @@ pub fn run_with_options(
                         remote_freshness::probe_urls(reads)
                     }
                     _ => Some(std::collections::BTreeMap::new()),
+                };
+
+                // Compute step timeout per attempt, clamped to remaining pipeline time.
+                // Recomputed each iteration so backoff sleep, prior attempts and remote
+                // read probes are accounted for.
+                let step_timeout = {
+                    let step_t = step.timeout_sec.map(Duration::from_secs_f64);
+                    if let Some(pt) = pipeline_timeout {
+                        let remaining = pt.saturating_sub(pipeline_start.elapsed());
+                        match step_t {
+                            Some(st) => Some(st.min(remaining)),
+                            None => Some(remaining),
+                        }
+                    } else {
+                        step_t
+                    }
                 };
 
                 let result = if step.is_check()
@@ -2147,14 +2148,18 @@ fn precondition_skip_reason(preconditions: &[Precondition]) -> SkipReason {
 /// - A local asset pack it uses resolves to a different `pack_sha256` than it ran with
 ///   (see [`PackPlan::staleness_reason`]); an unpinned rolling pack that is not installed
 ///   is not compared, so removing one keeps a clean step clean
+/// - Any REMOTE asset it produces, or reads with no manifest producer, has changed
+///   validator or could not be checked against its prior validator (see
+///   [`remote_freshness`])
 /// - An upstream step (via asset graph) is stale (downstream propagation)
 ///
 /// For every step that stays fresh, a typed [`SkipReason`] is recorded so the run
 /// contract can distinguish a hash-clean skip from a precondition-driven one.
 ///
 /// `env` is what a precondition is evaluated with. With `None` no precondition is
-/// evaluated: a hash-clean step that has them, and each fresh step downstream of one,
-/// is put in `undecided` rather than judged. A run always passes its environment.
+/// evaluated and no remote source is probed: a locally clean step that has either, and
+/// each fresh step downstream of one, is put in `undecided` rather than judged. A run
+/// always passes its environment.
 #[allow(clippy::too_many_arguments)]
 fn compute_staleness(
     manifest: &Manifest,
@@ -2296,16 +2301,16 @@ fn compute_staleness(
 
 /// Which steps `arc run` would run now, without `--force`, as far as can be said
 /// without running anything: `stale`, the steps it would run, and `undecided`, the
-/// steps only a precondition could decide, with the fresh steps downstream of one.
-/// Every other step would be skipped.
+/// steps only a precondition or a remote freshness probe could decide, with the fresh
+/// steps downstream of one. Every other step would be skipped.
 ///
 /// Runs nothing and writes nothing. The staleness is the run's own, with two
-/// differences. No precondition is evaluated, because evaluating one can run a
-/// command, ask the network or discard a fetch's sidecar. And the state is read from
-/// a [`state::StateSnapshot`], so a Protocol that has never run creates no database
-/// here and reads as every step stale. A run's checks before staleness (the engine,
-/// the extensions, the order of steps) are not made: this says which steps would run,
-/// not whether the run would start.
+/// differences. No precondition is evaluated and no remote source is probed, because
+/// either can run a command, ask the network or discard a fetch's sidecar. And the state
+/// is read from a [`state::StateSnapshot`], so a Protocol that has never run creates no
+/// database here and reads as every step stale. A run's checks before staleness (the
+/// engine, the extensions, the order of steps) are not made: this says which steps would
+/// run, not whether the run would start.
 pub(crate) struct WouldRun {
     pub stale: std::collections::HashSet<String>,
     pub undecided: std::collections::HashSet<String>,
@@ -2347,10 +2352,10 @@ fn would_run_with(
 }
 
 /// What `arc run --preflight-assets` reports for the Protocol in `dir`: the packs the
-/// steps that would run need (and the steps only a precondition could decide), each
-/// classed as installed, to download without asking, to confirm, corrupt, or pinned at
-/// a revision this arc does not know. Runs no step, evaluates no precondition and
-/// downloads nothing.
+/// steps that would run need (and the steps only a precondition or a remote freshness
+/// probe could decide), each classed as installed, to download without asking, to
+/// confirm, corrupt, or pinned at a revision this arc does not know. Runs no step,
+/// evaluates no precondition, probes no remote source and downloads nothing.
 ///
 /// With `force`, as `arc run --force` runs every step, every step's packs are reported.
 pub(crate) fn preflight_assets(dir: &Path, force: bool) -> Result<PreflightReport> {
@@ -9212,14 +9217,13 @@ steps:
         dir
     }
 
-    // A URL a step reads is a `Remote` asset: nothing on disk to hash, so the step
-    // reruns on every run rather than settling into a skip, and the URL (read or
-    // produced) is never reported as a missing file. A command step is the hard case,
-    // because it leaves unreadable names out of its hash instead of withholding it.
-    // (A URL lifted from SQL is held to the same by `tests/remote_reads.rs`, which
-    // runs the real DuckDB.)
+    // A URL a step reads is a `Remote` asset: when no validator can be obtained from the
+    // source (here an unreachable `.invalid` host), the step keeps rerunning on every run
+    // rather than settling into a skip, and the URL (read or produced) is never reported
+    // as a missing file. A command step is the hard case, because it leaves unreadable
+    // local names out of its hash instead of withholding it.
     #[test]
-    fn test_a_step_reading_a_remote_asset_is_stale_on_every_run() {
+    fn test_a_step_reading_an_uncheckable_remote_asset_is_stale_on_every_run() {
         let dir = gated_command("https://example.invalid/b.csv", "out.txt");
         let state = MockStateBackend::new();
         // The first run executes (the precondition file is old) and records a baseline;
@@ -9230,7 +9234,7 @@ steps:
             assert_eq!(
                 executed_bodies(dir.path(), &state),
                 vec!["pull-it".to_string()],
-                "warm run {round}: nothing changed, yet a step reading a URL must rerun"
+                "warm run {round}: an uncheckable remote asset must keep rerunning"
             );
         }
 
@@ -9247,11 +9251,12 @@ steps:
         );
     }
 
-    // A step whose only output is a remote COPY target has nothing on disk to settle
-    // against, so it reruns on a warm run too. The SQL is one the recorded DuckDB
+    // A step whose only output is an uncheckable remote COPY target (here an S3 URL with
+    // no configured endpoint/credentials, or built without `opendal`) obtains no
+    // validator and keeps rerunning on warm runs. The SQL is one the recorded DuckDB
     // answers hold (`COPY t TO 's3://b/out.parquet'`).
     #[test]
-    fn test_a_step_producing_only_a_remote_asset_reruns_when_warm() {
+    fn test_a_step_producing_an_uncheckable_remote_asset_reruns_when_warm() {
         let dir = tempfile::tempdir().unwrap();
         let sql = crate::duckdb_lineage::recorded_steps::URL_COPY;
         setup_project(
@@ -9265,7 +9270,7 @@ steps:
             assert_eq!(
                 executed_bodies(dir.path(), &state),
                 vec![sql.to_string()],
-                "warm run {warm}: a remote output cannot be certified unchanged"
+                "warm run {warm}: a remote output with no obtainable validator must rerun"
             );
         }
     }
