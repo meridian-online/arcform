@@ -145,6 +145,7 @@ impl Style {
         }
     }
 
+    #[cfg(test)]
     pub(crate) const fn plain() -> Self {
         Self { color: false }
     }

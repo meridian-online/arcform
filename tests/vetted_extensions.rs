@@ -541,13 +541,20 @@ fn a_vetted_extension_on_a_version_its_entry_does_not_name_warns_once_and_runs()
     assert_eq!(run.started(), vec!["a.sql", "b.sql"]);
 }
 
-/// What `arc run` printed for this Protocol on e2a6e99, the commit this check was added
-/// to, byte for byte: recorded by running that commit's binary on the same fake engine.
-const BEFORE_STDOUT: &str = "\u{1b}[2m[hook]\u{1b}[0m \u{1b}[1msetup\u{1b}[0m ...\n\
-[1/3] \u{1b}[1mload\u{1b}[0m ...\n\
-[2/3] \u{1b}[1mtransform\u{1b}[0m ...\n\
-[3/3] \u{1b}[1mannounce\u{1b}[0m ...\n\
+/// Replace elapsed times (` in 12ms`, ` in 1.23s`, ` in 0.04ms`, ` in 1m 05s`) at the end
+/// of lines with ` in …` so pinned stdout comparisons stay deterministic across runs.
+fn mask_elapsed(text: &str) -> String {
+    let re = regex::Regex::new(r" in (\d+m \d{2}s|\d+\.\d{2}s|\d+ms|0\.\d{2}ms)(\r?\n|$)").unwrap();
+    re.replace_all(text, " in …$2").into_owned()
+}
+
+/// What `arc run` prints for this Protocol on piped stdout (zero ANSI escapes, elapsed times
+/// masked).
+const BEFORE_STDOUT: &str = "        Ran setup (on_init hook) in …\n\
+\x20       Ran load -> a in …\n\
+\x20       Ran transform -> b in …\n\
 hi\n\
+\x20       Ran announce in …\n\
 \n\
 Asset graph (2 nodes):\n\
 \x20\x20a [table]\n\
@@ -556,7 +563,9 @@ Asset graph (2 nodes):\n\
 \x20\x20b [table]\n\
 \x20\x20\x20\x20\x20\x20produced by  transform\n\
 \n\
-\u{1b}[32m✓\u{1b}[39m 3/3 steps succeeded.\n\
+Finished 3 steps in …\n\
+\x20+ table a\n\
+\x20+ table b\n\
 ";
 
 #[test]
@@ -578,7 +587,7 @@ fn a_protocol_with_no_install_prints_what_it_printed_before() {
     let run = protocol.run("2.0.1");
     assert_eq!(run.code, Some(0), "{}", run.stderr);
     assert_eq!(run.stderr, "", "nothing on stderr");
-    assert_eq!(run.stdout, BEFORE_STDOUT);
+    assert_eq!(mask_elapsed(&run.stdout), BEFORE_STDOUT);
     // The calls the engine received on 68a1fa2, recorded by running that commit's binary on
     // the same fake engine: no call arc makes for a pin. Then the question for the run record,
     // after the last step, which arc asks since the record names the DuckDB the steps ran on.
@@ -795,12 +804,10 @@ fn a_shape_inside_a_comment_or_a_string_draws_no_warning() {
     }
 }
 
-/// What `arc run` printed on stderr for [`a_refused_protocol_prints_what_it_printed_before`]'s
-/// Protocol on 90c8260, byte for byte: recorded by running that commit's binary on the same
-/// fake engine.
-const REFUSED_BEFORE_STDERR: &str = "error: this Protocol's SQL installs a DuckDB extension arc has not vetted, so no step was run:\n  \
-step 's' (models/s.sql, line 2) installs anofox_forecast from the community registry, and anofox_forecast is not on the vetted list\n\
-A step or hook may install a community extension on the vetted list, FROM community. The list, and what this check does not read, are at https://github.com/meridian-online/arcform/blob/main/docs/VETTED_EXTENSIONS.md\n";
+/// What `arc run` prints on piped stderr for [`a_refused_protocol_prints_what_it_printed_before`].
+const REFUSED_BEFORE_STDERR: &str = "error: this Protocol's SQL installs a DuckDB extension arc has not vetted, so no step was run\n  \
+cause: step 's' (models/s.sql, line 2) installs anofox_forecast from the community registry, and anofox_forecast is not on the vetted list\n\n\
+hint: A step or hook may install a community extension on the vetted list, FROM community. The list, and what this check does not read, are at https://github.com/meridian-online/arcform/blob/main/docs/VETTED_EXTENSIONS.md\n";
 
 #[test]
 fn a_refused_protocol_prints_what_it_printed_before() {
@@ -814,14 +821,12 @@ fn a_refused_protocol_prints_what_it_printed_before() {
     assert_eq!(run.stderr, REFUSED_BEFORE_STDERR);
 }
 
-/// What `arc run` printed for [`a_protocol_with_none_of_the_shapes_prints_what_it_printed_before`]'s
-/// Protocol on 90c8260, byte for byte: recorded by running that commit's binary on the same
-/// fake engine. The first warning is lineage's, on `query('SELECT 42')`, whose arguments arc
-/// does not read for what the step reads and writes.
-const NO_SHAPE_BEFORE_STDOUT: &str = "\u{1b}[2m[hook]\u{1b}[0m \u{1b}[1msetup\u{1b}[0m ...\n\
-[1/3] \u{1b}[1mload\u{1b}[0m ...\n\
-[2/3] \u{1b}[1mask\u{1b}[0m ...\n\
-[3/3] \u{1b}[1mexport\u{1b}[0m ...\n\
+/// What `arc run` prints for [`a_protocol_with_none_of_the_shapes_prints_what_it_printed_before`]'s
+/// Protocol on piped output (zero ANSI escapes, elapsed times masked).
+const NO_SHAPE_BEFORE_STDOUT: &str = "        Ran setup (on_init hook) in …\n\
+\x20       Ran load -> a in …\n\
+\x20       Ran ask -> b in …\n\
+\x20       Ran export -> out.csv in …\n\
 \n\
 Asset graph (3 nodes):\n\
 \x20\x20a [table]\n\
@@ -832,10 +837,13 @@ Asset graph (3 nodes):\n\
 \x20\x20out.csv [file]\n\
 \x20\x20\x20\x20\x20\x20produced by  export\n\
 \n\
-\u{1b}[32m✓\u{1b}[39m 3/3 steps succeeded.\n\
+Finished 3 steps in …\n\
+\x20+ table a\n\
+\x20+ table b\n\
+\x20+ file out.csv\n\
 ";
-const NO_SHAPE_BEFORE_STDERR: &str = "\u{1b}[33mwarning:\u{1b}[39m step 'ask' calls the table function 'query', whose arguments arc does not read, so what the step reads and writes is unknown — `depends_on:` and `produces:` declare what the step reads and writes\n\
-\u{1b}[33mwarning:\u{1b}[39m step 'export' succeeded but does not appear to have produced: out.csv — arc will keep re-running this step until its own work (or the manifest's produces:) matches\n";
+const NO_SHAPE_BEFORE_STDERR: &str = "warning: step 'ask' calls the table function 'query', whose arguments arc does not read, so what the step reads and writes is unknown — `depends_on:` and `produces:` declare what the step reads and writes\n\
+warning: step 'export' succeeded but does not appear to have produced: out.csv — arc will keep re-running this step until its own work (or the manifest's produces:) matches\n";
 
 #[test]
 fn a_protocol_with_none_of_the_shapes_prints_what_it_printed_before() {
@@ -856,7 +864,7 @@ fn a_protocol_with_none_of_the_shapes_prints_what_it_printed_before() {
     );
     let run = protocol.run(VETTED_ON);
     assert_eq!(run.code, Some(0), "{}", run.stderr);
-    assert_eq!(run.stdout, NO_SHAPE_BEFORE_STDOUT);
+    assert_eq!(mask_elapsed(&run.stdout), NO_SHAPE_BEFORE_STDOUT);
     assert_eq!(run.stderr, NO_SHAPE_BEFORE_STDERR);
 }
 
@@ -1089,8 +1097,8 @@ fn a_pinned_extension_equal_to_its_pin_runs_and_changes_nothing() {
     let manifest = pinned.manifest();
     let file = fs::read(pinned.installed()).unwrap();
     for (label, ran) in [
-        ("first run", "1/1 steps succeeded"),
-        ("fresh run", "1 skipped (fresh)"),
+        ("first run", "Finished 1 step in "),
+        ("fresh run", "Finished 0 steps (1 skipped) in "),
     ] {
         let run = pinned.run(Registry::Serves, &[]);
         assert_eq!(run.code, Some(0), "[{label}] {}", run.stderr);
@@ -1311,7 +1319,7 @@ fn a_step_that_replaces_a_pinned_file_fails_the_run_when_it_ends() {
     let run = pinned.run(Registry::Serves, &[]);
     assert_eq!(run.code, Some(2), "{}\n{}", run.stdout, run.stderr);
     assert!(
-        run.stdout.contains("[2/2]"),
+        run.stdout.contains("        Ran replace in "),
         "both steps ran:\n{}",
         run.stdout
     );
@@ -1567,10 +1575,10 @@ fn steps_and_sql_hooks(steps: &[(&str, &str)]) -> Protocol {
 /// warning for a statement no reader can read in the words both readers now give it.
 const NO_REWRITE_BEFORE_STDERR: [&str; 3] = [
     "",
-    "\u{1b}[33mwarning:\u{1b}[39m zipfs is vetted on DuckDB v2.0.0, and this engine is DuckDB v2.0.1; running it anyway (https://github.com/meridian-online/arcform/blob/main/docs/VETTED_EXTENSIONS.md)\n\
-\u{1b}[33mwarning:\u{1b}[39m zipfs has no pin under the extensions: key of arcform.yaml (for DuckDB v2.0.1), so arc runs whichever build DuckDB installs; `arc upgrade zipfs` pins the build the community registry serves (https://github.com/meridian-online/arcform/blob/main/docs/VETTED_EXTENSIONS.md)\n",
-    "\u{1b}[33mwarning:\u{1b}[39m step 'b' (models/b.sql) can run or write SQL that is not in its file: IMPORT DATABASE on line 1. arc does not read the SQL a step builds or writes while it runs, for an extension that SQL installs; running it anyway (https://github.com/meridian-online/arcform/blob/main/docs/VETTED_EXTENSIONS.md)\n\
-\u{1b}[33mwarning:\u{1b}[39m could not read statement 1 of b (models/b.sql:1) — treating it as reading nothing\n",
+    "warning: zipfs is vetted on DuckDB v2.0.0, and this engine is DuckDB v2.0.1; running it anyway (https://github.com/meridian-online/arcform/blob/main/docs/VETTED_EXTENSIONS.md)\n\
+warning: zipfs has no pin under the extensions: key of arcform.yaml (for DuckDB v2.0.1), so arc runs whichever build DuckDB installs; `arc upgrade zipfs` pins the build the community registry serves (https://github.com/meridian-online/arcform/blob/main/docs/VETTED_EXTENSIONS.md)\n",
+    "warning: step 'b' (models/b.sql) can run or write SQL that is not in its file: IMPORT DATABASE on line 1. arc does not read the SQL a step builds or writes while it runs, for an extension that SQL installs; running it anyway (https://github.com/meridian-online/arcform/blob/main/docs/VETTED_EXTENSIONS.md)\n\
+warning: could not read statement 1 of b (models/b.sql:1) — treating it as reading nothing\n",
 ];
 
 /// The calls the engine received for the pinned Protocol in
@@ -2007,7 +2015,7 @@ fn a_retry_is_refused_when_the_attempt_before_it_wrote_over_its_file() {
     let run = protocol.run_on_duckdb();
     assert_eq!(run.code, Some(2), "{}", run.stderr);
     for needle in [
-        "[retry 2/2",
+        "Retrying s (attempt 2/2",
         "step 's' was refused and did not run",
         "models/s.sql, line 1",
         "anofox_forecast",
@@ -3391,29 +3399,29 @@ fn installs_two(fails: bool) -> Protocol {
 const RECORD_BEFORE: [(i32, &str, &str, &str); 2] = [
     (
         0,
-        "[1/1] \u{1b}[1ms\u{1b}[0m ...\n\
+        "        Ran s -> t in …\n\
 \n\
 Asset graph (1 node):\n\
 \x20\x20t [table]\n\
 \x20\x20\x20\x20\x20\x20produced by  s\n\
 \n\
-\u{1b}[32m✓\u{1b}[39m 1/1 steps succeeded.\n",
-        "\u{1b}[33mwarning:\u{1b}[39m zipfs has no pin under the extensions: key of arcform.yaml (for DuckDB v2.0.0), so arc runs whichever build DuckDB installs; `arc upgrade zipfs` pins the build the community registry serves (https://github.com/meridian-online/arcform/blob/main/docs/VETTED_EXTENSIONS.md)\n",
+Finished 1 step in …\n\
+\x20+ table t\n",
+        "warning: zipfs has no pin under the extensions: key of arcform.yaml (for DuckDB v2.0.0), so arc runs whichever build DuckDB installs; `arc upgrade zipfs` pins the build the community registry serves (https://github.com/meridian-online/arcform/blob/main/docs/VETTED_EXTENSIONS.md)\n",
         "success",
     ),
     (
         2,
-        "[1/2] \u{1b}[1ms\u{1b}[0m ...\n\
-[2/2] \u{1b}[1mf\u{1b}[0m ...\n\
+        "        Ran s -> t in …\n\
+\x20    Failed f in …\n\
 \n\
 Asset graph (1 node):\n\
 \x20\x20t [table]\n\
 \x20\x20\x20\x20\x20\x20produced by  s\n",
-        "\u{1b}[33mwarning:\u{1b}[39m zipfs has no pin under the extensions: key of arcform.yaml (for DuckDB v2.0.0), so arc runs whichever build DuckDB installs; `arc upgrade zipfs` pins the build the community registry serves (https://github.com/meridian-online/arcform/blob/main/docs/VETTED_EXTENSIONS.md)\n\
+        "warning: zipfs has no pin under the extensions: key of arcform.yaml (for DuckDB v2.0.0), so arc runs whichever build DuckDB installs; `arc upgrade zipfs` pins the build the community registry serves (https://github.com/meridian-online/arcform/blob/main/docs/VETTED_EXTENSIONS.md)\n\
 Binder Error: f fails\n\
-error: step 'f' failed (exit code 1):\n\
-Binder Error: f fails\n\
-\n",
+error: step 'f' failed (exit code 1)\n\
+\x20\x20cause: Binder Error: f fails\n",
         "partial",
     ),
 ];
@@ -3478,7 +3486,7 @@ fn recording_what_duckdb_does_not_give_changes_nothing_about_the_run() {
                 &[],
             );
             assert_eq!(run.code, Some(code), "[{label}] {}", run.stderr);
-            assert_eq!(run.stdout, stdout, "[{label}]");
+            assert_eq!(mask_elapsed(&run.stdout), stdout, "[{label}]");
             assert_eq!(run.stderr, stderr, "[{label}]");
             assert!(
                 run.engine_calls.iter().any(|call| is_report(call)),
@@ -3889,7 +3897,11 @@ fn a_sql_step_or_hook_prints_and_exits_as_it_did_before_arc_asked_what_it_loaded
                         ran_before.stderr
                     );
                     assert_eq!(ran.code, ran_before.code, "[{label}] {}", ran.stderr);
-                    assert_eq!(ran.stdout, ran_before.stdout, "[{label}]");
+                    assert_eq!(
+                        mask_elapsed(&ran.stdout),
+                        mask_elapsed(&ran_before.stdout),
+                        "[{label}]"
+                    );
                     assert_eq!(ran.stderr, ran_before.stderr, "[{label}]");
                     assert_eq!(now.files(), before.files(), "[{label}]");
                 });
@@ -3972,7 +3984,11 @@ fn a_step_that_gives_no_answer_or_fails_is_recorded_as_it_was_before() {
                     ran_before.stderr
                 );
                 assert_eq!(ran.code, ran_before.code, "[{label}] {}", ran.stderr);
-                assert_eq!(ran.stdout, ran_before.stdout, "[{label}]");
+                assert_eq!(
+                    mask_elapsed(&ran.stdout),
+                    mask_elapsed(&ran_before.stdout),
+                    "[{label}]"
+                );
                 match refusal {
                     None => assert_eq!(ran.stderr, ran_before.stderr, "[{label}]"),
                     Some(refusal) => assert_eq!(
