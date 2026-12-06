@@ -25,12 +25,38 @@ const DEFAULT_INDEX_URL: &str =
 const INDEX_URL_ENV: &str = "ARCFORM_REGISTRY_INDEX";
 const VERBOSE_ENV: &str = "ARCFORM_VERBOSE";
 
+/// Colour output policy for `--color`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
+pub enum ColorArg {
+    /// Emit colour only when writing to a terminal and NO_COLOR is unset.
+    #[default]
+    Auto,
+    /// Always emit ANSI colour codes.
+    Always,
+    /// Never emit ANSI colour codes.
+    Never,
+}
+
+impl From<ColorArg> for crate::terminal::ColorChoice {
+    fn from(arg: ColorArg) -> Self {
+        match arg {
+            ColorArg::Auto => Self::Auto,
+            ColorArg::Always => Self::Always,
+            ColorArg::Never => Self::Never,
+        }
+    }
+}
+
 #[derive(Parser)]
 #[command(name = "arc", version, about = "Local-first data pipeline engine")]
 pub struct Cli {
     /// Verbose output (firehose). Also enabled via $ARCFORM_VERBOSE.
     #[arg(long, global = true)]
     pub verbose: bool,
+
+    /// Control coloured terminal output: auto, always, or never.
+    #[arg(long, value_enum, default_value_t = ColorArg::Auto, global = true)]
+    pub color: ColorArg,
 
     #[command(subcommand)]
     pub command: Commands,
