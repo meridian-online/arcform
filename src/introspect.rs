@@ -525,7 +525,6 @@ pub fn unreadable_refusal(step: &str, file: &str, reason: &str) -> String {
 /// all, and a DuckDB that does not, as one built without its autocomplete extension, is
 /// named with the fix.
 fn warn_once_no_duckdb(refusal: &duckdb_lineage::Refusal, duckdb: Option<&std::path::Path>) {
-    use owo_colors::OwoColorize;
     static SAID: std::sync::Mutex<Option<(String, std::time::Instant)>> =
         std::sync::Mutex::new(None);
     let cause = no_duckdb_cause(refusal);
@@ -549,7 +548,7 @@ fn warn_once_no_duckdb(refusal: &duckdb_lineage::Refusal, duckdb: Option<&std::p
         _ => None,
     }
     .unwrap_or_else(|| no_duckdb_warning(&refusal.to_string()));
-    eprintln!("{} {warning}", "warning:".yellow());
+    crate::terminal::eprintln_warning(warning);
 }
 
 /// What a no-DuckDB warning is said once for: the kind of failure and the program, or the

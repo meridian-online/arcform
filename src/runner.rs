@@ -3,7 +3,6 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use indexmap::IndexMap;
-use owo_colors::OwoColorize;
 
 use crate::asset::{AssetGraph, StepAssets};
 use crate::asset_kind::AssetKind;
@@ -23,6 +22,7 @@ use crate::operator;
 use crate::precondition;
 use crate::precondition::Precondition;
 use crate::state::{self, SkipReason, StateBackend, StepStatus};
+use crate::terminal::{self, VerbTone};
 
 /// Load dotenv files and return their key-value pairs.
 /// Files are loaded in declared order; later files override earlier ones.
@@ -180,7 +180,7 @@ fn check_again(
     source: &ProtocolSql,
 ) -> Result<()> {
     for warning in extensions.check(engine, source)? {
-        eprintln!("{} {}", "warning:".yellow(), warning);
+        terminal::eprintln_warning(warning);
     }
     Ok(())
 }
@@ -195,7 +195,7 @@ fn check_and_prepare(
 ) -> Result<PreparedSql> {
     let (warnings, prepared) = extensions.check_and_prepare(engine, source)?;
     for warning in warnings {
-        eprintln!("{} {}", "warning:".yellow(), warning);
+        terminal::eprintln_warning(warning);
     }
     Ok(prepared)
 }
@@ -239,16 +239,182 @@ fn execute_prepared_sql(
 /// a warning, or an error when the check just before it ran refused it.
 fn report_hook_failure(slot: &str, hook: &crate::manifest::Step, e: &Error) {
     if e.refused_before_it_ran() {
-        eprintln!("{} {}", "error:".red(), e);
+        terminal::eprintln_error(e);
     } else {
-        eprintln!(
-            "{} {} hook '{}' failed: {}",
-            "warning:".yellow(),
-            slot,
-            hook.name,
-            e
-        );
+        terminal::eprintln_warning(format!("{slot} hook '{}' failed: {e}", hook.name));
     }
+}
+
+/// One output a finished step wrote, for its completion line and the closing `+` list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WrittenOutput {
+    kind: &'static str,
+    name: String,
+    detail: Option<String>,
+}
+
+/// Collect the tables, files, and directories `step` produced, with row counts from
+/// `measure` and file sizes from disk where available.
+fn collect_written_outputs(
+    step: &crate::manifest::Step,
+    dir: &Path,
+    graph: &AssetGraph,
+    measure: Option<&contract::MeasureSection>,
+) -> Vec<WrittenOutput> {
+    let Some(assets) = graph.steps.get(&step.name) else {
+        return Vec::new();
+    };
+    let mut outputs = Vec::new();
+    for lowered in &assets.produces {
+        let display_name = match assets.declared_case.get(lowered) {
+            Some(spellings) if spellings.len() == 1 => {
+                spellings.iter().next().cloned().unwrap_or_else(|| lowered.clone())
+            }
+            _ => lowered.clone(),
+        };
+        let kind = assets.declared_kind.get(lowered).copied();
+        match kind {
+            Some(AssetKind::Table) => {
+                let key = format!("table:{lowered}.row_count");
+                let detail = measure
+                    .and_then(|m| m.values.get(&key))
+                    .and_then(|v| *v)
+                    .filter(|n| n.is_finite() && *n >= 0.0)
+                    .map(|n| {
+                        let count = n.round() as u64;
+                        format!(
+                            "{} {}",
+                            terminal::format_count(count),
+                            if count == 1 { "row" } else { "rows" }
+                        )
+                    });
+                outputs.push(WrittenOutput {
+                    kind: "table",
+                    name: display_name,
+                    detail,
+                });
+            }
+            Some(AssetKind::File) => {
+                let detail = std::fs::metadata(dir.join(&display_name))
+                    .ok()
+                    .filter(|m| m.is_file())
+                    .map(|m| terminal::format_bytes(m.len()));
+                outputs.push(WrittenOutput {
+                    kind: "file",
+                    name: display_name,
+                    detail,
+                });
+            }
+            Some(AssetKind::Directory) => {
+                let detail = std::fs::read_dir(dir.join(&display_name))
+                    .ok()
+                    .map(|rd| rd.count() as u64)
+                    .filter(|&count| count > 0)
+                    .map(|count| {
+                        format!(
+                            "{} {}",
+                            terminal::format_count(count),
+                            if count == 1 { "entry" } else { "entries" }
+                        )
+                    });
+                outputs.push(WrittenOutput {
+                    kind: "dir",
+                    name: display_name,
+                    detail,
+                });
+            }
+            Some(AssetKind::Pattern | AssetKind::Remote) | None => {
+                let path = dir.join(&display_name);
+                if let Ok(meta) = std::fs::metadata(&path)
+                    && meta.is_file()
+                {
+                    outputs.push(WrittenOutput {
+                        kind: "file",
+                        name: display_name,
+                        detail: Some(terminal::format_bytes(meta.len())),
+                    });
+                } else {
+                    outputs.push(WrittenOutput {
+                        kind: "",
+                        name: display_name,
+                        detail: None,
+                    });
+                }
+            }
+        }
+    }
+    outputs
+}
+
+/// Format up to three outputs for a finished step's inline `-> ...` summary.
+fn format_step_outputs(outputs: &[WrittenOutput], style: terminal::Style) -> Option<String> {
+    if outputs.is_empty() {
+        return None;
+    }
+    const MAX_INLINE: usize = 3;
+    let mut parts: Vec<String> = outputs
+        .iter()
+        .take(MAX_INLINE)
+        .map(|o| match &o.detail {
+            Some(d) => format!("{} {}", o.name, style.dimmed(format!("({d})"))),
+            None => o.name.clone(),
+        })
+        .collect();
+    if outputs.len() > MAX_INLINE {
+        parts.push(style.dimmed(format!("+{} more", outputs.len() - MAX_INLINE)));
+    }
+    Some(format!("{} {}", style.dimmed("->"), parts.join(", ")))
+}
+
+/// Merge `step_outputs` into `run_written`, updating existing entries in place while
+/// preserving first-seen order.
+fn record_run_written(run_written: &mut Vec<WrittenOutput>, step_outputs: &[WrittenOutput]) {
+    for out in step_outputs {
+        if let Some(existing) = run_written
+            .iter_mut()
+            .find(|e| e.kind == out.kind && e.name == out.name)
+        {
+            existing.detail = out.detail.clone();
+        } else {
+            run_written.push(out.clone());
+        }
+    }
+}
+
+/// Combine optional output summary and optional stale reason into one detail string.
+fn combine_step_detail(
+    outputs: Option<String>,
+    stale_reason: Option<&str>,
+    style: terminal::Style,
+) -> Option<String> {
+    let stale = stale_reason.map(|r| style.dimmed(format!("(stale: {r})")));
+    match (outputs, stale) {
+        (Some(o), Some(s)) => Some(format!("{o} {s}")),
+        (Some(o), None) => Some(o),
+        (None, Some(s)) => Some(s),
+        (None, None) => None,
+    }
+}
+
+/// Print the completion line for a lifecycle hook (`on_init`, `on_success`, `on_failure`,
+/// `on_exit`).
+fn print_hook_result(
+    style: terminal::Style,
+    slot: &str,
+    hook_name: &str,
+    ok: bool,
+    elapsed: Duration,
+) {
+    let (tone, verb) = if ok {
+        (VerbTone::Done, "Ran")
+    } else {
+        (VerbTone::Fail, "Failed")
+    };
+    let detail = style.dimmed(format!("({slot} hook)"));
+    println!(
+        "{}",
+        terminal::format_verb_line(style, tone, verb, hook_name, Some(&detail), Some(elapsed))
+    );
 }
 
 /// Write what a successful step's child wrote to stderr and arc held back, as written,
@@ -265,9 +431,9 @@ fn write_held_stderr(held: &str) {
     }
 }
 
-/// Drop terminal escape sequences, which arc writes whatever `NO_COLOR` says, so what a
-/// child `arc run` printed reads as plain text. A control sequence (`ESC [` up to its final
-/// byte) is dropped whole, and any other escape with the one character after it.
+/// Drop terminal escape sequences from captured output so text from child processes
+/// or colour-forced runs can be inspected as plain text. A control sequence (`ESC [` up to
+/// its final byte) is dropped whole, and any other escape with the one character after it.
 pub(crate) fn strip_ansi(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars();
@@ -553,7 +719,7 @@ pub fn run_with_options(
     // Before anything else is checked, so a run refused below still names the file.
     let possible_copies = possible_copies(dir);
     for copy in &possible_copies {
-        eprintln!("{} {}", "warning:".yellow(), copy.warning);
+        terminal::eprintln_warning(&copy.warning);
     }
     // Before DuckDB is asked anything: a Protocol of another engine is not DuckDB's to run.
     manifest.refuse_engine_arc_cannot_run(false)?;
@@ -576,7 +742,7 @@ pub fn run_with_options(
             manifest.engine_version.as_deref(),
             allow_untested,
         )? {
-            eprintln!("{} {}", "warning:".yellow(), warning);
+            terminal::eprintln_warning(warning);
         }
         // Before anything is initialised, so a refused Protocol leaves no run behind.
         let sql = protocol_sql(&manifest, dir);
@@ -602,19 +768,18 @@ pub fn run_with_options(
             Ok(installs) => installs,
         };
         for warning in &installs.warnings {
-            eprintln!("{} {}", "warning:".yellow(), warning);
+            terminal::eprintln_warning(warning);
         }
         // A development build looks community extensions up under its commit hash, which
         // the registry does not serve. The run goes on: the extension may be installed.
         if let Some(dev_build) = &info.dev_build
             && !installs.installed.is_empty()
         {
-            eprintln!(
-                "{} this DuckDB build ({dev_build}) cannot download community extensions, and \
+            terminal::eprintln_warning(format!(
+                "this DuckDB build ({dev_build}) cannot download community extensions, and \
                  DuckDB's own release build can. {}",
-                "warning:".yellow(),
                 crate::engine::release_install_fix()
-            );
+            ));
         }
         // After the refusal above, so a refused Protocol installs nothing, and before the
         // state backend and the staleness check, so a run whose steps are fresh is checked
@@ -626,7 +791,7 @@ pub fn run_with_options(
             info.version.as_ref(),
         )?;
         for warning in &warnings {
-            eprintln!("{} {}", "warning:".yellow(), warning);
+            terminal::eprintln_warning(warning);
         }
         extensions = ExtensionRecheck::new(
             installs,
@@ -636,8 +801,9 @@ pub fn run_with_options(
             info.version.as_ref(),
         );
     }
+    let stdout_style = terminal::Style::stdout();
     if manifest.steps.is_empty() {
-        println!("{}", "No steps defined.".dimmed());
+        println!("{}", stdout_style.dimmed("No steps defined."));
         return Ok(());
     }
 
@@ -664,7 +830,7 @@ pub fn run_with_options(
     // runs the DuckDB CLI by hand opens the database the SQL steps ran on.
     let db_path = manifest.db_path(dir)?;
     if manifest.db.is_none() {
-        println!("{} {}", "database:".dimmed(), db_path.display());
+        println!("{} {}", stdout_style.dimmed("database:"), db_path.display());
     }
     env_map.insert(
         crate::working_db::DB_PATH_ENV.to_string(),
@@ -686,7 +852,7 @@ pub fn run_with_options(
             engine_change_notice(previous.run.engine.duckdb_cli.as_deref(), current)
     {
         for line in notice.lines() {
-            eprintln!("{} {}", "warning:".yellow(), line);
+            terminal::eprintln_warning(line);
         }
     }
 
@@ -706,7 +872,7 @@ pub fn run_with_options(
 
     // Print any warnings from asset discovery (e.g. unparseable SQL).
     for warning in &asset_graph.warnings {
-        eprintln!("{} {}", "warning:".yellow(), warning);
+        terminal::eprintln_warning(warning);
     }
 
     // A case collision (two produces:/depends_on: declarations differing only by
@@ -748,11 +914,11 @@ pub fn run_with_options(
     // directory to put it in — a run without one behaves as every run did before the
     // cache existed, which is the comparison the cache is held to.
     let fetch_cache = crate::fetch_cache::FetchCache::from_env();
-    let total = manifest.steps.len();
     let mut succeeded = 0;
     let mut executed = 0;
     let mut skipped = 0;
     let mut total_retries: usize = 0;
+    let mut run_written: Vec<WrittenOutput> = Vec::new();
 
     // Earlier successful runs' measures are what a check reads as `measure_history`, and
     // are wanted only when a check or measure step could read them. Under `arc test` a CSV
@@ -805,7 +971,7 @@ pub fn run_with_options(
     // --- on_init hook ---
     if let Some(ref init_hook) = manifest.hooks.on_init {
         init_attempted = true;
-        println!("{} {} ...", "[hook]".dimmed(), init_hook.name.bold());
+        let hook_start = Instant::now();
         if let Err(e) = execute_hook(
             "on_init",
             init_hook,
@@ -815,20 +981,22 @@ pub fn run_with_options(
             dir,
             &env_map,
         ) {
+            print_hook_result(
+                stdout_style,
+                "on_init",
+                &init_hook.name,
+                false,
+                hook_start.elapsed(),
+            );
             // on_init failure is fatal — no steps execute.
             // But on_exit still runs.
-            eprintln!(
-                "{} on_init hook '{}' failed: {}",
-                "error:".red(),
-                init_hook.name,
-                e
-            );
+            terminal::eprintln_error_msg(format!("on_init hook '{}' failed: {e}", init_hook.name));
 
             // Run on_exit with ARC_PIPELINE_STATUS=init_failed.
             if let Some(ref exit_hook) = manifest.hooks.on_exit {
                 let mut exit_env = env_map.clone();
                 exit_env.insert("ARC_PIPELINE_STATUS".to_string(), "init_failed".to_string());
-                println!("{} {} ...", "[hook]".dimmed(), exit_hook.name.bold());
+                let exit_start = Instant::now();
                 if let Err(exit_err) = execute_hook(
                     "on_exit",
                     exit_hook,
@@ -838,37 +1006,61 @@ pub fn run_with_options(
                     dir,
                     &exit_env,
                 ) {
+                    print_hook_result(
+                        stdout_style,
+                        "on_exit",
+                        &exit_hook.name,
+                        false,
+                        exit_start.elapsed(),
+                    );
                     report_hook_failure("on_exit", exit_hook, &exit_err);
+                } else {
+                    print_hook_result(
+                        stdout_style,
+                        "on_exit",
+                        &exit_hook.name,
+                        true,
+                        exit_start.elapsed(),
+                    );
                 }
             }
 
             let _ = state.finish_run(&run_id, executed, "init_failed", total_retries);
             if let Err(changed) = recheck_extension_pins(extensions.pinned()) {
-                eprintln!("{} {}", "error:".red(), changed);
+                terminal::eprintln_error(&changed);
             }
             return Err(e);
         }
+        print_hook_result(
+            stdout_style,
+            "on_init",
+            &init_hook.name,
+            true,
+            hook_start.elapsed(),
+        );
     }
 
     // --- Step execution loop ---
     // Run the step loop, capturing the result for hook dispatch.
     let step_loop_result: std::result::Result<(), Error> = (|| {
-        for (i, step) in manifest.steps.iter().enumerate() {
+        for step in &manifest.steps {
             let is_stale = staleness.stale.contains(&step.name);
 
             if !is_stale {
-                // Fresh: report the typed reason (hash_clean / precondition_*) rather than
-                // a bare `[skip]`, and record it so history selectors can read it back.
+                // Fresh: report the typed reason (hash_clean / precondition_*) and record
+                // it so history selectors can read it back.
                 let skip_reason = staleness.skip_reasons.get(&step.name).copied();
-                let reason_tag = skip_reason
-                    .map(|r| format!("[skip: {}]", r.as_str()))
-                    .unwrap_or_else(|| "[skip]".to_string());
+                let detail = skip_reason.map(|r| stdout_style.dimmed(format!("({})", r.as_str())));
                 println!(
-                    "[{}/{}] {} {}",
-                    i + 1,
-                    total,
-                    step.name.bold(),
-                    reason_tag.dimmed(),
+                    "{}",
+                    terminal::format_verb_line(
+                        stdout_style,
+                        VerbTone::Skipped,
+                        "Skipped",
+                        &step.name,
+                        detail.as_deref(),
+                        None,
+                    )
                 );
                 skipped += 1;
                 stream.step(&step.name, "skipped");
@@ -908,17 +1100,6 @@ pub fn run_with_options(
                         elapsed_sec: elapsed.as_secs_f64(),
                     });
                 }
-            }
-
-            match staleness.stale_reasons.get(&step.name) {
-                Some(reason) => println!(
-                    "[{}/{}] {} ... {}",
-                    i + 1,
-                    total,
-                    step.name.bold(),
-                    format!("[stale: {reason}]").dimmed()
-                ),
-                None => println!("[{}/{}] {} ...", i + 1, total, step.name.bold()),
             }
 
             // Compute the SQL hash for this step (for state recording).
@@ -971,11 +1152,21 @@ pub fn run_with_options(
                     // Print retry separator.
                     if let Some(policy) = effective_retry {
                         let delay = backoff_duration(policy, attempt);
-                        eprintln!(
-                            "[retry {}/{}, backoff {:.1}s]",
-                            attempt,
-                            max_attempts,
+                        let err_style = terminal::Style::stderr();
+                        let detail = err_style.dimmed(format!(
+                            "(attempt {attempt}/{max_attempts}, backoff {:.1}s)",
                             delay.as_secs_f64()
+                        ));
+                        eprintln!(
+                            "{}",
+                            terminal::format_verb_line(
+                                err_style,
+                                VerbTone::Warn,
+                                "Retrying",
+                                &step.name,
+                                Some(&detail),
+                                None,
+                            )
                         );
                         std::thread::sleep(delay);
                     }
@@ -1025,13 +1216,10 @@ pub fn run_with_options(
                             });
                         }
                         if !passed {
-                            eprintln!(
-                                "{} check '{}' found {} rows: {}",
-                                "warning:".yellow(),
-                                step.name,
-                                section.rows_returned,
-                                section.risk
-                            );
+                            terminal::eprintln_warning(format!(
+                                "check '{}' found {} rows: {}",
+                                step.name, section.rows_returned, section.risk
+                            ));
                         }
                         check_section = Some(section);
                         Ok(StepOutput {
@@ -1176,13 +1364,12 @@ pub fn run_with_options(
                                              alone"
                                         }
                                     };
-                                    eprintln!(
-                                        "{} step '{}' succeeded but does not appear to have produced: {} — {}",
-                                        "warning:".yellow(),
+                                    terminal::eprintln_warning(format!(
+                                        "step '{}' succeeded but does not appear to have produced: {} — {}",
                                         step.name,
                                         missing.join(", "),
                                         consequence
-                                    );
+                                    ));
                                 }
                             }
                             hash.unwrap_or_else(|| "MISSING".to_string())
@@ -1210,6 +1397,7 @@ pub fn run_with_options(
 
                         last_error = None;
                         stream.step(&step.name, "success");
+                        let measure_own_count = measured.len();
                         let measure = measure_section(
                             std::mem::take(&mut measured),
                             step,
@@ -1217,6 +1405,85 @@ pub fn run_with_options(
                             &asset_graph,
                             &mut run_measures,
                         );
+                        let step_elapsed = step_start.elapsed();
+                        let written = collect_written_outputs(
+                            step,
+                            dir,
+                            &asset_graph,
+                            measure.as_ref(),
+                        );
+                        record_run_written(&mut run_written, &written);
+                        if step.is_check() {
+                            if let Some(section) = check_section.as_ref().filter(|c| !c.success) {
+                                let rows = section.rows_returned;
+                                let detail = stdout_style.dimmed(format!(
+                                    "({} {})",
+                                    terminal::format_count(rows),
+                                    if rows == 1 { "row" } else { "rows" }
+                                ));
+                                println!(
+                                    "{}",
+                                    terminal::format_verb_line(
+                                        stdout_style,
+                                        VerbTone::Warn,
+                                        "Warned",
+                                        &step.name,
+                                        Some(&detail),
+                                        Some(step_elapsed),
+                                    )
+                                );
+                            } else {
+                                println!(
+                                    "{}",
+                                    terminal::format_verb_line(
+                                        stdout_style,
+                                        VerbTone::Done,
+                                        "Checked",
+                                        &step.name,
+                                        None,
+                                        Some(step_elapsed),
+                                    )
+                                );
+                            }
+                        } else if step.is_measure() {
+                            let detail = stdout_style.dimmed(format!(
+                                "({} {})",
+                                terminal::format_count(measure_own_count as u64),
+                                if measure_own_count == 1 {
+                                    "metric"
+                                } else {
+                                    "metrics"
+                                }
+                            ));
+                            println!(
+                                "{}",
+                                terminal::format_verb_line(
+                                    stdout_style,
+                                    VerbTone::Done,
+                                    "Measured",
+                                    &step.name,
+                                    Some(&detail),
+                                    Some(step_elapsed),
+                                )
+                            );
+                        } else {
+                            let detail = combine_step_detail(
+                                format_step_outputs(&written, stdout_style),
+                                staleness.stale_reasons.get(&step.name).map(String::as_str),
+                                stdout_style,
+                            );
+                            println!(
+                                "{}",
+                                terminal::format_verb_line(
+                                    stdout_style,
+                                    VerbTone::Done,
+                                    "Ran",
+                                    &step.name,
+                                    detail.as_deref(),
+                                    Some(step_elapsed),
+                                )
+                            );
+                        }
                         step_outcomes.insert(
                             step.name.clone(),
                             contract::StepOutcome {
@@ -1224,7 +1491,7 @@ pub fn run_with_options(
                                 attempts: attempt,
                                 skip_reason: None,
                                 start_sec: Some(start_sec),
-                                duration_sec: Some(step_start.elapsed().as_secs_f64()),
+                                duration_sec: Some(step_elapsed.as_secs_f64()),
                                 report: output.report,
                                 check: check_section.take(),
                                 measure,
@@ -1258,6 +1525,30 @@ pub fn run_with_options(
                             _ if step.is_check() => Some(check::not_run(step, &e)),
                             _ => None,
                         };
+                        let step_elapsed = step_start.elapsed();
+                        let fail_detail = match &e {
+                            Error::CheckFailed { check, .. } => Some(stdout_style.dimmed(format!(
+                                "({} {})",
+                                terminal::format_count(check.rows_returned),
+                                if check.rows_returned == 1 {
+                                    "row"
+                                } else {
+                                    "rows"
+                                }
+                            ))),
+                            _ => None,
+                        };
+                        println!(
+                            "{}",
+                            terminal::format_verb_line(
+                                stdout_style,
+                                VerbTone::Fail,
+                                "Failed",
+                                &step.name,
+                                fail_detail.as_deref(),
+                                Some(step_elapsed),
+                            )
+                        );
                         let _ =
                             state.record_step(&step.name, &sql_hash, "", "", StepStatus::Failed);
                         let _ = state.finish_run(&run_id, executed, "error", total_retries);
@@ -1269,7 +1560,7 @@ pub fn run_with_options(
                                 attempts: attempt,
                                 skip_reason: None,
                                 start_sec: Some(start_sec),
-                                duration_sec: Some(step_start.elapsed().as_secs_f64()),
+                                duration_sec: Some(step_elapsed.as_secs_f64()),
                                 report: None,
                                 check,
                                 measure: None,
@@ -1283,6 +1574,18 @@ pub fn run_with_options(
 
             // If we exhausted all attempts with an error, record failure and halt.
             if let Some(err) = last_error {
+                let step_elapsed = step_start.elapsed();
+                println!(
+                    "{}",
+                    terminal::format_verb_line(
+                        stdout_style,
+                        VerbTone::Fail,
+                        "Failed",
+                        &step.name,
+                        None,
+                        Some(step_elapsed),
+                    )
+                );
                 executed += 1;
                 let _ = state.record_step(&step.name, &sql_hash, "", "", StepStatus::Failed);
                 let _ = state.finish_run(&run_id, executed, "failed", total_retries);
@@ -1294,7 +1597,7 @@ pub fn run_with_options(
                         attempts: max_attempts,
                         skip_reason: None,
                         start_sec: Some(start_sec),
-                        duration_sec: Some(step_start.elapsed().as_secs_f64()),
+                        duration_sec: Some(step_elapsed.as_secs_f64()),
                         report: None,
                         // A check whose query did not run counts as failed, whatever its
                         // severity.
@@ -1335,7 +1638,7 @@ pub fn run_with_options(
         Ok(()) => {
             // --- on_success hook ---
             if let Some(ref success_hook) = manifest.hooks.on_success {
-                println!("{} {} ...", "[hook]".dimmed(), success_hook.name.bold());
+                let hook_start = Instant::now();
                 if let Err(e) = execute_hook(
                     "on_success",
                     success_hook,
@@ -1345,6 +1648,13 @@ pub fn run_with_options(
                     dir,
                     &env_map,
                 ) {
+                    print_hook_result(
+                        stdout_style,
+                        "on_success",
+                        &success_hook.name,
+                        false,
+                        hook_start.elapsed(),
+                    );
                     if e.refused_before_it_ran() {
                         step_loop_result = Err(e);
                         refused_after_success = true;
@@ -1352,6 +1662,14 @@ pub fn run_with_options(
                         // Non-fatal: report but keep Ok result.
                         report_hook_failure("on_success", success_hook, &e);
                     }
+                } else {
+                    print_hook_result(
+                        stdout_style,
+                        "on_success",
+                        &success_hook.name,
+                        true,
+                        hook_start.elapsed(),
+                    );
                 }
             }
         }
@@ -1392,7 +1710,7 @@ pub fn run_with_options(
                     _ => {}
                 }
 
-                println!("{} {} ...", "[hook]".dimmed(), failure_hook.name.bold());
+                let hook_start = Instant::now();
                 if let Err(hook_err) = execute_hook(
                     "on_failure",
                     failure_hook,
@@ -1402,8 +1720,23 @@ pub fn run_with_options(
                     dir,
                     &failure_env,
                 ) {
+                    print_hook_result(
+                        stdout_style,
+                        "on_failure",
+                        &failure_hook.name,
+                        false,
+                        hook_start.elapsed(),
+                    );
                     // Non-fatal: report but keep original error.
                     report_hook_failure("on_failure", failure_hook, &hook_err);
+                } else {
+                    print_hook_result(
+                        stdout_style,
+                        "on_failure",
+                        &failure_hook.name,
+                        true,
+                        hook_start.elapsed(),
+                    );
                 }
             }
         }
@@ -1474,11 +1807,7 @@ pub fn run_with_options(
     let write_record = |record: &contract::Contract, again: bool| {
         if let Err(e) = contract::write_contract(&runs_dir, &run_id, record) {
             let verb = if again { "rewrite" } else { "write" };
-            eprintln!(
-                "{} could not {verb} run contract: {}",
-                "warning:".yellow(),
-                e
-            );
+            terminal::eprintln_warning(format!("could not {verb} run contract: {e}"));
         }
     };
 
@@ -1557,7 +1886,7 @@ pub fn run_with_options(
             }
         }
 
-        println!("{} {} ...", "[hook]".dimmed(), exit_hook.name.bold());
+        let hook_start = Instant::now();
         if let Err(exit_err) = execute_hook(
             "on_exit",
             exit_hook,
@@ -1567,12 +1896,27 @@ pub fn run_with_options(
             dir,
             &exit_env,
         ) {
+            print_hook_result(
+                stdout_style,
+                "on_exit",
+                &exit_hook.name,
+                false,
+                hook_start.elapsed(),
+            );
             if exit_err.refused_before_it_ran() && step_loop_result.is_ok() {
                 step_loop_result = Err(exit_err);
                 refused_after_success = true;
             } else {
                 report_hook_failure("on_exit", exit_hook, &exit_err);
             }
+        } else {
+            print_hook_result(
+                stdout_style,
+                "on_exit",
+                &exit_hook.name,
+                true,
+                hook_start.elapsed(),
+            );
         }
 
         // The record again, as the hook left the run: its outcome, the outputs hashed once
@@ -1626,7 +1970,7 @@ pub fn run_with_options(
                 (Err(e), None)
             }
             (Err(e), Err(upload)) => {
-                eprintln!("{} {}", "error:".red(), upload);
+                terminal::eprintln_error(&upload);
                 (Err(e), None)
             }
         }
@@ -1650,10 +1994,7 @@ pub fn run_with_options(
             &dotenv_vars,
         );
         if let Some(error) = &delivery.error {
-            eprintln!(
-                "{} the notify webhook was not delivered: {error}",
-                "warning:".yellow()
-            );
+            terminal::eprintln_warning(format!("the notify webhook was not delivered: {error}"));
         }
         run_contract.run.notify = Some(delivery);
         write_record(&run_contract, true);
@@ -1665,16 +2006,29 @@ pub fn run_with_options(
     // Print summary and return the pipeline result (not hook result).
     match step_loop_result {
         Ok(()) => {
-            if skipped > 0 {
+            let step_noun = if executed == 1 { "step" } else { "steps" };
+            let count_text = format!("{executed} {step_noun}");
+            let extra = (skipped > 0).then(|| format!("{skipped} skipped"));
+            println!(
+                "\n{}",
+                terminal::format_summary_line(
+                    stdout_style,
+                    "Finished",
+                    &count_text,
+                    extra.as_deref(),
+                    pipeline_start.elapsed(),
+                )
+            );
+            for out in &run_written {
                 println!(
-                    "\n{} {}/{} steps succeeded, {} skipped (fresh).",
-                    "✓".green(),
-                    succeeded,
-                    total,
-                    skipped,
+                    "{}",
+                    terminal::format_plus_line(
+                        stdout_style,
+                        out.kind,
+                        &out.name,
+                        out.detail.as_deref(),
+                    )
                 );
-            } else {
-                println!("\n{} {}/{} steps succeeded.", "✓".green(), succeeded, total,);
             }
             let warned = run_contract.run.checks.warned;
             if fail_on_warn && warned > 0 {
@@ -1694,7 +2048,7 @@ fn settle_pin_recheck(result: Result<()>, recheck: Result<()>) -> (Result<()>, b
         (result, Ok(())) => (result, false),
         (Ok(()), Err(changed)) => (Err(changed), true),
         (Err(e), Err(changed)) => {
-            eprintln!("{} {}", "error:".red(), changed);
+            terminal::eprintln_error(&changed);
             (Err(e), false)
         }
     }
@@ -1856,7 +2210,7 @@ fn upload_run_records(
                 reason,
             };
             if first.is_some() {
-                eprintln!("{} {}", "error:".red(), e);
+                terminal::eprintln_error(&e);
             } else {
                 first = Some(e);
             }
