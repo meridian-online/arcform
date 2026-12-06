@@ -416,9 +416,9 @@ pub enum Error {
 
     #[error(
         "local assets: the download of pack '{pack_id}' was declined; run \
-         `arc assets pull {pack_id}` or pass --download-assets to install it"
+         `arc assets pull {pull}` or pass --download-assets to install it"
     )]
-    LocalAssetDownloadDeclined { pack_id: String },
+    LocalAssetDownloadDeclined { pack_id: String, pull: String },
 
     #[error("local assets: store I/O at {path}: {source}")]
     LocalAssetStoreIo {

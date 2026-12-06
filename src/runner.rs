@@ -2294,11 +2294,15 @@ fn would_run_with(
 /// classed as installed, to download without asking, to confirm, corrupt, or pinned at
 /// a revision this arc does not know. Runs no step, evaluates no precondition and
 /// downloads nothing.
-pub(crate) fn preflight_assets(dir: &Path) -> Result<PreflightReport> {
+///
+/// With `force`, as `arc run --force` runs every step, every step's packs are reported.
+pub(crate) fn preflight_assets(dir: &Path, force: bool) -> Result<PreflightReport> {
     let manifest = Manifest::load(dir)?;
     let packs = PackPlan::build(&manifest)?;
     let mut steps: std::collections::HashSet<String> = std::collections::HashSet::new();
-    if !packs.is_empty() {
+    if force {
+        steps.extend(manifest.steps.iter().map(|s| s.name.clone()));
+    } else if !packs.is_empty() {
         let asset_graph = AssetGraph::build(&manifest, dir);
         let would = would_run_with(&manifest, dir, &asset_graph, &packs)?;
         steps.extend(would.stale);

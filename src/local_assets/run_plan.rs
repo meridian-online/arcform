@@ -123,30 +123,61 @@ impl PackTarget {
         }
     }
 
-    fn preflight_entry(&self) -> PreflightPack {
-        let revision = self.revision.as_ref();
+    /// The `arc assets pull` argument that installs the revision this target needs:
+    /// `<id>@<rev>` for a pin, so a pin on an older revision is not answered with the
+    /// newest; the bare id for an unpinned rolling pack, so it installs as the rolling one.
+    fn pull_spec(&self) -> String {
+        match &self.pin {
+            Some(pin) => format!("{}@{}", self.def.id, pin.rev),
+            None => self.def.id.clone(),
+        }
+    }
+
+    /// The steps among `steps` that require this pack, in manifest order.
+    fn steps_among<'a>(
+        &'a self,
+        steps: &'a HashSet<String>,
+    ) -> impl Iterator<Item = &'a (String, String)> {
+        self.steps.iter().filter(move |(s, _)| steps.contains(s))
+    }
+
+    /// The preflight entry for this pack, naming only the steps among `steps` (those that
+    /// would run) and their reasons. An installed pack is described by the revision on
+    /// disk; a missing one by the revision a run would download.
+    fn preflight_entry(&self, steps: &HashSet<String>) -> PreflightPack {
+        let (rev, pack_sha256, download_bytes, unpacked_bytes) = match &self.installed {
+            Some(installed) => {
+                let known = self.def.find_revision(&installed.rev);
+                (
+                    installed.rev.clone(),
+                    installed.pack_sha256.clone(),
+                    known.map(PackRevision::download_bytes).unwrap_or(0),
+                    known
+                        .map(PackRevision::unpacked_bytes)
+                        .unwrap_or(installed.installed_bytes),
+                )
+            }
+            None => match &self.revision {
+                Some(r) => (
+                    r.rev.clone(),
+                    r.pack_sha256.clone(),
+                    r.download_bytes(),
+                    r.unpacked_bytes(),
+                ),
+                None => (String::new(), String::new(), 0, 0),
+            },
+        };
         PreflightPack {
             pack_id: self.def.id.clone(),
             name: self.def.name.clone(),
             policy: self.effective_policy().as_str().to_string(),
-            rev: self
-                .installed
-                .as_ref()
-                .map(|i| i.rev.clone())
-                .or_else(|| revision.map(|r| r.rev.clone()))
-                .unwrap_or_default(),
-            pack_sha256: self
-                .installed
-                .as_ref()
-                .map(|i| i.pack_sha256.clone())
-                .or_else(|| revision.map(|r| r.pack_sha256.clone()))
-                .unwrap_or_default(),
-            download_bytes: revision.map(PackRevision::download_bytes).unwrap_or(0),
-            unpacked_bytes: revision.map(PackRevision::unpacked_bytes).unwrap_or(0),
-            steps: self.steps.iter().map(|(s, _)| s.clone()).collect(),
+            rev,
+            pack_sha256,
+            download_bytes,
+            unpacked_bytes,
+            steps: self.steps_among(steps).map(|(s, _)| s.clone()).collect(),
             reasons: self
-                .steps
-                .iter()
+                .steps_among(steps)
                 .map(|(_, r)| r.clone())
                 .collect::<BTreeSet<_>>()
                 .into_iter()
@@ -341,9 +372,9 @@ impl PackPlan {
         for target in self.targets_for(steps) {
             if let Some(installed) = &target.installed {
                 if store.fast_check(installed).is_ok() {
-                    report.satisfied.push(target.preflight_entry());
+                    report.satisfied.push(target.preflight_entry(steps));
                 } else {
-                    report.corrupt.push(target.preflight_entry());
+                    report.corrupt.push(target.preflight_entry(steps));
                 }
                 continue;
             }
@@ -356,14 +387,14 @@ impl PackPlan {
                     pack_id: target.def.id.clone(),
                     rev: pin.rev,
                     sha256: pin.sha256,
-                    steps: target.steps.iter().map(|(s, _)| s.clone()).collect(),
+                    steps: target.steps_among(steps).map(|(s, _)| s.clone()).collect(),
                 });
                 continue;
             };
             if revision.download_bytes() < threshold_bytes {
-                report.auto_download.push(target.preflight_entry());
+                report.auto_download.push(target.preflight_entry(steps));
             } else {
-                report.confirm_required.push(target.preflight_entry());
+                report.confirm_required.push(target.preflight_entry(steps));
             }
         }
         Ok(report)
@@ -371,6 +402,10 @@ impl PackPlan {
 
     /// Make every pack the steps in `steps` need present and checked, downloading what
     /// `options` and the threshold allow, before any step runs.
+    ///
+    /// Everything that can refuse the run does so before the first byte is fetched: an
+    /// unknown pin, a run that may not download, an installed pack that fails its check,
+    /// and a declined prompt. Only then are the missing packs downloaded.
     pub(crate) fn ensure(
         &mut self,
         steps: &HashSet<String>,
@@ -388,69 +423,87 @@ impl PackPlan {
         let threshold = auto_download_threshold()?;
         let no_download = options.no_download || offline_from_env();
 
-        // Refuse before downloading anything: an unknown pin, or downloads not allowed.
-        let mut missing: Vec<String> = Vec::new();
+        // An unknown pin can never be satisfied; the rest are the packs to download.
+        let mut missing: Vec<&PackTarget> = Vec::new();
         for id in &needed {
             let target = &self.targets[id];
             if target.installed.is_some() {
                 continue;
             }
             if target.revision.is_none() {
-                let pin = target.pin.as_ref();
                 return Err(Error::LocalAssetUnknownRevision {
                     pack_id: id.clone(),
-                    rev: pin.map(|p| p.rev.clone()).unwrap_or_default(),
+                    rev: target
+                        .pin
+                        .as_ref()
+                        .map(|p| p.rev.clone())
+                        .unwrap_or_default(),
                 });
             }
-            missing.push(id.clone());
+            missing.push(target);
         }
         if no_download && !missing.is_empty() {
             return Err(Error::LocalAssetDownloadRefused {
                 is_are: if missing.len() == 1 { "is" } else { "are" },
-                pack_ids: missing.join(", "),
+                pack_ids: missing
+                    .iter()
+                    .map(|t| t.def.id.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", "),
                 pull: missing
                     .iter()
-                    .map(|id| format!("`arc assets pull {id}`"))
+                    .map(|t| format!("`arc assets pull {}`", t.pull_spec()))
                     .collect::<Vec<_>>()
                     .join(", "),
             });
         }
 
+        // The installed packs are checked before anything is downloaded.
         for id in &needed {
-            let target = &self.targets[id];
-            if let Some(installed) = &target.installed {
+            if let Some(installed) = &self.targets[id].installed {
                 let checked = if options.verify_assets {
                     store.full_verify(installed)
                 } else {
                     store.fast_check(installed)
                 };
                 checked.map_err(|e| corrupt(id, e))?;
-                continue;
             }
+        }
+
+        // Every pack at or above the threshold is agreed to before the first download.
+        let interactive = std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
+        for target in &missing {
             let revision = target
                 .revision
-                .clone()
-                .expect("an unknown pin was refused above");
+                .as_ref()
+                .expect("unknown pins refused above");
             let bytes = revision.download_bytes();
-            if bytes >= threshold && !options.download_assets {
-                let interactive = std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
-                if interactive {
-                    if !confirm_download(&target.def, bytes)? {
-                        return Err(Error::LocalAssetDownloadDeclined {
-                            pack_id: id.clone(),
-                        });
-                    }
-                } else {
-                    eprintln!(
-                        "note: downloading {} ({}, {}): at or above the {} auto-download \
-                         threshold; pass --no-download-assets to refuse",
-                        target.def.name,
-                        target.def.id,
-                        format_bytes(bytes),
-                        format_bytes(threshold)
-                    );
-                }
+            if bytes < threshold || options.download_assets {
+                continue;
             }
+            if interactive {
+                if !confirm_download(&target.def, bytes)? {
+                    return Err(Error::LocalAssetDownloadDeclined {
+                        pack_id: target.def.id.clone(),
+                        pull: target.pull_spec(),
+                    });
+                }
+            } else {
+                eprintln!(
+                    "note: downloading {} ({}, {}): at or above the {} auto-download \
+                     threshold; pass --no-download-assets to refuse",
+                    target.def.name,
+                    target.def.id,
+                    format_bytes(bytes),
+                    format_bytes(threshold)
+                );
+            }
+        }
+
+        let missing: Vec<String> = missing.iter().map(|t| t.def.id.clone()).collect();
+        for id in &missing {
+            let target = &self.targets[id];
+            let revision = target.revision.clone().expect("unknown pins refused above");
             let installed = pull_pack(
                 &store,
                 &target.def,

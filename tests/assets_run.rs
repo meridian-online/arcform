@@ -4,7 +4,9 @@
 //!
 //! Drives the compiled `arc` binary with the debug-only `pack_probe` operator (enabled by
 //! `ARCFORM_TEST_PACK_PROBE=1`), a JSON catalogue named by `ARCFORM_ASSETS_CATALOGUE`, and a
-//! local `TcpListener` HTTP server: no external network.
+//! local `TcpListener` HTTP server: no external network. `pack_probe` exists only in a
+//! debug build, so a release test run skips this file.
+#![cfg(debug_assertions)]
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -521,6 +523,18 @@ fn removing_rolling_pack_keeps_clean_step_skipped_and_installing_new_revision_ma
     assert!(text.contains("probe [skip: hash_clean]"), "{text}");
     assert!(text.contains("downstream ..."), "{text}");
 
+    // Preflight agrees: the clean probe needs nothing, unless every step is forced.
+    let report: Value =
+        serde_json::from_slice(&env.ok(&["run", "--preflight-assets", "--json"]).stdout).unwrap();
+    assert_eq!(report["auto_download"], json!([]), "{report}");
+    let forced: Value = serde_json::from_slice(
+        &env.ok(&["run", "--force", "--preflight-assets", "--json"])
+            .stdout,
+    )
+    .unwrap();
+    assert_eq!(forced["auto_download"][0]["pack_id"], "addr", "{forced}");
+    assert_eq!(forced["auto_download"][0]["steps"], json!(["probe"]));
+
     // A newer rolling revision installed makes the probe stale, naming the update.
     env.set_catalogue(&json!([pack_json(
         &server,
@@ -593,4 +607,71 @@ fn run_verify_assets_catches_same_length_tampering() {
 
     // The fast check on load sees the same length and lets the run through.
     env.ok(&["run"]);
+}
+
+#[test]
+fn offline_refusal_for_a_pinned_pack_names_its_pinned_revision() {
+    let new = Rev::new("2026-02", "/w2.bin", b"weights-v2".to_vec());
+    let old = Rev::new("2026-01", "/w1.bin", b"weights-v1".to_vec());
+    let server = LocalHttpServer::start(vec![
+        (new.route.to_string(), new.bytes.clone()),
+        (old.route.to_string(), old.bytes.clone()),
+    ]);
+    let catalogue = json!([pack_json(
+        &server,
+        "weights",
+        "pinned",
+        "w.bin",
+        &[&new, &old]
+    )]);
+    let pin = format!(
+        "packs:\n  weights:\n    rev: \"2026-01\"\n    sha256: \"{}\"\n",
+        old.pack_sha("w.bin")
+    );
+    let env = TestEnv::new(&catalogue, &probe_manifest("weights", &pin));
+
+    let refused = env.cmd(&["run", "--offline"]);
+    assert!(!refused.status.success());
+    let err = stderr(&refused);
+    assert!(err.contains("`arc assets pull weights@2026-01`"), "{err}");
+
+    // The command it names installs the pinned revision, and the run then loads it.
+    env.ok(&["assets", "pull", "weights@2026-01", "--json"]);
+    env.ok(&["run", "--offline"]);
+    let probe = std::fs::read_to_string(env.proto.join("build/probe.tsv")).unwrap();
+    assert!(probe.contains("\t2026-01\t"), "{probe}");
+    let record = env.newest_record();
+    assert_eq!(record["steps"][0]["packs"][0]["policy"], "pinned");
+}
+
+#[test]
+fn a_corrupt_installed_pack_refuses_the_run_before_any_download() {
+    let missing = Rev::new("2026-01", "/aaa.bin", b"first-pack".to_vec());
+    let broken = Rev::new("2026-01", "/zzz.bin", b"second-pack".to_vec());
+    let server = LocalHttpServer::start(vec![
+        (missing.route.to_string(), missing.bytes.clone()),
+        (broken.route.to_string(), broken.bytes.clone()),
+    ]);
+    let catalogue = json!([
+        pack_json(&server, "aaa", "rolling", "a.bin", &[&missing]),
+        pack_json(&server, "zzz", "rolling", "z.bin", &[&broken]),
+    ]);
+    let env = TestEnv::new(&catalogue, &probe_manifest("aaa, zzz", ""));
+    env.ok(&["assets", "pull", "zzz", "--json"]);
+    let data_file = env
+        .pack_data_dir("zzz", &broken.pack_sha("z.bin"))
+        .join("z.bin");
+    std::fs::write(&data_file, b"short").unwrap();
+    let before = server.requests();
+
+    let out = env.cmd(&["run"]);
+    assert!(!out.status.success());
+    let err = stderr(&out);
+    assert!(err.contains("arc assets pull --force zzz"), "{err}");
+    assert_eq!(
+        server.requests(),
+        before,
+        "nothing may download before the refusal"
+    );
+    assert!(!env.assets_dir.join("packs/aaa").exists());
 }
