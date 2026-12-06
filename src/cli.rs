@@ -1717,7 +1717,13 @@ fn test_protocol(
     writeln!(
         out,
         "{}",
-        terminal::format_summary_line(style, "Finished", &count_text, Some(&extra), start.elapsed())
+        terminal::format_summary_line(
+            style,
+            "Finished",
+            &count_text,
+            Some(&extra),
+            start.elapsed()
+        )
     )?;
     if let Some(path) = junit {
         std::fs::write(path, junit_xml(&protocol, &results)).map_err(|e| {

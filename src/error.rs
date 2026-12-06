@@ -729,7 +729,7 @@ impl Error {
                     crate::engine::VETTED_EXTENSIONS_DOC
                 )),
             Error::NoTokenizer { which, error } => {
-                Diagnostic::new("DuckDB cannot tokenize SQL, so no step was run")
+                Diagnostic::new("DuckDB cannot tokenize SQL. No step was run.")
                     .with_cause(crate::engine::no_tokenizer_cause(which, error))
                     .with_hint(crate::engine::release_install_fix())
             }
@@ -978,10 +978,14 @@ impl Error {
                 path.display()
             ))
             .with_cause(reason.clone()),
-            Error::TestFile { .. }
-            | Error::SqlReader(_)
-            | Error::TestsFailed { .. }
-            | Error::Io(_) => {
+            Error::Io(err) => {
+                let mut diag = Diagnostic::new(err.to_string());
+                if let Some(src) = std::error::Error::source(err) {
+                    diag = diag.with_causes(std_error_chain(src));
+                }
+                diag
+            }
+            Error::TestFile { .. } | Error::SqlReader(_) | Error::TestsFailed { .. } => {
                 let mut diag = Diagnostic::new(self.to_string());
                 if let Some(src) = std::error::Error::source(self) {
                     diag = diag.with_causes(std_error_chain(src));
@@ -1382,8 +1386,14 @@ mod diagnostic_tests {
     #[test]
     fn manifest_not_found_offers_init_hint() {
         let rendered = render(&Error::ManifestNotFound);
-        assert!(rendered.starts_with("error: arcform.yaml not found"), "{rendered}");
-        assert!(rendered.contains("\nhint: Run `arc init <name>`"), "{rendered}");
+        assert!(
+            rendered.starts_with("error: arcform.yaml not found"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("\nhint: Run `arc init <name>`"),
+            "{rendered}"
+        );
     }
 
     #[test]
@@ -1407,9 +1417,15 @@ mod diagnostic_tests {
         let missing = render(&Error::MissingParam {
             name: "release".into(),
         });
-        assert!(missing.contains("error: missing required parameter 'release'"), "{missing}");
+        assert!(
+            missing.contains("error: missing required parameter 'release'"),
+            "{missing}"
+        );
         assert!(missing.contains("  cause: "), "{missing}");
-        assert!(missing.contains("\nhint: Pass `--param release=<value>`"), "{missing}");
+        assert!(
+            missing.contains("\nhint: Pass `--param release=<value>`"),
+            "{missing}"
+        );
 
         let dep = render(&Error::DependencyOrder {
             reader: "a".into(),
@@ -1418,17 +1434,29 @@ mod diagnostic_tests {
         });
         assert!(dep.contains("error: dependency order violation"), "{dep}");
         assert!(dep.contains("  cause: step 'a' reads asset 't'"), "{dep}");
-        assert!(dep.contains("\nhint: Move step 'b' before step 'a'"), "{dep}");
+        assert!(
+            dep.contains("\nhint: Move step 'b' before step 'a'"),
+            "{dep}"
+        );
     }
 
     #[test]
     fn extension_refused_lists_each_refusal_as_a_cause_with_doc_hint() {
         let err = Error::ExtensionRefused {
-            refusals: vec!["step 'a': INSTALL foo".into(), "step 'b': INSTALL bar".into()],
+            refusals: vec![
+                "step 'a': INSTALL foo".into(),
+                "step 'b': INSTALL bar".into(),
+            ],
         };
         let rendered = render(&err);
-        assert!(rendered.contains("  cause: step 'a': INSTALL foo\n"), "{rendered}");
-        assert!(rendered.contains("  cause: step 'b': INSTALL bar\n"), "{rendered}");
+        assert!(
+            rendered.contains("  cause: step 'a': INSTALL foo\n"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("  cause: step 'b': INSTALL bar\n"),
+            "{rendered}"
+        );
         assert!(rendered.contains("\nhint: "), "{rendered}");
     }
 
@@ -1437,13 +1465,28 @@ mod diagnostic_tests {
         let pack = render(&Error::LocalAssetNotInstalled {
             pack_id: "addr".into(),
         });
-        assert!(pack.contains("error: local assets: pack 'addr' is not installed"), "{pack}");
-        assert!(pack.contains("\nhint: Run `arc assets pull addr` first."), "{pack}");
+        assert!(
+            pack.contains("error: local assets: pack 'addr' is not installed"),
+            "{pack}"
+        );
+        assert!(
+            pack.contains("\nhint: Run `arc assets pull addr` first."),
+            "{pack}"
+        );
 
         let reg = render(&Error::RegistryUnknownEntry {
             query: "ghost".into(),
         });
-        assert!(reg.contains("error: registry: unknown entry 'ghost'"), "{reg}");
+        assert!(
+            reg.contains("error: registry: unknown entry 'ghost'"),
+            "{reg}"
+        );
         assert!(reg.contains("\nhint: Run `arc registry list`"), "{reg}");
+    }
+
+    #[test]
+    fn io_error_does_not_duplicate_itself_as_cause() {
+        let rendered = render(&Error::Io(std::io::Error::other("plain message")));
+        assert_eq!(rendered, "error: plain message\n");
     }
 }

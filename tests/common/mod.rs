@@ -33,7 +33,10 @@ pub fn step_outcome(stdout: &str, step: &str) -> String {
         .find_map(|l| {
             let trimmed = l.trim_start();
             let (verb, rest) = trimmed.split_once(' ')?;
-            if !matches!(verb, "Ran" | "Checked" | "Measured" | "Warned" | "Skipped") {
+            if !matches!(
+                verb,
+                "Ran" | "Checked" | "Measured" | "Warned" | "Failed" | "Skipped"
+            ) {
                 return None;
             }
             let tail = rest.strip_prefix(step)?;

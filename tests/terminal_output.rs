@@ -146,7 +146,9 @@ hooks:
         "+ table line missing:\n{stdout}"
     );
     assert!(
-        stdout.lines().any(|l| l.starts_with(" + file build/items.csv (")),
+        stdout
+            .lines()
+            .any(|l| l.starts_with(" + file build/items.csv (")),
         "+ file line missing:\n{stdout}"
     );
 
@@ -195,19 +197,41 @@ steps:
     sql: models/b.sql
 ",
     );
-    write(&dir, "models/a.sql", "CREATE OR REPLACE TABLE t1 AS SELECT 1 AS x;\n");
-    write(&dir, "models/b.sql", "CREATE OR REPLACE TABLE t2 AS SELECT x FROM t1;\n");
+    write(
+        &dir,
+        "models/a.sql",
+        "CREATE OR REPLACE TABLE t1 AS SELECT 1 AS x;\n",
+    );
+    write(
+        &dir,
+        "models/b.sql",
+        "CREATE OR REPLACE TABLE t2 AS SELECT x FROM t1;\n",
+    );
 
     let first = arc_cmd(&dir, &db_dir, &["run"]).output().unwrap();
-    assert!(first.status.success(), "{}", String::from_utf8_lossy(&first.stderr));
+    assert!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
 
     let second = arc_cmd(&dir, &db_dir, &["run"]).output().unwrap();
     let stdout = String::from_utf8_lossy(&second.stdout);
-    assert!(second.status.success(), "{}", String::from_utf8_lossy(&second.stderr));
+    assert!(
+        second.status.success(),
+        "{}",
+        String::from_utf8_lossy(&second.stderr)
+    );
     assert!(stdout.contains("    Skipped a (hash_clean)\n"), "{stdout}");
     assert!(stdout.contains("    Skipped b (hash_clean)\n"), "{stdout}");
-    assert!(stdout.contains("\nFinished 0 steps (2 skipped) in "), "{stdout}");
-    assert!(!stdout.contains("\n + "), "nothing changed so no `+` lines:\n{stdout}");
+    assert!(
+        stdout.contains("\nFinished 0 steps (2 skipped) in "),
+        "{stdout}"
+    );
+    assert!(
+        !stdout.contains("\n + "),
+        "nothing changed so no `+` lines:\n{stdout}"
+    );
 }
 
 #[test]
@@ -221,7 +245,10 @@ fn structured_errors_print_indented_causes_and_hints_on_stderr() {
     let out = arc_cmd(&empty, &db_dir, &["run"]).output().unwrap();
     assert_eq!(out.status.code(), Some(1));
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(!stderr.contains('\u{1b}'), "piped stderr must be plain:\n{stderr:?}");
+    assert!(
+        !stderr.contains('\u{1b}'),
+        "piped stderr must be plain:\n{stderr:?}"
+    );
     assert!(
         stderr.starts_with("error: arcform.yaml not found in current directory\n"),
         "{stderr}"
@@ -269,7 +296,11 @@ steps:
     sql: models/broken.sql
 ",
     );
-    write(&fail_dir, "models/broken.sql", "SELECT * FROM no_such_table;\n");
+    write(
+        &fail_dir,
+        "models/broken.sql",
+        "SELECT * FROM no_such_table;\n",
+    );
     let out = arc_cmd(&fail_dir, &db_dir, &["run"]).output().unwrap();
     assert_eq!(out.status.code(), Some(2));
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -305,10 +336,15 @@ steps:
     );
 
     // Piped default (`--color auto`) emits no ANSI escapes.
-    let piped = arc_cmd(&dir, &db_dir, &["run", "--force"]).output().unwrap();
+    let piped = arc_cmd(&dir, &db_dir, &["run", "--force"])
+        .output()
+        .unwrap();
     assert!(piped.status.success());
     let piped_out = String::from_utf8_lossy(&piped.stdout);
-    assert!(!piped_out.contains('\u{1b}'), "piped default:\n{piped_out:?}");
+    assert!(
+        !piped_out.contains('\u{1b}'),
+        "piped default:\n{piped_out:?}"
+    );
 
     // `--color always` forces ANSI escapes even on a pipe.
     let always = arc_cmd(&dir, &db_dir, &["--color", "always", "run", "--force"])
@@ -345,7 +381,12 @@ steps:
 }
 
 #[cfg(unix)]
-fn run_in_pty(dir: &Path, db_dir: &Path, args: &[&str], extra_env: &[(&str, &str)]) -> (i32, String) {
+fn run_in_pty(
+    dir: &Path,
+    db_dir: &Path,
+    args: &[&str],
+    extra_env: &[(&str, &str)],
+) -> (i32, String) {
     use std::io::Read;
     use std::os::fd::{FromRawFd, OwnedFd};
     use std::process::Stdio;

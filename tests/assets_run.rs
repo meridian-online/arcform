@@ -385,11 +385,7 @@ fn run_auto_downloads_below_threshold_and_records_packs_in_b5_1_contract() {
     let env = TestEnv::new(&catalogue, &probe_manifest("addr", ""));
 
     let out = env.ok(&["run"]);
-    assert!(
-        stderr(&out).contains("Installed addr"),
-        "{}",
-        stderr(&out)
-    );
+    assert!(stderr(&out).contains("Installed addr"), "{}", stderr(&out));
 
     // The operator was handed the verified `data/` directory of the installed revision.
     let pack_sha = addr.pack_sha("addresses.bin");

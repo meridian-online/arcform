@@ -127,15 +127,30 @@ fn notes(out: &Output) -> Vec<String> {
         .collect()
 }
 
-/// `arc`'s refusal on stderr, without its `error: ` prefix.
+/// `arc`'s refusal on stderr, flattened from structured `error:` / `  cause:` lines back
+/// to the single-line `Display` wording for direct comparison with `operation_model`.
 fn refusal(out: &Output) -> String {
     assert!(!out.status.success(), "arc did not refuse");
     let stderr = String::from_utf8_lossy(&out.stderr);
-    stderr
-        .trim_end()
-        .strip_prefix("error: ")
-        .unwrap_or_else(|| panic!("no `error: ` on stderr:\n{stderr}"))
-        .to_string()
+    let mut lines = stderr.trim_end().lines();
+    let head = lines
+        .next()
+        .and_then(|l| l.strip_prefix("error: "))
+        .unwrap_or_else(|| panic!("no `error: ` on stderr:\n{stderr}"));
+    let mut causes = Vec::new();
+    for line in lines {
+        if line.is_empty() || line.starts_with("hint: ") {
+            break;
+        }
+        if let Some(cause) = line.strip_prefix("  cause: ") {
+            causes.push(cause);
+        }
+    }
+    if causes.is_empty() {
+        head.to_string()
+    } else {
+        format!("{head}: {}", causes.join(": "))
+    }
 }
 
 fn cases() -> Vec<Case> {

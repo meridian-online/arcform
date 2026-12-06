@@ -267,9 +267,11 @@ fn collect_written_outputs(
     let mut outputs = Vec::new();
     for lowered in &assets.produces {
         let display_name = match assets.declared_case.get(lowered) {
-            Some(spellings) if spellings.len() == 1 => {
-                spellings.iter().next().cloned().unwrap_or_else(|| lowered.clone())
-            }
+            Some(spellings) if spellings.len() == 1 => spellings
+                .iter()
+                .next()
+                .cloned()
+                .unwrap_or_else(|| lowered.clone()),
             _ => lowered.clone(),
         };
         let kind = assets.declared_kind.get(lowered).copied();
@@ -1406,12 +1408,8 @@ pub fn run_with_options(
                             &mut run_measures,
                         );
                         let step_elapsed = step_start.elapsed();
-                        let written = collect_written_outputs(
-                            step,
-                            dir,
-                            &asset_graph,
-                            measure.as_ref(),
-                        );
+                        let written =
+                            collect_written_outputs(step, dir, &asset_graph, measure.as_ref());
                         record_run_written(&mut run_written, &written);
                         if step.is_check() {
                             if let Some(section) = check_section.as_ref().filter(|c| !c.success) {
