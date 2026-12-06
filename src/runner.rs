@@ -297,33 +297,36 @@ fn collect_written_outputs(
                 });
             }
             Some(AssetKind::File) => {
-                let detail = std::fs::metadata(dir.join(&display_name))
-                    .ok()
-                    .filter(|m| m.is_file())
-                    .map(|m| terminal::format_bytes(m.len()));
-                outputs.push(WrittenOutput {
-                    kind: "file",
-                    name: display_name,
-                    detail,
-                });
+                if let Ok(meta) = std::fs::metadata(dir.join(&display_name))
+                    && meta.is_file()
+                {
+                    outputs.push(WrittenOutput {
+                        kind: "file",
+                        name: display_name,
+                        detail: Some(terminal::format_bytes(meta.len())),
+                    });
+                }
             }
             Some(AssetKind::Directory) => {
-                let detail = std::fs::read_dir(dir.join(&display_name))
-                    .ok()
-                    .map(|rd| rd.count() as u64)
-                    .filter(|&count| count > 0)
-                    .map(|count| {
-                        format!(
-                            "{} {}",
-                            terminal::format_count(count),
-                            if count == 1 { "entry" } else { "entries" }
-                        )
+                let path = dir.join(&display_name);
+                if std::fs::metadata(&path).is_ok_and(|m| m.is_dir()) {
+                    let detail = std::fs::read_dir(&path)
+                        .ok()
+                        .map(|rd| rd.count() as u64)
+                        .filter(|&count| count > 0)
+                        .map(|count| {
+                            format!(
+                                "{} {}",
+                                terminal::format_count(count),
+                                if count == 1 { "entry" } else { "entries" }
+                            )
+                        });
+                    outputs.push(WrittenOutput {
+                        kind: "dir",
+                        name: display_name,
+                        detail,
                     });
-                outputs.push(WrittenOutput {
-                    kind: "dir",
-                    name: display_name,
-                    detail,
-                });
+                }
             }
             Some(AssetKind::Pattern | AssetKind::Remote) | None => {
                 let path = dir.join(&display_name);
@@ -1096,6 +1099,18 @@ pub fn run_with_options(
             if let Some(pt) = pipeline_timeout {
                 let elapsed = pipeline_start.elapsed();
                 if elapsed >= pt {
+                    let detail = stdout_style.dimmed("(pipeline timeout)");
+                    println!(
+                        "{}",
+                        terminal::format_verb_line(
+                            stdout_style,
+                            VerbTone::Fail,
+                            "Failed",
+                            &step.name,
+                            Some(&detail),
+                            None,
+                        )
+                    );
                     let _ = state.finish_run(&run_id, executed, "timeout", total_retries);
                     return Err(Error::PipelineTimeout {
                         step: step.name.clone(),
@@ -1108,6 +1123,17 @@ pub fn run_with_options(
             let sql_hash = if let Some(sql) = step.sql_file() {
                 let sql_path = dir.join(sql);
                 if !sql_path.exists() {
+                    println!(
+                        "{}",
+                        terminal::format_verb_line(
+                            stdout_style,
+                            VerbTone::Fail,
+                            "Failed",
+                            &step.name,
+                            None,
+                            None,
+                        )
+                    );
                     return Err(Error::SqlFileNotFound {
                         step: step.name.clone(),
                         path: sql_path,

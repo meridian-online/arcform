@@ -3,6 +3,9 @@
 //! every time. Nothing here touches the network: the SQL step that reads a URL sits
 //! behind a step that fails, so it is declared and in the graph but never run.
 
+#[allow(dead_code)]
+mod common;
+
 use std::path::Path;
 use std::process::{Command, Output};
 
@@ -87,8 +90,13 @@ fn a_step_reading_a_url_runs_every_time_without_a_missing_file_warning() {
         let stdout = String::from_utf8_lossy(&run.stdout);
         let stderr = String::from_utf8_lossy(&run.stderr);
         assert!(run.status.success(), "stdout:\n{stdout}\nstderr:\n{stderr}");
+        assert_eq!(
+            common::step_outcome(&stdout, "touch"),
+            "ran",
+            "run {round}: the step reads a URL, so it must run and not skip:\n{stdout}"
+        );
         assert!(
-            !stdout.contains("[skip"),
+            !stdout.contains("Skipped "),
             "run {round}: the step reads a URL, so it must not skip:\n{stdout}"
         );
         assert!(

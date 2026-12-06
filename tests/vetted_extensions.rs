@@ -826,7 +826,7 @@ fn a_refused_protocol_prints_what_it_printed_before() {
 const NO_SHAPE_BEFORE_STDOUT: &str = "        Ran setup (on_init hook) in …\n\
 \x20       Ran load -> a in …\n\
 \x20       Ran ask -> b in …\n\
-\x20       Ran export -> out.csv in …\n\
+\x20       Ran export in …\n\
 \n\
 Asset graph (3 nodes):\n\
 \x20\x20a [table]\n\
@@ -840,7 +840,6 @@ Asset graph (3 nodes):\n\
 Finished 3 steps in …\n\
 \x20+ table a\n\
 \x20+ table b\n\
-\x20+ file out.csv\n\
 ";
 const NO_SHAPE_BEFORE_STDERR: &str = "warning: step 'ask' calls the table function 'query', whose arguments arc does not read, so what the step reads and writes is unknown — `depends_on:` and `produces:` declare what the step reads and writes\n\
 warning: step 'export' succeeded but does not appear to have produced: out.csv — arc will keep re-running this step until its own work (or the manifest's produces:) matches\n";

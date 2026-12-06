@@ -235,6 +235,46 @@ steps:
 }
 
 #[test]
+fn missing_declared_file_is_omitted_from_step_outputs_and_plus_list() {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path().join("proto");
+    let db_dir = tmp.path().join("db");
+    fs::create_dir_all(&dir).unwrap();
+
+    write(
+        &dir,
+        "arcform.yaml",
+        "\
+name: missing_file_demo
+steps:
+  - name: ghost
+    command: \"true\"
+    produces: [build/ghost.csv]
+",
+    );
+
+    let out = arc_cmd(&dir, &db_dir, &["run"]).output().unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "step succeeded:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("does not appear to have produced: build/ghost.csv"),
+        "expected missing-file warning on stderr:\n{stderr}"
+    );
+    assert!(
+        stdout.contains("        Ran ghost in "),
+        "missing file must not appear in step `->` detail:\n{stdout}"
+    );
+    assert!(
+        !stdout.contains(" + file build/ghost.csv"),
+        "missing file must not appear in `+` list:\n{stdout}"
+    );
+}
+
+#[test]
 fn structured_errors_print_indented_causes_and_hints_on_stderr() {
     let tmp = TempDir::new().unwrap();
     let empty = tmp.path().join("empty");

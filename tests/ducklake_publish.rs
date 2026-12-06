@@ -207,7 +207,10 @@ fn a_failed_build_never_reaches_the_publish() {
         "a broken build fails the Run:\n{stdout}\n{stderr}"
     );
     assert!(
-        !stdout.contains("] publish ") && !stderr.contains("ducklake_publish:"),
+        !stdout.contains("Ran publish")
+            && !stdout.contains("Failed publish")
+            && !stdout.contains("Skipped publish")
+            && !stderr.contains("ducklake_publish:"),
         "the publish step was reached:\n{stdout}\n{stderr}"
     );
     assert_eq!(snapshots(p), published, "the catalog gained a snapshot");
