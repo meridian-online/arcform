@@ -7198,6 +7198,14 @@ steps:
             ),
             ParamStaleness::Stale("recorded parameter state could not be read".to_string())
         );
+
+        // With no manifest params declared, step_referenced_params returns empty without
+        // requiring source files on disk.
+        fs::remove_file(dir.path().join("models/year.sql")).unwrap();
+        assert_eq!(
+            step_referenced_params(uses_year, dir.path(), &empty_params),
+            Some(std::collections::BTreeSet::new())
+        );
     }
 
     #[test]

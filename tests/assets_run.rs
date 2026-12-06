@@ -796,4 +796,16 @@ steps:
         changed["auto_download"][0]["pack_id"], "p1",
         "changed --param must make downstream pack step stale in preflight: {changed}"
     );
+
+    // A malformed --param is refused by --preflight-assets rather than silently dropped.
+    let bad = env.cmd(&["run", "--preflight-assets", "--param", "missing_equals"]);
+    assert!(
+        !bad.status.success(),
+        "malformed --param must fail --preflight-assets"
+    );
+    let err = stderr(&bad);
+    assert!(
+        err.contains("missing_equals") && err.contains("KEY=VALUE"),
+        "{err}"
+    );
 }
