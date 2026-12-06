@@ -1,5 +1,5 @@
 //! The reader gate: DuckDB's own parse reads every statement of every SQL file in the
-//! repo, and what it reads of four of those files is pinned statement by statement.
+//! repo, and what it reads of five of those files is pinned statement by statement.
 //!
 //! Every `.sql` file under `tests/fixtures` and `examples` is read, so a new one joins
 //! the gate without being listed; a `build` directory is a run's output and is skipped.
@@ -12,10 +12,11 @@
 //! names any reader but `duckdb` for fails the gate, as does a run that says no DuckDB 2
 //! answered, so a form DuckDB's reading stops taking is caught by the file that holds it.
 //!
-//! `PINNED` holds what each statement of four files produces and reads. They are the
+//! `PINNED` holds what each statement of five files produces and reads. They are the
 //! files whose statements arc's own parser read differently or not at all: a `PIVOT`
 //! over a `WITH`, `CREATE FUNCTION` and `CREATE MACRO`, `ATTACH`, `DROP TABLE`, `CALL`,
-//! a column list `AS VALUES`, and the tables read inside an `EXISTS` or a scalar subquery.
+//! a column list `AS VALUES`, the tables read inside an `EXISTS` or a scalar subquery,
+//! and bare single-quoted `FROM '…'` file, pattern and URL reads.
 //!
 //! The pins are of names only: the contract records what a statement produces and reads by
 //! name, and not the kind of each (a file, a glob pattern, a directory) or the table
@@ -132,6 +133,15 @@ const PINNED: &[(&str, &[Pin])] = &[
                 &["ncen_series"],
                 &["build/ncen/*/FUND_REPORTED_INFO.tsv", "gleif"],
             ),
+        ],
+    ),
+    (
+        "tests/fixtures/bare_quoted_read.sql",
+        &[
+            (&["local_data"], &["Data/Raw.csv"]),
+            (&["glob_data"], &["Data/*.parquet"]),
+            (&["remote_data"], &["https://Example.Org/Feed.csv"]),
+            (&["quoted_table"], &["quotedtable"]),
         ],
     ),
 ];
@@ -329,4 +339,99 @@ fn duckdbs_parse_reads_every_statement_of_every_sql_file_in_the_repo() {
         failures.len(),
         failures.join("\n\n")
     );
+}
+
+#[test]
+#[ignore = "needs the DuckDB 2.0 build ARC_DUCKDB_RECORD_BIN names; ci.yml's build job \
+            runs it on the v2.0.0 release CLI with --include-ignored"]
+fn bare_quoted_reads_agree_under_both_readers() {
+    use arcform::spec::{ReadOptions, read_protocol};
+
+    let duckdb_bin = PathBuf::from(duckdb());
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/bare_quoted_read.sql");
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::copy(&fixture, dir.path().join("read.sql")).unwrap();
+    std::fs::write(
+        dir.path().join("arcform.yaml"),
+        "name: parity\nengine: duckdb\ndb: parity.duckdb\nsteps:\n  \
+         - name: read\n    sql: read.sql\n",
+    )
+    .unwrap();
+
+    let by_duckdb = read_protocol(
+        dir.path(),
+        &ReadOptions {
+            duckdb: Some(duckdb_bin),
+        },
+    )
+    .expect("DuckDB reading");
+    let by_fallback = read_protocol(
+        dir.path(),
+        &ReadOptions {
+            duckdb: Some(dir.path().join("no-such-duckdb")),
+        },
+    )
+    .expect("fallback reading");
+
+    assert!(
+        by_duckdb.steps[0]
+            .statements
+            .iter()
+            .all(|s| s.read_by == "duckdb"),
+        "expected DuckDB to read every statement: {:?}",
+        by_duckdb.steps[0].statements
+    );
+    assert!(
+        by_fallback.steps[0]
+            .statements
+            .iter()
+            .all(|s| s.read_by == "sqlparser"),
+        "expected sqlparser fallback to read every statement: {:?}",
+        by_fallback.steps[0].statements
+    );
+    assert_eq!(
+        by_duckdb.assets, by_fallback.assets,
+        "asset names and kinds must match between DuckDB and the fallback reader"
+    );
+    let stmt_pairs = |stmts: &[arcform::spec::StatementReading]| -> Vec<_> {
+        stmts
+            .iter()
+            .map(|s| (s.creates.clone(), s.changes.clone(), s.reads.clone()))
+            .collect()
+    };
+    assert_eq!(
+        stmt_pairs(&by_duckdb.steps[0].statements),
+        stmt_pairs(&by_fallback.steps[0].statements),
+        "per-statement creates, changes and reads must match between DuckDB and the fallback reader"
+    );
+    assert_eq!(
+        by_fallback.steps[0]
+            .statements
+            .iter()
+            .map(|s| s.reads.clone())
+            .collect::<Vec<_>>(),
+        vec![
+            vec!["Data/Raw.csv".to_string()],
+            vec!["Data/*.parquet".to_string()],
+            vec!["https://Example.Org/Feed.csv".to_string()],
+            vec!["quotedtable".to_string()],
+        ],
+        "fallback reader preserves case for single-quoted paths and lowercases double-quoted tables"
+    );
+    assert_eq!(by_duckdb.steps[0].reads, by_fallback.steps[0].reads);
+    assert_eq!(by_duckdb.steps[0].creates, by_fallback.steps[0].creates);
+
+    for (name, kind) in [
+        ("data/raw.csv", "file"),
+        ("data/*.parquet", "source"),
+        ("https://example.org/feed.csv", "remote"),
+        ("quotedtable", "source"),
+    ] {
+        let asset = by_fallback
+            .assets
+            .iter()
+            .find(|a| a.name == name)
+            .unwrap_or_else(|| panic!("missing asset {name:?} in {:?}", by_fallback.assets));
+        assert_eq!(asset.kind, kind, "asset {name:?}");
+    }
 }

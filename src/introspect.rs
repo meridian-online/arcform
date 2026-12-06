@@ -1473,32 +1473,36 @@ fn extract_inputs_from_expr(expr: &Expr, assets: &mut SqlAssets) {
 /// Extract a table name from a table factor (FROM clause item).
 fn extract_inputs_from_table_factor(factor: &TableFactor, assets: &mut SqlAssets) {
     match factor {
-        // A bare table reference, or a table-valued function call (`args: Some`).
-        TableFactor::Table { name, args, .. } => {
-            let fn_name = object_name_to_string(name);
-            match args {
-                Some(table_args) => {
-                    let mut paths = Vec::new();
-                    let mut reads_a_query = false;
-                    for arg in &table_args.args {
-                        if let Some(query) = query_argument(arg) {
-                            extract_inputs_from_query(query, assets);
-                            reads_a_query = true;
-                        } else if let FunctionArg::Unnamed(FunctionArgExpr::Expr(expr)) = arg {
-                            path_literals(expr, &mut paths);
-                        }
+        // A bare table reference, a single-quoted file/URL path, or a table-valued function
+        // call (`args: Some`).
+        TableFactor::Table { name, args, .. } => match args {
+            Some(table_args) => {
+                let mut paths = Vec::new();
+                let mut reads_a_query = false;
+                for arg in &table_args.args {
+                    if let Some(query) = query_argument(arg) {
+                        extract_inputs_from_query(query, assets);
+                        reads_a_query = true;
+                    } else if let FunctionArg::Unnamed(FunctionArgExpr::Expr(expr)) = arg {
+                        path_literals(expr, &mut paths);
                     }
-                    let call = FunctionCall {
-                        function: fn_name,
-                        paths,
-                        names_something: args_name_something(table_args),
-                        reads_a_query,
-                    };
-                    record_table_call(&call, assets);
                 }
-                None => assets.record_input(fn_name, AssetKind::Table),
+                let call = FunctionCall {
+                    function: object_name_to_string(name),
+                    paths,
+                    names_something: args_name_something(table_args),
+                    reads_a_query,
+                };
+                record_table_call(&call, assets);
             }
-        }
+            None => match name.0.last().and_then(|part| part.as_ident()) {
+                // `FROM 'data.csv'` names a file DuckDB scans; `FROM "data.csv"` names a table.
+                Some(ident) if ident.quote_style == Some('\'') => {
+                    assets.record_input(ident.value.clone(), read_path_kind(&ident.value));
+                }
+                _ => assets.record_input(object_name_to_string(name), AssetKind::Table),
+            },
+        },
         TableFactor::Derived { subquery, .. } => {
             extract_inputs_from_query(subquery, assets);
         }
@@ -2922,10 +2926,12 @@ mod tests {
         }
     }
 
-    // The fallback reader sees the same for a reader function and a COPY target.
+    // The fallback reader sees the same for a bare single-quoted URL, a reader function
+    // and a COPY target.
     #[test]
     fn the_fallback_reader_reads_a_url_as_remote_too() {
         for (sql, url, reads) in [
+            (recorded_steps::URL_BARE, "https://x.org/a.csv", true),
             (recorded_steps::URL_READER_GLOB, "s3://b/*.csv", true),
             (recorded_steps::URL_COPY, "s3://b/out.parquet", false),
         ] {
@@ -2939,6 +2945,51 @@ mod tests {
             assert!(side.contains(url), "{sql}: {url} is on the expected side");
             assert!(!other.contains(url), "{sql}: {url} is on one side only");
         }
+    }
+
+    // A bare single-quoted FROM name is a file, glob pattern or URL DuckDB scans, kept
+    // in its written letter case; a double-quoted identifier stays a lowercased table.
+    #[test]
+    fn the_fallback_reader_reads_a_single_quoted_from_as_a_path_not_a_table() {
+        for (sql, expected, kind) in [
+            (
+                "CREATE TABLE r AS SELECT * FROM 'https://Example.Org/Data/Feed.csv';",
+                "https://Example.Org/Data/Feed.csv",
+                AssetKind::Remote,
+            ),
+            (
+                "CREATE TABLE f AS SELECT * FROM 'Data/MyFile.csv';",
+                "Data/MyFile.csv",
+                AssetKind::File,
+            ),
+            (
+                "CREATE TABLE p AS SELECT * FROM 'Data/Raw/*.Parquet';",
+                "Data/Raw/*.Parquet",
+                AssetKind::Pattern,
+            ),
+            (
+                r#"CREATE TABLE t AS SELECT * FROM "Data/MyTable.csv";"#,
+                "data/mytable.csv",
+                AssetKind::Table,
+            ),
+        ] {
+            let assets = sqlparser_assets(sql).unwrap();
+            assert_eq!(
+                assets.inputs,
+                BTreeSet::from([expected.to_string()]),
+                "{sql}"
+            );
+            assert_eq!(assets.kinds.get(expected), Some(&kind), "{sql}");
+        }
+
+        // Both readers agree on a recorded bare single-quoted URL read.
+        let both = read_under_both(recorded_steps::URL_BARE);
+        assert_eq!(both.len(), 1);
+        assert_eq!(both[0].inputs, set(&["https://x.org/a.csv"]));
+        assert_eq!(
+            both[0].kinds.get("https://x.org/a.csv"),
+            Some(&AssetKind::Remote)
+        );
     }
 
     // glob('pattern') lifts the pattern itself as an input, not a table named `glob`.
