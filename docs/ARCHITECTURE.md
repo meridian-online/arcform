@@ -37,6 +37,14 @@ src/
     manifest.rs   #   The compatible `manifest.json`
     rebase.rs     #   `arc lake rebase`: a lake moved onto a new persisted data path
     descriptor.rs #   `arc lake descriptor`: a table's full descriptor read back out of a lake
+  local_assets/   # Machine-level local downloaded assets (private, free of `clap`)
+    mod.rs        #   Module exports for the pack catalogue, store, downloader, inspector, and run planner
+    catalogue.rs  #   Compiled-in `PackCatalogue`, `PackPolicy` (`rolling`/`pinned`), and canonical `compute_pack_sha256`
+    store.rs      #   Atomic store (`~/.arcform/assets` / `$ARCFORM_ASSETS_DIR`), advisory locks, staging cleanup, macOS backup exclusion
+    download.rs   #   Verified streaming downloader (`http-fetch`), safe tar.gz/zip extraction, disk-space pre-check, NDJSON events
+    verify.rs     #   `pack.json` schema, canonical relative-path checks, fast check on load, and full SHA-256 verification
+    inspect.rs    #   Three-category storage inspector (operator packs, cached datasets, runtime artefacts) and `arc assets` domain logic
+    run_plan.rs   #   Plan-time pack resolution, `pack_hash` staleness, `--preflight-assets`, and download threshold/TTY policy
   mcp/            # `arc mcp`: a Model Context Protocol server over stdio (feature `mcp`)
     mod.rs        #   JSON-RPC transport, protocol-version negotiation, the tool registry, each tool's read-only, open-world and destructive annotations
     finetype.rs   #   The five FineType tools, each running the `finetype` command
@@ -104,7 +112,7 @@ Not skipped: `FORCE INSTALL`, an install from any repository other than `core`, 
 
 These forms were found by running the DuckDB proofs of Meridian's operations catalogue (347 of them, each a short SQL script proving one operation on DuckDB) as steps under `arc run` and listing every statement the run contract did not mark `read_by: duckdb`. The repeatable check is the catalogue's own lineage measurement, kept with the catalogue.
 
-`tests/reader_parity.rs` is the reader gate. It reads every `.sql` file under `tests/fixtures` and `examples` as `arc run` reads a step and fails when the contract names any reader but `duckdb` for a statement, so a form DuckDB's reading stops taking shows up as a failure in the file that holds it. It also pins, statement by statement, what four files produce and read: the ones holding a `PIVOT` over a `WITH`, `CREATE FUNCTION` and `CREATE MACRO`, `ATTACH`, `DROP TABLE`, `CALL`, a column list `AS VALUES`, and tables read inside an `EXISTS` or a scalar subquery. Known sqlparser-rs gaps, which only the fallback paths see: tables inside `EXISTS` and scalar subqueries; a select list of `COLUMNS(…) AS '…'`, which `join-tables` writes, so that with no DuckDB 2 to ask a recorded join step is not seen reading its tables (the generated SQL is not changed to suit this reader); and a URL read in SQL: only a bare `FROM '…'` URL comes out of that reader as `source` (a table) rather than `remote`, as sqlparser-rs already read a bare `FROM 'x'`, while reader functions and `COPY` targets come out `remote` (`the_fallback_reader_reads_a_url_as_remote_too`). A step that reads such a URL only by the fallback is therefore not checked as a remote asset.
+`tests/reader_parity.rs` is the reader gate. It reads every `.sql` file under `tests/fixtures` and `examples` as `arc run` reads a step and fails when the contract names any reader but `duckdb` for a statement, so a form DuckDB's reading stops taking shows up as a failure in the file that holds it. It also pins, statement by statement, what six files produce and read: the ones holding a `PIVOT` over a `WITH`, `CREATE FUNCTION` and `CREATE MACRO`, `ATTACH`, `DROP TABLE`, `CALL`, a column list `AS VALUES`, tables read inside an `EXISTS` or a scalar subquery, bare single-quoted `FROM '…'` file, pattern and URL reads, and a `join-tables` step with `COLUMNS(t.* EXCLUDE (k)) AS 'p\0'` (both of the last two are also held to parity between DuckDB and the fallback reader under `read_protocol`). When sqlparser-rs cannot parse a statement whose `SELECT` projection list uses syntax it does not handle (such as `join-tables`' `COLUMNS(t.* EXCLUDE (k)) AS 'p\0'`), `introspect::sqlparser_read_with_dialect` retries once with each `SELECT` projection list replaced by `1`, so the statement's `CREATE`/`INSERT`/`WITH`/`FROM`/`JOIN` clauses still pass through sqlparser-rs and extract the same target and input assets (the generated SQL is not changed to suit this reader). Known sqlparser-rs gap, which only the fallback paths see: tables inside `EXISTS` and scalar subqueries.
 
 ### Reading a Protocol without running it
 
@@ -663,9 +671,72 @@ The repository is also a plugin for Claude Code, Codex and Cursor and an extensi
 
 The structural test proves a skill names only what arc has, not that an agent picks arc up and follows the method. `eval/analyst-workflow/` is the release test for that: ten analyst tasks on public datasets, across the three sizes, run by hand before each release in Claude Code, Codex and a desktop chat client with only `arc mcp`. A task passes in an agent when the agent chose arc unprompted and ended with the seven outcomes the skills promise; failures are clustered by cause and fixed with the smallest skill edit, and the scored sheet goes in the release pull request. It is not a CI job, because it needs paid agent sessions. Its `README.md` is the runbook. `dashboard-from-data` answers "show me what's in this", which none of those ten tasks asks, so `dashboard-tasks.yaml` holds three dashboard tasks (`size: dashboard`) on datasets outside Brightfield's start gallery, run the same way and scored with `score-dashboard.md`: chose arc, a first picture within the first few minutes, a claim checked against a query, a quality view in the dashboard, at most one question, no template across the three tasks, and a clean `chart_check`. That rubric is proposed for review and waits on the maintainer's approval; until then the tasks are run for practice and no release is scored against it.
 
+### Local downloaded assets
+
+Heavy operator data packs (address parsing tables, model and embedding weights, fine-grained boundary datasets) are never bundled into `arc` and never copied into individual Protocol folders. Instead, `src/local_assets/` owns a machine-level asset subsystem: a compiled-in pack catalogue, an atomic SHA-256-verified store, a three-category storage inspector, the `arc assets` CLI, and run-time preflight and staleness integration. The module is private to the crate and free of `clap` types so library builds (`default-features = false`, which export only `arcform::spec` and `arcform::words`, enforced by `tests/public_surface.rs`) and future in-process callers can use it without pulling in the CLI parser. Network transfers in `src/local_assets/download.rs` are gated behind the `http-fetch` feature. The module is named `local_assets` to stay distinct from `src/asset.rs` and `Manifest.assets` (within-pipeline data assets).
+
+`PackCatalogue::builtin()` currently ships no pack entries and no shipped operator requires a pack yet; pack entries land alongside the operators that consume them once their upstream URLs, byte counts, and SHA-256 digests are verified. Today the end-to-end machinery is exercised through `$ARCFORM_ASSETS_CATALOGUE` local JSON fixtures and the debug-only `pack_probe@1` operator (`src/operator/pack_probe.rs`, registered only when `ARCFORM_TEST_PACK_PROBE=1`).
+
+**Compiled-in pack catalogue and `packs:` pins.** `PackCatalogue::builtin()` (`src/local_assets/catalogue.rs`) is where curated pack definitions compiled into the binary live; v1 performs no remote catalogue index fetches, and new pack revisions ship with `arc` releases. `$ARCFORM_ASSETS_CATALOGUE` loads a local JSON catalogue file for integration tests and fixtures without touching the network. Each `PackDef` carries a slug `id`, plain-language `name` and `description`, consuming `operators`, default `policy` (`rolling` or `pinned`), and `revisions` ordered newest first. Each `PackRevision` records its `rev`, ISO-8601 `released_at` date, `source` (`Files` or `Archive` in `tar.gz` or `zip`), `licence` (SPDX), `attribution_url`, and canonical `pack_sha256` computed by `compute_pack_sha256` over sorted `"{rel_path}\0{file_sha256}\n"` lines. Packs contain pure non-executable data files only.
+
+- **`rolling` policy** (for reference packs such as address tables or boundary datasets): steps require no entry in `arcform.yaml` and float on the machine's active rolling revision, while accepting an optional explicit pin under top-level `packs:`.
+- **`pinned` policy** (for model and embedding weights): `Manifest::validate_step_packs` requires a matching entry under top-level `packs:` (paralleling `extensions:`). Illustrative example once a pinned pack ships in the catalogue:
+  ```yaml
+  packs:
+    clip-vit-b32:
+      rev: "2026-01"
+      sha256: "<64-lower-case-hex-pack-sha256>"
+  ```
+  Manifest validation loads `PackCatalogue::from_env()` lazily only when a step requires a pack. Omitting a required pin fails validation with the exact `packs:` block for the latest compiled-in revision; pinning a revision not in this binary's catalogue passes manifest load so preflight reports it under `unknown_pins` and runs fail cleanly instructing an upgrade. `SpecEdit::SetPackPin` and `SpecEdit::RemovePackPin` edit `packs:` in place while preserving comments and formatting; a manifest with no pins writes no `packs:` key.
+
+**Machine-level asset store (`src/local_assets/store.rs`, `download.rs`, `verify.rs`).** Root resolution checks `$ARCFORM_ASSETS_DIR` when set and non-empty (which sandboxed hosts such as Brightfield's Mac App Store edition point inside their app container), otherwise `~/.arcform/assets`. On macOS, creating the root directory sets the Time Machine backup exclusion extended attribute (`com.apple.metadata:com_apple_backup_excludeItem`). Layout under `<root>`:
+
+```text
+<root>/
+  index.json                      # installed revisions, active_rolling pointers, installed_via
+  locks/<pack-id>.lock            # advisory lock preventing concurrent downloads of one pack
+  locks/.index.lock               # brief advisory lock around index.json read-modify-write
+  staging/<pack-id>-<pid>-<n>/    # temp download and extraction workspace; dead PIDs cleaned up
+  packs/<pack-id>/<pack_sha256>/
+    pack.json                     # verified manifest (id, rev, pack_sha256, files, sizes, licence)
+    data/...                      # unpacked payload files
+```
+
+Lock ordering always acquires `locks/<pack-id>.lock` before `locks/.index.lock`. Before downloading, `pull_pack` checks available filesystem space against `download_bytes + unpacked_bytes` (for archives) or `unpacked_bytes` (for standalone files) plus a safety margin of 5% capped at 64 MiB. Transfers stream into `staging/`, verify archive and file SHA-256 digests, refuse archive entries with `..`, absolute paths, drive prefixes, backslashes, NUL bytes, symlinks, or hard links, delete downloaded archives after extraction so no double disk usage remains, verify `compute_pack_sha256`, and atomically commit `packs/<pack-id>/<pack_sha256>/` and `index.json`. Cancelled transfers leave `packs/` intact and abandoned staging directories from dead PIDs are removed on the next operation. Updating a `rolling` pack replaces superseded `rolling` revisions once the new revision commits, leaving explicitly `pinned` revisions untouched. Installed packs never auto-expire or auto-delete offline. Verification runs at two levels: a **fast check** on normal `arc run` load (checking `pack.json` matches `pack_sha256` and every listed file exists as a regular file with matching byte length) and a **full verify** on `arc assets verify` and `arc run --verify-assets` (re-hashing every byte under `data/` and rejecting unexpected extra files or symlinks).
+
+**Three-category storage inspector and `arc assets` CLI (`src/local_assets/inspect.rs`, `src/cli.rs`).** `arc assets list [--protocol <dir>] [--json]` reports disk usage across three categories together with `assets_root`, `free_bytes`, and `total_bytes`:
+
+1. **Operator packs (`operator_packs`):** one row per catalogue pack with `status` (`not_downloaded`, `installed_current`, `update_available`, `corrupt`), installed revisions, sizes, and optional read-only `protocol_pin_status` when `--protocol <dir>` is passed (never edits `arcform.yaml`).
+2. **Cached datasets (`cached_datasets`):** `$ARCFORM_FETCH_CACHE` / `~/.arcform/fetch-cache` (`file_count`, `bytes`, and per-URL `entries`).
+3. **Runtime artefacts (`runtime_artefacts`):** aggregate byte totals for present runtime stores (FineType weights, DuckDB extensions, Working databases under `$ARCFORM_DB_DIR` / `~/.arcform/db`, and `uv` cache).
+
+The full subcommand group:
+- `arc assets list [--protocol <dir>] [--json]`
+- `arc assets pull <pack-id>[@<rev>] [--force] [--json]` (`--json` streams NDJSON events: `pack_start`, `pack_progress` throttled to at most 10 Hz, `pack_verifying`, `pack_extracting`, `pack_complete`, `pack_error`)
+- `arc assets update [<pack-id> | --all] [--json]` (same NDJSON stream)
+- `arc assets remove <pack-id>[@<rev>] [--json]` (removes one revision by tag or `pack_sha256`, or all revisions when `@<rev>` is omitted)
+- `arc assets inspect <pack-id> [--json]` (installed revisions, paths, digests, licence, upstream URLs, operators)
+- `arc assets clear --category <cached-datasets|working-dbs> [--json]` (clears disposable caches without touching installed operator packs)
+- `arc assets verify [<pack-id>] [--json]` (full SHA-256 verification of installed packs)
+
+**Run-time preflight, download threshold, staleness, and `b5/1` contract (`src/local_assets/run_plan.rs`, `src/runner.rs`, `src/state.rs`, `src/contract.rs`).** Operators declare required packs through `Operator::required_packs(&self, with: &Value)` and receive verified `data/` paths via `OpContext::pack(&self, pack_id: &str)` without touching the network themselves. `arc run --preflight-assets [--json]` (honouring `--force`) plans the run without executing steps or downloading anything, classifying needed packs into `satisfied`, `auto_download`, `confirm_required`, `corrupt` (omitted when empty), and `unknown_pins`, alongside `assets_root`, `free_bytes`, and `threshold_bytes`.
+
+The default auto-download threshold is 100 MB (`104_857_600` bytes of `download_bytes`), overridable via `$ARCFORM_AUTO_DOWNLOAD_MAX_BYTES`:
+
+| Missing pack state | Interactive TTY (`arc run`) | Non-interactive (`arc run` in CI, scripts, hosted runners) | GUI caller contract (such as Brightfield) |
+|---|---|---|---|
+| `download_bytes < 100 MB` | Auto-downloads with stderr progress, then runs | Auto-downloads unless `--no-download-assets`, `--offline`, or `ARCFORM_OFFLINE` is set | Calls `arc assets pull --json` ahead of `arc run --no-download-assets` |
+| `download_bytes >= 100 MB` | Prompts `Download <name> (<size>)? [y/N]` unless `--download-assets` is set | Auto-downloads with a stderr size notice unless `--no-download-assets`, `--offline`, or `ARCFORM_OFFLINE` is set | Uses `--preflight-assets --json`, confirms with the user, pulls via `arc assets pull --json`, then runs `arc run --no-download-assets` |
+| `--no-download-assets`, `--offline`, or non-zero `ARCFORM_OFFLINE` | Refuses without network access, naming `arc assets pull <id>` (or `<id>@<rev>`) | Refuses without network access | Refuses without network access |
+
+Every condition that can refuse a run (unknown pin, offline/no-download policy, corrupt installed pack, or declined prompt) fails before the first byte is downloaded.
+
+`StepState` (`src/state.rs`) stores `pack_hash` in `_arcform_state` (added via idempotent `ALTER TABLE _arcform_state ADD COLUMN IF NOT EXISTS pack_hash TEXT DEFAULT ''`), kept separate from `sql_hash`. Its value is a sorted, comma-joined `<pack_id>@<pack_sha256>` fingerprint (empty when a step uses no packs). Staleness compares pack by pack: if an unpinned `rolling` pack was removed after a clean run while the step's config, inputs, and outputs remain intact, the step stays skipped so analysts can iterate on downstream SQL without re-downloading the pack; if a newer rolling revision is installed, the step becomes stale (`pack '<id>' updated`); if the step's inputs or config change while the pack is absent, it becomes stale and requires the pack. Changing a pin under `packs:` marks the step stale even when nothing is installed yet. Each `StepEntry` in the run record (`src/contract.rs`) adds `#[serde(default, skip_serializing_if = "Vec::is_empty")] pub packs: Vec<PackUsage>` (`pack_id`, `revision`, `pack_sha256`, `policy`), keeping `CONTRACT_VERSION = "b5/1"`.
+
 ## Key types
 
-- **`Manifest`** — top-level project config loaded from `arcform.yaml`. Contains `name`, `engine`, `engine_version`, `db`, `steps`, `assets`, `outputs`, `measure_history`, `check_samples`.
+- **`Manifest`** - top-level project config loaded from `arcform.yaml`. Contains `name`, `engine`, `engine_version`, `extensions`, `packs`, `db`, `steps`, `assets`, `outputs`, `measure_history`, `check_samples`.
+- **`PackPin`** - an explicit revision pin (`rev`, `sha256`) under top-level `packs:` in `arcform.yaml` (exported on `arcform::spec`).
 - **`Step`** — a pipeline step: one of `sql` (path to .sql file), `check` or `measure` (path to a one-query .sql file), `op` (an operator) or `command` (shell string). Has `produces`, `depends_on`, `preconditions`; a check also has `risk` and `severity`.
 - **`Precondition`** — typed freshness check. Variants: `modified_after` (file age), `fresh` (a fetched artifact's recorded identity vs. the remote), `command` (shell exit code), `tool` (the identity of an external binary or artifact the step did not produce — a reported version or a content hash). AND semantics — all must pass to skip.
 - **`AssetOverride`** — manual asset dependency declaration (for command steps; SQL steps auto-discover).
@@ -684,7 +755,8 @@ The structural test proves a skill names only what arc has, not that an agent pi
    - Refuse a check or measure file that is not one query, a step producing a reserved table in a Protocol with checks, and a publishing step placed before an `error` check on what it publishes
    - Read `measure_history` from earlier successful runs' records with the same parameters
 3. For each step in order:
-   - Evaluate preconditions (if any) + SQL/op config hash staleness + produced/read artifact hash staleness
+   - Evaluate preconditions (if any) + SQL/op config hash staleness + produced/read artifact hash staleness + `pack_hash` staleness for steps requiring local asset packs
+   - Before executing stale steps that require packs, verify installed packs (fast check, or full SHA-256 with `--verify-assets`) and download missing packs per threshold and policy flags
    - Skip if fresh; execute if stale (check and measure steps are never skipped)
    - SQL steps: delegate to engine CLI (`duckdb <db> -f <file.sql>`)
    - Check and measure steps: the one query inside arc's wrapper on the same CLI, with `measures` and `measure_history` stood up; a failed `error` check stops the run, a failed `warn` check prints a warning

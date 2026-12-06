@@ -1,5 +1,5 @@
 //! The reader gate: DuckDB's own parse reads every statement of every SQL file in the
-//! repo, and what it reads of four of those files is pinned statement by statement.
+//! repo, and what it reads of six of those files is pinned statement by statement.
 //!
 //! Every `.sql` file under `tests/fixtures` and `examples` is read, so a new one joins
 //! the gate without being listed; a `build` directory is a run's output and is skipped.
@@ -12,10 +12,12 @@
 //! names any reader but `duckdb` for fails the gate, as does a run that says no DuckDB 2
 //! answered, so a form DuckDB's reading stops taking is caught by the file that holds it.
 //!
-//! `PINNED` holds what each statement of four files produces and reads. They are the
+//! `PINNED` holds what each statement of six files produces and reads. They are the
 //! files whose statements arc's own parser read differently or not at all: a `PIVOT`
 //! over a `WITH`, `CREATE FUNCTION` and `CREATE MACRO`, `ATTACH`, `DROP TABLE`, `CALL`,
-//! a column list `AS VALUES`, and the tables read inside an `EXISTS` or a scalar subquery.
+//! a column list `AS VALUES`, the tables read inside an `EXISTS` or a scalar subquery,
+//! bare single-quoted `FROM '…'` file, pattern and URL reads, and a `join-tables` step
+//! with `COLUMNS(t.* EXCLUDE (k)) AS 'p\0'`.
 //!
 //! The pins are of names only: the contract records what a statement produces and reads by
 //! name, and not the kind of each (a file, a glob pattern, a directory) or the table
@@ -133,6 +135,19 @@ const PINNED: &[(&str, &[Pin])] = &[
                 &["build/ncen/*/FUND_REPORTED_INFO.tsv", "gleif"],
             ),
         ],
+    ),
+    (
+        "tests/fixtures/bare_quoted_read.sql",
+        &[
+            (&["local_data"], &["Data/Raw.csv"]),
+            (&["glob_data"], &["Data/*.parquet"]),
+            (&["remote_data"], &["https://Example.Org/Feed.csv"]),
+            (&["quoted_table"], &["quotedtable"]),
+        ],
+    ),
+    (
+        "tests/fixtures/join_tables.sql",
+        &[(&["joined"], &["customers", "orders"])],
     ),
 ];
 
@@ -329,4 +344,260 @@ fn duckdbs_parse_reads_every_statement_of_every_sql_file_in_the_repo() {
         failures.len(),
         failures.join("\n\n")
     );
+}
+
+#[test]
+#[ignore = "needs the DuckDB 2.0 build ARC_DUCKDB_RECORD_BIN names; ci.yml's build job \
+            runs it on the v2.0.0 release CLI with --include-ignored"]
+fn bare_quoted_reads_agree_under_both_readers() {
+    use arcform::spec::{ReadOptions, read_protocol};
+
+    let duckdb_bin = PathBuf::from(duckdb());
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/bare_quoted_read.sql");
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::copy(&fixture, dir.path().join("read.sql")).unwrap();
+    std::fs::write(
+        dir.path().join("arcform.yaml"),
+        "name: parity\nengine: duckdb\ndb: parity.duckdb\nsteps:\n  \
+         - name: read\n    sql: read.sql\n",
+    )
+    .unwrap();
+
+    let by_duckdb = read_protocol(
+        dir.path(),
+        &ReadOptions {
+            duckdb: Some(duckdb_bin),
+        },
+    )
+    .expect("DuckDB reading");
+    let by_fallback = read_protocol(
+        dir.path(),
+        &ReadOptions {
+            duckdb: Some(dir.path().join("no-such-duckdb")),
+        },
+    )
+    .expect("fallback reading");
+
+    assert!(
+        by_duckdb.steps[0]
+            .statements
+            .iter()
+            .all(|s| s.read_by == "duckdb"),
+        "expected DuckDB to read every statement: {:?}",
+        by_duckdb.steps[0].statements
+    );
+    assert!(
+        by_fallback.steps[0]
+            .statements
+            .iter()
+            .all(|s| s.read_by == "sqlparser"),
+        "expected sqlparser fallback to read every statement: {:?}",
+        by_fallback.steps[0].statements
+    );
+    assert_eq!(
+        by_duckdb.assets, by_fallback.assets,
+        "asset names and kinds must match between DuckDB and the fallback reader"
+    );
+    let stmt_pairs = |stmts: &[arcform::spec::StatementReading]| -> Vec<_> {
+        stmts
+            .iter()
+            .map(|s| (s.creates.clone(), s.changes.clone(), s.reads.clone()))
+            .collect()
+    };
+    assert_eq!(
+        stmt_pairs(&by_duckdb.steps[0].statements),
+        stmt_pairs(&by_fallback.steps[0].statements),
+        "per-statement creates, changes and reads must match between DuckDB and the fallback reader"
+    );
+    assert_eq!(
+        by_fallback.steps[0]
+            .statements
+            .iter()
+            .map(|s| s.reads.clone())
+            .collect::<Vec<_>>(),
+        vec![
+            vec!["Data/Raw.csv".to_string()],
+            vec!["Data/*.parquet".to_string()],
+            vec!["https://Example.Org/Feed.csv".to_string()],
+            vec!["quotedtable".to_string()],
+        ],
+        "fallback reader preserves case for single-quoted paths and lowercases double-quoted tables"
+    );
+    assert_eq!(by_duckdb.steps[0].reads, by_fallback.steps[0].reads);
+    assert_eq!(by_duckdb.steps[0].creates, by_fallback.steps[0].creates);
+
+    for (name, kind) in [
+        ("data/raw.csv", "file"),
+        ("data/*.parquet", "source"),
+        ("https://example.org/feed.csv", "remote"),
+        ("quotedtable", "source"),
+    ] {
+        let asset = by_fallback
+            .assets
+            .iter()
+            .find(|a| a.name == name)
+            .unwrap_or_else(|| panic!("missing asset {name:?} in {:?}", by_fallback.assets));
+        assert_eq!(asset.kind, kind, "asset {name:?}");
+    }
+}
+
+fn setup_join_tables_protocol() -> (tempfile::TempDir, String) {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/join_tables.sql");
+    let sql = std::fs::read_to_string(&fixture).expect("read join_tables.sql fixture");
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("joined.sql"), &sql).unwrap();
+    std::fs::write(
+        dir.path().join("arcform.yaml"),
+        "name: parity\nengine: duckdb\ndb: parity.duckdb\nsteps:\n  \
+         - name: orders\n    sql: orders.sql\n  \
+         - name: customers\n    sql: customers.sql\n  \
+         - name: joined\n    sql: joined.sql\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("orders.sql"),
+        "CREATE OR REPLACE TABLE orders AS SELECT 1 AS customer_id, 'pen' AS item;\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("customers.sql"),
+        "CREATE OR REPLACE TABLE customers AS SELECT 1 AS customer_id, 'Ann' AS name;\n",
+    )
+    .unwrap();
+    (dir, sql)
+}
+
+#[test]
+fn join_tables_fixture_matches_operation_model_and_reads_under_fallback() {
+    use arcform::spec::{OperationRequest, ReadOptions, operation_model, read_protocol};
+
+    let (dir, fixture_sql) = setup_join_tables_protocol();
+    let reads = serde_json::json!({ "other": "customers" })
+        .as_object()
+        .unwrap()
+        .clone();
+    let arguments = serde_json::json!({ "using": ["customer_id"] })
+        .as_object()
+        .unwrap()
+        .clone();
+    let generated = operation_model(&OperationRequest {
+        long_name: "join-tables",
+        on: Some("orders"),
+        reads: &reads,
+        name: "joined",
+        arguments: &arguments,
+        description: None,
+    })
+    .expect("generate join-tables model");
+    assert_eq!(
+        fixture_sql, generated.model,
+        "tests/fixtures/join_tables.sql must match what join-tables generates"
+    );
+
+    let by_fallback = read_protocol(
+        dir.path(),
+        &ReadOptions {
+            duckdb: Some(dir.path().join("no-such-duckdb")),
+        },
+    )
+    .expect("fallback reading");
+
+    let joined = by_fallback
+        .steps
+        .iter()
+        .find(|s| s.name == "joined")
+        .expect("joined step");
+    assert_eq!(joined.statements.len(), 1);
+    assert_eq!(joined.statements[0].read_by, "sqlparser");
+    assert_eq!(joined.statements[0].unread, None);
+    assert_eq!(joined.statements[0].creates, vec!["joined"]);
+    assert!(joined.statements[0].changes.is_empty());
+    assert_eq!(joined.statements[0].reads, vec!["customers", "orders"]);
+    assert_eq!(joined.creates, vec!["joined"]);
+    assert_eq!(joined.reads, vec!["customers", "orders"]);
+    assert!(
+        by_fallback.warnings.is_empty(),
+        "no unread warning expected: {:?}",
+        by_fallback.warnings
+    );
+
+    for name in ["orders", "customers", "joined"] {
+        let asset = by_fallback
+            .assets
+            .iter()
+            .find(|a| a.name == name)
+            .unwrap_or_else(|| panic!("missing asset {name:?} in {:?}", by_fallback.assets));
+        assert_eq!(asset.kind, "table", "asset {name:?}");
+        assert_eq!(asset.created_by, vec![name], "asset {name:?}");
+    }
+}
+
+#[test]
+#[ignore = "needs the DuckDB 2.0 build ARC_DUCKDB_RECORD_BIN names; ci.yml's build job \
+            runs it on the v2.0.0 release CLI with --include-ignored"]
+fn join_tables_step_agrees_under_both_readers() {
+    use arcform::spec::{ReadOptions, read_protocol};
+
+    let duckdb_bin = PathBuf::from(duckdb());
+    let (dir, _) = setup_join_tables_protocol();
+
+    let by_duckdb = read_protocol(
+        dir.path(),
+        &ReadOptions {
+            duckdb: Some(duckdb_bin),
+        },
+    )
+    .expect("DuckDB reading");
+    let by_fallback = read_protocol(
+        dir.path(),
+        &ReadOptions {
+            duckdb: Some(dir.path().join("no-such-duckdb")),
+        },
+    )
+    .expect("fallback reading");
+
+    let duckdb_joined = by_duckdb
+        .steps
+        .iter()
+        .find(|s| s.name == "joined")
+        .expect("joined step");
+    let fallback_joined = by_fallback
+        .steps
+        .iter()
+        .find(|s| s.name == "joined")
+        .expect("joined step");
+
+    assert!(
+        duckdb_joined
+            .statements
+            .iter()
+            .all(|s| s.read_by == "duckdb"),
+        "expected DuckDB to read join-tables step: {:?}",
+        duckdb_joined.statements
+    );
+    assert!(
+        fallback_joined
+            .statements
+            .iter()
+            .all(|s| s.read_by == "sqlparser"),
+        "expected sqlparser fallback to read join-tables step: {:?}",
+        fallback_joined.statements
+    );
+    assert_eq!(
+        by_duckdb.assets, by_fallback.assets,
+        "asset graph (including upstream consumed_by edges) must match between DuckDB and the fallback reader"
+    );
+    let stmt_pairs = |stmts: &[arcform::spec::StatementReading]| -> Vec<_> {
+        stmts
+            .iter()
+            .map(|s| (s.creates.clone(), s.changes.clone(), s.reads.clone()))
+            .collect()
+    };
+    assert_eq!(
+        stmt_pairs(&duckdb_joined.statements),
+        stmt_pairs(&fallback_joined.statements),
+        "per-statement creates, changes and reads must match between DuckDB and the fallback reader"
+    );
+    assert_eq!(duckdb_joined.reads, fallback_joined.reads);
+    assert_eq!(duckdb_joined.creates, fallback_joined.creates);
 }
