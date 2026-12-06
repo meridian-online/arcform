@@ -3231,7 +3231,15 @@ fn dispatch_registry(cmd: RegistryCmd, verbose: bool) -> Result<()> {
             };
             let mut stdout = std::io::stdout();
             let mut stderr = std::io::stderr();
-            crate::registry::handle_fetch(&opts, &name, version, latest, &mut stdout, &mut stderr)
+            crate::registry::handle_fetch(
+                &opts,
+                &name,
+                version,
+                latest,
+                &mut stdout,
+                &mut stderr,
+                terminal::Style::stdout(),
+            )
         }
         RegistryCmd::Run {
             name,

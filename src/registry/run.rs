@@ -204,16 +204,16 @@ fn render_show<W: Write>(
 // -- handle_fetch --------------------------------------------------
 
 /// `arc registry fetch <name>` — single completion line on success.
-pub fn handle_fetch<W: Write, E: Write>(
+pub(crate) fn handle_fetch<W: Write, E: Write>(
     opts: &RunOptions<'_>,
     query: &str,
     version: Option<String>,
     latest: bool,
     out: &mut W,
     err: &mut E,
+    style: terminal::Style,
 ) -> Result<()> {
     let _ = err; // verbose stream — not used in the success path
-    let style = terminal::Style::stdout();
     let start = std::time::Instant::now();
     let index = opts.index()?;
     let spec = version_spec_from_flags(version, latest);
@@ -455,11 +455,38 @@ entries:
         };
         let mut out = Vec::new();
         let mut err = Vec::new();
-        handle_fetch(&opts, "brewtrend", None, false, &mut out, &mut err).unwrap();
+        handle_fetch(
+            &opts,
+            "brewtrend",
+            None,
+            false,
+            &mut out,
+            &mut err,
+            terminal::Style::plain(),
+        )
+        .unwrap();
         let s = String::from_utf8(out).unwrap();
         assert!(s.starts_with("    Fetched brewtrend v1.0"), "{s}");
         assert!(s.contains("KB"), "{s}");
-        assert!(s.contains(" in ") && !s.contains(" in 0ms"), "{s}");
+        let elapsed = s
+            .trim()
+            .rsplit_once(" in ")
+            .map(|(_, d)| d)
+            .unwrap_or_else(|| panic!("expected ` in <elapsed>` suffix: {s}"));
+        if let Some(ms) = elapsed.strip_suffix("ms") {
+            let val: f64 = ms
+                .parse()
+                .unwrap_or_else(|_| panic!("unparseable ms duration {elapsed:?} in {s}"));
+            assert!(
+                val >= 5.0,
+                "expected elapsed >= 5ms from delayed transport, got {elapsed:?} in {s}"
+            );
+        } else {
+            assert!(
+                elapsed.ends_with('s'),
+                "expected duration ending in ms or s, got {elapsed:?} in {s}"
+            );
+        }
     }
 
     // already-cached prints a right-aligned Cached line.
@@ -482,9 +509,27 @@ entries:
         };
         let mut out = Vec::new();
         let mut err = Vec::new();
-        handle_fetch(&opts, "brewtrend", None, false, &mut out, &mut err).unwrap();
+        handle_fetch(
+            &opts,
+            "brewtrend",
+            None,
+            false,
+            &mut out,
+            &mut err,
+            terminal::Style::plain(),
+        )
+        .unwrap();
         out.clear();
-        handle_fetch(&opts, "brewtrend", None, false, &mut out, &mut err).unwrap();
+        handle_fetch(
+            &opts,
+            "brewtrend",
+            None,
+            false,
+            &mut out,
+            &mut err,
+            terminal::Style::plain(),
+        )
+        .unwrap();
         let s = String::from_utf8(out).unwrap();
         assert_eq!(s, "     Cached brewtrend v1.0\n");
     }
@@ -510,7 +555,16 @@ entries:
         };
         let mut out = Vec::new();
         let mut err = Vec::new();
-        let _ = handle_fetch(&opts_bad, "brewtrend", None, false, &mut out, &mut err).unwrap_err();
+        let _ = handle_fetch(
+            &opts_bad,
+            "brewtrend",
+            None,
+            false,
+            &mut out,
+            &mut err,
+            terminal::Style::plain(),
+        )
+        .unwrap_err();
         let dest = cache_root.path().join("brewtrend/v1.0");
         assert!(
             !dest.exists(),
@@ -528,7 +582,16 @@ entries:
             verbose: false,
         };
         out.clear();
-        handle_fetch(&opts_good, "brewtrend", None, false, &mut out, &mut err).unwrap();
+        handle_fetch(
+            &opts_good,
+            "brewtrend",
+            None,
+            false,
+            &mut out,
+            &mut err,
+            terminal::Style::plain(),
+        )
+        .unwrap();
         let s = String::from_utf8(out).unwrap();
         assert!(
             s.starts_with("    Fetched brewtrend v1.0"),
@@ -552,7 +615,16 @@ entries:
         };
         let mut out = Vec::new();
         let mut err = Vec::new();
-        let r = handle_fetch(&opts, "brewtrend", None, true, &mut out, &mut err).unwrap_err();
+        let r = handle_fetch(
+            &opts,
+            "brewtrend",
+            None,
+            true,
+            &mut out,
+            &mut err,
+            terminal::Style::plain(),
+        )
+        .unwrap_err();
         assert!(matches!(r, Error::RegistryUnimplemented { .. }));
     }
 

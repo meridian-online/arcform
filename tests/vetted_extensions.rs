@@ -2269,6 +2269,28 @@ fn arc_upgrade_replaces_one_pin_and_keeps_every_other_byte() {
 
 #[test]
 fn arc_upgrade_pins_the_served_build_and_not_a_changed_file() {
+    let assert_elapsed_at_least_ms = |stdout: &str, min_ms: f64, label: &str| {
+        let elapsed = stdout
+            .trim()
+            .rsplit_once(" in ")
+            .map(|(_, d)| d)
+            .unwrap_or_else(|| panic!("expected ` in <elapsed>` suffix on {label}:\n{stdout}"));
+        if let Some(ms) = elapsed.strip_suffix("ms") {
+            let val: f64 = ms
+                .parse()
+                .unwrap_or_else(|_| panic!("unparseable ms duration {elapsed:?} on {label}"));
+            assert!(
+                val >= min_ms,
+                "expected elapsed >= {min_ms}ms on {label}, got {elapsed:?}:\n{stdout}"
+            );
+        } else {
+            assert!(
+                elapsed.ends_with('s'),
+                "expected duration ending in ms or s on {label}, got {elapsed:?}:\n{stdout}"
+            );
+        }
+    };
+
     let pinned = Pinned::new(ONE_STEP, "");
     let timed_fake = format!(
         "sleep 0.01\n{}",
@@ -2276,11 +2298,7 @@ fn arc_upgrade_pins_the_served_build_and_not_a_changed_file() {
     );
     let up = pinned.protocol.arc_on(&timed_fake, &["upgrade", "zipfs"]);
     assert_eq!(up.code, Some(0), "{}", up.stderr);
-    assert!(
-        up.stdout.contains(" in ") && !up.stdout.contains(" in 0ms"),
-        "expected non-zero elapsed time on Pinned line:\n{}",
-        up.stdout
-    );
+    assert_elapsed_at_least_ms(&up.stdout, 10.0, "Pinned line");
     let pinned_manifest = pinned.manifest();
 
     let mut bytes = fs::read(pinned.installed()).unwrap();
@@ -2304,11 +2322,7 @@ fn arc_upgrade_pins_the_served_build_and_not_a_changed_file() {
         "the pin held the served build's hash, so arc upgrade says so and replaces nothing:\n{}",
         up.stdout
     );
-    assert!(
-        up.stdout.contains(" in ") && !up.stdout.contains(" in 0ms"),
-        "expected non-zero elapsed time on Kept line:\n{}",
-        up.stdout
-    );
+    assert_elapsed_at_least_ms(&up.stdout, 10.0, "Kept line");
     let manifest = String::from_utf8(pinned.manifest()).unwrap();
     assert!(
         manifest.contains(&format!("{PLATFORM}: {pin}\n")) && !manifest.contains(&changed),
