@@ -1656,8 +1656,16 @@ pub(crate) fn remote_sources_for(op_ref: &str, with: Option<&Value>) -> Vec<Stri
         let mut values = Vec::new();
         yaml_strings_at(with, &parts, &mut values);
         for value in values {
-            if crate::asset_kind::is_remote(&value) {
-                found.insert(value);
+            // `lake_descriptor` accepts an optional `ducklake:` prefix on its
+            // addresses (matching `lake_descriptor::resolve`), so strip it before
+            // deciding whether the address is remote.
+            let candidate = if described.name == "lake_descriptor" {
+                value.strip_prefix("ducklake:").unwrap_or(value.as_str())
+            } else {
+                value.as_str()
+            };
+            if crate::asset_kind::is_remote(candidate) {
+                found.insert(candidate.to_string());
             }
         }
     }

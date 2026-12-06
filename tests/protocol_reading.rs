@@ -860,6 +860,20 @@ steps:
       manifest: build/manifest.json
       table: demo.items
       out: build/local.datapackage.json
+  - name: lake_prefixed_remote
+    op: lake_descriptor@1
+    with:
+      catalog: ducklake:https://openlake.example.org/catalog/open.ducklake
+      manifest: https://openlake.example.org/manifest.json
+      table: demo.items
+      out: build/prefixed.datapackage.json
+  - name: lake_prefixed_local
+    op: lake_descriptor@1
+    with:
+      catalog: ducklake:build/local.ducklake
+      manifest: build/manifest.json
+      table: demo.items
+      out: build/prefixed_local.datapackage.json
 "#,
         &[],
     );
@@ -887,5 +901,16 @@ steps:
     assert!(
         step(&reading, "lake_local").sources.is_empty(),
         "local paths must not be reported as web sources"
+    );
+    assert_eq!(
+        step(&reading, "lake_prefixed_remote").sources,
+        vec![
+            "https://openlake.example.org/catalog/open.ducklake".to_string(),
+            "https://openlake.example.org/manifest.json".to_string(),
+        ]
+    );
+    assert!(
+        step(&reading, "lake_prefixed_local").sources.is_empty(),
+        "local ducklake:-prefixed paths must not be reported as web sources"
     );
 }
