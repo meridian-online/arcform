@@ -171,11 +171,12 @@ def ignore_reason(tokens):
 
 
 def scan(path, rel):
-    """Walk one Rust file. Returns (tests, embeds): tests as dicts with mods,
-    name (None for a macro's $name), ignored, reason, line; embeds as
-    (macro, literal path, line) outside test code."""
+    """Walk one Rust file. Returns (tests, embeds, test_mods): tests as dicts
+    with mods, name (None for a macro's $name), ignored, reason, line; embeds
+    as (macro, literal path, line) outside test code; test_mods as the inline
+    module path of each out-of-line `mod name;` compiled only under test."""
     toks = lex(path.read_text(encoding="utf-8"))
-    tests, embeds = [], []
+    tests, embeds, test_mods = [], [], []
     # Each frame: (is_mod, name, test_only)
     stack = [(False, None, False)]
     pending = []  # attributes waiting for their item: list of (kinds, reason)
@@ -267,11 +268,21 @@ def scan(path, rel):
             i += 1
             continue
         if k == "punct" and v == ";":
+            if mod is not None and (test_only() or any("cfg_test" in a[0] for a in mod[1])):
+                test_mods.append([f[1] for f in stack if f[0]] + [mod[0]])
             pending, fn, mod = [], None, None
         i += 1
     if len(stack) != 1:
         raise Fault(f"{rel}: unbalanced braces ({len(stack) - 1} left open)")
-    return tests, embeds
+    return tests, embeds, test_mods
+
+
+def module_dir(rel):
+    """The folder a file's out-of-line child modules live in."""
+    p = PurePosixPath(rel)
+    if p.name in ("lib.rs", "main.rs", "mod.rs", "build.rs"):
+        return p.parent
+    return p.parent / p.stem
 
 
 def target_of(rel):
@@ -387,8 +398,8 @@ def selects(cmd, target, mods, name):
         prefix = "::".join(mods) + "::"
         if cmd["exact"]:
             return False
-        if any(s in prefix for s in cmd["skips"]):
-            return False
+        if cmd["skips"]:
+            return False  # a skip may take any of the names the macro makes
         return not cmd["filters"] or any(f in prefix for f in cmd["filters"])
     full = "::".join(mods + [name])
     if any(s in full for s in cmd["skips"]):
@@ -503,7 +514,7 @@ def main():
 
     problems = []
     ran = justified = 0
-    for rel, tests, _ in scanned:
+    for rel, tests, _, _ in scanned:
         for t in tests:
             if not t["ignored"]:
                 continue
@@ -535,9 +546,18 @@ def main():
     else:
         packaged = include_matcher(include)
     embedded = 0
-    for rel, _, embeds in scanned:
+    # Files of modules declared `#[cfg(test)] mod name;`, and everything beneath them.
+    test_files, test_dirs = set(), []
+    for rel, _, _, test_mods in scanned:
+        for mods in test_mods:
+            d = module_dir(rel).joinpath(*mods)
+            test_files.add(f"{d}.rs")
+            test_dirs.append(f"{d}/")
+    for rel, _, embeds, _ in scanned:
         if rel.startswith("tests/"):
             continue  # integration tests are never packaged or built from the crate
+        if rel in test_files or any(rel.startswith(d) for d in test_dirs):
+            continue
         base = PurePosixPath(rel).parent
         for macro, lit, ln in embeds:
             target = PurePosixPath(*(base / lit).parts)

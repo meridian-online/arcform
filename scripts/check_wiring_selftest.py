@@ -201,6 +201,20 @@ code, out = run(**{"skills__README.md": "maintainer notes\n",
                    "Cargo.toml": CARGO.replace('"/skills/**", ', '"/skills/using/**", ')})
 expect("a file build.rs does not embed is not required", code, out, 0)
 
+code, out = run(**{"src__operator.rs": EMBED + "\n#[cfg(test)]\nmod reference;\n",
+                   "src__operator__reference.rs": 'const F: &str = include_str!("../../tests/fixtures/f.json");\n',
+                   "src__operator__reference__deep.rs": 'const G: &str = include_str!("../../../tests/g.json");\n'})
+expect("an embed in a file declared #[cfg(test)] mod name; is not required", code, out, 0)
+code, out = run(**{"src__operator.rs": EMBED + "\nmod reference;\n",
+                   "src__operator__reference.rs": 'const F: &str = include_str!("../../tests/fixtures/f.json");\n'})
+expect("an embed in an out-of-line module compiled into the crate is required", code, out, 1,
+       "src/operator/reference.rs", "tests/fixtures/f.json")
+
+wf = WORKFLOW.replace("engine::extension_tests protocol_test\n", "engine::extension_tests protocol_test --skip one\n")
+code, out = run(**{"DOTgithub__workflows__ci.yml": wf})
+expect("a --skip that may take one of a macro's tests leaves them uncovered", code, out, 1,
+       "protocol_test::fixture::tests::<macro-generated>")
+
 code, out = run(**{"src__operator.rs": 'const X: &str = include_str!("../../outside.txt");\n'})
 expect("an embed outside the package root is refused", code, out, 1, "outside the package root")
 
