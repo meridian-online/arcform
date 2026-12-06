@@ -428,6 +428,13 @@ jobs:
       - name: test (mcp feature)
         run: cargo test --workspace --features mcp
 
+      # `opendal` is off by default, so run the OpenDAL S3 remote freshness tests here
+      # (the opendal dependency graph is already built by the clippy step above).
+      - name: test (opendal remote freshness)
+        run: |
+          cargo test --workspace --features opendal --lib remote_freshness
+          cargo test --workspace --features opendal --test remote_reads
+
   # What crates.io would receive, checked on every pull request so a packaging fault
   # shows before a tag. arcform is published as `arcform`, and every dependency of it
   # is on crates.io. The last step builds what `cargo package` produces: the .crate

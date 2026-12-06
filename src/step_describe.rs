@@ -169,8 +169,8 @@ impl Writers {
     }
 
     /// Whether `arc run` would run `step` now: `true` or `false`, or `null` when only
-    /// a precondition, which describing a step does not evaluate, could say, or the run
-    /// state could not be read.
+    /// a precondition or a remote freshness probe, neither of which describing a step
+    /// runs, could say, or the run state could not be read.
     fn would_run(&self, step: &str) -> serde_json::Value {
         if self.would_run.stale.contains(step) {
             true.into()
