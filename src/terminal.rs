@@ -499,6 +499,15 @@ pub(crate) fn eprintln_error_msg(message: impl fmt::Display) {
     let _ = write_diagnostic(&mut stderr, style, "error", AnsiColors::Red, &diag);
 }
 
+/// Print a structured [`crate::error::Error`] diagnostic (`error:`, indented `cause:`
+/// lines, and `hint:` where known) to stderr with stream-aware styling.
+pub(crate) fn eprintln_error(err: &crate::error::Error) {
+    let style = Style::stderr();
+    let diag = err.diagnostic();
+    let mut stderr = std::io::stderr().lock();
+    let _ = write_diagnostic(&mut stderr, style, "error", AnsiColors::Red, &diag);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

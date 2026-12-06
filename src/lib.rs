@@ -110,7 +110,7 @@ pub fn cli_main() {
         if let Some(path) = std::env::var_os(check::ERROR_FILE_ENV) {
             let _ = std::fs::write(path, e.to_string());
         }
-        eprintln!("error: {}", e);
+        terminal::eprintln_error(&e);
         std::process::exit(e.exit_code());
     }
 }
