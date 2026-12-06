@@ -2174,7 +2174,7 @@ fn compute_staleness(
         let mut hash_stale = is_hash_stale(step, dir, state, asset_graph, all_produced)?;
         // Config and outputs hold: a pack the step uses may still have moved under it.
         if !hash_stale
-            && !packs.is_empty()
+            && packs.requires_packs(&step.name)
             && let Some(prior) = state.get_step_state(&step.name)?
             && let Some(reason) = packs.staleness_reason(&step.name, &prior.pack_hash)
         {

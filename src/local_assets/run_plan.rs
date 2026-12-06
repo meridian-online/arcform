@@ -311,6 +311,11 @@ impl PackPlan {
         self.targets.is_empty()
     }
 
+    /// Whether `step` requires a pack.
+    pub(crate) fn requires_packs(&self, step: &str) -> bool {
+        self.by_step.contains_key(step)
+    }
+
     fn step_targets(&self, step: &str) -> impl Iterator<Item = &PackTarget> {
         self.by_step
             .get(step)
