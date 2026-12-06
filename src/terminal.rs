@@ -154,10 +154,6 @@ impl Style {
         Self { color: true }
     }
 
-    pub(crate) const fn is_colored(self) -> bool {
-        self.color
-    }
-
     pub(crate) fn bold(self, text: impl fmt::Display) -> String {
         if self.color {
             format!("{}", text.bold())
@@ -470,16 +466,6 @@ fn write_labeled_block(
         writeln!(out, "{prefix}")?;
     }
     Ok(())
-}
-
-/// Format a styled `warning:` prefix for stderr.
-pub(crate) fn format_warning_prefix(style: Style) -> String {
-    format!("{}{}", style.yellow_bold("warning"), style.bold(":"))
-}
-
-/// Format a styled `error:` prefix for stderr.
-pub(crate) fn format_error_prefix(style: Style) -> String {
-    format!("{}{}", style.red_bold("error"), style.bold(":"))
 }
 
 /// Print a single-line or multi-line warning to stderr with stream-aware styling.

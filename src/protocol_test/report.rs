@@ -1,22 +1,58 @@
 //! How `arc test` reports: the lines printed for each result, and the JUnit XML file.
 
 use std::io::{self, Write};
+use std::time::Duration;
+
+use crate::terminal::{self, Style, VerbTone};
 
 use super::{Outcome, TestResult};
 
-/// Show one result: `ok <name>`, or `FAIL <name>` with its risk line and what happened,
-/// each line under it indented by two spaces.
-pub(crate) fn print_result(out: &mut impl Write, result: &TestResult) -> io::Result<()> {
+/// Show one result with stream-aware styling: right-aligned `Passed <name> in <elapsed>`,
+/// or `Failed <name> in <elapsed>` with its risk line and what happened indented below it.
+pub(crate) fn print_result_styled(
+    out: &mut impl Write,
+    style: Style,
+    result: &TestResult,
+) -> io::Result<()> {
+    let elapsed = Duration::from_secs_f64(result.seconds.max(0.0));
     match &result.outcome {
-        Outcome::Passed => writeln!(out, "ok {}", result.name),
+        Outcome::Passed => writeln!(
+            out,
+            "{}",
+            terminal::format_verb_line(
+                style,
+                VerbTone::Done,
+                "Passed",
+                &result.name,
+                None,
+                Some(elapsed),
+            )
+        ),
         Outcome::Failed { what } => {
-            writeln!(out, "FAIL {}\n  risk: {}", result.name, result.risk)?;
+            writeln!(
+                out,
+                "{}",
+                terminal::format_verb_line(
+                    style,
+                    VerbTone::Fail,
+                    "Failed",
+                    &result.name,
+                    None,
+                    Some(elapsed),
+                )
+            )?;
+            writeln!(out, "  risk: {}", result.risk)?;
             for line in what.lines() {
                 writeln!(out, "  {line}")?;
             }
             Ok(())
         }
     }
+}
+
+#[cfg(test)]
+fn print_result(out: &mut impl Write, result: &TestResult) -> io::Result<()> {
+    print_result_styled(out, Style::plain(), result)
 }
 
 /// The results as JUnit XML: one `testsuite` named for the Protocol, a `testcase` for each
@@ -169,13 +205,13 @@ mod tests {
     }
 
     #[test]
-    fn print_result_shows_ok_or_the_fail_block() {
+    fn print_result_shows_passed_or_the_fail_block() {
         let mut out = Vec::new();
         print_result(&mut out, &passed("one", 0.1)).unwrap();
         print_result(&mut out, &failed("two", "the risk", "line a\nline b")).unwrap();
         assert_eq!(
             String::from_utf8(out).unwrap(),
-            "ok one\nFAIL two\n  risk: the risk\n  line a\n  line b\n"
+            "     Passed one in 100ms\n     Failed two in 500ms\n  risk: the risk\n  line a\n  line b\n"
         );
     }
 

@@ -3,7 +3,6 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use clap::{Parser, Subcommand, ValueEnum};
-use owo_colors::OwoColorize;
 
 use crate::edit::{
     ATTRIBUTES_FILENAME, IGNORE_FILENAME, IgnoreList, MergeRule, write_ignore_list,
@@ -16,6 +15,7 @@ use crate::registry::transport::GitTarballTransport;
 use crate::registry::{RunOptions, cache_root};
 use crate::spec::{HistoryKind, HistoryWay, LocalHistory, PathPart, SpecEdit};
 use crate::state::DuckDbStateBackend;
+use crate::terminal::{self, VerbTone};
 
 /// Default index URL — points to the (future) meridian-online/registry repo.
 /// Override via `$ARCFORM_REGISTRY_INDEX` for testing or contributor mirrors.
@@ -1696,11 +1696,13 @@ fn test_protocol(
     junit: Option<&Path>,
     out: &mut impl Write,
 ) -> Result<()> {
-    use crate::protocol_test::{Outcome, junit as junit_xml, print_result, run_tests};
+    use crate::protocol_test::{Outcome, junit as junit_xml, print_result_styled, run_tests};
+    let style = terminal::Style::stdout();
+    let start = std::time::Instant::now();
     let mut written = Ok(());
     let (protocol, results) = run_tests(dir, name, |result| {
         if written.is_ok() {
-            written = print_result(out, result).and_then(|()| out.flush());
+            written = print_result_styled(out, style, result).and_then(|()| out.flush());
         }
     })?;
     written?;
@@ -1709,7 +1711,14 @@ fn test_protocol(
         .filter(|r| r.outcome != Outcome::Passed)
         .count();
     let passed = results.len() - failed;
-    writeln!(out, "{passed} passed, {failed} failed")?;
+    let total = results.len();
+    let count_text = format!("{total} {}", if total == 1 { "test" } else { "tests" });
+    let extra = format!("{passed} passed, {failed} failed");
+    writeln!(
+        out,
+        "{}",
+        terminal::format_summary_line(style, "Finished", &count_text, Some(&extra), start.elapsed())
+    )?;
     if let Some(path) = junit {
         std::fs::write(path, junit_xml(&protocol, &results)).map_err(|e| {
             std::io::Error::new(
@@ -1738,6 +1747,7 @@ pub fn upgrade_extension(
     engine: &dyn Engine,
     history: &LocalHistory,
 ) -> Result<()> {
+    let start = std::time::Instant::now();
     let manifest = Manifest::load(dir)?;
     let entry = crate::engine::vetted_extensions()
         .iter()
@@ -1762,7 +1772,7 @@ pub fn upgrade_extension(
     )?;
     let vetted_on = crate::engine::unvetted_version_warning(entry, Some(&found));
     for warning in warnings.iter().chain(vetted_on.iter()) {
-        eprintln!("{} {}", "warning:".yellow(), warning);
+        terminal::eprintln_warning(warning);
     }
     let platform = engine
         .extension_platform()
@@ -1790,10 +1800,22 @@ pub fn upgrade_extension(
         .get(name)
         .and_then(|versions| versions.get(&version))
         .and_then(|platforms| platforms.get(&platform));
+    let style = terminal::Style::stdout();
     if old == Some(&hash) {
-        println!(
-            "{at}: pinned {hash} already, the build the community registry serves; {} is unchanged",
+        let detail = format!(
+            "pinned {hash} already, the build the community registry serves; {} is unchanged",
             spec.display()
+        );
+        println!(
+            "{}",
+            terminal::format_verb_line(
+                style,
+                VerbTone::Skipped,
+                "Kept",
+                &at,
+                Some(&detail),
+                Some(start.elapsed()),
+            )
         );
         return Ok(());
     }
@@ -1803,16 +1825,27 @@ pub fn upgrade_extension(
     })?;
     let edits = crate::edit::scalar_edits(&text, &["extensions", name, &version, &platform], &hash);
     crate::spec::edit_spec_with_history(dir, &edits, history)?;
-    match old {
-        Some(old) => println!(
-            "{at}: replaced the pin {old} with {hash}, the build the community registry serves, in {}",
+    let detail = match old {
+        Some(old) => format!(
+            "replaced the pin {old} with {hash}, the build the community registry serves, in {}",
             spec.display()
         ),
-        None => println!(
-            "{at}: pinned {hash}, the build the community registry serves, in {}",
+        None => format!(
+            "pinned {hash}, the build the community registry serves, in {}",
             spec.display()
         ),
-    }
+    };
+    println!(
+        "{}",
+        terminal::format_verb_line(
+            style,
+            VerbTone::Done,
+            "Pinned",
+            &at,
+            Some(&detail),
+            Some(start.elapsed()),
+        )
+    );
     Ok(())
 }
 
@@ -2016,17 +2049,28 @@ fn dispatch_assets(cmd: AssetsCmd, out: &mut impl Write) -> Result<()> {
         }
     };
 
-    let emit_human_event = |out: &mut dyn Write, event: &DownloadEvent| match event {
+    let style = terminal::Style::stdout();
+    let mut pack_started: Option<std::time::Instant> = None;
+    let mut emit_human_event = |out: &mut dyn Write, event: &DownloadEvent| match event {
         DownloadEvent::PackStart {
             pack_id,
             rev,
             download_bytes,
             ..
         } => {
+            pack_started = Some(std::time::Instant::now());
+            let detail = style.dimmed(format!("({rev}, {})", format_bytes(*download_bytes)));
             let _ = writeln!(
                 out,
-                "Downloading {pack_id} ({rev}, {})...",
-                format_bytes(*download_bytes)
+                "{}",
+                terminal::format_verb_line(
+                    style,
+                    VerbTone::Running,
+                    "Downloading",
+                    pack_id,
+                    Some(&detail),
+                    None,
+                )
             );
             let _ = out.flush();
         }
@@ -2037,11 +2081,23 @@ fn dispatch_assets(cmd: AssetsCmd, out: &mut impl Write) -> Result<()> {
             path,
             ..
         } => {
+            let elapsed = pack_started.take().map(|s| s.elapsed());
+            let detail = format!(
+                "{} {}",
+                style.dimmed(format!("({rev}, {})", format_bytes(*installed_bytes))),
+                style.dimmed(format!("at {}", path.display()))
+            );
             let _ = writeln!(
                 out,
-                "Installed {pack_id} ({rev}, {}) at {}",
-                format_bytes(*installed_bytes),
-                path.display()
+                "{}",
+                terminal::format_verb_line(
+                    style,
+                    VerbTone::Done,
+                    "Installed",
+                    pack_id,
+                    Some(&detail),
+                    elapsed,
+                )
             );
             let _ = out.flush();
         }
@@ -2264,6 +2320,7 @@ fn dispatch_assets(cmd: AssetsCmd, out: &mut impl Write) -> Result<()> {
         }
 
         AssetsCmd::Remove { pack, json } => {
+            let start = std::time::Instant::now();
             let store = AssetStore::from_env()?;
             let _ = store.cleanup_stale_staging();
             let (pack_id, rev) = parse_pack_spec(&pack)?;
@@ -2272,14 +2329,28 @@ fn dispatch_assets(cmd: AssetsCmd, out: &mut impl Write) -> Result<()> {
                 let text = serde_json::to_string_pretty(&report).map_err(std::io::Error::other)?;
                 writeln!(out, "{text}")?;
             } else if report.removed_revisions.is_empty() {
-                writeln!(out, "Nothing installed to remove for {pack}.")?;
-            } else {
                 writeln!(
                     out,
-                    "Removed {} ({}): reclaimed {}.",
-                    report.pack_id,
+                    "{}",
+                    style.dimmed(format!("Nothing installed to remove for {pack}."))
+                )?;
+            } else {
+                let detail = style.dimmed(format!(
+                    "({}, reclaimed {})",
                     report.removed_revisions.join(", "),
                     format_bytes(report.reclaimed_bytes)
+                ));
+                writeln!(
+                    out,
+                    "{}",
+                    terminal::format_verb_line(
+                        style,
+                        VerbTone::Done,
+                        "Removed",
+                        &report.pack_id,
+                        Some(&detail),
+                        Some(start.elapsed()),
+                    )
                 )?;
             }
             Ok(())
@@ -2333,6 +2404,7 @@ fn dispatch_assets(cmd: AssetsCmd, out: &mut impl Write) -> Result<()> {
         }
 
         AssetsCmd::Clear { category, json } => {
+            let start = std::time::Instant::now();
             let cat = match category {
                 ClearCategoryArg::CachedDatasets => ClearCategory::CachedDatasets,
                 ClearCategoryArg::WorkingDbs => ClearCategory::WorkingDbs,
@@ -2342,17 +2414,28 @@ fn dispatch_assets(cmd: AssetsCmd, out: &mut impl Write) -> Result<()> {
                 let text = serde_json::to_string_pretty(&report).map_err(std::io::Error::other)?;
                 writeln!(out, "{text}")?;
             } else {
+                let detail = style.dimmed(format!(
+                    "({} reclaimed)",
+                    format_bytes(report.reclaimed_bytes)
+                ));
                 writeln!(
                     out,
-                    "Cleared {} ({} reclaimed).",
-                    report.category,
-                    format_bytes(report.reclaimed_bytes)
+                    "{}",
+                    terminal::format_verb_line(
+                        style,
+                        VerbTone::Done,
+                        "Cleared",
+                        &report.category,
+                        Some(&detail),
+                        Some(start.elapsed()),
+                    )
                 )?;
             }
             Ok(())
         }
 
         AssetsCmd::Verify { pack_id, json } => {
+            let start = std::time::Instant::now();
             let store = AssetStore::from_env()?;
             let _ = store.cleanup_stale_staging();
             let report = verify_packs(&store, pack_id.as_deref())?;
@@ -2360,21 +2443,57 @@ fn dispatch_assets(cmd: AssetsCmd, out: &mut impl Write) -> Result<()> {
                 let text = serde_json::to_string_pretty(&report).map_err(std::io::Error::other)?;
                 writeln!(out, "{text}")?;
             } else if report.results.is_empty() {
-                writeln!(out, "No installed packs to verify.")?;
+                writeln!(out, "{}", style.dimmed("No installed packs to verify."))?;
             } else {
                 for r in &report.results {
                     if r.ok {
-                        writeln!(out, "ok   {} ({})", r.pack_id, r.rev)?;
-                    } else {
+                        let detail = style.dimmed(format!("({})", r.rev));
                         writeln!(
                             out,
-                            "FAIL {} ({}): {}",
-                            r.pack_id,
-                            r.rev,
+                            "{}",
+                            terminal::format_verb_line(
+                                style,
+                                VerbTone::Done,
+                                "Verified",
+                                &r.pack_id,
+                                Some(&detail),
+                                None,
+                            )
+                        )?;
+                    } else {
+                        let detail = format!(
+                            "{}: {}",
+                            style.dimmed(format!("({})", r.rev)),
                             r.error.as_deref().unwrap_or("verification failed")
+                        );
+                        writeln!(
+                            out,
+                            "{}",
+                            terminal::format_verb_line(
+                                style,
+                                VerbTone::Fail,
+                                "Failed",
+                                &r.pack_id,
+                                Some(&detail),
+                                None,
+                            )
                         )?;
                     }
                 }
+                let n = report.results.len();
+                let count_text = format!("{n} {}", if n == 1 { "pack" } else { "packs" });
+                let extra = (report.failed > 0).then(|| format!("{} failed", report.failed));
+                writeln!(
+                    out,
+                    "{}",
+                    terminal::format_summary_line(
+                        style,
+                        "Verified",
+                        &count_text,
+                        extra.as_deref(),
+                        start.elapsed(),
+                    )
+                )?;
             }
             if !report.ok {
                 let first = report.results.iter().find(|r| !r.ok);
@@ -2427,25 +2546,48 @@ fn dispatch_skills(cmd: SkillsCmd, out: &mut impl Write) -> Result<()> {
                     skills_dir: dir,
                 });
             }
+            let style = terminal::Style::stdout();
+            let start = std::time::Instant::now();
             let outcome = crate::skills::install(&targets);
             for i in &outcome.installed {
-                match &i.replaced {
-                    Some(v) => writeln!(
-                        out,
-                        "{:<12} {}  (replaced arc {v})",
-                        i.agent,
-                        i.path.display()
-                    )?,
-                    None => writeln!(out, "{:<12} {}", i.agent, i.path.display())?,
-                }
+                let detail = match &i.replaced {
+                    Some(v) => format!(
+                        "{} {}",
+                        i.path.display(),
+                        style.dimmed(format!("(replaced arc {v})"))
+                    ),
+                    None => i.path.display().to_string(),
+                };
+                writeln!(
+                    out,
+                    "{}",
+                    terminal::format_verb_line(
+                        style,
+                        VerbTone::Done,
+                        "Installed",
+                        &format!("{:<12}", i.agent),
+                        Some(&detail),
+                        None,
+                    )
+                )?;
             }
             let n = outcome.installed.len();
             if n > 0 {
-                writeln!(
-                    out,
-                    "Installed {n} skill folder{} at arc {}.",
+                let count_text = format!(
+                    "{n} skill folder{} at arc {}",
                     if n == 1 { "" } else { "s" },
                     env!("CARGO_PKG_VERSION")
+                );
+                writeln!(
+                    out,
+                    "{}",
+                    terminal::format_summary_line(
+                        style,
+                        "Installed",
+                        &count_text,
+                        None,
+                        start.elapsed(),
+                    )
                 )?;
             }
             if outcome.refused.is_empty() && outcome.failed.is_empty() {

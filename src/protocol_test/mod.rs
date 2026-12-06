@@ -13,7 +13,7 @@ use crate::engine::DuckDbEngine;
 use crate::error::{Error, Result};
 use crate::manifest::Manifest;
 
-pub(crate) use report::{junit, print_result};
+pub(crate) use report::{junit, print_result_styled};
 pub(crate) use run::{Outcome, TestResult};
 pub(crate) use spec::{ProtocolTest, TESTS_FILENAME, load_tests};
 
