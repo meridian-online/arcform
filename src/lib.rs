@@ -78,6 +78,7 @@ mod skills;
 mod state;
 #[cfg(feature = "cli")]
 mod step_describe;
+mod terminal;
 mod working_db;
 
 pub mod spec;
@@ -102,13 +103,14 @@ pub fn cli_main() {
     use clap::Parser;
 
     let cli = cli::Cli::parse();
+    terminal::set_color_choice(cli.color.into());
 
     if let Err(e) = cli::dispatch(cli) {
         // `arc test` reads a child run's error from this file, not from its standard error.
         if let Some(path) = std::env::var_os(check::ERROR_FILE_ENV) {
             let _ = std::fs::write(path, e.to_string());
         }
-        eprintln!("error: {}", e);
+        terminal::eprintln_error(&e);
         std::process::exit(e.exit_code());
     }
 }

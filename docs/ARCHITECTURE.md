@@ -26,6 +26,7 @@ src/
   notify.rs       # Telling the analyst: a run's status, the end-of-run list of flagged checks, `arc runs show`, `run_checks`, the signed `notify:` webhook
   report.rs       # Writes report.md from an agent's prose and a run's contract: `arc report write`
   skills.rs       # `arc skills`: lists the agent skills `build.rs` embeds from `skills/`, and installs them into agents' skills folders
+  terminal.rs     # Stream-aware terminal output formatting, colour gating (`--color`, `NO_COLOR`, TTY), right-aligned progress verbs, elapsed durations, and structured diagnostics
   finetype_cli.rs # Runs the `finetype` command and holds its version floor, `MIN_VERSION`; shared by the CLI verbs and the MCP tools
   error.rs        # Error types
   lake/           # Publishing into a DuckLake on object storage (feature `http-fetch`); the `ducklake_write` step is `operator/ducklake_write.rs`
@@ -54,7 +55,7 @@ src/
     plan.rs       #   which steps a test's fixtures replace, which never run, and the network refusals: `TestPlan`
     fixture.rs    #   places fixtures and applies a break as SQL, writing the file back in its format
     run.rs        #   one test: the copy beside the Protocol, its rewritten manifest, the child `arc run`, the outcome, the control
-    report.rs     #   the `ok`/`FAIL` lines and the JUnit XML
+    report.rs     #   the right-aligned `Passed`/`Failed` lines and the JUnit XML
 
 runner/           # The hosted runner image: one run of one pinned Protocol (see "The runner image")
   Dockerfile      #   linux/arm64: arc built from this tree, DuckDB's release library and command line, curl, jq, git
@@ -417,7 +418,7 @@ notify:
 
 **Breaks** (`protocol_test::fixture`). A break is Protocol SQL, run on the Protocol's DuckDB command line against a scratch database in the copy, after the same extension refusals a step's file goes through. arc reads the placed fixture into a table named `fixture`, runs the statements, and writes the table back in the format it came in, over the placed file. Each statement is trimmed and terminated with `;` on a line of its own when it has none, and the statements are joined in order. For `.xlsx`, `fixture` has a `row` column numbering the rows from 1 and one text column per sheet letter (`A`, `B`, …), read with `header = false`, `all_varchar = true` and `stop_at_empty = false` over `A1` to the used range's last cell under `SET threads = 1`, and written back `ORDER BY row` with no header under the same sheet name. `row` orders the rows and is not a cell address, so the shift-and-insert idiom `UPDATE fixture SET row = row + 1 WHERE row >= 5; INSERT INTO fixture (row, A) VALUES (5, 'x')` puts a new row fifth. For `.csv` and `.tsv`, every column is read as text with the delimiter, quote, escape, line ending and header DuckDB's `sniff_csv` finds, and written back with the same. For `.json`, an array stays an array and one object per line stays so, with date and timestamp detection off. A control runs too: a test that expects a failure and has a break is run a second time, in a fresh copy, with each broken fixture rewritten through the same round trip and no statements.
 
-**What a test reports.** A passing test prints `ok <name>`. A failing one prints `FAIL <name>`, then `  risk: <risk>`, then what happened, each line indented two spaces, one of:
+**What a test reports.** Each test prints a right-aligned verb line (`VERB_WIDTH = 11`): `Passed <name> in <elapsed>` when it passes, or `Failed <name> in <elapsed>` followed by `  risk: <risk>` and what happened, each line indented two spaces, one of:
 
 - `expected the run to fail with "<text>"; it succeeded`
 - `expected the run to fail with "<text>"; it failed with: <message>`
@@ -426,7 +427,7 @@ notify:
 - `the control run, with the fixtures rewritten and no break, also failed with "<text>", so the failure does not come from the break`
 - a refusal, below.
 
-The last line is `<n> passed, <m> failed`. `arc test --junit <file>` also writes JUnit XML: one `testsuite` named for the Protocol, a `testcase` per test with its time, and for a failure a `failure` whose `message` is `risk: <risk>` and whose body is what happened; characters XML cannot hold are replaced with U+FFFD. `arc test` exits 1 when any test fails, displaying `<m> of <n> tests failed`.
+The closing line is `Finished <n> tests (<p> passed, <f> failed) in <elapsed>` (`1 test` when singular), right-aligned in the same verb column. `arc test --junit <file>` also writes JUnit XML: one `testsuite` named for the Protocol, a `testcase` per test with its time, and for a failure a `failure` whose `message` is `risk: <risk>` and whose body is what happened; characters XML cannot hold are replaced with U+FFFD. `arc test` exits 1 when any test fails, displaying `<m> of <n> tests failed`.
 
 **Refused before any test runs**, exit 1, each message beginning `tests.yaml: `: a missing or unparseable file, an unknown key (a misspelt `brake:` is named), a test with an empty name, two tests with one name (`two tests are named '<name>'`), and per test (`test '<name>': …`) a missing `risk:`, a fixture or `measure_history` file that does not exist, a `break:` key with no fixture of that name or with only empty statements, `checks:` together with `expect:`, an empty `fails_with:`, and a parameter that is not a string, number or boolean. `arc test <name>` with a name no test has lists the tests.
 
@@ -731,6 +732,14 @@ The default auto-download threshold is 100 MB (`104_857_600` bytes of `download_
 Every condition that can refuse a run (unknown pin, offline/no-download policy, corrupt installed pack, or declined prompt) fails before the first byte is downloaded.
 
 `StepState` (`src/state.rs`) stores `pack_hash` in `_arcform_state` (added via idempotent `ALTER TABLE _arcform_state ADD COLUMN IF NOT EXISTS pack_hash TEXT DEFAULT ''`), kept separate from `sql_hash`. Its value is a sorted, comma-joined `<pack_id>@<pack_sha256>` fingerprint (empty when a step uses no packs). Staleness compares pack by pack: if an unpinned `rolling` pack was removed after a clean run while the step's config, inputs, and outputs remain intact, the step stays skipped so analysts can iterate on downstream SQL without re-downloading the pack; if a newer rolling revision is installed, the step becomes stale (`pack '<id>' updated`); if the step's inputs or config change while the pack is absent, it becomes stale and requires the pack. Changing a pin under `packs:` marks the step stale even when nothing is installed yet. Each `StepEntry` in the run record (`src/contract.rs`) adds `#[serde(default, skip_serializing_if = "Vec::is_empty")] pub packs: Vec<PackUsage>` (`pack_id`, `revision`, `pack_sha256`, `policy`), keeping `CONTRACT_VERSION = "b5/1"`.
+
+### Terminal output, colour gating and structured errors
+
+All user-facing styling flows through `src/terminal.rs`, a private module with no extra crate dependencies (built on `std::io::IsTerminal` and the existing `owo-colors`). Colour is gated independently per stream (`stdout` and `stderr`) using a global `--color <auto|always|never>` flag (`ColorArg` in `src/cli.rs`, stored in `terminal::set_color_choice`). In `auto` mode, precedence is: non-empty `NO_COLOR` disables colour, non-empty non-`"0"` `CLICOLOR_FORCE` or `FORCE_COLOR` enables colour, `CLICOLOR=0` or `TERM=dumb` disables colour, and otherwise `is_terminal()` for that stream decides. Piped output and logs captured under `NO_COLOR=1` therefore contain zero ANSI escape bytes, while interactive terminals still get colour.
+
+Progress lines across `arc run`, `arc test`, `arc assets` (`pull`, `update`, `verify`, `remove`, `clear`), `arc skills install`, `arc upgrade`, `arc registry fetch`, and on-demand local-asset downloads share an 11-character right-aligned verb column (`VERB_WIDTH = 11`, padded before styling so ANSI escapes never shift the noun column) and a compact elapsed duration formatter (`0.XXms`, `Xms`, `X.XXs`, `Xm XXs`). During `arc run`, each step and hook prints one line after it finishes (`Ran`, `Checked`, `Measured`, `Warned`, `Skipped`, or `Failed`), showing what it wrote (tables with row counts from `measure_section`, files with byte sizes when present on disk, directories when present on disk, or metric/row counts), any stale reason, and its elapsed time; retries print `Retrying` on stderr. Separate start lines are deliberately omitted so terminal and piped CI logs stay one line per step and deterministic without cursor rewriting, accepting that a hung or interrupted step does not print a completion line before exiting. A successful run closes with a flush-left summary line (`Finished <N> step<s>[ (<M> skipped)] in <elapsed>`) followed by ` + table|file|dir ...` lines for outputs actually written by steps that executed in that run (while keeping `database: <path>`, `Asset graph`, and flagged-check reports intact).
+
+CLI errors rendered by `cli_main` call `Error::diagnostic()` (`src/error.rs`) and `terminal::write_diagnostic()` to print `error: <headline>`, each underlying cause indented under `  cause: <detail>` (with continuation lines aligned at column 9), and a blank-line-separated `hint: <remedy>` wherever `arc` knows the fix. `Error`'s `Display` implementation stays unchanged so library consumers (`arcform::spec`), `arc mcp`, and `arc test`'s `ERROR_FILE_ENV` channel preserve their single-string contract.
 
 ## Key types
 

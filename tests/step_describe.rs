@@ -190,7 +190,8 @@ fn a_neighbors_past_the_bound_is_answered_with_the_runs_sentence() {
     assert!(
         stderr
             .lines()
-            .any(|l| l.starts_with("error: ") && l.ends_with(sentence)),
+            .any(|l| (l.starts_with("error: ") || l.starts_with("  cause: "))
+                && l.ends_with(sentence)),
         "the description's sentence is the run's refusal.\nsentence: {sentence}\nstderr: {stderr}"
     );
 }

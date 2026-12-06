@@ -6,8 +6,8 @@
 use std::path::Path;
 use std::process::Command;
 
-/// Drop ANSI styling so a step line can be read as text. `arc` colours
-/// unconditionally, including when its stdout is a pipe.
+/// Drop ANSI styling so captured terminal output (including colour-forced runs or child
+/// commands) can be read as plain text.
 pub fn strip_ansi(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut chars = s.chars();
@@ -28,14 +28,31 @@ pub fn strip_ansi(s: &str) -> String {
 /// What one `arc run` did to `step`: `"ran"`, or the skip reason it reported.
 pub fn step_outcome(stdout: &str, step: &str) -> String {
     let plain = strip_ansi(stdout);
-    let line = plain
+    let found = plain
         .lines()
-        .find(|l| l.starts_with('[') && l.contains(&format!("] {step} ")))
-        .unwrap_or_else(|| panic!("no step line for '{step}' in:\n{plain}"))
-        .to_string();
-    match line.split_once("[skip: ") {
-        Some((_, rest)) => format!("skip: {}", rest.trim_end_matches(']')),
-        None => "ran".to_string(),
+        .find_map(|l| {
+            let trimmed = l.trim_start();
+            let (verb, rest) = trimmed.split_once(' ')?;
+            if !matches!(
+                verb,
+                "Ran" | "Checked" | "Measured" | "Warned" | "Failed" | "Skipped"
+            ) {
+                return None;
+            }
+            let tail = rest.strip_prefix(step)?;
+            if tail.is_empty() || tail.starts_with(' ') {
+                Some((verb, tail.trim()))
+            } else {
+                None
+            }
+        })
+        .unwrap_or_else(|| panic!("no step line for '{step}' in:\n{plain}"));
+    match found {
+        ("Skipped", tail) => match tail.strip_prefix('(').and_then(|s| s.strip_suffix(')')) {
+            Some(reason) => format!("skip: {reason}"),
+            None => "skip".to_string(),
+        },
+        _ => "ran".to_string(),
     }
 }
 

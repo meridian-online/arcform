@@ -242,7 +242,7 @@ run="run-stop-1"
 token=$(openssl rand -hex 24)
 start_stub "$run" "$token" 900
 # Stop it once its seven-second step has started, as a Spot interruption would.
-stop_when "$(start_detached "$run" "$token" "test/slow@$slow")" "[1/1]"
+stop_when "$(start_detached "$run" "$token" "test/slow@$slow")" "slow - started"
 log=$(uploaded_log "$run")
 expect "exit code 15 (interrupted), not $code" equals "$code" 15
 expect "the log is written and names the interruption" contains "$log" "failed at interrupted: stopped during run"

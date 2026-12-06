@@ -787,10 +787,10 @@ fn assets_verify_catches_tampering_and_force_pull_repairs() {
     assert_eq!(report["results"][0]["ok"], false);
     assert!(report["results"][0]["error"].as_str().is_some());
 
-    // Human verify output also prints FAIL for the tampered pack.
+    // Human verify output also prints Failed for the tampered pack.
     let human_fail = env.cmd(&["assets", "verify", "fixture-addresses"]);
     assert!(!human_fail.status.success());
-    assert!(String::from_utf8_lossy(&human_fail.stdout).contains("FAIL fixture-addresses"));
+    assert!(String::from_utf8_lossy(&human_fail.stdout).contains("Failed fixture-addresses"));
 
     // Truncate the file so fast_check catches it in `assets list`.
     std::fs::write(&data_file, b"short").unwrap();
@@ -896,7 +896,7 @@ fn assets_human_output_renders_all_subcommands_cleanly() {
     assert!(inspect_out.contains("Licence: Apache-2.0"));
 
     let verify_out = env.run_ok(&["assets", "verify"]);
-    assert!(verify_out.contains("ok   fixture-addresses"));
+    assert!(verify_out.contains("Verified fixture-addresses"));
 
     let clear_out = env.run_ok(&["assets", "clear", "--category", "cached-datasets"]);
     assert!(clear_out.contains("Cleared cached-datasets"));

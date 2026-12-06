@@ -2,11 +2,11 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use owo_colors::OwoColorize;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
 use crate::ingress_meta::FetchMeta;
+use crate::terminal;
 
 /// A typed precondition that determines whether a step is fresh.
 ///
@@ -204,7 +204,7 @@ impl Precondition {
                 // validator to replay and downloads rather than 304s.
                 if let Some(refusal) = local_copy_refusal(&file_path, &meta) {
                     let remedy = discard_sidecar(&file_path);
-                    eprintln!("{} {}{}", "warning:".yellow(), refusal, remedy);
+                    terminal::eprintln_warning(format!("{refusal}{remedy}"));
                     return Ok(false);
                 }
 
@@ -644,11 +644,10 @@ pub(crate) fn record_all(
                 }
                 Err(e) => {
                     step_stamps.remove(&tool.stamp_key());
-                    eprintln!(
-                        "{} {e} — the step ran, but its tool identity was not recorded, so it \
-                         will run again",
-                        "warning:".yellow()
-                    );
+                    terminal::eprintln_warning(format!(
+                        "{e} — the step ran, but its tool identity was not recorded, so it \
+                         will run again"
+                    ));
                 }
             }
         }
@@ -662,12 +661,11 @@ pub(crate) fn record_all(
         .and_then(|()| serde_json::to_string_pretty(&stamps).map_err(std::io::Error::other))
         .and_then(|json| std::fs::write(&path, json + "\n"));
     if let Err(e) = written {
-        eprintln!(
-            "{} could not record tool identities for step '{step_name}' at {} ({e}) — the \
+        terminal::eprintln_warning(format!(
+            "could not record tool identities for step '{step_name}' at {} ({e}) — the \
              step will run again",
-            "warning:".yellow(),
             path.display()
-        );
+        ));
     }
 }
 

@@ -13,6 +13,7 @@ use crate::registry::index::{Pillar, RegistryIndex};
 use crate::registry::resolve::{ResolvedEntry, VersionSpec, resolve};
 use crate::registry::transport::{Transport, TransportSrc};
 use crate::state::DuckDbStateBackend;
+use crate::terminal::{self, VerbTone};
 
 /// Options bundle for the registry subcommands. Bundling keeps the call surface
 /// stable as flags accumulate.
@@ -203,15 +204,17 @@ fn render_show<W: Write>(
 // -- handle_fetch --------------------------------------------------
 
 /// `arc registry fetch <name>` — single completion line on success.
-pub fn handle_fetch<W: Write, E: Write>(
+pub(crate) fn handle_fetch<W: Write, E: Write>(
     opts: &RunOptions<'_>,
     query: &str,
     version: Option<String>,
     latest: bool,
     out: &mut W,
     err: &mut E,
+    style: terminal::Style,
 ) -> Result<()> {
     let _ = err; // verbose stream — not used in the success path
+    let start = std::time::Instant::now();
     let index = opts.index()?;
     let spec = version_spec_from_flags(version, latest);
     let resolved = resolve(&index, query, spec)?;
@@ -222,22 +225,35 @@ pub fn handle_fetch<W: Write, E: Write>(
             .map(|mut d| d.next().is_some())
             .unwrap_or(false);
     if already {
+        let detail = style.dimmed(&resolved.ref_);
         writeln!(
             out,
-            "✓ {} {} (cached)",
-            resolved.display_name(),
-            resolved.ref_
+            "{}",
+            terminal::format_verb_line(
+                style,
+                VerbTone::Skipped,
+                "Cached",
+                &resolved.display_name(),
+                Some(&detail),
+                None,
+            )
         )?;
         return Ok(());
     }
     let cache = ensure_cached(opts.transport, &opts.cache_root, &resolved)?;
     let size = dir_size_bytes(&cache);
+    let detail = style.dimmed(format!("{} ({})", resolved.ref_, format_kb(size)));
     writeln!(
         out,
-        "➜ {} {} ({})",
-        resolved.display_name(),
-        resolved.ref_,
-        format_kb(size)
+        "{}",
+        terminal::format_verb_line(
+            style,
+            VerbTone::Done,
+            "Fetched",
+            &resolved.display_name(),
+            Some(&detail),
+            Some(start.elapsed()),
+        )
     )?;
     Ok(())
 }
@@ -406,17 +422,30 @@ entries:
         assert!(s.contains("(no README)"));
     }
 
-    // cold fetch prints ➜ line.
+    // cold fetch prints a right-aligned Fetched line with size and elapsed time.
     #[test]
-    fn test_cold_fetch_prints_arrow_line() {
+    fn test_cold_fetch_prints_fetched_line() {
         let fixture_root = TempDir::new().unwrap();
         let cache_root = TempDir::new().unwrap();
         let src = fixture_root.path().join("practical/brewtrend/v1.0");
         std::fs::create_dir_all(&src).unwrap();
         std::fs::write(src.join("a.txt"), "hi").unwrap();
 
-        let transport =
-            FixtureTransport::with_tree(fixture_root.path().to_path_buf(), fixture_index_yaml());
+        struct DelayedTransport(FixtureTransport);
+        impl Transport for DelayedTransport {
+            fn fetch(&self, src: &TransportSrc, dest: &Path) -> Result<()> {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                self.0.fetch(src, dest)
+            }
+            fn fetch_index(&self, url: &str) -> Result<String> {
+                self.0.fetch_index(url)
+            }
+        }
+
+        let transport = DelayedTransport(FixtureTransport::with_tree(
+            fixture_root.path().to_path_buf(),
+            fixture_index_yaml(),
+        ));
         let opts = RunOptions {
             transport: &transport,
             cache_root: cache_root.path().to_path_buf(),
@@ -426,15 +455,43 @@ entries:
         };
         let mut out = Vec::new();
         let mut err = Vec::new();
-        handle_fetch(&opts, "brewtrend", None, false, &mut out, &mut err).unwrap();
+        handle_fetch(
+            &opts,
+            "brewtrend",
+            None,
+            false,
+            &mut out,
+            &mut err,
+            terminal::Style::plain(),
+        )
+        .unwrap();
         let s = String::from_utf8(out).unwrap();
-        assert!(s.starts_with("➜ brewtrend v1.0"), "{s}");
-        assert!(s.contains("KB"));
+        assert!(s.starts_with("    Fetched brewtrend v1.0"), "{s}");
+        assert!(s.contains("KB"), "{s}");
+        let elapsed = s
+            .trim()
+            .rsplit_once(" in ")
+            .map(|(_, d)| d)
+            .unwrap_or_else(|| panic!("expected ` in <elapsed>` suffix: {s}"));
+        if let Some(ms) = elapsed.strip_suffix("ms") {
+            let val: f64 = ms
+                .parse()
+                .unwrap_or_else(|_| panic!("unparseable ms duration {elapsed:?} in {s}"));
+            assert!(
+                val >= 5.0,
+                "expected elapsed >= 5ms from delayed transport, got {elapsed:?} in {s}"
+            );
+        } else {
+            assert!(
+                elapsed.ends_with('s'),
+                "expected duration ending in ms or s, got {elapsed:?} in {s}"
+            );
+        }
     }
 
-    // already-cached prints ✓ line.
+    // already-cached prints a right-aligned Cached line.
     #[test]
-    fn test_already_cached_prints_check_line() {
+    fn test_already_cached_prints_cached_line() {
         let fixture_root = TempDir::new().unwrap();
         let cache_root = TempDir::new().unwrap();
         let src = fixture_root.path().join("practical/brewtrend/v1.0");
@@ -452,11 +509,29 @@ entries:
         };
         let mut out = Vec::new();
         let mut err = Vec::new();
-        handle_fetch(&opts, "brewtrend", None, false, &mut out, &mut err).unwrap();
+        handle_fetch(
+            &opts,
+            "brewtrend",
+            None,
+            false,
+            &mut out,
+            &mut err,
+            terminal::Style::plain(),
+        )
+        .unwrap();
         out.clear();
-        handle_fetch(&opts, "brewtrend", None, false, &mut out, &mut err).unwrap();
+        handle_fetch(
+            &opts,
+            "brewtrend",
+            None,
+            false,
+            &mut out,
+            &mut err,
+            terminal::Style::plain(),
+        )
+        .unwrap();
         let s = String::from_utf8(out).unwrap();
-        assert!(s.starts_with("✓ brewtrend v1.0 (cached)"), "{s}");
+        assert_eq!(s, "     Cached brewtrend v1.0\n");
     }
 
     // failed fetch leaves no <ref>/ directory and a subsequent fetch is cold, not cached.
@@ -480,14 +555,23 @@ entries:
         };
         let mut out = Vec::new();
         let mut err = Vec::new();
-        let _ = handle_fetch(&opts_bad, "brewtrend", None, false, &mut out, &mut err).unwrap_err();
+        let _ = handle_fetch(
+            &opts_bad,
+            "brewtrend",
+            None,
+            false,
+            &mut out,
+            &mut err,
+            terminal::Style::plain(),
+        )
+        .unwrap_err();
         let dest = cache_root.path().join("brewtrend/v1.0");
         assert!(
             !dest.exists(),
             "no <ref> dir should remain after failed fetch"
         );
 
-        // Subsequent fetch with a good transport is cold (➜) not cached (✓).
+        // Subsequent fetch with a good transport is cold (Fetched) not Cached.
         let good_transport =
             FixtureTransport::with_tree(fixture_root.path().to_path_buf(), fixture_index_yaml());
         let opts_good = RunOptions {
@@ -498,11 +582,20 @@ entries:
             verbose: false,
         };
         out.clear();
-        handle_fetch(&opts_good, "brewtrend", None, false, &mut out, &mut err).unwrap();
+        handle_fetch(
+            &opts_good,
+            "brewtrend",
+            None,
+            false,
+            &mut out,
+            &mut err,
+            terminal::Style::plain(),
+        )
+        .unwrap();
         let s = String::from_utf8(out).unwrap();
         assert!(
-            s.starts_with("➜ brewtrend v1.0"),
-            "expected cold-fetch arrow: {s}"
+            s.starts_with("    Fetched brewtrend v1.0"),
+            "expected cold-fetch line: {s}"
         );
     }
 
@@ -522,7 +615,16 @@ entries:
         };
         let mut out = Vec::new();
         let mut err = Vec::new();
-        let r = handle_fetch(&opts, "brewtrend", None, true, &mut out, &mut err).unwrap_err();
+        let r = handle_fetch(
+            &opts,
+            "brewtrend",
+            None,
+            true,
+            &mut out,
+            &mut err,
+            terminal::Style::plain(),
+        )
+        .unwrap_err();
         assert!(matches!(r, Error::RegistryUnimplemented { .. }));
     }
 

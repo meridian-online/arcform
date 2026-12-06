@@ -305,7 +305,10 @@ fn a_failed_error_check_stops_the_run_before_the_next_step() {
     let dir = project(&manifest, &[MAKES_ORPHANS, ORPHANS]);
     let (code, _, stderr) = common::arc_run_raw(dir.path());
     assert_eq!(code, Some(2), "{stderr}");
-    assert!(stderr.contains("check 'c' failed:"), "{stderr}");
+    assert!(
+        stderr.contains("check 'c' failed (3 rows returned)"),
+        "{stderr}"
+    );
     assert!(stderr.contains(RISK), "{stderr}");
     assert!(
         !dir.path().join("build/after.marker").exists(),
@@ -868,7 +871,10 @@ fn checks_and_measures_end_to_end() {
         unique["check"]["sample"],
         serde_json::json!([["c002", "2"]])
     );
-    assert!(plain.contains("check 'unique' failed:"), "{plain}");
+    assert!(
+        plain.contains("check 'unique' failed (1 row returned)"),
+        "{plain}"
+    );
 
     // Nothing after it ran, and the lake holds only run 1's snapshot.
     for name in ["export", "publish"] {

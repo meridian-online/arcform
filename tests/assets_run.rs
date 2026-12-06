@@ -385,11 +385,7 @@ fn run_auto_downloads_below_threshold_and_records_packs_in_b5_1_contract() {
     let env = TestEnv::new(&catalogue, &probe_manifest("addr", ""));
 
     let out = env.ok(&["run"]);
-    assert!(
-        stderr(&out).contains("installed pack addr"),
-        "{}",
-        stderr(&out)
-    );
+    assert!(stderr(&out).contains("Installed addr"), "{}", stderr(&out));
 
     // The operator was handed the verified `data/` directory of the installed revision.
     let pack_sha = addr.pack_sha("addresses.bin");
@@ -421,7 +417,7 @@ fn run_auto_downloads_below_threshold_and_records_packs_in_b5_1_contract() {
     // A second run skips the step, and its record carries no packs for it.
     let again = env.ok(&["run"]);
     assert!(
-        stdout(&again).contains("[skip: hash_clean]"),
+        stdout(&again).contains("Skipped probe (hash_clean)"),
         "{}",
         stdout(&again)
     );
@@ -534,8 +530,8 @@ fn removing_rolling_pack_keeps_clean_step_skipped_and_installing_new_revision_ma
     edit(&sql, "SELECT 1", "SELECT 2");
     let out = env.ok(&["run", "--offline"]);
     let text = stdout(&out);
-    assert!(text.contains("probe [skip: hash_clean]"), "{text}");
-    assert!(text.contains("downstream ..."), "{text}");
+    assert!(text.contains("Skipped probe (hash_clean)"), "{text}");
+    assert!(text.contains("Ran downstream"), "{text}");
 
     // Preflight agrees: the clean probe needs nothing, unless every step is forced.
     let report: Value =
@@ -561,10 +557,10 @@ fn removing_rolling_pack_keeps_clean_step_skipped_and_installing_new_revision_ma
     let out = env.ok(&["run", "--offline"]);
     let text = stdout(&out);
     assert!(
-        text.contains("probe ... [stale: pack 'addr' updated]"),
+        text.contains("Ran probe") && text.contains("(stale: pack 'addr' updated)"),
         "{text}"
     );
-    assert!(text.contains("downstream [skip: hash_clean]"), "{text}");
+    assert!(text.contains("Skipped downstream (hash_clean)"), "{text}");
     let probe = std::fs::read_to_string(env.proto.join("build/probe.tsv")).unwrap();
     assert!(probe.contains("2026-02"), "{probe}");
 
