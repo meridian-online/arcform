@@ -7,6 +7,7 @@
 pub(crate) mod catalogue;
 pub(crate) mod download;
 pub(crate) mod inspect;
+pub(crate) mod run_plan;
 pub(crate) mod store;
 pub(crate) mod verify;
 

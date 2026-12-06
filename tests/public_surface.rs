@@ -149,7 +149,7 @@ const WORDS_EXPORTED: [(&str, &str); 7] = [
 
 /// Every module file in the crate. Frozen so a new one cannot be added without
 /// passing under the checks below.
-const MODULE_FILES: [&str; 74] = [
+const MODULE_FILES: [&str; 76] = [
     "asset.rs",
     "asset_kind.rs",
     "bridge.rs",
@@ -193,6 +193,9 @@ const MODULE_FILES: [&str; 74] = [
     "local_assets/download.rs",
     "local_assets/inspect.rs",
     "local_assets/mod.rs",
+    // The packs a run needs: staleness, preflight, the download policy. Private to the
+    // crate.
+    "local_assets/run_plan.rs",
     "local_assets/store.rs",
     "local_assets/verify.rs",
     "main.rs",
@@ -222,6 +225,9 @@ const MODULE_FILES: [&str; 74] = [
     // `lake_descriptor`, the step form of `arc lake descriptor` over `lake/descriptor.rs`.
     // Private to the crate: it exports nothing.
     "operator/lake_descriptor.rs",
+    // `pack_probe`, a test-only operator that requires the packs its `with:` names.
+    // Compiled into debug builds only; it exports nothing.
+    "operator/pack_probe.rs",
     // The generated Reference section of each operator's README, and the test that
     // holds the READMEs to it. Compiled only for tests; it exports nothing.
     "operator/reference.rs",

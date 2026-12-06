@@ -701,7 +701,9 @@ impl Manifest {
             }
         }
 
-        let pack_catalogue = crate::local_assets::catalogue::PackCatalogue::builtin();
+        // The pack catalogue a run resolves against: the built-in one, or the local file
+        // `$ARCFORM_ASSETS_CATALOGUE` names. Read once, and only for a step needing a pack.
+        let mut pack_catalogue: Option<crate::local_assets::catalogue::PackCatalogue> = None;
 
         let mut seen_names = std::collections::HashSet::new();
         for (i, step) in self.steps.iter().enumerate() {
@@ -814,7 +816,14 @@ impl Manifest {
                     .map_err(|e| {
                         Error::ManifestValidation(format!("step '{}': {}", step.name, e))
                     })?;
-                self.validate_step_packs(&step.name, &reqs, &pack_catalogue)?;
+                if !reqs.is_empty() {
+                    if pack_catalogue.is_none() {
+                        pack_catalogue =
+                            Some(crate::local_assets::catalogue::PackCatalogue::from_env()?);
+                    }
+                    let catalogue = pack_catalogue.as_ref().expect("loaded above");
+                    self.validate_step_packs(&step.name, &reqs, catalogue)?;
+                }
             }
 
             // SQL steps cannot declare an output field.

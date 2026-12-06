@@ -34,6 +34,8 @@ mod ducklake_publish;
 mod ducklake_write;
 #[cfg(feature = "http-fetch")]
 mod lake_descriptor;
+#[cfg(debug_assertions)]
+mod pack_probe;
 // Only its test reads it: the generated README sections are checked, not built.
 #[cfg(test)]
 mod reference;
@@ -239,6 +241,13 @@ fn catalog() -> Vec<&'static dyn Operator> {
     ]);
     #[cfg(feature = "opendal")]
     ops.push(&OPENDAL_FETCH);
+    // A test-only operator that requires the packs its `with:` names, so the run's pack
+    // handling can be tested end to end before a shipped operator needs a pack. Present
+    // only in a debug build, and only when the tests ask for it.
+    #[cfg(debug_assertions)]
+    if pack_probe::enabled() {
+        ops.push(&pack_probe::PACK_PROBE);
+    }
     ops
 }
 
