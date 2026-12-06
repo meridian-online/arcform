@@ -820,6 +820,10 @@ struct Described {
     example: &'static str,
     reads: &'static [RoleKey],
     writes: &'static [RoleKey],
+    /// `with:` keys (or dotted paths such as `source.client.base_url`) that name
+    /// remote web origins (URLs) the operator fetches from. Empty for operators
+    /// that do not fetch from a remote address.
+    sources: &'static [&'static str],
 }
 
 /// A role whose value names an asset of `kind`, the way the operator's `assets()`
@@ -897,6 +901,7 @@ const DESCRIBED: &[Described] = &[
                 "The finished descriptor, with the file's measured `bytes` and `hash`.",
             ),
         ],
+        sources: &[],
     },
     Described {
         name: "http_fetch",
@@ -919,6 +924,7 @@ const DESCRIBED: &[Described] = &[
             "file",
             "The file the download is written to, relative to the protocol directory.",
         )],
+        sources: &["url"],
     },
     Described {
         name: "opendal_fetch",
@@ -941,6 +947,7 @@ const DESCRIBED: &[Described] = &[
             "file",
             "The file the object is written to, relative to the protocol directory.",
         )],
+        sources: &["from"],
     },
     Described {
         name: "html_link_discover",
@@ -972,6 +979,7 @@ const DESCRIBED: &[Described] = &[
             "file",
             "The file the matching addresses are written to, one per line.",
         )],
+        sources: &["url"],
     },
     Described {
         name: "archive_extract",
@@ -1006,6 +1014,7 @@ const DESCRIBED: &[Described] = &[
                 "Optional JSON file recording each extracted member's zip-recorded date (local `YYYY-MM-DD`, no time zone) as `{\"member\", \"date\"}` rows for a `sql:` step to read.",
             ),
         ],
+        sources: &[],
     },
     Described {
         name: "datapackage_describe",
@@ -1050,6 +1059,7 @@ const DESCRIBED: &[Described] = &[
             "file",
             "The Data Package descriptor written, in JSON.",
         )],
+        sources: &[],
     },
     Described {
         name: "finetype_validate",
@@ -1083,6 +1093,7 @@ const DESCRIBED: &[Described] = &[
             ),
         ],
         writes: &[],
+        sources: &[],
     },
     Described {
         name: "frictionless_validate",
@@ -1111,6 +1122,7 @@ const DESCRIBED: &[Described] = &[
             ),
         ],
         writes: &[],
+        sources: &[],
     },
     Described {
         name: "splink",
@@ -1158,6 +1170,7 @@ const DESCRIBED: &[Described] = &[
             "file",
             "The Parquet file Splink's predictions are written to.",
         )],
+        sources: &[],
     },
     Described {
         name: "dlt",
@@ -1196,6 +1209,7 @@ const DESCRIBED: &[Described] = &[
             "file",
             "The JSON Lines file the records are written to, relative to the protocol directory, replaced only by a fetch that succeeds in full.",
         )],
+        sources: &["source.client.base_url"],
     },
     Described {
         name: "umap_project",
@@ -1252,6 +1266,7 @@ const DESCRIBED: &[Described] = &[
                 "The fit this run keeps, so a later run places appended rows into the same layout.",
             ),
         ],
+        sources: &[],
     },
     Described {
         name: "text_embed",
@@ -1301,6 +1316,7 @@ const DESCRIBED: &[Described] = &[
             "file",
             "The Parquet file written, every input column plus the vector column.",
         )],
+        sources: &[],
     },
     Described {
         name: "uv",
@@ -1330,6 +1346,7 @@ const DESCRIBED: &[Described] = &[
             "any",
             "What the script writes, each name's kind read from how it is written.",
         )],
+        sources: &[],
     },
     Described {
         name: "ducklake_publish",
@@ -1361,6 +1378,7 @@ const DESCRIBED: &[Described] = &[
             "The built Parquet file to publish, of which a byte-for-byte copy is registered.",
         )],
         writes: &[],
+        sources: &[],
     },
     Described {
         name: "ducklake_write",
@@ -1423,6 +1441,7 @@ const DESCRIBED: &[Described] = &[
             ),
         ],
         writes: &[],
+        sources: &[],
     },
     Described {
         name: "lake_descriptor",
@@ -1455,6 +1474,7 @@ const DESCRIBED: &[Described] = &[
                 "Every table's finished descriptor, as one object keyed by table name.",
             ),
         ],
+        sources: &["catalog", "manifest"],
     },
 ];
 
@@ -1551,6 +1571,97 @@ fn resolved_role(key: &RoleKey, schema: &serde_json::Value) -> crate::record::Ro
         min_items,
         description: key.description,
     }
+}
+
+/// The bare operator name from an `op:` reference (`name` or `name@<constraint>`).
+fn bare_name(op_ref: &str) -> &str {
+    op_ref
+        .split_once('@')
+        .map_or(op_ref.trim(), |(name, _)| name.trim())
+}
+
+/// Resolved roles and web source keys for a described operator.
+pub(crate) struct ResolvedOperatorRoles {
+    pub(crate) name: &'static str,
+    pub(crate) reads: Vec<crate::record::Role>,
+    pub(crate) writes: Vec<crate::record::Role>,
+    pub(crate) sources: &'static [&'static str],
+}
+
+/// Resolved roles and web source keys for any operator [`DESCRIBED`] holds,
+/// whether or not this build compiles its runtime implementation.
+pub(crate) fn roles_in_any_build(op_ref: &str) -> Option<ResolvedOperatorRoles> {
+    let name = bare_name(op_ref);
+    let (described, schema) = described(name).zip(with_schema(name))?;
+    let reads = described
+        .reads
+        .iter()
+        .map(|k| resolved_role(k, &schema))
+        .collect();
+    let writes = described
+        .writes
+        .iter()
+        .map(|k| resolved_role(k, &schema))
+        .collect();
+    Some(ResolvedOperatorRoles {
+        name: described.name,
+        reads,
+        writes,
+        sources: described.sources,
+    })
+}
+
+/// Collect every string value reached by walking the dotted `path` through YAML
+/// mappings and sequences.
+fn yaml_strings_at(value: &Value, path: &[&str], out: &mut Vec<String>) {
+    match (path.first(), value) {
+        (None, Value::String(s)) => out.push(s.clone()),
+        (None, Value::Sequence(items)) => {
+            for item in items {
+                if let Value::String(s) = item {
+                    out.push(s.clone());
+                }
+            }
+        }
+        (Some(part), Value::Mapping(map)) => {
+            if let Some(next) = map.get(Value::String((*part).to_string())) {
+                yaml_strings_at(next, &path[1..], out);
+            }
+        }
+        (Some(_), Value::Sequence(items)) => {
+            for item in items {
+                yaml_strings_at(item, path, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Remote web origins (URLs) declared in an operator step's `with:` block at
+/// the keys [`DESCRIBED`] marks as `sources`, sorted and deduplicated.
+///
+/// Only values matching [`crate::asset_kind::is_remote`] are returned, so a key
+/// that accepts either a URL or a local path (such as `lake_descriptor`'s
+/// `catalog`) reports only remote origins.
+pub(crate) fn remote_sources_for(op_ref: &str, with: Option<&Value>) -> Vec<String> {
+    let Some(described) = described(bare_name(op_ref)) else {
+        return Vec::new();
+    };
+    let Some(with) = with else {
+        return Vec::new();
+    };
+    let mut found = std::collections::BTreeSet::new();
+    for key in described.sources {
+        let parts: Vec<&str> = key.split('.').collect();
+        let mut values = Vec::new();
+        yaml_strings_at(with, &parts, &mut values);
+        for value in values {
+            if crate::asset_kind::is_remote(&value) {
+                found.insert(value);
+            }
+        }
+    }
+    found.into_iter().collect()
 }
 
 #[cfg(test)]
@@ -2371,6 +2482,61 @@ mod with_schema_tests {
             description("does_not_exist").is_none(),
             "a name no operator has is described"
         );
+    }
+
+    #[test]
+    fn every_ingress_operator_names_its_web_source_and_resolves_a_url_from_its_example() {
+        for op in catalog() {
+            if op.ingress() {
+                let d = described(op.name()).expect("ingress operator is described");
+                assert!(
+                    !d.sources.is_empty(),
+                    "ingress operator `{}` must declare its web source key(s)",
+                    op.name()
+                );
+            }
+        }
+        for d in DESCRIBED {
+            if d.sources.is_empty() {
+                continue;
+            }
+            let steps: Vec<serde_yaml::Value> = serde_yaml::from_str(d.example)
+                .unwrap_or_else(|e| panic!("{}: example did not parse: {e}", d.name));
+            let with = steps[0].get("with");
+            let found = remote_sources_for(d.name, with);
+            assert!(
+                !found.is_empty(),
+                "{}: `sources` {:?} resolved no remote URL on its example",
+                d.name,
+                d.sources
+            );
+        }
+    }
+
+    #[test]
+    fn roles_in_any_build_describes_feature_gated_opendal_fetch_and_uv() {
+        let opendal =
+            roles_in_any_build("opendal_fetch@1").expect("opendal_fetch is described in any build");
+        assert_eq!(opendal.name, "opendal_fetch");
+        assert!(opendal.reads.is_empty());
+        assert_eq!(opendal.writes.len(), 1);
+        assert_eq!(opendal.writes[0].name, "to");
+        assert_eq!(opendal.writes[0].kind, "file");
+        assert_eq!(opendal.sources, &["from"]);
+
+        let uv = roles_in_any_build("uv@1").expect("uv is described in any build");
+        assert_eq!(uv.name, "uv");
+        assert_eq!(uv.reads.len(), 1);
+        assert_eq!(uv.reads[0].name, "reads");
+        assert_eq!(uv.reads[0].kind, "any");
+        assert!(uv.reads[0].list);
+        assert_eq!(uv.writes.len(), 1);
+        assert_eq!(uv.writes[0].name, "produces");
+        assert_eq!(uv.writes[0].kind, "any");
+        assert!(uv.writes[0].list);
+        assert!(uv.sources.is_empty());
+
+        assert!(roles_in_any_build("not_an_operator@1").is_none());
     }
 
     /// `parameters` is the `with:` schema with the role keys taken out of

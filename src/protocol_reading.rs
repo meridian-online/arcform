@@ -54,6 +54,9 @@ pub struct StepReading {
     pub creates: Vec<String>,
     /// Existing assets modified by this step, lowercased and sorted.
     pub changes: Vec<String>,
+    /// Remote web origins (URLs) fetched by this step, sorted and deduplicated.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub sources: Vec<String>,
     /// Raw `depends_on:` declaration as written in `arcform.yaml`.
     pub depends_on: Declared,
     /// Raw `produces:` declaration as written in `arcform.yaml`.
@@ -86,6 +89,75 @@ pub struct OperatorRef {
     pub name: String,
     pub version: String,
     pub known: bool,
+}
+
+/// One role an operator reads or writes through its `with:` block.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct OperatorRole {
+    /// The `with:` key (or dotted path into a list or object, such as `inputs.path`
+    /// or `tables.from`).
+    pub name: String,
+    /// Asset kind: `"file"`, `"directory"`, `"pattern"`, `"table"`, `"column"`, or `"any"`.
+    pub kind: String,
+    /// Whether the role takes a list rather than a single value.
+    pub list: bool,
+    /// Whether the role is required by the operator's `with:` schema.
+    pub required: bool,
+    /// For a `"column"` role, the read role whose table or file the column belongs to.
+    pub of: Option<String>,
+    /// Minimum number of items when `list` is true, if the schema sets one.
+    pub min_items: Option<u64>,
+    /// Arc's one-sentence description of the role.
+    pub description: String,
+}
+
+/// The roles an operator reads, writes, and fetches from, as arc describes it.
+///
+/// Answers for every operator arc describes, including operators gated behind
+/// optional runtime features (such as `opendal_fetch`), so a reader can draw
+/// the operator's edges without linking its runtime dependencies.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct OperatorRoles {
+    /// The operator's bare name (e.g. `"uv"`, `"opendal_fetch"`).
+    pub name: String,
+    /// Assets the operator reads from its `with:` keys.
+    pub reads: Vec<OperatorRole>,
+    /// Assets the operator writes through its `with:` keys.
+    pub writes: Vec<OperatorRole>,
+    /// `with:` keys (or dotted paths, such as `source.client.base_url`) carrying
+    /// remote web origins (URLs) the operator fetches from.
+    pub sources: Vec<String>,
+}
+
+/// Look up the roles and web source keys arc describes for the operator named
+/// by `op_ref` (either a bare name such as `"uv"` or a versioned reference such
+/// as `"uv@1"`).
+///
+/// Returns `None` when `op_ref` does not name an operator arc describes.
+/// Answers even for operators compiled out behind optional runtime features
+/// (such as `opendal_fetch`), so a graph reader can wire their edges accurately.
+pub fn operator_roles(op_ref: &str) -> Option<OperatorRoles> {
+    let resolved = crate::operator::roles_in_any_build(op_ref)?;
+    let convert = |roles: Vec<crate::record::Role>| -> Vec<OperatorRole> {
+        roles
+            .into_iter()
+            .map(|r| OperatorRole {
+                name: r.name.to_string(),
+                kind: r.kind.to_string(),
+                list: r.list,
+                required: r.required,
+                of: r.of.map(str::to_string),
+                min_items: r.min_items,
+                description: r.description.to_string(),
+            })
+            .collect()
+    };
+    Some(OperatorRoles {
+        name: resolved.name.to_string(),
+        reads: convert(resolved.reads),
+        writes: convert(resolved.writes),
+        sources: resolved.sources.iter().map(|s| (*s).to_string()).collect(),
+    })
 }
 
 /// Arc's reading of a single SQL statement within a step.
@@ -208,6 +280,7 @@ fn hook_reading(hook: &Step) -> StepReading {
         reads: Vec::new(),
         creates: Vec::new(),
         changes: Vec::new(),
+        sources: Vec::new(),
         depends_on: Declared::Absent,
         produces: Declared::Absent,
     }
@@ -245,6 +318,12 @@ fn build_step_reading(
         None => (Vec::new(), Vec::new(), Vec::new()),
     };
 
+    let sources = step
+        .op
+        .as_deref()
+        .map(|op_ref| crate::operator::remote_sources_for(op_ref, step.with.as_ref()))
+        .unwrap_or_default();
+
     StepReading {
         name: step.name.clone(),
         kind,
@@ -253,6 +332,7 @@ fn build_step_reading(
         reads,
         creates,
         changes,
+        sources,
         depends_on: declared_field(raw_step, "depends_on"),
         produces: declared_field(raw_step, "produces"),
     }

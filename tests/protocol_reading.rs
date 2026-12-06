@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use arcform::spec::{
-    AssetReading, Declared, OperatorRef, ProtocolReading, ReadOptions, StatementReading, StepKind,
-    StepReading, read_protocol,
+    AssetReading, Declared, OperatorRef, OperatorRole, OperatorRoles, ProtocolReading, ReadOptions,
+    StatementReading, StepKind, StepReading, operator_roles, read_protocol,
 };
 
 fn fixture(name: &str) -> PathBuf {
@@ -760,4 +760,132 @@ fn the_command_line_refuses_in_arcs_words() {
         .unwrap_or_else(|| panic!("expected `error: ` prefix on stderr, got: {stderr:?}"));
     assert_eq!(message, expected);
     assert_eq!(walk_files(&project), before, "refusal touched files");
+}
+
+#[test]
+fn operator_roles_answers_for_compiled_and_feature_gated_operators() {
+    let opendal: OperatorRoles =
+        operator_roles("opendal_fetch@1").expect("opendal_fetch roles available in any build");
+    assert_eq!(opendal.name, "opendal_fetch");
+    assert!(opendal.reads.is_empty());
+    assert_eq!(
+        opendal
+            .writes
+            .iter()
+            .map(|r: &OperatorRole| (r.name.as_str(), r.kind.as_str(), r.list))
+            .collect::<Vec<_>>(),
+        vec![("to", "file", false)]
+    );
+    assert_eq!(opendal.sources, vec!["from".to_string()]);
+    assert_eq!(operator_roles("opendal_fetch"), Some(opendal));
+
+    let uv = operator_roles("uv@1").expect("uv roles");
+    assert_eq!(uv.name, "uv");
+    assert_eq!(
+        uv.reads
+            .iter()
+            .map(|r| (r.name.as_str(), r.kind.as_str(), r.list, r.required))
+            .collect::<Vec<_>>(),
+        vec![("reads", "any", true, true)]
+    );
+    assert_eq!(
+        uv.writes
+            .iter()
+            .map(|r| (r.name.as_str(), r.kind.as_str(), r.list, r.required))
+            .collect::<Vec<_>>(),
+        vec![("produces", "any", true, true)]
+    );
+    assert!(uv.sources.is_empty());
+
+    let splink = operator_roles("splink@1").expect("splink roles");
+    assert_eq!(
+        splink
+            .reads
+            .iter()
+            .map(|r| (r.name.as_str(), r.kind.as_str(), r.list))
+            .collect::<Vec<_>>(),
+        vec![("inputs.path", "file", true), ("model", "file", false)]
+    );
+    assert_eq!(splink.writes[0].name, "out");
+
+    let dlt = operator_roles("dlt@1").expect("dlt roles");
+    assert!(dlt.reads.is_empty());
+    assert_eq!(dlt.writes[0].name, "out");
+    assert_eq!(dlt.sources, vec!["source.client.base_url".to_string()]);
+
+    assert!(operator_roles("does_not_exist@1").is_none());
+}
+
+#[test]
+fn read_protocol_reports_web_sources_on_fetcher_steps() {
+    let dir = tempfile::tempdir().unwrap();
+    write_protocol(
+        dir.path(),
+        r#"name: web_sources
+engine: duckdb
+steps:
+  - name: fetch_csv
+    op: http_fetch@1
+    with:
+      url: https://example.org/data/items.csv
+      out: raw/items.csv
+  - name: discover
+    op: html_link_discover@1
+    with:
+      url: https://example.org/downloads/
+      pattern: '\.zip$'
+      out: build/urls.txt
+  - name: fetch_api
+    op: dlt@1
+    with:
+      source:
+        client:
+          base_url: https://api.example.org/v1/
+        resources:
+          - name: items
+            endpoint:
+              path: items
+      out: build/items.jsonl
+  - name: lake_remote
+    op: lake_descriptor@1
+    with:
+      catalog: https://openlake.example.org/catalog/open.ducklake
+      manifest: https://openlake.example.org/manifest.json
+      table: demo.items
+      out: build/items.datapackage.json
+  - name: lake_local
+    op: lake_descriptor@1
+    with:
+      catalog: build/local.ducklake
+      manifest: build/manifest.json
+      table: demo.items
+      out: build/local.datapackage.json
+"#,
+        &[],
+    );
+
+    let reading = read_protocol(dir.path(), &default_options()).unwrap();
+    assert_eq!(
+        step(&reading, "fetch_csv").sources,
+        vec!["https://example.org/data/items.csv".to_string()]
+    );
+    assert_eq!(
+        step(&reading, "discover").sources,
+        vec!["https://example.org/downloads/".to_string()]
+    );
+    assert_eq!(
+        step(&reading, "fetch_api").sources,
+        vec!["https://api.example.org/v1/".to_string()]
+    );
+    assert_eq!(
+        step(&reading, "lake_remote").sources,
+        vec![
+            "https://openlake.example.org/catalog/open.ducklake".to_string(),
+            "https://openlake.example.org/manifest.json".to_string(),
+        ]
+    );
+    assert!(
+        step(&reading, "lake_local").sources.is_empty(),
+        "local paths must not be reported as web sources"
+    );
 }

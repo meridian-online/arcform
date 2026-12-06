@@ -139,6 +139,9 @@
 //! - [`ProtocolReading`], [`StepReading`], [`StepKind`], [`OperatorRef`],
 //!   [`StatementReading`], [`Declared`], [`AssetReading`]: the read step and
 //!   asset shapes
+//! - [`operator_roles`], [`OperatorRoles`], [`OperatorRole`]: what each
+//!   described operator reads, writes, and fetches from by `with:` role,
+//!   including operators gated behind optional runtime features
 //!
 //! Exported error types:
 //!
@@ -280,8 +283,8 @@ pub use crate::manifest::{
 pub use crate::precondition::{FreshConfig, ModifiedAfterConfig, Precondition, ToolConfig};
 pub use crate::protocol_read::{RunTables, protocol_db_path, read_log, report_run, run_tables};
 pub use crate::protocol_reading::{
-    AssetReading, Declared, OperatorRef, ProtocolReading, ReadOptions, StatementReading, StepKind,
-    StepReading, read_protocol,
+    AssetReading, Declared, OperatorRef, OperatorRole, OperatorRoles, ProtocolReading, ReadOptions,
+    StatementReading, StepKind, StepReading, operator_roles, read_protocol,
 };
 pub use crate::record::{
     GENERATED_MARKER, OperationModel, OperationRequest, RecordedStep, amend_step_sql,
