@@ -689,3 +689,51 @@ fn a_corrupt_installed_pack_refuses_the_run_before_any_download() {
     );
     assert!(!env.assets_dir.join("packs/aaa").exists());
 }
+
+#[test]
+fn a_corrupt_pinned_pack_names_the_pinned_revision_to_repair() {
+    let new = Rev::new("2026-02", "/w2.bin", b"weights-v2".to_vec());
+    let old = Rev::new("2026-01", "/w1.bin", b"weights-v1".to_vec());
+    let server = LocalHttpServer::start(vec![
+        (new.route.to_string(), new.bytes.clone()),
+        (old.route.to_string(), old.bytes.clone()),
+    ]);
+    let catalogue = json!([pack_json(
+        &server,
+        "weights",
+        "pinned",
+        "w.bin",
+        &[&new, &old]
+    )]);
+    let pin = format!(
+        "packs:\n  weights:\n    rev: \"2026-01\"\n    sha256: \"{}\"\n",
+        old.pack_sha("w.bin")
+    );
+    let env = TestEnv::new(&catalogue, &probe_manifest("weights", &pin));
+    env.ok(&["assets", "pull", "weights@2026-01", "--json"]);
+    let data_file = env
+        .pack_data_dir("weights", &old.pack_sha("w.bin"))
+        .join("w.bin");
+    std::fs::write(&data_file, b"short").unwrap();
+
+    let refused = env.cmd(&["run"]);
+    assert!(!refused.status.success());
+    let err = stderr(&refused);
+    assert!(
+        err.contains("`arc assets pull --force weights@2026-01`"),
+        "{err}"
+    );
+
+    let report: Value =
+        serde_json::from_slice(&env.ok(&["run", "--preflight-assets", "--json"]).stdout).unwrap();
+    assert_eq!(report["corrupt"][0]["pull"], "weights@2026-01", "{report}");
+    let human = stdout(&env.ok(&["run", "--preflight-assets"]));
+    assert!(
+        human.contains("arc assets pull --force weights@2026-01"),
+        "{human}"
+    );
+
+    // The command it names repairs the pinned revision, and the run then passes.
+    env.ok(&["assets", "pull", "--force", "weights@2026-01", "--json"]);
+    env.ok(&["run"]);
+}

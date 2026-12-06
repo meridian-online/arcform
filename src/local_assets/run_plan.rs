@@ -185,6 +185,7 @@ impl PackTarget {
                 .collect::<BTreeSet<_>>()
                 .into_iter()
                 .collect(),
+            pull: self.pull_spec(),
         }
     }
 }
@@ -201,6 +202,9 @@ pub(crate) struct PreflightPack {
     pub unpacked_bytes: u64,
     pub steps: Vec<String>,
     pub reasons: Vec<String>,
+    /// The `arc assets pull` argument that installs this revision: `<id>@<rev>` for a
+    /// pin, the bare id for an unpinned rolling pack.
+    pub pull: String,
 }
 
 /// A pin under `packs:` naming a revision this arc's catalogue does not hold.
@@ -225,7 +229,7 @@ pub(crate) struct PreflightReport {
     pub auto_download: Vec<PreflightPack>,
     /// Missing, at or above the threshold: a run asks first (or needs `--download-assets`).
     pub confirm_required: Vec<PreflightPack>,
-    /// Installed, but failing the fast check: `arc assets pull --force <id>` repairs them.
+    /// Installed, but failing the fast check: `arc assets pull --force <pull>` repairs them.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub corrupt: Vec<PreflightPack>,
     /// Pins naming a revision this arc does not know: upgrade arc.
@@ -463,13 +467,14 @@ impl PackPlan {
 
         // The installed packs are checked before anything is downloaded.
         for id in &needed {
-            if let Some(installed) = &self.targets[id].installed {
+            let target = &self.targets[id];
+            if let Some(installed) = &target.installed {
                 let checked = if options.verify_assets {
                     store.full_verify(installed)
                 } else {
                     store.fast_check(installed)
                 };
-                checked.map_err(|e| corrupt(id, e))?;
+                checked.map_err(|e| corrupt(target, e))?;
             }
         }
 
@@ -516,7 +521,9 @@ impl PackPlan {
                 &mut stderr_progress(),
             )?;
             if options.verify_assets {
-                store.full_verify(&installed).map_err(|e| corrupt(id, e))?;
+                store
+                    .full_verify(&installed)
+                    .map_err(|e| corrupt(target, e))?;
             }
             self.targets.get_mut(id).expect("target exists").installed = Some(installed);
         }
@@ -573,14 +580,17 @@ impl PackPlan {
     }
 }
 
-/// A pack that failed its check on load, named with the command that repairs it.
-fn corrupt(pack_id: &str, error: Error) -> Error {
-    match error {
-        already @ Error::LocalAssetCorrupt { .. } => already,
-        other => Error::LocalAssetCorrupt {
-            pack_id: pack_id.to_string(),
-            detail: other.to_string(),
-        },
+/// A pack that failed its check on load, named as the `arc assets pull --force`
+/// argument that repairs the revision the run loads: `<id>@<rev>` for a pin, since the
+/// bare id would install the newest revision and leave the pinned one broken.
+fn corrupt(target: &PackTarget, error: Error) -> Error {
+    let detail = match error {
+        Error::LocalAssetCorrupt { detail, .. } => detail,
+        other => other.to_string(),
+    };
+    Error::LocalAssetCorrupt {
+        pack_id: target.pull_spec(),
+        detail,
     }
 }
 

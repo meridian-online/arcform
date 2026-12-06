@@ -1596,18 +1596,20 @@ fn print_preflight(
         ("installed", &report.satisfied),
         ("downloads without asking", &report.auto_download),
         ("needs confirmation to download", &report.confirm_required),
-        (
-            "corrupt (run `arc assets pull --force <id>`)",
-            &report.corrupt,
-        ),
+        ("corrupt", &report.corrupt),
     ];
     let mut any = false;
     for (label, packs) in groups {
         for pack in packs {
             any = true;
+            let repair = if label == "corrupt" {
+                format!(" (run `arc assets pull --force {}`)", pack.pull)
+            } else {
+                String::new()
+            };
             writeln!(
                 out,
-                "{} (rev {}, {}): {label}",
+                "{} (rev {}, {}): {label}{repair}",
                 pack.pack_id,
                 pack.rev,
                 format_bytes(pack.download_bytes)
