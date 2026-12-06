@@ -33,7 +33,9 @@ use sqlparser::dialect::{
     BigQueryDialect, Dialect, DuckDbDialect, GenericDialect, MySqlDialect, PostgreSqlDialect,
     RedshiftSqlDialect, SQLiteDialect, SnowflakeDialect,
 };
+use sqlparser::keywords::Keyword;
 use sqlparser::parser::Parser;
+use sqlparser::tokenizer::{Token, Tokenizer, Whitespace};
 
 use crate::asset_kind::AssetKind;
 use crate::duckdb_lineage::{self, ArgValue, Relation, TableCall};
@@ -795,11 +797,17 @@ fn sqlparser_read(sql: &str) -> Result<Vec<(SqlAssets, bool)>, Vec<String>> {
 }
 
 /// [`sqlparser_read`] in `dialect`.
+///
+/// When sqlparser-rs rejects SQL whose `SELECT` projection list uses syntax it does not
+/// parse (such as DuckDB's `COLUMNS(t.* EXCLUDE (k)) AS 'p\0'` in `join-tables`'
+/// generated SQL), retries once with each `SELECT` projection list replaced by `1`, so
+/// `CREATE`/`INSERT`/`WITH`/`FROM`/`JOIN` clauses still pass through sqlparser-rs's own
+/// parser and AST extraction.
 fn sqlparser_read_with_dialect(
     sql: &str,
     dialect: &dyn Dialect,
 ) -> Result<Vec<(SqlAssets, bool)>, Vec<String>> {
-    let statements = Parser::parse_sql(dialect, sql).map_err(|e| vec![e.to_string()])?;
+    let statements = parse_sql_with_projection_fallback(sql, dialect)?;
 
     let mut per_statement = Vec::with_capacity(statements.len());
     for stmt in &statements {
@@ -813,6 +821,214 @@ fn sqlparser_read_with_dialect(
         per_statement.push((assets, matches!(stmt, sqlparser::ast::Statement::Query(_))));
     }
     Ok(per_statement)
+}
+
+/// Parses `sql` in `dialect`, retrying once with `SELECT` projection lists replaced by `1`
+/// when the full parse fails. Returns the original parser error if neither parse succeeds.
+fn parse_sql_with_projection_fallback(
+    sql: &str,
+    dialect: &dyn Dialect,
+) -> Result<Vec<Statement>, Vec<String>> {
+    let err = match Parser::parse_sql(dialect, sql) {
+        Ok(statements) => return Ok(statements),
+        Err(err) => err,
+    };
+    let Ok(tokens) = Tokenizer::new(dialect, sql).tokenize() else {
+        return Err(vec![err.to_string()]);
+    };
+    let Some(rewritten) = elide_select_projections(&tokens, dialect.supports_from_first_select())
+    else {
+        return Err(vec![err.to_string()]);
+    };
+    Parser::new(dialect)
+        .with_tokens(rewritten)
+        .parse_statements()
+        .map_err(|_| vec![err.to_string()])
+}
+
+/// Opening delimiters tracked while scanning a `SELECT` projection list so a nested `FROM`
+/// (`EXTRACT(YEAR FROM d)`, `TRIM(' ' FROM s)`, `(SELECT … FROM …)`) never ends the outer
+/// projection early.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Delim {
+    Paren,
+    Bracket,
+    Brace,
+}
+
+fn open_delim(token: &Token) -> Option<Delim> {
+    match token {
+        Token::LParen => Some(Delim::Paren),
+        Token::LBracket => Some(Delim::Bracket),
+        Token::LBrace => Some(Delim::Brace),
+        _ => None,
+    }
+}
+
+fn close_delim(token: &Token) -> Option<Delim> {
+    match token {
+        Token::RParen => Some(Delim::Paren),
+        Token::RBracket => Some(Delim::Bracket),
+        Token::RBrace => Some(Delim::Brace),
+        _ => None,
+    }
+}
+
+fn unquoted_keyword(token: &Token, prev_is_period: bool) -> Option<Keyword> {
+    if prev_is_period {
+        return None;
+    }
+    match token {
+        Token::Word(w) if w.quote_style.is_none() && w.keyword != Keyword::NoKeyword => {
+            Some(w.keyword)
+        }
+        _ => None,
+    }
+}
+
+fn slice_is_placeholder(slice: &[Token]) -> bool {
+    let mut non_ws = slice.iter().filter(|t| !matches!(t, Token::Whitespace(_)));
+    matches!(non_ws.next(), Some(Token::Number(n, false)) if n == "1") && non_ws.next().is_none()
+}
+
+/// Finds the token index that ends the projection list after `tokens[select_idx]` (`SELECT`).
+///
+/// Matches a `FROM` at the `SELECT`'s own nesting level (skipping `IS [NOT] DISTINCT FROM`
+/// and dot-qualified `.from`). When `allow_from_first && saw_from`, also matches a clause
+/// terminator or statement end for DuckDB's `FROM … SELECT …` form. Returns `None` when the
+/// projection is empty, has unbalanced delimiters, or has no `FROM` clause.
+fn find_select_projection_end(
+    tokens: &[Token],
+    select_idx: usize,
+    allow_from_first: bool,
+    saw_from: bool,
+) -> Option<usize> {
+    let mut delims: Vec<Delim> = Vec::new();
+    let mut non_ws_count = 0usize;
+    let mut prev_is_period = false;
+    let mut prev_keyword: Option<Keyword> = None;
+
+    for (j, tok) in tokens.iter().enumerate().skip(select_idx + 1) {
+        if matches!(tok, Token::Whitespace(_)) {
+            continue;
+        }
+        if !delims.is_empty() {
+            if let Some(d) = open_delim(tok) {
+                delims.push(d);
+            } else if let Some(d) = close_delim(tok)
+                && delims.pop() != Some(d)
+            {
+                return None;
+            }
+            let kw = unquoted_keyword(tok, prev_is_period);
+            prev_is_period = matches!(tok, Token::Period);
+            prev_keyword = kw;
+            non_ws_count += 1;
+            continue;
+        }
+        if let Some(d) = open_delim(tok) {
+            delims.push(d);
+            non_ws_count += 1;
+            prev_is_period = false;
+            prev_keyword = None;
+            continue;
+        }
+        if close_delim(tok).is_some() || matches!(tok, Token::SemiColon | Token::EOF) {
+            return (allow_from_first && saw_from && non_ws_count > 0).then_some(j);
+        }
+        let kw = unquoted_keyword(tok, prev_is_period);
+        if let Some(k) = kw {
+            if k == Keyword::FROM && prev_keyword != Some(Keyword::DISTINCT) {
+                return (non_ws_count > 0).then_some(j);
+            }
+            if matches!(k, Keyword::INTO | Keyword::VALUES) {
+                return None;
+            }
+            if matches!(
+                k,
+                Keyword::WHERE
+                    | Keyword::GROUP
+                    | Keyword::HAVING
+                    | Keyword::QUALIFY
+                    | Keyword::WINDOW
+                    | Keyword::ORDER
+                    | Keyword::LIMIT
+                    | Keyword::OFFSET
+                    | Keyword::FETCH
+                    | Keyword::FOR
+                    | Keyword::UNION
+                    | Keyword::INTERSECT
+                    | Keyword::EXCEPT
+            ) {
+                return (allow_from_first && saw_from && non_ws_count > 0).then_some(j);
+            }
+        }
+        non_ws_count += 1;
+        prev_is_period = matches!(tok, Token::Period);
+        prev_keyword = kw;
+    }
+
+    (delims.is_empty() && allow_from_first && saw_from && non_ws_count > 0).then_some(tokens.len())
+}
+
+/// Replaces each `SELECT` projection list that pairs with a `FROM` clause with `1`, leaving
+/// `FROM`, `JOIN`, `WITH`, `CREATE`/`INSERT`, `WHERE` and set operations intact. Returns
+/// `None` when nothing changed.
+fn elide_select_projections(tokens: &[Token], allow_from_first: bool) -> Option<Vec<Token>> {
+    let mut out = Vec::with_capacity(tokens.len());
+    let mut changed = false;
+    let mut from_seen = vec![false];
+    let mut prev_is_period = false;
+    let mut prev_keyword: Option<Keyword> = None;
+    let mut i = 0;
+
+    while i < tokens.len() {
+        let tok = &tokens[i];
+        if matches!(tok, Token::Whitespace(_)) {
+            out.push(tok.clone());
+            i += 1;
+            continue;
+        }
+        let kw = unquoted_keyword(tok, prev_is_period);
+        if open_delim(tok).is_some() {
+            from_seen.push(false);
+        } else if close_delim(tok).is_some() {
+            if from_seen.len() > 1 {
+                from_seen.pop();
+            }
+        } else if matches!(tok, Token::SemiColon)
+            || matches!(
+                kw,
+                Some(Keyword::UNION | Keyword::INTERSECT | Keyword::EXCEPT)
+            )
+        {
+            *from_seen.last_mut().unwrap() = false;
+        } else if kw == Some(Keyword::FROM) && prev_keyword != Some(Keyword::DISTINCT) {
+            *from_seen.last_mut().unwrap() = true;
+        } else if kw == Some(Keyword::SELECT) {
+            let saw_from = *from_seen.last().unwrap();
+            if let Some(end_idx) = find_select_projection_end(tokens, i, allow_from_first, saw_from)
+            {
+                out.push(tok.clone());
+                out.push(Token::Whitespace(Whitespace::Space));
+                out.push(Token::Number("1".to_string(), false));
+                out.push(Token::Whitespace(Whitespace::Space));
+                if !slice_is_placeholder(&tokens[i + 1..end_idx]) {
+                    changed = true;
+                }
+                prev_is_period = false;
+                prev_keyword = None;
+                i = end_idx;
+                continue;
+            }
+        }
+        out.push(tok.clone());
+        prev_is_period = matches!(tok, Token::Period);
+        prev_keyword = kw;
+        i += 1;
+    }
+
+    changed.then_some(out)
 }
 
 /// Whether a target written by `statement` is created or changed.
@@ -3811,5 +4027,197 @@ mod tests {
         assert!(copy_from[0].creates.is_empty());
         assert_eq!(copy_from[0].changes, set(&["t"]));
         assert_eq!(copy_from[0].outputs, set(&["t"]));
+    }
+
+    // ---- Fallback SQL reader: join-tables and projection elision ----
+
+    #[test]
+    fn fallback_reads_all_join_tables_shapes() {
+        let using_left = "\
+-- generated: join-tables on orders, customers
+-- operation: {\"arguments\":{\"kind\":\"left\",\"using\":[\"customer_id\"]},\"on\":\"orders\",\"operation\":\"join-tables\",\"reads\":{\"other\":\"customers\"}}
+CREATE OR REPLACE TABLE \"joined\" AS
+SELECT customer_id, COLUMNS(orders.* EXCLUDE (customer_id)), COLUMNS(customers.* EXCLUDE (customer_id)) AS 'customers_\\0'
+FROM orders
+LEFT JOIN customers USING (customer_id);
+";
+        // Confirm upstream sqlparser-rs still rejects `COLUMNS(t.* EXCLUDE (k))`, so this test
+        // exercises the fallback projection-elision path rather than passing by accident.
+        assert!(
+            Parser::parse_sql(&DuckDbDialect {}, using_left).is_err(),
+            "upstream sqlparser-rs now parses COLUMNS(... EXCLUDE ...) directly"
+        );
+
+        let step = sqlparser_step(using_left);
+        assert_eq!(step.read_by, [ReadBy::Sqlparser]);
+        assert!(step.unread.is_empty(), "{:?}", step.unread);
+        assert_eq!(step.is_query, [false]);
+        assert_eq!(step.lines, [3]);
+        assert_eq!(step.statements.len(), 1);
+        assert_eq!(step.statements[0].creates, set(&["joined"]));
+        assert!(step.statements[0].changes.is_empty());
+        assert_eq!(step.statements[0].outputs, set(&["joined"]));
+        assert_eq!(step.statements[0].inputs, set(&["orders", "customers"]));
+        assert_eq!(
+            step.statements[0].kinds.get("joined"),
+            Some(&AssetKind::Table)
+        );
+        assert_eq!(
+            step.statements[0].kinds.get("orders"),
+            Some(&AssetKind::Table)
+        );
+        assert_eq!(
+            step.statements[0].kinds.get("customers"),
+            Some(&AssetKind::Table)
+        );
+
+        let cases: &[(&str, &str, &[&str])] = &[
+            (
+                "CREATE OR REPLACE TABLE \"joined\" AS\n\
+                 SELECT customer_id, region, COLUMNS(orders.* EXCLUDE (customer_id, region)), \
+                 COLUMNS(customers.* EXCLUDE (customer_id, region)) AS 'customers_\\0'\n\
+                 FROM orders\n\
+                 FULL JOIN customers USING (customer_id, region);\n",
+                "joined",
+                &["orders", "customers"],
+            ),
+            (
+                "CREATE OR REPLACE TABLE \"joined\" AS\n\
+                 SELECT \"customer id\", COLUMNS(\"my orders\".* EXCLUDE (\"customer id\")), \
+                 COLUMNS(customers.* EXCLUDE (\"customer id\")) AS 'customers_\\0'\n\
+                 FROM \"my orders\"\n\
+                 LEFT JOIN customers USING (\"customer id\");\n",
+                "joined",
+                &["my orders", "customers"],
+            ),
+            (
+                "CREATE OR REPLACE TABLE \"joined\" AS\n\
+                 SELECT orders.*, COLUMNS(customers.*) AS 'customers_\\0'\n\
+                 FROM orders\n\
+                 INNER JOIN customers ON orders.customer_id = customers.id;\n",
+                "joined",
+                &["orders", "customers"],
+            ),
+            (
+                "CREATE OR REPLACE TABLE \"joined\" AS\n\
+                 SELECT orders.*, COLUMNS(\"o's\".*) AS 'o''s_\\0'\n\
+                 FROM orders\n\
+                 CROSS JOIN \"o's\";\n",
+                "joined",
+                &["orders", "o's"],
+            ),
+            (
+                "CREATE OR REPLACE TABLE \"joined\" AS\n\
+                 SELECT orders.*\n\
+                 FROM orders\n\
+                 SEMI JOIN customers USING (customer_id);\n",
+                "joined",
+                &["orders", "customers"],
+            ),
+            (
+                "CREATE OR REPLACE TABLE \"joined\" AS\n\
+                 SELECT orders.*\n\
+                 FROM orders\n\
+                 ANTI JOIN customers USING (customer_id);\n",
+                "joined",
+                &["orders", "customers"],
+            ),
+        ];
+
+        for (sql, target, inputs) in cases {
+            let step = sqlparser_step(sql);
+            assert_eq!(step.read_by, [ReadBy::Sqlparser], "{sql}");
+            assert!(step.unread.is_empty(), "{sql}: {:?}", step.unread);
+            assert_eq!(step.statements.len(), 1, "{sql}");
+            assert_eq!(step.statements[0].creates, set(&[target]), "{sql}");
+            assert_eq!(step.statements[0].inputs, set(inputs), "{sql}");
+        }
+    }
+
+    #[test]
+    fn fallback_projection_elision_handles_nested_from_distinct_from_ctes_and_from_first() {
+        // `FROM` inside EXTRACT/TRIM, dot-qualified `.from`, and `IS [NOT] DISTINCT FROM`
+        // must not prematurely terminate the projection list.
+        let sql = "CREATE TABLE r AS \
+                   SELECT EXTRACT(YEAR FROM d), TRIM(BOTH ' ' FROM s), t.from, \
+                   a IS DISTINCT FROM b, a IS NOT DISTINCT FROM b, \
+                   COLUMNS(t.* EXCLUDE (k)), COLUMNS(u.* EXCLUDE (k)) AS 'u_\\0' \
+                   FROM t LEFT JOIN u USING (k);";
+        let step = sqlparser_step(sql);
+        assert_eq!(step.read_by, [ReadBy::Sqlparser]);
+        assert!(step.unread.is_empty());
+        assert_eq!(step.statements[0].creates, set(&["r"]));
+        assert_eq!(step.statements[0].inputs, set(&["t", "u"]));
+
+        // CTE using COLUMNS(... EXCLUDE ...) and outer query using COLUMNS(... EXCLUDE ...):
+        // CTE name stays internal and is filtered out of external inputs.
+        let ctas_with_cte = "CREATE OR REPLACE TABLE out AS\n\
+                             WITH base AS (\n\
+                                 SELECT k, COLUMNS(orders.* EXCLUDE (k)) FROM orders\n\
+                             )\n\
+                             SELECT k, COLUMNS(base.* EXCLUDE (k)), COLUMNS(customers.* EXCLUDE (k)) AS 'c_\\0'\n\
+                             FROM base LEFT JOIN customers USING (k);";
+        let step = sqlparser_step(ctas_with_cte);
+        assert_eq!(step.read_by, [ReadBy::Sqlparser]);
+        assert!(step.unread.is_empty());
+        assert_eq!(step.statements[0].creates, set(&["out"]));
+        assert_eq!(step.statements[0].inputs, set(&["orders", "customers"]));
+        assert_eq!(step.statements[0].internal, set(&["base"]));
+
+        // Derived subquery in FROM and single-quoted file path preserve file classification.
+        let derived_and_file = "SELECT k, COLUMNS(sub.* EXCLUDE (k)) \
+                                FROM (SELECT k, COLUMNS(raw.* EXCLUDE (k)) FROM 'Data/Raw.csv' AS raw) AS sub \
+                                JOIN customers USING (k);";
+        let step = sqlparser_step(derived_and_file);
+        assert_eq!(step.read_by, [ReadBy::Sqlparser]);
+        assert_eq!(step.is_query, [true]);
+        assert_eq!(
+            step.statements[0].inputs,
+            set(&["Data/Raw.csv", "customers"])
+        );
+        assert_eq!(
+            step.statements[0].kinds.get("Data/Raw.csv"),
+            Some(&AssetKind::File)
+        );
+
+        // DuckDB FROM-first query with COLUMNS(... EXCLUDE ...).
+        let from_first = "FROM orders LEFT JOIN customers USING (customer_id) \
+                          SELECT customer_id, COLUMNS(orders.* EXCLUDE (customer_id)), \
+                          COLUMNS(customers.* EXCLUDE (customer_id)) AS 'customers_\\0';";
+        let step = sqlparser_step(from_first);
+        assert_eq!(step.read_by, [ReadBy::Sqlparser]);
+        assert_eq!(step.is_query, [true]);
+        assert_eq!(step.statements[0].inputs, set(&["orders", "customers"]));
+    }
+
+    #[test]
+    fn fallback_projection_elision_keeps_broken_and_join_tables_mixed_steps_separate() {
+        let mixed = "CREATE OR REPLACE TABLE \"joined\" AS\n\
+                     SELECT customer_id, COLUMNS(orders.* EXCLUDE (customer_id)), \
+                     COLUMNS(customers.* EXCLUDE (customer_id)) AS 'customers_\\0'\n\
+                     FROM orders\n\
+                     LEFT JOIN customers USING (customer_id);\n\
+                     CREATE TABL broken AS SELECT 1;\n";
+        let step = sqlparser_step(mixed);
+        assert_eq!(step.read_by, [ReadBy::Sqlparser, ReadBy::Nothing]);
+        assert_eq!(step.statements[0].creates, set(&["joined"]));
+        assert_eq!(step.statements[0].inputs, set(&["orders", "customers"]));
+        assert_eq!(
+            step.unread,
+            [UnreadStatement {
+                statement: 2,
+                line: 5
+            }]
+        );
+
+        // Unbalanced parens before FROM or missing FROM must stay unread.
+        for bad in [
+            "SELECT COLUMNS(orders.* FROM orders;",
+            "SELECT COLUMNS(orders.* EXCLUDE (k));",
+        ] {
+            let step = sqlparser_step(bad);
+            assert_eq!(step.read_by, [ReadBy::Nothing], "{bad}");
+            assert_eq!(step.unread.len(), 1, "{bad}");
+        }
     }
 }
