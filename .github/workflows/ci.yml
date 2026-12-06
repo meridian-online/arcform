@@ -128,6 +128,23 @@ jobs:
       - name: The DuckDB version check detects each pin that disagrees
         run: python3 -I scripts/check_duckdb_version_selftest.py
 
+  # Wiring a review should never have to catch, read from the source without a build:
+  # every #[ignore]d test is selected by some `cargo test ... --include-ignored` in
+  # these workflows (or its reason starts `not run by CI:`), every file the crate
+  # embeds outside test code is in Cargo.toml's `include` list (the `package` job
+  # finds the same fault by building the packaged crate, much later), and
+  # .roborev.toml's review guidelines still carry REVIEW.md, which they replace.
+  # The self-test plants each defect and requires the check to refuse it.
+  wiring:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Ignored tests run in CI, embedded files are packaged, review guidelines carry REVIEW.md
+        run: python3 -I scripts/check_wiring.py
+      - name: The wiring check detects each defect it exists for
+        run: python3 -I scripts/check_wiring_selftest.py
+
   # scripts/install.sh is what `curl … | bash` runs on a stranger's machine, and
   # release.yml sends it to the install site on every tag, so it is checked here
   # first. The self-test needs no network: target resolution for each `uname` pair,
