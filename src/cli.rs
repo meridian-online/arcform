@@ -154,6 +154,36 @@ pub enum Commands {
         /// only warned exits 0; either way its record says it succeeded.
         #[arg(long)]
         fail_on_warn: bool,
+
+        /// Report the local asset packs the steps that would run need, without running a
+        /// step or downloading anything: installed, to download without asking (below
+        /// the auto-download threshold), to confirm (at or above it), or pinned at a
+        /// revision this arc does not know.
+        #[arg(long)]
+        preflight_assets: bool,
+
+        /// With --preflight-assets, print the report as JSON.
+        #[arg(long, requires = "preflight_assets")]
+        json: bool,
+
+        /// Download missing packs at or above the auto-download threshold (100 MB, or
+        /// ARCFORM_AUTO_DOWNLOAD_MAX_BYTES) without asking.
+        #[arg(long, conflicts_with_all = ["no_download_assets", "offline"])]
+        download_assets: bool,
+
+        /// Download no pack: a run that needs a missing pack fails, naming it.
+        #[arg(long)]
+        no_download_assets: bool,
+
+        /// Touch no network for packs; the same as --no-download-assets (or
+        /// ARCFORM_OFFLINE=1).
+        #[arg(long)]
+        offline: bool,
+
+        /// Re-hash every byte of each pack the run loads before any step runs, rather
+        /// than checking each file's presence and length.
+        #[arg(long)]
+        verify_assets: bool,
     },
 
     /// Run the Protocol's tests in tests.yaml against their fixture files, in a temporary copy
@@ -1549,12 +1579,69 @@ pub fn init_at(name: &str, base: &std::path::Path) -> Result<()> {
     Ok(())
 }
 
+/// Write `arc run --preflight-assets`'s report: JSON, or a line per pack.
+fn print_preflight(
+    report: &crate::local_assets::run_plan::PreflightReport,
+    json: bool,
+    out: &mut impl Write,
+) -> Result<()> {
+    use crate::local_assets::format_bytes;
+    if json {
+        serde_json::to_writer_pretty(&mut *out, report)
+            .map_err(|e| Error::Io(std::io::Error::other(e)))?;
+        writeln!(out)?;
+        return Ok(());
+    }
+    let groups = [
+        ("installed", &report.satisfied),
+        ("downloads without asking", &report.auto_download),
+        ("needs confirmation to download", &report.confirm_required),
+        (
+            "corrupt (run `arc assets pull --force <id>`)",
+            &report.corrupt,
+        ),
+    ];
+    let mut any = false;
+    for (label, packs) in groups {
+        for pack in packs {
+            any = true;
+            writeln!(
+                out,
+                "{} (rev {}, {}): {label}",
+                pack.pack_id,
+                pack.rev,
+                format_bytes(pack.download_bytes)
+            )?;
+        }
+    }
+    for pin in &report.unknown_pins {
+        any = true;
+        writeln!(
+            out,
+            "{} (rev {}): pinned at a revision this arc does not know; upgrade arc",
+            pin.pack_id, pin.rev
+        )?;
+    }
+    if !any {
+        writeln!(out, "The steps that would run need no local asset pack.")?;
+    }
+    writeln!(
+        out,
+        "asset store: {} ({} free; auto-download up to {})",
+        report.assets_root.display(),
+        format_bytes(report.free_bytes),
+        format_bytes(report.threshold_bytes)
+    )?;
+    Ok(())
+}
+
 /// Execute the `arc run` command.
 pub fn run_pipeline(
     force: bool,
     publish: bool,
     fail_on_warn: bool,
     raw_params: &[String],
+    assets: crate::runner::AssetRunOptions,
 ) -> Result<()> {
     let cli_params = crate::runner::parse_params(raw_params)?;
     let cwd = std::env::current_dir()?;
@@ -1569,6 +1656,7 @@ pub fn run_pipeline(
         &cli_params,
         publish,
         fail_on_warn,
+        assets,
     )
 }
 
@@ -1745,7 +1833,26 @@ pub fn dispatch(cli: Cli) -> Result<()> {
             params,
             publish,
             fail_on_warn,
-        } => run_pipeline(force, publish, fail_on_warn, &params),
+            preflight_assets,
+            json,
+            download_assets,
+            no_download_assets,
+            offline,
+            verify_assets,
+        } => {
+            if preflight_assets {
+                let cwd = std::env::current_dir()?;
+                let report = crate::runner::preflight_assets(&cwd)?;
+                print_preflight(&report, json, &mut std::io::stdout())
+            } else {
+                let assets = crate::runner::AssetRunOptions {
+                    download_assets,
+                    no_download: no_download_assets || offline,
+                    verify_assets,
+                };
+                run_pipeline(force, publish, fail_on_warn, &params, assets)
+            }
+        }
         Commands::Runs { cmd } => dispatch_runs(cmd, &mut std::io::stdout()),
         Commands::Test { name, dir, junit } => test_protocol(
             &dir,

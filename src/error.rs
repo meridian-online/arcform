@@ -403,6 +403,23 @@ pub enum Error {
     )]
     LocalAssetCorrupt { pack_id: String, detail: String },
 
+    #[error(
+        "local assets: this run may not download packs, and it needs {pack_ids}, which \
+         {is_are} not installed; run {pull} first, or run without --offline, \
+         --no-download-assets and ARCFORM_OFFLINE"
+    )]
+    LocalAssetDownloadRefused {
+        pack_ids: String,
+        is_are: &'static str,
+        pull: String,
+    },
+
+    #[error(
+        "local assets: the download of pack '{pack_id}' was declined; run \
+         `arc assets pull {pack_id}` or pass --download-assets to install it"
+    )]
+    LocalAssetDownloadDeclined { pack_id: String },
+
     #[error("local assets: store I/O at {path}: {source}")]
     LocalAssetStoreIo {
         path: PathBuf,

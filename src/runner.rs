@@ -15,6 +15,8 @@ use crate::engine::{
     protocol_sql, recheck_extension_pins,
 };
 use crate::error::{Error, Result};
+pub use crate::local_assets::run_plan::AssetRunOptions;
+use crate::local_assets::run_plan::{PackPlan, PreflightReport};
 use crate::manifest::{MANIFEST_FILENAME, Manifest, Param, RetryPolicy};
 use crate::notify;
 use crate::operator;
@@ -519,12 +521,23 @@ pub fn run_with_publish(
     cli_params: &[(String, String)],
     publish: bool,
 ) -> Result<()> {
-    run_with_options(dir, engine, state, force, cli_params, publish, false)
+    run_with_options(
+        dir,
+        engine,
+        state,
+        force,
+        cli_params,
+        publish,
+        false,
+        AssetRunOptions::default(),
+    )
 }
 
 /// Run a pipeline as `arc run` does: `publish` is `--publish`, and `fail_on_warn` is
 /// `--fail-on-warn`, under which a run whose checks warned fails with
 /// [`Error::ChecksWarned`] once everything else is done, its record still saying `success`.
+/// `assets` says whether the run may download the local asset packs its steps need.
+#[allow(clippy::too_many_arguments)]
 pub fn run_with_options(
     dir: &Path,
     engine: &dyn Engine,
@@ -533,6 +546,7 @@ pub fn run_with_options(
     cli_params: &[(String, String)],
     publish: bool,
     fail_on_warn: bool,
+    assets: AssetRunOptions,
 ) -> Result<()> {
     let manifest = Manifest::load(dir)?;
 
@@ -657,6 +671,10 @@ pub fn run_with_options(
         db_path.display().to_string(),
     );
 
+    // The local asset packs the steps require, resolved against the catalogue and the
+    // store before anything is initialised. Touches neither when no step needs a pack.
+    let mut pack_plan = PackPlan::build(&manifest)?;
+
     // Initialise the state backend (creates tables if needed).
     state.init()?;
 
@@ -714,7 +732,16 @@ pub fn run_with_options(
         &all_produced,
         force,
         Some(&env_map),
+        &pack_plan,
     )?;
+
+    // Every pack a step that will run needs, present and checked before the first step:
+    // downloaded where the run may, refused by name where it may not. A step that is
+    // skipped needs none of its packs.
+    if let Err(e) = pack_plan.ensure(&staleness.stale, assets) {
+        let _ = state.finish_run(&run_id, 0, "error", 0);
+        return Err(e);
+    }
 
     // The shared fetch cache, resolved once for the run and handed to every operator
     // step. `None` when `$ARCFORM_FETCH_CACHE` says `off` or there is no home
@@ -865,6 +892,7 @@ pub fn run_with_options(
                         report: None,
                         check: None,
                         measure,
+                        packs: Vec::new(),
                     },
                 );
                 continue;
@@ -882,7 +910,16 @@ pub fn run_with_options(
                 }
             }
 
-            println!("[{}/{}] {} ...", i + 1, total, step.name.bold());
+            match staleness.stale_reasons.get(&step.name) {
+                Some(reason) => println!(
+                    "[{}/{}] {} ... {}",
+                    i + 1,
+                    total,
+                    step.name.bold(),
+                    format!("[stale: {reason}]").dimmed()
+                ),
+                None => println!("[{}/{}] {} ...", i + 1, total, step.name.bold()),
+            }
 
             // Compute the SQL hash for this step (for state recording).
             let sql_hash = if let Some(sql) = step.sql_file() {
@@ -1044,8 +1081,10 @@ pub fn run_with_options(
                         )
                     })
                 } else if let Some(ref op_ref) = step.op {
-                    match operator::resolve(op_ref) {
-                        Ok(op) => {
+                    match operator::resolve(op_ref)
+                        .and_then(|op| Ok((op, pack_plan.resolved_for_step(&step.name)?)))
+                    {
+                        Ok((op, packs)) => {
                             // The dotenv variables ride separately, for an operator
                             // that asks for a credential by name; `env` is the run's
                             // own, and is all a spawned process inherits.
@@ -1056,7 +1095,7 @@ pub fn run_with_options(
                                 dotenv: &dotenv_vars,
                                 timeout: step_timeout,
                                 cache: fetch_cache.as_ref(),
-                                packs: HashMap::new(),
+                                packs,
                             };
                             let with = step.with.clone().unwrap_or(serde_yaml::Value::Null);
                             op.run(&with, &ctx)
@@ -1148,10 +1187,12 @@ pub fn run_with_options(
                             }
                             hash.unwrap_or_else(|| "MISSING".to_string())
                         };
+                        let (pack_usages, pack_hash) = pack_plan.usage_for_step(&step.name);
                         let _ = state.record_step(
                             &step.name,
                             &sql_hash,
                             &artifact_hash,
+                            &pack_hash,
                             StepStatus::Success,
                         );
                         // What the step's declared tools were at the moment it ran — the
@@ -1187,6 +1228,7 @@ pub fn run_with_options(
                                 report: output.report,
                                 check: check_section.take(),
                                 measure,
+                                packs: pack_usages,
                             },
                         );
                         break;
@@ -1216,7 +1258,8 @@ pub fn run_with_options(
                             _ if step.is_check() => Some(check::not_run(step, &e)),
                             _ => None,
                         };
-                        let _ = state.record_step(&step.name, &sql_hash, "", StepStatus::Failed);
+                        let _ =
+                            state.record_step(&step.name, &sql_hash, "", "", StepStatus::Failed);
                         let _ = state.finish_run(&run_id, executed, "error", total_retries);
                         stream.step(&step.name, "failed");
                         step_outcomes.insert(
@@ -1230,6 +1273,7 @@ pub fn run_with_options(
                                 report: None,
                                 check,
                                 measure: None,
+                                packs: Vec::new(),
                             },
                         );
                         return Err(e);
@@ -1240,7 +1284,7 @@ pub fn run_with_options(
             // If we exhausted all attempts with an error, record failure and halt.
             if let Some(err) = last_error {
                 executed += 1;
-                let _ = state.record_step(&step.name, &sql_hash, "", StepStatus::Failed);
+                let _ = state.record_step(&step.name, &sql_hash, "", "", StepStatus::Failed);
                 let _ = state.finish_run(&run_id, executed, "failed", total_retries);
                 stream.step(&step.name, "failed");
                 step_outcomes.insert(
@@ -1256,6 +1300,7 @@ pub fn run_with_options(
                         // severity.
                         check: step.is_check().then(|| check::not_run(step, &err)),
                         measure: None,
+                        packs: Vec::new(),
                     },
                 );
                 return Err(err);
@@ -2006,6 +2051,8 @@ fn public_record(
 struct Staleness {
     stale: std::collections::HashSet<String>,
     skip_reasons: HashMap<String, SkipReason>,
+    /// For a step made stale by a local asset pack alone, why: `pack '<id>' updated`.
+    stale_reasons: HashMap<String, String>,
     /// Steps whose verdict only their preconditions could give, when they were not
     /// evaluated, and the fresh steps downstream of one. Always empty for a run.
     undecided: std::collections::HashSet<String>,
@@ -2048,6 +2095,9 @@ fn precondition_skip_reason(preconditions: &[Precondition]) -> SkipReason {
 ///   that nothing in the manifest produces, no longer hashes to what it did after
 ///   the step's last success — changed, truncated or deleted all count (see
 ///   [`produced_artifact_hash`])
+/// - A local asset pack it uses resolves to a different `pack_sha256` than it ran with
+///   (see [`PackPlan::staleness_reason`]); an unpinned rolling pack that is not installed
+///   is not compared, so removing one keeps a clean step clean
 /// - An upstream step (via asset graph) is stale (downstream propagation)
 ///
 /// For every step that stays fresh, a typed [`SkipReason`] is recorded so the run
@@ -2056,6 +2106,7 @@ fn precondition_skip_reason(preconditions: &[Precondition]) -> SkipReason {
 /// `env` is what a precondition is evaluated with. With `None` no precondition is
 /// evaluated: a hash-clean step that has them, and each fresh step downstream of one,
 /// is put in `undecided` rather than judged. A run always passes its environment.
+#[allow(clippy::too_many_arguments)]
 fn compute_staleness(
     manifest: &Manifest,
     dir: &Path,
@@ -2064,9 +2115,11 @@ fn compute_staleness(
     all_produced: &std::collections::HashSet<String>,
     force: bool,
     env: Option<&HashMap<String, String>>,
+    packs: &PackPlan,
 ) -> Result<Staleness> {
     let mut stale: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut undecided: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut stale_reasons: HashMap<String, String> = HashMap::new();
 
     if force {
         // Force mode: everything is stale — nothing is skipped, so no reasons.
@@ -2076,6 +2129,7 @@ fn compute_staleness(
         return Ok(Staleness {
             stale,
             skip_reasons: HashMap::new(),
+            stale_reasons,
             undecided,
         });
     }
@@ -2117,7 +2171,16 @@ fn compute_staleness(
         // NEITHER — it returned above on its preconditions alone — so a
         // precondition-gated one skipped while the artifact it produced was
         // rewritten underneath it and while its own command line was edited.
-        let hash_stale = is_hash_stale(step, dir, state, asset_graph, all_produced)?;
+        let mut hash_stale = is_hash_stale(step, dir, state, asset_graph, all_produced)?;
+        // Config and outputs hold: a pack the step uses may still have moved under it.
+        if !hash_stale
+            && !packs.is_empty()
+            && let Some(prior) = state.get_step_state(&step.name)?
+            && let Some(reason) = packs.staleness_reason(&step.name, &prior.pack_hash)
+        {
+            hash_stale = true;
+            stale_reasons.insert(step.name.clone(), reason);
+        }
 
         if step.preconditions.is_empty() {
             // No preconditions — hash only (backwards compat).
@@ -2169,6 +2232,7 @@ fn compute_staleness(
     Ok(Staleness {
         stale,
         skip_reasons: reasons,
+        stale_reasons,
         undecided,
     })
 }
@@ -2196,6 +2260,17 @@ pub(crate) fn would_run(
     dir: &Path,
     asset_graph: &AssetGraph,
 ) -> Result<WouldRun> {
+    let packs = PackPlan::build(manifest)?;
+    would_run_with(manifest, dir, asset_graph, &packs)
+}
+
+/// [`would_run`] with the packs already resolved.
+fn would_run_with(
+    manifest: &Manifest,
+    dir: &Path,
+    asset_graph: &AssetGraph,
+    packs: &PackPlan,
+) -> Result<WouldRun> {
     let all_produced = all_produced_assets(asset_graph);
     let snapshot = state::DuckDbStateBackend::for_protocol(manifest, dir)?.snapshot()?;
     let staleness = compute_staleness(
@@ -2206,11 +2281,30 @@ pub(crate) fn would_run(
         &all_produced,
         false,
         None,
+        packs,
     )?;
     Ok(WouldRun {
         stale: staleness.stale,
         undecided: staleness.undecided,
     })
+}
+
+/// What `arc run --preflight-assets` reports for the Protocol in `dir`: the packs the
+/// steps that would run need (and the steps only a precondition could decide), each
+/// classed as installed, to download without asking, to confirm, corrupt, or pinned at
+/// a revision this arc does not know. Runs no step, evaluates no precondition and
+/// downloads nothing.
+pub(crate) fn preflight_assets(dir: &Path) -> Result<PreflightReport> {
+    let manifest = Manifest::load(dir)?;
+    let packs = PackPlan::build(&manifest)?;
+    let mut steps: std::collections::HashSet<String> = std::collections::HashSet::new();
+    if !packs.is_empty() {
+        let asset_graph = AssetGraph::build(&manifest, dir);
+        let would = would_run_with(&manifest, dir, &asset_graph, &packs)?;
+        steps.extend(would.stale);
+        steps.extend(would.undecided);
+    }
+    packs.preflight(&steps)
 }
 
 /// Staleness hash for a `command:` step: its command line, exactly as written.
@@ -9183,6 +9277,7 @@ steps:
                     &step.name,
                     &op_config_hash(step),
                     &artifact,
+                    "",
                     StepStatus::Success,
                 )
                 .unwrap();
@@ -9233,7 +9328,7 @@ steps:
             )
             .unwrap_or_default();
             state
-                .record_step(&step.name, &config, &artifact, StepStatus::Success)
+                .record_step(&step.name, &config, &artifact, "", StepStatus::Success)
                 .unwrap();
         }
 
@@ -9245,6 +9340,7 @@ steps:
             &all_produced,
             false,
             None,
+            &PackPlan::default(),
         )
         .unwrap();
         let sorted = |set: &std::collections::HashSet<String>| {
@@ -9278,6 +9374,7 @@ steps:
             &all_produced,
             false,
             Some(&env),
+            &PackPlan::default(),
         )
         .unwrap()
         .stale

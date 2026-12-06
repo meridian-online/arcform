@@ -381,6 +381,10 @@ pub struct StepEntry {
     /// each table a step produced. Added under `b5/1`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub measure: Option<MeasureSection>,
+    /// The local asset packs the step ran with. Added under `b5/1`; absent when it used
+    /// none, so a reader that does not know the field reads the record as before.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub packs: Vec<PackUsage>,
 }
 
 /// A resolved `op:` reference.
@@ -558,6 +562,17 @@ pub(crate) fn load_contract(dir: &Path, run_id: Option<&str>) -> crate::error::R
     })
 }
 
+/// One local asset pack a step ran with (`steps[i].packs`): the revision and digest it
+/// loaded, and whether it was pinned or followed the rolling install.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PackUsage {
+    pub pack_id: String,
+    pub revision: String,
+    pub pack_sha256: String,
+    /// `"pinned"` or `"rolling"`.
+    pub policy: String,
+}
+
 /// How a single step fared, captured by the run loop for the contract.
 #[derive(Debug, Clone)]
 pub struct StepOutcome {
@@ -580,6 +595,8 @@ pub struct StepOutcome {
     pub check: Option<CheckSection>,
     /// What the step measured; `None` when it measured nothing.
     pub measure: Option<MeasureSection>,
+    /// The local asset packs the step ran with; empty when it used none or did not run.
+    pub packs: Vec<PackUsage>,
 }
 
 /// What a run records of the DuckDB its SQL steps ran on: [`EngineInfo`]'s `duckdb_cli`,
@@ -1184,6 +1201,7 @@ fn build_step(
         report: None,
         check: None,
         measure: None,
+        packs: Vec::new(),
     });
 
     // Effective retry policy: a step override wins, else the manifest default.
@@ -1224,6 +1242,7 @@ fn build_step(
         narrative: Narrative::default(),
         check: outcome.check,
         measure: outcome.measure,
+        packs: outcome.packs,
     }
 }
 
@@ -1504,6 +1523,60 @@ steps:
         // for a file because it happens to have no extension or because nothing
         // stats the filesystem to check.
         assert_eq!(by_name["build/out"].kind, "directory");
+    }
+
+    /// `steps[i].packs` is additive under `b5/1`: written only for a step that ran with a
+    /// pack, absent otherwise, and read back as empty from a record written without it.
+    #[test]
+    fn step_packs_are_recorded_under_b5_1_and_omitted_when_empty() {
+        assert_eq!(CONTRACT_VERSION, "b5/1");
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = Manifest::from_yaml_str(
+            "name: test\nsteps:\n  - name: export\n    op: parquet_export\n    with:\n      \
+             input: customers\n      dest: build/out.parquet\n",
+        )
+        .unwrap();
+        let graph = AssetGraph::build(&manifest, dir.path());
+        let usage = PackUsage {
+            pack_id: "addr".into(),
+            revision: "2026-01".into(),
+            pack_sha256: "a".repeat(64),
+            policy: "rolling".into(),
+        };
+        let outcome = |packs: Vec<PackUsage>| StepOutcome {
+            state: "success".into(),
+            attempts: 1,
+            skip_reason: None,
+            start_sec: Some(0.0),
+            duration_sec: Some(0.1),
+            report: None,
+            check: None,
+            measure: None,
+            packs,
+        };
+
+        let with = HashMap::from([("export".to_string(), outcome(vec![usage.clone()]))]);
+        let entry = build_step(&manifest.steps[0], dir.path(), &graph, &manifest, &with);
+        let json = serde_json::to_value(&entry).unwrap();
+        assert_eq!(
+            json["packs"],
+            serde_json::json!([{
+                "pack_id": "addr",
+                "revision": "2026-01",
+                "pack_sha256": "a".repeat(64),
+                "policy": "rolling",
+            }])
+        );
+
+        let without = HashMap::from([("export".to_string(), outcome(Vec::new()))]);
+        let entry = build_step(&manifest.steps[0], dir.path(), &graph, &manifest, &without);
+        let mut json = serde_json::to_value(&entry).unwrap();
+        assert!(json.get("packs").is_none(), "{json}");
+
+        // A record written before the field reads back with no packs.
+        json.as_object_mut().unwrap().remove("packs");
+        let read: StepEntry = serde_json::from_value(json).unwrap();
+        assert!(read.packs.is_empty());
     }
 
     /// The contract of a one-step manifest whose SQL file holds `sql`, read with DuckDB's
