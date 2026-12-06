@@ -2686,16 +2686,19 @@ fn compute_staleness(
 
 /// Which steps `arc run` would run now, without `--force`, as far as can be said
 /// without running anything: `stale`, the steps it would run, and `undecided`, the
-/// steps only a precondition could decide, with the fresh steps downstream of one.
-/// Every other step would be skipped.
+/// steps only a precondition or an unresolved required parameter (no value from the CLI,
+/// dotenv or a default) could decide, with the fresh steps downstream of one. Every other
+/// step would be skipped.
 ///
-/// Runs nothing and writes nothing. The staleness is the run's own, with two
-/// differences. No precondition is evaluated, because evaluating one can run a
-/// command, ask the network or discard a fetch's sidecar. And the state is read from
-/// a [`state::StateSnapshot`], so a Protocol that has never run creates no database
-/// here and reads as every step stale. A run's checks before staleness (the engine,
-/// the extensions, the order of steps) are not made: this says which steps would run,
-/// not whether the run would start.
+/// Runs nothing and writes nothing. The staleness is the run's own, with three
+/// differences. No precondition is evaluated, because evaluating one can run a command,
+/// ask the network or discard a fetch's sidecar. Parameters are resolved from available
+/// CLI overrides, dotenv files and manifest defaults without failing on missing required
+/// parameters, leaving any hash-clean step that references an unresolved required
+/// parameter undecided. And the state is read from a [`state::StateSnapshot`], so a
+/// Protocol that has never run creates no database here and reads as every step stale. A
+/// run's checks before staleness (the engine, the extensions, the order of steps) are not
+/// made: this says which steps would run, not whether the run would start.
 pub(crate) struct WouldRun {
     pub stale: std::collections::HashSet<String>,
     pub undecided: std::collections::HashSet<String>,
@@ -2847,9 +2850,13 @@ fn contains_ident(haystack: &str, needle: &str) -> bool {
 
 /// Manifest parameter names referenced by `step` via `ARC_PARAM_<NAME_UPPERCASED>`.
 ///
-/// Returns `None` if the step's source file (`sql:` file, or `op: uv@1`'s `with.script`)
-/// cannot be read, so callers fail closed toward staleness rather than treating an
-/// unreadable source as referencing no parameters.
+/// Scans comment-stripped SQL for `sql:` steps, the command text for `command:` steps
+/// (consistent with [`command_config_hash`], a parameter read only inside an external
+/// script a precondition-gated command invokes is not detected unless named on the command
+/// line), and the serialised `with:` block for every `op:` step plus `with.script` for
+/// `op: uv@1` steps. Returns `None` if a source file (`sql:` file, or `op: uv@1`'s
+/// `with.script`) cannot be read, so callers fail closed toward staleness rather than
+/// treating an unreadable source as referencing no parameters.
 fn step_referenced_params(
     step: &crate::manifest::Step,
     dir: &Path,
