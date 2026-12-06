@@ -49,7 +49,7 @@ use std::path::{Path, PathBuf};
 
 /// Every type, constant and function `arcform::spec` re-exports, and the module that
 /// owns it. An `impl` on any of these names may only appear in its owning file.
-const EXPORTED: [(&str, &str); 63] = [
+const EXPORTED: [(&str, &str); 66] = [
     ("Manifest", "manifest.rs"),
     ("Step", "manifest.rs"),
     ("Severity", "manifest.rs"),
@@ -124,6 +124,9 @@ const EXPORTED: [(&str, &str); 63] = [
     ("StepReading", "protocol_reading.rs"),
     ("StepKind", "protocol_reading.rs"),
     ("OperatorRef", "protocol_reading.rs"),
+    ("OperatorRole", "protocol_reading.rs"),
+    ("OperatorRoles", "protocol_reading.rs"),
+    ("operator_roles", "protocol_reading.rs"),
     ("StatementReading", "protocol_reading.rs"),
     ("Declared", "protocol_reading.rs"),
     ("AssetReading", "protocol_reading.rs"),
@@ -282,7 +285,7 @@ const MODULE_FILES: [&str; 74] = [
 /// `src/spec.rs`: editing an existing spec goes through the write path, which splices
 /// original bytes and never re-serialises. This freeze keeps any change to that
 /// arrangement a deliberate, version-visible act instead of a silent drift.
-const FROZEN_DERIVES: [(&str, &str, &[&str]); 45] = [
+const FROZEN_DERIVES: [(&str, &str, &[&str]); 47] = [
     (
         "words.rs",
         "Alias",
@@ -508,6 +511,16 @@ const FROZEN_DERIVES: [(&str, &str, &[&str]); 45] = [
     (
         "protocol_reading.rs",
         "OperatorRef",
+        &["Debug", "Clone", "PartialEq", "Eq", "Serialize"],
+    ),
+    (
+        "protocol_reading.rs",
+        "OperatorRole",
+        &["Debug", "Clone", "PartialEq", "Eq", "Serialize"],
+    ),
+    (
+        "protocol_reading.rs",
+        "OperatorRoles",
         &["Debug", "Clone", "PartialEq", "Eq", "Serialize"],
     ),
     (
@@ -1446,6 +1459,9 @@ fn exported_modules_declare_only_contracted_items() {
             "StepReading",
             "StepKind",
             "OperatorRef",
+            "OperatorRole",
+            "OperatorRoles",
+            "operator_roles",
             "StatementReading",
             "Declared",
             "AssetReading",
