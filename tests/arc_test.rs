@@ -118,12 +118,32 @@ fn test_yaml(name: &str, rest: &str) -> String {
     )
 }
 
+fn has_passed(stdout: &str, name: &str) -> bool {
+    let prefix = format!("     Passed {name} in ");
+    stdout.lines().any(|l| l.starts_with(&prefix))
+}
+
+fn has_failed_block(stdout: &str, name: &str, rest: &str) -> bool {
+    let prefix = format!("     Failed {name} in ");
+    let lines: Vec<&str> = stdout.lines().collect();
+    for (idx, line) in lines.iter().enumerate() {
+        if line.starts_with(&prefix) {
+            let tail = lines[idx + 1..].join("\n");
+            let expected = rest.trim_end_matches('\n');
+            if tail == expected || tail.starts_with(&format!("{expected}\n")) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 #[test]
-fn a_passing_test_prints_ok_and_exits_0() {
+fn a_passing_test_prints_passed_and_exits_0() {
     let p = Protocol::new(&test_yaml("the codes load", ""));
     let (code, stdout, stderr) = p.arc_test();
     assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
-    assert!(stdout.lines().any(|l| l == "ok the codes load"), "{stdout}");
+    assert!(has_passed(&stdout, "the codes load"), "{stdout}");
 }
 
 #[test]
@@ -134,10 +154,7 @@ fn a_refusal_test_passes_when_the_break_triggers_the_message() {
     ));
     let (code, stdout, stderr) = p.arc_test();
     assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
-    assert!(
-        stdout.lines().any(|l| l == "ok a moved header is refused"),
-        "{stdout}"
-    );
+    assert!(has_passed(&stdout, "a moved header is refused"), "{stdout}");
 }
 
 #[test]
@@ -146,10 +163,12 @@ fn a_refusal_test_fails_when_the_run_succeeds() {
     let p = Protocol::new(tests);
     let (code, stdout, stderr) = p.arc_test();
     assert_eq!(code, Some(1), "stdout:\n{stdout}\nstderr:\n{stderr}");
-    let block = "FAIL a moved header is refused\n  \
-                 risk: the header moves and labels load into the wrong columns\n  \
-                 expected the run to fail with \"header has moved\"; it succeeded\n";
-    assert!(stdout.contains(block), "{stdout}");
+    let body = "  risk: the header moves and labels load into the wrong columns\n  \
+                expected the run to fail with \"header has moved\"; it succeeded";
+    assert!(
+        has_failed_block(&stdout, "a moved header is refused", body),
+        "{stdout}"
+    );
 }
 
 #[test]
@@ -182,12 +201,14 @@ fn an_inline_check_with_rows_fails_the_test_with_its_sample() {
     ));
     let (code, stdout, stderr) = p.arc_test();
     assert_eq!(code, Some(1), "stdout:\n{stdout}\nstderr:\n{stderr}");
-    let block = "FAIL only management codes\n  \
-                 risk: the codes load wrong\n  \
-                 check 1 returned 2 rows: SELECT code, label FROM codes WHERE code <> '11' ORDER BY code\n    \
-                 13 | Business\n    \
-                 15 | Computing\n";
-    assert!(stdout.contains(block), "{stdout}");
+    let body = "  risk: the codes load wrong\n  \
+                check 1 returned 2 rows: SELECT code, label FROM codes WHERE code <> '11' ORDER BY code\n    \
+                13 | Business\n    \
+                15 | Computing";
+    assert!(
+        has_failed_block(&stdout, "only management codes", body),
+        "{stdout}"
+    );
 }
 
 #[test]
@@ -212,12 +233,9 @@ fn params_reach_the_run() {
     );
     let (code, stdout, stderr) = p.arc_test();
     assert_eq!(code, Some(1), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(has_passed(&stdout, "two codes are enough"), "{stdout}");
     assert!(
-        stdout.lines().any(|l| l == "ok two codes are enough"),
-        "{stdout}"
-    );
-    assert!(
-        stdout.contains("FAIL ten codes are not there\n"),
+        stdout.contains("     Failed ten codes are not there in "),
         "{stdout}"
     );
     assert!(stdout.contains("  check 1 returned 1 rows: "), "{stdout}");
@@ -241,14 +259,11 @@ fn measure_history_from_a_csv_lets_a_comparison_fail() {
     );
     let (code, stdout, stderr) = p.arc_test();
     assert_eq!(code, Some(1), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(has_passed(&stdout, "no history passes"), "{stdout}");
     assert!(
-        stdout.lines().any(|l| l == "ok no history passes"),
-        "{stdout}"
-    );
-    assert!(
-        stdout.contains(
-            "FAIL a shrunken list fails\n  risk: the codes load wrong\n  check 1 returned 1 rows: "
-        ) && stdout.contains("\n    1000.0\n"),
+        stdout.contains("     Failed a shrunken list fails in ")
+            && stdout.contains("  risk: the codes load wrong\n  check 1 returned 1 rows: ")
+            && stdout.contains("\n    1000.0\n"),
         "{stdout}"
     );
 }
@@ -263,9 +278,10 @@ fn an_ingress_step_without_a_fixture_fails_the_test_and_fetches_nothing() {
     let (code, stdout, stderr) = p.arc_test();
     assert_eq!(code, Some(1), "stdout:\n{stdout}\nstderr:\n{stderr}");
     assert!(
-        stdout.contains(
-            "FAIL no fixture\n  risk: the test reaches the network\n  step 'fetch_codes' fetches data (http_fetch)"
-        ),
+        stdout.contains("     Failed no fixture in ")
+            && stdout.contains(
+                "  risk: the test reaches the network\n  step 'fetch_codes' fetches data (http_fetch)"
+            ),
         "{stdout}"
     );
     assert!(
@@ -333,9 +349,10 @@ fn a_run_refused_before_any_step_still_reports() {
     assert_eq!(code, Some(1), "stdout:\n{stdout}\nstderr:\n{stderr}");
     assert!(!stderr.contains("panicked"), "{stderr}");
     assert!(
-        stdout.contains(
-            "FAIL the codes load\n  risk: the codes load wrong\n  expected the run to succeed; it failed with: missing required parameter 'release'"
-        ),
+        stdout.contains("     Failed the codes load in ")
+            && stdout.contains(
+                "  risk: the codes load wrong\n  expected the run to succeed; it failed with: missing required parameter 'release'"
+            ),
         "{stdout}"
     );
 }
@@ -360,8 +377,8 @@ fn the_copy_is_removed_after_a_passing_and_a_failing_test() {
     let p = Protocol::new(&tests);
     let (code, stdout, stderr) = p.arc_test();
     assert_eq!(code, Some(1), "stdout:\n{stdout}\nstderr:\n{stderr}");
-    assert!(stdout.lines().any(|l| l == "ok the codes load"), "{stdout}");
-    assert!(stdout.contains("FAIL a check fails\n"), "{stdout}");
+    assert!(has_passed(&stdout, "the codes load"), "{stdout}");
+    assert!(stdout.contains("     Failed a check fails in "), "{stdout}");
     assert_eq!(copies_in(p.root.path()), Vec::<String>::new());
     assert_eq!(copies_in(&p.dir()), Vec::<String>::new());
     assert!(
@@ -391,10 +408,7 @@ fn a_path_outside_the_protocol_resolves_in_the_copy() {
     .unwrap();
     let (code, stdout, stderr) = p.arc_test();
     assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
-    assert!(
-        stdout.lines().any(|l| l == "ok the shared model runs"),
-        "{stdout}"
-    );
+    assert!(has_passed(&stdout, "the shared model runs"), "{stdout}");
 }
 
 #[test]
@@ -415,7 +429,7 @@ SELECT CASE WHEN code IS NULL THEN error('codes header has moved') END FROM code
     let (code, stdout, stderr) = p.arc_test();
     assert_eq!(code, Some(1), "stdout:\n{stdout}\nstderr:\n{stderr}");
     assert!(
-        stdout.contains("FAIL a moved header is refused\n"),
+        stdout.contains("     Failed a moved header is refused in "),
         "{stdout}"
     );
     assert!(
@@ -441,7 +455,7 @@ fn a_database_outside_the_protocol_is_not_touched() {
     with_db(&p, "../shared.duckdb");
     let (code, stdout, stderr) = p.arc_test();
     assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
-    assert!(stdout.lines().any(|l| l == "ok the codes load"), "{stdout}");
+    assert!(has_passed(&stdout, "the codes load"), "{stdout}");
     let shared = p.root.path().join("shared.duckdb");
     assert!(!shared.exists(), "the test wrote {}", shared.display());
 }
@@ -476,10 +490,7 @@ SELECT error('codes header has moved' || chr(10) || 'error: aborting') AS guard;
     );
     let (code, stdout, stderr) = p.arc_test();
     assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
-    assert!(
-        stdout.lines().any(|l| l == "ok a moved header is refused"),
-        "{stdout}"
-    );
+    assert!(has_passed(&stdout, "a moved header is refused"), "{stdout}");
 }
 
 #[cfg(unix)]
@@ -512,11 +523,13 @@ fn arc_test_by_name_runs_one() {
     let p = Protocol::new(&one_passing_one_failing());
     let (code, stdout, stderr) = p.arc_test_with(&["the codes load"]);
     assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
-    assert!(stdout.lines().any(|l| l == "ok the codes load"), "{stdout}");
+    assert!(has_passed(&stdout, "the codes load"), "{stdout}");
     assert!(!stdout.contains("only management codes"), "{stdout}");
-    assert_eq!(
-        stdout.lines().last(),
-        Some("1 passed, 0 failed"),
+    assert!(
+        stdout
+            .lines()
+            .last()
+            .is_some_and(|l| l.starts_with("Finished 1 test (1 passed, 0 failed) in ")),
         "{stdout}"
     );
 }
@@ -531,7 +544,10 @@ fn an_unknown_test_name_lists_the_names() {
         stderr.contains("the codes load, only management codes"),
         "{stderr}"
     );
-    assert!(!stdout.contains("ok "), "no test should have run: {stdout}");
+    assert!(
+        !stdout.contains("Passed "),
+        "no test should have run: {stdout}"
+    );
 }
 
 #[test]
@@ -540,9 +556,11 @@ fn junit_file_is_written_and_exit_is_1_on_failure() {
     let file = p.root.path().join("results.xml");
     let (code, stdout, stderr) = p.arc_test_with(&["--junit", file.to_str().unwrap()]);
     assert_eq!(code, Some(1), "stdout:\n{stdout}\nstderr:\n{stderr}");
-    assert_eq!(
-        stdout.lines().last(),
-        Some("1 passed, 1 failed"),
+    assert!(
+        stdout
+            .lines()
+            .last()
+            .is_some_and(|l| l.starts_with("Finished 2 tests (1 passed, 1 failed) in ")),
         "{stdout}"
     );
     assert!(stderr.contains("1 of 2 tests failed"), "{stderr}");
@@ -681,10 +699,7 @@ fn fails_with_matches_a_command_steps_own_refusal() {
     );
     let (code, stdout, stderr) = p.arc_test();
     assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
-    assert!(
-        stdout.lines().any(|l| l == "ok a script refuses"),
-        "{stdout}"
-    );
+    assert!(has_passed(&stdout, "a script refuses"), "{stdout}");
 }
 
 #[test]
@@ -715,5 +730,5 @@ fn a_write_whose_dotdot_stays_inside_the_protocol_runs() {
     );
     let (code, stdout, stderr) = p.arc_test();
     assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
-    assert!(stdout.lines().any(|l| l == "ok the codes load"), "{stdout}");
+    assert!(has_passed(&stdout, "the codes load"), "{stdout}");
 }

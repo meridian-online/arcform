@@ -195,7 +195,7 @@ fn the_refusal_is_not_retried_and_the_contract_records_one_attempt() {
     assert_eq!(code, Some(1), "stdout:\n{stdout}\nstderr:\n{stderr}");
     assert!(stderr.contains(REFUSAL), "stderr:\n{stderr}");
     assert!(
-        !stdout.contains("[retry 2/2") && !stderr.contains("[retry 2/2"),
+        !stdout.contains("Retrying") && !stderr.contains("Retrying"),
         "a refusal is not retried:\nstdout:\n{stdout}\nstderr:\n{stderr}"
     );
     let contract = run_contract(project);
@@ -246,7 +246,8 @@ fn a_neighbors_at_the_bound_reaches_uv() {
         "a uv that cannot be started is a step failure, exit 2:\nstdout:\n{stdout}\nstderr:\n{stderr}"
     );
     assert!(
-        stderr.contains("step 'umap_project' failed: No such file or directory"),
+        stderr.contains("step 'umap_project' failed")
+            && stderr.contains("No such file or directory"),
         "the step fails starting uv:\n{stderr}"
     );
     assert!(

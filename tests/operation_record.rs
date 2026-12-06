@@ -328,9 +328,16 @@ fn refused(out: &Output, named: &[&str]) {
         "a refusal prints nothing on stdout:\n{}",
         String::from_utf8_lossy(&out.stdout)
     );
+    // Unindent continuation lines of a multi-line `error: ...` message so multi-line
+    // needles (such as SQL inputs containing newlines) match verbatim.
+    let unindented: String = stderr
+        .lines()
+        .map(|l| l.strip_prefix("       ").unwrap_or(l))
+        .collect::<Vec<_>>()
+        .join("\n");
     for name in named {
         assert!(
-            stderr.contains(name),
+            stderr.contains(name) || unindented.contains(name),
             "the refusal does not name {name}:\n{stderr}"
         );
     }

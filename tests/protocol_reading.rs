@@ -44,6 +44,28 @@ fn walk_files(dir: &Path) -> BTreeSet<PathBuf> {
     out
 }
 
+fn flatten_diagnostic(stderr: &str) -> String {
+    let mut lines = stderr.trim().lines();
+    let head = lines
+        .next()
+        .and_then(|l| l.strip_prefix("error: "))
+        .unwrap_or_else(|| panic!("expected `error: ` prefix on stderr, got: {stderr:?}"));
+    let mut causes = Vec::new();
+    for line in lines {
+        if line.is_empty() || line.starts_with("hint: ") {
+            break;
+        }
+        if let Some(cause) = line.strip_prefix("  cause: ") {
+            causes.push(cause);
+        }
+    }
+    if causes.is_empty() {
+        head.to_string()
+    } else {
+        format!("{head}: {}", causes.join(": "))
+    }
+}
+
 fn arc_run_refusal(project: &Path, db_dir: &Path) -> String {
     let out = Command::new(env!("CARGO_BIN_EXE_arc"))
         .current_dir(project)
@@ -58,12 +80,7 @@ fn arc_run_refusal(project: &Path, db_dir: &Path) -> String {
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr),
     );
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    stderr
-        .trim()
-        .strip_prefix("error: ")
-        .unwrap_or_else(|| panic!("expected `error: ` prefix on stderr, got: {stderr:?}"))
-        .to_string()
+    flatten_diagnostic(&String::from_utf8_lossy(&out.stderr))
 }
 
 fn default_options() -> ReadOptions {
@@ -754,10 +771,7 @@ fn the_command_line_refuses_in_arcs_words() {
         String::from_utf8_lossy(&out.stdout)
     );
     let stderr = String::from_utf8_lossy(&out.stderr);
-    let message = stderr
-        .trim()
-        .strip_prefix("error: ")
-        .unwrap_or_else(|| panic!("expected `error: ` prefix on stderr, got: {stderr:?}"));
+    let message = flatten_diagnostic(&stderr);
     assert_eq!(message, expected);
     assert_eq!(walk_files(&project), before, "refusal touched files");
 }

@@ -616,17 +616,31 @@ fn confirm_download(def: &PackDef, bytes: u64) -> Result<bool> {
 
 /// Download progress written to stderr, a line per stage and per whole ten percent.
 fn stderr_progress() -> impl FnMut(DownloadEvent) {
+    use crate::terminal::{self, VerbTone};
+    let style = terminal::Style::stderr();
     let mut last_decile: Option<u64> = None;
+    let mut started: Option<std::time::Instant> = None;
     move |event| match event {
         DownloadEvent::PackStart {
             pack_id,
             rev,
             download_bytes,
             ..
-        } => eprintln!(
-            "downloading pack {pack_id} (rev {rev}, {})",
-            format_bytes(download_bytes)
-        ),
+        } => {
+            started = Some(std::time::Instant::now());
+            let detail = style.dimmed(format!("(rev {rev}, {})", format_bytes(download_bytes)));
+            eprintln!(
+                "{}",
+                terminal::format_verb_line(
+                    style,
+                    VerbTone::Running,
+                    "Downloading",
+                    &pack_id,
+                    Some(&detail),
+                    None,
+                )
+            );
+        }
         DownloadEvent::PackProgress {
             pack_id,
             downloaded_bytes,
@@ -648,10 +662,21 @@ fn stderr_progress() -> impl FnMut(DownloadEvent) {
             rev,
             installed_bytes,
             ..
-        } => eprintln!(
-            "installed pack {pack_id} (rev {rev}, {})",
-            format_bytes(installed_bytes)
-        ),
+        } => {
+            let elapsed = started.take().map(|s| s.elapsed());
+            let detail = style.dimmed(format!("(rev {rev}, {})", format_bytes(installed_bytes)));
+            eprintln!(
+                "{}",
+                terminal::format_verb_line(
+                    style,
+                    VerbTone::Done,
+                    "Installed",
+                    &pack_id,
+                    Some(&detail),
+                    elapsed,
+                )
+            );
+        }
         _ => {}
     }
 }

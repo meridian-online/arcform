@@ -3,6 +3,9 @@
 //! be checked, and skips while its remote validator (`ETag` / `Last-Modified` over HTTP,
 //! or S3 `ETag` through OpenDAL) holds unchanged.
 
+#[allow(dead_code)]
+mod common;
+
 use std::path::Path;
 use std::process::{Command, Output};
 
@@ -87,8 +90,13 @@ fn a_step_reading_an_uncheckable_url_runs_every_time_without_a_missing_file_warn
         let stdout = String::from_utf8_lossy(&run.stdout);
         let stderr = String::from_utf8_lossy(&run.stderr);
         assert!(run.status.success(), "stdout:\n{stdout}\nstderr:\n{stderr}");
+        assert_eq!(
+            common::step_outcome(&stdout, "touch"),
+            "ran",
+            "run {round}: the step reads a URL, so it must run and not skip:\n{stdout}"
+        );
         assert!(
-            !stdout.contains("[skip"),
+            !stdout.contains("Skipped "),
             "run {round}: the step's remote URLs yield no validator, so it must not skip:\n{stdout}"
         );
         assert!(
@@ -160,7 +168,11 @@ fn a_step_reading_an_http_url_skips_while_unchanged_and_reruns_when_etag_moves()
     let r1 = arc(workspace.path(), &["run"]);
     let out1 = String::from_utf8_lossy(&r1.stdout);
     assert!(r1.status.success(), "run 1 failed: {out1}");
-    assert!(!out1.contains("[skip"), "run 1 must execute:\n{out1}");
+    assert_eq!(
+        common::step_outcome(&out1, "pull"),
+        "ran",
+        "run 1 must execute:\n{out1}"
+    );
 
     // Freshen the local gate so only the remote URL decides freshness.
     std::fs::File::options()
@@ -175,7 +187,7 @@ fn a_step_reading_an_http_url_skips_while_unchanged_and_reruns_when_etag_moves()
     let out2 = String::from_utf8_lossy(&r2.stdout);
     assert!(r2.status.success(), "run 2 failed: {out2}");
     assert!(
-        out2.contains("[skip"),
+        common::step_outcome(&out2, "pull").starts_with("skip"),
         "run 2 must skip while remote ETag holds:\n{out2}"
     );
 
@@ -184,8 +196,9 @@ fn a_step_reading_an_http_url_skips_while_unchanged_and_reruns_when_etag_moves()
     let r3 = arc(workspace.path(), &["run"]);
     let out3 = String::from_utf8_lossy(&r3.stdout);
     assert!(r3.status.success(), "run 3 failed: {out3}");
-    assert!(
-        !out3.contains("[skip"),
+    assert_eq!(
+        common::step_outcome(&out3, "pull"),
+        "ran",
         "run 3 must rerun after remote ETag changed:\n{out3}"
     );
 
@@ -194,7 +207,7 @@ fn a_step_reading_an_http_url_skips_while_unchanged_and_reruns_when_etag_moves()
     let out4 = String::from_utf8_lossy(&r4.stdout);
     assert!(r4.status.success(), "run 4 failed: {out4}");
     assert!(
-        out4.contains("[skip"),
+        common::step_outcome(&out4, "pull").starts_with("skip"),
         "run 4 must skip once settled on new ETag:\n{out4}"
     );
 }
@@ -275,7 +288,11 @@ fn a_step_reading_and_producing_s3_urls_tracks_etag_via_opendal() {
     let r1 = run_arc();
     let out1 = String::from_utf8_lossy(&r1.stdout);
     assert!(r1.status.success(), "run 1 failed: {out1}");
-    assert!(!out1.contains("[skip"), "run 1 must execute:\n{out1}");
+    assert_eq!(
+        common::step_outcome(&out1, "sync"),
+        "ran",
+        "run 1 must execute:\n{out1}"
+    );
 
     std::fs::File::options()
         .write(true)
@@ -289,7 +306,7 @@ fn a_step_reading_and_producing_s3_urls_tracks_etag_via_opendal() {
     let out2 = String::from_utf8_lossy(&r2.stdout);
     assert!(r2.status.success(), "run 2 failed: {out2}");
     assert!(
-        out2.contains("[skip"),
+        common::step_outcome(&out2, "sync").starts_with("skip"),
         "run 2 must skip while S3 ETags hold:\n{out2}"
     );
 
@@ -298,22 +315,24 @@ fn a_step_reading_and_producing_s3_urls_tracks_etag_via_opendal() {
     let r3 = run_arc();
     let out3 = String::from_utf8_lossy(&r3.stdout);
     assert!(r3.status.success(), "run 3 failed: {out3}");
-    assert!(
-        !out3.contains("[skip"),
+    assert_eq!(
+        common::step_outcome(&out3, "sync"),
+        "ran",
         "run 3 must rerun when S3 input ETag changes:\n{out3}"
     );
 
     // Run 4: settled again -> skips.
     let r4 = run_arc();
-    assert!(String::from_utf8_lossy(&r4.stdout).contains("[skip"));
+    assert!(common::step_outcome(&String::from_utf8_lossy(&r4.stdout), "sync").starts_with("skip"));
 
     // Move output ETag externally -> Run 5 reruns.
     *out_etag.lock().unwrap() = Some("\"out-v2\"".to_string());
     let r5 = run_arc();
     let out5 = String::from_utf8_lossy(&r5.stdout);
     assert!(r5.status.success(), "run 5 failed: {out5}");
-    assert!(
-        !out5.contains("[skip"),
+    assert_eq!(
+        common::step_outcome(&out5, "sync"),
+        "ran",
         "run 5 must rerun when S3 output ETag changes:\n{out5}"
     );
 
@@ -322,8 +341,9 @@ fn a_step_reading_and_producing_s3_urls_tracks_etag_via_opendal() {
     let r6 = run_arc();
     let out6 = String::from_utf8_lossy(&r6.stdout);
     assert!(r6.status.success(), "run 6 failed: {out6}");
-    assert!(
-        !out6.contains("[skip"),
+    assert_eq!(
+        common::step_outcome(&out6, "sync"),
+        "ran",
         "run 6 must rerun when S3 output is missing:\n{out6}"
     );
 }

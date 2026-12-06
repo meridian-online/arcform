@@ -4897,10 +4897,10 @@ fn serve_from_cache(
     })?;
     let _ = crate::ingress_meta::write(out, meta);
     {
-        use owo_colors::OwoColorize;
+        let style = crate::terminal::Style::stderr();
         eprintln!(
             "{} {} from the shared fetch cache — no transfer",
-            "cached:".dimmed(),
+            style.dimmed("cached:"),
             cfg.out
         );
     }

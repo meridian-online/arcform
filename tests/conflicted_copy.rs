@@ -77,6 +77,13 @@ fn arc_run(dir: &Path) -> Output {
         .expect("spawn arc run")
 }
 
+/// Replace elapsed times (` in 12ms`, ` in 1.23s`, etc.) with ` in …` so two live runs
+/// compare byte-for-byte without wall-clock jitter.
+fn mask_elapsed(text: &str) -> String {
+    let re = regex::Regex::new(r" in (\d+m \d{2}s|\d+\.\d{2}s|\d+ms|0\.\d{2}ms)(\r?\n|$)").unwrap();
+    re.replace_all(text, " in …$2").into_owned()
+}
+
 /// Standard error with its styling dropped.
 fn stderr(out: &Output) -> String {
     strip_ansi(&String::from_utf8_lossy(&out.stderr))
@@ -220,8 +227,8 @@ fn a_run_beside_a_copy_exits_prints_and_builds_as_it_does_without_it() {
         "the copy changed how the run exits"
     );
     assert_eq!(
-        String::from_utf8_lossy(&beside_out.stdout),
-        String::from_utf8_lossy(&plain_out.stdout),
+        mask_elapsed(&String::from_utf8_lossy(&beside_out.stdout)),
+        mask_elapsed(&String::from_utf8_lossy(&plain_out.stdout)),
         "the copy changed what the run writes to standard output"
     );
     let plain_tables = tables(&plain.path().join("tables.duckdb"));
@@ -259,8 +266,8 @@ fn a_failing_run_beside_a_copy_exits_as_it_does_without_it() {
         "the copy changed how a failing run exits"
     );
     assert_eq!(
-        String::from_utf8_lossy(&beside_out.stdout),
-        String::from_utf8_lossy(&plain_out.stdout),
+        mask_elapsed(&String::from_utf8_lossy(&beside_out.stdout)),
+        mask_elapsed(&String::from_utf8_lossy(&plain_out.stdout)),
         "the copy changed what a failing run writes to standard output"
     );
 }
