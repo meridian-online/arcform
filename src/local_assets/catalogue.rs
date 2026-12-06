@@ -790,6 +790,12 @@ mod tests {
         ]
     }
 
+    /// Guard for future entries added to [`PackCatalogue::builtin`].
+    ///
+    /// While `PackCatalogue::builtin()` ships no packs yet, this test executes over an
+    /// empty slice and cannot fail on its own; the checker logic itself is exercised by
+    /// `catalogue_invariant_checker_accepts_valid_rolling_and_pinned_packs` and
+    /// `catalogue_invariant_checker_rejects_each_violation`.
     #[test]
     fn builtin_catalogue_entries_satisfy_invariants() {
         let catalogue = PackCatalogue::builtin();
