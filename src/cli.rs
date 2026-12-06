@@ -1909,7 +1909,8 @@ pub fn dispatch(cli: Cli) -> Result<()> {
         } => {
             if preflight_assets {
                 let cwd = std::env::current_dir()?;
-                let report = crate::runner::preflight_assets(&cwd, force)?;
+                let cli_params = crate::runner::parse_params(&params)?;
+                let report = crate::runner::preflight_assets(&cwd, force, &cli_params)?;
                 print_preflight(&report, json, &mut std::io::stdout())
             } else {
                 let assets = crate::runner::AssetRunOptions {

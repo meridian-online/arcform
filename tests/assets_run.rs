@@ -733,3 +733,67 @@ fn a_corrupt_pinned_pack_names_the_pinned_revision_to_repair() {
     env.ok(&["assets", "pull", "--force", "weights@2026-01", "--json"]);
     env.ok(&["run"]);
 }
+
+#[test]
+fn preflight_assets_honours_param_overrides_for_downstream_pack_steps() {
+    let rev = Rev::new("2026-01", "/p.bin", b"pack-bytes".to_vec());
+    let server = LocalHttpServer::start(vec![(rev.route.to_string(), rev.bytes.clone())]);
+    let catalogue = json!([pack_json(&server, "p1", "rolling", "p.bin", &[&rev])]);
+    let manifest = "\
+name: preflight_param
+engine: duckdb
+db: build/preflight_param.db
+params:
+  threshold:
+    default: \"10\"
+steps:
+  - name: filter
+    sql: models/filter.sql
+  - name: probe
+    op: pack_probe@1
+    depends_on: [filtered]
+    with:
+      packs: [p1]
+      out: build/probe.txt
+";
+    let env = TestEnv::new(&catalogue, manifest);
+    std::fs::write(
+        env.proto.join("models/filter.sql"),
+        "CREATE OR REPLACE TABLE filtered AS SELECT CAST(getenv('ARC_PARAM_THRESHOLD') AS INTEGER) AS v;\n",
+    )
+    .unwrap();
+    // Run once to settle both steps, then remove the rolling pack.
+    env.ok(&["run"]);
+    env.ok(&["assets", "remove", "p1"]);
+
+    // With default threshold=10, filter is clean and probe stays skipped -> no packs needed.
+    let same: Value = serde_json::from_slice(
+        &env.ok(&[
+            "run",
+            "--preflight-assets",
+            "--json",
+            "--param",
+            "threshold=10",
+        ])
+        .stdout,
+    )
+    .unwrap();
+    assert_eq!(same["auto_download"].as_array().unwrap().len(), 0, "{same}");
+
+    // With changed threshold=50, filter goes stale, propagating to probe -> p1 needed.
+    let changed: Value = serde_json::from_slice(
+        &env.ok(&[
+            "run",
+            "--preflight-assets",
+            "--json",
+            "--param",
+            "threshold=50",
+        ])
+        .stdout,
+    )
+    .unwrap();
+    assert_eq!(
+        changed["auto_download"][0]["pack_id"], "p1",
+        "changed --param must make downstream pack step stale in preflight: {changed}"
+    );
+}
