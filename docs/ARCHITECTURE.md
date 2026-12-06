@@ -55,7 +55,7 @@ src/
     plan.rs       #   which steps a test's fixtures replace, which never run, and the network refusals: `TestPlan`
     fixture.rs    #   places fixtures and applies a break as SQL, writing the file back in its format
     run.rs        #   one test: the copy beside the Protocol, its rewritten manifest, the child `arc run`, the outcome, the control
-    report.rs     #   the `ok`/`FAIL` lines and the JUnit XML
+    report.rs     #   the right-aligned `Passed`/`Failed` lines and the JUnit XML
 
 runner/           # The hosted runner image: one run of one pinned Protocol (see "The runner image")
   Dockerfile      #   linux/arm64: arc built from this tree, DuckDB's release library and command line, curl, jq, git
@@ -418,7 +418,7 @@ notify:
 
 **Breaks** (`protocol_test::fixture`). A break is Protocol SQL, run on the Protocol's DuckDB command line against a scratch database in the copy, after the same extension refusals a step's file goes through. arc reads the placed fixture into a table named `fixture`, runs the statements, and writes the table back in the format it came in, over the placed file. Each statement is trimmed and terminated with `;` on a line of its own when it has none, and the statements are joined in order. For `.xlsx`, `fixture` has a `row` column numbering the rows from 1 and one text column per sheet letter (`A`, `B`, …), read with `header = false`, `all_varchar = true` and `stop_at_empty = false` over `A1` to the used range's last cell under `SET threads = 1`, and written back `ORDER BY row` with no header under the same sheet name. `row` orders the rows and is not a cell address, so the shift-and-insert idiom `UPDATE fixture SET row = row + 1 WHERE row >= 5; INSERT INTO fixture (row, A) VALUES (5, 'x')` puts a new row fifth. For `.csv` and `.tsv`, every column is read as text with the delimiter, quote, escape, line ending and header DuckDB's `sniff_csv` finds, and written back with the same. For `.json`, an array stays an array and one object per line stays so, with date and timestamp detection off. A control runs too: a test that expects a failure and has a break is run a second time, in a fresh copy, with each broken fixture rewritten through the same round trip and no statements.
 
-**What a test reports.** A passing test prints `ok <name>`. A failing one prints `FAIL <name>`, then `  risk: <risk>`, then what happened, each line indented two spaces, one of:
+**What a test reports.** Each test prints a right-aligned verb line (`VERB_WIDTH = 11`): `Passed <name> in <elapsed>` when it passes, or `Failed <name> in <elapsed>` followed by `  risk: <risk>` and what happened, each line indented two spaces, one of:
 
 - `expected the run to fail with "<text>"; it succeeded`
 - `expected the run to fail with "<text>"; it failed with: <message>`
@@ -427,7 +427,7 @@ notify:
 - `the control run, with the fixtures rewritten and no break, also failed with "<text>", so the failure does not come from the break`
 - a refusal, below.
 
-The last line is `<n> passed, <m> failed`. `arc test --junit <file>` also writes JUnit XML: one `testsuite` named for the Protocol, a `testcase` per test with its time, and for a failure a `failure` whose `message` is `risk: <risk>` and whose body is what happened; characters XML cannot hold are replaced with U+FFFD. `arc test` exits 1 when any test fails, displaying `<m> of <n> tests failed`.
+The closing line is `Finished <n> tests (<p> passed, <f> failed) in <elapsed>` (`1 test` when singular), right-aligned in the same verb column. `arc test --junit <file>` also writes JUnit XML: one `testsuite` named for the Protocol, a `testcase` per test with its time, and for a failure a `failure` whose `message` is `risk: <risk>` and whose body is what happened; characters XML cannot hold are replaced with U+FFFD. `arc test` exits 1 when any test fails, displaying `<m> of <n> tests failed`.
 
 **Refused before any test runs**, exit 1, each message beginning `tests.yaml: `: a missing or unparseable file, an unknown key (a misspelt `brake:` is named), a test with an empty name, two tests with one name (`two tests are named '<name>'`), and per test (`test '<name>': …`) a missing `risk:`, a fixture or `measure_history` file that does not exist, a `break:` key with no fixture of that name or with only empty statements, `checks:` together with `expect:`, an empty `fails_with:`, and a parameter that is not a string, number or boolean. `arc test <name>` with a name no test has lists the tests.
 

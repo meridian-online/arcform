@@ -937,7 +937,7 @@ impl Error {
                 )),
             Error::StepTimeout { step } => Diagnostic::new(format!("step '{step}' timed out"))
                 .with_hint(format!(
-                    "Raise `timeout_sec` on step '{step}' (or under `defaults:`) in arcform.yaml."
+                    "Raise `timeout_sec` on step '{step}', or the top-level `timeout_sec` if the pipeline limit cut it short, in arcform.yaml."
                 )),
             Error::PipelineTimeout { step, elapsed_sec } => Diagnostic::new(format!(
                 "pipeline timeout after {elapsed_sec:.1}s — step '{step}' was running"
@@ -1488,5 +1488,25 @@ mod diagnostic_tests {
     fn io_error_does_not_duplicate_itself_as_cause() {
         let rendered = render(&Error::Io(std::io::Error::other("plain message")));
         assert_eq!(rendered, "error: plain message\n");
+    }
+
+    #[test]
+    fn step_timeout_hint_names_step_and_pipeline_timeout_sec() {
+        let rendered = render(&Error::StepTimeout {
+            step: "slow".into(),
+        });
+        assert!(
+            rendered.contains("error: step 'slow' timed out\n"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("`timeout_sec` on step 'slow'"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("top-level `timeout_sec`"), "{rendered}");
+        assert!(
+            !rendered.contains("defaults:"),
+            "Manifest Defaults has no timeout_sec field: {rendered}"
+        );
     }
 }
