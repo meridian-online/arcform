@@ -431,8 +431,21 @@ entries:
         std::fs::create_dir_all(&src).unwrap();
         std::fs::write(src.join("a.txt"), "hi").unwrap();
 
-        let transport =
-            FixtureTransport::with_tree(fixture_root.path().to_path_buf(), fixture_index_yaml());
+        struct DelayedTransport(FixtureTransport);
+        impl Transport for DelayedTransport {
+            fn fetch(&self, src: &TransportSrc, dest: &Path) -> Result<()> {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                self.0.fetch(src, dest)
+            }
+            fn fetch_index(&self, url: &str) -> Result<String> {
+                self.0.fetch_index(url)
+            }
+        }
+
+        let transport = DelayedTransport(FixtureTransport::with_tree(
+            fixture_root.path().to_path_buf(),
+            fixture_index_yaml(),
+        ));
         let opts = RunOptions {
             transport: &transport,
             cache_root: cache_root.path().to_path_buf(),
@@ -446,7 +459,7 @@ entries:
         let s = String::from_utf8(out).unwrap();
         assert!(s.starts_with("    Fetched brewtrend v1.0"), "{s}");
         assert!(s.contains("KB"), "{s}");
-        assert!(s.contains(" in "), "{s}");
+        assert!(s.contains(" in ") && !s.contains(" in 0ms"), "{s}");
     }
 
     // already-cached prints a right-aligned Cached line.

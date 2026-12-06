@@ -2270,8 +2270,17 @@ fn arc_upgrade_replaces_one_pin_and_keeps_every_other_byte() {
 #[test]
 fn arc_upgrade_pins_the_served_build_and_not_a_changed_file() {
     let pinned = Pinned::new(ONE_STEP, "");
-    let up = pinned.upgrade(Registry::Serves, "zipfs");
+    let timed_fake = format!(
+        "sleep 0.01\n{}",
+        pinned.fake_engine(Registry::Serves, "2.0.0")
+    );
+    let up = pinned.protocol.arc_on(&timed_fake, &["upgrade", "zipfs"]);
     assert_eq!(up.code, Some(0), "{}", up.stderr);
+    assert!(
+        up.stdout.contains(" in ") && !up.stdout.contains(" in 0ms"),
+        "expected non-zero elapsed time on Pinned line:\n{}",
+        up.stdout
+    );
     let pinned_manifest = pinned.manifest();
 
     let mut bytes = fs::read(pinned.installed()).unwrap();
@@ -2282,7 +2291,7 @@ fn arc_upgrade_pins_the_served_build_and_not_a_changed_file() {
     assert_eq!(refused.code, Some(1), "{}", refused.stderr);
     assert!(refused.stderr.contains(&changed), "{}", refused.stderr);
 
-    let up = pinned.upgrade(Registry::Serves, "zipfs");
+    let up = pinned.protocol.arc_on(&timed_fake, &["upgrade", "zipfs"]);
     assert_eq!(up.code, Some(0), "{}", up.stderr);
     let pin = served_pin();
     assert_eq!(
@@ -2293,6 +2302,11 @@ fn arc_upgrade_pins_the_served_build_and_not_a_changed_file() {
     assert!(
         up.stdout.contains(&format!("pinned {pin} already")) && !up.stdout.contains("replaced"),
         "the pin held the served build's hash, so arc upgrade says so and replaces nothing:\n{}",
+        up.stdout
+    );
+    assert!(
+        up.stdout.contains(" in ") && !up.stdout.contains(" in 0ms"),
+        "expected non-zero elapsed time on Kept line:\n{}",
         up.stdout
     );
     let manifest = String::from_utf8(pinned.manifest()).unwrap();

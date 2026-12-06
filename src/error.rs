@@ -1491,6 +1491,23 @@ mod diagnostic_tests {
     }
 
     #[test]
+    fn file_read_diagnostic_includes_underlying_io_cause() {
+        let err = Error::FileRead {
+            path: std::path::PathBuf::from("models/missing.sql"),
+            source: std::io::Error::new(std::io::ErrorKind::PermissionDenied, "permission denied"),
+        };
+        let rendered = render(&err);
+        assert!(
+            rendered.contains("error: failed to read models/missing.sql\n"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("  cause: permission denied\n"),
+            "{rendered}"
+        );
+    }
+
+    #[test]
     fn step_timeout_hint_names_step_and_pipeline_timeout_sec() {
         let rendered = render(&Error::StepTimeout {
             step: "slow".into(),

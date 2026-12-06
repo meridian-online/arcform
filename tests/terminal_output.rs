@@ -542,3 +542,38 @@ steps:
         "NO_COLOR=1 on a terminal must suppress ANSI escapes on errors:\n{err_no_color:?}"
     );
 }
+
+#[test]
+fn failed_on_init_hook_prints_failed_verb_line() {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path().join("proto");
+    let db_dir = tmp.path().join("db");
+    fs::create_dir_all(&dir).unwrap();
+    write(
+        &dir,
+        "arcform.yaml",
+        "\
+name: hook_fail
+hooks:
+  on_init:
+    name: setup
+    command: \"exit 3\"
+steps:
+  - name: build
+    command: \"true\"
+",
+    );
+
+    let out = arc_cmd(&dir, &db_dir, &["run"]).output().unwrap();
+    assert!(!out.status.success(), "expected non-zero exit");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stdout.contains("     Failed setup (on_init hook) in "),
+        "expected Failed hook verb line:\n{stdout}"
+    );
+    assert!(
+        stderr.contains("error: on_init hook 'setup' failed"),
+        "expected hook error on stderr:\n{stderr}"
+    );
+}
