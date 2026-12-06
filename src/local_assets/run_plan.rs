@@ -33,11 +33,14 @@ pub(crate) const OFFLINE_ENV: &str = "ARCFORM_OFFLINE";
 /// The auto-download threshold from [`AUTO_DOWNLOAD_MAX_BYTES_ENV`], or the default.
 pub(crate) fn auto_download_threshold() -> Result<u64> {
     match std::env::var(AUTO_DOWNLOAD_MAX_BYTES_ENV) {
-        Ok(raw) if !raw.trim().is_empty() => raw.trim().parse::<u64>().map_err(|_| {
-            Error::ManifestValidation(format!(
-                "{AUTO_DOWNLOAD_MAX_BYTES_ENV} is '{raw}', which is not a whole number of bytes"
-            ))
-        }),
+        Ok(raw) if !raw.trim().is_empty() => {
+            raw.trim()
+                .parse::<u64>()
+                .map_err(|_| Error::LocalAssetThresholdInvalid {
+                    var: AUTO_DOWNLOAD_MAX_BYTES_ENV,
+                    value: raw.clone(),
+                })
+        }
         _ => Ok(DEFAULT_AUTO_DOWNLOAD_MAX_BYTES),
     }
 }

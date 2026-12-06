@@ -414,6 +414,9 @@ pub enum Error {
         pull: String,
     },
 
+    #[error("local assets: {var} is '{value}', which is not a whole number of bytes")]
+    LocalAssetThresholdInvalid { var: &'static str, value: String },
+
     #[error(
         "local assets: the download of pack '{pack_id}' was declined; run \
          `arc assets pull {pull}` or pass --download-assets to install it"

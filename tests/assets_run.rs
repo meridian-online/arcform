@@ -462,6 +462,20 @@ fn run_non_interactive_auto_downloads_above_threshold_unless_no_download_or_offl
         assert!(!env.proto.join("build/probe.tsv").exists());
     }
 
+    // A threshold that is not a number is named as the variable it is, not the manifest.
+    let bad = env
+        .command(&["run", "--preflight-assets"])
+        .env("ARCFORM_AUTO_DOWNLOAD_MAX_BYTES", "100MB")
+        .output()
+        .unwrap();
+    assert!(!bad.status.success());
+    let err = stderr(&bad);
+    assert!(
+        err.contains("ARCFORM_AUTO_DOWNLOAD_MAX_BYTES is '100MB'"),
+        "{err}"
+    );
+    assert!(!err.contains("manifest"), "{err}");
+
     // With stdin not a terminal, a pack at or above the threshold downloads with a notice.
     let out = env
         .command(&["run"])
