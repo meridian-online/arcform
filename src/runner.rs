@@ -3851,8 +3851,9 @@ fn produced_artifact_hash(
 ///   ([`StepState::last_run_at`](crate::state::StepState::last_run_at)), so it matches
 ///   only while none of them has run since this step last read it.
 ///
-/// A producer that captures its standard output (`output:`) also enters by its last
-/// execution, since what it captured reaches later steps outside any asset.
+/// Every step upstream of this one, directly or through others, that captures its
+/// standard output (`output:`) also enters by its last execution, since what it
+/// captured reaches every later step outside any asset.
 ///
 /// `None` when a hashed asset cannot be read or has an ambiguous spelling: an absence
 /// is never evidence of sameness, so nothing unreadable can certify a skip.
@@ -3882,11 +3883,6 @@ fn upstream_input_hash(
             .iter()
             .filter(|(name, sa)| *name != &step.name && sa.produces.contains(read))
             .collect();
-        for (name, _) in &producers {
-            if steps.iter().any(|s| &s.name == *name && s.output.is_some()) {
-                entries.insert(format!("ran\u{1f}{name}"), last_run(name)?);
-            }
-        }
         match producers.as_slice() {
             // Only this step produces it: its own artifact hash covers it.
             [] => {}
@@ -3914,6 +3910,28 @@ fn upstream_input_hash(
                     entries.insert(format!("ran\u{1f}{name}"), last_run(name)?);
                 }
             }
+        }
+    }
+    // A captured value reaches every later step as `ARC_PARAM_<NAME>`, through any
+    // number of steps in between, so every capturing step upstream of this one counts.
+    let mut upstream: std::collections::BTreeSet<&String> = std::collections::BTreeSet::new();
+    let mut frontier: Vec<&String> = vec![&step.name];
+    while let Some(current) = frontier.pop() {
+        let Some(reads) = asset_graph.steps.get(current).map(|sa| &sa.reads) else {
+            continue;
+        };
+        for (name, sa) in &asset_graph.steps {
+            if name != &step.name
+                && sa.produces.iter().any(|p| reads.contains(p))
+                && upstream.insert(name)
+            {
+                frontier.push(name);
+            }
+        }
+    }
+    for name in upstream {
+        if steps.iter().any(|s| &s.name == name && s.output.is_some()) {
+            entries.insert(format!("ran\u{1f}{name}"), last_run(name)?);
         }
     }
     let mut buf = String::new();
@@ -6459,6 +6477,106 @@ mod tests {
             run(dir.path(), &engine, &state, false).unwrap();
             assert_eq!(sql_run(&engine), ["SELECT 1;"]);
         }
+    }
+
+    /// A captured value reaches every later step, so a step two hops after a capturing
+    /// step runs whenever that step does, even when the files between them are the same.
+    #[test]
+    fn a_captured_output_two_steps_up_makes_a_step_run() {
+        let dir = tempfile::tempdir().unwrap();
+        setup_project(
+            dir.path(),
+            "name: t\nengine: duckdb\nsteps:\n\
+             \x20 - name: tag\n    command: \"tag\"\n    output: tag\n    produces: [build/b.txt]\n\
+             \x20 - name: copy\n    command: \"copy\"\n    depends_on: [build/b.txt]\n    produces: [build/a.txt]\n\
+             \x20   preconditions:\n      - command: \"true\"\n\
+             \x20 - name: load\n    sql: models/load.sql\n    depends_on: [build/a.txt]\n",
+            &[
+                ("build/a.txt", "a\n"),
+                ("build/b.txt", "b\n"),
+                ("models/load.sql", "SELECT 1;\n"),
+            ],
+        );
+        let state = MockStateBackend::new();
+        run(dir.path(), &MockEngine::new(), &state, false).unwrap();
+        for _ in 0..2 {
+            let engine = MockEngine::new();
+            run(dir.path(), &engine, &state, false).unwrap();
+            assert_eq!(sql_run(&engine), ["SELECT 1;"]);
+        }
+    }
+
+    /// A step earlier in the run can write a file a propagated step reads that no step
+    /// declares; the step's own artifact hash is checked again at its turn, so it runs.
+    #[test]
+    fn an_undeclared_write_earlier_in_the_run_makes_a_step_run() {
+        let dir = tempfile::tempdir().unwrap();
+        setup_project(
+            dir.path(),
+            "name: t\nengine: duckdb\nsteps:\n\
+             \x20 - name: fetch\n    command: \"fetch\"\n    produces: [build/a.txt]\n\
+             \x20 - name: load\n    sql: models/load.sql\n    depends_on: [build/a.txt, build/side.txt]\n",
+            &[
+                ("build/a.txt", "a\n"),
+                ("build/side.txt", "one\n"),
+                ("models/load.sql", "SELECT 1;\n"),
+            ],
+        );
+        let state = MockStateBackend::new();
+        run(dir.path(), &MockEngine::new(), &state, false).unwrap();
+        let settled = MockEngine::new();
+        run(dir.path(), &settled, &state, false).unwrap();
+        assert!(sql_run(&settled).is_empty(), "{:?}", sql_run(&settled));
+
+        let engine = MockEngine::new();
+        engine.set_command_writes("fetch", &dir.path().join("build/side.txt"), b"two\n");
+        run(dir.path(), &engine, &state, false).unwrap();
+        assert_eq!(sql_run(&engine), ["SELECT 1;"]);
+    }
+
+    /// A file the reader also rewrites in place holds the reader's bytes, not its
+    /// producer's, so it is compared by the producer's last execution: the reader runs
+    /// whenever the producer does.
+    #[test]
+    fn a_file_rewritten_in_place_makes_its_rewriter_run_after_its_producer() {
+        let dir = tempfile::tempdir().unwrap();
+        setup_project(
+            dir.path(),
+            "name: t\nengine: duckdb\nsteps:\n\
+             \x20 - name: fetch\n    command: \"fetch\"\n    produces: [build/a.txt]\n\
+             \x20 - name: tidy\n    sql: models/tidy.sql\n    depends_on: [build/a.txt]\n    produces: [build/a.txt]\n",
+            &[("build/a.txt", "a\n"), ("models/tidy.sql", "SELECT 1;\n")],
+        );
+        let state = MockStateBackend::new();
+        run(dir.path(), &MockEngine::new(), &state, false).unwrap();
+        for _ in 0..2 {
+            let engine = MockEngine::new();
+            run(dir.path(), &engine, &state, false).unwrap();
+            assert_eq!(sql_run(&engine), ["SELECT 1;"]);
+        }
+    }
+
+    /// A reader may spell a file differently from its producer; the bytes on disk are
+    /// found under the producer's spelling, so an unchanged file still skips the reader
+    /// on a case-sensitive filesystem.
+    #[test]
+    fn a_reader_spelling_its_input_differently_still_skips_on_the_same_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        setup_project(
+            dir.path(),
+            "name: t\nengine: duckdb\nsteps:\n\
+             \x20 - name: fetch\n    command: \"fetch\"\n    produces: [build/Data.txt]\n\
+             \x20 - name: load\n    sql: models/load.sql\n    depends_on: [build/data.txt]\n",
+            &[
+                ("build/Data.txt", "a\n"),
+                ("models/load.sql", "SELECT 1;\n"),
+            ],
+        );
+        let state = MockStateBackend::new();
+        run(dir.path(), &MockEngine::new(), &state, false).unwrap();
+        let engine = MockEngine::new();
+        run(dir.path(), &engine, &state, false).unwrap();
+        assert!(sql_run(&engine).is_empty(), "{:?}", sql_run(&engine));
     }
 
     // ---- Step Preconditions Tests ----

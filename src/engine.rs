@@ -3599,7 +3599,12 @@ pub mod mock {
         pub statically_linked: RefCell<BTreeSet<String>>,
         /// How many times `statically_linked_extensions` was asked.
         pub statically_linked_asks: RefCell<usize>,
+        /// Files each command line writes when it runs, as a real command would.
+        pub command_writes: RefCell<HashMap<String, Vec<CommandWrite>>>,
     }
+
+    /// A file a mock command writes when it runs: its path and its bytes.
+    pub type CommandWrite = (std::path::PathBuf, Vec<u8>);
 
     #[derive(Debug, Clone)]
     pub enum MockCall {
@@ -3643,7 +3648,17 @@ pub mod mock {
                 probed: RefCell::new(0),
                 statically_linked: RefCell::new(BTreeSet::new()),
                 statically_linked_asks: RefCell::new(0),
+                command_writes: RefCell::new(HashMap::new()),
             }
+        }
+
+        /// Make `command` write `bytes` to `path` each time it runs.
+        pub fn set_command_writes(&self, command: &str, path: &std::path::Path, bytes: &[u8]) {
+            self.command_writes
+                .borrow_mut()
+                .entry(command.to_string())
+                .or_default()
+                .push((path.to_path_buf(), bytes.to_vec()));
         }
 
         /// Set what `install_community_extension` answers for `name`.
@@ -3767,6 +3782,15 @@ pub mod mock {
                 env: env.clone(),
                 capture_stdout,
             });
+            for (path, bytes) in self
+                .command_writes
+                .borrow()
+                .get(command)
+                .into_iter()
+                .flatten()
+            {
+                std::fs::write(path, bytes).expect("a mock command writes its file");
+            }
 
             // Simulate timeout if configured and a timeout was provided.
             if timeout.is_some() && *self.timeout_should_fire.borrow() {
