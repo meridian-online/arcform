@@ -5639,6 +5639,13 @@ const NOMINATED_KEY: &str = "x-finetype-nominated";
 /// step's to write and never the sidecar's.
 const CURATED_KEY: &str = "x-curated-constraints";
 
+/// The per-field key finetype writes when it widens or omits a type's canonical
+/// `pattern` to fit observed values (`{"canonical": ..., "outcome": "widened"|"omitted"}`).
+/// When `descriptor.overrides.json` replaces a field's `constraints`, finetype's pattern
+/// decision no longer describes the field, so describe drops this key; a sidecar may not
+/// set it either.
+const PATTERN_FIT_KEY: &str = "x-finetype-pattern-fit";
+
 /// The per-field keys that state a typing verdict: the type itself, the taxonomy
 /// label behind it and the engine's confidence in it. On a nominated field these are
 /// the nomination's to set; on any field the sidecar setting one is pre-empting
@@ -5776,6 +5783,11 @@ fn merge_datapackage(
                 for (key, value) in field_over {
                     field_obj.insert(key.clone(), value.clone());
                 }
+                // Shallow-replacing `constraints` replaces finetype's pattern (or omission)
+                // wholesale, so finetype's pattern-fit record no longer describes this field.
+                if field_over.contains_key("constraints") {
+                    field_obj.remove(PATTERN_FIT_KEY);
+                }
                 // Mark the constraint keys the sidecar set, so a publish can hold the
                 // next descriptor to them from the lake's copy alone.
                 let curated: Vec<serde_json::Value> = field_over
@@ -5805,7 +5817,9 @@ fn merge_datapackage(
 
 /// Refuse a curated `fields` block the merge would not apply: one naming a column the
 /// Parquet does not have (a column renamed past its entry, or a stale one), one that is
-/// not a JSON object, and one that writes [`CURATED_KEY`], which only this step writes.
+/// not a JSON object, one that writes [`CURATED_KEY`], which only this step writes, or
+/// one that writes [`PATTERN_FIT_KEY`], which finetype writes from its own pattern fit
+/// and this step drops when the sidecar replaces constraints.
 fn check_field_entries(
     field_overrides: &serde_json::Map<String, serde_json::Value>,
     present: &std::collections::BTreeSet<String>,
@@ -5818,11 +5832,19 @@ fn check_field_entries(
             ));
         } else if !block.is_object() {
             found.push(format!("'{name}' is not a JSON object"));
-        } else if block.get(CURATED_KEY).is_some() {
-            found.push(format!(
-                "'{name}' sets '{CURATED_KEY}', which describe writes itself from the \
-                 constraints the entry sets"
-            ));
+        } else {
+            if block.get(CURATED_KEY).is_some() {
+                found.push(format!(
+                    "'{name}' sets '{CURATED_KEY}', which describe writes itself from the \
+                     constraints the entry sets"
+                ));
+            }
+            if block.get(PATTERN_FIT_KEY).is_some() {
+                found.push(format!(
+                    "'{name}' sets '{PATTERN_FIT_KEY}', which finetype writes from its own \
+                     pattern fit and describe drops when the sidecar replaces constraints"
+                ));
+            }
         }
     }
     if found.is_empty() {
@@ -9385,12 +9407,120 @@ mod tests {
                 serde_json::json!({"fields": {"id": {"x-curated-constraints": ["maxLength"]}}}),
                 "sets 'x-curated-constraints'",
             ),
+            (
+                serde_json::json!({"fields": {"id": {"x-finetype-pattern-fit": {"outcome": "widened", "canonical": "^[0-9]+$"}}}}),
+                "sets 'x-finetype-pattern-fit'",
+            ),
         ] {
             let err = merge_datapackage(describe_base(), &overrides)
                 .unwrap_err()
                 .to_string();
             assert!(err.contains(want), "{overrides}: {err}");
         }
+        // A field setting both machine-managed marks reports both in one error, even when
+        // it also sets constraints.
+        let both = serde_json::json!({"fields": {"id": {
+            "constraints": {"pattern": "^[0-9]+$"},
+            "x-curated-constraints": ["pattern"],
+            "x-finetype-pattern-fit": {"outcome": "widened", "canonical": "^[0-9]+$"}
+        }}});
+        let err = merge_datapackage(describe_base(), &both)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("sets 'x-curated-constraints'"), "{err}");
+        assert!(err.contains("sets 'x-finetype-pattern-fit'"), "{err}");
+    }
+
+    #[test]
+    fn merge_datapackage_drops_pattern_fit_when_constraints_are_overridden() {
+        let widened_fit = serde_json::json!({
+            "canonical": "^\\d{4}\\.?\\d{2}(\\.?\\d{2}){0,2}$",
+            "outcome": "widened"
+        });
+        let omitted_fit = serde_json::json!({
+            "canonical": "^[0-9]{5}$",
+            "outcome": "omitted"
+        });
+        let base = base_descriptor(vec![
+            field(
+                "code",
+                serde_json::json!({
+                    "type": "string",
+                    "constraints": {"pattern": "^\\d{4}$|^[0-9]{2}$"},
+                    "x-finetype-pattern-fit": widened_fit,
+                }),
+            ),
+            field(
+                "naics",
+                serde_json::json!({
+                    "type": "string",
+                    "constraints": {"pattern": "^[0-9]{6}$|^[0-9]{4}XX$"},
+                    "x-finetype-pattern-fit": widened_fit,
+                }),
+            ),
+            field(
+                "sitc",
+                serde_json::json!({
+                    "type": "string",
+                    "x-finetype-pattern-fit": omitted_fit,
+                }),
+            ),
+            field(
+                "unit",
+                serde_json::json!({
+                    "type": "string",
+                    "x-finetype-pattern-fit": omitted_fit,
+                }),
+            ),
+            field(
+                "code_display",
+                serde_json::json!({
+                    "type": "string",
+                    "constraints": {"pattern": "^\\d{4}$|^[0-9]{2}$"},
+                    "x-finetype-pattern-fit": widened_fit,
+                }),
+            ),
+            field(
+                "untouched",
+                serde_json::json!({
+                    "type": "string",
+                    "x-finetype-pattern-fit": omitted_fit,
+                }),
+            ),
+        ]);
+        let overrides = serde_json::json!({"fields": {
+            // Curated pattern replaces finetype's widened pattern.
+            "code": {"constraints": {"minLength": 2, "maxLength": 10, "pattern": "^[0-9]{2,10}$"}},
+            // Curated bounds without pattern replace finetype's constraints wholesale.
+            "naics": {"constraints": {"minLength": 6, "maxLength": 6}},
+            // Curated pattern replaces finetype's omitted pattern.
+            "sitc": {"constraints": {"pattern": "^[0-9]{3}[0-9X]{2}$"}},
+            // Empty curated constraints replace finetype's constraints wholesale.
+            "unit": {"constraints": {}},
+            // Prose-only override leaves finetype's constraints and pattern-fit intact.
+            "code_display": {"description": "code as printed"},
+        }});
+
+        let merged = merge_datapackage(base, &overrides).unwrap();
+        let fields = merged["resources"][0]["schema"]["fields"]
+            .as_array()
+            .unwrap();
+        let by = |name: &str| fields.iter().find(|f| f["name"] == name).unwrap();
+
+        for name in ["code", "naics", "sitc", "unit"] {
+            assert_eq!(
+                by(name).get("x-finetype-pattern-fit"),
+                None,
+                "{name}: x-finetype-pattern-fit must be dropped when overrides replace constraints"
+            );
+        }
+        assert_eq!(by("code")["constraints"]["pattern"], "^[0-9]{2,10}$");
+        assert_eq!(
+            by("code")["x-curated-constraints"],
+            serde_json::json!(["maxLength", "minLength", "pattern"])
+        );
+        assert_eq!(by("code_display")["x-finetype-pattern-fit"], widened_fit);
+        assert_eq!(by("untouched")["x-finetype-pattern-fit"], omitted_fit);
     }
 
     #[test]
