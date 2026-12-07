@@ -807,7 +807,7 @@ fn a_shape_inside_a_comment_or_a_string_draws_no_warning() {
 /// What `arc run` prints on piped stderr for [`a_refused_protocol_prints_what_it_printed_before`].
 const REFUSED_BEFORE_STDERR: &str = "error: this Protocol's SQL installs a DuckDB extension arc has not vetted, so no step was run\n  \
 cause: step 's' (models/s.sql, line 2) installs anofox_forecast from the community registry, and anofox_forecast is not on the vetted list\n\n\
-hint: A step or hook may install a community extension on the vetted list, FROM community. The list, and what this check does not read, are at https://github.com/meridian-online/arcform/blob/main/docs/VETTED_EXTENSIONS.md\n";
+hint: A step or hook may install a vetted extension from its listed repository (FROM community, or FROM query_farm with pinned public keys). The list, and what this check does not read, are at https://github.com/meridian-online/arcform/blob/main/docs/VETTED_EXTENSIONS.md\n";
 
 #[test]
 fn a_refused_protocol_prints_what_it_printed_before() {
@@ -2071,7 +2071,7 @@ fn every_setting_duckdb_lists_that_moves_where_it_keeps_extensions_is_refused() 
             "-list",
             "-c",
             "SELECT name FROM duckdb_settings() \
-             WHERE name LIKE '%extension_director%' OR name = 'home_directory' ORDER BY name;",
+             WHERE name LIKE '%extension_%director%' OR name = 'home_directory' ORDER BY name;",
         ])
         .env("HOME", home.path())
         .output()
@@ -2511,8 +2511,8 @@ fn repo_file(path: &str) -> String {
     fs::read_to_string(&full).unwrap_or_else(|e| panic!("{}: {e}", full.display()))
 }
 
-/// `(name, licence, repository, DuckDB version, what was run)`, one per extension.
-type Entry = (String, String, String, String, String);
+/// `(name, source, licence, repository, DuckDB version, what was run)`, one per extension.
+type Entry = (String, String, String, String, String, String);
 
 /// The rows of the table under `## The list` on the page.
 fn page_entries() -> Vec<Entry> {
@@ -2531,13 +2531,14 @@ fn page_entries() -> Vec<Entry> {
                 .split(" | ")
                 .map(|c| c.trim().trim_matches('`').to_string())
                 .collect();
-            assert_eq!(cells.len(), 5, "a row of five cells: {l}");
+            assert_eq!(cells.len(), 6, "a row of six cells: {l}");
             (
                 cells[0].clone(),
                 cells[1].clone(),
                 cells[2].clone(),
                 cells[3].clone(),
                 cells[4].clone(),
+                cells[5].clone(),
             )
         })
         .collect()
@@ -2561,6 +2562,7 @@ fn held_entries() -> Vec<Entry> {
                 .collect();
             (
                 text(e, "name"),
+                text(e, "source"),
                 text(e, "licence"),
                 text(e, "repository"),
                 versions.join(", "),
@@ -2574,8 +2576,8 @@ fn held_entries() -> Vec<Entry> {
 fn the_page_and_the_list_arc_holds_are_the_same_list() {
     let page = page_entries();
     let held = held_entries();
-    assert_eq!(page.len(), 7, "seven rows on the page: {page:?}");
-    assert_eq!(held.len(), 7, "seven entries arc holds: {held:?}");
+    assert_eq!(page.len(), 12, "twelve rows on the page: {page:?}");
+    assert_eq!(held.len(), 12, "twelve entries arc holds: {held:?}");
     let page: BTreeSet<Entry> = page.into_iter().collect();
     let held: BTreeSet<Entry> = held.into_iter().collect();
     assert_eq!(
@@ -2590,12 +2592,30 @@ fn the_page_and_the_list_arc_holds_are_the_same_list() {
     );
 }
 
+const QUERY_FARM_KEY_1: &str = "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAwDrhV7fERQExCTYqwcpyAGEVUeWZFGuC0x4+oZquZvd0u0Y+1jNedBSAk3j8zAiwDLpab3qpB8+XHXA4Xe/MJSOop97G1u5zlwUHz3N1upkl7mRbLF9fwzc+aPTprpnI9EoQAdHXrMWRFEGeStTR/GFsc2E2uwN47KkQuU8ZVQIFrQfo8XZjam/PW4lWFkBDCeEfmBOXmx58u9/xzOMHQElJua3gbyfXqm+BDQmQ6tmo+CU0B+l19Yt9aJx5rlDT7h4ymBdx6bczEx8dOfLswI+g9G+igjdCNmNimfvajJF39soN6s+t8Q7Ai/zV7In2F0hiP+JY9yZ76DmW79mKRwIDAQAB";
+const QUERY_FARM_KEY_2: &str = "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAmWRL7Nbf52fA+tthCdnEvkg3tZ3rbiGYbPp76W+sf+ys+hlIEaHKzs9Hu7l+OlDcmFQdtooFEmX836BV4cedEOQ0Y/8TuXOaGuDkpJiBfErQUn2M61kjDXw4nBXZqKeJwWK3remBUsSWdrgj3Dx654yQTzz/FthThtQWhAQ/izmkqPu4YgA58R9G0IFR7/n6UAWaIBmnvjH55fw43jOOUQtN/JsiI4Gs8pT6xUU0TzBnXB2+0AeR9jYZpnw6yFcrT+9RuDHMLAjcSXfCI+ftvCYZnZDqL9c719o58vBp6WsE/FKhxaZVjjxno1bdtEJYlKOLEtTmr3bfh5/QXrVfiQIDAQAB";
+
+fn query_farm_repo_sql() -> String {
+    format!(
+        "SET allow_extension_repositories = 'allowed';\n\
+         CREATE OR REPLACE EXTENSION REPOSITORY query_farm \
+         WITH PREFIX 'https://duckdb-extensions.query.farm' \
+         USING PUBLIC KEY '{QUERY_FARM_KEY_1}', '{QUERY_FARM_KEY_2}';\n"
+    )
+}
+
 #[test]
 fn every_extension_on_the_page_is_one_arc_lets_a_step_install() {
-    let sql: String = page_entries()
-        .iter()
-        .map(|(name, ..)| format!("INSTALL {name} FROM community;\n"))
-        .collect();
+    let mut sql = query_farm_repo_sql();
+    for (name, source, ..) in page_entries() {
+        if source == "query_farm" {
+            sql.push_str(&format!(
+                "INSTALL {name} FROM query_farm;\nLOAD {name} FROM query_farm;\n"
+            ));
+        } else {
+            sql.push_str(&format!("INSTALL {name} FROM community;\n"));
+        }
+    }
     Protocol::steps(&[("s", &sql)])
         .run(VETTED_ON)
         .assert_not_refused("every page row", &["s.sql"]);
@@ -2619,7 +2639,7 @@ fn every_licence_on_the_list_is_permissive() {
     let held = held_entries();
     let entries: Vec<(&str, &str)> = held
         .iter()
-        .map(|(name, licence, ..)| (name.as_str(), licence.as_str()))
+        .map(|(name, _, licence, ..)| (name.as_str(), licence.as_str()))
         .collect();
     assert_eq!(licence_refusals(&entries), Vec::<String>::new());
 }
@@ -4477,4 +4497,356 @@ exec '{duckdb}' "$@"
             .unwrap();
         assert_eq!(wkt, "POINT (1 2)");
     }
+}
+
+// ---- Query.Farm repository ----
+
+#[test]
+fn query_farm_repository_and_load_from_guard_admits_the_five_and_refuses_the_rest() {
+    let repo_setup = query_farm_repo_sql();
+
+    // All five vetted Query.Farm extensions are admitted with pinned keys and LOAD FROM.
+    for name in [
+        "json_schema",
+        "minijinja",
+        "rapidfuzz",
+        "stochastic",
+        "textplot",
+    ] {
+        let sql =
+            format!("{repo_setup}INSTALL {name} FROM query_farm;\nLOAD {name} FROM query_farm;\n");
+        Protocol::steps(&[("s", &sql)])
+            .run(VETTED_ON)
+            .assert_not_refused(name, &["s.sql"]);
+    }
+
+    // Swapped key order, USING PUBLIC KEYS, LOAD FROM alone, and `SELECT load x FROM t` are admitted.
+    let swapped = format!(
+        "SET allow_extension_repositories = 'allowed';\n\
+         CREATE EXTENSION REPOSITORY IF NOT EXISTS query_farm \
+         WITH PREFIX 'https://duckdb-extensions.query.farm' \
+         USING PUBLIC KEYS '{QUERY_FARM_KEY_2}', '{QUERY_FARM_KEY_1}';\n\
+         LOAD textplot FROM query_farm;\n\
+         SELECT load x FROM my_table;\n"
+    );
+    Protocol::steps(&[("s", &swapped)])
+        .run(VETTED_ON)
+        .assert_not_refused("swapped keys and select load alias", &["s.sql"]);
+
+    // Refused cases: shellfs, http_client, cross-source mismatches, bad repo statements,
+    // and extension_repository_directory.
+    for (label, sql, needle) in [
+        (
+            "install shellfs from query_farm",
+            format!("{repo_setup}INSTALL shellfs FROM query_farm;\n"),
+            "shellfs is not on the vetted list",
+        ),
+        (
+            "load shellfs from query_farm",
+            "LOAD shellfs FROM query_farm;\n".to_string(),
+            "shellfs is not on the vetted list",
+        ),
+        (
+            "install http_client from query_farm",
+            format!("{repo_setup}INSTALL http_client FROM query_farm;\n"),
+            "http_client is not on the vetted list",
+        ),
+        (
+            "load http_client from query_farm",
+            "LOAD http_client FROM query_farm;\n".to_string(),
+            "http_client is not on the vetted list",
+        ),
+        (
+            "install rapidfuzz from community",
+            "INSTALL rapidfuzz FROM community;\n".to_string(),
+            "rapidfuzz is vetted from query_farm, not community",
+        ),
+        (
+            "load rapidfuzz from community",
+            "LOAD rapidfuzz FROM community;\n".to_string(),
+            "rapidfuzz is vetted from query_farm, not community",
+        ),
+        (
+            "install zipfs from query_farm",
+            format!("{repo_setup}INSTALL zipfs FROM query_farm;\n"),
+            "zipfs is vetted from community, not query_farm",
+        ),
+        (
+            "load zipfs from query_farm",
+            "LOAD zipfs FROM query_farm;\n".to_string(),
+            "zipfs is vetted from community, not query_farm",
+        ),
+        (
+            "load from unknown repository",
+            "LOAD textplot FROM other_repo;\n".to_string(),
+            "loads textplot from the repository other_repo",
+        ),
+        (
+            "load from address",
+            "LOAD textplot FROM 'https://example.org';\n".to_string(),
+            "loads textplot from the address 'https://example.org'",
+        ),
+        (
+            "create repo without USING PUBLIC KEY",
+            "SET allow_extension_repositories = 'allowed';\n\
+             CREATE OR REPLACE EXTENSION REPOSITORY query_farm \
+             WITH PREFIX 'https://duckdb-extensions.query.farm';\n"
+                .to_string(),
+            "without pinning both Query.Farm public keys with USING PUBLIC KEY",
+        ),
+        (
+            "create repo with only one key",
+            format!(
+                "SET allow_extension_repositories = 'allowed';\n\
+                 CREATE OR REPLACE EXTENSION REPOSITORY query_farm \
+                 WITH PREFIX 'https://duckdb-extensions.query.farm' \
+                 USING PUBLIC KEY '{QUERY_FARM_KEY_1}';\n"
+            ),
+            "without pinning both Query.Farm public keys",
+        ),
+        (
+            "create repo with an extra foreign key",
+            format!(
+                "SET allow_extension_repositories = 'allowed';\n\
+                 CREATE OR REPLACE EXTENSION REPOSITORY query_farm \
+                 WITH PREFIX 'https://duckdb-extensions.query.farm' \
+                 USING PUBLIC KEY '{QUERY_FARM_KEY_1}', '{QUERY_FARM_KEY_2}', 'AAAA';\n"
+            ),
+            "without pinning both Query.Farm public keys",
+        ),
+        (
+            "create repo with wrong prefix",
+            format!(
+                "SET allow_extension_repositories = 'allowed';\n\
+                 CREATE OR REPLACE EXTENSION REPOSITORY query_farm \
+                 WITH PREFIX 'https://evil.example' \
+                 USING PUBLIC KEY '{QUERY_FARM_KEY_1}', '{QUERY_FARM_KEY_2}';\n"
+            ),
+            "with prefix 'https://evil.example'",
+        ),
+        (
+            "create another repository",
+            format!(
+                "SET allow_extension_repositories = 'allowed';\n\
+                 CREATE EXTENSION REPOSITORY other \
+                 WITH PREFIX 'https://duckdb-extensions.query.farm' \
+                 USING PUBLIC KEY '{QUERY_FARM_KEY_1}', '{QUERY_FARM_KEY_2}';\n"
+            ),
+            "only query_farm is vetted",
+        ),
+        (
+            "extension_repository_directory setting",
+            "SET extension_repository_directory = '/tmp/repos';\n".to_string(),
+            "names the setting extension_repository_directory",
+        ),
+    ] {
+        let run = Protocol::steps(&[("s", &sql)]).run(VETTED_ON);
+        run.assert_refused(label);
+        assert!(
+            run.stderr.contains(needle),
+            "[{label}] expected {needle:?} in:\n{}",
+            run.stderr
+        );
+    }
+}
+
+#[test]
+fn real_duckdb_pins_verifies_and_records_query_farm_extensions() {
+    let duckdb = real_duckdb();
+    let home = tempfile::tempdir().unwrap();
+    let ask = |sql: &str| {
+        let out = Command::new(&duckdb)
+            .env("DUCKDB_AGENT_MODE", "0")
+            .env("HOME", home.path())
+            .args(["-init", "/dev/null", "-noheader", "-list", "-c", sql])
+            .output()
+            .expect("real duckdb");
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    let version = ask("SELECT version();");
+    let platform = ask("SELECT platform FROM pragma_platform();");
+
+    // Stage an installed file at the path DuckDB v2.0.0 uses for query_farm, so INSTALL leaves
+    // it untouched with no network access.
+    let ext_path = home.path().join(format!(
+        ".duckdb/extensions/{version}/{platform}/repositories/query_farm/textplot.duckdb_extension"
+    ));
+    fs::create_dir_all(ext_path.parent().unwrap()).unwrap();
+    fs::write(&ext_path, b"pinned-query-farm-textplot-v1").unwrap();
+    let pin = sha256(&ext_path);
+
+    let sql = format!(
+        "{}INSTALL textplot FROM query_farm;\nCREATE TABLE out AS SELECT 1 AS ok;\n",
+        query_farm_repo_sql()
+    );
+    let yaml = format!(
+        "name: qf\ndb: qf.duckdb\nextensions:\n  textplot:\n    {version}:\n      {platform}: {pin}\nsteps:\n  - name: s\n    sql: models/s.sql\n"
+    );
+    let protocol = Protocol::with(&yaml, &[("models/s.sql".into(), &sql)]);
+    let run_arc = |protocol: &Protocol| {
+        Command::new(env!("CARGO_BIN_EXE_arc"))
+            .current_dir(protocol.project())
+            .arg("run")
+            .env("ARC_DUCKDB_BIN", &duckdb)
+            .env("HOME", home.path())
+            .env("ARCFORM_HISTORY_DIR", protocol.root.path().join("history"))
+            .env("ARCFORM_DB_DIR", protocol.root.path().join("db"))
+            .env_remove("ARC_ALLOW_UNTESTED_ENGINE")
+            .output()
+            .expect("spawn arc run")
+    };
+
+    // 1. Matching pin succeeds, writes repo.json with both pinned keys, and records hash + repo.
+    let out = run_arc(&protocol);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "matching pin failed:\n{stderr}");
+    assert!(!stderr.contains("no pin"), "should be pinned:\n{stderr}");
+
+    let repo_json_path = home
+        .path()
+        .join(".duckdb/extension_repositories/query_farm.duckdb_extension.repo.json");
+    let repo_json = fs::read_to_string(&repo_json_path).expect("repo json written");
+    assert!(repo_json.contains(QUERY_FARM_KEY_1), "{repo_json}");
+    assert!(repo_json.contains(QUERY_FARM_KEY_2), "{repo_json}");
+
+    let record = protocol.record();
+    assert_eq!(
+        record["run"]["engine"]["extensions"],
+        serde_json::json!([{
+            "name": "textplot",
+            "repository": "query_farm",
+            "version": null,
+            "sha256": pin,
+        }])
+    );
+
+    // 2. A one-byte change on disk is refused before any step runs.
+    fs::write(&ext_path, b"tampered-query-farm-textplot").unwrap();
+    let tampered = sha256(&ext_path);
+    let protocol2 = Protocol::with(&yaml, &[("models/s.sql".into(), &sql)]);
+    let out2 = run_arc(&protocol2);
+    let stderr2 = String::from_utf8_lossy(&out2.stderr);
+    assert_eq!(
+        out2.status.code(),
+        Some(1),
+        "tampered file must refuse:\n{stderr2}"
+    );
+    for needle in ["textplot", &pin, &tampered, "arc upgrade textplot"] {
+        assert!(
+            stderr2.contains(needle),
+            "refusal should name {needle:?}:\n{stderr2}"
+        );
+    }
+
+    // 3. Replacing the file mid-run (after pre-run check passes) fails the run at exit 2.
+    fs::write(&ext_path, b"pinned-query-farm-textplot-v1").unwrap();
+    let mid_yaml = format!(
+        "name: qf_mid\ndb: qf_mid.duckdb\nextensions:\n  textplot:\n    {version}:\n      {platform}: {pin}\nsteps:\n  - name: s\n    sql: models/s.sql\n  - name: tamper\n    command: \"printf 'replaced-mid-run' > '{}'\"\n",
+        ext_path.display()
+    );
+    let protocol3 = Protocol::with(&mid_yaml, &[("models/s.sql".into(), &sql)]);
+    let out3 = run_arc(&protocol3);
+    let stderr3 = String::from_utf8_lossy(&out3.stderr);
+    assert_eq!(
+        out3.status.code(),
+        Some(2),
+        "mid-run tamper must fail with exit 2:\n{stderr3}"
+    );
+    assert!(
+        stderr3.contains("changed during the run") && stderr3.contains("textplot"),
+        "{stderr3}"
+    );
+}
+
+#[test]
+fn arc_upgrade_pins_a_query_farm_extension_with_pinned_keys_and_refuses_shellfs_and_http_client() {
+    let pinned = Pinned::new(ONE_STEP, "");
+    let before = pinned.manifest();
+
+    // shellfs and http_client stay refused before touching DuckDB.
+    for refused in ["shellfs", "http_client"] {
+        let up = pinned.upgrade(Registry::Serves, refused);
+        assert_eq!(up.code, Some(1), "[{refused}] {}", up.stderr);
+        assert!(up.stderr.contains(refused), "{}", up.stderr);
+        assert!(up.engine_calls.is_empty(), "[{refused}] DuckDB not asked");
+        assert_eq!(pinned.manifest(), before);
+    }
+
+    // Fake engine verifying arc passes pinned keys and FORCE INSTALL / LOAD FROM query_farm,
+    // and staging the binary under repositories/query_farm/textplot.duckdb_extension.
+    let ext_root = pinned.protocol.root.path().join("qf_ext");
+    let ext_file = ext_root
+        .join("v2.0.0")
+        .join(PLATFORM)
+        .join("repositories/query_farm/textplot.duckdb_extension");
+    fs::create_dir_all(ext_file.parent().unwrap()).unwrap();
+    let seen_sql = pinned.protocol.root.path().join("upgrade_sql.log");
+    let fake = format!(
+        "case \"$1\" in\n\
+         --version) echo 'v2.0.0 (fake) 0000000000' ;;\n\
+         -noheader)\n\
+           sql=\"$4\"\n\
+           printf '%s\\n' \"$sql\" >> '{seen}'\n\
+           case \"$sql\" in\n\
+             *pragma_platform*) echo 'arc-answer:{PLATFORM}' ;;\n\
+           esac\n\
+           case \"$sql\" in\n\
+             *\"FORCE INSTALL textplot FROM query_farm; LOAD textplot FROM query_farm;\"*)\n\
+               printf 'query-farm-served-textplot' > '{file}'\n\
+               echo 'arc-answer:version\tv2.0.0'\n\
+               echo 'arc-answer:platform\t{PLATFORM}'\n\
+               echo 'arc-answer:ext_dir\t{root}'\n\
+               ;;\n\
+           esac\n\
+           ;;\n\
+         esac\n",
+        seen = seen_sql.display(),
+        file = ext_file.display(),
+        root = ext_root.display(),
+    );
+
+    let up = pinned.protocol.arc_on(&fake, &["upgrade", "textplot"]);
+    assert_eq!(up.code, Some(0), "{}", up.stderr);
+    let expected_pin = sha256(&ext_file);
+    assert!(
+        up.stdout.contains("Query.Farm's repository") && up.stdout.contains(&expected_pin),
+        "{}",
+        up.stdout
+    );
+    let sql_sent = fs::read_to_string(&seen_sql).unwrap();
+    for needle in [
+        "SET allow_extension_repositories = 'allowed';",
+        "CREATE OR REPLACE EXTENSION REPOSITORY query_farm WITH PREFIX 'https://duckdb-extensions.query.farm' USING PUBLIC KEY",
+        QUERY_FARM_KEY_1,
+        QUERY_FARM_KEY_2,
+        "FORCE INSTALL textplot FROM query_farm; LOAD textplot FROM query_farm;",
+    ] {
+        assert!(
+            sql_sent.contains(needle),
+            "arc upgrade must send {needle:?}, got:\n{sql_sent}"
+        );
+    }
+    let manifest_after = String::from_utf8(pinned.manifest()).unwrap();
+    assert!(
+        manifest_after.ends_with(&format!(
+            "extensions:\n  textplot:\n    v2.0.0:\n      {PLATFORM}: {expected_pin}\n"
+        )),
+        "{manifest_after}"
+    );
+
+    // Second run keeps the pin unchanged.
+    let up2 = pinned.protocol.arc_on(&fake, &["upgrade", "textplot"]);
+    assert_eq!(up2.code, Some(0), "{}", up2.stderr);
+    assert!(
+        up2.stdout.contains("pinned")
+            && up2.stdout.contains("already")
+            && up2.stdout.contains("Query.Farm's repository"),
+        "{}",
+        up2.stdout
+    );
 }

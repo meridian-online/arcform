@@ -151,7 +151,7 @@ pub enum Error {
     // line per statement found, so a Protocol with three is put right in one pass.
     #[error(
         "this Protocol's SQL installs a DuckDB extension arc has not vetted, so no step was run:\n{}\n\
-         A step or hook may install a community extension on the vetted list, FROM community. \
+         A step or hook may install a vetted extension from its listed repository (FROM community, or FROM query_farm with pinned public keys). \
          The list, and what this check does not read, are at {}",
         indented(refusals),
         crate::engine::VETTED_EXTENSIONS_DOC
@@ -178,7 +178,7 @@ pub enum Error {
     // for a hook.
     #[error(
         "{place} was refused and did not run: its SQL file, read again just before it ran, installs a DuckDB extension arc has not vetted:\n{}\n\
-         A step or hook may install a community extension on the vetted list, FROM community. \
+         A step or hook may install a vetted extension from its listed repository (FROM community, or FROM query_farm with pinned public keys). \
          The list, and what this check does not read, are at {}",
         indented(refusals),
         crate::engine::VETTED_EXTENSIONS_DOC
@@ -236,7 +236,7 @@ pub enum Error {
     // `arc upgrade` was asked to pin an extension that is not on the vetted list. Refused
     // before DuckDB is asked anything.
     #[error(
-        "arc upgrade pins a community extension on the vetted list, and {name} is not on it, so arcform.yaml was not changed. The list is at {}",
+        "arc upgrade pins an extension on the vetted list, and {name} is not on it, so arcform.yaml was not changed. The list is at {}",
         crate::engine::VETTED_EXTENSIONS_DOC
     )]
     ExtensionNotVetted { name: String },
@@ -684,7 +684,7 @@ impl Error {
             )
             .with_causes(refusals.iter().cloned())
             .with_hint(format!(
-                "A step or hook may install a community extension on the vetted list, FROM community. The list, and what this check does not read, are at {}",
+                "A step or hook may install a vetted extension from its listed repository (FROM community, or FROM query_farm with pinned public keys). The list, and what this check does not read, are at {}",
                 crate::engine::VETTED_EXTENSIONS_DOC
             )),
             Error::ExtensionPinRefused { refusals } => Diagnostic::new(
@@ -702,7 +702,7 @@ impl Error {
             ))
             .with_causes(refusals.iter().cloned())
             .with_hint(format!(
-                "A step or hook may install a community extension on the vetted list, FROM community. The list, and what this check does not read, are at {}",
+                "A step or hook may install a vetted extension from its listed repository (FROM community, or FROM query_farm with pinned public keys). The list, and what this check does not read, are at {}",
                 crate::engine::VETTED_EXTENSIONS_DOC
             )),
             Error::ExtensionPinRefusedBeforeItRan {
@@ -734,7 +734,7 @@ impl Error {
                     .with_hint(crate::engine::release_install_fix())
             }
             Error::ExtensionNotVetted { name } => Diagnostic::new(format!(
-                "arc upgrade pins a community extension on the vetted list, and {name} is not on it, so arcform.yaml was not changed"
+                "arc upgrade pins an extension on the vetted list, and {name} is not on it, so arcform.yaml was not changed"
             ))
             .with_hint(format!(
                 "The vetted list is at {}",

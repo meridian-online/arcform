@@ -5,6 +5,7 @@
   "extensions": [
     {
       "name": "finetype",
+      "source": "community",
       "licence": "MIT",
       "repository": "meridian-online/finetype",
       "duckdb_versions": ["v2.0.0"],
@@ -12,27 +13,71 @@
     },
     {
       "name": "h3",
+      "source": "community",
       "licence": "Apache-2.0",
       "repository": "isaacbrodsky/h3-duckdb",
       "duckdb_versions": ["v2.0.0"],
       "proof": "the hexagonal cell for a point"
     },
     {
+      "name": "json_schema",
+      "source": "query_farm",
+      "licence": "MIT",
+      "repository": "query-farm/json_schema",
+      "duckdb_versions": ["v2.0.0"],
+      "proof": "validate JSON documents against a JSON Schema and report broken rules"
+    },
+    {
+      "name": "minijinja",
+      "source": "query_farm",
+      "licence": "MIT",
+      "repository": "query-farm/minijinja",
+      "duckdb_versions": ["v2.0.0"],
+      "proof": "render a template once per row and once over all rows"
+    },
+    {
+      "name": "rapidfuzz",
+      "source": "query_farm",
+      "licence": "MIT",
+      "repository": "query-farm/rapidfuzz",
+      "duckdb_versions": ["v2.0.0"],
+      "proof": "a token-sort ratio between two strings"
+    },
+    {
       "name": "splink_udfs",
+      "source": "community",
       "licence": "MIT",
       "repository": "moj-analytical-services/splink_udfs",
       "duckdb_versions": ["v2.0.0"],
       "proof": "names are blocked by the soundex of the surname and compared without diacritics"
     },
     {
+      "name": "stochastic",
+      "source": "query_farm",
+      "licence": "MIT",
+      "repository": "query-farm/stochastic",
+      "duckdb_versions": ["v2.0.0"],
+      "proof": "the normal distribution at its known points"
+    },
+    {
       "name": "subtoken",
+      "source": "community",
       "licence": "MIT",
       "repository": "meridian-online/subtoken",
       "duckdb_versions": ["v2.0.0"],
       "proof": "embed text and rank by cosine similarity"
     },
     {
+      "name": "textplot",
+      "source": "query_farm",
+      "licence": "MIT",
+      "repository": "query-farm/textplot",
+      "duckdb_versions": ["v2.0.0"],
+      "proof": "a text plot from SQL"
+    },
+    {
       "name": "us_address_standardizer",
+      "source": "community",
       "licence": "MIT",
       "repository": "ericmanning/duckdb-address-standardizer",
       "duckdb_versions": ["v2.0.0"],
@@ -40,6 +85,7 @@
     },
     {
       "name": "webbed",
+      "source": "community",
       "licence": "MIT",
       "repository": "teaguesterling/duckdb_webbed",
       "duckdb_versions": ["v2.0.0"],
@@ -47,6 +93,7 @@
     },
     {
       "name": "zipfs",
+      "source": "community",
       "licence": "MIT",
       "repository": "isaacbrodsky/duckdb-zipfs",
       "duckdb_versions": ["v2.0.0"],

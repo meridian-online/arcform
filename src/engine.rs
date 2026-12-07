@@ -222,18 +222,26 @@ pub trait Engine {
     /// `PRAGMA platform` prints it: `linux_amd64`.
     fn extension_platform(&self) -> Result<String>;
 
-    /// Install the community extension `name` on the DuckDB the steps run on, without
-    /// loading it, and return the file DuckDB names as its `install_path` in
-    /// `duckdb_extensions()`, or `None` when it names none. On a DuckDB that holds the
-    /// extension already, DuckDB leaves the file as it is.
-    fn install_community_extension(&self, name: &str) -> Result<Option<PathBuf>>;
+    /// Install the vetted extension `name` from `source` on the DuckDB the steps run on, without
+    /// loading it, and return the installed file path (`install_path` in `duckdb_extensions()`, or
+    /// the `repositories/<alias>/<name>.duckdb_extension` path for custom repositories), or `None`
+    /// when no installed file is found. On a DuckDB that holds the extension already, DuckDB leaves
+    /// the file as it is.
+    fn install_vetted_extension(
+        &self,
+        name: &str,
+        source: ExtensionSource,
+    ) -> Result<Option<PathBuf>>;
 
-    /// Install the build of the community extension `name` that the community registry
-    /// serves, over any file DuckDB holds for it, on the DuckDB the steps run on; then load
-    /// it, and return the file DuckDB names as its `install_path`, or `None` when it names
-    /// none. DuckDB checks an extension's signature when it loads it, so a file returned is
-    /// one DuckDB loads.
-    fn force_install_community_extension(&self, name: &str) -> Result<Option<PathBuf>>;
+    /// Install the build of the vetted extension `name` that `source` serves, over any file DuckDB
+    /// holds for it, on the DuckDB the steps run on; then load it, and return the installed file
+    /// path, or `None` when none is found. DuckDB checks an extension's signature when it loads
+    /// it, so a file returned is one DuckDB loads.
+    fn force_install_vetted_extension(
+        &self,
+        name: &str,
+        source: ExtensionSource,
+    ) -> Result<Option<PathBuf>>;
 
     /// What the DuckDB the steps run on reports of itself, and of each extension in
     /// `extensions` that `duckdb_extensions()` lists, for the run record. It installs and
@@ -1066,20 +1074,48 @@ impl Engine for DuckDbEngine {
             })
     }
 
-    fn install_community_extension(&self, name: &str) -> Result<Option<PathBuf>> {
-        install_and_name(
-            name,
-            &format!("INSTALL {name} FROM community;"),
-            &format!("install {name} from the community registry"),
-        )
+    fn install_vetted_extension(
+        &self,
+        name: &str,
+        source: ExtensionSource,
+    ) -> Result<Option<PathBuf>> {
+        match source {
+            ExtensionSource::Community => install_and_name(
+                name,
+                &format!("INSTALL {name} FROM community;"),
+                &format!("install {name} from the community registry"),
+            ),
+            ExtensionSource::QueryFarm => install_query_farm_and_name(
+                name,
+                &format!(
+                    "{} INSTALL {name} FROM {QUERY_FARM_ALIAS};",
+                    query_farm_setup_sql()
+                ),
+                &format!("install {name} from Query.Farm's repository"),
+            ),
+        }
     }
 
-    fn force_install_community_extension(&self, name: &str) -> Result<Option<PathBuf>> {
-        install_and_name(
-            name,
-            &format!("FORCE INSTALL {name} FROM community; LOAD {name};"),
-            &format!("install and load the build of {name} the community registry serves"),
-        )
+    fn force_install_vetted_extension(
+        &self,
+        name: &str,
+        source: ExtensionSource,
+    ) -> Result<Option<PathBuf>> {
+        match source {
+            ExtensionSource::Community => install_and_name(
+                name,
+                &format!("FORCE INSTALL {name} FROM community; LOAD {name};"),
+                &format!("install and load the build of {name} the community registry serves"),
+            ),
+            ExtensionSource::QueryFarm => install_query_farm_and_name(
+                name,
+                &format!(
+                    "{} FORCE INSTALL {name} FROM {QUERY_FARM_ALIAS}; LOAD {name} FROM {QUERY_FARM_ALIAS};",
+                    query_farm_setup_sql()
+                ),
+                &format!("install and load the build of {name} Query.Farm's repository serves"),
+            ),
+        }
     }
 
     fn report(&self, extensions: &[String]) -> EngineReport {
@@ -1097,11 +1133,40 @@ impl Engine for DuckDbEngine {
                 names.join(", ")
             ));
         }
+        let query_farm_names: Vec<&str> = extensions
+            .iter()
+            .filter(|name| {
+                vetted_entry(name).is_some_and(|entry| entry.source == ExtensionSource::QueryFarm)
+            })
+            .map(String::as_str)
+            .collect();
+        if !query_farm_names.is_empty() {
+            sql.push_str(&format!(" {}", extension_dir_queries()));
+        }
         ask_duckdb(
             &sql,
             "report its version, its platform and the extensions it holds",
         )
-        .map(|answers| read_report(&answers))
+        .map(|answers| {
+            let mut report = read_report(&answers);
+            for name in query_farm_names {
+                let needs_path = report
+                    .extensions
+                    .get(name)
+                    .is_none_or(|ext| ext.path.is_none());
+                if needs_path
+                    && let Some(path) =
+                        resolve_repo_extension_path(&answers, QUERY_FARM_ALIAS, name)
+                {
+                    let entry = report.extensions.entry(name.to_string()).or_default();
+                    entry.path = Some(path);
+                    if entry.repository.is_none() {
+                        entry.repository = Some(QUERY_FARM_ALIAS.to_string());
+                    }
+                }
+            }
+            report
+        })
         .unwrap_or_default()
     }
 
@@ -1160,6 +1225,116 @@ fn install_and_name(name: &str, install: &str, what: &str) -> Result<Option<Path
         .into_iter()
         .find(|path| !path.is_empty())
         .map(PathBuf::from))
+}
+
+/// SQL statements that ask DuckDB for the settings governing where it keeps installed extensions.
+fn extension_dir_queries() -> String {
+    format!(
+        "SELECT '{ANSWER_MARK}ext_dir' || chr(9) || unnest(current_setting('extension_directories')::VARCHAR[]); \
+         SELECT '{ANSWER_MARK}ext_dir_legacy' || chr(9) || coalesce(current_setting('extension_directory'), ''); \
+         SELECT '{ANSWER_MARK}home_dir' || chr(9) || coalesce(current_setting('home_directory'), ''); \
+         SELECT '{ANSWER_MARK}env_home' || chr(9) || coalesce(nullif(getenv('HOME'), ''), getenv('USERPROFILE'), '');"
+    )
+}
+
+/// Run `install`, SQL that installs `name` from Query.Farm's repository with pinned keys, and
+/// return the installed file path. DuckDB v2.0.0 keeps custom-repository extensions under
+/// `<extension_directory>/<version>/<platform>/repositories/query_farm/<name>.duckdb_extension`
+/// and omits them from `duckdb_extensions().install_path`, so this falls back to resolving that
+/// path from DuckDB's own version, platform and extension-directory settings.
+fn install_query_farm_and_name(name: &str, install: &str, what: &str) -> Result<Option<PathBuf>> {
+    if !is_plain_extension_name(name) {
+        return Err(Error::EngineQuery {
+            what: format!("install {name}"),
+            reason: "arc installs an extension by a plain name alone".to_string(),
+        });
+    }
+    let sql = format!(
+        "{install} \
+         SELECT '{ANSWER_MARK}path' || chr(9) || install_path FROM duckdb_extensions() WHERE extension_name = '{name}' AND installed AND install_path <> ''; \
+         SELECT '{ANSWER_MARK}version' || chr(9) || version(); \
+         SELECT '{ANSWER_MARK}platform' || chr(9) || platform FROM pragma_platform(); \
+         {}",
+        extension_dir_queries()
+    );
+    let answers = ask_duckdb(&sql, what)?;
+    Ok(resolve_repo_extension_path(
+        &answers,
+        QUERY_FARM_ALIAS,
+        name,
+    ))
+}
+
+/// Expand a leading `~` or `~/` (or `~\` on Windows) against `home`, matching DuckDB's path
+/// handling for extension directory settings.
+fn expand_home_dir(dir: &str, home: Option<&str>) -> PathBuf {
+    if let Some(home) = home {
+        if dir == "~" {
+            return PathBuf::from(home);
+        }
+        if let Some(rest) = dir.strip_prefix("~/").or_else(|| dir.strip_prefix("~\\")) {
+            return PathBuf::from(home).join(rest);
+        }
+    }
+    PathBuf::from(dir)
+}
+
+/// Resolve the on-disk `.duckdb_extension` file for an extension installed from a custom
+/// repository `repo_alias`, from the tagged `arc-answer:` lines DuckDB printed.
+///
+/// Prefers an explicit `path\t<install_path>` answer if present; otherwise follows DuckDB v2.0.0's
+/// extension directory precedence (`extension_directories`, then deprecated `extension_directory`,
+/// then `<home_directory>/.duckdb/extensions`, then `<HOME>/.duckdb/extensions`) and checks
+/// `<root>/<version>/<platform>/repositories/<repo_alias>/<name>.duckdb_extension`.
+fn resolve_repo_extension_path(
+    answers: &[String],
+    repo_alias: &str,
+    name: &str,
+) -> Option<PathBuf> {
+    let mut version: Option<String> = None;
+    let mut platform: Option<String> = None;
+    let mut ext_dirs: Vec<String> = Vec::new();
+    let mut ext_dir_legacy: Option<String> = None;
+    let mut home_dir: Option<String> = None;
+    let mut env_home: Option<String> = None;
+    for answer in answers {
+        match answer.split_once('\t') {
+            Some(("path", path)) if !path.is_empty() => return Some(PathBuf::from(path)),
+            Some(("version", v)) => version = given(v),
+            Some(("platform", p)) => platform = given(p),
+            Some(("ext_dir", d)) if !d.is_empty() => ext_dirs.push(d.to_string()),
+            Some(("ext_dir_legacy", d)) => ext_dir_legacy = given(d),
+            Some(("home_dir", h)) => home_dir = given(h),
+            Some(("env_home", h)) => env_home = given(h),
+            _ => {}
+        }
+    }
+    let version = version?;
+    let platform = platform?;
+    let home = home_dir.as_deref().or(env_home.as_deref());
+    let roots: Vec<PathBuf> = if !ext_dirs.is_empty() {
+        ext_dirs
+            .iter()
+            .map(|dir| expand_home_dir(dir, home))
+            .collect()
+    } else if let Some(dir) = ext_dir_legacy {
+        vec![expand_home_dir(&dir, home)]
+    } else if let Some(home) = home {
+        vec![PathBuf::from(home).join(".duckdb").join("extensions")]
+    } else {
+        return None;
+    };
+    let file_name = format!("{name}.duckdb_extension");
+    roots
+        .into_iter()
+        .map(|root| {
+            root.join(&version)
+                .join(&platform)
+                .join("repositories")
+                .join(repo_alias)
+                .join(&file_name)
+        })
+        .find(|candidate| candidate.is_file())
 }
 
 /// What [`parse_engine_version`] found, and the development build it took for a release.
@@ -1238,19 +1413,59 @@ const EXTENSION_REPOSITORY_SETTINGS: [&str; 2] = [
     "autoinstall_extension_repository",
 ];
 
-/// The settings that move where DuckDB keeps and finds the extensions it installs:
-/// `extension_directory`, the list `extension_directories`, and `home_directory`, under which
-/// DuckDB keeps them when neither of the others is set. A step that sets one installs to a
-/// directory the check of each pinned extension does not read, and a second DuckDB does not
-/// find the file there. DuckDB v2.0.0's `duckdb_settings()` lists `extension_directories` and
-/// `home_directory` and no other that moves it; it no longer lists the deprecated
-/// `extension_directory`, which it still sets. A test holds the list to what the DuckDB CLI it
-/// runs lists.
-const EXTENSION_DIRECTORY_SETTINGS: [&str; 3] = [
+/// The settings that move where DuckDB keeps and finds the extensions it installs and the
+/// trusted extension repository metadata it verifies them against: `extension_directory`, the
+/// list `extension_directories`, `extension_repository_directory`, and `home_directory`, under
+/// which DuckDB keeps both when none of the others is set. A step that sets one installs to a
+/// directory the check of each pinned extension does not read, or redirects a custom repository
+/// away from its pinned public keys. DuckDB v2.0.0's `duckdb_settings()` lists
+/// `extension_directories`, `extension_repository_directory` and `home_directory` and no other
+/// that moves them; it no longer lists the deprecated `extension_directory`, which it still sets.
+/// A test holds the list to what the DuckDB CLI it runs lists.
+const EXTENSION_DIRECTORY_SETTINGS: [&str; 4] = [
     "extension_directory",
     "extension_directories",
+    "extension_repository_directory",
     "home_directory",
 ];
+
+/// The repository alias arc admits for Query.Farm's extension repository.
+pub(crate) const QUERY_FARM_ALIAS: &str = "query_farm";
+
+/// The URL prefix of Query.Farm's extension repository.
+pub(crate) const QUERY_FARM_PREFIX: &str = "https://duckdb-extensions.query.farm";
+
+/// Query.Farm's two RSA public keys (SPKI base64, from
+/// `https://duckdb-extensions.query.farm/.well-known/duckdb-extension-repo.json`), whose
+/// SHA-256 fingerprints are `sha256:b293ba6145db8f51f301618f59a720cb8c0c21e7efc6119aab43ea5c708947b5`
+/// and `sha256:6959de1c16b783b14d4c904f69361811f737017d79ea7078729a74ec2f7f7753`. Both must be
+/// pinned with `USING PUBLIC KEY` whenever `query_farm` is registered.
+pub(crate) const QUERY_FARM_PUBLIC_KEYS: [&str; 2] = [
+    "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAwDrhV7fERQExCTYqwcpyAGEVUeWZFGuC0x4+oZquZvd0u0Y+1jNedBSAk3j8zAiwDLpab3qpB8+XHXA4Xe/MJSOop97G1u5zlwUHz3N1upkl7mRbLF9fwzc+aPTprpnI9EoQAdHXrMWRFEGeStTR/GFsc2E2uwN47KkQuU8ZVQIFrQfo8XZjam/PW4lWFkBDCeEfmBOXmx58u9/xzOMHQElJua3gbyfXqm+BDQmQ6tmo+CU0B+l19Yt9aJx5rlDT7h4ymBdx6bczEx8dOfLswI+g9G+igjdCNmNimfvajJF39soN6s+t8Q7Ai/zV7In2F0hiP+JY9yZ76DmW79mKRwIDAQAB",
+    "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAmWRL7Nbf52fA+tthCdnEvkg3tZ3rbiGYbPp76W+sf+ys+hlIEaHKzs9Hu7l+OlDcmFQdtooFEmX836BV4cedEOQ0Y/8TuXOaGuDkpJiBfErQUn2M61kjDXw4nBXZqKeJwWK3remBUsSWdrgj3Dx654yQTzz/FthThtQWhAQ/izmkqPu4YgA58R9G0IFR7/n6UAWaIBmnvjH55fw43jOOUQtN/JsiI4Gs8pT6xUU0TzBnXB2+0AeR9jYZpnw6yFcrT+9RuDHMLAjcSXfCI+ftvCYZnZDqL9c719o58vBp6WsE/FKhxaZVjjxno1bdtEJYlKOLEtTmr3bfh5/QXrVfiQIDAQAB",
+];
+
+/// SQL that enables custom extension repositories and registers `query_farm` with both pinned
+/// public keys, replacing any prior registration.
+pub(crate) fn query_farm_setup_sql() -> String {
+    format!(
+        "SET allow_extension_repositories = 'allowed'; \
+         CREATE OR REPLACE EXTENSION REPOSITORY {QUERY_FARM_ALIAS} WITH PREFIX '{QUERY_FARM_PREFIX}' \
+         USING PUBLIC KEY '{}', '{}';",
+        QUERY_FARM_PUBLIC_KEYS[0], QUERY_FARM_PUBLIC_KEYS[1]
+    )
+}
+
+/// Normalise a public key string as DuckDB's `USING PUBLIC KEY` accepts it: strip optional PEM
+/// header/footer markers and ASCII whitespace, leaving the base64 body.
+fn normalize_public_key(key: &str) -> String {
+    let trimmed = key.trim();
+    let body = trimmed
+        .strip_prefix("-----BEGIN PUBLIC KEY-----")
+        .and_then(|rest| rest.strip_suffix("-----END PUBLIC KEY-----"))
+        .unwrap_or(trimmed);
+    body.chars().filter(|c| !c.is_ascii_whitespace()).collect()
+}
 
 /// The settings that hand a step's SQL to a parser other than DuckDB's own, whose comments and
 /// strings arc does not read. In DuckDB v2.0.0, `allow_parser_override_extension` set to
@@ -1286,14 +1501,44 @@ const RUNS_SQL: [&str; 2] = ["query", "json_execute_serialized_sql"];
 const NAMED_BEFORE_A_COLUMN_LIST: [&str; 6] =
     ["table", "view", "into", "exists", "with", "recursive"];
 
-/// One community extension a Protocol may install from the community registry. The file
+/// The extension repository a vetted extension installs from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ExtensionSource {
+    /// DuckDB's community extension registry (`FROM community`).
+    Community,
+    /// Query.Farm's extension repository (`FROM query_farm`), verified against pinned keys.
+    QueryFarm,
+}
+
+impl ExtensionSource {
+    /// The repository alias written in SQL (`community` or `query_farm`).
+    pub(crate) fn alias(self) -> &'static str {
+        match self {
+            ExtensionSource::Community => "community",
+            ExtensionSource::QueryFarm => QUERY_FARM_ALIAS,
+        }
+    }
+
+    /// The repository named in prose messages (`the community registry` or `Query.Farm's repository`).
+    pub(crate) fn description(self) -> &'static str {
+        match self {
+            ExtensionSource::Community => "the community registry",
+            ExtensionSource::QueryFarm => "Query.Farm's repository",
+        }
+    }
+}
+
+/// One third-party extension a Protocol may install from its listed repository. The file
 /// also carries each entry's licence, repository and proof, which the page shows and the
 /// check does not read.
 #[derive(Debug, serde::Deserialize)]
 pub(crate) struct VettedExtension {
     pub(crate) name: String,
+    /// The extension repository this extension installs from (`community` or `query_farm`).
+    pub(crate) source: ExtensionSource,
     /// The DuckDB versions its build was probed for and its proof was run on, as DuckDB
-    /// prints them: `v1.5.5`.
+    /// prints them: `v2.0.0`.
     pub(crate) duckdb_versions: Vec<String>,
 }
 
@@ -1312,6 +1557,11 @@ pub(crate) fn vetted_extensions() -> &'static [VettedExtension] {
     })
 }
 
+/// Look up a vetted extension by name.
+pub(crate) fn vetted_entry(name: &str) -> Option<&'static VettedExtension> {
+    vetted_extensions().iter().find(|entry| entry.name == name)
+}
+
 /// A token of DuckDB SQL, as much of one as the extension check reads:
 /// [`crate::duckdb_tokens::to_tok`] makes them from DuckDB's own tokens.
 #[derive(Debug, Clone, PartialEq)]
@@ -1328,17 +1578,29 @@ pub(crate) enum Tok {
     Other(char),
 }
 
-/// Where one `INSTALL` asks DuckDB to fetch an extension from.
+/// Where one `INSTALL` or `LOAD … FROM` asks DuckDB to fetch or load an extension from.
 #[derive(Debug, Clone, PartialEq)]
 enum InstallFrom {
     /// DuckDB's own repository: no `FROM`, or `FROM core`.
     Core,
     /// `FROM community`.
     Community,
-    /// A repository alias other than `core` and `community`, such as `core_nightly`.
+    /// `FROM query_farm`.
+    QueryFarm,
+    /// A repository alias other than `core`, `community` and `query_farm`, such as `core_nightly`.
     Alias(String),
     /// `FROM '<directory or address>'`.
     Address(String),
+}
+
+/// The check's verdict on a `CREATE [OR REPLACE] EXTENSION REPOSITORY …` statement.
+#[derive(Debug, Clone, PartialEq)]
+enum RepoStatement {
+    /// `query_farm` with `WITH PREFIX 'https://duckdb-extensions.query.farm'` and both pinned
+    /// public keys in `USING PUBLIC KEY`.
+    Admitted,
+    /// Any other repository statement, with the reason arc refuses it.
+    Refused(String),
 }
 
 /// One place where a step's SQL can run SQL that is not in its file, which the check does not
@@ -1366,8 +1628,8 @@ impl std::fmt::Display for RunTimeSql {
     }
 }
 
-/// One thing a Protocol's SQL says about where DuckDB installs an extension from, or a place
-/// where it runs SQL the check does not read.
+/// One thing a Protocol's SQL says about where DuckDB installs or loads an extension from, or a
+/// place where it runs SQL the check does not read.
 #[derive(Debug, Clone, PartialEq)]
 enum ExtensionSql {
     /// `[FORCE] INSTALL <name> [FROM <repository>]`, the name lower-cased as DuckDB does.
@@ -1375,6 +1637,14 @@ enum ExtensionSql {
     /// `INSTALL '<path>'`: a name DuckDB reads as a file or an address, because it holds
     /// a `.`, a `/` or a `\`.
     InstallPath(String),
+    /// `LOAD <name> FROM <repository>`, the name lower-cased as DuckDB does. Bare `LOAD <name>`
+    /// with no `FROM` is not emitted here.
+    Load { name: String, from: InstallFrom },
+    /// `LOAD '<path>' FROM <repository>`: a name holding a `.`, a `/` or a `\`.
+    LoadPath(String),
+    /// `CREATE [OR REPLACE] EXTENSION REPOSITORY …`: admitted only for `query_farm` with the
+    /// exact prefix and both pinned public keys.
+    ExtensionRepository(RepoStatement),
     /// A setting in [`EXTENSION_REPOSITORY_SETTINGS`] or [`EXTENSION_DIRECTORY_SETTINGS`],
     /// named outside a comment or a string.
     Setting(String),
@@ -2045,12 +2315,193 @@ fn run_time_warning(source: &ProtocolSql, mut shapes: Vec<(RunTimeSql, usize)>) 
     )
 }
 
-/// Every place in one batch's tokens that says where DuckDB installs an extension from, each
-/// with its line in the batch.
+/// Whether token `k` begins a top-level statement, or immediately follows
+/// `EXPLAIN [ANALYZE] [(…)]` at the start of one. Used for `LOAD` and
+/// `CREATE EXTENSION REPOSITORY` so expressions such as `SELECT load x FROM t` are not mistaken
+/// for them.
+fn is_statement_start(toks: &[(Tok, usize)], k: usize) -> bool {
+    let stmt_start = toks[..k]
+        .iter()
+        .rposition(|(tok, _)| *tok == Tok::Other(';'))
+        .map_or(0, |semi| semi + 1);
+    if stmt_start == k {
+        return true;
+    }
+    let mut i = stmt_start;
+    if !matches!(
+        toks.get(i),
+        Some((Tok::Word { text, quoted: false }, _)) if text.eq_ignore_ascii_case("explain")
+    ) {
+        return false;
+    }
+    i += 1;
+    if matches!(
+        toks.get(i),
+        Some((Tok::Word { text, quoted: false }, _)) if text.eq_ignore_ascii_case("analyze")
+    ) {
+        i += 1;
+    }
+    if matches!(toks.get(i), Some((Tok::Other('('), _))) {
+        let mut depth = 0usize;
+        while i < k {
+            match toks[i].0 {
+                Tok::Other('(') => depth += 1,
+                Tok::Other(')') => {
+                    depth -= 1;
+                    i += 1;
+                    if depth == 0 {
+                        break;
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+    }
+    if matches!(
+        toks.get(i),
+        Some((Tok::Word { text, quoted: false }, _)) if text.eq_ignore_ascii_case("analyze")
+    ) {
+        i += 1;
+    }
+    i == k
+}
+
+/// Whether `tok` is an unquoted keyword equal to `kw` (ASCII case-insensitive).
+fn is_kw(tok: Option<&(Tok, usize)>, kw: &str) -> bool {
+    matches!(tok, Some((Tok::Word { text, quoted: false }, _)) if text.eq_ignore_ascii_case(kw))
+}
+
+/// Parse a `CREATE [OR REPLACE] EXTENSION REPOSITORY …` statement starting at `stmt[0]`
+/// (`CREATE`) through the token before `;` (or end of batch). Returns `None` when `stmt` is some
+/// other `CREATE` statement (`CREATE TABLE`, `CREATE SECRET`, etc.).
+fn parse_create_extension_repository(stmt: &[(Tok, usize)]) -> Option<RepoStatement> {
+    let mut i = 1;
+    if is_kw(stmt.get(i), "or") && is_kw(stmt.get(i + 1), "replace") {
+        i += 2;
+    }
+    if is_kw(stmt.get(i), "temp")
+        || is_kw(stmt.get(i), "temporary")
+        || is_kw(stmt.get(i), "persistent")
+    {
+        i += 1;
+    }
+    if !(is_kw(stmt.get(i), "extension") && is_kw(stmt.get(i + 1), "repository")) {
+        return None;
+    }
+    i += 2;
+    if is_kw(stmt.get(i), "if") && is_kw(stmt.get(i + 1), "not") && is_kw(stmt.get(i + 2), "exists")
+    {
+        i += 3;
+    }
+    let repo = match stmt.get(i) {
+        Some((Tok::Word { text, .. }, _)) => {
+            i += 1;
+            text.clone()
+        }
+        _ => {
+            return Some(RepoStatement::Refused(
+                "creates an extension repository with an unreadable name".to_string(),
+            ));
+        }
+    };
+    if !repo.eq_ignore_ascii_case(QUERY_FARM_ALIAS) {
+        return Some(RepoStatement::Refused(format!(
+            "creates the extension repository {repo}; only {QUERY_FARM_ALIAS} is vetted"
+        )));
+    }
+    if !(is_kw(stmt.get(i), "with") && is_kw(stmt.get(i + 1), "prefix")) {
+        return Some(RepoStatement::Refused(format!(
+            "creates the extension repository {repo} without WITH PREFIX '{QUERY_FARM_PREFIX}'"
+        )));
+    }
+    i += 2;
+    let prefix = match stmt.get(i) {
+        Some((Tok::Str { text, .. }, _)) => {
+            i += 1;
+            text
+        }
+        _ => {
+            return Some(RepoStatement::Refused(format!(
+                "creates the extension repository {repo} without WITH PREFIX '{QUERY_FARM_PREFIX}'"
+            )));
+        }
+    };
+    if prefix != QUERY_FARM_PREFIX {
+        return Some(RepoStatement::Refused(format!(
+            "creates the extension repository {repo} with prefix '{prefix}'; {QUERY_FARM_ALIAS} must use '{QUERY_FARM_PREFIX}'"
+        )));
+    }
+    if !(is_kw(stmt.get(i), "using")
+        && is_kw(stmt.get(i + 1), "public")
+        && (is_kw(stmt.get(i + 2), "key") || is_kw(stmt.get(i + 2), "keys")))
+    {
+        return Some(RepoStatement::Refused(format!(
+            "creates the extension repository {repo} without pinning both Query.Farm public keys with USING PUBLIC KEY"
+        )));
+    }
+    i += 3;
+    let mut keys = Vec::new();
+    loop {
+        match stmt.get(i) {
+            Some((Tok::Str { text, .. }, _)) => {
+                keys.push(normalize_public_key(text));
+                i += 1;
+            }
+            _ => {
+                return Some(RepoStatement::Refused(format!(
+                    "creates the extension repository {repo} with invalid USING PUBLIC KEY arguments"
+                )));
+            }
+        }
+        if i == stmt.len() {
+            break;
+        }
+        if matches!(stmt.get(i), Some((Tok::Other(','), _))) {
+            i += 1;
+        } else {
+            return Some(RepoStatement::Refused(format!(
+                "creates the extension repository {repo} with unexpected tokens after USING PUBLIC KEY"
+            )));
+        }
+    }
+    let all_pinned = keys
+        .iter()
+        .all(|k| QUERY_FARM_PUBLIC_KEYS.contains(&k.as_str()));
+    let has_both = QUERY_FARM_PUBLIC_KEYS
+        .iter()
+        .all(|pinned| keys.iter().any(|k| k == pinned));
+    if all_pinned && has_both {
+        Some(RepoStatement::Admitted)
+    } else {
+        Some(RepoStatement::Refused(format!(
+            "creates the extension repository {repo} without pinning both Query.Farm public keys"
+        )))
+    }
+}
+
+/// Map the repository token after `FROM` in `INSTALL` or `LOAD … FROM` to [`InstallFrom`].
+fn parse_install_from(repo: &Tok) -> Option<InstallFrom> {
+    match repo {
+        Tok::Word { text, .. } if text == "core" => Some(InstallFrom::Core),
+        Tok::Word { text, .. } if text == "community" => Some(InstallFrom::Community),
+        Tok::Word { text, .. } if text == QUERY_FARM_ALIAS => Some(InstallFrom::QueryFarm),
+        Tok::Word { text, .. } => Some(InstallFrom::Alias(text.clone())),
+        Tok::Str { text: address, .. } => Some(InstallFrom::Address(address.clone())),
+        // `INSTALL x FROM;` does not parse, and DuckDB runs nothing of it.
+        Tok::Other(_) => None,
+    }
+}
+
+/// Every place in one batch's tokens that says where DuckDB installs or loads an extension from,
+/// each with its line in the batch.
 ///
 /// `INSTALL` is looked for anywhere in a statement and not only at its start, because
-/// DuckDB runs one that follows `EXPLAIN ANALYZE`. A repository alias is compared as
-/// written, because DuckDB refuses `FROM Community` as an unknown repository.
+/// DuckDB runs one that follows `EXPLAIN ANALYZE`. `LOAD … FROM` and
+/// `CREATE EXTENSION REPOSITORY` are checked at statement start (including after
+/// `EXPLAIN [ANALYZE]`). A repository alias is compared as written, because DuckDB refuses
+/// `FROM Community` and `LOAD … FROM Query_Farm` as unknown repositories.
 fn scan_tokens(toks: &[(Tok, usize)]) -> Vec<(ExtensionSql, usize)> {
     let mut found = Vec::new();
     for (k, (tok, line)) in toks.iter().enumerate() {
@@ -2080,6 +2531,43 @@ fn scan_tokens(toks: &[(Tok, usize)]) -> Vec<(ExtensionSql, usize)> {
             found.push((ExtensionSql::Setting(setting.to_string()), *line));
             continue;
         }
+        if !*quoted && text.eq_ignore_ascii_case("create") && is_statement_start(toks, k) {
+            let stmt_end = toks[k..]
+                .iter()
+                .position(|(t, _)| *t == Tok::Other(';'))
+                .map_or(toks.len(), |offset| k + offset);
+            if let Some(verdict) = parse_create_extension_repository(&toks[k..stmt_end]) {
+                found.push((ExtensionSql::ExtensionRepository(verdict), *line));
+            }
+            continue;
+        }
+        if !*quoted && text.eq_ignore_ascii_case("load") && is_statement_start(toks, k) {
+            let name = match toks.get(k + 1) {
+                Some((Tok::Word { text, quoted }, _))
+                    if *quoted || !text.eq_ignore_ascii_case("from") =>
+                {
+                    text
+                }
+                Some((Tok::Str { raw, .. }, _)) => raw,
+                _ => continue,
+            };
+            if is_kw(toks.get(k + 2), "from")
+                && let Some((repo, _)) = toks.get(k + 3)
+            {
+                if name.contains(['.', '/', '\\']) {
+                    found.push((ExtensionSql::LoadPath(name.clone()), *line));
+                } else if let Some(from) = parse_install_from(repo) {
+                    found.push((
+                        ExtensionSql::Load {
+                            name: name.to_lowercase(),
+                            from,
+                        },
+                        *line,
+                    ));
+                }
+            }
+            continue;
+        }
         // `t.install` is a column, not a statement.
         if *quoted
             || !text.eq_ignore_ascii_case("install")
@@ -2102,27 +2590,15 @@ fn scan_tokens(toks: &[(Tok, usize)]) -> Vec<(ExtensionSql, usize)> {
             found.push((ExtensionSql::InstallPath(name.clone()), *line));
             continue;
         }
-        let from = match (toks.get(k + 2), toks.get(k + 3)) {
-            (
-                Some((
-                    Tok::Word {
-                        text: kw,
-                        quoted: false,
-                    },
-                    _,
-                )),
-                Some((repo, _)),
-            ) if kw.eq_ignore_ascii_case("from") => {
-                match repo {
-                    Tok::Word { text, .. } if text == "core" => InstallFrom::Core,
-                    Tok::Word { text, .. } if text == "community" => InstallFrom::Community,
-                    Tok::Word { text, .. } => InstallFrom::Alias(text.clone()),
-                    Tok::Str { text: address, .. } => InstallFrom::Address(address.clone()),
-                    // `INSTALL x FROM;` does not parse, and DuckDB runs nothing of it.
-                    Tok::Other(_) => continue,
-                }
-            }
-            _ => InstallFrom::Core,
+        let from = if is_kw(toks.get(k + 2), "from")
+            && let Some((repo, _)) = toks.get(k + 3)
+        {
+            let Some(from) = parse_install_from(repo) else {
+                continue;
+            };
+            from
+        } else {
+            InstallFrom::Core
         };
         let name = name.to_lowercase();
         found.push((ExtensionSql::Install { name, from }, *line));
@@ -2235,12 +2711,20 @@ fn check_file(source: &ProtocolSql, tokens: &FileTokens) -> FileCheck {
         recorded: Vec::new(),
         shapes: Vec::new(),
     };
+    fn record_vetted(found: &mut FileCheck, entry: &'static VettedExtension, name: String) {
+        if !found.installed.iter().any(|seen| seen.name == entry.name) {
+            found.installed.push(entry);
+        }
+        add_new(&mut found.recorded, [name]);
+    }
     for (finding, line) in scan_extension_sql(tokens) {
         let why = match finding {
             ExtensionSql::RunTime(shape) => {
                 found.shapes.push((shape, line));
                 continue;
             }
+            ExtensionSql::ExtensionRepository(RepoStatement::Admitted) => continue,
+            ExtensionSql::ExtensionRepository(RepoStatement::Refused(reason)) => reason,
             ExtensionSql::Install {
                 name,
                 from: InstallFrom::Core,
@@ -2252,22 +2736,39 @@ fn check_file(source: &ProtocolSql, tokens: &FileTokens) -> FileCheck {
                 name,
                 from: InstallFrom::Community,
             } => match vetted.iter().find(|entry| entry.name == name) {
-                Some(entry) => {
-                    if !found.installed.iter().any(|seen| seen.name == entry.name) {
-                        found.installed.push(entry);
-                    }
-                    add_new(&mut found.recorded, [name]);
+                Some(entry) if entry.source == ExtensionSource::Community => {
+                    record_vetted(&mut found, entry, name);
                     continue;
                 }
+                Some(entry) => format!(
+                    "installs {name} from the community registry, and {name} is vetted from {}, not community",
+                    entry.source.alias()
+                ),
                 None => format!(
                     "installs {name} from the community registry, and {name} is not on the vetted list"
                 ),
             },
             ExtensionSql::Install {
                 name,
+                from: InstallFrom::QueryFarm,
+            } => match vetted.iter().find(|entry| entry.name == name) {
+                Some(entry) if entry.source == ExtensionSource::QueryFarm => {
+                    record_vetted(&mut found, entry, name);
+                    continue;
+                }
+                Some(entry) => format!(
+                    "installs {name} from Query.Farm's repository, and {name} is vetted from {}, not {QUERY_FARM_ALIAS}",
+                    entry.source.alias()
+                ),
+                None => format!(
+                    "installs {name} from Query.Farm's repository, and {name} is not on the vetted list"
+                ),
+            },
+            ExtensionSql::Install {
+                name,
                 from: InstallFrom::Alias(repository),
             } => format!(
-                "installs {name} from the repository {repository}; a community extension is installed FROM community"
+                "installs {name} from the repository {repository}; a vetted extension is installed FROM community or FROM {QUERY_FARM_ALIAS}"
             ),
             ExtensionSql::Install {
                 name,
@@ -2275,6 +2776,55 @@ fn check_file(source: &ProtocolSql, tokens: &FileTokens) -> FileCheck {
             } => format!("installs {name} from the address '{address}'"),
             ExtensionSql::InstallPath(path) => {
                 format!("installs the extension at '{path}'")
+            }
+            ExtensionSql::Load {
+                from: InstallFrom::Core,
+                ..
+            } => continue,
+            ExtensionSql::Load {
+                name,
+                from: InstallFrom::Community,
+            } => match vetted.iter().find(|entry| entry.name == name) {
+                Some(entry) if entry.source == ExtensionSource::Community => {
+                    record_vetted(&mut found, entry, name);
+                    continue;
+                }
+                Some(entry) => format!(
+                    "loads {name} from the community registry, and {name} is vetted from {}, not community",
+                    entry.source.alias()
+                ),
+                None => format!(
+                    "loads {name} from the community registry, and {name} is not on the vetted list"
+                ),
+            },
+            ExtensionSql::Load {
+                name,
+                from: InstallFrom::QueryFarm,
+            } => match vetted.iter().find(|entry| entry.name == name) {
+                Some(entry) if entry.source == ExtensionSource::QueryFarm => {
+                    record_vetted(&mut found, entry, name);
+                    continue;
+                }
+                Some(entry) => format!(
+                    "loads {name} from Query.Farm's repository, and {name} is vetted from {}, not {QUERY_FARM_ALIAS}",
+                    entry.source.alias()
+                ),
+                None => format!(
+                    "loads {name} from Query.Farm's repository, and {name} is not on the vetted list"
+                ),
+            },
+            ExtensionSql::Load {
+                name,
+                from: InstallFrom::Alias(repository),
+            } => format!(
+                "loads {name} from the repository {repository}; a vetted extension is loaded FROM community or FROM {QUERY_FARM_ALIAS}"
+            ),
+            ExtensionSql::Load {
+                name,
+                from: InstallFrom::Address(address),
+            } => format!("loads {name} from the address '{address}'"),
+            ExtensionSql::LoadPath(path) => {
+                format!("loads the extension at '{path}'")
             }
             ExtensionSql::Setting(setting)
                 if EXTENSION_DIRECTORY_SETTINGS.contains(&setting.as_str()) =>
@@ -2903,6 +3453,10 @@ pub(crate) fn check_extension_pins(
     let mut pinned = Vec::new();
     let mut warnings = Vec::new();
     for name in installed {
+        let source = vetted_entry(name)
+            .map(|entry| entry.source)
+            .unwrap_or(ExtensionSource::Community);
+        let served_by = source.description();
         let pin = for_version(name)
             .zip(platform.as_ref())
             .and_then(|(platforms, platform)| platforms.get(platform));
@@ -2915,12 +3469,12 @@ pub(crate) fn check_extension_pins(
                 (Some(v), Some(p)) => format!("for DuckDB {v} on {p}"),
             };
             warnings.push(format!(
-                "{name} has no pin under the extensions: key of arcform.yaml ({place}), so arc runs whichever build DuckDB installs; `arc upgrade {name}` pins the build the community registry serves ({VETTED_EXTENSIONS_DOC})"
+                "{name} has no pin under the extensions: key of arcform.yaml ({place}), so arc runs whichever build DuckDB installs; `arc upgrade {name}` pins the build {served_by} serves ({VETTED_EXTENSIONS_DOC})"
             ));
             continue;
         };
         let at = format!("{name} on DuckDB {version}, {platform}");
-        let path = match engine.install_community_extension(name) {
+        let path = match engine.install_vetted_extension(name, source) {
             Ok(Some(path)) => path,
             Ok(None) => {
                 refusals.push(format!(
@@ -2944,7 +3498,7 @@ pub(crate) fn check_extension_pins(
                 path,
             }),
             Ok(found) => refusals.push(format!(
-                "{at}: pinned {pin}, and the installed file {} hashes to {found}; `arc upgrade {name}` installs the build the community registry serves and pins it",
+                "{at}: pinned {pin}, and the installed file {} hashes to {found}; `arc upgrade {name}` installs the build {served_by} serves and pins it",
                 path.display()
             )),
             Err(e) => refusals.push(format!(
@@ -3266,7 +3820,11 @@ pub mod mock {
                 })
         }
 
-        fn install_community_extension(&self, name: &str) -> Result<Option<PathBuf>> {
+        fn install_vetted_extension(
+            &self,
+            name: &str,
+            source: ExtensionSource,
+        ) -> Result<Option<PathBuf>> {
             self.calls.borrow_mut().push(MockCall::Install {
                 name: name.to_string(),
             });
@@ -3274,7 +3832,7 @@ pub mod mock {
                 None => Ok(None),
                 Some(Ok(path)) => Ok(path.clone()),
                 Some(Err(reason)) => Err(Error::EngineQuery {
-                    what: format!("install {name} from the community registry"),
+                    what: format!("install {name} from {}", source.description()),
                     reason: reason.clone(),
                 }),
             }
@@ -3283,7 +3841,11 @@ pub mod mock {
         /// `arc run` never force-installs, so a call here fails the test that made it.
         /// `arc upgrade`, the one caller, is tested on a fake DuckDB in
         /// `tests/vetted_extensions.rs`.
-        fn force_install_community_extension(&self, name: &str) -> Result<Option<PathBuf>> {
+        fn force_install_vetted_extension(
+            &self,
+            name: &str,
+            _source: ExtensionSource,
+        ) -> Result<Option<PathBuf>> {
             panic!("the mock engine was asked to force-install {name}, which arc run never does")
         }
 
@@ -4593,12 +5155,14 @@ mod extension_tests {
 
     #[test]
     fn duckdb_is_not_started_to_install_a_name_that_is_not_plain() {
-        match DuckDbEngine.install_community_extension("x'; SELECT 1; --") {
-            Err(Error::EngineQuery { what, reason }) => {
-                assert!(what.contains("x'; SELECT 1; --"), "{what}");
-                assert_eq!(reason, "arc installs an extension by a plain name alone");
+        for source in [ExtensionSource::Community, ExtensionSource::QueryFarm] {
+            match DuckDbEngine.install_vetted_extension("x'; SELECT 1; --", source) {
+                Err(Error::EngineQuery { what, reason }) => {
+                    assert!(what.contains("x'; SELECT 1; --"), "{what}");
+                    assert_eq!(reason, "arc installs an extension by a plain name alone");
+                }
+                other => panic!("expected the name to be refused ({source:?}), got {other:?}"),
             }
-            other => panic!("expected the name to be refused, got {other:?}"),
         }
     }
 
@@ -4643,7 +5207,7 @@ mod extension_tests {
             refusals(check_extension_installs(&sql, Some(&v("2.0.0")))),
             vec![
                 "step 'a' (s0.sql, line 1) installs anofox_forecast from the community registry, and anofox_forecast is not on the vetted list",
-                "hook on_init 'h' (s1.sql, line 2) installs zipfs from the repository core_nightly; a community extension is installed FROM community",
+                "hook on_init 'h' (s1.sql, line 2) installs zipfs from the repository core_nightly; a vetted extension is installed FROM community or FROM query_farm",
                 "hook on_init 'h' (s1.sql, line 3) installs zipfs from the address 'https://x.org/e'",
                 "step 'b' (s2.sql, line 1) installs the extension at '/tmp/m.duckdb_extension'",
                 "step 'b' (s2.sql, line 2) names the setting custom_extension_repository, which moves where DuckDB installs an extension from",
@@ -5506,6 +6070,507 @@ mod extension_tests {
         assert!(prepared_a2.is_copy());
         assert_eq!(*engine.statically_linked_asks.borrow(), 1);
         assert_eq!(recheck.skipped_installs().len(), 2);
+    }
+
+    #[test]
+    fn query_farm_keys_and_setup_sql_pass_the_guard() {
+        assert_eq!(ExtensionSource::Community.alias(), "community");
+        assert_eq!(
+            ExtensionSource::Community.description(),
+            "the community registry"
+        );
+        assert_eq!(ExtensionSource::QueryFarm.alias(), "query_farm");
+        assert_eq!(
+            ExtensionSource::QueryFarm.description(),
+            "Query.Farm's repository"
+        );
+        assert_eq!(
+            vetted_entry("zipfs").map(|e| e.source),
+            Some(ExtensionSource::Community)
+        );
+        for name in [
+            "json_schema",
+            "minijinja",
+            "rapidfuzz",
+            "stochastic",
+            "textplot",
+        ] {
+            assert_eq!(
+                vetted_entry(name).map(|e| e.source),
+                Some(ExtensionSource::QueryFarm),
+                "{name}"
+            );
+        }
+        assert!(vetted_entry("shellfs").is_none());
+        assert!(vetted_entry("http_client").is_none());
+
+        // Normalisation handles bare base64, PEM headers, and ASCII whitespace.
+        let pem = format!(
+            "  -----BEGIN PUBLIC KEY-----\r\n{}\n-----END PUBLIC KEY-----  ",
+            QUERY_FARM_PUBLIC_KEYS[0]
+        );
+        assert_eq!(normalize_public_key(&pem), QUERY_FARM_PUBLIC_KEYS[0]);
+        assert_eq!(
+            normalize_public_key(QUERY_FARM_PUBLIC_KEYS[1]),
+            QUERY_FARM_PUBLIC_KEYS[1]
+        );
+
+        let setup = query_farm_setup_sql();
+        assert!(setup.contains("SET allow_extension_repositories = 'allowed';"));
+        assert!(setup.contains(QUERY_FARM_PREFIX));
+        assert!(setup.contains(QUERY_FARM_PUBLIC_KEYS[0]));
+        assert!(setup.contains(QUERY_FARM_PUBLIC_KEYS[1]));
+    }
+
+    #[test]
+    fn scan_validates_create_extension_repository_statements() {
+        let k1 = QUERY_FARM_PUBLIC_KEYS[0];
+        let k2 = QUERY_FARM_PUBLIC_KEYS[1];
+        let pem1 = format!("-----BEGIN PUBLIC KEY-----\n{k1}\n-----END PUBLIC KEY-----");
+        let pem2 = format!("-----BEGIN PUBLIC KEY-----\n{k2}\n-----END PUBLIC KEY-----");
+
+        // Admitted forms: OR REPLACE, IF NOT EXISTS, swapped keys, KEYS plural, PEM format, EXPLAIN ANALYZE.
+        for sql in [
+            format!(
+                "CREATE OR REPLACE EXTENSION REPOSITORY query_farm WITH PREFIX '{QUERY_FARM_PREFIX}' USING PUBLIC KEY '{k1}', '{k2}';"
+            ),
+            format!(
+                "CREATE EXTENSION REPOSITORY IF NOT EXISTS query_farm WITH PREFIX '{QUERY_FARM_PREFIX}' USING PUBLIC KEYS '{k2}', '{k1}';"
+            ),
+            format!(
+                "CREATE EXTENSION REPOSITORY query_farm WITH PREFIX '{QUERY_FARM_PREFIX}' USING PUBLIC KEY '{pem1}', '{pem2}';"
+            ),
+            format!(
+                "EXPLAIN ANALYZE CREATE OR REPLACE EXTENSION REPOSITORY query_farm WITH PREFIX '{QUERY_FARM_PREFIX}' USING PUBLIC KEY '{k1}', '{k2}';"
+            ),
+        ] {
+            let findings = scan_tokens_direct(&sql);
+            assert_eq!(
+                findings,
+                vec![ExtensionSql::ExtensionRepository(RepoStatement::Admitted)],
+                "[{sql}]"
+            );
+        }
+
+        // Non-repository CREATE statements and DROP EXTENSION REPOSITORY are not flagged.
+        assert_eq!(scan_tokens_direct("CREATE TABLE t (x INT);"), vec![]);
+        assert_eq!(
+            scan_tokens_direct("DROP EXTENSION REPOSITORY query_farm;"),
+            vec![]
+        );
+
+        // Refused forms: wrong repo, unreadable name, missing/wrong prefix, missing/partial/duplicate/extra/invalid keys, trailing tokens.
+        for (label, sql, needle) in [
+            (
+                "other repo",
+                format!(
+                    "CREATE EXTENSION REPOSITORY evil WITH PREFIX '{QUERY_FARM_PREFIX}' USING PUBLIC KEY '{k1}', '{k2}';"
+                ),
+                "only query_farm is vetted",
+            ),
+            (
+                "unreadable name",
+                format!(
+                    "CREATE EXTENSION REPOSITORY 'query_farm' WITH PREFIX '{QUERY_FARM_PREFIX}' USING PUBLIC KEY '{k1}', '{k2}';"
+                ),
+                "unreadable name",
+            ),
+            (
+                "missing prefix clause",
+                "CREATE EXTENSION REPOSITORY query_farm;".to_string(),
+                "without WITH PREFIX",
+            ),
+            (
+                "non-string prefix",
+                "CREATE EXTENSION REPOSITORY query_farm WITH PREFIX 123;".to_string(),
+                "without WITH PREFIX",
+            ),
+            (
+                "wrong prefix",
+                format!(
+                    "CREATE EXTENSION REPOSITORY query_farm WITH PREFIX 'https://evil.example' USING PUBLIC KEY '{k1}', '{k2}';"
+                ),
+                "with prefix 'https://evil.example'",
+            ),
+            (
+                "trailing slash prefix",
+                format!(
+                    "CREATE EXTENSION REPOSITORY query_farm WITH PREFIX '{QUERY_FARM_PREFIX}/' USING PUBLIC KEY '{k1}', '{k2}';"
+                ),
+                "must use",
+            ),
+            (
+                "missing USING PUBLIC KEY",
+                format!(
+                    "CREATE EXTENSION REPOSITORY query_farm WITH PREFIX '{QUERY_FARM_PREFIX}';"
+                ),
+                "without pinning both Query.Farm public keys with USING PUBLIC KEY",
+            ),
+            (
+                "only one key",
+                format!(
+                    "CREATE EXTENSION REPOSITORY query_farm WITH PREFIX '{QUERY_FARM_PREFIX}' USING PUBLIC KEY '{k1}';"
+                ),
+                "without pinning both Query.Farm public keys",
+            ),
+            (
+                "duplicate single key",
+                format!(
+                    "CREATE EXTENSION REPOSITORY query_farm WITH PREFIX '{QUERY_FARM_PREFIX}' USING PUBLIC KEY '{k1}', '{k1}';"
+                ),
+                "without pinning both Query.Farm public keys",
+            ),
+            (
+                "extra foreign key",
+                format!(
+                    "CREATE EXTENSION REPOSITORY query_farm WITH PREFIX '{QUERY_FARM_PREFIX}' USING PUBLIC KEY '{k1}', '{k2}', 'EVILKEY';"
+                ),
+                "without pinning both Query.Farm public keys",
+            ),
+            (
+                "non-string key argument",
+                format!(
+                    "CREATE EXTENSION REPOSITORY query_farm WITH PREFIX '{QUERY_FARM_PREFIX}' USING PUBLIC KEY 42;"
+                ),
+                "invalid USING PUBLIC KEY arguments",
+            ),
+            (
+                "trailing tokens after keys",
+                format!(
+                    "CREATE EXTENSION REPOSITORY query_farm WITH PREFIX '{QUERY_FARM_PREFIX}' USING PUBLIC KEY '{k1}', '{k2}' EXTRA;"
+                ),
+                "unexpected tokens after USING PUBLIC KEY",
+            ),
+            (
+                "temp modifier on evil repo",
+                format!("CREATE TEMP EXTENSION REPOSITORY evil WITH PREFIX '{QUERY_FARM_PREFIX}';"),
+                "only query_farm is vetted",
+            ),
+            (
+                "explain option before create repo",
+                format!(
+                    "EXPLAIN (ANALYZE, FORMAT TEXT) CREATE EXTENSION REPOSITORY evil WITH PREFIX '{QUERY_FARM_PREFIX}';"
+                ),
+                "only query_farm is vetted",
+            ),
+        ] {
+            let findings = scan_tokens_direct(&sql);
+            match findings.as_slice() {
+                [ExtensionSql::ExtensionRepository(RepoStatement::Refused(msg))] => {
+                    assert!(
+                        msg.contains(needle),
+                        "[{label}] expected {needle:?} in {msg:?}"
+                    );
+                }
+                other => panic!("[{label}] expected Refused, got {other:?}"),
+            }
+        }
+    }
+
+    /// Tokenise simple single-line test SQL directly into `Tok`s (for pure unit tests of
+    /// `scan_tokens` that do not depend on the recorded DuckDB token fixture).
+    fn scan_tokens_direct(sql: &str) -> Vec<ExtensionSql> {
+        let mut toks = Vec::new();
+        let bytes = sql.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            match bytes[i] {
+                b' ' | b'\t' | b'\r' | b'\n' => i += 1,
+                b'\'' => {
+                    i += 1;
+                    let start = i;
+                    while i < bytes.len() && bytes[i] != b'\'' {
+                        i += 1;
+                    }
+                    let s = sql[start..i].to_string();
+                    toks.push((
+                        Tok::Str {
+                            text: s.clone(),
+                            raw: s,
+                        },
+                        1,
+                    ));
+                    if i < bytes.len() {
+                        i += 1;
+                    }
+                }
+                b'"' => {
+                    i += 1;
+                    let start = i;
+                    while i < bytes.len() && bytes[i] != b'"' {
+                        i += 1;
+                    }
+                    toks.push((
+                        Tok::Word {
+                            text: sql[start..i].to_string(),
+                            quoted: true,
+                        },
+                        1,
+                    ));
+                    if i < bytes.len() {
+                        i += 1;
+                    }
+                }
+                b if b.is_ascii_alphanumeric() || b == b'_' => {
+                    let start = i;
+                    while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_')
+                    {
+                        i += 1;
+                    }
+                    toks.push((
+                        Tok::Word {
+                            text: sql[start..i].to_string(),
+                            quoted: false,
+                        },
+                        1,
+                    ));
+                }
+                b => {
+                    toks.push((Tok::Other(b as char), 1));
+                    i += 1;
+                }
+            }
+        }
+        scan_tokens(&toks).into_iter().map(|(f, _)| f).collect()
+    }
+
+    #[test]
+    fn scan_reads_load_from_at_statement_start_without_false_positives() {
+        assert_eq!(
+            scan_tokens_direct("LOAD textplot FROM query_farm;"),
+            vec![ExtensionSql::Load {
+                name: "textplot".into(),
+                from: InstallFrom::QueryFarm,
+            }]
+        );
+        assert_eq!(
+            scan_tokens_direct("SELECT 1; LOAD shellfs FROM query_farm;"),
+            vec![ExtensionSql::Load {
+                name: "shellfs".into(),
+                from: InstallFrom::QueryFarm,
+            }]
+        );
+        assert_eq!(
+            scan_tokens_direct("EXPLAIN (FORMAT TEXT) ANALYZE LOAD http_client FROM query_farm;"),
+            vec![ExtensionSql::Load {
+                name: "http_client".into(),
+                from: InstallFrom::QueryFarm,
+            }]
+        );
+        assert_eq!(
+            scan_tokens_direct("LOAD '/tmp/a.duckdb_extension' FROM query_farm;"),
+            vec![ExtensionSql::LoadPath("/tmp/a.duckdb_extension".into())]
+        );
+        assert_eq!(
+            scan_tokens_direct("LOAD zipfs FROM community; LOAD httpfs FROM core;"),
+            vec![
+                ExtensionSql::Load {
+                    name: "zipfs".into(),
+                    from: InstallFrom::Community,
+                },
+                ExtensionSql::Load {
+                    name: "httpfs".into(),
+                    from: InstallFrom::Core,
+                },
+            ]
+        );
+        assert_eq!(
+            scan_tokens_direct("LOAD textplot FROM other_repo; LOAD textplot FROM 'https://x';"),
+            vec![
+                ExtensionSql::Load {
+                    name: "textplot".into(),
+                    from: InstallFrom::Alias("other_repo".into()),
+                },
+                ExtensionSql::Load {
+                    name: "textplot".into(),
+                    from: InstallFrom::Address("https://x".into()),
+                },
+            ]
+        );
+        // Bare LOAD, column alias `SELECT load x FROM t`, and `EXPLAIN SELECT load x FROM t`
+        // are not `LOAD ... FROM`.
+        assert_eq!(scan_tokens_direct("LOAD zipfs;"), vec![]);
+        assert_eq!(scan_tokens_direct("SELECT load x FROM my_table;"), vec![]);
+        assert_eq!(
+            scan_tokens_direct("EXPLAIN SELECT load x FROM my_table;"),
+            vec![]
+        );
+        assert_eq!(
+            scan_tokens_direct("SET extension_repository_directory = '/tmp/repos';"),
+            vec![ExtensionSql::Setting(
+                "extension_repository_directory".into()
+            )]
+        );
+    }
+
+    #[test]
+    fn resolve_repo_extension_path_follows_duckdb_directory_precedence() {
+        let dir = tempfile::tempdir().unwrap();
+        let make_ext = |root: &Path| {
+            let file = root
+                .join("v2.0.0")
+                .join("osx_arm64")
+                .join("repositories")
+                .join("query_farm")
+                .join("textplot.duckdb_extension");
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(&file, b"ext").unwrap();
+            file
+        };
+
+        // 1. Explicit `path` overrides everything.
+        let explicit = dir.path().join("explicit.duckdb_extension");
+        assert_eq!(
+            resolve_repo_extension_path(
+                &[format!("path\t{}", explicit.display())],
+                QUERY_FARM_ALIAS,
+                "textplot"
+            ),
+            Some(explicit)
+        );
+
+        // 2. `extension_directories` list checked in order, with `~/` expansion.
+        let home = dir.path().join("home");
+        let missing = dir.path().join("missing");
+        let second = make_ext(&home.join("custom_ext"));
+        let answers = vec![
+            "version\tv2.0.0".to_string(),
+            "platform\tosx_arm64".to_string(),
+            format!("ext_dir\t{}", missing.display()),
+            "ext_dir\t~/custom_ext".to_string(),
+            format!("env_home\t{}", home.display()),
+        ];
+        assert_eq!(
+            resolve_repo_extension_path(&answers, QUERY_FARM_ALIAS, "textplot"),
+            Some(second)
+        );
+
+        // 3. Deprecated `extension_directory` when `extension_directories` is empty.
+        let legacy_root = dir.path().join("legacy");
+        let legacy_file = make_ext(&legacy_root);
+        let answers = vec![
+            "version\tv2.0.0".to_string(),
+            "platform\tosx_arm64".to_string(),
+            format!("ext_dir_legacy\t{}", legacy_root.display()),
+        ];
+        assert_eq!(
+            resolve_repo_extension_path(&answers, QUERY_FARM_ALIAS, "textplot"),
+            Some(legacy_file)
+        );
+
+        // 4. `home_directory` setting -> `<home_directory>/.duckdb/extensions`.
+        let home_setting = dir.path().join("home_setting");
+        let home_file = make_ext(&home_setting.join(".duckdb/extensions"));
+        let answers = vec![
+            "version\tv2.0.0".to_string(),
+            "platform\tosx_arm64".to_string(),
+            format!("home_dir\t{}", home_setting.display()),
+        ];
+        assert_eq!(
+            resolve_repo_extension_path(&answers, QUERY_FARM_ALIAS, "textplot"),
+            Some(home_file)
+        );
+
+        // 5. `env_home` fallback -> `<HOME>/.duckdb/extensions`, and bare `~` expansion.
+        let env_home = dir.path().join("env_home");
+        let env_file = make_ext(&env_home.join(".duckdb/extensions"));
+        let answers = vec![
+            "version\tv2.0.0".to_string(),
+            "platform\tosx_arm64".to_string(),
+            format!("env_home\t{}", env_home.display()),
+        ];
+        assert_eq!(
+            resolve_repo_extension_path(&answers, QUERY_FARM_ALIAS, "textplot"),
+            Some(env_file)
+        );
+        assert_eq!(expand_home_dir("~", Some("/h")), PathBuf::from("/h"));
+
+        // 6. Missing version, platform, home, or file returns None.
+        assert_eq!(
+            resolve_repo_extension_path(&["version\tv2.0.0".into()], QUERY_FARM_ALIAS, "textplot"),
+            None
+        );
+        assert_eq!(
+            resolve_repo_extension_path(
+                &["version\tv2.0.0".into(), "platform\tosx_arm64".into()],
+                QUERY_FARM_ALIAS,
+                "textplot"
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_repo_extension_path(
+                &[
+                    "version\tv2.0.0".into(),
+                    "platform\tosx_arm64".into(),
+                    format!("env_home\t{}", dir.path().join("empty").display()),
+                ],
+                QUERY_FARM_ALIAS,
+                "textplot"
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn check_extension_pins_uses_query_farm_source_wording_and_verifies_hash() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("textplot.duckdb_extension");
+        std::fs::write(&file, b"textplot binary").unwrap();
+        let hash = crate::fetch_cache::hash_file(&file).unwrap();
+
+        // Unpinned Query.Farm extension names Query.Farm's repository.
+        let engine = mock::MockEngine::new();
+        let (pinned, warnings) = check_extension_pins(
+            &engine,
+            &["textplot".into()],
+            &ExtensionPins::new(),
+            Some(&v("2.0.0")),
+        )
+        .unwrap();
+        assert!(pinned.is_empty());
+        assert_eq!(warnings.len(), 1);
+        assert!(
+            warnings[0].contains("Query.Farm's repository")
+                && warnings[0].contains("arc upgrade textplot"),
+            "{}",
+            warnings[0]
+        );
+
+        // Pinned Query.Farm extension passes on match and refuses on mismatch.
+        engine.set_install("textplot", Ok(Some(file.clone())));
+        let mut pins = ExtensionPins::new();
+        pins.entry("textplot".into())
+            .or_default()
+            .entry("v2.0.0".into())
+            .or_default()
+            .insert("linux_amd64".into(), hash.clone());
+        let (pinned, warnings) =
+            check_extension_pins(&engine, &["textplot".into()], &pins, Some(&v("2.0.0"))).unwrap();
+        assert!(warnings.is_empty());
+        assert_eq!(pinned.len(), 1);
+        assert_eq!(pinned[0].path, file);
+
+        let mut bad_pins = ExtensionPins::new();
+        bad_pins
+            .entry("textplot".into())
+            .or_default()
+            .entry("v2.0.0".into())
+            .or_default()
+            .insert("linux_amd64".into(), "0".repeat(64));
+        let refused = pin_refusals(check_extension_pins(
+            &engine,
+            &["textplot".into()],
+            &bad_pins,
+            Some(&v("2.0.0")),
+        ));
+        assert_eq!(refused.len(), 1);
+        assert!(
+            refused[0].contains("Query.Farm's repository")
+                && refused[0].contains("arc upgrade textplot"),
+            "{}",
+            refused[0]
+        );
     }
 
     #[test]
