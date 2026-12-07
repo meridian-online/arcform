@@ -490,6 +490,67 @@ fn the_written_descriptor_marks_the_constraints_the_sidecar_set() {
 }
 
 #[test]
+fn a_constraints_override_drops_finetypes_pattern_fit_end_to_end() {
+    let profile = r#"{"name":"widgets","resources":[{"name":"widgets","path":"widgets.parquet","schema":{"fields":[{"name":"id","type":"string","x-finetype-label":"representation.identifier.numeric_code","constraints":{"pattern":"^[0-9]+$|^W[0-9]{4}$"},"x-finetype-pattern-fit":{"canonical":"^[0-9]+$","outcome":"widened"}},{"name":"note","type":"string","x-finetype-label":"representation.text.word","constraints":{"pattern":"^[a-z]+$|^second$"},"x-finetype-pattern-fit":{"canonical":"^[a-z]+$","outcome":"widened"}}]}}]}"#;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let project = tmp.path().join("project");
+    write_project(
+        &project,
+        r#"{"fields": {
+            "id": {"constraints": {"minLength": 5, "maxLength": 5, "pattern": "^W[0-9]{4}$"}},
+            "note": {"description": "a curated note"}
+        }}"#,
+    );
+
+    let finetype_dir = tempfile::tempdir().unwrap();
+    write_fake_finetype(finetype_dir.path(), "9.9.9", profile);
+
+    let out = run_arc_with_fake_finetype(&project, finetype_dir.path());
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let descriptor: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(project.join("datapackage.json")).unwrap()).unwrap();
+    let fields = descriptor["resources"][0]["schema"]["fields"]
+        .as_array()
+        .unwrap();
+    let by = |name: &str| fields.iter().find(|f| f["name"] == name).unwrap();
+
+    // `id` replaced constraints, so finetype's pattern-fit is dropped and the curated keys are marked.
+    assert_eq!(by("id")["constraints"]["pattern"], "^W[0-9]{4}$");
+    assert_eq!(
+        by("id")["x-curated-constraints"],
+        serde_json::json!(["maxLength", "minLength", "pattern"])
+    );
+    assert_eq!(by("id").get("x-finetype-pattern-fit"), None);
+
+    // `note` overrode only prose, so finetype's pattern and pattern-fit survive.
+    assert_eq!(
+        by("note")["x-finetype-pattern-fit"],
+        serde_json::json!({"canonical": "^[a-z]+$", "outcome": "widened"})
+    );
+
+    // A sidecar that tries to set `x-finetype-pattern-fit` itself stops the run.
+    let bad_project = tmp.path().join("bad_project");
+    write_project(
+        &bad_project,
+        r#"{"fields": {"id": {"x-finetype-pattern-fit": {"canonical": "^[0-9]+$", "outcome": "widened"}}}}"#,
+    );
+    let out = run_arc_with_fake_finetype(&bad_project, finetype_dir.path());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "stderr: {stderr}");
+    assert!(stderr.contains("sets 'x-finetype-pattern-fit'"), "{stderr}");
+    assert!(
+        !bad_project.join("datapackage.json").exists(),
+        "a refused descriptor must not be written"
+    );
+}
+
+#[test]
 fn resource_path_override_wins_end_to_end() {
     // Every production descriptor.overrides.json sets `resource.path` to the
     // public URL, because finetype writes the local build path. If this merge
