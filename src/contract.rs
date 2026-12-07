@@ -624,7 +624,15 @@ pub fn steps_engine(
 ) -> StepsEngine {
     let built_in = Path::new(crate::engine::BUILT_IN);
     let installed = names.iter().map(|name| {
-        let reported = report.extensions.get(name).cloned().unwrap_or_default();
+        let mut reported = report.extensions.get(name).cloned().unwrap_or_default();
+        // Custom-repository extensions (such as Query.Farm's) are not listed by
+        // `duckdb_extensions()` in the post-run query without LOAD, so take `extension_version`
+        // from the step process that loaded the extension when the post-run query has none.
+        if reported.version.is_none()
+            && let Some((_, from_loaded)) = loaded.iter().find(|(n, _)| n == name)
+        {
+            reported.version = from_loaded.version.clone();
+        }
         (name, reported)
     });
     let loaded_only = loaded
@@ -2164,5 +2172,48 @@ steps:
         };
         let v_empty = serde_json::to_value(&engine_without).unwrap();
         assert!(v_empty.get("extensions_unreported").is_none());
+    }
+
+    #[test]
+    fn steps_engine_fills_missing_version_from_loaded_for_query_farm_extension() {
+        use crate::engine::{EngineReport, LoadedExtensions, ReportedExtension};
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("textplot.duckdb_extension");
+        std::fs::write(&file, b"textplot binary").unwrap();
+        let hash = crate::fetch_cache::hash_file(&file).unwrap();
+
+        let mut report = EngineReport {
+            version: Some("v2.0.0".into()),
+            platform: Some("osx_arm64".into()),
+            extensions: HashMap::new(),
+        };
+        report.extensions.insert(
+            "textplot".into(),
+            ReportedExtension {
+                path: Some(file),
+                repository: Some("query_farm".into()),
+                version: None,
+            },
+        );
+        let mut loaded = LoadedExtensions::default();
+        loaded.add(vec![(
+            "textplot".into(),
+            ReportedExtension {
+                path: None,
+                repository: None,
+                version: Some("32f0ce80ee".into()),
+            },
+        )]);
+
+        let se = steps_engine(report, &["textplot".into()], &loaded, &[]);
+        assert_eq!(
+            se.extensions,
+            vec![ExtensionEntry {
+                name: "textplot".into(),
+                repository: Some("query_farm".into()),
+                version: Some("32f0ce80ee".into()),
+                sha256: Some(hash),
+            }]
+        );
     }
 }

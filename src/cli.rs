@@ -1783,8 +1783,9 @@ pub fn upgrade_extension(
     let platform = engine
         .extension_platform()
         .map_err(|e| failed(e.to_string()))?;
+    let served_by = entry.source.description();
     let path = engine
-        .force_install_community_extension(name)
+        .force_install_vetted_extension(name, entry.source)
         .map_err(|e| failed(e.to_string()))?
         .ok_or_else(|| {
             failed(format!(
@@ -1809,7 +1810,7 @@ pub fn upgrade_extension(
     let style = terminal::Style::stdout();
     if old == Some(&hash) {
         let detail = format!(
-            "pinned {hash} already, the build the community registry serves; {} is unchanged",
+            "pinned {hash} already, the build {served_by} serves; {} is unchanged",
             spec.display()
         );
         println!(
@@ -1833,11 +1834,11 @@ pub fn upgrade_extension(
     crate::spec::edit_spec_with_history(dir, &edits, history)?;
     let detail = match old {
         Some(old) => format!(
-            "replaced the pin {old} with {hash}, the build the community registry serves, in {}",
+            "replaced the pin {old} with {hash}, the build {served_by} serves, in {}",
             spec.display()
         ),
         None => format!(
-            "pinned {hash}, the build the community registry serves, in {}",
+            "pinned {hash}, the build {served_by} serves, in {}",
             spec.display()
         ),
     };

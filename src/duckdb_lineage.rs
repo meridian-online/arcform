@@ -579,6 +579,7 @@ fn create(w: &mut Words) -> Option<Frame> {
     if NON_TABLE_CREATES.iter().any(|kw| w.eat(kw))
         || w.eat("index")
         || w.eat_all(&["unique", "index"])
+        || w.eat_all(&["extension", "repository"])
     {
         return Some(Frame::no_data());
     }
@@ -682,9 +683,7 @@ fn drop_stmt(w: &mut Words) -> Option<Frame> {
     const NON_TABLE_DROPS: [&str; 8] = [
         "macro", "function", "index", "schema", "sequence", "type", "secret", "database",
     ];
-    NON_TABLE_DROPS
-        .iter()
-        .any(|kw| w.eat(kw))
+    (NON_TABLE_DROPS.iter().any(|kw| w.eat(kw)) || w.eat_all(&["extension", "repository"]))
         .then(Frame::no_data)
 }
 
@@ -3622,6 +3621,37 @@ mod tests {
             shape(&reading.statements[0]),
             expect(Form::Pivot, &["raw"], &[])
         );
+    }
+
+    /// `CREATE [OR REPLACE] EXTENSION REPOSITORY` and `DROP EXTENSION REPOSITORY` read and
+    /// produce no tables.
+    #[test]
+    fn extension_repository_statements_frame_as_no_data() {
+        let piece_of = |sql: &str| {
+            let mut tokens = Vec::new();
+            let mut at = 0;
+            for word in sql.split_whitespace() {
+                let start = sql[at..].find(word).unwrap() + at;
+                tokens.push(Token {
+                    start,
+                    token_type: String::new(),
+                    word: word.to_string(),
+                });
+                at = start + word.len();
+            }
+            Piece {
+                text: sql.to_string(),
+                tokens,
+                line: 1,
+                byte_range: Some((0, sql.len())),
+            }
+        };
+        let create_stmt = piece_of(
+            "CREATE OR REPLACE EXTENSION REPOSITORY query_farm WITH PREFIX 'https://duckdb-extensions.query.farm'",
+        );
+        assert_eq!(frame(&create_stmt).form, Form::NoData);
+        let drop_stmt = piece_of("DROP EXTENSION REPOSITORY query_farm");
+        assert_eq!(frame(&drop_stmt).form, Form::NoData);
     }
 
     /// The reader takes nothing from the parser arc reads other steps with.
