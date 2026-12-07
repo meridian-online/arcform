@@ -1150,19 +1150,20 @@ impl Engine for DuckDbEngine {
         .map(|answers| {
             let mut report = read_report(&answers);
             for name in query_farm_names {
-                let needs_path = report
-                    .extensions
-                    .get(name)
-                    .is_none_or(|ext| ext.path.is_none());
-                if needs_path
-                    && let Some(path) =
-                        resolve_repo_extension_path(&answers, QUERY_FARM_ALIAS, name)
-                {
-                    let entry = report.extensions.entry(name.to_string()).or_default();
-                    entry.path = Some(path);
-                    if entry.repository.is_none() {
-                        entry.repository = Some(QUERY_FARM_ALIAS.to_string());
-                    }
+                // `duckdb_extensions()` lists main-directory installs (such as a stale community
+                // stub) rather than `repositories/query_farm/` files, so always resolve the
+                // repository path and never let a main-directory entry stand in for it.
+                if let Some(path) = resolve_repo_extension_path(&answers, QUERY_FARM_ALIAS, name) {
+                    report.extensions.insert(
+                        name.to_string(),
+                        ReportedExtension {
+                            path: Some(path),
+                            repository: Some(QUERY_FARM_ALIAS.to_string()),
+                            version: None,
+                        },
+                    );
+                } else {
+                    report.extensions.remove(name);
                 }
             }
             report
@@ -1238,10 +1239,12 @@ fn extension_dir_queries() -> String {
 }
 
 /// Run `install`, SQL that installs `name` from Query.Farm's repository with pinned keys, and
-/// return the installed file path. DuckDB v2.0.0 keeps custom-repository extensions under
-/// `<extension_directory>/<version>/<platform>/repositories/query_farm/<name>.duckdb_extension`
-/// and omits them from `duckdb_extensions().install_path`, so this falls back to resolving that
-/// path from DuckDB's own version, platform and extension-directory settings.
+/// return the installed file path under
+/// `<extension_directory>/<version>/<platform>/repositories/query_farm/<name>.duckdb_extension`.
+///
+/// Always resolves the `repositories/query_farm/` path rather than reading
+/// `duckdb_extensions().install_path`, because `duckdb_extensions()` omits custom-repository
+/// files and can instead report a stale main-directory community stub of the same name.
 fn install_query_farm_and_name(name: &str, install: &str, what: &str) -> Result<Option<PathBuf>> {
     if !is_plain_extension_name(name) {
         return Err(Error::EngineQuery {
@@ -1251,7 +1254,6 @@ fn install_query_farm_and_name(name: &str, install: &str, what: &str) -> Result<
     }
     let sql = format!(
         "{install} \
-         SELECT '{ANSWER_MARK}path' || chr(9) || install_path FROM duckdb_extensions() WHERE extension_name = '{name}' AND installed AND install_path <> ''; \
          SELECT '{ANSWER_MARK}version' || chr(9) || version(); \
          SELECT '{ANSWER_MARK}platform' || chr(9) || platform FROM pragma_platform(); \
          {}",
@@ -1282,9 +1284,9 @@ fn expand_home_dir(dir: &str, home: Option<&str>) -> PathBuf {
 /// Resolve the on-disk `.duckdb_extension` file for an extension installed from a custom
 /// repository `repo_alias`, from the tagged `arc-answer:` lines DuckDB printed.
 ///
-/// Prefers an explicit `path\t<install_path>` answer if present; otherwise follows DuckDB v2.0.0's
-/// extension directory precedence (`extension_directories`, then deprecated `extension_directory`,
-/// then `<home_directory>/.duckdb/extensions`, then `<HOME>/.duckdb/extensions`) and checks
+/// Follows DuckDB v2.0.0's extension directory precedence (`extension_directories`, then
+/// deprecated `extension_directory`, then `<home_directory>/.duckdb/extensions`, then
+/// `<HOME>/.duckdb/extensions`) and checks
 /// `<root>/<version>/<platform>/repositories/<repo_alias>/<name>.duckdb_extension`.
 fn resolve_repo_extension_path(
     answers: &[String],
@@ -1299,7 +1301,6 @@ fn resolve_repo_extension_path(
     let mut env_home: Option<String> = None;
     for answer in answers {
         match answer.split_once('\t') {
-            Some(("path", path)) if !path.is_empty() => return Some(PathBuf::from(path)),
             Some(("version", v)) => version = given(v),
             Some(("platform", p)) => platform = given(p),
             Some(("ext_dir", d)) if !d.is_empty() => ext_dirs.push(d.to_string()),
@@ -6418,20 +6419,17 @@ mod extension_tests {
             file
         };
 
-        // 1. Explicit `path` overrides everything.
-        let explicit = dir.path().join("explicit.duckdb_extension");
-        assert_eq!(
-            resolve_repo_extension_path(
-                &[format!("path\t{}", explicit.display())],
-                QUERY_FARM_ALIAS,
-                "textplot"
-            ),
-            Some(explicit)
-        );
-
-        // 2. `extension_directories` list checked in order, with `~/` expansion.
+        // 1. A main-directory file beside repositories/query_farm/ is ignored; only the
+        //    `repositories/query_farm/` file is returned.
         let home = dir.path().join("home");
         let missing = dir.path().join("missing");
+        let stale_main = home
+            .join("custom_ext")
+            .join("v2.0.0")
+            .join("osx_arm64")
+            .join("textplot.duckdb_extension");
+        std::fs::create_dir_all(stale_main.parent().unwrap()).unwrap();
+        std::fs::write(&stale_main, b"stale community stub").unwrap();
         let second = make_ext(&home.join("custom_ext"));
         let answers = vec![
             "version\tv2.0.0".to_string(),

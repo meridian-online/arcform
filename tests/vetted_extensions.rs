@@ -4671,8 +4671,15 @@ fn real_duckdb_pins_verifies_and_records_query_farm_extensions() {
     let version = ask("SELECT version();");
     let platform = ask("SELECT platform FROM pragma_platform();");
 
-    // Stage an installed file at the path DuckDB v2.0.0 uses for query_farm, so INSTALL leaves
-    // it untouched with no network access.
+    // Stage both a stale main-directory community stub AND the real `repositories/query_farm/`
+    // file so this proves DuckDB's main-directory `duckdb_extensions()` row never shadows the
+    // Query.Farm file in the pin check or run record.
+    let stale_community = home.path().join(format!(
+        ".duckdb/extensions/{version}/{platform}/textplot.duckdb_extension"
+    ));
+    fs::create_dir_all(stale_community.parent().unwrap()).unwrap();
+    fs::write(&stale_community, b"stale-community-stub-must-be-ignored").unwrap();
+
     let ext_path = home.path().join(format!(
         ".duckdb/extensions/{version}/{platform}/repositories/query_farm/textplot.duckdb_extension"
     ));
