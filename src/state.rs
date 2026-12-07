@@ -41,6 +41,14 @@ pub struct StepState {
     /// step whose remote asset yielded no certifiable validator, or a row written before
     /// this column existed.
     pub remote_state: String,
+    /// SHA-256 hex digest over every FILE, DIRECTORY or PATTERN asset this step reads
+    /// that another step in the manifest produces, as those files stood when the step
+    /// last succeeded: what it read from upstream. A run in which an upstream step re-runs
+    /// compares this with the same files after that step has run, and a step whose
+    /// upstream files hash the same is left fresh (see [`crate::runner`]'s
+    /// `upstream_input_hash`). Empty for a step that cannot skip, for a failure, and for
+    /// a row written before this column existed, which never matches.
+    pub input_hash: String,
     /// Result of last execution.
     pub status: StepStatus,
 }
@@ -170,7 +178,8 @@ pub trait StateBackend {
     /// external-read artifact hash (see [`StepState::artifact_hash`]), the packs it ran
     /// with (see [`StepState::pack_hash`]), the manifest parameters it referenced (see
     /// [`StepState::param_hash`]), its remote validators (see
-    /// [`StepState::remote_state`]), and status.
+    /// [`StepState::remote_state`]), what it read from upstream (see
+    /// [`StepState::input_hash`]), and status.
     #[allow(clippy::too_many_arguments)]
     fn record_step(
         &self,
@@ -180,6 +189,7 @@ pub trait StateBackend {
         pack_hash: &str,
         param_hash: &str,
         remote_state: &str,
+        input_hash: &str,
         status: StepStatus,
     ) -> Result<()>;
 
@@ -283,7 +293,11 @@ impl StateBackend for DuckDbStateBackend {
             -- Migration: a state db created before remote freshness checks has no
             -- remote_state. The empty default matches any step with no remote assets,
             -- and forces a step with remote assets to rerun once to capture validators.
-            ALTER TABLE _arcform_state ADD COLUMN IF NOT EXISTS remote_state TEXT DEFAULT '';",
+            ALTER TABLE _arcform_state ADD COLUMN IF NOT EXISTS remote_state TEXT DEFAULT '';
+            -- Migration: a state db created before upstream input hashing has no
+            -- input_hash. The empty default never matches a computed hash, so a step an
+            -- upstream re-run reaches runs once more and records one.
+            ALTER TABLE _arcform_state ADD COLUMN IF NOT EXISTS input_hash TEXT DEFAULT '';",
         )
         .map_err(|e| Error::StateBackend(e.to_string()))?;
         Ok(())
@@ -294,7 +308,8 @@ impl StateBackend for DuckDbStateBackend {
         let mut stmt = conn
             .prepare(
                 "SELECT sql_hash, coalesce(artifact_hash, ''), coalesce(pack_hash, ''), \
-                 coalesce(param_hash, ''), coalesce(remote_state, ''), status \
+                 coalesce(param_hash, ''), coalesce(remote_state, ''), status, \
+                 coalesce(input_hash, '') \
                  FROM _arcform_state WHERE step_name = ?1",
             )
             .map_err(|e| Error::StateBackend(e.to_string()))?;
@@ -306,12 +321,14 @@ impl StateBackend for DuckDbStateBackend {
             let param_hash: String = row.get(3)?;
             let remote_state: String = row.get(4)?;
             let status: String = row.get(5)?;
+            let input_hash: String = row.get(6)?;
             Ok(StepState {
                 sql_hash: hash,
                 artifact_hash,
                 pack_hash,
                 param_hash,
                 remote_state,
+                input_hash,
                 status: StepStatus::from_str(&status),
             })
         });
@@ -331,12 +348,13 @@ impl StateBackend for DuckDbStateBackend {
         pack_hash: &str,
         param_hash: &str,
         remote_state: &str,
+        input_hash: &str,
         status: StepStatus,
     ) -> Result<()> {
         let conn = self.open()?;
         conn.execute(
-            "INSERT OR REPLACE INTO _arcform_state (step_name, sql_hash, artifact_hash, pack_hash, param_hash, remote_state, last_run_at, status)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, current_timestamp, ?7)",
+            "INSERT OR REPLACE INTO _arcform_state (step_name, sql_hash, artifact_hash, pack_hash, param_hash, remote_state, input_hash, last_run_at, status)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, current_timestamp, ?8)",
             duckdb::params![
                 step_name,
                 sql_hash,
@@ -344,6 +362,7 @@ impl StateBackend for DuckDbStateBackend {
                 pack_hash,
                 param_hash,
                 remote_state,
+                input_hash,
                 status.as_str()
             ],
         )
@@ -440,9 +459,14 @@ impl DuckDbStateBackend {
         } else {
             "''"
         };
+        let input_hash = if columns.iter().any(|c| c == "input_hash") {
+            "coalesce(input_hash, '')"
+        } else {
+            "''"
+        };
         let mut stmt = conn
             .prepare(&format!(
-                "SELECT step_name, sql_hash, {artifact_hash}, {pack_hash}, {param_hash}, {remote_state}, status FROM _arcform_state"
+                "SELECT step_name, sql_hash, {artifact_hash}, {pack_hash}, {param_hash}, {remote_state}, status, {input_hash} FROM _arcform_state"
             ))
             .map_err(failed)?;
         let rows = stmt
@@ -456,6 +480,7 @@ impl DuckDbStateBackend {
                         pack_hash: row.get(3)?,
                         param_hash: row.get(4)?,
                         remote_state: row.get(5)?,
+                        input_hash: row.get(7)?,
                         status: StepStatus::from_str(&status),
                     },
                 ))
@@ -487,6 +512,7 @@ impl StateBackend for StateSnapshot {
     fn record_step(
         &self,
         step_name: &str,
+        _: &str,
         _: &str,
         _: &str,
         _: &str,
@@ -605,6 +631,7 @@ pub mod mock {
             pack_hash: &str,
             param_hash: &str,
             remote_state: &str,
+            input_hash: &str,
             status: StepStatus,
         ) -> Result<()> {
             self.states.borrow_mut().insert(
@@ -615,6 +642,7 @@ pub mod mock {
                     pack_hash: pack_hash.to_string(),
                     param_hash: param_hash.to_string(),
                     remote_state: remote_state.to_string(),
+                    input_hash: input_hash.to_string(),
                     status,
                 },
             );
@@ -664,7 +692,7 @@ mod tests {
 
         backend.init().unwrap();
         backend
-            .record_step("load", "abc", "def", "", "", "", StepStatus::Success)
+            .record_step("load", "abc", "def", "", "", "", "", StepStatus::Success)
             .unwrap();
         let snapshot = backend.snapshot().unwrap();
         let load = snapshot.get_step_state("load").unwrap().unwrap();
@@ -676,7 +704,7 @@ mod tests {
         assert!(snapshot.get_step_state("other").unwrap().is_none());
         assert!(
             snapshot
-                .record_step("load", "x", "y", "", "", "", StepStatus::Failed)
+                .record_step("load", "x", "y", "", "", "", "", StepStatus::Failed)
                 .is_err()
         );
     }
@@ -720,7 +748,16 @@ mod tests {
         assert_eq!(load.status, StepStatus::Success);
 
         backend
-            .record_step("probe", "h", "a", "addr@0123", "", "", StepStatus::Success)
+            .record_step(
+                "probe",
+                "h",
+                "a",
+                "addr@0123",
+                "",
+                "",
+                "",
+                StepStatus::Success,
+            )
             .unwrap();
         assert_eq!(
             backend.get_step_state("probe").unwrap().unwrap().pack_hash,
@@ -778,7 +815,7 @@ mod tests {
 
         let fp = r#"{"year":"0123"}"#;
         backend
-            .record_step("trending", "h", "a", "", fp, "", StepStatus::Success)
+            .record_step("trending", "h", "a", "", fp, "", "", StepStatus::Success)
             .unwrap();
         assert_eq!(
             backend
@@ -841,7 +878,16 @@ mod tests {
 
         let validators = r#"{"https://example.org/a.csv":{"etag":"\"v1\""}}"#;
         backend
-            .record_step("remote", "h", "a", "", "", validators, StepStatus::Success)
+            .record_step(
+                "remote",
+                "h",
+                "a",
+                "",
+                "",
+                validators,
+                "",
+                StepStatus::Success,
+            )
             .unwrap();
         assert_eq!(
             backend
@@ -860,6 +906,39 @@ mod tests {
                 .remote_state,
             validators
         );
+    }
+
+    /// A state table written before upstream input hashing has no `input_hash` column.
+    /// Its rows read it as empty, before and after `init` adds it, and a recorded one
+    /// round-trips through both the backend and a read-only snapshot.
+    #[test]
+    fn state_backend_migrates_pre_input_hash_database_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("pre_input.duckdb");
+        duckdb::Connection::open(&db)
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE _arcform_state (step_name TEXT PRIMARY KEY, sql_hash TEXT NOT NULL, \
+                 last_run_at TIMESTAMP NOT NULL DEFAULT current_timestamp, status TEXT NOT NULL, \
+                 artifact_hash TEXT DEFAULT '', pack_hash TEXT DEFAULT '', param_hash TEXT DEFAULT '', \
+                 remote_state TEXT DEFAULT ''); \
+                 INSERT INTO _arcform_state (step_name, sql_hash, status) VALUES ('load', 'abc', 'success');",
+            )
+            .unwrap();
+        let backend = DuckDbStateBackend::new(&db);
+        let input =
+            |b: &dyn StateBackend, step: &str| b.get_step_state(step).unwrap().unwrap().input_hash;
+        assert_eq!(input(&backend.snapshot().unwrap(), "load"), "");
+
+        backend.init().unwrap();
+        backend.init().unwrap(); // idempotent
+        assert_eq!(input(&backend, "load"), "");
+
+        backend
+            .record_step("shape", "h", "a", "", "", "", "in1", StepStatus::Success)
+            .unwrap();
+        assert_eq!(input(&backend, "shape"), "in1");
+        assert_eq!(input(&backend.snapshot().unwrap(), "shape"), "in1");
     }
 
     /// A state table written before artifact hashing has no `artifact_hash` column;
@@ -961,7 +1040,7 @@ mod tests {
 
         // Record and retrieve.
         backend
-            .record_step("foo", "abc123", "", "", "", "", StepStatus::Success)
+            .record_step("foo", "abc123", "", "", "", "", "", StepStatus::Success)
             .unwrap();
         let state = backend.get_step_state("foo").unwrap().unwrap();
         assert_eq!(state.sql_hash, "abc123");
@@ -1025,7 +1104,7 @@ mod tests {
         );
         // Tables are usable.
         backend
-            .record_step("s", "h", "", "", "", "", StepStatus::Success)
+            .record_step("s", "h", "", "", "", "", "", StepStatus::Success)
             .unwrap();
         assert_eq!(backend.get_step_state("s").unwrap().unwrap().sql_hash, "h");
     }
@@ -1041,7 +1120,7 @@ mod tests {
         let sql = "CREATE TABLE foo (id INT);";
         let hash = content_hash(sql.as_bytes());
         backend
-            .record_step("load", &hash, "", "", "", "", StepStatus::Success)
+            .record_step("load", &hash, "", "", "", "", "", StepStatus::Success)
             .unwrap();
 
         let state = backend.get_step_state("load").unwrap().unwrap();
