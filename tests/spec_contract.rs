@@ -63,7 +63,7 @@ fn the_exported_schema_describes_the_spec_it_loaded() {
     assert_eq!(params, ["trend_threshold"]);
     assert_eq!(
         manifest.params["trend_threshold"].default.as_deref(),
-        Some("10")
+        Some("300")
     );
 
     // Manifest-level defaults reach the caller intact.
