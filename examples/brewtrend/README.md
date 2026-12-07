@@ -29,8 +29,8 @@ This fetches Homebrew's catalogue + analytics into `data/`, loads them into Duck
 (`trends.db`), computes the trend ranking, exports `data/ranking.parquet`, and
 prints the top 20 to your terminal.
 
-Each package installed at least `trend_threshold` times in the last 30 days
-(default 300) gets a trend index: its mean daily installs over those 30 days
+Each package installed at least `trend_threshold` times (default 300) in the
+last 30 days, and in the 60 days before them, gets a trend index: its mean daily installs over those 30 days
 divided by its mean daily installs over the 60 days before them. Above 1 means
 installs are rising, below 1 falling. The ranking favours packages that are both
 rising and installed often. Raise the bar for what counts as "trending":

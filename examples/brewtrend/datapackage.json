@@ -24,7 +24,7 @@
           { "name": "category", "type": "string", "description": "Package kind: 'cask' or 'formula'.", "constraints": { "enum": ["cask", "formula"] } },
           { "name": "name", "type": "string", "description": "Package token / formula name." },
           { "name": "installs_30d", "type": "integer", "description": "Installs in the trailing 30 days." },
-          { "name": "trend_index", "type": "number", "description": "Momentum: mean daily installs over the last 30 days divided by mean daily installs over the 60 days before them; above 1 is rising, below 1 falling. 0 below the trend threshold or with no installs in the earlier 60 days." },
+          { "name": "trend_index", "type": "number", "description": "Momentum: mean daily installs over the last 30 days divided by mean daily installs over the 60 days before them; above 1 is rising, below 1 falling. 0 when either period has fewer installs than the trend threshold." },
           { "name": "description", "type": "string", "description": "Upstream package description." },
           { "name": "homepage", "type": "string", "format": "uri", "description": "Package homepage URL." }
         ],

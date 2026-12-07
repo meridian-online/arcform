@@ -4,7 +4,8 @@ engine_version: ">=2.0"
 db: trends.db
 
 # Runtime parameter — override with: arc run --param trend_threshold=1000
-# Minimum installs in the last 30 days for a package to get a trend index.
+# Minimum installs in the last 30 days, and in the 60 days before them, for a
+# package to get a trend index.
 # Read in trending.sql via getenv('ARC_PARAM_TREND_THRESHOLD').
 params:
   trend_threshold:
