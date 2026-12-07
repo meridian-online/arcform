@@ -493,18 +493,12 @@ pub(crate) fn measure_tables(db_path: &Path, tables: &[String]) -> IndexMap<Stri
         if !crate::contract::is_simple_ident(table) {
             continue;
         }
-        // The blocks the table's columns are stored in, counted once each, times the
-        // database's block size: DuckDB's own account of the table's bytes. A constant
-        // segment has no block (`-1`). `pragma_storage_info` refuses a view. The name is
-        // quoted, so a table called `order` or `group` is read as a table, not a keyword.
-        let ident = format!("\"{}\"", table.replace('"', "\"\""));
+        // `pragma_storage_info` refuses a view, so a view is left out. The name is quoted,
+        // so a table called `order` or `group` is read as a table, not a keyword.
+        let ident = crate::contract::quote_ident(table);
         let sql = format!(
-            "SELECT (SELECT count(*) FROM {ident}),\n  \
-             (SELECT count(DISTINCT b) FROM (\n    \
-             SELECT block_id AS b FROM pragma_storage_info('{ident}')\n    \
-             UNION ALL SELECT unnest(additional_block_ids) FROM pragma_storage_info('{ident}')\n  \
-             ) WHERE b >= 0)\n  \
-             * (SELECT block_size FROM pragma_database_size() WHERE database_name = current_database())"
+            "SELECT (SELECT count(*) FROM {ident}),\n  {}",
+            crate::contract::table_bytes_sql(&ident)
         );
         let Ok((rows, bytes)) = conn.query_row(&sql, [], |r| {
             Ok((r.get::<_, Option<i64>>(0)?, r.get::<_, Option<i64>>(1)?))
