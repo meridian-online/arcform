@@ -6324,6 +6324,26 @@ impl Operator for FinetypeValidate {
         let parquet = ctx.dir.join(&cfg.parquet);
         let schema = ctx.dir.join(&cfg.schema);
 
+        // The contract must exist before anything runs against it: `ft_validate` given
+        // a path with nothing at it reports no columns, which reads as zero rejects, so
+        // a deleted or never-written contract would pass the gate. A missing file is a
+        // deterministic misconfiguration → non-retryable, like a missing extension.
+        if !schema.is_file() {
+            return Err(Error::StepExecution {
+                step: "finetype_validate".to_string(),
+                source: std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!(
+                        "finetype_validate: no schema file at {} (resolved relative to \
+                         Protocol folder {}); write the contract there or fix `schema:` \
+                         in the step",
+                        schema.display(),
+                        ctx.dir.display()
+                    ),
+                ),
+            });
+        }
+
         // Locate the finetype DuckDB extension (per-step override relative to ctx.dir,
         // else FINETYPE_DUCKDB_EXT, else DuckDB's community extension). A missing
         // explicit file path is a deterministic misconfiguration → non-retryable.
@@ -12425,6 +12445,43 @@ out: build/records.jsonl
         assert!(assets_for("finetype_validate", Some(&bogus)).is_err());
     }
 
+    /// A drift contract that was deleted or never written must fail the gate, not pass
+    /// it: `ft_validate` given a path with nothing at it reports no columns, which reads
+    /// as zero rejects. The refusal is non-retryable (a missing file will still be
+    /// missing on the next attempt) and names the path it looked at. No finetype
+    /// extension is needed: the schema is checked before the extension is resolved.
+    #[test]
+    fn finetype_validate_fails_when_its_schema_file_is_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("a_directory.json")).unwrap();
+        let env = HashMap::new();
+        let ctx = test_ctx(dir.path(), &env);
+        let op = resolve("finetype_validate").unwrap();
+
+        for schema in ["schema.finetype.json", "a_directory.json"] {
+            let with: Value =
+                serde_yaml::from_str(&format!("parquet: build/data.parquet\nschema: {schema}"))
+                    .unwrap();
+            match op.run(&with, &ctx) {
+                Err(Error::StepExecution { step, source }) => {
+                    assert_eq!(step, "finetype_validate");
+                    assert_eq!(source.kind(), std::io::ErrorKind::NotFound);
+                    let msg = source.to_string();
+                    let expected = dir.path().join(schema).display().to_string();
+                    assert!(msg.contains(&expected), "must name {expected}; got:\n{msg}");
+                    assert!(
+                        msg.contains(&dir.path().display().to_string()),
+                        "must name the Protocol folder; got:\n{msg}"
+                    );
+                }
+                other => panic!(
+                    "{schema}: expected a non-retryable StepExecution, got {:?}",
+                    other.map(|_| ())
+                ),
+            }
+        }
+    }
+
     /// The finetype DuckDB extension the in-engine gate LOADs, or `None` to skip.
     ///
     /// `ci.yml` stages the published community build and sets
@@ -13014,6 +13071,8 @@ out: build/records.jsonl
     #[test]
     fn finetype_validate_missing_relative_extension_names_protocol_folder() {
         let dir = tempfile::tempdir().unwrap();
+        // The schema is checked first, so it must exist for the extension to be reached.
+        std::fs::write(dir.path().join("schema.json"), "{}").unwrap();
         let env = HashMap::new();
         let ctx = test_ctx(dir.path(), &env);
         let op = resolve("finetype_validate").unwrap();
