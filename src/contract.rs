@@ -311,8 +311,8 @@ pub struct AssetEntry {
     /// dir); `null` for relational (`table`/`source`) assets, whose `name` is the
     /// relation.
     pub path: Option<String>,
-    /// Measured byte size: on-disk length for `file` assets, DuckDB `estimated_size` for
-    /// relational assets. `null` when the artifact can't be measured (missing/unqueryable).
+    /// Measured byte size: on-disk length for `file` assets, the storage blocks a table
+    /// occupies times the block size for relational assets. `null` when the artifact can't be measured (missing/unqueryable).
     pub bytes: Option<u64>,
     /// Live measure: row count for table/source assets, if queryable.
     pub row_count: Option<i64>,
@@ -918,7 +918,7 @@ pub fn write_contract(runs_dir: &Path, run_id: &str, contract: &Contract) -> std
 ///
 /// Each asset is measured net-new at run end: `file` assets are stat'd + hashed on disk
 /// (reusing the `.arcmeta` sha256 when a fetch left one), relational assets get their
-/// DuckDB `estimated_size` + row count + a deterministic row hash. `dir` resolves the
+/// storage bytes + row count + a deterministic row hash. `dir` resolves the
 /// relative file paths lineage lifted from the SQL (see [`crate::introspect`]).
 fn build_assets(
     manifest: &Manifest,
@@ -1085,22 +1085,47 @@ fn walk_file_sizes(dir: &Path) -> Option<u64> {
     Some(total)
 }
 
-/// Engine-side measure for a relational asset: DuckDB `estimated_size` bytes + a
+/// SQL for a table's bytes as DuckDB stores them: the distinct storage blocks the table's
+/// columns occupy (`block_id` and `additional_block_ids` from `pragma_storage_info`, each
+/// `>= 0`; a constant segment has no block) times the database's `block_size`. Coarse, since
+/// two tables sharing a block both count it, but stable and DuckDB's own account.
+/// `duckdb_tables().estimated_size` is not used: it is a row estimate, not bytes.
+/// `ident` is the table's name already quoted as an identifier; `pragma_storage_info`
+/// refuses a view, so the query fails for one.
+pub(crate) fn table_bytes_sql(ident: &str) -> String {
+    let literal = ident.replace('\'', "''");
+    format!(
+        "(SELECT count(DISTINCT b) FROM (\n    \
+         SELECT block_id AS b FROM pragma_storage_info('{literal}')\n    \
+         UNION ALL SELECT unnest(additional_block_ids) FROM pragma_storage_info('{literal}')\n  \
+         ) WHERE b >= 0)\n  \
+         * (SELECT block_size FROM pragma_database_size() WHERE database_name = current_database())"
+    )
+}
+
+/// `name` quoted as a SQL identifier, so a table called `order` reads as a table.
+pub(crate) fn quote_ident(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
+}
+
+/// Engine-side measure for a relational asset: its storage bytes ([`table_bytes_sql`]) + a
 /// deterministic content hash. The hash is `sha256` over the relation's rows rendered as
 /// text and **ordered**, so it is independent of physical row order and shares the sha256-hex
 /// representation used for files. Best-effort: a non-identifier name or any query failure
-/// (missing/unqueryable relation) degrades to `None`, exactly like [`table_row_count`].
+/// (missing/unqueryable relation, or a view, which has no storage) degrades to `None`, exactly
+/// like [`table_row_count`].
 fn measure_table(conn: &duckdb::Connection, name: &str) -> (Option<u64>, Option<String>) {
     if !is_simple_ident(name) {
         return (None, None);
     }
     let bytes = conn
         .query_row(
-            "SELECT estimated_size FROM duckdb_tables() WHERE table_name = ?",
-            [name],
-            |r| r.get::<_, i64>(0),
+            &format!("SELECT {}", table_bytes_sql(&quote_ident(name))),
+            [],
+            |r| r.get::<_, Option<i64>>(0),
         )
         .ok()
+        .flatten()
         .filter(|n| *n >= 0)
         .map(|n| n as u64);
     // `CAST(<rel> AS VARCHAR)` renders each row as a struct literal; string_agg with an
@@ -1443,6 +1468,41 @@ fn days_to_date(days: u64) -> (u64, u64, u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_table_asset_measures_its_storage_bytes_not_its_row_estimate() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("m.duckdb");
+        {
+            let conn = duckdb::Connection::open(&db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE big AS SELECT n, n * 2 AS m FROM range(100000) r(n);\
+                 CREATE TABLE \"order\" AS SELECT * FROM range(2) r(n);\
+                 CREATE VIEW v AS SELECT 1 AS n; CHECKPOINT;",
+            )
+            .unwrap();
+        }
+        let conn = duckdb::Connection::open(&db).unwrap();
+        let block_size: i64 = conn
+            .query_row(
+                "SELECT block_size FROM pragma_database_size() \
+                 WHERE database_name = current_database()",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let (bytes, _) = measure_table(&conn, "big");
+        let bytes = bytes.expect("a table is measured");
+        // DuckDB's `estimated_size` for this table is 100000, its row count.
+        assert_ne!(bytes, 100_000);
+        assert!(bytes > 0 && bytes % block_size as u64 == 0, "{bytes}");
+        // The run record and the step's built-in measure give one figure.
+        let measured = crate::check::measure_tables(&db, &["big".to_string()]);
+        assert_eq!(measured["table:big.bytes"], Some(bytes as f64));
+        assert!(measure_table(&conn, "order").0.is_some_and(|b| b > 0));
+        assert_eq!(measure_table(&conn, "v").0, None, "a view has no storage");
+        assert_eq!(measure_table(&conn, "gone").0, None);
+    }
 
     #[test]
     fn newest_contract_with_engine_skips_a_truncated_record_and_one_without_duckdb_cli() {

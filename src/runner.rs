@@ -8748,11 +8748,11 @@ steps:
             .iter()
             .find(|st| st.produces.contains(&"widgets".to_string()))
             .expect("per-statement lineage records the produced table");
-        // Measured asset fields: a relational asset carries a DuckDB `estimated_size`
+        // Measured asset fields: a relational asset carries its storage bytes
         // and a deterministic sha256-hex content hash of its rows.
         assert!(
             widgets.bytes.is_some(),
-            "table bytes measured via estimated_size"
+            "table bytes measured from storage blocks"
         );
         let hash = widgets
             .content_hash
