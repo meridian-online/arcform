@@ -49,6 +49,10 @@ pub struct StepState {
     /// `upstream_input_hash`). Empty for a step that cannot skip, for a failure, and for
     /// a row written before this column existed, which never matches.
     pub input_hash: String,
+    /// When this row was last written, as text: the identity of the step's last
+    /// execution, which changes every time it runs. A step reading a table another step
+    /// produces records it in its `input_hash`, since a table has no bytes to compare.
+    pub last_run_at: String,
     /// Result of last execution.
     pub status: StepStatus,
 }
@@ -309,7 +313,7 @@ impl StateBackend for DuckDbStateBackend {
             .prepare(
                 "SELECT sql_hash, coalesce(artifact_hash, ''), coalesce(pack_hash, ''), \
                  coalesce(param_hash, ''), coalesce(remote_state, ''), status, \
-                 coalesce(input_hash, '') \
+                 coalesce(input_hash, ''), CAST(last_run_at AS VARCHAR) \
                  FROM _arcform_state WHERE step_name = ?1",
             )
             .map_err(|e| Error::StateBackend(e.to_string()))?;
@@ -322,6 +326,7 @@ impl StateBackend for DuckDbStateBackend {
             let remote_state: String = row.get(4)?;
             let status: String = row.get(5)?;
             let input_hash: String = row.get(6)?;
+            let last_run_at: String = row.get(7)?;
             Ok(StepState {
                 sql_hash: hash,
                 artifact_hash,
@@ -329,6 +334,7 @@ impl StateBackend for DuckDbStateBackend {
                 param_hash,
                 remote_state,
                 input_hash,
+                last_run_at,
                 status: StepStatus::from_str(&status),
             })
         });
@@ -466,7 +472,7 @@ impl DuckDbStateBackend {
         };
         let mut stmt = conn
             .prepare(&format!(
-                "SELECT step_name, sql_hash, {artifact_hash}, {pack_hash}, {param_hash}, {remote_state}, status, {input_hash} FROM _arcform_state"
+                "SELECT step_name, sql_hash, {artifact_hash}, {pack_hash}, {param_hash}, {remote_state}, status, {input_hash}, CAST(last_run_at AS VARCHAR) FROM _arcform_state"
             ))
             .map_err(failed)?;
         let rows = stmt
@@ -481,6 +487,7 @@ impl DuckDbStateBackend {
                         param_hash: row.get(4)?,
                         remote_state: row.get(5)?,
                         input_hash: row.get(7)?,
+                        last_run_at: row.get(8)?,
                         status: StepStatus::from_str(&status),
                     },
                 ))
@@ -600,6 +607,8 @@ pub mod mock {
         pub init_called: RefCell<bool>,
         /// Total retries recorded by the last finish_run call.
         pub total_retries: std::cell::Cell<usize>,
+        /// Counts `record_step` calls, standing in for the time a row was written.
+        pub writes: std::cell::Cell<usize>,
     }
 
     impl MockStateBackend {
@@ -609,6 +618,7 @@ pub mod mock {
                 runs: RefCell::new(Vec::new()),
                 init_called: RefCell::new(false),
                 total_retries: std::cell::Cell::new(0),
+                writes: std::cell::Cell::new(0),
             }
         }
     }
@@ -643,6 +653,10 @@ pub mod mock {
                     param_hash: param_hash.to_string(),
                     remote_state: remote_state.to_string(),
                     input_hash: input_hash.to_string(),
+                    last_run_at: {
+                        self.writes.set(self.writes.get() + 1);
+                        self.writes.get().to_string()
+                    },
                     status,
                 },
             );

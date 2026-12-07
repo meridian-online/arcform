@@ -956,9 +956,6 @@ pub fn run_with_options(
     let mut skipped = 0;
     let mut total_retries: usize = 0;
     let mut run_written: Vec<WrittenOutput> = Vec::new();
-    // Every step that has run in this run so far: the only steps whose outputs can have
-    // moved since the run's staleness was computed.
-    let mut ran: std::collections::HashSet<String> = std::collections::HashSet::new();
 
     // Earlier successful runs' measures are what a check reads as `measure_history`, and
     // are wanted only when a check or measure step could read them. Under `arc test` a CSV
@@ -1090,7 +1087,14 @@ pub fn run_with_options(
             // everything this one reads as it last read it, it is fresh after all.
             if is_stale
                 && let Some(reason) = staleness.propagated.get(&step.name)
-                && upstream_unchanged(step, dir, state, &asset_graph, &all_produced, &ran)?
+                && upstream_unchanged(
+                    step,
+                    &manifest.steps,
+                    dir,
+                    state,
+                    &asset_graph,
+                    &all_produced,
+                )?
             {
                 is_stale = false;
                 skip_reason = Some(*reason);
@@ -1494,8 +1498,15 @@ pub fn run_with_options(
                         // What it read from upstream, for a later run's upstream re-run to
                         // compare against. A step with no skip path never needs it.
                         let input_hash = if step_can_skip(step) {
-                            upstream_input_hash(step, dir, &asset_graph, &all_produced)
-                                .unwrap_or_default()
+                            upstream_input_hash(
+                                step,
+                                &manifest.steps,
+                                dir,
+                                state,
+                                &asset_graph,
+                                &all_produced,
+                            )?
+                            .unwrap_or_default()
                         } else {
                             String::new()
                         };
@@ -1509,7 +1520,6 @@ pub fn run_with_options(
                             &input_hash,
                             StepStatus::Success,
                         );
-                        ran.insert(step.name.clone());
                         // What the step's declared tools were at the moment it ran — the
                         // identity the next run compares against. Recorded here rather
                         // than at plan time so a step that was un-skipped and then never
@@ -3826,99 +3836,140 @@ fn produced_artifact_hash(
     Some(state::content_hash(buf.as_bytes()))
 }
 
-/// A content hash over what `step` reads from upstream: every FILE, DIRECTORY or
-/// PATTERN asset it reads that another step in the manifest produces, hashed as
-/// [`produced_artifact_hash`] hashes a name. Recorded when the step succeeds, and
-/// compared by [`upstream_unchanged`] once the steps upstream of it have run again.
+/// A fingerprint of what `step` reads from upstream, recorded when the step succeeds
+/// and compared by [`upstream_unchanged`] once the steps upstream of it have run again.
 ///
-/// `None` when one of those assets cannot be read or has an ambiguous declared spelling:
-/// an absence is never evidence of sameness, so nothing unreadable can certify a skip.
+/// For each asset it reads that another step produces:
+///
+/// - a FILE, DIRECTORY or PATTERN with one producer, read but not also written by this
+///   step, enters by its content, hashed as [`produced_artifact_hash`] hashes a name.
+///   Its spelling and kind are the producer's, the declaration that names what is on
+///   disk; a reader may spell it differently.
+/// - anything else (a table or remote object, which has no bytes arc reads; a name
+///   more than one step produces; a file this step also rewrites in place) enters by
+///   the identity of each producer's last execution
+///   ([`StepState::last_run_at`](crate::state::StepState::last_run_at)), so it matches
+///   only while none of them has run since this step last read it.
+///
+/// A producer that captures its standard output (`output:`) also enters by its last
+/// execution, since what it captured reaches later steps outside any asset.
+///
+/// `None` when a hashed asset cannot be read or has an ambiguous spelling: an absence
+/// is never evidence of sameness, so nothing unreadable can certify a skip.
 fn upstream_input_hash(
     step: &crate::manifest::Step,
+    steps: &[crate::manifest::Step],
     dir: &Path,
+    state: &dyn StateBackend,
     asset_graph: &AssetGraph,
     all_produced: &std::collections::HashSet<String>,
-) -> Option<String> {
-    let assets = asset_graph.steps.get(&step.name)?;
-    let mut names: Vec<&String> = assets
-        .reads
-        .iter()
-        .filter(|n| {
-            is_hashable_kind(assets, n)
-                && all_produced.contains(n.as_str())
-                && !assets.produces.contains(*n)
-        })
-        .collect();
-    names.sort();
-    names.dedup();
+) -> Result<Option<String>> {
+    let Some(assets) = asset_graph.steps.get(&step.name) else {
+        return Ok(None);
+    };
+    let last_run = |producer: &str| -> Result<String> {
+        Ok(state
+            .get_step_state(producer)?
+            .map_or_else(|| "never".to_string(), |s| s.last_run_at))
+    };
+    let mut entries: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
+    for read in &assets.reads {
+        if !all_produced.contains(read.as_str()) {
+            continue;
+        }
+        let producers: Vec<(&String, &StepAssets)> = asset_graph
+            .steps
+            .iter()
+            .filter(|(name, sa)| *name != &step.name && sa.produces.contains(read))
+            .collect();
+        for (name, _) in &producers {
+            if steps.iter().any(|s| &s.name == *name && s.output.is_some()) {
+                entries.insert(format!("ran\u{1f}{name}"), last_run(name)?);
+            }
+        }
+        match producers.as_slice() {
+            // Only this step produces it: its own artifact hash covers it.
+            [] => {}
+            [(_, producer)]
+                if is_hashable_kind(producer, read) && !assets.produces.contains(read) =>
+            {
+                let raw = match producer.declared_case.get(read) {
+                    Some(raws) if raws.len() == 1 => raws.iter().next().unwrap(),
+                    Some(raws) if raws.len() > 1 => return Ok(None),
+                    _ => read,
+                };
+                let full = dir.join(raw);
+                let digest = match declared_kind_of(producer, read) {
+                    AssetKind::Directory => state::hash_directory_contents(&full),
+                    AssetKind::Pattern => hash_pattern_matches(dir, raw),
+                    _ => std::fs::read(&full).ok().map(|b| state::content_hash(&b)),
+                };
+                let Some(digest) = digest else {
+                    return Ok(None);
+                };
+                entries.insert(format!("read\u{1f}{read}"), digest);
+            }
+            _ => {
+                for (name, _) in &producers {
+                    entries.insert(format!("ran\u{1f}{name}"), last_run(name)?);
+                }
+            }
+        }
+    }
     let mut buf = String::new();
-    for name in names {
-        let raw = match assets.declared_case.get(name) {
-            Some(raws) if raws.len() == 1 => raws.iter().next().unwrap(),
-            Some(raws) if raws.len() > 1 => return None,
-            _ => name,
-        };
-        let full = dir.join(raw);
-        let digest = match declared_kind_of(assets, name) {
-            AssetKind::Directory => state::hash_directory_contents(&full),
-            AssetKind::Pattern => hash_pattern_matches(dir, raw),
-            _ => std::fs::read(&full).ok().map(|b| state::content_hash(&b)),
-        }?;
-        buf.push_str(name);
+    for (key, value) in &entries {
+        buf.push_str(key);
         buf.push('\u{1f}');
-        buf.push_str(&digest);
+        buf.push_str(value);
         buf.push('\n');
     }
-    Some(state::content_hash(buf.as_bytes()))
+    Ok(Some(state::content_hash(buf.as_bytes())))
 }
 
-/// Whether a step that is stale only because a step upstream of it is reads exactly
-/// what it read when it last succeeded, so it can stay skipped.
+/// Whether a step that is stale only because a step upstream of it is can stay skipped:
+/// what it reads from upstream is as it was when the step last succeeded, and its own
+/// outputs and external reads still hash as they did then.
 ///
 /// The steps upstream that re-run are often ones that re-run on every run (a fetch of a
 /// remote catalogue, a command with no preconditions) and rewrite their output with the
 /// same bytes. A step is held to what it reads, not to whether its upstream ran:
 ///
-/// - each asset it reads that a step `ran` in this run produces must be one arc hashes
-///   (a file, directory or pattern). A table, a remote object or anything else a step
-///   that ran wrote has no bytes to compare, so it runs.
 /// - its recorded [`StepState::input_hash`](crate::state::StepState::input_hash) must
 ///   be present and equal to [`upstream_input_hash`] now. An empty one (a step that last
 ///   ran before this was recorded) never matches. Comparing against what this step
 ///   read, rather than against the upstream step's previous output, keeps a run that
-///   stopped between the two from leaving it skipped on bytes it never read.
+///   stopped between the two from leaving it skipped on data it never read.
+/// - its [`produced_artifact_hash`] must still equal the one recorded, checked again
+///   here because the steps that ran before it in this run could have written to its
+///   outputs or to a file it reads that no step declares.
 fn upstream_unchanged(
     step: &crate::manifest::Step,
+    steps: &[crate::manifest::Step],
     dir: &Path,
     state: &dyn StateBackend,
     asset_graph: &AssetGraph,
     all_produced: &std::collections::HashSet<String>,
-    ran: &std::collections::HashSet<String>,
 ) -> Result<bool> {
-    let Some(assets) = asset_graph.steps.get(&step.name) else {
-        return Ok(false);
-    };
-    let reads_unhashed_output_of_a_step_that_ran = assets.reads.iter().any(|read| {
-        !is_hashable_kind(assets, read)
-            && ran.iter().any(|r| {
-                r != &step.name
-                    && asset_graph
-                        .steps
-                        .get(r)
-                        .is_some_and(|sa| sa.produces.contains(read))
-            })
-    });
-    if reads_unhashed_output_of_a_step_that_ran {
-        return Ok(false);
-    }
     let Some(prior) = state.get_step_state(&step.name)? else {
         return Ok(false);
     };
     if prior.input_hash.is_empty() {
         return Ok(false);
     }
-    Ok(upstream_input_hash(step, dir, asset_graph, all_produced)
-        .is_some_and(|now| now == prior.input_hash))
+    let artifacts = produced_artifact_hash(
+        step,
+        dir,
+        asset_graph,
+        all_produced,
+        Unreadable::for_step(step),
+    );
+    if artifacts.as_deref() != Some(prior.artifact_hash.as_str()) {
+        return Ok(false);
+    }
+    Ok(
+        upstream_input_hash(step, steps, dir, state, asset_graph, all_produced)?
+            .is_some_and(|now| now == prior.input_hash),
+    )
 }
 
 #[cfg(all(test, feature = "http-fetch"))]
@@ -6339,6 +6390,74 @@ mod tests {
                     "CREATE TABLE summary AS SELECT count(*) FROM customers;"
                 ]
             );
+        }
+    }
+
+    /// A table has no bytes to compare, so a reader of one is held to its producer's
+    /// last execution. A run that rebuilt the table and stopped before the reader leaves
+    /// the reader to run in the next run, even though the producer, its input now
+    /// unchanged, is skipped there.
+    #[test]
+    fn a_table_rebuilt_in_a_stopped_run_makes_its_reader_run_next_time() {
+        let dir = tempfile::tempdir().unwrap();
+        setup_project(
+            dir.path(),
+            "name: t\nengine: duckdb\nsteps:\n\
+             \x20 - name: fetch\n    command: \"fetch\"\n    produces: [build/a.txt]\n\
+             \x20 - name: load\n    sql: models/load.sql\n    depends_on: [build/a.txt]\n\
+             \x20 - name: export\n    sql: models/export.sql\n",
+            &[
+                ("build/a.txt", "one\n"),
+                ("models/load.sql", "CREATE TABLE customers (id INT);\n"),
+                (
+                    "models/export.sql",
+                    "CREATE TABLE summary AS SELECT count(*) FROM customers;\n",
+                ),
+            ],
+        );
+        let load = "CREATE TABLE customers (id INT);";
+        let export = "CREATE TABLE summary AS SELECT count(*) FROM customers;";
+        let state = MockStateBackend::new();
+        run(dir.path(), &MockEngine::new(), &state, false).unwrap();
+        let settled = MockEngine::new();
+        run(dir.path(), &settled, &state, false).unwrap();
+        assert!(sql_run(&settled).is_empty(), "{:?}", sql_run(&settled));
+
+        // New bytes; `load` rebuilds the table and the run is killed before `export`.
+        let export_before = state.states.borrow().get("export").cloned().unwrap();
+        fs::write(dir.path().join("build/a.txt"), "two\n").unwrap();
+        let killed = MockEngine::new();
+        killed.set_fail_on_call(2, 99, "killed");
+        assert!(run(dir.path(), &killed, &state, false).is_err());
+        assert_eq!(sql_run(&killed), [load, export]);
+        state
+            .states
+            .borrow_mut()
+            .insert("export".to_string(), export_before);
+
+        let engine = MockEngine::new();
+        run(dir.path(), &engine, &state, false).unwrap();
+        assert_eq!(sql_run(&engine), [export]);
+    }
+
+    /// What a step captures with `output:` reaches later steps outside any asset, so a
+    /// step reading a file from such a step runs whenever it does, as before.
+    #[test]
+    fn a_step_after_one_that_captures_its_output_runs_when_that_one_does() {
+        let dir = tempfile::tempdir().unwrap();
+        setup_project(
+            dir.path(),
+            "name: t\nengine: duckdb\nsteps:\n\
+             \x20 - name: fetch\n    command: \"fetch\"\n    output: tag\n    produces: [build/a.txt]\n\
+             \x20 - name: load\n    sql: models/load.sql\n    depends_on: [build/a.txt]\n",
+            &[("build/a.txt", "one\n"), ("models/load.sql", "SELECT 1;\n")],
+        );
+        let state = MockStateBackend::new();
+        run(dir.path(), &MockEngine::new(), &state, false).unwrap();
+        for _ in 0..2 {
+            let engine = MockEngine::new();
+            run(dir.path(), &engine, &state, false).unwrap();
+            assert_eq!(sql_run(&engine), ["SELECT 1;"]);
         }
     }
 
