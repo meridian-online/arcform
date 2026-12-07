@@ -21,6 +21,7 @@ use crate::notify;
 use crate::operator;
 use crate::precondition;
 use crate::precondition::Precondition;
+use crate::remote_freshness;
 use crate::state::{self, SkipReason, StateBackend, StepStatus};
 use crate::terminal::{self, VerbTone};
 
@@ -1232,8 +1233,28 @@ pub fn run_with_options(
                     total_retries += 1;
                 }
 
+                // Capture external remote read validators BEFORE execution (and before
+                // clamping `step_timeout` to the remaining pipeline time, so probe time
+                // is accounted for in the pipeline budget). Re-probed per retry attempt
+                // so a retry never reuses an earlier attempt's validator.
+                let step_remote = if step_can_skip(step) {
+                    remote_freshness::step_remote_assets(
+                        asset_graph.steps.get(&step.name),
+                        &all_produced,
+                    )
+                } else {
+                    remote_freshness::StepRemoteAssets::None
+                };
+                let pre_read_validators = match &step_remote {
+                    remote_freshness::StepRemoteAssets::Urls { reads, .. } if !reads.is_empty() => {
+                        remote_freshness::probe_urls(reads)
+                    }
+                    _ => Some(std::collections::BTreeMap::new()),
+                };
+
                 // Compute step timeout per attempt, clamped to remaining pipeline time.
-                // Recomputed each iteration so backoff sleep + prior attempts are accounted for.
+                // Recomputed each iteration so backoff sleep, prior attempts and remote
+                // read probes are accounted for.
                 let step_timeout = {
                     let step_t = step.timeout_sec.map(Duration::from_secs_f64);
                     if let Some(pt) = pipeline_timeout {
@@ -1433,6 +1454,28 @@ pub fn run_with_options(
                             }
                             hash.unwrap_or_else(|| "MISSING".to_string())
                         };
+                        let remote_state = match (&step_remote, pre_read_validators) {
+                            (
+                                remote_freshness::StepRemoteAssets::Urls { produces, .. },
+                                Some(mut map),
+                            ) => {
+                                // Remote outputs are probed AFTER execution so we record
+                                // the ETag / Last-Modified of what the step just wrote.
+                                let post = if produces.is_empty() {
+                                    Some(std::collections::BTreeMap::new())
+                                } else {
+                                    remote_freshness::probe_urls(produces)
+                                };
+                                match post {
+                                    Some(produced_map) => {
+                                        map.extend(produced_map);
+                                        remote_freshness::encode_remote_state(&map)
+                                    }
+                                    None => String::new(),
+                                }
+                            }
+                            _ => String::new(),
+                        };
                         let (pack_usages, pack_hash) = pack_plan.usage_for_step(&step.name);
                         let param_hash =
                             step_param_fingerprint(step, dir, &manifest.params, &resolved_params);
@@ -1442,6 +1485,7 @@ pub fn run_with_options(
                             &artifact_hash,
                             &pack_hash,
                             &param_hash,
+                            &remote_state,
                             StepStatus::Success,
                         );
                         // What the step's declared tools were at the moment it ran — the
@@ -1613,6 +1657,7 @@ pub fn run_with_options(
                             "",
                             "",
                             "",
+                            "",
                             StepStatus::Failed,
                         );
                         let _ = state.finish_run(&run_id, executed, "error", total_retries);
@@ -1651,7 +1696,8 @@ pub fn run_with_options(
                     )
                 );
                 executed += 1;
-                let _ = state.record_step(&step.name, &sql_hash, "", "", "", StepStatus::Failed);
+                let _ =
+                    state.record_step(&step.name, &sql_hash, "", "", "", "", StepStatus::Failed);
                 let _ = state.finish_run(&run_id, executed, "failed", total_retries);
                 stream.step(&step.name, "failed");
                 step_outcomes.insert(
@@ -2518,6 +2564,9 @@ fn precondition_skip_reason(preconditions: &[Precondition]) -> SkipReason {
 /// - A local asset pack it uses resolves to a different `pack_sha256` than it ran with
 ///   (see [`PackPlan::staleness_reason`]); an unpinned rolling pack that is not installed
 ///   is not compared, so removing one keeps a clean step clean
+/// - Any REMOTE asset it produces, or reads with no manifest producer, has changed
+///   validator or could not be checked against its prior validator (see
+///   [`remote_freshness`])
 /// - A manifest parameter it references (through `ARC_PARAM_<NAME>`) changed value, was
 ///   not recorded at its last run, or was removed from the manifest (see [`param_staleness`])
 /// - An upstream step (via asset graph) is stale (downstream propagation)
@@ -2526,10 +2575,11 @@ fn precondition_skip_reason(preconditions: &[Precondition]) -> SkipReason {
 /// contract can distinguish a hash-clean skip from a precondition-driven one.
 ///
 /// `env` is what a precondition is evaluated with. With `None` no precondition is
-/// evaluated: a hash-clean step that has them, and each fresh step downstream of one,
-/// is put in `undecided` rather than judged. A run always passes its environment.
-/// `resolved_params` carries the run's resolved `ARC_PARAM_*` values (every manifest
-/// parameter for a run, or the available values for a read-only `would_run` query).
+/// evaluated and no remote source is probed: a locally clean step that has either, and
+/// each fresh step downstream of one, is put in `undecided` rather than judged. A run
+/// always passes its environment. `resolved_params` carries the run's resolved
+/// `ARC_PARAM_*` values (every manifest parameter for a run, or the available values for
+/// a read-only `would_run` query).
 #[allow(clippy::too_many_arguments)]
 fn compute_staleness(
     manifest: &Manifest,
@@ -2591,19 +2641,23 @@ fn compute_staleness(
         }
 
         // Config staleness (a `sql:` file's bytes, an `op:` step's `with:` block, a
-        // `command:` step's own command line) AND artifact staleness (do the bytes
-        // this step is answerable for still hold). A `command:` step used to reach
-        // NEITHER — it returned above on its preconditions alone — so a
-        // precondition-gated one skipped while the artifact it produced was
+        // `command:` step's own command line), local artifact staleness (do the bytes
+        // this step is answerable for still hold), and remote asset freshness (conditional
+        // HTTP(S) HEAD or OpenDAL S3 stat against prior recorded validators). A `command:`
+        // step used to reach NONE of these — it returned above on its preconditions alone
+        // — so a precondition-gated one skipped while the artifact it produced was
         // rewritten underneath it and while its own command line was edited.
-        let mut hash_stale = is_hash_stale(step, dir, state, asset_graph, all_produced)?;
+        let mut hash_check =
+            is_hash_stale(step, dir, state, asset_graph, all_produced, env.is_some())?;
         let mut param_undecided = false;
         // Config and outputs hold: a pack or referenced parameter may still have moved.
-        if !hash_stale && let Some(prior) = state.get_step_state(&step.name)? {
+        if hash_check != HashCheck::Stale
+            && let Some(prior) = state.get_step_state(&step.name)?
+        {
             if packs.requires_packs(&step.name)
                 && let Some(reason) = packs.staleness_reason(&step.name, &prior.pack_hash)
             {
-                hash_stale = true;
+                hash_check = HashCheck::Stale;
                 stale_reasons.insert(step.name.clone(), reason);
             } else {
                 match param_staleness(
@@ -2615,7 +2669,7 @@ fn compute_staleness(
                 ) {
                     ParamStaleness::Fresh => {}
                     ParamStaleness::Stale(reason) => {
-                        hash_stale = true;
+                        hash_check = HashCheck::Stale;
                         stale_reasons.insert(step.name.clone(), reason);
                     }
                     ParamStaleness::Undecided => {
@@ -2626,19 +2680,26 @@ fn compute_staleness(
         }
 
         if step.preconditions.is_empty() {
-            // No preconditions — hash only (backwards compat).
-            if hash_stale {
-                stale.insert(step.name.clone());
-            } else if param_undecided {
-                undecided.insert(step.name.clone());
-            } else {
-                reasons.insert(step.name.clone(), SkipReason::HashClean);
+            // No preconditions — hash + remote validators + parameters.
+            match hash_check {
+                HashCheck::Stale => {
+                    stale.insert(step.name.clone());
+                }
+                HashCheck::Undecided => {
+                    undecided.insert(step.name.clone());
+                }
+                HashCheck::Fresh if param_undecided => {
+                    undecided.insert(step.name.clone());
+                }
+                HashCheck::Fresh => {
+                    reasons.insert(step.name.clone(), SkipReason::HashClean);
+                }
             }
         } else if let Some(env) = env {
             // AND: hash AND preconditions must both be fresh to skip.
             let preconditions_fresh =
                 precondition::evaluate_all(&step.preconditions, dir, &step.name, env)?;
-            if hash_stale || !preconditions_fresh {
+            if hash_check != HashCheck::Fresh || !preconditions_fresh {
                 stale.insert(step.name.clone());
             } else if param_undecided {
                 undecided.insert(step.name.clone());
@@ -2649,12 +2710,12 @@ fn compute_staleness(
                     precondition_skip_reason(&step.preconditions),
                 );
             }
-        } else if hash_stale {
+        } else if hash_check == HashCheck::Stale {
             stale.insert(step.name.clone());
         } else {
-            // Evaluating a precondition can run a command, ask the network or discard
-            // a fetch's sidecar, so with no environment none is evaluated, and only they
-            // could say whether this hash-clean step would run.
+            // Evaluating a precondition or probing a remote source can run a command,
+            // ask the network or discard a fetch's sidecar, so with no environment
+            // neither runs, and only they could say whether this step would run.
             undecided.insert(step.name.clone());
         }
     }
@@ -2686,19 +2747,20 @@ fn compute_staleness(
 
 /// Which steps `arc run` would run now, without `--force`, as far as can be said
 /// without running anything: `stale`, the steps it would run, and `undecided`, the
-/// steps only a precondition or an unresolved required parameter (no value from the CLI,
-/// dotenv or a default) could decide, with the fresh steps downstream of one. Every other
-/// step would be skipped.
+/// steps only a precondition, a remote freshness probe or an unresolved required
+/// parameter (no value from the CLI, dotenv or a default) could decide, with the fresh
+/// steps downstream of one. Every other step would be skipped.
 ///
 /// Runs nothing and writes nothing. The staleness is the run's own, with three
-/// differences. No precondition is evaluated, because evaluating one can run a command,
-/// ask the network or discard a fetch's sidecar. Parameters are resolved from available
-/// CLI overrides, dotenv files and manifest defaults without failing on missing required
-/// parameters, leaving any hash-clean step that references an unresolved required
-/// parameter undecided. And the state is read from a [`state::StateSnapshot`], so a
-/// Protocol that has never run creates no database here and reads as every step stale. A
-/// run's checks before staleness (the engine, the extensions, the order of steps) are not
-/// made: this says which steps would run, not whether the run would start.
+/// differences. No precondition is evaluated and no remote source is probed, because
+/// either can run a command, ask the network or discard a fetch's sidecar. Parameters
+/// are resolved from available CLI overrides, dotenv files and manifest defaults without
+/// failing on missing required parameters, leaving any hash-clean step that references an
+/// unresolved required parameter undecided. And the state is read from a
+/// [`state::StateSnapshot`], so a Protocol that has never run creates no database here
+/// and reads as every step stale. A run's checks before staleness (the engine, the
+/// extensions, the order of steps) are not made: this says which steps would run, not
+/// whether the run would start.
 pub(crate) struct WouldRun {
     pub stale: std::collections::HashSet<String>,
     pub undecided: std::collections::HashSet<String>,
@@ -2744,10 +2806,11 @@ fn would_run_with(
 }
 
 /// What `arc run --preflight-assets` reports for the Protocol in `dir`: the packs the
-/// steps that would run need (and the steps only a precondition or unresolved required
-/// parameter could decide), each classed as installed, to download without asking, to
-/// confirm, corrupt, or pinned at a revision this arc does not know. Runs no step,
-/// evaluates no precondition and downloads nothing.
+/// steps that would run need (and the steps only a precondition, a remote freshness probe
+/// or an unresolved required parameter could decide), each classed as installed, to
+/// download without asking, to confirm, corrupt, or pinned at a revision this arc does
+/// not know. Runs no step, evaluates no precondition, probes no remote source and
+/// downloads nothing.
 ///
 /// With `force`, as `arc run --force` runs every step, every step's packs are reported.
 pub(crate) fn preflight_assets(
@@ -3078,12 +3141,26 @@ pub(crate) fn parse_params(raw: &[String]) -> Result<Vec<(String, String)>> {
     Ok(parsed)
 }
 
-/// Check whether a SQL or op step's staleness hash has changed since the last run.
+/// Outcome of checking a step's config hash, local artifacts and remote validators.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HashCheck {
+    /// Config, local artifacts and remote validators all match the prior successful run.
+    Fresh,
+    /// At least one input, output, config or remote validator changed or could not be
+    /// certified.
+    Stale,
+    /// Config and local artifacts match and prior remote validators exist, but network
+    /// probing is disabled (`allow_network == false`, i.e. read-only `would_run`).
+    Undecided,
+}
+
+/// Check whether a step's config hash, local artifacts or remote assets have changed since
+/// its last successful run.
 ///
-/// Returns true (stale) if: no prior state, prior failure, config hash mismatch, a
-/// missing SQL file, **or the step's [`produced_artifact_hash`] no longer matches what
-/// was recorded at its last success** — i.e. a file it produced, or a file it reads
-/// that nothing in the manifest produces, was changed, truncated or deleted since.
+/// Returns [`HashCheck::Stale`] if: no prior state (for `sql:`/`op:`), prior failure,
+/// config hash mismatch, missing SQL file, **the step's [`produced_artifact_hash`] no
+/// longer matches what was recorded at its last success**, or **any remote asset it reads
+/// or produces changed or offered no certifiable validator** (see [`remote_freshness`]).
 ///
 /// The config-hash checks alone can only answer "would the same inputs produce the
 /// same outputs" — never "do the outputs still hold." An asset-centric engine has to
@@ -3095,7 +3172,8 @@ fn is_hash_stale(
     state: &dyn StateBackend,
     asset_graph: &AssetGraph,
     all_produced: &std::collections::HashSet<String>,
-) -> Result<bool> {
+    allow_network: bool,
+) -> Result<HashCheck> {
     let prior = state.get_step_state(&step.name)?;
 
     match prior {
@@ -3108,10 +3186,14 @@ fn is_hash_stale(
         // fresh clone. The cost is that such a step's artifact hash is not baselined
         // until it has run once; until then its bytes are covered by whatever reads
         // them, not by it.
-        None => Ok(step.command.is_none()),
+        None => Ok(if step.command.is_none() {
+            HashCheck::Stale
+        } else {
+            HashCheck::Fresh
+        }),
         Some(prior_state) => {
             if prior_state.status == StepStatus::Failed {
-                return Ok(true); // Previously failed.
+                return Ok(HashCheck::Stale); // Previously failed.
             }
 
             let config_stale = if step.op.is_some() {
@@ -3137,34 +3219,13 @@ fn is_hash_stale(
             };
 
             if config_stale {
-                return Ok(true);
+                return Ok(HashCheck::Stale);
             }
 
-            // Config is unchanged — now ask whether the assets this step is
+            // Config is unchanged — now ask whether the local assets this step is
             // answerable for still hold. This is the check that catches a produced
             // file being edited, truncated or deleted underneath an unchanged
             // manifest, which config hashing alone structurally cannot see.
-            //
-            // `None` means at least one asset this step is answerable for could not
-            // be confidently hashed right now — it is currently unreadable (missing,
-            // permission-denied — NOT truncated: `fs::read` succeeds on an empty
-            // file and yields `Some(hash_of_empty)`, a real digest that compares
-            // correctly against a non-empty prior hash; a Directory-kind asset is
-            // unreadable the same way when the directory itself is absent, via
-            // `hash_directory_contents` — never via a bare `is_dir()` presence
-            // check, which cannot tell an emptied directory from a populated one;
-            // a Pattern or Table never reaches this function at all — see
-            // `produced_artifact_hash`'s kind dispatch), or its
-            // declared spelling is itself ambiguous (see `produced_artifact_hash`). Either way
-            // this forces staleness unconditionally rather than comparing against
-            // `prior_state.artifact_hash` — an absence must never be allowed to read
-            // as "unchanged" against a PRIOR absence. Two runs of a step whose
-            // declared artifact was never actually written under its declared name
-            // would otherwise both hash to the same `MISSING` sentinel and compare
-            // equal forever, which is the graph asserting a file is produced while
-            // nothing is on disk and the run reporting success — the defect this
-            // whole mechanism exists to close, reached through the one case a plain
-            // sentinel string cannot distinguish from genuine freshness.
             match produced_artifact_hash(
                 step,
                 dir,
@@ -3172,13 +3233,42 @@ fn is_hash_stale(
                 all_produced,
                 Unreadable::for_step(step),
             ) {
-                None => Ok(true),
-                Some(current_artifact_hash) => {
-                    Ok(current_artifact_hash != prior_state.artifact_hash)
+                None => return Ok(HashCheck::Stale),
+                Some(current_artifact_hash)
+                    if current_artifact_hash != prior_state.artifact_hash =>
+                {
+                    return Ok(HashCheck::Stale);
                 }
+                Some(_) => {}
+            }
+
+            // Config and local artifacts hold — now check any remote assets this step
+            // reads or produces against their recorded validators.
+            let remote = remote_freshness::step_remote_assets(
+                asset_graph.steps.get(&step.name),
+                all_produced,
+            );
+            match remote_freshness::check_step_remote_freshness(
+                &remote,
+                &prior_state.remote_state,
+                allow_network,
+            ) {
+                remote_freshness::RemoteFreshness::Fresh => Ok(HashCheck::Fresh),
+                remote_freshness::RemoteFreshness::Stale => Ok(HashCheck::Stale),
+                remote_freshness::RemoteFreshness::Undecided => Ok(HashCheck::Undecided),
             }
         }
     }
+}
+
+/// Whether `step` has a skip path at all (false for un-gated command steps, checks,
+/// measures, and `always_runs` operators). Used to avoid probing remote assets for steps
+/// that always execute regardless of validators.
+fn step_can_skip(step: &crate::manifest::Step) -> bool {
+    !(step.is_check()
+        || step.is_measure()
+        || always_runs(step)
+        || (step.command.is_some() && step.preconditions.is_empty()))
 }
 
 /// Every asset name produced by any step in the manifest — the global "who owns this"
@@ -3278,9 +3368,10 @@ fn is_hashable_kind(assets: &StepAssets, name: &str) -> bool {
 /// - `Table` — not hashed. It is not a filesystem path at all, so there are no bytes
 ///   to read; staleness comes from the producing step's own config hash and
 ///   downstream propagation.
-/// - `Remote` — not hashed, and never reported missing: arc does not read a URL from
-///   disk. A step that reads or produces one is stale on every run instead, which
-///   [`produced_artifact_hash`] enforces by withholding the hash.
+/// - `Remote` — not hashed from disk, and never reported missing: arc does not read a
+///   URL from disk. Freshness is checked against the source via [`remote_freshness`]
+///   (`ETag`/`Last-Modified` for HTTP(S), OpenDAL `stat()` ETag for S3), and a step keeps
+///   rerunning whenever no validator can be obtained.
 fn kind_is_hashed(kind: AssetKind) -> bool {
     match kind {
         AssetKind::File | AssetKind::Directory | AssetKind::Pattern => true,
@@ -3629,20 +3720,6 @@ fn produced_artifact_hash(
     let step_assets = asset_graph.steps.get(&step.name);
     let mut names: Vec<&String> = Vec::new();
     if let Some(assets) = step_assets {
-        // A step reading or producing a remote asset has nothing on disk to compare, so
-        // it is stale on every run: withhold the hash, whichever policy the step is
-        // held to. This comes before the names are gathered, so a command step's
-        // habit of leaving unreadable names out of its hash never gets to apply.
-        // Hashing around the URL would instead let the step skip while the data
-        // behind it changes.
-        if assets
-            .reads
-            .iter()
-            .chain(assets.produces.iter())
-            .any(|n| declared_kind_of(assets, n) == AssetKind::Remote)
-        {
-            return None;
-        }
         names.extend(
             assets
                 .produces
@@ -10431,14 +10508,13 @@ steps:
         dir
     }
 
-    // A URL a step reads is a `Remote` asset: nothing on disk to hash, so the step
-    // reruns on every run rather than settling into a skip, and the URL (read or
-    // produced) is never reported as a missing file. A command step is the hard case,
-    // because it leaves unreadable names out of its hash instead of withholding it.
-    // (A URL lifted from SQL is held to the same by `tests/remote_reads.rs`, which
-    // runs the real DuckDB.)
+    // A URL a step reads is a `Remote` asset: when no validator can be obtained from the
+    // source (here an unreachable `.invalid` host), the step keeps rerunning on every run
+    // rather than settling into a skip, and the URL (read or produced) is never reported
+    // as a missing file. A command step is the hard case, because it leaves unreadable
+    // local names out of its hash instead of withholding it.
     #[test]
-    fn test_a_step_reading_a_remote_asset_is_stale_on_every_run() {
+    fn test_a_step_reading_an_uncheckable_remote_asset_is_stale_on_every_run() {
         let dir = gated_command("https://example.invalid/b.csv", "out.txt");
         let state = MockStateBackend::new();
         // The first run executes (the precondition file is old) and records a baseline;
@@ -10449,7 +10525,7 @@ steps:
             assert_eq!(
                 executed_bodies(dir.path(), &state),
                 vec!["pull-it".to_string()],
-                "warm run {round}: nothing changed, yet a step reading a URL must rerun"
+                "warm run {round}: an uncheckable remote asset must keep rerunning"
             );
         }
 
@@ -10466,11 +10542,12 @@ steps:
         );
     }
 
-    // A step whose only output is a remote COPY target has nothing on disk to settle
-    // against, so it reruns on a warm run too. The SQL is one the recorded DuckDB
+    // A step whose only output is an uncheckable remote COPY target (here an S3 URL with
+    // no configured endpoint/credentials, or built without `opendal`) obtains no
+    // validator and keeps rerunning on warm runs. The SQL is one the recorded DuckDB
     // answers hold (`COPY t TO 's3://b/out.parquet'`).
     #[test]
-    fn test_a_step_producing_only_a_remote_asset_reruns_when_warm() {
+    fn test_a_step_producing_an_uncheckable_remote_asset_reruns_when_warm() {
         let dir = tempfile::tempdir().unwrap();
         let sql = crate::duckdb_lineage::recorded_steps::URL_COPY;
         setup_project(
@@ -10484,7 +10561,7 @@ steps:
             assert_eq!(
                 executed_bodies(dir.path(), &state),
                 vec![sql.to_string()],
-                "warm run {warm}: a remote output cannot be certified unchanged"
+                "warm run {warm}: a remote output with no obtainable validator must rerun"
             );
         }
     }
@@ -10522,6 +10599,338 @@ steps:
             missing_declared_produces(&manifest.steps[0], dir.path(), &graph).is_empty(),
             "a URL is not a file arc could find missing"
         );
+    }
+
+    #[cfg(feature = "http-fetch")]
+    mod remote_http_runner_tests {
+        use super::*;
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::{
+            Arc, Mutex,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        #[derive(Clone)]
+        struct MockRemoteState {
+            status: u16,
+            etag: Option<String>,
+            last_modified: Option<String>,
+            honour_conditionals: bool,
+        }
+
+        struct MockHttpRemote {
+            addr: String,
+            state: Arc<Mutex<MockRemoteState>>,
+            hits: Arc<AtomicUsize>,
+            last_request: Arc<Mutex<Option<String>>>,
+        }
+
+        impl MockHttpRemote {
+            fn start(expected_path: &'static str, initial: MockRemoteState) -> Self {
+                let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+                let addr = format!("http://{}", listener.local_addr().unwrap());
+                let state = Arc::new(Mutex::new(initial));
+                let hits = Arc::new(AtomicUsize::new(0));
+                let last_request = Arc::new(Mutex::new(None));
+
+                let state_bg = Arc::clone(&state);
+                let hits_bg = Arc::clone(&hits);
+                let req_bg = Arc::clone(&last_request);
+                std::thread::spawn(move || {
+                    for stream in listener.incoming().flatten() {
+                        let mut stream = stream;
+                        let mut buf = [0u8; 4096];
+                        let n = stream.read(&mut buf).unwrap_or(0);
+                        if n == 0 {
+                            continue;
+                        }
+                        let raw = String::from_utf8_lossy(&buf[..n]).to_string();
+                        hits_bg.fetch_add(1, Ordering::SeqCst);
+                        *req_bg.lock().unwrap() = Some(raw.clone());
+
+                        let path = raw
+                            .lines()
+                            .next()
+                            .and_then(|l| l.split_whitespace().nth(1))
+                            .unwrap_or("/");
+                        let mut if_none_match = None;
+                        let mut if_modified_since = None;
+                        for line in raw.lines().skip(1) {
+                            if let Some((k, v)) = line.split_once(':') {
+                                if k.eq_ignore_ascii_case("if-none-match") {
+                                    if_none_match = Some(v.trim().to_string());
+                                } else if k.eq_ignore_ascii_case("if-modified-since") {
+                                    if_modified_since = Some(v.trim().to_string());
+                                }
+                            }
+                        }
+
+                        let reply = if path != expected_path {
+                            "HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n".to_string()
+                        } else {
+                            let s = state_bg.lock().unwrap().clone();
+                            let not_modified = s.status == 200
+                                && s.honour_conditionals
+                                && (matches!((if_none_match.as_deref(), s.etag.as_deref()), (Some(a), Some(b)) if a == b)
+                                    || (if_none_match.is_none()
+                                        && matches!((if_modified_since.as_deref(), s.last_modified.as_deref()), (Some(a), Some(b)) if a == b)));
+                            if not_modified {
+                                "HTTP/1.1 304 Not Modified\r\nConnection: close\r\n\r\n".to_string()
+                            } else {
+                                let reason = if s.status == 200 { "OK" } else { "Not Found" };
+                                let mut r = format!("HTTP/1.1 {} {reason}\r\n", s.status);
+                                if let Some(ref etag) = s.etag {
+                                    r.push_str(&format!("ETag: {etag}\r\n"));
+                                }
+                                if let Some(ref lm) = s.last_modified {
+                                    r.push_str(&format!("Last-Modified: {lm}\r\n"));
+                                }
+                                r.push_str("Connection: close\r\n\r\n");
+                                r
+                            }
+                        };
+                        let _ = stream.write_all(reply.as_bytes());
+                    }
+                });
+
+                MockHttpRemote {
+                    addr,
+                    state,
+                    hits,
+                    last_request,
+                }
+            }
+
+            fn url(&self, path: &str) -> String {
+                format!("{}{}", self.addr, path)
+            }
+        }
+
+        #[test]
+        fn test_sql_step_reading_http_url_skips_when_etag_unchanged_and_reruns_on_change() {
+            let server = MockHttpRemote::start(
+                "/Data/Report.CSV",
+                MockRemoteState {
+                    status: 200,
+                    etag: Some("\"v1\"".to_string()),
+                    last_modified: None,
+                    honour_conditionals: true,
+                },
+            );
+            let url = server.url("/Data/Report.CSV");
+            let load_sql = "CREATE TABLE customers (id INT);";
+            let summary_sql = "CREATE TABLE summary AS SELECT count(*) FROM customers;";
+
+            let dir = tempfile::tempdir().unwrap();
+            setup_project(
+                dir.path(),
+                &format!(
+                    "name: test\nsteps:\n  - name: load\n    sql: models/load.sql\n    \
+                     depends_on: [\"{url}\"]\n  \
+                     - name: summary\n    sql: models/summary.sql\n"
+                ),
+                &[
+                    ("models/load.sql", load_sql),
+                    ("models/summary.sql", summary_sql),
+                ],
+            );
+            let state = MockStateBackend::new();
+
+            // Run 1: both execute and baseline the remote ETag.
+            assert_eq!(
+                executed_bodies(dir.path(), &state),
+                vec![load_sql.to_string(), summary_sql.to_string()]
+            );
+
+            // Run 2: server answers 304 to conditional HEAD for mixed-case path -> both skip.
+            assert_eq!(
+                executed_bodies(dir.path(), &state),
+                Vec::<String>::new(),
+                "unchanged HTTP source must skip both the reader and its downstream step"
+            );
+            let last = server.last_request.lock().unwrap().clone().unwrap();
+            assert!(
+                last.starts_with("HEAD /Data/Report.CSV "),
+                "URL case must be preserved in the HEAD probe: {last}"
+            );
+            assert!(
+                last.to_ascii_lowercase().contains("if-none-match: \"v1\""),
+                "staleness probe must send conditional If-None-Match: {last}"
+            );
+
+            // Mutate server ETag -> Run 3 reruns both load and summary.
+            server.state.lock().unwrap().etag = Some("\"v2\"".to_string());
+            assert_eq!(
+                executed_bodies(dir.path(), &state),
+                vec![load_sql.to_string(), summary_sql.to_string()],
+                "changed ETag must rerun the reading step and propagate downstream"
+            );
+
+            // Run 4: unchanged at v2 -> both skip again.
+            assert_eq!(
+                executed_bodies(dir.path(), &state),
+                Vec::<String>::new(),
+                "unchanged at new ETag must skip again"
+            );
+        }
+
+        #[test]
+        fn test_sql_step_reading_http_url_uses_last_modified_and_reruns_when_server_gives_neither()
+        {
+            let server = MockHttpRemote::start(
+                "/feed.csv",
+                MockRemoteState {
+                    status: 200,
+                    etag: None,
+                    last_modified: Some("Mon, 01 Jan 2026 00:00:00 GMT".to_string()),
+                    honour_conditionals: false,
+                },
+            );
+            let url = server.url("/feed.csv");
+            let load_sql = "SELECT 1;";
+
+            let dir = tempfile::tempdir().unwrap();
+            setup_project(
+                dir.path(),
+                &format!(
+                    "name: test\nsteps:\n  - name: load\n    sql: models/load.sql\n    \
+                     depends_on: [\"{url}\"]\n"
+                ),
+                &[("models/load.sql", load_sql)],
+            );
+            let state = MockStateBackend::new();
+
+            assert_eq!(
+                executed_bodies(dir.path(), &state),
+                vec![load_sql.to_string()]
+            );
+            assert_eq!(
+                executed_bodies(dir.path(), &state),
+                Vec::<String>::new(),
+                "matching Last-Modified skips even when server ignores conditionals"
+            );
+
+            server.state.lock().unwrap().last_modified =
+                Some("Tue, 02 Jan 2026 00:00:00 GMT".to_string());
+            assert_eq!(
+                executed_bodies(dir.path(), &state),
+                vec![load_sql.to_string()],
+                "newer Last-Modified triggers rerun"
+            );
+
+            // Drop both validators -> must keep rerunning every time.
+            server.state.lock().unwrap().last_modified = None;
+            for round in 1..=3 {
+                assert_eq!(
+                    executed_bodies(dir.path(), &state),
+                    vec![load_sql.to_string()],
+                    "round {round}: server offering neither ETag nor Last-Modified must rerun"
+                );
+            }
+        }
+
+        #[test]
+        fn test_sql_step_producing_remote_url_skips_when_checkable_and_reruns_when_changed_or_missing()
+         {
+            let server = MockHttpRemote::start(
+                "/out.parquet",
+                MockRemoteState {
+                    status: 200,
+                    etag: Some("\"out-1\"".to_string()),
+                    last_modified: None,
+                    honour_conditionals: true,
+                },
+            );
+            let url = server.url("/out.parquet");
+            let send_sql = "SELECT 1;";
+
+            let dir = tempfile::tempdir().unwrap();
+            setup_project(
+                dir.path(),
+                &format!(
+                    "name: test\nsteps:\n  - name: send\n    sql: models/send.sql\n    \
+                     produces: [\"{url}\"]\n"
+                ),
+                &[("models/send.sql", send_sql)],
+            );
+            let state = MockStateBackend::new();
+
+            assert_eq!(
+                executed_bodies(dir.path(), &state),
+                vec![send_sql.to_string()]
+            );
+            assert_eq!(
+                executed_bodies(dir.path(), &state),
+                Vec::<String>::new(),
+                "checkable remote output skips while its ETag holds"
+            );
+
+            server.state.lock().unwrap().etag = Some("\"out-2\"".to_string());
+            assert_eq!(
+                executed_bodies(dir.path(), &state),
+                vec![send_sql.to_string()],
+                "changed remote output ETag forces rerun"
+            );
+
+            server.state.lock().unwrap().status = 404;
+            assert_eq!(
+                executed_bodies(dir.path(), &state),
+                vec![send_sql.to_string()],
+                "missing remote output forces rerun"
+            );
+        }
+
+        #[test]
+        fn test_would_run_does_not_probe_remote_and_marks_settled_remote_step_undecided() {
+            let server = MockHttpRemote::start(
+                "/data.csv",
+                MockRemoteState {
+                    status: 200,
+                    etag: Some("\"v1\"".to_string()),
+                    last_modified: None,
+                    honour_conditionals: true,
+                },
+            );
+            let url = server.url("/data.csv");
+            let load_sql = "CREATE TABLE customers (id INT);";
+            let summary_sql = "CREATE TABLE summary AS SELECT count(*) FROM customers;";
+
+            let dir = tempfile::tempdir().unwrap();
+            setup_project(
+                dir.path(),
+                &format!(
+                    "name: test\ndb: state.duckdb\nsteps:\n  - name: load\n    sql: models/load.sql\n    \
+                     depends_on: [\"{url}\"]\n  \
+                     - name: summary\n    sql: models/summary.sql\n"
+                ),
+                &[
+                    ("models/load.sql", load_sql),
+                    ("models/summary.sql", summary_sql),
+                ],
+            );
+
+            let manifest = Manifest::load(dir.path()).unwrap();
+            let graph = AssetGraph::build(&manifest, dir.path());
+            let backend = state::DuckDbStateBackend::for_protocol(&manifest, dir.path()).unwrap();
+            let engine = MockEngine::new();
+            run(dir.path(), &engine, &backend, false).unwrap();
+
+            let hits_before = server.hits.load(Ordering::SeqCst);
+            let would = would_run(&manifest, dir.path(), &graph).unwrap();
+            assert_eq!(
+                server.hits.load(Ordering::SeqCst),
+                hits_before,
+                "would_run must not touch the network"
+            );
+            assert!(would.stale.is_empty(), "stale={:?}", would.stale);
+            assert!(would.undecided.contains("load"), "{:?}", would.undecided);
+            assert!(
+                would.undecided.contains("summary"),
+                "downstream of undecided remote step must be undecided: {:?}",
+                would.undecided
+            );
+        }
     }
 
     /// A `umap_project` step that persists its fitted projection, staged in a
@@ -10571,6 +10980,7 @@ steps:
                     &step.name,
                     &op_config_hash(step),
                     &artifact,
+                    "",
                     "",
                     "",
                     StepStatus::Success,
@@ -10623,7 +11033,15 @@ steps:
             )
             .unwrap_or_default();
             state
-                .record_step(&step.name, &config, &artifact, "", "", StepStatus::Success)
+                .record_step(
+                    &step.name,
+                    &config,
+                    &artifact,
+                    "",
+                    "",
+                    "",
+                    StepStatus::Success,
+                )
                 .unwrap();
         }
 
@@ -11211,7 +11629,7 @@ steps:
                 AssetKind::File | AssetKind::Directory | AssetKind::Pattern => true,
                 // Table: not a filesystem path, so there are no bytes to read.
                 AssetKind::Table => false,
-                // Remote: not on disk; the reading step reruns instead.
+                // Remote: not on disk; checked via `remote_freshness` instead.
                 AssetKind::Remote => false,
             };
             assert_eq!(

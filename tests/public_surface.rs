@@ -149,7 +149,7 @@ const WORDS_EXPORTED: [(&str, &str); 7] = [
 
 /// Every module file in the crate. Frozen so a new one cannot be added without
 /// passing under the checks below.
-const MODULE_FILES: [&str; 77] = [
+const MODULE_FILES: [&str; 78] = [
     "asset.rs",
     "asset_kind.rs",
     "bridge.rs",
@@ -252,6 +252,9 @@ const MODULE_FILES: [&str; 77] = [
     "registry/resolve.rs",
     "registry/run.rs",
     "registry/transport.rs",
+    // Remote asset freshness checks (conditional HTTP HEAD and OpenDAL S3 stat). Private
+    // to the crate.
+    "remote_freshness.rs",
     // The report `arc report write` writes beside a Protocol. Private to the crate.
     "report.rs",
     "runner.rs",

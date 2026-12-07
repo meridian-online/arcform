@@ -1049,9 +1049,9 @@ impl Manifest {
     /// Refuse to run a Protocol that holds SQL and whose `engine:` is not DuckDB. arc runs
     /// every SQL step, hook, check and measure on DuckDB, and reads another engine's SQL in
     /// that engine's dialect: run on DuckDB, such SQL would do what arc did not read, so the
-    /// refusals of a remote read and the rule that a step reading one is never fresh could
-    /// both miss it. `also_sql` is whether there is SQL to run beyond the manifest's own, as
-    /// a test's breaks and inline checks are.
+    /// refusals of a remote read and the remote asset freshness checks could both miss it.
+    /// `also_sql` is whether there is SQL to run beyond the manifest's own, as a test's
+    /// breaks and inline checks are.
     pub(crate) fn refuse_engine_arc_cannot_run(&self, also_sql: bool) -> Result<()> {
         if crate::introspect::engine_is_duckdb(&self.engine) || !(self.has_sql_steps() || also_sql)
         {

@@ -70,6 +70,7 @@ mod protocol_reading;
 mod protocol_test;
 mod record;
 mod registry;
+mod remote_freshness;
 mod report;
 mod runner;
 mod scratch_duckdb;

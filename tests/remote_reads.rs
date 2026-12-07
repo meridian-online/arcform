@@ -1,7 +1,7 @@
 //! End to end: a URL a step reads or writes is a `remote` asset in the recorded
-//! contract, is never reported as a missing file, and makes the step reading it run
-//! every time. Nothing here touches the network: the SQL step that reads a URL sits
-//! behind a step that fails, so it is declared and in the graph but never run.
+//! contract, is never reported as a missing file, keeps rerunning when no validator can
+//! be checked, and skips while its remote validator (`ETag` / `Last-Modified` over HTTP,
+//! or S3 `ETag` through OpenDAL) holds unchanged.
 
 #[allow(dead_code)]
 mod common;
@@ -82,7 +82,7 @@ fn a_url_is_a_remote_node_in_the_recorded_contract() {
 }
 
 #[test]
-fn a_step_reading_a_url_runs_every_time_without_a_missing_file_warning() {
+fn a_step_reading_an_uncheckable_url_runs_every_time_without_a_missing_file_warning() {
     let workspace = project("", "");
     let gate = workspace.path().join("gate.txt");
     for round in 1..=3 {
@@ -97,7 +97,7 @@ fn a_step_reading_a_url_runs_every_time_without_a_missing_file_warning() {
         );
         assert!(
             !stdout.contains("Skipped "),
-            "run {round}: the step reads a URL, so it must not skip:\n{stdout}"
+            "run {round}: the step's remote URLs yield no validator, so it must not skip:\n{stdout}"
         );
         assert!(
             !stderr.contains("example.invalid") && !stderr.contains("example-bucket"),
@@ -112,4 +112,238 @@ fn a_step_reading_a_url_runs_every_time_without_a_missing_file_warning() {
             .set_modified(std::time::SystemTime::now())
             .unwrap();
     }
+}
+
+#[test]
+fn a_step_reading_an_http_url_skips_while_unchanged_and_reruns_when_etag_moves() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
+
+    let etag = Arc::new(Mutex::new("\"v1\"".to_string()));
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/data.csv", listener.local_addr().unwrap());
+    let etag_bg = Arc::clone(&etag);
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let mut stream = stream;
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            if n == 0 {
+                continue;
+            }
+            let raw = String::from_utf8_lossy(&buf[..n]);
+            let if_none_match = raw.lines().skip(1).find_map(|line| {
+                let (k, v) = line.split_once(':')?;
+                k.eq_ignore_ascii_case("if-none-match")
+                    .then(|| v.trim().to_string())
+            });
+            let current = etag_bg.lock().unwrap().clone();
+            let reply = if if_none_match.as_deref() == Some(current.as_str()) {
+                "HTTP/1.1 304 Not Modified\r\nConnection: close\r\n\r\n".to_string()
+            } else {
+                format!("HTTP/1.1 200 OK\r\nETag: {current}\r\nConnection: close\r\n\r\n")
+            };
+            let _ = stream.write_all(reply.as_bytes());
+        }
+    });
+
+    let workspace = tempfile::tempdir().unwrap();
+    let gate = workspace.path().join("gate.txt");
+    std::fs::write(&gate, "old").unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&gate)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(48 * 3600))
+        .unwrap();
+    let manifest = format!(
+        "name: http_freshness\nengine: duckdb\ndb: probe.db\nsteps:\n  \
+         - name: pull\n    command: \"true\"\n    depends_on: [{url}]\n    \
+         preconditions:\n      - modified_after: {{ path: gate.txt, period: 24h }}\n"
+    );
+    std::fs::write(workspace.path().join("arcform.yaml"), manifest).unwrap();
+
+    // Run 1: runs because gate is old; captures ETag "v1".
+    let r1 = arc(workspace.path(), &["run"]);
+    let out1 = String::from_utf8_lossy(&r1.stdout);
+    assert!(r1.status.success(), "run 1 failed: {out1}");
+    assert_eq!(
+        common::step_outcome(&out1, "pull"),
+        "ran",
+        "run 1 must execute:\n{out1}"
+    );
+
+    // Freshen the local gate so only the remote URL decides freshness.
+    std::fs::File::options()
+        .write(true)
+        .open(&gate)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now())
+        .unwrap();
+
+    // Run 2: remote returns 304 -> skips!
+    let r2 = arc(workspace.path(), &["run"]);
+    let out2 = String::from_utf8_lossy(&r2.stdout);
+    assert!(r2.status.success(), "run 2 failed: {out2}");
+    assert!(
+        common::step_outcome(&out2, "pull").starts_with("skip"),
+        "run 2 must skip while remote ETag holds:\n{out2}"
+    );
+
+    // Move remote ETag -> Run 3 reruns!
+    *etag.lock().unwrap() = "\"v2\"".to_string();
+    let r3 = arc(workspace.path(), &["run"]);
+    let out3 = String::from_utf8_lossy(&r3.stdout);
+    assert!(r3.status.success(), "run 3 failed: {out3}");
+    assert_eq!(
+        common::step_outcome(&out3, "pull"),
+        "ran",
+        "run 3 must rerun after remote ETag changed:\n{out3}"
+    );
+
+    // Run 4: unchanged at "v2" -> skips again!
+    let r4 = arc(workspace.path(), &["run"]);
+    let out4 = String::from_utf8_lossy(&r4.stdout);
+    assert!(r4.status.success(), "run 4 failed: {out4}");
+    assert!(
+        common::step_outcome(&out4, "pull").starts_with("skip"),
+        "run 4 must skip once settled on new ETag:\n{out4}"
+    );
+}
+
+#[cfg(feature = "opendal")]
+#[test]
+fn a_step_reading_and_producing_s3_urls_tracks_etag_via_opendal() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
+
+    let in_etag = Arc::new(Mutex::new(Some("\"in-v1\"".to_string())));
+    let out_etag = Arc::new(Mutex::new(Some("\"out-v1\"".to_string())));
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+
+    let in_bg = Arc::clone(&in_etag);
+    let out_bg = Arc::clone(&out_etag);
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let mut stream = stream;
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            if n == 0 {
+                continue;
+            }
+            let raw = String::from_utf8_lossy(&buf[..n]);
+            let path = raw
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .unwrap_or("/");
+            let etag = match path {
+                "/test-bucket/in.parquet" => in_bg.lock().unwrap().clone(),
+                "/test-bucket/out.parquet" => out_bg.lock().unwrap().clone(),
+                _ => None,
+            };
+            let reply = match etag {
+                Some(e) => format!(
+                    "HTTP/1.1 200 OK\r\nETag: {e}\r\nContent-Length: 16\r\nConnection: close\r\n\r\n"
+                ),
+                None => "HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n".to_string(),
+            };
+            let _ = stream.write_all(reply.as_bytes());
+        }
+    });
+
+    let workspace = tempfile::tempdir().unwrap();
+    let gate = workspace.path().join("gate.txt");
+    std::fs::write(&gate, "old").unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&gate)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(48 * 3600))
+        .unwrap();
+    let manifest = "name: s3_freshness\nengine: duckdb\ndb: probe.db\nsteps:\n  \
+         - name: sync\n    command: \"true\"\n    \
+         depends_on: [s3://test-bucket/in.parquet]\n    \
+         produces: [s3://test-bucket/out.parquet]\n    \
+         preconditions:\n      - modified_after: { path: gate.txt, period: 24h }\n";
+    std::fs::write(workspace.path().join("arcform.yaml"), manifest).unwrap();
+
+    let run_arc = || {
+        Command::new(env!("CARGO_BIN_EXE_arc"))
+            .current_dir(workspace.path())
+            .env("ARCFORM_DB_DIR", std::env::temp_dir().join("arc-tests-db"))
+            .env("AWS_ENDPOINT_URL", &endpoint)
+            .env("AWS_REGION", "us-east-1")
+            .env("AWS_ACCESS_KEY_ID", "test")
+            .env("AWS_SECRET_ACCESS_KEY", "test")
+            .args(["run"])
+            .output()
+            .expect("spawn arc")
+    };
+
+    // Run 1: runs and records both S3 ETags via OpenDAL stat.
+    let r1 = run_arc();
+    let out1 = String::from_utf8_lossy(&r1.stdout);
+    assert!(r1.status.success(), "run 1 failed: {out1}");
+    assert_eq!(
+        common::step_outcome(&out1, "sync"),
+        "ran",
+        "run 1 must execute:\n{out1}"
+    );
+
+    std::fs::File::options()
+        .write(true)
+        .open(&gate)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now())
+        .unwrap();
+
+    // Run 2: both S3 ETags match -> skips!
+    let r2 = run_arc();
+    let out2 = String::from_utf8_lossy(&r2.stdout);
+    assert!(r2.status.success(), "run 2 failed: {out2}");
+    assert!(
+        common::step_outcome(&out2, "sync").starts_with("skip"),
+        "run 2 must skip while S3 ETags hold:\n{out2}"
+    );
+
+    // Move input ETag -> Run 3 reruns.
+    *in_etag.lock().unwrap() = Some("\"in-v2\"".to_string());
+    let r3 = run_arc();
+    let out3 = String::from_utf8_lossy(&r3.stdout);
+    assert!(r3.status.success(), "run 3 failed: {out3}");
+    assert_eq!(
+        common::step_outcome(&out3, "sync"),
+        "ran",
+        "run 3 must rerun when S3 input ETag changes:\n{out3}"
+    );
+
+    // Run 4: settled again -> skips.
+    let r4 = run_arc();
+    assert!(common::step_outcome(&String::from_utf8_lossy(&r4.stdout), "sync").starts_with("skip"));
+
+    // Move output ETag externally -> Run 5 reruns.
+    *out_etag.lock().unwrap() = Some("\"out-v2\"".to_string());
+    let r5 = run_arc();
+    let out5 = String::from_utf8_lossy(&r5.stdout);
+    assert!(r5.status.success(), "run 5 failed: {out5}");
+    assert_eq!(
+        common::step_outcome(&out5, "sync"),
+        "ran",
+        "run 5 must rerun when S3 output ETag changes:\n{out5}"
+    );
+
+    // Delete output object (404) -> Run 6 reruns.
+    *out_etag.lock().unwrap() = None;
+    let r6 = run_arc();
+    let out6 = String::from_utf8_lossy(&r6.stdout);
+    assert!(r6.status.success(), "run 6 failed: {out6}");
+    assert_eq!(
+        common::step_outcome(&out6, "sync"),
+        "ran",
+        "run 6 must rerun when S3 output is missing:\n{out6}"
+    );
 }
