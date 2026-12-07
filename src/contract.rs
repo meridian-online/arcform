@@ -1475,7 +1475,7 @@ mod tests {
         {
             let conn = duckdb::Connection::open(&db).unwrap();
             conn.execute_batch(
-                "CREATE TABLE big AS SELECT n, n * 2 AS m FROM range(100000) r(n);\
+                "CREATE TABLE big AS SELECT n, n * 2 AS m FROM range(1000000) r(n);\
                  CREATE TABLE \"order\" AS SELECT * FROM range(2) r(n);\
                  CREATE VIEW v AS SELECT 1 AS n; CHECKPOINT;",
             )
@@ -1490,10 +1490,19 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
+        // Block 0 is a block like any other: the first table written takes it.
+        let first_block: i64 = conn
+            .query_row(
+                "SELECT min(block_id) FROM pragma_storage_info('big') WHERE block_id >= 0",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(first_block, 0);
         let (bytes, _) = measure_table(&conn, "big");
         let bytes = bytes.expect("a table is measured");
-        // DuckDB's `estimated_size` for this table is 100000, its row count.
-        assert_ne!(bytes, 100_000);
+        // DuckDB's `estimated_size` for this table is 1000000, its row count.
+        assert_ne!(bytes, 1_000_000);
         assert!(bytes > 0 && bytes % block_size as u64 == 0, "{bytes}");
         // The run record and the step's built-in measure give one figure.
         let measured = crate::check::measure_tables(&db, &["big".to_string()]);
