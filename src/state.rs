@@ -171,6 +171,7 @@ pub trait StateBackend {
     /// with (see [`StepState::pack_hash`]), the manifest parameters it referenced (see
     /// [`StepState::param_hash`]), its remote validators (see
     /// [`StepState::remote_state`]), and status.
+    #[allow(clippy::too_many_arguments)]
     fn record_step(
         &self,
         step_name: &str,
