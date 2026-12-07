@@ -1499,8 +1499,18 @@ mod tests {
             )
             .unwrap();
         assert_eq!(first_block, 0);
+        let positive_blocks: i64 = conn
+            .query_row(
+                "SELECT count(DISTINCT b) FROM (SELECT block_id AS b FROM pragma_storage_info('big') \
+                 UNION ALL SELECT unnest(additional_block_ids) FROM pragma_storage_info('big')) \
+                 WHERE b > 0",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
         let (bytes, _) = measure_table(&conn, "big");
         let bytes = bytes.expect("a table is measured");
+        assert_eq!(bytes, ((positive_blocks + 1) * block_size) as u64);
         // DuckDB's `estimated_size` for this table is 1000000, its row count.
         assert_ne!(bytes, 1_000_000);
         assert!(bytes > 0 && bytes % block_size as u64 == 0, "{bytes}");
