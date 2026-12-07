@@ -42,6 +42,20 @@ fn load_dotenv_files(dir: &Path, dotenv_paths: &[String]) -> HashMap<String, Str
     vars
 }
 
+/// Resolve one manifest parameter's value with precedence: CLI > dotenv > default.
+fn resolve_param_value<'a>(
+    name: &str,
+    param: &'a Param,
+    dotenv_vars: &'a HashMap<String, String>,
+    cli_map: &HashMap<&str, &'a str>,
+) -> Option<&'a str> {
+    cli_map
+        .get(name)
+        .copied()
+        .or_else(|| dotenv_vars.get(name).map(String::as_str))
+        .or(param.default.as_deref())
+}
+
 /// Resolve parameters from dotenv files, manifest defaults, and CLI overrides.
 ///
 /// Precedence (highest wins): CLI params > dotenv files > manifest defaults.
@@ -62,19 +76,10 @@ pub fn resolve_params(
         .collect();
 
     for (name, param) in manifest_params {
-        // Precedence: CLI > dotenv > default.
-        let value = if let Some(v) = cli_map.get(name.as_str()) {
-            Some(v.to_string())
-        } else if let Some(v) = dotenv_vars.get(name) {
-            Some(v.clone())
-        } else {
-            param.default.clone()
-        };
-
-        match value {
+        match resolve_param_value(name, param, dotenv_vars, &cli_map) {
             Some(v) => {
                 let env_key = format!("ARC_PARAM_{}", name.to_uppercase());
-                resolved.insert(env_key, v);
+                resolved.insert(env_key, v.to_string());
             }
             None => {
                 return Err(Error::MissingParam { name: name.clone() });
@@ -83,6 +88,30 @@ pub fn resolve_params(
     }
 
     Ok(resolved)
+}
+
+/// Resolve whichever manifest parameters have a value from CLI, dotenv or default,
+/// omitting missing required parameters rather than failing. Used by read-only
+/// staleness queries (`would_run`, `--preflight-assets`).
+fn resolve_available_params(
+    manifest_params: &IndexMap<String, Param>,
+    dotenv_vars: &HashMap<String, String>,
+    cli_params: &[(String, String)],
+) -> HashMap<String, String> {
+    let mut resolved: HashMap<String, String> = HashMap::new();
+    let cli_map: HashMap<&str, &str> = cli_params
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+
+    for (name, param) in manifest_params {
+        if let Some(v) = resolve_param_value(name, param, dotenv_vars, &cli_map) {
+            let env_key = format!("ARC_PARAM_{}", name.to_uppercase());
+            resolved.insert(env_key, v.to_string());
+        }
+    }
+
+    resolved
 }
 
 /// Compute the backoff duration for a retry attempt.
@@ -828,7 +857,8 @@ pub fn run_with_options(
 
     // Resolve parameters: dotenv files → manifest defaults → CLI overrides.
     let dotenv_vars = load_dotenv_files(dir, &manifest.dotenv);
-    let mut env_map = resolve_params(&manifest.params, &dotenv_vars, cli_params)?;
+    let resolved_params = resolve_params(&manifest.params, &dotenv_vars, cli_params)?;
+    let mut env_map = resolved_params.clone();
 
     // Where the run's database is, resolved before anything is initialised. With no `db:`
     // it is in arc's data folder rather than beside the manifest, so the run says where
@@ -904,6 +934,7 @@ pub fn run_with_options(
         &all_produced,
         force,
         Some(&env_map),
+        &resolved_params,
         &pack_plan,
     )?;
 
@@ -1446,11 +1477,14 @@ pub fn run_with_options(
                             _ => String::new(),
                         };
                         let (pack_usages, pack_hash) = pack_plan.usage_for_step(&step.name);
+                        let param_hash =
+                            step_param_fingerprint(step, dir, &manifest.params, &resolved_params);
                         let _ = state.record_step(
                             &step.name,
                             &sql_hash,
                             &artifact_hash,
                             &pack_hash,
+                            &param_hash,
                             &remote_state,
                             StepStatus::Success,
                         );
@@ -1623,6 +1657,7 @@ pub fn run_with_options(
                             "",
                             "",
                             "",
+                            "",
                             StepStatus::Failed,
                         );
                         let _ = state.finish_run(&run_id, executed, "error", total_retries);
@@ -1661,7 +1696,8 @@ pub fn run_with_options(
                     )
                 );
                 executed += 1;
-                let _ = state.record_step(&step.name, &sql_hash, "", "", "", StepStatus::Failed);
+                let _ =
+                    state.record_step(&step.name, &sql_hash, "", "", "", "", StepStatus::Failed);
                 let _ = state.finish_run(&run_id, executed, "failed", total_retries);
                 stream.step(&step.name, "failed");
                 step_outcomes.insert(
@@ -2479,10 +2515,12 @@ fn public_record(
 struct Staleness {
     stale: std::collections::HashSet<String>,
     skip_reasons: HashMap<String, SkipReason>,
-    /// For a step made stale by a local asset pack alone, why: `pack '<id>' updated`.
+    /// For a step made stale by a local asset pack or a referenced parameter alone, why:
+    /// `pack '<id>' updated` or `param '<name>' changed`.
     stale_reasons: HashMap<String, String>,
-    /// Steps whose verdict only their preconditions could give, when they were not
-    /// evaluated, and the fresh steps downstream of one. Always empty for a run.
+    /// Steps whose verdict only their preconditions or an unresolved required parameter
+    /// could give, when not evaluated, and the fresh steps downstream of one. Always empty
+    /// for a run.
     undecided: std::collections::HashSet<String>,
 }
 
@@ -2529,6 +2567,8 @@ fn precondition_skip_reason(preconditions: &[Precondition]) -> SkipReason {
 /// - Any REMOTE asset it produces, or reads with no manifest producer, has changed
 ///   validator or could not be checked against its prior validator (see
 ///   [`remote_freshness`])
+/// - A manifest parameter it references (through `ARC_PARAM_<NAME>`) changed value, was
+///   not recorded at its last run, or was removed from the manifest (see [`param_staleness`])
 /// - An upstream step (via asset graph) is stale (downstream propagation)
 ///
 /// For every step that stays fresh, a typed [`SkipReason`] is recorded so the run
@@ -2537,7 +2577,9 @@ fn precondition_skip_reason(preconditions: &[Precondition]) -> SkipReason {
 /// `env` is what a precondition is evaluated with. With `None` no precondition is
 /// evaluated and no remote source is probed: a locally clean step that has either, and
 /// each fresh step downstream of one, is put in `undecided` rather than judged. A run
-/// always passes its environment.
+/// always passes its environment. `resolved_params` carries the run's resolved
+/// `ARC_PARAM_*` values (every manifest parameter for a run, or the available values for
+/// a read-only `would_run` query).
 #[allow(clippy::too_many_arguments)]
 fn compute_staleness(
     manifest: &Manifest,
@@ -2547,6 +2589,7 @@ fn compute_staleness(
     all_produced: &std::collections::HashSet<String>,
     force: bool,
     env: Option<&HashMap<String, String>>,
+    resolved_params: &HashMap<String, String>,
     packs: &PackPlan,
 ) -> Result<Staleness> {
     let mut stale: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -2606,23 +2649,46 @@ fn compute_staleness(
         // rewritten underneath it and while its own command line was edited.
         let mut hash_check =
             is_hash_stale(step, dir, state, asset_graph, all_produced, env.is_some())?;
-        // Config and outputs hold: a pack the step uses may still have moved under it.
+        let mut param_undecided = false;
+        // Config and outputs hold: a pack or referenced parameter may still have moved.
         if hash_check != HashCheck::Stale
-            && packs.requires_packs(&step.name)
             && let Some(prior) = state.get_step_state(&step.name)?
-            && let Some(reason) = packs.staleness_reason(&step.name, &prior.pack_hash)
         {
-            hash_check = HashCheck::Stale;
-            stale_reasons.insert(step.name.clone(), reason);
+            if packs.requires_packs(&step.name)
+                && let Some(reason) = packs.staleness_reason(&step.name, &prior.pack_hash)
+            {
+                hash_check = HashCheck::Stale;
+                stale_reasons.insert(step.name.clone(), reason);
+            } else {
+                match param_staleness(
+                    step,
+                    dir,
+                    &manifest.params,
+                    resolved_params,
+                    &prior.param_hash,
+                ) {
+                    ParamStaleness::Fresh => {}
+                    ParamStaleness::Stale(reason) => {
+                        hash_check = HashCheck::Stale;
+                        stale_reasons.insert(step.name.clone(), reason);
+                    }
+                    ParamStaleness::Undecided => {
+                        param_undecided = true;
+                    }
+                }
+            }
         }
 
         if step.preconditions.is_empty() {
-            // No preconditions — hash + remote validators only (backwards compat).
+            // No preconditions — hash + remote validators + parameters.
             match hash_check {
                 HashCheck::Stale => {
                     stale.insert(step.name.clone());
                 }
                 HashCheck::Undecided => {
+                    undecided.insert(step.name.clone());
+                }
+                HashCheck::Fresh if param_undecided => {
                     undecided.insert(step.name.clone());
                 }
                 HashCheck::Fresh => {
@@ -2635,6 +2701,8 @@ fn compute_staleness(
                 precondition::evaluate_all(&step.preconditions, dir, &step.name, env)?;
             if hash_check != HashCheck::Fresh || !preconditions_fresh {
                 stale.insert(step.name.clone());
+            } else if param_undecided {
+                undecided.insert(step.name.clone());
             } else {
                 // Both clean — the precondition kind is the more specific signal.
                 reasons.insert(
@@ -2679,16 +2747,20 @@ fn compute_staleness(
 
 /// Which steps `arc run` would run now, without `--force`, as far as can be said
 /// without running anything: `stale`, the steps it would run, and `undecided`, the
-/// steps only a precondition or a remote freshness probe could decide, with the fresh
+/// steps only a precondition, a remote freshness probe or an unresolved required
+/// parameter (no value from the CLI, dotenv or a default) could decide, with the fresh
 /// steps downstream of one. Every other step would be skipped.
 ///
-/// Runs nothing and writes nothing. The staleness is the run's own, with two
+/// Runs nothing and writes nothing. The staleness is the run's own, with three
 /// differences. No precondition is evaluated and no remote source is probed, because
-/// either can run a command, ask the network or discard a fetch's sidecar. And the state
-/// is read from a [`state::StateSnapshot`], so a Protocol that has never run creates no
-/// database here and reads as every step stale. A run's checks before staleness (the
-/// engine, the extensions, the order of steps) are not made: this says which steps would
-/// run, not whether the run would start.
+/// either can run a command, ask the network or discard a fetch's sidecar. Parameters
+/// are resolved from available CLI overrides, dotenv files and manifest defaults without
+/// failing on missing required parameters, leaving any hash-clean step that references an
+/// unresolved required parameter undecided. And the state is read from a
+/// [`state::StateSnapshot`], so a Protocol that has never run creates no database here
+/// and reads as every step stale. A run's checks before staleness (the engine, the
+/// extensions, the order of steps) are not made: this says which steps would run, not
+/// whether the run would start.
 pub(crate) struct WouldRun {
     pub stale: std::collections::HashSet<String>,
     pub undecided: std::collections::HashSet<String>,
@@ -2701,18 +2773,21 @@ pub(crate) fn would_run(
     asset_graph: &AssetGraph,
 ) -> Result<WouldRun> {
     let packs = PackPlan::build(manifest)?;
-    would_run_with(manifest, dir, asset_graph, &packs)
+    would_run_with(manifest, dir, asset_graph, &packs, &[])
 }
 
-/// [`would_run`] with the packs already resolved.
+/// [`would_run`] with the packs already resolved and optional CLI `--param` overrides.
 fn would_run_with(
     manifest: &Manifest,
     dir: &Path,
     asset_graph: &AssetGraph,
     packs: &PackPlan,
+    cli_params: &[(String, String)],
 ) -> Result<WouldRun> {
     let all_produced = all_produced_assets(asset_graph);
     let snapshot = state::DuckDbStateBackend::for_protocol(manifest, dir)?.snapshot()?;
+    let dotenv_vars = load_dotenv_files(dir, &manifest.dotenv);
+    let available_params = resolve_available_params(&manifest.params, &dotenv_vars, cli_params);
     let staleness = compute_staleness(
         manifest,
         dir,
@@ -2721,6 +2796,7 @@ fn would_run_with(
         &all_produced,
         false,
         None,
+        &available_params,
         packs,
     )?;
     Ok(WouldRun {
@@ -2730,13 +2806,18 @@ fn would_run_with(
 }
 
 /// What `arc run --preflight-assets` reports for the Protocol in `dir`: the packs the
-/// steps that would run need (and the steps only a precondition or a remote freshness
-/// probe could decide), each classed as installed, to download without asking, to
-/// confirm, corrupt, or pinned at a revision this arc does not know. Runs no step,
-/// evaluates no precondition, probes no remote source and downloads nothing.
+/// steps that would run need (and the steps only a precondition, a remote freshness probe
+/// or an unresolved required parameter could decide), each classed as installed, to
+/// download without asking, to confirm, corrupt, or pinned at a revision this arc does
+/// not know. Runs no step, evaluates no precondition, probes no remote source and
+/// downloads nothing.
 ///
 /// With `force`, as `arc run --force` runs every step, every step's packs are reported.
-pub(crate) fn preflight_assets(dir: &Path, force: bool) -> Result<PreflightReport> {
+pub(crate) fn preflight_assets(
+    dir: &Path,
+    force: bool,
+    cli_params: &[(String, String)],
+) -> Result<PreflightReport> {
     let manifest = Manifest::load(dir)?;
     let packs = PackPlan::build(&manifest)?;
     let mut steps: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -2744,11 +2825,255 @@ pub(crate) fn preflight_assets(dir: &Path, force: bool) -> Result<PreflightRepor
         steps.extend(manifest.steps.iter().map(|s| s.name.clone()));
     } else if !packs.is_empty() {
         let asset_graph = AssetGraph::build(&manifest, dir);
-        let would = would_run_with(&manifest, dir, &asset_graph, &packs)?;
+        let would = would_run_with(&manifest, dir, &asset_graph, &packs, cli_params)?;
         steps.extend(would.stale);
         steps.extend(would.undecided);
     }
     packs.preflight(&steps)
+}
+
+/// Strip `--` line comments and `/* ... */` block comments from SQL while keeping single-
+/// and double-quoted literals intact, so a comment naming `ARC_PARAM_*` does not make a
+/// step depend on that parameter.
+fn strip_sql_comments(sql: &str) -> String {
+    let bytes = sql.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\'' | b'"' => {
+                let quote = bytes[i];
+                out.push(quote);
+                i += 1;
+                while i < bytes.len() {
+                    out.push(bytes[i]);
+                    if bytes[i] == quote {
+                        i += 1;
+                        if i < bytes.len() && bytes[i] == quote {
+                            out.push(bytes[i]);
+                            i += 1;
+                        } else {
+                            break;
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            b'-' if i + 1 < bytes.len() && bytes[i + 1] == b'-' => {
+                i += 2;
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                out.push(b' ');
+            }
+            b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'*' => {
+                let mut depth = 1usize;
+                i += 2;
+                while i < bytes.len() && depth > 0 {
+                    if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+                        depth += 1;
+                        i += 2;
+                    } else if bytes[i] == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                        depth -= 1;
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+                out.push(b' ');
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Whether `haystack` contains `needle` bounded on both sides by non-identifier ASCII
+/// characters, so `ARC_PARAM_YEAR` does not match `ARC_PARAM_YEAR_END`.
+fn contains_ident(haystack: &str, needle: &str) -> bool {
+    let bytes = haystack.as_bytes();
+    let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut start = 0;
+    while let Some(rel) = haystack[start..].find(needle) {
+        let at = start + rel;
+        let end = at + needle.len();
+        let before_ok = at == 0 || !is_ident(bytes[at - 1]);
+        let after_ok = end == bytes.len() || !is_ident(bytes[end]);
+        if before_ok && after_ok {
+            return true;
+        }
+        start = at + haystack[at..].chars().next().map_or(1, char::len_utf8);
+    }
+    false
+}
+
+/// Manifest parameter names referenced by `step` via `ARC_PARAM_<NAME_UPPERCASED>`.
+///
+/// Scans comment-stripped SQL for `sql:` steps, the command text for `command:` steps
+/// (consistent with [`command_config_hash`], a parameter read only inside an external
+/// script a precondition-gated command invokes is not detected unless named on the command
+/// line), and the serialised `with:` block for every `op:` step plus `with.script` for
+/// `op: uv@1` steps. Returns `None` if a source file (`sql:` file, or `op: uv@1`'s
+/// `with.script`) cannot be read, so callers fail closed toward staleness rather than
+/// treating an unreadable source as referencing no parameters.
+fn step_referenced_params(
+    step: &crate::manifest::Step,
+    dir: &Path,
+    manifest_params: &IndexMap<String, Param>,
+) -> Option<std::collections::BTreeSet<String>> {
+    let mut referenced = std::collections::BTreeSet::new();
+    if manifest_params.is_empty() {
+        return Some(referenced);
+    }
+
+    let mut texts: Vec<String> = Vec::new();
+    if let Some(sql) = step.sql_file() {
+        let bytes = std::fs::read(dir.join(sql)).ok()?;
+        texts.push(strip_sql_comments(&String::from_utf8_lossy(&bytes)));
+    } else if let Some(cmd) = &step.command {
+        texts.push(cmd.clone());
+    } else if let Some(op) = &step.op
+        && let Some(with) = &step.with
+    {
+        if let Ok(yaml) = serde_yaml::to_string(with) {
+            texts.push(yaml);
+        }
+        if op.split('@').next() == Some("uv")
+            && let Some(script) = with.get("script").and_then(serde_yaml::Value::as_str)
+        {
+            let bytes = std::fs::read(dir.join(script.trim())).ok()?;
+            texts.push(String::from_utf8_lossy(&bytes).into_owned());
+        }
+    }
+
+    for name in manifest_params.keys() {
+        let env_key = format!("ARC_PARAM_{}", name.to_uppercase());
+        if texts.iter().any(|t| contains_ident(t, &env_key)) {
+            referenced.insert(name.clone());
+        }
+    }
+    Some(referenced)
+}
+
+/// Canonical, secret-safe fingerprint of the manifest parameters a step reads:
+/// sorted JSON `{"<param_name>":"<sha256(value)>"}`, or empty when the step reads no
+/// manifest parameters. Raw values are never stored in `_arcform_state`.
+fn param_fingerprint(
+    referenced: &std::collections::BTreeSet<String>,
+    resolved_params: &HashMap<String, String>,
+) -> String {
+    if referenced.is_empty() {
+        return String::new();
+    }
+    let mut map = std::collections::BTreeMap::new();
+    for name in referenced {
+        let env_key = format!("ARC_PARAM_{}", name.to_uppercase());
+        if let Some(value) = resolved_params.get(&env_key) {
+            map.insert(name.as_str(), state::content_hash(value.as_bytes()));
+        }
+    }
+    serde_json::to_string(&map).unwrap_or_default()
+}
+
+/// Parameter fingerprint recorded for `step` after a successful run.
+/// Returns a non-JSON sentinel when the step's source could not be read so the next run
+/// fails closed to stale.
+fn step_param_fingerprint(
+    step: &crate::manifest::Step,
+    dir: &Path,
+    manifest_params: &IndexMap<String, Param>,
+    resolved_params: &HashMap<String, String>,
+) -> String {
+    match step_referenced_params(step, dir, manifest_params) {
+        Some(referenced) => param_fingerprint(&referenced, resolved_params),
+        None => "UNREADABLE".to_string(),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ParamStaleness {
+    Fresh,
+    Stale(String),
+    Undecided,
+}
+
+fn format_param_reason(verb: &str, names: &[&str]) -> String {
+    let quoted = names
+        .iter()
+        .map(|n| format!("'{n}'"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let noun = if names.len() == 1 { "param" } else { "params" };
+    format!("{noun} {quoted} {verb}")
+}
+
+/// Compare the manifest parameters `step` currently references against the fingerprint
+/// recorded at its last successful run.
+fn param_staleness(
+    step: &crate::manifest::Step,
+    dir: &Path,
+    manifest_params: &IndexMap<String, Param>,
+    resolved_params: &HashMap<String, String>,
+    prior_param_hash: &str,
+) -> ParamStaleness {
+    let prior: std::collections::BTreeMap<String, String> = if prior_param_hash.is_empty() {
+        std::collections::BTreeMap::new()
+    } else {
+        match serde_json::from_str(prior_param_hash) {
+            Ok(map) => map,
+            Err(_) => {
+                return ParamStaleness::Stale(
+                    "recorded parameter state could not be read".to_string(),
+                );
+            }
+        }
+    };
+
+    let Some(referenced) = step_referenced_params(step, dir, manifest_params) else {
+        return ParamStaleness::Stale("step source could not be read for parameters".to_string());
+    };
+
+    let mut changed: Vec<&str> = Vec::new();
+    let mut unrecorded: Vec<&str> = Vec::new();
+    let mut has_unresolved = false;
+
+    for name in &referenced {
+        let env_key = format!("ARC_PARAM_{}", name.to_uppercase());
+        match (prior.get(name), resolved_params.get(&env_key)) {
+            (None, _) => unrecorded.push(name.as_str()),
+            (Some(prev_hash), Some(current_val)) => {
+                if state::content_hash(current_val.as_bytes()) != *prev_hash {
+                    changed.push(name.as_str());
+                }
+            }
+            (Some(_), None) => has_unresolved = true,
+        }
+    }
+
+    let removed: Vec<&str> = prior
+        .keys()
+        .filter(|k| !referenced.contains(*k))
+        .map(String::as_str)
+        .collect();
+
+    if !changed.is_empty() {
+        ParamStaleness::Stale(format_param_reason("changed", &changed))
+    } else if !unrecorded.is_empty() {
+        ParamStaleness::Stale(format_param_reason(
+            "not recorded at the step's last run",
+            &unrecorded,
+        ))
+    } else if !removed.is_empty() {
+        ParamStaleness::Stale(format_param_reason("removed", &removed))
+    } else if has_unresolved {
+        ParamStaleness::Undecided
+    } else {
+        ParamStaleness::Fresh
+    }
 }
 
 /// Staleness hash for a `command:` step: its command line, exactly as written.
@@ -6447,7 +6772,7 @@ steps:
         }
     }
 
-    // Changing param values does not affect SQL staleness.
+    // Changing a param value that a SQL step does not read does not make that step stale.
     #[test]
     fn test_param_param_staleness_independence() {
         let dir = tempfile::tempdir().unwrap();
@@ -6471,7 +6796,7 @@ steps:
         assert_eq!(first_calls, 2, "first run: preflight + 1 SQL");
 
         // Second run with different param value (via run_with_params).
-        // SQL file unchanged → step should be skipped.
+        // SQL file does not reference ARC_PARAM_REGION → step should be skipped.
         let engine2 = MockEngine::new();
         let cli_params = vec![("region".to_string(), "eu-west-1".to_string())];
         run_with_params(dir.path(), &engine2, &state, false, &cli_params).unwrap();
@@ -6484,7 +6809,595 @@ steps:
         assert_eq!(
             sql_calls.len(),
             0,
-            "changing param value should not make SQL step stale (no engine call)"
+            "changing an unreferenced param value should not make SQL step stale"
+        );
+    }
+
+    #[test]
+    fn test_param_strip_sql_comments_keeps_literals_and_removes_comments() {
+        let sql = "\
+-- ARC_PARAM_LINE_COMMENT
+SELECT 'a''--ARC_PARAM_IN_SINGLE/*still*/',
+       \"col\"\"--ARC_PARAM_IN_DOUBLE\",
+       getenv('ARC_PARAM_REAL') /* ARC_PARAM_BLOCK /* nested */ ARC_PARAM_AFTER_NEST */
+FROM t -- trailing comment without newline";
+        let stripped = strip_sql_comments(sql);
+        assert!(stripped.contains("ARC_PARAM_IN_SINGLE"));
+        assert!(stripped.contains("ARC_PARAM_IN_DOUBLE"));
+        assert!(stripped.contains("ARC_PARAM_REAL"));
+        assert!(!stripped.contains("ARC_PARAM_LINE_COMMENT"));
+        assert!(!stripped.contains("ARC_PARAM_BLOCK"));
+        assert!(!stripped.contains("ARC_PARAM_AFTER_NEST"));
+        assert!(!stripped.contains("trailing comment"));
+
+        // Unclosed block comment and quote at EOF do not panic.
+        let unclosed = strip_sql_comments("SELECT 1 /* ARC_PARAM_UNCLOSED");
+        assert!(!unclosed.contains("ARC_PARAM_UNCLOSED"));
+        let unclosed_str = strip_sql_comments("SELECT 'ARC_PARAM_UNCLOSED_STR");
+        assert!(unclosed_str.contains("ARC_PARAM_UNCLOSED_STR"));
+    }
+
+    #[test]
+    fn test_param_contains_ident_respects_identifier_boundaries() {
+        assert!(contains_ident("ARC_PARAM_YEAR", "ARC_PARAM_YEAR"));
+        assert!(contains_ident("getenv('ARC_PARAM_YEAR')", "ARC_PARAM_YEAR"));
+        assert!(contains_ident("echo $ARC_PARAM_YEAR", "ARC_PARAM_YEAR"));
+        assert!(contains_ident("echo ${ARC_PARAM_YEAR}", "ARC_PARAM_YEAR"));
+        assert!(!contains_ident(
+            "getenv('ARC_PARAM_YEAR_END')",
+            "ARC_PARAM_YEAR"
+        ));
+        assert!(!contains_ident(
+            "getenv('MY_ARC_PARAM_YEAR')",
+            "ARC_PARAM_YEAR"
+        ));
+        assert!(!contains_ident(
+            "getenv('ARC_PARAM_YEAR2')",
+            "ARC_PARAM_YEAR"
+        ));
+        assert!(!contains_ident("1ARC_PARAM_YEAR", "ARC_PARAM_YEAR"));
+        // Earlier non-boundary match must not hide a later valid boundary match.
+        assert!(contains_ident(
+            "ARC_PARAM_YEAR_END, getenv('ARC_PARAM_YEAR')",
+            "ARC_PARAM_YEAR"
+        ));
+        assert!(contains_ident(
+            "ARC_PARAM_A_EXTRA 'ARC_PARAM_A'",
+            "ARC_PARAM_A"
+        ));
+    }
+
+    #[test]
+    fn test_param_sql_step_goes_stale_and_propagates_when_referenced_param_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let yaml = r#"
+name: test
+params:
+  year:
+    default: "2026"
+steps:
+  - name: load
+    sql: models/load.sql
+  - name: filter
+    sql: models/filter.sql
+  - name: rank
+    sql: models/rank.sql
+"#;
+        setup_project(
+            dir.path(),
+            yaml,
+            &[
+                (
+                    "models/load.sql",
+                    "-- ARC_PARAM_YEAR is applied in filter.sql, not here\n\
+                     CREATE TABLE raw AS SELECT 1 AS id;\n",
+                ),
+                (
+                    "models/filter.sql",
+                    "CREATE TABLE filtered AS SELECT id, getenv('ARC_PARAM_YEAR') AS yr FROM raw;\n",
+                ),
+                (
+                    "models/rank.sql",
+                    "CREATE TABLE ranked AS SELECT * FROM filtered;\n",
+                ),
+            ],
+        );
+
+        let state = MockStateBackend::new();
+        let sql_step_contents = |engine: &MockEngine| -> Vec<String> {
+            engine
+                .calls
+                .borrow()
+                .iter()
+                .filter_map(|c| match c {
+                    MockCall::Sql { sql_content, .. } => Some(sql_content.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+
+        // Run 1 (default year=2026): all three steps run.
+        let engine1 = MockEngine::new();
+        run(dir.path(), &engine1, &state, false).unwrap();
+        let ran1 = sql_step_contents(&engine1);
+        assert_eq!(ran1.len(), 3);
+        assert!(ran1[0].contains("CREATE TABLE raw"));
+        assert!(ran1[1].contains("CREATE TABLE filtered"));
+        assert!(ran1[2].contains("CREATE TABLE ranked"));
+
+        // Recorded param_hash is empty for load/rank and hashed (never plaintext) for filter.
+        assert_eq!(
+            state.get_step_state("load").unwrap().unwrap().param_hash,
+            ""
+        );
+        assert_eq!(
+            state.get_step_state("rank").unwrap().unwrap().param_hash,
+            ""
+        );
+        let filter_hash = state.get_step_state("filter").unwrap().unwrap().param_hash;
+        assert!(filter_hash.contains("\"year\""), "{filter_hash}");
+        assert!(
+            !filter_hash.contains("2026"),
+            "param_hash must not store raw values: {filter_hash}"
+        );
+
+        // Run 2 (same default year=2026): all three skip.
+        let engine2 = MockEngine::new();
+        run(dir.path(), &engine2, &state, false).unwrap();
+        assert!(sql_step_contents(&engine2).is_empty());
+
+        // Run 3 (--param year=2028): load stays skipped (comment only), filter + rank run.
+        let engine3 = MockEngine::new();
+        let cli_2028 = vec![("year".to_string(), "2028".to_string())];
+        run_with_params(dir.path(), &engine3, &state, false, &cli_2028).unwrap();
+        let ran3 = sql_step_contents(&engine3);
+        assert_eq!(ran3.len(), 2);
+        assert!(ran3[0].contains("CREATE TABLE filtered"));
+        assert!(ran3[1].contains("CREATE TABLE ranked"));
+
+        // Run 4 (--param year=2028 again): all three skip.
+        let engine4 = MockEngine::new();
+        run_with_params(dir.path(), &engine4, &state, false, &cli_2028).unwrap();
+        assert!(sql_step_contents(&engine4).is_empty());
+
+        // Run 5 (back to default year=2026): filter + rank run again, load stays skipped.
+        let engine5 = MockEngine::new();
+        run(dir.path(), &engine5, &state, false).unwrap();
+        let ran5 = sql_step_contents(&engine5);
+        assert_eq!(ran5.len(), 2);
+        assert!(ran5[0].contains("CREATE TABLE filtered"));
+        assert!(ran5[1].contains("CREATE TABLE ranked"));
+    }
+
+    #[test]
+    fn test_param_prefix_param_change_does_not_stale_longer_param_step() {
+        let dir = tempfile::tempdir().unwrap();
+        let yaml = r#"
+name: test
+params:
+  year:
+    default: "2026"
+  year_end:
+    default: "2030"
+steps:
+  - name: step_a
+    sql: models/a.sql
+  - name: step_b
+    sql: models/b.sql
+"#;
+        setup_project(
+            dir.path(),
+            yaml,
+            &[
+                ("models/a.sql", "SELECT getenv('ARC_PARAM_YEAR');\n"),
+                ("models/b.sql", "SELECT getenv('ARC_PARAM_YEAR_END');\n"),
+            ],
+        );
+
+        let state = MockStateBackend::new();
+        let run_and_sqls = |cli: &[(String, String)]| -> Vec<String> {
+            let engine = MockEngine::new();
+            run_with_params(dir.path(), &engine, &state, false, cli).unwrap();
+            engine
+                .calls
+                .borrow()
+                .iter()
+                .filter_map(|c| match c {
+                    MockCall::Sql { sql_content, .. } => Some(sql_content.trim().to_string()),
+                    _ => None,
+                })
+                .collect()
+        };
+
+        assert_eq!(
+            run_and_sqls(&[]),
+            vec![
+                "SELECT getenv('ARC_PARAM_YEAR');",
+                "SELECT getenv('ARC_PARAM_YEAR_END');"
+            ]
+        );
+        assert_eq!(
+            run_and_sqls(&[("year".to_string(), "2027".to_string())]),
+            vec!["SELECT getenv('ARC_PARAM_YEAR');"]
+        );
+        assert_eq!(
+            run_and_sqls(&[
+                ("year".to_string(), "2027".to_string()),
+                ("year_end".to_string(), "2031".to_string()),
+            ]),
+            vec!["SELECT getenv('ARC_PARAM_YEAR_END');"]
+        );
+    }
+
+    #[test]
+    fn test_param_dotenv_change_makes_reading_step_stale() {
+        let dir = tempfile::tempdir().unwrap();
+        let yaml = r#"
+name: test
+dotenv: [.env]
+params:
+  year: {}
+steps:
+  - name: static_step
+    sql: models/static.sql
+  - name: year_step
+    sql: models/year.sql
+"#;
+        setup_project(
+            dir.path(),
+            yaml,
+            &[
+                ("models/static.sql", "SELECT 1;\n"),
+                ("models/year.sql", "SELECT getenv('ARC_PARAM_YEAR');\n"),
+            ],
+        );
+        fs::write(dir.path().join(".env"), "year=2026\n").unwrap();
+
+        let state = MockStateBackend::new();
+        let engine1 = MockEngine::new();
+        run(dir.path(), &engine1, &state, false).unwrap();
+
+        fs::write(dir.path().join(".env"), "year=2027\n").unwrap();
+        let engine2 = MockEngine::new();
+        run(dir.path(), &engine2, &state, false).unwrap();
+
+        let sqls: Vec<String> = engine2
+            .calls
+            .borrow()
+            .iter()
+            .filter_map(|c| match c {
+                MockCall::Sql { sql_content, .. } => Some(sql_content.trim().to_string()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sqls, vec!["SELECT getenv('ARC_PARAM_YEAR');"]);
+    }
+
+    #[test]
+    fn test_param_precondition_gated_command_step_goes_stale_on_param_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let yaml = r#"
+name: test
+params:
+  year:
+    default: "2026"
+steps:
+  - name: fetch_static
+    command: "echo static > data/static.txt"
+    produces: [static_token]
+    preconditions:
+      - modified_after: { path: data/fresh.txt, period: 24h }
+  - name: fetch_year
+    command: "echo $ARC_PARAM_YEAR > data/year.txt"
+    produces: [year_token]
+    preconditions:
+      - modified_after: { path: data/fresh.txt, period: 24h }
+"#;
+        setup_project(dir.path(), yaml, &[]);
+        fs::create_dir_all(dir.path().join("data")).unwrap();
+        fs::write(dir.path().join("data/fresh.txt"), "ok").unwrap();
+
+        let state = MockStateBackend::new();
+        // Force initial run so both steps have recorded state.
+        let engine1 = MockEngine::new();
+        run(dir.path(), &engine1, &state, true).unwrap();
+
+        let cmd_calls = |engine: &MockEngine| -> Vec<String> {
+            engine
+                .calls
+                .borrow()
+                .iter()
+                .filter_map(|c| match c {
+                    MockCall::Command { command, .. } => Some(command.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+
+        // Same param: both skip on their fresh precondition.
+        let engine2 = MockEngine::new();
+        run(dir.path(), &engine2, &state, false).unwrap();
+        assert!(cmd_calls(&engine2).is_empty());
+
+        // Changed param: fetch_static stays skipped, fetch_year re-runs despite fresh precondition.
+        let engine3 = MockEngine::new();
+        run_with_params(
+            dir.path(),
+            &engine3,
+            &state,
+            false,
+            &[("year".to_string(), "2028".to_string())],
+        )
+        .unwrap();
+        let ran = cmd_calls(&engine3);
+        assert_eq!(ran.len(), 1);
+        assert!(ran[0].contains("ARC_PARAM_YEAR"), "{ran:?}");
+    }
+
+    #[test]
+    fn test_param_uv_script_and_op_with_staleness_and_fail_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("scripts")).unwrap();
+        let script_path = dir.path().join("scripts/stamp.py");
+        let script_body = b"import os\nval = os.environ['ARC_PARAM_AS_OF']\n";
+        fs::write(&script_path, script_body).unwrap();
+        let script_sha = state::content_hash(script_body);
+
+        let yaml = format!(
+            r#"name: test
+params:
+  as_of:
+    default: "2026-01-01"
+  note:
+    default: "v1"
+steps:
+  - name: uv_step
+    op: uv@1
+    with:
+      script: scripts/stamp.py
+      sha256: "{script_sha}"
+      args: ["--flag", "ARC_PARAM_NOTE"]
+      reads: [in.parquet]
+      produces: [out.parquet]
+  - name: http_step
+    op: http_fetch@1
+    with:
+      url: https://example.com/data.csv
+      out: data.csv
+"#
+        );
+        setup_project(dir.path(), &yaml, &[]);
+        let manifest = crate::manifest::Manifest::load(dir.path()).unwrap();
+        let uv_step = &manifest.steps[0];
+        let http_step = &manifest.steps[1];
+
+        let mut resolved = HashMap::new();
+        resolved.insert("ARC_PARAM_AS_OF".to_string(), "2026-01-01".to_string());
+        resolved.insert("ARC_PARAM_NOTE".to_string(), "v1".to_string());
+
+        let uv_fp = step_param_fingerprint(uv_step, dir.path(), &manifest.params, &resolved);
+        assert!(
+            uv_fp.contains("\"as_of\"") && uv_fp.contains("\"note\""),
+            "{uv_fp}"
+        );
+        assert_eq!(
+            step_param_fingerprint(http_step, dir.path(), &manifest.params, &resolved),
+            ""
+        );
+        assert_eq!(
+            param_staleness(uv_step, dir.path(), &manifest.params, &resolved, &uv_fp),
+            ParamStaleness::Fresh
+        );
+
+        // Changing both params produces a sorted plural stale reason with no values.
+        let mut both_changed = HashMap::new();
+        both_changed.insert("ARC_PARAM_AS_OF".to_string(), "2026-02-02".to_string());
+        both_changed.insert("ARC_PARAM_NOTE".to_string(), "v2".to_string());
+        assert_eq!(
+            param_staleness(uv_step, dir.path(), &manifest.params, &both_changed, &uv_fp),
+            ParamStaleness::Stale("params 'as_of', 'note' changed".to_string())
+        );
+
+        // Changing only one param produces a singular stale reason.
+        let mut one_changed = resolved.clone();
+        one_changed.insert("ARC_PARAM_AS_OF".to_string(), "2026-02-02".to_string());
+        assert_eq!(
+            param_staleness(uv_step, dir.path(), &manifest.params, &one_changed, &uv_fp),
+            ParamStaleness::Stale("param 'as_of' changed".to_string())
+        );
+
+        // Removing the script fails closed to stale (never treated as referencing no params).
+        fs::remove_file(&script_path).unwrap();
+        assert_eq!(
+            step_param_fingerprint(uv_step, dir.path(), &manifest.params, &resolved),
+            "UNREADABLE"
+        );
+        assert_eq!(
+            param_staleness(uv_step, dir.path(), &manifest.params, &resolved, &uv_fp),
+            ParamStaleness::Stale("step source could not be read for parameters".to_string())
+        );
+    }
+
+    #[test]
+    fn test_param_staleness_migration_removal_and_corrupt_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let yaml = r#"
+name: test
+params:
+  year:
+    default: "2026"
+steps:
+  - name: uses_year
+    sql: models/year.sql
+  - name: plain
+    sql: models/plain.sql
+"#;
+        setup_project(
+            dir.path(),
+            yaml,
+            &[
+                ("models/year.sql", "SELECT getenv('ARC_PARAM_YEAR');\n"),
+                ("models/plain.sql", "SELECT 1;\n"),
+            ],
+        );
+        let manifest = crate::manifest::Manifest::load(dir.path()).unwrap();
+        let uses_year = &manifest.steps[0];
+        let plain = &manifest.steps[1];
+
+        let mut resolved = HashMap::new();
+        resolved.insert("ARC_PARAM_YEAR".to_string(), "2026".to_string());
+
+        // Pre-migration empty param_hash: plain stays fresh, uses_year re-runs once.
+        assert_eq!(
+            param_staleness(plain, dir.path(), &manifest.params, &resolved, ""),
+            ParamStaleness::Fresh
+        );
+        assert_eq!(
+            param_staleness(uses_year, dir.path(), &manifest.params, &resolved, ""),
+            ParamStaleness::Stale("param 'year' not recorded at the step's last run".to_string())
+        );
+
+        // Param removed from manifest while SQL unchanged: fails stale.
+        let empty_params = IndexMap::new();
+        let prior_with_old = format!(r#"{{"year":"{}"}}"#, state::content_hash(b"2026"));
+        assert_eq!(
+            param_staleness(
+                uses_year,
+                dir.path(),
+                &empty_params,
+                &HashMap::new(),
+                &prior_with_old
+            ),
+            ParamStaleness::Stale("param 'year' removed".to_string())
+        );
+
+        // Corrupt / unreadable sentinel in prior state fails closed to stale.
+        assert_eq!(
+            param_staleness(
+                uses_year,
+                dir.path(),
+                &manifest.params,
+                &resolved,
+                "UNREADABLE"
+            ),
+            ParamStaleness::Stale("recorded parameter state could not be read".to_string())
+        );
+
+        // With no manifest params declared, step_referenced_params returns empty without
+        // requiring source files on disk.
+        fs::remove_file(dir.path().join("models/year.sql")).unwrap();
+        assert_eq!(
+            step_referenced_params(uses_year, dir.path(), &empty_params),
+            Some(std::collections::BTreeSet::new())
+        );
+    }
+
+    #[test]
+    fn test_param_would_run_respects_defaults_overrides_and_unresolved_required_params() {
+        let dir = tempfile::tempdir().unwrap();
+        let yaml = r#"
+name: test
+db: build/state.duckdb
+params:
+  as_of: {}
+  mode:
+    default: "a"
+steps:
+  - name: plain
+    sql: models/plain.sql
+  - name: reads_opt
+    sql: models/opt.sql
+  - name: reads_req
+    sql: models/req.sql
+  - name: after_req
+    sql: models/after_req.sql
+"#;
+        setup_project(
+            dir.path(),
+            yaml,
+            &[
+                (
+                    "models/plain.sql",
+                    "CREATE TABLE plain_t AS SELECT 1 AS x;\n",
+                ),
+                (
+                    "models/opt.sql",
+                    "CREATE TABLE opt_t AS SELECT getenv('ARC_PARAM_MODE') AS m;\n",
+                ),
+                (
+                    "models/req.sql",
+                    "CREATE TABLE req_t AS SELECT getenv('ARC_PARAM_AS_OF') AS d;\n",
+                ),
+                (
+                    "models/after_req.sql",
+                    "CREATE TABLE after_t AS SELECT * FROM req_t;\n",
+                ),
+            ],
+        );
+
+        let manifest = crate::manifest::Manifest::load(dir.path()).unwrap();
+        let db = dir.path().join("build/state.duckdb");
+        let backend = state::DuckDbStateBackend::new(&db);
+        let engine = MockEngine::new();
+        run_with_params(
+            dir.path(),
+            &engine,
+            &backend,
+            false,
+            &[("as_of".to_string(), "2026-01-01".to_string())],
+        )
+        .unwrap();
+
+        let graph = AssetGraph::build(&manifest, dir.path());
+        let packs = PackPlan::default();
+        let sorted = |set: &std::collections::HashSet<String>| {
+            let mut v: Vec<String> = set.iter().cloned().collect();
+            v.sort();
+            v
+        };
+
+        // Bare would_run (no --param): plain and reads_opt are fresh; reads_req + after_req undecided.
+        let bare = would_run(&manifest, dir.path(), &graph).unwrap();
+        assert!(bare.stale.is_empty(), "stale={:?}", bare.stale);
+        assert_eq!(sorted(&bare.undecided), vec!["after_req", "reads_req"]);
+
+        // Matching --param as_of=2026-01-01: everything is fresh.
+        let same = would_run_with(
+            &manifest,
+            dir.path(),
+            &graph,
+            &packs,
+            &[("as_of".to_string(), "2026-01-01".to_string())],
+        )
+        .unwrap();
+        assert!(same.stale.is_empty(), "stale={:?}", same.stale);
+        assert!(same.undecided.is_empty(), "undecided={:?}", same.undecided);
+
+        // Changed --param as_of=2026-01-02: reads_req + after_req are stale.
+        let changed_req = would_run_with(
+            &manifest,
+            dir.path(),
+            &graph,
+            &packs,
+            &[("as_of".to_string(), "2026-01-02".to_string())],
+        )
+        .unwrap();
+        assert_eq!(sorted(&changed_req.stale), vec!["after_req", "reads_req"]);
+        assert!(changed_req.undecided.is_empty());
+
+        // Changed --param mode=b (as_of still unset): reads_opt is stale, reads_req + after_req undecided.
+        let changed_opt = would_run_with(
+            &manifest,
+            dir.path(),
+            &graph,
+            &packs,
+            &[("mode".to_string(), "b".to_string())],
+        )
+        .unwrap();
+        assert_eq!(sorted(&changed_opt.stale), vec!["reads_opt"]);
+        assert_eq!(
+            sorted(&changed_opt.undecided),
+            vec!["after_req", "reads_req"]
         );
     }
 
@@ -10069,6 +10982,7 @@ steps:
                     &artifact,
                     "",
                     "",
+                    "",
                     StepStatus::Success,
                 )
                 .unwrap();
@@ -10119,7 +11033,15 @@ steps:
             )
             .unwrap_or_default();
             state
-                .record_step(&step.name, &config, &artifact, "", "", StepStatus::Success)
+                .record_step(
+                    &step.name,
+                    &config,
+                    &artifact,
+                    "",
+                    "",
+                    "",
+                    StepStatus::Success,
+                )
                 .unwrap();
         }
 
@@ -10131,6 +11053,7 @@ steps:
             &all_produced,
             false,
             None,
+            &HashMap::new(),
             &PackPlan::default(),
         )
         .unwrap();
@@ -10165,6 +11088,7 @@ steps:
             &all_produced,
             false,
             Some(&env),
+            &env,
             &PackPlan::default(),
         )
         .unwrap()
