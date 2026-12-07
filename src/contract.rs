@@ -1118,12 +1118,11 @@ fn measure_table(conn: &duckdb::Connection, name: &str) -> (Option<u64>, Option<
     if !is_simple_ident(name) {
         return (None, None);
     }
+    let ident = quote_ident(name);
     let bytes = conn
-        .query_row(
-            &format!("SELECT {}", table_bytes_sql(&quote_ident(name))),
-            [],
-            |r| r.get::<_, Option<i64>>(0),
-        )
+        .query_row(&format!("SELECT {}", table_bytes_sql(&ident)), [], |r| {
+            r.get::<_, Option<i64>>(0)
+        })
         .ok()
         .flatten()
         .filter(|n| *n >= 0)
@@ -1132,7 +1131,7 @@ fn measure_table(conn: &duckdb::Connection, name: &str) -> (Option<u64>, Option<
     // ORDER BY makes the digest order-independent. sha256() returns lowercase hex.
     let hash_sql = format!(
         "SELECT sha256(coalesce(string_agg(r, '\n' ORDER BY r), '')) \
-         FROM (SELECT CAST({name} AS VARCHAR) AS r FROM {name})"
+         FROM (SELECT CAST({ident} AS VARCHAR) AS r FROM {ident})"
     );
     let content_hash = conn
         .query_row(&hash_sql, [], |r| r.get::<_, String>(0))
@@ -1424,7 +1423,7 @@ fn table_row_count(conn: &duckdb::Connection, name: &str) -> Option<i64> {
     if !is_simple_ident(name) {
         return None;
     }
-    let sql = format!("SELECT count(*) FROM {name}");
+    let sql = format!("SELECT count(*) FROM {}", quote_ident(name));
     conn.query_row(&sql, [], |r| r.get::<_, i64>(0)).ok()
 }
 
@@ -1499,7 +1498,20 @@ mod tests {
         // The run record and the step's built-in measure give one figure.
         let measured = crate::check::measure_tables(&db, &["big".to_string()]);
         assert_eq!(measured["table:big.bytes"], Some(bytes as f64));
-        assert!(measure_table(&conn, "order").0.is_some_and(|b| b > 0));
+        let (bytes, hash) = measure_table(&conn, "order");
+        assert!(bytes.is_some_and(|b| b > 0));
+        assert!(hash.is_some(), "a keyword-named table is hashed");
+        assert_eq!(table_row_count(&conn, "order"), Some(2));
+        // Quoting the name leaves the content hash as it was for an ordinary name.
+        let bare: String = conn
+            .query_row(
+                "SELECT sha256(coalesce(string_agg(r, '\n' ORDER BY r), '')) \
+                 FROM (SELECT CAST(big AS VARCHAR) AS r FROM big)",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(measure_table(&conn, "big").1, Some(bare));
         assert_eq!(measure_table(&conn, "v").0, None, "a view has no storage");
         assert_eq!(measure_table(&conn, "gone").0, None);
     }
