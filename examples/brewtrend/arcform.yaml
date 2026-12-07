@@ -3,12 +3,12 @@ engine: duckdb
 engine_version: ">=2.0"
 db: trends.db
 
-# Runtime parameter — override with: arc run --param trend_threshold=25
-# Minimum 30-day installs for a package to be ranked. Read in trending.sql via
-# getenv('ARC_PARAM_TREND_THRESHOLD').
+# Runtime parameter — override with: arc run --param trend_threshold=1000
+# Minimum installs in the last 30 days for a package to get a trend index.
+# Read in trending.sql via getenv('ARC_PARAM_TREND_THRESHOLD').
 params:
   trend_threshold:
-    default: "10"
+    default: "300"
 
 # Transient API timeouts shouldn't sink the whole run — retry fetches with
 # exponential backoff (1st retry +2s, 2nd +4s). Applied to every step that

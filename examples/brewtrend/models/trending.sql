@@ -1,6 +1,6 @@
 -- Software must be installed at least `trend_threshold` times in the past 30
--- days to be ranked. Sourced from the arcform runtime parameter (default 10);
--- override with `arc run --param trend_threshold=25`.
+-- days to get a trend index. Sourced from the arcform runtime parameter
+-- (default 300); override with `arc run --param trend_threshold=1000`.
 SET VARIABLE trend_threshold = CAST(getenv('ARC_PARAM_TREND_THRESHOLD') AS INTEGER);
 
 -- Create a function to normalize values using Min-Max scaling
@@ -54,15 +54,22 @@ WITH install_counts AS (
 )
 PIVOT install_counts ON days USING SUM(installs);
 
--- Create a table for measures including average installs and trend change
+-- Create a table for measures including average installs and trend change.
+-- d30_avg is mean daily installs over the last 30 days; p60_avg is mean daily
+-- installs over the 60 days before them (the 90-day count less the 30-day
+-- count). trend_index is d30_avg / p60_avg: above 1 when installs are rising,
+-- below 1 when they are falling. It is 0 for a package under the threshold,
+-- and for one with no installs in the earlier 60 days, whose rise has no
+-- baseline to measure against.
 CREATE OR REPLACE TABLE measures AS
 SELECT
     *,
     IFNULL(d30 / 30, 0) AS d30_avg,
     IFNULL((d90 - d30) / 60, 0) AS p60_avg,
     CASE
-        WHEN d30_avg < getvariable('trend_threshold') THEN 0
-        ELSE p60_avg / d30_avg
+        WHEN IFNULL(d30, 0) < getvariable('trend_threshold') THEN 0
+        WHEN p60_avg <= 0 THEN 0
+        ELSE d30_avg / p60_avg
     END AS trend_index,
     MINMAX(trend_index) AS trend_scaled,
     MINMAX(d30) AS d30_scaled,
