@@ -57,6 +57,7 @@ pub fn step_outcome(stdout: &str, step: &str) -> String {
 }
 
 /// One `arc run`, returning (exit code, stdout, stderr).
+#[allow(dead_code)]
 pub fn arc_run_raw(project: &Path) -> (Option<i32>, String, String) {
     let out = Command::new(env!("CARGO_BIN_EXE_arc"))
         .current_dir(project)
@@ -72,6 +73,7 @@ pub fn arc_run_raw(project: &Path) -> (Option<i32>, String, String) {
 }
 
 /// One `arc run` that has to succeed.
+#[allow(dead_code)]
 pub fn arc_run(project: &Path) -> String {
     let (code, stdout, stderr) = arc_run_raw(project);
     assert_eq!(

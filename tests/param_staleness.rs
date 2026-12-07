@@ -1,0 +1,146 @@
+//! End-to-end parameter staleness through the real `arc` binary and a real DuckDB.
+//!
+//! Mirrors the `brewtrend` and code-list shape: an upstream `load` step that reads no
+//! parameter, a middle `trending` step that reads `getenv('ARC_PARAM_THRESHOLD')`, and a
+//! downstream `rank` step that depends on `trending`'s table. Changing `--param` must
+//! re-run `trending` and `rank` (leaving `load` skipped) and update the built table;
+//! re-running with the same value must skip everything; switching back to the default
+//! must re-run `trending` and `rank` again.
+
+use std::path::Path;
+use std::process::Command;
+
+mod common;
+use common::{step_outcome, strip_ansi};
+
+const MANIFEST: &str = r#"name: param_staleness
+engine: duckdb
+db: build/param_staleness.db
+params:
+  threshold:
+    default: "10"
+steps:
+  - name: load
+    sql: models/load.sql
+  - name: trending
+    sql: models/trending.sql
+  - name: rank
+    sql: models/rank.sql
+"#;
+
+const LOAD_SQL: &str = "\
+-- ARC_PARAM_THRESHOLD is applied in trending.sql, not here.
+CREATE OR REPLACE TABLE raw_items AS
+SELECT * FROM (VALUES ('a', 5), ('b', 20), ('c', 60)) AS t(name, installs);
+";
+
+const TRENDING_SQL: &str = "\
+SET VARIABLE threshold = CAST(getenv('ARC_PARAM_THRESHOLD') AS INTEGER);
+CREATE OR REPLACE TABLE filtered AS
+SELECT name, installs
+FROM raw_items
+WHERE installs >= getvariable('threshold');
+";
+
+const RANK_SQL: &str = "\
+CREATE OR REPLACE TABLE ranking AS
+SELECT name, installs FROM filtered ORDER BY installs DESC;
+";
+
+fn project() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("models")).unwrap();
+    std::fs::write(dir.path().join("arcform.yaml"), MANIFEST).unwrap();
+    std::fs::write(dir.path().join("models/load.sql"), LOAD_SQL).unwrap();
+    std::fs::write(dir.path().join("models/trending.sql"), TRENDING_SQL).unwrap();
+    std::fs::write(dir.path().join("models/rank.sql"), RANK_SQL).unwrap();
+    dir
+}
+
+fn arc_run_with(project: &Path, extra_args: &[&str]) -> String {
+    let out = Command::new(env!("CARGO_BIN_EXE_arc"))
+        .current_dir(project)
+        .env("ARCFORM_DB_DIR", std::env::temp_dir().join("arc-tests-db"))
+        .arg("run")
+        .args(extra_args)
+        .output()
+        .expect("spawn arc run");
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(
+        out.status.success(),
+        "arc run {:?} failed (code {:?}):\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        extra_args,
+        out.status.code()
+    );
+    stdout
+}
+
+fn ranked_names(project: &Path) -> Vec<String> {
+    let out = Command::new("duckdb")
+        .env("DUCKDB_AGENT_MODE", "0")
+        .arg(project.join("build/param_staleness.db"))
+        .args([
+            "-noheader",
+            "-list",
+            "-readonly",
+            "-c",
+            "SELECT name FROM ranking ORDER BY installs DESC",
+        ])
+        .output()
+        .expect("spawn duckdb");
+    assert!(out.status.success(), "duckdb: {:?}", out);
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+#[test]
+fn changing_param_reruns_reading_step_and_downstream_while_skipping_unrelated_upstream() {
+    let dir = project();
+
+    // Run 1 (default threshold=10): all three steps run; items >= 10 are c (60), b (20).
+    let r1 = arc_run_with(dir.path(), &[]);
+    assert_eq!(step_outcome(&r1, "load"), "ran");
+    assert_eq!(step_outcome(&r1, "trending"), "ran");
+    assert_eq!(step_outcome(&r1, "rank"), "ran");
+    assert_eq!(ranked_names(dir.path()), vec!["c", "b"]);
+
+    // Run 2 (default threshold=10 again): every step skips as hash_clean.
+    let r2 = arc_run_with(dir.path(), &[]);
+    assert_eq!(step_outcome(&r2, "load"), "skip: hash_clean");
+    assert_eq!(step_outcome(&r2, "trending"), "skip: hash_clean");
+    assert_eq!(step_outcome(&r2, "rank"), "skip: hash_clean");
+
+    // Run 3 (--param threshold=50): load skips, trending + rank re-run, ranking updates to [c].
+    let r3 = arc_run_with(dir.path(), &["--param", "threshold=50"]);
+    let r3_plain = strip_ansi(&r3);
+    assert!(
+        r3_plain.contains("param 'threshold' changed"),
+        "expected stale reason naming threshold, got:\n{r3_plain}"
+    );
+    assert!(
+        !r3_plain.contains("=50"),
+        "stale reason must not print parameter value:\n{r3_plain}"
+    );
+    assert_eq!(step_outcome(&r3, "load"), "skip: hash_clean");
+    assert_eq!(step_outcome(&r3, "trending"), "ran");
+    assert_eq!(step_outcome(&r3, "rank"), "ran");
+    assert_eq!(ranked_names(dir.path()), vec!["c"]);
+
+    // Run 4 (--param threshold=50 again): every step skips.
+    let r4 = arc_run_with(dir.path(), &["--param", "threshold=50"]);
+    assert_eq!(step_outcome(&r4, "load"), "skip: hash_clean");
+    assert_eq!(step_outcome(&r4, "trending"), "skip: hash_clean");
+    assert_eq!(step_outcome(&r4, "rank"), "skip: hash_clean");
+
+    // Run 5 (back to default threshold=10): trending + rank re-run, ranking returns to [c, b].
+    let r5 = arc_run_with(dir.path(), &[]);
+    assert_eq!(step_outcome(&r5, "load"), "skip: hash_clean");
+    assert_eq!(step_outcome(&r5, "trending"), "ran");
+    assert_eq!(step_outcome(&r5, "rank"), "ran");
+    assert_eq!(ranked_names(dir.path()), vec!["c", "b"]);
+}
