@@ -3770,13 +3770,13 @@ pub(crate) fn rewrite_sql(
         return Err(outside());
     }
     let sql_abs = dir.join(sql_rel);
+    if !resolves_inside(dir, &sql_abs)? {
+        return Err(outside());
+    }
     let current = std::fs::read_to_string(&sql_abs).map_err(|_| Error::SqlFileNotFound {
         step: step_name.to_string(),
         path: sql_abs.clone(),
     })?;
-    if !resolves_inside(dir, &sql_abs)? {
-        return Err(outside());
-    }
 
     let (contents, operation) = rewritten_contents(dir, step_name, sql)?;
     let changed = contents != current;
@@ -3811,7 +3811,7 @@ fn rewritten_contents(
                 let op = operation(long_name).ok_or_else(|| not_held(long_name))?;
                 let (reads, contents) = op.model(Some(&on), &reads, name, &arguments)?;
                 for table in reads.tables() {
-                    made_by_a_step(dir, table)?;
+                    made_by_a_step_before(dir, table, Some(name))?;
                 }
                 return Ok((contents, Some((long_name, on))));
             }
@@ -4619,21 +4619,41 @@ fn duckdb_statement_count(sql: &str) -> usize {
 /// reads what each step makes. A table name matches in any case, as DuckDB's
 /// does; a file a step writes is not a table.
 fn made_by_a_step(dir: &Path, on: &str) -> Result<()> {
+    made_by_a_step_before(dir, on, None)
+}
+
+/// [`made_by_a_step`], counting only the steps before the step named `before`
+/// when one is named: a step rewritten in place reads only what the steps ahead
+/// of it make, not its own table or a later step's.
+fn made_by_a_step_before(dir: &Path, on: &str, before: Option<&str>) -> Result<()> {
     let manifest = Manifest::load(dir)?;
     let graph = crate::asset::AssetGraph::build(&manifest, dir);
     for unreadable in &graph.unreadable {
         eprintln!("warning: {}", unreadable.warning());
     }
+    let ahead: Vec<&str> = manifest
+        .steps
+        .iter()
+        .map(|s| s.name.as_str())
+        .take_while(|name| Some(*name) != before)
+        .collect();
     let wanted = on.to_lowercase();
-    let made = graph.steps.values().any(|assets| {
-        assets.produces.contains(&wanted)
+    let made = graph.steps.iter().any(|(name, assets)| {
+        ahead.contains(&name.as_str())
+            && assets.produces.contains(&wanted)
             && assets.declared_kind.get(&wanted) == Some(&crate::asset_kind::AssetKind::Table)
     });
     if !made {
-        return Err(refused(format!(
-            "no step of the protocol makes a table called `{on}`; an operation is applied to \
-             a table a step makes"
-        )));
+        return Err(refused(match before {
+            Some(step) => format!(
+                "no step before it makes a table called `{on}`; a step rewritten as an \
+                 operation reads a table a step ahead of `{step}` makes"
+            ),
+            None => format!(
+                "no step of the protocol makes a table called `{on}`; an operation is applied \
+                 to a table a step makes"
+            ),
+        }));
     }
     Ok(())
 }
@@ -8161,6 +8181,13 @@ mod tests {
         assert!(err.contains("no step named `missing`"), "{err}");
         let err = refusal("big", "SELECT * FROM nowhere WHERE id > 1");
         assert!(err.contains("`nowhere`"), "{err}");
+        let err = refusal("big", "SELECT * FROM big WHERE id > 1");
+        assert!(
+            err.contains("no step before it") && err.contains("`big`"),
+            "{err}"
+        );
+        let err = refusal("orders", "SELECT * FROM customers WHERE id > 1");
+        assert!(err.contains("`customers`"), "{err}");
         let err = refusal(
             "big",
             "-- generated: a\n-- generated: b\nSELECT 1;\nSELECT 2;",

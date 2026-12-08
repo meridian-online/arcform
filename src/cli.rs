@@ -280,9 +280,10 @@ pub enum Commands {
         cmd: StepCmd,
     },
 
-    /// Read SQL as arc reads it, record a statement as a step, and query a
-    /// protocol's database read-only: whether a statement is an operation arc
-    /// holds, the step that records it, and what a SELECT returns.
+    /// Read SQL as arc reads it, record a statement as a step, rewrite a SQL
+    /// step's model in place, and query a protocol's database read-only: whether
+    /// a statement is an operation arc holds, the step that records it, and what
+    /// a SELECT returns.
     Sql {
         #[command(subcommand)]
         cmd: SqlCmd,
@@ -301,6 +302,7 @@ pub enum Commands {
     /// `operator_record` (record an operator step, its `with:` checked against the
     /// operator's schema), `sql_recognise` (what arc reads a SQL statement as),
     /// `sql_record` (record a SQL statement as a step of a Protocol),
+    /// `sql_rewrite` (rewrite an existing SQL step's model in place),
     /// `protocol_create` (make a new Protocol, as `arc create-protocol` does),
     /// `protocol_read` (read a Protocol without running it),
     /// `protocol_edit` (one edit to a Protocol's spec, as `arc edit-protocol` does),
