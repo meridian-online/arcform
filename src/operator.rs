@@ -5025,6 +5025,11 @@ impl Operator for HttpFetch {
         let cache = ctx.cache.filter(|_| !cfg.is_credentialed());
 
         let prior = ingress_meta::read(&out).filter(|_| out.exists());
+        let on_disk_hash = if pin.is_some() && out.exists() {
+            crate::fetch_cache::hash_file(&out).ok()
+        } else {
+            None
+        };
 
         // ── Pinned ───────────────────────────────────────────────────────────────
         // A pinned digest names the bytes, and bytes that are already named have
@@ -5032,9 +5037,7 @@ impl Operator for HttpFetch {
         // not already say it wanted. This is the ONLY route that skips the origin, and
         // it is the reason the default route can afford not to.
         if let Some(ref want) = pin {
-            if out.exists()
-                && crate::fetch_cache::hash_file(&out).is_ok_and(|on_disk| on_disk == *want)
-            {
+            if on_disk_hash.as_deref() == Some(want.as_str()) {
                 return Ok(unchanged());
             }
             if let Some(c) = cache {
@@ -5059,6 +5062,21 @@ impl Operator for HttpFetch {
         // entry for the same URL, verified on the way out of the store. Either way the
         // request below carries a validator, so an unchanged remote answers `304` and
         // the payload is not transferred a second time.
+        //
+        // When a pin is set and the bytes on disk no longer hash to the sidecar's
+        // `sha256`, the sidecar's validators do not describe the file on disk. Dropping
+        // `prior` avoids sending validators for bytes we no longer hold, so the origin
+        // can re-send the pinned bytes (or fail the pin check if it serves other bytes)
+        // instead of answering `304` forever.
+        let prior = if pin.is_some() {
+            prior.filter(|p| {
+                on_disk_hash
+                    .as_deref()
+                    .is_some_and(|h| h.eq_ignore_ascii_case(p.sha256.trim()))
+            })
+        } else {
+            prior
+        };
         let shared = match (&prior, cache) {
             (None, Some(c)) => c.lookup(&cfg.url),
             _ => None,
@@ -15330,35 +15348,46 @@ out: build/records.jsonl
         assert_eq!(warm_err.to_string(), empty_err.to_string());
     }
 
-    // Even when the sidecar claims the pinned digest and the origin answers `304`,
-    // the kept bytes on disk are hashed against the pin rather than taking the
-    // sidecar's word for it, so locally altered bytes fail naming their actual digest
-    // and the pin.
+    // When the sidecar still names the pinned digest but the local artifact on disk has
+    // been altered, the sidecar's validators no longer describe the file on disk. A
+    // pinned fetch must not get stuck on a `304` or declared-hash shortcut for bytes we
+    // no longer hold: it re-transfers from the origin and restores the pinned bytes (or
+    // fails naming both digests if the origin serves something else).
     #[cfg(feature = "http-fetch")]
     #[test]
-    fn a_pinned_fetch_fails_on_304_when_local_bytes_differ_from_sidecar_hash() {
+    fn a_pinned_fetch_restores_altered_local_bytes_whose_sidecar_matches_the_pin() {
         const CORRUPTED: &[u8] = b"locally modified bytes that do not match the sidecar";
-        let server = origin::Origin::start(origin::Spec::linked(OPAQUE));
-        let url = server.url("/file");
         let want = payload_digest();
-        let actual = crate::state::content_hash(CORRUPTED);
 
-        let dir = tempfile::tempdir().unwrap();
-        fetch_with(dir.path(), &url, None, "").unwrap();
-        std::fs::write(artifact(dir.path()), CORRUPTED).unwrap();
+        for (label, server) in [
+            (
+                "conditional 304",
+                origin::Origin::start(origin::Spec::linked(OPAQUE)),
+            ),
+            (
+                "declared content hash",
+                origin::Origin::start(origin::Spec::linked_unconditional(&format!("\"{want}\""))),
+            ),
+        ] {
+            let url = server.url("/file");
+            let dir = tempfile::tempdir().unwrap();
+            fetch_with(dir.path(), &url, None, "").unwrap();
+            std::fs::write(artifact(dir.path()), CORRUPTED).unwrap();
 
-        let err = fetch_with(dir.path(), &url, None, &format!("sha256: {want}")).expect_err(
-            "corrupted local bytes must fail even when sidecar matches pin and origin answers 304",
-        );
-        assert!(
-            matches!(err, Error::StepExecution { .. }),
-            "must not be retried: {err:?}"
-        );
-        let msg = err.to_string();
-        assert!(
-            msg.contains(&actual) && msg.contains(&want),
-            "error must name the on-disk digest ({actual}) and pin ({want}): {msg}"
-        );
+            fetch_with(dir.path(), &url, None, &format!("sha256: {want}")).unwrap_or_else(|e| {
+                panic!("{label}: altered local copy should be restored from origin: {e}")
+            });
+            assert_eq!(
+                std::fs::read(artifact(dir.path())).unwrap(),
+                origin::PAYLOAD,
+                "{label}: restored artifact must match the pinned payload"
+            );
+            assert_eq!(
+                server.bytes_served(),
+                origin::PAYLOAD.len() * 2,
+                "{label}: restoring altered bytes must re-transfer from origin"
+            );
+        }
     }
 
     // A `304 Not Modified` with neither a local copy nor a cached copy leaves an
