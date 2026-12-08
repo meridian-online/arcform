@@ -32,11 +32,11 @@
 //!   compares it with the key before returning it — so a corrupt entry is evicted
 //!   rather than served to a second consumer. That costs one local read of a file we
 //!   were about to copy anyway, against a transfer it saves;
-//! * a **key is not trusted**. It arrives in a `.arcmeta` — plain YAML inside a
-//!   Protocol directory, which anything that can write a file can author — and it
-//!   names a path under `<root>/objects`. So only a 64-character hex digest addresses
-//!   an object here: a locator carrying anything else is refused rather than acted on,
-//!   and `<root>/objects` is as unescapable as `<root>/urls` below;
+//! * a **key is not trusted**. It arrives in a `.arcmeta` (plain YAML on disk,
+//!   which anything that can write a file can author) and names a path under
+//!   `<root>/objects`. So only a 64-character hex digest addresses an object here:
+//!   a locator carrying anything else is refused rather than acted on, and
+//!   `<root>/objects` is as unescapable as `<root>/urls` below;
 //! * a **credentialed** fetch is never shared. Bytes behind an `Authorization` or
 //!   `Cookie` header belong to the credential, not to the URL, and a store keyed by
 //!   URL cannot tell two credentials apart.
@@ -124,8 +124,7 @@ impl FetchCache {
     /// Where the bytes with digest `sha256` live, or `None` when `sha256` is not a
     /// digest.
     ///
-    /// The key is the one part of an entry that comes out of a file inside a Protocol,
-    /// so it is the one part an untrusted tree chooses, and joining it onto the root
+    /// The key is read from a plain YAML locator on disk, and joining it onto the root
     /// unchecked makes it a path rather than a name. Returning an `Option` puts that
     /// decision at every call site instead: a value that is not a digest is not a key
     /// this store can hold, and there is no file for it to open or unlink.
@@ -145,9 +144,9 @@ impl FetchCache {
 
     /// Whether the cache already holds a locator for `url`, without verifying it.
     ///
-    /// This is the cheap question — "is there anything to seed?" — asked by a fetch
-    /// that is keeping its own artifact and only wants to know whether the shared
-    /// store has heard of the URL.
+    /// Used by tests to check whether a run filed a locator for a URL without
+    /// triggering verification or eviction.
+    #[cfg(test)]
     pub fn holds(&self, url: &str) -> bool {
         self.locator_path(url).exists()
     }
