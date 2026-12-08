@@ -12520,8 +12520,8 @@ out: build/records.jsonl
 
     /// The finetype DuckDB extension the in-engine gate LOADs, or `None` to skip.
     ///
-    /// `ci.yml` stages the published community build and sets
-    /// `ARCFORM_REQUIRE_FINETYPE_EXT=1`. With that set a missing extension PANICS
+    /// `ci.yml` stages the extension pinned by `FINETYPE_EXT_VERSION`, release.yml the
+    /// community build, and both set `ARCFORM_REQUIRE_FINETYPE_EXT=1`. With that set a missing extension PANICS
     /// instead of skipping: a staging step that is deleted, renamed or silently starts
     /// resolving nothing would otherwise turn every test below back into a skip, and a
     /// skip reads as `ok` to everything except a human counting the test summary.
@@ -13043,6 +13043,7 @@ out: build/records.jsonl
     /// must still load through `LOAD finetype;` without triggering DuckDB's origin-mismatch
     /// refusal from `INSTALL finetype FROM community;`.
     #[test]
+    #[ignore = "reads the community finetype build from DuckDB's cache; release.yml runs it against the live registry"]
     fn load_finetype_community_loads_cached_extension_from_other_origin() {
         let probe = duckdb::Connection::open_in_memory().unwrap();
         if probe.execute_batch("LOAD finetype;").is_err() {

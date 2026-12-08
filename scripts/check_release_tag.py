@@ -817,7 +817,7 @@ def self_test() -> int:
             ("a second, looser filter", (RELEASE_WORKFLOW, f'tags: ["{TAG_FILTER}"]', f'tags: ["{TAG_FILTER}", "v*"]')),
             ("the filter without its pluses", (RELEASE_WORKFLOW, f'tags: ["{TAG_FILTER}"]', 'tags: ["v[0-9].[0-9].[0-9]"]')),
             ("build no longer needs tag-guard", (RELEASE_WORKFLOW, build_needs, "    runs-on: ${{ matrix.os }}")),
-            ("release stops listing tag-guard", (RELEASE_WORKFLOW, f"    needs: [{GUARD_JOB}, build]", "    needs: [build]")),
+            ("release stops listing tag-guard", (RELEASE_WORKFLOW, f"    needs: [{GUARD_JOB}, build, finetype-community]", "    needs: [build, finetype-community]")),
             ("publish-crates made to run after a failure", (RELEASE_WORKFLOW, "    needs: release\n", "    needs: release\n    if: ${{ always() }}\n")),
             ("build made to run unless cancelled, in capitals", (RELEASE_WORKFLOW, build_needs, f"{build_needs}\n    if: ${{{{ !Cancelled() }}}}")),
             ("update-install-site made to run on failure", (RELEASE_WORKFLOW, "    name: Update the install site\n    needs: release\n", "    name: Update the install site\n    needs: release\n    if: failure() || success()\n")),

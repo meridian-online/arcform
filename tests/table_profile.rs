@@ -420,6 +420,7 @@ fn community_extension_cached() -> bool {
 }
 
 #[test]
+#[ignore = "reads the community finetype build from DuckDB's cache; release.yml runs it against the live registry"]
 fn validate_table_works_without_env_var() {
     if !community_extension_cached() {
         return;

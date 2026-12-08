@@ -168,9 +168,65 @@ jobs:
             arc-*.tar.gz
             arc-*.tar.gz.sha256
 
+  # CI's pull-request and main jobs test against finetype's DuckDB extension pinned
+  # by FINETYPE_EXT_VERSION in ci.yml, so a new community build cannot fail a merge.
+  # A release ships an arc that installs whatever the community registry serves for
+  # DUCKDB_VERSION, so the same tests run here against that build, together with the
+  # three #[ignore]d tests that read it from DuckDB's own cache. The release waits on
+  # this job: a community build arc's messages no longer match stops the release
+  # rather than reaching a reader.
+  finetype-community:
+    name: finetype tests against the community extension
+    needs: tag-guard
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.94"
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install DuckDB (C library + CLI)
+        run: |
+          set -euo pipefail
+          base="https://github.com/duckdb/duckdb/releases/download/${DUCKDB_VERSION}"
+          mkdir -p "$HOME/duckdb"
+          curl -fsSL -o /tmp/duckdb-shared-libs.tar.gz "$base/duckdb-shared-libs-linux-amd64.tar.gz"
+          tar -xzf /tmp/duckdb-shared-libs.tar.gz -C "$HOME/duckdb"
+          curl -fsSL -o /tmp/duckdb-cli.tar.gz "$base/duckdb-cli-linux-amd64.tar.gz"
+          tar -xzf /tmp/duckdb-cli.tar.gz -C "$HOME/duckdb"
+          chmod +x "$HOME/duckdb/duckdb"
+          {
+            echo "DUCKDB_LIB_DIR=$HOME/duckdb"
+            echo "DUCKDB_INCLUDE_DIR=$HOME/duckdb"
+            echo "LD_LIBRARY_PATH=$HOME/duckdb${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          } >> "$GITHUB_ENV"
+          echo "$HOME/duckdb" >> "$GITHUB_PATH"
+
+      - name: Stage the community finetype DuckDB extension
+        run: |
+          set -euo pipefail
+          "$HOME/duckdb/duckdb" -c "INSTALL finetype FROM community;"
+          ext="$HOME/.duckdb/extensions/${DUCKDB_VERSION}/linux_amd64/finetype.duckdb_extension"
+          test -f "$ext"
+          "$HOME/duckdb/duckdb" -c "LOAD finetype; SELECT extension_version FROM duckdb_extensions() WHERE extension_name = 'finetype';"
+          {
+            echo "FINETYPE_DUCKDB_EXT=$ext"
+            echo "ARCFORM_REQUIRE_FINETYPE_EXT=1"
+          } >> "$GITHUB_ENV"
+
+      - name: test (finetype extension)
+        run: |
+          set -euo pipefail
+          cargo test --locked --features mcp --lib finetype -- --include-ignored
+          cargo test --locked --features mcp --test finetype_validate -- --include-ignored
+          cargo test --locked --features mcp --test table_profile -- --include-ignored
+          cargo test --locked --features mcp --test skills
+
   release:
     name: Create the GitHub release
-    needs: [tag-guard, build]
+    needs: [tag-guard, build, finetype-community]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
