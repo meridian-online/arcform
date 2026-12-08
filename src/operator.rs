@@ -4907,22 +4907,59 @@ fn serve_from_cache(
     Ok(unchanged())
 }
 
+/// Non-retryable refusal when the bytes a fetch would land, keep or materialise
+/// do not match the Protocol's `sha256:` pin.
+#[cfg(feature = "http-fetch")]
+fn pin_mismatch(url: &str, got: &str, want: &str) -> Error {
+    Error::StepExecution {
+        step: "http_fetch".to_string(),
+        source: std::io::Error::other(format!(
+            "{url} served bytes hashing to {got}, but the Protocol pinned {want}"
+        )),
+    }
+}
+
 /// The remote is unchanged. Either the Protocol already holds the bytes, in which
 /// case the shared cache is seeded from them the first time so the *next* Protocol
 /// naming this URL transfers nothing — or the cache holds them and the Protocol does
 /// not, in which case they are copied in.
 ///
-/// A `304` with neither is a remote answering "unchanged" about bytes nobody has:
-/// nothing was downloaded, so nothing changes here either.
+/// When `pin` is set, the bytes being kept or materialised must hash to the pin;
+/// otherwise the fetch fails naming both digests without writing `out` or seeding the
+/// cache. For an unpinned fetch, a `304` with neither is a remote answering "unchanged"
+/// about bytes nobody has: nothing was downloaded, so nothing changes here either. A
+/// pinned fetch cannot succeed with no bytes at all.
 #[cfg(feature = "http-fetch")]
 fn keep_or_materialise(
     cfg: &HttpFetchConfig,
     out: &Path,
+    pin: Option<&str>,
     prior: Option<&crate::ingress_meta::FetchMeta>,
     shared: Option<&crate::ingress_meta::FetchMeta>,
     cache: Option<&crate::fetch_cache::FetchCache>,
 ) -> Result<StepOutput> {
     if let Some(p) = prior {
+        if let Some(want) = pin {
+            let on_disk = crate::fetch_cache::hash_file(out).map_err(|e| Error::StepExecution {
+                step: "http_fetch".to_string(),
+                source: std::io::Error::other(format!(
+                    "{}: could not read {} to verify pin {want}: {e}",
+                    cfg.url, cfg.out
+                )),
+            })?;
+            if !on_disk.eq_ignore_ascii_case(want) {
+                if on_disk.eq_ignore_ascii_case(p.sha256.trim()) {
+                    return Err(pin_mismatch(&cfg.url, &on_disk, want));
+                }
+                return Err(Error::StepExecution {
+                    step: "http_fetch".to_string(),
+                    source: std::io::Error::other(format!(
+                        "{} holds bytes hashing to {on_disk}, but the Protocol pinned {want}",
+                        cfg.out
+                    )),
+                });
+            }
+        }
         if let Some(c) = cache
             && !c.holds(&cfg.url)
         {
@@ -4938,8 +4975,27 @@ fn keep_or_materialise(
         return Ok(unchanged());
     }
     match (cache, shared) {
-        (Some(c), Some(entry)) => serve_from_cache(c, cfg, &adopt(cfg, entry), out),
-        _ => Ok(unchanged()),
+        (Some(c), Some(entry)) => {
+            if let Some(want) = pin {
+                let cached = entry.sha256.trim().to_ascii_lowercase();
+                if !cached.eq_ignore_ascii_case(want) {
+                    return Err(pin_mismatch(&cfg.url, &cached, want));
+                }
+            }
+            serve_from_cache(c, cfg, &adopt(cfg, entry), out)
+        }
+        _ => {
+            if let Some(want) = pin {
+                return Err(Error::StepExecution {
+                    step: "http_fetch".to_string(),
+                    source: std::io::Error::other(format!(
+                        "{} answered 304 Not Modified with no local or cached bytes to satisfy pin {want}",
+                        cfg.url
+                    )),
+                });
+            }
+            Ok(unchanged())
+        }
     }
 }
 
@@ -5081,12 +5137,26 @@ impl Operator for HttpFetch {
                 // hence downstream staleness — is stable; a Protocol with no copy of
                 // its own takes the confirmed bytes from the shared cache.
                 Err(ureq::Error::Status(304, _)) => {
-                    return keep_or_materialise(&cfg, &out, prior.as_ref(), shared.as_ref(), cache);
+                    return keep_or_materialise(
+                        &cfg,
+                        &out,
+                        pin.as_deref(),
+                        prior.as_ref(),
+                        shared.as_ref(),
+                        cache,
+                    );
                 }
                 Err(e) => return Err(fetch_failed(format!("http_fetch: GET {}: {}", cfg.url, e))),
             };
             if resp.status() == 304 {
-                return keep_or_materialise(&cfg, &out, prior.as_ref(), shared.as_ref(), cache);
+                return keep_or_materialise(
+                    &cfg,
+                    &out,
+                    pin.as_deref(),
+                    prior.as_ref(),
+                    shared.as_ref(),
+                    cache,
+                );
             }
 
             if hop == 0 {
@@ -5109,12 +5179,20 @@ impl Operator for HttpFetch {
                     && let Some(p) = known
                     && p.sha256 == declared
                 {
+                    let step_out = keep_or_materialise(
+                        &cfg,
+                        &out,
+                        pin.as_deref(),
+                        prior.as_ref(),
+                        shared.as_ref(),
+                        cache,
+                    )?;
                     if prior.is_some() && p.content_sha256.as_deref() != Some(declared) {
                         let mut refreshed = p.clone();
                         refreshed.content_sha256 = Some(declared.to_string());
                         let _ = ingress_meta::write(&out, &refreshed);
                     }
-                    return keep_or_materialise(&cfg, &out, prior.as_ref(), shared.as_ref(), cache);
+                    return Ok(step_out);
                 }
             }
 
@@ -5179,13 +5257,7 @@ impl Operator for HttpFetch {
             && !digest.eq_ignore_ascii_case(want)
         {
             let _ = std::fs::remove_file(&tmp);
-            return Err(Error::StepExecution {
-                step: "http_fetch".to_string(),
-                source: std::io::Error::other(format!(
-                    "{} served bytes hashing to {digest}, but the Protocol pinned {want}",
-                    cfg.url
-                )),
-            });
+            return Err(pin_mismatch(&cfg.url, &digest, want));
         }
 
         std::fs::rename(&tmp, &out)
@@ -14877,6 +14949,313 @@ out: build/records.jsonl
             sole_locator(&root).1.etag,
             filed.etag,
             "the store was filed again by a run that had nothing new to tell it"
+        );
+    }
+
+    // Editing a `sha256:` pin to name new bytes while the origin still answers `304`
+    // for the old copy must fail naming both digests, rather than keeping the old
+    // bytes under the new pin. Checked with no cache, an empty cache (which the failed
+    // run must not seed) and a warm cache.
+    #[cfg(feature = "http-fetch")]
+    #[test]
+    fn a_pinned_fetch_fails_on_304_when_kept_bytes_miss_the_pin() {
+        let server = origin::Origin::start(origin::Spec::linked(OPAQUE));
+        let url = server.url("/file");
+        let got = payload_digest();
+        let want = crate::state::content_hash(b"new bytes the origin has not served yet");
+
+        let dir = tempfile::tempdir().unwrap();
+        fetch_with(dir.path(), &url, None, "").unwrap();
+        let bytes_after_seed = server.bytes_served();
+
+        let (_empty_store, empty_cache) = shared_cache();
+        let (_warm_store, warm_cache) = shared_cache();
+        let warm_seeder = tempfile::tempdir().unwrap();
+        fetch_with(warm_seeder.path(), &url, Some(&warm_cache), "").unwrap();
+        let bytes_after_warm = server.bytes_served();
+
+        for (label, cache) in [
+            ("uncached", None),
+            ("empty store", Some(&empty_cache)),
+            ("warm store", Some(&warm_cache)),
+        ] {
+            let err = fetch_with(dir.path(), &url, cache, &format!("sha256: {want}")).expect_err(
+                &format!("{label}: a 304 keeping mismatched bytes must fail"),
+            );
+            assert!(
+                matches!(err, Error::StepExecution { .. }),
+                "{label}: pin mismatch must not be retried: {err:?}"
+            );
+            let msg = err.to_string();
+            assert!(
+                msg.contains(&got) && msg.contains(&want),
+                "{label}: error must name both digests (got {got}, want {want}): {msg}"
+            );
+        }
+
+        assert_eq!(
+            server.bytes_served(),
+            bytes_after_warm,
+            "revalidated 304 must not re-transfer the payload"
+        );
+        assert_eq!(bytes_after_seed, origin::PAYLOAD.len());
+        assert!(
+            !empty_cache.holds(&url),
+            "a failed pinned fetch must not seed an empty cache"
+        );
+        assert_eq!(
+            std::fs::read(artifact(dir.path())).unwrap(),
+            origin::PAYLOAD,
+            "the prior artifact on disk is untouched"
+        );
+    }
+
+    // A fresh Protocol naming a URL the shared cache already holds gets a `304` on
+    // revalidation, which must fail the same way an empty store does when the cached
+    // bytes miss the pin: naming both digests and writing nothing into the Protocol.
+    #[cfg(feature = "http-fetch")]
+    #[test]
+    fn a_pinned_fetch_fails_on_304_when_cached_bytes_miss_the_pin_matching_empty_store() {
+        let server = origin::Origin::start(origin::Spec::linked(OPAQUE));
+        let url = server.url("/file");
+        let got = payload_digest();
+        let want = crate::state::content_hash(b"different bytes the manifest pinned");
+
+        let (_warm_store, warm_cache) = shared_cache();
+        let seeder = tempfile::tempdir().unwrap();
+        fetch_with(seeder.path(), &url, Some(&warm_cache), "").unwrap();
+        let served_before_warm_check = server.bytes_served();
+
+        let warm_dir = tempfile::tempdir().unwrap();
+        let warm_err = fetch_with(
+            warm_dir.path(),
+            &url,
+            Some(&warm_cache),
+            &format!("sha256: {want}"),
+        )
+        .expect_err("warm store: a 304 against mismatched cached bytes must fail");
+        assert_eq!(
+            server.bytes_served(),
+            served_before_warm_check,
+            "warm store revalidated with 304 and transferred nothing"
+        );
+
+        let (_empty_store, empty_cache) = shared_cache();
+        let empty_dir = tempfile::tempdir().unwrap();
+        let empty_err = fetch_with(
+            empty_dir.path(),
+            &url,
+            Some(&empty_cache),
+            &format!("sha256: {want}"),
+        )
+        .expect_err("empty store: a transfer missing the pin must fail");
+
+        for (label, err, dir) in [
+            ("warm store", &warm_err, warm_dir.path()),
+            ("empty store", &empty_err, empty_dir.path()),
+        ] {
+            assert!(
+                matches!(err, Error::StepExecution { .. }),
+                "{label}: pin mismatch must not be retried: {err:?}"
+            );
+            let msg = err.to_string();
+            assert!(
+                msg.contains(&got) && msg.contains(&want),
+                "{label}: error must name both digests (got {got}, want {want}): {msg}"
+            );
+            assert!(
+                !artifact(dir).exists(),
+                "{label}: no mismatched artifact may land"
+            );
+            assert!(
+                crate::ingress_meta::read(&artifact(dir)).is_none(),
+                "{label}: no sidecar may be written"
+            );
+            assert!(
+                !dir.join("build/artifact.part").exists(),
+                "{label}: no partial file may remain"
+            );
+        }
+        assert_eq!(
+            warm_err.to_string(),
+            empty_err.to_string(),
+            "warm and empty stores report the same pin refusal"
+        );
+    }
+
+    // The declared-content-hash shortcut (an origin ignoring conditionals and declaring
+    // the hash of bytes already held locally or in the cache) must enforce the pin too,
+    // failing with both digests and leaving neither sidecar updates nor materialised
+    // bytes behind, matching an empty store.
+    #[cfg(feature = "http-fetch")]
+    #[test]
+    fn a_pinned_fetch_fails_on_declared_content_hash_when_held_bytes_miss_the_pin() {
+        let got = payload_digest();
+        let want = crate::state::content_hash(b"pinned bytes not served by this origin");
+        let server =
+            origin::Origin::start(origin::Spec::linked_unconditional(&format!("\"{got}\"")));
+        let url = server.url("/file");
+
+        // 1. Local kept copy whose sidecar predates `content_sha256`.
+        let local_dir = tempfile::tempdir().unwrap();
+        fetch_with(local_dir.path(), &url, None, "").unwrap();
+        let out = artifact(local_dir.path());
+        let mut aged = crate::ingress_meta::read(&out).unwrap();
+        aged.content_sha256 = None;
+        crate::ingress_meta::write(&out, &aged).unwrap();
+        let hits_after_seed = server.hits("/blob");
+
+        let local_err = fetch_with(local_dir.path(), &url, None, &format!("sha256: {want}"))
+            .expect_err("declared hash matching old local bytes must still fail a new pin");
+        assert!(
+            matches!(local_err, Error::StepExecution { .. }),
+            "must not be retried: {local_err:?}"
+        );
+        let local_msg = local_err.to_string();
+        assert!(
+            local_msg.contains(&got) && local_msg.contains(&want),
+            "error must name both digests: {local_msg}"
+        );
+        assert_eq!(
+            server.hits("/blob"),
+            hits_after_seed,
+            "the declared-hash arm must refuse without downloading the body again"
+        );
+        assert!(
+            crate::ingress_meta::read(&out)
+                .unwrap()
+                .content_sha256
+                .is_none(),
+            "a failed pinned fetch must not mutate the existing sidecar"
+        );
+
+        // 2. Warm shared cache vs empty shared cache.
+        let (_warm_store, warm_cache) = shared_cache();
+        let seeder = tempfile::tempdir().unwrap();
+        fetch_with(seeder.path(), &url, Some(&warm_cache), "").unwrap();
+        let hits_after_warm_seed = server.hits("/blob");
+
+        let warm_dir = tempfile::tempdir().unwrap();
+        let warm_err = fetch_with(
+            warm_dir.path(),
+            &url,
+            Some(&warm_cache),
+            &format!("sha256: {want}"),
+        )
+        .expect_err("declared hash matching cached bytes must fail when cache misses pin");
+        assert_eq!(
+            server.hits("/blob"),
+            hits_after_warm_seed,
+            "warm store refuses on the declared hash without transferring the body"
+        );
+
+        let (_empty_store, empty_cache) = shared_cache();
+        let empty_dir = tempfile::tempdir().unwrap();
+        let empty_err = fetch_with(
+            empty_dir.path(),
+            &url,
+            Some(&empty_cache),
+            &format!("sha256: {want}"),
+        )
+        .expect_err("empty store refuses mismatched transfer");
+
+        for (label, err, dir) in [
+            ("warm store", &warm_err, warm_dir.path()),
+            ("empty store", &empty_err, empty_dir.path()),
+        ] {
+            assert!(
+                matches!(err, Error::StepExecution { .. }),
+                "{label}: must not be retried: {err:?}"
+            );
+            let msg = err.to_string();
+            assert!(
+                msg.contains(&got) && msg.contains(&want),
+                "{label}: must name both digests: {msg}"
+            );
+            assert!(!artifact(dir).exists(), "{label}: nothing lands");
+            assert!(
+                crate::ingress_meta::read(&artifact(dir)).is_none(),
+                "{label}: no sidecar written"
+            );
+        }
+        assert_eq!(warm_err.to_string(), empty_err.to_string());
+    }
+
+    // Even when the sidecar claims the pinned digest and the origin answers `304`,
+    // the kept bytes on disk are hashed against the pin rather than taking the
+    // sidecar's word for it, so locally altered bytes fail naming their actual digest
+    // and the pin.
+    #[cfg(feature = "http-fetch")]
+    #[test]
+    fn a_pinned_fetch_fails_on_304_when_local_bytes_differ_from_sidecar_hash() {
+        const CORRUPTED: &[u8] = b"locally modified bytes that do not match the sidecar";
+        let server = origin::Origin::start(origin::Spec::linked(OPAQUE));
+        let url = server.url("/file");
+        let want = payload_digest();
+        let actual = crate::state::content_hash(CORRUPTED);
+
+        let dir = tempfile::tempdir().unwrap();
+        fetch_with(dir.path(), &url, None, "").unwrap();
+        std::fs::write(artifact(dir.path()), CORRUPTED).unwrap();
+
+        let err = fetch_with(dir.path(), &url, None, &format!("sha256: {want}")).expect_err(
+            "corrupted local bytes must fail even when sidecar matches pin and origin answers 304",
+        );
+        assert!(
+            matches!(err, Error::StepExecution { .. }),
+            "must not be retried: {err:?}"
+        );
+        let msg = err.to_string();
+        assert!(
+            msg.contains(&actual) && msg.contains(&want),
+            "error must name the on-disk digest ({actual}) and pin ({want}): {msg}"
+        );
+    }
+
+    // A `304 Not Modified` with neither a local copy nor a cached copy leaves an
+    // unpinned fetch untouched, but a pinned fetch cannot report success when no bytes
+    // satisfy its pin.
+    #[cfg(feature = "http-fetch")]
+    #[test]
+    fn a_pinned_fetch_fails_on_304_with_no_local_or_cached_bytes() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!(
+            "http://127.0.0.1:{}/file",
+            listener.local_addr().unwrap().port()
+        );
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let mut head = Vec::new();
+                let mut byte = [0u8; 1];
+                while !head.ends_with(b"\r\n\r\n") {
+                    if stream.read(&mut byte).ok() != Some(1) {
+                        break;
+                    }
+                    head.push(byte[0]);
+                }
+                let _ = stream.write_all(b"HTTP/1.1 304 Not Modified\r\nConnection: close\r\n\r\n");
+                let _ = stream.flush();
+            }
+        });
+
+        let unpinned_dir = tempfile::tempdir().unwrap();
+        fetch_with(unpinned_dir.path(), &url, None, "")
+            .expect("unpinned 304 with no prior bytes stays untouched");
+
+        let want = payload_digest();
+        let pinned_dir = tempfile::tempdir().unwrap();
+        let err = fetch_with(pinned_dir.path(), &url, None, &format!("sha256: {want}"))
+            .expect_err("pinned 304 with no local or cached bytes must fail");
+        assert!(
+            matches!(err, Error::StepExecution { .. }),
+            "must not be retried: {err:?}"
+        );
+        assert!(
+            err.to_string().contains(&want),
+            "error must name the pin: {err}"
         );
     }
     // ─────────────────────────────────────────────────────────────────────────
