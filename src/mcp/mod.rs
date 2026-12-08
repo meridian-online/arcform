@@ -75,7 +75,8 @@ const INSTRUCTIONS: &str = "Use arc when you analyse data over DuckDB and the wo
     beside its operator's description and data bounds, and protocol_read reads a Protocol's \
     steps, statements and asset graph without running anything. Record: protocol_create makes a \
     Protocol, then sql_record, operation_record and operator_record add a step each, an \
-    operator's `with:` checked against its schema; protocol_edit changes one thing in the spec, \
+    operator's `with:` checked against its schema; sql_rewrite rewrites a SQL step's model in \
+    place; protocol_edit changes one thing in the spec, \
     and protocol_write_file writes a table schema, a chart, a dashboard or the README. Run: protocol_run \
     runs the Protocol and returns its Protocol+Run contract, and run_checks reads a run's \
     checks, their risks and sample rows, and its measures, so a failed check can be traced. Check: table_validate tests a \
@@ -87,7 +88,7 @@ const INSTRUCTIONS: &str = "Use arc when you analyse data over DuckDB and the wo
     Recording runs nothing and a run runs: it can write tables and files and reach the \
     network. history_list shows the recorded states of the spec, or of one file beside it, and \
     history_restore rolls it back to one, so a change can be undone. protocol_edit, \
-    protocol_write_file and report_write replace content, but what they replace stays in \
+    sql_rewrite, protocol_write_file and report_write replace content, but what they replace stays in \
     history. table_describe, sql_query, table_profile and table_validate never write the \
     database, though the SQL they run may read files and URLs it names. The FineType tools \
     (infer, profile, taxonomy, validate, generate) work on files and change nothing.";
@@ -490,6 +491,7 @@ mod tests {
         for name in [
             "protocol_run",
             "protocol_edit",
+            "sql_rewrite",
             "history_restore",
             "protocol_write_file",
             "report_write",
@@ -580,6 +582,7 @@ mod tests {
             "history_list",
             "history_restore",
             "sql_record",
+            "sql_rewrite",
             "protocol_create",
             "protocol_read",
             "protocol_write_file",
@@ -597,7 +600,7 @@ mod tests {
                 "missing tool `{expected}` in {names:?}"
             );
         }
-        assert_eq!(names.len(), 29, "unexpected tool set: {names:?}");
+        assert_eq!(names.len(), 30, "unexpected tool set: {names:?}");
         // Every tool advertises an object input schema.
         for tool in listed["tools"].as_array().unwrap() {
             assert!(tool["description"].is_string());
@@ -682,6 +685,7 @@ mod tests {
             "operation_read",
             "protocol_read",
             "sql_record",
+            "sql_rewrite",
             "run_checks",
         ] {
             assert!(instructions.contains(tool), "instructions omit `{tool}`");

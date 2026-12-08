@@ -32,11 +32,12 @@ Record a `SELECT`. arc writes it as a model under `models/` that makes a table n
 | Step | CLI | MCP |
 | --- | --- | --- |
 | Record a statement as a step | `arc sql record "<select>" --name <step> --description "<why>" --dir <dir>` | `sql_record` with `sql`, `name`, `description`, `dir` |
+| Change a SQL step's statement in place | `arc sql rewrite "<sql>" --step <step> --dir <dir>` | `sql_rewrite` with `sql`, `step`, `dir` |
 | Try the `SELECT` first, read-only | `arc sql query "<select>" --limit 20 --dir <dir>` | `sql_query` with `sql`, `limit`, `dir` |
 
 Trying a `SELECT` with `sql_query` is how you check it before recording; the answer still comes from the recorded step and a run, never from the query.
 
-No verb rewrites a step's model in place. To change a step, delete it and record it again under the same name; it is recorded at the end of the list, so move it back before the steps that read its table.
+To change a SQL step's statement, rewrite its model in place with `sql_rewrite` (`arc sql rewrite`): the step keeps its name and its place. A statement arc reads as an operation stays that operation's step; anything else becomes your own SQL. To change a step's name or kind, or an operator or command step, delete it and record it again under the same name; it is recorded at the end of the list, so move it back before the steps that read its table.
 
 Address a step by its name, `steps[name=<step>]`, rather than by its place, `steps[<i>]`, counting from 0. arc looks the name up in the file as it edits it, so a step that another writer added or moved since you read the file does not turn the edit onto its neighbour. A name works anywhere an index does, as in `steps[name=<step>].with.<key>`.
 

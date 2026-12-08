@@ -280,9 +280,10 @@ pub enum Commands {
         cmd: StepCmd,
     },
 
-    /// Read SQL as arc reads it, record a statement as a step, and query a
-    /// protocol's database read-only: whether a statement is an operation arc
-    /// holds, the step that records it, and what a SELECT returns.
+    /// Read SQL as arc reads it, record a statement as a step, rewrite a SQL
+    /// step's model in place, and query a protocol's database read-only: whether
+    /// a statement is an operation arc holds, the step that records it, and what
+    /// a SELECT returns.
     Sql {
         #[command(subcommand)]
         cmd: SqlCmd,
@@ -301,6 +302,7 @@ pub enum Commands {
     /// `operator_record` (record an operator step, its `with:` checked against the
     /// operator's schema), `sql_recognise` (what arc reads a SQL statement as),
     /// `sql_record` (record a SQL statement as a step of a Protocol),
+    /// `sql_rewrite` (rewrite an existing SQL step's model in place),
     /// `protocol_create` (make a new Protocol, as `arc create-protocol` does),
     /// `protocol_read` (read a Protocol without running it),
     /// `protocol_edit` (one edit to a Protocol's spec, as `arc edit-protocol` does),
@@ -694,6 +696,31 @@ pub enum SqlCmd {
         /// step carries none.
         #[arg(long, value_name = "TEXT", allow_hyphen_values = true)]
         description: Option<String>,
+
+        /// Protocol directory (where arcform.yaml lives).
+        #[arg(long, default_value = ".")]
+        dir: PathBuf,
+    },
+    /// Rewrite the model of an existing SQL step in place from new SQL: the step
+    /// keeps its name, its place in arcform.yaml and its file. A statement `arc
+    /// sql recognise` reads as an operation is written as that operation's
+    /// generated model, header and operation record included. Any other
+    /// statement, an edit past what the step's operation covers among them, makes
+    /// the file the analyst's own SQL with no `-- generated:` line: a `SELECT`
+    /// behind `CREATE OR REPLACE TABLE "<step>" AS`, anything else as typed. A
+    /// script of several statements is written as typed. The SQL may be the
+    /// model's current text, edited: arc's header and its `CREATE OR REPLACE
+    /// TABLE` line are read off first. DuckDB parses the SQL before anything is
+    /// written; the file is replaced atomically and the text it held is kept in
+    /// its history. Runs nothing; `arc run` runs the step.
+    Rewrite {
+        /// The new SQL: one statement or a script of several, as typed.
+        #[arg(allow_hyphen_values = true)]
+        sql: String,
+
+        /// The name of the SQL step whose model is rewritten.
+        #[arg(long)]
+        step: String,
 
         /// Protocol directory (where arcform.yaml lives).
         #[arg(long, default_value = ".")]
@@ -3001,6 +3028,10 @@ fn dispatch_sql(cmd: SqlCmd, out: &mut impl Write) -> Result<()> {
             };
             sql_record(&dir, &request, &history, out)
         }
+        SqlCmd::Rewrite { sql, step, dir } => {
+            let history = open_history()?;
+            sql_rewrite(&dir, &step, &sql, &history, out)
+        }
         SqlCmd::Query { sql, dir, limit } => {
             let answer = crate::inspect::query(&dir, &sql, limit)?;
             writeln!(out, "{answer:#}")?;
@@ -3040,6 +3071,39 @@ fn sql_record(
         recorded.model.display(),
         dir.join(crate::spec::MANIFEST_FILENAME).display()
     )?;
+    Ok(())
+}
+
+/// Execute `arc sql rewrite`: hand the SQL to the rewrite path, which writes the
+/// step's model in place. The line says what the model now is, so a person who
+/// edited a generated step past its operation sees that it is now their own SQL.
+/// A refusal is the error, with nothing written to the protocol or to `out`.
+fn sql_rewrite(
+    dir: &Path,
+    step: &str,
+    sql: &str,
+    history: &LocalHistory,
+    out: &mut impl Write,
+) -> Result<()> {
+    let rewritten = crate::record::rewrite_sql(dir, step, sql, history)?;
+    let kind = match &rewritten.operation {
+        Some((operation, Some(on))) => format!("{operation} on {on}"),
+        Some((operation, None)) => (*operation).to_string(),
+        None => "a SQL step of your own".to_string(),
+    };
+    if rewritten.changed {
+        writeln!(
+            out,
+            "rewrote step {step} in {} as {kind} — `arc run` runs it",
+            dir.join(&rewritten.model).display()
+        )?;
+    } else {
+        writeln!(
+            out,
+            "step {step} in {} already holds this SQL, as {kind}; nothing written",
+            dir.join(&rewritten.model).display()
+        )?;
+    }
     Ok(())
 }
 

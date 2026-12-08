@@ -910,6 +910,50 @@ fn sql_record_schema() -> Value {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
+// sql_rewrite
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// Rewrite an existing SQL step's model in place from new SQL.
+///
+/// The request is handed to the rewrite path `arc sql rewrite` takes, so the two
+/// write the same bytes. `dir` defaults to `.`. The result names the step, the
+/// model, under `operation` the long name of the operation the SQL was written
+/// as, `null` when the model is now the analyst's own SQL, with the table under
+/// `on`, and `changed`, false when the file already held it. A refusal is an
+/// error result naming what was wrong, with the Protocol's directory untouched.
+fn sql_rewrite(args: &Value) -> ToolResult {
+    let dir = PathBuf::from(optional_string(args, "dir")?.unwrap_or("."));
+    let sql = required_string(args, "sql")?;
+    let step = required_string(args, "step")?;
+    let history = open_history()?;
+    let rewritten =
+        crate::record::rewrite_sql(&dir, step, sql, &history).map_err(|e| e.to_string())?;
+    let (operation, on) = match rewritten.operation {
+        Some((operation, on)) => (json!(operation), json!(on)),
+        None => (Value::Null, Value::Null),
+    };
+    Ok(ToolOutput::json(json!({
+        "step": step,
+        "model": rewritten.model.display().to_string(),
+        "operation": operation,
+        "on": on,
+        "changed": rewritten.changed,
+    })))
+}
+
+fn sql_rewrite_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "sql": { "type": "string", "description": "The new SQL: one statement or a script of several, as typed. It may be the model's current text, edited; arc reads off its own header and `CREATE OR REPLACE TABLE` line." },
+            "step": { "type": "string", "description": "The name of the SQL step whose model is rewritten." },
+            "dir": { "type": "string", "description": "Protocol directory (where arcform.yaml lives). Defaults to the current directory." }
+        },
+        "required": ["sql", "step"]
+    })
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
 // protocol_create
 // ─────────────────────────────────────────────────────────────────────────────
 
@@ -1358,6 +1402,13 @@ pub(super) fn tools() -> Vec<ToolDef> {
             input_schema: sql_record_schema,
             handler: sql_record,
             annotations: Annotations::WRITES,
+        },
+        ToolDef {
+            name: "sql_rewrite",
+            description: "Rewrite an existing SQL step's model in place from new SQL; the step keeps its name, its place in arcform.yaml and its file. A statement sql_recognise reads as an operation is written as that operation's generated model, header and operation record included. Any other statement, an edit past what the step's operation covers among them, makes the file the analyst's own SQL with no `-- generated:` line (a SELECT behind `CREATE OR REPLACE TABLE \"<step>\" AS`); a script of several statements is written as typed. DuckDB parses the SQL first; the text the file held is kept in history. Runs nothing.",
+            input_schema: sql_rewrite_schema,
+            handler: sql_rewrite,
+            annotations: Annotations::EDITS,
         },
         ToolDef {
             name: "protocol_create",

@@ -44,6 +44,7 @@ Recording writes the step into `arcform.yaml` (and a model under `models/`) and 
 | --- | --- | --- |
 | Make a new Protocol | `arc create-protocol <dir> --name <name>` | `protocol_create` with `dir`, `name` |
 | Record a SQL statement as a step | `arc sql record "<statement>" --name <step> --description "<why>" --dir <dir>` | `sql_record` with `sql`, `name`, `description`, `dir` |
+| Change the SQL of a step already recorded, in place | `arc sql rewrite "<sql>" --step <step> --dir <dir>` | `sql_rewrite` with `sql`, `step`, `dir` |
 | Record an operation arc holds (such as `filter-rows`) as a step | `arc operation record <long-name> --on <table> --name <step> --arg <key>=<value> --description "<why>" --dir <dir>` | `operation_record` with `operation`, `on`, `name`, `arguments`, `description`, `dir` |
 | Record an operator step (fetch, resolution, embedding, export), its `with:` checked | `arc operator record <operator> --name <step> --with '<json>' --description "<why>" --dir <dir>` | `operator_record` with `operator`, `name`, `with`, `description`, `dir` |
 | Replace one value in the spec | `arc edit-protocol --dir <dir> replace <path> <value>` | `protocol_edit` with `edit`, `path`, `value`, `dir` |

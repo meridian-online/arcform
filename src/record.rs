@@ -3684,6 +3684,205 @@ fn sql_step_contents(name: &str, sql: &str) -> Result<String> {
     Ok(contents)
 }
 
+// --------------------------------------- rewriting a SQL step's model in place
+
+/// The operation a model is a step of, by its long name, and the table it is
+/// applied to, `None` for an operation that reads no table.
+type AsOperation = Option<(&'static str, Option<String>)>;
+
+/// What [`rewrite_sql`] wrote.
+#[derive(Debug)]
+pub(crate) struct SqlRewritten {
+    /// The model's path as the manifest cites it.
+    pub(crate) model: PathBuf,
+    /// The operation the model is a step of and the table it is applied to,
+    /// `None` for an operation that reads no table; or `None` when the model is
+    /// the analyst's own SQL.
+    pub(crate) operation: AsOperation,
+    /// Whether the model's bytes changed. `false` when the file already held
+    /// what the SQL is written as, in which case nothing was written or recorded.
+    pub(crate) changed: bool,
+}
+
+/// Rewrite the model of the SQL step `step_name` of the Protocol at `dir` from
+/// `sql`, in place: the step keeps its name, its place among the steps and the
+/// file the manifest cites, and the manifest is not touched.
+///
+/// `sql` is one statement or a whole script. What the file then holds is what
+/// recording the same SQL would write:
+///
+/// - **One statement [`recognise`] reads as an operation** is written as that
+///   operation's generated model, its [`GENERATED_MARKER`] line and its
+///   [`OPERATION_RECORD`] line first, so the step stays (or becomes) that
+///   operation's step and [`read_step`] reads its new arguments back.
+/// - **Any other statement**, including an edit that takes a generated step past
+///   what its operation covers, is written as the analyst's own SQL, with no
+///   marker and no record, as [`sql_step_contents`] writes it: a `SELECT` behind
+///   `CREATE OR REPLACE TABLE "<step>" AS`, anything else as typed.
+/// - **A script of several statements** (macros, variables, a transaction) is
+///   written as typed, also as the analyst's own SQL.
+///
+/// `sql` may be the model's text as it stands, edited: a leading
+/// [`GENERATED_MARKER`] line and the [`OPERATION_RECORD`] line under it are
+/// dropped, and one statement that opens with the
+/// `CREATE OR REPLACE TABLE "<step>" AS` line arc writes is read without it,
+/// so an editor can send back the whole file and an unchanged file is written
+/// as the same bytes.
+///
+/// The SQL is parsed by the DuckDB library arc is linked with before anything is
+/// written; nothing runs. The file is replaced atomically, and the text it held
+/// is first kept in that file's own local history (no checkpoint, no write),
+/// since the model being replaced may be an analyst's own text. A rewrite that
+/// leaves the bytes as they are writes and records nothing.
+///
+/// Refused, with the Protocol untouched: a Protocol arc cannot load; no step of
+/// that name; a `command:` or `op:` step, which has no SQL file; a model path
+/// that leaves the Protocol's folder by name or through a link; a model that is
+/// not there; SQL DuckDB cannot parse, or that holds no statement; a statement
+/// read as an operation the record path refuses, a table no step makes among
+/// them; and a statement whose first line is the [`GENERATED_MARKER`] once the
+/// header arc writes is taken off.
+pub(crate) fn rewrite_sql(
+    dir: &Path,
+    step_name: &str,
+    sql: &str,
+    history: &crate::history::LocalHistory,
+) -> Result<SqlRewritten> {
+    use crate::protocol_files::{replace_file_with_history, resolves_inside, stays_inside_by_name};
+
+    let manifest = Manifest::load(dir)?;
+    let Some(step) = manifest.steps.iter().find(|s| s.name == step_name) else {
+        let names: Vec<&str> = manifest.steps.iter().map(|s| s.name.as_str()).collect();
+        return Err(refused(format!(
+            "no step named `{step_name}`; the protocol's steps are {}",
+            names.join(", ")
+        )));
+    };
+    let Some(sql_rel) = step.sql.as_deref() else {
+        return Err(refused(format!(
+            "step `{step_name}` has no `sql:` file to rewrite; only a SQL step's model is \
+             rewritten in place"
+        )));
+    };
+    let outside = || {
+        refused(format!(
+            "step `{step_name}` cites {sql_rel}, which is outside the Protocol folder {}; arc \
+             rewrites only a model inside it",
+            dir.display()
+        ))
+    };
+    if !stays_inside_by_name(Path::new(sql_rel)) {
+        return Err(outside());
+    }
+    let sql_abs = dir.join(sql_rel);
+    if !resolves_inside(dir, &sql_abs)? {
+        return Err(outside());
+    }
+    let current = std::fs::read_to_string(&sql_abs).map_err(|_| Error::SqlFileNotFound {
+        step: step_name.to_string(),
+        path: sql_abs.clone(),
+    })?;
+
+    // The file sent back exactly as it stands is no change, whatever it holds:
+    // an operation arc does not yet read a statement as keeps its header.
+    if sql == current {
+        return Ok(SqlRewritten {
+            model: PathBuf::from(sql_rel),
+            operation: recorded_operation(&current),
+            changed: false,
+        });
+    }
+    let (contents, operation) = rewritten_contents(dir, step_name, sql)?;
+    let changed = contents != current;
+    if changed {
+        replace_file_with_history(&sql_abs, &contents, history)?;
+    }
+    Ok(SqlRewritten {
+        model: PathBuf::from(sql_rel),
+        operation,
+        changed,
+    })
+}
+
+/// The bytes [`rewrite_sql`] writes for the step `name` from `sql`, and the
+/// operation they were written as, refused as that describes.
+fn rewritten_contents(dir: &Path, name: &str, sql: &str) -> Result<(String, AsOperation)> {
+    let body = without_generated_header(sql);
+    let body = query_of_step_table(name, body).unwrap_or(body);
+    match duckdb_statement_count(body) {
+        0 => {
+            return Err(refused(
+                "DuckDB cannot parse the SQL, or it holds no statement, so arc does not write it"
+                    .to_string(),
+            ));
+        }
+        1 => {
+            if let Some((long_name, (on, reads, arguments))) = read_as_operation(body)? {
+                let op = operation(long_name).ok_or_else(|| not_held(long_name))?;
+                let (reads, contents) = op.model(Some(&on), &reads, name, &arguments)?;
+                for table in reads.tables() {
+                    made_by_a_step_before(dir, table, Some(name))?;
+                }
+                return Ok((contents, Some((long_name, Some(on)))));
+            }
+        }
+        _ => {}
+    }
+    Ok((sql_step_contents(name, body)?, None))
+}
+
+/// The operation a model's [`OPERATION_RECORD`] line names, when it is one arc
+/// holds, with the table under its `on`; `None` for a model with no such line.
+fn recorded_operation(model: &str) -> AsOperation {
+    if !sql_is_generated(model) {
+        return None;
+    }
+    let line = model.lines().nth(1)?.strip_prefix(OPERATION_RECORD)?;
+    let record: serde_json::Value = serde_json::from_str(line.trim()).ok()?;
+    let op = operation(record.get("operation")?.as_str()?)?;
+    let on = record
+        .get("on")
+        .and_then(|on| on.as_str())
+        .map(str::to_string);
+    Some((op.long_name, on))
+}
+
+/// `sql` without the header arc writes on a generated model: its
+/// [`GENERATED_MARKER`] line, and the [`OPERATION_RECORD`] line when it is the
+/// next. `sql` as given when its first line is not the marker.
+fn without_generated_header(sql: &str) -> &str {
+    fn rest(text: &str) -> &str {
+        text.split_once('\n').map_or("", |(_, rest)| rest)
+    }
+    if !sql_is_generated(sql) {
+        return sql;
+    }
+    let body = rest(sql);
+    if body
+        .lines()
+        .next()
+        .is_some_and(|line| line.trim_start().starts_with(OPERATION_RECORD))
+    {
+        rest(body)
+    } else {
+        body
+    }
+}
+
+/// The query of `sql` when `sql` is one statement that opens with the
+/// `CREATE OR REPLACE TABLE "<name>" AS` arc writes in front of a step's
+/// `SELECT`, the name written as [`quote_ident`] writes it, and the rest is one
+/// statement too; `None` otherwise.
+fn query_of_step_table<'a>(name: &str, sql: &'a str) -> Option<&'a str> {
+    let opening = format!("CREATE OR REPLACE TABLE {} AS", quote_ident(name));
+    let rest = sql.trim_start().strip_prefix(&opening)?;
+    if !rest.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let query = rest.trim_start();
+    (duckdb_statement_count(sql) == 1 && duckdb_statement_count(query) == 1).then_some(query)
+}
+
 impl Operation {
     /// Whether `arguments` are what the operation's `parameters` schema admits:
     /// each required argument present, no argument the schema does not name when
@@ -4446,21 +4645,41 @@ fn duckdb_statement_count(sql: &str) -> usize {
 /// reads what each step makes. A table name matches in any case, as DuckDB's
 /// does; a file a step writes is not a table.
 fn made_by_a_step(dir: &Path, on: &str) -> Result<()> {
+    made_by_a_step_before(dir, on, None)
+}
+
+/// [`made_by_a_step`], counting only the steps before the step named `before`
+/// when one is named: a step rewritten in place reads only what the steps ahead
+/// of it make, not its own table or a later step's.
+fn made_by_a_step_before(dir: &Path, on: &str, before: Option<&str>) -> Result<()> {
     let manifest = Manifest::load(dir)?;
     let graph = crate::asset::AssetGraph::build(&manifest, dir);
     for unreadable in &graph.unreadable {
         eprintln!("warning: {}", unreadable.warning());
     }
+    let ahead: Vec<&str> = manifest
+        .steps
+        .iter()
+        .map(|s| s.name.as_str())
+        .take_while(|name| Some(*name) != before)
+        .collect();
     let wanted = on.to_lowercase();
-    let made = graph.steps.values().any(|assets| {
-        assets.produces.contains(&wanted)
+    let made = graph.steps.iter().any(|(name, assets)| {
+        ahead.contains(&name.as_str())
+            && assets.produces.contains(&wanted)
             && assets.declared_kind.get(&wanted) == Some(&crate::asset_kind::AssetKind::Table)
     });
     if !made {
-        return Err(refused(format!(
-            "no step of the protocol makes a table called `{on}`; an operation is applied to \
-             a table a step makes"
-        )));
+        return Err(refused(match before {
+            Some(step) => format!(
+                "no step before it makes a table called `{on}`; a step rewritten as an \
+                 operation reads a table a step ahead of `{step}` makes"
+            ),
+            None => format!(
+                "no step of the protocol makes a table called `{on}`; an operation is applied \
+                 to a table a step makes"
+            ),
+        }));
     }
     Ok(())
 }
@@ -7830,5 +8049,278 @@ mod tests {
         assert!(made_by_a_step(dir.path(), "ORDERS").is_ok());
         let err = made_by_a_step(dir.path(), "build/orders.csv").unwrap_err();
         assert!(err.to_string().contains("`build/orders.csv`"), "{err}");
+    }
+
+    // ------------------------------------------ rewriting a SQL step in place
+
+    /// The shop of two tables with a third step, `big`, recorded from a filter
+    /// of `orders`, and the history store the tests rewrite through.
+    fn shop_with_a_filter(root: &Path) -> (PathBuf, crate::history::LocalHistory) {
+        let dir = root.join("shop");
+        shop_of_two_tables(&dir);
+        let history = crate::history::LocalHistory::at_root(root.join("history"));
+        let request = SqlRequest {
+            sql: "SELECT * FROM orders WHERE id > 0",
+            name: "big",
+            description: Some("Orders worth keeping."),
+        };
+        let recorded = record_sql(&dir, &request, &history).unwrap();
+        assert_eq!(recorded.model, Path::new("models/03_big.sql"));
+        (dir, history)
+    }
+
+    fn model_of(dir: &Path) -> String {
+        std::fs::read_to_string(dir.join("models/03_big.sql")).unwrap()
+    }
+
+    #[test]
+    fn a_filter_rewritten_as_another_filter_stays_the_operations_step() {
+        let root = tempfile::tempdir().unwrap();
+        let (dir, history) = shop_with_a_filter(root.path());
+        let manifest = std::fs::read(dir.join(MANIFEST_FILENAME)).unwrap();
+
+        let rewritten =
+            rewrite_sql(&dir, "big", "SELECT * FROM orders WHERE id > 10", &history).unwrap();
+        assert_eq!(rewritten.model, Path::new("models/03_big.sql"));
+        assert_eq!(
+            rewritten.operation,
+            Some((FILTER_ROWS, Some("orders".to_string())))
+        );
+        assert!(rewritten.changed);
+
+        let model = model_of(&dir);
+        assert!(sql_is_generated(&model), "{model}");
+        let read = read_step(&dir, "big").unwrap();
+        assert_eq!(read["operation"], FILTER_ROWS);
+        assert_eq!(read["arguments"]["where"], "id > 10");
+        assert_eq!(read["as_recorded"], true);
+        assert_eq!(
+            std::fs::read(dir.join(MANIFEST_FILENAME)).unwrap(),
+            manifest,
+            "the manifest is not touched"
+        );
+    }
+
+    #[test]
+    fn an_edit_past_the_operation_drops_the_header_and_keeps_the_step_in_place() {
+        let root = tempfile::tempdir().unwrap();
+        let (dir, history) = shop_with_a_filter(root.path());
+        let manifest = std::fs::read(dir.join(MANIFEST_FILENAME)).unwrap();
+        // The whole file as an editor holds it, edited past a filter.
+        let edited = model_of(&dir).replace("id > 0;", "id > 0\nORDER BY id DESC;");
+
+        let rewritten = rewrite_sql(&dir, "big", &edited, &history).unwrap();
+        assert_eq!(rewritten.operation, None);
+        let model = model_of(&dir);
+        assert!(!sql_is_generated(&model), "{model}");
+        assert!(!model.contains(OPERATION_RECORD), "{model}");
+        assert!(
+            model.starts_with("CREATE OR REPLACE TABLE \"big\" AS\nSELECT *\nFROM orders\n"),
+            "{model}"
+        );
+        assert!(model.contains("ORDER BY id DESC"), "{model}");
+        assert_eq!(
+            read_step(&dir, "big").unwrap()["operation"],
+            serde_json::Value::Null
+        );
+        assert_eq!(
+            std::fs::read(dir.join(MANIFEST_FILENAME)).unwrap(),
+            manifest
+        );
+        let loaded = Manifest::load(&dir).unwrap();
+        let names: Vec<&str> = loaded.steps.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["orders", "customers", "big"]);
+
+        // The analyst's file sent back as it stands is the same bytes again.
+        let again = rewrite_sql(&dir, "big", &model, &history).unwrap();
+        assert!(!again.changed);
+        assert_eq!(model_of(&dir), model);
+    }
+
+    #[test]
+    fn the_generated_file_sent_back_unchanged_writes_and_records_nothing() {
+        let root = tempfile::tempdir().unwrap();
+        let (dir, history) = shop_with_a_filter(root.path());
+        let model = model_of(&dir);
+        let file = dir.join("models/03_big.sql");
+        let entries = history.entries_for_file(&file).unwrap().len();
+
+        let rewritten = rewrite_sql(&dir, "big", &model, &history).unwrap();
+        assert!(!rewritten.changed);
+        assert_eq!(
+            rewritten.operation,
+            Some((FILTER_ROWS, Some("orders".to_string())))
+        );
+        assert_eq!(model_of(&dir), model);
+        assert_eq!(history.entries_for_file(&file).unwrap().len(), entries);
+    }
+
+    #[test]
+    fn an_unchanged_model_of_an_operation_arc_reads_no_statement_as_keeps_its_header() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("shop");
+        shop_of_two_tables(&dir);
+        let history = crate::history::LocalHistory::at_root(root.path().join("history"));
+        let arguments = arguments(serde_json::json!({ "order_by": "id DESC" }));
+        let request = OperationRequest {
+            long_name: SORT_ROWS,
+            on: Some("orders"),
+            reads: &serde_json::Map::new(),
+            name: "sorted",
+            arguments: &arguments,
+            description: None,
+        };
+        let recorded = record_operation(&dir, &request, &history).unwrap();
+        let file = dir.join(&recorded.model);
+        let model = std::fs::read_to_string(&file).unwrap();
+        let entries = history.entries_for_file(&file).unwrap().len();
+
+        let rewritten = rewrite_sql(&dir, "sorted", &model, &history).unwrap();
+        assert!(!rewritten.changed);
+        assert_eq!(
+            rewritten.operation,
+            Some((SORT_ROWS, Some("orders".to_string())))
+        );
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), model);
+        assert_eq!(history.entries_for_file(&file).unwrap().len(), entries);
+        assert_eq!(read_step(&dir, "sorted").unwrap()["as_recorded"], true);
+    }
+
+    #[test]
+    fn a_script_of_several_statements_is_written_as_typed() {
+        let root = tempfile::tempdir().unwrap();
+        let (dir, history) = shop_with_a_filter(root.path());
+        let script = "CREATE OR REPLACE MACRO doubled(x) AS x * 2;\n\
+                      SET VARIABLE floor = 5;\n\
+                      CREATE OR REPLACE TABLE \"big\" AS\n\
+                      SELECT doubled(id) AS id FROM orders WHERE id > getvariable('floor');";
+
+        let rewritten = rewrite_sql(&dir, "big", script, &history).unwrap();
+        assert_eq!(rewritten.operation, None);
+        assert_eq!(model_of(&dir), format!("{script}\n"));
+    }
+
+    #[test]
+    fn a_rewrite_keeps_the_text_it_replaces_in_the_files_history() {
+        let root = tempfile::tempdir().unwrap();
+        let (dir, history) = shop_with_a_filter(root.path());
+        let file = dir.join("models/03_big.sql");
+        let analyst = "-- kept by hand\nSELECT id FROM orders ORDER BY id";
+        rewrite_sql(&dir, "big", analyst, &history).unwrap();
+        let written = model_of(&dir);
+
+        rewrite_sql(&dir, "big", "SELECT * FROM orders WHERE id > 3", &history).unwrap();
+        let entries = history.entries_for_file(&file).unwrap();
+        let texts: Vec<String> = entries
+            .iter()
+            .map(|entry| history.read_for_file(&file, &entry.id).unwrap())
+            .collect();
+        assert!(texts.contains(&written), "{texts:#?}");
+    }
+
+    #[test]
+    fn a_rewrite_is_refused_with_the_protocol_untouched() {
+        let root = tempfile::tempdir().unwrap();
+        let (dir, history) = shop_with_a_filter(root.path());
+        let manifest = std::fs::read(dir.join(MANIFEST_FILENAME)).unwrap();
+        let model = model_of(&dir);
+        let refusal = |step: &str, sql: &str| {
+            rewrite_sql(&dir, step, sql, &history)
+                .expect_err("refused")
+                .to_string()
+        };
+
+        let err = refusal("big", "SELEC * FROM orders");
+        assert!(err.contains("cannot parse"), "{err}");
+        let err = refusal("big", "-- only a comment");
+        assert!(err.contains("cannot parse"), "{err}");
+        let err = refusal("missing", "SELECT 1");
+        assert!(err.contains("no step named `missing`"), "{err}");
+        let err = refusal("big", "SELECT * FROM nowhere WHERE id > 1");
+        assert!(err.contains("`nowhere`"), "{err}");
+        let err = refusal("big", "SELECT * FROM big WHERE id > 1");
+        assert!(
+            err.contains("no step before it") && err.contains("`big`"),
+            "{err}"
+        );
+        let err = refusal("orders", "SELECT * FROM customers WHERE id > 1");
+        assert!(err.contains("`customers`"), "{err}");
+        let err = refusal(
+            "big",
+            "-- generated: a\n-- generated: b\nSELECT 1;\nSELECT 2;",
+        );
+        assert!(err.contains(GENERATED_MARKER), "{err}");
+
+        assert_eq!(
+            std::fs::read(dir.join(MANIFEST_FILENAME)).unwrap(),
+            manifest
+        );
+        assert_eq!(model_of(&dir), model);
+    }
+
+    #[test]
+    fn a_step_with_no_model_or_one_outside_the_folder_is_refused() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("p");
+        std::fs::create_dir_all(dir.join("models")).unwrap();
+        let outside = root.path().join("outside.sql");
+        std::fs::write(&outside, "SELECT 1;\n").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, dir.join("models/linked.sql")).unwrap();
+        std::fs::write(
+            dir.join(MANIFEST_FILENAME),
+            "name: p\nsteps:\n  - name: shell\n    command: echo hi\n  \
+             - name: escapes\n    sql: ../outside.sql\n  \
+             - name: linked\n    sql: models/linked.sql\n  \
+             - name: gone\n    sql: models/gone.sql\n",
+        )
+        .unwrap();
+        let history = crate::history::LocalHistory::at_root(root.path().join("history"));
+        let refusal = |step: &str| {
+            rewrite_sql(&dir, step, "SELECT 2", &history)
+                .expect_err("refused")
+                .to_string()
+        };
+
+        assert!(refusal("shell").contains("no `sql:` file"));
+        assert!(refusal("escapes").contains("outside the Protocol folder"));
+        #[cfg(unix)]
+        assert!(refusal("linked").contains("outside the Protocol folder"));
+        assert!(matches!(
+            rewrite_sql(&dir, "gone", "SELECT 2", &history),
+            Err(Error::SqlFileNotFound { .. })
+        ));
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "SELECT 1;\n");
+    }
+
+    #[test]
+    fn the_header_and_the_step_table_line_are_read_off_only_where_arc_writes_them() {
+        assert_eq!(
+            without_generated_header("-- generated: f\n-- operation: {}\nSELECT 1"),
+            "SELECT 1"
+        );
+        assert_eq!(
+            without_generated_header("-- generated: f\nSELECT 1"),
+            "SELECT 1"
+        );
+        assert_eq!(
+            without_generated_header("-- mine\nSELECT 1"),
+            "-- mine\nSELECT 1"
+        );
+        assert_eq!(
+            query_of_step_table("big", "CREATE OR REPLACE TABLE \"big\" AS\nSELECT 1;\n"),
+            Some("SELECT 1;\n")
+        );
+        assert_eq!(
+            query_of_step_table("big", "CREATE OR REPLACE TABLE other AS SELECT 1"),
+            None
+        );
+        assert_eq!(
+            query_of_step_table(
+                "big",
+                "CREATE OR REPLACE TABLE \"big\" AS SELECT 1; SELECT 2"
+            ),
+            None
+        );
     }
 }

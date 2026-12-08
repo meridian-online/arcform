@@ -78,7 +78,10 @@
 //! marker that licenses its regeneration (see
 //! [`amend_step_sql`](crate::record::amend_step_sql)), so the manifest — the
 //! authored artifact — is what the net keeps. Versioning the whole working
-//! tree is the third tier's job, not this one's.
+//! tree is the third tier's job, not this one's. The one road that writes a
+//! model a person may have authored, `arc sql rewrite` and its `arc mcp` tool
+//! (see `rewrite_sql` in [`record`](crate::record)), keeps the text it
+//! replaces in that model's own history, through the calls on a file below.
 //!
 //! # The log in the protocol's folder
 //!
