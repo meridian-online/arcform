@@ -4899,10 +4899,10 @@ fn serve_from_cache(
     Ok(unchanged())
 }
 
-/// The remote is unchanged. Either the Protocol already holds the bytes, in which case
-/// its artifact and sidecar stay as they are (the shared cache is seeded only from a
-/// transfer the run made, never from files already in a Protocol directory), or the cache
-/// holds them and the Protocol does not, in which case they are copied in.
+/// The remote is unchanged. Either the Protocol already holds the bytes (so `shared` is
+/// `None` and its artifact and sidecar stay as they are; the shared cache is seeded only
+/// from a transfer the run made, never from files already in a Protocol directory), or
+/// the cache holds them and the Protocol does not, in which case they are copied in.
 ///
 /// A `304` with neither is a remote answering "unchanged" about bytes nobody has:
 /// nothing was downloaded, so nothing changes here either.
@@ -4910,13 +4910,9 @@ fn serve_from_cache(
 fn keep_or_materialise(
     cfg: &HttpFetchConfig,
     out: &Path,
-    has_prior: bool,
     shared: Option<&crate::ingress_meta::FetchMeta>,
     cache: Option<&crate::fetch_cache::FetchCache>,
 ) -> Result<StepOutput> {
-    if has_prior {
-        return Ok(unchanged());
-    }
     match (cache, shared) {
         (Some(c), Some(entry)) => serve_from_cache(c, cfg, &adopt(cfg, entry), out),
         _ => Ok(unchanged()),
@@ -5056,18 +5052,12 @@ impl Operator for HttpFetch {
                 // hence downstream staleness — is stable; a Protocol with no copy of
                 // its own takes the confirmed bytes from the shared cache.
                 Err(ureq::Error::Status(304, _)) => {
-                    return keep_or_materialise(
-                        &cfg,
-                        &out,
-                        prior.is_some(),
-                        shared.as_ref(),
-                        cache,
-                    );
+                    return keep_or_materialise(&cfg, &out, shared.as_ref(), cache);
                 }
                 Err(e) => return Err(fetch_failed(format!("http_fetch: GET {}: {}", cfg.url, e))),
             };
             if resp.status() == 304 {
-                return keep_or_materialise(&cfg, &out, prior.is_some(), shared.as_ref(), cache);
+                return keep_or_materialise(&cfg, &out, shared.as_ref(), cache);
             }
 
             if hop == 0 {
@@ -5095,13 +5085,7 @@ impl Operator for HttpFetch {
                         refreshed.content_sha256 = Some(declared.to_string());
                         let _ = ingress_meta::write(&out, &refreshed);
                     }
-                    return keep_or_materialise(
-                        &cfg,
-                        &out,
-                        prior.is_some(),
-                        shared.as_ref(),
-                        cache,
-                    );
+                    return keep_or_materialise(&cfg, &out, shared.as_ref(), cache);
                 }
             }
 
