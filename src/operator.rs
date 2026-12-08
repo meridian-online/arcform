@@ -4916,11 +4916,11 @@ fn pin_mismatch(url: &str, got: &str, want: &str) -> Error {
 /// from a transfer the run made, never from files already in a Protocol directory), or
 /// the cache holds them and the Protocol does not, in which case they are copied in.
 ///
-/// When `pin` is set, the bytes being kept or materialised must hash to the pin;
-/// otherwise the fetch fails naming both digests without writing `out`. For an unpinned
-/// fetch, a `304` with neither is a remote answering "unchanged" about bytes nobody has:
-/// nothing was downloaded, so nothing changes here either. A pinned fetch cannot succeed
-/// with no bytes at all.
+/// When `pin` is set, the kept or cached bytes must match the pin; otherwise the fetch
+/// fails naming both digests without writing `out`. For an unpinned fetch, a `304` with
+/// neither is a remote answering "unchanged" about bytes nobody has: nothing was
+/// downloaded, so nothing changes here either. A pinned fetch cannot succeed with no
+/// bytes at all.
 #[cfg(feature = "http-fetch")]
 fn keep_or_materialise(
     cfg: &HttpFetchConfig,
@@ -4930,52 +4930,25 @@ fn keep_or_materialise(
     shared: Option<&crate::ingress_meta::FetchMeta>,
     cache: Option<&crate::fetch_cache::FetchCache>,
 ) -> Result<StepOutput> {
-    if let Some(p) = prior {
-        if let Some(want) = pin {
-            let on_disk = crate::fetch_cache::hash_file(out).map_err(|e| Error::StepExecution {
+    if let Some(want) = pin {
+        if let Some(held) = prior.or(shared) {
+            let got = held.sha256.trim().to_ascii_lowercase();
+            if !got.eq_ignore_ascii_case(want) {
+                return Err(pin_mismatch(&cfg.url, &got, want));
+            }
+        } else {
+            return Err(Error::StepExecution {
                 step: "http_fetch".to_string(),
                 source: std::io::Error::other(format!(
-                    "{}: could not read {} to verify pin {want}: {e}",
-                    cfg.url, cfg.out
+                    "{} answered 304 Not Modified with no local or cached bytes to satisfy pin {want}",
+                    cfg.url
                 )),
-            })?;
-            if !on_disk.eq_ignore_ascii_case(want) {
-                if on_disk.eq_ignore_ascii_case(p.sha256.trim()) {
-                    return Err(pin_mismatch(&cfg.url, &on_disk, want));
-                }
-                return Err(Error::StepExecution {
-                    step: "http_fetch".to_string(),
-                    source: std::io::Error::other(format!(
-                        "{} holds bytes hashing to {on_disk}, but the Protocol pinned {want}",
-                        cfg.out
-                    )),
-                });
-            }
+            });
         }
-        return Ok(unchanged());
     }
     match (cache, shared) {
-        (Some(c), Some(entry)) => {
-            if let Some(want) = pin {
-                let cached = entry.sha256.trim().to_ascii_lowercase();
-                if !cached.eq_ignore_ascii_case(want) {
-                    return Err(pin_mismatch(&cfg.url, &cached, want));
-                }
-            }
-            serve_from_cache(c, cfg, &adopt(cfg, entry), out)
-        }
-        _ => {
-            if let Some(want) = pin {
-                return Err(Error::StepExecution {
-                    step: "http_fetch".to_string(),
-                    source: std::io::Error::other(format!(
-                        "{} answered 304 Not Modified with no local or cached bytes to satisfy pin {want}",
-                        cfg.url
-                    )),
-                });
-            }
-            Ok(unchanged())
-        }
+        (Some(c), Some(entry)) => serve_from_cache(c, cfg, &adopt(cfg, entry), out),
+        _ => Ok(unchanged()),
     }
 }
 
@@ -5025,11 +4998,9 @@ impl Operator for HttpFetch {
         let cache = ctx.cache.filter(|_| !cfg.is_credentialed());
 
         let prior = ingress_meta::read(&out).filter(|_| out.exists());
-        let on_disk_hash = if pin.is_some() && out.exists() {
-            crate::fetch_cache::hash_file(&out).ok()
-        } else {
-            None
-        };
+        let on_disk_hash = pin
+            .as_ref()
+            .and_then(|_| crate::fetch_cache::hash_file(&out).ok());
 
         // ── Pinned ───────────────────────────────────────────────────────────────
         // A pinned digest names the bytes, and bytes that are already named have
@@ -15434,6 +15405,50 @@ out: build/records.jsonl
         assert!(
             err.to_string().contains(&want),
             "error must name the pin: {err}"
+        );
+    }
+
+    // `keep_or_materialise` permits a matching pin (e.g. if a concurrent fill landed
+    // the pinned bytes) while refusing any mismatch.
+    #[cfg(feature = "http-fetch")]
+    #[test]
+    fn keep_or_materialise_accepts_a_matching_pin() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = artifact(dir.path());
+        let want = payload_digest();
+        let cfg = HttpFetchConfig {
+            url: "https://example.invalid/file".to_string(),
+            out: "build/artifact.bin".to_string(),
+            headers: BTreeMap::new(),
+            sha256: Some(want.clone()),
+        };
+        let prior = crate::ingress_meta::FetchMeta {
+            url: cfg.url.clone(),
+            sha256: want.clone(),
+            ..Default::default()
+        };
+        keep_or_materialise(&cfg, &out, Some(&want), Some(&prior), None, None)
+            .expect("matching pin is kept");
+    }
+
+    // A pinned fetch whose bytes are already on disk skips the origin outright.
+    #[cfg(feature = "http-fetch")]
+    #[test]
+    fn a_pinned_fetch_with_matching_bytes_on_disk_does_not_ask_the_origin() {
+        let server = origin::Origin::start(origin::Spec::linked(OPAQUE));
+        let url = server.url("/file");
+        let want = payload_digest();
+
+        let dir = tempfile::tempdir().unwrap();
+        let out = artifact(dir.path());
+        std::fs::create_dir_all(out.parent().unwrap()).unwrap();
+        std::fs::write(&out, origin::PAYLOAD).unwrap();
+
+        fetch_with(dir.path(), &url, None, &format!("sha256: {want}")).unwrap();
+        assert_eq!(
+            server.hits("/file"),
+            0,
+            "a pinned artifact already on disk must not ask the origin"
         );
     }
     // ─────────────────────────────────────────────────────────────────────────
