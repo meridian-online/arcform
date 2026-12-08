@@ -3686,14 +3686,19 @@ fn sql_step_contents(name: &str, sql: &str) -> Result<String> {
 
 // --------------------------------------- rewriting a SQL step's model in place
 
+/// The operation a model is a step of, by its long name, and the table it is
+/// applied to, `None` for an operation that reads no table.
+type AsOperation = Option<(&'static str, Option<String>)>;
+
 /// What [`rewrite_sql`] wrote.
 #[derive(Debug)]
 pub(crate) struct SqlRewritten {
     /// The model's path as the manifest cites it.
     pub(crate) model: PathBuf,
-    /// The operation the new SQL was read as and the table it is applied to, or
-    /// `None` when the model is now the analyst's own SQL.
-    pub(crate) operation: Option<(&'static str, String)>,
+    /// The operation the model is a step of and the table it is applied to,
+    /// `None` for an operation that reads no table; or `None` when the model is
+    /// the analyst's own SQL.
+    pub(crate) operation: AsOperation,
     /// Whether the model's bytes changed. `false` when the file already held
     /// what the SQL is written as, in which case nothing was written or recorded.
     pub(crate) changed: bool,
@@ -3778,6 +3783,15 @@ pub(crate) fn rewrite_sql(
         path: sql_abs.clone(),
     })?;
 
+    // The file sent back exactly as it stands is no change, whatever it holds:
+    // an operation arc does not yet read a statement as keeps its header.
+    if sql == current {
+        return Ok(SqlRewritten {
+            model: PathBuf::from(sql_rel),
+            operation: recorded_operation(&current),
+            changed: false,
+        });
+    }
     let (contents, operation) = rewritten_contents(dir, step_name, sql)?;
     let changed = contents != current;
     if changed {
@@ -3792,11 +3806,7 @@ pub(crate) fn rewrite_sql(
 
 /// The bytes [`rewrite_sql`] writes for the step `name` from `sql`, and the
 /// operation they were written as, refused as that describes.
-fn rewritten_contents(
-    dir: &Path,
-    name: &str,
-    sql: &str,
-) -> Result<(String, Option<(&'static str, String)>)> {
+fn rewritten_contents(dir: &Path, name: &str, sql: &str) -> Result<(String, AsOperation)> {
     let body = without_generated_header(sql);
     let body = query_of_step_table(name, body).unwrap_or(body);
     match duckdb_statement_count(body) {
@@ -3813,12 +3823,28 @@ fn rewritten_contents(
                 for table in reads.tables() {
                     made_by_a_step_before(dir, table, Some(name))?;
                 }
-                return Ok((contents, Some((long_name, on))));
+                return Ok((contents, Some((long_name, Some(on)))));
             }
         }
         _ => {}
     }
     Ok((sql_step_contents(name, body)?, None))
+}
+
+/// The operation a model's [`OPERATION_RECORD`] line names, when it is one arc
+/// holds, with the table under its `on`; `None` for a model with no such line.
+fn recorded_operation(model: &str) -> AsOperation {
+    if !sql_is_generated(model) {
+        return None;
+    }
+    let line = model.lines().nth(1)?.strip_prefix(OPERATION_RECORD)?;
+    let record: serde_json::Value = serde_json::from_str(line.trim()).ok()?;
+    let op = operation(record.get("operation")?.as_str()?)?;
+    let on = record
+        .get("on")
+        .and_then(|on| on.as_str())
+        .map(str::to_string);
+    Some((op.long_name, on))
 }
 
 /// `sql` without the header arc writes on a generated model: its
@@ -8058,7 +8084,7 @@ mod tests {
         assert_eq!(rewritten.model, Path::new("models/03_big.sql"));
         assert_eq!(
             rewritten.operation,
-            Some((FILTER_ROWS, "orders".to_string()))
+            Some((FILTER_ROWS, Some("orders".to_string())))
         );
         assert!(rewritten.changed);
 
@@ -8123,10 +8149,41 @@ mod tests {
         assert!(!rewritten.changed);
         assert_eq!(
             rewritten.operation,
-            Some((FILTER_ROWS, "orders".to_string()))
+            Some((FILTER_ROWS, Some("orders".to_string())))
         );
         assert_eq!(model_of(&dir), model);
         assert_eq!(history.entries_for_file(&file).unwrap().len(), entries);
+    }
+
+    #[test]
+    fn an_unchanged_model_of_an_operation_arc_reads_no_statement_as_keeps_its_header() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("shop");
+        shop_of_two_tables(&dir);
+        let history = crate::history::LocalHistory::at_root(root.path().join("history"));
+        let arguments = arguments(serde_json::json!({ "order_by": "id DESC" }));
+        let request = OperationRequest {
+            long_name: SORT_ROWS,
+            on: Some("orders"),
+            reads: &serde_json::Map::new(),
+            name: "sorted",
+            arguments: &arguments,
+            description: None,
+        };
+        let recorded = record_operation(&dir, &request, &history).unwrap();
+        let file = dir.join(&recorded.model);
+        let model = std::fs::read_to_string(&file).unwrap();
+        let entries = history.entries_for_file(&file).unwrap().len();
+
+        let rewritten = rewrite_sql(&dir, "sorted", &model, &history).unwrap();
+        assert!(!rewritten.changed);
+        assert_eq!(
+            rewritten.operation,
+            Some((SORT_ROWS, Some("orders".to_string())))
+        );
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), model);
+        assert_eq!(history.entries_for_file(&file).unwrap().len(), entries);
+        assert_eq!(read_step(&dir, "sorted").unwrap()["as_recorded"], true);
     }
 
     #[test]

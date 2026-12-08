@@ -3087,7 +3087,8 @@ fn sql_rewrite(
 ) -> Result<()> {
     let rewritten = crate::record::rewrite_sql(dir, step, sql, history)?;
     let kind = match &rewritten.operation {
-        Some((operation, on)) => format!("{operation} on {on}"),
+        Some((operation, Some(on))) => format!("{operation} on {on}"),
+        Some((operation, None)) => (*operation).to_string(),
         None => "a SQL step of your own".to_string(),
     };
     if rewritten.changed {
