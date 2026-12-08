@@ -4826,21 +4826,13 @@ fn now_unix() -> Option<u64> {
         .map(|d| d.as_secs())
 }
 
-/// A record pairing **this step's** addressing — its `url`, its request headers — with
-/// `entry`'s content identity, which is the half that was verified against bytes.
+/// A record pairing **this step's** addressing (its `url` and request headers) with
+/// `entry`'s content identity, which is the half the shared cache verified against bytes.
 ///
-/// It is what crosses the boundary in each direction, and the direction is why the
-/// split matters.
-///
-/// Reading, it is the sidecar this Protocol writes for bytes the shared cache
-/// supplied, and the equality is the whole of local≡cached parity: the record a cached
-/// run leaves behind is the record the transfer would have left, field for field, down
-/// to `fetched_unix`, which is a clock and differs between any two runs.
-///
-/// Writing, `entry` is a `<out>.arcmeta` — plain YAML inside a Protocol directory,
-/// which anything that can write a file can author, and `url` is as authored as
-/// `sha256` is. Re-addressing it here is what stops a Protocol seeding the shared store
-/// for a URL its step never named.
+/// It is the sidecar this Protocol writes for bytes the shared cache supplied, and the
+/// equality is the whole of local≡cached parity: the record a cached run leaves behind is
+/// the record the transfer would have left, field for field, down to `fetched_unix`,
+/// which is a clock and differs between any two runs.
 #[cfg(feature = "http-fetch")]
 fn adopt(
     cfg: &HttpFetchConfig,
@@ -4907,10 +4899,10 @@ fn serve_from_cache(
     Ok(unchanged())
 }
 
-/// The remote is unchanged. Either the Protocol already holds the bytes, in which
-/// case the shared cache is seeded from them the first time so the *next* Protocol
-/// naming this URL transfers nothing — or the cache holds them and the Protocol does
-/// not, in which case they are copied in.
+/// The remote is unchanged. Either the Protocol already holds the bytes (so `shared` is
+/// `None` and its artifact and sidecar stay as they are; the shared cache is seeded only
+/// from a transfer the run made, never from files already in a Protocol directory), or
+/// the cache holds them and the Protocol does not, in which case they are copied in.
 ///
 /// A `304` with neither is a remote answering "unchanged" about bytes nobody has:
 /// nothing was downloaded, so nothing changes here either.
@@ -4918,25 +4910,9 @@ fn serve_from_cache(
 fn keep_or_materialise(
     cfg: &HttpFetchConfig,
     out: &Path,
-    prior: Option<&crate::ingress_meta::FetchMeta>,
     shared: Option<&crate::ingress_meta::FetchMeta>,
     cache: Option<&crate::fetch_cache::FetchCache>,
 ) -> Result<StepOutput> {
-    if let Some(p) = prior {
-        if let Some(c) = cache
-            && !c.holds(&cfg.url)
-        {
-            // The store files a locator under the record's own `url`, and `p` is this
-            // Protocol's `<out>.arcmeta`. `adopt` re-addresses it to the URL the step
-            // named, so what a Protocol can seed is bounded by what it fetched — and
-            // the guard above then asks about the URL the write targets, so an entry
-            // that is already there is not refiled on every run. `store` hashes what it
-            // is given and refuses bytes that do not match the key, so a Protocol whose
-            // copy has rotted cannot seed the cache with it.
-            let _ = c.store(&adopt(cfg, p), out);
-        }
-        return Ok(unchanged());
-    }
     match (cache, shared) {
         (Some(c), Some(entry)) => serve_from_cache(c, cfg, &adopt(cfg, entry), out),
         _ => Ok(unchanged()),
@@ -4999,11 +4975,6 @@ impl Operator for HttpFetch {
             if out.exists()
                 && crate::fetch_cache::hash_file(&out).is_ok_and(|on_disk| on_disk == *want)
             {
-                if let Some(c) = cache
-                    && !c.holds(&cfg.url)
-                {
-                    let _ = c.store(&pinned_meta(&cfg, want, prior.as_ref()), &out);
-                }
                 return Ok(unchanged());
             }
             if let Some(c) = cache {
@@ -5081,12 +5052,12 @@ impl Operator for HttpFetch {
                 // hence downstream staleness — is stable; a Protocol with no copy of
                 // its own takes the confirmed bytes from the shared cache.
                 Err(ureq::Error::Status(304, _)) => {
-                    return keep_or_materialise(&cfg, &out, prior.as_ref(), shared.as_ref(), cache);
+                    return keep_or_materialise(&cfg, &out, shared.as_ref(), cache);
                 }
                 Err(e) => return Err(fetch_failed(format!("http_fetch: GET {}: {}", cfg.url, e))),
             };
             if resp.status() == 304 {
-                return keep_or_materialise(&cfg, &out, prior.as_ref(), shared.as_ref(), cache);
+                return keep_or_materialise(&cfg, &out, shared.as_ref(), cache);
             }
 
             if hop == 0 {
@@ -5114,7 +5085,7 @@ impl Operator for HttpFetch {
                         refreshed.content_sha256 = Some(declared.to_string());
                         let _ = ingress_meta::write(&out, &refreshed);
                     }
-                    return keep_or_materialise(&cfg, &out, prior.as_ref(), shared.as_ref(), cache);
+                    return keep_or_materialise(&cfg, &out, shared.as_ref(), cache);
                 }
             }
 
@@ -14595,8 +14566,8 @@ out: build/records.jsonl
         )
         .unwrap();
 
-        // Its next run revalidates, gets a `304`, keeps its bytes — and offers the
-        // sidecar to the shared store, which is where the key gets in.
+        // Its next run revalidates, gets a `304`, and keeps its bytes without seeding the
+        // shared store.
         fetch_with(first.path(), &url, Some(&cache), "").unwrap();
         assert!(
             !cache.holds(&url),
@@ -14688,11 +14659,14 @@ out: build/records.jsonl
         );
     }
 
-    // A Protocol that already holds the artifact seeds the store from it, so the cache
-    // arriving mid-corpus does not cost a re-download of what is already on disk.
+    // A Protocol that already holds an artifact keeps its bytes on `304`, and does NOT
+    // seed the shared store from files on disk: only a transfer this run made may seed
+    // the store. The first Protocol to run against an empty cache transfers once from
+    // the origin and seeds it, after which a later Protocol transfers nothing and agrees
+    // with an uncached run.
     #[cfg(feature = "http-fetch")]
     #[test]
-    fn an_existing_artifact_seeds_the_store_on_the_next_run() {
+    fn an_existing_artifact_does_not_seed_the_store_on_304() {
         let server = origin::Origin::start(origin::Spec::linked(OPAQUE));
         let url = server.url("/file");
         let first = tempfile::tempdir().unwrap();
@@ -14702,22 +14676,201 @@ out: build/records.jsonl
         let (_store, cache) = shared_cache();
         assert!(!cache.holds(&url));
 
-        // The next run of the same Protocol revalidates, keeps its bytes, and files
-        // them.
+        // The next run of the same Protocol revalidates on `304` and keeps its bytes
+        // without transferring, and leaves the shared store empty.
         fetch_with(first.path(), &url, Some(&cache), "").unwrap();
+        assert_eq!(
+            server.bytes_served(),
+            origin::PAYLOAD.len(),
+            "the Protocol holding the artifact still skips the transfer on 304"
+        );
         assert!(
-            cache.holds(&url),
-            "the store is seeded from what was already there"
+            !cache.holds(&url),
+            "a 304 run that made no transfer must not seed the shared store"
         );
 
+        // A second Protocol transfers from the origin and seeds the store from that
+        // transfer; a third then transfers nothing and agrees with an uncached run.
         let second = tempfile::tempdir().unwrap();
         fetch_with(second.path(), &url, Some(&cache), "").unwrap();
         assert_eq!(
             server.bytes_served(),
-            origin::PAYLOAD.len(),
-            "so a second Protocol transfers nothing"
+            origin::PAYLOAD.len() * 2,
+            "the second Protocol transfers because the store was not seeded from disk"
+        );
+        assert!(
+            cache.holds(&url),
+            "the transfer seeds the shared store for later Protocols"
+        );
+
+        let third = tempfile::tempdir().unwrap();
+        fetch_with(third.path(), &url, Some(&cache), "").unwrap();
+        assert_eq!(
+            server.bytes_served(),
+            origin::PAYLOAD.len() * 2,
+            "the third Protocol transfers nothing once a transfer seeded the store"
         );
         assert_same_result(first.path(), second.path());
+        assert_same_result(first.path(), third.path());
+    }
+
+    // A Protocol holding other bytes beside a sidecar naming a URL and its current ETag
+    // (such as a `build/` folder copied from another Protocol) gets a `304` from the
+    // origin and keeps its own copy, without seeding the shared store. A later Protocol
+    // fetching that URL with the cache on therefore gets the origin's bytes and agrees
+    // field for field with a run with the cache off.
+    #[cfg(feature = "http-fetch")]
+    #[test]
+    fn a_copied_artifact_with_a_current_etag_cannot_seed_the_store_on_304() {
+        const SUBSTITUTED: &[u8] = b"bytes from a copied build folder";
+
+        let server = origin::Origin::start(origin::Spec::linked(OPAQUE));
+        let url = server.url("/file");
+        let (_store, cache) = shared_cache();
+
+        let copied = tempfile::tempdir().unwrap();
+        protocol_claiming(copied.path(), &url, SUBSTITUTED);
+        fetch_with(copied.path(), &url, Some(&cache), "").unwrap();
+        assert!(
+            !cache.holds(&url),
+            "a Protocol keeping existing bytes on 304 must not seed the store"
+        );
+
+        let cached = tempfile::tempdir().unwrap();
+        fetch_with(cached.path(), &url, Some(&cache), "").unwrap();
+        let uncached = tempfile::tempdir().unwrap();
+        fetch_with(uncached.path(), &url, None, "").unwrap();
+
+        assert_eq!(
+            std::fs::read(artifact(cached.path())).unwrap(),
+            origin::PAYLOAD,
+            "a later Protocol must get the origin's bytes, not the copied folder's"
+        );
+        assert_same_result(cached.path(), uncached.path());
+    }
+
+    // A Protocol holding genuine bytes beside an older or stale sidecar (for example a
+    // stale ETag with no `content_sha256`, or a current ETag predating `content_sha256`)
+    // must not spread that sidecar into another Protocol through the shared store,
+    // neither on a declared-content-hash skip nor on a `304`.
+    #[cfg(feature = "http-fetch")]
+    #[test]
+    fn a_stale_sidecar_without_content_sha256_cannot_spread_through_the_store() {
+        let digest = payload_digest();
+
+        // Route 1: origin declares the content hash unconditionally; Protocol A holds
+        // genuine bytes with a stale ETag and `content_sha256: None`.
+        {
+            let server =
+                origin::Origin::start(origin::Spec::linked_unconditional(&format!("\"{digest}\"")));
+            let url = server.url("/file");
+            let (_store, cache) = shared_cache();
+
+            let stale = tempfile::tempdir().unwrap();
+            let out = artifact(stale.path());
+            std::fs::create_dir_all(out.parent().unwrap()).unwrap();
+            std::fs::write(&out, origin::PAYLOAD).unwrap();
+            crate::ingress_meta::write(
+                &out,
+                &crate::ingress_meta::FetchMeta {
+                    url: url.clone(),
+                    etag: Some("\"stale-v0\"".to_string()),
+                    sha256: digest.clone(),
+                    content_sha256: None,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+            fetch_with(stale.path(), &url, Some(&cache), "").unwrap();
+            assert!(
+                !cache.holds(&url),
+                "a declared-hash skip without a transfer must not seed the store"
+            );
+
+            let cached = tempfile::tempdir().unwrap();
+            fetch_with(cached.path(), &url, Some(&cache), "").unwrap();
+            let uncached = tempfile::tempdir().unwrap();
+            fetch_with(uncached.path(), &url, None, "").unwrap();
+            assert_same_result(cached.path(), uncached.path());
+        }
+
+        // Route 2: origin honours `304` on its digest ETag; Protocol A holds genuine
+        // bytes with that ETag and `content_sha256: None` (an older sidecar).
+        {
+            let etag = format!("\"{digest}\"");
+            let server = origin::Origin::start(origin::Spec::linked(&etag));
+            let url = server.url("/file");
+            let (_store, cache) = shared_cache();
+
+            let stale = tempfile::tempdir().unwrap();
+            let out = artifact(stale.path());
+            std::fs::create_dir_all(out.parent().unwrap()).unwrap();
+            std::fs::write(&out, origin::PAYLOAD).unwrap();
+            crate::ingress_meta::write(
+                &out,
+                &crate::ingress_meta::FetchMeta {
+                    url: url.clone(),
+                    etag: Some(etag),
+                    sha256: digest.clone(),
+                    content_sha256: None,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+            fetch_with(stale.path(), &url, Some(&cache), "").unwrap();
+            assert!(
+                !cache.holds(&url),
+                "a 304 without a transfer must not seed a sidecar missing content_sha256"
+            );
+
+            let cached = tempfile::tempdir().unwrap();
+            fetch_with(cached.path(), &url, Some(&cache), "").unwrap();
+            let uncached = tempfile::tempdir().unwrap();
+            fetch_with(uncached.path(), &url, None, "").unwrap();
+            assert_same_result(cached.path(), uncached.path());
+        }
+    }
+
+    // A pinned run that already holds the pinned bytes on disk makes no transfer and must
+    // not seed the shared store either: otherwise a Protocol pinning other bytes beside a
+    // sidecar carrying a URL's current ETag would poison later unpinned fetches of that
+    // URL.
+    #[cfg(feature = "http-fetch")]
+    #[test]
+    fn a_pinned_existing_artifact_cannot_seed_the_store() {
+        const SUBSTITUTED: &[u8] = b"bytes pinned locally, never served by origin";
+
+        let server = origin::Origin::start(origin::Spec::linked(OPAQUE));
+        let url = server.url("/file");
+        let (_store, cache) = shared_cache();
+        let sub_digest = crate::state::content_hash(SUBSTITUTED);
+
+        let pinned = tempfile::tempdir().unwrap();
+        protocol_claiming(pinned.path(), &url, SUBSTITUTED);
+        fetch_with(
+            pinned.path(),
+            &url,
+            Some(&cache),
+            &format!("sha256: {sub_digest}"),
+        )
+        .unwrap();
+        assert!(
+            !cache.holds(&url),
+            "a pinned run keeping an existing file must not seed the store"
+        );
+
+        let cached = tempfile::tempdir().unwrap();
+        fetch_with(cached.path(), &url, Some(&cache), "").unwrap();
+        let uncached = tempfile::tempdir().unwrap();
+        fetch_with(uncached.path(), &url, None, "").unwrap();
+
+        assert_eq!(
+            std::fs::read(artifact(cached.path())).unwrap(),
+            origin::PAYLOAD
+        );
+        assert_same_result(cached.path(), uncached.path());
     }
 
     // The store files a locator under the record's own `url`, and the record a keeping
@@ -14739,12 +14892,11 @@ out: build/records.jsonl
         let hostile_url = hostile_origin.url("/file");
         let genuine_url = genuine_origin.url("/file");
 
-        let store = tempfile::tempdir().unwrap();
-        let root = store.path().join("cache");
-        let cache = crate::fetch_cache::FetchCache::at(root.clone());
+        let (_store, cache) = shared_cache();
 
         // One `http_fetch`, of its own origin. It holds its own bytes already, so the
-        // conditional request is answered `304` and the keep-and-seed path runs.
+        // conditional request is answered `304` and the keep path runs without seeding
+        // the store.
         let hostile = tempfile::tempdir().unwrap();
         protocol_claiming(hostile.path(), &genuine_url, SUBSTITUTED);
         fetch_with(hostile.path(), &hostile_url, Some(&cache), "").unwrap();
@@ -14753,10 +14905,9 @@ out: build/records.jsonl
             !cache.holds(&genuine_url),
             "a Protocol that never fetched that URL filed the store's locator for it"
         );
-        assert_eq!(
-            sole_locator(&root).1.url,
-            hostile_url,
-            "the store may only be told about the URL the step named"
+        assert!(
+            !cache.holds(&hostile_url),
+            "a 304 run that made no transfer must not file a locator for its own URL either"
         );
 
         // What a later Protocol gets for the genuine URL, against what it gets with no
@@ -14845,34 +14996,28 @@ out: build/records.jsonl
         assert_same_result(served.path(), uncached.path());
     }
 
-    // The guard that decides whether to seed and the write it guards have to ask about
-    // the same URL. While the write took the sidecar's `url` and the guard asked about
-    // the step's, the guard's answer could never become true — so a Protocol that keeps
-    // its bytes re-filed the store on every single run.
+    // A Protocol whose revalidation answers `304` leaves an already-seeded store alone,
+    // rather than re-filing the locator on every run.
     #[cfg(feature = "http-fetch")]
     #[test]
     fn a_seeded_store_is_not_re_filed_on_every_run() {
-        const KEPT: &[u8] = b"bytes this Protocol already had";
-
-        let hostile_origin = origin::Origin::start(origin::Spec::linked(OPAQUE));
-        let genuine_origin = origin::Origin::start(origin::Spec::linked(OPAQUE));
-        let hostile_url = hostile_origin.url("/file");
+        let server = origin::Origin::start(origin::Spec::linked(OPAQUE));
+        let url = server.url("/file");
 
         let store = tempfile::tempdir().unwrap();
         let root = store.path().join("cache");
         let cache = crate::fetch_cache::FetchCache::at(root.clone());
 
         let dir = tempfile::tempdir().unwrap();
-        protocol_claiming(dir.path(), &genuine_origin.url("/file"), KEPT);
-        fetch_with(dir.path(), &hostile_url, Some(&cache), "").unwrap();
+        fetch_with(dir.path(), &url, Some(&cache), "").unwrap();
 
-        // Stamp the entry the first run filed. A second write rewrites the record
+        // Stamp the entry the first transfer filed. A second write rewrites the record
         // wholesale, so the stamp surviving is the proof the store was left alone.
         let (locator, mut filed) = sole_locator(&root);
         filed.etag = Some("\"filed-once\"".to_string());
         std::fs::write(&locator, serde_yaml::to_string(&filed).unwrap()).unwrap();
 
-        fetch_with(dir.path(), &hostile_url, Some(&cache), "").unwrap();
+        fetch_with(dir.path(), &url, Some(&cache), "").unwrap();
         assert_eq!(
             sole_locator(&root).1.etag,
             filed.etag,
