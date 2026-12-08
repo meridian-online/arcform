@@ -85,6 +85,7 @@ fn local_finetype_ext_or_skip() -> Option<PathBuf> {
 /// A Protocol with `finetype_validate@1` and no `extension:` runs when
 /// `FINETYPE_DUCKDB_EXT` is unset: clean data passes, drifted data fails closed.
 #[test]
+#[ignore = "reads the community finetype build from DuckDB's cache; release.yml runs it against the live registry"]
 fn finetype_validate_runs_with_env_var_unset() {
     if !community_finetype_cached_or_skip() {
         return;
