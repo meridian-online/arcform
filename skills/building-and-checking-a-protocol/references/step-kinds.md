@@ -32,6 +32,7 @@ Record a `SELECT`. arc writes it as a model under `models/` that makes a table n
 | Step | CLI | MCP |
 | --- | --- | --- |
 | Record a statement as a step | `arc sql record "<select>" --name <step> --description "<why>" --dir <dir>` | `sql_record` with `sql`, `name`, `description`, `dir` |
+| Change a SQL step's statement in place | `arc sql rewrite "<sql>" --step <step> --dir <dir>` | `sql_rewrite` with `sql`, `step`, `dir` |
 | Try the `SELECT` first, read-only | `arc sql query "<select>" --limit 20 --dir <dir>` | `sql_query` with `sql`, `limit`, `dir` |
 
 Trying a `SELECT` with `sql_query` is how you check it before recording; the answer still comes from the recorded step and a run, never from the query.

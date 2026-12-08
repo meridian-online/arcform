@@ -19,7 +19,7 @@ src/
   state.rs        # Run state tracking (step config hash, artifact hash, pack hash, param hash, remote validators, staleness)
   remote_freshness.rs # Remote asset freshness checks (conditional HTTP HEAD, OpenDAL S3 stat)
   inspect.rs      # Read-only look inside a Protocol's database: `arc table describe`, `arc sql query`
-  record.rs       # Recording a step: the operation catalogue, its argument gates, `arc operation record`, `arc sql record`
+  record.rs       # Recording a step: the operation catalogue, its argument gates, `arc operation record`, `arc sql record`, `arc sql rewrite`
   words.rs        # What each operation is called: its title, sentence and other tools' words, from the embedded `operations.json`, and its stage; published
   protocol_files.rs # Writes a Protocol's schemas/, charts/, dashboards/ and README.md, each recorded in its own history: `arc protocol write-file`; moves an old panels/ folder to dashboards/: `arc chart move-panels`
   protocol_reading.rs # Reads a Protocol without running it: steps, statements, reads, creates, changes, declarations and assets (`arcform::spec::read_protocol`, `arc protocol read`)
