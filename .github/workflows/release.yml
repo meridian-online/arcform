@@ -172,7 +172,7 @@ jobs:
   # by FINETYPE_EXT_VERSION in ci.yml, so a new community build cannot fail a merge.
   # A release ships an arc that installs whatever the community registry serves for
   # DUCKDB_VERSION, so the same tests run here against that build, together with the
-  # two #[ignore]d tests that read it from DuckDB's own cache. The release waits on
+  # three #[ignore]d tests that read it from DuckDB's own cache. The release waits on
   # this job: a community build arc's messages no longer match stops the release
   # rather than reaching a reader.
   finetype-community:
@@ -219,7 +219,7 @@ jobs:
       - name: test (finetype extension)
         run: |
           set -euo pipefail
-          cargo test --locked --features mcp --lib finetype
+          cargo test --locked --features mcp --lib finetype -- --include-ignored
           cargo test --locked --features mcp --test finetype_validate -- --include-ignored
           cargo test --locked --features mcp --test table_profile -- --include-ignored
           cargo test --locked --features mcp --test skills

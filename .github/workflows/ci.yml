@@ -246,7 +246,7 @@ jobs:
       # `ARCFORM_REQUIRE_FINETYPE_EXT` makes the tests themselves refuse to skip:
       # delete this step and they PANIC instead of quietly reporting `ok`.
       #
-      # The two tests that read the community build from DuckDB's own cache
+      # The three tests that read the community build from DuckDB's own cache
       # (`FINETYPE_DUCKDB_EXT` unset) are #[ignore]d and run in release.yml's
       # `finetype-community` job, against what the community registry serves today.
       - name: Stage the finetype DuckDB extension
