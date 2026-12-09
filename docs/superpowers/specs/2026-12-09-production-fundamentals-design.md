@@ -12,13 +12,13 @@ This document lays out what arc has today in each area, what the three tools do,
 
 - Name, for each of the six areas, the smallest addition that lets a team run one Protocol in development and in production without editing the manifest between them.
 - Keep the design principles intact: local-first, one binary, everything in the manifest portable, no secret values in `arcform.yaml`.
-- Keep scheduling where earlier rulings put it: running a Protocol on someone's behalf, on a schedule, on hardware they do not own, is the managed offering, not a feature of the open-source engine.
+- Keep scheduling outside the engine: arc runs one Protocol once and exits, and whatever starts it owns the schedule.
 
 ## Non-goals
 
 - A scheduler inside arc, a long-running arc server, or a web UI for runs.
 - Copying data between environments as a promotion mechanism.
-- Multi-tenant isolation, metering or billing for hosted runs; those belong to the managed-runs work.
+- Running Protocols for other people on hosted machines.
 - Matching every feature of the three tools. Each comparison below asks only what a Protocol author misses.
 
 ## How the three tools frame the problem
@@ -57,8 +57,9 @@ targets:
 ```
 
 - `arc run --target <name>` (or `ARC_TARGET`) picks one; with no `targets:` block, behaviour is exactly today's.
-- A target can set only three things: its dotenv files (replacing the top-level list), parameter defaults (below `--param`, above the manifest's own defaults), and whether publishing is required. Publish destinations vary through parameters the step already reads, so no operator learns a new field.
-- Each target gets its own working database (`<name>.<target>.duckdb`) and its own run state, so freshness skips never cross targets.
+- A target can set only three things: its dotenv files (replacing the top-level list), parameter defaults, and whether publishing is required. Publish destinations vary through parameters the step already reads, so no operator learns a new field.
+- A parameter resolves in this order, first found wins: `--param`, the target's `params:`, the target's dotenv files, the manifest's own default. Target params sit above dotenv so the value that chooses a publish destination is visible in the manifest and reviewed with it; a stray key in `.env.prod` cannot redirect a production publish. A build tests a target whose dotenv file and `params:` set the same key.
+- Each target gets its own working database and run state, so freshness skips never cross targets. With no `db:`, the file is `<name>.<target>.duckdb` in arc's data folder. A target may set its own `db:`; a manifest that sets a top-level `db:` and declares `targets:` must give every target its own `db:`, or load refuses it, so two targets never share one file.
 - The run record, the `.jsonl` status stream, the lake commit metadata and the notify body name the target.
 - Values never appear in the manifest: a target names files and variables, as `credential:` and `notify:` already do.
 
@@ -66,13 +67,13 @@ Targets go in the manifest rather than in a per-machine file like dbt's `profile
 
 ### 2. Scheduling
 
-**arc today.** None, by design. The runner image runs one Protocol at one pinned commit and exits; it is the unit a scheduler starts. Earlier rulings set scheduled runs as the managed-Protocol product, to be designed for a paying user's isolation, quotas and failure semantics, with a queue, a dispatcher and Meridian's own run ledger as the researched substrate.
+**arc today.** None, by design. `arc run` runs one Protocol once and exits, and the runner image runs one Protocol at one pinned commit and exits; each is the unit a scheduler starts. Scheduling stays outside the open-source engine.
 
 **What the others do.** dbt Core: none. Prefect and Airflow: the scheduler is the product.
 
 **Gap.** Someone running arc themselves has to wire cron, systemd timers or CI by hand, and nothing in the Protocol says how often it is meant to run.
 
-**Recommendation: arc stays scheduler-free and makes itself easy to schedule.** Document a run contract that any scheduler can rely on: exit codes (0 pass, 2 fail or warned with `--fail-on-warn`), `--target prod` implying `--publish`, the run record as the one outcome, `notify:` for alerting, and that an unchanged re-run commits nothing. Add recipes for cron, a systemd timer and a CI workflow to the docs. Optionally (open question 2) a declarative `schedule:` hint in the manifest that arc validates and records but never acts on, for a managed service or a recipe generator to read.
+**Recommendation: arc stays scheduler-free and makes itself easy to schedule.** Document a run contract that any scheduler can rely on: exit codes (0 the run passed, or only warned without `--fail-on-warn`; 2 the run found a problem: a step, check or timeout failed, or a check warned under `--fail-on-warn`; 1 arc could not run the Protocol, such as an invalid manifest or a missing required parameter; a scheduler treats any non-zero code as failure), `--target prod` implying `--publish`, the run record as the one outcome, `notify:` for alerting, and that an unchanged re-run commits nothing. Add recipes for cron, a systemd timer and a CI workflow to the docs. Optionally (open question 2) a declarative `schedule:` hint in the manifest that arc validates and records but never acts on, for a hosted scheduler or a recipe generator to read.
 
 ### 3. Retries and alerting
 
@@ -80,9 +81,15 @@ Targets go in the manifest rather than in a per-machine file like dbt's `profile
 
 **What the others do.** Airflow and Prefect add retry delay caps and jitter, and Prefect a retry condition. Airflow and Prefect alert on state changes and on runs that are late or missing; dbt has source freshness.
 
-**Gap.** Two small ones. A retry repeats every failure, including ones that will fail the same way (a SQL syntax error, a missing column), and retries have no jitter or cap, so several Protocols retrying one source line up. And nothing alerts when a run did not happen at all: that needs a watcher outside the run, which is the scheduler's job, or the managed service's.
+**Gap.** Two small ones. A retry repeats every failure, including ones that will fail the same way (a SQL syntax error, a missing column), and retries have no jitter or cap, so several Protocols retrying one source line up. And nothing alerts when a run did not happen at all: that needs a watcher outside the run, which is the scheduler's job.
 
-**Recommendation.** Add `max_backoff_sec` and jitter to `retry:`, and retry only failures arc classifies as transient (network errors, HTTP 429 and 5xx, timeouts, lock contention) unless the step says `retry.on: any`. Leave missed-run alerting to the scheduler; the recipes in area 2 show how.
+**Recommendation.** Add `max_backoff_sec` and jitter to `retry:`, and retry only failures arc can tell are transient, unless the step says `retry.on: any`. How arc tells depends on the step kind:
+
+- *Operator steps* (`op:`) report a typed error, so the operator marks network errors, HTTP 429 and 5xx, and timeouts as transient.
+- *SQL steps* retry on the error classes DuckDB names in its output for I/O, HTTP and lock contention, and not on parse, binder or constraint errors.
+- *Command steps* give arc only an exit code, so they keep retrying every failure by default, as today; `retry.on: [<exit codes>]` narrows them.
+
+For existing Protocols, then, the change narrows retries only on operator and SQL steps; a command step that fetches with curl keeps every retry it has. Leave missed-run alerting to the scheduler; the recipes in area 2 show how.
 
 ### 4. Backfills
 
@@ -96,7 +103,7 @@ Targets go in the manifest rather than in a per-machine file like dbt's `profile
 
 ### 5. Secrets per environment
 
-**arc today.** Secrets are named by variable, never written in the manifest. Values come from `dotenv:` files, then the process environment; dotenv values reach only the credential lookups that ask for them, never a spawned process's environment. Published records are scrubbed of secret values and the home directory. Hosted runs exchange a one-time token for short-lived credentials. Keychain storage for the desktop app is noted as later work.
+**arc today.** Secrets are named by variable, never written in the manifest. Values come from `dotenv:` files, then the process environment. Dotenv values resolve parameters and the credential and notify variables that name them, and never enter a spawned process's environment. Published records are scrubbed of secret values and the home directory. The runner image exchanges a one-time token for short-lived credentials.
 
 **What the others do.** dbt: environment variables read in `profiles.yml`. Prefect: blocks per workspace. Airflow: connections per deployment, optionally from a secrets backend.
 
@@ -119,19 +126,19 @@ If the recommendations stand, one bounded change covers most of the gap:
 1. `targets:` in the manifest and `--target` / `ARC_TARGET` on `arc run` (and `arc test`, so tests can name a target's parameters).
 2. A working database and run state per target.
 3. The target named in the run record, status stream, lake commit metadata and notify body, through the existing scrubbing path.
-4. `retry.max_backoff_sec`, jitter, and transient-only retry by default with `retry.on: any` to opt out. This changes behaviour for existing Protocols, so it is a separate pull request with a changelog note.
+4. `retry.max_backoff_sec`, jitter, and transient-only retry by default on operator and SQL steps, with `retry.on` to widen or narrow it. This changes behaviour for existing Protocols, so it is a separate pull request with a changelog note saying which step kinds retry less.
 5. A "Running arc in production" doc: targets, the run contract, scheduler recipes, the backfill parameter pattern, promotion by commit.
 
 ## Calls made on the author's behalf
 
 - Stopped at this document rather than building: every recommendation sets what arc offers, which is the author's call.
 - Placed targets in the manifest rather than a per-machine file, on the standing "no local-only features" principle.
-- Treated scheduling as out of the engine, on the earlier ruling that scheduled runs are the managed offering.
+- Kept scheduling out of the engine, as earlier design work already holds.
 - Read the comparison tools' behaviour from general knowledge of their current releases, without re-reading their documentation for this draft; a build that copies a specific behaviour should check it first.
 
 ## Open questions for the author
 
 1. **Targets.** Named targets in `arcform.yaml` as above (recommended); a per-machine profiles file outside the project, as dbt does; or keep today's credential switch and add nothing.
-2. **A schedule hint.** No schedule in the manifest, scheduling documented as recipes (recommended); or a declarative `schedule:` that arc validates and records but never runs, for a managed service to read.
-3. **Retries.** Transient-only retry by default, with jitter and a cap (recommended, a behaviour change); or keep retrying every failure and add only jitter and a cap.
+2. **A schedule hint.** No schedule in the manifest, scheduling documented as recipes (recommended); or a declarative `schedule:` that arc validates and records but never runs, for a hosted scheduler to read.
+3. **Retries.** Transient-only retry by default on operator and SQL steps, with jitter and a cap (recommended, a behaviour change); or keep retrying every failure and add only jitter and a cap.
 4. **Backfills.** Defer until a period-loading Protocol needs one (recommended); or add a built-in `arc backfill` over a date range now.
