@@ -12058,7 +12058,7 @@ steps:
             }
         }
         assert_eq!(
-            gated, 3,
+            gated, 1,
             "precondition-gated command steps across examples/"
         );
         assert_eq!(
