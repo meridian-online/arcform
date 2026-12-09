@@ -547,12 +547,11 @@ pub(crate) fn with_schema(op_name: &str) -> Option<serde_json::Value> {
         "lake_descriptor" => object(
             json!({
                 "catalog": { "type": "string", "description": "The lake's DuckLake catalogue: an http(s) address, or a file relative to the protocol directory, with or without `ducklake:`. Attached read-only, so no credential is needed." },
-                "manifest": { "type": "string", "description": "The lake's `manifest.json`: an http(s) address, or a file relative to the protocol directory. Each table's entry gives its descriptor's `created`, `bytes` and `hash`." },
                 "table": { "type": "string", "pattern": "^[^.]+\\.[^.]+$", "description": "The table whose finished descriptor `out` takes, as `schema.table`. A table the lake does not hold is a first publish: the step writes nothing to `out`, removing a copy an earlier run left, so `parquet_export`'s `carry_created_from` carries nothing and the descriptor's own `created` stands." },
                 "out": { "type": "string", "description": "Where `table`'s finished descriptor is written, relative to the protocol directory. Needs `table`." },
                 "all": { "type": "string", "description": "Where every table the lake holds is written, relative to the protocol directory, as one JSON object mapping each table name to its finished descriptor." }
             }),
-            &["catalog", "manifest"],
+            &["catalog"],
         ),
         "ducklake_write" => object(
             json!({
@@ -1454,18 +1453,17 @@ const DESCRIBED: &[Described] = &[
     },
     Described {
         name: "lake_descriptor",
-        summary: "Writes a table's finished Data Package descriptor, or every table's, from a DuckLake catalogue and its manifest, treating a table the lake does not hold as a first publish.",
+        summary: "Writes a table's finished Data Package descriptor, or every table's, from a DuckLake catalogue, treating a table the lake does not hold as a first publish.",
         wraps: &[Wraps {
             id: "ducklake",
             name: "DuckLake",
             url: "https://ducklake.select",
-            use_: "Attaches the catalogue read-only, over https or from a file, to read each table's stored descriptor from its `meta.descriptors`.",
+            use_: "Attaches the catalogue read-only, over https or from a file, to read each table's stored descriptor from its `meta.descriptors` and each publish from its snapshots.",
         }],
         example: r#"- name: lake_descriptors
   op: lake_descriptor@1
   with:
     catalog: https://openlake.meridian.online/catalog/open.ducklake
-    manifest: https://openlake.meridian.online/manifest.json
     table: census.fips
     out: build/lake/fips.datapackage.json
     all: build/lake/descriptors.json
@@ -1475,7 +1473,7 @@ const DESCRIBED: &[Described] = &[
             role(
                 "out",
                 "file",
-                "The finished descriptor of `table`, with `created`, `bytes` and `hash` from the manifest, left unwritten when the lake does not hold the table.",
+                "The finished descriptor of `table`, with `created` from the snapshot that published its readable copy, `hash` from that publish's run record (or its snapshot's commit info, for a publish that failed after the snapshot landed) and `bytes` from the copy itself, left unwritten when the lake does not hold the table.",
             ),
             role(
                 "all",
@@ -1483,7 +1481,7 @@ const DESCRIBED: &[Described] = &[
                 "Every table's finished descriptor, as one object keyed by table name.",
             ),
         ],
-        sources: &["catalog", "manifest"],
+        sources: &["catalog"],
     },
 ];
 

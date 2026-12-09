@@ -525,6 +525,42 @@ impl PublicHttpStore {
     }
 }
 
+/// The total length a `Content-Range` header states (`bytes 0-0/1234` or
+/// `bytes */1234`), `None` when it states none (`bytes 0-0/*`) or is malformed.
+fn range_total(header: &str) -> Option<u64> {
+    header.rsplit_once('/')?.1.trim().parse().ok()
+}
+
+/// The length of the publicly readable object at `url`, read without its bytes: a
+/// ranged GET for its first byte, whose `Content-Range` states the whole length, or
+/// the `Content-Length` of a server that ignores the range. `None` on 404. No
+/// credential is sent, so following a redirect carries none.
+pub fn public_length(url: &str) -> Result<Option<u64>, StoreError> {
+    let stated = |total: Option<u64>| {
+        total.ok_or_else(|| StoreError::Other(format!("{url} did not state its length")))
+    };
+    match agent().get(url).set("Range", "bytes=0-0").call() {
+        Ok(resp) if resp.status() == 206 => {
+            stated(resp.header("content-range").and_then(range_total)).map(Some)
+        }
+        Ok(resp) if resp.status() == 200 => stated(
+            resp.header("content-length")
+                .and_then(|n| n.trim().parse().ok()),
+        )
+        .map(Some),
+        Ok(resp) => Err(StoreError::Other(format!(
+            "{url} answered HTTP {} to a request for its length",
+            resp.status()
+        ))),
+        // An empty object has no first byte to send.
+        Err(ureq::Error::Status(416, resp)) => {
+            stated(resp.header("content-range").and_then(range_total)).map(Some)
+        }
+        Err(ureq::Error::Status(404, _)) => Ok(None),
+        Err(e) => Err(map_ureq_error(e, url)),
+    }
+}
+
 impl ObjectStore for PublicHttpStore {
     fn head(&self, key: &str) -> Result<Option<ObjectHead>, StoreError> {
         let url = format!("{}/{}", self.base_url.trim_end_matches('/'), key);
@@ -566,6 +602,23 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let s = DirStore::new(dir.path());
         (dir, s)
+    }
+
+    #[test]
+    fn a_content_range_states_the_whole_length() {
+        assert_eq!(range_total("bytes 0-0/1234"), Some(1234));
+        assert_eq!(range_total("bytes */0"), Some(0));
+        assert_eq!(range_total("bytes 0-0/*"), None);
+        assert_eq!(range_total("nonsense"), None);
+    }
+
+    #[test]
+    fn a_public_objects_length_is_read_from_a_ranged_get() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.bin"), b"twelve bytes").unwrap();
+        let server = crate::lake::test_server::TestServer::serve(dir.path());
+        assert_eq!(public_length(&server.url("a.bin")).unwrap(), Some(12));
+        assert_eq!(public_length(&server.url("missing.bin")).unwrap(), None);
     }
 
     #[test]

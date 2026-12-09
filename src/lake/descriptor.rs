@@ -2,17 +2,41 @@
 //!
 //! `ducklake_write` stores each table's descriptor in the lake's `meta.descriptors`
 //! without what every republish changes: the package's `created` and its resource's
-//! `bytes` and `hash`. The lake's `manifest.json` holds those three for each table
-//! with a readable copy (`published`, `bytes`, `sha256`). `arc lake descriptor` joins
-//! the two back into the descriptor a reader downloads, from addresses anyone can
-//! read: no credential is needed.
+//! `bytes` and `hash`. The lake holds all three elsewhere, at addresses anyone can
+//! read with no credential:
+//!
+//! - each publish is a catalogue snapshot whose commit info names its run's record
+//!   and every table of the run;
+//! - the run record's publish report lists each object the run uploaded, by key with
+//!   its sha256, and the keys whose bytes it found already published (`unchanged`);
+//! - the readable copy itself, at the resource's `path`, states its own length.
+//!
+//! A snapshot names every table of its run, changed or not, so a table's publication
+//! is the newest snapshot whose run uploaded its readable copy, found by walking back
+//! past runs that list it unchanged and past snapshots that name no run record (a
+//! local publish, which serves nothing live). `created` is that snapshot's commit
+//! time, `hash` the sha256 its run uploaded, and `bytes` the served copy's length,
+//! which must be the length that run uploaded.
+//!
+//! A publish that failed after its snapshot landed has no report in its record, and
+//! perhaps no record at all, but its snapshot's commit info lists the copies it meant
+//! to serve (`copies`). The newest such run whose intended copy has the served length
+//! is the publication, unless the next reported upload back had the same sha256, in
+//! which case the failed run changed nothing and that earlier publication stands. One
+//! whose intended copy has another length did not land it and is passed over.
+//!
+//! Only the length is compared, since the copy is not downloaded: a copy rewritten to
+//! other bytes of the same length is not caught. `arc lake descriptor` and
+//! `lake_descriptor@1` join these back into the descriptor a reader downloads.
 
-use std::collections::BTreeMap;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
+use std::rc::Rc;
 
 use serde_json::{Map, Value};
 
-use super::store::{ObjectStore, PublicHttpStore};
+use super::store::{ObjectStore, PublicHttpStore, public_length};
 use crate::error::{Error, Result};
 use crate::operator::sql_string_literal;
 
@@ -24,9 +48,108 @@ fn is_url(s: &str) -> bool {
     s.starts_with("https://") || s.starts_with("http://")
 }
 
-/// Every row of the lake's `meta.descriptors`: table name to its stored descriptor.
-/// `catalog` is a catalogue file or an http(s) URL, with or without `ducklake:`.
-pub fn read_stored(catalog: &str) -> Result<BTreeMap<String, Value>> {
+fn is_sha256(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// A readable copy a publish meant to serve, as its snapshot's commit info states it.
+#[derive(Debug, Clone, PartialEq)]
+struct Copy {
+    url: String,
+    bytes: u64,
+    sha256: String,
+}
+
+/// One snapshot naming a table: its id, its commit time as ISO UTC to the second, the
+/// address of the record of the run that committed it, if it names one, and the
+/// readable copies it meant to serve.
+#[derive(Debug, Clone)]
+struct Write {
+    snapshot: i64,
+    published: String,
+    record: Option<String>,
+    copies: Vec<Copy>,
+}
+
+/// What a snapshot's commit info names.
+#[derive(Debug, Default)]
+struct Named {
+    tables: Vec<String>,
+    record: Option<String>,
+    copies: Vec<Copy>,
+}
+
+/// What a lake says about its tables: each stored descriptor, and the snapshots that
+/// name each table, newest first. Run records are fetched as they are needed, once
+/// each, since one run's record serves every table it published.
+pub struct Lake {
+    stored: BTreeMap<String, Value>,
+    writes: BTreeMap<String, Vec<Write>>,
+    records: RefCell<HashMap<String, Option<Rc<Value>>>>,
+}
+
+/// The tables a snapshot's commit info names, and the run record it names. Commit
+/// info that is not the JSON `ducklake_write` writes names nothing.
+fn commit_names(extra: &str) -> Named {
+    let Ok(info) = serde_json::from_str::<Value>(extra) else {
+        return Named::default();
+    };
+    let tables = info
+        .get("tables")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|t| t.get("table").and_then(Value::as_str))
+        // A table published without a schema is in `main`, and `meta.descriptors`
+        // names it so.
+        .map(|t| {
+            if t.contains('.') {
+                t.to_string()
+            } else {
+                format!("main.{t}")
+            }
+        })
+        .collect();
+    let record = info
+        .get("run_record")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    // A snapshot committed before `copies` was written names none.
+    let copies = info
+        .get("copies")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|c| {
+            Some(Copy {
+                url: c.get("url")?.as_str()?.to_string(),
+                bytes: c.get("bytes")?.as_u64()?,
+                sha256: c
+                    .get("sha256")?
+                    .as_str()
+                    .filter(|h| is_sha256(h))?
+                    .to_string(),
+            })
+        })
+        .collect();
+    Named {
+        tables,
+        record,
+        copies,
+    }
+}
+
+/// Microseconds since the epoch as ISO UTC to the second, the form `ducklake_write`
+/// gives a publish's time: fractions are dropped, not rounded.
+fn iso_second(micros: i64) -> String {
+    let at = std::time::UNIX_EPOCH
+        + std::time::Duration::from_micros(u64::try_from(micros).unwrap_or_default());
+    humantime::format_rfc3339_seconds(at).to_string()
+}
+
+/// The lake whose catalogue is `catalog`, a file or an http(s) URL, with or without
+/// `ducklake:`: every row of its `meta.descriptors`, and every snapshot's commit info.
+pub fn read_lake(catalog: &str) -> Result<Lake> {
     let catalog = catalog.strip_prefix("ducklake:").unwrap_or(catalog);
     if !is_url(catalog) && !Path::new(catalog).is_file() {
         return Err(failed(format!("the catalogue {catalog} does not exist")));
@@ -41,155 +164,356 @@ pub fn read_stored(catalog: &str) -> Result<BTreeMap<String, Value>> {
         sql_string_literal(&format!("ducklake:{catalog}"))
     ))
     .map_err(db("attach the catalogue"))?;
+
     let mut stmt = conn
         .prepare("SELECT table_name, descriptor::VARCHAR FROM lake.meta.descriptors ORDER BY 1")
         .map_err(db("read meta.descriptors from"))?;
     let rows = stmt
         .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
         .map_err(db("read meta.descriptors from"))?;
-    let mut out = BTreeMap::new();
+    let mut stored = BTreeMap::new();
     for row in rows {
         let (table, text) = row.map_err(db("read meta.descriptors from"))?;
         let value = serde_json::from_str(&text)
             .map_err(|e| failed(format!("{table}: the stored descriptor is not JSON: {e}")))?;
-        out.insert(table, value);
+        stored.insert(table, value);
     }
-    Ok(out)
-}
 
-/// The manifest at `manifest`, a file or an http(s) URL. It must be a JSON object
-/// with a `datasets` object.
-pub fn read_manifest(manifest: &str) -> Result<Value> {
-    let bytes = if is_url(manifest) {
-        let (base, key) = manifest
-            .rsplit_once('/')
-            .filter(|(_, key)| !key.is_empty())
-            .ok_or_else(|| failed(format!("{manifest} does not name a manifest file")))?;
-        PublicHttpStore::new(base)
-            .get(key)
-            .map_err(|e| failed(format!("download the manifest {manifest}: {e}")))?
-            .ok_or_else(|| failed(format!("the manifest {manifest} was not found")))?
-            .0
-    } else {
-        std::fs::read(manifest).map_err(|e| failed(format!("read the manifest {manifest}: {e}")))?
-    };
-    let doc: Value = serde_json::from_slice(&bytes)
-        .map_err(|e| failed(format!("the manifest {manifest} is not JSON: {e}")))?;
-    if !doc.get("datasets").is_some_and(Value::is_object) {
-        return Err(failed(format!(
-            "the manifest {manifest} has no `datasets` object"
-        )));
-    }
-    Ok(doc)
-}
-
-/// The manifest entry for `table`: the one whose `url` is the resource's `path`,
-/// else the one at `schema/table`.
-fn entry_for<'a>(table: &str, path: Option<&str>, manifest: &'a Value) -> Option<&'a Value> {
-    let datasets = manifest.get("datasets")?.as_object()?;
-    if let Some(path) = path {
-        let by_url = datasets
-            .values()
-            .find(|e| e.get("url").and_then(Value::as_str) == Some(path));
-        if by_url.is_some() {
-            return by_url;
+    let mut stmt = conn
+        .prepare(
+            "SELECT snapshot_id, epoch_us(snapshot_time), commit_extra_info \
+             FROM ducklake_snapshots('lake') ORDER BY snapshot_id DESC",
+        )
+        .map_err(db("read the snapshots of"))?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, Option<String>>(2)?,
+            ))
+        })
+        .map_err(db("read the snapshots of"))?;
+    let mut writes: BTreeMap<String, Vec<Write>> = BTreeMap::new();
+    for row in rows {
+        let (snapshot, micros, extra) = row.map_err(db("read the snapshots of"))?;
+        let named = commit_names(extra.as_deref().unwrap_or_default());
+        for table in named.tables {
+            writes.entry(table).or_default().push(Write {
+                snapshot,
+                published: iso_second(micros),
+                record: named.record.clone(),
+                copies: named.copies.clone(),
+            });
         }
     }
-    datasets.get(&table.replacen('.', "/", 1))
+    Ok(Lake {
+        stored,
+        writes,
+        records: RefCell::default(),
+    })
 }
 
-fn is_sha256(s: &str) -> bool {
-    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+/// The JSON document at `url`, read over http(s) with no credential, or `None` when
+/// there is none.
+fn fetch_json(url: &str) -> Result<Option<Value>> {
+    let (base, key) = url
+        .rsplit_once('/')
+        .filter(|(_, key)| !key.is_empty())
+        .ok_or_else(|| failed(format!("{url} does not name a file")))?;
+    let Some((bytes, _)) = PublicHttpStore::new(base)
+        .get(key)
+        .map_err(|e| failed(format!("download {url}: {e}")))?
+    else {
+        return Ok(None);
+    };
+    serde_json::from_slice(&bytes)
+        .map(Some)
+        .map_err(|e| failed(format!("{url} is not JSON: {e}")))
 }
 
-/// `stored` with `created` from the manifest entry's `published`, and its sole
-/// resource's `bytes` and `hash` (`sha256:<hex>`) from the entry's `bytes` and `sha256`.
-pub fn full_descriptor(table: &str, stored: &Value, manifest: &Value) -> Result<Value> {
-    let mut out = stored.clone();
-    let resources = out
-        .get_mut("resources")
-        .and_then(Value::as_array_mut)
-        .filter(|r| r.len() == 1)
-        .ok_or_else(|| {
-            let n = stored
-                .get("resources")
-                .and_then(Value::as_array)
-                .map_or(0, Vec::len);
-            failed(format!(
-                "{table}: the stored descriptor has {n} resources, not one"
-            ))
-        })?;
-    let path = resources[0].get("path").and_then(Value::as_str);
-    let entry = entry_for(table, path, manifest)
-        .ok_or_else(|| failed(format!("{table}: the manifest has no entry for this table")))?;
-    let published = entry
-        .get("published")
-        .and_then(Value::as_str)
-        .ok_or_else(|| {
-            failed(format!(
-                "{table}: the manifest entry has no `published` time"
-            ))
-        })?;
-    let bytes = entry.get("bytes").and_then(Value::as_u64).ok_or_else(|| {
-        failed(format!(
-            "{table}: the manifest entry has no whole-number `bytes`"
-        ))
-    })?;
-    let sha = entry.get("sha256").and_then(Value::as_str).unwrap_or("");
-    if !is_sha256(sha) {
-        return Err(failed(format!(
-            "{table}: the manifest entry's `sha256` must be 64 lowercase hex characters, found {}",
-            entry
-                .get("sha256")
-                .map_or("nothing".to_string(), Value::to_string)
-        )));
+/// What one run's publish reports say of the object at `url`.
+enum Upload {
+    Uploaded {
+        bytes: u64,
+        sha256: String,
+    },
+    Unchanged,
+    /// No report of the run names it: the run published no copy there, or its
+    /// publish failed after the snapshot landed and so left no report.
+    Absent,
+}
+
+/// How the run whose record is `record` (fetched from `record_url`) treated the
+/// object at `url`. Each publish report names the key its record was uploaded at, so
+/// the record's address less that key is the lake's base, and `url` less the base is
+/// the object's key.
+fn upload_of(record: &Value, record_url: &str, url: &str) -> Result<Upload> {
+    let reports = record
+        .get("steps")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|s| s.get("report"))
+        .filter(|r| r.get("uploaded").is_some_and(Value::is_array));
+    let keys = |report: &Value, field: &str| -> Vec<String> {
+        report
+            .get(field)
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_string)
+            .collect()
+    };
+    let mut verdict = Upload::Absent;
+    for report in reports {
+        // A run may hold several publish steps. One that committed nothing, or
+        // published locally, queued no record and names none; one with another
+        // `runs:` prefix names another record. Neither is this record's publish.
+        let Some(base) = report
+            .get("run_record")
+            .and_then(Value::as_str)
+            .filter(|own| !own.is_empty())
+            .and_then(|own| record_url.strip_suffix(own))
+        else {
+            continue;
+        };
+        let Some(key) = url.strip_prefix(base) else {
+            continue;
+        };
+        let uploaded = report["uploaded"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|u| u.get("key").and_then(Value::as_str) == Some(key));
+        if let Some(u) = uploaded {
+            let bytes = u.get("bytes").and_then(Value::as_u64).ok_or_else(|| {
+                failed(format!(
+                    "the run record {record_url} gives no whole-number `bytes` for {key}"
+                ))
+            })?;
+            let sha256 = u.get("sha256").and_then(Value::as_str).unwrap_or("");
+            if !is_sha256(sha256) {
+                return Err(failed(format!(
+                    "the run record {record_url} gives {key} a `sha256` that is not 64 \
+                     lowercase hex characters"
+                )));
+            }
+            return Ok(Upload::Uploaded {
+                bytes,
+                sha256: sha256.to_string(),
+            });
+        }
+        // A copy skipped because a newer snapshot changed its table was published, if
+        // at all, by that newer snapshot's run, which the walk has already passed.
+        if keys(report, "unchanged").iter().any(|k| k == key)
+            || keys(report, "superseded").iter().any(|k| k == key)
+        {
+            verdict = Upload::Unchanged;
+        }
     }
-    let resource = resources[0]
-        .as_object_mut()
-        .ok_or_else(|| failed(format!("{table}: the stored resource is not an object")))?;
-    resource.insert("bytes".into(), bytes.into());
-    resource.insert("hash".into(), format!("sha256:{sha}").into());
-    out.as_object_mut()
-        .ok_or_else(|| failed(format!("{table}: the stored descriptor is not an object")))?
-        .insert("created".into(), published.into());
-    Ok(out)
+    Ok(verdict)
+}
+
+/// Where and when a table's readable copy was published.
+struct Publication {
+    created: String,
+    bytes: u64,
+    sha256: String,
+}
+
+impl Lake {
+    /// Every table the lake stores a descriptor for, by name, with that descriptor.
+    pub fn stored(&self) -> &BTreeMap<String, Value> {
+        &self.stored
+    }
+
+    /// The run record at `url`, or `None` when it was never uploaded.
+    fn record(&self, url: &str) -> Result<Option<Rc<Value>>> {
+        if let Some(r) = self.records.borrow().get(url) {
+            return Ok(r.clone());
+        }
+        if !is_url(url) {
+            return Err(failed(format!(
+                "the run record {url} is not an http(s) address"
+            )));
+        }
+        let record = fetch_json(url)?.map(Rc::new);
+        self.records
+            .borrow_mut()
+            .insert(url.to_string(), record.clone());
+        Ok(record)
+    }
+
+    /// The publication of `table`'s readable copy at `url`.
+    ///
+    /// The run that uploaded the copy says so in its record's publish report. A run
+    /// whose publish failed after its snapshot landed left no report, and perhaps no
+    /// record, though its upload of the copy may have landed: its snapshot's commit
+    /// info still names the copy it meant to serve. The newest such copy whose length
+    /// is the served copy's is taken as served, unless the next run back that did
+    /// report an upload uploaded the same bytes, in which case the failed run changed
+    /// nothing and the earlier publication stands.
+    fn publication(&self, table: &str, url: &str) -> Result<Publication> {
+        let writes = self
+            .writes
+            .get(table)
+            .filter(|w| !w.is_empty())
+            .ok_or_else(|| {
+                failed(format!(
+                    "{table}: no catalogue snapshot publishes this table"
+                ))
+            })?;
+        let mut served = None;
+        let mut length = || -> Result<u64> {
+            if let Some(n) = served {
+                return Ok(n);
+            }
+            let n = public_length(url)
+                .map_err(|e| failed(format!("{table}: read the length of {url}: {e}")))?
+                .ok_or_else(|| failed(format!("{table}: {url} was not found")))?;
+            served = Some(n);
+            Ok(n)
+        };
+        let mut intended: Option<Publication> = None;
+        let mut missing = Vec::new();
+        for w in writes {
+            // Only a live publish names a run record: a local one serves nothing at
+            // the live address, so its snapshot says nothing about the copy there.
+            let upload = match &w.record {
+                Some(record_url) => match self.record(record_url)? {
+                    Some(record) => upload_of(&record, record_url, url)?,
+                    None => {
+                        missing.push(record_url.as_str());
+                        Upload::Absent
+                    }
+                },
+                None => continue,
+            };
+            match upload {
+                Upload::Unchanged => {}
+                Upload::Absent => {
+                    if intended.is_none()
+                        && let Some(copy) = w.copies.iter().find(|c| c.url == url)
+                        && copy.bytes == length()?
+                    {
+                        intended = Some(Publication {
+                            created: w.published.clone(),
+                            bytes: copy.bytes,
+                            sha256: copy.sha256.clone(),
+                        });
+                    }
+                }
+                Upload::Uploaded { bytes, sha256 } => {
+                    if let Some(newer) = intended {
+                        return Ok(if newer.sha256 == sha256 {
+                            Publication {
+                                created: w.published.clone(),
+                                bytes,
+                                sha256,
+                            }
+                        } else {
+                            newer
+                        });
+                    }
+                    let served = length()?;
+                    if served != bytes {
+                        return Err(failed(format!(
+                            "{table}: {url} is {served} bytes, but snapshot {} uploaded \
+                             {bytes}, and no later publish meant to serve a copy of that \
+                             length: the copy has changed since",
+                            w.snapshot
+                        )));
+                    }
+                    return Ok(Publication {
+                        created: w.published.clone(),
+                        bytes,
+                        sha256,
+                    });
+                }
+            }
+        }
+        if let Some(newer) = intended {
+            return Ok(newer);
+        }
+        let unfound = match missing.as_slice() {
+            [] => String::new(),
+            [one] => format!(" (the run record {one} was not found)"),
+            [first, rest @ ..] => format!(
+                " ({} run records were not found, {first} among them)",
+                rest.len() + 1
+            ),
+        };
+        Err(failed(format!(
+            "{table}: no snapshot naming this table uploaded {url}{unfound}"
+        )))
+    }
+
+    /// `table`'s stored descriptor with `created` from its publication's snapshot,
+    /// and its sole resource's `bytes` and `hash` (`sha256:<hex>`) from the readable
+    /// copy at the resource's `path`.
+    pub fn full_descriptor(&self, table: &str) -> Result<Value> {
+        let stored = self.stored.get(table).ok_or_else(|| {
+            failed(format!(
+                "{table}: the lake's meta.descriptors has no row for this table"
+            ))
+        })?;
+        let mut out = stored.clone();
+        let resources = out
+            .get_mut("resources")
+            .and_then(Value::as_array_mut)
+            .filter(|r| r.len() == 1)
+            .ok_or_else(|| {
+                let n = stored
+                    .get("resources")
+                    .and_then(Value::as_array)
+                    .map_or(0, Vec::len);
+                failed(format!(
+                    "{table}: the stored descriptor has {n} resources, not one"
+                ))
+            })?;
+        let path = resources[0]
+            .get("path")
+            .and_then(Value::as_str)
+            .filter(|p| is_url(p))
+            .ok_or_else(|| {
+                failed(format!(
+                    "{table}: the stored resource's `path` is not the http(s) address of \
+                     its readable copy"
+                ))
+            })?
+            .to_string();
+        let found = self.publication(table, &path)?;
+        let resource = resources[0]
+            .as_object_mut()
+            .ok_or_else(|| failed(format!("{table}: the stored resource is not an object")))?;
+        resource.insert("bytes".into(), found.bytes.into());
+        resource.insert("hash".into(), format!("sha256:{}", found.sha256).into());
+        out.as_object_mut()
+            .ok_or_else(|| failed(format!("{table}: the stored descriptor is not an object")))?
+            .insert("created".into(), found.created.into());
+        Ok(out)
+    }
+
+    /// The full descriptor of every stored table, keyed by table name. Refuses rather
+    /// than skipping a table the lake cannot complete, so a bundle is never partial.
+    pub fn every_descriptor(&self) -> Result<BTreeMap<String, Value>> {
+        self.stored
+            .keys()
+            .map(|t| Ok((t.clone(), self.full_descriptor(t)?)))
+            .collect()
+    }
 }
 
 /// The full descriptor of `table`, or of every table the lake stores one for when
 /// `table` is `None`, keyed by table name.
-pub fn descriptors(
-    catalog: &str,
-    manifest: &str,
-    table: Option<&str>,
-) -> Result<BTreeMap<String, Value>> {
-    let stored = read_stored(catalog)?;
-    let manifest = read_manifest(manifest)?;
-    let mut out = BTreeMap::new();
+pub fn descriptors(catalog: &str, table: Option<&str>) -> Result<BTreeMap<String, Value>> {
+    let lake = read_lake(catalog)?;
     match table {
-        Some(t) => {
-            let d = stored.get(t).ok_or_else(|| {
-                failed(format!(
-                    "{t}: the lake's meta.descriptors has no row for this table"
-                ))
-            })?;
-            out.insert(t.to_string(), full_descriptor(t, d, &manifest)?);
-        }
-        None => out = every_descriptor(&stored, &manifest)?,
+        Some(t) => Ok(BTreeMap::from([(t.to_string(), lake.full_descriptor(t)?)])),
+        None => lake.every_descriptor(),
     }
-    Ok(out)
-}
-
-/// The full descriptor of every table in `stored`, keyed by table name. Refuses
-/// rather than skipping a table the manifest cannot complete, so a bundle is never
-/// partial.
-pub fn every_descriptor(
-    stored: &BTreeMap<String, Value>,
-    manifest: &Value,
-) -> Result<BTreeMap<String, Value>> {
-    stored
-        .iter()
-        .map(|(t, d)| Ok((t.clone(), full_descriptor(t, d, manifest)?)))
-        .collect()
 }
 
 /// `value` with every object's keys in sorted order.
@@ -217,15 +541,188 @@ pub fn encode(value: &Value) -> String {
     text
 }
 
+/// A lake for tests, laid out as a live one is and served over http: its catalogue
+/// at `catalog/open.ducklake`, each run's record at `runs/<id>.json` and each
+/// readable copy at its key, all under one base address.
+#[cfg(test)]
+pub(crate) mod fixture {
+    use std::path::{Path, PathBuf};
+
+    use serde_json::{Value, json};
+    use sha2::{Digest, Sha256};
+
+    use crate::lake::test_server::TestServer;
+
+    pub(crate) struct FixtureLake {
+        pub root: PathBuf,
+        pub server: TestServer,
+    }
+
+    impl FixtureLake {
+        /// An empty lake in `root`, with a `meta.descriptors` table and no publish.
+        pub fn new(root: &Path) -> Self {
+            std::fs::create_dir_all(root.join("catalog")).unwrap();
+            let lake = FixtureLake {
+                root: root.to_path_buf(),
+                server: TestServer::serve(root),
+            };
+            lake.sql(
+                "CREATE SCHEMA l.meta; \
+                 CREATE TABLE l.meta.descriptors (table_name VARCHAR, descriptor JSON); \
+                 CREATE TABLE l.meta.runs (n INTEGER);",
+            );
+            lake
+        }
+
+        /// The address every object of the lake sits under, ending in `/`.
+        pub fn base(&self) -> String {
+            self.server.url("")
+        }
+
+        pub fn catalog_url(&self) -> String {
+            self.server.url("catalog/open.ducklake")
+        }
+
+        pub fn catalog_file(&self) -> PathBuf {
+            self.root.join("catalog/open.ducklake")
+        }
+
+        pub fn sql(&self, sql: &str) {
+            let conn = crate::scratch_duckdb::open_in_memory().unwrap();
+            conn.execute_batch(&format!(
+                "LOAD ducklake; ATTACH 'ducklake:{c}' AS l (DATA_PATH '{d}/data/'); {sql} DETACH l;",
+                c = self.catalog_file().display(),
+                d = self.root.display(),
+            ))
+            .unwrap();
+        }
+
+        /// Store `descriptor` as `table`'s row of `meta.descriptors`.
+        pub fn store(&self, table: &str, descriptor: &Value) {
+            let t = table.replace('\'', "''");
+            let d = descriptor.to_string().replace('\'', "''");
+            self.sql(&format!(
+                "DELETE FROM l.meta.descriptors WHERE table_name = '{t}'; \
+                 INSERT INTO l.meta.descriptors VALUES ('{t}', '{d}');"
+            ));
+        }
+
+        /// Commit a snapshot at `at` (`YYYY-MM-DD HH:MM:SS` UTC) naming `tables` and
+        /// the record `runs/<id>.json`, with each `(key, bytes)` of `copies` as a copy
+        /// it means to serve, as `ducklake_write` writes its commit info.
+        fn commit(&self, id: &str, at: &str, tables: &[&str], copies: &[(&str, &[u8])]) {
+            let info = json!({
+                "op": "ducklake_write",
+                "run_id": id,
+                "run_record": self.server.url(&format!("runs/{id}.json")),
+                "tables": tables.iter().map(|t| json!({"table": t, "rows": 2})).collect::<Vec<_>>(),
+                "copies": copies.iter().map(|(key, bytes)| json!({
+                    "url": self.server.url(key),
+                    "bytes": bytes.len(),
+                    "sha256": format!("{:x}", Sha256::digest(bytes)),
+                })).collect::<Vec<_>>(),
+            });
+            self.sql(&format!(
+                "BEGIN; CALL l.set_commit_message('arcform', 'publish', extra_info => '{}'); \
+                 INSERT INTO l.meta.runs VALUES (1); COMMIT; \
+                 UPDATE __ducklake_metadata_l.ducklake_snapshot SET snapshot_time = \
+                 TIMESTAMPTZ '{at}+00' WHERE snapshot_id = \
+                 (SELECT max(snapshot_id) FROM __ducklake_metadata_l.ducklake_snapshot);",
+                info.to_string().replace('\'', "''")
+            ));
+        }
+
+        /// Put `bytes` at `key`, as an upload does.
+        fn upload(&self, key: &str, bytes: &[u8]) {
+            let path = self.root.join(key);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, bytes).unwrap();
+        }
+
+        fn write_record(&self, id: &str, record: &Value) {
+            std::fs::create_dir_all(self.root.join("runs")).unwrap();
+            std::fs::write(
+                self.root.join(format!("runs/{id}.json")),
+                record.to_string(),
+            )
+            .unwrap();
+        }
+
+        /// One run, `id`, committed at `at` naming `tables`, uploading each
+        /// `(key, bytes)` of `uploaded` and listing `unchanged` keys as already
+        /// published, with its record at `runs/<id>.json`.
+        pub fn run(
+            &self,
+            id: &str,
+            at: &str,
+            tables: &[&str],
+            uploaded: &[(&str, &[u8])],
+            unchanged: &[&str],
+        ) {
+            self.commit(id, at, tables, uploaded);
+            let mut objects = Vec::new();
+            for (key, bytes) in uploaded {
+                self.upload(key, bytes);
+                objects.push(json!({
+                    "key": key,
+                    "bytes": bytes.len(),
+                    "sha256": format!("{:x}", Sha256::digest(bytes)),
+                }));
+            }
+            self.write_record(
+                id,
+                &json!({
+                    "run_id": id,
+                    "steps": [
+                        {"name": "build", "report": null},
+                        {"name": "publish", "report": {
+                            "target": "live",
+                            "committed": true,
+                            "uploaded": objects,
+                            "unchanged": unchanged,
+                            "run_record": format!("runs/{id}.json"),
+                        }},
+                    ],
+                }),
+            );
+        }
+
+        /// A run whose snapshot landed naming `tables`, meaning to serve `copies`,
+        /// and whose publish then failed: its record is uploaded with no report for
+        /// the step. The copies were uploaded before the failure when `landed`.
+        pub fn failed_run(
+            &self,
+            id: &str,
+            at: &str,
+            tables: &[&str],
+            copies: &[(&str, &[u8])],
+            landed: bool,
+        ) {
+            self.commit(id, at, tables, copies);
+            if landed {
+                for (key, bytes) in copies {
+                    self.upload(key, bytes);
+                }
+            }
+            self.write_record(
+                id,
+                &json!({"run_id": id, "steps": [{"name": "publish", "report": null}]}),
+            );
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use super::fixture::FixtureLake;
     use super::*;
-    use crate::lake::test_server::TestServer;
     use serde_json::json;
+    use sha2::{Digest, Sha256};
     use tempfile::TempDir;
 
-    const FIPS_PATH: &str = "https://example.test/census/fips.parquet";
-    const SOC_PATH: &str = "https://example.test/bls/soc_2018.parquet";
+    fn sha(bytes: &[u8]) -> String {
+        format!("sha256:{:x}", Sha256::digest(bytes))
+    }
 
     fn stored(name: &str, path: &str) -> Value {
         json!({
@@ -240,56 +737,40 @@ mod tests {
         })
     }
 
-    fn manifest() -> Value {
-        json!({"datasets": {
-            "census/fips": {"url": FIPS_PATH, "bytes": 111, "published": "2026-11-16T00:16:54Z", "sha256": "ab".repeat(32)},
-            "bls/soc_2018": {"url": SOC_PATH, "bytes": 222, "published": "2026-11-14T10:30:03Z", "sha256": "cd".repeat(32)},
-        }})
-    }
-
-    /// A lake in `dir` holding `rows` in `meta.descriptors`, and `manifest.json` beside it.
-    fn lake(dir: &Path, rows: &[(&str, Value)], manifest: &Value) {
-        let conn = crate::scratch_duckdb::open_in_memory().unwrap();
-        conn.execute_batch(&format!(
-            "LOAD ducklake; ATTACH 'ducklake:{d}/open.ducklake' AS l (DATA_PATH '{d}/lake/'); \
-             CREATE SCHEMA l.meta; \
-             CREATE TABLE l.meta.descriptors (table_name VARCHAR, descriptor JSON);",
-            d = dir.display()
-        ))
-        .unwrap();
-        for (t, d) in rows {
-            conn.execute(
-                "INSERT INTO l.meta.descriptors VALUES (?, ?)",
-                [t.to_string(), d.to_string()],
-            )
-            .unwrap();
-        }
-        conn.execute_batch("DETACH l").unwrap();
-        std::fs::write(dir.join("manifest.json"), manifest.to_string()).unwrap();
-    }
-
-    fn both() -> Vec<(&'static str, Value)> {
-        vec![
-            ("census.fips", stored("fips", FIPS_PATH)),
-            ("bls.soc_2018", stored("soc_2018", SOC_PATH)),
-        ]
+    /// A lake holding `census.fips` and `bls.soc_2018`, both published by one run.
+    fn two_tables(dir: &Path) -> FixtureLake {
+        let lake = FixtureLake::new(dir);
+        let base = lake.base();
+        lake.store(
+            "census.fips",
+            &stored("fips", &format!("{base}census/fips.parquet")),
+        );
+        lake.store(
+            "bls.soc_2018",
+            &stored("soc_2018", &format!("{base}bls/soc_2018.parquet")),
+        );
+        lake.run(
+            "run-1",
+            "2026-11-14 10:30:03.25",
+            &["census.fips", "bls.soc_2018"],
+            &[
+                ("census/fips.parquet", b"fips v1"),
+                ("bls/soc_2018.parquet", b"soc"),
+            ],
+            &[],
+        );
+        lake
     }
 
     #[test]
-    fn a_table_gets_created_bytes_and_hash_from_the_manifest() {
+    fn a_table_gets_created_bytes_and_hash_from_its_publication() {
         let dir = TempDir::new().unwrap();
-        lake(dir.path(), &both(), &manifest());
-        let p = dir.path().display();
-        let got = descriptors(
-            &format!("{p}/open.ducklake"),
-            &format!("{p}/manifest.json"),
-            Some("census.fips"),
-        )
-        .unwrap();
-        let mut want = stored("fips", FIPS_PATH);
-        want["created"] = json!("2026-11-16T00:16:54Z");
-        want["resources"][0]["bytes"] = json!(111);
-        want["resources"][0]["hash"] = json!(format!("sha256:{}", "ab".repeat(32)));
+        let lake = two_tables(dir.path());
+        let got = descriptors(&lake.catalog_url(), Some("census.fips")).unwrap();
+        let mut want = stored("fips", &format!("{}census/fips.parquet", lake.base()));
+        want["created"] = json!("2026-11-14T10:30:03Z");
+        want["resources"][0]["bytes"] = json!(7);
+        want["resources"][0]["hash"] = json!(sha(b"fips v1"));
         assert_eq!(got.keys().collect::<Vec<_>>(), ["census.fips"]);
         assert_eq!(got["census.fips"], want);
     }
@@ -297,32 +778,170 @@ mod tests {
     #[test]
     fn every_table_is_emitted_when_none_is_named() {
         let dir = TempDir::new().unwrap();
-        lake(dir.path(), &both(), &manifest());
-        let p = dir.path().display();
-        let got = descriptors(
-            &format!("ducklake:{p}/open.ducklake"),
-            &format!("{p}/manifest.json"),
-            None,
-        )
-        .unwrap();
+        let lake = two_tables(dir.path());
+        // The catalogue file, prefixed, reads as its URL does.
+        let got =
+            descriptors(&format!("ducklake:{}", lake.catalog_file().display()), None).unwrap();
         assert_eq!(
             got.keys().collect::<Vec<_>>(),
             ["bls.soc_2018", "census.fips"]
         );
-        assert_eq!(got["bls.soc_2018"]["resources"][0]["bytes"], json!(222));
+        assert_eq!(got["bls.soc_2018"]["resources"][0]["bytes"], json!(3));
+        assert_eq!(
+            got["bls.soc_2018"]["resources"][0]["hash"],
+            json!(sha(b"soc"))
+        );
     }
 
     #[test]
-    fn the_catalogue_and_manifest_are_read_over_http() {
+    fn a_table_republished_with_new_bytes_takes_the_newer_publication() {
         let dir = TempDir::new().unwrap();
-        lake(dir.path(), &both(), &manifest());
-        let server = TestServer::serve(dir.path());
-        let got = descriptors(
-            &server.url("open.ducklake"),
-            &server.url("manifest.json"),
-            Some("bls.soc_2018"),
-        )
-        .unwrap();
+        let lake = two_tables(dir.path());
+        lake.run(
+            "run-2",
+            "2026-11-20 08:00:00",
+            &["census.fips"],
+            &[("census/fips.parquet", b"fips version two")],
+            &[],
+        );
+        let d = &descriptors(&lake.catalog_url(), Some("census.fips")).unwrap()["census.fips"];
+        assert_eq!(d["created"], json!("2026-11-20T08:00:00Z"));
+        assert_eq!(d["resources"][0]["bytes"], json!(16));
+        assert_eq!(d["resources"][0]["hash"], json!(sha(b"fips version two")));
+    }
+
+    #[test]
+    fn an_unchanged_rerun_keeps_the_publication_that_uploaded_the_copy() {
+        let dir = TempDir::new().unwrap();
+        let lake = two_tables(dir.path());
+        // A run that rewrote only soc_2018 still names fips in its snapshot, and lists
+        // fips' copy unchanged.
+        lake.run(
+            "run-2",
+            "2026-11-20 08:00:00",
+            &["census.fips", "bls.soc_2018"],
+            &[("bls/soc_2018.parquet", b"soc v2")],
+            &["census/fips.parquet"],
+        );
+        let got = descriptors(&lake.catalog_url(), None).unwrap();
+        assert_eq!(got["census.fips"]["created"], json!("2026-11-14T10:30:03Z"));
+        assert_eq!(
+            got["census.fips"]["resources"][0]["hash"],
+            json!(sha(b"fips v1"))
+        );
+        assert_eq!(
+            got["bls.soc_2018"]["created"],
+            json!("2026-11-20T08:00:00Z")
+        );
+        assert_eq!(
+            got["bls.soc_2018"]["resources"][0]["hash"],
+            json!(sha(b"soc v2"))
+        );
+    }
+
+    fn refusal(lake: &FixtureLake, table: Option<&str>) -> String {
+        descriptors(&lake.catalog_url(), table)
+            .unwrap_err()
+            .to_string()
+    }
+
+    #[test]
+    fn a_copy_whose_length_changed_after_its_publish_is_refused() {
+        let dir = TempDir::new().unwrap();
+        let lake = two_tables(dir.path());
+        std::fs::write(dir.path().join("census/fips.parquet"), b"rewritten").unwrap();
+        let err = refusal(&lake, Some("census.fips"));
+        assert!(
+            err.contains("9 bytes") && err.contains("uploaded 7"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn a_table_no_run_uploaded_is_refused() {
+        let dir = TempDir::new().unwrap();
+        let lake = two_tables(dir.path());
+        let base = lake.base();
+        // Stored, but no snapshot names it.
+        lake.store(
+            "census.new",
+            &stored("new", &format!("{base}census/new.parquet")),
+        );
+        let err = refusal(&lake, Some("census.new"));
+        assert!(err.contains("no catalogue snapshot"), "{err}");
+        // `all` refuses rather than skipping it.
+        assert!(refusal(&lake, None).contains("census.new"));
+
+        // Named only by runs that list it unchanged, or upload nothing there.
+        lake.run(
+            "run-2",
+            "2026-11-20 08:00:00",
+            &["census.new"],
+            &[],
+            &["census/new.parquet"],
+        );
+        lake.run("run-3", "2026-11-21 08:00:00", &["census.new"], &[], &[]);
+        let err = refusal(&lake, Some("census.new"));
+        assert!(
+            err.contains("no snapshot naming this table uploaded"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn a_publish_that_failed_before_its_upload_landed_is_passed_over() {
+        let dir = TempDir::new().unwrap();
+        let lake = two_tables(dir.path());
+        // The snapshot names fips, but the upload failed: the copy is still run-1's.
+        lake.failed_run(
+            "run-2",
+            "2026-11-20 08:00:00",
+            &["census.fips"],
+            &[("census/fips.parquet", b"fips version two")],
+            false,
+        );
+        let d = &descriptors(&lake.catalog_url(), Some("census.fips")).unwrap()["census.fips"];
+        assert_eq!(d["created"], json!("2026-11-14T10:30:03Z"));
+        assert_eq!(d["resources"][0]["hash"], json!(sha(b"fips v1")));
+
+        // A record that was never uploaded says no more than a failed one.
+        lake.run("run-3", "2026-11-21 08:00:00", &["census.fips"], &[], &[]);
+        std::fs::remove_file(dir.path().join("runs/run-3.json")).unwrap();
+        let d = &descriptors(&lake.catalog_url(), Some("census.fips")).unwrap()["census.fips"];
+        assert_eq!(d["created"], json!("2026-11-14T10:30:03Z"));
+
+        // The next publish that does upload the copy is the table's publication.
+        lake.run(
+            "run-4",
+            "2026-11-22 08:00:00",
+            &["census.fips"],
+            &[("census/fips.parquet", b"fips v4")],
+            &[],
+        );
+        let d = &descriptors(&lake.catalog_url(), Some("census.fips")).unwrap()["census.fips"];
+        assert_eq!(d["created"], json!("2026-11-22T08:00:00Z"));
+        assert_eq!(d["resources"][0]["hash"], json!(sha(b"fips v4")));
+    }
+
+    #[test]
+    fn a_publish_that_failed_after_its_upload_landed_is_the_publication() {
+        let dir = TempDir::new().unwrap();
+        let lake = two_tables(dir.path());
+        // fips' copy landed, then the publish failed (on another copy, or later):
+        // its record has no report, and an unchanged re-run commits nothing more.
+        lake.failed_run(
+            "run-2",
+            "2026-11-20 08:00:00",
+            &["census.fips", "bls.soc_2018"],
+            &[("census/fips.parquet", b"fips version two")],
+            true,
+        );
+        let got = descriptors(&lake.catalog_url(), None).unwrap();
+        let d = &got["census.fips"];
+        assert_eq!(d["created"], json!("2026-11-20T08:00:00Z"));
+        assert_eq!(d["resources"][0]["bytes"], json!(16));
+        assert_eq!(d["resources"][0]["hash"], json!(sha(b"fips version two")));
+        // soc_2018, which the failed run did not mean to change, is as it was.
         assert_eq!(
             got["bls.soc_2018"]["created"],
             json!("2026-11-14T10:30:03Z")
@@ -330,96 +949,205 @@ mod tests {
     }
 
     #[test]
-    fn the_entry_is_found_by_its_url_before_its_address() {
-        let m = json!({"datasets": {
-            "census/fips": {"url": "https://example.test/other.parquet", "bytes": 1, "published": "x", "sha256": "00".repeat(32)},
-            "renamed/copy": {"url": FIPS_PATH, "bytes": 2, "published": "y", "sha256": "11".repeat(32)},
-        }});
-        let d = full_descriptor("census.fips", &stored("fips", FIPS_PATH), &m).unwrap();
-        assert_eq!(d["resources"][0]["bytes"], json!(2));
-    }
-
-    fn refusal(table: &str, stored: &Value, manifest: &Value) -> String {
-        full_descriptor(table, stored, manifest)
-            .unwrap_err()
-            .to_string()
-    }
-
-    #[test]
-    fn a_missing_or_malformed_entry_is_refused() {
-        let s = stored("fips", "https://example.test/elsewhere.parquet");
-        assert!(refusal("census.nope", &s, &manifest()).contains("no entry"));
-        let bad = |key: &str, v: Value| {
-            let mut m = manifest();
-            m["datasets"]["census/fips"][key] = v;
-            refusal("census.fips", &s, &m)
-        };
-        assert!(bad("sha256", json!("AB".repeat(32))).contains("64 lowercase hex"));
-        assert!(bad("bytes", json!("111")).contains("bytes"));
-        assert!(bad("published", Value::Null).contains("published"));
+    fn a_failed_publish_of_the_same_bytes_changes_nothing() {
+        let dir = TempDir::new().unwrap();
+        let lake = two_tables(dir.path());
+        lake.failed_run(
+            "run-2",
+            "2026-11-20 08:00:00",
+            &["census.fips"],
+            &[("census/fips.parquet", b"fips v1")],
+            true,
+        );
+        let d = &descriptors(&lake.catalog_url(), Some("census.fips")).unwrap()["census.fips"];
+        assert_eq!(d["created"], json!("2026-11-14T10:30:03Z"));
     }
 
     #[test]
-    fn a_descriptor_without_exactly_one_resource_is_refused() {
-        let mut s = stored("fips", FIPS_PATH);
+    fn a_copy_no_publish_accounts_for_is_refused() {
+        let dir = TempDir::new().unwrap();
+        let lake = two_tables(dir.path());
+        // A failed run that meant to serve other bytes, and a copy of a third length.
+        lake.failed_run(
+            "run-2",
+            "2026-11-20 08:00:00",
+            &["census.fips"],
+            &[("census/fips.parquet", b"fips version two")],
+            false,
+        );
+        std::fs::write(dir.path().join("census/fips.parquet"), b"fips, rewritten").unwrap();
+        let err = refusal(&lake, Some("census.fips"));
+        assert!(
+            err.contains("15 bytes") && err.contains("uploaded 7"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn a_refusal_names_a_run_record_that_was_not_found() {
+        let dir = TempDir::new().unwrap();
+        let lake = two_tables(dir.path());
+        std::fs::remove_file(dir.path().join("runs/run-1.json")).unwrap();
+        // No upload is known, and the copy's length matches no intended copy.
+        std::fs::write(dir.path().join("census/fips.parquet"), b"other").unwrap();
+        let err = refusal(&lake, Some("census.fips"));
+        assert!(
+            err.contains("no snapshot naming this table uploaded")
+                && err.contains("runs/run-1.json was not found"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn a_snapshot_naming_no_run_record_is_passed_over_with_its_copies() {
+        let dir = TempDir::new().unwrap();
+        let lake = two_tables(dir.path());
+        // A local publish of other bytes of the same length, as if it named its copy.
+        let info = json!({
+            "op": "ducklake_write",
+            "run_id": null,
+            "run_record": null,
+            "tables": [{"table": "census.fips", "rows": 2}],
+            "copies": [{
+                "url": format!("{}census/fips.parquet", lake.base()),
+                "bytes": 7,
+                "sha256": "ab".repeat(32),
+            }],
+        });
+        lake.sql(&format!(
+            "BEGIN; CALL l.set_commit_message('arcform', 'publish', extra_info => '{info}'); \
+             INSERT INTO l.meta.runs VALUES (1); COMMIT;"
+        ));
+        let d = &descriptors(&lake.catalog_url(), Some("census.fips")).unwrap()["census.fips"];
+        assert_eq!(d["created"], json!("2026-11-14T10:30:03Z"));
+        assert_eq!(d["resources"][0]["hash"], json!(sha(b"fips v1")));
+    }
+
+    #[test]
+    fn a_missing_copy_is_refused() {
+        let dir = TempDir::new().unwrap();
+        let lake = two_tables(dir.path());
+        std::fs::remove_file(dir.path().join("census/fips.parquet")).unwrap();
+        assert!(refusal(&lake, Some("census.fips")).contains("was not found"));
+    }
+
+    #[test]
+    fn a_descriptor_without_one_readable_resource_is_refused() {
+        let dir = TempDir::new().unwrap();
+        let lake = two_tables(dir.path());
+        let mut s = stored("fips", "");
         s["resources"] = json!([]);
-        assert!(refusal("census.fips", &s, &manifest()).contains("0 resources, not one"));
+        lake.store("census.fips", &s);
+        assert!(refusal(&lake, Some("census.fips")).contains("0 resources, not one"));
+        lake.store("census.fips", &stored("fips", "fips.parquet"));
+        assert!(refusal(&lake, Some("census.fips")).contains("not the http(s) address"));
     }
 
     #[test]
     fn a_table_the_lake_does_not_store_is_refused() {
         let dir = TempDir::new().unwrap();
-        lake(dir.path(), &both(), &manifest());
-        let p = dir.path().display();
-        let err = descriptors(
-            &format!("{p}/open.ducklake"),
-            &format!("{p}/manifest.json"),
-            Some("census.missing"),
-        )
-        .unwrap_err()
-        .to_string();
+        let lake = two_tables(dir.path());
+        let err = refusal(&lake, Some("census.missing"));
         assert!(
             err.contains("census.missing") && err.contains("no row"),
             "{err}"
         );
-    }
-
-    #[test]
-    fn every_table_refuses_rather_than_skipping_one_the_manifest_cannot_complete() {
-        let dir = TempDir::new().unwrap();
-        let mut m = manifest();
-        m["datasets"]
-            .as_object_mut()
-            .unwrap()
-            .remove("bls/soc_2018");
-        lake(dir.path(), &both(), &m);
-        let p = dir.path().display();
         let err = descriptors(
-            &format!("{p}/open.ducklake"),
-            &format!("{p}/manifest.json"),
+            &dir.path().join("nowhere.ducklake").display().to_string(),
             None,
         )
         .unwrap_err()
         .to_string();
-        assert!(
-            err.contains("bls.soc_2018") && err.contains("no entry"),
-            "{err}"
+        assert!(err.contains("does not exist"), "{err}");
+    }
+
+    #[test]
+    fn a_report_is_matched_to_the_copy_by_the_lake_base_it_names() {
+        // A shorter key that is a suffix of the copy's address is another object.
+        let record = json!({"steps": [{"report": {
+            "run_record": "runs/r.json",
+            "uploaded": [
+                {"key": "fips.parquet", "bytes": 1, "sha256": "00".repeat(32)},
+                {"key": "census/fips.parquet", "bytes": 2, "sha256": "11".repeat(32)},
+            ],
+        }}]});
+        match upload_of(
+            &record,
+            "https://lake.test/runs/r.json",
+            "https://lake.test/census/fips.parquet",
+        )
+        .unwrap()
+        {
+            Upload::Uploaded { bytes, .. } => assert_eq!(bytes, 2),
+            _ => panic!("expected the upload"),
+        }
+        // An address under another base is not this run's.
+        assert!(matches!(
+            upload_of(
+                &record,
+                "https://lake.test/runs/r.json",
+                "https://other.test/census/fips.parquet"
+            )
+            .unwrap(),
+            Upload::Absent
+        ));
+        // A run's other publish steps, one naming no record (it committed nothing)
+        // and one naming another, do not stop this record's report being found,
+        // whichever order they come in.
+        let several = json!({"steps": [
+            {"report": {"uploaded": []}},
+            {"report": {"run_record": "other/r.json", "uploaded": []}},
+            {"report": {"run_record": "runs/r.json",
+                "uploaded": [{"key": "census/fips.parquet", "bytes": 2, "sha256": "11".repeat(32)}]}},
+            {"report": {"run_record": "", "uploaded": [], "unchanged": ["census/fips.parquet"]}},
+        ]});
+        assert!(matches!(
+            upload_of(
+                &several,
+                "https://lake.test/runs/r.json",
+                "https://lake.test/census/fips.parquet"
+            )
+            .unwrap(),
+            Upload::Uploaded { bytes: 2, .. }
+        ));
+        // A malformed hash is refused.
+        let bad = json!({"steps": [{"report": {"run_record": "runs/r.json",
+            "uploaded": [{"key": "a.parquet", "bytes": 1, "sha256": "AB".repeat(32)}]}}]});
+        let err = upload_of(
+            &bad,
+            "https://lake.test/runs/r.json",
+            "https://lake.test/a.parquet",
+        )
+        .err()
+        .unwrap()
+        .to_string();
+        assert!(err.contains("64"), "{err}");
+    }
+
+    #[test]
+    fn commit_info_that_is_not_ducklake_writes_names_nothing() {
+        assert!(commit_names("").tables.is_empty());
+        assert!(commit_names("{\"digest\": \"x\"}").tables.is_empty());
+        let named = commit_names(&format!(
+            r#"{{"run_record": "https://l/runs/a.json", "tables": [{{"table": "a.b", "rows": 1}}],
+                "copies": [{{"url": "https://l/a.parquet", "bytes": 3, "sha256": "{}"}},
+                           {{"url": "https://l/bad.parquet", "bytes": 3, "sha256": "AB"}}]}}"#,
+            "ab".repeat(32)
+        ));
+        assert_eq!(named.tables, ["a.b"]);
+        // A table published without a schema is `main`'s, as `meta.descriptors` has it.
+        let bare = commit_names(r#"{"tables": [{"table": "codes"}, {"table": "s.t"}]}"#);
+        assert_eq!(bare.tables, ["main.codes", "s.t"]);
+        assert_eq!(named.record.as_deref(), Some("https://l/runs/a.json"));
+        assert_eq!(
+            named.copies,
+            [Copy {
+                url: "https://l/a.parquet".into(),
+                bytes: 3,
+                sha256: "ab".repeat(32),
+            }],
+            "a malformed copy is left out"
         );
-    }
-
-    #[test]
-    fn a_manifest_without_datasets_is_refused() {
-        let dir = TempDir::new().unwrap();
-        lake(dir.path(), &both(), &json!({"tables": {}}));
-        let p = dir.path().display();
-        let err = descriptors(
-            &format!("{p}/open.ducklake"),
-            &format!("{p}/manifest.json"),
-            None,
-        )
-        .unwrap_err()
-        .to_string();
-        assert!(err.contains("no `datasets` object"), "{err}");
     }
 
     #[test]

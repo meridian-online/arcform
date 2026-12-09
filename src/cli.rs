@@ -931,11 +931,13 @@ pub enum LakeCmd {
     ///
     /// The lake's `meta.descriptors` holds each table's descriptor without the
     /// package's `created` and its resource's `bytes` and `hash`, which change on
-    /// every republish. This fills them from the lake's `manifest.json` entry for the
-    /// table (`published`, `bytes`, `sha256`) and writes the descriptor a reader
-    /// downloads, as JSON with sorted keys. With `--all` it writes one JSON object
-    /// mapping each table to its descriptor. Both addresses may be files or http(s)
-    /// URLs; nothing needs a credential.
+    /// every republish. This fills them from the table's publication: `created` from
+    /// the newest catalogue snapshot that published the readable copy, `hash` from
+    /// that publish's run record, or from its snapshot's commit info when the publish
+    /// failed after the snapshot landed, and `bytes` from the readable copy itself. It writes the
+    /// descriptor a reader downloads, as JSON with sorted keys. With `--all` it writes
+    /// one JSON object mapping each table to its descriptor. The catalogue may be a
+    /// file or an http(s) URL; nothing needs a credential.
     Descriptor {
         /// The table, as `schema.table`.
         #[arg(required_unless_present = "all", conflicts_with = "all")]
@@ -948,10 +950,6 @@ pub enum LakeCmd {
         /// The catalogue: a file, or an http(s) URL.
         #[arg(long)]
         catalog: String,
-
-        /// The lake's `manifest.json`: a file, or an http(s) URL.
-        #[arg(long)]
-        manifest: String,
 
         /// Write to this file instead of standard output.
         #[arg(long)]
@@ -2101,11 +2099,10 @@ fn dispatch_lake(cmd: LakeCmd, out: &mut impl Write) -> Result<()> {
             table,
             all: _,
             catalog,
-            manifest,
             out: file,
         } => {
             use crate::lake::descriptor;
-            let found = descriptor::descriptors(&catalog, &manifest, table.as_deref())?;
+            let found = descriptor::descriptors(&catalog, table.as_deref())?;
             let value = match table {
                 Some(t) => found[&t].clone(),
                 None => serde_json::Value::Object(found.into_iter().collect()),
