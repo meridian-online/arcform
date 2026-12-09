@@ -759,6 +759,8 @@ pub fn run_with_options(
     // Before DuckDB is asked anything: a Protocol of another engine is not DuckDB's to run.
     manifest.refuse_engine_arc_cannot_run(false)?;
     refuse_unparsed_commands(&manifest)?;
+    // A caller name that cannot go in a header is refused before anything is sent.
+    crate::user_agent::caller()?;
 
     // What the checks before the run read and found, for the check of each SQL step's and
     // hook's file just before it runs; and the pinned extensions each check installed and

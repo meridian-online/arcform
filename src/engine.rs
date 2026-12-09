@@ -926,9 +926,14 @@ impl Engine for DuckDbEngine {
             .as_ref()
             .and_then(|answer| loaded_question(&answer.file()))
             .unwrap_or_default();
+        // Run before the step's file, so the step's own `extra_http_headers` still wins.
+        let caller = crate::user_agent::caller()?
+            .map(|caller| vec!["-cmd".to_string(), crate::user_agent::duckdb_sql(&caller)])
+            .unwrap_or_default();
         let mut child = duckdb_program()?
             .command()
             .arg(db_path)
+            .args(caller)
             .arg("-f")
             .arg(sql_path)
             .args(question)
