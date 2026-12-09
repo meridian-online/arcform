@@ -62,6 +62,8 @@ mod manifest;
 #[cfg(feature = "mcp")]
 mod mcp;
 mod notify;
+#[cfg(feature = "http-fetch")]
+mod object;
 mod operator;
 mod precondition;
 mod protocol_files;

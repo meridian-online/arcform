@@ -4216,7 +4216,7 @@ struct ParquetExportConfig {
 /// The footer key a self-describing Parquet carries its descriptor under: the
 /// filename the Data Package standard gives it, so a reader looking for it
 /// needs nothing else to know.
-const DESCRIPTOR_KEY: &str = "datapackage.json";
+pub(crate) const DESCRIPTOR_KEY: &str = "datapackage.json";
 
 fn default_zstd() -> String {
     "zstd".to_string()

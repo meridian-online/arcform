@@ -322,10 +322,30 @@ fn upload_of(record: &Value, record_url: &str, url: &str) -> Result<Upload> {
 }
 
 /// Where and when a table's readable copy was published.
-struct Publication {
-    created: String,
-    bytes: u64,
-    sha256: String,
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Publication {
+    /// The commit time of the snapshot that published it, ISO UTC to the second.
+    pub created: String,
+    pub bytes: u64,
+    /// Lowercase hex, no prefix.
+    pub sha256: String,
+    /// The snapshot that published it.
+    pub snapshot: i64,
+    /// The address of the run log of the run that committed that snapshot.
+    pub record: String,
+}
+
+/// What the lake says of the readable copy at an address.
+pub(crate) enum Served {
+    /// The publication that served it, and the table whose copy it is.
+    Published {
+        table: String,
+        publication: Publication,
+    },
+    /// No stored descriptor names the address as its resource's `path`.
+    NoTable,
+    /// No publish of its table accounts for the copy served: the message says why.
+    Unaccounted { why: String },
 }
 
 impl Lake {
@@ -335,7 +355,7 @@ impl Lake {
     }
 
     /// The run log at `url`, or `None` when it was never uploaded.
-    fn record(&self, url: &str) -> Result<Option<Rc<Value>>> {
+    pub(crate) fn record(&self, url: &str) -> Result<Option<Rc<Value>>> {
         if let Some(r) = self.records.borrow().get(url) {
             return Ok(r.clone());
         }
@@ -360,16 +380,20 @@ impl Lake {
     /// is the served copy's is taken as served, unless the next run back that did
     /// report an upload uploaded the same bytes, in which case the failed run changed
     /// nothing and the earlier publication stands.
-    fn publication(&self, table: &str, url: &str) -> Result<Publication> {
-        let writes = self
-            .writes
-            .get(table)
-            .filter(|w| !w.is_empty())
-            .ok_or_else(|| {
-                failed(format!(
-                    "{table}: no catalogue snapshot publishes this table"
-                ))
-            })?;
+    ///
+    /// The outer error is a lake that cannot be read; the inner one says no publish
+    /// accounts for the copy (none of the table, none uploading this address, or none
+    /// of the served length), which is a finding about the copy.
+    fn publication(
+        &self,
+        table: &str,
+        url: &str,
+    ) -> Result<std::result::Result<Publication, String>> {
+        let Some(writes) = self.writes.get(table).filter(|w| !w.is_empty()) else {
+            return Ok(Err(format!(
+                "{table}: no catalogue snapshot publishes this table"
+            )));
+        };
         let mut served = None;
         let mut length = || -> Result<u64> {
             if let Some(n) = served {
@@ -386,15 +410,15 @@ impl Lake {
         for w in writes {
             // Only a live publish names a run log: a local one serves nothing at
             // the live address, so its snapshot says nothing about the copy there.
-            let upload = match &w.record {
-                Some(record_url) => match self.record(record_url)? {
-                    Some(record) => upload_of(&record, record_url, url)?,
-                    None => {
-                        missing.push(record_url.as_str());
-                        Upload::Absent
-                    }
-                },
-                None => continue,
+            let Some(record_url) = &w.record else {
+                continue;
+            };
+            let upload = match self.record(record_url)? {
+                Some(record) => upload_of(&record, record_url, url)?,
+                None => {
+                    missing.push(record_url.as_str());
+                    Upload::Absent
+                }
             };
             match upload {
                 Upload::Unchanged => {}
@@ -407,40 +431,41 @@ impl Lake {
                             created: w.published.clone(),
                             bytes: copy.bytes,
                             sha256: copy.sha256.clone(),
+                            snapshot: w.snapshot,
+                            record: record_url.clone(),
                         });
                     }
                 }
                 Upload::Uploaded { bytes, sha256 } => {
+                    let this = Publication {
+                        created: w.published.clone(),
+                        bytes,
+                        sha256,
+                        snapshot: w.snapshot,
+                        record: record_url.clone(),
+                    };
                     if let Some(newer) = intended {
-                        return Ok(if newer.sha256 == sha256 {
-                            Publication {
-                                created: w.published.clone(),
-                                bytes,
-                                sha256,
-                            }
+                        return Ok(Ok(if newer.sha256 == this.sha256 {
+                            this
                         } else {
                             newer
-                        });
+                        }));
                     }
                     let served = length()?;
                     if served != bytes {
-                        return Err(failed(format!(
+                        return Ok(Err(format!(
                             "{table}: {url} is {served} bytes, but snapshot {} uploaded \
                              {bytes}, and no later publish meant to serve a copy of that \
                              length: the copy has changed since",
                             w.snapshot
                         )));
                     }
-                    return Ok(Publication {
-                        created: w.published.clone(),
-                        bytes,
-                        sha256,
-                    });
+                    return Ok(Ok(this));
                 }
             }
         }
         if let Some(newer) = intended {
-            return Ok(newer);
+            return Ok(Ok(newer));
         }
         let unfound = match missing.as_slice() {
             [] => String::new(),
@@ -450,9 +475,28 @@ impl Lake {
                 rest.len() + 1
             ),
         };
-        Err(failed(format!(
+        Ok(Err(format!(
             "{table}: no snapshot naming this table uploaded {url}{unfound}"
         )))
+    }
+
+    /// What the lake says of the readable copy at `url`: the table whose stored
+    /// resource's `path` it is, and the publication that served it.
+    pub(crate) fn served(&self, url: &str) -> Result<Served> {
+        let table = self.stored.iter().find_map(|(table, descriptor)| {
+            let resources = descriptor.get("resources").and_then(Value::as_array)?;
+            resources
+                .iter()
+                .any(|r| r.get("path").and_then(Value::as_str) == Some(url))
+                .then(|| table.clone())
+        });
+        let Some(table) = table else {
+            return Ok(Served::NoTable);
+        };
+        Ok(match self.publication(&table, url)? {
+            Ok(publication) => Served::Published { table, publication },
+            Err(why) => Served::Unaccounted { why },
+        })
     }
 
     /// `table`'s stored descriptor with `created` from its publication's snapshot,
@@ -489,7 +533,7 @@ impl Lake {
                 ))
             })?
             .to_string();
-        let found = self.publication(table, &path)?;
+        let found = self.publication(table, &path)?.map_err(failed)?;
         let resource = resources[0]
             .as_object_mut()
             .ok_or_else(|| failed(format!("{table}: the stored resource is not an object")))?;
