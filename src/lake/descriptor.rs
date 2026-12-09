@@ -13,14 +13,21 @@
 //!
 //! A snapshot names every table of its run, changed or not, so a table's publication
 //! is the newest snapshot whose run uploaded its readable copy, found by walking back
-//! past runs that list it unchanged, and past runs whose record shows no upload of it:
-//! a publish that failed after its snapshot landed, whose record has no report, or
-//! whose record was never uploaded. `created` is that snapshot's commit time, `hash`
-//! the sha256 its run uploaded, and `bytes` the served copy's length, which must be
-//! the length that run uploaded. Only the length is compared, since the copy is not
-//! downloaded: a copy rewritten to other bytes of the same length is not caught.
-//! `arc lake descriptor` and `lake_descriptor@1` join
-//! these back into the descriptor a reader downloads.
+//! past runs that list it unchanged and past snapshots that name no run record (a
+//! local publish, which serves nothing live). `created` is that snapshot's commit
+//! time, `hash` the sha256 its run uploaded, and `bytes` the served copy's length,
+//! which must be the length that run uploaded.
+//!
+//! A publish that failed after its snapshot landed has no report in its record, and
+//! perhaps no record at all, but its snapshot's commit info lists the copies it meant
+//! to serve (`copies`). The newest such run whose intended copy has the served length
+//! is the publication, unless the next reported upload back had the same sha256, in
+//! which case the failed run changed nothing and that earlier publication stands. One
+//! whose intended copy has another length did not land it and is passed over.
+//!
+//! Only the length is compared, since the copy is not downloaded: a copy rewritten to
+//! other bytes of the same length is not caught. `arc lake descriptor` and
+//! `lake_descriptor@1` join these back into the descriptor a reader downloads.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
@@ -252,16 +259,17 @@ fn upload_of(record: &Value, record_url: &str, url: &str) -> Result<Upload> {
     };
     let mut verdict = Upload::Absent;
     for report in reports {
-        let base = report
+        // A run may hold several publish steps. One that committed nothing, or
+        // published locally, queued no record and names none; one with another
+        // `runs:` prefix names another record. Neither is this record's publish.
+        let Some(base) = report
             .get("run_record")
             .and_then(Value::as_str)
+            .filter(|own| !own.is_empty())
             .and_then(|own| record_url.strip_suffix(own))
-            .ok_or_else(|| {
-                failed(format!(
-                    "the run record {record_url} has a publish report that does not name \
-                     the key it was uploaded at"
-                ))
-            })?;
+        else {
+            continue;
+        };
         let Some(key) = url.strip_prefix(base) else {
             continue;
         };
@@ -1073,6 +1081,25 @@ mod tests {
             )
             .unwrap(),
             Upload::Absent
+        ));
+        // A run's other publish steps, one naming no record (it committed nothing)
+        // and one naming another, do not stop this record's report being found,
+        // whichever order they come in.
+        let several = json!({"steps": [
+            {"report": {"uploaded": []}},
+            {"report": {"run_record": "other/r.json", "uploaded": []}},
+            {"report": {"run_record": "runs/r.json",
+                "uploaded": [{"key": "census/fips.parquet", "bytes": 2, "sha256": "11".repeat(32)}]}},
+            {"report": {"run_record": "", "uploaded": [], "unchanged": ["census/fips.parquet"]}},
+        ]});
+        assert!(matches!(
+            upload_of(
+                &several,
+                "https://lake.test/runs/r.json",
+                "https://lake.test/census/fips.parquet"
+            )
+            .unwrap(),
+            Upload::Uploaded { bytes: 2, .. }
         ));
         // A malformed hash is refused.
         let bad = json!({"steps": [{"report": {"run_record": "runs/r.json",
