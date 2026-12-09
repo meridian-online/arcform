@@ -63,6 +63,17 @@ fn arc_target_picks_the_target_when_no_flag_does() {
     assert_ne!(code, Some(0), "an undeclared ARC_TARGET ran:\n{stderr}");
     assert!(stderr.contains("nope"), "{stderr}");
 
+    // --preflight-assets selects the target too, so it refuses the same undeclared one.
+    let (code, stderr) = arc_run(root.path(), &["--preflight-assets"], Some("nope"));
+    assert_ne!(
+        code,
+        Some(0),
+        "preflight took an undeclared ARC_TARGET:\n{stderr}"
+    );
+    assert!(stderr.contains("nope"), "{stderr}");
+    let (code, stderr) = arc_run(root.path(), &["--preflight-assets"], Some("prod"));
+    assert_eq!(code, Some(0), "{stderr}");
+
     // The flag outranks the variable, and an empty variable means no target.
     let (code, stderr) = arc_run(root.path(), &["--target", "prod"], Some("nope"));
     assert_eq!(code, Some(0), "{stderr}");
