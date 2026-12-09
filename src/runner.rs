@@ -8279,6 +8279,14 @@ steps:
         let contract: contract::Contract = serde_json::from_value(record.clone()).unwrap();
         let body = serde_json::to_value(crate::notify::payload(&contract, None)).unwrap();
         assert_eq!(body["target"], "prod");
+        let mut shown = Vec::new();
+        crate::notify::write_run(&mut shown, &contract, false).unwrap();
+        assert!(
+            String::from_utf8(shown)
+                .unwrap()
+                .contains("\ntarget    prod\n"),
+            "arc runs show names the target"
+        );
         assert_eq!(crate::notify::checks_json(&contract)["target"], "prod");
         let prefix = record["run"]["params"]
             .as_array()
@@ -8331,6 +8339,9 @@ steps:
         let contract: contract::Contract = serde_json::from_value(record.clone()).unwrap();
         let body = serde_json::to_value(crate::notify::payload(&contract, None)).unwrap();
         assert!(body.get("target").is_none(), "{body}");
+        let mut shown = Vec::new();
+        crate::notify::write_run(&mut shown, &contract, false).unwrap();
+        assert!(!String::from_utf8(shown).unwrap().contains("target"));
         assert!(
             crate::notify::checks_json(&contract)
                 .get("target")

@@ -102,15 +102,35 @@ impl RetryClass {
     }
 }
 
-/// Whether DuckDB's message `message` names `error_type` as its error type: a line that,
-/// trimmed and with any leading `Error: ` taken off, starts with `<error_type> Error:`.
+/// Whether DuckDB's message `message` names `error_type` as its error type. On each line,
+/// the first DuckDB error header (`<Type> Error:`) decides: one at the line's start, or
+/// after the `<context>: ` prefixes an operator puts before DuckDB's message
+/// (`ducklake_write: attach the catalog: IO Error: ...`). A header after a quote, or after
+/// another header, is part of that error's text (`Binder Error: column "IO Error:"`).
 pub(crate) fn duckdb_error_is(message: &str, error_type: &str) -> bool {
-    let header = format!("{error_type} Error:");
-    message.lines().any(|line| {
-        let line = line.trim_start();
-        let line = line.strip_prefix("Error: ").unwrap_or(line);
-        line.starts_with(&header)
-    })
+    message
+        .lines()
+        .any(|line| first_duckdb_error_type(line.trim_start()) == Some(error_type))
+}
+
+/// The type of the first DuckDB error header on `line`, as [`duckdb_error_is`] reads it.
+fn first_duckdb_error_type(line: &str) -> Option<&str> {
+    let mut rest = line;
+    loop {
+        if let Some((head, _)) = rest.split_once(" Error:")
+            && !head.is_empty()
+            && head.chars().all(|c| c.is_ascii_alphabetic() || c == ' ')
+        {
+            return Some(head);
+        }
+        // `Error: IO Error: ...` and `<context>: ...`: look past the prefix, never past a
+        // quote, where a header would be text inside the message.
+        let (prefix, after) = rest.split_once(": ")?;
+        if prefix.contains(['"', '\'']) {
+            return None;
+        }
+        rest = after;
+    }
 }
 
 impl RetryPolicy {
@@ -248,7 +268,7 @@ pub struct Manifest {
     #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
     pub targets: IndexMap<String, TargetConfig>,
 
-    /// The target [`Manifest::select_target`] applied, if any. Never read from or written
+    /// The target `Manifest::select_target` applied, if any. Never read from or written
     /// to `arcform.yaml`.
     #[serde(skip)]
     pub selected_target: Option<String>,
@@ -2464,6 +2484,17 @@ steps:
             Some(1),
             "Binder Error: Referenced column \"IO Error:\" not found"
         ));
+        // An operator puts its context before DuckDB's message on the same line.
+        assert!(io.retries(
+            Some(1),
+            "ducklake_write: attach the catalog: IO Error: Could not connect"
+        ));
+        assert!(!io.retries(
+            Some(1),
+            "parquet_export: Binder Error: no column \"x\": IO Error: never"
+        ));
+        assert!(!io.retries(Some(1), "fetch failed: 'quoted: IO Error: text'"));
+        assert!(!io.retries(Some(1), "the step failed"));
         assert!(!io.retries(None, ""));
 
         let timeout = policy(vec![RetryOn::Class(RetryClass::Timeout)]);

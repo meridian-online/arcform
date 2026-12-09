@@ -161,6 +161,9 @@ pub(crate) fn write_run(
     let run = &contract.run;
     writeln!(out, "run       {}", run.run_id)?;
     writeln!(out, "protocol  {}", run.protocol.name)?;
+    if let Some(target) = &run.target {
+        writeln!(out, "target    {target}")?;
+    }
     writeln!(
         out,
         "outcome   {} ({})",
