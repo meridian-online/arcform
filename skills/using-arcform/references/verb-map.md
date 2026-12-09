@@ -52,7 +52,7 @@ Recording writes the step into `arcform.yaml` (and a model under `models/`) and 
 | Add a key to a mapping | `arc edit-protocol --dir <dir> add <path> <key> <value>` | `protocol_edit` with `edit`, `path`, `key`, `value`, `dir` |
 | Append an item to a sequence | `arc edit-protocol --dir <dir> append <path> <item>` | `protocol_edit` with `edit`, `path`, `item`, `dir` |
 | Delete an element | `arc edit-protocol --dir <dir> delete <path>` | `protocol_edit` with `edit`, `path`, `dir` |
-| Move an item within a sequence | `arc edit-protocol --dir <dir> reorder <path> <from> <to>` | `protocol_edit` with `edit`, `path`, `from`, `to`, `dir` |
+| Move an item within a sequence | `arc edit-protocol --dir <dir> reorder <path> name=<item> before=<other>` (or `after=<other>`; two indices also work) | `protocol_edit` with `edit`, `path`, `from`, `to`, `dir` |
 | Write the requirements README | `arc protocol write-file README.md --dir <dir> < README.md` | `protocol_write_file` with `path`, `content`, `dir` |
 
 ## Run and check

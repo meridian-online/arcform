@@ -49,7 +49,7 @@ use std::path::{Path, PathBuf};
 
 /// Every type, constant and function `arcform::spec` re-exports, and the module that
 /// owns it. An `impl` on any of these names may only appear in its owning file.
-const EXPORTED: [(&str, &str); 66] = [
+const EXPORTED: [(&str, &str); 67] = [
     ("Manifest", "manifest.rs"),
     ("Step", "manifest.rs"),
     ("Severity", "manifest.rs"),
@@ -69,6 +69,7 @@ const EXPORTED: [(&str, &str); 66] = [
     ("ToolConfig", "precondition.rs"),
     // The write path: an edit as a value, its application, and the gated result.
     ("PathPart", "edit.rs"),
+    ("Landing", "edit.rs"),
     ("SpecEdit", "edit.rs"),
     ("ValidatedSpec", "edit.rs"),
     ("apply_edits", "edit.rs"),
@@ -297,7 +298,7 @@ const MODULE_FILES: [&str; 78] = [
 /// `src/spec.rs`: editing an existing spec goes through the write path, which splices
 /// original bytes and never re-serialises. This freeze keeps any change to that
 /// arrangement a deliberate, version-visible act instead of a silent drift.
-const FROZEN_DERIVES: [(&str, &str, &[&str]); 47] = [
+const FROZEN_DERIVES: [(&str, &str, &[&str]); 48] = [
     (
         "words.rs",
         "Alias",
@@ -443,6 +444,7 @@ const FROZEN_DERIVES: [(&str, &str, &[&str]); 47] = [
         "PathPart",
         &["Debug", "Clone", "PartialEq", "Eq"],
     ),
+    ("edit.rs", "Landing", &["Debug", "Clone", "PartialEq", "Eq"]),
     (
         "edit.rs",
         "SpecEdit",
@@ -1351,6 +1353,7 @@ fn exported_modules_declare_only_contracted_items() {
         frozen(&[
             // Re-exported types.
             "PathPart",
+            "Landing",
             "SpecEdit",
             "ValidatedSpec",
             // Re-exported entry points.

@@ -13,7 +13,7 @@ use crate::error::{Error, Result};
 use crate::manifest::Manifest;
 use crate::registry::transport::GitTarballTransport;
 use crate::registry::{RunOptions, cache_root};
-use crate::spec::{HistoryKind, HistoryWay, LocalHistory, PathPart, SpecEdit};
+use crate::spec::{HistoryKind, HistoryWay, Landing, LocalHistory, PathPart, SpecEdit};
 use crate::state::DuckDbStateBackend;
 use crate::terminal::{self, VerbTone};
 
@@ -1062,12 +1062,20 @@ pub enum EditOp {
     /// so a step moved or added by another writer since the file was read
     /// cannot turn the delete onto a different step.
     Delete { path: String },
-    /// Move the item at index FROM of the block sequence at PATH so it ends
-    /// up at index TO.
+    /// Move an item of the block sequence at PATH: by index, the item at
+    /// FROM so it ends up at index TO (`reorder steps 3 0`); or by name, the
+    /// item named in FROM to just before or just after the one named in TO
+    /// (`reorder steps name=load before=clean`, or `after=clean`). Names are
+    /// looked up as the file is edited, so a step another writer added or
+    /// moved since the file was read cannot turn the move onto a different
+    /// step or land it somewhere else, as indices can.
     Reorder {
         path: String,
-        from: usize,
-        to: usize,
+        /// The item to move: its index, or `name=<name>`.
+        from: String,
+        /// Where it goes: an index (with an index FROM), or `before=<name>`
+        /// or `after=<name>` (with a named FROM).
+        to: String,
     },
     /// Insert or update a pack revision pin under top-level `packs:`.
     SetPackPin {
@@ -1306,11 +1314,7 @@ fn spec_edit_of(op: EditOp) -> Result<SpecEdit> {
         EditOp::Delete { path } => SpecEdit::Delete {
             path: parse_path(&path)?,
         },
-        EditOp::Reorder { path, from, to } => SpecEdit::Reorder {
-            path: parse_path(&path)?,
-            from,
-            to,
-        },
+        EditOp::Reorder { path, from, to } => reorder_edit(parse_path(&path)?, &path, &from, &to)?,
         EditOp::SetPackPin {
             pack_id,
             rev,
@@ -1322,6 +1326,53 @@ fn spec_edit_of(op: EditOp) -> Result<SpecEdit> {
         },
         EditOp::RemovePackPin { pack_id } => SpecEdit::RemovePackPin { pack_id },
     })
+}
+
+/// `reorder`'s FROM and TO as an edit: two indices make a
+/// [`SpecEdit::Reorder`], `name=<name>` with `before=<name>` or `after=<name>`
+/// a [`SpecEdit::Move`]. A name with an index is refused: an index destination
+/// shifts when another writer moves a step, which naming the step to move was
+/// meant to rule out, and an index to move cannot be pinned by a name.
+fn reorder_edit(path: Vec<PathPart>, raw: &str, from: &str, to: &str) -> Result<SpecEdit> {
+    let refused = |detail: String| Error::EditTarget {
+        path: raw.to_string(),
+        detail,
+    };
+    let named = |value: &str, prefix: &str| -> Result<Option<String>> {
+        match value.strip_prefix(prefix) {
+            Some("") => Err(refused(format!("`{prefix}` names no item"))),
+            Some(name) => Ok(Some(name.to_string())),
+            None => Ok(None),
+        }
+    };
+    if let Some(name) = named(from, "name=")? {
+        let landing = if let Some(anchor) = named(to, "before=")? {
+            Landing::Before(anchor)
+        } else if let Some(anchor) = named(to, "after=")? {
+            Landing::After(anchor)
+        } else {
+            return Err(refused(format!(
+                "a step moved by name lands `before=<name>` or `after=<name>`, not {to:?}"
+            )));
+        };
+        return Ok(SpecEdit::Move {
+            path,
+            name,
+            to: landing,
+        });
+    }
+    let from = from.parse().map_err(|_| {
+        refused(format!(
+            "the item to move {from:?} is not an index or `name=<name>`"
+        ))
+    })?;
+    let to = to.parse().map_err(|_| {
+        refused(format!(
+            "an item moved by index goes to an index, not {to:?}; name the item to move \
+             (`name=<name>`) to place it `before=<name>` or `after=<name>`"
+        ))
+    })?;
+    Ok(SpecEdit::Reorder { path, from, to })
 }
 
 /// `steps[2].command` → the write path's address parts; `.` alone is the
@@ -3711,8 +3762,8 @@ mod tests {
         assert_eq!(
             spec_edit_of(EditOp::Reorder {
                 path: "steps".into(),
-                from: 1,
-                to: 0
+                from: "1".into(),
+                to: "0".into()
             })
             .unwrap(),
             SpecEdit::Reorder {
@@ -3721,6 +3772,45 @@ mod tests {
                 to: 0
             }
         );
+        for (to, landing) in [
+            ("before=clean", Landing::Before("clean".into())),
+            ("after=clean", Landing::After("clean".into())),
+        ] {
+            assert_eq!(
+                spec_edit_of(EditOp::Reorder {
+                    path: "steps".into(),
+                    from: "name=load".into(),
+                    to: to.into()
+                })
+                .unwrap(),
+                SpecEdit::Move {
+                    path: vec!["steps".into()],
+                    name: "load".into(),
+                    to: landing
+                }
+            );
+        }
+        // A name with an index, either way round, and an empty name are
+        // refused before any file is read.
+        for (from, to) in [
+            ("name=load", "0"),
+            ("1", "before=clean"),
+            ("name=", "before=clean"),
+            ("name=load", "after="),
+            ("load", "0"),
+        ] {
+            assert!(
+                matches!(
+                    spec_edit_of(EditOp::Reorder {
+                        path: "steps".into(),
+                        from: from.into(),
+                        to: to.into()
+                    }),
+                    Err(Error::EditTarget { .. })
+                ),
+                "{from} {to}"
+            );
+        }
         assert_eq!(
             spec_edit_of(EditOp::SetPackPin {
                 pack_id: "clip-vit-b32".into(),

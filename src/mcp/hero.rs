@@ -631,18 +631,22 @@ fn edit_string(args: &Value, key: &str) -> std::result::Result<String, String> {
     required_string(args, key).map(str::to_string)
 }
 
-/// The index `key` of an edit's arguments, refused by name when absent or not a
-/// non-negative whole number.
-fn edit_index(args: &Value, key: &str) -> std::result::Result<usize, String> {
+/// A reorder's `key` (`from` or `to`) as `arc edit-protocol reorder` takes
+/// it: a non-negative whole number is an index, and a string is a name
+/// (`name=load`, `before=load`, `after=load`), checked by the command's own
+/// parsing. Refused by name when absent or anything else.
+fn reorder_place(args: &Value, key: &str) -> std::result::Result<String, String> {
+    let refused = |other: &dyn std::fmt::Display| {
+        format!(
+            "`{key}` must be a non-negative whole number or a string such as \
+             `name=load`, `before=load` or `after=load`, not {other}"
+        )
+    };
     match args.get(key) {
-        Some(Value::Number(n)) => n
-            .as_u64()
-            .and_then(|n| usize::try_from(n).ok())
-            .ok_or_else(|| format!("`{key}` must be a non-negative whole number, not {n}")),
+        Some(Value::Number(n)) => n.as_u64().map(|n| n.to_string()).ok_or_else(|| refused(n)),
+        Some(Value::String(place)) if place.contains('=') => Ok(place.clone()),
         None | Some(Value::Null) => Err(format!("`{key}` is required")),
-        Some(other) => Err(format!(
-            "`{key}` must be a non-negative whole number, not {other}"
-        )),
+        Some(other) => Err(refused(other)),
     }
 }
 
@@ -678,8 +682,8 @@ fn protocol_edit(args: &Value) -> ToolResult {
         "delete" => EditOp::Delete { path },
         "reorder" => EditOp::Reorder {
             path,
-            from: edit_index(args, "from")?,
-            to: edit_index(args, "to")?,
+            from: reorder_place(args, "from")?,
+            to: reorder_place(args, "to")?,
         },
         other => {
             return Err(format!(
@@ -701,8 +705,8 @@ fn protocol_edit_schema() -> Value {
             "edit": { "type": "string", "enum": ["replace", "rewrite", "add", "append", "delete", "reorder"], "description": "Which edit to make." },
             "path": { "type": "string", "description": "Where in arcform.yaml: dot-separated mapping keys with zero-based [N] sequence indices, such as `steps[2].command` or `params.port.default`, or [name=<name>] for the sequence item whose `name` key is <name>, such as `steps[name=load].command`, which stays on that step when another writer adds or moves steps; `.` alone is the manifest root (only `add` takes it)." },
             "value": { "type": "string", "description": "replace and add: the new YAML value, spliced verbatim; a string holding YAML syntax (`: `, `#`, a leading indicator, or surrounding spaces) must carry YAML quotes inside the string, and a multi-line value arrives already indented for where it lands." },
-            "from": { "description": "rewrite: the text to change, which must occur exactly once in the value at `path`. reorder: the index the item is at (a whole number)." },
-            "to": { "description": "rewrite: the text that replaces it. reorder: the index the item should end up at (a whole number)." },
+            "from": { "description": "rewrite: the text to change, which must occur exactly once in the value at `path`. reorder: the item to move, by its index (a whole number) or as `name=<name>` for the item whose `name` key is <name>." },
+            "to": { "description": "rewrite: the text that replaces it. reorder: where it goes; with an index `from`, the index it should end up at (a whole number); with a named `from`, `before=<name>` or `after=<name>`, next to the item of that name, which stays right when another writer adds or moves steps." },
             "key": { "type": "string", "description": "add: the key to add to the mapping at `path`." },
             "item": { "type": "string", "description": "append: the item to append to the sequence at `path`; for a block sequence it carries its own pre-indented `- ` line(s)." },
             "dir": { "type": "string", "description": "Protocol directory (where arcform.yaml lives). Defaults to the current directory." }
@@ -1363,7 +1367,7 @@ pub(super) fn tools() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "protocol_edit",
-            description: "Make one edit to a Protocol's arcform.yaml, as `arc edit-protocol` does: replace a value, rewrite one fragment of it, add a key, append a sequence item, delete an element or reorder a sequence, addressed by a path such as `steps[2].command`, or `steps[name=load].command` for the step named `load` wherever it stands, looked up in the file as it is edited. The edit is applied to the file's bytes, so every byte it does not target survives (comments, key order, quoting), and is checked by the loader before anything is written; one that does not apply or does not load is refused with the file untouched. The state replaced is kept in history. Returns the edited Protocol's steps. Runs nothing.",
+            description: "Make one edit to a Protocol's arcform.yaml, as `arc edit-protocol` does: replace a value, rewrite one fragment of it, add a key, append a sequence item, delete an element or reorder a sequence (moving a step by name to before or after another named step, or by index), addressed by a path such as `steps[2].command`, or `steps[name=load].command` for the step named `load` wherever it stands, looked up in the file as it is edited. The edit is applied to the file's bytes, so every byte it does not target survives (comments, key order, quoting), and is checked by the loader before anything is written; one that does not apply or does not load is refused with the file untouched. The state replaced is kept in history. Returns the edited Protocol's steps. Runs nothing.",
             input_schema: protocol_edit_schema,
             handler: protocol_edit,
             annotations: Annotations::EDITS,

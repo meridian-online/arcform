@@ -77,6 +77,7 @@
 //! The write path (see the discussion above):
 //!
 //! - [`SpecEdit`], [`PathPart`] — an edit as an inspectable value, and its address
+//! - [`Landing`]: where [`SpecEdit::Move`] puts a step: before or after a named one
 //! - [`apply_edits`] — apply + validate in memory; returns a [`ValidatedSpec`]
 //! - [`ValidatedSpec`] — gated candidate bytes; [`ValidatedSpec::write_to`] is atomic
 //! - [`edit_spec`] — the one-shot apply → validate → atomic-write against a directory
@@ -268,7 +269,8 @@
 
 pub use crate::chart_check::{ChartFinding, CheckedCharts, check_chart, check_charts};
 pub use crate::edit::{
-    PathPart, SpecEdit, ValidatedSpec, apply_edits, apply_yaml_edits, create_spec, edit_spec,
+    Landing, PathPart, SpecEdit, ValidatedSpec, apply_edits, apply_yaml_edits, create_spec,
+    edit_spec,
 };
 pub use crate::error::{Error, Result};
 pub use crate::history::{

@@ -63,7 +63,9 @@
 //! path can instead name the item, [`PathPart::Named`] (`steps[name=load]`),
 //! and each edit resolves it to an index against the text that edit is
 //! applied to, so the name and the edit read the same bytes. A name no item
-//! has, or that two items share, is refused. This does not lock the file: a
+//! has, or that two items share, is refused. [`SpecEdit::Move`] moves an
+//! item by name to just before or after another named item, the destination
+//! [`SpecEdit::Reorder`]'s index cannot pin. This does not lock the file: a
 //! write by another process between arc's read and arc's rename is still
 //! replaced by arc's, as with every edit here.
 //!
@@ -127,6 +129,17 @@ impl From<usize> for PathPart {
     fn from(index: usize) -> Self {
         PathPart::Index(index)
     }
+}
+
+/// Where [`SpecEdit::Move`] puts the item it moves: next to the item of the
+/// sequence whose `name` key holds this string, which keeps its place whatever
+/// else moves.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Landing {
+    /// Just before the named item.
+    Before(String),
+    /// Just after the named item.
+    After(String),
 }
 
 /// A proposed change to a spec — a value, inspectable and refusable before it
@@ -204,6 +217,20 @@ pub enum SpecEdit {
         path: Vec<PathPart>,
         from: usize,
         to: usize,
+    },
+
+    /// Move the item of the block sequence at `path` whose `name` key holds
+    /// `name` so it lands just before or just after the item named in `to`.
+    /// Both names resolve against the text the edit is applied to, so a step
+    /// another writer added or moved since the caller read the file cannot
+    /// turn the move onto a different step or land it in a different place,
+    /// as [`SpecEdit::Reorder`]'s indices can. The item's flush comment header
+    /// moves with it. Refused when either name is held by no item or by more
+    /// than one, and when the two names are the same.
+    Move {
+        path: Vec<PathPart>,
+        name: String,
+        to: Landing,
     },
 
     /// Move the entries `keys` of the block mapping at `path` (the document's
@@ -731,6 +758,7 @@ fn apply_one(text: &str, edit: &SpecEdit) -> Result<String> {
         SpecEdit::Append { path, item } => append_item(text, path, item),
         SpecEdit::Delete { path } => delete_element(text, path),
         SpecEdit::Reorder { path, from, to } => reorder_items(text, path, *from, *to),
+        SpecEdit::Move { path, name, to } => move_named(text, path, name, to),
         SpecEdit::Nest { path, keys, under } => nest_entries(text, path, keys, under),
         SpecEdit::Lift { path, key } => lift_entry(text, path, key),
         SpecEdit::SetPackPin {
@@ -814,6 +842,7 @@ fn with_names_resolved(text: &str, edit: &SpecEdit) -> Result<SpecEdit> {
         | SpecEdit::Append { path, .. }
         | SpecEdit::Delete { path }
         | SpecEdit::Reorder { path, .. }
+        | SpecEdit::Move { path, .. }
         | SpecEdit::Nest { path, .. }
         | SpecEdit::Lift { path, .. } => path,
         SpecEdit::SetPackPin { .. } | SpecEdit::RemovePackPin { .. } => return Ok(edit),
@@ -1308,6 +1337,40 @@ fn reorder_items(text: &str, path: &[PathPart], from: usize, to: usize) -> Resul
         block.insert(0, '\n');
     }
     Ok(splice(&removed, target, target, &block))
+}
+
+/// `Move`: the item named `name` in the block sequence at `path` moved next
+/// to the item `to` names, both looked up in `text`.
+fn move_named(text: &str, path: &[PathPart], name: &str, to: &Landing) -> Result<String> {
+    let (anchor, after) = match to {
+        Landing::Before(anchor) => (anchor, false),
+        Landing::After(anchor) => (anchor, true),
+    };
+    let display = || {
+        let side = if after { "after" } else { "before" };
+        format!("{}[name={name}] {side} [name={anchor}]", path_display(path))
+    };
+    if name == anchor {
+        return Err(Error::EditTarget {
+            path: display(),
+            detail: "an item cannot be moved next to itself".to_string(),
+        });
+    }
+    let index_of = |wanted: &str| -> Result<usize> {
+        let mut named = path.to_vec();
+        named.push(PathPart::Named(wanted.to_string()));
+        match names_resolved(text, &named)?.last() {
+            Some(PathPart::Index(index)) => Ok(*index),
+            _ => unreachable!("a resolved name is an index"),
+        }
+    };
+    let from = index_of(name)?;
+    let anchor = index_of(anchor)?;
+    // `Reorder` removes the item, then inserts it at `to`: once the item is
+    // out, an anchor that stood after it stands one place earlier.
+    let anchor = if anchor > from { anchor - 1 } else { anchor };
+    let to = if after { anchor + 1 } else { anchor };
+    reorder_items(text, path, from, to)
 }
 
 /// `Nest`: move the entries `keys` of the block mapping at `path` under `under`,
@@ -2147,6 +2210,126 @@ steps:
         let header = text.find("This header is flush").expect("header survives");
         let item = text.find("- name: first").expect("item survives");
         assert!(header < item, "the header moved with its owning item");
+    }
+
+    /// `SPEC` with a third step, `third`, after `second`.
+    fn three_steps() -> String {
+        format!("{SPEC}\n  - name: third\n    command: \"true\"\n")
+    }
+
+    fn step_names(text: &str) -> Vec<String> {
+        Manifest::from_yaml_str(text)
+            .unwrap()
+            .steps
+            .into_iter()
+            .map(|step| step.name)
+            .collect()
+    }
+
+    fn moved(text: &str, name: &str, to: Landing) -> Result<String> {
+        let edit = SpecEdit::Move {
+            path: p(&["steps"]),
+            name: name.to_string(),
+            to,
+        };
+        apply_edits(text, &[edit]).map(|out| out.text().to_string())
+    }
+
+    // A step moved by name lands next to the step named as its place, in
+    // either direction, and the same lines come out re-arranged.
+    #[test]
+    fn move_puts_the_named_step_before_or_after_another() {
+        let text = three_steps();
+        let cases = [
+            (
+                "third",
+                Landing::Before("first".into()),
+                ["third", "first", "second"],
+            ),
+            (
+                "third",
+                Landing::After("first".into()),
+                ["first", "third", "second"],
+            ),
+            (
+                "first",
+                Landing::After("third".into()),
+                ["second", "third", "first"],
+            ),
+            (
+                "first",
+                Landing::Before("third".into()),
+                ["second", "first", "third"],
+            ),
+            (
+                "first",
+                Landing::Before("second".into()),
+                ["first", "second", "third"],
+            ),
+            (
+                "second",
+                Landing::After("first".into()),
+                ["first", "second", "third"],
+            ),
+        ];
+        for (name, to, expected) in cases {
+            let out = moved(&text, name, to.clone()).unwrap();
+            assert_eq!(step_names(&out), expected, "{name} {to:?}");
+            let mut before: Vec<&str> = text.lines().collect();
+            let mut after: Vec<&str> = out.lines().collect();
+            before.sort_unstable();
+            after.sort_unstable();
+            assert_eq!(before, after, "a move only moves lines: {name} {to:?}");
+        }
+
+        // The flush header travels with its step.
+        let out = moved(&text, "first", Landing::After("third".into())).unwrap();
+        let header = out.find("This header is flush").unwrap();
+        let item = out.find("- name: first").unwrap();
+        assert!(
+            header < item && !out[header..item].contains("- name:"),
+            "{out}"
+        );
+    }
+
+    // The names are looked up in the text the move is applied to: a step put
+    // in front of both by another writer changes neither which step moves nor
+    // where it lands, where the indices read earlier would now pick others.
+    #[test]
+    fn move_finds_both_steps_after_another_writer_shifts_them() {
+        let shifted = three_steps().replacen(
+            "steps:\n",
+            "steps:\n  - name: zeroth\n    command: \"true\"\n\n",
+            1,
+        );
+        let out = moved(&shifted, "third", Landing::Before("second".into())).unwrap();
+        assert_eq!(step_names(&out), ["zeroth", "first", "third", "second"]);
+    }
+
+    // A name held by no step or two steps, and a step placed next to itself,
+    // are refused with the file's text left as it was.
+    #[test]
+    fn move_refuses_a_name_that_picks_out_no_single_step() {
+        let text = three_steps();
+        let twice = text.replacen("name: third", "name: first", 1);
+        for (text, name, to, says) in [
+            (&text, "nope", Landing::Before("first".into()), "no item"),
+            (&text, "first", Landing::After("nope".into()), "no item"),
+            (&twice, "second", Landing::Before("first".into()), "2 items"),
+            (
+                &text,
+                "first",
+                Landing::After("first".into()),
+                "next to itself",
+            ),
+        ] {
+            match moved(text, name, to.clone()) {
+                Err(Error::EditTarget { detail, .. }) => {
+                    assert!(detail.contains(says), "{name} {to:?}: {detail}")
+                }
+                other => panic!("{name} {to:?}: expected a refusal, got {other:?}"),
+            }
+        }
     }
 
     #[test]
