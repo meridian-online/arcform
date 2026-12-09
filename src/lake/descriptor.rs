@@ -99,7 +99,16 @@ fn commit_names(extra: &str) -> Named {
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
-        .filter_map(|t| t.get("table").and_then(Value::as_str).map(str::to_string))
+        .filter_map(|t| t.get("table").and_then(Value::as_str))
+        // A table published without a schema is in `main`, and `meta.descriptors`
+        // names it so.
+        .map(|t| {
+            if t.contains('.') {
+                t.to_string()
+            } else {
+                format!("main.{t}")
+            }
+        })
         .collect();
     let record = info
         .get("run_record")
@@ -1126,6 +1135,9 @@ mod tests {
             "ab".repeat(32)
         ));
         assert_eq!(named.tables, ["a.b"]);
+        // A table published without a schema is `main`'s, as `meta.descriptors` has it.
+        let bare = commit_names(r#"{"tables": [{"table": "codes"}, {"table": "s.t"}]}"#);
+        assert_eq!(bare.tables, ["main.codes", "s.t"]);
         assert_eq!(named.record.as_deref(), Some("https://l/runs/a.json"));
         assert_eq!(
             named.copies,

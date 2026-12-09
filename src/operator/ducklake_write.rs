@@ -742,7 +742,12 @@ impl Job<'_> {
             "run_id": self.run_id,
             "run_record": run_record,
             "tables": self.prepared.iter().map(|p| json!({
-                "table": p.input.table,
+                // As `meta.descriptors` names it: a table given without a schema is `main`'s.
+                "table": if p.input.table.contains('.') {
+                    p.input.table.clone()
+                } else {
+                    format!("main.{}", p.input.table)
+                },
                 "rows": p.rows,
             })).collect::<Vec<_>>(),
             "copies": copies,
