@@ -115,7 +115,7 @@ retry:
 - **`on:`** narrows which failures get another attempt. Empty (the default): every retryable failure. Otherwise a failure must match one entry, or the step fails at its first attempt:
   - an exit code, such as `75`, for a command step or an operator's process;
   - `timeout`, a step that ran out of time;
-  - `io`, `http`, `network`, `connection`, `transaction`, `out_of_memory` or `interrupt`: the error type DuckDB puts at the start of a line of its message (`IO Error: ...`). A SQL step's failure always carries it; an operator's carries it when DuckDB raised the error.
+  - `io`, `http`, `network`, `connection`, `transaction`, `out_of_memory` or `interrupt`: DuckDB's error type: the first `<Type> Error:` header on a line of the failure's message, at the line's start (`IO Error: ...`) or after the `<context>: ` prefixes an operator adds (`ducklake_write: attach the catalogue: IO Error: ...`). A header after a quote, or after another header, is part of that error's text and does not count. A SQL step's failure always carries a header; an operator's carries one when DuckDB raised the error.
 - **`jitter:`** is a fraction between 0 and 1, default 0. It spreads out Protocols that failed on one source together, so they do not retry it together.
 - **`max_backoff_sec:`** caps each wait after jitter. Unset: no cap.
 

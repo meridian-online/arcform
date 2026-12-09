@@ -69,9 +69,10 @@ pub enum RetryOn {
 }
 
 /// The kinds of failure `retry.on` names. `timeout` is a step that ran out of time; the
-/// others are the error type DuckDB puts at the start of a line of its message
-/// (`IO Error: ...`), which a SQL step's failure always carries and an operator's
-/// carries when DuckDB raised it.
+/// others are DuckDB's error type, the first `<Type> Error:` header on a line of the
+/// failure's message, at the line's start or after the `<context>: ` prefixes an operator
+/// adds (see `duckdb_error_is`). A SQL step's failure always carries one, and an
+/// operator's carries one when DuckDB raised the error.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RetryClass {
