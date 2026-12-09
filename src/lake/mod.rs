@@ -18,6 +18,8 @@ pub(crate) mod publish;
 
 pub(crate) mod rebase;
 
+pub(crate) mod row_counts;
+
 #[cfg(test)]
 pub(crate) mod test_server;
 
