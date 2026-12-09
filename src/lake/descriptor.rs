@@ -389,12 +389,23 @@ impl Lake {
         table: &str,
         url: &str,
     ) -> Result<std::result::Result<Publication, String>> {
+        self.publication_of(table, url, None)
+    }
+
+    /// [`Lake::publication`], with the served copy's length already measured when
+    /// `measured` is given, so the copy is not asked for again.
+    fn publication_of(
+        &self,
+        table: &str,
+        url: &str,
+        measured: Option<u64>,
+    ) -> Result<std::result::Result<Publication, String>> {
         let Some(writes) = self.writes.get(table).filter(|w| !w.is_empty()) else {
             return Ok(Err(format!(
                 "{table}: no catalogue snapshot publishes this table"
             )));
         };
-        let mut served = None;
+        let mut served = measured;
         let mut length = || -> Result<u64> {
             if let Some(n) = served {
                 return Ok(n);
@@ -483,6 +494,17 @@ impl Lake {
     /// What the lake says of the readable copy at `url`: the table whose stored
     /// resource's `path` it is, and the publication that served it.
     pub(crate) fn served(&self, url: &str) -> Result<Served> {
+        self.served_of(url, None)
+    }
+
+    /// [`Lake::served`] for a copy whose length was measured from its own download, so
+    /// the lake asks for nothing at `url`: a reader that read the copy past a cache
+    /// gets an answer about the bytes it read.
+    pub(crate) fn served_measured(&self, url: &str, bytes: u64) -> Result<Served> {
+        self.served_of(url, Some(bytes))
+    }
+
+    fn served_of(&self, url: &str, measured: Option<u64>) -> Result<Served> {
         let table = self.stored.iter().find_map(|(table, descriptor)| {
             let resources = descriptor.get("resources").and_then(Value::as_array)?;
             resources
@@ -493,7 +515,7 @@ impl Lake {
         let Some(table) = table else {
             return Ok(Served::NoTable);
         };
-        Ok(match self.publication(&table, url)? {
+        Ok(match self.publication_of(&table, url, measured)? {
             Ok(publication) => Served::Published { table, publication },
             Err(why) => Served::Unaccounted { why },
         })

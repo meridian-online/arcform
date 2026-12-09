@@ -140,6 +140,8 @@ pub(crate) struct Options {
 #[derive(Debug, Default)]
 pub(crate) struct Outcome {
     pub checks: Vec<(&'static str, u8)>,
+    /// The README read, relative to its repository, as a report names it.
+    pub readme: Option<String>,
     pub findings: Vec<Finding>,
     pub notes: Vec<String>,
 }
@@ -484,25 +486,13 @@ fn download_all(lake: &Lake, dir: &Path, findings: &mut Vec<Finding>) -> Vec<Cop
                 continue;
             }
         };
-        let publication = match lake.served(&url) {
-            Ok(Served::Published { publication, .. }) => Some(publication),
-            Ok(Served::Unaccounted { why }) => {
-                findings.push(Finding::lake("verify", table, why));
-                None
-            }
-            Ok(Served::NoTable) => None,
-            Err(e) => {
-                findings.push(Finding::crash("verify", table, format!("{table}: {e}")));
-                continue;
-            }
-        };
-        // Read past a cache in front of the lake: a key no earlier request made, the
-        // published hash and this check's own nonce.
-        let key = match &publication {
-            Some(p) => format!("{}-{nonce}", &p.sha256[..p.sha256.len().min(16)]),
-            None => nonce.clone(),
-        };
-        let read = format!("{url}{}v={key}", if url.contains('?') { '&' } else { '?' });
+        // Read past a cache in front of the lake, with a key no earlier request made,
+        // and follow no redirect. The download comes first, so the lake is asked about
+        // the bytes read here and never reads the copy again at its plain address.
+        let read = format!(
+            "{url}{}v={nonce}",
+            if url.contains('?') { '&' } else { '?' }
+        );
         let file = dir.join(format!("{n:04}.parquet"));
         let measured = match crate::object::download(&read, &file) {
             Ok(m) => m,
@@ -513,6 +503,18 @@ fn download_all(lake: &Lake, dir: &Path, findings: &mut Vec<Finding>) -> Vec<Cop
             Err(e) => {
                 findings.push(Finding::crash("verify", table, format!("{table}: {e}")));
                 continue;
+            }
+        };
+        let publication = match lake.served_measured(&url, measured.bytes) {
+            Ok(Served::Published { publication, .. }) => Some(publication),
+            Ok(Served::Unaccounted { why }) => {
+                findings.push(Finding::lake("verify", table, why));
+                None
+            }
+            Ok(Served::NoTable) => None,
+            Err(e) => {
+                findings.push(Finding::crash("verify", table, format!("{table}: {e}")));
+                None
             }
         };
         if let Some(p) = &publication {
@@ -1145,6 +1147,7 @@ pub(crate) fn check(opts: &Options) -> Result<Outcome> {
         .collect();
     Ok(Outcome {
         checks,
+        readme: readme.map(|(rel, _)| rel),
         findings,
         notes,
     })
@@ -1245,14 +1248,14 @@ pub(crate) fn alert_text(outcome: &Outcome) -> String {
 }
 
 /// The report issue's body: where the repository and the lake disagree.
-pub(crate) fn report_text(outcome: &Outcome, catalog: &str, readme: Option<&Path>) -> String {
+pub(crate) fn report_text(outcome: &Outcome, catalog: &str) -> String {
     let main = outcome.of(MAIN);
     let mut lines = vec![
         "Where the repository and the lake disagree, as of the latest lake check. None of these fails the \
          check: each is fixed in the repository, or closed by the publish it waits for."
             .to_string(),
     ];
-    if let Some(readme) = readme
+    if let Some(readme) = &outcome.readme
         && main.iter().any(|f| f.check == "row_counts")
     {
         lines.extend([
@@ -1260,10 +1263,7 @@ pub(crate) fn report_text(outcome: &Outcome, catalog: &str, readme: Option<&Path
             "A README row count is rewritten from the lake's own count, not by hand:".into(),
             String::new(),
             "```sh".into(),
-            format!(
-                "arc lake row-counts --catalog {catalog} --readme {} --write",
-                readme.display()
-            ),
+            format!("arc lake row-counts --catalog {catalog} --readme {readme} --write",),
             "```".into(),
         ]);
     }
@@ -1304,10 +1304,7 @@ pub(crate) fn run(opts: &Options, out: &mut impl Write) -> Result<()> {
         write(path, &alert_text(&outcome))?;
     }
     if let Some(path) = &opts.report {
-        write(
-            path,
-            &report_text(&outcome, &opts.catalog, opts.readme.as_deref()),
-        )?;
+        write(path, &report_text(&outcome, &opts.catalog))?;
     }
     let text = summary(&outcome);
     out.write_all(text.as_bytes())?;
@@ -1352,6 +1349,11 @@ pub(crate) fn row_counts_command(
         .map_err(|e| fault(format!("{} could not be read: {e}", readme.display())))?;
     let rows = row_counts::parse(&text).map_err(|e| fault(format!("{}: {e}", readme.display())))?;
     let lake = read_lake(catalog).map_err(|e| fault(e.to_string()))?;
+    if lake.stored().is_empty() {
+        return Err(fault(format!(
+            "the lake at {catalog} stores no descriptor, so no row count can be checked"
+        )));
+    }
     let dir = Scratch::make()?;
     let mut findings = Vec::new();
     let copies = download_all(&lake, dir.path(), &mut findings);
@@ -1801,7 +1803,7 @@ mod tests {
             found.last_change_at.as_deref(),
             Some("2026-11-01T00:00:00Z")
         );
-        let report = report_text(&outcome, "CAT", Some(Path::new("README.md")));
+        let report = report_text(&outcome, "CAT");
         assert!(
             report.contains("arc lake row-counts --catalog CAT --readme README.md --write"),
             "{report}"
@@ -1939,6 +1941,9 @@ mod tests {
         assert_eq!(found["main_disagrees"], json!([]));
         assert_eq!(found["awaiting_publish"], json!([]));
         assert_eq!(found["drift"][0]["check"], "verify");
+        // A copy no longer served is a finding about the lake, not a check that failed.
+        assert_eq!(found["drift"][0]["crash"], false, "{found:#}");
+        assert_eq!(found["checks"]["verify"], 1, "{found:#}");
         assert!(
             std::fs::read_to_string(&alert)
                 .unwrap()
@@ -1989,6 +1994,21 @@ mod tests {
             );
         }
         assert_eq!(std::fs::read_to_string(&readme).unwrap(), text);
+    }
+
+    #[test]
+    fn row_counts_refuses_an_empty_lake() {
+        let dir = TempDir::new().unwrap();
+        let lake = FixtureLake::new(dir.path());
+        let readme = dir.path().join("README.md");
+        std::fs::write(
+            &readme,
+            "| Dataset | Rows |\n|---|---|\n| [t](https://x.invalid/t.parquet) | 7 |\n",
+        )
+        .unwrap();
+        let err =
+            row_counts_command(&lake.catalog_url(), &readme, false, &mut Vec::new()).unwrap_err();
+        assert_eq!(err.exit_code(), 2, "{err}");
     }
 
     #[test]
