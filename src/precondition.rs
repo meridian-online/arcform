@@ -576,7 +576,7 @@ fn is_executable_file(path: &Path) -> bool {
 
 /// Where the identities observed at each step's last successful run are recorded.
 ///
-/// Beside the run records — [`crate::contract::runs_dir`] is `build/.arcform/runs` —
+/// Beside the run logs — [`crate::contract::runs_dir`] is `build/.arcform/runs` —
 /// because it is run state rather than something a human maintains, and because
 /// deleting `build/` should forget it: a forgotten identity makes the step stale, which
 /// is the safe direction.

@@ -4,7 +4,7 @@
 //! The webhook posts a thin, versioned payload with no data rows, signed with the Standard
 //! Webhooks scheme when a secret is set. Its URL is a credential: it is read from the
 //! environment and never printed, recorded or put in an error. Delivery never changes the
-//! run's outcome; whether it was delivered is recorded in the run record's `run.notify`.
+//! run's outcome; whether it was delivered is recorded in the run log's `run.notify`.
 
 use std::io::Write;
 
@@ -232,8 +232,8 @@ pub(crate) struct Payload<'a> {
     pub outcome: &'a str,
     pub checks: ChecksSummary,
     pub failed_checks: Vec<FlaggedCheck<'a>>,
-    /// The published run record's address, when the run published one.
-    pub record: Option<&'a str>,
+    /// The published run log's address, when the run published one.
+    pub log: Option<&'a str>,
 }
 
 /// A check that warned or failed, as the payload names it.
@@ -245,8 +245,8 @@ pub(crate) struct FlaggedCheck<'a> {
     pub rows_returned: u64,
 }
 
-/// The payload for `contract`, naming `record` as the published record's address.
-pub(crate) fn payload<'a>(contract: &'a Contract, record: Option<&'a str>) -> Payload<'a> {
+/// The payload for `contract`, naming `log` as the published run log's address.
+pub(crate) fn payload<'a>(contract: &'a Contract, log: Option<&'a str>) -> Payload<'a> {
     Payload {
         version: PAYLOAD_VERSION,
         run_id: &contract.run.run_id,
@@ -262,7 +262,7 @@ pub(crate) fn payload<'a>(contract: &'a Contract, record: Option<&'a str>) -> Pa
                 rows_returned: check.rows_returned,
             })
             .collect(),
-        record,
+        log,
     }
 }
 

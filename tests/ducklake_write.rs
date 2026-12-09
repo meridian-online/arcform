@@ -90,14 +90,14 @@ fn contracts(project: &Path) -> BTreeSet<PathBuf> {
         .collect()
 }
 
-/// The run record the run just wrote: the one file in `after` not in `before`.
+/// The run log the run just wrote: the one file in `after` not in `before`.
 fn new_record(before: &BTreeSet<PathBuf>, after: &BTreeSet<PathBuf>) -> PathBuf {
     let new: Vec<_> = after.difference(before).collect();
     assert_eq!(new.len(), 1, "one run writes one record: {new:?}");
     new[0].clone()
 }
 
-/// The `publish` step's entry in a run record.
+/// The `publish` step's entry in a run log.
 fn publish_entry(record: &Path) -> serde_json::Value {
     let contract: serde_json::Value =
         serde_json::from_slice(&std::fs::read(record).unwrap()).unwrap();
@@ -173,7 +173,7 @@ fn without_a_credential_the_run_publishes_locally_and_is_green() {
         ]),
         "{report}"
     );
-    assert!(report.get("run_record").is_none(), "{report}");
+    assert!(report.get("run_log").is_none(), "{report}");
     assert_eq!(report["committed"], true, "{report}");
     assert_eq!(report["tables"][0]["table"], "demo.codes", "{report}");
     assert!(
@@ -327,7 +327,7 @@ fn the_report_and_logs_never_contain_a_credential_value() {
         );
         assert!(
             !record.contains(sentinel),
-            "the run record holds {sentinel}:\n{record}"
+            "the run log holds {sentinel}:\n{record}"
         );
     }
     assert!(

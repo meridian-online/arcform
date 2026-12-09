@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 use crate::contract::load_contract;
 use crate::error::{Error, Result};
-use crate::history::{LOG_FILENAME, LogLine, parse_log_line};
+use crate::history::{VersionLine, parse_version_line};
 use crate::manifest::Manifest;
 use crate::report::{REPORT_FILENAME, RUN_LINE_PREFIX};
 
@@ -65,12 +65,12 @@ pub fn report_run(dir: &Path) -> Result<Option<String>> {
 
 /// The lines of the log the Protocol in `dir` keeps, in file order. A line that is not
 /// one of the log's is skipped, and a Protocol with no log has none.
-pub fn read_log(dir: &Path) -> Result<Vec<LogLine>> {
-    let path = dir.join(LOG_FILENAME);
+pub fn read_versions(dir: &Path) -> Result<Vec<VersionLine>> {
+    let path = crate::history::versions_file(dir);
     let text = match fs::read_to_string(&path) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(Error::FileRead { path, source: e }),
     };
-    Ok(text.lines().filter_map(parse_log_line).collect())
+    Ok(text.lines().filter_map(parse_version_line).collect())
 }

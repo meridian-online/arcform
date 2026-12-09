@@ -22,7 +22,7 @@ pub struct ManifestEntry {
     pub sha256: String,
     /// The commit time, RFC 3339.
     pub published: String,
-    /// `{"id", "record"}`: the run and its record.
+    /// `{"id", "log"}`: the run and its log.
     pub run: Value,
     /// Further keys, declared by the step.
     pub extra: Map<String, Value>,
@@ -217,7 +217,7 @@ mod tests {
             bytes: 100,
             sha256: sha.to_string(),
             published: "2026-11-13T00:00:00Z".to_string(),
-            run: json!({"id": "r1", "record": "runs/r1.json"}),
+            run: json!({"id": "r1", "log": "runs/r1.json"}),
             extra,
         }
     }

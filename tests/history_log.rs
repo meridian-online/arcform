@@ -32,8 +32,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use arcform::spec::{
-    HistoryKind, HistoryWay, LOG_FILENAME, LocalHistory, MANIFEST_FILENAME, RecordedStep, SpecEdit,
-    edit_spec_with_history, record_step_with_history,
+    HistoryKind, HistoryWay, LocalHistory, MANIFEST_FILENAME, RecordedStep, SpecEdit,
+    VERSIONS_FILENAME, edit_spec_with_history, record_step_with_history,
 };
 
 const MANIFEST: &str = "\
@@ -101,7 +101,7 @@ impl Protocol {
 
     /// The log's lines, each read by a JSON reader.
     fn lines(&self) -> Vec<Line> {
-        let log = fs::read_to_string(self.dir.join(LOG_FILENAME)).expect("the folder's log");
+        let log = fs::read_to_string(self.dir.join(VERSIONS_FILENAME)).expect("the folder's log");
         log.lines().map(Line::read).collect()
     }
 
@@ -112,7 +112,7 @@ impl Protocol {
                 let path = entry.path();
                 if path.is_dir() {
                     walk(root, &path, out);
-                } else if path.file_name().is_some_and(|n| n == LOG_FILENAME) {
+                } else if path.file_name().is_some_and(|n| n == VERSIONS_FILENAME) {
                     out.push(path.strip_prefix(root).unwrap().display().to_string());
                 }
             }
@@ -317,7 +317,11 @@ fn an_operation_recorded_at_the_terminal_writes_its_checkpoint_and_its_save_nami
 
     record_big_orders(&protocol);
 
-    assert_eq!(protocol.logs(), [LOG_FILENAME], "one log, beside the spec");
+    assert_eq!(
+        protocol.logs(),
+        [VERSIONS_FILENAME],
+        "one log, beside the spec"
+    );
     let versions = listed(&protocol);
     assert_eq!(
         versions
@@ -444,7 +448,11 @@ fn a_chart_files_versions_go_to_the_spec_folders_one_log_and_a_save_with_no_earl
         .unwrap()
         .expect("recorded");
 
-    assert_eq!(protocol.logs(), [LOG_FILENAME], "one log for the folder");
+    assert_eq!(
+        protocol.logs(),
+        [VERSIONS_FILENAME],
+        "one log for the folder"
+    );
     let lines = protocol.lines();
     let summary: Vec<_> = lines
         .iter()
@@ -492,7 +500,7 @@ fn a_chart_files_versions_go_to_the_spec_folders_one_log_and_a_save_with_no_earl
             ),
         ]
     );
-    let log = fs::read_to_string(protocol.dir.join(LOG_FILENAME)).unwrap();
+    let log = fs::read_to_string(protocol.dir.join(VERSIONS_FILENAME)).unwrap();
     assert!(
         log.lines()
             .all(|line| !line.contains("\"step\"") && !line.contains("\"change\"")),
@@ -513,8 +521,8 @@ fn an_unwritten_spec_in_a_folder_inside_a_protocol_writes_to_its_own_folders_log
         .unwrap()
         .expect("recorded");
 
-    assert_eq!(protocol.logs(), [format!("draft/{LOG_FILENAME}")]);
-    let log = fs::read_to_string(inner.join(LOG_FILENAME)).unwrap();
+    assert_eq!(protocol.logs(), [format!("draft/{VERSIONS_FILENAME}")]);
+    let log = fs::read_to_string(inner.join(VERSIONS_FILENAME)).unwrap();
     let line = Line::read(log.trim_end());
     assert_eq!(
         (line.file.as_str(), line.kind.as_str()),
@@ -533,8 +541,8 @@ fn a_file_in_no_protocols_folder_is_recorded_and_gets_no_line() {
         .unwrap()
         .expect("recorded");
     assert_eq!(entry.kind, HistoryKind::Save);
-    assert!(!loose.join(LOG_FILENAME).exists());
-    assert!(!root.path().join(LOG_FILENAME).exists());
+    assert!(!loose.join(VERSIONS_FILENAME).exists());
+    assert!(!root.path().join(VERSIONS_FILENAME).exists());
 }
 
 // ------------------------------------------------------------- no contents
@@ -554,7 +562,7 @@ fn no_line_holds_contents_and_a_line_is_as_long_for_a_large_file_as_a_small_one(
     app.record_save_for_file(&chart, &small).unwrap().unwrap();
     app.record_save_for_file(&chart, &large).unwrap().unwrap();
 
-    let log = fs::read_to_string(protocol.dir.join(LOG_FILENAME)).unwrap();
+    let log = fs::read_to_string(protocol.dir.join(VERSIONS_FILENAME)).unwrap();
     assert!(!log.contains("q7z-4242"), "a line holds the text:\n{log}");
     assert!(!log.contains("padding"), "a line holds the text:\n{log}");
     let lengths: Vec<usize> = log.lines().map(str::len).collect();
@@ -632,6 +640,7 @@ fn every_line_is_one_json_object_with_the_readme_keys_and_odd_names_read_back_as
             "file",
             "interface",
             "kind",
+            "protocol",
             "step",
             "steps",
             "version"
@@ -663,7 +672,7 @@ fn every_line_is_one_json_object_with_the_readme_keys_and_odd_names_read_back_as
     record_step_with_history(&protocol.dir, &step, &history).unwrap();
 
     // One object on each line of its own, nothing around it.
-    let log = fs::read_to_string(protocol.dir.join(LOG_FILENAME)).unwrap();
+    let log = fs::read_to_string(protocol.dir.join(VERSIONS_FILENAME)).unwrap();
     assert_eq!(log.lines().count(), 4, "{log}");
     for raw in log.lines() {
         assert!(raw.starts_with("{\"at\":") && raw.ends_with('}'), "{raw}");
@@ -697,7 +706,7 @@ fn a_version_recorded_by_a_handle_with_no_way_has_no_interface_and_reads_back() 
         .record_save(&protocol.dir, MANIFEST)
         .unwrap()
         .unwrap();
-    let log = fs::read_to_string(protocol.dir.join(LOG_FILENAME)).unwrap();
+    let log = fs::read_to_string(protocol.dir.join(VERSIONS_FILENAME)).unwrap();
     assert!(!log.contains("interface"), "{log}");
     let lines = protocol.lines();
     assert_eq!(
@@ -711,14 +720,14 @@ fn a_log_whose_last_line_lacks_its_newline_gets_one_before_the_next_line() {
     let protocol = Protocol::new();
     let history = protocol.history(HistoryWay::new("app").unwrap());
     let kept = "a line a person wrote by hand, with no newline";
-    fs::write(protocol.dir.join(LOG_FILENAME), kept).unwrap();
+    fs::write(protocol.dir.join(VERSIONS_FILENAME), kept).unwrap();
 
     history
         .record_save(&protocol.dir, MANIFEST)
         .unwrap()
         .unwrap();
 
-    let log = fs::read_to_string(protocol.dir.join(LOG_FILENAME)).unwrap();
+    let log = fs::read_to_string(protocol.dir.join(VERSIONS_FILENAME)).unwrap();
     let lines: Vec<&str> = log.lines().collect();
     assert_eq!(lines.len(), 2, "{log:?}");
     assert_eq!(lines[0], kept);
@@ -749,7 +758,7 @@ fn a_folder_arc_cannot_write_to_costs_the_line_and_not_the_version() {
         .expect("a line arc cannot write does not refuse the version")
         .expect("recorded");
     assert_eq!(entries.unwrap(), [entry]);
-    assert!(!protocol.dir.join(LOG_FILENAME).exists());
+    assert!(!protocol.dir.join(VERSIONS_FILENAME).exists());
 }
 
 // --------------------------------------------------------------------- git
@@ -797,13 +806,13 @@ fn arc_in(cwd: &Path, store: &Path, path: Option<&Path>, args: &[&str]) {
 const MODEL_STEP: &str = "\n  - name: generate\n    command: \"mkdir -p models && echo 'SELECT 1 AS n' > models/gen.sql\"";
 
 #[test]
-fn git_add_all_stages_the_log_beside_the_spec_and_nothing_a_run_records() {
+fn git_add_all_stages_the_log_beside_the_spec_and_nothing_a_run_logs() {
     let base = tempfile::tempdir().unwrap();
     let store = base.path().join("history");
     arc_in(base.path(), &store, None, &["init", "fieldbook"]);
     let proto = base.path().join("fieldbook");
     assert!(
-        !proto.join(LOG_FILENAME).exists(),
+        !proto.join(VERSIONS_FILENAME).exists(),
         "init records no version"
     );
 
@@ -830,11 +839,11 @@ fn git_add_all_stages_the_log_beside_the_spec_and_nothing_a_run_records() {
         [
             ".gitattributes",
             ".gitignore",
-            LOG_FILENAME,
             MANIFEST_FILENAME,
-            "models/gen.sql"
+            "models/gen.sql",
+            VERSIONS_FILENAME,
         ],
-        "the log is staged beside the spec, and no run record is"
+        "the log is staged beside the spec, and no run log is"
     );
 }
 
@@ -862,7 +871,7 @@ fn a_folder_that_is_no_repository_gets_its_log_with_no_git_to_run() {
     arc_in(base.path(), &store, Some(&empty_path), &edit);
 
     assert!(!proto.join(".git").exists() && !base.path().join(".git").exists());
-    let log = fs::read_to_string(proto.join(LOG_FILENAME)).unwrap();
+    let log = fs::read_to_string(proto.join(VERSIONS_FILENAME)).unwrap();
     let kinds: Vec<String> = log.lines().map(|l| Line::read(l).kind).collect();
     // The edit's checkpoint is the state `create-protocol` saved, which the store
     // already holds, so it is not recorded again and gets no line.
@@ -874,10 +883,10 @@ fn a_folder_that_is_no_repository_gets_its_log_with_no_git_to_run() {
 #[test]
 fn history_list_ends_saying_where_the_folders_log_is_for_the_spec_and_a_chart_file() {
     let protocol = Protocol::new();
-    let canonical_log = protocol.dir.canonicalize().unwrap().join(LOG_FILENAME);
+    let canonical_log = protocol.dir.canonicalize().unwrap().join(VERSIONS_FILENAME);
     let place = |log: &Path, written: &str| {
         format!(
-            "log: one line per version, naming its file and no contents, at {}{written} — \
+            "versions: one line per version, naming its file and no contents, at {}{written} — \
              inside the protocol, so it goes with the folder and `git add` stages it",
             log.display()
         )
@@ -925,7 +934,7 @@ fn history_list_says_a_file_in_no_protocols_folder_gets_no_line() {
     let stdout = String::from_utf8_lossy(&out.stdout);
     let last = stdout.lines().last().unwrap_or_default();
     assert!(
-        last.starts_with("log: none — no folder at or above ")
+        last.starts_with("versions: none — no folder at or above ")
             && last.ends_with(" holds arcform.yaml, so no line names its versions"),
         "{stdout}"
     );
@@ -1065,7 +1074,7 @@ fn a_save_that_added_one_step_and_changed_another_names_both_on_one_line() {
         [("tally", "changed"), ("big_orders", "added")],
         "{line:?}"
     );
-    let raw = fs::read_to_string(protocol.dir.join(LOG_FILENAME)).unwrap();
+    let raw = fs::read_to_string(protocol.dir.join(VERSIONS_FILENAME)).unwrap();
     assert!(
         raw.lines().last().unwrap().contains(
             "\"steps\":[{\"step\":\"tally\",\"change\":\"changed\"},\
@@ -1339,4 +1348,60 @@ fn a_checkpoint_and_an_unsaved_text_of_the_spec_name_no_step() {
     for line in &lines {
         assert_eq!(line.named(), [] as [(&str, &str); 0], "{line:?}");
     }
+}
+
+// ------------------------------------------------- the Protocol's name, the old name
+
+#[test]
+fn every_line_names_the_protocol_from_its_spec() {
+    let protocol = Protocol::new();
+    record_big_orders(&protocol);
+    let log = fs::read_to_string(protocol.dir.join(VERSIONS_FILENAME)).unwrap();
+    assert!(!log.is_empty());
+    for line in log.lines() {
+        let value: serde_json::Value = serde_json::from_str(line).unwrap();
+        assert_eq!(value["protocol"], "shop", "{line}");
+    }
+}
+
+#[test]
+fn a_version_history_under_its_old_name_is_renamed_on_the_next_version_with_its_lines_kept() {
+    let protocol = Protocol::new();
+    let old_line = r#"{"at":"2026-10-03T07:15:02.123Z","file":"arcform.yaml","kind":"save","version":"1791011702123-000-save"}"#;
+    fs::write(
+        protocol.dir.join("arcform-log.txt"),
+        format!("{old_line}\n"),
+    )
+    .unwrap();
+    let attributes = "# Written by `arc`.\n/arcform-log.txt merge=union\n";
+    fs::write(protocol.dir.join(".gitattributes"), attributes).unwrap();
+
+    record_big_orders(&protocol);
+
+    assert!(
+        !protocol.dir.join("arcform-log.txt").exists(),
+        "the old name is gone"
+    );
+    let log = fs::read_to_string(protocol.dir.join(VERSIONS_FILENAME)).unwrap();
+    let mut lines = log.lines();
+    assert_eq!(
+        lines.next(),
+        Some(old_line),
+        "the old lines come first, as written"
+    );
+    assert_eq!(lines.count(), 2, "then the checkpoint and the save:\n{log}");
+    assert_eq!(
+        fs::read_to_string(protocol.dir.join(".gitattributes")).unwrap(),
+        format!("{attributes}/{VERSIONS_FILENAME} merge=union\n"),
+        "the rule for the new name follows the old one"
+    );
+}
+
+#[test]
+fn a_folder_with_no_attributes_file_is_given_none_when_its_version_history_is_renamed() {
+    let protocol = Protocol::new();
+    fs::write(protocol.dir.join("arcform-log.txt"), "").unwrap();
+    record_big_orders(&protocol);
+    assert!(protocol.dir.join(VERSIONS_FILENAME).is_file());
+    assert!(!protocol.dir.join(".gitattributes").exists());
 }

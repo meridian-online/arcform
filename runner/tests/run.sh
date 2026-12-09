@@ -2,7 +2,7 @@
 # The runner image's acceptance tests. Each test starts a fresh stub (stub/stub.py:
 # a credential exchange, an S3-compatible store and a git forge) on a private
 # Docker network, runs the image once against it with `docker run --platform
-# linux/arm64`, and checks the exit code, the stub's record and the run log the
+# linux/arm64`, and checks the exit code, the stub's record and the console output the
 # image uploaded. Nothing leaves the machine.
 #
 #   runner/tests/run.sh [IMAGE]     IMAGE defaults to arc-runner
@@ -93,7 +93,7 @@ stop_when() { # stop_when CID TEXT [DELAY]: DELAY seconds after the container's 
   docker rm "$cid" >/dev/null
 }
 
-uploaded_log() { # uploaded_log RUN_ID: the run log the image wrote, or nothing
+uploaded_log() { # uploaded_log RUN_ID: the console output the image wrote, or nothing
   state | jq -r --arg k "sub_test/runs/$1/run.log" '.objects[$k].text // empty'
 }
 
@@ -164,13 +164,13 @@ code=$(run_image "$run" "$token" "test/sample@$pinned")
 log=$(uploaded_log "$run")
 expect "exit code 0, not $code" equals "$code" 0
 expect "one exchange" equals "$(state | jq '.exchanges')" 1
-expect "the run log is written under sub_test/runs/$run/" contains "$(state | jq -r '.puts[].key')" "sub_test/runs/$run/run.log"
+expect "the console output is written under sub_test/runs/$run/" contains "$(state | jq -r '.puts[].key')" "sub_test/runs/$run/run.log"
 expect "no upload refused" equals "$(state | jq '.rejected_puts | length')" 0
 expect "the pinned commit ran" contains "$log" "sample - the pinned commit ran"
 expect "the branch head did not run" lacks "$log" "the branch head ran"
 expect "the head commit differs from the pinned one" lacks "$pinned" "$head_commit"
-expect "the log names the run and the reference" contains "$log" "run $run: test/sample@$pinned"
-expect "the log holds no terminal colour codes" lacks "$log" $'\e['
+expect "the console output names the run and the reference" contains "$log" "run $run: test/sample@$pinned"
+expect "the console output holds no terminal colour codes" lacks "$log" $'\e['
 end
 
 # ---------------------------------------------------------------------------
@@ -196,9 +196,9 @@ start_stub "$run" "$token" 900
 code=$(run_image "$run" "$token" "test/fails-second@$fails_second")
 log=$(uploaded_log "$run")
 expect "exit code 13 (the run step), not $code" equals "$code" 13
-expect "the run log is written" contains "$log" "arc-runner:"
+expect "the console output is written" contains "$log" "arc-runner:"
 expect "the first step ran" contains "$log" "first - ok"
-expect "the log names the failing step" contains "$log" "failed at run: step 'second' failed"
+expect "the console output names the failing step" contains "$log" "failed at run: step 'second' failed"
 expect "the third step did not run" lacks "$log" "third - should never run"
 expect "the image's last line names the failing step" contains "$(grep 'failed at' "$out/$current.out" | tail -n 1)" "step 'second' failed"
 end
@@ -213,10 +213,10 @@ log=$(uploaded_log "$run")
 expect "exit code 0, not $code" equals "$code" 0
 expect "the step printed its environment" contains "$log" "RUN_ID=$run"
 expect "the step ran as protocol" contains "$log" "HOME=/home/protocol"
-expect "the one-time token is not in the log" lacks "$log" "$token"
+expect "the one-time token is not in the console output" lacks "$log" "$token"
 expect "RUN_TOKEN is not in the step's environment" lacks "$log" "RUN_TOKEN"
 while read -r secret; do
-  expect "an issued credential part or renewal token is not in the log" lacks "$log" "$secret"
+  expect "an issued credential part or renewal token is not in the console output" lacks "$log" "$secret"
 done < <(state | jq -r '.issued[] | .access_key_id, .secret_access_key, .session_token' && state | jq -r '.renewal_tokens[]')
 end
 
@@ -230,7 +230,7 @@ code=$(run_image "$run" "$token" "test/slow@$slow")
 log=$(uploaded_log "$run")
 expect "exit code 0, not $code" equals "$code" 0
 expect "at least one renewal, not $(state | jq '.renewals')" at_least "$(state | jq '.renewals')" 1
-expect "the log was signed with a renewed credential" equals \
+expect "the console output was signed with a renewed credential" equals \
   "$(state | jq -r '[.puts[].access_key_id] | map(. != $first) | all' --arg first "$(state | jq -r '.issued[0].access_key_id')")" true
 expect "the step finished" contains "$log" "slow - done"
 expect "no renewal refused" equals "$(state | jq '.renewal_refusals')" 0
@@ -245,7 +245,7 @@ start_stub "$run" "$token" 900
 stop_when "$(start_detached "$run" "$token" "test/slow@$slow")" "slow - started"
 log=$(uploaded_log "$run")
 expect "exit code 15 (interrupted), not $code" equals "$code" 15
-expect "the log is written and names the interruption" contains "$log" "failed at interrupted: stopped during run"
+expect "the console output is written and names the interruption" contains "$log" "failed at interrupted: stopped during run"
 expect "the step did not finish" lacks "$log" "slow - done"
 expect "it stopped within ten seconds, not $stopped_in" at_least 10 "$stopped_in"
 end
@@ -259,7 +259,7 @@ start_stub "$run" "$token" 900
 stop_when "$(start_detached "$run" "$token" "test/sample@$pinned" http://stub:8080/stall)" "run $run:"
 log=$(uploaded_log "$run")
 expect "exit code 15 (interrupted), not $code" equals "$code" 15
-expect "the log is written and names the fetch" contains "$log" "failed at interrupted: stopped during fetch"
+expect "the console output is written and names the fetch" contains "$log" "failed at interrupted: stopped during fetch"
 expect "it stopped within ten seconds, not $stopped_in" at_least 10 "$stopped_in"
 end
 
@@ -273,8 +273,8 @@ start_stub "$run" "$token" 900
 code=$(run_image "$run" "$token" "test/sample@$pinned" http://stub:8080/stall)
 log=$(uploaded_log "$run")
 expect "exit code 12 (fetch), not $code" equals "$code" 12
-expect "the log names the fetch" contains "$log" "failed at fetch: could not fetch test/sample"
-expect "the log gives git's reason" contains "$log" "Operation too slow"
+expect "the console output names the fetch" contains "$log" "failed at fetch: could not fetch test/sample"
+expect "the console output gives git's reason" contains "$log" "Operation too slow"
 end
 
 # ---------------------------------------------------------------------------
@@ -311,7 +311,7 @@ missing=$(openssl rand -hex 20)
 code=$(run_image "$run" "$token" "test/sample@$missing")
 log=$(uploaded_log "$run")
 expect "exit code 12 (fetch), not $code" equals "$code" 12
-expect "the log names the fetch" contains "$log" "failed at fetch: could not fetch test/sample at $missing"
+expect "the console output names the fetch" contains "$log" "failed at fetch: could not fetch test/sample at $missing"
 end
 
 # ---------------------------------------------------------------------------
@@ -344,10 +344,10 @@ while IFS=$'\t' read -r path sha; do
   expect "outputs/$path is uploaded with the record's sha256" equals \
     "$(state | jq -r --arg k "sub_test/runs/$run/outputs/$path" '.objects[$k].sha256 // empty')" "$sha"
 done < <(jq -r '.outputs[].files[] | "\(.path)\t\(.sha256)"' <<<"$record")
-expect "the uploads run in the record's order, run.json after the outputs, the log last" equals \
+expect "the uploads run in the record's order, run.json after the outputs, the console output last" equals \
   "$(state | jq -r --arg p "sub_test/runs/$run/" '[.puts[].key | ltrimstr($p)] | join(" ")')" \
   "checks.json outputs/build/out.parquet outputs/build/parts/ edge .txt outputs/build/parts/a.txt outputs/build/parts/sub/b.txt run.json run.log"
-expect "the log counts the outputs" contains "$log" "wrote 2 outputs: 4 files"
+expect "the console output counts the outputs" contains "$log" "wrote 2 outputs: 4 files"
 end
 
 # ---------------------------------------------------------------------------
@@ -369,7 +369,7 @@ start_stub "$run" "$token" 900
 code=$(run_image "$run" "$token" "test/output-symlink@$output_symlink")
 log=$(uploaded_log "$run")
 expect "exit code 14 (outputs), not $code" equals "$code" 14
-expect "the log names the refused output" contains "$log" "output build/out.txt is refused: it is a symlink"
+expect "the console output names the refused output" contains "$log" "output build/out.txt is refused: it is a symlink"
 expect "only checks.json and run.log are written" equals "$(keys_under "$run")" $'checks.json\nrun.log'
 expect "no uploaded object holds a credential part" no_credential_in_objects
 end
@@ -382,7 +382,7 @@ start_stub "$run" "$token" 900
 code=$(run_image "$run" "$token" "test/output-rewritten@$output_rewritten")
 log=$(uploaded_log "$run")
 expect "exit code 14 (outputs), not $code" equals "$code" 14
-expect "the log names the changed output" contains "$log" "output build/out.txt changed after arc recorded it"
+expect "the console output names the changed output" contains "$log" "output build/out.txt changed after arc recorded it"
 expect "neither the output nor run.json is written" equals "$(keys_under "$run")" $'checks.json\nrun.log'
 end
 
@@ -400,15 +400,15 @@ expect "its bytes arrived" equals \
 end
 
 # ---------------------------------------------------------------------------
-begin refuses_more_than_one_run_record
+begin refuses_more_than_one_run_log
 run="run-records-1"
 token=$(openssl rand -hex 24)
 start_stub "$run" "$token" 900
 code=$(run_image "$run" "$token" "test/two-records@$two_records")
 log=$(uploaded_log "$run")
 expect "exit code 14 (outputs), not $code" equals "$code" 14
-expect "the log says how many records" contains "$log" "expected one run record under build/.arcform/runs/, found 2"
-expect "the log names the leftover record" contains "$log" "20260101-000000-leftover.json"
+expect "the console output says how many records" contains "$log" "expected one run log under build/.arcform/runs/, found 2"
+expect "the console output names the leftover record" contains "$log" "20260101-000000-leftover.json"
 expect "only run.log is written" equals "$(keys_under "$run")" "run.log"
 end
 
@@ -421,7 +421,7 @@ start_stub "$run" "$token" 900 0 5
 stop_when "$(start_detached "$run" "$token" "test/slow-upload@$slow_upload")" "uploading the run's outputs" 2
 log=$(uploaded_log "$run")
 expect "exit code 15 (interrupted), not $code" equals "$code" 15
-expect "the log names the interruption" contains "$log" "failed at interrupted: stopped during the output upload"
+expect "the console output names the interruption" contains "$log" "failed at interrupted: stopped during the output upload"
 expect "run.log is written" contains "$(keys_under "$run")" "run.log"
 expect "run.json is not written" lacks "$(keys_under "$run")" "run.json"
 expect "the second output is not written" lacks "$(keys_under "$run")" "outputs/build/b.bin"
@@ -439,9 +439,9 @@ log=$(uploaded_log "$run")
 checks=$(uploaded "$run" checks.json)
 expect "exit code 13 (the run step), not $code" equals "$code" 13
 expect "both records were asked for" equals "$(state | jq -r '.record_gets | join(" ")')" "before-200.json gone.json"
-expect "the log counts the restored record and the gone one" contains "$log" "restored 1 earlier run records; 1 were gone"
+expect "the console output counts the restored record and the gone one" contains "$log" "restored 1 earlier run logs; 1 were gone"
 expect "the comparison check failed" contains "$log" "check 'halved' failed"
-expect "the log names no record URL" lacks "$log" "/records/"
+expect "the console output names no record URL" lacks "$log" "/records/"
 expect "checks.json and run.log are written, not run.json" equals "$(keys_under "$run")" $'checks.json\nrun.log'
 expect "checks.json says the run failed" equals "$(jq -r .status <<<"$checks")" failed
 expect "checks.json names the failed check, its severity and risk" equals \
@@ -460,7 +460,7 @@ code=$(run_image "$run" "$token" "test/compares-history@$compares_history")
 log=$(uploaded_log "$run")
 record=$(uploaded "$run" run.json)
 expect "exit code 0, not $code" equals "$code" 0
-expect "the log counts the restored record" contains "$log" "restored 1 earlier run records"
+expect "the console output counts the restored record" contains "$log" "restored 1 earlier run logs"
 expect "run.json is this run's record, not the restored one" lacks "$(jq -r .run.run_id <<<"$record")" "20260102-000000-before"
 expect "run.json records the passing check" equals "$(jq -c .run.checks <<<"$record")" '{"passed":1,"warned":0,"failed":0}'
 expect "checks.json says the run passed" equals "$(uploaded "$run" checks.json | jq -r .status)" passed
@@ -476,23 +476,23 @@ start_stub "$run" "$token" 900 0 0 "before-60.json fails-500.json"
 code=$(run_image "$run" "$token" "test/compares-history@$compares_history")
 log=$(uploaded_log "$run")
 expect "exit code 16 (history), not $code" equals "$code" 16
-expect "the log names the record and the answer" contains "$log" "failed at history: could not fetch earlier run record 2 of 2: the store answered 500"
+expect "the console output names the record and the answer" contains "$log" "failed at history: could not fetch earlier run log 2 of 2: the store answered 500"
 expect "the Protocol did not run" lacks "$log" "check 'halved'"
-expect "the log names no record URL" lacks "$log" "/records/"
+expect "the console output names no record URL" lacks "$log" "/records/"
 expect "only run.log is written" equals "$(keys_under "$run")" "run.log"
 end
 
 # ---------------------------------------------------------------------------
-begin fails_history_that_is_not_a_run_record
+begin fails_history_that_is_not_a_run_log
 run="run-history-4"
 token=$(openssl rand -hex 24)
 start_stub "$run" "$token" 900 0 0 "not-a-record.json"
 code=$(run_image "$run" "$token" "test/compares-history@$compares_history")
 log=$(uploaded_log "$run")
 expect "exit code 16 (history), not $code" equals "$code" 16
-expect "the log says the record is not a run record" contains "$log" "failed at history: earlier run record 1 of 1 is not a run record"
+expect "the console output says the record is not a run log" contains "$log" "failed at history: earlier run log 1 of 1 is not a run log"
 expect "the Protocol did not run" lacks "$log" "check 'halved'"
-expect "the log names no record URL" lacks "$log" "/records/"
+expect "the console output names no record URL" lacks "$log" "/records/"
 expect "only run.log is written" equals "$(keys_under "$run")" "run.log"
 end
 
@@ -505,10 +505,10 @@ code=$(run_image "$run" "$token" "test/webhook-refused@$webhook_refused")
 log=$(uploaded_log "$run")
 record=$(uploaded "$run" run.json)
 expect "exit code 0, not $code" equals "$code" 0
-expect "the log says the webhook was refused" contains "$log" \
+expect "the console output says the webhook was refused" contains "$log" \
   "the notify webhook was not delivered: the receiver's address is private, loopback, link-local or a cloud metadata address"
 expect "the record says nothing was sent" equals "$(jq -c '.run.notify | {delivered, attempts}' <<<"$record")" '{"delivered":false,"attempts":0}'
-expect "the log does not name the address" lacks "$log" "169.254.169.254"
+expect "the console output does not name the address" lacks "$log" "169.254.169.254"
 expect "checks.json says the run warned" equals "$(uploaded "$run" checks.json | jq -r .status)" warned
 expect "checks.json names the warning" equals "$(uploaded "$run" checks.json | jq -r '.failed_checks[].name')" odd
 end

@@ -1,5 +1,5 @@
 //! End-to-end: a Protocol's declared `outputs:` are checked after the last step and
-//! recorded, with each file's size and SHA-256, in the run record, through the real `arc`
+//! recorded, with each file's size and SHA-256, in the run log, through the real `arc`
 //! binary. Needs a DuckDB 2 `duckdb` CLI on PATH, as any `arc run` with a SQL step does.
 
 #[allow(dead_code)]
@@ -21,7 +21,7 @@ fn project(manifest: &str, model: Option<&str>) -> tempfile::TempDir {
     dir
 }
 
-/// The one run record the run left.
+/// The one run log the run left.
 fn record(dir: &Path) -> serde_json::Value {
     let runs = dir.join("build/.arcform/runs");
     let mut records: Vec<_> = std::fs::read_dir(&runs)

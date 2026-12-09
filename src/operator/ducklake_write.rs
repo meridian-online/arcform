@@ -16,7 +16,7 @@
 //! `ARC_PUBLISH=required`) makes a missing credential fail the step instead.
 //!
 //! A live publish also queues the run's record for upload to `<runs><run_id>.json`
-//! (`runs` defaults to `runs/`) once the run ends (see [`crate::lake::queue_run_record_upload`]); the snapshot's
+//! (`runs` defaults to `runs/`) once the run ends (see [`crate::lake::queue_run_log_upload`]); the snapshot's
 //! commit metadata names that address.
 //!
 //! No credential value ever reaches a report, a log line or an error: values are
@@ -68,7 +68,7 @@ pub(super) struct DucklakeWriteConfig {
     files: Vec<FileConfig>,
     #[serde(default)]
     manifest: Option<String>,
-    /// The key prefix, ending in `/`, the run record is uploaded under.
+    /// The key prefix, ending in `/`, the run log is uploaded under.
     #[serde(default = "default_runs")]
     runs: String,
     credential: CredentialConfig,
@@ -299,7 +299,7 @@ impl DucklakeWriteConfig {
     }
 
     /// DuckLake's orphan cleanup deletes what it does not know under the data path,
-    /// so the catalogue, manifest, run records and pinned copies stay out of it.
+    /// so the catalogue, manifest, run logs and pinned copies stay out of it.
     fn check_out_of_the_data_path(&self) -> Result<()> {
         let data = self.data_prefix();
         let mut owned: Vec<(&str, String)> = vec![
@@ -323,7 +323,7 @@ impl DucklakeWriteConfig {
 
     /// A readable copy or a `files.to` key must not land on the lake's own objects:
     /// the catalogue, the manifest, the data path, the pinned catalogue prefix or the
-    /// run records. Equal, under a prefix, or a prefix of one all collide.
+    /// run logs. Equal, under a prefix, or a prefix of one all collide.
     fn check_keys_apart(&self) -> Result<()> {
         // (field, value, is a prefix)
         let mut owned: Vec<(&str, String, bool)> = vec![
@@ -371,8 +371,8 @@ impl DucklakeWriteConfig {
         Ok(())
     }
 
-    /// The key the run record is uploaded to.
-    fn record_key(&self, run_id: &str) -> String {
+    /// The key the run log is uploaded to.
+    fn log_key(&self, run_id: &str) -> String {
         format!("{}{run_id}.json", self.runs)
     }
 
@@ -620,7 +620,7 @@ impl Drop for Work {
     }
 }
 
-/// What the step reports, in the run record.
+/// What the step reports, in the run log.
 #[derive(Serialize)]
 struct Report {
     /// `live` or `local`.
@@ -643,7 +643,7 @@ struct Report {
     pinned_catalog: Option<String>,
     /// Live only: where the run's record is uploaded when the run ends.
     #[serde(skip_serializing_if = "Option::is_none")]
-    run_record: Option<String>,
+    run_log: Option<String>,
     /// Live only, with `manifest:` set: whether the manifest was rewritten.
     #[serde(skip_serializing_if = "Option::is_none")]
     manifest_written: Option<bool>,
@@ -670,7 +670,7 @@ impl Report {
                 .map(|f| format!("{}{f}", lake.data_prefix))
                 .collect(),
             pinned_catalog: published.pinned_catalog,
-            run_record: None,
+            run_log: None,
             manifest_written: None,
             missing_credential: None,
         }
@@ -714,11 +714,11 @@ impl Job<'_> {
             .collect()
     }
 
-    fn commit_info(&self, run_record: Option<String>) -> serde_json::Value {
+    fn commit_info(&self, run_log: Option<String>) -> serde_json::Value {
         json!({
             "op": NAME,
             "run_id": self.run_id,
-            "run_record": run_record,
+            "run_log": run_log,
             "tables": self.prepared.iter().map(|p| json!({
                 "table": p.input.table,
                 "rows": p.rows,
@@ -732,7 +732,7 @@ impl Job<'_> {
         lake: &Lake,
         secret_sql: Option<&str>,
         work: &Path,
-        run_record: Option<String>,
+        run_log: Option<String>,
     ) -> Result<Published> {
         publish(
             store,
@@ -742,7 +742,7 @@ impl Job<'_> {
             &self.inputs(),
             &self.readable(),
             &self.extra(),
-            &self.commit_info(run_record),
+            &self.commit_info(run_log),
             MAX_ATTEMPTS,
         )
     }
@@ -791,7 +791,7 @@ impl Job<'_> {
         self.publish_live(store, &lake, Some(&credential.secret_sql()))
     }
 
-    /// Publish into `lake` in `store`, then keep the manifest. The run record is
+    /// Publish into `lake` in `store`, then keep the manifest. The run log is
     /// queued as soon as the catalogue holds the snapshot, since the snapshot names
     /// it: a failure after that still leaves the record owed.
     fn publish_live(
@@ -806,8 +806,8 @@ impl Job<'_> {
                  the run its record is uploaded for"
             ))
         })?;
-        let record_key = self.cfg.record_key(&run_id);
-        let record_url = format!("{}{record_key}", self.cfg.public_base);
+        let log_key = self.cfg.log_key(&run_id);
+        let record_url = format!("{}{log_key}", self.cfg.public_base);
         let queued_url = record_url.clone();
         let work = Work::new()?;
         let mut queued = false;
@@ -815,9 +815,9 @@ impl Job<'_> {
             // An unchanged publish committed nothing, so no snapshot names a record;
             // a manifest entry written below can still name it.
             if outcome.committed {
-                crate::lake::queue_run_record_upload(
+                crate::lake::queue_run_log_upload(
                     Arc::clone(&store),
-                    record_key.clone(),
+                    log_key.clone(),
                     queued_url.clone(),
                     outcome.snapshot_id,
                 );
@@ -843,19 +843,19 @@ impl Job<'_> {
             None => None,
         };
         // A manifest write that changed the manifest may have entered this run's
-        // record as an entry's `run.record`, so the record is owed even though no
+        // record as an entry's `run.log`, so the record is owed even though no
         // snapshot names it.
         if !queued && manifest_written == Some(true) {
-            crate::lake::queue_run_record_upload(
+            crate::lake::queue_run_log_upload(
                 Arc::clone(&store),
-                record_key.clone(),
+                log_key.clone(),
                 queued_url.clone(),
                 published.outcome.snapshot_id,
             );
             queued = true;
         }
         let mut report = Report::new("live", lake, published);
-        report.run_record = queued.then_some(record_key);
+        report.run_log = queued.then_some(log_key);
         report.manifest_written = manifest_written;
         Ok(report)
     }
@@ -876,10 +876,10 @@ impl Job<'_> {
         let time = snapshot_time(&work.join("catalog.ducklake"), snapshot)?;
         let run = json!({
             "id": self.run_id,
-            "record": format!(
+            "log": format!(
                 "{}{}",
                 self.cfg.public_base,
-                self.cfg.record_key(self.run_id.as_deref().unwrap_or_default())
+                self.cfg.log_key(self.run_id.as_deref().unwrap_or_default())
             ),
         });
         let mut entries: Vec<(String, ManifestEntry)> = Vec::new();
@@ -1014,7 +1014,7 @@ impl Operator for DucklakeWrite {
             }
             if !f.from.ends_with('/') && ctx.dir.join(&f.from).is_dir() {
                 return Err(failed(format!(
-                    "`files.from: {0}` is a directory; write it `{0}/` so the run records \
+                    "`files.from: {0}` is a directory; write it `{0}/` so the run logs \
                      it as one",
                     f.from
                 )));
@@ -1209,10 +1209,10 @@ credential:
     fn runs_defaults_to_the_runs_prefix_and_refuses_an_unsafe_one() {
         let cfg = DucklakeWriteConfig::parse(&with(BASE)).unwrap();
         assert_eq!(cfg.runs, "runs/");
-        assert_eq!(cfg.record_key("run-1"), "runs/run-1.json");
+        assert_eq!(cfg.log_key("run-1"), "runs/run-1.json");
         let with_runs = |runs: &str| format!("{BASE}runs: {runs}\n");
         let ok = DucklakeWriteConfig::parse(&with(&with_runs("lake-test/runs/"))).unwrap();
-        assert_eq!(ok.record_key("run-1"), "lake-test/runs/run-1.json");
+        assert_eq!(ok.log_key("run-1"), "lake-test/runs/run-1.json");
         for bad in [
             "/runs/",
             "../runs/",
@@ -1225,7 +1225,7 @@ credential:
         }
     }
 
-    /// A lake under a prefix keeps its run records there: the record is queued
+    /// A lake under a prefix keeps its run logs there: the record is queued
     /// under the configured prefix and the snapshot names that address.
     #[test]
     fn a_configured_runs_prefix_holds_the_record_and_the_snapshot_names_it() {
@@ -1257,11 +1257,8 @@ credential:
             pinned_prefix: Some(pinned_prefix(&cfg.catalog)),
         };
         let report = job.publish_live(Arc::clone(&store), &lake, None).unwrap();
-        assert_eq!(
-            report.run_record.as_deref(),
-            Some("lake-test/runs/run-3.json")
-        );
-        let queued = crate::lake::take_run_record_uploads();
+        assert_eq!(report.run_log.as_deref(), Some("lake-test/runs/run-3.json"));
+        let queued = crate::lake::take_run_log_uploads();
         assert_eq!(queued.len(), 1);
         assert_eq!(queued[0].key, "lake-test/runs/run-3.json");
         let conn = crate::scratch_duckdb::open_in_memory().unwrap();
@@ -1282,7 +1279,7 @@ credential:
             .unwrap();
         let info: serde_json::Value = serde_json::from_str(&info).unwrap();
         assert_eq!(
-            info["run_record"],
+            info["run_log"],
             "https://lake.example/lake-test/runs/run-3.json"
         );
     }
@@ -1526,7 +1523,7 @@ credential:
     /// failure after that (here, the readable copy's upload) still leaves the record
     /// queued: the run fails, and its record is uploaded beside the snapshot.
     #[test]
-    fn a_failure_after_the_catalogue_lands_still_queues_the_run_record() {
+    fn a_failure_after_the_catalogue_lands_still_queues_the_run_log() {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path();
         write_codes(p);
@@ -1563,7 +1560,7 @@ credential:
             store.get(&cfg.catalog).unwrap().is_some(),
             "the catalogue landed"
         );
-        let queued = crate::lake::take_run_record_uploads();
+        let queued = crate::lake::take_run_log_uploads();
         assert_eq!(queued.len(), 1);
         assert_eq!(queued[0].key, "runs/run-9.json");
         assert_eq!(queued[0].snapshot_id, 1);
@@ -1627,10 +1624,7 @@ credential:
         assert_eq!(entry["rows"], 3);
         assert_eq!(entry["searchRows"], 3);
         assert_eq!(entry["run"]["id"], "run-1");
-        assert_eq!(
-            entry["run"]["record"],
-            "https://lake.example/runs/run-1.json"
-        );
+        assert_eq!(entry["run"]["log"], "https://lake.example/runs/run-1.json");
         let (bytes, sha256) = file_digest(&p.join("data/codes.parquet")).unwrap();
         assert_eq!(entry["bytes"], bytes);
         assert_eq!(entry["sha256"], sha256);
@@ -1671,7 +1665,7 @@ credential:
             json!({
                 "op": "ducklake_write",
                 "run_id": "run-1",
-                "run_record": "https://lake.example/runs/run-1.json",
+                "run_log": "https://lake.example/runs/run-1.json",
                 "tables": [{ "table": "demo.codes", "rows": 3 }],
             })
         );
@@ -1777,10 +1771,10 @@ credential:
         }
     }
 
-    /// Only a publish that committed a snapshot owes a run record: an unchanged
+    /// Only a publish that committed a snapshot owes a run log: an unchanged
     /// re-run queues nothing, since no snapshot or manifest entry would name it.
     #[test]
-    fn an_unchanged_live_publish_queues_no_run_record() {
+    fn an_unchanged_live_publish_queues_no_run_log() {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path();
         write_codes(p);
@@ -1808,9 +1802,9 @@ credential:
             };
             let report = job.publish_live(Arc::clone(&store), &lake, None).unwrap();
             assert_eq!(report.committed, committed, "{run}");
-            let queued = crate::lake::take_run_record_uploads();
+            let queued = crate::lake::take_run_log_uploads();
             assert_eq!(queued.len(), usize::from(committed), "{run}");
-            assert_eq!(report.run_record.is_some(), committed, "{run}");
+            assert_eq!(report.run_log.is_some(), committed, "{run}");
         }
     }
 
@@ -1849,13 +1843,13 @@ credential:
                 run_id: Some(run.into()),
             };
             let report = job.publish_live(Arc::clone(&store), &lake, None).unwrap();
-            let queued = crate::lake::take_run_record_uploads();
+            let queued = crate::lake::take_run_log_uploads();
             if run == "run-2" {
                 assert!(!report.committed);
                 assert_eq!(report.manifest_written, Some(true));
                 assert_eq!(queued.len(), 1);
                 assert_eq!(queued[0].key, "runs/run-2.json");
-                assert!(report.run_record.is_some());
+                assert!(report.run_log.is_some());
                 let manifest = std::fs::read_to_string(root.join("manifest.json")).unwrap();
                 assert!(manifest.contains("runs/run-2.json"), "{manifest}");
             }

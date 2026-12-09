@@ -83,10 +83,12 @@
 //! (see `rewrite_sql` in [`record`](crate::record)), keeps the text it
 //! replaces in that model's own history, through the calls on a file below.
 //!
-//! # The log in the protocol's folder
+//! # The version history in the protocol's folder
 //!
 //! Every entry the store records — a save, a checkpoint or an unsaved text,
-//! of the spec or of a file beside it — appends one line to [`LOG_FILENAME`]
+//! of the spec or of a file beside it — appends one line to [`VERSIONS_FILENAME`],
+//! the Protocol's version history (called its log in the rest of this module; a
+//! run's log is another thing, the record under `build/.arcform/runs/`),
 //! in the protocol's folder: the directory that holds the spec, or for a file
 //! not named `arcform.yaml` the nearest directory at or above it that holds
 //! one. One folder has one log, and each line names the file it is about. The
@@ -98,11 +100,13 @@
 //! it, the log as a whole being newline-delimited JSON:
 //!
 //! ```text
-//! {"at":"2026-10-03T07:15:02.123Z","file":"arcform.yaml","kind":"save","interface":"terminal","version":"1791011702123-000-save","step":"big_orders","change":"added"}
+//! {"at":"2026-10-03T07:15:02.123Z","protocol":"orders","file":"arcform.yaml","kind":"save","interface":"terminal","version":"1791011702123-000-save","step":"big_orders","change":"added"}
 //! ```
 //!
 //! — `at`, the time the version was recorded (RFC 3339, UTC, to the
-//! millisecond); `file`, the file's path inside the folder, with `/` between
+//! millisecond); `protocol`, the `name:` of the folder's `arcform.yaml` when
+//! the line was written, left out when it has none, so a line read on its own
+//! still says which Protocol it is about; `file`, the file's path inside the folder, with `/` between
 //! its parts; `kind`, `save`, `checkpoint` or `unsaved`; `interface`, the way
 //! arc was reached, left out for a handle that names none; `version`, the id
 //! `arc history list` prints; and the steps the version touched, as `step`
@@ -253,11 +257,52 @@ pub const HISTORY_MAX_ENTRIES: usize = 50;
 /// the debounce that keeps a burst of rapid saves from flooding the bound.
 pub const HISTORY_MERGE_WINDOW: Duration = Duration::from_secs(10);
 
-/// The log a protocol's folder holds beside `arcform.yaml`: one line per
-/// version the store records of a file in that folder, as the module docs
-/// describe. Its name does not end in `.log`, which the ignore lists of many
-/// projects name, so `git add` does not pass over it.
-pub const LOG_FILENAME: &str = "arcform-log.txt";
+/// The version history a protocol's folder holds beside `arcform.yaml`: one
+/// JSON line per version the store records of a file in that folder, as the
+/// module docs describe. It is named for what it holds and not for the tool,
+/// with the Protocol's own name on each line rather than in the file's name, so
+/// renaming the Protocol leaves the file where it is. Its name does not end in
+/// `.log`, which the ignore lists of many projects name, so `git add` does not
+/// pass over it.
+pub const VERSIONS_FILENAME: &str = "protocol-versions.jsonl";
+
+/// The name the version history had before it was [`VERSIONS_FILENAME`]. A
+/// folder holding only this file still has its versions read from it, and the
+/// next version recorded in the folder renames it.
+const OLD_VERSIONS_FILENAME: &str = "arcform-log.txt";
+
+/// The version history of the protocol folder `folder`, to read: the file under
+/// its name, or under its old name when only that is there.
+pub(crate) fn versions_file(folder: &Path) -> PathBuf {
+    let current = folder.join(VERSIONS_FILENAME);
+    let old = folder.join(OLD_VERSIONS_FILENAME);
+    if !current.exists() && old.is_file() {
+        old
+    } else {
+        current
+    }
+}
+
+/// Give the version history of `folder` its name, when the folder holds it only
+/// under its old one: git sees the rename in the next commit. A folder with a
+/// `.gitattributes` file gains the merge rule for the new name, after the rule for
+/// the old one, which is left as it was; a folder with none is given none here, as
+/// it had none before. A folder holding both names, or neither, is left as it is.
+fn rename_old_versions_file(folder: &Path) -> std::io::Result<()> {
+    let current = folder.join(VERSIONS_FILENAME);
+    let old = folder.join(OLD_VERSIONS_FILENAME);
+    if current.exists() || !std::fs::symlink_metadata(&old).is_ok_and(|m| m.is_file()) {
+        return Ok(());
+    }
+    std::fs::rename(old, current)?;
+    let attributes = folder.join(crate::edit::ATTRIBUTES_FILENAME);
+    if std::fs::symlink_metadata(attributes).is_ok_and(|m| m.is_file()) {
+        // The line is the version's; a rule that cannot be added leaves the merge
+        // as git would make it without one.
+        let _ = crate::edit::write_merge_rule(folder);
+    }
+    Ok(())
+}
 
 /// Names the way a caller that runs `arc` as a child process reached it, so the
 /// versions the command line writes carry that word instead of `terminal`. Unset
@@ -970,7 +1015,7 @@ impl LocalHistory {
         let newest = entries_in(key_dir)?
             .last()
             .and_then(|entry| parse_id(&entry.id));
-        let wanted: Vec<String> = logged_versions(&folder.join(LOG_FILENAME), &name)
+        let wanted: Vec<String> = logged_versions(&versions_file(folder), &name)
             .into_iter()
             .filter(|(stamp, _)| newest.is_none_or(|(millis, seq, _)| *stamp > (millis, seq)))
             .map(|(_, id)| id)
@@ -1210,9 +1255,9 @@ pub(crate) fn log_place_line(file: &Path) -> String {
         .and_then(|name| protocol_folder(&dir.join(name)).map(Path::to_path_buf));
     match folder {
         Some(folder) => {
-            let log = folder.join(LOG_FILENAME);
+            let log = versions_file(&folder);
             format!(
-                "log: one line per version, naming its file and no contents, at {}{} — inside \
+                "versions: one line per version, naming its file and no contents, at {}{} — inside \
                  the protocol, so it goes with the folder and `git add` stages it",
                 log.display(),
                 if log.exists() {
@@ -1223,8 +1268,8 @@ pub(crate) fn log_place_line(file: &Path) -> String {
             )
         }
         None => format!(
-            "log: none — no folder at or above {} holds {MANIFEST_FILENAME}, so no line names \
-             its versions",
+            "versions: none — no folder at or above {} holds {MANIFEST_FILENAME}, so no line \
+             names its versions",
             dir.display()
         ),
     }
@@ -1327,12 +1372,13 @@ fn append_log_line(file: &Path, entry: &HistoryEntry, note: StepNote) -> std::io
     let Some((folder, name)) = log_place(file) else {
         return Ok(());
     };
+    rename_old_versions_file(folder)?;
 
     let mut log = std::fs::OpenOptions::new()
         .read(true)
         .append(true)
         .create(true)
-        .open(folder.join(LOG_FILENAME))?;
+        .open(folder.join(VERSIONS_FILENAME))?;
     let mut bytes = Vec::new();
     if log.metadata()?.len() > 0 {
         let mut last = [0u8; 1];
@@ -1342,8 +1388,19 @@ fn append_log_line(file: &Path, entry: &HistoryEntry, note: StepNote) -> std::io
             bytes.push(b'\n');
         }
     }
-    bytes.extend_from_slice(log_line(&name, entry, note).as_bytes());
+    bytes.extend_from_slice(log_line(&protocol_name(folder), &name, entry, note).as_bytes());
     log.write_all(&bytes)
+}
+
+/// The `name:` of the Protocol in `folder`, read from its `arcform.yaml` as YAML
+/// and not through the loader, which refuses a spec for much besides its name, so
+/// a version of a spec the loader refuses still names its Protocol. `None` when the
+/// file cannot be read or holds no text `name`.
+fn protocol_name(folder: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(folder.join(MANIFEST_FILENAME)).ok()?;
+    let spec: serde_yaml::Value = serde_yaml::from_str(&text).ok()?;
+    let name = spec.get("name")?.as_str()?.trim();
+    (!name.is_empty()).then(|| name.to_string())
 }
 
 /// The protocol folder whose log names the versions of `file`, a path under a
@@ -1390,11 +1447,15 @@ fn logged_versions(log: &Path, name: &str) -> Vec<((u64, u32), String)> {
     found
 }
 
-/// One line of a protocol's [`LOG_FILENAME`], as [`parse_log_line`] reads it.
+/// One line of a protocol's [`VERSIONS_FILENAME`], as [`parse_version_line`] reads it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LogLine {
+pub struct VersionLine {
     /// When the version was recorded, as the line writes it (RFC 3339).
     pub at: String,
+    /// The name of the Protocol the line was written for, its `arcform.yaml`'s
+    /// `name:` then; `None` for a line that names none, as lines written before
+    /// arc named the Protocol on each line do.
+    pub protocol: Option<String>,
     /// The file the version is of, as a path inside the protocol's folder.
     pub file: String,
     /// The kind word of the entry, for example `save` or `checkpoint`.
@@ -1408,9 +1469,9 @@ pub struct LogLine {
     pub steps: Vec<(String, String)>,
 }
 
-/// The line `text` as a [`LogLine`], or `None` when it is not one of the log's.
+/// The line `text` as a [`VersionLine`], or `None` when it is not one of the log's.
 /// A line's `step` and `change` pair and its `steps` list both come back as `steps`.
-pub(crate) fn parse_log_line(text: &str) -> Option<LogLine> {
+pub(crate) fn parse_version_line(text: &str) -> Option<VersionLine> {
     /// A step and how it changed.
     #[derive(serde::Deserialize)]
     struct Pair {
@@ -1421,6 +1482,7 @@ pub(crate) fn parse_log_line(text: &str) -> Option<LogLine> {
     #[derive(serde::Deserialize)]
     struct Raw {
         at: String,
+        protocol: Option<String>,
         file: String,
         kind: String,
         interface: Option<String>,
@@ -1435,8 +1497,9 @@ pub(crate) fn parse_log_line(text: &str) -> Option<LogLine> {
         steps.push((step, change));
     }
     steps.extend(raw.steps.into_iter().flatten().map(|p| (p.step, p.change)));
-    Some(LogLine {
+    Some(VersionLine {
         at: raw.at,
+        protocol: raw.protocol,
         file: raw.file,
         kind: raw.kind,
         interface: raw.interface,
@@ -1448,12 +1511,14 @@ pub(crate) fn parse_log_line(text: &str) -> Option<LogLine> {
 /// The log's line for `entry`, a version of the file named `name` inside its
 /// protocol folder: one JSON object with the keys the module docs give,
 /// newline included.
-fn log_line(name: &str, entry: &HistoryEntry, note: StepNote) -> String {
+fn log_line(protocol: &Option<String>, name: &str, entry: &HistoryEntry, note: StepNote) -> String {
     /// One line of the log. The fields serialise in this order, and a field
     /// that is `None` is left out of the object.
     #[derive(serde::Serialize)]
     struct Line<'a> {
         at: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        protocol: Option<&'a str>,
         file: &'a str,
         kind: &'static str,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -1493,6 +1558,7 @@ fn log_line(name: &str, entry: &HistoryEntry, note: StepNote) -> String {
     }
     let line = Line {
         at: humantime::format_rfc3339_millis(entry.at).to_string(),
+        protocol: protocol.as_deref(),
         file: name,
         kind: entry.kind.tag(),
         interface: entry.way.as_ref().map(HistoryWay::as_str),
@@ -2102,7 +2168,7 @@ mod tests {
         // new one, and keeps the newest the bound allows.
         let copy = tmp.path().join("copy");
         std::fs::create_dir_all(&copy).unwrap();
-        for name in [MANIFEST_FILENAME, LOG_FILENAME] {
+        for name in [MANIFEST_FILENAME, VERSIONS_FILENAME] {
             std::fs::copy(dir.join(name), copy.join(name)).unwrap();
         }
         assert_eq!(texts(&history, &copy), kept);

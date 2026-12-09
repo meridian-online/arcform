@@ -80,7 +80,7 @@ Beyond recording and running, the rest of the loop has a verb each, and each has
     fails_with: unknown status
 ```
 
-`arc history list` shows each recording as a version, and `arcform-log.txt` in the folder lists them, so the record goes with the Protocol through git. The database lives outside the folder, in `~/.arcform/db`, unless `arc create-protocol --db <file>` names one.
+`arc history list` shows each recording as a version, and `protocol-versions.jsonl` in the folder lists them, so the record goes with the Protocol through git. The database lives outside the folder, in `~/.arcform/db`, unless `arc create-protocol --db <file>` names one.
 
 ## Using arc from an agent
 
@@ -144,7 +144,7 @@ Through these tools an agent can start a Protocol, look at its tables, query the
 | --- | --- |
 | `protocol_create` | Make a new Protocol, as `arc create-protocol` does. |
 | `protocol_read` | Read a Protocol without running it: each step's kind, statements and asset dependencies, plus the pipeline's assets and warnings. |
-| `protocol_run` | Run a Protocol and return its run record: each step's outcome, the assets and the engine. |
+| `protocol_run` | Run a Protocol and return its run log: each step's outcome, the assets and the engine. |
 | `table_describe` | A table's row count, columns, types, null counts and five sample rows, read-only. |
 | `sql_query` | Run SELECT statements against a Protocol's database, read-only, and return the rows. |
 | `sql_recognise` | Say what arc reads a SQL statement as: an operation it holds, or none. |
@@ -290,29 +290,32 @@ The two libraries are designed to complement each other. FineType's JSON Schema 
 
 ---
 
-## The log in a Protocol's folder
+## The version history in a Protocol's folder
 
-Each version arc's local history records of `arcform.yaml`, or of a file beside it such as a chart file under `charts/`, adds one line to `arcform-log.txt` in the Protocol's folder. The snapshots themselves stay outside the Protocol, in `$ARCFORM_HISTORY_DIR` or `~/.arcform/history`, where `arc history` lists, shows and restores them on the machine that recorded them. The log goes with the folder, through git, a synced drive or an archive, and says which file was recorded, when, through which interface and with which steps. A line holds no contents of any file. The ignore list `arc create-protocol` and `arc init` write does not name the log, so `git add` stages it beside `arcform.yaml`, and `arc history list` ends by saying where it is.
+Each version arc's local history records of `arcform.yaml`, or of a file beside it such as a chart file under `charts/`, adds one line to `protocol-versions.jsonl` in the Protocol's folder. The snapshots themselves stay outside the Protocol, in `$ARCFORM_HISTORY_DIR` or `~/.arcform/history`, where `arc history` lists, shows and restores them on the machine that recorded them. The version history goes with the folder, through git, a synced drive or an archive, and says which file was recorded, when, through which interface and with which steps. A line holds no contents of any file. The ignore list `arc create-protocol` and `arc init` write does not name the version history, so `git add` stages it beside `arcform.yaml`, and `arc history list` ends by saying where it is.
 
-A folder renamed, moved or copied on the same machine keeps its versions. The snapshots are keyed to the folder's path, and `arc history` in the folder's new place finds them again through the log: each version the log names that this machine's store holds for a file of the same name is copied under the new path, so `arc history list` prints what it printed before and `arc history restore` writes the bytes it wrote before. A copy and its original list the same versions when the copy is made, and from the first version either records after it, each lists its own. A version is found by the id its line names and never by a file's contents, so a fresh Protocol with the same files, or a clone on another machine, lists from its own first version on.
+A folder renamed, moved or copied on the same machine keeps its versions. The snapshots are keyed to the folder's path, and `arc history` in the folder's new place finds them again through the version history: each version the version history names that this machine's store holds for a file of the same name is copied under the new path, so `arc history list` prints what it printed before and `arc history restore` writes the bytes it wrote before. A copy and its original list the same versions when the copy is made, and from the first version either records after it, each lists its own. A version is found by the id its line names and never by a file's contents, so a fresh Protocol with the same files, or a clone on another machine, lists from its own first version on.
 
-Two people who share a Protocol through git record versions in their own clones, and both of their commits append to the log. `arc create-protocol`, `arc init` and `arc init --from-descriptor` write a `.gitattributes` beside the ignore list with one line naming the log, `/arcform-log.txt merge=union`, which tells git to merge the log by keeping both sides' lines. The merge then has no conflict on the log, and the merged log holds each clone's lines once. The lines stay in the order git leaves them, which is not time order, so a reader that wants time order sorts by `at`, the time each line carries. A `.gitattributes` already in the folder keeps its lines and gains that one after them, unless a line of it already sets the log's `merge` attribute, which is then left as written. A Protocol made before arc wrote the file, or by hand, has no such line, and the first merge of two clones' logs conflicts until the line is added to the folder's `.gitattributes`.
+Two people who share a Protocol through git record versions in their own clones, and both of their commits append to the version history. `arc create-protocol`, `arc init` and `arc init --from-descriptor` write a `.gitattributes` beside the ignore list with one line naming the version history, `/protocol-versions.jsonl merge=union`, which tells git to merge the version history by keeping both sides' lines. The merge then has no conflict on the version history, and the merged version history holds each clone's lines once. The lines stay in the order git leaves them, which is not time order, so a reader that wants time order sorts by `at`, the time each line carries. A `.gitattributes` already in the folder keeps its lines and gains that one after them, unless a line of it already sets the version history's `merge` attribute, which is then left as written. A Protocol made before arc wrote the file, or by hand, has no such line, and the first merge of two clones' version histories conflicts until the line is added to the folder's `.gitattributes`.
 
-Each line is one JSON object, so the log is newline-delimited JSON that any JSON reader parses line by line:
+A folder whose version history is still `arcform-log.txt`, its earlier name, has its versions read from that file, and the next version arc records in the folder renames it to `protocol-versions.jsonl`, so git sees a rename in the next commit.
+
+Each line is one JSON object, so the version history is newline-delimited JSON that any JSON reader parses line by line:
 
 ```json
-{"at":"2026-10-03T07:15:02.123Z","file":"arcform.yaml","kind":"save","interface":"app","version":"1791011702123-000-save","step":"big_orders","change":"changed"}
+{"at":"2026-10-03T07:15:02.123Z","protocol":"orders","file":"arcform.yaml","kind":"save","interface":"app","version":"1791011702123-000-save","step":"big_orders","change":"changed"}
 ```
 
-At that time `arcform.yaml` was saved in the app, as the version `arc history list` prints with that id, and the save changed the step `big_orders`. A save that touched several steps names each of them in one line:
+At that time the `arcform.yaml` of the Protocol `orders` was saved in the app, as the version `arc history list` prints with that id, and the save changed the step `big_orders`. A save that touched several steps names each of them in one line:
 
 ```json
-{"at":"2026-10-03T07:16:40.456Z","file":"arcform.yaml","kind":"save","interface":"app","version":"1791011800456-000-save","steps":[{"step":"tally","change":"changed"},{"step":"big_orders","change":"added"}]}
+{"at":"2026-10-03T07:16:40.456Z","protocol":"orders","file":"arcform.yaml","kind":"save","interface":"app","version":"1791011800456-000-save","steps":[{"step":"tally","change":"changed"},{"step":"big_orders","change":"added"}]}
 ```
 
 The keys:
 
 - `at`: the time the version was recorded, RFC 3339 in UTC to the millisecond.
+- `protocol`: the Protocol's name, the `name:` its `arcform.yaml` held when the line was written, so a line read on its own says which Protocol it is about. The name is in each line rather than in the file's name, so renaming the Protocol leaves the file where it is. A line written before arc named the Protocol has no `protocol`.
 - `file`: the file's path inside the folder, with `/` between its parts.
 - `kind`: `save`, `checkpoint` or `unsaved`.
 - `interface`: the way arc was reached, `terminal` for the `arc` command line, `mcp` for a tool of `arc mcp`, or the word the app or another library caller names for itself. A version recorded with no way has no `interface`.

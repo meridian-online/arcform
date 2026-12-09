@@ -131,7 +131,7 @@ pub enum Commands {
     /// about to replace. The snapshots go into `$ARCFORM_HISTORY_DIR`
     /// (default `~/.arcform/history`) — outside the protocol directory,
     /// invisible to `git status`, keyed to the protocol's path — and each
-    /// version gets one line, with no contents, in `arcform-log.txt` in the
+    /// version gets one line, with no contents, in `protocol-versions.jsonl` in the
     /// protocol's folder, which goes with the folder and which `git add`
     /// stages. A folder renamed, moved or copied on this machine finds its
     /// snapshots again through that log. Each file keeps a history
@@ -4032,11 +4032,11 @@ mod tests {
     // entries, show hands back exact bytes, restore rolls back and reports.
     /// A writer that refuses the line `arc history list` writes about the log,
     /// and takes every other.
-    struct RefusesTheLogLine(Vec<u8>);
+    struct RefusesTheVersionLine(Vec<u8>);
 
-    impl std::io::Write for RefusesTheLogLine {
+    impl std::io::Write for RefusesTheVersionLine {
         fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            if buf.starts_with(b"log: ") {
+            if buf.starts_with(b"versions: ") {
                 return Err(std::io::Error::other("the log line is refused"));
             }
             self.0.extend_from_slice(buf);
@@ -4057,7 +4057,7 @@ mod tests {
         let dir = base.path().join("notes");
         create_protocol(&dir, None, None, None, &history).unwrap();
 
-        let mut out = RefusesTheLogLine(Vec::new());
+        let mut out = RefusesTheVersionLine(Vec::new());
         let refused = history_list(&dir, None, &history, &mut out);
         let written = String::from_utf8(out.0).unwrap();
         assert!(written.contains("policy: "), "{written}");

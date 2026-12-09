@@ -116,9 +116,9 @@
 //! - [`record_step_with_history`] — [`record_step`], same discipline
 //! - [`HISTORY_MAX_ENTRIES`], [`HISTORY_MERGE_WINDOW`] — the retention policy,
 //!   as constants a surface can print beside the entries it governs
-//! - [`LOG_FILENAME`] — the log in a protocol's folder that names each version
+//! - [`VERSIONS_FILENAME`] — the log in a protocol's folder that names each version
 //!   the store records of a file there, one line each, with no contents
-//! - [`LogLine`] — one such line as a value, and [`HISTORY_WAY_ENV`], the variable
+//! - [`VersionLine`] — one such line as a value, and [`HISTORY_WAY_ENV`], the variable
 //!   that names the way the `arc` command line records under when a caller runs it
 //!
 //! Reading a Protocol written by someone else (the `protocol_read` module's docs
@@ -130,7 +130,7 @@
 //! - [`run_tables`], [`RunTables`] — the tables a run made, with their content hashes,
 //!   from the run's contract (sources it only read are not included)
 //! - [`report_run`] — the run `report.md` names
-//! - [`read_log`] — the lines of the log, in file order
+//! - [`read_versions`] — the lines of the log, in file order
 //!
 //! Reading a Protocol without running it (the `protocol_reading` module's docs
 //! carry the detail; reads the folder and writes nothing):
@@ -275,7 +275,7 @@ pub use crate::edit::{
 pub use crate::error::{Error, Result};
 pub use crate::history::{
     HISTORY_MAX_ENTRIES, HISTORY_MERGE_WINDOW, HISTORY_WAY_ENV, HistoryEntry, HistoryKind,
-    HistoryWay, LOG_FILENAME, LocalHistory, LogLine, edit_spec_with_history,
+    HistoryWay, LocalHistory, VERSIONS_FILENAME, VersionLine, edit_spec_with_history,
     record_step_with_history,
 };
 pub use crate::manifest::{
@@ -283,7 +283,9 @@ pub use crate::manifest::{
     PackPin, Param, RetryPolicy, Severity, Step,
 };
 pub use crate::precondition::{FreshConfig, ModifiedAfterConfig, Precondition, ToolConfig};
-pub use crate::protocol_read::{RunTables, protocol_db_path, read_log, report_run, run_tables};
+pub use crate::protocol_read::{
+    RunTables, protocol_db_path, read_versions, report_run, run_tables,
+};
 pub use crate::protocol_reading::{
     AssetReading, Declared, OperatorRef, OperatorRole, OperatorRoles, ProtocolReading, ReadOptions,
     StatementReading, StepKind, StepReading, operator_roles, read_protocol,

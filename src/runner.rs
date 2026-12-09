@@ -571,7 +571,7 @@ pub(crate) fn check_engine_version(
 }
 
 /// The notice for a run whose engine differs, in major and minor, from the DuckDB the
-/// Protocol's newest run record names (`previous`, its `run.engine.duckdb_cli`), or `None`.
+/// Protocol's newest run log names (`previous`, its `run.engine.duckdb_cli`), or `None`.
 ///
 /// Both versions are read as the engine check reads them: a development build of a release's
 /// own commit, which Homebrew's DuckDB prints, is that release. A previous version arc cannot
@@ -892,7 +892,7 @@ pub fn run_with_options(
         }
     }
 
-    // Start a new run record.
+    // Start a new run log.
     let run_id = state.start_run()?;
     env_map.insert(RUN_ID_ENV.to_string(), run_id.clone());
     if publish {
@@ -900,7 +900,7 @@ pub fn run_with_options(
     }
     // Uploads an earlier run in this process queued and never took are not this run's.
     #[cfg(feature = "http-fetch")]
-    drop(crate::lake::take_run_record_uploads());
+    drop(crate::lake::take_run_log_uploads());
 
     // Who produces what — computed once, consulted both by staleness detection and by
     // the artifact hash each successful step records for the *next* run to compare.
@@ -984,7 +984,7 @@ pub fn run_with_options(
     let contract_params = contract::param_entries(&manifest.params, &dotenv_vars, cli_params);
     // Every measure this run has taken so far, in run order: what a check reads as `measures`.
     let mut run_measures: IndexMap<String, Option<f64>> = IndexMap::new();
-    // Otherwise they come from the run records with the same parameters, loaded once
+    // Otherwise they come from the run logs with the same parameters, loaded once
     // before the first step.
     let run_history = match history_csv {
         Some(rows) => rows,
@@ -1894,8 +1894,8 @@ pub fn run_with_options(
     }
 
     // --- The end of the run: record, on_exit, record again, upload, webhook ---
-    // arc writes the run record, then runs `on_exit`, which can read it through
-    // `ARC_RUN_RECORD`, then writes it again with what the hook changed (a refused hook
+    // arc writes the run log, then runs `on_exit`, which can read it through
+    // `ARC_RUN_LOG`, then writes it again with what the hook changed (a refused hook
     // fails a run that had succeeded, as before), then uploads the published copy, then
     // sends the webhook, so the webhook always reports the final outcome.
     // on_exit runs if on_init was attempted OR if any steps ran (even without on_init).
@@ -1982,7 +1982,7 @@ pub fn run_with_options(
     if let Some(exit_hook) = exit_hook {
         let mut exit_env = env_map.clone();
         exit_env.insert(
-            RUN_RECORD_ENV.to_string(),
+            RUN_LOG_ENV.to_string(),
             runs_dir
                 .join(format!("{run_id}.json"))
                 .display()
@@ -2091,16 +2091,16 @@ pub fn run_with_options(
     stream.complete(&outcome);
     print!("{}", contract::render_dag(&run_contract));
 
-    // A live publish's run record, uploaded beside its snapshot now the record is
+    // A live publish's run log, uploaded beside its snapshot now the record is
     // complete. The snapshot is already committed, so a failed upload fails the run
     // and names both.
     #[cfg(feature = "http-fetch")]
     let (step_loop_result, record_address) = {
-        let uploads = crate::lake::take_run_record_uploads();
+        let uploads = crate::lake::take_run_log_uploads();
         let address = uploads.first().map(|upload| upload.url.clone());
         match (
             step_loop_result,
-            upload_run_records(
+            upload_run_logs(
                 dir,
                 &runs_dir,
                 &run_id,
@@ -2205,8 +2205,8 @@ fn settle_pin_recheck(result: Result<()>, recheck: Result<()>) -> (Result<()>, b
     }
 }
 
-/// The variable `on_exit` reads the run record's path from.
-pub(crate) const RUN_RECORD_ENV: &str = "ARC_RUN_RECORD";
+/// The variable `on_exit` reads the run log's path from.
+pub(crate) const RUN_LOG_ENV: &str = "ARC_RUN_LOG";
 /// The variable `on_exit` reads the run's status from: `passed`, `warned` or `failed`.
 pub(crate) const CHECKS_STATUS_ENV: &str = "ARC_CHECKS_STATUS";
 
@@ -2277,7 +2277,7 @@ fn send_notify(
     }
 }
 
-/// The values a public run record must not carry: each credential's `key_id` and
+/// The values a public run log must not carry: each credential's `key_id` and
 /// `secret` (from the dotenv files or else the process environment), and every
 /// dotenv value whose name looks secret. An endpoint, region or account id is not
 /// one, and nor is an ordinary dotenv param, which the public copy redacts anyway.
@@ -2321,11 +2321,11 @@ fn record_secrets(manifest: &Manifest, dotenv: &HashMap<String, String>) -> Vec<
 /// these bytes (two publish steps in one run queue the same key). Every upload is
 /// tried; the first failure is returned, and any other printed.
 #[cfg(feature = "http-fetch")]
-fn upload_run_records(
+fn upload_run_logs(
     dir: &Path,
     runs_dir: &Path,
     run_id: &str,
-    uploads: Vec<crate::lake::RunRecordUpload>,
+    uploads: Vec<crate::lake::RunLogUpload>,
     secrets: &[String],
     check_samples: bool,
 ) -> Result<()> {
@@ -2355,7 +2355,7 @@ fn upload_run_records(
             }
         });
         if let Err(reason) = result {
-            let e = Error::RunRecordUpload {
+            let e = Error::RunLogUpload {
                 key: upload.key,
                 snapshot_id: upload.snapshot_id,
                 reason,
@@ -2370,7 +2370,7 @@ fn upload_run_records(
     first.map_or(Ok(()), Err)
 }
 
-/// The run record as it is published beside a snapshot, in a public bucket: the
+/// The run log as it is published beside a snapshot, in a public bucket: the
 /// Protocol directory, which the record names absolutely, rewritten to `.` in every
 /// key and string, and refused outright if any key or string still names the home
 /// directory or a path under it, anywhere in it. The record on disk keeps its paths.
@@ -2385,7 +2385,7 @@ fn public_record(
     const MIN_SECRET_LEN: usize = 8;
     /// What the published copy says in place of a check's error.
     const PUBLISHED_CHECK_ERROR: &str =
-        "the check's query did not run; the local run record holds DuckDB's message";
+        "the check's query did not run; the local run log holds DuckDB's message";
 
     /// SQL text and command lines give way to their SHA-256, and a parameter that
     /// came from a dotenv file gives up its value: none of them belongs in a public
@@ -3991,14 +3991,14 @@ fn upstream_unchanged(
 }
 
 #[cfg(all(test, feature = "http-fetch"))]
-mod run_record_upload_tests {
+mod run_log_upload_tests {
     use super::*;
-    use crate::lake::RunRecordUpload;
+    use crate::lake::RunLogUpload;
     use crate::lake::store::{DirStore, ObjectStore, PutCondition};
     use std::sync::Arc;
 
-    fn upload(store: &Arc<DirStore>, key: &str) -> RunRecordUpload {
-        RunRecordUpload {
+    fn upload(store: &Arc<DirStore>, key: &str) -> RunLogUpload {
+        RunLogUpload {
             store: Arc::clone(store) as Arc<dyn ObjectStore>,
             key: key.to_string(),
             url: format!("https://lake.example/{key}"),
@@ -4007,14 +4007,14 @@ mod run_record_upload_tests {
     }
 
     #[test]
-    fn the_run_record_is_uploaded_once_and_a_refusal_names_the_key_and_the_snapshot() {
+    fn the_run_log_is_uploaded_once_and_a_refusal_names_the_key_and_the_snapshot() {
         let dir = tempfile::tempdir().unwrap();
         let runs = dir.path().join("runs");
         std::fs::create_dir_all(&runs).unwrap();
         std::fs::write(runs.join("r1.json"), b"{\"run\":1}").unwrap();
         let store = Arc::new(DirStore::new(dir.path().join("store")));
 
-        upload_run_records(
+        upload_run_logs(
             dir.path(),
             &runs,
             "r1",
@@ -4033,7 +4033,7 @@ mod run_record_upload_tests {
             .put("runs/r2.json", b"other", PutCondition::Any, None)
             .unwrap();
         std::fs::write(runs.join("r2.json"), b"{}").unwrap();
-        let e = upload_run_records(
+        let e = upload_run_logs(
             dir.path(),
             &runs,
             "r2",
@@ -4050,7 +4050,7 @@ mod run_record_upload_tests {
         assert_eq!(store.get("runs/r2.json").unwrap().unwrap().0, b"other");
 
         // Nothing queued: nothing to do.
-        upload_run_records(dir.path(), &runs, "r3", Vec::new(), &[], true).unwrap();
+        upload_run_logs(dir.path(), &runs, "r3", Vec::new(), &[], true).unwrap();
     }
 
     /// Two publish steps in one run queue the same record: the second finds this
@@ -4062,7 +4062,7 @@ mod run_record_upload_tests {
         std::fs::create_dir_all(&runs).unwrap();
         std::fs::write(runs.join("r1.json"), b"{\"run\":1}").unwrap();
         let store = Arc::new(DirStore::new(dir.path().join("store")));
-        upload_run_records(
+        upload_run_logs(
             dir.path(),
             &runs,
             "r1",
@@ -4075,7 +4075,7 @@ mod run_record_upload_tests {
         )
         .unwrap();
         // A later run of the same id (a retry) also finds it in place.
-        upload_run_records(
+        upload_run_logs(
             dir.path(),
             &runs,
             "r1",
@@ -4126,7 +4126,7 @@ mod run_record_upload_tests {
             let v: serde_json::Value = serde_json::from_str(&text).unwrap();
             assert_eq!(
                 v["steps"][0]["check"]["error"],
-                "the check's query did not run; the local run record holds DuckDB's message"
+                "the check's query did not run; the local run log holds DuckDB's message"
             );
             assert_eq!(v["steps"][1]["check"]["error"], serde_json::Value::Null);
         }
@@ -4182,7 +4182,7 @@ mod run_record_upload_tests {
         let secrets = vec!["s3cr3t-value-123".to_string(), "short".to_string()];
         let run = |id: &str, record: serde_json::Value| {
             std::fs::write(runs.join(format!("{id}.json")), record.to_string()).unwrap();
-            upload_run_records(
+            upload_run_logs(
                 dir.path(),
                 &runs,
                 id,
@@ -4259,7 +4259,7 @@ mod run_record_upload_tests {
         let store = Arc::new(DirStore::new(dir.path().join("store")));
         let run = |id: &str, record: serde_json::Value| {
             std::fs::write(runs.join(format!("{id}.json")), record.to_string()).unwrap();
-            upload_run_records(
+            upload_run_logs(
                 dir.path(),
                 &runs,
                 id,
@@ -4300,7 +4300,7 @@ mod run_record_upload_tests {
         let bytes = serde_json::to_vec(&record).unwrap();
         std::fs::write(runs.join("r1.json"), &bytes).unwrap();
         let store = Arc::new(DirStore::new(dir.path().join("store")));
-        upload_run_records(
+        upload_run_logs(
             &protocol,
             &runs,
             "r1",
@@ -4331,7 +4331,7 @@ mod run_record_upload_tests {
             "sql": { "text": format!("SELECT * FROM read_csv('{home}/elsewhere/x.csv')") }
         });
         std::fs::write(runs.join("r3.json"), serde_json::to_vec(&leak).unwrap()).unwrap();
-        let e = upload_run_records(
+        let e = upload_run_logs(
             &protocol,
             &runs,
             "r3",
@@ -4347,7 +4347,7 @@ mod run_record_upload_tests {
         // The directory given with a trailing `/` is rewritten all the same.
         let slashed = std::path::PathBuf::from(format!("{shown}/"));
         std::fs::write(runs.join("r4.json"), &bytes).unwrap();
-        upload_run_records(
+        upload_run_logs(
             &slashed,
             &runs,
             "r4",
@@ -4365,7 +4365,7 @@ mod run_record_upload_tests {
             "sql": { "text": format!("SET home_directory='{home}'") }
         });
         std::fs::write(runs.join("r5.json"), serde_json::to_vec(&bare).unwrap()).unwrap();
-        let e = upload_run_records(
+        let e = upload_run_logs(
             &protocol,
             &runs,
             "r5",
@@ -4395,10 +4395,9 @@ mod run_record_upload_tests {
             )
             .unwrap();
             let key = format!("runs/{id}.json");
-            let e =
-                upload_run_records(&protocol, &runs, &id, vec![upload(&store, &key)], &[], true)
-                    .unwrap_err()
-                    .to_string();
+            let e = upload_run_logs(&protocol, &runs, &id, vec![upload(&store, &key)], &[], true)
+                .unwrap_err()
+                .to_string();
             assert!(e.contains("home directory"), "{text}: {e}");
             assert!(store.get(&key).unwrap().is_none());
         }
@@ -4414,12 +4413,11 @@ mod run_record_upload_tests {
                 serde_json::to_vec(&dotted).unwrap(),
             )
             .unwrap();
-            upload_run_records(&protocol, &runs, &id, vec![upload(&store, &key)], &[], true)
-                .unwrap();
+            upload_run_logs(&protocol, &runs, &id, vec![upload(&store, &key)], &[], true).unwrap();
         }
         let longer = serde_json::json!({ "note": format!("{home}es/x") });
         std::fs::write(runs.join("r6.json"), serde_json::to_vec(&longer).unwrap()).unwrap();
-        upload_run_records(
+        upload_run_logs(
             &protocol,
             &runs,
             "r6",
@@ -4433,7 +4431,7 @@ mod run_record_upload_tests {
         // upload rather than publishing it.
         let leak = serde_json::json!({ "db": format!("{home}/elsewhere/pipeline.db") });
         std::fs::write(runs.join("r2.json"), serde_json::to_vec(&leak).unwrap()).unwrap();
-        let e = upload_run_records(
+        let e = upload_run_logs(
             &protocol,
             &runs,
             "r2",
@@ -12442,7 +12440,7 @@ steps:
             step_sql
         );
 
-        // Run record carries both skipped statements in execution order.
+        // Run log carries both skipped statements in execution order.
         let contract = only_contract(dir.path());
         assert_eq!(
             contract.run.engine.skipped_installs,
@@ -12495,7 +12493,7 @@ steps:
     }
 
     #[test]
-    fn run_record_marks_unreported_sql_steps_hooks_and_checks_and_omits_when_all_answer() {
+    fn run_log_marks_unreported_sql_steps_hooks_and_checks_and_omits_when_all_answer() {
         use crate::contract::UnreportedExtensions;
 
         // 1. Passing step that answers (loads nothing) omits extensions_unreported.

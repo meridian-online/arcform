@@ -21,11 +21,11 @@ pub(crate) mod rebase;
 #[cfg(test)]
 pub(crate) mod test_server;
 
-/// A run record a live publish asked to have uploaded once the run ends.
-pub(crate) struct RunRecordUpload {
+/// A run log a live publish asked to have uploaded once the run ends.
+pub(crate) struct RunLogUpload {
     pub store: Arc<dyn ObjectStore>,
     /// The record's key, `<runs><run_id>.json`: `runs` is the configured prefix
-    /// (default `runs/`), and a manifest entry's `run.record` is `public_base` plus this.
+    /// (default `runs/`), and a manifest entry's `run.log` is `public_base` plus this.
     pub key: String,
     /// Where the record can be read once uploaded: `public_base` plus `key`.
     pub url: String,
@@ -41,18 +41,18 @@ thread_local! {
     /// the runner uploads it after writing the record. Per thread, because a run
     /// calls its steps on its own thread: two runs in one process (or two tests)
     /// never take each other's uploads.
-    static RUN_RECORD_UPLOADS: RefCell<Vec<RunRecordUpload>> = const { RefCell::new(Vec::new()) };
+    static RUN_LOG_UPLOADS: RefCell<Vec<RunLogUpload>> = const { RefCell::new(Vec::new()) };
 }
 
-/// Queue the finished run record for upload to `key` in `store`.
-pub(crate) fn queue_run_record_upload(
+/// Queue the finished run log for upload to `key` in `store`.
+pub(crate) fn queue_run_log_upload(
     store: Arc<dyn ObjectStore>,
     key: String,
     url: String,
     snapshot_id: i64,
 ) {
-    RUN_RECORD_UPLOADS.with_borrow_mut(|queue| {
-        queue.push(RunRecordUpload {
+    RUN_LOG_UPLOADS.with_borrow_mut(|queue| {
+        queue.push(RunLogUpload {
             store,
             key,
             url,
@@ -62,6 +62,6 @@ pub(crate) fn queue_run_record_upload(
 }
 
 /// Every upload queued on this thread, leaving the queue empty.
-pub(crate) fn take_run_record_uploads() -> Vec<RunRecordUpload> {
-    RUN_RECORD_UPLOADS.with_borrow_mut(std::mem::take)
+pub(crate) fn take_run_log_uploads() -> Vec<RunLogUpload> {
+    RUN_LOG_UPLOADS.with_borrow_mut(std::mem::take)
 }

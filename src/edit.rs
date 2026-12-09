@@ -533,7 +533,7 @@ pub(crate) enum MergeRule {
 /// The rule: git merges the Protocol's log by keeping both sides' lines. Anchored, so
 /// it names the log beside the file it sits in and no other log below it.
 fn merge_rule_line() -> String {
-    format!("/{} merge=union\n", crate::history::LOG_FILENAME)
+    format!("/{} merge=union\n", crate::history::VERSIONS_FILENAME)
 }
 
 /// A fresh attributes file: the rule, under a comment that names no file, so the rule
@@ -550,7 +550,7 @@ fn merge_rule_file_text() -> String {
 /// `union` or to anything else: an author who named another driver for the log made
 /// that choice, and a later line of ours would override it.
 fn sets_the_logs_merge(attributes: &[u8]) -> bool {
-    let log = crate::history::LOG_FILENAME;
+    let log = crate::history::VERSIONS_FILENAME;
     String::from_utf8_lossy(attributes).lines().any(|line| {
         let mut words = line.split_ascii_whitespace();
         let names_the_log = words.next().is_some_and(|pattern| {
@@ -2610,7 +2610,7 @@ steps:
 
     #[test]
     fn the_merge_rule_is_anchored_and_is_the_one_line_that_names_the_log() {
-        let log = crate::history::LOG_FILENAME;
+        let log = crate::history::VERSIONS_FILENAME;
         assert_eq!(merge_rule_line(), format!("/{log} merge=union\n"));
 
         let text = merge_rule_file_text();
@@ -2678,7 +2678,7 @@ steps:
 
     #[test]
     fn a_line_that_already_sets_the_logs_merge_is_left_alone() {
-        let log = crate::history::LOG_FILENAME;
+        let log = crate::history::VERSIONS_FILENAME;
         // Our own line, the same line unanchored, one with more attributes, one that
         // names another driver, and one that turns merging off: each is the author's.
         for theirs in [
@@ -2703,7 +2703,7 @@ steps:
 
     #[test]
     fn a_line_that_does_not_set_the_logs_merge_is_not_taken_for_one() {
-        let log = crate::history::LOG_FILENAME;
+        let log = crate::history::VERSIONS_FILENAME;
         for theirs in [
             // A comment, a longer name, another file's merge, the log's other attributes,
             // and a directory pattern that names more than the log.

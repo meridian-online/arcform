@@ -34,7 +34,7 @@ A raw step loads the data as it arrives, with no cleaning: cleaning belongs to t
 | Load a file as it arrives | `arc sql record "SELECT * FROM read_json('data/orders.json')" --name raw_orders --description "<why>" --dir <dir>` | `sql_record` with `sql`, `name`, `description`, `dir` |
 | Run the load | `arc run` (in the Protocol folder) | `protocol_run` with `dir` |
 
-Say before the first run that a fetch step reaches the network. Read the run record before profiling: a load that skipped or made an empty table gives you nothing to profile.
+Say before the first run that a fetch step reaches the network. Read the run log before profiling: a load that skipped or made an empty table gives you nothing to profile.
 
 ## 2. Profile
 
@@ -182,7 +182,7 @@ arc table profile raw_orders
 | `profile` fails on a URL or a spreadsheet | Load it with a raw step, run it, and use `table_profile` |
 | `finetype <version> is older than the minimum 0.6.54` | Tell the user to upgrade finetype to 0.6.54 or later: an older one types eight-digit numbers as dates |
 | `no database for this Protocol yet` | Run the load step, then profile |
-| `<table> has no rows to infer a schema from` | The load made an empty table. Read the run record and trace it upstream before profiling again |
+| `<table> has no rows to infer a schema from` | The load made an empty table. Read the run log and trace it upstream before profiling again |
 | `could not install or load the finetype DuckDB extension` | Check network access to install the community extension, set `FINETYPE_DUCKDB_EXT` to a local extension file, or validate a file (the source CSV, or a `parquet_export` of the table) with `validate` |
 | `no schema file at <path>` or `<path> is outside the Protocol folder` from `table_validate` | Save the schema first, at `schemas/<table>.json`, and pass that path relative to the Protocol folder |
 | `profile` or `validate` over MCP cannot find a file that is in the Protocol | Those tools run from the server's working directory and take no `dir`. Pass `file` and `schema` as absolute paths (`<dir>/schemas/<table>.json`) |

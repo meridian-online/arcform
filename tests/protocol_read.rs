@@ -10,7 +10,9 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
-use arcform::spec::{LOG_FILENAME, LogLine, protocol_db_path, read_log, report_run, run_tables};
+use arcform::spec::{
+    VERSIONS_FILENAME, VersionLine, protocol_db_path, read_versions, report_run, run_tables,
+};
 
 fn copy_dir(from: &Path, to: &Path) {
     std::fs::create_dir_all(to).unwrap();
@@ -131,25 +133,26 @@ fn report_run_names_the_reports_run() {
 }
 
 #[test]
-fn read_log_parses_every_line_kind() {
+fn read_versions_parses_every_line_kind() {
     let dir = tempfile::tempdir().unwrap();
-    assert!(read_log(dir.path()).unwrap().is_empty());
+    assert!(read_versions(dir.path()).unwrap().is_empty());
     let lines = [
-        r#"{"at":"2026-10-17T01:02:03.004Z","file":"arcform.yaml","kind":"save","interface":"mcp","version":"v1","step":"load","change":"added"}"#,
+        r#"{"at":"2026-10-17T01:02:03.004Z","protocol":"orders","file":"arcform.yaml","kind":"save","interface":"mcp","version":"v1","step":"load","change":"added"}"#,
         r#"{"at":"2026-10-17T01:02:04.004Z","file":"arcform.yaml","kind":"checkpoint","interface":"terminal","version":"v2","steps":[{"step":"a","change":"edited"},{"step":"b","change":"removed"}]}"#,
         r#"{"at":"2026-10-17T01:02:05.004Z","file":"charts/a.yaml","kind":"save","version":"v3"}"#,
         "this is not a log line",
         r#"{"at":"2026-10-17T01:02:06.004Z","file":"report.md","kind":"save","interface":"brightfield","version":"v4"}"#,
     ];
-    std::fs::write(dir.path().join(LOG_FILENAME), lines.join("\n") + "\n").unwrap();
-    let read = read_log(dir.path()).unwrap();
+    std::fs::write(dir.path().join(VERSIONS_FILENAME), lines.join("\n") + "\n").unwrap();
+    let read = read_versions(dir.path()).unwrap();
     let line = |at: &str,
                 file: &str,
                 kind: &str,
                 interface: Option<&str>,
                 version: &str,
-                steps: &[(&str, &str)]| LogLine {
+                steps: &[(&str, &str)]| VersionLine {
         at: at.into(),
+        protocol: None,
         file: file.into(),
         kind: kind.into(),
         interface: interface.map(Into::into),
@@ -159,17 +162,21 @@ fn read_log_parses_every_line_kind() {
             .map(|(a, b)| (a.to_string(), b.to_string()))
             .collect(),
     };
+    let named = |mut line: VersionLine| {
+        line.protocol = Some("orders".into());
+        line
+    };
     assert_eq!(
         read,
         vec![
-            line(
+            named(line(
                 "2026-10-17T01:02:03.004Z",
                 "arcform.yaml",
                 "save",
                 Some("mcp"),
                 "v1",
                 &[("load", "added")]
-            ),
+            )),
             line(
                 "2026-10-17T01:02:04.004Z",
                 "arcform.yaml",
@@ -196,4 +203,19 @@ fn read_log_parses_every_line_kind() {
             ),
         ]
     );
+}
+
+#[test]
+fn read_versions_reads_a_folder_whose_version_history_has_its_old_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let line =
+        r#"{"at":"2026-10-17T01:02:03.004Z","file":"arcform.yaml","kind":"save","version":"v1"}"#;
+    std::fs::write(dir.path().join("arcform-log.txt"), format!("{line}\n")).unwrap();
+    let read = read_versions(dir.path()).unwrap();
+    assert_eq!(read.len(), 1, "{read:?}");
+    assert_eq!(read[0].version, "v1");
+
+    // Once the file has its new name, the new name is the one read.
+    std::fs::write(dir.path().join(VERSIONS_FILENAME), "").unwrap();
+    assert!(read_versions(dir.path()).unwrap().is_empty());
 }
