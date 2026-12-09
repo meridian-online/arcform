@@ -408,7 +408,7 @@ mod tests {
     }
 
     #[test]
-    fn a_missing_run_record_fails_the_step() {
+    fn a_table_no_run_record_shows_uploaded_fails_the_step() {
         let dir = TempDir::new().unwrap();
         lake(dir.path());
         std::fs::remove_file(dir.path().join("lake/runs/run-1.json")).unwrap();
@@ -416,7 +416,7 @@ mod tests {
             dir.path(),
             &format!("{LOCAL}table: census.fips\nout: f.json"),
         );
-        assert!(err.contains("run-1.json was not found"), "{err}");
+        assert!(err.contains("no snapshot naming this table"), "{err}");
         assert!(
             !err.starts_with("lake_descriptor: lake descriptor:"),
             "{err}"

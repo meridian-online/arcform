@@ -13,9 +13,13 @@
 //!
 //! A snapshot names every table of its run, changed or not, so a table's publication
 //! is the newest snapshot whose run uploaded its readable copy, found by walking back
-//! past runs that list it unchanged. `created` is that snapshot's commit time, `hash`
+//! past runs that list it unchanged, and past runs whose record shows no upload of it:
+//! a publish that failed after its snapshot landed, whose record has no report, or
+//! whose record was never uploaded. `created` is that snapshot's commit time, `hash`
 //! the sha256 its run uploaded, and `bytes` the served copy's length, which must be
-//! the length that run uploaded. `arc lake descriptor` and `lake_descriptor@1` join
+//! the length that run uploaded. Only the length is compared, since the copy is not
+//! downloaded: a copy rewritten to other bytes of the same length is not caught.
+//! `arc lake descriptor` and `lake_descriptor@1` join
 //! these back into the descriptor a reader downloads.
 
 use std::cell::RefCell;
@@ -153,24 +157,33 @@ pub fn read_lake(catalog: &str) -> Result<Lake> {
     })
 }
 
-/// The JSON document at `url`, read over http(s) with no credential.
-fn fetch_json(url: &str) -> Result<Value> {
+/// The JSON document at `url`, read over http(s) with no credential, or `None` when
+/// there is none.
+fn fetch_json(url: &str) -> Result<Option<Value>> {
     let (base, key) = url
         .rsplit_once('/')
         .filter(|(_, key)| !key.is_empty())
         .ok_or_else(|| failed(format!("{url} does not name a file")))?;
-    let bytes = PublicHttpStore::new(base)
+    let Some((bytes, _)) = PublicHttpStore::new(base)
         .get(key)
         .map_err(|e| failed(format!("download {url}: {e}")))?
-        .ok_or_else(|| failed(format!("{url} was not found")))?
-        .0;
-    serde_json::from_slice(&bytes).map_err(|e| failed(format!("{url} is not JSON: {e}")))
+    else {
+        return Ok(None);
+    };
+    serde_json::from_slice(&bytes)
+        .map(Some)
+        .map_err(|e| failed(format!("{url} is not JSON: {e}")))
 }
 
 /// What one run's publish reports say of the object at `url`.
 enum Upload {
-    Uploaded { bytes: u64, sha256: String },
+    Uploaded {
+        bytes: u64,
+        sha256: String,
+    },
     Unchanged,
+    /// No report of the run names it: the run published no copy there, or its
+    /// publish failed after the snapshot landed and so left no report.
     Absent,
 }
 
@@ -258,6 +271,8 @@ impl Lake {
         &self.stored
     }
 
+    /// The run record at `url`; a record that was never uploaded reads as an empty
+    /// one, which reports no upload.
     fn record(&self, url: &str) -> Result<Rc<Value>> {
         if let Some(r) = self.records.borrow().get(url) {
             return Ok(Rc::clone(r));
@@ -267,7 +282,7 @@ impl Lake {
                 "the run record {url} is not an http(s) address"
             )));
         }
-        let record = Rc::new(fetch_json(url)?);
+        let record = Rc::new(fetch_json(url)?.unwrap_or(Value::Null));
         self.records
             .borrow_mut()
             .insert(url.to_string(), Rc::clone(&record));
@@ -295,14 +310,9 @@ impl Lake {
             })?;
             let record = self.record(record_url)?;
             match upload_of(&record, record_url, url)? {
-                Upload::Unchanged => continue,
-                Upload::Absent => {
-                    return Err(failed(format!(
-                        "{table}: the run record {record_url} of snapshot {} neither \
-                         uploaded {url} nor lists it unchanged",
-                        w.snapshot
-                    )));
-                }
+                // The copy served is an older run's: the length check on the run
+                // that did upload it guards the walk.
+                Upload::Unchanged | Upload::Absent => continue,
                 Upload::Uploaded { bytes, sha256 } => {
                     let served = public_length(url)
                         .map_err(|e| failed(format!("{table}: read the length of {url}: {e}")))?
@@ -322,7 +332,7 @@ impl Lake {
             }
         }
         Err(failed(format!(
-            "{table}: every snapshot naming this table lists {url} unchanged"
+            "{table}: no snapshot naming this table has a run record that uploaded {url}"
         )))
     }
 
@@ -539,6 +549,19 @@ pub(crate) mod fixture {
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(path, record.to_string()).unwrap();
         }
+
+        /// A run whose snapshot landed naming `tables` and whose publish then failed,
+        /// as a failed upload leaves it: the record is uploaded, and its publish step
+        /// has no report.
+        pub fn failed_run(&self, id: &str, at: &str, tables: &[&str]) {
+            self.run(id, at, tables, &[], &[]);
+            let record = json!({"run_id": id, "steps": [{"name": "publish", "report": null}]});
+            std::fs::write(
+                self.root.join(format!("runs/{id}.json")),
+                record.to_string(),
+            )
+            .unwrap();
+        }
     }
 }
 
@@ -676,7 +699,7 @@ mod tests {
     }
 
     #[test]
-    fn a_copy_that_changed_after_its_publish_is_refused() {
+    fn a_copy_whose_length_changed_after_its_publish_is_refused() {
         let dir = TempDir::new().unwrap();
         let lake = two_tables(dir.path());
         std::fs::write(dir.path().join("census/fips.parquet"), b"rewritten").unwrap();
@@ -702,7 +725,7 @@ mod tests {
         // `all` refuses rather than skipping it.
         assert!(refusal(&lake, None).contains("census.new"));
 
-        // Named only by runs that list it unchanged.
+        // Named only by runs that list it unchanged, or upload nothing there.
         lake.run(
             "run-2",
             "2026-11-20 08:00:00",
@@ -710,24 +733,61 @@ mod tests {
             &[],
             &["census/new.parquet"],
         );
-        let err = refusal(&lake, Some("census.new"));
-        assert!(err.contains("lists") && err.contains("unchanged"), "{err}");
-
-        // Named by a run that neither uploaded it nor found it unchanged.
         lake.run("run-3", "2026-11-21 08:00:00", &["census.new"], &[], &[]);
         let err = refusal(&lake, Some("census.new"));
-        assert!(err.contains("neither uploaded"), "{err}");
+        assert!(err.contains("no snapshot naming this table"), "{err}");
     }
 
     #[test]
-    fn a_missing_copy_or_run_record_is_refused() {
+    fn a_publish_that_failed_after_its_snapshot_landed_is_passed_over() {
+        let dir = TempDir::new().unwrap();
+        let lake = two_tables(dir.path());
+        // The snapshot names fips, but the upload failed: the copy is still run-1's.
+        lake.failed_run("run-2", "2026-11-20 08:00:00", &["census.fips"]);
+        let d = &descriptors(&lake.catalog_url(), Some("census.fips")).unwrap()["census.fips"];
+        assert_eq!(d["created"], json!("2026-11-14T10:30:03Z"));
+        assert_eq!(d["resources"][0]["hash"], json!(sha(b"fips v1")));
+
+        // A record that was never uploaded says no more than a failed one.
+        lake.run("run-3", "2026-11-21 08:00:00", &["census.fips"], &[], &[]);
+        std::fs::remove_file(dir.path().join("runs/run-3.json")).unwrap();
+        let d = &descriptors(&lake.catalog_url(), Some("census.fips")).unwrap()["census.fips"];
+        assert_eq!(d["created"], json!("2026-11-14T10:30:03Z"));
+
+        // The next publish that does upload the copy is the table's publication.
+        lake.run(
+            "run-4",
+            "2026-11-22 08:00:00",
+            &["census.fips"],
+            &[("census/fips.parquet", b"fips v4")],
+            &[],
+        );
+        let d = &descriptors(&lake.catalog_url(), Some("census.fips")).unwrap()["census.fips"];
+        assert_eq!(d["created"], json!("2026-11-22T08:00:00Z"));
+        assert_eq!(d["resources"][0]["hash"], json!(sha(b"fips v4")));
+    }
+
+    #[test]
+    fn a_failed_publish_whose_upload_did_land_is_caught_by_the_length() {
+        let dir = TempDir::new().unwrap();
+        let lake = two_tables(dir.path());
+        // The copy was replaced, but the record reports nothing: the walk reaches
+        // run-1, whose upload is another length.
+        lake.failed_run("run-2", "2026-11-20 08:00:00", &["census.fips"]);
+        std::fs::write(dir.path().join("census/fips.parquet"), b"fips, rewritten").unwrap();
+        let err = refusal(&lake, Some("census.fips"));
+        assert!(
+            err.contains("15 bytes") && err.contains("uploaded 7"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn a_missing_copy_is_refused() {
         let dir = TempDir::new().unwrap();
         let lake = two_tables(dir.path());
         std::fs::remove_file(dir.path().join("census/fips.parquet")).unwrap();
         assert!(refusal(&lake, Some("census.fips")).contains("was not found"));
-        std::fs::remove_file(dir.path().join("runs/run-1.json")).unwrap();
-        let err = refusal(&lake, Some("bls.soc_2018"));
-        assert!(err.contains("runs/run-1.json was not found"), "{err}");
     }
 
     #[test]

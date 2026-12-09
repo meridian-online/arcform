@@ -25,7 +25,7 @@ Writes a table's finished Data Package descriptor, and optionally every table's,
     carry_created_from: build/lake/fips.datapackage.json
 ```
 
-A table the lake does not hold yet is a first publish, not an error: the step writes nothing to `out`, and removes a copy an earlier run left there, so `parquet_export` finds no earlier copy and the descriptor's own `created` stands. A catalogue, run record or readable copy that cannot be reached or read, or a held table the lake cannot complete (no snapshot uploaded its copy, or the copy has changed since its run uploaded it) still fails the step. `all` is never partial: it refuses rather than skipping a table.
+A table the lake does not hold yet is a first publish, not an error: the step writes nothing to `out`, and removes a copy an earlier run left there, so `parquet_export` finds no earlier copy and the descriptor's own `created` stands. A catalogue, run record or readable copy that cannot be reached or read, or a held table the lake cannot complete (no snapshot's run uploaded its copy, or the copy's length differs from what that run uploaded; only the length is compared) still fails the step. `all` is never partial: it refuses rather than skipping a table.
 
 The step runs on every run, because the lake changes outside the Protocol, and `arc test` treats it as a fetch: give `out` and `all` fixtures.
 
