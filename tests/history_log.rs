@@ -1405,3 +1405,27 @@ fn a_folder_with_no_attributes_file_is_given_none_when_its_version_history_is_re
     assert!(protocol.dir.join(VERSIONS_FILENAME).is_file());
     assert!(!protocol.dir.join(".gitattributes").exists());
 }
+
+#[test]
+fn an_old_name_written_again_beside_the_new_one_is_folded_into_it_on_the_next_version() {
+    let protocol = Protocol::new();
+    let first = r#"{"at":"2026-10-03T07:15:02.123Z","file":"arcform.yaml","kind":"save","version":"1791011702123-000-save"}"#;
+    let older_arc = r#"{"at":"2026-10-03T07:16:02.123Z","file":"arcform.yaml","kind":"save","version":"1791011762123-000-save"}"#;
+    fs::write(protocol.dir.join(VERSIONS_FILENAME), format!("{first}\n")).unwrap();
+    fs::write(
+        protocol.dir.join("arcform-log.txt"),
+        format!("{first}\n{older_arc}\n"),
+    )
+    .unwrap();
+
+    record_big_orders(&protocol);
+
+    assert!(
+        !protocol.dir.join("arcform-log.txt").exists(),
+        "the old file is gone"
+    );
+    let log = fs::read_to_string(protocol.dir.join(VERSIONS_FILENAME)).unwrap();
+    let lines: Vec<&str> = log.lines().collect();
+    assert_eq!(lines[..2], [first, older_arc], "{log}");
+    assert_eq!(lines.len(), 4, "then the checkpoint and the save:\n{log}");
+}

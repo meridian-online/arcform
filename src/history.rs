@@ -271,8 +271,8 @@ pub const VERSIONS_FILENAME: &str = "protocol-versions.jsonl";
 /// next version recorded in the folder renames it.
 const OLD_VERSIONS_FILENAME: &str = "arcform-log.txt";
 
-/// The version history of the protocol folder `folder`, to read: the file under
-/// its name, or under its old name when only that is there.
+/// The version history of the protocol folder `folder` as the place a reader
+/// names: the file under its name, or under its old name when only that is there.
 pub(crate) fn versions_file(folder: &Path) -> PathBuf {
     let current = folder.join(VERSIONS_FILENAME);
     let old = folder.join(OLD_VERSIONS_FILENAME);
@@ -283,25 +283,77 @@ pub(crate) fn versions_file(folder: &Path) -> PathBuf {
     }
 }
 
-/// Give the version history of `folder` its name, when the folder holds it only
-/// under its old one: git sees the rename in the next commit. A folder with a
-/// `.gitattributes` file gains the merge rule for the new name, after the rule for
-/// the old one, which is left as it was; a folder with none is given none here, as
-/// it had none before. A folder holding both names, or neither, is left as it is.
+/// The lines of the version history of `folder`: those of the file under its name,
+/// then those of a file under its old name that the first does not hold, since an
+/// older arc in another clone may have written the old name again after a merge
+/// brought the new one. `Ok(None)` when the folder holds neither.
+pub(crate) fn read_versions_text(folder: &Path) -> std::io::Result<Option<String>> {
+    let read = |name: &str| match std::fs::read_to_string(folder.join(name)) {
+        Ok(text) => Ok(Some(text)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    };
+    Ok(
+        match (read(VERSIONS_FILENAME)?, read(OLD_VERSIONS_FILENAME)?) {
+            (None, None) => None,
+            (Some(text), None) | (None, Some(text)) => Some(text),
+            (Some(current), Some(old)) => {
+                let mut text = current;
+                for line in old.lines().filter(|line| !line.is_empty()) {
+                    if !text.lines().any(|kept| kept == line) {
+                        if !text.is_empty() && !text.ends_with('\n') {
+                            text.push('\n');
+                        }
+                        text.push_str(line);
+                        text.push('\n');
+                    }
+                }
+                Some(text)
+            }
+        },
+    )
+}
+
+/// Give the version history of `folder` its name, when the folder holds a file
+/// under its old one. With no file under the new name, the old one is renamed, so
+/// git sees the rename in the next commit, and a folder with a `.gitattributes`
+/// file gains the merge rule for the new name after the rule for the old one,
+/// which is left as it was; a folder with none is given none here, as it had none
+/// before. With both, which an older arc in another clone leaves by writing the
+/// old name again, the old file's lines the new one lacks are appended to it and
+/// the old file is removed.
 fn rename_old_versions_file(folder: &Path) -> std::io::Result<()> {
+    use std::io::Write;
+
     let current = folder.join(VERSIONS_FILENAME);
     let old = folder.join(OLD_VERSIONS_FILENAME);
-    if current.exists() || !std::fs::symlink_metadata(&old).is_ok_and(|m| m.is_file()) {
+    if !std::fs::symlink_metadata(&old).is_ok_and(|m| m.is_file()) {
         return Ok(());
     }
-    std::fs::rename(old, current)?;
-    let attributes = folder.join(crate::edit::ATTRIBUTES_FILENAME);
-    if std::fs::symlink_metadata(attributes).is_ok_and(|m| m.is_file()) {
-        // The line is the version's; a rule that cannot be added leaves the merge
-        // as git would make it without one.
-        let _ = crate::edit::write_merge_rule(folder);
+    if !current.exists() {
+        std::fs::rename(old, current)?;
+        let attributes = folder.join(crate::edit::ATTRIBUTES_FILENAME);
+        if std::fs::symlink_metadata(attributes).is_ok_and(|m| m.is_file()) {
+            // The line is the version's; a rule that cannot be added leaves the
+            // merge as git would make it without one.
+            let _ = crate::edit::write_merge_rule(folder);
+        }
+        return Ok(());
     }
-    Ok(())
+    if !std::fs::symlink_metadata(&current).is_ok_and(|m| m.is_file()) {
+        return Ok(());
+    }
+    let kept = std::fs::read_to_string(&current)?;
+    let merged = read_versions_text(folder)?.unwrap_or_default();
+    let added = &merged[kept.len()..];
+    if !added.is_empty() {
+        // One append, so no reader sees half of the lines.
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&current)?
+            .write_all(added.as_bytes())?;
+    }
+    std::fs::remove_file(old)
 }
 
 /// Names the way a caller that runs `arc` as a child process reached it, so the
@@ -1015,7 +1067,7 @@ impl LocalHistory {
         let newest = entries_in(key_dir)?
             .last()
             .and_then(|entry| parse_id(&entry.id));
-        let wanted: Vec<String> = logged_versions(&versions_file(folder), &name)
+        let wanted: Vec<String> = logged_versions(folder, &name)
             .into_iter()
             .filter(|(stamp, _)| newest.is_none_or(|(millis, seq, _)| *stamp > (millis, seq)))
             .map(|(_, id)| id)
@@ -1418,19 +1470,19 @@ fn log_place(file: &Path) -> Option<(&Path, String)> {
     Some((folder, name))
 }
 
-/// The versions the log at `log` names for the file called `name` in its
-/// folder, each as its id's millis and sequence number and the id, oldest
+/// The versions the version history of `folder` names for the file called
+/// `name` in it, each as its id's millis and sequence number and the id, oldest
 /// first and each once. A line that does not read as one of the log's, or
 /// whose version is not an id, names none; a log that cannot be read names
 /// none.
-fn logged_versions(log: &Path, name: &str) -> Vec<((u64, u32), String)> {
+fn logged_versions(folder: &Path, name: &str) -> Vec<((u64, u32), String)> {
     /// The keys of a line that say which version of which file it names.
     #[derive(serde::Deserialize)]
     struct Named {
         file: String,
         version: String,
     }
-    let Ok(text) = std::fs::read_to_string(log) else {
+    let Ok(Some(text)) = read_versions_text(folder) else {
         return Vec::new();
     };
     let mut found: Vec<((u64, u32), String)> = text

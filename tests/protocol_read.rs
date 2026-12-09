@@ -215,7 +215,29 @@ fn read_versions_reads_a_folder_whose_version_history_has_its_old_name() {
     assert_eq!(read.len(), 1, "{read:?}");
     assert_eq!(read[0].version, "v1");
 
-    // Once the file has its new name, the new name is the one read.
+    // A new file beside it does not hide the old one's lines.
     std::fs::write(dir.path().join(VERSIONS_FILENAME), "").unwrap();
-    assert!(read_versions(dir.path()).unwrap().is_empty());
+    assert_eq!(read_versions(dir.path()).unwrap(), read);
+}
+
+#[test]
+fn read_versions_reads_both_names_when_an_older_arc_wrote_the_old_one_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let new =
+        r#"{"at":"2026-10-17T01:02:03.004Z","file":"arcform.yaml","kind":"save","version":"v1"}"#;
+    let old =
+        r#"{"at":"2026-10-17T01:02:04.004Z","file":"arcform.yaml","kind":"save","version":"v2"}"#;
+    std::fs::write(dir.path().join(VERSIONS_FILENAME), format!("{new}\n")).unwrap();
+    std::fs::write(
+        dir.path().join("arcform-log.txt"),
+        format!("{new}\n{old}\n"),
+    )
+    .unwrap();
+    let read = read_versions(dir.path()).unwrap();
+    let versions: Vec<&str> = read.iter().map(|line| line.version.as_str()).collect();
+    assert_eq!(
+        versions,
+        ["v1", "v2"],
+        "each line once, the new file's first"
+    );
 }

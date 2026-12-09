@@ -66,11 +66,15 @@ pub fn report_run(dir: &Path) -> Result<Option<String>> {
 /// The lines of the log the Protocol in `dir` keeps, in file order. A line that is not
 /// one of the log's is skipped, and a Protocol with no log has none.
 pub fn read_versions(dir: &Path) -> Result<Vec<VersionLine>> {
-    let path = crate::history::versions_file(dir);
-    let text = match fs::read_to_string(&path) {
-        Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(Error::FileRead { path, source: e }),
+    let text = match crate::history::read_versions_text(dir) {
+        Ok(Some(text)) => text,
+        Ok(None) => return Ok(Vec::new()),
+        Err(source) => {
+            return Err(Error::FileRead {
+                path: crate::history::versions_file(dir),
+                source,
+            });
+        }
     };
     Ok(text.lines().filter_map(parse_version_line).collect())
 }
