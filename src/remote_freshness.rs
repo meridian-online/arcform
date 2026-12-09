@@ -354,7 +354,10 @@ fn probe_http(raw: &str) -> Option<RemoteValidator> {
     loop {
         let resp = agent
             .head(&current)
-            .set("User-Agent", crate::ingress_meta::DEFAULT_UA)
+            .set(
+                "User-Agent",
+                &crate::user_agent::naming_caller(crate::ingress_meta::DEFAULT_UA),
+            )
             .call()
             .ok()?;
         let status = resp.status();
@@ -390,9 +393,10 @@ fn check_http_fresh(raw: &str, prior: &RemoteValidator) -> bool {
     let mut hop = 0u32;
 
     loop {
-        let mut req = agent
-            .head(&current)
-            .set("User-Agent", crate::ingress_meta::DEFAULT_UA);
+        let mut req = agent.head(&current).set(
+            "User-Agent",
+            &crate::user_agent::naming_caller(crate::ingress_meta::DEFAULT_UA),
+        );
         if let Some(ref etag) = prior.etag {
             req = req.set("If-None-Match", etag);
         }

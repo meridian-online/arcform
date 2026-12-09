@@ -5064,7 +5064,9 @@ impl Operator for HttpFetch {
 
         let resp = loop {
             // Default UA first, then Protocol overrides (a `User-Agent` key wins).
-            let mut req = agent.get(&url).set("User-Agent", DEFAULT_UA);
+            let mut req = agent
+                .get(&url)
+                .set("User-Agent", &crate::user_agent::naming_caller(DEFAULT_UA));
             for (k, v) in &cfg.headers {
                 // ureq drops `Authorization` and `Cookie` when it follows a redirect;
                 // following by hand has to drop them too, or a Protocol's credential
@@ -6979,7 +6981,8 @@ impl Operator for HtmlLinkDiscover {
         }
 
         // Default UA first, then Protocol overrides (a `User-Agent` key wins).
-        let mut req = ureq::get(&cfg.url).set("User-Agent", DEFAULT_UA);
+        let mut req =
+            ureq::get(&cfg.url).set("User-Agent", &crate::user_agent::naming_caller(DEFAULT_UA));
         for (k, v) in &cfg.headers {
             req = req.set(k, v);
         }

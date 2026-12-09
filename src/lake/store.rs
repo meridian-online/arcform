@@ -269,9 +269,14 @@ pub struct S3Store {
 
 const SIGN_FOR: Duration = Duration::from_secs(3600);
 
-/// One agent per store, with timeouts so a stalled endpoint fails instead of hanging.
+/// One agent per store, with timeouts so a stalled endpoint fails instead of hanging. Its
+/// requests name arc, after the program running arc when that program gives its name.
 fn agent() -> ureq::Agent {
     ureq::AgentBuilder::new()
+        .user_agent(&crate::user_agent::naming_caller(concat!(
+            "arc/",
+            env!("CARGO_PKG_VERSION")
+        )))
         .timeout_connect(Duration::from_secs(10))
         .timeout_read(Duration::from_secs(120))
         .timeout_write(Duration::from_secs(120))

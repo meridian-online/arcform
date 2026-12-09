@@ -122,6 +122,13 @@ pub enum Error {
         reason: String,
     },
 
+    // The name a program running arc gave for its requests cannot go in a header.
+    #[error(
+        "{var} cannot name the program running arc in a User-Agent: {reason}; \
+         set it to a product token such as `MyApp/1.0`, or unset it"
+    )]
+    UserAgentInvalid { var: &'static str, reason: String },
+
     #[error(
         "engine DuckDB {found} is outside the versions arc is tested on ({range}); \
          use a DuckDB in that range, or set {override_var}=1 to run on {found} at your own risk"
@@ -655,6 +662,13 @@ impl Error {
             .with_cause(reason.clone())
             .with_hint(format!(
                 "Point {var} at a DuckDB executable, or unset it to use `duckdb` on PATH."
+            )),
+            Error::UserAgentInvalid { var, reason } => Diagnostic::new(format!(
+                "{var} cannot name the program running arc in a User-Agent"
+            ))
+            .with_cause(reason.clone())
+            .with_hint(format!(
+                "Set {var} to a product token such as `MyApp/1.0`, or unset it."
             )),
             Error::UntestedEngine {
                 found,
@@ -1253,6 +1267,10 @@ mod exit_code_tests {
                 var: "ARC_DUCKDB_BIN",
                 path: PathBuf::from("/nope/duckdb"),
                 reason: "no such file".into(),
+            },
+            Error::UserAgentInvalid {
+                var: "ARC_USER_AGENT",
+                reason: "it holds a line break".into(),
             },
             Error::UntestedEngine {
                 found: "3.0.0".into(),

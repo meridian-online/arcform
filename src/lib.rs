@@ -80,6 +80,7 @@ mod state;
 #[cfg(feature = "cli")]
 mod step_describe;
 mod terminal;
+mod user_agent;
 mod working_db;
 
 pub mod spec;
