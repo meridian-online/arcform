@@ -268,10 +268,12 @@ pub enum Commands {
     /// Read a published object from its URL, as a reader holding only that URL does:
     /// check its bytes and hash, name the Run that made it, print its descriptor.
     ///
-    /// Each verb exits 0 when the object is what was declared, 1 when it is not, and 2
-    /// when the check could not be made (an address unreachable or redirected, a
-    /// download cut short, a descriptor or lake that cannot be read). No credential is
-    /// sent and no redirect is followed.
+    /// Each verb exits 0 when the object is what was declared, 1 when it is not (an
+    /// object no longer served among them), and 2 when the check could not be made (an
+    /// address unreachable or redirected, a download cut short, a descriptor or lake
+    /// that cannot be read). No credential is sent. The object is requested first by
+    /// arc itself, which follows no redirect and reports where one points; the
+    /// catalogue and run logs are then read as `arc lake descriptor` reads them.
     Object {
         #[command(subcommand)]
         cmd: ObjectCmd,

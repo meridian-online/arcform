@@ -13,7 +13,10 @@
 //! These are auditors, so they read by a code path apart from the publish step's.
 //! The download here is its own: a ureq agent that follows no redirect, insists on
 //! a `Content-Length` and refuses a body that stops short of it, and hashes the bytes
-//! as they arrive. The publish step hashes the local file it uploads and never reads
+//! as they arrive. Every verb reaches the object through it first, so an object not
+//! served is a finding and a redirect is reported the same way in each; the reads
+//! that follow (the footer through httpfs, the catalogue and run logs through the
+//! lake reader) are of an address already shown to answer. The publish step hashes the local file it uploads and never reads
 //! the served copy back; `arc lake descriptor` reads only the served copy's length,
 //! so a copy rewritten to other bytes of the same length is caught here and not
 //! there. What the lake recorded is read with `arc lake descriptor`'s reader of the
@@ -79,10 +82,21 @@ fn agent() -> ureq::Agent {
 
 /// The response to a GET of `url`, refusing anything but a 200.
 fn get(url: &str) -> Result<ureq::Response> {
+    request(url, None)
+}
+
+/// The response to a GET of `url`, for `range` (`bytes=…`) when given: a 200, or a
+/// 206 to a ranged request. A 404 is a finding, since the object is not served; a
+/// redirect, any other status, or no answer is a fault.
+fn request(url: &str, range: Option<&str>) -> Result<ureq::Response> {
     if !is_url(url) {
         return Err(fault(format!("{url} is not an http(s) address")));
     }
-    let resp = match agent().get(url).call() {
+    let mut req = agent().get(url);
+    if let Some(range) = range {
+        req = req.set("Range", range);
+    }
+    let resp = match req.call() {
         Ok(resp) => resp,
         Err(ureq::Error::Status(404, _)) => {
             return Err(finding(format!("{url} serves nothing: HTTP 404")));
@@ -99,6 +113,7 @@ fn get(url: &str) -> Result<ureq::Response> {
     };
     match resp.status() {
         200 => Ok(resp),
+        206 if range.is_some() => Ok(resp),
         code @ 300..=399 => Err(fault(format!(
             "{url} answered HTTP {code}, a redirect to {}; check that address instead, \
              since arc follows no redirect when it checks an object",
@@ -249,8 +264,10 @@ fn declared(url: &str, from: &Declared) -> Result<(Measured, String)> {
 /// `arc object verify`: download the object at `url` and hold its length and SHA-256
 /// to what `from` declares.
 pub(crate) fn verify(url: &str, from: &Declared, out: &mut impl Write) -> Result<()> {
-    let (expected, source) = declared(url, from)?;
+    // The object first, so one that is not served is the same finding whatever
+    // declares it, before the lake is asked about it.
     let served = measure(url)?;
+    let (expected, source) = declared(url, from)?;
     let mut differ = Vec::new();
     if served.bytes != expected.bytes {
         differ.push(format!(
@@ -281,8 +298,8 @@ pub(crate) fn verify(url: &str, from: &Declared, out: &mut impl Write) -> Result
 /// `arc object trace`: download the object at `url` and name the Run that made it,
 /// from the lake whose catalogue is `catalog`.
 pub(crate) fn trace(url: &str, catalog: &str, out: &mut impl Write) -> Result<()> {
-    let lake = open_lake(catalog)?;
     let served = measure(url)?;
+    let lake = open_lake(catalog)?;
     let (table, publication) = match lake.served(url) {
         Ok(Served::Published { table, publication }) => (table, publication),
         Ok(Served::NoTable) => {
@@ -366,6 +383,10 @@ pub(crate) fn descriptor(target: &str, out: &mut impl Write) -> Result<()> {
     let conn = crate::scratch_duckdb::open_in_memory()
         .map_err(|e| fault(format!("open duckdb to read {target}: {e}")))?;
     if is_url(target) {
+        // Its first byte by this module's own request first: an object not served is
+        // a finding and a redirect is reported, as for `verify` and `trace`, rather
+        // than left to httpfs, which follows redirects.
+        request(target, Some("bytes=0-0"))?;
         conn.execute_batch("INSTALL httpfs; LOAD httpfs;")
             .map_err(|e| fault(format!("load httpfs to read {target}: {e}")))?;
     } else if !Path::new(target).is_file() {
@@ -793,7 +814,6 @@ mod tests {
         let server = crate::lake::test_server::TestServer::serve(dir.path());
         std::fs::write(dir.path().join("x.parquet"), b"not parquet at all").unwrap();
         faulted(descriptor(&server.url("x.parquet"), &mut Vec::new()));
-        faulted(descriptor(&server.url("missing.parquet"), &mut Vec::new()));
         faulted(descriptor(
             dir.path().join("nope").to_str().unwrap(),
             &mut Vec::new(),
@@ -841,6 +861,43 @@ mod tests {
         let msg = faulted(measure(&url).map(drop));
         assert!(
             msg.contains("a redirect to http://127.0.0.1:9/elsewhere"),
+            "{msg}"
+        );
+    }
+
+    /// A deleted object is the same finding from every verb, whatever it is held to.
+    #[test]
+    fn a_deleted_object_is_a_finding_from_every_verb() {
+        let dir = TempDir::new().unwrap();
+        let lake = lake(dir.path());
+        std::fs::remove_file(dir.path().join("census/fips.parquet")).unwrap();
+        let url = lake.server.url("census/fips.parquet");
+        let catalog = lake.catalog_url();
+        let file = dir.path().join("dp.json");
+        std::fs::write(
+            &file,
+            json!({"resources": [{"name": "fips", "path": url, "bytes": 1, "hash": "sha256:00"}]})
+                .to_string(),
+        )
+        .unwrap();
+        for msg in [
+            found(run_verify(&url, &Declared::Catalog(&catalog)).0),
+            found(run_verify(&url, &Declared::Descriptor(file.to_str().unwrap())).0),
+            found(run_trace(&url, &catalog).0),
+            found(descriptor(&url, &mut Vec::new())),
+        ] {
+            assert!(msg.contains("HTTP 404"), "{msg}");
+        }
+    }
+
+    #[test]
+    fn descriptor_reports_a_redirect_rather_than_following_it() {
+        let url = answer_with(
+            b"HTTP/1.1 301 Moved Permanently\r\nLocation: http://127.0.0.1:9/x.parquet\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        );
+        let msg = faulted(descriptor(&url, &mut Vec::new()));
+        assert!(
+            msg.contains("a redirect to http://127.0.0.1:9/x.parquet"),
             "{msg}"
         );
     }
