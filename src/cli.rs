@@ -1137,8 +1137,10 @@ pub enum LakeCmd {
     /// A figure is read at the precision it is written to: `10,415` must be the count
     /// exactly, and `3.38M` the count rounded half-up to two decimal places of a
     /// million. A stale figure is rewritten in the form it was written in, and every
-    /// other byte of the README is kept. Exits 1 when a figure is stale and `--write`
-    /// was not given, 2 when the README or the lake cannot be read.
+    /// other byte of the README is kept. A row linking a copy the lake does not serve,
+    /// such as a table not published yet, is reported and left as it is. Exits 1 when
+    /// a figure cannot be read, or is stale and `--write` was not given; 2 when the
+    /// README or the lake, or a table's copy, cannot be read.
     RowCounts {
         /// The catalogue: a file, or an http(s) URL.
         #[arg(long)]

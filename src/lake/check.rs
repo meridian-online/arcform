@@ -469,6 +469,12 @@ fn resource_of(descriptor: &Value) -> std::result::Result<(String, String), Stri
 /// Download every table's readable copy into `dir`, holding each to its publication.
 /// A table whose copy could not be read is left out of the copies, with its finding.
 fn download_all(lake: &Lake, dir: &Path, findings: &mut Vec<Finding>) -> Vec<Copy> {
+    let nonce = format!(
+        "{:x}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    );
     let mut copies = Vec::new();
     for (n, (table, stored)) in lake.stored().iter().enumerate() {
         let (resource, url) = match resource_of(stored) {
@@ -490,11 +496,13 @@ fn download_all(lake: &Lake, dir: &Path, findings: &mut Vec<Finding>) -> Vec<Cop
                 continue;
             }
         };
-        // Read past a cache in front of the lake: a new key for each published hash.
-        let read = match &publication {
-            Some(p) => format!("{url}?v={}", &p.sha256[..p.sha256.len().min(16)]),
-            None => url.clone(),
+        // Read past a cache in front of the lake: a key no earlier request made, the
+        // published hash and this check's own nonce.
+        let key = match &publication {
+            Some(p) => format!("{}-{nonce}", &p.sha256[..p.sha256.len().min(16)]),
+            None => nonce.clone(),
         };
+        let read = format!("{url}{}v={key}", if url.contains('?') { '&' } else { '?' });
         let file = dir.join(format!("{n:04}.parquet"));
         let measured = match crate::object::download(&read, &file) {
             Ok(m) => m,
@@ -1326,7 +1334,14 @@ pub(crate) fn run(opts: &Options, out: &mut impl Write) -> Result<()> {
 }
 
 /// `arc lake row-counts`: hold a README's row counts to the lake's copies, and with
-/// `write` rewrite each stale figure in place. Without `write`, a stale figure fails.
+/// `write` rewrite each stale figure in place.
+///
+/// A row is one of four: it agrees; it is stale; its figure cannot be read; or it links
+/// a copy the lake does not serve, such as a table not yet published. Each is counted
+/// apart, so the closing line never says a row agrees that was not checked. A stale or
+/// unreadable figure fails without `write`; with it, a stale one is rewritten and an
+/// unreadable one, which has no form to rewrite into, still fails. A row linking no
+/// served copy is reported and does not fail, since it waits for a publish.
 pub(crate) fn row_counts_command(
     catalog: &str,
     readme: &Path,
@@ -1340,11 +1355,28 @@ pub(crate) fn row_counts_command(
     let dir = Scratch::make()?;
     let mut findings = Vec::new();
     let copies = download_all(&lake, dir.path(), &mut findings);
-    if let Some(f) = findings.iter().find(|f| f.crash || f.check == "verify") {
+    // A table whose copy could not be read has no count: refuse rather than leave its row
+    // reading as one the lake does not serve. A copy read but not the one published is
+    // counted as served, which is what its readers get, and named.
+    let unread: Vec<&String> = lake
+        .stored()
+        .keys()
+        .filter(|t| !copies.iter().any(|c| &c.table == *t))
+        .collect();
+    if !unread.is_empty() {
+        let why: Vec<&str> = findings.iter().map(|f| f.detail.as_str()).collect();
         return Err(fault(format!(
-            "the lake's copies could not all be read, so no count is rewritten: {}",
-            f.detail
+            "the copies of {} could not be read, so their rows cannot be counted: {}",
+            unread
+                .iter()
+                .map(|t| t.as_str())
+                .collect::<Vec<_>>()
+                .join(", "),
+            why.join("; ")
         )));
+    }
+    for f in &findings {
+        writeln!(out, "note: {}", f.detail)?;
     }
     let mut counts = BTreeMap::new();
     for copy in &copies {
@@ -1356,27 +1388,29 @@ pub(crate) fn row_counts_command(
             (copy.url.clone(), rows),
         );
     }
-    let mut stale = 0;
-    let mut checked = 0;
+    let (mut agree, mut stale, mut unreadable, mut unserved) = (0, 0, 0, 0);
     for row in &rows {
         let Some((url, count)) = counts.get(row_counts::plain(&row.link)) else {
+            unserved += 1;
             writeln!(
                 out,
-                "line {}: {} is not a readable copy the lake serves; left as it is",
+                "line {}: {} is not a copy the lake serves; left as it is",
                 row.line + 1,
                 row.link
             )?;
             continue;
         };
-        checked += 1;
         match row_counts::render(*count, &row.stated) {
-            None => writeln!(
-                out,
-                "line {}: {:?} is not a row count arc can read; {url} holds {count} rows; left as it is",
-                row.line + 1,
-                row.stated
-            )?,
-            Some(r) if r == row.stated => {}
+            None => {
+                unreadable += 1;
+                writeln!(
+                    out,
+                    "line {}: {:?} is not a row count arc can read; {url} holds {count} rows",
+                    row.line + 1,
+                    row.stated
+                )?;
+            }
+            Some(r) if r == row.stated => agree += 1,
             Some(r) => {
                 stale += 1;
                 writeln!(
@@ -1391,23 +1425,23 @@ pub(crate) fn row_counts_command(
             }
         }
     }
-    if write {
-        if stale > 0 {
-            std::fs::write(readme, &text)
-                .map_err(|e| fault(format!("{} could not be written: {e}", readme.display())))?;
-        }
-        writeln!(
-            out,
-            "row counts: {stale} of {checked} row(s) rewritten from the lake"
-        )?;
-        return Ok(());
+    if write && stale > 0 {
+        std::fs::write(readme, &text)
+            .map_err(|e| fault(format!("{} could not be written: {e}", readme.display())))?;
     }
-    if stale > 0 {
-        return Err(Error::LakeCheckDrift(format!(
-            "row counts: {stale} of {checked} row(s) disagree with the lake; rewrite them with --write"
-        )));
+    let tally = format!(
+        "row counts: {agree} agree, {stale} {}, {unreadable} unreadable, {unserved} linking no served copy",
+        if write { "rewritten" } else { "stale" }
+    );
+    if unreadable > 0 || (stale > 0 && !write) {
+        let fix = if write {
+            "write an unreadable figure in full or as 3.4M"
+        } else {
+            "rewrite stale ones with --write"
+        };
+        return Err(Error::LakeCheckDrift(format!("{tally}; {fix}")));
     }
-    writeln!(out, "row counts: {checked} row(s) agree with the lake")?;
+    writeln!(out, "{tally}")?;
     Ok(())
 }
 
@@ -1928,5 +1962,45 @@ mod tests {
             format!("| Dataset | Rows |\n|---|---|\n| [t]({}) | 2 |\n", f.url)
         );
         row_counts_command(&f.lake.catalog_url(), &readme, false, &mut Vec::new()).unwrap();
+    }
+
+    #[test]
+    fn row_counts_fails_on_a_figure_it_cannot_read_and_counts_each_row_apart() {
+        let f = sound();
+        let readme = f.work.join("README.md");
+        let text = format!(
+            "| Dataset | Rows |\n|---|---|\n| [t]({}) | about two |\n| [u](https://example.invalid/u.parquet) | 9 |\n",
+            f.url
+        );
+        std::fs::write(&readme, &text).unwrap();
+        for write in [false, true] {
+            let err = row_counts_command(&f.lake.catalog_url(), &readme, write, &mut Vec::new())
+                .unwrap_err();
+            assert_eq!(err.exit_code(), 1, "{err}");
+            assert!(
+                err.to_string().contains("0 agree")
+                    && err
+                        .to_string()
+                        .contains("1 unreadable, 1 linking no served copy"),
+                "{err}"
+            );
+        }
+        assert_eq!(std::fs::read_to_string(&readme).unwrap(), text);
+    }
+
+    #[test]
+    fn row_counts_refuses_when_a_copy_cannot_be_read() {
+        let f = sound();
+        std::fs::remove_file(f.lake.root.join("census/fips.parquet")).unwrap();
+        let readme = f.work.join("README.md");
+        std::fs::write(
+            &readme,
+            format!("| Dataset | Rows |\n|---|---|\n| [t]({}) | 7 |\n", f.url),
+        )
+        .unwrap();
+        let err =
+            row_counts_command(&f.lake.catalog_url(), &readme, true, &mut Vec::new()).unwrap_err();
+        assert_eq!(err.exit_code(), 2, "{err}");
+        assert!(err.to_string().contains("census.fips"), "{err}");
     }
 }
