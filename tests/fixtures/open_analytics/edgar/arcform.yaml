@@ -68,11 +68,11 @@ steps:
     op: parquet_export@1
     with:
       input: edgar_out
-      dest: build/edgar.parquet
+      dest: build/stage/edgar.parquet
       compression: zstd
       order_by: "company_name, cik, ticker"
 
-  # ── Describe: EMIT build/datapackage.json from the built Parquet ─────────────────
+  # ── Describe: EMIT build/stage/described.json from the built Parquet ───────────
   # datapackage_describe types every column nominations.finetype.json does not declare
   # with finetype (`profile … -o datapackage`)
   # and overlays descriptor.overrides.json (identity, licenses, sources, per-field prose,
@@ -80,13 +80,13 @@ steps:
   - name: describe
     op: datapackage_describe@1
     with:
-      parquet: build/edgar.parquet
+      parquet: build/stage/edgar.parquet
       overrides: descriptor.overrides.json
       # The columns whose type is declared rather than inferred. finetype takes each one
       # as given, carries its label's bounds, marks it x-finetype-nominated and states no
       # confidence for it; the file says why each was declared.
       nominations: nominations.finetype.json
-      out: build/datapackage.json
+      out: build/stage/described.json
 
   # ── Validate: GATE the built Parquet against the self-derived finetype contract ──
   # finetype_validate makes finetype LOAD-BEARING, not just descriptive: `finetype
@@ -94,12 +94,12 @@ steps:
   # schema.finetype.json. That contract is self-derived from THIS Parquet (finetype
   # profile -o json-schema --stats, relaxed to the observable envelope — see the schema's
   # $comment), so every current row passes: a pass-through today, a fail-closed DRIFT
-  # tripwire for future Runs. CHECK-ONLY writes nothing, so build/edgar.parquet stays
+  # tripwire for future Runs. CHECK-ONLY writes nothing, so build/stage/edgar.parquet stays
   # byte-identical — this step READS the output.
   - name: validate
     op: finetype_validate@1
     with:
-      parquet: build/edgar.parquet
+      parquet: build/stage/edgar.parquet
       schema: schema.finetype.json
   # ── Lake: every published table's descriptor, as the open lake holds it ─────────
   # The repository commits no descriptor: the lake's meta.descriptors and manifest.json
@@ -165,9 +165,8 @@ steps:
   #
   # `op: uv@1` rather than a bare `python3`: the readback imports duckdb, and a
   # `python3` without it failed the step. uv resolves the interpreter and the package
-  # itself. It rewrites, in place, the Parquet `export_edgar` wrote and the
-  # build/datapackage.json `describe` wrote, so each of those files has two writers; giving
-  # each one writer, as edgar_gleif and the code lists do, is a separate restructure.
+  # itself. It reads build/stage/edgar.parquet and build/stage/described.json, and writes
+  # the published build/edgar.parquet and build/datapackage.json as their single writer.
   - name: stamp_descriptor
     op: uv@1
     with:
@@ -185,13 +184,17 @@ steps:
         - --table
         - sec.company_tickers_exchange
         - --descriptor
-        - build/datapackage.json
+        - build/stage/described.json
         - --parquet
+        - build/stage/edgar.parquet
+        - --out
         - build/edgar.parquet
+        - --out-descriptor
+        - build/datapackage.json
       reads:
         - build/lake_descriptors.json
-        - build/datapackage.json
-        - build/edgar.parquet
+        - build/stage/described.json
+        - build/stage/edgar.parquet
       produces:
         - build/datapackage.json
         - build/edgar.parquet

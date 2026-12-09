@@ -326,8 +326,9 @@ pub enum Commands {
     #[cfg(feature = "mcp")]
     Mcp,
 
-    /// Read a protocol without running it, or write one of its files: table
-    /// schemas, charts, dashboards and README.
+    /// Read a protocol without running it, load and check a tree of manifests,
+    /// check or rewrite each README's step block, or write one of its files:
+    /// table schemas, charts, dashboards and README.
     Protocol {
         #[command(subcommand)]
         cmd: ProtocolCmd,
@@ -510,6 +511,56 @@ pub enum ProtocolCmd {
         /// Print the reading as JSON instead of a summary.
         #[arg(long)]
         json: bool,
+    },
+    /// Load and validate one protocol's arcform.yaml or every manifest under one
+    /// or more directories, reporting each refusal with arc's own error message.
+    ///
+    /// Runs no step, opens no database, reads no SQL file and writes nothing.
+    /// Each directory given must exist and hold at least one `arcform.yaml`; a
+    /// directory holding `arcform.yaml` itself is checked as one protocol without
+    /// descending into its subdirectories. Exits 0 when every manifest loads and
+    /// every floor is met, 1 when at least one manifest is refused, or 2 when the
+    /// walk itself is refused.
+    Check {
+        /// Protocol directories or trees to load (defaults to the current directory).
+        #[arg(value_name = "DIR")]
+        dirs: Vec<PathBuf>,
+
+        /// Refuse the walk when fewer than N manifests are found in total.
+        #[arg(long, value_name = "N")]
+        min: Option<usize>,
+
+        /// Require at least N manifests under a specific directory (repeatable,
+        /// format `DIR=N`, for example `--floor datasets=15 --floor examples=11`).
+        /// Every `--floor` directory is walked even when not listed positionally.
+        #[arg(long = "floor", value_name = "DIR=N")]
+        floors: Vec<String>,
+    },
+    /// Check or write the generated step-list block in a protocol's README.md, or
+    /// in every protocol under one or more directories.
+    ///
+    /// Reads each `arcform.yaml` through arc's loader, renders the step-list block
+    /// (the shell-step summary sentence and the table of steps in declared order,
+    /// with a SHA-256 fingerprint for any `command:` step), and compares it byte
+    /// for byte with the block between `<!-- protocol-steps:... -->` and
+    /// `<!-- /protocol-steps -->` in the `README.md` beside it. With `--write`,
+    /// regenerates each block in place (appending `## The step list` when no
+    /// markers exist yet); ambiguous marker layouts are refused in both modes.
+    ///
+    /// Exits 0 when every README matches (or was rewritten), 1 when a README
+    /// disagrees with its manifest, or 2 when the walk or an input is refused.
+    Readme {
+        /// Protocol directories or trees to check (defaults to the current directory).
+        #[arg(value_name = "DIR")]
+        dirs: Vec<PathBuf>,
+
+        /// Regenerate each README's step block in place instead of checking it.
+        #[arg(long)]
+        write: bool,
+
+        /// Refuse the walk when fewer than N manifests are found in total.
+        #[arg(long, value_name = "N")]
+        min: Option<usize>,
     },
     /// Write a file of the protocol from standard input: `schemas/<name>.json`
     /// (JSON), `charts/<name>.yaml` (a chart: YAML with one `plot` at its top
@@ -2800,6 +2851,20 @@ fn dispatch_protocol(
 ) -> Result<()> {
     match cmd {
         ProtocolCmd::Read { dir, json } => protocol_read(&dir, json, out),
+        ProtocolCmd::Check { dirs, min, floors } => crate::protocol_tree::run_protocol_check(
+            &dirs,
+            &floors,
+            min,
+            out,
+            &mut std::io::stderr(),
+        ),
+        ProtocolCmd::Readme { dirs, write, min } => crate::protocol_tree::run_protocol_readme(
+            &dirs,
+            write,
+            min,
+            out,
+            &mut std::io::stderr(),
+        ),
         ProtocolCmd::WriteFile { path, dir } => {
             let mut content = String::new();
             input.read_to_string(&mut content)?;

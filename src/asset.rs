@@ -1598,10 +1598,10 @@ mod tests {
     // real shipping manifest through the case-collision gate before this one, which
     // is exactly why the gate could refuse one (the real edgar_gleif manifest — see
     // `validate_no_case_collisions`'s doc for the eight-collision shape it used to
-    // trip) and nothing here would have gone red. Byte-identical copies of all four
-    // manifests `open-analytics` ships, vendored under `tests/fixtures/
-    // open_analytics/` (both repos are public) so this is self-contained on CI, which
-    // checks out only this repo. A future manifest edit — or a future narrowing of
+    // trip) and nothing here would have gone red. Vendored copies of four manifests
+    // from `open-analytics` live under `tests/fixtures/open_analytics/` (see `SOURCE.md`
+    // for the sync commit and documented adjustments) so this is self-contained on CI,
+    // which checks out only this repo. A future manifest edit — or a future narrowing of
     // this gate — that starts refusing a shape one of these four actually uses
     // reddens here.
     #[test]
@@ -1729,7 +1729,7 @@ mod tests {
             (
                 "gleif/arcform.yaml",
                 include_str!("../tests/fixtures/open_analytics/gleif/arcform.yaml"),
-                "bbc1c8b708fdb016a5977541697a8449271157f72d43eb6d902433bc91eb551c",
+                "a359d7583d9389a3d396d599c1a6534fe04dddbbd0087e9e69dee312969c382c",
             ),
             (
                 "gleif/models/load.sql",
@@ -1764,7 +1764,7 @@ mod tests {
             (
                 "edgar/arcform.yaml",
                 include_str!("../tests/fixtures/open_analytics/edgar/arcform.yaml"),
-                "5f936ebf6e9456d12920140b3cbe5f884e7e397472b3de9064ae78040126668a",
+                "d9c22a2d1ac9aec3b5694c67e4fde0a4af313acd5acdfffb4be270047f7ba7f6",
             ),
             (
                 "edgar/models/load.sql",
