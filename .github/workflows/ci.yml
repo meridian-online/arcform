@@ -41,8 +41,8 @@ env:
   # DUCKDB_VERSION; the staging step loads it to check. Kept apart from
   # FINETYPE_VERSION because finetype's newest release builds its extension for a
   # later DuckDB.
-  FINETYPE_EXT_VERSION: v0.6.68
-  FINETYPE_EXT_SHA256: 32a585d218abbf4b03f82c496cb39f1e8ce3d709f2edbfaf880552b43c17595f
+  FINETYPE_EXT_VERSION: v0.6.69
+  FINETYPE_EXT_SHA256: 1c5f998f532e334a1111aa00205fe32fd1ce788354a96b09685077aa345f418a
 
 jobs:
   # Formatting is build-free, so it reports in seconds and never waits on the

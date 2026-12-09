@@ -1078,7 +1078,7 @@ const DESCRIBED: &[Described] = &[
                 id: "finetype",
                 name: "FineType",
                 url: "https://github.com/meridian-online/finetype",
-                use_: "Its DuckDB extension's `ft_validate` checks every column against the contract, inside arc's own DuckDB.",
+                use_: "Its DuckDB extension's `finetype_validate` checks every column against the contract, inside arc's own DuckDB.",
             },
             Wraps {
                 id: "duckdb",
@@ -6278,8 +6278,8 @@ impl Operator for DatapackageDescribe {
 // terminal Parquet against a self-derived JSON-Schema contract.
 //
 // IN-ENGINE (no subprocess). The gate opens a throwaway in-memory DuckDB, LOADs the
-// finetype DuckDB extension, and runs its `ft_validate(table, schema) → TABLE` macro —
-// the model-free (jsonschema-based, no model dir) validator. `ft_validate` melts every
+// finetype DuckDB extension, and runs its `finetype_validate(table, schema) → TABLE` macro —
+// the model-free (jsonschema-based, no model dir) validator. `finetype_validate` melts every
 // column to VARCHAR and checks each against its `$.properties.<col>` subschema,
 // returning a per-column report {column_name, total, rejects, sample_message}. Any
 // rejecting row → the run fails closed, and the offending columns are logged first.
@@ -6290,7 +6290,7 @@ impl Operator for DatapackageDescribe {
 // (loaded from DuckDB's local extension cache, or installed on first use).
 //
 // The contract per dataset is derived from that dataset's OWN produced Parquet, relaxed
-// to the string-surviving keywords `ft_validate` enforces once columns are melted to
+// to the string-surviving keywords `finetype_validate` enforces once columns are melted to
 // VARCHAR — `enum` (closed categorical domains), `pattern`, `minLength`/`maxLength`,
 // `const`, `type: string`. Because it is derived from the data, every current row
 // validates: the gate is a PASS-THROUGH today and a TRIPWIRE for future Runs (a value
@@ -6360,7 +6360,7 @@ impl Operator for FinetypeValidate {
         let parquet = ctx.dir.join(&cfg.parquet);
         let schema = ctx.dir.join(&cfg.schema);
 
-        // The contract must exist before anything runs against it: `ft_validate` given
+        // The contract must exist before anything runs against it: `finetype_validate` given
         // a path with nothing at it reports no columns, which reads as zero rejects, so
         // a deleted or never-written contract would pass the gate. A missing file is a
         // deterministic misconfiguration → non-retryable, like a missing extension.
@@ -6433,7 +6433,7 @@ impl Operator for FinetypeValidate {
                     Ok(sample) => detail.push_str(&format!("\n{}", sample.render())),
                     // A sampling query that fails must not turn an actionable drift
                     // refusal into a confusing one: the column, the counts and
-                    // ft_validate's own message above are already reported, so say
+                    // finetype_validate's own message above are already reported, so say
                     // what could not be sampled and keep going.
                     Err(e) => detail.push_str(&format!(
                         "\n      offending values unavailable for {col}: {e}"
@@ -6466,7 +6466,7 @@ const DRIFT_SAMPLE_LIMIT: usize = 5;
 /// can hold a whole document; the point is to recognise the value, not to transport it.
 const DRIFT_VALUE_WIDTH: usize = 120;
 
-/// How wide `ft_validate`'s own sample message may print. It quotes the offending value
+/// How wide `finetype_validate`'s own sample message may print. It quotes the offending value
 /// back inside a sentence, so it is exactly as unbounded as the cell is — bounding the
 /// sampled values and not this one would leave the whole document in the refusal after
 /// all. Wider than [`DRIFT_VALUE_WIDTH`] because the value arrives wrapped in prose.
@@ -6487,10 +6487,10 @@ struct DriftSample {
 impl DriftSample {
     fn render(&self) -> String {
         if self.values.is_empty() {
-            // ft_validate counted rejects for this column but the per-cell re-query
+            // finetype_validate counted rejects for this column but the per-cell re-query
             // found none — a real disagreement, worth saying rather than printing an
             // empty list that reads like "no values".
-            return "      offending values: none re-derived (ft_validate and the \
+            return "      offending values: none re-derived (finetype_validate and the \
                     per-cell check disagree)"
                 .to_string();
         }
@@ -6525,8 +6525,8 @@ fn elide(s: &str, width: usize) -> String {
 
 /// Re-derive the actual offending values for one drifted column.
 ///
-/// `ft_validate` reports per-column counts and ONE sample message; it does not report
-/// which values failed. `ft_validate_text` — the per-cell engine that same macro calls
+/// `finetype_validate` reports per-column counts and ONE sample message; it does not report
+/// which values failed. `finetype_validate_text` — the per-cell engine that same macro calls
 /// under the hood — does, so this runs it over the column against the column's own
 /// `$.properties.<col>` subschema and groups the rejects. `LIMIT` bounds what is
 /// returned; the unbounded `count(*)` beside it is what makes "cut at 5 of 37" sayable.
@@ -6549,7 +6549,7 @@ fn sample_offending_values(
            SELECT json_extract((SELECT content FROM read_text('{schema}')), '{path}')::VARCHAR\
          ), bad AS (\
            SELECT \"{ident}\"::VARCHAR AS v, \
-                  ft_validate_text(\"{ident}\"::VARCHAR, (SELECT j FROM sub)) AS r FROM _ftv\
+                  finetype_validate_text(\"{ident}\"::VARCHAR, (SELECT j FROM sub)) AS r FROM _ftv\
          ), d AS (\
            SELECT v, r['constraint'] AS clause, count(*)::BIGINT AS n \
            FROM bad WHERE NOT r['valid'] GROUP BY v, r['constraint']\
@@ -6725,7 +6725,7 @@ fn load_finetype_community(conn: &duckdb::Connection) -> std::result::Result<(),
         })
 }
 
-/// One column of `ft_validate`'s report.
+/// One column of `finetype_validate`'s report.
 pub(crate) struct FtColumnReport {
     pub(crate) column: String,
     pub(crate) total: i64,
@@ -6733,7 +6733,7 @@ pub(crate) struct FtColumnReport {
     pub(crate) message: String,
 }
 
-/// Run the model-free `ft_validate` macro over the table or view `view` against the
+/// Run the model-free `finetype_validate` macro over the table or view `view` against the
 /// schema file at `schema`, and read its per-column report, the most rejecting first.
 /// The macro takes `schema` as a file path when it does not start with `{`;
 /// `coalesce` guards the nested-column skip rows, which carry NULL total and rejects.
@@ -6744,14 +6744,14 @@ pub(crate) fn ft_validate_report(
 ) -> std::result::Result<Vec<FtColumnReport>, String> {
     let report_sql = format!(
         "SELECT column_name, coalesce(total, 0)::BIGINT, coalesce(rejects, 0)::BIGINT, \
-         coalesce(sample_message, '') FROM ft_validate('{}', '{}') \
+         coalesce(sample_message, '') FROM finetype_validate('{}', '{}') \
          ORDER BY coalesce(rejects, 0) DESC, column_name",
         sql_lit(view),
         sql_lit(&schema.display().to_string())
     );
     let mut stmt = conn
         .prepare(&report_sql)
-        .map_err(|e| format!("prepare ft_validate: {e}"))?;
+        .map_err(|e| format!("prepare finetype_validate: {e}"))?;
     let rows = stmt
         .query_map([], |row| {
             Ok(FtColumnReport {
@@ -6761,8 +6761,8 @@ pub(crate) fn ft_validate_report(
                 message: row.get(3)?,
             })
         })
-        .map_err(|e| format!("run ft_validate: {e}"))?;
-    rows.map(|row| row.map_err(|e| format!("read ft_validate report: {e}")))
+        .map_err(|e| format!("run finetype_validate: {e}"))?;
+    rows.map(|row| row.map_err(|e| format!("read finetype_validate report: {e}")))
         .collect()
 }
 
@@ -6778,7 +6778,7 @@ fn gate_failed(msg: String) -> Error {
 }
 
 /// Escape single quotes for a SQL string literal — used when interpolating filesystem
-/// paths into `LOAD`/`read_parquet`/`ft_validate`.
+/// paths into `LOAD`/`read_parquet`/`finetype_validate`.
 fn sql_lit(s: &str) -> String {
     s.replace('\'', "''")
 }
@@ -12482,7 +12482,7 @@ out: build/records.jsonl
     }
 
     /// A drift contract that was deleted or never written must fail the gate, not pass
-    /// it: `ft_validate` given a path with nothing at it reports no columns, which reads
+    /// it: `finetype_validate` given a path with nothing at it reports no columns, which reads
     /// as zero rejects. The refusal is non-retryable (a missing file will still be
     /// missing on the next attempt) and names the path it looked at. No finetype
     /// extension is needed: the schema is checked before the extension is resolved.
@@ -12606,7 +12606,7 @@ out: build/records.jsonl
         )
         .unwrap();
         // DRIFT schema: a closed enum that does NOT contain "GB" — the second row
-        // violates it, so ft_validate reports a reject and the gate must fail closed.
+        // violates it, so finetype_validate reports a reject and the gate must fail closed.
         std::fs::write(
             dir.path().join("drift.json"),
             r#"{"$schema":"https://json-schema.org/draft/2020-12/schema","properties":{"code":{"type":"string","enum":["US"]}}}"#,
@@ -12821,7 +12821,7 @@ out: build/records.jsonl
         };
         let dir = tempfile::tempdir().unwrap();
         let exact = "a".repeat(DRIFT_VALUE_WIDTH);
-        // Past BOTH bounds: the sampled-value width and the width of ft_validate's own
+        // Past BOTH bounds: the sampled-value width and the width of finetype_validate's own
         // message, which quotes the same cell back inside a sentence.
         let over = "b".repeat(DRIFT_VALUE_WIDTH + DRIFT_MESSAGE_WIDTH);
         write_parquet(
@@ -12855,7 +12855,7 @@ out: build/records.jsonl
             "a value past the display bound is cut to the bound and marked; \
              got:\n{stderr}"
         );
-        // ft_validate's own message quotes the cell too, and is cut at its own bound.
+        // finetype_validate's own message quotes the cell too, and is cut at its own bound.
         assert!(
             stderr.contains(&format!("\"{}…", "b".repeat(DRIFT_MESSAGE_WIDTH - 1))),
             "the validator's own message is cut at its bound; got:\n{stderr}"
@@ -12866,7 +12866,7 @@ out: build/records.jsonl
         );
     }
 
-    /// `ft_validate` counting rejects while the per-cell re-query finds none is a
+    /// `finetype_validate` counting rejects while the per-cell re-query finds none is a
     /// disagreement between two validators, and the message says so rather than
     /// printing an empty list that reads like "no values".
     ///
