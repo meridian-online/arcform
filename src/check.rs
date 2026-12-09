@@ -31,7 +31,7 @@ pub(crate) struct HistoryRow {
     pub(crate) value: Option<f64>,
 }
 
-/// Seconds since the Unix epoch for an ISO timestamp as a run record holds it
+/// Seconds since the Unix epoch for an ISO timestamp as a run log holds it
 /// (`2026-10-01T22:54:17Z`); `None` for any other shape.
 fn iso_to_epoch_secs(text: &str) -> Option<i64> {
     let b = text.as_bytes();
@@ -51,7 +51,7 @@ fn iso_to_epoch_secs(text: &str) -> Option<i64> {
     if !(1..=12).contains(&m) || !(1..=31).contains(&d) || hh > 23 || mm > 59 || ss > 60 {
         return None;
     }
-    // Howard Hinnant's days-from-civil, the inverse of the one the run record's clock uses.
+    // Howard Hinnant's days-from-civil, the inverse of the one the run log's clock uses.
     let y = if m <= 2 { y - 1 } else { y };
     let era = y.div_euclid(400);
     let yoe = y - era * 400;
@@ -160,7 +160,7 @@ pub(crate) fn load_target_history(
 }
 
 /// The variable `arc test` sets to a CSV of earlier runs' measures. When it is set, a run
-/// reads `measure_history` from that file in place of its run records. It is `arc test`'s
+/// reads `measure_history` from that file in place of its run logs. It is `arc test`'s
 /// own, so a test can show a comparison check failing without earlier runs.
 pub(crate) const MEASURE_HISTORY_ENV: &str = "ARC_TEST_MEASURE_HISTORY";
 
@@ -795,7 +795,7 @@ mod tests {
         assert!(said.contains(MEASURE_HISTORY_ENV), "{said}");
     }
 
-    /// A run record for the history tests: `measures` are `(name, value)` in one step.
+    /// A run log for the history tests: `measures` are `(name, value)` in one step.
     fn record(
         run_id: &str,
         started_at: Option<&str>,

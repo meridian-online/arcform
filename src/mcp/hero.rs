@@ -1374,7 +1374,7 @@ pub(super) fn tools() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "run_checks",
-            description: "Read how a run's checks fared, from its run record: `outcome`, `status` (passed, warned or failed), `checks_summary`, every check with its `risk`, `severity`, `success`, `rows_returned`, `sample` rows and `sample_columns` (and `error` when its query did not run), every measure under the step that took it, and `notify`, how the webhook went. The newest run's unless `run` names one. Read a failed or warned check's risk and sample to see what is wrong in the data or the Protocol. Changes nothing.",
+            description: "Read how a run's checks fared, from its run log: `outcome`, `status` (passed, warned or failed), `checks_summary`, every check with its `risk`, `severity`, `success`, `rows_returned`, `sample` rows and `sample_columns` (and `error` when its query did not run), every measure under the step that took it, and `notify`, how the webhook went. The newest run's unless `run` names one. Read a failed or warned check's risk and sample to see what is wrong in the data or the Protocol. Changes nothing.",
             input_schema: run_checks_schema,
             handler: run_checks,
             annotations: Annotations::READ_ONLY,

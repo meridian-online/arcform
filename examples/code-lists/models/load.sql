@@ -2,7 +2,8 @@
 --
 -- Reads the NAICS 2022 structure workbook (US Census) and the ICD-10-CM order
 -- file (CMS) into raw tables. The downstream transform steps normalise these
--- into the shared code/title/level/parent/as_of shape and export Parquet.
+-- into the shared code/title/level/parent/as_of shape, and the export steps
+-- write them to Parquet.
 --
 -- The Census source is an .xlsx, so enable the DuckDB `excel` extension. Autoload
 -- lets a first run install it, matching the same fetch-then-run model the fetch
@@ -42,7 +43,7 @@ SELECT
     trim(substr(line, 17, 60))              AS short_title,
     trim(rtrim(substr(line, 78)), chr(13))  AS long_title
 FROM read_csv(
-    'data/icd10cm/icd10cm_order.txt',
+    'data/icd10cm/icd10cm_order_2025.txt',
     delim         = chr(31),
     header        = false,
     quote         = '',

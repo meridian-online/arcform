@@ -863,7 +863,10 @@ fn stream_url_to_file(
         .timeout_connect(CONNECT_TIMEOUT)
         .timeout_read(READ_TIMEOUT)
         .timeout_write(WRITE_TIMEOUT)
-        .user_agent(&format!("arcform/{}", env!("CARGO_PKG_VERSION")))
+        .user_agent(&crate::user_agent::naming_caller(&format!(
+            "arcform/{}",
+            env!("CARGO_PKG_VERSION")
+        )))
         .build();
 
     let mut last_err = String::new();

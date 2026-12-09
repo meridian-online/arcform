@@ -131,7 +131,7 @@ pub enum Commands {
     /// about to replace. The snapshots go into `$ARCFORM_HISTORY_DIR`
     /// (default `~/.arcform/history`) — outside the protocol directory,
     /// invisible to `git status`, keyed to the protocol's path — and each
-    /// version gets one line, with no contents, in `arcform-log.txt` in the
+    /// version gets one line, with no contents, in `protocol-versions.jsonl` in the
     /// protocol's folder, which goes with the folder and which `git add`
     /// stages. A folder renamed, moved or copied on this machine finds its
     /// snapshots again through that log. Each file keeps a history
@@ -937,11 +937,13 @@ pub enum LakeCmd {
     ///
     /// The lake's `meta.descriptors` holds each table's descriptor without the
     /// package's `created` and its resource's `bytes` and `hash`, which change on
-    /// every republish. This fills them from the lake's `manifest.json` entry for the
-    /// table (`published`, `bytes`, `sha256`) and writes the descriptor a reader
-    /// downloads, as JSON with sorted keys. With `--all` it writes one JSON object
-    /// mapping each table to its descriptor. Both addresses may be files or http(s)
-    /// URLs; nothing needs a credential.
+    /// every republish. This fills them from the table's publication: `created` from
+    /// the newest catalogue snapshot that published the readable copy, `hash` from
+    /// that publish's run log, or from its snapshot's commit info when the publish
+    /// failed after the snapshot landed, and `bytes` from the readable copy itself. It writes the
+    /// descriptor a reader downloads, as JSON with sorted keys. With `--all` it writes
+    /// one JSON object mapping each table to its descriptor. The catalogue may be a
+    /// file or an http(s) URL; nothing needs a credential.
     Descriptor {
         /// The table, as `schema.table`.
         #[arg(required_unless_present = "all", conflicts_with = "all")]
@@ -954,10 +956,6 @@ pub enum LakeCmd {
         /// The catalogue: a file, or an http(s) URL.
         #[arg(long)]
         catalog: String,
-
-        /// The lake's `manifest.json`: a file, or an http(s) URL.
-        #[arg(long)]
-        manifest: String,
 
         /// Write to this file instead of standard output.
         #[arg(long)]
@@ -2130,11 +2128,10 @@ fn dispatch_lake(cmd: LakeCmd, out: &mut impl Write) -> Result<()> {
             table,
             all: _,
             catalog,
-            manifest,
             out: file,
         } => {
             use crate::lake::descriptor;
-            let found = descriptor::descriptors(&catalog, &manifest, table.as_deref())?;
+            let found = descriptor::descriptors(&catalog, table.as_deref())?;
             let value = match table {
                 Some(t) => found[&t].clone(),
                 None => serde_json::Value::Object(found.into_iter().collect()),
@@ -4061,11 +4058,11 @@ mod tests {
     // entries, show hands back exact bytes, restore rolls back and reports.
     /// A writer that refuses the line `arc history list` writes about the log,
     /// and takes every other.
-    struct RefusesTheLogLine(Vec<u8>);
+    struct RefusesTheVersionLine(Vec<u8>);
 
-    impl std::io::Write for RefusesTheLogLine {
+    impl std::io::Write for RefusesTheVersionLine {
         fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            if buf.starts_with(b"log: ") {
+            if buf.starts_with(b"versions: ") {
                 return Err(std::io::Error::other("the log line is refused"));
             }
             self.0.extend_from_slice(buf);
@@ -4086,7 +4083,7 @@ mod tests {
         let dir = base.path().join("notes");
         create_protocol(&dir, None, None, None, &history).unwrap();
 
-        let mut out = RefusesTheLogLine(Vec::new());
+        let mut out = RefusesTheVersionLine(Vec::new());
         let refused = history_list(&dir, None, &history, &mut out);
         let written = String::from_utf8(out.0).unwrap();
         assert!(written.contains("policy: "), "{written}");

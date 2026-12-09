@@ -218,8 +218,10 @@ impl Precondition {
                 // the runner, which is CLI-only, and `cli` enables `http-fetch`.
                 #[cfg(feature = "http-fetch")]
                 {
-                    let mut req =
-                        ureq::head(&meta.url).set("User-Agent", crate::ingress_meta::DEFAULT_UA);
+                    let mut req = ureq::head(&meta.url).set(
+                        "User-Agent",
+                        &crate::user_agent::naming_caller(crate::ingress_meta::DEFAULT_UA),
+                    );
                     for (k, v) in &meta.request_headers {
                         req = req.set(k, v);
                     }
@@ -576,7 +578,7 @@ fn is_executable_file(path: &Path) -> bool {
 
 /// Where the identities observed at each step's last successful run are recorded.
 ///
-/// Beside the run records — [`crate::contract::runs_dir`] is `build/.arcform/runs` —
+/// Beside the run logs — [`crate::contract::runs_dir`] is `build/.arcform/runs` —
 /// because it is run state rather than something a human maintains, and because
 /// deleting `build/` should forget it: a forgotten identity makes the step stale, which
 /// is the safe direction.

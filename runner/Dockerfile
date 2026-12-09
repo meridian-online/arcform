@@ -4,7 +4,7 @@
 #   docker build --platform linux/arm64 -f runner/Dockerfile -t arc-runner .
 #
 # docs/ARCHITECTURE.md ("The runner image") describes the inputs, the credential
-# exchange and the run log.
+# exchange and the console output.
 
 ARG RUST_IMAGE=rust:1.99.1-slim-trixie@sha256:f6c4a35d21dbb3c89d7a8d056c193e94fc09037f2b58dd858b09c39a47dd02d7
 ARG BASE_IMAGE=debian:trixie-slim@sha256:a72b4433de1cf7d6bae0c4cee74d0547f58601a643b3375f070c51600d63b6b2
@@ -58,9 +58,9 @@ FROM --platform=linux/arm64 ${BASE_IMAGE} AS tools
 # download is checked against the digest GitHub publishes for the release asset.
 ARG UV_VERSION=0.13.12
 ARG UV_SHA256=33566e9a9736a658745e843cae59e9d749c46b370ec1a96394a1bbae4cfc64bc
-ARG FINETYPE_VERSION=v0.6.68
-ARG FINETYPE_SHA256=ef897da7e7c19d482ca947c86d1956ee408e73798807f2016c1c2f5e33abc1f3
-ARG FINETYPE_EXTENSION_SHA256=6c831e3736d7c6b2dea469a43650cdf07baa0890bf0276b4520df982602d9ae7
+ARG FINETYPE_VERSION=v0.6.69
+ARG FINETYPE_SHA256=0461f1c235bdb9d3c70a6a16a52a862775e30898187a14260100764e973b04e0
+ARG FINETYPE_EXTENSION_SHA256=04af7fce4ba744dfd35a48f993679cd24581807469e6627f2035c5adc10ec166
 
 RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates curl \
@@ -85,7 +85,7 @@ RUN set -eu; \
 # ---- runtime ----------------------------------------------------------------
 FROM --platform=linux/arm64 ${BASE_IMAGE}
 
-# curl exchanges and renews the credential and uploads the run log (signing with
+# curl exchanges and renews the credential and uploads the console output (signing with
 # --aws-sigv4), jq reads the exchange's replies, git fetches the pinned commit,
 # setpriv (util-linux) runs the Protocol as an unprivileged user, and pkill and
 # pgrep (procps) stop what it leaves running before its outputs are uploaded.

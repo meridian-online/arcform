@@ -912,7 +912,7 @@ pub fn contracts_by_age(runs_dir: &Path) -> Vec<PathBuf> {
     found.into_iter().map(|(_, path)| path).collect()
 }
 
-/// The newest run record in `runs_dir` that reads as a contract and names the DuckDB it ran
+/// The newest run log in `runs_dir` that reads as a contract and names the DuckDB it ran
 /// on (`run.engine.duckdb_cli`). A record that is unreadable, such as a truncated file, or
 /// names no engine, is skipped rather than an error, so a comparison is made against the
 /// newest record that can answer it. `None` when there is none.
@@ -1381,7 +1381,7 @@ pub fn render_dag(contract: &Contract) -> String {
 
 const REDACTED: &str = "***REDACTED***";
 
-/// What the published copy of a run record writes in place of a dotenv parameter's value.
+/// What the published copy of a run log writes in place of a dotenv parameter's value.
 pub(crate) const PUBLISHED_REDACTED: &str = "[redacted]";
 
 /// Whether `value` is one of the markers a record writes in place of a parameter's value:
@@ -1533,7 +1533,7 @@ mod tests {
         // DuckDB's `estimated_size` for this table is 1000000, its row count.
         assert_ne!(bytes, 1_000_000);
         assert!(bytes > 0 && bytes % block_size as u64 == 0, "{bytes}");
-        // The run record and the step's built-in measure give one figure.
+        // The run log and the step's built-in measure give one figure.
         let measured = crate::check::measure_tables(&db, &["big".to_string()]);
         assert_eq!(measured["table:big.bytes"], Some(bytes as f64));
         let (bytes, hash) = measure_table(&conn, "order");
@@ -1926,7 +1926,7 @@ steps:
         assert_eq!(by_key["api_token"].value, REDACTED);
     }
 
-    /// A run record as `arc run` wrote it before the record named the DuckDB the SQL steps ran
+    /// A run log as `arc run` wrote it before the record named the DuckDB the SQL steps ran
     /// on: written by the commit before that change, on a fake engine, with the Protocol's
     /// directory replaced.
     const RECORD_BEFORE_STEPS_ENGINE: &str = r#"{

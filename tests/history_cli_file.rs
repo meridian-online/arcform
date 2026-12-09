@@ -398,7 +398,7 @@ fn with_no_file_the_verbs_print_and_write_what_they_did() {
         "(2 recorded state(s), newest last — `arc history restore <id>` rolls back)"
     );
     assert!(lines[3].starts_with("policy: "), "{stdout}");
-    assert!(lines[4].starts_with("log: "), "{stdout}");
+    assert!(lines[4].starts_with("versions: "), "{stdout}");
 
     assert_eq!(fx.arc_ok(&["history", "show", &fx.spec_ids[0]]), SPEC_V1);
 

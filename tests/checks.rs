@@ -20,7 +20,7 @@ fn project(manifest: &str, files: &[(&str, &str)]) -> tempfile::TempDir {
     dir
 }
 
-/// Every run record the folder holds, oldest first.
+/// Every run log the folder holds, oldest first.
 fn records(dir: &Path) -> Vec<serde_json::Value> {
     let runs = dir.join("build/.arcform/runs");
     let Ok(read) = std::fs::read_dir(&runs) else {

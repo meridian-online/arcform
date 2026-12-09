@@ -363,7 +363,7 @@ fn a_failed_write_leaves_no_checkpoint_line_in_the_log() {
     use std::os::unix::fs::PermissionsExt;
     let protocol = Protocol::new();
     std::fs::write(protocol.dir.join("README.md"), "by hand\n").unwrap();
-    let log = || std::fs::read(protocol.dir.join("arcform-log.txt")).unwrap_or_default();
+    let log = || std::fs::read(protocol.dir.join("protocol-versions.jsonl")).unwrap_or_default();
     let before = log();
     // A folder that cannot take a new file makes the atomic write fail.
     let locked = std::fs::Permissions::from_mode(0o555);

@@ -638,7 +638,7 @@ pub(crate) fn profile_table(
 /// Validate the table or view `table` of the Protocol's database against the
 /// JSON Schema file `schema` (relative to `dir`, and inside it) with FineType's
 /// DuckDB extension: the database is attached read-only to an in-memory
-/// connection that has the extension loaded, and `ft_validate` is run over the
+/// connection that has the extension loaded, and `finetype_validate` is run over the
 /// table. The answer is `{table, schema, valid, columns}`, each column with
 /// `column_name`, `total`, `rejects` and `sample_message`; `valid` is true when
 /// no row of any column is rejected.
@@ -663,7 +663,7 @@ pub(crate) fn validate_table(dir: &Path, table: &str, schema: &Path) -> Result<V
             schema_path.display()
         )));
     }
-    // Absolute, so `ft_validate` never reads the name as inline JSON (it does for a
+    // Absolute, so `finetype_validate` never reads the name as inline JSON (it does for a
     // value that starts with `{`).
     let schema_path = schema_path.canonicalize()?;
     let ext = crate::operator::resolve_finetype_ext(None, None).map_err(|(_, m)| refusal(m))?;

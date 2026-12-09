@@ -208,8 +208,8 @@ exit 0
         found
     }
 
-    /// `(steps_executed, outcome)` of every row in the run record.
-    fn run_records(&self) -> Vec<(i64, String)> {
+    /// `(steps_executed, outcome)` of every row in the run log.
+    fn run_logs(&self) -> Vec<(i64, String)> {
         let conn = duckdb::Connection::open(self.database()).unwrap();
         let mut stmt = conn
             .prepare("SELECT steps_executed, outcome FROM _arcform_runs")
@@ -308,7 +308,7 @@ fn real_duckdb() -> PathBuf {
 }
 
 // Told, with no duckdb anywhere on the search path, the run completes and writes
-// its run record. The first run, without the variable, proves the search path really is
+// its run log. The first run, without the variable, proves the search path really is
 // empty: it is the situation the variable exists for.
 #[test]
 fn a_told_engine_runs_with_no_duckdb_on_the_search_path() {
@@ -340,11 +340,11 @@ fn a_told_engine_runs_with_no_duckdb_on_the_search_path() {
     );
     assert_eq!(code, Some(0), "told engine must run:\n{stderr}");
     assert_eq!(told.sql_calls(), 1, "calls: {:?}", told.calls());
-    assert_eq!(fx.run_records(), vec![(1, "success".to_string())]);
+    assert_eq!(fx.run_logs(), vec![(1, "success".to_string())]);
 }
 
 // Told a real DuckDB, with no duckdb on the search path: the SQL step's table is in the database afterwards, so the told
-// binary did the work, and the run record says the run succeeded.
+// binary did the work, and the run log says the run succeeded.
 #[test]
 fn a_told_real_duckdb_writes_the_table_with_no_duckdb_on_the_search_path() {
     let fx = Fixture::new(None, "CREATE TABLE told AS SELECT 42 AS answer;");
@@ -361,7 +361,7 @@ fn a_told_real_duckdb_writes_the_table_with_no_duckdb_on_the_search_path() {
     );
     assert_eq!(code, Some(0), "told real duckdb must run:\n{stderr}");
 
-    assert_eq!(fx.run_records(), vec![(1, "success".to_string())]);
+    assert_eq!(fx.run_logs(), vec![(1, "success".to_string())]);
     let conn = duckdb::Connection::open(fx.database()).unwrap();
     let answer: i64 = conn
         .query_row("SELECT answer FROM told", [], |r| r.get(0))
@@ -827,7 +827,7 @@ fn a_failed_statement_on_a_real_duckdb_fails_the_run_and_stops_it() {
     );
     assert!(stderr.contains("no_such_table"), "stderr: {stderr}");
 
-    assert_eq!(fx.run_records(), vec![(1, "failed".to_string())]);
+    assert_eq!(fx.run_logs(), vec![(1, "failed".to_string())]);
     let conn = duckdb::Connection::open(fx.database()).unwrap();
     let second: i64 = conn
         .query_row(

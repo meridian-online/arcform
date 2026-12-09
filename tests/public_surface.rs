@@ -104,8 +104,8 @@ const EXPORTED: [(&str, &str); 71] = [
     ("HISTORY_MERGE_WINDOW", "history.rs"),
     // The log a protocol's folder holds, one line per version: its name, so
     // a caller that reads the log does not spell it a second time.
-    ("LOG_FILENAME", "history.rs"),
-    ("LogLine", "history.rs"),
+    ("VERSIONS_FILENAME", "history.rs"),
+    ("VersionLine", "history.rs"),
     // The variable that names the way the command line records under.
     ("HISTORY_WAY_ENV", "history.rs"),
     ("edit_spec_with_history", "history.rs"),
@@ -121,7 +121,7 @@ const EXPORTED: [(&str, &str); 71] = [
     ("protocol_db_path", "protocol_read.rs"),
     ("run_tables", "protocol_read.rs"),
     ("report_run", "protocol_read.rs"),
-    ("read_log", "protocol_read.rs"),
+    ("read_versions", "protocol_read.rs"),
     // Reading a Protocol without running it: steps, statements, declarations, and assets.
     ("ReadOptions", "protocol_reading.rs"),
     ("read_protocol", "protocol_reading.rs"),
@@ -154,7 +154,7 @@ const WORDS_EXPORTED: [(&str, &str); 7] = [
 
 /// Every module file in the crate. Frozen so a new one cannot be added without
 /// passing under the checks below.
-const MODULE_FILES: [&str; 78] = [
+const MODULE_FILES: [&str; 79] = [
     "asset.rs",
     "asset_kind.rs",
     "bridge.rs",
@@ -280,6 +280,9 @@ const MODULE_FILES: [&str; 78] = [
     // Stream-aware terminal output formatting, colour gating, and structured diagnostics.
     // Private to the crate.
     "terminal.rs",
+    // The name of the program running arc, from `ARC_USER_AGENT`, put first in the
+    // User-Agent of arc's requests. Private to the crate.
+    "user_agent.rs",
     // What each operation is called: its title, its sentence and the words other
     // tools use for it, from Meridian's operation catalogue, and its stage. Published, and its
     // items frozen in `the_words_module_declares_only_contracted_items`.
@@ -546,7 +549,7 @@ const FROZEN_DERIVES: [(&str, &str, &[&str]); 52] = [
     ("history.rs", "LocalHistory", &["Debug", "Clone"]),
     (
         "history.rs",
-        "LogLine",
+        "VersionLine",
         &["Debug", "Clone", "PartialEq", "Eq"],
     ),
     (
@@ -1443,8 +1446,8 @@ fn exported_modules_declare_only_contracted_items() {
             "HistoryWay",
             "HISTORY_MAX_ENTRIES",
             "HISTORY_MERGE_WINDOW",
-            "LOG_FILENAME",
-            "LogLine",
+            "VERSIONS_FILENAME",
+            "VersionLine",
             "HISTORY_WAY_ENV",
             // The way: arc's two words, the one constructor a caller's own
             // word passes through — which refuses what cannot be stored, and
@@ -1520,7 +1523,7 @@ fn exported_modules_declare_only_contracted_items() {
             "protocol_db_path",
             "run_tables",
             "report_run",
-            "read_log",
+            "read_versions",
         ]),
         "a `pub` item in `protocol_read.rs` is public API once its types are re-exported; \
          use `pub(crate)` unless you mean to promise it"

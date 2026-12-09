@@ -1,6 +1,6 @@
 //! Running one test: a copy of the Protocol beside it, its manifest rewritten, its fixtures
 //! placed, `arc run` on the copy as a child of this process, and the outcome read from the
-//! child's exit, its `error:` line and the copy's run record.
+//! child's exit, its `error:` line and the copy's run log.
 
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -203,7 +203,7 @@ impl ProtocolCopy {
     /// Copy `dir` (absolute) into a new hidden sibling `.<folder>.arc-test-<random>`, so a
     /// path the Protocol reaches with `..` resolves to the same file from the copy. Leaves
     /// out `build/` and the database the manifest's `db:` names, with its `.wal`, so the
-    /// copy starts with no state and no earlier run records.
+    /// copy starts with no state and no earlier run logs.
     fn make(dir: &Path) -> std::result::Result<ProtocolCopy, String> {
         let cannot = |e: std::io::Error| {
             format!(
@@ -514,7 +514,7 @@ fn is_duckdb_context(line: &str) -> bool {
     echo || caret
 }
 
-/// The first of the test's own checks the copy's run record shows returning rows, with
+/// The first of the test's own checks the copy's run log shows returning rows, with
 /// its number. `None` when the run left no record, as a run refused before any step does.
 fn failed_test_check(copy: &Path) -> Option<(usize, CheckSection)> {
     let path = crate::contract::newest_contract(&crate::contract::runs_dir(copy))?;

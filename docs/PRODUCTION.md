@@ -41,9 +41,9 @@ A target's name is a lower-case letter followed by lower-case letters, digits, `
 
 **One database per target.** Each target keeps its own working database and run state, so a development run never writes into the database a production run reads, and freshness skips never cross targets. Before any run of a manifest that declares targets, arc works out every target's database, and the one a run on no target would use, canonicalising the part of each path that exists so a symbolic link cannot hide a match. Two that are the same file are refused. So a manifest with a top-level `db:` gives each target its own `db:`.
 
-No command but `arc run` takes a target yet. `arc table describe`, `arc table profile`, `arc sql query`, `arc step describe`'s staleness, the chart check and the `arc mcp` tools that read tables or staleness open the database and run state a run on no target uses. Run records are different: every target's go into `build/.arcform/runs/`, so `arc runs show`, the report and the `arc mcp` run-record tools show the newest run of any target unless given a run id, and each record says its target. The `arc mcp` tool `protocol_run` starts `arc run`, which reads `ARC_TARGET` from the server's environment. To look at a target's database, open the path a run on it prints as `database:` (or the target's `db:`) in DuckDB.
+No command but `arc run` takes a target yet. `arc table describe`, `arc table profile`, `arc sql query`, `arc step describe`'s staleness, the chart check and the `arc mcp` tools that read tables or staleness open the database and run state a run on no target uses. Run logs are different: every target's go into `build/.arcform/runs/`, so `arc runs show`, the report and the `arc mcp` run-record tools show the newest run of any target unless given a run id, and each record says its target. The `arc mcp` tool `protocol_run` starts `arc run`, which reads `ARC_TARGET` from the server's environment. To look at a target's database, open the path a run on it prints as `database:` (or the target's `db:`) in DuckDB.
 
-**What records the target.** A run on a target names it in its run record (`run.target`), on the status stream's `run_complete` line, in the `notify:` webhook's body and in a `ducklake_write` snapshot's commit metadata. Each parameter's `source` in the run record reads `target` when the target's `params:` gave its value. Every step and hook gets `ARC_TARGET`. A run on no target writes none of these, so its records read as they did before targets existed.
+**What records the target.** A run on a target names it in its run log (`run.target`), on the status stream's `run_complete` line, in the `notify:` webhook's body and in a `ducklake_write` snapshot's commit metadata. Each parameter's `source` in the run log reads `target` when the target's `params:` gave its value. Every step and hook gets `ARC_TARGET`. A run on no target writes none of these, so its records read as they did before targets existed.
 
 **Secrets.** A target names files and variables, never values. Keep a secret in a variable a `credential:` or `notify:` names: those stay inside arc and never enter a spawned process's environment. A value that resolves a parameter, from any source, is passed as `ARC_PARAM_<NAME>` to the processes arc starts to do the Protocol's work (`command:` steps, hooks, precondition commands and tool version probes, SQL steps' DuckDB process and subprocess operators), so a secret never belongs in a parameter.
 
@@ -52,7 +52,7 @@ No command but `arc run` takes a target yet. `arc table describe`, `arc table pr
 What a scheduler can rely on:
 
 - **Exit codes.** 0: the run passed, or its checks only warned and `--fail-on-warn` was not given. Any other code is a failure: 2 when arc attempted the work and the attempt failed, 1 for other errors, as `Error::exit_code` in `src/error.rs` defines them. Treat any non-zero code as failure.
-- **One record per run** under `build/.arcform/runs/<run_id>.json`, with the outcome, the target, each parameter and its source, and each step's attempts.
+- **One run log per run** under `build/.arcform/runs/<run_id>.json`, with the outcome, the target, each parameter and its source, and each step's attempts.
 - **Alerting** through `notify:`, sent on `warn` and `fail` by default.
 - **Re-running is safe.** SQL steps whose inputs have not changed, and steps whose preconditions say they are fresh, are skipped; fetches skip unchanged downloads; and an unchanged publish commits nothing.
 - **Publishing on a schedule.** Run on a target with `publish: required` (or pass `--publish`), so a missing credential fails the run rather than publishing into a local lake and going green.
@@ -119,11 +119,11 @@ retry:
 - **`jitter:`** is a fraction between 0 and 1, default 0. It spreads out Protocols that failed on one source together, so they do not retry it together.
 - **`max_backoff_sec:`** caps each wait after jitter. Unset: no cap.
 
-The run record's `attempts` for a step is the attempts it made, which `on:` can end before `max_attempts`.
+The run log's `attempts` for a step is the attempts it made, which `on:` can end before `max_attempts`.
 
 ## Promotion
 
-Promote code, never data. The commit that ran green on `staging` is the commit that runs on `prod`. A run record names the target and the SHA-256 of the manifest it ran, but not the git commit, and the manifest's hash does not cover the SQL files beside it: until the record carries the commit, have the scheduler record it (a CI run does) to show which commit passed staging. arc does not copy a staging lake's snapshots into production. A DuckLake snapshot belongs to one catalogue, and re-running a Protocol is cheap for the data arc handles.
+Promote code, never data. The commit that ran green on `staging` is the commit that runs on `prod`. A run log names the target and the SHA-256 of the manifest it ran, but not the git commit, and the manifest's hash does not cover the SQL files beside it: until the run log carries the commit, have the scheduler record it (a CI run does) to show which commit passed staging. arc does not copy a staging lake's snapshots into production. A DuckLake snapshot belongs to one catalogue, and re-running a Protocol is cheap for the data arc handles.
 
 ## Backfills
 

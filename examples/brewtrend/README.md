@@ -16,7 +16,6 @@ It exercises most of ArcForm in one realistic workflow:
 | SQL steps + dependencies | `load` → `trending` → `rank` |
 | Asset lineage | each fetch writes its file; `load` declares `depends_on` on all six |
 | Export | `rank` writes `data/ranking.parquet` |
-| Command step | `show_top20` prints the top 20 with the `duckdb` CLI |
 
 ## Run it
 
@@ -26,8 +25,13 @@ arc run
 ```
 
 This fetches Homebrew's catalogue + analytics into `data/`, loads them into DuckDB
-(`trends.db`), computes the trend ranking, exports `data/ranking.parquet`, and
-prints the top 20 to your terminal.
+(`trends.db`), computes the trend ranking and exports `data/ranking.parquet`.
+Every step is one of arc's own: `http_fetch` operators and SQL, with no shell
+command. Look at the top 20 with:
+
+```sh
+duckdb trends.db -markdown -c "SELECT rank, category, name, installs_30d, ROUND(trend_index, 3) AS trend FROM ranking ORDER BY rank LIMIT 20"
+```
 
 Each package installed at least `trend_threshold` times (default 300) in the
 last 30 days, and in the 60 days before them, gets a trend index: its mean daily installs over those 30 days
