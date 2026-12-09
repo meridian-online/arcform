@@ -424,9 +424,13 @@ fn push_once(into: &mut Vec<ChartFinding>, finding: ChartFinding) {
     }
 }
 
+/// Whether `value` is a colour rather than a column name: a hex colour, a CSS
+/// colour function, a CSS custom property read with `var(--…)` (as a theme's
+/// `var(--plot-background)`), or a named colour.
 fn is_colour(value: &str) -> bool {
     let lowered = value.to_lowercase();
     lowered.starts_with('#')
+        || lowered.starts_with("var(--")
         || [
             "rgb(", "rgba(", "hsl(", "hsla(", "hwb(", "lab(", "lch(", "oklab(", "oklch(", "color(",
         ]
