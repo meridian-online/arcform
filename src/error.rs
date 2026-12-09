@@ -437,10 +437,10 @@ pub enum Error {
     },
 
     #[error(
-        "could not upload the run record to `{key}`: {reason}; the lake's snapshot \
+        "could not upload the run log to `{key}`: {reason}; the lake's snapshot \
          {snapshot_id} or the manifest names that record"
     )]
-    RunRecordUpload {
+    RunLogUpload {
         key: String,
         snapshot_id: i64,
         reason: String,
@@ -940,11 +940,11 @@ impl Error {
                 path.display()
             ))
             .with_causes(std_error_chain(source)),
-            Error::RunRecordUpload {
+            Error::RunLogUpload {
                 key,
                 snapshot_id,
                 reason,
-            } => Diagnostic::new(format!("could not upload the run record to `{key}`"))
+            } => Diagnostic::new(format!("could not upload the run log to `{key}`"))
                 .with_cause(reason.clone())
                 .with_cause(format!(
                     "the lake's snapshot {snapshot_id} or the manifest names that record"

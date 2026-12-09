@@ -351,7 +351,7 @@ fn the_copied_database_is_kept_out_of_git_and_the_summary_says_so() {
     assert_eq!(
         patterns(&list),
         ["/build/.arcform/", "/signups.duckdb", "/signups.duckdb.wal"],
-        "the list names the run records and the copied database with its log:\n{list}"
+        "the list names the run logs and the copied database with its log:\n{list}"
     );
     let stdout = String::from_utf8_lossy(&init.stdout);
     let summary = stdout

@@ -229,7 +229,7 @@ impl Protocol {
 }
 
 /// The log a Protocol's folder holds, one line per version arc records.
-const LOG: &str = "arcform-log.txt";
+const LOG: &str = "protocol-versions.jsonl";
 
 /// The folder's log with each line's time, interface and version id left out,
 /// which differ between two Protocols that record the same versions at other

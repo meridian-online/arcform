@@ -1,6 +1,6 @@
 ---
 name: building-and-checking-a-protocol
-description: "Use once the data is profiled and its quality findings are reported (and, past a quick look, agreed), to turn it into the tables that answer the question, and again whenever a run looks wrong. Records each step into the Protocol (raw, then cleaned and conformed, then aggregated, one purpose and one description per step), choosing the step kind in order: an operation arc holds, then SQL, then an operator for fetching, matching, embedding or export, and a shell command last. Runs the Protocol, reads the run record rather than the exit status (the run's outcome, each step's status, each table's row count), traces an empty or wrong table upstream to the step that caused it, and undoes edits through history. Do not use it to compute an answer outside the Protocol, or to fix a table by hand."
+description: "Use once the data is profiled and its quality findings are reported (and, past a quick look, agreed), to turn it into the tables that answer the question, and again whenever a run looks wrong. Records each step into the Protocol (raw, then cleaned and conformed, then aggregated, one purpose and one description per step), choosing the step kind in order: an operation arc holds, then SQL, then an operator for fetching, matching, embedding or export, and a shell command last. Runs the Protocol, reads the run log rather than the exit status (the run's outcome, each step's status, each table's row count), traces an empty or wrong table upstream to the step that caused it, and undoes edits through history. Do not use it to compute an answer outside the Protocol, or to fix a table by hand."
 metadata:
   arc_version: "0.2.0"
 ---
@@ -64,20 +64,20 @@ Over MCP, `edit` is "add", `path` is "steps[name=<step>]" (the step named `<step
 
 | Step | CLI | MCP |
 | --- | --- | --- |
-| Run the Protocol and get its run record | `arc run` (in the Protocol folder) | `protocol_run` with `dir` |
+| Run the Protocol and get its run log | `arc run` (in the Protocol folder) | `protocol_run` with `dir` |
 | Re-run every step, fresh or not | `arc run --force` | `protocol_run` with `dir`, `force` |
 
 Before the first run of a fetch step, say that it reaches the network. A run skips each step whose inputs and SQL are unchanged, and each fetch inside its precondition's period. **Offer `force`; do not default to it.** It re-runs every step, and every fetch goes back to the network. Offer it when something arc cannot see has changed, such as a source updated within its 24-hour window, and say what it will re-fetch.
 
 ## 6. Read the result, not the exit status
 
-A run that exits 0 can still have made an empty table: a filter no row meets is a successful step. Read the run record in this order, every time.
+A run that exits 0 can still have made an empty table: a filter no row meets is a successful step. Read the run log in this order, every time.
 
-1. **`run.outcome`**: `success`, `partial` (some steps ran, then one failed) or `error`. Anything but `success` means a step failed; fix it first. From a shell, `arc run` prints the failing step's error and exits non-zero. Over MCP the run record carries no error text: take the failing step's model text from its `sql` entry in the record and run the SELECT after its `CREATE OR REPLACE TABLE` line with `sql_query`, which returns DuckDB's error in its place. Rewrite every relative file path in that SELECT (`read_csv('sales.csv')`) as an absolute path under the Protocol folder first: `sql_query` reads files from the server's working directory, not the Protocol's. For a failing operator or command step there is no MCP route to its error; ask the user to run `arc run` in the Protocol folder and paste what it prints.
+1. **`run.outcome`**: `success`, `partial` (some steps ran, then one failed) or `error`. Anything but `success` means a step failed; fix it first. From a shell, `arc run` prints the failing step's error and exits non-zero. Over MCP the run log carries no error text: take the failing step's model text from its `sql` entry in the record and run the SELECT after its `CREATE OR REPLACE TABLE` line with `sql_query`, which returns DuckDB's error in its place. Rewrite every relative file path in that SELECT (`read_csv('sales.csv')`) as an absolute path under the Protocol folder first: `sql_query` reads files from the server's working directory, not the Protocol's. For a failing operator or command step there is no MCP route to its error; ask the user to run `arc run` in the Protocol folder and paste what it prints.
 2. **Each step's `status.state`**: `success`, `failed` or `skipped`. A skip with a `skip_reason` (`hash_clean`, `precondition_modified_after`) was fresh. A skip with a null `skip_reason` never ran, because an earlier step failed.
 3. **Each asset's `row_count`**: every table should hold about the rows you expect. Zero, or far fewer than its input, is a finding: trace it with `references/tracing-a-wrong-table.md` before you go on.
 
-`protocol_run` returns the run record. From a shell, `arc run` prints each step's state and an asset graph with each table's rows (`large_sales [table, 0 rows]`); the full record is `build/.arcform/runs/<run-id>.json`, and `arc table describe` gives one table's `row_count`.
+`protocol_run` returns the run log. From a shell, `arc run` prints each step's state and an asset graph with each table's rows (`large_sales [table, 0 rows]`); the full record is `build/.arcform/runs/<run-id>.json`, and `arc table describe` gives one table's `row_count`.
 
 Here every step succeeds and the run exits 0, but the filter step's table is empty:
 
@@ -90,7 +90,7 @@ arc table describe large_sales
 "row_count": 0
 ```
 
-**Write a rule the data must keep as a check, not as a SQL step that calls `error()`.** Put the query that returns the rows breaking the rule in its own file, and add it to `arcform.yaml` as a `check:` step with a `risk:` line saying what would go wrong in the published data without it. No rows means it passes. The run record then shows the check by name, with how many rows broke the rule and a sample of them; a `sql:` step calling `error()` is just another failed step. A check stops the run by default; `severity: warn` lets the run carry on and report it. Keep `error()` for a load model that must stop the moment a source file looks wrong.
+**Write a rule the data must keep as a check, not as a SQL step that calls `error()`.** Put the query that returns the rows breaking the rule in its own file, and add it to `arcform.yaml` as a `check:` step with a `risk:` line saying what would go wrong in the published data without it. No rows means it passes. The run log then shows the check by name, with how many rows broke the rule and a sample of them; a `sql:` step calling `error()` is just another failed step. A check stops the run by default; `severity: warn` lets the run carry on and report it. Keep `error()` for a load model that must stop the moment a source file looks wrong.
 
 ```yaml
 - name: unique_orders

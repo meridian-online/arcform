@@ -1,6 +1,6 @@
 # lake_descriptor
 
-Writes a table's finished Data Package descriptor, and optionally every table's, from a DuckLake catalogue, filling each descriptor's `created`, `bytes` and `hash` from the table's publication: `created` from the newest catalogue snapshot that published the readable copy, `hash` from that publish's run record (or, for a publish that failed after its snapshot landed, from the copies its snapshot says it meant to serve), and `bytes` from the served copy's length. It is the step form of `arc lake descriptor`, so a Protocol can read the published copy without a `command:` step. Its code lives in arc itself (`src/operator/lake_descriptor.rs`).
+Writes a table's finished Data Package descriptor, and optionally every table's, from a DuckLake catalogue, filling each descriptor's `created`, `bytes` and `hash` from the table's publication: `created` from the newest catalogue snapshot that published the readable copy, `hash` from that publish's run log (or, for a publish that failed after its snapshot landed, from the copies its snapshot says it meant to serve), and `bytes` from the served copy's length. It is the step form of `arc lake descriptor`, so a Protocol can read the published copy without a `command:` step. Its code lives in arc itself (`src/operator/lake_descriptor.rs`).
 
 ## Carrying `created` into a republish
 
@@ -25,7 +25,7 @@ Writes a table's finished Data Package descriptor, and optionally every table's,
     carry_created_from: build/lake/fips.datapackage.json
 ```
 
-A table the lake does not hold yet is a first publish, not an error: the step writes nothing to `out`, and removes a copy an earlier run left there, so `parquet_export` finds no earlier copy and the descriptor's own `created` stands. A catalogue, run record or readable copy that cannot be reached or read, or a held table the lake cannot complete (no snapshot's run uploaded its copy, or the copy's length differs from what that run uploaded; only the length is compared) still fails the step. `all` is never partial: it refuses rather than skipping a table.
+A table the lake does not hold yet is a first publish, not an error: the step writes nothing to `out`, and removes a copy an earlier run left there, so `parquet_export` finds no earlier copy and the descriptor's own `created` stands. A catalogue, run log or readable copy that cannot be reached or read, or a held table the lake cannot complete (no snapshot's run uploaded its copy, or the copy's length differs from what that run uploaded; only the length is compared) still fails the step. `all` is never partial: it refuses rather than skipping a table.
 
 The step runs on every run, because the lake changes outside the Protocol, and `arc test` treats it as a fetch: give `out` and `all` fixtures.
 
@@ -45,7 +45,7 @@ Writes a table's finished Data Package descriptor, or every table's, from a Duck
 
 | Key | Names | Required | Description |
 |---|---|---|---|
-| `out` | file | no | The finished descriptor of `table`, with `created` from the snapshot that published its readable copy, `hash` from that publish's run record (or its snapshot's commit info, for a publish that failed after the snapshot landed) and `bytes` from the copy itself, left unwritten when the lake does not hold the table. |
+| `out` | file | no | The finished descriptor of `table`, with `created` from the snapshot that published its readable copy, `hash` from that publish's run log (or its snapshot's commit info, for a publish that failed after the snapshot landed) and `bytes` from the copy itself, left unwritten when the lake does not hold the table. |
 | `all` | file | no | Every table's finished descriptor, as one object keyed by table name. |
 
 ### Parameters

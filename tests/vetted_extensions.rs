@@ -255,7 +255,7 @@ fn an_unvetted_community_install_is_refused_before_a_step_runs() {
     }
     assert!(
         !protocol.project().join("build").exists(),
-        "a refused Protocol leaves no run record"
+        "a refused Protocol leaves no run log"
     );
 }
 
@@ -615,7 +615,7 @@ fn a_protocol_with_no_install_prints_what_it_printed_before() {
     assert_eq!(run.stderr, "", "nothing on stderr");
     assert_eq!(mask_elapsed(&run.stdout), BEFORE_STDOUT);
     // The calls the engine received on 68a1fa2, recorded by running that commit's binary on
-    // the same fake engine: no call arc makes for a pin. Then the question for the run record,
+    // the same fake engine: no call arc makes for a pin. Then the question for the run log,
     // after the last step, which arc asks since the record names the DuckDB the steps ran on.
     // On macOS the temporary directory is a symlink into `/private`, and arc names the
     // path it resolved, so mask the resolved root before the one the test created.
@@ -993,7 +993,7 @@ impl Pinned {
     }
 
     /// The files under `build/.arcform/runs/`.
-    fn run_records(&self) -> BTreeSet<String> {
+    fn run_logs(&self) -> BTreeSet<String> {
         fs::read_dir(self.protocol.project().join("build/.arcform/runs"))
             .map(|entries| {
                 entries
@@ -1091,7 +1091,7 @@ impl Outcome {
     }
 
     /// The engine calls with the SQL arc sent in place of each `-c` call's text: `platform`,
-    /// `install zipfs`, or `force install and load zipfs`. The question for the run record
+    /// `install zipfs`, or `force install and load zipfs`. The question for the run log
     /// that [`is_report`] names is left out: it comes after the last step and hook, and
     /// installs nothing.
     fn calls(&self) -> Vec<String> {
@@ -1198,7 +1198,7 @@ fn a_changed_installed_file_refuses_a_fresh_run_and_a_forced_one_before_on_init(
     assert_eq!(first.started(), vec!["s.sql"]);
     let marker = pinned.protocol.project().join("init_ran");
     fs::remove_file(&marker).expect("the first run ran on_init");
-    let records = pinned.run_records();
+    let records = pinned.run_logs();
     assert!(!records.is_empty(), "the first run left a record");
     let manifest = pinned.manifest();
 
@@ -1220,11 +1220,7 @@ fn a_changed_installed_file_refuses_a_fresh_run_and_a_forced_one_before_on_init(
         }
         assert!(!marker.exists(), "{args:?}: on_init did not run");
         assert!(run.started().is_empty(), "{args:?}: no step ran");
-        assert_eq!(
-            pinned.run_records(),
-            records,
-            "{args:?}: no run record added"
-        );
+        assert_eq!(pinned.run_logs(), records, "{args:?}: no run log added");
         assert_eq!(
             pinned.manifest(),
             manifest,
@@ -1356,7 +1352,7 @@ fn a_step_that_replaces_a_pinned_file_fails_the_run_when_it_ends() {
             run.stderr
         );
     }
-    let records = pinned.run_records();
+    let records = pinned.run_logs();
     let contract = records
         .iter()
         .find(|name| name.ends_with(".json"))
@@ -3180,17 +3176,17 @@ fn names_duckdb_2_reads_its_own_way_are_refused_as_it_reads_them() {
     }
 }
 
-// ---- what the run record names of the DuckDB the steps ran on ----
+// ---- what the run log names of the DuckDB the steps ran on ----
 
 /// Whether `call` is the question `arc run` asks the DuckDB the steps ran on once the last step
-/// and hook have run, for the run record: its version, its platform and the extensions the
+/// and hook have run, for the run log: its version, its platform and the extensions the
 /// SQL installs.
 fn is_report(call: &str) -> bool {
     call.starts_with("-noheader -list -c ") && call.contains("version()")
 }
 
 impl Protocol {
-    /// The run record the one run of this Protocol wrote.
+    /// The run log the one run of this Protocol wrote.
     fn record(&self) -> serde_json::Value {
         let runs = self.project().join("build/.arcform/runs");
         let json = fs::read_dir(&runs)
@@ -3399,7 +3395,7 @@ fn the_record_names_each_extension_the_sql_installs_as_the_real_duckdb_reports_i
     );
 }
 
-/// A fake engine reporting DuckDB v2.0.2 that answers the question for the run record.
+/// A fake engine reporting DuckDB v2.0.2 that answers the question for the run log.
 const REPORTS_V202: &str = "case \"$1\" in\n\
 --version) echo 'v2.0.2 (fake) 0000000000' ;;\n\
 -noheader) case \"$4\" in *'version()'*) printf 'arc-answer:version\\tv2.0.2\\narc-answer:platform\\tfake_amd64\\n' ;; esac ;;\n\
@@ -3466,7 +3462,7 @@ fn installs_two(fails: bool) -> Protocol {
 }
 
 /// What `arc run` did for each Protocol [`installs_two`] makes, on be7226a, the commit before
-/// the run record named the DuckDB the steps ran on, byte for byte: the exit code, stdout,
+/// the run log named the DuckDB the steps ran on, byte for byte: the exit code, stdout,
 /// stderr and the record's outcome, recorded by running that commit's binary on the same fake
 /// engine.
 const RECORD_BEFORE: [(i32, &str, &str, &str); 2] = [
@@ -3754,7 +3750,7 @@ impl LoadedHome {
 }
 
 impl Protocol {
-    /// Each file under the Protocol's directory but the run records under `build/`, with what
+    /// Each file under the Protocol's directory but the run logs under `build/`, with what
     /// it holds; a database by its name alone, since what it holds differs run to run.
     fn files(&self) -> Vec<(String, String)> {
         fn walk(dir: &Path, root: &Path, files: &mut Vec<(String, String)>) {
@@ -4236,7 +4232,7 @@ fn a_real_duckdb_skips_install_of_a_statically_linked_extension_and_records_it()
         .unwrap();
     assert!(ok);
 
-    // The run record records the skipped statement under run.engine.skipped_installs.
+    // The run log records the skipped statement under run.engine.skipped_installs.
     let record = protocol.record();
     assert_eq!(
         record["run"]["engine"]["skipped_installs"],
@@ -4252,7 +4248,7 @@ fn a_real_duckdb_skips_install_of_a_statically_linked_extension_and_records_it()
     );
 
     // For a non-statically-linked extension (`httpfs`), nothing is skipped and skipped_installs
-    // is omitted from the run record.
+    // is omitted from the run log.
     let loaded_home = LoadedHome::new();
     let httpfs_protocol = Protocol::with(
         "name: repo\ndb: repo.duckdb\nsteps:\n  - name: s\n    sql: models/s.sql\n",
@@ -4499,7 +4495,7 @@ exec '{duckdb}' "$@"
     );
 
     // 5. On the release DuckDB (where spatial is NOT statically linked), INSTALL spatial runs
-    //    unskipped and `skipped_installs` is absent from the run record.
+    //    unskipped and `skipped_installs` is absent from the run log.
     if has_spatial {
         let release_protocol = Protocol::with(
             "name: release\ndb: release.duckdb\nsteps:\n  - name: geo\n    sql: models/geo.sql\n",
@@ -4699,7 +4695,7 @@ fn real_duckdb_pins_verifies_and_records_query_farm_extensions() {
 
     // Stage both a stale main-directory community stub AND the real `repositories/query_farm/`
     // file so this proves DuckDB's main-directory `duckdb_extensions()` row never shadows the
-    // Query.Farm file in the pin check or run record.
+    // Query.Farm file in the pin check or run log.
     let stale_community = home.path().join(format!(
         ".duckdb/extensions/{version}/{platform}/textplot.duckdb_extension"
     ));

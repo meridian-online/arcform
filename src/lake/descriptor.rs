@@ -7,13 +7,13 @@
 //!
 //! - each publish is a catalogue snapshot whose commit info names its run's record
 //!   and every table of the run;
-//! - the run record's publish report lists each object the run uploaded, by key with
+//! - the run log's publish report lists each object the run uploaded, by key with
 //!   its sha256, and the keys whose bytes it found already published (`unchanged`);
 //! - the readable copy itself, at the resource's `path`, states its own length.
 //!
 //! A snapshot names every table of its run, changed or not, so a table's publication
 //! is the newest snapshot whose run uploaded its readable copy, found by walking back
-//! past runs that list it unchanged and past snapshots that name no run record (a
+//! past runs that list it unchanged and past snapshots that name no run log (a
 //! local publish, which serves nothing live). `created` is that snapshot's commit
 //! time, `hash` the sha256 its run uploaded, and `bytes` the served copy's length,
 //! which must be the length that run uploaded.
@@ -80,7 +80,7 @@ struct Named {
 }
 
 /// What a lake says about its tables: each stored descriptor, and the snapshots that
-/// name each table, newest first. Run records are fetched as they are needed, once
+/// name each table, newest first. Run logs are fetched as they are needed, once
 /// each, since one run's record serves every table it published.
 pub struct Lake {
     stored: BTreeMap<String, Value>,
@@ -88,7 +88,7 @@ pub struct Lake {
     records: RefCell<HashMap<String, Option<Rc<Value>>>>,
 }
 
-/// The tables a snapshot's commit info names, and the run record it names. Commit
+/// The tables a snapshot's commit info names, and the run log it names. Commit
 /// info that is not the JSON `ducklake_write` writes names nothing.
 fn commit_names(extra: &str) -> Named {
     let Ok(info) = serde_json::from_str::<Value>(extra) else {
@@ -110,8 +110,11 @@ fn commit_names(extra: &str) -> Named {
             }
         })
         .collect();
+    // A snapshot committed before the run record was called the run log names it
+    // `run_record`.
     let record = info
-        .get("run_record")
+        .get("run_log")
+        .or_else(|| info.get("run_record"))
         .and_then(Value::as_str)
         .map(str::to_string);
     // A snapshot committed before `copies` was written names none.
@@ -271,8 +274,10 @@ fn upload_of(record: &Value, record_url: &str, url: &str) -> Result<Upload> {
         // A run may hold several publish steps. One that committed nothing, or
         // published locally, queued no record and names none; one with another
         // `runs:` prefix names another record. Neither is this record's publish.
+        // A run log written before it was called that names itself `run_record`.
         let Some(base) = report
-            .get("run_record")
+            .get("run_log")
+            .or_else(|| report.get("run_record"))
             .and_then(Value::as_str)
             .filter(|own| !own.is_empty())
             .and_then(|own| record_url.strip_suffix(own))
@@ -290,13 +295,13 @@ fn upload_of(record: &Value, record_url: &str, url: &str) -> Result<Upload> {
         if let Some(u) = uploaded {
             let bytes = u.get("bytes").and_then(Value::as_u64).ok_or_else(|| {
                 failed(format!(
-                    "the run record {record_url} gives no whole-number `bytes` for {key}"
+                    "the run log {record_url} gives no whole-number `bytes` for {key}"
                 ))
             })?;
             let sha256 = u.get("sha256").and_then(Value::as_str).unwrap_or("");
             if !is_sha256(sha256) {
                 return Err(failed(format!(
-                    "the run record {record_url} gives {key} a `sha256` that is not 64 \
+                    "the run log {record_url} gives {key} a `sha256` that is not 64 \
                      lowercase hex characters"
                 )));
             }
@@ -329,14 +334,14 @@ impl Lake {
         &self.stored
     }
 
-    /// The run record at `url`, or `None` when it was never uploaded.
+    /// The run log at `url`, or `None` when it was never uploaded.
     fn record(&self, url: &str) -> Result<Option<Rc<Value>>> {
         if let Some(r) = self.records.borrow().get(url) {
             return Ok(r.clone());
         }
         if !is_url(url) {
             return Err(failed(format!(
-                "the run record {url} is not an http(s) address"
+                "the run log {url} is not an http(s) address"
             )));
         }
         let record = fetch_json(url)?.map(Rc::new);
@@ -379,7 +384,7 @@ impl Lake {
         let mut intended: Option<Publication> = None;
         let mut missing = Vec::new();
         for w in writes {
-            // Only a live publish names a run record: a local one serves nothing at
+            // Only a live publish names a run log: a local one serves nothing at
             // the live address, so its snapshot says nothing about the copy there.
             let upload = match &w.record {
                 Some(record_url) => match self.record(record_url)? {
@@ -439,9 +444,9 @@ impl Lake {
         }
         let unfound = match missing.as_slice() {
             [] => String::new(),
-            [one] => format!(" (the run record {one} was not found)"),
+            [one] => format!(" (the run log {one} was not found)"),
             [first, rest @ ..] => format!(
-                " ({} run records were not found, {first} among them)",
+                " ({} run logs were not found, {first} among them)",
                 rest.len() + 1
             ),
         };
@@ -614,7 +619,7 @@ pub(crate) mod fixture {
             let info = json!({
                 "op": "ducklake_write",
                 "run_id": id,
-                "run_record": self.server.url(&format!("runs/{id}.json")),
+                "run_log": self.server.url(&format!("runs/{id}.json")),
                 "tables": tables.iter().map(|t| json!({"table": t, "rows": 2})).collect::<Vec<_>>(),
                 "copies": copies.iter().map(|(key, bytes)| json!({
                     "url": self.server.url(key),
@@ -680,7 +685,7 @@ pub(crate) mod fixture {
                             "committed": true,
                             "uploaded": objects,
                             "unchanged": unchanged,
-                            "run_record": format!("runs/{id}.json"),
+                            "run_log": format!("runs/{id}.json"),
                         }},
                     ],
                 }),
@@ -984,7 +989,7 @@ mod tests {
     }
 
     #[test]
-    fn a_refusal_names_a_run_record_that_was_not_found() {
+    fn a_refusal_names_a_run_log_that_was_not_found() {
         let dir = TempDir::new().unwrap();
         let lake = two_tables(dir.path());
         std::fs::remove_file(dir.path().join("runs/run-1.json")).unwrap();
@@ -999,14 +1004,14 @@ mod tests {
     }
 
     #[test]
-    fn a_snapshot_naming_no_run_record_is_passed_over_with_its_copies() {
+    fn a_snapshot_naming_no_run_log_is_passed_over_with_its_copies() {
         let dir = TempDir::new().unwrap();
         let lake = two_tables(dir.path());
         // A local publish of other bytes of the same length, as if it named its copy.
         let info = json!({
             "op": "ducklake_write",
             "run_id": null,
-            "run_record": null,
+            "run_log": null,
             "tables": [{"table": "census.fips", "rows": 2}],
             "copies": [{
                 "url": format!("{}census/fips.parquet", lake.base()),
@@ -1065,7 +1070,7 @@ mod tests {
     fn a_report_is_matched_to_the_copy_by_the_lake_base_it_names() {
         // A shorter key that is a suffix of the copy's address is another object.
         let record = json!({"steps": [{"report": {
-            "run_record": "runs/r.json",
+            "run_log": "runs/r.json",
             "uploaded": [
                 {"key": "fips.parquet", "bytes": 1, "sha256": "00".repeat(32)},
                 {"key": "census/fips.parquet", "bytes": 2, "sha256": "11".repeat(32)},
@@ -1096,10 +1101,10 @@ mod tests {
         // whichever order they come in.
         let several = json!({"steps": [
             {"report": {"uploaded": []}},
-            {"report": {"run_record": "other/r.json", "uploaded": []}},
-            {"report": {"run_record": "runs/r.json",
+            {"report": {"run_log": "other/r.json", "uploaded": []}},
+            {"report": {"run_log": "runs/r.json",
                 "uploaded": [{"key": "census/fips.parquet", "bytes": 2, "sha256": "11".repeat(32)}]}},
-            {"report": {"run_record": "", "uploaded": [], "unchanged": ["census/fips.parquet"]}},
+            {"report": {"run_log": "", "uploaded": [], "unchanged": ["census/fips.parquet"]}},
         ]});
         assert!(matches!(
             upload_of(
@@ -1111,7 +1116,7 @@ mod tests {
             Upload::Uploaded { bytes: 2, .. }
         ));
         // A malformed hash is refused.
-        let bad = json!({"steps": [{"report": {"run_record": "runs/r.json",
+        let bad = json!({"steps": [{"report": {"run_log": "runs/r.json",
             "uploaded": [{"key": "a.parquet", "bytes": 1, "sha256": "AB".repeat(32)}]}}]});
         let err = upload_of(
             &bad,
@@ -1125,11 +1130,30 @@ mod tests {
     }
 
     #[test]
+    fn a_snapshot_and_a_report_written_before_the_run_log_was_called_that_are_read() {
+        let named = commit_names(r#"{"run_record": "https://l/runs/a.json", "tables": []}"#);
+        assert_eq!(named.record.as_deref(), Some("https://l/runs/a.json"));
+        let record = json!({"steps": [{"report": {
+            "run_record": "runs/r.json",
+            "uploaded": [{"key": "census/fips.parquet", "bytes": 2, "sha256": "11".repeat(32)}],
+        }}]});
+        assert!(matches!(
+            upload_of(
+                &record,
+                "https://lake.test/runs/r.json",
+                "https://lake.test/census/fips.parquet"
+            )
+            .unwrap(),
+            Upload::Uploaded { bytes: 2, .. }
+        ));
+    }
+
+    #[test]
     fn commit_info_that_is_not_ducklake_writes_names_nothing() {
         assert!(commit_names("").tables.is_empty());
         assert!(commit_names("{\"digest\": \"x\"}").tables.is_empty());
         let named = commit_names(&format!(
-            r#"{{"run_record": "https://l/runs/a.json", "tables": [{{"table": "a.b", "rows": 1}}],
+            r#"{{"run_log": "https://l/runs/a.json", "tables": [{{"table": "a.b", "rows": 1}}],
                 "copies": [{{"url": "https://l/a.parquet", "bytes": 3, "sha256": "{}"}},
                            {{"url": "https://l/bad.parquet", "bytes": 3, "sha256": "AB"}}]}}"#,
             "ab".repeat(32)

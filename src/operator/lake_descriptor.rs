@@ -8,7 +8,7 @@
 //! has no row for is a first publish, not an error. The step then leaves no file at
 //! `out` (removing one an earlier run left), and `parquet_export` reads a missing
 //! `carry_created_from` as nothing to carry, so the descriptor's own `created`
-//! stands. A catalogue, run record or readable copy that cannot be read, or a stored
+//! stands. A catalogue, run log or readable copy that cannot be read, or a stored
 //! table the lake cannot complete, still fails the step.
 
 use std::path::Path;

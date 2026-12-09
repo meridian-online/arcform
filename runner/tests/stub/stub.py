@@ -9,7 +9,7 @@
   decodes as UTF-8 (`{"bytes", "sha256", "text"}`, `text` null otherwise);
 - a git forge (/git/<namespace>/<name>.git), served by `git http-backend`,
   and one that never answers (/stall/...), for a stop during the fetch;
-- a store of earlier run records (GET /records/<name>, from /stub/records/),
+- a store of earlier run logs (GET /records/<name>, from /stub/records/),
   which the exchange's reply names as `history.records`.
 
 GET /_stub/state returns everything the stub saw and issued, so a test can
@@ -20,7 +20,7 @@ credential lasts, default 900), STUB_EXCHANGE_FAILS (an HTTP status the
 exchange answers with after spending the token), STUB_ENDPOINT (the storage endpoint the
 exchange names, default http://stub:8080), STUB_PUT_DELAY (seconds each PUT of a key
 under outputs/ waits before it is answered, default 0) and STUB_HISTORY (the names under
-/records/ the exchange's reply lists as earlier run records, space-separated; a name with
+/records/ the exchange's reply lists as earlier run logs, space-separated; a name with
 no file there answers 404, and one starting `fails-500` answers 500).
 """
 

@@ -60,7 +60,7 @@ fn arc(dir: &Path, args: &[&str], env: &[(&str, &str)]) -> (Option<i32>, String,
     )
 }
 
-/// The one run record in `dir`, as JSON, and its raw text.
+/// The one run log in `dir`, as JSON, and its raw text.
 fn read_record(dir: &Path) -> (serde_json::Value, String) {
     let runs = dir.join("build/.arcform/runs");
     let path = std::fs::read_dir(&runs)
@@ -68,7 +68,7 @@ fn read_record(dir: &Path) -> (serde_json::Value, String) {
         .flatten()
         .map(|e| e.path())
         .find(|p| p.extension().is_some_and(|e| e == "json"))
-        .expect("a run record");
+        .expect("a run log");
     let text = std::fs::read_to_string(path).unwrap();
     (serde_json::from_str(&text).unwrap(), text)
 }
@@ -194,7 +194,7 @@ fn fail_on_warn_leaves_a_run_without_warnings_at_0() {
 fn on_exit_reads_the_record_and_the_checks_status_before_the_webhook_is_sent() {
     let (url, handle) = receiver(vec![Some(204)]);
     let dir = project(
-        "notify:\n  webhook: ARC_NOTIFY_URL\nhooks:\n  on_exit:\n    name: tell\n    command: echo \"$ARC_CHECKS_STATUS\" > build/status && cp \"$ARC_RUN_RECORD\" build/seen.json\n",
+        "notify:\n  webhook: ARC_NOTIFY_URL\nhooks:\n  on_exit:\n    name: tell\n    command: echo \"$ARC_CHECKS_STATUS\" > build/status && cp \"$ARC_RUN_LOG\" build/seen.json\n",
     );
     let (code, stdout, stderr) = arc(dir.path(), &["run"], &[("ARC_NOTIFY_URL", &url)]);
     assert_eq!(code, Some(0), "{stdout}\n{stderr}");
@@ -259,7 +259,7 @@ fn a_warned_run_posts_one_signed_v1_payload_the_receiver_verifies() {
             "failed_checks": [
                 { "name": "parents", "severity": "warn", "risk": RISK, "rows_returned": 3 }
             ],
-            "record": null,
+            "log": null,
         })
     );
     let body = String::from_utf8_lossy(&request.body);

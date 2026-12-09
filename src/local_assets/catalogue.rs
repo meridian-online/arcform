@@ -28,7 +28,7 @@ pub(crate) enum PackPolicy {
 }
 
 impl PackPolicy {
-    /// Canonical lowercase name used in JSON output and run records.
+    /// Canonical lowercase name used in JSON output and run logs.
     pub(crate) fn as_str(self) -> &'static str {
         match self {
             PackPolicy::Rolling => "rolling",

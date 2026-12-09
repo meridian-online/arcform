@@ -592,7 +592,7 @@ pub(crate) fn with_schema(op_name: &str) -> Option<serde_json::Value> {
                         "required": ["from", "to"]
                     }
                 },
-                "runs": { "type": "string", "default": "runs/", "pattern": "^[^/:][^:]*/$", "description": "The key prefix, ending in `/`, the run record is uploaded under as `<runs><run_id>.json`; the snapshot's commit metadata names it under `public_base`. Relative, without `..`. A lake under a prefix keeps its records there, e.g. `lake-test/runs/`." },
+                "runs": { "type": "string", "default": "runs/", "pattern": "^[^/:][^:]*/$", "description": "The key prefix, ending in `/`, the run log is uploaded under as `<runs><run_id>.json`; the snapshot's commit metadata names it under `public_base`. Relative, without `..`. A lake under a prefix keeps its records there, e.g. `lake-test/runs/`." },
                 "manifest": { "type": "string", "description": "Optional. The key of a compatible `manifest.json` kept current for readers of today's manifest: each table with a `readable_copy` gets an entry, and the top-level `catalog.url` names the pinned catalogue. Written after the catalogue, and only by a live publish." },
                 "credential": {
                     "type": "object",
@@ -1390,7 +1390,7 @@ const DESCRIBED: &[Described] = &[
     },
     Described {
         name: "ducklake_write",
-        summary: "Publishes tables into a DuckLake catalogue on object storage, as one snapshot, upserting each on its key, and uploads the run record under `runs`, or publishes into a local lake when the write credential is not set.",
+        summary: "Publishes tables into a DuckLake catalogue on object storage, as one snapshot, upserting each on its key, and uploads the run log under `runs`, or publishes into a local lake when the write credential is not set.",
         wraps: &[
             Wraps {
                 id: "ducklake",
@@ -1473,7 +1473,7 @@ const DESCRIBED: &[Described] = &[
             role(
                 "out",
                 "file",
-                "The finished descriptor of `table`, with `created` from the snapshot that published its readable copy, `hash` from that publish's run record (or its snapshot's commit info, for a publish that failed after the snapshot landed) and `bytes` from the copy itself, left unwritten when the lake does not hold the table.",
+                "The finished descriptor of `table`, with `created` from the snapshot that published its readable copy, `hash` from that publish's run log (or its snapshot's commit info, for a publish that failed after the snapshot landed) and `bytes` from the copy itself, left unwritten when the lake does not hold the table.",
             ),
             role(
                 "all",

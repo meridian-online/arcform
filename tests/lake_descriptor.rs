@@ -119,11 +119,11 @@ impl Lake {
         uploaded: &[(&str, &[u8])],
         unchanged: &[&str],
     ) {
-        let record_key = format!("runs/{id}.json");
+        let log_key = format!("runs/{id}.json");
         let info = json!({
             "op": "ducklake_write",
             "run_id": id,
-            "run_record": self.url(&record_key),
+            "run_log": self.url(&log_key),
             "tables": tables.iter().map(|t| json!({"table": t, "rows": 2})).collect::<Vec<_>>(),
         });
         self.sql(&format!(
@@ -146,10 +146,10 @@ impl Lake {
             }));
         }
         let record = json!({"run_id": id, "steps": [{"name": "publish", "report": {
-            "uploaded": objects, "unchanged": unchanged, "run_record": record_key,
+            "uploaded": objects, "unchanged": unchanged, "run_log": log_key,
         }}]});
         std::fs::create_dir_all(self.root.join("runs")).unwrap();
-        std::fs::write(self.root.join(&record_key), record.to_string()).unwrap();
+        std::fs::write(self.root.join(&log_key), record.to_string()).unwrap();
     }
 }
 

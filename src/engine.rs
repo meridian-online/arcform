@@ -244,7 +244,7 @@ pub trait Engine {
     ) -> Result<Option<PathBuf>>;
 
     /// What the DuckDB the steps run on reports of itself, and of each extension in
-    /// `extensions` that `duckdb_extensions()` lists, for the run record. It installs and
+    /// `extensions` that `duckdb_extensions()` lists, for the run log. It installs and
     /// loads nothing. A question DuckDB does not answer gives a report with each value absent,
     /// since recording refuses no run.
     fn report(&self, extensions: &[String]) -> EngineReport;
@@ -975,7 +975,7 @@ impl Engine for DuckDbEngine {
             && let Some(found) = read_loaded(&text)
         {
             // No file, or one without the completion sentinel, leaves `loaded` as `None`:
-            // recording refuses no step, and the run record names the step as unreported.
+            // recording refuses no step, and the run log names the step as unreported.
             *loaded = Some(found);
         }
 
@@ -2756,7 +2756,7 @@ pub(crate) struct ExtensionInstalls {
     /// the Protocol first installs it.
     pub(crate) installed: Vec<String>,
     /// Each extension the SQL installs by name, from DuckDB's own repository or `FROM
-    /// community`, once, in the order the Protocol first installs it: what the run record
+    /// community`, once, in the order the Protocol first installs it: what the run log
     /// names first, before each other extension a step's process reports it loaded.
     pub(crate) recorded: Vec<String>,
     /// The tokens of each file the check read, which the check of each file just before it
@@ -3277,7 +3277,7 @@ pub(crate) struct ExtensionRecheck {
     /// Each pinned extension a check installed and found equal to its pin.
     pinned: Vec<PinnedExtension>,
     /// Each extension DuckDB reported loaded in the process of a SQL step or hook that passed,
-    /// which the run record names after `recorded`.
+    /// which the run log names after `recorded`.
     loaded: LoadedExtensions,
     /// The extensions (names and aliases, lower-cased) the DuckDB CLI reports statically
     /// linked, asked lazily once per run only when a file holds a candidate `INSTALL`.
@@ -3331,7 +3331,7 @@ impl ExtensionRecheck {
     }
 
     /// Each extension DuckDB reported loaded in the process of a SQL step or hook that passed:
-    /// the extensions the run record names after [`Self::recorded`].
+    /// the extensions the run log names after [`Self::recorded`].
     pub(crate) fn loaded(&self) -> &LoadedExtensions {
         &self.loaded
     }
@@ -5568,7 +5568,7 @@ mod extension_tests {
         );
     }
 
-    // ---- what the run record names ----
+    // ---- what the run log names ----
 
     #[test]
     fn the_report_reads_each_tagged_answer_and_skips_the_rest() {

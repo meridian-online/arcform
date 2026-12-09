@@ -2,7 +2,7 @@
 //! Parquet the Run built into a DuckLake catalog, as one snapshot.
 //!
 //! Publishing used to happen outside the Run, in a program that then had to prove
-//! from run records that the bytes it uploaded came from a finished Run. As a step,
+//! from run logs that the bytes it uploaded came from a finished Run. As a step,
 //! the proof is structural: the step reads the artefact the build step produced, so
 //! it cannot run before that step succeeds, and it re-runs only when that artefact
 //! was rebuilt. The run contract records what it did (see [`Report`]).

@@ -16,7 +16,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-use arcform::spec::{LOG_FILENAME, MANIFEST_FILENAME};
+use arcform::spec::{MANIFEST_FILENAME, VERSIONS_FILENAME};
 
 /// `git` in `dir` with the developer's own configuration out of reach, so a global
 /// attributes file cannot make a merge succeed for a reason that is not arc's.
@@ -71,7 +71,7 @@ const STEP: &str = "\n  - name: other\n    command: \"echo hi\"";
 
 /// The log's lines in `dir`, in the order the file holds them.
 fn log_lines(dir: &Path) -> Vec<String> {
-    fs::read_to_string(dir.join(LOG_FILENAME))
+    fs::read_to_string(dir.join(VERSIONS_FILENAME))
         .unwrap_or_default()
         .lines()
         .map(str::to_string)
@@ -249,14 +249,14 @@ fn without_the_rule_the_same_two_clones_conflict_on_the_log() {
     assert!(!merge.status.success(), "the merge conflicts:\n{said}");
     assert!(
         said.contains(&format!(
-            "CONFLICT (content): Merge conflict in {LOG_FILENAME}"
+            "CONFLICT (content): Merge conflict in {VERSIONS_FILENAME}"
         )),
         "git names the log:\n{said}"
     );
     let unmerged = git(&clones.second, &["diff", "--name-only", "--diff-filter=U"]);
     assert_eq!(
         unmerged.lines().collect::<Vec<_>>(),
-        [LOG_FILENAME],
+        [VERSIONS_FILENAME],
         "the log is the only file in conflict"
     );
 }

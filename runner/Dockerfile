@@ -4,7 +4,7 @@
 #   docker build --platform linux/arm64 -f runner/Dockerfile -t arc-runner .
 #
 # docs/ARCHITECTURE.md ("The runner image") describes the inputs, the credential
-# exchange and the run log.
+# exchange and the console output.
 
 ARG RUST_IMAGE=rust:1.99.1-slim-trixie@sha256:f6c4a35d21dbb3c89d7a8d056c193e94fc09037f2b58dd858b09c39a47dd02d7
 ARG BASE_IMAGE=debian:trixie-slim@sha256:a72b4433de1cf7d6bae0c4cee74d0547f58601a643b3375f070c51600d63b6b2
@@ -85,7 +85,7 @@ RUN set -eu; \
 # ---- runtime ----------------------------------------------------------------
 FROM --platform=linux/arm64 ${BASE_IMAGE}
 
-# curl exchanges and renews the credential and uploads the run log (signing with
+# curl exchanges and renews the credential and uploads the console output (signing with
 # --aws-sigv4), jq reads the exchange's replies, git fetches the pinned commit,
 # setpriv (util-linux) runs the Protocol as an unprivileged user, and pkill and
 # pgrep (procps) stop what it leaves running before its outputs are uploaded.

@@ -122,7 +122,7 @@ pub struct Manifest {
     /// the manifest directory. Load refuses an absolute path, a `..` or `.` component, a
     /// duplicate and a path inside `build/.arcform/`. After the last step of a run that
     /// would otherwise succeed, `arc run` fails the run when one is missing, and records
-    /// each one's files with their sizes and SHA-256 in the run record, which is what the
+    /// each one's files with their sizes and SHA-256 in the run log, which is what the
     /// runner image uploads. Left out of a manifest serialised from this struct when empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub outputs: Vec<String>,

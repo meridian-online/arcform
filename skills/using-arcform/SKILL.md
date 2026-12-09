@@ -35,9 +35,9 @@ A folder holding `arcform.yaml`, which lists the steps in order, and `models/`, 
 ## Where results land
 
 - **Tables** go into the Protocol's DuckDB database, outside the folder (in `~/.arcform/db/` unless the spec names a `db:`). Read them with `table_describe` and `sql_query`, never by opening the file.
-- **The run record** is `build/.arcform/runs/<run-id>.json` in the folder; `protocol_run` returns it. Read `run.outcome`, then each step's `status.state`, then each asset's `row_count`. A run that exits 0 can still have skipped a step or made an empty table.
+- **The run log** is `build/.arcform/runs/<run-id>.json` in the folder; `protocol_run` returns it. Read `run.outcome`, then each step's `status.state`, then each asset's `row_count`. A run that exits 0 can still have skipped a step or made an empty table.
 - **Files arc writes** (schemas, charts, dashboards, README, report) go in the folder, at the path you give.
-- **History** lives in `~/.arcform/history/`, with one line per version in the folder's `arcform-log.txt`.
+- **History** lives in `~/.arcform/history/`, with one line per version in the folder's `protocol-versions.jsonl`.
 
 ## Sizes
 
@@ -76,7 +76,7 @@ arc 0.
 - The environment check passed: load `scoping-an-analysis`, or `dashboard-from-data` when the user asks to see what is in a dataset or for a dashboard. A specific question still goes to `scoping-an-analysis`.
 - The plan is agreed and the data is not yet typed: `profiling-and-typing-data`.
 - The quality findings are shown: `building-and-checking-a-protocol`.
-- The run record is clean and every table has the rows you expect: `presenting-findings`.
+- The run log is clean and every table has the rows you expect: `presenting-findings`.
 - The user changes the question mid-way: back to `scoping-an-analysis`, and keep the Protocol you have.
 
 ## Traps
@@ -90,7 +90,7 @@ arc 0.
 | `no database for this Protocol yet` | The Protocol has not run; run it, then look |
 | `only read-only SELECT statements can be queried` | `sql_query` only reads. Record the change as a step and run it |
 | A run says `1 skipped (fresh)` after you changed an input | Steps whose inputs arc saw unchanged are skipped. Offer `arc run --force` (`force` on `protocol_run`); do not default to it |
-| A run exits 0 but a table is empty | Read the run record: `run.outcome`, each step's `status.state`, each asset's `row_count`. Trace the empty table upstream |
+| A run exits 0 but a table is empty | Read the run log: `run.outcome`, each step's `status.state`, each asset's `row_count`. Trace the empty table upstream |
 | `finetype <version> is older than the minimum 0.6.54` | Tell the user to upgrade finetype to 0.6.54 or later; an older one mistypes columns |
 | `could not install or load the finetype DuckDB extension` | Check network access to install the community extension, set `FINETYPE_DUCKDB_EXT` to a local extension file, or validate the source CSV, or a `parquet_export`, with `validate` |
 | A tool reports that `duckdb` or `finetype` cannot be found from a desktop app | The app lacks the shell's `PATH`; give the MCP server one in its configuration |

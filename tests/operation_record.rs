@@ -270,7 +270,7 @@ impl Protocol {
 }
 
 /// The log a Protocol's folder holds, one line per version arc records.
-const LOG: &str = "arcform-log.txt";
+const LOG: &str = "protocol-versions.jsonl";
 
 /// The folder's log with each line's time, interface and version id left out,
 /// which differ between two Protocols that record the same versions at other
@@ -568,7 +568,7 @@ fn a_protocol_carrying_descriptions_runs_to_the_tables_it_runs_to_without_them()
     ok(&described.arc(&["run"]), "arc run, with descriptions");
     ok(&bare.arc(&["run"]), "arc run, without them");
 
-    // The Protocol's tables, and not the ones arc keeps its own run records in.
+    // The Protocol's tables, and not the ones arc keeps its own run logs in.
     let tables = |protocol: &Protocol| -> Vec<(String, Vec<String>)> {
         let db = duckdb::Connection::open(protocol.dir.join("shop.duckdb")).expect("open");
         let names: Vec<String> = db

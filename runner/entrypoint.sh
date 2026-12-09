@@ -4,16 +4,16 @@
 #   inputs    read RUN_ID, RUN_TOKEN, PROTOCOL_REF and the two service URLs
 #   exchange  trade the one-time token for a short-lived storage credential
 #   fetch     fetch the Protocol's repository at its pinned commit
-#   history   restore the earlier run records the exchange's reply names into
+#   history   restore the earlier run logs the exchange's reply names into
 #             the checkout's runs folder, so measure_history reads them
 #   run       `arc run` as the unprivileged user `protocol`, renewing the
 #             credential in the background while it runs; then, whenever arc
-#             wrote a run record, upload checks.json, the run's status and the
+#             wrote a run log, upload checks.json, the run's status and the
 #             checks that warned or failed, which the control plane emails from
-#   outputs   after a run that succeeded, upload each file arc's run record
+#   outputs   after a run that succeeded, upload each file arc's run log
 #             lists under the Protocol's declared outputs, then the record
 #             itself as run.json, the sign that every output arrived
-#   upload    write the run log where the exchange's reply said
+#   upload    write the console output where the exchange's reply said
 #
 # It exits 0 when the run and the upload succeed. Otherwise it exits with the
 # code of the first step that failed, and its last line names that step:
@@ -21,7 +21,7 @@
 #   10 inputs   11 exchange   12 fetch   13 run   14 outputs or upload
 #   15 interrupted   16 history
 #
-# The credential, the renewal token and the run log stay in a directory only
+# The credential, the renewal token and the console output stay in a directory only
 # root can read. No Protocol step sees them: steps run as `protocol`, with an
 # environment built from nothing (see as_protocol).
 set -euo pipefail
@@ -46,7 +46,7 @@ readonly REGION_RE='^[a-z0-9-]{1,32}$'
 readonly PREFIX_RE='^([A-Za-z0-9_.-]+/)+$'
 # A run id as arc names its record <run_id>.json.
 readonly RECORD_ID_RE='^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$'
-# The most earlier run records one run restores, and the largest one it takes.
+# The most earlier run logs one run restores, and the largest one it takes.
 readonly MAX_HISTORY=100
 readonly MAX_HISTORY_BYTES=16777216
 # One PUT carries up to 5 GiB; a larger output is refused, not split.
@@ -99,13 +99,13 @@ stop_renewal() {
   fi
 }
 
-# finish CODE STEP [DETAIL]: upload the log if there is one, then exit. CODE 0
+# finish CODE STEP [DETAIL]: upload the console output if there is one, then exit. CODE 0
 # is success; otherwise STEP is named on the last line.
 finish() {
   local code=$1 step=$2 detail=${3:-}
   local upload_ok=1
   finishing=1
-  # The log's upload is never stopped as an output's would be.
+  # The console output's upload is never stopped as an output's would be.
   uploading_outputs=0
   if [[ $code != 0 ]]; then
     say "failed at $step${detail:+: $detail}"
@@ -116,7 +116,7 @@ finish() {
     log_open=0
     if ! upload_log; then
       upload_ok=0
-      printf 'arc-runner: failed at upload: the run log was not written\n' >&2
+      printf 'arc-runner: failed at upload: the console output was not written\n' >&2
     fi
   fi
   stop_renewal
@@ -133,7 +133,7 @@ on_signal() {
   [[ $finishing == 1 ]] && return 0
   if [[ $uploading_outputs == 1 ]]; then
     # The outputs step sees `interrupted`, abandons the rest and goes to the
-    # log: a Spot interruption gives two minutes, and the log matters more
+    # log: a Spot interruption gives two minutes, and the console output matters more
     # than a partial set of outputs.
     if [[ -n $upload_pid ]]; then kill -TERM "$upload_pid" 2>/dev/null || true; fi
     return 0
@@ -155,7 +155,7 @@ on_signal() {
 trap on_signal TERM INT
 
 # A command that fails under `set -e` outside the checks above still ends in
-# finish, so the log is uploaded and the exit code names the step.
+# finish, so the console output is uploaded and the exit code names the step.
 # shellcheck disable=SC2317,SC2329 # invoked by the trap below
 on_exit() {
   local rc=$?
@@ -293,7 +293,7 @@ upload_log() {
   sed 's/\x1b\[[0-9;?]*[ -\/]*[@-~]//g' "$LOG" >"$sealed" || return 1
   hash=$(sha256sum "$sealed" | cut -d' ' -f1) || return 1
   upload_file run.log "$sealed" 'text/plain; charset=utf-8' "$hash" || return 1
-  printf 'arc-runner: wrote the run log to %s/%s\n' "$STORAGE_BUCKET" "${LOG_PREFIX}run.log" >&2
+  printf 'arc-runner: wrote the console output to %s/%s\n' "$STORAGE_BUCKET" "${LOG_PREFIX}run.log" >&2
 }
 
 # inside_checkout PATH: PATH is no symlink and resolves to a regular file
@@ -375,7 +375,7 @@ STORAGE_ENDPOINT=$(jq -r '.storage.endpoint // empty' "$reply")
 STORAGE_BUCKET=$(jq -r '.storage.bucket // empty' "$reply")
 STORAGE_REGION=$(jq -r '.storage.region // "auto"' "$reply")
 LOG_PREFIX=$(jq -r '.run_log.prefix // empty' "$reply")
-# The earlier run records to restore, one URL a line. A URL may carry a
+# The earlier run logs to restore, one URL a line. A URL may carry a
 # signature in its query, so it is never printed.
 history_list="$STATE/history.txt"
 if ! jq -r --argjson max "$MAX_HISTORY" '
@@ -410,7 +410,7 @@ renew_loop &
 renew_pid=$!
 
 # start_child CMD...: start CMD as `protocol` in the background, its output
-# appended to the log. A simple command, not as_protocol, so that $! is the
+# appended to the console output. A simple command, not as_protocol, so that $! is the
 # process that becomes CMD (setpriv and env each exec the next) and a signal
 # sent to it reaches CMD. Bash runs a trap only between commands, so a
 # foreground child would hold off a stop until it ended.
@@ -506,14 +506,14 @@ if [[ -s $history_list ]]; then
     case $fetch_status in
       200) ;;
       404 | 410)
-        say "earlier run record $n of $total is gone; carrying on without it"
+        say "earlier run log $n of $total is gone; carrying on without it"
         missing=$((missing + 1))
         continue ;;
-      curl*) finish 16 history "could not fetch earlier run record $n of $total: $fetch_status failed" ;;
-      *) finish 16 history "could not fetch earlier run record $n of $total: the store answered $fetch_status" ;;
+      curl*) finish 16 history "could not fetch earlier run log $n of $total: $fetch_status failed" ;;
+      *) finish 16 history "could not fetch earlier run log $n of $total: the store answered $fetch_status" ;;
     esac
     id=$(jq -r 'if type == "object" and (.run.run_id | type) == "string" then .run.run_id else empty end' "$got" 2>/dev/null) || id=""
-    [[ $id =~ $RECORD_ID_RE ]] || finish 16 history "earlier run record $n of $total is not a run record"
+    [[ $id =~ $RECORD_ID_RE ]] || finish 16 history "earlier run log $n of $total is not a run log"
     if grep -qxF -- "$id" "$restored_list"; then continue; fi
     # Written as `protocol`, and never over a file the checkout holds, so a
     # link the Protocol committed cannot steer the write.
@@ -532,7 +532,7 @@ if [[ -s $history_list ]]; then
     restored=$((restored + 1))
   done <"$history_list"
   rm -f "$STATE/history.json" "$STATE/history.status"
-  summary="restored $restored earlier run records"
+  summary="restored $restored earlier run logs"
   ((missing > 0)) && summary+="; $missing were gone"
   say "$summary"
 fi
@@ -563,7 +563,7 @@ done
 left_running=0
 pgrep -u "$PROTOCOL_USER" >/dev/null && left_running=1
 
-# The run record arc wrote: every record under build/.arcform/runs/ but those
+# The run log arc wrote: every record under build/.arcform/runs/ but those
 # the history step restored. More than one would leave the wrong run's list to
 # upload; so would a record a Protocol step replaced with a link out of the
 # checkout. Prints why when there is not exactly one usable record.
@@ -577,14 +577,14 @@ take_record() {
   shopt -u nullglob
   if ((${#found[@]} != 1)); then
     names=$(printf '%s ' "${found[@]##*/}")
-    echo "expected one run record under build/.arcform/runs/, found ${#found[@]}${names:+: ${names% }}"
+    echo "expected one run log under build/.arcform/runs/, found ${#found[@]}${names:+: ${names% }}"
     return 1
   fi
-  why=$(inside_checkout "${found[0]}") || { echo "the run record ${found[0]##*/} is refused: $why"; return 1; }
-  cp -- "${found[0]}" "$record" || { echo "could not copy the run record"; return 1; }
+  why=$(inside_checkout "${found[0]}") || { echo "the run log ${found[0]##*/} is refused: $why"; return 1; }
+  cp -- "${found[0]}" "$record" || { echo "could not copy the run log"; return 1; }
 }
 
-# upload_checks: put checks.json beside the log: the run's status as arc's
+# upload_checks: put checks.json beside the console output: the run's status as arc's
 # notify webhook names it (failed for any outcome but success or when a check
 # failed, else warned when a check warned, else passed), its check counts and
 # each check that warned or failed, with no sample rows. The control plane
@@ -631,7 +631,7 @@ if [[ $left_running == 1 ]]; then
 fi
 stop_if_interrupted
 why=$(take_record) || finish 14 outputs "$why"
-# From here a stop abandons the uploads for the log (see on_signal).
+# From here a stop abandons the uploads for the console output (see on_signal).
 uploading_outputs=1
 if ! upload_checks; then
   stop_if_interrupted
@@ -657,7 +657,7 @@ if ! jq -r '
       elif (.bytes | type) != "number" then error("a size is not a number")
       else "\(.sha256)\t\(.bytes)\t\(.path)" end
   ' "$record" >"$listing" 2>"$STATE/outputs.err"; then
-  finish 14 outputs "the run record's outputs are malformed: $(head -c 200 "$STATE/outputs.err")"
+  finish 14 outputs "the run log's outputs are malformed: $(head -c 200 "$STATE/outputs.err")"
 fi
 declared=$(jq '(.outputs // []) | length' "$record")
 
@@ -690,7 +690,7 @@ stop_if_interrupted
 record_hash=$(sha256sum "$record" | cut -d' ' -f1)
 if ! upload_file run.json "$record" application/json "$record_hash"; then
   stop_if_interrupted
-  finish 14 outputs "could not upload the run record"
+  finish 14 outputs "could not upload the run log"
 fi
 uploading_outputs=0
 say "wrote $declared outputs: $files files, $total bytes"

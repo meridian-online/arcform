@@ -1,6 +1,6 @@
 //! Integration tests for the local asset packs `arc run` needs: `--preflight-assets`,
 //! the auto-download threshold, `--offline` / `--no-download-assets`, `--verify-assets`,
-//! pack staleness, and `steps[i].packs` in the run record.
+//! pack staleness, and `steps[i].packs` in the run log.
 //!
 //! Drives the compiled `arc` binary with the debug-only `pack_probe` operator (enabled by
 //! `ARCFORM_TEST_PACK_PROBE=1`), a JSON catalogue named by `ARCFORM_ASSETS_CATALOGUE`, and a
@@ -241,7 +241,7 @@ impl TestEnv {
             .join("data")
     }
 
-    /// The newest run record (`build/.arcform/runs/<run_id>.json`).
+    /// The newest run log (`build/.arcform/runs/<run_id>.json`).
     fn newest_record(&self) -> Value {
         let runs = self.proto.join("build/.arcform/runs");
         let mut records: Vec<PathBuf> = std::fs::read_dir(&runs)
@@ -250,7 +250,7 @@ impl TestEnv {
             .filter(|p| p.extension().is_some_and(|x| x == "json"))
             .collect();
         records.sort();
-        let newest = records.last().expect("a run record");
+        let newest = records.last().expect("a run log");
         serde_json::from_slice(&std::fs::read(newest).unwrap()).unwrap()
     }
 }
