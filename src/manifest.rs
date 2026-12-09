@@ -407,7 +407,7 @@ pub struct Step {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub measure: Option<String>,
 
-    /// What goes wrong for the analyst if a check fails, in one line. Required on a
+    /// What goes wrong for the explorer if a check fails, in one line. Required on a
     /// check, refused elsewhere.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub risk: Option<String>,
@@ -780,7 +780,7 @@ impl Manifest {
                 match step.risk.as_deref() {
                     None => {
                         return Err(Error::ManifestValidation(format!(
-                            "step '{}': a check needs risk: one line on what goes wrong for the analyst if it fails",
+                            "step '{}': a check needs risk: one line on what goes wrong for the explorer if it fails",
                             step.name
                         )));
                     }

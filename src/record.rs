@@ -3678,7 +3678,7 @@ fn sql_step_contents(name: &str, sql: &str) -> Result<String> {
     if sql_is_generated(&contents) {
         return Err(refused(format!(
             "the statement opens with `{GENERATED_MARKER}`, the line that marks a file arc may \
-             rewrite, and arc does not write the analyst's own text under it; remove the line"
+             rewrite, and arc does not write your own text under it; remove the line"
         )));
     }
     Ok(contents)

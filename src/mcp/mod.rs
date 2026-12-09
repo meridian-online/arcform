@@ -56,7 +56,7 @@ const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 const INSTRUCTIONS: &str = "Use arc when you analyse data over DuckDB and the work should be kept as a \
     versioned, re-runnable Protocol rather than a one-off query. arc is a local-first \
     data-pipeline engine, exposed over MCP.\n\n\
-    The analyst workflow has five stages. Scope: agree the question, the data and the size of \
+    The workflow has five stages. Scope: agree the question, the data and the size of \
     the work (scoping-an-analysis). Profile: type the columns and report data-quality findings \
     (profiling-and-typing-data). Build: record each step into the Protocol \
     (building-and-checking-a-protocol). Check: run it and test the tables it makes \
@@ -524,7 +524,7 @@ mod tests {
     fn instructions_outline_the_workflow() {
         let outline = INSTRUCTIONS
             .split("\n\n")
-            .find(|p| p.starts_with("The analyst workflow"))
+            .find(|p| p.starts_with("The workflow has five"))
             .expect("INSTRUCTIONS has an outline paragraph");
         let mut at = 0;
         for label in ["Scope:", "Profile:", "Build:", "Check:", "Present:"] {
