@@ -154,7 +154,7 @@ const WORDS_EXPORTED: [(&str, &str); 7] = [
 
 /// Every module file in the crate. Frozen so a new one cannot be added without
 /// passing under the checks below.
-const MODULE_FILES: [&str; 80] = [
+const MODULE_FILES: [&str; 81] = [
     "asset.rs",
     "asset_kind.rs",
     "bridge.rs",
@@ -214,6 +214,9 @@ const MODULE_FILES: [&str; 80] = [
     // The end-of-run summary, `arc runs show`, and the signed webhook. Private to the
     // crate: it exports nothing.
     "notify.rs",
+    // `arc object`: a published object read from its URL and checked. Private to the
+    // crate: it exports nothing.
+    "object.rs",
     "operator.rs",
     // Works out a parameter's `x-at-most` bound on the data a step reads, for the run's
     // refusal and for a description. Private to the crate: it exports nothing.

@@ -265,6 +265,20 @@ pub enum Commands {
         cmd: LakeCmd,
     },
 
+    /// Read a published object from its URL, as a reader holding only that URL does:
+    /// check its bytes and hash, name the Run that made it, print its descriptor.
+    ///
+    /// Each verb exits 0 when the object is what was declared, 1 when it is not (an
+    /// object no longer served among them), and 2 when the check could not be made (an
+    /// address unreachable or redirected, a download cut short, a descriptor or lake
+    /// that cannot be read). No credential is sent. The object is requested first by
+    /// arc itself, which follows no redirect and reports where one points; the
+    /// catalogue and run logs are then read as `arc lake descriptor` reads them.
+    Object {
+        #[command(subcommand)]
+        cmd: ObjectCmd,
+    },
+
     /// List the SQL operations arc holds, describe what one takes, and record
     /// one as a step of a protocol.
     Operation {
@@ -378,6 +392,66 @@ pub enum ClearCategoryArg {
     /// Protocol working databases ($ARCFORM_DB_DIR / ~/.arcform/db).
     #[value(name = "working-dbs")]
     WorkingDbs,
+}
+
+/// The `arc object` verbs.
+#[derive(Subcommand)]
+pub enum ObjectCmd {
+    /// Download the object at URL and hold its length and SHA-256 to a descriptor.
+    ///
+    /// With `--descriptor`, the resource of that `datapackage.json` (a file or a URL)
+    /// whose `path` is URL declares them as `bytes` and `hash` (`sha256:<hex>`). With
+    /// `--catalog`, the lake's own record does: the run log of the publish that served
+    /// the copy, as `arc lake descriptor` reads it. That command reads only the
+    /// served copy's length; this one hashes every byte, so a copy rewritten to other
+    /// bytes of the same length is caught.
+    Verify {
+        /// The published object's address.
+        url: String,
+
+        /// The Data Package descriptor to hold the object to: a file or an http(s) URL.
+        #[arg(
+            long,
+            value_name = "FILE_OR_URL",
+            conflicts_with = "catalog",
+            required_unless_present = "catalog"
+        )]
+        descriptor: Option<String>,
+
+        /// The lake whose publish of the object to hold it to: a catalogue file or an
+        /// http(s) URL.
+        #[arg(
+            long,
+            value_name = "FILE_OR_URL",
+            required_unless_present = "descriptor"
+        )]
+        catalog: Option<String>,
+    },
+    /// Download the object at URL and name the Run that made it, from the lake.
+    ///
+    /// Finds the table whose stored descriptor's resource `path` is URL, the snapshot
+    /// whose run uploaded its readable copy, and that run's published run log, then
+    /// prints the run with its Protocol, the manifest's SHA-256, the engine, the
+    /// target, its times and its outcome. Refused when no table's copy is at URL, when
+    /// the bytes served are not the bytes that run uploaded, or when its run log is
+    /// not served.
+    Trace {
+        /// The published object's address.
+        url: String,
+
+        /// The lake's catalogue: a file or an http(s) URL.
+        #[arg(long, value_name = "FILE_OR_URL")]
+        catalog: String,
+    },
+    /// Print the Data Package descriptor stamped in a Parquet's footer under
+    /// `datapackage.json`, reading only the footer.
+    ///
+    /// Refused when the footer has no such entry, has more than one, or holds one
+    /// that is not a JSON object.
+    Descriptor {
+        /// The published object's address, or a Parquet file.
+        url: String,
+    },
 }
 
 /// The `arc assets` verbs.
@@ -2090,6 +2164,7 @@ pub fn dispatch(cli: Cli) -> Result<()> {
         }
         Commands::Registry { cmd } => dispatch_registry(cmd, verbose),
         Commands::Lake { cmd } => dispatch_lake(cmd, &mut std::io::stdout()),
+        Commands::Object { cmd } => dispatch_object(cmd, &mut std::io::stdout()),
         Commands::Operation { cmd } => dispatch_operation(cmd, &mut std::io::stdout()),
         Commands::Operator { cmd } => dispatch_operator(cmd, &mut std::io::stdout()),
         Commands::Step { cmd } => dispatch_step(cmd, &mut std::io::stdout()),
@@ -2194,6 +2269,27 @@ fn dispatch_lake(cmd: LakeCmd, out: &mut impl Write) -> Result<()> {
             }
             Ok(())
         }
+    }
+}
+
+/// Execute an `arc object` verb.
+fn dispatch_object(cmd: ObjectCmd, out: &mut impl Write) -> Result<()> {
+    use crate::object::{self, Declared};
+    match cmd {
+        ObjectCmd::Verify {
+            url,
+            descriptor,
+            catalog,
+        } => {
+            let from = match (&descriptor, &catalog) {
+                (Some(d), _) => Declared::Descriptor(d),
+                (None, Some(c)) => Declared::Catalog(c),
+                (None, None) => unreachable!("clap requires one of --descriptor and --catalog"),
+            };
+            object::verify(&url, &from, out)
+        }
+        ObjectCmd::Trace { url, catalog } => object::trace(&url, &catalog, out),
+        ObjectCmd::Descriptor { url } => object::descriptor(&url, out),
     }
 }
 

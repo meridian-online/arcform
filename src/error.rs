@@ -518,6 +518,16 @@ pub enum Error {
     #[error("{0}")]
     ProtocolCheckFault(String),
 
+    /// `arc object` read a published object and found it is not what was declared or
+    /// published: a finding about the object. Exits 1.
+    #[error("{0}")]
+    ObjectCheckFailed(String),
+
+    /// `arc object` could not make its check: an address unreachable or redirected, a
+    /// download cut short, a descriptor or lake that cannot be read. Exits 2.
+    #[error("{0}")]
+    ObjectCheckFault(String),
+
     #[error("{0}")]
     Io(#[from] std::io::Error),
 }
@@ -561,7 +571,8 @@ impl Error {
             | Error::SqlNotRead { .. }
             | Error::NoTokenizer { .. }
             | Error::CommandNotParsed { .. }
-            | Error::ProtocolCheckFault(_) => 2,
+            | Error::ProtocolCheckFault(_)
+            | Error::ObjectCheckFault(_) => 2,
             _ => 1,
         }
     }
@@ -1014,7 +1025,9 @@ impl Error {
             | Error::SqlReader(_)
             | Error::TestsFailed { .. }
             | Error::ProtocolCheckFailed(_)
-            | Error::ProtocolCheckFault(_) => {
+            | Error::ProtocolCheckFault(_)
+            | Error::ObjectCheckFailed(_)
+            | Error::ObjectCheckFault(_) => {
                 let mut diag = Diagnostic::new(self.to_string());
                 if let Some(src) = std::error::Error::source(self) {
                     diag = diag.with_causes(std_error_chain(src));
