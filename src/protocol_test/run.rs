@@ -202,8 +202,9 @@ struct ProtocolCopy(PathBuf);
 impl ProtocolCopy {
     /// Copy `dir` (absolute) into a new hidden sibling `.<folder>.arc-test-<random>`, so a
     /// path the Protocol reaches with `..` resolves to the same file from the copy. Leaves
-    /// out `build/` and the database the manifest's `db:` names, with its `.wal`, so the
-    /// copy starts with no state and no earlier run logs.
+    /// out `build/` and every database the manifest names (its `db:` and each target's
+    /// `db:`), each with its `.wal`, so the copy starts with no state and no earlier run
+    /// logs.
     fn make(dir: &Path) -> std::result::Result<ProtocolCopy, String> {
         let cannot = |e: std::io::Error| {
             format!(
