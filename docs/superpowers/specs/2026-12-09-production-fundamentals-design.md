@@ -59,7 +59,7 @@ targets:
 - `arc run --target <name>` (or `ARC_TARGET`) picks one; with no `targets:` block, behaviour is exactly today's.
 - A target can set only three things: its dotenv files (replacing the top-level list), parameter defaults, and whether publishing is required. Publish destinations vary through parameters the step already reads, so no operator learns a new field.
 - A parameter resolves in this order, first found wins: `--param`, the target's `params:`, the target's dotenv files, the manifest's own default. Target params sit above dotenv so the value that chooses a publish destination is visible in the manifest and reviewed with it; a stray key in `.env.prod` cannot redirect a production publish. A build tests a target whose dotenv file and `params:` set the same key.
-- Each target gets its own working database and run state, so freshness skips never cross targets. With no `db:`, the file is `<name>.<target>.duckdb` in arc's data folder. A target may set its own `db:`; a manifest that sets a top-level `db:` and declares `targets:` must give every target its own `db:`, or load refuses it, so two targets never share one file.
+- Each target gets its own working database and run state, so freshness skips never cross targets. With no `db:`, the file is `<name>.<target>.duckdb` in arc's data folder. A target may set its own `db:`. Load resolves every target's database path, whether from its `db:`, the top-level `db:` or the default, through the shared path normaliser, and refuses the manifest when any two are the same file, so two targets never share one.
 - The run record, the `.jsonl` status stream, the lake commit metadata and the notify body name the target.
 - Values never appear in the manifest: a target names files and variables, as `credential:` and `notify:` already do.
 
@@ -73,7 +73,7 @@ Targets go in the manifest rather than in a per-machine file like dbt's `profile
 
 **Gap.** Someone running arc themselves has to wire cron, systemd timers or CI by hand, and nothing in the Protocol says how often it is meant to run.
 
-**Recommendation: arc stays scheduler-free and makes itself easy to schedule.** Document a run contract that any scheduler can rely on: exit codes (0 the run passed, or only warned without `--fail-on-warn`; 2 the run found a problem: a step, check or timeout failed, or a check warned under `--fail-on-warn`; 1 arc could not run the Protocol, such as an invalid manifest or a missing required parameter; a scheduler treats any non-zero code as failure), `--target prod` implying `--publish`, the run record as the one outcome, `notify:` for alerting, and that an unchanged re-run commits nothing. Add recipes for cron, a systemd timer and a CI workflow to the docs. Optionally (open question 2) a declarative `schedule:` hint in the manifest that arc validates and records but never acts on, for a hosted scheduler or a recipe generator to read.
+**Recommendation: arc stays scheduler-free and makes itself easy to schedule.** Document a run contract that any scheduler can rely on: exit codes (0 the run passed, or only warned without `--fail-on-warn`; any other code is a failure, 2 when arc attempted the work and the attempt failed and 1 for other errors, as `Error::exit_code` in `src/error.rs` defines them; a scheduler treats any non-zero code as failure), `--target prod` implying `--publish`, the run record as the one outcome, `notify:` for alerting, and that an unchanged re-run commits nothing. Add recipes for cron, a systemd timer and a CI workflow to the docs. Optionally (open question 2) a declarative `schedule:` hint in the manifest that arc validates and records but never acts on, for a hosted scheduler or a recipe generator to read.
 
 ### 3. Retries and alerting
 
@@ -103,7 +103,7 @@ For existing Protocols, then, the change narrows retries only on operator and SQ
 
 ### 5. Secrets per environment
 
-**arc today.** Secrets are named by variable, never written in the manifest. Values come from `dotenv:` files, then the process environment. Dotenv values resolve parameters and the credential and notify variables that name them, and never enter a spawned process's environment. Published records are scrubbed of secret values and the home directory. The runner image exchanges a one-time token for short-lived credentials.
+**arc today.** Secrets are named by variable, never written in the manifest. Values come from `dotenv:` files, then the process environment. A dotenv value that resolves a manifest parameter reaches `command:` steps and hooks as `ARC_PARAM_<NAME>`, as any parameter does; every other dotenv key, such as a credential or notify variable, stays inside arc and never enters a spawned process's environment. A secret therefore belongs in a credential variable, never in a parameter, and the production doc says so. Published records are scrubbed of secret values and the home directory. The runner image exchanges a one-time token for short-lived credentials.
 
 **What the others do.** dbt: environment variables read in `profiles.yml`. Prefect: blocks per workspace. Airflow: connections per deployment, optionally from a secrets backend.
 
