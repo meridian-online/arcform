@@ -347,7 +347,7 @@ pub enum Commands {
         cmd: TableCmd,
     },
 
-    /// The analyst skills this arc carries: list them, or install them into an
+    /// The agent skills this arc carries: list them, or install them into an
     /// agent's skills folder at this arc's version.
     Skills {
         #[command(subcommand)]
@@ -706,7 +706,7 @@ pub enum SqlCmd {
     /// sql recognise` reads as an operation is written as that operation's
     /// generated model, header and operation record included. Any other
     /// statement, an edit past what the step's operation covers among them, makes
-    /// the file the analyst's own SQL with no `-- generated:` line: a `SELECT`
+    /// the file your own SQL with no `-- generated:` line: a `SELECT`
     /// behind `CREATE OR REPLACE TABLE "<step>" AS`, anything else as typed. A
     /// script of several statements is written as typed. The SQL may be the
     /// model's current text, edited: arc's header and its `CREATE OR REPLACE
@@ -769,7 +769,7 @@ pub enum OperationCmd {
     },
     /// Print the operations a text finds, best first, each with how it matched:
     /// its title, its long name, another tool's word for it, or its sentence.
-    /// Finds an operation by the words an analyst or another tool uses; record it
+    /// Finds an operation by the words an explorer or another tool uses; record it
     /// by the long name this prints.
     Search {
         /// The text to search for, such as `keep only` or `fill_null`.

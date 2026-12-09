@@ -1,6 +1,6 @@
 # Verb map: the CLI and MCP forms of every verb
 
-Every verb the analyst skills use, as an `arc` command and as the matching `arc mcp` tool. The two forms do the same thing: pick the column for the way you reach arc. An agent with a shell can use either; an agent with only `arc mcp` (a desktop chat app, say) uses the MCP column and never needs to write a file itself.
+Every verb the skills use, as an `arc` command and as the matching `arc mcp` tool. The two forms do the same thing: pick the column for the way you reach arc. An agent with a shell can use either; an agent with only `arc mcp` (a desktop chat app, say) uses the MCP column and never needs to write a file itself.
 
 In the CLI column, `--dir` defaults to the current directory; for `arc edit-protocol` it goes before the edit (`arc edit-protocol --dir <dir> replace <path> <value>`). In the MCP column, pass `dir` as the Protocol folder's absolute path: the server's working directory is not yours.
 

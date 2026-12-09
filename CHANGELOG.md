@@ -9,6 +9,10 @@ Rationale for each change is recorded in the project's design notes and commit h
 
 ## [Unreleased]
 
+### Changed
+
+- **The README, user docs, `arc` help and `arc mcp` text call the person using arc an explorer, not an analyst.** The `arc mcp` instructions open their workflow outline with "The workflow has five stages", and the missing-`risk` error for a check says what goes wrong "for the explorer".
+
 ### Added
 
 - **`arc edit-protocol reorder` and the `arc mcp` tool `protocol_edit` move a step by its name to just before or just after another named step.** `arc edit-protocol reorder steps name=load before=clean` (or `after=clean`) looks both names up in the file as it is edited, so a step another writer added or moved since the file was read cannot turn the move onto a different step or land it somewhere else, as the indices `reorder steps 3 0` still take can. A name with an index is refused, as is a name no step or two steps hold, and a step placed next to itself. In the library this is the new `SpecEdit::Move`, with a `Landing` of `Before` or `After`; `SpecEdit::Reorder` is unchanged.

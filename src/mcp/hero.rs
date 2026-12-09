@@ -1409,7 +1409,7 @@ pub(super) fn tools() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "sql_rewrite",
-            description: "Rewrite an existing SQL step's model in place from new SQL; the step keeps its name, its place in arcform.yaml and its file. A statement sql_recognise reads as an operation is written as that operation's generated model, header and operation record included. Any other statement, an edit past what the step's operation covers among them, makes the file the analyst's own SQL with no `-- generated:` line (a SELECT behind `CREATE OR REPLACE TABLE \"<step>\" AS`); a script of several statements is written as typed. DuckDB parses the SQL first; the text the file held is kept in history. Runs nothing.",
+            description: "Rewrite an existing SQL step's model in place from new SQL; the step keeps its name, its place in arcform.yaml and its file. A statement sql_recognise reads as an operation is written as that operation's generated model, header and operation record included. Any other statement, an edit past what the step's operation covers among them, makes the file the explorer's own SQL with no `-- generated:` line (a SELECT behind `CREATE OR REPLACE TABLE \"<step>\" AS`); a script of several statements is written as typed. DuckDB parses the SQL first; the text the file held is kept in history. Runs nothing.",
             input_schema: sql_rewrite_schema,
             handler: sql_rewrite,
             annotations: Annotations::EDITS,
