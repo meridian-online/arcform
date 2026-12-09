@@ -133,7 +133,7 @@ pub(crate) fn checks_json(contract: &Contract) -> serde_json::Value {
                 .map(|m| (step.name.clone(), serde_json::json!(m.values)))
         })
         .collect();
-    serde_json::json!({
+    let mut body = serde_json::json!({
         "run_id": contract.run.run_id,
         "protocol": contract.run.protocol.name,
         "outcome": contract.run.outcome,
@@ -144,7 +144,11 @@ pub(crate) fn checks_json(contract: &Contract) -> serde_json::Value {
         "checks": checks,
         "measures": measures,
         "notify": contract.run.notify,
-    })
+    });
+    if let Some(target) = &contract.run.target {
+        body["target"] = serde_json::json!(target);
+    }
+    body
 }
 
 /// Write a run as `arc runs show` prints it: its id, Protocol, outcome, times, check counts

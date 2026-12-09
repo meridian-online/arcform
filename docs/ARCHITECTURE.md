@@ -763,10 +763,10 @@ CLI errors rendered by `cli_main` call `Error::diagnostic()` (`src/error.rs`) an
 
 ## Execution model
 
-1. Load `arcform.yaml` manifest
+1. Load `arcform.yaml` manifest, and apply the target `--target` or `ARC_TARGET` names (`Manifest::select_target`): its dotenv files, parameter values and database, after refusing a manifest whose targets would share a database. `docs/PRODUCTION.md` describes targets and retries for the people who use them
 2. Build asset dependency graph (SQL introspection + manual overrides); refuse the manifest if two produces:/depends_on: declarations collapse onto one asset by case alone
    - Refuse a check or measure file that is not one query, a step producing a reserved table in a Protocol with checks, and a publishing step placed before an `error` check on what it publishes
-   - Read `measure_history` from earlier successful runs' records with the same parameters
+   - Read `measure_history` from earlier successful runs' records with the same parameters on the same target
 3. For each step in order:
    - Evaluate preconditions (if any) + SQL/op config hash staleness + produced/read artifact hash staleness + `pack_hash` staleness for steps requiring local asset packs + `param_hash` staleness for steps referencing manifest parameters
    - Before executing stale steps that require packs, verify installed packs (fast check, or full SHA-256 with `--verify-assets`) and download missing packs per threshold and policy flags
@@ -774,6 +774,7 @@ CLI errors rendered by `cli_main` call `Error::diagnostic()` (`src/error.rs`) an
    - SQL steps: delegate to engine CLI (`duckdb <db> -f <file.sql>`)
    - Check and measure steps: the one query inside arc's wrapper on the same CLI, with `measures` and `measure_history` stood up; a failed `error` check stops the run, a failed `warn` check prints a warning
    - Command steps: shell execution with real-time stdout streaming
+   - A step that exits non-zero or times out is retried under its `retry:` (or `defaults.retry`), when `retry.on` is empty or names the failure (`RetryPolicy::retries`); anything else fails the step at once
    - After a step that produces tables succeeds or is skipped as fresh: measure each table's `row_count` and `bytes` into the step's entry and this run's `measures`
 4. Update run state after each step
 5. Check the declared `outputs:` are there (before the hooks), run the hooks, then hash the outputs into the run record

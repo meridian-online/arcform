@@ -9,6 +9,11 @@ Rationale for each change is recorded in the project's design notes and commit h
 
 ## [Unreleased]
 
+### Added
+
+- **Targets: one Protocol runs in development, staging and production without editing it between them.** `targets:` in `arcform.yaml` names environments, each with its own `dotenv:` files, values for declared `params:`, `db:` and `publish: required`, and `arc run --target <name>` (or `ARC_TARGET`) picks one. A target's parameter values rank below `--param` and above the dotenv files. Each target gets its own working database (`<name>.<target>.duckdb` in arc's data folder when it names none), and a manifest whose targets, or a target and a run on no target, would share one database file is refused, links resolved. A run on a target names it in its run record (`run.target`, and `source: target` on the parameters it set), on the status stream's `run_complete` line, in the `notify:` webhook body and in `ducklake_write`'s commit metadata, and gives every step `ARC_TARGET`. A run on no target, and a manifest without `targets:`, behave and record as before. `docs/PRODUCTION.md` covers targets, what a scheduler can rely on, scheduler recipes, retries, promotion and backfills.
+- **`retry:` takes `on:`, `jitter:` and `max_backoff_sec:`.** `on:` lists the failures worth another attempt: exit codes, `timeout`, or a DuckDB error type (`io`, `http`, `network`, `connection`, `transaction`, `out_of_memory`, `interrupt`) read from the start of a line of the failure's message; a failure that matches none fails the step at once. `jitter:` moves each wait at random by up to that fraction either way, and `max_backoff_sec:` caps it. Without them a declared retry behaves as before, and the run record's `attempts` is the attempts a step made. In the library, `arcform::spec` re-exports the new `TargetConfig`, `PublishMode`, `RetryOn` and `RetryClass`, and `Manifest`, `Param` and `RetryPolicy` gain fields for them.
+
 ### Changed
 
 - **The README, user docs, `arc` help and `arc mcp` text call the person using arc an explorer, not an analyst.** The `arc mcp` instructions open their workflow outline with "The workflow has five stages", and the missing-`risk` error for a check says what goes wrong "for the explorer".

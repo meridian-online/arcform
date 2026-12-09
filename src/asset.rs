@@ -773,6 +773,8 @@ mod tests {
             measure_history: Default::default(),
             check_samples: true,
             notify: None,
+            targets: Default::default(),
+            selected_target: None,
         };
 
         AssetGraph::build(&manifest, dir)
