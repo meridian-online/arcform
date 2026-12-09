@@ -59,7 +59,10 @@
 //! - [`Step`] — one pipeline step
 //! - [`Param`] — a declared runtime parameter
 //! - [`Defaults`] — manifest-level step defaults
-//! - [`RetryPolicy`] — retry/backoff configuration
+//! - [`RetryPolicy`] — retry/backoff configuration, with [`RetryOn`] and [`RetryClass`]
+//!   naming the failures `retry.on` retries
+//! - [`TargetConfig`], [`PublishMode`]: an entry in the top-level `targets:` block and whether its
+//!   runs must publish
 //! - [`Hooks`] — the lifecycle hook block
 //! - [`Notify`], [`NotifyOn`]: the end-of-run webhook block and the outcomes it sends on
 //! - [`AssetOverride`] — an entry in the top-level `assets:` block
@@ -280,7 +283,7 @@ pub use crate::history::{
 };
 pub use crate::manifest::{
     AssetOverride, Defaults, Hooks, MANIFEST_FILENAME, Manifest, MeasureHistory, Notify, NotifyOn,
-    PackPin, Param, RetryPolicy, Severity, Step,
+    PackPin, Param, PublishMode, RetryClass, RetryOn, RetryPolicy, Severity, Step, TargetConfig,
 };
 pub use crate::precondition::{FreshConfig, ModifiedAfterConfig, Precondition, ToolConfig};
 pub use crate::protocol_read::{

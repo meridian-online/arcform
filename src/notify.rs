@@ -133,7 +133,7 @@ pub(crate) fn checks_json(contract: &Contract) -> serde_json::Value {
                 .map(|m| (step.name.clone(), serde_json::json!(m.values)))
         })
         .collect();
-    serde_json::json!({
+    let mut body = serde_json::json!({
         "run_id": contract.run.run_id,
         "protocol": contract.run.protocol.name,
         "outcome": contract.run.outcome,
@@ -144,7 +144,11 @@ pub(crate) fn checks_json(contract: &Contract) -> serde_json::Value {
         "checks": checks,
         "measures": measures,
         "notify": contract.run.notify,
-    })
+    });
+    if let Some(target) = &contract.run.target {
+        body["target"] = serde_json::json!(target);
+    }
+    body
 }
 
 /// Write a run as `arc runs show` prints it: its id, Protocol, outcome, times, check counts
@@ -157,6 +161,9 @@ pub(crate) fn write_run(
     let run = &contract.run;
     writeln!(out, "run       {}", run.run_id)?;
     writeln!(out, "protocol  {}", run.protocol.name)?;
+    if let Some(target) = &run.target {
+        writeln!(out, "target    {target}")?;
+    }
     writeln!(
         out,
         "outcome   {} ({})",
@@ -234,6 +241,9 @@ pub(crate) struct Payload<'a> {
     pub failed_checks: Vec<FlaggedCheck<'a>>,
     /// The published run log's address, when the run published one.
     pub log: Option<&'a str>,
+    /// The target the run was on; left out for a run on none, so its body is unchanged.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target: Option<&'a str>,
 }
 
 /// A check that warned or failed, as the payload names it.
@@ -263,6 +273,7 @@ pub(crate) fn payload<'a>(contract: &'a Contract, log: Option<&'a str>) -> Paylo
             })
             .collect(),
         log,
+        target: contract.run.target.as_deref(),
     }
 }
 

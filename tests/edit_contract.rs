@@ -618,6 +618,8 @@ fn create_spec_serialises_directly_and_the_result_runs() {
         measure_history: Default::default(),
         check_samples: true,
         notify: None,
+        targets: Default::default(),
+        selected_target: None,
     };
     manifest.steps.push(Step {
         name: "hello".into(),

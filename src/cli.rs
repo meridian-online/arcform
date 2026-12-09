@@ -176,6 +176,12 @@ pub enum Commands {
         #[arg(long)]
         publish: bool,
 
+        /// Run on a target that arcform.yaml's `targets:` declares, such as `dev` or `prod`:
+        /// its dotenv files, parameter values and database, and `--publish` when it
+        /// requires publishing. Default: ARC_TARGET when set, else no target.
+        #[arg(long, value_name = "NAME")]
+        target: Option<String>,
+
         /// Exit 2, as a failed run does, when a check warned. Without it a run whose checks
         /// only warned exits 0; either way its record says it succeeded.
         #[arg(long)]
@@ -1739,6 +1745,15 @@ fn print_preflight(
     Ok(())
 }
 
+/// The target `arc run` was given: `--target`, else `ARC_TARGET` when set and not empty.
+fn chosen_target(flag: Option<String>) -> Option<String> {
+    flag.or_else(|| {
+        std::env::var(crate::manifest::TARGET_ENV)
+            .ok()
+            .filter(|v| !v.is_empty())
+    })
+}
+
 /// Execute the `arc run` command.
 pub fn run_pipeline(
     force: bool,
@@ -1746,10 +1761,12 @@ pub fn run_pipeline(
     fail_on_warn: bool,
     raw_params: &[String],
     assets: crate::runner::AssetRunOptions,
+    target: Option<&str>,
 ) -> Result<()> {
     let cli_params = crate::runner::parse_params(raw_params)?;
     let cwd = std::env::current_dir()?;
-    let manifest = Manifest::load(&cwd)?;
+    let mut manifest = Manifest::load(&cwd)?;
+    manifest.select_target(&cwd, target)?;
     let engine = DuckDbEngine;
     let state = DuckDbStateBackend::for_protocol(&manifest, &cwd)?;
     crate::runner::run_with_options(
@@ -1761,6 +1778,7 @@ pub fn run_pipeline(
         publish,
         fail_on_warn,
         assets,
+        target,
     )
 }
 
@@ -1976,6 +1994,7 @@ pub fn dispatch(cli: Cli) -> Result<()> {
             force,
             params,
             publish,
+            target,
             fail_on_warn,
             preflight_assets,
             json,
@@ -1987,7 +2006,9 @@ pub fn dispatch(cli: Cli) -> Result<()> {
             if preflight_assets {
                 let cwd = std::env::current_dir()?;
                 let cli_params = crate::runner::parse_params(&params)?;
-                let report = crate::runner::preflight_assets(&cwd, force, &cli_params)?;
+                let target = chosen_target(target);
+                let report =
+                    crate::runner::preflight_assets(&cwd, force, &cli_params, target.as_deref())?;
                 print_preflight(&report, json, &mut std::io::stdout())
             } else {
                 let assets = crate::runner::AssetRunOptions {
@@ -1995,7 +2016,15 @@ pub fn dispatch(cli: Cli) -> Result<()> {
                     no_download: no_download_assets || offline,
                     verify_assets,
                 };
-                run_pipeline(force, publish, fail_on_warn, &params, assets)
+                let target = chosen_target(target);
+                run_pipeline(
+                    force,
+                    publish,
+                    fail_on_warn,
+                    &params,
+                    assets,
+                    target.as_deref(),
+                )
             }
         }
         Commands::Runs { cmd } => dispatch_runs(cmd, &mut std::io::stdout()),

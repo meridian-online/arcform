@@ -19,6 +19,11 @@ pub struct Param {
     /// Default value. If None, the parameter is required (must be provided via CLI or dotenv).
     #[serde(default)]
     pub default: Option<String>,
+    /// The value the selected target's `params:` gives it, set when a run selects a
+    /// target (`Manifest::select_target`); never read from or written to `arcform.yaml` here.
+    /// It ranks below `--param` and above the dotenv files and the default.
+    #[serde(skip)]
+    pub target_value: Option<String>,
 }
 
 /// Retry policy for a step — retry on failure with exponential backoff.
@@ -31,6 +36,122 @@ pub struct RetryPolicy {
     /// Defaults to 1.0.
     #[serde(default = "default_backoff")]
     pub backoff_sec: f64,
+
+    /// The longest a single backoff may be, in seconds, after jitter. Unset: no cap.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_backoff_sec: Option<f64>,
+
+    /// How far each backoff may move at random either way, as a fraction of it between 0
+    /// and 1: `0.2` waits between 80% and 120% of the computed backoff, so Protocols that
+    /// failed on one source together do not retry it together. Defaults to 0, no jitter.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub jitter: f64,
+
+    /// The failures worth another attempt. Empty (the default): every failure a step can
+    /// retry, as before `on:` existed. Otherwise an attempt that fails is retried only when
+    /// the failure matches one entry, and the step fails at once when it matches none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub on: Vec<RetryOn>,
+}
+
+fn is_zero(value: &f64) -> bool {
+    *value == 0.0
+}
+
+/// One entry of `retry.on`: an exit code, or a kind of failure by name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum RetryOn {
+    /// The exit code a command step, or an operator's process, ended with.
+    ExitCode(i32),
+    /// A kind of failure by name.
+    Class(RetryClass),
+}
+
+/// The kinds of failure `retry.on` names. `timeout` is a step that ran out of time; the
+/// others are DuckDB's error type, the first `<Type> Error:` header on a line of the
+/// failure's message, at the line's start or after the `<context>: ` prefixes an operator
+/// adds (see `duckdb_error_is`). A SQL step's failure always carries one, and an
+/// operator's carries one when DuckDB raised the error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RetryClass {
+    Timeout,
+    Io,
+    Http,
+    Network,
+    Connection,
+    Transaction,
+    OutOfMemory,
+    Interrupt,
+}
+
+impl RetryClass {
+    /// The error type DuckDB prints for this class, as in `<type> Error: ...`; `None` for
+    /// `timeout`, which arc decides itself.
+    pub(crate) fn duckdb_error_type(self) -> Option<&'static str> {
+        match self {
+            RetryClass::Timeout => None,
+            RetryClass::Io => Some("IO"),
+            RetryClass::Http => Some("HTTP"),
+            RetryClass::Network => Some("Network"),
+            RetryClass::Connection => Some("Connection"),
+            RetryClass::Transaction => Some("TransactionContext"),
+            RetryClass::OutOfMemory => Some("Out of Memory"),
+            RetryClass::Interrupt => Some("INTERRUPT"),
+        }
+    }
+}
+
+/// Whether DuckDB's message `message` names `error_type` as its error type. On each line,
+/// the first DuckDB error header (`<Type> Error:`) decides: one at the line's start, or
+/// after the `<context>: ` prefixes an operator puts before DuckDB's message
+/// (`ducklake_write: attach the catalog: IO Error: ...`). A header after a quote, or after
+/// another header, is part of that error's text (`Binder Error: column "IO Error:"`).
+pub(crate) fn duckdb_error_is(message: &str, error_type: &str) -> bool {
+    message
+        .lines()
+        .any(|line| first_duckdb_error_type(line.trim_start()) == Some(error_type))
+}
+
+/// The type of the first DuckDB error header on `line`, as [`duckdb_error_is`] reads it.
+fn first_duckdb_error_type(line: &str) -> Option<&str> {
+    let mut rest = line;
+    loop {
+        if let Some((head, _)) = rest.split_once(" Error:")
+            && !head.is_empty()
+            && head.chars().all(|c| c.is_ascii_alphabetic() || c == ' ')
+        {
+            return Some(head);
+        }
+        // `Error: IO Error: ...` and `<context>: ...`: look past the prefix, never past an
+        // opening quote, where a header would be text inside the message. An apostrophe
+        // inside a word (`the catalogue's snapshots`) is not a quote.
+        let (prefix, after) = rest.split_once(": ")?;
+        if prefix.contains('"') || prefix.starts_with('\'') || prefix.contains(" '") {
+            return None;
+        }
+        rest = after;
+    }
+}
+
+impl RetryPolicy {
+    /// Whether a failed attempt is worth another under this policy: `exit_code` is the
+    /// failure's exit code and `message` its text, or `None` and `""` for a timeout.
+    pub(crate) fn retries(&self, exit_code: Option<i32>, message: &str) -> bool {
+        if self.on.is_empty() {
+            return true;
+        }
+        self.on.iter().any(|entry| match (entry, exit_code) {
+            (RetryOn::ExitCode(code), Some(failed)) => *code == failed,
+            (RetryOn::ExitCode(_), None) => false,
+            (RetryOn::Class(RetryClass::Timeout), code) => code.is_none(),
+            (RetryOn::Class(_), None) => false,
+            (RetryOn::Class(class), Some(_)) => class
+                .duckdb_error_type()
+                .is_some_and(|error_type| duckdb_error_is(message, error_type)),
+        })
+    }
 }
 
 fn default_backoff() -> f64 {
@@ -140,6 +261,99 @@ pub struct Manifest {
     /// and its signing secret, and which outcomes it is sent for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notify: Option<Notify>,
+
+    /// Named environments a run can be pointed at with `arc run --target <name>` (or
+    /// `ARC_TARGET`), such as `dev`, `staging` and `prod`: each names its own dotenv files,
+    /// parameter values, database and whether publishing is required. A run given no
+    /// target runs on the top-level settings, as a manifest without `targets:` does. Left
+    /// out of a manifest serialised from this struct when empty.
+    #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
+    pub targets: IndexMap<String, TargetConfig>,
+
+    /// The target `Manifest::select_target` applied, if any. Never read from or written
+    /// to `arcform.yaml`.
+    #[serde(skip)]
+    pub selected_target: Option<String>,
+}
+
+/// One entry of `targets:`: dotenv files, values for declared parameters, a database
+/// path and a publish mode. It holds no secret: a secret stays in a variable a
+/// `credential:` or `notify:` names, or in a dotenv file the target lists.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TargetConfig {
+    /// Dotenv files for runs on this target, in place of the top-level `dotenv:` list.
+    /// Unset: the top-level list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dotenv: Option<Vec<String>>,
+    /// Values for declared parameters. Each ranks below `--param` and above the dotenv
+    /// files and the parameter's default, so the value that picks, say, a publish
+    /// destination is read in the manifest and reviewed with it.
+    #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
+    pub params: IndexMap<String, String>,
+    /// The working database for runs on this target, relative to the manifest directory.
+    /// Unset: the top-level `db:` when there is one, else `<name>.<target>.duckdb` in arc's
+    /// data folder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub db: Option<String>,
+    /// `required` makes every run on this target publish live, as `arc run --publish`
+    /// does; `optional` (the default) leaves it to the flag.
+    #[serde(default, skip_serializing_if = "PublishMode::is_optional")]
+    pub publish: PublishMode,
+}
+
+/// Whether a target's runs must publish live.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PublishMode {
+    /// As the run's `--publish` says.
+    #[default]
+    Optional,
+    /// Always, as under `--publish`.
+    Required,
+}
+
+impl PublishMode {
+    fn is_optional(&self) -> bool {
+        *self == PublishMode::Optional
+    }
+}
+
+/// The variable `arc run` reads a target's name from when `--target` is not given, and
+/// that every step and hook of a run on a target reads it from.
+pub(crate) const TARGET_ENV: &str = "ARC_TARGET";
+
+/// Whether `name` can name a target: a lower-case letter, then lower-case letters,
+/// digits, `-` and `_`. It becomes part of a database's file name, so nothing else.
+fn is_target_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars.next().is_some_and(|c| c.is_ascii_lowercase())
+        && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
+}
+
+/// `path` with every symbolic link in the part of it that exists resolved, and the rest
+/// appended with `.` dropped and `..` applied, so two spellings of one file, one of them
+/// through a link, compare equal before the file exists.
+fn canonical_beyond_existing(path: &Path) -> PathBuf {
+    for existing in path.ancestors() {
+        let Ok(mut out) = existing.canonicalize() else {
+            continue;
+        };
+        let Ok(rest) = path.strip_prefix(existing) else {
+            continue;
+        };
+        for part in rest.components() {
+            match part {
+                std::path::Component::CurDir => {}
+                std::path::Component::ParentDir => {
+                    out.pop();
+                }
+                other => out.push(other.as_os_str()),
+            }
+        }
+        return out;
+    }
+    path.to_path_buf()
 }
 
 /// `notify:`: where and when `arc run` posts its end-of-run webhook. `webhook` and `secret`
@@ -570,6 +784,24 @@ fn validate_outputs(outputs: &[String]) -> Result<()> {
 
 /// Validate a retry policy's fields.
 fn validate_retry_policy(policy: &RetryPolicy, context: &str) -> Result<()> {
+    if let Some(max) = policy.max_backoff_sec
+        && !(max >= 0.0 && max.is_finite())
+    {
+        return Err(Error::ManifestValidation(format!(
+            "{context}: retry max_backoff_sec must be a number >= 0, got {max}"
+        )));
+    }
+    if !(0.0..=1.0).contains(&policy.jitter) {
+        return Err(Error::ManifestValidation(format!(
+            "{context}: retry jitter must be between 0 and 1, got {}",
+            policy.jitter
+        )));
+    }
+    if policy.on.contains(&RetryOn::ExitCode(0)) {
+        return Err(Error::ManifestValidation(format!(
+            "{context}: retry on: 0 can never match, since exit code 0 is success"
+        )));
+    }
     if policy.max_attempts < 1 {
         return Err(Error::ManifestValidation(format!(
             "{}: retry max_attempts must be >= 1, got {}",
@@ -632,15 +864,155 @@ impl Manifest {
     /// Refused when the directory cannot be canonicalised or the data folder cannot be
     /// resolved. It reads the filesystem and writes nothing.
     pub fn db_path(&self, manifest_dir: &Path) -> Result<PathBuf> {
-        match &self.db {
-            Some(db) => Ok(manifest_dir.join(db)),
-            None => crate::working_db::locate(&self.name, manifest_dir).map(|db| db.path),
+        Self::db_path_for(
+            &self.name,
+            self.db.as_deref(),
+            self.selected_target.as_deref(),
+            manifest_dir,
+        )
+    }
+
+    /// Where a run's database is given its `db:` and target: `db:` relative to the
+    /// manifest directory when set, else `<name>.duckdb` (or `<name>.<target>.duckdb` on a
+    /// target) in arc's data folder.
+    fn db_path_for(
+        name: &str,
+        db: Option<&str>,
+        target: Option<&str>,
+        manifest_dir: &Path,
+    ) -> Result<PathBuf> {
+        match (db, target) {
+            (Some(db), _) => Ok(manifest_dir.join(db)),
+            (None, target) => {
+                crate::working_db::locate(&Self::data_folder_name(name, target), manifest_dir)
+                    .map(|db| db.path)
+            }
         }
+    }
+
+    /// The name a database in arc's data folder takes for the Protocol `name` on
+    /// `target`: `<name>`, or `<name>.<target>` on a target.
+    fn data_folder_name(name: &str, target: Option<&str>) -> String {
+        match target {
+            Some(target) => format!("{name}.{target}"),
+            None => name.to_string(),
+        }
+    }
+
+    /// The name this manifest's database takes in arc's data folder when no `db:` applies,
+    /// for the selected target: the one rule [`Manifest::db_path`] and the state backend
+    /// both locate by.
+    pub(crate) fn working_db_name(&self) -> String {
+        Self::data_folder_name(&self.name, self.selected_target.as_deref())
+    }
+
+    /// The database a run on each target would use, and the one a run on no target would,
+    /// labelled `(no target)`, in declared order.
+    fn target_databases(&self, manifest_dir: &Path) -> Result<Vec<(String, PathBuf)>> {
+        let mut out = vec![(
+            "(no target)".to_string(),
+            Self::db_path_for(&self.name, self.db.as_deref(), None, manifest_dir)?,
+        )];
+        for (name, target) in &self.targets {
+            let db = target.db.as_deref().or(self.db.as_deref());
+            out.push((
+                name.clone(),
+                Self::db_path_for(&self.name, db, Some(name), manifest_dir)?,
+            ));
+        }
+        Ok(out)
+    }
+
+    /// Point this manifest at the target named `target`, or at none: the run then reads
+    /// the target's dotenv files, its parameter values and its database, and
+    /// [`Manifest::publish_required`] says whether it must publish. A manifest that
+    /// declares targets has its targets' databases checked first, whichever is chosen:
+    /// two targets, or a target and a run on no target, that would share one database
+    /// file are refused, after each path's existing part is canonicalised so a symbolic
+    /// link cannot hide a match. Refused too: a target the manifest does not declare.
+    pub(crate) fn select_target(
+        &mut self,
+        manifest_dir: &Path,
+        target: Option<&str>,
+    ) -> Result<()> {
+        if !self.targets.is_empty() {
+            let databases = self.target_databases(manifest_dir)?;
+            let mut seen: Vec<(&str, PathBuf)> = Vec::new();
+            for (name, path) in &databases {
+                let canonical = canonical_beyond_existing(path);
+                if let Some((other, _)) = seen.iter().find(|(_, p)| *p == canonical) {
+                    return Err(Error::ManifestValidation(format!(
+                        "targets: {other} and {name} would share the database {}; give \
+                         each target its own db:",
+                        path.display()
+                    )));
+                }
+                seen.push((name, canonical));
+            }
+        }
+        let Some(name) = target else {
+            self.selected_target = None;
+            return Ok(());
+        };
+        let Some(chosen) = self.targets.get(name).cloned() else {
+            let known: Vec<&str> = self.targets.keys().map(String::as_str).collect();
+            return Err(Error::ManifestValidation(if known.is_empty() {
+                format!("target '{name}' was asked for, and arcform.yaml declares no targets:")
+            } else {
+                format!(
+                    "target '{name}' is not declared; arcform.yaml declares {}",
+                    known.join(", ")
+                )
+            }));
+        };
+        if let Some(dotenv) = chosen.dotenv {
+            self.dotenv = dotenv;
+        }
+        if chosen.db.is_some() {
+            self.db = chosen.db;
+        }
+        for (key, value) in chosen.params {
+            if let Some(param) = self.params.get_mut(&key) {
+                param.target_value = Some(value);
+            }
+        }
+        self.selected_target = Some(name.to_string());
+        Ok(())
+    }
+
+    /// Whether the selected target requires every run on it to publish live.
+    pub(crate) fn publish_required(&self) -> bool {
+        self.selected_target
+            .as_ref()
+            .and_then(|name| self.targets.get(name))
+            .is_some_and(|target| target.publish == PublishMode::Required)
     }
 
     /// Validate manifest constraints.
     fn validate(&self) -> Result<()> {
         check_protocol_name(&self.name)?;
+
+        for (name, target) in &self.targets {
+            if !is_target_name(name) {
+                return Err(Error::ManifestValidation(format!(
+                    "targets.{name}: a target's name is a lower-case letter, then lower-case \
+                     letters, digits, '-' and '_'"
+                )));
+            }
+            for key in target.params.keys() {
+                if !self.params.contains_key(key) {
+                    return Err(Error::ManifestValidation(format!(
+                        "targets.{name}.params.{key}: '{key}' is not a declared parameter; \
+                         declare it under params: first"
+                    )));
+                }
+            }
+            if target.db.as_deref().is_some_and(|db| db.trim().is_empty()) {
+                return Err(Error::ManifestValidation(format!(
+                    "targets.{name}.db cannot be empty"
+                )));
+            }
+        }
 
         if let Some(notify) = &self.notify {
             notify.validate()?;
@@ -1030,6 +1402,8 @@ impl Manifest {
             measure_history: Default::default(),
             check_samples: true,
             notify: None,
+            targets: Default::default(),
+            selected_target: None,
         }
     }
 
@@ -1227,6 +1601,8 @@ mod tests {
             measure_history: Default::default(),
             check_samples: true,
             notify: None,
+            targets: Default::default(),
+            selected_target: None,
         }
     }
 
@@ -1905,6 +2281,235 @@ steps:
         let m = Manifest::from_yaml_str(yaml).unwrap();
         assert!(m.steps[0].depends_on.is_empty());
         assert!(m.steps[0].produces.is_empty());
+    }
+
+    const TARGETED: &str = "name: p\ndb: run.duckdb\nparams:\n  prefix:\n    default: local/\n  day: {}\ndotenv: [.env]\ntargets:\n  staging:\n    db: staging.duckdb\n    params:\n      prefix: staging/\n  prod:\n    db: prod.duckdb\n    dotenv: [.env.prod]\n    params:\n      prefix: \"\"\n    publish: required\n";
+
+    // A target replaces the dotenv list and the database when it names them, gives its
+    // parameters a value, and says whether its runs must publish.
+    #[test]
+    fn selecting_a_target_applies_its_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut m = Manifest::from_yaml_str(TARGETED).unwrap();
+        m.select_target(dir.path(), Some("prod")).unwrap();
+        assert_eq!(m.selected_target.as_deref(), Some("prod"));
+        assert_eq!(m.dotenv, vec![".env.prod".to_string()]);
+        assert_eq!(
+            m.db_path(dir.path()).unwrap(),
+            dir.path().join("prod.duckdb")
+        );
+        assert_eq!(m.params["prefix"].target_value.as_deref(), Some(""));
+        assert_eq!(m.params["day"].target_value, None);
+        assert!(m.publish_required());
+
+        let mut m = Manifest::from_yaml_str(TARGETED).unwrap();
+        m.select_target(dir.path(), Some("staging")).unwrap();
+        assert_eq!(
+            m.dotenv,
+            vec![".env".to_string()],
+            "no dotenv: keeps the top-level list"
+        );
+        assert!(!m.publish_required());
+
+        let mut m = Manifest::from_yaml_str(TARGETED).unwrap();
+        m.select_target(dir.path(), None).unwrap();
+        assert_eq!(m.selected_target, None);
+        assert_eq!(
+            m.db_path(dir.path()).unwrap(),
+            dir.path().join("run.duckdb")
+        );
+        assert!(!m.publish_required());
+    }
+
+    // A target the manifest does not declare is refused, naming the ones it does.
+    #[test]
+    fn an_undeclared_target_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut m = Manifest::from_yaml_str(TARGETED).unwrap();
+        let err = m
+            .select_target(dir.path(), Some("qa"))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("'qa' is not declared") && err.contains("staging, prod"),
+            "{err}"
+        );
+        let mut m = Manifest::from_yaml_str("name: p\ndb: a.duckdb\n").unwrap();
+        let err = m
+            .select_target(dir.path(), Some("prod"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("declares no targets"), "{err}");
+    }
+
+    // Load refuses a target name that cannot be part of a file name, a parameter no
+    // `params:` declares, an empty db and an unknown key.
+    #[test]
+    fn target_shapes_are_checked_at_load() {
+        for (yaml, expect) in [
+            ("name: p\ntargets:\n  Prod: {}\n", "lower-case letter"),
+            ("name: p\ntargets:\n  ../x: {}\n", "lower-case letter"),
+            (
+                "name: p\ntargets:\n  prod:\n    params:\n      nope: x\n",
+                "not a declared parameter",
+            ),
+            (
+                "name: p\ntargets:\n  prod:\n    db: \"\"\n",
+                "cannot be empty",
+            ),
+        ] {
+            let err = Manifest::from_yaml_str(yaml).unwrap_err().to_string();
+            assert!(err.contains(expect), "{yaml}: {err}");
+        }
+        assert!(
+            Manifest::from_yaml_str("name: p\ntargets:\n  prod:\n    schedule: daily\n").is_err()
+        );
+        assert!(
+            Manifest::from_yaml_str("name: p\ntargets:\n  prod:\n    publish: always\n").is_err()
+        );
+    }
+
+    // Two targets, or a target and a run on none, that resolve to one database file are
+    // refused, whichever target is chosen, also when one path reaches it through a link.
+    #[test]
+    fn targets_never_share_a_database() {
+        let dir = tempfile::tempdir().unwrap();
+        // A top-level db: and a target that names none share it.
+        let mut m =
+            Manifest::from_yaml_str("name: p\ndb: run.duckdb\ntargets:\n  prod: {}\n").unwrap();
+        let err = m.select_target(dir.path(), None).unwrap_err().to_string();
+        assert!(err.contains("(no target) and prod would share"), "{err}");
+        // Two targets naming one file by two spellings.
+        let mut m = Manifest::from_yaml_str(
+            "name: p\ndb: run.duckdb\ntargets:\n  a:\n    db: x.duckdb\n  b:\n    db: ./sub/../x.duckdb\n",
+        )
+        .unwrap();
+        let err = m
+            .select_target(dir.path(), Some("a"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("a and b would share"), "{err}");
+        // Through a symbolic link to the directory.
+        #[cfg(unix)]
+        {
+            std::fs::create_dir(dir.path().join("real")).unwrap();
+            std::os::unix::fs::symlink(dir.path().join("real"), dir.path().join("link")).unwrap();
+            let mut m = Manifest::from_yaml_str(
+                "name: p\ndb: run.duckdb\ntargets:\n  a:\n    db: real/x.duckdb\n  b:\n    db: link/x.duckdb\n",
+            )
+            .unwrap();
+            let err = m.select_target(dir.path(), None).unwrap_err().to_string();
+            assert!(err.contains("a and b would share"), "{err}");
+        }
+    }
+
+    // With no db: anywhere, each target gets `<name>.<target>.duckdb` in arc's data
+    // folder, apart from the untargeted `<name>.duckdb`. Locating writes nothing.
+    #[test]
+    fn a_target_without_db_gets_its_own_file_in_the_data_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut m = Manifest::from_yaml_str("name: p\ntargets:\n  prod: {}\n").unwrap();
+        let untargeted = m.db_path(dir.path()).unwrap();
+        m.select_target(dir.path(), Some("prod")).unwrap();
+        let prod = m.db_path(dir.path()).unwrap();
+        assert!(untargeted.ends_with("p.duckdb"), "{}", untargeted.display());
+        assert!(prod.ends_with("p.prod.duckdb"), "{}", prod.display());
+        assert_eq!(untargeted.parent(), prod.parent());
+    }
+
+    // `retry.on` reads exit codes and named kinds of failure, and refuses exit code 0 and
+    // out-of-range jitter and caps.
+    #[test]
+    fn retry_on_parses_and_is_checked() {
+        let m = Manifest::from_yaml_str(
+            "name: p\ndefaults:\n  retry:\n    max_attempts: 3\n    max_backoff_sec: 30\n    jitter: 0.2\n    on: [75, io, timeout]\n",
+        )
+        .unwrap();
+        let retry = m.defaults.unwrap().retry.unwrap();
+        assert_eq!(retry.max_backoff_sec, Some(30.0));
+        assert_eq!(retry.jitter, 0.2);
+        assert_eq!(
+            retry.on,
+            vec![
+                RetryOn::ExitCode(75),
+                RetryOn::Class(RetryClass::Io),
+                RetryOn::Class(RetryClass::Timeout)
+            ]
+        );
+        for (bad, expect) in [
+            ("on: [0]", "exit code 0 is success"),
+            ("jitter: 1.5", "between 0 and 1"),
+            ("max_backoff_sec: -1", ">= 0"),
+        ] {
+            let yaml = format!("name: p\ndefaults:\n  retry:\n    max_attempts: 2\n    {bad}\n");
+            let err = Manifest::from_yaml_str(&yaml).unwrap_err().to_string();
+            assert!(err.contains(expect), "{bad}: {err}");
+        }
+        assert!(
+            Manifest::from_yaml_str(
+                "name: p\ndefaults:\n  retry:\n    max_attempts: 2\n    on: [sometimes]\n"
+            )
+            .is_err()
+        );
+    }
+
+    // Without `on:` every retryable failure is retried; with it, only a matching exit
+    // code, a timeout when `timeout` is named, or DuckDB's error type for a named kind.
+    #[test]
+    fn retry_on_decides_which_failures_retry() {
+        let policy = |on: Vec<RetryOn>| RetryPolicy {
+            max_attempts: 3,
+            backoff_sec: 0.0,
+            max_backoff_sec: None,
+            jitter: 0.0,
+            on,
+        };
+        let any = policy(vec![]);
+        assert!(any.retries(Some(1), "Binder Error: no column"));
+        assert!(any.retries(None, ""));
+
+        let codes = policy(vec![RetryOn::ExitCode(75)]);
+        assert!(codes.retries(Some(75), ""));
+        assert!(!codes.retries(Some(1), ""));
+        assert!(!codes.retries(None, ""), "a timeout is not an exit code");
+
+        let io = policy(vec![
+            RetryOn::Class(RetryClass::Io),
+            RetryOn::Class(RetryClass::OutOfMemory),
+        ]);
+        assert!(io.retries(
+            Some(1),
+            "IO Error: Could not connect to server\n\nLINE 1: select"
+        ));
+        assert!(io.retries(Some(1), "Error: IO Error: No files found"));
+        assert!(io.retries(Some(1), "Out of Memory Error: failed to allocate"));
+        assert!(!io.retries(
+            Some(1),
+            "Binder Error: Referenced column \"IO Error:\" not found"
+        ));
+        // An operator puts its context before DuckDB's message on the same line.
+        assert!(io.retries(
+            Some(1),
+            "ducklake_write: attach the catalog: IO Error: Could not connect"
+        ));
+        assert!(!io.retries(
+            Some(1),
+            "parquet_export: Binder Error: no column \"x\": IO Error: never"
+        ));
+        assert!(!io.retries(Some(1), "fetch failed: 'quoted: IO Error: text'"));
+        assert!(!io.retries(Some(1), "fetch failed: got 'quoted: IO Error: text'"));
+        for possessive in [
+            "ducklake_write: read the catalogue's snapshots: IO Error: Could not connect",
+            "ducklake_write: read the descriptors' changes: IO Error: Could not connect",
+        ] {
+            assert!(io.retries(Some(1), possessive), "{possessive}");
+        }
+        assert!(!io.retries(Some(1), "the step failed"));
+        assert!(!io.retries(None, ""));
+
+        let timeout = policy(vec![RetryOn::Class(RetryClass::Timeout)]);
+        assert!(timeout.retries(None, ""));
+        assert!(!timeout.retries(Some(1), "IO Error: x"));
     }
 }
 

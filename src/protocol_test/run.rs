@@ -202,8 +202,9 @@ struct ProtocolCopy(PathBuf);
 impl ProtocolCopy {
     /// Copy `dir` (absolute) into a new hidden sibling `.<folder>.arc-test-<random>`, so a
     /// path the Protocol reaches with `..` resolves to the same file from the copy. Leaves
-    /// out `build/` and the database the manifest's `db:` names, with its `.wal`, so the
-    /// copy starts with no state and no earlier run logs.
+    /// out `build/` and every database the manifest names (its `db:` and each target's
+    /// `db:`), each with its `.wal`, so the copy starts with no state and no earlier run
+    /// logs.
     fn make(dir: &Path) -> std::result::Result<ProtocolCopy, String> {
         let cannot = |e: std::io::Error| {
             format!(
@@ -230,8 +231,15 @@ impl ProtocolCopy {
             }
         };
         let mut skip = vec![PathBuf::from("build")];
-        let db = Manifest::load(dir).ok().and_then(|m| m.db);
-        if let Some(db) = db.as_deref().and_then(|db| normalise(Path::new(db))) {
+        // Every database the manifest names, its targets' included: a test runs on its own.
+        let dbs: Vec<String> = Manifest::load(dir)
+            .map(|m| {
+                m.db.into_iter()
+                    .chain(m.targets.into_values().filter_map(|t| t.db))
+                    .collect()
+            })
+            .unwrap_or_default();
+        for db in dbs.iter().filter_map(|db| normalise(Path::new(db))) {
             let mut wal = db.clone().into_os_string();
             wal.push(".wal");
             skip.push(PathBuf::from(wal));
@@ -368,6 +376,10 @@ fn rewrite_manifest(
     map.insert("db".into(), db.into());
     // A test never tells anyone: its webhook would report a run on fixtures as the real one.
     map.remove("notify");
+    // A test runs on the copy's own database and the top-level settings: a target could
+    // name a database outside the copy, require publishing, or share the test database
+    // with the run on no target, which arc refuses.
+    map.remove("targets");
     let Some(steps) = map.get_mut("steps").and_then(Value::as_sequence_mut) else {
         return Err(cannot("it has no list of steps".into()));
     };
@@ -423,6 +435,7 @@ fn run_child(
         .env("NO_COLOR", "1")
         .env(ERROR_FILE_ENV, &error_file)
         .env_remove(PUBLISH_ENV)
+        .env_remove(crate::manifest::TARGET_ENV)
         .env_remove(MEASURE_HISTORY_ENV)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -561,10 +574,12 @@ LINE 1: SELECT error('x')\n         ^\n";
         for (path, text) in [
             (
                 "arcform.yaml",
-                "name: t\ndb: ./data.duckdb\nsteps:\n  - name: s\n    command: \"true\"\n",
+                "name: t\ndb: ./data.duckdb\ntargets:\n  prod:\n    db: prod.duckdb\nsteps:\n  - name: s\n    command: \"true\"\n",
             ),
             ("data.duckdb", "db"),
             ("data.duckdb.wal", "wal"),
+            ("prod.duckdb", "db"),
+            ("prod.duckdb.wal", "wal"),
             ("build/.arcform/runs/r.json", "{}"),
             ("models/m.sql", "SELECT 1;"),
         ] {
@@ -583,6 +598,8 @@ LINE 1: SELECT error('x')\n         ^\n";
         assert!(!path.join("build").exists());
         assert!(!path.join("data.duckdb").exists());
         assert!(!path.join("data.duckdb.wal").exists());
+        assert!(!path.join("prod.duckdb").exists());
+        assert!(!path.join("prod.duckdb.wal").exists());
         drop(copy);
         assert!(!path.exists(), "the copy outlived its guard");
 

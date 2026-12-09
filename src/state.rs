@@ -238,9 +238,11 @@ impl DuckDbStateBackend {
     pub(crate) fn for_protocol(manifest: &crate::manifest::Manifest, dir: &Path) -> Result<Self> {
         match manifest.db {
             Some(_) => manifest.db_path(dir).map(|path| Self::new(&path)),
-            None => crate::working_db::locate(&manifest.name, dir).map(|db| DuckDbStateBackend {
-                db_path: db.path,
-                protocol_dir: Some(db.protocol_dir),
+            None => crate::working_db::locate(&manifest.working_db_name(), dir).map(|db| {
+                DuckDbStateBackend {
+                    db_path: db.path,
+                    protocol_dir: Some(db.protocol_dir),
+                }
             }),
         }
     }
@@ -693,6 +695,30 @@ pub mod mock {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // A run on a target with no `db:` keeps its state in the target's own database in
+    // arc's data folder, the one its steps build, never in the database a run on no
+    // target uses, so freshness never crosses targets. Locating writes nothing.
+    #[test]
+    fn a_targets_state_lives_in_its_own_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut manifest =
+            crate::manifest::Manifest::from_yaml_str("name: p\ntargets:\n  prod: {}\n").unwrap();
+        let untargeted = DuckDbStateBackend::for_protocol(&manifest, dir.path()).unwrap();
+        manifest.select_target(dir.path(), Some("prod")).unwrap();
+        let prod = DuckDbStateBackend::for_protocol(&manifest, dir.path()).unwrap();
+        assert_eq!(prod.db_path, manifest.db_path(dir.path()).unwrap());
+        assert!(
+            prod.db_path.ends_with("p.prod.duckdb"),
+            "{}",
+            prod.db_path.display()
+        );
+        assert_ne!(prod.db_path, untargeted.db_path);
+        assert!(
+            prod.protocol_dir.is_some(),
+            "the data folder's marker is still written"
+        );
+    }
 
     #[test]
     fn a_snapshot_reads_what_was_recorded_and_writes_nothing() {

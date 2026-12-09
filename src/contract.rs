@@ -91,6 +91,9 @@ pub struct RunInfo {
     pub protocol: ProtocolInfo,
     pub engine: EngineInfo,
     pub params: Vec<ParamEntry>,
+    /// The target the run was pointed at with `--target`; absent for a run on none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
     pub started_at: Option<String>,
     pub finished_at: Option<String>,
     /// `"success"`, `"error"`, or `"partial"`.
@@ -293,7 +296,8 @@ pub struct ExtensionEntry {
 pub struct ParamEntry {
     pub key: String,
     pub value: String,
-    /// `"cli"`, `"env"` (dotenv), or `"default"`.
+    /// `"cli"`, `"target"` (the selected target's `params:`), `"env"` (dotenv), or
+    /// `"default"`.
     pub source: String,
 }
 
@@ -463,6 +467,8 @@ pub struct Narrative {
 /// stream-write failure never fails the run.
 pub struct RunStream {
     file: Option<std::fs::File>,
+    /// The run's target, named on the `run_complete` line when there is one.
+    target: Option<String>,
 }
 
 impl RunStream {
@@ -474,7 +480,13 @@ impl RunStream {
             .append(true)
             .open(path)
             .ok();
-        RunStream { file }
+        RunStream { file, target: None }
+    }
+
+    /// Name `target` on the stream's `run_complete` line.
+    pub fn with_target(mut self, target: Option<String>) -> Self {
+        self.target = target;
+        self
     }
 
     /// Record that `step` finished in `state` (`"success"`/`"failed"`/`"skipped"`).
@@ -488,11 +500,15 @@ impl RunStream {
 
     /// Record the terminal run outcome.
     pub fn complete(&mut self, outcome: &str) {
-        self.write_line(&serde_json::json!({
+        let mut line = serde_json::json!({
             "event": "run_complete",
             "outcome": outcome,
             "ts": now_iso(),
-        }));
+        });
+        if let Some(target) = &self.target {
+            line["target"] = serde_json::json!(target);
+        }
+        self.write_line(&line);
     }
 
     fn write_line(&mut self, value: &serde_json::Value) {
@@ -738,6 +754,7 @@ pub fn build_contract(inp: ContractInputs) -> Contract {
                 }
             },
             params: inp.params,
+            target: inp.manifest.selected_target.clone(),
             started_at: Some(inp.started_at.to_string()),
             finished_at: Some(inp.finished_at.to_string()),
             outcome: inp.outcome.to_string(),
@@ -1294,6 +1311,8 @@ pub fn param_entries(
     for (name, param) in manifest_params {
         let (value, source) = if let Some(v) = cli.get(name.as_str()) {
             (v.to_string(), "cli")
+        } else if let Some(v) = &param.target_value {
+            (v.clone(), "target")
         } else if let Some(v) = dotenv_vars.get(name) {
             (v.clone(), "env")
         } else if let Some(default) = &param.default {
@@ -1872,18 +1891,21 @@ steps:
             "date".to_string(),
             Param {
                 default: Some("2026-01-01".to_string()),
+                target_value: None,
             },
         );
         params.insert(
             "mode".to_string(),
             Param {
                 default: Some("local".to_string()),
+                target_value: None,
             },
         );
         params.insert(
             "api_token".to_string(),
             Param {
                 default: Some("sekret".to_string()),
+                target_value: None,
             },
         );
 

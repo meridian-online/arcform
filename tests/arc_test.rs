@@ -93,6 +93,11 @@ impl Protocol {
 
     /// `arc test <args> --dir p`.
     fn arc_test_with(&self, args: &[&str]) -> (Option<i32>, String, String) {
+        self.arc_test_env(args, &[])
+    }
+
+    /// `arc test <args> --dir p` with `env` added to its environment.
+    fn arc_test_env(&self, args: &[&str], env: &[(&str, &str)]) -> (Option<i32>, String, String) {
         let out = Command::new(env!("CARGO_BIN_EXE_arc"))
             .arg("test")
             .args(args)
@@ -100,6 +105,8 @@ impl Protocol {
             .arg(self.dir())
             .env("ARCFORM_DB_DIR", self.root.path().join("arc-db"))
             .env_remove("ARC_PUBLISH")
+            .env_remove("ARC_TARGET")
+            .envs(env.iter().copied())
             .output()
             .expect("spawn arc test");
         (
@@ -239,6 +246,27 @@ fn params_reach_the_run() {
         "{stdout}"
     );
     assert!(stdout.contains("  check 1 returned 1 rows: "), "{stdout}");
+}
+
+// A Protocol that declares targets, none naming a db:, tests on its own copy's database
+// and top-level settings, even with ARC_TARGET set where `arc test` runs.
+#[test]
+fn a_protocol_with_targets_tests_on_its_top_level_settings() {
+    let p = Protocol::with(
+        &test_yaml("the codes load", ""),
+        "http://127.0.0.1:9/never",
+        LOAD,
+        "params:\n  min_codes:\n    default: \"1\"\ntargets:\n  prod:\n    params:\n      min_codes: \"2\"\n    publish: required\n",
+    );
+    for env in [vec![], vec![("ARC_TARGET", "prod")]] {
+        let (code, stdout, stderr) = p.arc_test_env(&[], &env);
+        assert_eq!(
+            code,
+            Some(0),
+            "{env:?}\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+        assert!(has_passed(&stdout, "the codes load"), "{stdout}");
+    }
 }
 
 #[test]

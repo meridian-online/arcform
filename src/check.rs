@@ -82,14 +82,28 @@ fn same_params(a: &[ParamEntry], b: &[ParamEntry]) -> bool {
 
 /// Earlier runs' measures, for `measure_history`: every record in `runs_dir` that reads as
 /// a contract, is not `current_run_id`, succeeded, has a `started_at` and ran with
-/// `current_params`. Each step's `measure` section becomes rows stamped with the run's
+/// `current_params` on no target. Each step's `measure` section becomes rows stamped with the run's
 /// `started_at`. `Runs(n)` keeps the `n` newest runs that measured anything, `Since(d)` those
 /// started at or after `now - d`. Oldest run first, steps in record order. A record that is
 /// unreadable or written before measures existed contributes nothing and is not an error.
+#[cfg(test)]
 pub(crate) fn load_history(
     runs_dir: &Path,
     current_run_id: &str,
     current_params: &[ParamEntry],
+    window: &MeasureHistory,
+    now: std::time::SystemTime,
+) -> Vec<HistoryRow> {
+    load_target_history(runs_dir, current_run_id, current_params, None, window, now)
+}
+
+/// [`load_history`] for a run on `current_target`: only runs on the same target count, so
+/// a staging run's measures never become a production check's history.
+pub(crate) fn load_target_history(
+    runs_dir: &Path,
+    current_run_id: &str,
+    current_params: &[ParamEntry],
+    current_target: Option<&str>,
     window: &MeasureHistory,
     now: std::time::SystemTime,
 ) -> Vec<HistoryRow> {
@@ -107,6 +121,7 @@ pub(crate) fn load_history(
         };
         if run.run_id == current_run_id
             || run.outcome != "success"
+            || run.target.as_deref() != current_target
             || !same_params(&run.params, current_params)
         {
             continue;
@@ -833,6 +848,53 @@ mod tests {
 
     fn ids(rows: &[HistoryRow]) -> Vec<&str> {
         rows.iter().map(|r| r.run_id.as_str()).collect()
+    }
+
+    /// [`record`], run on `target`.
+    fn targeted(run_id: &str, started_at: &str, target: &str) -> String {
+        let mut value: serde_json::Value = serde_json::from_str(&record(
+            run_id,
+            Some(started_at),
+            "success",
+            "2018",
+            &[("m.a", 1.0)],
+        ))
+        .unwrap();
+        value["run"]["target"] = serde_json::json!(target);
+        value.to_string()
+    }
+
+    // A run on a target reads only that target's runs as its history, and a run on no
+    // target only the runs on none, so staging never feeds a production check.
+    #[test]
+    fn history_keeps_to_the_runs_target() {
+        let dir = write_runs(&[
+            (
+                "a.json",
+                targeted("staging-run", "2026-10-01T00:00:00Z", "staging"),
+            ),
+            (
+                "b.json",
+                targeted("prod-run", "2026-10-02T00:00:00Z", "prod"),
+            ),
+            (
+                "c.json",
+                record(
+                    "plain-run",
+                    Some("2026-10-03T00:00:00Z"),
+                    "success",
+                    "2018",
+                    &[("m.a", 1.0)],
+                ),
+            ),
+        ]);
+        let window = MeasureHistory::Runs(30);
+        let for_target = |target| {
+            load_target_history(dir.path(), "now", &release("2018"), target, &window, at(0))
+        };
+        assert_eq!(ids(&for_target(Some("prod"))), ["prod-run"]);
+        assert_eq!(ids(&for_target(Some("staging"))), ["staging-run"]);
+        assert_eq!(ids(&for_target(None)), ["plain-run"]);
     }
 
     #[test]

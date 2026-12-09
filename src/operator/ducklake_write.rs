@@ -683,6 +683,8 @@ struct Job<'a> {
     dir: &'a Path,
     prepared: Vec<Prepared>,
     run_id: Option<String>,
+    /// The target the run was pointed at (`ARC_TARGET`), named in the commit's metadata.
+    target: Option<String>,
 }
 
 impl Job<'_> {
@@ -737,7 +739,7 @@ impl Job<'_> {
                 }))
             })
             .collect::<Result<Vec<_>>>()?;
-        Ok(json!({
+        let mut info = json!({
             "op": NAME,
             "run_id": self.run_id,
             "run_log": run_log,
@@ -751,7 +753,12 @@ impl Job<'_> {
                 "rows": p.rows,
             })).collect::<Vec<_>>(),
             "copies": copies,
-        }))
+        });
+        // Only a run on a target names one, so a run on none commits what it did before.
+        if let Some(target) = &self.target {
+            info["target"] = json!(target);
+        }
+        Ok(info)
     }
 
     fn publish(
@@ -1080,6 +1087,7 @@ impl Operator for DucklakeWrite {
             dir: ctx.dir,
             prepared,
             run_id: ctx.env.get(RUN_ID_ENV).cloned(),
+            target: ctx.env.get(crate::manifest::TARGET_ENV).cloned(),
         };
         let report = match credential {
             Ok(credential) => job.live(&credential)?,
@@ -1273,6 +1281,7 @@ credential:
             dir: p,
             prepared: vec![prepare(p, &cfg.tables[0]).unwrap()],
             run_id: Some("run-3".into()),
+            target: Some("prod".into()),
         };
         let root = p.join("store");
         std::fs::create_dir_all(&root).unwrap();
@@ -1320,6 +1329,7 @@ credential:
                 "sha256": upload["sha256"],
             }])
         );
+        assert_eq!(info["target"], "prod", "the commit names the run's target");
     }
 
     #[test]
@@ -1575,6 +1585,7 @@ credential:
             dir: p,
             prepared: vec![prepare(p, &cfg.tables[0]).unwrap()],
             run_id: Some("run-9".into()),
+            target: None,
         };
         let root = p.join("store");
         std::fs::create_dir_all(&root).unwrap();
@@ -1628,6 +1639,7 @@ credential:
             dir: p,
             prepared,
             run_id: Some("run-1".into()),
+            target: None,
         };
         let root = p.join("store");
         std::fs::create_dir_all(&root).unwrap();
@@ -1722,6 +1734,7 @@ credential:
             dir: p,
             prepared: vec![prepare(p, &cfg.tables[0]).unwrap()],
             run_id: Some("run-2".into()),
+            target: None,
         };
         let counting = Counting::new(&root);
         let work = Work::new().unwrap();
@@ -1804,6 +1817,7 @@ credential:
                 dir: p,
                 prepared: cfg.tables.iter().map(|t| prepare(p, t).unwrap()).collect(),
                 run_id: Some(run.into()),
+                target: None,
             };
             let store = Arc::new(Counting::new(&root));
             let report = job
@@ -1843,6 +1857,7 @@ credential:
                 dir: p,
                 prepared: cfg.tables.iter().map(|t| prepare(p, t).unwrap()).collect(),
                 run_id: Some(run.into()),
+                target: None,
             };
             let report = job.publish_live(Arc::clone(&store), &lake, None).unwrap();
             assert_eq!(report.committed, committed, "{run}");
@@ -1885,6 +1900,7 @@ credential:
                 dir: p,
                 prepared: c.tables.iter().map(|t| prepare(p, t).unwrap()).collect(),
                 run_id: Some(run.into()),
+                target: None,
             };
             let report = job.publish_live(Arc::clone(&store), &lake, None).unwrap();
             let queued = crate::lake::take_run_log_uploads();
@@ -1941,6 +1957,7 @@ credential:
                 dir: p,
                 prepared: vec![prepare(p, &cfg.tables[0]).unwrap()],
                 run_id: Some(run.into()),
+                target: None,
             };
             job.publish_live(Arc::clone(&store), &lake, None).unwrap()
         };

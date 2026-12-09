@@ -42,7 +42,8 @@ fn load_dotenv_files(dir: &Path, dotenv_paths: &[String]) -> HashMap<String, Str
     vars
 }
 
-/// Resolve one manifest parameter's value with precedence: CLI > dotenv > default.
+/// Resolve one manifest parameter's value with precedence: CLI > the selected target's
+/// `params:` > dotenv > default.
 fn resolve_param_value<'a>(
     name: &str,
     param: &'a Param,
@@ -52,13 +53,15 @@ fn resolve_param_value<'a>(
     cli_map
         .get(name)
         .copied()
+        .or(param.target_value.as_deref())
         .or_else(|| dotenv_vars.get(name).map(String::as_str))
         .or(param.default.as_deref())
 }
 
 /// Resolve parameters from dotenv files, manifest defaults, and CLI overrides.
 ///
-/// Precedence (highest wins): CLI params > dotenv files > manifest defaults.
+/// Precedence (highest wins): CLI params > the selected target's `params:` > dotenv files >
+/// manifest defaults.
 /// Returns a map of ARC_PARAM_{NAME_UPPERCASED} -> value for all resolved params.
 ///
 /// Missing required params (no default, not in dotenv or CLI) produce MissingParam error.
@@ -115,10 +118,43 @@ fn resolve_available_params(
 }
 
 /// Compute the backoff duration for a retry attempt.
-/// Formula: backoff_sec * 2^(attempt-1) where attempt is 1-indexed.
+/// Formula: backoff_sec * 2^(attempt-1) where attempt is 1-indexed, moved at random by up
+/// to `jitter` of itself either way, then capped at `max_backoff_sec`.
 pub fn backoff_duration(policy: &RetryPolicy, attempt: u32) -> Duration {
-    let secs = policy.backoff_sec * 2f64.powi((attempt as i32) - 1);
+    let unit = if policy.jitter > 0.0 {
+        random_unit()
+    } else {
+        0.0
+    };
+    backoff_with(policy, attempt, unit)
+}
+
+/// [`backoff_duration`] with the random draw passed in: `unit` between -1 and 1 moves the
+/// backoff by `unit * jitter` of itself.
+fn backoff_with(policy: &RetryPolicy, attempt: u32, unit: f64) -> Duration {
+    let base = policy.backoff_sec * 2f64.powi((attempt as i32) - 1);
+    let mut secs = base * (1.0 + unit.clamp(-1.0, 1.0) * policy.jitter);
+    if let Some(max) = policy.max_backoff_sec {
+        secs = secs.min(max);
+    }
+    if !secs.is_finite() || secs < 0.0 {
+        secs = policy.max_backoff_sec.unwrap_or(0.0);
+    }
     Duration::from_secs_f64(secs)
+}
+
+/// A number drawn evenly between -1 and 1, from the standard library's per-process random
+/// hasher keys and the clock: enough to spread retries apart, and nothing more.
+fn random_unit() -> f64 {
+    use std::hash::{BuildHasher, Hasher};
+    let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+    hasher.write_u128(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos()),
+    );
+    let bits = hasher.finish() >> 11;
+    (bits as f64 / (1u64 << 53) as f64) * 2.0 - 1.0
 }
 
 /// Execute the lifecycle hook in `slot`.
@@ -731,6 +767,7 @@ pub fn run_with_publish(
         publish,
         false,
         AssetRunOptions::default(),
+        None,
     )
 }
 
@@ -738,6 +775,8 @@ pub fn run_with_publish(
 /// `--fail-on-warn`, under which a run whose checks warned fails with
 /// [`Error::ChecksWarned`] once everything else is done, its record still saying `success`.
 /// `assets` says whether the run may download the local asset packs its steps need.
+/// `target` is `--target`: the run reads that target's dotenv files, parameter values and
+/// database, and publishes as `--publish` does when the target requires it.
 #[allow(clippy::too_many_arguments)]
 pub fn run_with_options(
     dir: &Path,
@@ -748,8 +787,11 @@ pub fn run_with_options(
     publish: bool,
     fail_on_warn: bool,
     assets: AssetRunOptions,
+    target: Option<&str>,
 ) -> Result<()> {
-    let manifest = Manifest::load(dir)?;
+    let mut manifest = Manifest::load(dir)?;
+    manifest.select_target(dir, target)?;
+    let publish = publish || manifest.publish_required();
 
     // Before anything else is checked, so a run refused below still names the file.
     let possible_copies = possible_copies(dir);
@@ -900,6 +942,9 @@ pub fn run_with_options(
     if publish {
         env_map.insert(PUBLISH_ENV.to_string(), "required".to_string());
     }
+    if let Some(target) = &manifest.selected_target {
+        env_map.insert(crate::manifest::TARGET_ENV.to_string(), target.clone());
+    }
     // Uploads an earlier run in this process queued and never took are not this run's.
     #[cfg(feature = "http-fetch")]
     drop(crate::lake::take_run_log_uploads());
@@ -981,7 +1026,8 @@ pub fn run_with_options(
     let started_at = contract::now_iso();
     let runs_dir = contract::runs_dir(dir);
     let _ = std::fs::create_dir_all(&runs_dir);
-    let mut stream = contract::RunStream::create(&runs_dir, &run_id);
+    let mut stream = contract::RunStream::create(&runs_dir, &run_id)
+        .with_target(manifest.selected_target.clone());
     let mut step_outcomes: HashMap<String, contract::StepOutcome> = HashMap::new();
     let contract_params = contract::param_entries(&manifest.params, &dotenv_vars, cli_params);
     // Every measure this run has taken so far, in run order: what a check reads as `measures`.
@@ -991,10 +1037,11 @@ pub fn run_with_options(
     let run_history = match history_csv {
         Some(rows) => rows,
         None if !reads_history => Vec::new(),
-        None => check::load_history(
+        None => check::load_target_history(
             &runs_dir,
             &run_id,
             &contract_params,
+            manifest.selected_target.as_deref(),
             &manifest.measure_history,
             std::time::SystemTime::now(),
         ),
@@ -1225,7 +1272,10 @@ pub fn run_with_options(
             let step_start = Instant::now();
             let start_sec = step_start.duration_since(pipeline_start).as_secs_f64();
 
+            // The attempts made, which `retry.on` can end before `max_attempts`.
+            let mut attempts_made = 0;
             for attempt in 1..=max_attempts {
+                attempts_made = attempt;
                 if attempt > 1 {
                     // Print retry separator.
                     if let Some(policy) = effective_retry {
@@ -1637,21 +1687,29 @@ pub fn run_with_options(
                         break;
                     }
                     Err(Error::StepFailed { code, stderr, .. }) => {
+                        let retry = effective_retry.is_some_and(|p| p.retries(Some(code), &stderr));
                         last_error = Some(Error::StepFailed {
                             step: step.name.clone(),
                             code,
                             stderr,
                         });
-                        // Continue to next attempt if retries remain.
+                        // Continue to next attempt if retries remain and `retry.on`
+                        // names this failure.
+                        if !retry {
+                            break;
+                        }
                     }
                     Err(Error::StepTimeout {
                         step: timed_out_step,
                     }) => {
                         // A timed-out step counts as a failed attempt — retryable.
+                        let retry = effective_retry.is_some_and(|p| p.retries(None, ""));
                         last_error = Some(Error::StepTimeout {
                             step: timed_out_step,
                         });
-                        // Continue to next attempt if retries remain.
+                        if !retry {
+                            break;
+                        }
                     }
                     Err(e) => {
                         // Non-retryable errors (StepExecution, a refusal by the check just
@@ -1747,7 +1805,7 @@ pub fn run_with_options(
                     step.name.clone(),
                     contract::StepOutcome {
                         state: "failed".to_string(),
-                        attempts: max_attempts,
+                        attempts: attempts_made,
                         skip_reason: None,
                         start_sec: Some(start_sec),
                         duration_sec: Some(step_elapsed.as_secs_f64()),
@@ -2877,8 +2935,10 @@ pub(crate) fn preflight_assets(
     dir: &Path,
     force: bool,
     cli_params: &[(String, String)],
+    target: Option<&str>,
 ) -> Result<PreflightReport> {
-    let manifest = Manifest::load(dir)?;
+    let mut manifest = Manifest::load(dir)?;
+    manifest.select_target(dir, target)?;
     let packs = PackPlan::build(&manifest)?;
     let mut steps: std::collections::HashSet<String> = std::collections::HashSet::new();
     if force {
@@ -7001,18 +7061,21 @@ steps:
             "a".to_string(),
             Param {
                 default: Some("default_a".to_string()),
+                target_value: None,
             },
         );
         params.insert(
             "b".to_string(),
             Param {
                 default: Some("default_b".to_string()),
+                target_value: None,
             },
         );
         params.insert(
             "c".to_string(),
             Param {
                 default: Some("default_c".to_string()),
+                target_value: None,
             },
         );
 
@@ -7039,7 +7102,13 @@ steps:
         use indexmap::IndexMap;
 
         let mut params = IndexMap::new();
-        params.insert("required_param".to_string(), Param { default: None });
+        params.insert(
+            "required_param".to_string(),
+            Param {
+                default: None,
+                target_value: None,
+            },
+        );
 
         let dotenv_vars = std::collections::HashMap::new();
         let cli_params: Vec<(String, String)> = vec![];
@@ -7060,7 +7129,13 @@ steps:
         use indexmap::IndexMap;
 
         let mut params = IndexMap::new();
-        params.insert("start_date".to_string(), Param { default: None });
+        params.insert(
+            "start_date".to_string(),
+            Param {
+                default: None,
+                target_value: None,
+            },
+        );
 
         let dotenv_vars = std::collections::HashMap::new();
         let cli_params = vec![("start_date".to_string(), "2026-01-01".to_string())];
@@ -8058,6 +8133,248 @@ steps:
         assert_eq!(cmd_calls.len(), 2, "should have made 2 attempts");
     }
 
+    /// The command calls `engine` saw.
+    fn command_calls(engine: &MockEngine) -> Vec<HashMap<String, String>> {
+        engine
+            .calls
+            .borrow()
+            .iter()
+            .filter_map(|c| match c {
+                MockCall::Command { env, .. } => Some(env.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A Protocol with one command step retried up to three times on `on`.
+    fn retried_on(on: &str) -> String {
+        format!(
+            "name: test\nsteps:\n  - name: flaky\n    command: \"echo flaky\"\n    timeout_sec: 5\n    retry:\n      max_attempts: 3\n      backoff_sec: 0.0\n      on: {on}\n"
+        )
+    }
+
+    // `retry.on` with exit codes: a failure with a listed code is retried to the limit,
+    // one with another code fails the step at its first attempt.
+    #[test]
+    fn retry_on_exit_codes_decides_whether_a_failure_retries() {
+        for (on, code, attempts) in [("[75]", 75, 3), ("[75]", 1, 1), ("[1, 75]", 1, 3)] {
+            let dir = tempfile::tempdir().unwrap();
+            setup_project(dir.path(), &retried_on(on), &[]);
+            let engine = MockEngine::new();
+            engine.set_failure(code, "failed");
+            let result = run(dir.path(), &engine, &MockStateBackend::new(), false);
+            assert!(result.is_err());
+            assert_eq!(
+                command_calls(&engine).len(),
+                attempts,
+                "on {on}, exit {code}"
+            );
+        }
+    }
+
+    // `retry.on` with a kind: DuckDB's error type in the failure's message decides, and a
+    // timeout retries only when `timeout` is named.
+    #[test]
+    fn retry_on_kinds_reads_duckdb_error_type_and_timeouts() {
+        for (on, stderr, attempts) in [
+            ("[io]", "IO Error: Could not connect to server", 3),
+            ("[io]", "Binder Error: Referenced column not found", 1),
+            ("[http, io]", "HTTP Error: 503", 3),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            setup_project(dir.path(), &retried_on(on), &[]);
+            let engine = MockEngine::new();
+            engine.set_failure(1, stderr);
+            let _ = run(dir.path(), &engine, &MockStateBackend::new(), false);
+            assert_eq!(command_calls(&engine).len(), attempts, "on {on}: {stderr}");
+        }
+        for (on, attempts) in [("[timeout]", 3), ("[io]", 1)] {
+            let dir = tempfile::tempdir().unwrap();
+            setup_project(dir.path(), &retried_on(on), &[]);
+            let engine = MockEngine::new();
+            engine.set_timeout_fire();
+            let _ = run(dir.path(), &engine, &MockStateBackend::new(), false);
+            assert_eq!(command_calls(&engine).len(), attempts, "timeout, on {on}");
+        }
+    }
+
+    // A step `retry.on` stops early records the attempts it made, not `max_attempts`.
+    #[test]
+    fn a_failure_retry_on_does_not_name_records_one_attempt() {
+        let dir = tempfile::tempdir().unwrap();
+        setup_project(dir.path(), &retried_on("[75]"), &[]);
+        let engine = MockEngine::new();
+        engine.set_failure(1, "failed");
+        let _ = run(dir.path(), &engine, &MockStateBackend::new(), false);
+        let record = latest_record(dir.path());
+        let step = record["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["name"] == "flaky")
+            .unwrap();
+        assert_eq!(step["attempts"], 1, "{step}");
+    }
+
+    /// The newest run record under `dir`'s runs folder, as JSON.
+    fn latest_record(dir: &Path) -> serde_json::Value {
+        let mut records: Vec<PathBuf> = std::fs::read_dir(contract::runs_dir(dir))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|x| x == "json"))
+            .collect();
+        records.sort();
+        let path = records.last().expect("a run record");
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+    }
+
+    const TARGETED_RUN: &str = "name: test\ndb: run.duckdb\nparams:\n  prefix:\n    default: local/\n  region:\n    default: here\ndotenv: [.env]\ntargets:\n  prod:\n    db: prod.duckdb\n    dotenv: [.env.prod]\n    params:\n      prefix: live/\n    publish: required\nsteps:\n  - name: show\n    command: \"echo $ARC_PARAM_PREFIX\"\n";
+
+    // A run on a target reads the target's parameter values above its dotenv file, gets
+    // `ARC_TARGET` and `ARC_PUBLISH=required` when the target requires publishing, uses
+    // the target's database, and its run record and status stream name the target.
+    #[test]
+    fn a_run_on_a_target_uses_and_records_it() {
+        let dir = tempfile::tempdir().unwrap();
+        setup_project(
+            dir.path(),
+            TARGETED_RUN,
+            &[
+                (".env", "region=from-dev-env\n"),
+                (".env.prod", "prefix=from-prod-env\nregion=from-prod-env\n"),
+            ],
+        );
+        let engine = MockEngine::new();
+        run_with_options(
+            dir.path(),
+            &engine,
+            &MockStateBackend::new(),
+            false,
+            &[],
+            false,
+            false,
+            AssetRunOptions::default(),
+            Some("prod"),
+        )
+        .unwrap();
+        let env = &command_calls(&engine)[0];
+        assert_eq!(
+            env["ARC_PARAM_PREFIX"], "live/",
+            "target params rank above dotenv"
+        );
+        assert_eq!(
+            env["ARC_PARAM_REGION"], "from-prod-env",
+            "the target's dotenv file"
+        );
+        assert_eq!(env[crate::manifest::TARGET_ENV], "prod");
+        assert_eq!(env[PUBLISH_ENV], "required");
+        assert_eq!(
+            env[crate::working_db::DB_PATH_ENV],
+            dir.path().join("prod.duckdb").display().to_string()
+        );
+
+        let record = latest_record(dir.path());
+        assert_eq!(record["run"]["target"], "prod");
+        // The webhook's body, built from the record, names it too, as does `arc runs show`.
+        let contract: contract::Contract = serde_json::from_value(record.clone()).unwrap();
+        let body = serde_json::to_value(crate::notify::payload(&contract, None)).unwrap();
+        assert_eq!(body["target"], "prod");
+        let mut shown = Vec::new();
+        crate::notify::write_run(&mut shown, &contract, false).unwrap();
+        assert!(
+            String::from_utf8(shown)
+                .unwrap()
+                .contains("\ntarget    prod\n"),
+            "arc runs show names the target"
+        );
+        assert_eq!(crate::notify::checks_json(&contract)["target"], "prod");
+        let prefix = record["run"]["params"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["key"] == "prefix")
+            .unwrap()
+            .clone();
+        assert_eq!(prefix["source"], "target");
+        let run_id = record["run"]["run_id"].as_str().unwrap();
+        let stream =
+            std::fs::read_to_string(contract::runs_dir(dir.path()).join(format!("{run_id}.jsonl")))
+                .unwrap();
+        let last: serde_json::Value = serde_json::from_str(stream.lines().last().unwrap()).unwrap();
+        assert_eq!(last["event"], "run_complete");
+        assert_eq!(last["target"], "prod");
+    }
+
+    // `--param` still ranks above a target's value, and a run on no target carries no
+    // target anywhere: not in its environment, its record or its stream.
+    #[test]
+    fn cli_params_outrank_a_target_and_no_target_records_none() {
+        let dir = tempfile::tempdir().unwrap();
+        setup_project(dir.path(), TARGETED_RUN, &[]);
+        let engine = MockEngine::new();
+        run_with_options(
+            dir.path(),
+            &engine,
+            &MockStateBackend::new(),
+            false,
+            &[("prefix".to_string(), "cli/".to_string())],
+            false,
+            false,
+            AssetRunOptions::default(),
+            Some("prod"),
+        )
+        .unwrap();
+        assert_eq!(command_calls(&engine)[0]["ARC_PARAM_PREFIX"], "cli/");
+
+        let dir = tempfile::tempdir().unwrap();
+        setup_project(dir.path(), TARGETED_RUN, &[]);
+        let engine = MockEngine::new();
+        run(dir.path(), &engine, &MockStateBackend::new(), false).unwrap();
+        let env = &command_calls(&engine)[0];
+        assert_eq!(env["ARC_PARAM_PREFIX"], "local/");
+        assert!(!env.contains_key(crate::manifest::TARGET_ENV));
+        assert!(!env.contains_key(PUBLISH_ENV));
+        let record = latest_record(dir.path());
+        assert!(record["run"].get("target").is_none(), "{}", record["run"]);
+        let contract: contract::Contract = serde_json::from_value(record.clone()).unwrap();
+        let body = serde_json::to_value(crate::notify::payload(&contract, None)).unwrap();
+        assert!(body.get("target").is_none(), "{body}");
+        let mut shown = Vec::new();
+        crate::notify::write_run(&mut shown, &contract, false).unwrap();
+        assert!(!String::from_utf8(shown).unwrap().contains("target"));
+        assert!(
+            crate::notify::checks_json(&contract)
+                .get("target")
+                .is_none()
+        );
+    }
+
+    // Jitter moves a backoff by up to its fraction either way, and the cap holds after it.
+    #[test]
+    fn backoff_jitter_and_cap() {
+        let policy = |jitter: f64, max: Option<f64>| RetryPolicy {
+            max_attempts: 5,
+            backoff_sec: 2.0,
+            max_backoff_sec: max,
+            jitter,
+            on: Vec::new(),
+        };
+        let secs = |p: &RetryPolicy, attempt, unit| backoff_with(p, attempt, unit).as_secs_f64();
+        assert_eq!(
+            secs(&policy(0.0, None), 3, 1.0),
+            8.0,
+            "no jitter ignores the draw"
+        );
+        assert_eq!(secs(&policy(0.25, None), 3, 1.0), 10.0);
+        assert_eq!(secs(&policy(0.25, None), 3, -1.0), 6.0);
+        assert_eq!(secs(&policy(0.25, Some(9.0)), 3, 1.0), 9.0);
+        assert_eq!(secs(&policy(0.0, Some(5.0)), 10, 0.0), 5.0);
+        for _ in 0..200 {
+            let d = backoff_duration(&policy(0.5, Some(100.0)), 2).as_secs_f64();
+            assert!((2.0..=6.0).contains(&d), "{d}");
+        }
+    }
+
     // Retry with fail_on_call — fail first, succeed second.
     #[test]
     fn test_res_retry_succeeds_on_second_attempt() {
@@ -8092,6 +8409,9 @@ steps:
         let policy = RetryPolicy {
             max_attempts: 5,
             backoff_sec: 2.0,
+            max_backoff_sec: None,
+            jitter: 0.0,
+            on: Vec::new(),
         };
         assert_eq!(
             backoff_duration(&policy, 1),
