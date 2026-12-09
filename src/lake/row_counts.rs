@@ -83,9 +83,7 @@ fn parquet_link(cell: &str) -> Option<String> {
     let mut rest = cell;
     while let Some(open) = rest.find('[') {
         let after = &rest[open + 1..];
-        let Some(close) = after.find(']') else {
-            return None;
-        };
+        let close = after.find(']')?;
         let tail = &after[close + 1..];
         if let Some(target) = tail.strip_prefix('(')
             && let Some(end) = target.find(|c: char| c == ')' || c.is_whitespace())
@@ -165,7 +163,7 @@ fn grouped(n: u64) -> String {
     let digits = n.to_string();
     let mut out = String::new();
     for (i, c) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i) % 3 == 0 {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
             out.push(',');
         }
         out.push(c);
@@ -197,11 +195,13 @@ pub(crate) fn render(count: u64, like: &str) -> Option<String> {
             count.to_string()
         });
     }
-    let (number, suffix) = like.split_at(like.len().checked_sub(1)?);
+    // The last character, split on a character boundary: a figure may end in any.
+    let suffix = like.chars().last()?;
+    let number = &like[..like.len() - suffix.len_utf8()];
     let scale: u128 = match suffix {
-        "K" => 1_000,
-        "M" => 1_000_000,
-        "B" => 1_000_000_000,
+        'K' => 1_000,
+        'M' => 1_000_000,
+        'B' => 1_000_000_000,
         _ => return None,
     };
     let (whole, places) = match number.split_once('.') {
@@ -232,17 +232,32 @@ pub(crate) fn render(count: u64, like: &str) -> Option<String> {
     })
 }
 
-/// `text` with `row`'s figure replaced by `figure`, every other byte kept. The row is
-/// rewritten from its cells as `|` + cells + `|`, as it was parsed, so its indentation
-/// is dropped and nothing else changes.
+/// The byte range of the `n`th cell (0-based, after the opening pipe) of a table row,
+/// read with escapes as [`split_cells`] reads them.
+fn cell_span(line: &str, n: usize) -> Option<(usize, usize)> {
+    let mut pipes = Vec::new();
+    let mut chars = line.char_indices();
+    while let Some((at, c)) = chars.next() {
+        match c {
+            '\\' => {
+                chars.next();
+            }
+            '|' => pipes.push(at),
+            _ => {}
+        }
+    }
+    Some((pipes.get(n)? + 1, *pipes.get(n + 1)?))
+}
+
+/// `text` with `row`'s figure replaced by `figure` inside its cell, and every other byte
+/// kept: indentation, spacing and line endings included.
 pub(crate) fn rewrite(text: &str, row: &Row, figure: &str) -> String {
     let mut lines: Vec<String> = text.split('\n').map(str::to_string).collect();
     if let Some(line) = lines.get_mut(row.line)
-        && let Some(mut cells) = table_cells(line)
-        && let Some(cell) = cells.get_mut(row.cell)
+        && let Some((start, end)) = cell_span(line, row.cell)
+        && let Some(at) = line[start..end].find(&row.stated)
     {
-        *cell = cell.replacen(&row.stated, figure, 1);
-        *line = format!("|{}|", cells.join("|"));
+        line.replace_range(start + at..start + at + row.stated.len(), figure);
     }
     lines.join("\n")
 }
@@ -282,7 +297,9 @@ mod tests {
 
     #[test]
     fn a_figure_in_no_form_this_reads_is_none() {
-        for like in ["about 3M", "3.M", "3m", "", "1,00", "12,3456", ".5K", "-3"] {
+        for like in [
+            "about 3M", "3.M", "3m", "", "1,00", "12,3456", ".5K", "-3", "—", "3M…", "é",
+        ] {
             assert_eq!(render(3, like), None, "{like}");
         }
     }
@@ -340,8 +357,24 @@ mod tests {
     }
 
     #[test]
+    fn a_rewrite_keeps_indentation_spacing_and_crlf() {
+        let text =
+            "| Dataset | Rows |\r\n|---|---|\r\n  | [a](x.parquet) \\| b |   7   |  \r\nend\r\n";
+        let rows = parse(text).unwrap();
+        assert_eq!(rows[0].stated, "7");
+        let out = rewrite(text, &rows[0], "12");
+        assert_eq!(out, text.replace("|   7   |", "|   12   |"));
+    }
+
+    #[test]
     fn a_query_and_fragment_do_not_name_another_object() {
-        assert_eq!(plain("https://l.example/a.parquet?v=abc#x"), "https://l.example/a.parquet");
-        assert_eq!(plain("https://l.example/a.parquet"), "https://l.example/a.parquet");
+        assert_eq!(
+            plain("https://l.example/a.parquet?v=abc#x"),
+            "https://l.example/a.parquet"
+        );
+        assert_eq!(
+            plain("https://l.example/a.parquet"),
+            "https://l.example/a.parquet"
+        );
     }
 }
