@@ -714,8 +714,25 @@ impl Job<'_> {
             .collect()
     }
 
-    fn commit_info(&self, run_record: Option<String>) -> serde_json::Value {
-        json!({
+    /// The snapshot's commit info: the run, its record, each table with its row
+    /// count, and each readable copy this publish means to serve, by address with its
+    /// length and sha256. The copies land with the snapshot, so a publish that fails
+    /// after its snapshot lands, and leaves no report in its record, still says what
+    /// it uploaded (see [`crate::lake::descriptor`]).
+    fn commit_info(&self, run_record: Option<String>) -> Result<serde_json::Value> {
+        let copies = self
+            .readable()
+            .into_iter()
+            .map(|(file, key)| {
+                let (bytes, sha256) = file_digest(&file)?;
+                Ok(json!({
+                    "url": format!("{}{key}", self.cfg.public_base),
+                    "bytes": bytes,
+                    "sha256": sha256,
+                }))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(json!({
             "op": NAME,
             "run_id": self.run_id,
             "run_record": run_record,
@@ -723,7 +740,8 @@ impl Job<'_> {
                 "table": p.input.table,
                 "rows": p.rows,
             })).collect::<Vec<_>>(),
-        })
+            "copies": copies,
+        }))
     }
 
     fn publish(
@@ -742,7 +760,7 @@ impl Job<'_> {
             &self.inputs(),
             &self.readable(),
             &self.extra(),
-            &self.commit_info(run_record),
+            &self.commit_info(run_record)?,
             MAX_ATTEMPTS,
         )
     }
@@ -832,7 +850,7 @@ impl Job<'_> {
             &self.inputs(),
             &self.readable(),
             &self.extra(),
-            &self.commit_info(Some(record_url)),
+            &self.commit_info(Some(record_url))?,
             MAX_ATTEMPTS,
             &mut on_landed,
         )?;
@@ -1285,6 +1303,16 @@ credential:
             info["run_record"],
             "https://lake.example/lake-test/runs/run-3.json"
         );
+        // The readable copy the publish meant to serve, as the report uploaded it.
+        let upload = &serde_json::to_value(&report).unwrap()["uploaded"][0];
+        assert_eq!(
+            info["copies"],
+            json!([{
+                "url": format!("https://lake.example/{}", upload["key"].as_str().unwrap()),
+                "bytes": upload["bytes"],
+                "sha256": upload["sha256"],
+            }])
+        );
     }
 
     #[test]
@@ -1673,6 +1701,12 @@ credential:
                 "run_id": "run-1",
                 "run_record": "https://lake.example/runs/run-1.json",
                 "tables": [{ "table": "demo.codes", "rows": 3 }],
+                // The readable copy it meant to serve, as the manifest entry states it.
+                "copies": [{
+                    "url": "https://lake.example/demo/codes.parquet",
+                    "bytes": entry["bytes"],
+                    "sha256": entry["sha256"],
+                }],
             })
         );
 

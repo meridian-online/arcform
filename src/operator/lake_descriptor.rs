@@ -408,15 +408,20 @@ mod tests {
     }
 
     #[test]
-    fn a_table_no_run_record_shows_uploaded_fails_the_step() {
+    fn a_copy_no_publish_accounts_for_fails_the_step() {
         let dir = TempDir::new().unwrap();
         lake(dir.path());
         std::fs::remove_file(dir.path().join("lake/runs/run-1.json")).unwrap();
+        std::fs::write(dir.path().join("lake/census/fips.parquet"), b"other").unwrap();
         let err = failure(
             dir.path(),
             &format!("{LOCAL}table: census.fips\nout: f.json"),
         );
-        assert!(err.contains("no snapshot naming this table"), "{err}");
+        assert!(
+            err.contains("no snapshot naming this table uploaded")
+                && err.contains("run-1.json was not found"),
+            "{err}"
+        );
         assert!(
             !err.starts_with("lake_descriptor: lake descriptor:"),
             "{err}"

@@ -45,13 +45,31 @@ fn is_sha256(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-/// One snapshot naming a table: its id, its commit time as ISO UTC to the second, and
-/// the address of the record of the run that committed it, if it names one.
+/// A readable copy a publish meant to serve, as its snapshot's commit info states it.
+#[derive(Debug, Clone, PartialEq)]
+struct Copy {
+    url: String,
+    bytes: u64,
+    sha256: String,
+}
+
+/// One snapshot naming a table: its id, its commit time as ISO UTC to the second, the
+/// address of the record of the run that committed it, if it names one, and the
+/// readable copies it meant to serve.
 #[derive(Debug, Clone)]
 struct Write {
     snapshot: i64,
     published: String,
     record: Option<String>,
+    copies: Vec<Copy>,
+}
+
+/// What a snapshot's commit info names.
+#[derive(Debug, Default)]
+struct Named {
+    tables: Vec<String>,
+    record: Option<String>,
+    copies: Vec<Copy>,
 }
 
 /// What a lake says about its tables: each stored descriptor, and the snapshots that
@@ -60,14 +78,14 @@ struct Write {
 pub struct Lake {
     stored: BTreeMap<String, Value>,
     writes: BTreeMap<String, Vec<Write>>,
-    records: RefCell<HashMap<String, Rc<Value>>>,
+    records: RefCell<HashMap<String, Option<Rc<Value>>>>,
 }
 
 /// The tables a snapshot's commit info names, and the run record it names. Commit
 /// info that is not the JSON `ducklake_write` writes names nothing.
-fn commit_names(extra: &str) -> (Vec<String>, Option<String>) {
+fn commit_names(extra: &str) -> Named {
     let Ok(info) = serde_json::from_str::<Value>(extra) else {
-        return (Vec::new(), None);
+        return Named::default();
     };
     let tables = info
         .get("tables")
@@ -80,7 +98,29 @@ fn commit_names(extra: &str) -> (Vec<String>, Option<String>) {
         .get("run_record")
         .and_then(Value::as_str)
         .map(str::to_string);
-    (tables, record)
+    // A snapshot committed before `copies` was written names none.
+    let copies = info
+        .get("copies")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|c| {
+            Some(Copy {
+                url: c.get("url")?.as_str()?.to_string(),
+                bytes: c.get("bytes")?.as_u64()?,
+                sha256: c
+                    .get("sha256")?
+                    .as_str()
+                    .filter(|h| is_sha256(h))?
+                    .to_string(),
+            })
+        })
+        .collect();
+    Named {
+        tables,
+        record,
+        copies,
+    }
 }
 
 /// Microseconds since the epoch as ISO UTC to the second, the form `ducklake_write`
@@ -141,12 +181,13 @@ pub fn read_lake(catalog: &str) -> Result<Lake> {
     let mut writes: BTreeMap<String, Vec<Write>> = BTreeMap::new();
     for row in rows {
         let (snapshot, micros, extra) = row.map_err(db("read the snapshots of"))?;
-        let (tables, record) = commit_names(extra.as_deref().unwrap_or_default());
-        for table in tables {
+        let named = commit_names(extra.as_deref().unwrap_or_default());
+        for table in named.tables {
             writes.entry(table).or_default().push(Write {
                 snapshot,
                 published: iso_second(micros),
-                record: record.clone(),
+                record: named.record.clone(),
+                copies: named.copies.clone(),
             });
         }
     }
@@ -271,25 +312,32 @@ impl Lake {
         &self.stored
     }
 
-    /// The run record at `url`; a record that was never uploaded reads as an empty
-    /// one, which reports no upload.
-    fn record(&self, url: &str) -> Result<Rc<Value>> {
+    /// The run record at `url`, or `None` when it was never uploaded.
+    fn record(&self, url: &str) -> Result<Option<Rc<Value>>> {
         if let Some(r) = self.records.borrow().get(url) {
-            return Ok(Rc::clone(r));
+            return Ok(r.clone());
         }
         if !is_url(url) {
             return Err(failed(format!(
                 "the run record {url} is not an http(s) address"
             )));
         }
-        let record = Rc::new(fetch_json(url)?.unwrap_or(Value::Null));
+        let record = fetch_json(url)?.map(Rc::new);
         self.records
             .borrow_mut()
-            .insert(url.to_string(), Rc::clone(&record));
+            .insert(url.to_string(), record.clone());
         Ok(record)
     }
 
     /// The publication of `table`'s readable copy at `url`.
+    ///
+    /// The run that uploaded the copy says so in its record's publish report. A run
+    /// whose publish failed after its snapshot landed left no report, and perhaps no
+    /// record, though its upload of the copy may have landed: its snapshot's commit
+    /// info still names the copy it meant to serve. The newest such copy whose length
+    /// is the served copy's is taken as served, unless the next run back that did
+    /// report an upload uploaded the same bytes, in which case the failed run changed
+    /// nothing and the earlier publication stands.
     fn publication(&self, table: &str, url: &str) -> Result<Publication> {
         let writes = self
             .writes
@@ -300,39 +348,86 @@ impl Lake {
                     "{table}: no catalogue snapshot publishes this table"
                 ))
             })?;
+        let mut served = None;
+        let mut length = || -> Result<u64> {
+            if let Some(n) = served {
+                return Ok(n);
+            }
+            let n = public_length(url)
+                .map_err(|e| failed(format!("{table}: read the length of {url}: {e}")))?
+                .ok_or_else(|| failed(format!("{table}: {url} was not found")))?;
+            served = Some(n);
+            Ok(n)
+        };
+        let mut intended: Option<Publication> = None;
+        let mut missing = Vec::new();
         for w in writes {
-            let record_url = w.record.as_deref().ok_or_else(|| {
-                failed(format!(
-                    "{table}: snapshot {} names no run record, so nothing says what it \
-                     published",
-                    w.snapshot
-                ))
-            })?;
-            let record = self.record(record_url)?;
-            match upload_of(&record, record_url, url)? {
-                // The copy served is an older run's: the length check on the run
-                // that did upload it guards the walk.
-                Upload::Unchanged | Upload::Absent => continue,
+            let upload = match &w.record {
+                Some(record_url) => match self.record(record_url)? {
+                    Some(record) => upload_of(&record, record_url, url)?,
+                    None => {
+                        missing.push(record_url.as_str());
+                        Upload::Absent
+                    }
+                },
+                None => Upload::Absent,
+            };
+            match upload {
+                Upload::Unchanged => {}
+                Upload::Absent => {
+                    if intended.is_none()
+                        && let Some(copy) = w.copies.iter().find(|c| c.url == url)
+                        && copy.bytes == length()?
+                    {
+                        intended = Some(Publication {
+                            created: w.published.clone(),
+                            bytes: copy.bytes,
+                            sha256: copy.sha256.clone(),
+                        });
+                    }
+                }
                 Upload::Uploaded { bytes, sha256 } => {
-                    let served = public_length(url)
-                        .map_err(|e| failed(format!("{table}: read the length of {url}: {e}")))?
-                        .ok_or_else(|| failed(format!("{table}: {url} was not found")))?;
+                    if let Some(newer) = intended {
+                        return Ok(if newer.sha256 == sha256 {
+                            Publication {
+                                created: w.published.clone(),
+                                bytes,
+                                sha256,
+                            }
+                        } else {
+                            newer
+                        });
+                    }
+                    let served = length()?;
                     if served != bytes {
                         return Err(failed(format!(
-                            "{table}: {url} is {served} bytes, but the run record \
-                             {record_url} uploaded {bytes}: the copy has changed since"
+                            "{table}: {url} is {served} bytes, but snapshot {} uploaded \
+                             {bytes}, and no later publish meant to serve a copy of that \
+                             length: the copy has changed since",
+                            w.snapshot
                         )));
                     }
                     return Ok(Publication {
                         created: w.published.clone(),
-                        bytes: served,
+                        bytes,
                         sha256,
                     });
                 }
             }
         }
+        if let Some(newer) = intended {
+            return Ok(newer);
+        }
+        let unfound = match missing.as_slice() {
+            [] => String::new(),
+            [one] => format!(" (the run record {one} was not found)"),
+            [first, rest @ ..] => format!(
+                " ({} run records were not found, {first} among them)",
+                rest.len() + 1
+            ),
+        };
         Err(failed(format!(
-            "{table}: no snapshot naming this table has a run record that uploaded {url}"
+            "{table}: no snapshot naming this table uploaded {url}{unfound}"
         )))
     }
 
@@ -493,25 +588,20 @@ pub(crate) mod fixture {
             ));
         }
 
-        /// One run, `id`, committed as a snapshot at `at` (`YYYY-MM-DD HH:MM:SS` UTC)
-        /// naming `tables`, uploading each `(key, bytes)` of `uploaded` to the lake
-        /// and listing `unchanged` keys as already published, with its record at
-        /// `runs/<id>.json`.
-        pub fn run(
-            &self,
-            id: &str,
-            at: &str,
-            tables: &[&str],
-            uploaded: &[(&str, &[u8])],
-            unchanged: &[&str],
-        ) {
-            let record_key = format!("runs/{id}.json");
-            let record_url = self.server.url(&record_key);
+        /// Commit a snapshot at `at` (`YYYY-MM-DD HH:MM:SS` UTC) naming `tables` and
+        /// the record `runs/<id>.json`, with each `(key, bytes)` of `copies` as a copy
+        /// it means to serve, as `ducklake_write` writes its commit info.
+        fn commit(&self, id: &str, at: &str, tables: &[&str], copies: &[(&str, &[u8])]) {
             let info = json!({
                 "op": "ducklake_write",
                 "run_id": id,
-                "run_record": record_url,
+                "run_record": self.server.url(&format!("runs/{id}.json")),
                 "tables": tables.iter().map(|t| json!({"table": t, "rows": 2})).collect::<Vec<_>>(),
+                "copies": copies.iter().map(|(key, bytes)| json!({
+                    "url": self.server.url(key),
+                    "bytes": bytes.len(),
+                    "sha256": format!("{:x}", Sha256::digest(bytes)),
+                })).collect::<Vec<_>>(),
             });
             self.sql(&format!(
                 "BEGIN; CALL l.set_commit_message('arcform', 'publish', extra_info => '{}'); \
@@ -521,46 +611,84 @@ pub(crate) mod fixture {
                  (SELECT max(snapshot_id) FROM __ducklake_metadata_l.ducklake_snapshot);",
                 info.to_string().replace('\'', "''")
             ));
+        }
+
+        /// Put `bytes` at `key`, as an upload does.
+        fn upload(&self, key: &str, bytes: &[u8]) {
+            let path = self.root.join(key);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, bytes).unwrap();
+        }
+
+        fn write_record(&self, id: &str, record: &Value) {
+            std::fs::create_dir_all(self.root.join("runs")).unwrap();
+            std::fs::write(
+                self.root.join(format!("runs/{id}.json")),
+                record.to_string(),
+            )
+            .unwrap();
+        }
+
+        /// One run, `id`, committed at `at` naming `tables`, uploading each
+        /// `(key, bytes)` of `uploaded` and listing `unchanged` keys as already
+        /// published, with its record at `runs/<id>.json`.
+        pub fn run(
+            &self,
+            id: &str,
+            at: &str,
+            tables: &[&str],
+            uploaded: &[(&str, &[u8])],
+            unchanged: &[&str],
+        ) {
+            self.commit(id, at, tables, uploaded);
             let mut objects = Vec::new();
             for (key, bytes) in uploaded {
-                let path = self.root.join(key);
-                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-                std::fs::write(&path, bytes).unwrap();
+                self.upload(key, bytes);
                 objects.push(json!({
                     "key": key,
                     "bytes": bytes.len(),
                     "sha256": format!("{:x}", Sha256::digest(bytes)),
                 }));
             }
-            let record = json!({
-                "run_id": id,
-                "steps": [
-                    {"name": "build", "report": null},
-                    {"name": "publish", "report": {
-                        "target": "live",
-                        "committed": true,
-                        "uploaded": objects,
-                        "unchanged": unchanged,
-                        "run_record": record_key,
-                    }},
-                ],
-            });
-            let path = self.root.join(&record_key);
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(path, record.to_string()).unwrap();
+            self.write_record(
+                id,
+                &json!({
+                    "run_id": id,
+                    "steps": [
+                        {"name": "build", "report": null},
+                        {"name": "publish", "report": {
+                            "target": "live",
+                            "committed": true,
+                            "uploaded": objects,
+                            "unchanged": unchanged,
+                            "run_record": format!("runs/{id}.json"),
+                        }},
+                    ],
+                }),
+            );
         }
 
-        /// A run whose snapshot landed naming `tables` and whose publish then failed,
-        /// as a failed upload leaves it: the record is uploaded, and its publish step
-        /// has no report.
-        pub fn failed_run(&self, id: &str, at: &str, tables: &[&str]) {
-            self.run(id, at, tables, &[], &[]);
-            let record = json!({"run_id": id, "steps": [{"name": "publish", "report": null}]});
-            std::fs::write(
-                self.root.join(format!("runs/{id}.json")),
-                record.to_string(),
-            )
-            .unwrap();
+        /// A run whose snapshot landed naming `tables`, meaning to serve `copies`,
+        /// and whose publish then failed: its record is uploaded with no report for
+        /// the step. The copies were uploaded before the failure when `landed`.
+        pub fn failed_run(
+            &self,
+            id: &str,
+            at: &str,
+            tables: &[&str],
+            copies: &[(&str, &[u8])],
+            landed: bool,
+        ) {
+            self.commit(id, at, tables, copies);
+            if landed {
+                for (key, bytes) in copies {
+                    self.upload(key, bytes);
+                }
+            }
+            self.write_record(
+                id,
+                &json!({"run_id": id, "steps": [{"name": "publish", "report": null}]}),
+            );
         }
     }
 }
@@ -735,15 +863,24 @@ mod tests {
         );
         lake.run("run-3", "2026-11-21 08:00:00", &["census.new"], &[], &[]);
         let err = refusal(&lake, Some("census.new"));
-        assert!(err.contains("no snapshot naming this table"), "{err}");
+        assert!(
+            err.contains("no snapshot naming this table uploaded"),
+            "{err}"
+        );
     }
 
     #[test]
-    fn a_publish_that_failed_after_its_snapshot_landed_is_passed_over() {
+    fn a_publish_that_failed_before_its_upload_landed_is_passed_over() {
         let dir = TempDir::new().unwrap();
         let lake = two_tables(dir.path());
         // The snapshot names fips, but the upload failed: the copy is still run-1's.
-        lake.failed_run("run-2", "2026-11-20 08:00:00", &["census.fips"]);
+        lake.failed_run(
+            "run-2",
+            "2026-11-20 08:00:00",
+            &["census.fips"],
+            &[("census/fips.parquet", b"fips version two")],
+            false,
+        );
         let d = &descriptors(&lake.catalog_url(), Some("census.fips")).unwrap()["census.fips"];
         assert_eq!(d["created"], json!("2026-11-14T10:30:03Z"));
         assert_eq!(d["resources"][0]["hash"], json!(sha(b"fips v1")));
@@ -768,16 +905,76 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_publish_whose_upload_did_land_is_caught_by_the_length() {
+    fn a_publish_that_failed_after_its_upload_landed_is_the_publication() {
         let dir = TempDir::new().unwrap();
         let lake = two_tables(dir.path());
-        // The copy was replaced, but the record reports nothing: the walk reaches
-        // run-1, whose upload is another length.
-        lake.failed_run("run-2", "2026-11-20 08:00:00", &["census.fips"]);
+        // fips' copy landed, then the publish failed (on another copy, or later):
+        // its record has no report, and an unchanged re-run commits nothing more.
+        lake.failed_run(
+            "run-2",
+            "2026-11-20 08:00:00",
+            &["census.fips", "bls.soc_2018"],
+            &[("census/fips.parquet", b"fips version two")],
+            true,
+        );
+        let got = descriptors(&lake.catalog_url(), None).unwrap();
+        let d = &got["census.fips"];
+        assert_eq!(d["created"], json!("2026-11-20T08:00:00Z"));
+        assert_eq!(d["resources"][0]["bytes"], json!(16));
+        assert_eq!(d["resources"][0]["hash"], json!(sha(b"fips version two")));
+        // soc_2018, which the failed run did not mean to change, is as it was.
+        assert_eq!(
+            got["bls.soc_2018"]["created"],
+            json!("2026-11-14T10:30:03Z")
+        );
+    }
+
+    #[test]
+    fn a_failed_publish_of_the_same_bytes_changes_nothing() {
+        let dir = TempDir::new().unwrap();
+        let lake = two_tables(dir.path());
+        lake.failed_run(
+            "run-2",
+            "2026-11-20 08:00:00",
+            &["census.fips"],
+            &[("census/fips.parquet", b"fips v1")],
+            true,
+        );
+        let d = &descriptors(&lake.catalog_url(), Some("census.fips")).unwrap()["census.fips"];
+        assert_eq!(d["created"], json!("2026-11-14T10:30:03Z"));
+    }
+
+    #[test]
+    fn a_copy_no_publish_accounts_for_is_refused() {
+        let dir = TempDir::new().unwrap();
+        let lake = two_tables(dir.path());
+        // A failed run that meant to serve other bytes, and a copy of a third length.
+        lake.failed_run(
+            "run-2",
+            "2026-11-20 08:00:00",
+            &["census.fips"],
+            &[("census/fips.parquet", b"fips version two")],
+            false,
+        );
         std::fs::write(dir.path().join("census/fips.parquet"), b"fips, rewritten").unwrap();
         let err = refusal(&lake, Some("census.fips"));
         assert!(
             err.contains("15 bytes") && err.contains("uploaded 7"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn a_refusal_names_a_run_record_that_was_not_found() {
+        let dir = TempDir::new().unwrap();
+        let lake = two_tables(dir.path());
+        std::fs::remove_file(dir.path().join("runs/run-1.json")).unwrap();
+        // No upload is known, and the copy's length matches no intended copy.
+        std::fs::write(dir.path().join("census/fips.parquet"), b"other").unwrap();
+        let err = refusal(&lake, Some("census.fips"));
+        assert!(
+            err.contains("no snapshot naming this table uploaded")
+                && err.contains("runs/run-1.json was not found"),
             "{err}"
         );
     }
@@ -866,13 +1063,25 @@ mod tests {
 
     #[test]
     fn commit_info_that_is_not_ducklake_writes_names_nothing() {
-        assert_eq!(commit_names("").0, Vec::<String>::new());
-        assert_eq!(commit_names("{\"digest\": \"x\"}").0, Vec::<String>::new());
-        let (tables, record) = commit_names(
-            r#"{"run_record": "https://l/runs/a.json", "tables": [{"table": "a.b", "rows": 1}]}"#,
+        assert!(commit_names("").tables.is_empty());
+        assert!(commit_names("{\"digest\": \"x\"}").tables.is_empty());
+        let named = commit_names(&format!(
+            r#"{{"run_record": "https://l/runs/a.json", "tables": [{{"table": "a.b", "rows": 1}}],
+                "copies": [{{"url": "https://l/a.parquet", "bytes": 3, "sha256": "{}"}},
+                           {{"url": "https://l/bad.parquet", "bytes": 3, "sha256": "AB"}}]}}"#,
+            "ab".repeat(32)
+        ));
+        assert_eq!(named.tables, ["a.b"]);
+        assert_eq!(named.record.as_deref(), Some("https://l/runs/a.json"));
+        assert_eq!(
+            named.copies,
+            [Copy {
+                url: "https://l/a.parquet".into(),
+                bytes: 3,
+                sha256: "ab".repeat(32),
+            }],
+            "a malformed copy is left out"
         );
-        assert_eq!(tables, ["a.b"]);
-        assert_eq!(record.as_deref(), Some("https://l/runs/a.json"));
     }
 
     #[test]
