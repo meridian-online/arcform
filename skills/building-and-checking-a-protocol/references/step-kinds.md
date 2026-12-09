@@ -44,7 +44,7 @@ Address a step by its name, `steps[name=<step>]`, rather than by its place, `ste
 | Step | CLI | MCP |
 | --- | --- | --- |
 | Delete the step named `<step>` | `arc edit-protocol --dir <dir> delete 'steps[name=<step>]'` | `protocol_edit` with `edit`, `path`, `dir` |
-| Move a step | `arc edit-protocol --dir <dir> reorder steps <from> <to>` | `protocol_edit` with `edit`, `path`, `from`, `to`, `dir` |
+| Move a step | `arc edit-protocol --dir <dir> reorder steps name=<step> before=<other>` (or `after=<other>`) | `protocol_edit` with `edit` set to "reorder", `path`, `from` (`name=<step>`), `to` (`before=<other>` or `after=<other>`), `dir` |
 
 ## 3. An operator
 

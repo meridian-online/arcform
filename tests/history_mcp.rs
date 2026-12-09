@@ -145,6 +145,8 @@ fn protocol_edit_takes_every_edit() {
     let edits = [
         json!({ "edit": "replace", "path": "name", "value": "renamed" }),
         json!({ "edit": "reorder", "path": "steps", "from": 1, "to": 0 }),
+        json!({ "edit": "reorder", "path": "steps", "from": "name=first", "to": "before=second" }),
+        json!({ "edit": "reorder", "path": "steps", "from": "name=second", "to": "before=first" }),
         json!({ "edit": "add", "path": "steps[0]", "key": "description", "value": "Second now" }),
         json!({ "edit": "rewrite", "path": "steps[0].description", "from": "now", "to": "first" }),
         json!({ "edit": "delete", "path": "steps[1]" }),
@@ -170,6 +172,8 @@ fn protocol_edit_refuses_as_the_command_does() {
         json!({ "path": "name", "value": "x" }),
         json!({ "edit": "replace", "path": "name" }),
         json!({ "edit": "reorder", "path": "steps", "from": "a", "to": 0 }),
+        json!({ "edit": "reorder", "path": "steps", "from": "name=first", "to": 0 }),
+        json!({ "edit": "reorder", "path": "steps", "from": "name=nope", "to": "after=first" }),
         json!({ "edit": "replace", "path": "steps[0].name", "value": "" }),
     ] {
         let result = protocol.call("protocol_edit", arguments.clone());

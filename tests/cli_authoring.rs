@@ -311,6 +311,58 @@ fn a_step_named_in_the_path_is_the_step_deleted() {
     assert_eq!(std::fs::read(&spec).unwrap(), before);
 }
 
+/// A step moved by name lands next to the step named as its place, even when
+/// another writer has moved the steps since the caller read the file: the
+/// indices read earlier would now move a different step, the names do not.
+#[test]
+fn a_step_moved_by_name_lands_by_name() {
+    let dir = corpus_copy();
+    let spec = dir.path().join(MANIFEST_FILENAME);
+    let names = || -> Vec<String> {
+        Manifest::from_yaml_str(&std::fs::read_to_string(&spec).unwrap())
+            .unwrap()
+            .steps
+            .into_iter()
+            .map(|step| step.name)
+            .collect()
+    };
+    let read = names();
+    let (mover, place) = (read[1].clone(), read[3].clone());
+
+    // Another writer moves the steps after the caller read the file.
+    arc_ok(dir.path(), &["edit-protocol", "reorder", "steps", "3", "0"]);
+
+    arc_ok(
+        dir.path(),
+        &[
+            "edit-protocol",
+            "reorder",
+            "steps",
+            &format!("name={mover}"),
+            &format!("after={place}"),
+        ],
+    );
+    let now = names();
+    let at = |name: &String| now.iter().position(|n| n == name).unwrap();
+    assert_eq!(at(&mover), at(&place) + 1, "{now:?}");
+    assert_eq!(now.len(), read.len(), "{now:?}");
+
+    // A name with an index is refused, the file untouched.
+    let before = std::fs::read(&spec).unwrap();
+    let stderr = arc_refused(
+        dir.path(),
+        &[
+            "edit-protocol",
+            "reorder",
+            "steps",
+            &format!("name={mover}"),
+            "0",
+        ],
+    );
+    assert!(stderr.contains("before=<name>"), "{stderr}");
+    assert_eq!(std::fs::read(&spec).unwrap(), before);
+}
+
 /// Creation goes through the same gate and the same refusals: an existing
 /// spec is never overwritten, and an invalid manifest never becomes a file.
 #[test]
