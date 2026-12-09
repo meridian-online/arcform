@@ -932,8 +932,9 @@ pub enum LakeCmd {
     /// The lake's `meta.descriptors` holds each table's descriptor without the
     /// package's `created` and its resource's `bytes` and `hash`, which change on
     /// every republish. This fills them from the table's publication: `created` from
-    /// the newest catalogue snapshot whose run uploaded the readable copy, `hash` from
-    /// that run's record, and `bytes` from the readable copy itself. It writes the
+    /// the newest catalogue snapshot that published the readable copy, `hash` from
+    /// that publish's run record, or from its snapshot's commit info when the publish
+    /// failed after the snapshot landed, and `bytes` from the readable copy itself. It writes the
     /// descriptor a reader downloads, as JSON with sorted keys. With `--all` it writes
     /// one JSON object mapping each table to its descriptor. The catalogue may be a
     /// file or an http(s) URL; nothing needs a credential.

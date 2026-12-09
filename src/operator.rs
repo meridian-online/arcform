@@ -1473,7 +1473,7 @@ const DESCRIBED: &[Described] = &[
             role(
                 "out",
                 "file",
-                "The finished descriptor of `table`, with `created` from the snapshot that published its readable copy, `hash` from that run's record and `bytes` from the copy itself, left unwritten when the lake does not hold the table.",
+                "The finished descriptor of `table`, with `created` from the snapshot that published its readable copy, `hash` from that publish's run record (or its snapshot's commit info, for a publish that failed after the snapshot landed) and `bytes` from the copy itself, left unwritten when the lake does not hold the table.",
             ),
             role(
                 "all",
