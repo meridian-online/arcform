@@ -78,7 +78,7 @@ pub(crate) fn parse_floor(raw: &str) -> Result<(PathBuf, usize)> {
 /// Once a directory holds `arcform.yaml`, its subdirectories (such as `build/` or
 /// `testdata/`) are not descended into. Hidden entries (names starting with `.`)
 /// and symlinked directories are skipped.
-fn walk_dir(dir: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
+pub(crate) fn walk_dir(dir: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
     let manifest = dir.join(MANIFEST_FILENAME);
     match fs::symlink_metadata(&manifest) {
         Ok(meta) if meta.is_file() => {

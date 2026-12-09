@@ -20,6 +20,8 @@ pub(crate) mod rebase;
 
 pub(crate) mod row_counts;
 
+pub(crate) mod check;
+
 #[cfg(test)]
 pub(crate) mod test_server;
 

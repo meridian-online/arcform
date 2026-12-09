@@ -139,6 +139,23 @@ fn request(url: &str, range: Option<&str>) -> Result<ureq::Response> {
 /// announced `Content-Length`, or a response that announces none, is refused rather
 /// than measured: a truncated download would look like a smaller object.
 pub(crate) fn measure(url: &str) -> Result<Measured> {
+    fetch(url, &mut std::io::sink())
+}
+
+/// Download the object at `url` into the file `dest`, measuring it on the way, as
+/// [`measure`] does. The file is written whole or the download is refused.
+pub(crate) fn download(url: &str, dest: &Path) -> Result<Measured> {
+    let file = std::fs::File::create(dest)
+        .map_err(|e| fault(format!("{} could not be written: {e}", dest.display())))?;
+    let mut sink = std::io::BufWriter::new(file);
+    let measured = fetch(url, &mut sink)?;
+    sink.flush()
+        .map_err(|e| fault(format!("{} could not be written: {e}", dest.display())))?;
+    Ok(measured)
+}
+
+/// GET `url`, writing its body to `sink` and measuring it.
+fn fetch(url: &str, sink: &mut impl Write) -> Result<Measured> {
     let resp = get(url)?;
     let announced: u64 = resp
         .header("content-length")
@@ -165,6 +182,8 @@ pub(crate) fn measure(url: &str) -> Result<Measured> {
             }
         };
         hasher.update(&buf[..n]);
+        sink.write_all(&buf[..n])
+            .map_err(|e| fault(format!("{url} could not be kept: {e}")))?;
         total += n as u64;
     }
     if total != announced {

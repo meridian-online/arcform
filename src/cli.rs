@@ -1086,6 +1086,72 @@ pub enum LakeCmd {
         #[arg(long)]
         out: Option<PathBuf>,
     },
+    /// Hold a published lake to itself, as a reader holding its addresses reads it.
+    ///
+    /// Downloads every table's readable copy once, past any cache in front of the lake,
+    /// and holds it to what the lake says of it: its length and SHA-256 against its
+    /// publish (verify); the descriptor in its footer against the one the lake stores,
+    /// apart from `bytes`, `hash` and `created` (footer); its rows against that
+    /// descriptor's fields, types, constraints and keys (data); the DuckDB that wrote
+    /// its footer against the one its publishing run wrote with, from that run's log
+    /// (engine); and, with `--readme`, each README catalogue row's row count against
+    /// the copy it links (row_counts).
+    ///
+    /// Each finding is sorted. Drift is the lake contradicting itself, or a check that
+    /// could not be made, and fails the check. A finding against a repository file (a
+    /// README row, or a Protocol's `engine_version` when a run log names no pin) is
+    /// awaiting publish when that file changed in git after the table was published,
+    /// or the table is not published yet, and main disagrees otherwise; neither fails.
+    /// Dating needs a full git checkout.
+    ///
+    /// Exits 0 with no drift, 1 with drift, 2 when the check cannot run.
+    Check {
+        /// The catalogue: a file, or an http(s) URL.
+        #[arg(long)]
+        catalog: String,
+
+        /// A folder of Protocols that publish into the lake (repeatable): each table
+        /// their `ducklake_write` steps publish is tied to its Protocol.
+        #[arg(long = "protocols", value_name = "DIR")]
+        protocols: Vec<PathBuf>,
+
+        /// A README whose tables with a `rows` column state each table's size.
+        #[arg(long)]
+        readme: Option<PathBuf>,
+
+        /// Write every finding, sorted, as JSON.
+        #[arg(long)]
+        json: Option<PathBuf>,
+
+        /// Write the drift as Markdown, an alert's body.
+        #[arg(long)]
+        alert: Option<PathBuf>,
+
+        /// Write the other findings as Markdown, a report's body.
+        #[arg(long)]
+        report: Option<PathBuf>,
+    },
+    /// Hold a README catalogue's row counts to the lake's readable copies, and with
+    /// `--write` rewrite each stale figure from the counted rows.
+    ///
+    /// A figure is read at the precision it is written to: `10,415` must be the count
+    /// exactly, and `3.38M` the count rounded half-up to two decimal places of a
+    /// million. A stale figure is rewritten in the form it was written in, and every
+    /// other byte of the README is kept. Exits 1 when a figure is stale and `--write`
+    /// was not given, 2 when the README or the lake cannot be read.
+    RowCounts {
+        /// The catalogue: a file, or an http(s) URL.
+        #[arg(long)]
+        catalog: String,
+
+        /// The README to read, and with `--write` to rewrite.
+        #[arg(long)]
+        readme: PathBuf,
+
+        /// Rewrite each stale figure in place.
+        #[arg(long)]
+        write: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -2269,6 +2335,33 @@ fn dispatch_lake(cmd: LakeCmd, out: &mut impl Write) -> Result<()> {
             }
             Ok(())
         }
+        LakeCmd::Check {
+            catalog,
+            protocols,
+            readme,
+            json,
+            alert,
+            report,
+        } => crate::lake::check::run(
+            &crate::lake::check::Options {
+                catalog,
+                protocols,
+                readme,
+                json,
+                alert,
+                report,
+                // On GitHub Actions the summary is also the job's own summary page.
+                step_summary: std::env::var_os("GITHUB_STEP_SUMMARY")
+                    .filter(|p| !p.is_empty())
+                    .map(PathBuf::from),
+            },
+            out,
+        ),
+        LakeCmd::RowCounts {
+            catalog,
+            readme,
+            write,
+        } => crate::lake::check::row_counts_command(&catalog, &readme, write, out),
     }
 }
 

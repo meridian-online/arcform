@@ -528,6 +528,15 @@ pub enum Error {
     #[error("{0}")]
     ObjectCheckFault(String),
 
+    /// `arc lake check` found the lake contradicting itself: drift. Exits 1.
+    #[error("{0}")]
+    LakeCheckDrift(String),
+
+    /// `arc lake check` or `arc lake row-counts` could not run: no catalogue, no git
+    /// history, a README with no catalogue table. Exits 2.
+    #[error("{0}")]
+    LakeCheckFault(String),
+
     #[error("{0}")]
     Io(#[from] std::io::Error),
 }
@@ -572,7 +581,8 @@ impl Error {
             | Error::NoTokenizer { .. }
             | Error::CommandNotParsed { .. }
             | Error::ProtocolCheckFault(_)
-            | Error::ObjectCheckFault(_) => 2,
+            | Error::ObjectCheckFault(_)
+            | Error::LakeCheckFault(_) => 2,
             _ => 1,
         }
     }
@@ -1027,7 +1037,9 @@ impl Error {
             | Error::ProtocolCheckFailed(_)
             | Error::ProtocolCheckFault(_)
             | Error::ObjectCheckFailed(_)
-            | Error::ObjectCheckFault(_) => {
+            | Error::ObjectCheckFault(_)
+            | Error::LakeCheckDrift(_)
+            | Error::LakeCheckFault(_) => {
                 let mut diag = Diagnostic::new(self.to_string());
                 if let Some(src) = std::error::Error::source(self) {
                     diag = diag.with_causes(std_error_chain(src));
