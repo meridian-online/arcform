@@ -1434,11 +1434,14 @@ pub(crate) fn row_counts_command(
         if write { "rewritten" } else { "stale" }
     );
     if unreadable > 0 || (stale > 0 && !write) {
-        let fix = if write {
-            "write an unreadable figure in full or as 3.4M"
-        } else {
-            "rewrite stale ones with --write"
-        };
+        let mut fixes = Vec::new();
+        if unreadable > 0 {
+            fixes.push("write each unreadable figure in full or as 3.4M");
+        }
+        if stale > 0 && !write {
+            fixes.push("rewrite each stale one with --write");
+        }
+        let fix = fixes.join(", and ");
         return Err(Error::LakeCheckDrift(format!("{tally}; {fix}")));
     }
     writeln!(out, "{tally}")?;
