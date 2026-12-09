@@ -1436,3 +1436,21 @@ fn an_old_name_written_again_beside_the_new_one_is_left_and_still_read() {
         "the older arc's line is read last"
     );
 }
+
+#[test]
+fn a_folder_holding_both_names_gains_the_merge_rule_for_the_new_one() {
+    let protocol = Protocol::new();
+    fs::write(protocol.dir.join(VERSIONS_FILENAME), "").unwrap();
+    fs::write(protocol.dir.join("arcform-log.txt"), "").unwrap();
+    let attributes = "/arcform-log.txt merge=union\n";
+    fs::write(protocol.dir.join(".gitattributes"), attributes).unwrap();
+    record_big_orders(&protocol);
+    assert!(
+        protocol.dir.join("arcform-log.txt").exists(),
+        "both names stay"
+    );
+    assert_eq!(
+        fs::read_to_string(protocol.dir.join(".gitattributes")).unwrap(),
+        format!("{attributes}/{VERSIONS_FILENAME} merge=union\n")
+    );
+}

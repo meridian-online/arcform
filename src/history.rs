@@ -286,12 +286,18 @@ pub(crate) fn versions_file(folder: &Path) -> PathBuf {
 /// The lines of the version history of `folder`: those of the file under its name,
 /// then those of a file under its old name that the first does not hold, since an
 /// older arc in another clone may have written the old name again after a merge
-/// brought the new one. `Ok(None)` when the folder holds neither.
-pub(crate) fn read_versions_text(folder: &Path) -> std::io::Result<Option<String>> {
-    let read = |name: &str| match std::fs::read_to_string(folder.join(name)) {
-        Ok(text) => Ok(Some(text)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e),
+/// brought the new one. `Ok(None)` when the folder holds neither; an error names
+/// the file that could not be read.
+pub(crate) fn read_versions_text(
+    folder: &Path,
+) -> std::result::Result<Option<String>, (PathBuf, std::io::Error)> {
+    let read = |name: &str| {
+        let path = folder.join(name);
+        match std::fs::read_to_string(&path) {
+            Ok(text) => Ok(Some(text)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err((path, e)),
+        }
     };
     Ok(
         match (read(VERSIONS_FILENAME)?, read(OLD_VERSIONS_FILENAME)?) {
@@ -321,17 +327,20 @@ pub(crate) fn read_versions_text(folder: &Path) -> std::io::Result<Option<String
 /// under its old one: git sees the rename in the next commit, and a folder with a
 /// `.gitattributes` file gains the merge rule for the new name after the rule for
 /// the old one, which is left as it was; a folder with none is given none here, as
-/// it had none before. A folder holding both names is left as it is: an older arc
+/// it had none before. A folder holding both names keeps both, gaining the rule
+/// the same way: an older arc
 /// in another clone may still append to the old file, and removing it here would
 /// meet that append as a modify/delete conflict no merge rule resolves, while
 /// [`read_versions_text`] reads both.
 fn rename_old_versions_file(folder: &Path) -> std::io::Result<()> {
     let current = folder.join(VERSIONS_FILENAME);
     let old = folder.join(OLD_VERSIONS_FILENAME);
-    if current.exists() || !std::fs::symlink_metadata(&old).is_ok_and(|m| m.is_file()) {
+    if !std::fs::symlink_metadata(&old).is_ok_and(|m| m.is_file()) {
         return Ok(());
     }
-    std::fs::rename(old, current)?;
+    if !current.exists() {
+        std::fs::rename(old, current)?;
+    }
     let attributes = folder.join(crate::edit::ATTRIBUTES_FILENAME);
     if std::fs::symlink_metadata(attributes).is_ok_and(|m| m.is_file()) {
         // The line is the version's; a rule that cannot be added leaves the merge

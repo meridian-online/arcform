@@ -241,3 +241,12 @@ fn read_versions_reads_both_names_when_an_older_arc_wrote_the_old_one_again() {
         "each line once, the new file's first"
     );
 }
+
+#[test]
+fn read_versions_names_the_file_it_could_not_read() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join(VERSIONS_FILENAME), "").unwrap();
+    std::fs::create_dir(dir.path().join("arcform-log.txt")).unwrap();
+    let e = read_versions(dir.path()).unwrap_err().to_string();
+    assert!(e.contains("arcform-log.txt"), "{e}");
+}

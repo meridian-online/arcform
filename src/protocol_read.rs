@@ -69,12 +69,7 @@ pub fn read_versions(dir: &Path) -> Result<Vec<VersionLine>> {
     let text = match crate::history::read_versions_text(dir) {
         Ok(Some(text)) => text,
         Ok(None) => return Ok(Vec::new()),
-        Err(source) => {
-            return Err(Error::FileRead {
-                path: crate::history::versions_file(dir),
-                source,
-            });
-        }
+        Err((path, source)) => return Err(Error::FileRead { path, source }),
     };
     Ok(text.lines().filter_map(parse_version_line).collect())
 }
