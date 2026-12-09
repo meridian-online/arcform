@@ -48,8 +48,9 @@ Stamp a different snapshot vintage onto the `as_of` column:
 arc run --param as_of=2026-01-01
 ```
 
-Fetches are cached for 24h; re-running soon after skips the downloads and
-recomputes everything downstream. Force a full re-run with `arc run --force`.
+Fetches are cached for 24h, and a step whose inputs have not changed is skipped,
+so re-running soon after runs little more than the licence check and the publish,
+which commits nothing. Force a full re-run with `arc run --force`.
 
 ## The normalised shape
 
