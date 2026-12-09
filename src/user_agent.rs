@@ -3,7 +3,8 @@
 //! An app that runs arc as a child process sets [`CALLER_ENV`] to its own product token
 //! (`Brightfield/1.4`, say). arc then puts it before its own User-Agent in every request it
 //! makes for a run: `http_fetch`, the freshness probes, the lake store, asset-pack downloads,
-//! the `notify:` webhook, and the HTTP a SQL step's DuckDB sends. A server reading its logs
+//! the `notify:` webhook, and the HTTP a SQL step's DuckDB sends when its file names an
+//! address or httpfs. A server reading its logs
 //! then counts those requests as the app's, and still sees that arc made them. Unset, or set
 //! to nothing, arc sends what it always has.
 
@@ -89,6 +90,14 @@ pub(crate) fn duckdb_sql(caller: &str) -> String {
         + " ' || getvariable('arc_user_agent')}; RESET VARIABLE arc_user_agent;"
 }
 
+/// Whether a SQL step's file can send a request: it names an address (`https://`,
+/// `s3://`, a lake's data path) or httpfs itself. Setting the header loads httpfs, so a file
+/// that does neither is left as it was. An address the step builds at run time, from
+/// `getenv` or a table, is not seen here, and that step's DuckDB sends its own User-Agent.
+pub(crate) fn sql_may_reach_network(sql: &str) -> bool {
+    sql.contains("://") || sql.to_ascii_lowercase().contains("httpfs")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -142,6 +151,18 @@ mod tests {
             with_caller(None, "arcform-http_fetch/1"),
             "arcform-http_fetch/1"
         );
+    }
+
+    #[test]
+    fn only_sql_naming_an_address_or_httpfs_may_reach_the_network() {
+        assert!(sql_may_reach_network(
+            "SELECT * FROM 'https://example.org/a.csv'"
+        ));
+        assert!(sql_may_reach_network("COPY t TO 's3://bucket/t.parquet'"));
+        assert!(sql_may_reach_network("LOAD HTTPFS;"));
+        assert!(!sql_may_reach_network(
+            "CREATE TABLE t AS SELECT * FROM 'data/a.csv'"
+        ));
     }
 
     #[test]

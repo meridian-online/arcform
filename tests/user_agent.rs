@@ -176,3 +176,34 @@ fn a_caller_with_a_line_break_refuses_the_run_before_any_request() {
     assert!(stderr.contains("ARC_USER_AGENT"), "{stderr}");
     assert!(seen.lock().unwrap().is_empty(), "nothing was sent");
 }
+
+#[test]
+fn a_step_reading_only_local_data_does_not_load_httpfs_for_the_caller() {
+    let workspace = tempfile::tempdir().unwrap();
+    std::fs::write(
+        workspace.path().join("arcform.yaml"),
+        "name: local_only\nengine: duckdb\ndb: local.db\nsteps:\n  - name: load\n    sql: load.sql\n",
+    )
+    .unwrap();
+    std::fs::write(
+        workspace.path().join("load.sql"),
+        "CREATE OR REPLACE TABLE t AS SELECT 1 AS a;",
+    )
+    .unwrap();
+    let run = arc_run(workspace.path(), Some("Brightfield/1.4"));
+    ran(&run);
+    let runs = workspace.path().join("build/.arcform/runs");
+    for entry in std::fs::read_dir(&runs).unwrap().flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|x| x.to_str()) == Some("json") {
+            let record = std::fs::read_to_string(&path).unwrap();
+            assert!(
+                !record.contains("httpfs"),
+                "a local step loaded httpfs: {}",
+                path.display()
+            );
+        }
+    }
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert!(!stderr.contains("httpfs"), "{stderr}");
+}

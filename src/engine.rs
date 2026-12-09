@@ -926,12 +926,17 @@ impl Engine for DuckDbEngine {
             .as_ref()
             .and_then(|answer| loaded_question(&answer.file()))
             .unwrap_or_default();
-        // Run before the step's file, so the step's own `extra_http_headers` still wins. A
+        // Run before the step's file, so the step's own `extra_http_headers` still wins, and
+        // only for a file that can reach the network: setting the header loads httpfs, which
+        // a step reading only local data would otherwise load, and record, for nothing. A
         // value that cannot go in a header refused the run before any step, so here, as at
         // every other request, such a value is left out.
+        let reaches_network = std::fs::read_to_string(sql_path)
+            .is_ok_and(|sql| crate::user_agent::sql_may_reach_network(&sql));
         let caller = crate::user_agent::caller()
             .ok()
             .flatten()
+            .filter(|_| reaches_network)
             .map(|caller| vec!["-cmd".to_string(), crate::user_agent::duckdb_sql(&caller)])
             .unwrap_or_default();
         let mut child = duckdb_program()?
