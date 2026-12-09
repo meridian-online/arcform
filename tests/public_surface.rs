@@ -150,7 +150,7 @@ const WORDS_EXPORTED: [(&str, &str); 7] = [
 
 /// Every module file in the crate. Frozen so a new one cannot be added without
 /// passing under the checks below.
-const MODULE_FILES: [&str; 78] = [
+const MODULE_FILES: [&str; 79] = [
     "asset.rs",
     "asset_kind.rs",
     "bridge.rs",
@@ -276,6 +276,9 @@ const MODULE_FILES: [&str; 78] = [
     // Stream-aware terminal output formatting, colour gating, and structured diagnostics.
     // Private to the crate.
     "terminal.rs",
+    // The name of the program running arc, from `ARC_USER_AGENT`, put first in the
+    // User-Agent of arc's requests. Private to the crate.
+    "user_agent.rs",
     // What each operation is called: its title, its sentence and the words other
     // tools use for it, from Meridian's operation catalogue, and its stage. Published, and its
     // items frozen in `the_words_module_declares_only_contracted_items`.

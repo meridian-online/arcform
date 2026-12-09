@@ -450,7 +450,10 @@ pub(crate) fn deliver(
     let mut builder = ureq::AgentBuilder::new()
         .redirects(0)
         .timeout(policy.timeout)
-        .user_agent(concat!("arc/", env!("CARGO_PKG_VERSION")));
+        .user_agent(&crate::user_agent::naming_caller(concat!(
+            "arc/",
+            env!("CARGO_PKG_VERSION")
+        )));
     if policy.public_only {
         builder = builder.resolver(PublicOnly {
             refused: refused.clone(),

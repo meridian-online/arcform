@@ -1,5 +1,5 @@
 # Fetched source inputs, the working DuckDB database, generated outputs, the
-# frozen catalogue, and per-run contracts are not checked in — `arc run`
+# local lake, and per-run contracts are not checked in — `arc run`
 # regenerates them.
 data/
 dist/

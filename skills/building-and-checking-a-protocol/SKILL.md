@@ -13,7 +13,7 @@ Recording runs nothing. A run replaces the tables its steps make, and the files 
 
 Load `references/step-kinds.md` when you choose how to record a step. Load `references/tracing-a-wrong-table.md` when a table is empty, smaller than it should be, or holds the wrong numbers.
 
-**The worked Protocol** is `examples/brewtrend` in the arcform repository (github.com/meridian-online/arcform): six `http_fetch` steps with 24-hour preconditions, a raw load, a transform, a ranking with its Parquet export, and one shell command last, to print the top 20. Read it for the shape. Its SQL files were written by hand and each makes several tables; record yours one table per step.
+**The worked Protocol** is `examples/brewtrend` in the arcform repository (github.com/meridian-online/arcform): six `http_fetch` steps with 24-hour preconditions, a raw load, a transform, and a ranking with its Parquet export, with no shell command. Read it for the shape. Its SQL files were written by hand and each makes several tables; record yours one table per step.
 
 ## 1. Discover first
 

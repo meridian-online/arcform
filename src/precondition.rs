@@ -218,8 +218,10 @@ impl Precondition {
                 // the runner, which is CLI-only, and `cli` enables `http-fetch`.
                 #[cfg(feature = "http-fetch")]
                 {
-                    let mut req =
-                        ureq::head(&meta.url).set("User-Agent", crate::ingress_meta::DEFAULT_UA);
+                    let mut req = ureq::head(&meta.url).set(
+                        "User-Agent",
+                        &crate::user_agent::naming_caller(crate::ingress_meta::DEFAULT_UA),
+                    );
                     for (k, v) in &meta.request_headers {
                         req = req.set(k, v);
                     }

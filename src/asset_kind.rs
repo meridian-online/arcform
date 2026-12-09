@@ -77,9 +77,8 @@ pub fn is_remote(path: &str) -> bool {
 /// entry with nothing on stderr, because `runner::missing_declared_produces`
 /// reports the `produces:` side only.
 ///
-/// **A separator-free `produces:` token is a path too, and for the ordering-edge
-/// shape `examples/code-lists/arcform.yaml` writes as `produces: [raw_tables]` that
-/// is a deliberate, loud cost.** There is no file at `<protocol dir>/raw_tables`, so
+/// **A separator-free `produces:` token is a path too, and for an ordering-edge
+/// token such as `produces: [raw_tables]` that is a deliberate, loud cost.** There is no file at `<protocol dir>/raw_tables`, so
 /// `fs::read` fails, `runner::produced_artifact_hash` returns `None`, the step is
 /// stale on every run, and `runner::missing_declared_produces` names it on stderr
 /// each time.

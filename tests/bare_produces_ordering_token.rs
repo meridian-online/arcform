@@ -16,7 +16,7 @@ use std::path::Path;
 use std::process::{Command, Output};
 
 /// A step whose SQL creates a table and whose `produces:` names an ordering token —
-/// the shape `examples/code-lists/arcform.yaml` ships as `produces: [raw_tables]`.
+/// such as `produces: [raw_tables]`.
 const TOKEN_MANIFEST: &str = "name: token_demo\nengine: duckdb\nsteps:\n  - name: load\n    sql: models/load.sql\n    produces: [raw_tables]\n";
 
 /// The same step, declaring a `produces:` the SQL really writes. The negative

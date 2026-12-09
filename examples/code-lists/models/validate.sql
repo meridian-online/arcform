@@ -3,12 +3,6 @@
 --   1. row-count delta vs committed baseline (catastrophic drift guard)
 --   2. referential integrity (every non-null parent exists as a code)
 --   3. golden rows (structural anchors present and exact)
---   4. catalogue agreement (frozen open.ducklake matches the Parquet)
-SET autoinstall_known_extensions = true;
-SET autoload_known_extensions = true;
-INSTALL ducklake;
-LOAD ducklake;
-ATTACH 'ducklake:dist/open.ducklake' AS open (DATA_PATH 'dist/', READ_ONLY);
 
 -- Committed baselines (last known-good counts). A routine source refresh may
 -- drift within +/-10%; an empty or partial fetch trips the delta guard.
@@ -62,12 +56,6 @@ CREATE OR REPLACE TEMP TABLE golden_check AS
       AND d.parent IS NOT DISTINCT FROM g.parent
     WHERE d.code IS NULL;
 
--- 4) catalogue agreement
-CREATE OR REPLACE TEMP TABLE catalog_check AS
-    SELECT 'naics'   AS list, (SELECT count(*) FROM open.naics)   AS cat_n, (SELECT n FROM actual WHERE list = 'naics')   AS par_n
-    UNION ALL
-    SELECT 'icd10cm', (SELECT count(*) FROM open.icd10cm), (SELECT n FROM actual WHERE list = 'icd10cm');
-
 -- Block on the first failing check; otherwise report success.
 SELECT CASE
     WHEN (SELECT count(*) FROM rowcount_check) > 0
@@ -79,7 +67,5 @@ SELECT CASE
     WHEN (SELECT count(*) FROM golden_check) > 0
         THEN error('validate: golden-row mismatch — ' ||
              (SELECT string_agg(list || ':' || code, '; ') FROM golden_check))
-    WHEN (SELECT count(*) FROM catalog_check WHERE cat_n <> par_n) > 0
-        THEN error('validate: catalogue/Parquet row-count mismatch')
-    ELSE 'validation passed: row counts, referential integrity, golden rows, and catalogue all OK'
+    ELSE 'validation passed: row counts, referential integrity, and golden rows all OK'
 END AS validation_result;

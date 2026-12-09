@@ -759,6 +759,8 @@ pub fn run_with_options(
     // Before DuckDB is asked anything: a Protocol of another engine is not DuckDB's to run.
     manifest.refuse_engine_arc_cannot_run(false)?;
     refuse_unparsed_commands(&manifest)?;
+    // A caller name that cannot go in a header is refused before anything is sent.
+    crate::user_agent::caller()?;
 
     // What the checks before the run read and found, for the check of each SQL step's and
     // hook's file just before it runs; and the pinned extensions each check installed and
@@ -10216,8 +10218,8 @@ steps:
             dir.path(),
             yaml,
             &[
-                // Neither model creates anything called `raw_tables` — exactly the
-                // shape `examples/code-lists/arcform.yaml` ships.
+                // Neither model creates anything called `raw_tables`: an ordering
+                // token, not a table.
                 (
                     "models/load.sql",
                     "CREATE OR REPLACE TABLE naics_raw AS SELECT 1;",
@@ -12056,7 +12058,7 @@ steps:
             }
         }
         assert_eq!(
-            gated, 3,
+            gated, 1,
             "precondition-gated command steps across examples/"
         );
         assert_eq!(
