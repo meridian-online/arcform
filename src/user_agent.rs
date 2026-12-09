@@ -2,9 +2,10 @@
 //!
 //! An app that runs arc as a child process sets [`CALLER_ENV`] to its own product token
 //! (`Brightfield/1.4`, say). arc then puts it before its own User-Agent in every request it
-//! makes for a run: `http_fetch`, the freshness probes, the lake store, and the HTTP a SQL
-//! step's DuckDB sends. A server reading its logs then counts those requests as the app's,
-//! and still sees that arc made them. Unset, or set to nothing, arc sends what it always has.
+//! makes for a run: `http_fetch`, the freshness probes, the lake store, asset-pack downloads,
+//! the `notify:` webhook, and the HTTP a SQL step's DuckDB sends. A server reading its logs
+//! then counts those requests as the app's, and still sees that arc made them. Unset, or set
+//! to nothing, arc sends what it always has.
 
 use crate::error::{Error, Result};
 
@@ -28,10 +29,11 @@ fn refusal(value: &str) -> Option<String> {
     None
 }
 
-/// The caller name `raw` gives: trimmed, nothing when it is empty, and refused when it
-/// cannot go in a header.
+/// The caller name `raw` gives: spaces trimmed, nothing when it is empty, and refused when
+/// it cannot go in a header. Only spaces are trimmed, so a line break at either end is
+/// refused like one in the middle.
 fn parse(raw: &str) -> Result<Option<String>> {
-    let value = raw.trim();
+    let value = raw.trim_matches(' ');
     if value.is_empty() {
         return Ok(None);
     }
@@ -107,7 +109,14 @@ mod tests {
 
     #[test]
     fn a_line_break_or_control_character_is_refused() {
-        for bad in ["a\r\nX-Evil: 1", "a\nb", "tab\there", "nul\0"] {
+        for bad in [
+            "a\r\nX-Evil: 1",
+            "a\nb",
+            "tab\there",
+            "nul\0",
+            "MyApp/1\r\n",
+            "\t",
+        ] {
             let err = parse(bad).unwrap_err().to_string();
             assert!(err.contains(CALLER_ENV), "{err}");
             assert!(err.contains("visible ASCII"), "{err}");
@@ -117,6 +126,7 @@ mod tests {
     #[test]
     fn non_ascii_and_overlong_values_are_refused() {
         assert!(parse("Brïghtfield/1").is_err());
+        assert!(parse("\u{00A0}Brightfield/1").is_err());
         assert!(parse(&"a".repeat(MAX_LEN)).is_ok());
         let err = parse(&"a".repeat(MAX_LEN + 1)).unwrap_err().to_string();
         assert!(err.contains("longer than"), "{err}");
