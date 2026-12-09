@@ -93,7 +93,8 @@ pub(crate) fn duckdb_sql(caller: &str) -> String {
 /// Whether a SQL step's file can send a request: it names an address (`https://`,
 /// `s3://`, a lake's data path) or httpfs itself. Setting the header loads httpfs, so a file
 /// that does neither is left as it was. An address the step builds at run time, from
-/// `getenv` or a table, is not seen here, and that step's DuckDB sends its own User-Agent.
+/// `getenv` or a table, or reaches through a view, macro or lake catalogue made elsewhere, is
+/// not seen here, and that step's DuckDB sends its own User-Agent.
 pub(crate) fn sql_may_reach_network(sql: &str) -> bool {
     sql.contains("://") || sql.to_ascii_lowercase().contains("httpfs")
 }

@@ -931,12 +931,13 @@ impl Engine for DuckDbEngine {
         // a step reading only local data would otherwise load, and record, for nothing. A
         // value that cannot go in a header refused the run before any step, so here, as at
         // every other request, such a value is left out.
-        let reaches_network = std::fs::read_to_string(sql_path)
-            .is_ok_and(|sql| crate::user_agent::sql_may_reach_network(&sql));
         let caller = crate::user_agent::caller()
             .ok()
             .flatten()
-            .filter(|_| reaches_network)
+            .filter(|_| {
+                std::fs::read_to_string(sql_path)
+                    .is_ok_and(|sql| crate::user_agent::sql_may_reach_network(&sql))
+            })
             .map(|caller| vec!["-cmd".to_string(), crate::user_agent::duckdb_sql(&caller)])
             .unwrap_or_default();
         let mut child = duckdb_program()?
