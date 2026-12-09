@@ -860,12 +860,27 @@ impl Manifest {
     ) -> Result<PathBuf> {
         match (db, target) {
             (Some(db), _) => Ok(manifest_dir.join(db)),
-            (None, Some(target)) => {
-                crate::working_db::locate(&format!("{name}.{target}"), manifest_dir)
+            (None, target) => {
+                crate::working_db::locate(&Self::data_folder_name(name, target), manifest_dir)
                     .map(|db| db.path)
             }
-            (None, None) => crate::working_db::locate(name, manifest_dir).map(|db| db.path),
         }
+    }
+
+    /// The name a database in arc's data folder takes for the Protocol `name` on
+    /// `target`: `<name>`, or `<name>.<target>` on a target.
+    fn data_folder_name(name: &str, target: Option<&str>) -> String {
+        match target {
+            Some(target) => format!("{name}.{target}"),
+            None => name.to_string(),
+        }
+    }
+
+    /// The name this manifest's database takes in arc's data folder when no `db:` applies,
+    /// for the selected target: the one rule [`Manifest::db_path`] and the state backend
+    /// both locate by.
+    pub(crate) fn working_db_name(&self) -> String {
+        Self::data_folder_name(&self.name, self.selected_target.as_deref())
     }
 
     /// The database a run on each target would use, and the one a run on no target would,
