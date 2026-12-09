@@ -61,36 +61,8 @@ const PINNED: &[(&str, &[Pin])] = &[
         ],
     ),
     (
-        "examples/code-lists/models/catalog.sql",
-        &[
-            // Two `SET`s, `INSTALL` and `LOAD`.
-            (&[], &[]),
-            (&[], &[]),
-            (&[], &[]),
-            (&[], &[]),
-            // `ATTACH … (DATA_PATH …)`.
-            (&[], &[]),
-            // Two `DROP TABLE IF EXISTS`: what a statement drops is neither produced nor
-            // read.
-            (&[], &[]),
-            (&[], &[]),
-            (&["naics"], &[]),
-            (&["icd10cm"], &[]),
-            // Two `CALL`s, whose arguments arc does not read.
-            (&[], &[]),
-            (&[], &[]),
-        ],
-    ),
-    (
         "examples/code-lists/models/validate.sql",
         &[
-            // Two `SET`s, `INSTALL` and `LOAD`.
-            (&[], &[]),
-            (&[], &[]),
-            (&[], &[]),
-            (&[], &[]),
-            // `ATTACH … (DATA_PATH …, READ_ONLY)`.
-            (&[], &[]),
             // `CREATE TABLE name (columns) AS VALUES …`.
             (&["baseline"], &[]),
             (&["actual"], &["dist/icd10cm.parquet", "dist/naics.parquet"]),
@@ -104,17 +76,7 @@ const PINNED: &[(&str, &[Pin])] = &[
                 &["golden_check"],
                 &["dist/icd10cm.parquet", "dist/naics.parquet", "golden"],
             ),
-            // The tables the scalar subqueries of a select list read.
-            (&["catalog_check"], &["actual", "icd10cm", "naics"]),
-            (
-                &[],
-                &[
-                    "catalog_check",
-                    "golden_check",
-                    "ri_check",
-                    "rowcount_check",
-                ],
-            ),
+            (&[], &["golden_check", "ri_check", "rowcount_check"]),
         ],
     ),
     (

@@ -42,7 +42,7 @@ SELECT
     trim(substr(line, 17, 60))              AS short_title,
     trim(rtrim(substr(line, 78)), chr(13))  AS long_title
 FROM read_csv(
-    'data/icd10cm/icd10cm_order.txt',
+    'data/icd10cm/icd10cm_order_2025.txt',
     delim         = chr(31),
     header        = false,
     quote         = '',

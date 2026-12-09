@@ -11,6 +11,7 @@ Rationale for each change is recorded in the project's design notes and commit h
 
 ### Changed
 
+- **The `code-lists` and `brewtrend` examples run on arc's own steps, with no `command:` step.** `code-lists` fetches with `http_fetch` and `archive_extract`, gates licences with a `check:` step over `datapackage.json`, validates columns with `finetype_validate`, exports with `parquet_export` and publishes both tables with `ducklake_write`, into a local lake at `dist/lake/` when no credential is set; its `scripts/` folder and hand-built catalogue are gone. `brewtrend` no longer prints its top 20 with the `duckdb` command line; its README gives the query instead.
 - **The README, user docs, `arc` help and `arc mcp` text call the person using arc an explorer, not an analyst.** The `arc mcp` instructions open their workflow outline with "The workflow has five stages", and the missing-`risk` error for a check says what goes wrong "for the explorer".
 
 ### Added

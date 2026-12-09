@@ -3,29 +3,31 @@
 A complete, runnable ArcForm pipeline that publishes two **public-domain
 reference code lists** — **NAICS 2022** (industry classification, US Census) and
 **ICD-10-CM FY2025** (diagnosis codes, CMS) — as normalised, well-sized Parquet
-behind a frozen [DuckLake](https://ducklake.select) catalogue.
+in a [DuckLake](https://ducklake.select) catalogue.
 
 Where [`brewtrend`](../brewtrend) is the *Practical* reference (small data, fast
 iteration), `code-lists` is the *Governed* reference: every stage is gated. A
-GREEN-list **license gate** proves the sources are redistributable before any
+GREEN-list **licence gate** proves the sources are redistributable before any
 data is transformed, a **finetype** quality gate proves the output columns before
-anything is catalogued, and a **self-validation** gate blocks publication on any
+anything is published, and a **self-validation** gate blocks publication on any
 regression.
 
-It exercises the governance-shaped parts of ArcForm end to end:
+Every step is one of arc's own: operators, SQL and a check, with no shell
+command. It exercises the governance-shaped parts of ArcForm end to end:
 
 | Capability | Where |
 |---|---|
-| Command steps (`curl` + `unzip`) | `fetch_naics`, `fetch_icd10cm` |
+| Fetch and unzip (`http_fetch`, `archive_extract`) | `fetch_naics`, `fetch_icd10cm`, `extract_icd10cm` |
 | Preconditions (`modified_after`) | each fetch is cached 24h |
 | Execution resilience (retry + backoff) | `defaults.retry` |
 | Runtime parameter | `as_of`, read in the transforms via `getenv()` |
-| **Pre-SQL command gate that blocks** | `license_gate` (default-RED green-list) |
-| SQL load → transform → export | `load` → `transform_*` → Parquet |
-| **CLI quality gate (finetype)** | `finetype_gate` validates output columns |
-| **Frozen lakehouse catalogue** | `catalog` builds `open.ducklake` by reference |
+| **Check step that blocks before any load** | `licence_gate` (default-RED green-list) |
+| SQL load → transform | `load` → `transform_*` |
+| Parquet export (`parquet_export`) | `export_naics`, `export_icd10cm` |
+| **Column quality gate (`finetype_validate`)** | `finetype_naics`, `finetype_icd10cm` |
 | **Self-validation, block on regression** | `validate` (row deltas, RI, golden rows) |
-| Guarded remote publish (R2 → local) | `publish` |
+| Per-table descriptors from one package | `describe` |
+| **Lake publish (`ducklake_write`), live or local** | `publish` |
 | Frictionless descriptor (SPDX + attribution + as_of) | `datapackage.json` |
 
 ## Run it
@@ -35,11 +37,10 @@ cd examples/code-lists
 arc run
 ```
 
-This fetches the two sources into `data/`, clears the license gate, loads and
-normalises each list, validates the columns with finetype, writes
-`dist/naics.parquet` + `dist/icd10cm.parquet`, builds the frozen `dist/open.ducklake`
-catalogue (registering the Parquet **by reference**), self-validates, and
-publishes the open zone to `dist/open-zone/` (see *Publishing* below).
+This fetches the two sources into `data/`, clears the licence gate, loads and
+normalises each list, exports `dist/naics.parquet` + `dist/icd10cm.parquet`,
+validates their columns with finetype, self-validates, and publishes both tables
+into a DuckLake catalogue (see *Publishing* below).
 
 Stamp a different snapshot vintage onto the `as_of` column:
 
@@ -67,66 +68,64 @@ construction and re-checked in `validate`), so each list is a self-contained tre
 
 ## The gates
 
-1. **License gate (`scripts/license_gate.sh`)** — a Pre-SQL command step that runs
-   *before any transform or publish*. It reads each source's `x-spdx-license` and
-   `x-redistribution` from `datapackage.json` and clears the run only if **every**
-   source is on the green-list (`x-meridian-license-gate.green`). The policy is
-   **default-RED**: an unknown SPDX id or a redistribution flag that isn't
-   explicitly `allow` blocks the run (exit non-zero). Flip
-   `sources[].x-redistribution` to `"deny"` and re-run to watch it block before a
-   single row is read.
+1. **Licence gate (`models/licence_gate.sql`)** is a `check:` step that runs
+   *before any data is loaded*. It returns each source in `datapackage.json`
+   whose `x-spdx-license` or `x-redistribution` is not on the green-list
+   (`x-meridian-license-gate.green`), and any row it returns fails the run. The
+   policy is **default-RED**: a missing value is returned too. Flip a
+   `sources[].x-redistribution` to `"deny"` and re-run to watch it block, naming
+   the source, before a single row is read.
 
-2. **finetype quality gate (`scripts/finetype_gate.sh`)** — validates the output
-   columns of each Parquet against `schema/*.schema.json` using the finetype CLI.
-   A column that violates the contract fails the step and stops the pipeline
-   before anything is catalogued or published.
+2. **finetype quality gate (`finetype_validate`)** checks the columns of each
+   Parquet against `schema/*.schema.json` with finetype's DuckDB extension. A
+   column that breaks the contract fails the step and stops the pipeline before
+   anything is published.
 
-3. **Self-validation (`models/validate.sql`)** — computes row-count deltas against
-   a committed baseline, checks referential integrity, diffs a set of golden rows,
-   and confirms the frozen catalogue agrees with the Parquet. Any regression calls
-   DuckDB's `error()` and blocks the run.
+3. **Self-validation (`models/validate.sql`)** computes row-count deltas against
+   a committed baseline, checks referential integrity and diffs a set of golden
+   rows. Any regression calls DuckDB's `error()` and blocks the run.
 
-## The frozen catalogue
+## Publishing
 
-`models/catalog.sql` builds `dist/open.ducklake` — a DuckLake catalogue that
-registers the two Parquet files **by reference** (`ducklake_add_data_files`); the
-data is never copied or rewritten. Each run starts from a clean catalogue (reset
-by the license gate) so the result is a single immutable snapshot of the current
-`as_of` vintage. Query it directly:
+The lake stores one descriptor per table, so `describe` (`models/describe.sql`)
+writes `dist/naics.datapackage.json` and `dist/icd10cm.datapackage.json` from
+`datapackage.json`, each with that table's resource alone. `publish`
+(`ducklake_write`) then writes both tables, with their descriptors, into a
+DuckLake catalogue as one snapshot. Each table is upserted on its primary key
+(`code`), so an unchanged rebuild commits nothing.
+
+Out of the box no credential is set, so the step publishes into a local lake at
+`dist/lake/open.ducklake` and the run stays green. Query it directly:
 
 ```sh
 duckdb -c "INSTALL ducklake; LOAD ducklake;
-           ATTACH 'ducklake:dist/open.ducklake' AS open (DATA_PATH 'dist/', READ_ONLY);
-           SELECT * FROM open.naics WHERE level = 1 ORDER BY code;"
+           ATTACH 'ducklake:dist/lake/open.ducklake' AS open (READ_ONLY);
+           SELECT * FROM open.code_lists.naics WHERE level = 1 ORDER BY code;"
 ```
 
-## Publishing (open zone)
-
-`scripts/publish.sh` uploads the artifacts to the **R2 open zone**, but is guarded:
-when R2 credentials are absent it **stages locally and does not fail**. Out of the
-box the step stages the open-zone layout under `dist/open-zone/code-lists/` and
-writes a `_publish_receipt.json`
-(sha256 + as_of + target key prefix). Provide `R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID`,
-`R2_SECRET_ACCESS_KEY`, `R2_BUCKET` (and `rclone`) to switch to a real upload.
+To publish to a bucket of your own, set `public_base` and `credential.bucket` in
+`arcform.yaml` to it and export `CODE_LISTS_R2_ACCESS_KEY_ID`,
+`CODE_LISTS_R2_SECRET_ACCESS_KEY` and `CODE_LISTS_R2_ACCOUNT_ID`. `arc run
+--publish` makes a missing credential fail the run instead of publishing locally.
 
 ## Output
 
-- `dist/naics.parquet`, `dist/icd10cm.parquet` — the normalised code lists (zstd,
+- `dist/naics.parquet`, `dist/icd10cm.parquet`: the normalised code lists (zstd,
   ~123k-row groups).
-- `dist/open.ducklake` — the frozen catalogue registering those Parquet by reference.
-- `dist/open-zone/code-lists/` — the staged open zone (+ publish receipt).
-- `datapackage.json` — the [Frictionless Data Package](https://datapackage.org)
+- `dist/naics.datapackage.json`, `dist/icd10cm.datapackage.json`: each table's
+  descriptor, as the lake stores it.
+- `dist/lake/`: the local lake, when no credential is set.
+- `datapackage.json`: the [Frictionless Data Package](https://datapackage.org)
   descriptor: SPDX, attribution, and `as_of` per source, plus the green-list policy
-  the license gate reads. This descriptor *describes* the data; it is **not**
+  the licence gate reads. This descriptor *describes* the data; it is **not**
   the runnable artifact (`arc run` executes `arcform.yaml`).
 
 ## Requirements
 
-- The `duckdb` CLI on your `PATH` (with the `excel` and `ducklake` extensions —
-  autoloaded on first run, which needs network once).
-- `curl`, `unzip`, and `jq` for the fetch + license-gate steps.
-- The `finetype` CLI on your `PATH` for the quality gate.
-
+- The `duckdb` CLI on your `PATH` (with the `excel` extension, autoloaded on first
+  run, which needs network once).
+- finetype's DuckDB extension, which `finetype_validate` installs from DuckDB's
+  community repository on first use.
 > **Building `arc` on macOS:** if the build fails with `ld: library 'duckdb' not
 > found`, point the linker at Homebrew's copy:
 > `LIBRARY_PATH=/opt/homebrew/lib cargo build`.
