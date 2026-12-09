@@ -102,6 +102,16 @@ fn request(url: &str, range: Option<&str>) -> Result<ureq::Response> {
         Err(ureq::Error::Status(404, _)) => {
             return Err(finding(format!("{url} serves nothing: HTTP 404")));
         }
+        // An empty object has no first byte to send, so a ranged request for it is
+        // answered 416 with a `Content-Range` of `bytes */0`: it is served, and empty.
+        Err(ureq::Error::Status(416, resp))
+            if range.is_some()
+                && resp
+                    .header("content-range")
+                    .is_some_and(|r| r.trim().ends_with("/0")) =>
+        {
+            return Ok(resp);
+        }
         Err(ureq::Error::Status(code, _)) => {
             return Err(fault(format!("{url} answered HTTP {code}")));
         }
@@ -303,7 +313,6 @@ pub(crate) fn verify(url: &str, from: &Declared, out: &mut impl Write) -> Result
 pub(crate) fn trace(url: &str, catalog: &str, out: &mut impl Write) -> Result<()> {
     request(url, Some("bytes=0-0"))?;
     let lake = open_lake(catalog)?;
-    let served = measure(url)?;
     let (table, publication) = match lake.served(url) {
         Ok(Served::Published { table, publication }) => (table, publication),
         Ok(Served::NoTable) => {
@@ -315,6 +324,7 @@ pub(crate) fn trace(url: &str, catalog: &str, out: &mut impl Write) -> Result<()
         Ok(Served::Unaccounted { why }) => return Err(finding(why)),
         Err(e) => return Err(fault(e.to_string())),
     };
+    let served = measure(url)?;
     if served.sha256 != publication.sha256 || served.bytes != publication.bytes {
         return Err(finding(format!(
             "{url} serves {}, but the run that published {table} in snapshot {} uploaded \
@@ -904,6 +914,24 @@ mod tests {
             msg.contains("a redirect to http://127.0.0.1:9/x.parquet"),
             "{msg}"
         );
+    }
+
+    /// An empty object answers the first-byte probe 416, and is measured, not refused.
+    #[test]
+    fn an_empty_object_is_measured_not_refused() {
+        let url = answer_with(
+            b"HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        );
+        request(&url, Some("bytes=0-0")).unwrap();
+        let other = answer_with(
+            b"HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */9\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        );
+        faulted(request(&other, Some("bytes=0-0")).map(drop));
+        let empty =
+            answer_with(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        let measured = measure(&empty).unwrap();
+        assert_eq!(measured.bytes, 0);
+        assert_eq!(measured.sha256, hex(b""));
     }
 
     #[test]
