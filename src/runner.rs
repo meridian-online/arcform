@@ -10058,7 +10058,7 @@ steps:
     // mutation could delete with the suite staying green, plus the two places it
     // was still inferring rather than carrying.
 
-    /// Runs `body` with each step read from DuckDB v2.0.0's recorded parse, as `arc run`
+    /// Runs `body` with each step read from DuckDB v2.0.1's recorded parse, as `arc run`
     /// reads a step by default. A `COPY`'s options are DuckDB's own, which sqlparser-rs
     /// does not parse, so a test of what a `COPY` writes reads this way.
     fn reading_duckdbs_parse<T>(body: impl FnOnce() -> T) -> T {

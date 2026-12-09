@@ -3945,7 +3945,7 @@ pub mod mock {
             panic!("the mock engine was asked to force-install {name}, which arc run never does")
         }
 
-        /// The tokens DuckDB v2.0.0 gave for the file, as `crate::duckdb_tokens::recorded`
+        /// The tokens DuckDB v2.0.1 gave for the file, as `crate::duckdb_tokens::recorded`
         /// holds them.
         fn tokenize(&self, file: &[u8]) -> std::result::Result<FileTokens, Refusal> {
             *self.tokenized.borrow_mut() += 1;
