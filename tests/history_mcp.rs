@@ -182,6 +182,30 @@ fn protocol_edit_refuses_as_the_command_does() {
     }
 }
 
+/// A reorder's `from` or `to` that is neither a whole number nor a name is
+/// refused by its own name, before the command's parsing sees anything.
+#[test]
+fn protocol_edit_names_the_reorder_argument_it_refuses() {
+    let protocol = Protocol::new();
+    protocol.record("first");
+    protocol.record("second");
+    for (arguments, says) in [
+        (
+            json!({ "edit": "reorder", "path": "steps", "from": true, "to": 0 }),
+            "`from` must be",
+        ),
+        (
+            json!({ "edit": "reorder", "path": "steps", "from": 1, "to": true }),
+            "`to` must be",
+        ),
+    ] {
+        let result = protocol.call("protocol_edit", arguments.clone());
+        assert_eq!(result["isError"], true, "{arguments}: {result}");
+        let text = result["content"][0]["text"].as_str().unwrap_or_default();
+        assert!(text.contains(says), "{arguments}: {text}");
+    }
+}
+
 #[test]
 fn history_list_lists_after_record() {
     let protocol = Protocol::new();
