@@ -396,6 +396,16 @@ fn shell_step_sentence(steps: &[Step]) -> String {
         .collect();
     if shells.is_empty() {
         let has_checks_or_measures = steps.iter().any(|s| s.is_check() || s.is_measure());
+        if total == 1 {
+            if has_checks_or_measures {
+                return "This Protocol has 1 step, a `check:` or `measure:` step. This Protocol \
+                        runs no opaque `command:`/shell step."
+                    .to_string();
+            }
+            return "This Protocol has 1 step, a `sql:` model or typed `op:` operator from the \
+                    arcform catalog. This Protocol runs no opaque `command:`/shell step."
+                .to_string();
+        }
         if has_checks_or_measures {
             return format!(
                 "All {total} steps are `sql:` models, `check:` or `measure:` steps, or \
@@ -413,14 +423,20 @@ fn shell_step_sentence(steps: &[Step]) -> String {
         .map(|name| format!("`{name}`"))
         .collect::<Vec<_>>()
         .join(", ");
-    let verb = if shells.len() == 1 { "runs" } else { "run" };
+    let lead = if total == 1 {
+        format!("1 step, which runs through an opaque `command:`/shell step: {named}.")
+    } else {
+        let verb = if shells.len() == 1 { "runs" } else { "run" };
+        format!(
+            "{total} steps, of which {} {verb} through an opaque `command:`/shell step: {named}.",
+            shells.len()
+        )
+    };
     format!(
-        "{total} steps, of which {} {verb} through an opaque `command:`/shell step: \
-         {named}. A shell step is invisible to the engine's staleness model and carries \
+        "{lead} A shell step is invisible to the engine's staleness model and carries \
          its interpreter and dependency pins inline, so what this Protocol guarantees \
          stops short of it. Each shell step's row carries a fingerprint of its command \
-         line, so an edit to the line changes this block without the line being printed here.",
-        shells.len()
+         line, so an edit to the line changes this block without the line being printed here."
     )
 }
 
@@ -794,6 +810,40 @@ steps:
         assert!(rendered_check.contains("| 2 | `gate` | `check: checks/gate.sql` |"));
         assert!(rendered_check.contains("| 3 | `count` | `measure: measures/count.sql` |"));
 
+        let one_sql = Manifest::from_yaml_str(
+            "\
+name: solo_sql
+steps:
+  - name: load
+    sql: models/load.sql
+",
+        )
+        .unwrap();
+        let rendered_solo_sql = render_step_block(&one_sql.steps);
+        assert!(
+            rendered_solo_sql.contains(
+                "This Protocol has 1 step, a `sql:` model or typed `op:` operator from the arcform catalog."
+            ),
+            "{rendered_solo_sql}"
+        );
+
+        let one_check = Manifest::from_yaml_str(
+            "\
+name: solo_check
+steps:
+  - name: gate
+    check: checks/gate.sql
+    risk: bad rows ship
+",
+        )
+        .unwrap();
+        let rendered_solo_check = render_step_block(&one_check.steps);
+        assert!(
+            rendered_solo_check
+                .contains("This Protocol has 1 step, a `check:` or `measure:` step."),
+            "{rendered_solo_check}"
+        );
+
         let one_shell = Manifest::from_yaml_str(
             "\
 name: gamma
@@ -805,10 +855,28 @@ steps:
         .unwrap();
         let rendered_one = render_step_block(&one_shell.steps);
         assert!(
-            rendered_one.contains(
-                "1 steps, of which 1 runs through an opaque `command:`/shell step: `run_sh`."
-            ),
+            rendered_one
+                .contains("1 step, which runs through an opaque `command:`/shell step: `run_sh`."),
             "{rendered_one}"
+        );
+
+        let two_steps_one_shell = Manifest::from_yaml_str(
+            "\
+name: gamma2
+steps:
+  - name: load
+    sql: models/load.sql
+  - name: run_sh
+    command: \"echo hi\"
+",
+        )
+        .unwrap();
+        let rendered_two_one_shell = render_step_block(&two_steps_one_shell.steps);
+        assert!(
+            rendered_two_one_shell.contains(
+                "2 steps, of which 1 runs through an opaque `command:`/shell step: `run_sh`."
+            ),
+            "{rendered_two_one_shell}"
         );
         assert!(
             rendered_one.contains(&format!(

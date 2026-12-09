@@ -818,6 +818,20 @@ fn normalize_declared_path(raw: &str) -> String {
     }
 }
 
+/// Whether a `produces:` entry on a `sql:` step is a bare table name (no path
+/// separator and no `.`) rather than a file or directory path.
+///
+/// `Manifest::validate` does not open SQL files, so it cannot tell from SQL
+/// introspection whether a bare `sql:` `produces:` name is a DuckDB table
+/// (such as `produces: [edgar_out]`, which `AssetGraph` classifies as `Table`)
+/// or a separator-free file name. Two SQL steps writing to the same table
+/// (`CREATE` then `INSERT`) are valid, so bare names on `sql:` steps are left
+/// to the asset graph; paths carrying a separator or `.` (such as
+/// `build/x.parquet` or `datapackage.json`) are always checked as files.
+fn is_bare_sql_table_name(step: &Step, raw: &str) -> bool {
+    step.sql.is_some() && !raw.contains(['/', '\\', '.'])
+}
+
 /// Validate a retry policy's fields.
 fn validate_retry_policy(policy: &RetryPolicy, context: &str) -> Result<()> {
     if let Some(max) = policy.max_backoff_sec
@@ -1219,7 +1233,7 @@ impl Manifest {
             let mut step_written_files = std::collections::BTreeSet::new();
             for raw in &step.produces {
                 let trimmed = raw.trim();
-                if trimmed.is_empty() {
+                if trimmed.is_empty() || is_bare_sql_table_name(step, trimmed) {
                     continue;
                 }
                 let kind = crate::asset_kind::default_kind_for_declared_name(trimmed);
@@ -3240,5 +3254,37 @@ assets:
     produced_by: other
 ";
         Manifest::from_yaml_str(yaml).expect("valid single-writer manifest must load");
+    }
+
+    #[test]
+    fn allows_bare_table_names_in_sql_produces_but_refuses_sql_file_collisions() {
+        let two_sql_same_table = "\
+name: demo
+steps:
+  - name: create_events
+    sql: models/create.sql
+    produces: [events]
+  - name: append_events
+    sql: models/append.sql
+    produces: [events]
+";
+        Manifest::from_yaml_str(two_sql_same_table)
+            .expect("bare table names in SQL produces: are left to the asset graph");
+
+        let two_sql_same_file = "\
+name: demo
+steps:
+  - name: first
+    sql: models/first.sql
+    produces: [datapackage.json]
+  - name: second
+    sql: models/second.sql
+    produces: [datapackage.json]
+";
+        let err = Manifest::from_yaml_str(two_sql_same_file)
+            .expect_err("SQL steps declaring the same file path must be refused")
+            .to_string();
+        assert!(err.contains("datapackage.json"), "{err}");
+        assert!(err.contains("first, second"), "{err}");
     }
 }
