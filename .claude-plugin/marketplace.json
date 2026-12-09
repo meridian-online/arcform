@@ -1,6 +1,6 @@
 {
   "name": "arcform",
-  "description": "Meridian's arcform plugin: analyst skills and the arc MCP server",
+  "description": "Meridian's arcform plugin: agent skills and the arc MCP server",
   "owner": {
     "name": "Meridian",
     "url": "https://meridian.online"
