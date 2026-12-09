@@ -2579,9 +2579,9 @@ mod tests {
              it was built without DuckDB's autocomplete extension. arc needs those tokens to \
              check what each SQL step installs. The asset graph is arc's own reading of the SQL \
              instead. Install DuckDB's release build with DuckDB's own installer, pinned to the \
-             version arc is tested on: `curl https://install.duckdb.org | DUCKDB_VERSION=2.0.0 \
-             sh`, which installs it to ~/.duckdb/cli/2.0.0. Then put ~/.duckdb/cli/2.0.0 first \
-             on PATH, or set ARC_DUCKDB_BIN=~/.duckdb/cli/2.0.0/duckdb."
+             version arc is tested on: `curl https://install.duckdb.org | DUCKDB_VERSION=2.0.1 \
+             sh`, which installs it to ~/.duckdb/cli/2.0.1. Then put ~/.duckdb/cli/2.0.1 first \
+             on PATH, or set ARC_DUCKDB_BIN=~/.duckdb/cli/2.0.1/duckdb."
         );
     }
 

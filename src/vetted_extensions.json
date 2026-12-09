@@ -1,6 +1,6 @@
 {
-  "registry_commit": "066ab4d69cfd",
-  "probed": "2026-10-23",
+  "registry_commit": "af8da9aee08b",
+  "probed": "2026-12-09",
   "platforms": ["linux_amd64", "osx_arm64"],
   "extensions": [
     {
@@ -8,7 +8,7 @@
       "source": "community",
       "licence": "MIT",
       "repository": "meridian-online/finetype",
-      "duckdb_versions": ["v2.0.0"],
+      "duckdb_versions": ["v2.0.0", "v2.0.1"],
       "proof": "the semantic type of a column and of a value is inferred from what it holds"
     },
     {
@@ -16,7 +16,7 @@
       "source": "community",
       "licence": "Apache-2.0",
       "repository": "isaacbrodsky/h3-duckdb",
-      "duckdb_versions": ["v2.0.0"],
+      "duckdb_versions": ["v2.0.0", "v2.0.1"],
       "proof": "the hexagonal cell for a point"
     },
     {
@@ -24,7 +24,7 @@
       "source": "query_farm",
       "licence": "MIT",
       "repository": "query-farm/json_schema",
-      "duckdb_versions": ["v2.0.0"],
+      "duckdb_versions": ["v2.0.0", "v2.0.1"],
       "proof": "validate JSON documents against a JSON Schema and report broken rules"
     },
     {
@@ -32,7 +32,7 @@
       "source": "query_farm",
       "licence": "MIT",
       "repository": "query-farm/minijinja",
-      "duckdb_versions": ["v2.0.0"],
+      "duckdb_versions": ["v2.0.0", "v2.0.1"],
       "proof": "render a template once per row and once over all rows"
     },
     {
@@ -40,7 +40,7 @@
       "source": "query_farm",
       "licence": "MIT",
       "repository": "query-farm/rapidfuzz",
-      "duckdb_versions": ["v2.0.0"],
+      "duckdb_versions": ["v2.0.0", "v2.0.1"],
       "proof": "a token-sort ratio between two strings"
     },
     {
@@ -48,7 +48,7 @@
       "source": "community",
       "licence": "MIT",
       "repository": "moj-analytical-services/splink_udfs",
-      "duckdb_versions": ["v2.0.0"],
+      "duckdb_versions": ["v2.0.0", "v2.0.1"],
       "proof": "names are blocked by the soundex of the surname and compared without diacritics"
     },
     {
@@ -56,7 +56,7 @@
       "source": "query_farm",
       "licence": "MIT",
       "repository": "query-farm/stochastic",
-      "duckdb_versions": ["v2.0.0"],
+      "duckdb_versions": ["v2.0.0", "v2.0.1"],
       "proof": "the normal distribution at its known points"
     },
     {
@@ -64,7 +64,7 @@
       "source": "community",
       "licence": "MIT",
       "repository": "meridian-online/subtoken",
-      "duckdb_versions": ["v2.0.0"],
+      "duckdb_versions": ["v2.0.0", "v2.0.1"],
       "proof": "embed text and rank by cosine similarity"
     },
     {
@@ -72,7 +72,7 @@
       "source": "query_farm",
       "licence": "MIT",
       "repository": "query-farm/textplot",
-      "duckdb_versions": ["v2.0.0"],
+      "duckdb_versions": ["v2.0.0", "v2.0.1"],
       "proof": "a text plot from SQL"
     },
     {
@@ -80,7 +80,7 @@
       "source": "community",
       "licence": "MIT",
       "repository": "ericmanning/duckdb-address-standardizer",
-      "duckdb_versions": ["v2.0.0"],
+      "duckdb_versions": ["v2.0.0", "v2.0.1"],
       "proof": "a US address parsed into its parts"
     },
     {
@@ -88,7 +88,7 @@
       "source": "community",
       "licence": "MIT",
       "repository": "teaguesterling/duckdb_webbed",
-      "duckdb_versions": ["v2.0.0"],
+      "duckdb_versions": ["v2.0.0", "v2.0.1"],
       "proof": "parse XML into rows; write rows as XML"
     },
     {
@@ -96,7 +96,7 @@
       "source": "community",
       "licence": "MIT",
       "repository": "isaacbrodsky/duckdb-zipfs",
-      "duckdb_versions": ["v2.0.0"],
+      "duckdb_versions": ["v2.0.0", "v2.0.1"],
       "proof": "read a file inside a zip archive"
     }
   ]

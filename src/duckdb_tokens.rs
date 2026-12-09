@@ -861,11 +861,11 @@ fn shared_tokens_with(
         .cloned()
 }
 
-/// Tokens for the tests, recorded from the DuckDB v2.0.0 command line, or asked of the one
+/// Tokens for the tests, recorded from the DuckDB v2.0.1 command line, or asked of the one
 /// `ARC_DUCKDB_RECORD_BIN` names when it is set.
 ///
 /// A test that reads a text the recording does not hold fails, naming the text. To record
-/// it, run the tests with `ARC_DUCKDB_RECORD_BIN` naming DuckDB v2.0.0 and
+/// it, run the tests with `ARC_DUCKDB_RECORD_BIN` naming DuckDB v2.0.1 and
 /// `ARC_RECORD_TOKENS=1`, which adds each text the tests ask about to
 /// `src/duckdb_tokens_recorded.json`. The ignored test
 /// `the_recorded_tokens_are_what_duckdb_answers` compares the recording with what that
@@ -935,7 +935,7 @@ pub(crate) mod recorded {
                 let recorded = recording.tokens.get(text).unwrap_or_else(|| {
                     panic!(
                         "no tokens are recorded for {text:?}: run the tests with \
-                         {BIN_ENV} naming DuckDB v2.0.0 and {RECORD_ENV}=1 to record them"
+                         {BIN_ENV} naming DuckDB v2.0.1 and {RECORD_ENV}=1 to record them"
                     )
                 });
                 recorded

@@ -627,7 +627,7 @@ pub const OLDEST_ENGINE: &str = "2.0.0";
 /// The DuckDB release arc is tested on, which a message naming DuckDB's installer pins.
 /// `scripts/check_duckdb_version.py` fails when it differs from the version Cargo.lock links,
 /// as it does for `DUCKDB_RECOMMENDED` in `scripts/install.sh` and CI's `DUCKDB_VERSION`.
-pub const DUCKDB_RECOMMENDED: &str = "v2.0.0";
+pub const DUCKDB_RECOMMENDED: &str = "v2.0.1";
 
 /// How to install DuckDB's release build, which has the autocomplete extension arc reads
 /// tokens from and downloads community extensions, pinned to [`DUCKDB_RECOMMENDED`]: DuckDB's
@@ -740,7 +740,10 @@ pub(crate) fn printed_version(program: &DuckDbProgram) -> String {
 /// The commit of each DuckDB release arc knows, by release tag. A development build, such as
 /// Homebrew's, is built from a release's commit and prints a pre-release version with that
 /// commit after it; [`parse_engine_version`] takes it for the release when the two match.
-const RELEASE_COMMITS: [(&str, &str); 1] = [("2.0.0", "d54cbbe3df17e8e5ce68312f483b4155836112aa")];
+const RELEASE_COMMITS: [(&str, &str); 2] = [
+    ("2.0.0", "d54cbbe3df17e8e5ce68312f483b4155836112aa"),
+    ("2.0.1", "8d78114e90a53823803660bf821f6073ac87da8c"),
+];
 
 /// Set to any non-empty value, lifts [`SUPPORTED_ENGINE_RANGE`] for a person who accepts
 /// an engine arc was not tested on. The run warns, and a manifest's own `engine_version:`
@@ -1430,6 +1433,16 @@ const EXTENSION_DIRECTORY_SETTINGS: [&str; 4] = [
     "home_directory",
 ];
 
+/// The setting that says which extension repositories DuckDB lets a statement add, and which it
+/// trusts. DuckDB 2.0.1 defaults it to `'hosts'`, under which `CREATE EXTENSION REPOSITORY
+/// <host>` fetches that host's definition and adds it to the trust store with no opt-in. A
+/// statement naming it is refused unless it sets one of [`ADMITTED_REPOSITORY_POLICIES`].
+const REPOSITORY_POLICY_SETTING: &str = "allow_extension_repositories";
+
+/// `'allowed'`, which registering `query_farm` by its prefix needs, and the two values that
+/// narrow what DuckDB adds and trusts. A running database accepts no change back to `'hosts'`.
+const ADMITTED_REPOSITORY_POLICIES: [&str; 3] = ["allowed", "hosts_only", "forbidden"];
+
 /// The repository alias arc admits for Query.Farm's extension repository.
 pub(crate) const QUERY_FARM_ALIAS: &str = "query_farm";
 
@@ -1647,7 +1660,8 @@ enum ExtensionSql {
     /// exact prefix and both pinned public keys.
     ExtensionRepository(RepoStatement),
     /// A setting in [`EXTENSION_REPOSITORY_SETTINGS`] or [`EXTENSION_DIRECTORY_SETTINGS`],
-    /// named outside a comment or a string.
+    /// named outside a comment or a string, or [`REPOSITORY_POLICY_SETTING`] named other than
+    /// to set an admitted value.
     Setting(String),
     /// A name in [`PARSER_SWITCHES`], named outside a comment.
     ParserSwitch(String),
@@ -2396,12 +2410,12 @@ fn parse_create_extension_repository(stmt: &[(Tok, usize)]) -> Option<RepoStatem
     {
         i += 3;
     }
-    let repo = match stmt.get(i) {
-        Some((Tok::Word { text, .. }, _)) => {
-            i += 1;
-            text.clone()
+    let repo = match repository_name(&stmt[i..]) {
+        Some((name, read)) => {
+            i += read;
+            name
         }
-        _ => {
+        None => {
             return Some(RepoStatement::Refused(
                 "creates an extension repository with an unreadable name".to_string(),
             ));
@@ -2482,9 +2496,35 @@ fn parse_create_extension_repository(stmt: &[(Tok, usize)]) -> Option<RepoStatem
     }
 }
 
-/// Map the repository token after `FROM` in `INSTALL` or `LOAD … FROM` to [`InstallFrom`].
-fn parse_install_from(repo: &Tok) -> Option<InstallFrom> {
-    match repo {
+/// The repository name `toks` opens with, and how many tokens it takes: a word, or a host
+/// name such as `my-host.example.com`, which DuckDB 2.0 reads whole as the name of the
+/// repository registered for that host. A `.` or `-` after the first word makes it one even
+/// where what follows is not a word, so such a name is never read as the word it starts with.
+fn repository_name(toks: &[(Tok, usize)]) -> Option<(String, usize)> {
+    let Some((Tok::Word { text, .. }, _)) = toks.first() else {
+        return None;
+    };
+    let (mut name, mut read) = (text.clone(), 1);
+    while let Some((Tok::Other(joiner @ ('.' | '-')), _)) = toks.get(read) {
+        name.push(*joiner);
+        read += 1;
+        if let Some((Tok::Word { text, .. }, _)) = toks.get(read) {
+            name.push_str(text);
+            read += 1;
+        }
+    }
+    Some((name, read))
+}
+
+/// Map the repository after `FROM` in `INSTALL` or `LOAD … FROM`, the tokens `after`, to
+/// [`InstallFrom`].
+fn parse_install_from(after: &[(Tok, usize)]) -> Option<InstallFrom> {
+    if let Some((name, read)) = repository_name(after)
+        && read > 1
+    {
+        return Some(InstallFrom::Alias(name));
+    }
+    match &after.first()?.0 {
         Tok::Word { text, .. } if text == "core" => Some(InstallFrom::Core),
         Tok::Word { text, .. } if text == "community" => Some(InstallFrom::Community),
         Tok::Word { text, .. } if text == QUERY_FARM_ALIAS => Some(InstallFrom::QueryFarm),
@@ -2493,6 +2533,21 @@ fn parse_install_from(repo: &Tok) -> Option<InstallFrom> {
         // `INSTALL x FROM;` does not parse, and DuckDB runs nothing of it.
         Tok::Other(_) => None,
     }
+}
+
+/// Whether the tokens after [`REPOSITORY_POLICY_SETTING`] set it to one of
+/// [`ADMITTED_REPOSITORY_POLICIES`] and end the statement there.
+fn sets_an_admitted_policy(after: &[(Tok, usize)]) -> bool {
+    let assigns = matches!(after.first(), Some((Tok::Other('='), _))) || is_kw(after.first(), "to");
+    let value = match after.get(1) {
+        Some((Tok::Word { text, .. } | Tok::Str { text, .. }, _)) => text,
+        _ => return false,
+    };
+    assigns
+        && ADMITTED_REPOSITORY_POLICIES
+            .iter()
+            .any(|policy| value.eq_ignore_ascii_case(policy))
+        && matches!(after.get(2), None | Some((Tok::Other(';'), _)))
 }
 
 /// Every place in one batch's tokens that says where DuckDB installs or loads an extension from,
@@ -2532,6 +2587,13 @@ fn scan_tokens(toks: &[(Tok, usize)]) -> Vec<(ExtensionSql, usize)> {
             found.push((ExtensionSql::Setting(setting.to_string()), *line));
             continue;
         }
+        if text.eq_ignore_ascii_case(REPOSITORY_POLICY_SETTING) {
+            if !sets_an_admitted_policy(&toks[k + 1..]) {
+                let setting = REPOSITORY_POLICY_SETTING.to_string();
+                found.push((ExtensionSql::Setting(setting), *line));
+            }
+            continue;
+        }
         if !*quoted && text.eq_ignore_ascii_case("create") && is_statement_start(toks, k) {
             let stmt_end = toks[k..]
                 .iter()
@@ -2552,12 +2614,10 @@ fn scan_tokens(toks: &[(Tok, usize)]) -> Vec<(ExtensionSql, usize)> {
                 Some((Tok::Str { raw, .. }, _)) => raw,
                 _ => continue,
             };
-            if is_kw(toks.get(k + 2), "from")
-                && let Some((repo, _)) = toks.get(k + 3)
-            {
+            if is_kw(toks.get(k + 2), "from") && toks.len() > k + 3 {
                 if name.contains(['.', '/', '\\']) {
                     found.push((ExtensionSql::LoadPath(name.clone()), *line));
-                } else if let Some(from) = parse_install_from(repo) {
+                } else if let Some(from) = parse_install_from(&toks[k + 3..]) {
                     found.push((
                         ExtensionSql::Load {
                             name: name.to_lowercase(),
@@ -2591,10 +2651,8 @@ fn scan_tokens(toks: &[(Tok, usize)]) -> Vec<(ExtensionSql, usize)> {
             found.push((ExtensionSql::InstallPath(name.clone()), *line));
             continue;
         }
-        let from = if is_kw(toks.get(k + 2), "from")
-            && let Some((repo, _)) = toks.get(k + 3)
-        {
-            let Some(from) = parse_install_from(repo) else {
+        let from = if is_kw(toks.get(k + 2), "from") && toks.len() > k + 3 {
+            let Some(from) = parse_install_from(&toks[k + 3..]) else {
                 continue;
             };
             from
@@ -2827,6 +2885,9 @@ fn check_file(source: &ProtocolSql, tokens: &FileTokens) -> FileCheck {
             ExtensionSql::LoadPath(path) => {
                 format!("loads the extension at '{path}'")
             }
+            ExtensionSql::Setting(setting) if setting == REPOSITORY_POLICY_SETTING => format!(
+                "names the setting {setting}, which decides which extension repositories DuckDB adds and trusts; a step may only set it to 'allowed', 'hosts_only' or 'forbidden'"
+            ),
             ExtensionSql::Setting(setting)
                 if EXTENSION_DIRECTORY_SETTINGS.contains(&setting.as_str()) =>
             {
@@ -2860,7 +2921,8 @@ fn check_file(source: &ProtocolSql, tokens: &FileTokens) -> FileCheck {
 /// Refused: `INSTALL <name> FROM community` for a name not on the list; an `INSTALL` from
 /// an address or from a repository other than `core` and `community`; an `INSTALL` whose
 /// name is a path or an address; a statement naming a setting in
-/// [`EXTENSION_REPOSITORY_SETTINGS`] or [`EXTENSION_DIRECTORY_SETTINGS`]; and a statement
+/// [`EXTENSION_REPOSITORY_SETTINGS`] or [`EXTENSION_DIRECTORY_SETTINGS`], or
+/// [`REPOSITORY_POLICY_SETTING`] other than to set an admitted value; and a statement
 /// naming a name in [`PARSER_SWITCHES`]. An `INSTALL` from `core` is not checked, and neither
 /// is `LOAD`, because SQL does not say where a loaded extension was installed from. No
 /// variable lifts the refusal.
@@ -4027,9 +4089,7 @@ mod tests {
     }
 
     // Every arc build must link a DuckDB that reports the release, not a development
-    // version. libduckdb-sys vendors a development DuckDB for the bundled build
-    // (duckdb/duckdb-rs#917); CI's `bundled` job and the release workflow define
-    // DUCKDB_VERSION at build. Remove this note with the workaround.
+    // version, or it looks its extensions up under a commit hash.
     #[test]
     fn the_linked_duckdb_reports_the_release_version() {
         let conn = duckdb::Connection::open_in_memory().unwrap();
@@ -4039,8 +4099,7 @@ mod tests {
         assert_eq!(
             version, DUCKDB_RECOMMENDED,
             "link DuckDB's release library (DUCKDB_LIB_DIR); a development build such as \
-             Homebrew's 2.0.0 library reports a development version. For a bundled build, \
-             set CXXFLAGS='-DDUCKDB_VERSION=\"{DUCKDB_RECOMMENDED}\"'"
+             Homebrew's library reports a development version"
         );
     }
 
@@ -4136,6 +4195,12 @@ mod tests {
 
     // Another commit, a commit too short to tell, or another version keeps the pre-release.
     #[test]
+    fn a_dev_build_of_the_2_0_1_commit_is_that_release() {
+        let parsed = parse_engine_version("v2.0.1-dev1 (Development Version) 8d78114e90").unwrap();
+        assert_eq!(parsed.version, semver::Version::new(2, 0, 1));
+    }
+
+    #[test]
     fn a_dev_build_of_any_other_commit_keeps_its_pre_release() {
         for output in [
             "v2.0.0-dev88614 (Development Version) 0123456789",
@@ -4198,13 +4263,13 @@ mod extension_tests {
     use crate::duckdb_tokens::recorded::{self, record_program};
     use crate::duckdb_tokens::tokenize_file;
 
-    /// [`super::scan_extension_sql`] on the tokens DuckDB v2.0.0 gives for `file`, as
+    /// [`super::scan_extension_sql`] on the tokens DuckDB v2.0.1 gives for `file`, as
     /// [`recorded`] holds them.
     fn scan_extension_sql(file: &[u8]) -> Vec<(ExtensionSql, usize)> {
         super::scan_extension_sql(&recorded::tokenize(file).expect("tokens"))
     }
 
-    /// [`super::check_extension_installs`], with the tokens DuckDB v2.0.0 gives for each
+    /// [`super::check_extension_installs`], with the tokens DuckDB v2.0.1 gives for each
     /// file, as [`recorded`] holds them.
     fn check_extension_installs(
         sql: &[ProtocolSql],
@@ -4356,6 +4421,73 @@ mod extension_tests {
             scan("SELECT current_setting('custom_extension_repository');"),
             vec![]
         );
+    }
+
+    // DuckDB reads `core.example.com` after FROM as one repository name, one registered for
+    // that host, and not as the `core` it starts with.
+    #[test]
+    fn scan_reads_a_host_name_after_from_whole() {
+        for (written, name) in [
+            ("core.example.com", "core.example.com"),
+            ("community.example.com", "community.example.com"),
+            ("query_farm.example.com", "query_farm.example.com"),
+            ("core-x.example.com", "core-x.example.com"),
+        ] {
+            assert_eq!(
+                scan(&format!("INSTALL zipfs FROM {written};")),
+                vec![install("zipfs", InstallFrom::Alias(name.into()))]
+            );
+            assert_eq!(
+                scan(&format!("LOAD zipfs FROM {written};")),
+                vec![ExtensionSql::Load {
+                    name: "zipfs".into(),
+                    from: InstallFrom::Alias(name.into()),
+                }]
+            );
+        }
+    }
+
+    #[test]
+    fn scan_refuses_a_repository_named_by_its_host() {
+        for written in [
+            "example.com",
+            "query_farm.example.com",
+            "my-host.example.com",
+        ] {
+            assert_eq!(
+                scan(&format!("CREATE EXTENSION REPOSITORY {written};")),
+                vec![ExtensionSql::ExtensionRepository(RepoStatement::Refused(
+                    format!(
+                        "creates the extension repository {written}; only query_farm is vetted"
+                    )
+                ))]
+            );
+        }
+    }
+
+    #[test]
+    fn scan_admits_only_a_setting_of_allow_extension_repositories_that_adds_no_host() {
+        for sql in [
+            "SET allow_extension_repositories = 'allowed';",
+            "SET GLOBAL allow_extension_repositories TO 'hosts_only';",
+            "SET allow_extension_repositories = forbidden",
+            "SELECT current_setting('allow_extension_repositories');",
+        ] {
+            assert_eq!(scan(sql), vec![], "{sql}");
+        }
+        for sql in [
+            "SET allow_extension_repositories = 'hosts';",
+            "RESET allow_extension_repositories;",
+            "SET allow_extension_repositories = getvariable('v');",
+            "SET allow_extension_repositories = 'allowed' || '';",
+            "PRAGMA \"Allow_Extension_Repositories\"='hosts';",
+        ] {
+            assert_eq!(
+                scan(sql),
+                vec![ExtensionSql::Setting("allow_extension_repositories".into())],
+                "{sql}"
+            );
+        }
     }
 
     #[test]
@@ -5091,12 +5223,12 @@ mod extension_tests {
             ". arc does not read the SQL a step builds or writes while it runs, for an extension that SQL installs; running it anyway ({VETTED_EXTENSIONS_DOC})"
         );
         assert_eq!(
-            check_extension_installs(&sql, Some(&v("2.0.1")))
+            check_extension_installs(&sql, Some(&v("2.0.2")))
                 .unwrap()
                 .warnings,
             vec![
                 format!(
-                    "zipfs is vetted on DuckDB v2.0.0, and this engine is DuckDB v2.0.1; running it anyway ({VETTED_EXTENSIONS_DOC})"
+                    "zipfs is vetted on DuckDB v2.0.0, v2.0.1, and this engine is DuckDB v2.0.2; running it anyway ({VETTED_EXTENSIONS_DOC})"
                 ),
                 format!(
                     "step 'a' (s0.sql) can run or write SQL that is not in its file: IMPORT DATABASE on line 1, query() on line 2, .duckdbrc on line 3{tail}"
@@ -5252,7 +5384,7 @@ mod extension_tests {
             ],
         );
         assert_eq!(
-            refusals(check_extension_installs(&sql, Some(&v("2.0.1")))).len(),
+            refusals(check_extension_installs(&sql, Some(&v("2.0.2")))).len(),
             1
         );
     }
@@ -5274,7 +5406,7 @@ mod extension_tests {
             path: dir.path().join("later.sql"),
         });
         assert_eq!(
-            check_extension_installs(&sql, Some(&v("2.0.1")))
+            check_extension_installs(&sql, Some(&v("2.0.2")))
                 .unwrap()
                 .warnings,
             Vec::<String>::new()
@@ -5293,15 +5425,15 @@ mod extension_tests {
             ],
         );
         assert_eq!(
-            check_extension_installs(&sql, Some(&v("2.0.1")))
+            check_extension_installs(&sql, Some(&v("2.0.2")))
                 .unwrap()
                 .warnings,
             vec![
                 format!(
-                    "zipfs is vetted on DuckDB v2.0.0, and this engine is DuckDB v2.0.1; running it anyway ({VETTED_EXTENSIONS_DOC})"
+                    "zipfs is vetted on DuckDB v2.0.0, v2.0.1, and this engine is DuckDB v2.0.2; running it anyway ({VETTED_EXTENSIONS_DOC})"
                 ),
                 format!(
-                    "h3 is vetted on DuckDB v2.0.0, and this engine is DuckDB v2.0.1; running it anyway ({VETTED_EXTENSIONS_DOC})"
+                    "h3 is vetted on DuckDB v2.0.0, v2.0.1, and this engine is DuckDB v2.0.2; running it anyway ({VETTED_EXTENSIONS_DOC})"
                 ),
             ]
         );
@@ -5315,7 +5447,7 @@ mod extension_tests {
         assert_eq!(
             check_extension_installs(&sql[..1], None).unwrap().warnings,
             vec![format!(
-                "zipfs is vetted on DuckDB v2.0.0, and arc could not read this engine's version; running it anyway ({VETTED_EXTENSIONS_DOC})"
+                "zipfs is vetted on DuckDB v2.0.0, v2.0.1, and arc could not read this engine's version; running it anyway ({VETTED_EXTENSIONS_DOC})"
             )]
         );
     }

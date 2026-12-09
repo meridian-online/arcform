@@ -4647,7 +4647,7 @@ mod tests {
             "{message}"
         );
         assert!(!message.contains("built without"), "{message}");
-        assert!(message.contains("DUCKDB_VERSION=2.0.0"), "{message}");
+        assert!(message.contains("DUCKDB_VERSION=2.0.1"), "{message}");
     }
 
     #[test]

@@ -23,7 +23,7 @@ const RANGE: &str = ">=2.0, <3";
 const OLDEST: &str = "2.0.0";
 const NAME: &str = "engine_contract";
 /// The command arc names for installing DuckDB's release build.
-const INSTALLER: &str = "curl https://install.duckdb.org | DUCKDB_VERSION=2.0.0 sh";
+const INSTALLER: &str = "curl https://install.duckdb.org | DUCKDB_VERSION=2.0.1 sh";
 /// What Homebrew's DuckDB 2.0.0, built without the autocomplete extension, says when it is
 /// asked for `sql_tokenize`.
 const NO_AUTOCOMPLETE: &str = "Extension Autoloading Error: An error occurred while trying to \
@@ -900,8 +900,8 @@ fn assert_no_tokenizer_refusal(stderr: &str, names: &str) {
         "autocomplete extension",
         "check what each SQL step installs",
         INSTALLER,
-        "~/.duckdb/cli/2.0.0",
-        "ARC_DUCKDB_BIN=~/.duckdb/cli/2.0.0/duckdb",
+        "~/.duckdb/cli/2.0.1",
+        "ARC_DUCKDB_BIN=~/.duckdb/cli/2.0.1/duckdb",
         "No step was run.",
     ] {
         assert!(stderr.contains(needle), "expected {needle:?}:\n{stderr}");
@@ -1042,7 +1042,7 @@ fn a_graph_only_command_on_a_duckdb_without_the_tokenizer_warns_naming_the_fix()
         "autocomplete extension",
         "arc's own reading",
         INSTALLER,
-        "ARC_DUCKDB_BIN=~/.duckdb/cli/2.0.0/duckdb",
+        "ARC_DUCKDB_BIN=~/.duckdb/cli/2.0.1/duckdb",
     ] {
         assert!(
             warnings[0].contains(needle),
