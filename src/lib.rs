@@ -68,6 +68,8 @@ mod protocol_files;
 mod protocol_read;
 mod protocol_reading;
 mod protocol_test;
+#[cfg(feature = "cli")]
+mod protocol_tree;
 mod record;
 mod registry;
 mod remote_freshness;

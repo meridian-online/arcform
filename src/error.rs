@@ -508,6 +508,16 @@ pub enum Error {
     )]
     ChecksWarned { warned: u32 },
 
+    /// A tree check (`arc protocol check` or `arc protocol readme`) ran and found a
+    /// manifest refusal or README disagreement. Exits 1.
+    #[error("{0}")]
+    ProtocolCheckFailed(String),
+
+    /// A tree check (`arc protocol check` or `arc protocol readme`) could not complete
+    /// because the walk was refused or an input could not be checked. Exits 2.
+    #[error("{0}")]
+    ProtocolCheckFault(String),
+
     #[error("{0}")]
     Io(#[from] std::io::Error),
 }
@@ -550,7 +560,8 @@ impl Error {
             | Error::ExtensionPinRefusedBeforeItRan { .. }
             | Error::SqlNotRead { .. }
             | Error::NoTokenizer { .. }
-            | Error::CommandNotParsed { .. } => 2,
+            | Error::CommandNotParsed { .. }
+            | Error::ProtocolCheckFault(_) => 2,
             _ => 1,
         }
     }
@@ -999,7 +1010,11 @@ impl Error {
                 }
                 diag
             }
-            Error::TestFile { .. } | Error::SqlReader(_) | Error::TestsFailed { .. } => {
+            Error::TestFile { .. }
+            | Error::SqlReader(_)
+            | Error::TestsFailed { .. }
+            | Error::ProtocolCheckFailed(_)
+            | Error::ProtocolCheckFault(_) => {
                 let mut diag = Diagnostic::new(self.to_string());
                 if let Some(src) = std::error::Error::source(self) {
                     diag = diag.with_causes(std_error_chain(src));

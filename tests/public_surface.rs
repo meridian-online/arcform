@@ -154,7 +154,7 @@ const WORDS_EXPORTED: [(&str, &str); 7] = [
 
 /// Every module file in the crate. Frozen so a new one cannot be added without
 /// passing under the checks below.
-const MODULE_FILES: [&str; 79] = [
+const MODULE_FILES: [&str; 80] = [
     "asset.rs",
     "asset_kind.rs",
     "bridge.rs",
@@ -250,6 +250,7 @@ const MODULE_FILES: [&str; 79] = [
     "protocol_test/report.rs",
     "protocol_test/run.rs",
     "protocol_test/spec.rs",
+    "protocol_tree.rs",
     "record.rs",
     "registry/cache.rs",
     "registry/index.rs",

@@ -782,6 +782,42 @@ fn validate_outputs(outputs: &[String]) -> Result<()> {
     Ok(())
 }
 
+/// Lexically normalise a manifest-declared file or directory path so equivalent
+/// spellings (`build/x.parquet`, `./build/x.parquet`, `build//x.parquet`,
+/// `build/sub/../x.parquet`, `build/dir/`) compare equal without touching the filesystem.
+fn normalize_declared_path(raw: &str) -> String {
+    use std::path::Component;
+
+    let trimmed = raw.trim();
+    let mut rooted = false;
+    let mut parts: Vec<String> = Vec::new();
+    for component in Path::new(trimmed).components() {
+        match component {
+            Component::CurDir => {}
+            Component::RootDir => rooted = true,
+            Component::Prefix(prefix) => {
+                parts.push(prefix.as_os_str().to_string_lossy().into_owned())
+            }
+            Component::ParentDir => {
+                if parts.last().is_some_and(|p| p != "..") {
+                    parts.pop();
+                } else if !rooted {
+                    parts.push("..".to_string());
+                }
+            }
+            Component::Normal(part) => parts.push(part.to_string_lossy().into_owned()),
+        }
+    }
+    let joined = parts.join("/");
+    if rooted {
+        format!("/{joined}")
+    } else if joined.is_empty() {
+        ".".to_string()
+    } else {
+        joined
+    }
+}
+
 /// Validate a retry policy's fields.
 fn validate_retry_policy(policy: &RetryPolicy, context: &str) -> Result<()> {
     if let Some(max) = policy.max_backoff_sec
@@ -1078,6 +1114,8 @@ impl Manifest {
         let mut pack_catalogue: Option<crate::local_assets::catalogue::PackCatalogue> = None;
 
         let mut seen_names = std::collections::HashSet::new();
+        // Normalised written path -> steps that declare they write it, in manifest order.
+        let mut declared_writers: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for (i, step) in self.steps.iter().enumerate() {
             // Check for empty step names.
             if step.name.trim().is_empty() {
@@ -1178,12 +1216,41 @@ impl Manifest {
                 }
             }
 
+            let mut step_written_files = std::collections::BTreeSet::new();
+            for raw in &step.produces {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let kind = crate::asset_kind::default_kind_for_declared_name(trimmed);
+                if matches!(
+                    kind,
+                    crate::asset_kind::AssetKind::File | crate::asset_kind::AssetKind::Directory
+                ) {
+                    step_written_files.insert(normalize_declared_path(trimmed));
+                }
+            }
+
             // Validate op steps at load: the operator must exist, its version must be
             // satisfied, and its `with:` config must deserialize (fail fast, not at run).
             if let Some(ref op_ref) = step.op {
-                crate::operator::assets_for(op_ref, step.with.as_ref()).map_err(|e| {
-                    Error::ManifestValidation(format!("step '{}': {}", step.name, e))
-                })?;
+                let op_assets =
+                    crate::operator::assets_for(op_ref, step.with.as_ref()).map_err(|e| {
+                        Error::ManifestValidation(format!("step '{}': {}", step.name, e))
+                    })?;
+                for raw in &op_assets.produces {
+                    let kind =
+                        op_assets.kinds.get(raw).copied().unwrap_or_else(|| {
+                            crate::asset_kind::default_kind_for_declared_name(raw)
+                        });
+                    if matches!(
+                        kind,
+                        crate::asset_kind::AssetKind::File
+                            | crate::asset_kind::AssetKind::Directory
+                    ) {
+                        step_written_files.insert(normalize_declared_path(raw));
+                    }
+                }
                 let reqs = crate::operator::required_packs_for(op_ref, step.with.as_ref())
                     .map_err(|e| {
                         Error::ManifestValidation(format!("step '{}': {}", step.name, e))
@@ -1198,6 +1265,13 @@ impl Manifest {
                 }
             }
 
+            for path in step_written_files {
+                declared_writers
+                    .entry(path)
+                    .or_default()
+                    .push(step.name.clone());
+            }
+
             // SQL steps cannot declare an output field.
             if step.sql.is_some() && step.output.is_some() {
                 return Err(Error::ManifestValidation(format!(
@@ -1210,6 +1284,52 @@ impl Manifest {
             if let Some(ref retry) = step.retry {
                 validate_retry_policy(retry, &format!("step '{}'", step.name))?;
             }
+        }
+
+        // Top-level `assets:` overrides can also declare which step produces a path.
+        let mut sorted_assets: Vec<(&String, &AssetOverride)> = self.assets.iter().collect();
+        sorted_assets.sort_by_key(|(name, _)| *name);
+        for (raw, override_entry) in sorted_assets {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let kind = crate::asset_kind::default_kind_for_declared_name(trimmed);
+            if matches!(
+                kind,
+                crate::asset_kind::AssetKind::File | crate::asset_kind::AssetKind::Directory
+            ) {
+                let writers = declared_writers
+                    .entry(normalize_declared_path(trimmed))
+                    .or_default();
+                if !writers.contains(&override_entry.produced_by) {
+                    writers.push(override_entry.produced_by.clone());
+                }
+            }
+        }
+
+        let shared_writers: Vec<(&str, &[String])> = declared_writers
+            .iter()
+            .filter(|(_, writers)| writers.len() > 1)
+            .map(|(path, writers)| (path.as_str(), writers.as_slice()))
+            .collect();
+        if !shared_writers.is_empty() {
+            if let [(path, writers)] = shared_writers.as_slice() {
+                return Err(Error::ManifestValidation(format!(
+                    "file '{path}' is declared as written by more than one step ({}): \
+                     give each written file one writer so the earlier step does not go stale on every run",
+                    writers.join(", ")
+                )));
+            }
+            let lines: Vec<String> = shared_writers
+                .iter()
+                .map(|(path, writers)| format!("  '{path}' ({})", writers.join(", ")))
+                .collect();
+            return Err(Error::ManifestValidation(format!(
+                "files declared as written by more than one step (give each written file one writer \
+                 so the earlier step does not go stale on every run):\n{}",
+                lines.join("\n")
+            )));
         }
 
         validate_outputs(&self.outputs)?;
@@ -2930,5 +3050,195 @@ steps:
             "{}",
             updated_inline.text()
         );
+    }
+
+    #[test]
+    fn normalize_declared_path_collapses_equivalent_spellings() {
+        assert_eq!(
+            normalize_declared_path("build/x.parquet"),
+            "build/x.parquet"
+        );
+        assert_eq!(
+            normalize_declared_path("  ./build//sub/../x.parquet  "),
+            "build/x.parquet"
+        );
+        assert_eq!(normalize_declared_path("build/parts/"), "build/parts");
+        assert_eq!(
+            normalize_declared_path("../shared/x.parquet"),
+            "../shared/x.parquet"
+        );
+        assert_eq!(
+            normalize_declared_path("../../shared/a/../x.parquet"),
+            "../../shared/x.parquet"
+        );
+        assert_eq!(normalize_declared_path("/abs/../top/a.csv"), "/top/a.csv");
+        assert_eq!(normalize_declared_path("/../a.csv"), "/a.csv");
+        assert_eq!(normalize_declared_path("."), ".");
+        assert_eq!(normalize_declared_path("./"), ".");
+    }
+
+    #[test]
+    fn refuses_one_file_declared_by_two_steps() {
+        let sha = "a".repeat(64);
+        let yaml = format!(
+            "\
+name: demo
+steps:
+  - name: export
+    op: parquet_export@1
+    with:
+      input: t
+      dest: build/x.parquet
+  - name: stamp
+    op: uv@1
+    with:
+      script: stamp.py
+      sha256: \"{sha}\"
+      reads: [build/x.parquet]
+      produces: [build/x.parquet]
+"
+        );
+        let err = Manifest::from_yaml_str(&yaml)
+            .expect_err("two steps writing the same file must be refused")
+            .to_string();
+        assert!(err.contains("build/x.parquet"), "{err}");
+        assert!(err.contains("export, stamp"), "{err}");
+    }
+
+    #[test]
+    fn refuses_normalised_path_collision_and_three_writers() {
+        let yaml = "\
+name: demo
+steps:
+  - name: describe
+    op: datapackage_describe@1
+    with:
+      parquet: build/x.parquet
+      overrides: overrides.json
+      out: datapackage.json
+  - name: derive
+    command: echo a
+    produces: [./datapackage.json]
+  - name: stamp
+    command: echo b
+    produces: [sub/../datapackage.json]
+";
+        let err = Manifest::from_yaml_str(yaml)
+            .expect_err("three writers must be refused")
+            .to_string();
+        assert!(err.contains("datapackage.json"), "{err}");
+        assert!(err.contains("describe, derive, stamp"), "{err}");
+    }
+
+    #[test]
+    fn refuses_multiple_shared_files_naming_every_one() {
+        let yaml = "\
+name: demo
+steps:
+  - name: export_data
+    op: parquet_export@1
+    with:
+      input: t
+      dest: build/data.parquet
+  - name: describe
+    op: datapackage_describe@1
+    with:
+      parquet: build/data.parquet
+      overrides: overrides.json
+      out: build/datapackage.json
+  - name: stamp
+    command: echo stamp
+    produces: [build/data.parquet, build/datapackage.json]
+";
+        let err = Manifest::from_yaml_str(yaml)
+            .expect_err("multiple shared files must all be named")
+            .to_string();
+        assert!(
+            err.contains("'build/data.parquet' (export_data, stamp)"),
+            "{err}"
+        );
+        assert!(
+            err.contains("'build/datapackage.json' (describe, stamp)"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn refuses_shared_directory_and_assets_override_collision() {
+        let dir_collision = "\
+name: demo
+steps:
+  - name: extract
+    op: archive_extract@1
+    with:
+      archive: build/a.zip
+      pattern: \".*\\\\.csv$\"
+      dest: build/out
+  - name: tidy
+    command: echo ok
+    produces: [build/out/]
+";
+        let err = Manifest::from_yaml_str(dir_collision)
+            .expect_err("shared directory must be refused")
+            .to_string();
+        assert!(err.contains("build/out"), "{err}");
+        assert!(err.contains("extract, tidy"), "{err}");
+
+        let assets_collision = "\
+name: demo
+steps:
+  - name: first
+    command: echo a
+    produces: [build/a.csv]
+  - name: second
+    command: echo b
+assets:
+  build/a.csv:
+    produced_by: second
+";
+        let err = Manifest::from_yaml_str(assets_collision)
+            .expect_err("assets override naming a second writer must be refused")
+            .to_string();
+        assert!(err.contains("build/a.csv"), "{err}");
+        assert!(err.contains("first, second"), "{err}");
+    }
+
+    #[test]
+    fn allows_one_writer_per_file_comments_same_step_patterns_and_distinct_members() {
+        let yaml = "\
+name: demo
+steps:
+  - name: export
+    op: parquet_export@1
+    with:
+      input: t
+      dest: build/x.parquet
+    produces: [build/x.parquet, \" \", \"build/*.tmp\", \"https://example.invalid/out.csv\"]
+  # - name: ghost
+  #   produces: [build/x.parquet]
+  - name: extract_a
+    op: archive_extract@1
+    with:
+      archive: build/a.zip
+      members: [A.tsv]
+      dest: build/ncen
+  - name: extract_b
+    op: archive_extract@1
+    with:
+      archive: build/b.zip
+      members: [B.tsv]
+      dest: build/ncen
+  - name: other
+    command: echo ok
+    produces: [\"build/*.tmp\", \"https://example.invalid/out.csv\"]
+assets:
+  build/x.parquet:
+    produced_by: export
+  \" \":
+    produced_by: other
+  \"build/*.tmp\":
+    produced_by: other
+";
+        Manifest::from_yaml_str(yaml).expect("valid single-writer manifest must load");
     }
 }

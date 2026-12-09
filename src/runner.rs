@@ -6594,25 +6594,27 @@ mod tests {
         assert_eq!(sql_run(&engine), ["SELECT 1;"]);
     }
 
-    /// A file the reader also rewrites in place holds the reader's bytes, not its
-    /// producer's, so it is compared by the producer's last execution: the reader runs
+    /// A file a later SQL step rewrites in place (discovered from its `COPY ... TO`,
+    /// not declared on both steps in `arcform.yaml`) holds the rewriter's bytes, not its
+    /// producer's, so it is compared by the producer's last execution: the rewriter runs
     /// whenever the producer does.
     #[test]
     fn a_file_rewritten_in_place_makes_its_rewriter_run_after_its_producer() {
         let dir = tempfile::tempdir().unwrap();
+        let sql = "COPY (SELECT 1) TO 'out.parquet';\n";
         setup_project(
             dir.path(),
             "name: t\nengine: duckdb\nsteps:\n\
-             \x20 - name: fetch\n    command: \"fetch\"\n    produces: [build/a.txt]\n\
-             \x20 - name: tidy\n    sql: models/tidy.sql\n    depends_on: [build/a.txt]\n    produces: [build/a.txt]\n",
-            &[("build/a.txt", "a\n"), ("models/tidy.sql", "SELECT 1;\n")],
+             \x20 - name: fetch\n    command: \"fetch\"\n    produces: [out.parquet]\n\
+             \x20 - name: tidy\n    sql: models/tidy.sql\n    depends_on: [out.parquet]\n",
+            &[("out.parquet", "a\n"), ("models/tidy.sql", sql)],
         );
         let state = MockStateBackend::new();
         run(dir.path(), &MockEngine::new(), &state, false).unwrap();
         for _ in 0..2 {
             let engine = MockEngine::new();
             run(dir.path(), &engine, &state, false).unwrap();
-            assert_eq!(sql_run(&engine), ["SELECT 1;"]);
+            assert_eq!(sql_run(&engine), [sql.trim()]);
         }
     }
 
