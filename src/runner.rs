@@ -10218,8 +10218,8 @@ steps:
             dir.path(),
             yaml,
             &[
-                // Neither model creates anything called `raw_tables` — exactly the
-                // shape `examples/code-lists/arcform.yaml` ships.
+                // Neither model creates anything called `raw_tables`: an ordering
+                // token, not a table.
                 (
                     "models/load.sql",
                     "CREATE OR REPLACE TABLE naics_raw AS SELECT 1;",
