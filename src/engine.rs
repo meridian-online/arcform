@@ -2497,30 +2497,39 @@ fn parse_create_extension_repository(stmt: &[(Tok, usize)]) -> Option<RepoStatem
 }
 
 /// The repository name `toks` opens with, and how many tokens it takes: a word, or a host
-/// name such as `my-host.example.com`, which DuckDB 2.0 reads whole as the name of the
-/// repository registered for that host. A `.` or `-` after the first word makes it one even
-/// where what follows is not a word, so such a name is never read as the word it starts with.
+/// name such as `my-host.example.com` or `3m.com`, which DuckDB 2.0 reads whole as the name
+/// of the repository registered for that host. A label that opens with digits reaches this as
+/// one [`Tok::Other`] for each digit, then any word after them. A `.` or `-` after a label
+/// joins the next, so such a name is never read as the label it starts with. `None` when
+/// `toks` opens with neither a word nor a digit.
 fn repository_name(toks: &[(Tok, usize)]) -> Option<(String, usize)> {
-    let Some((Tok::Word { text, .. }, _)) = toks.first() else {
-        return None;
-    };
-    let (mut name, mut read) = (text.clone(), 1);
-    while let Some((Tok::Other(joiner @ ('.' | '-')), _)) = toks.get(read) {
-        name.push(*joiner);
-        read += 1;
+    let (mut name, mut read) = (String::new(), 0);
+    loop {
+        while let Some((Tok::Other(digit @ '0'..='9'), _)) = toks.get(read) {
+            name.push(*digit);
+            read += 1;
+        }
         if let Some((Tok::Word { text, .. }, _)) = toks.get(read) {
             name.push_str(text);
             read += 1;
         }
+        match toks.get(read) {
+            Some((Tok::Other(joiner @ ('.' | '-')), _)) if read > 0 => {
+                name.push(*joiner);
+                read += 1;
+            }
+            _ => break,
+        }
     }
-    Some((name, read))
+    (read > 0).then_some((name, read))
 }
 
 /// Map the repository after `FROM` in `INSTALL` or `LOAD … FROM`, the tokens `after`, to
 /// [`InstallFrom`].
 fn parse_install_from(after: &[(Tok, usize)]) -> Option<InstallFrom> {
+    // Anything but a single word is a host name.
     if let Some((name, read)) = repository_name(after)
-        && read > 1
+        && (read > 1 || !matches!(after.first(), Some((Tok::Word { .. }, _))))
     {
         return Some(InstallFrom::Alias(name));
     }
@@ -4103,6 +4112,22 @@ mod tests {
         );
     }
 
+    // The bundled build compiles ICU in, so a time-zone expression needs no `INSTALL icu`.
+    #[test]
+    fn the_linked_duckdb_has_icu() {
+        let conn = duckdb::Connection::open_in_memory().unwrap();
+        conn.execute_batch("SET autoinstall_known_extensions = false")
+            .unwrap();
+        let hour: i64 = conn
+            .query_row(
+                "SELECT hour(TIMESTAMPTZ '2026-01-01 00:00:00+00' AT TIME ZONE 'Asia/Tokyo')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(hour, 9);
+    }
+
     fn parse_version(output: &str) -> Option<semver::Version> {
         parse_engine_version(output).map(|parsed| parsed.version)
     }
@@ -4443,6 +4468,40 @@ mod extension_tests {
                     name: "zipfs".into(),
                     from: InstallFrom::Alias(name.into()),
                 }]
+            );
+        }
+    }
+
+    // A label can open with a digit, which DuckDB's tokenizer does not read as a word.
+    #[test]
+    fn scan_reads_a_host_name_with_a_digit_label() {
+        for written in [
+            "1.example.com",
+            "3m.com",
+            "core.3m.com",
+            "a.1.com",
+            "1-a.example.com",
+            "core-1.example.com",
+            "core.a-1b.com",
+        ] {
+            assert_eq!(
+                scan(&format!("INSTALL zipfs FROM {written};")),
+                vec![install("zipfs", InstallFrom::Alias(written.into()))]
+            );
+            assert_eq!(
+                scan(&format!("LOAD zipfs FROM {written};")),
+                vec![ExtensionSql::Load {
+                    name: "zipfs".into(),
+                    from: InstallFrom::Alias(written.into()),
+                }]
+            );
+            assert_eq!(
+                scan(&format!("CREATE EXTENSION REPOSITORY {written};")),
+                vec![ExtensionSql::ExtensionRepository(RepoStatement::Refused(
+                    format!(
+                        "creates the extension repository {written}; only query_farm is vetted"
+                    )
+                ))]
             );
         }
     }

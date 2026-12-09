@@ -1,6 +1,6 @@
 # /// script
 # requires-python = ">=3.12,<3.13"
-# dependencies = ["splink==5.0.0", "duckdb==2.0.1", "pyarrow==26.0.1"]
+# dependencies = ["splink==5.0.0", "duckdb==2.0.0", "pyarrow==26.0.1"]
 # ///
 """Run splink.py end to end over small Parquet inputs: `uv run operators/splink/test_splink_e2e.py`."""
 from __future__ import annotations

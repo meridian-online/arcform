@@ -381,7 +381,7 @@ fn a_repository_named_by_its_host_is_refused_before_a_step_runs() {
         ),
         (
             "SET allow_extension_repositories = 'hosts';",
-            "names the setting allow_extension_repositories",
+            "names the setting allow_extension_repositories, which decides which extension repositories DuckDB adds and trusts",
         ),
     ] {
         let run = Protocol::steps(&[("s", sql)]).run(VETTED_ON);
