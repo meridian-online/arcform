@@ -188,7 +188,7 @@ steps:
         - build/stage/gleif.parquet
         - --out
         - build/gleif.parquet
-        - --descriptor-out
+        - --out-descriptor
         - build/datapackage.json
       reads:
         - build/lake_descriptors.json

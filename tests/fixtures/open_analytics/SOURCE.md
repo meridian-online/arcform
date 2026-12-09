@@ -11,9 +11,12 @@ repos are public.
 paths as of the sync). Two exceptions: `edgar_gleif`'s `arcform.yaml` and every
 file under its `models/` are as at `589a1963ec6f1d6d191dc3d514d7a35df41092c5`
 (2026-11-18), where the GLEIF fetch moved to `dlt@1`, after the crosswalk's name key
-and tie-break were rebuilt; and `edgar` and `gleif` stage their unstamped Parquet and
-descriptor under `build/stage/` (as `open-analytics` restructured them in `9743f38` so
-each file has one writer, which `Manifest::load` now requires).
+and tie-break were rebuilt; and `edgar` and `gleif` adjust their `export`, `describe`,
+`validate`/`stamp_version` and `stamp_descriptor` paths to stage intermediate files
+under `build/stage/` (matching `naics` and `edgar_gleif`'s `--out`/`--out-descriptor`
+one-writer-per-file layout, which `Manifest::load` now requires; upstream restructured
+those two manifests to `build/stage/` in `9743f38` alongside moving them onto
+`lake_descriptor@1`).
 
 `all_open_analytics_manifests_have_not_drifted_from_their_vendored_checksums` (in
 `src/asset.rs`) pins each file's SHA-256 so an accidental edit to a *vendored copy*

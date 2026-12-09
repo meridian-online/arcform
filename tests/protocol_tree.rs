@@ -859,3 +859,68 @@ fn protocol_readme_preserves_crlf_and_reports_partial_writes_on_fault() {
         check.stdout, check.stderr
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn protocol_check_refuses_symlinked_manifest_without_descending_into_build() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = tempfile::tempdir().unwrap();
+    fs::create_dir_all(tmp.path().join("tree/linked")).unwrap();
+    let real = tmp.path().join("real.yaml");
+    fs::write(&real, plain_manifest("linked")).unwrap();
+    symlink(&real, tmp.path().join("tree/linked/arcform.yaml")).unwrap();
+    // Even if build/ holds a valid manifest, the walk must refuse the symlinked
+    // arcform.yaml rather than skipping it and counting build/.
+    write_manifest(
+        tmp.path(),
+        "tree/linked/build/nested",
+        &plain_manifest("nested"),
+    );
+
+    let run = run_arc(&["protocol", "check", "tree"], tmp.path());
+    assert_eq!(
+        run.code, 2,
+        "stdout:\n{}\nstderr:\n{}",
+        run.stdout, run.stderr
+    );
+    assert!(
+        run.stderr.contains("is not a regular file"),
+        "{}",
+        run.stderr
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn protocol_readme_write_preserves_internal_symlink_and_updates_target() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = tempfile::tempdir().unwrap();
+    write_manifest(tmp.path(), "proto", &plain_manifest("proto"));
+    fs::create_dir_all(tmp.path().join("proto/docs")).unwrap();
+    let target = tmp.path().join("proto/docs/index.md");
+    fs::write(&target, "# proto\n\nInternal doc.\n").unwrap();
+    let link = tmp.path().join("proto/README.md");
+    symlink("docs/index.md", &link).unwrap();
+
+    let run = run_arc(&["protocol", "readme", "--write", "proto"], tmp.path());
+    assert_eq!(
+        run.code, 0,
+        "stdout:\n{}\nstderr:\n{}",
+        run.stdout, run.stderr
+    );
+    assert!(
+        fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        "README.md must remain a symlink"
+    );
+    let updated = fs::read_to_string(&target).unwrap();
+    assert!(updated.contains(OPEN_MARKER), "{updated}");
+    assert!(updated.contains("Internal doc."), "{updated}");
+
+    let check = run_arc(&["protocol", "readme", "proto"], tmp.path());
+    assert_eq!(check.code, 0, "{}", check.stderr);
+}

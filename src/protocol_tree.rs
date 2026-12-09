@@ -80,11 +80,19 @@ pub(crate) fn parse_floor(raw: &str) -> Result<(PathBuf, usize)> {
 /// and symlinked directories are skipped.
 fn walk_dir(dir: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
     let manifest = dir.join(MANIFEST_FILENAME);
-    if let Ok(meta) = fs::symlink_metadata(&manifest)
-        && meta.is_file()
-    {
-        out.push(manifest);
-        return Ok(());
+    match fs::symlink_metadata(&manifest) {
+        Ok(meta) if meta.is_file() => {
+            out.push(manifest);
+            return Ok(());
+        }
+        Ok(_) => {
+            return Err(std::io::Error::other(format!(
+                "{} is not a regular file",
+                manifest.display()
+            )));
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
     }
 
     let mut entries: Vec<_> = fs::read_dir(dir)?.collect::<std::io::Result<_>>()?;
@@ -583,7 +591,17 @@ pub(crate) fn run_protocol_readme(
                 } else {
                     format!("{}{}{}", &text[..start], wanted_eol, &text[end..])
                 };
-                if let Err(error) = write_atomic(&readme_path, updated.as_bytes()) {
+                let write_target = match fs::canonicalize(&readme_path) {
+                    Ok(target) => target,
+                    Err(error) => {
+                        faults.push(format!(
+                            "{}: cannot resolve README.md: {error}",
+                            readme_path.display()
+                        ));
+                        continue;
+                    }
+                };
+                if let Err(error) = write_atomic(&write_target, updated.as_bytes()) {
                     faults.push(format!(
                         "{}: cannot write README.md: {error}",
                         readme_path.display()

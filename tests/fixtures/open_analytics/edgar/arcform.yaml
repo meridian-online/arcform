@@ -189,7 +189,7 @@ steps:
         - build/stage/edgar.parquet
         - --out
         - build/edgar.parquet
-        - --descriptor-out
+        - --out-descriptor
         - build/datapackage.json
       reads:
         - build/lake_descriptors.json
