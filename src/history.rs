@@ -298,62 +298,47 @@ pub(crate) fn read_versions_text(folder: &Path) -> std::io::Result<Option<String
             (None, None) => None,
             (Some(text), None) | (None, Some(text)) => Some(text),
             (Some(current), Some(old)) => {
-                let mut text = current;
+                let mut seen: std::collections::HashSet<&str> = current.lines().collect();
+                let mut added = String::new();
                 for line in old.lines().filter(|line| !line.is_empty()) {
-                    if !text.lines().any(|kept| kept == line) {
-                        if !text.is_empty() && !text.ends_with('\n') {
-                            text.push('\n');
-                        }
-                        text.push_str(line);
-                        text.push('\n');
+                    if seen.insert(line) {
+                        added.push_str(line);
+                        added.push('\n');
                     }
                 }
+                let mut text = current.clone();
+                if !added.is_empty() && !text.is_empty() && !text.ends_with('\n') {
+                    text.push('\n');
+                }
+                text.push_str(&added);
                 Some(text)
             }
         },
     )
 }
 
-/// Give the version history of `folder` its name, when the folder holds a file
-/// under its old one. With no file under the new name, the old one is renamed, so
-/// git sees the rename in the next commit, and a folder with a `.gitattributes`
-/// file gains the merge rule for the new name after the rule for the old one,
-/// which is left as it was; a folder with none is given none here, as it had none
-/// before. With both, which an older arc in another clone leaves by writing the
-/// old name again, the old file's lines the new one lacks are appended to it and
-/// the old file is removed.
+/// Give the version history of `folder` its name, when the folder holds it only
+/// under its old one: git sees the rename in the next commit, and a folder with a
+/// `.gitattributes` file gains the merge rule for the new name after the rule for
+/// the old one, which is left as it was; a folder with none is given none here, as
+/// it had none before. A folder holding both names is left as it is: an older arc
+/// in another clone may still append to the old file, and removing it here would
+/// meet that append as a modify/delete conflict no merge rule resolves, while
+/// [`read_versions_text`] reads both.
 fn rename_old_versions_file(folder: &Path) -> std::io::Result<()> {
-    use std::io::Write;
-
     let current = folder.join(VERSIONS_FILENAME);
     let old = folder.join(OLD_VERSIONS_FILENAME);
-    if !std::fs::symlink_metadata(&old).is_ok_and(|m| m.is_file()) {
+    if current.exists() || !std::fs::symlink_metadata(&old).is_ok_and(|m| m.is_file()) {
         return Ok(());
     }
-    if !current.exists() {
-        std::fs::rename(old, current)?;
-        let attributes = folder.join(crate::edit::ATTRIBUTES_FILENAME);
-        if std::fs::symlink_metadata(attributes).is_ok_and(|m| m.is_file()) {
-            // The line is the version's; a rule that cannot be added leaves the
-            // merge as git would make it without one.
-            let _ = crate::edit::write_merge_rule(folder);
-        }
-        return Ok(());
+    std::fs::rename(old, current)?;
+    let attributes = folder.join(crate::edit::ATTRIBUTES_FILENAME);
+    if std::fs::symlink_metadata(attributes).is_ok_and(|m| m.is_file()) {
+        // The line is the version's; a rule that cannot be added leaves the merge
+        // as git would make it without one.
+        let _ = crate::edit::write_merge_rule(folder);
     }
-    if !std::fs::symlink_metadata(&current).is_ok_and(|m| m.is_file()) {
-        return Ok(());
-    }
-    let kept = std::fs::read_to_string(&current)?;
-    let merged = read_versions_text(folder)?.unwrap_or_default();
-    let added = &merged[kept.len()..];
-    if !added.is_empty() {
-        // One append, so no reader sees half of the lines.
-        std::fs::OpenOptions::new()
-            .append(true)
-            .open(&current)?
-            .write_all(added.as_bytes())?;
-    }
-    std::fs::remove_file(old)
+    Ok(())
 }
 
 /// Names the way a caller that runs `arc` as a child process reached it, so the
@@ -1424,7 +1409,8 @@ fn append_log_line(file: &Path, entry: &HistoryEntry, note: StepNote) -> std::io
     let Some((folder, name)) = log_place(file) else {
         return Ok(());
     };
-    rename_old_versions_file(folder)?;
+    // A rename that fails costs the rename, not the line: a reader reads both names.
+    let _ = rename_old_versions_file(folder);
 
     let mut log = std::fs::OpenOptions::new()
         .read(true)

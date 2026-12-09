@@ -1407,25 +1407,32 @@ fn a_folder_with_no_attributes_file_is_given_none_when_its_version_history_is_re
 }
 
 #[test]
-fn an_old_name_written_again_beside_the_new_one_is_folded_into_it_on_the_next_version() {
+fn an_old_name_written_again_beside_the_new_one_is_left_and_still_read() {
     let protocol = Protocol::new();
     let first = r#"{"at":"2026-10-03T07:15:02.123Z","file":"arcform.yaml","kind":"save","version":"1791011702123-000-save"}"#;
     let older_arc = r#"{"at":"2026-10-03T07:16:02.123Z","file":"arcform.yaml","kind":"save","version":"1791011762123-000-save"}"#;
     fs::write(protocol.dir.join(VERSIONS_FILENAME), format!("{first}\n")).unwrap();
-    fs::write(
-        protocol.dir.join("arcform-log.txt"),
-        format!("{first}\n{older_arc}\n"),
-    )
-    .unwrap();
+    let old = format!("{first}\n{older_arc}\n");
+    fs::write(protocol.dir.join("arcform-log.txt"), &old).unwrap();
 
     record_big_orders(&protocol);
 
-    assert!(
-        !protocol.dir.join("arcform-log.txt").exists(),
-        "the old file is gone"
+    assert_eq!(
+        fs::read_to_string(protocol.dir.join("arcform-log.txt")).unwrap(),
+        old,
+        "the old file is left as the older arc wrote it"
     );
     let log = fs::read_to_string(protocol.dir.join(VERSIONS_FILENAME)).unwrap();
-    let lines: Vec<&str> = log.lines().collect();
-    assert_eq!(lines[..2], [first, older_arc], "{log}");
-    assert_eq!(lines.len(), 4, "then the checkpoint and the save:\n{log}");
+    assert_eq!(
+        log.lines().count(),
+        3,
+        "the first line, then the checkpoint and the save:\n{log}"
+    );
+    let read = arcform::spec::read_versions(&protocol.dir).unwrap();
+    let versions: Vec<&str> = read.iter().map(|line| line.version.as_str()).collect();
+    assert_eq!(versions.len(), 4, "{versions:?}");
+    assert_eq!(
+        versions[3], "1791011762123-000-save",
+        "the older arc's line is read last"
+    );
 }

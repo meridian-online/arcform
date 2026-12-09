@@ -137,6 +137,14 @@ fn apply(doc: &mut Value, entries: &[ManifestEntry], pinned_catalog: Option<&str
                 target.insert(k, v);
             }
         }
+        // An entry kept from before the run log was called that names it `record`:
+        // the same address, under the name readers now look for.
+        if let Some(run) = target.get_mut("run").and_then(Value::as_object_mut)
+            && !run.contains_key("log")
+            && let Some(log) = run.remove("record")
+        {
+            run.insert("log".into(), log);
+        }
     }
     if let Some(url) = pinned_catalog {
         if !doc.get("catalog").is_some_and(Value::is_object) {
@@ -224,6 +232,21 @@ mod tests {
 
     fn read(store: &DirStore) -> Value {
         serde_json::from_slice(&store.get(KEY).unwrap().unwrap().0).unwrap()
+    }
+
+    #[test]
+    fn a_kept_entry_naming_its_run_log_as_record_names_it_as_log() {
+        let mut doc = json!({"datasets": {"a/b": {
+            "url": "https://example.test/a/b.parquet", "rows": 3, "bytes": 100,
+            "sha256": "s1", "published": "2026-01-01T00:00:00Z",
+            "run": {"id": "r0", "record": "runs/r0.json"}
+        }}});
+        apply(&mut doc, &[entry("a/b", "s1")], None);
+        assert_eq!(
+            doc["datasets"]["a/b"]["run"],
+            json!({"id": "r0", "log": "runs/r0.json"}),
+            "the same copy keeps its run, under the new key"
+        );
     }
 
     #[test]
