@@ -98,7 +98,7 @@ Over MCP:
 
 ## 4. A shell command, last
 
-Only when no operation, SQL step or operator can do the work: a tool arc has no operator for, such as zipping the exported files, or printing to the terminal (brewtrend's `show_top20`). No record verb writes a command step; append it to the spec as YAML, with its own `- ` line indented to match the other steps.
+Only when no operation, SQL step or operator can do the work: a tool arc has no operator for, such as zipping the exported files, or printing a file to the terminal (almanac's `show`). No record verb writes a command step; append it to the spec as YAML, with its own `- ` line indented to match the other steps.
 
 | Step | CLI | MCP |
 | --- | --- | --- |

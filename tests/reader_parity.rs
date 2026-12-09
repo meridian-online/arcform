@@ -1,5 +1,5 @@
 //! The reader gate: DuckDB's own parse reads every statement of every SQL file in the
-//! repo, and what it reads of six of those files is pinned statement by statement.
+//! repo, and what it reads of five of those files is pinned statement by statement.
 //!
 //! Every `.sql` file under `tests/fixtures` and `examples` is read, so a new one joins
 //! the gate without being listed; a `build` directory is a run's output and is skipped.
@@ -12,10 +12,10 @@
 //! names any reader but `duckdb` for fails the gate, as does a run that says no DuckDB 2
 //! answered, so a form DuckDB's reading stops taking is caught by the file that holds it.
 //!
-//! `PINNED` holds what each statement of six files produces and reads. They are the
+//! `PINNED` holds what each statement of five files produces and reads. They are the
 //! files whose statements arc's own parser read differently or not at all: a `PIVOT`
-//! over a `WITH`, `CREATE FUNCTION` and `CREATE MACRO`, `ATTACH`, `DROP TABLE`, `CALL`,
-//! a column list `AS VALUES`, the tables read inside an `EXISTS` or a scalar subquery,
+//! over a `WITH`, `CREATE FUNCTION` and `CREATE MACRO`, a column
+//! list `AS VALUES`, the tables read inside an `EXISTS` or a scalar subquery,
 //! bare single-quoted `FROM '…'` file, pattern and URL reads, and a `join-tables` step
 //! with `COLUMNS(t.* EXCLUDE (k)) AS 'p\0'`.
 //!
@@ -61,36 +61,8 @@ const PINNED: &[(&str, &[Pin])] = &[
         ],
     ),
     (
-        "examples/code-lists/models/catalog.sql",
-        &[
-            // Two `SET`s, `INSTALL` and `LOAD`.
-            (&[], &[]),
-            (&[], &[]),
-            (&[], &[]),
-            (&[], &[]),
-            // `ATTACH … (DATA_PATH …)`.
-            (&[], &[]),
-            // Two `DROP TABLE IF EXISTS`: what a statement drops is neither produced nor
-            // read.
-            (&[], &[]),
-            (&[], &[]),
-            (&["naics"], &[]),
-            (&["icd10cm"], &[]),
-            // Two `CALL`s, whose arguments arc does not read.
-            (&[], &[]),
-            (&[], &[]),
-        ],
-    ),
-    (
         "examples/code-lists/models/validate.sql",
         &[
-            // Two `SET`s, `INSTALL` and `LOAD`.
-            (&[], &[]),
-            (&[], &[]),
-            (&[], &[]),
-            (&[], &[]),
-            // `ATTACH … (DATA_PATH …, READ_ONLY)`.
-            (&[], &[]),
             // `CREATE TABLE name (columns) AS VALUES …`.
             (&["baseline"], &[]),
             (&["actual"], &["dist/icd10cm.parquet", "dist/naics.parquet"]),
@@ -105,16 +77,7 @@ const PINNED: &[(&str, &[Pin])] = &[
                 &["dist/icd10cm.parquet", "dist/naics.parquet", "golden"],
             ),
             // The tables the scalar subqueries of a select list read.
-            (&["catalog_check"], &["actual", "icd10cm", "naics"]),
-            (
-                &[],
-                &[
-                    "catalog_check",
-                    "golden_check",
-                    "ri_check",
-                    "rowcount_check",
-                ],
-            ),
+            (&[], &["golden_check", "ri_check", "rowcount_check"]),
         ],
     ),
     (

@@ -98,8 +98,3 @@ steps:
     description: Rank packages by trend and volume, join their descriptions, and export data/ranking.parquet
     sql: models/full_ranking.sql
 
-  # --- Report: print the top 20 to the terminal (depends on the ranking table) ---
-  - name: show_top20
-    description: Print the top 20 of the ranking to the terminal
-    command: 'duckdb trends.db -markdown -c "SELECT rank, category, name, installs_30d, ROUND(trend_index, 3) AS trend FROM ranking ORDER BY rank LIMIT 20"'
-    depends_on: [ranking]
