@@ -123,10 +123,11 @@ fn first_duckdb_error_type(line: &str) -> Option<&str> {
         {
             return Some(head);
         }
-        // `Error: IO Error: ...` and `<context>: ...`: look past the prefix, never past a
-        // quote, where a header would be text inside the message.
+        // `Error: IO Error: ...` and `<context>: ...`: look past the prefix, never past an
+        // opening quote, where a header would be text inside the message. An apostrophe
+        // inside a word (`the catalogue's snapshots`) is not a quote.
         let (prefix, after) = rest.split_once(": ")?;
-        if prefix.contains(['"', '\'']) {
+        if prefix.contains('"') || prefix.starts_with('\'') || prefix.contains(" '") {
             return None;
         }
         rest = after;
@@ -2494,6 +2495,13 @@ steps:
             "parquet_export: Binder Error: no column \"x\": IO Error: never"
         ));
         assert!(!io.retries(Some(1), "fetch failed: 'quoted: IO Error: text'"));
+        assert!(!io.retries(Some(1), "fetch failed: got 'quoted: IO Error: text'"));
+        for possessive in [
+            "ducklake_write: read the catalogue's snapshots: IO Error: Could not connect",
+            "ducklake_write: read the descriptors' changes: IO Error: Could not connect",
+        ] {
+            assert!(io.retries(Some(1), possessive), "{possessive}");
+        }
         assert!(!io.retries(Some(1), "the step failed"));
         assert!(!io.retries(None, ""));
 
