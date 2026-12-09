@@ -1,6 +1,6 @@
 //! `lake_descriptor` — the step form of `arc lake descriptor`: it reads a table's
-//! finished Data Package descriptor, and optionally every table's, out of a lake's
-//! catalogue and manifest, so a Protocol can hand `parquet_export`'s
+//! finished Data Package descriptor, and optionally every table's, out of a lake,
+//! so a Protocol can hand `parquet_export`'s
 //! `carry_created_from` the published copy, and a check the other tables, with no
 //! `command:` step.
 //!
@@ -8,8 +8,8 @@
 //! has no row for is a first publish, not an error. The step then leaves no file at
 //! `out` (removing one an earlier run left), and `parquet_export` reads a missing
 //! `carry_created_from` as nothing to carry, so the descriptor's own `created`
-//! stands. A catalogue or manifest that cannot be read, a malformed manifest, or a
-//! stored table the manifest cannot complete still fails the step.
+//! stands. A catalogue, run record or readable copy that cannot be read, or a stored
+//! table the lake cannot complete, still fails the step.
 
 use std::path::Path;
 
@@ -34,8 +34,6 @@ pub(super) struct LakeDescriptorConfig {
     /// The lake's catalogue: an http(s) URL or a file relative to the Protocol, with
     /// or without `ducklake:`.
     catalog: String,
-    /// The lake's `manifest.json`: an http(s) URL or a file relative to the Protocol.
-    manifest: String,
     /// The table whose descriptor `out` takes, as `schema.table`.
     #[serde(default)]
     table: Option<String>,
@@ -85,7 +83,6 @@ impl LakeDescriptorConfig {
             }
         };
         blank("catalog", &cfg.catalog)?;
-        blank("manifest", &cfg.manifest)?;
         for (key, v) in [("table", &cfg.table), ("out", &cfg.out), ("all", &cfg.all)] {
             if let Some(v) = v {
                 blank(key, v)?;
@@ -115,8 +112,8 @@ impl LakeDescriptorConfig {
     }
 }
 
-/// `address` as `crate::lake::descriptor` reads it: a URL as written, a file
-/// resolved against the Protocol's directory.
+/// The catalogue's address as `crate::lake::descriptor` reads it: a URL as written,
+/// a file resolved against the Protocol's directory.
 fn resolve(address: &str, dir: &Path) -> String {
     let bare = address.strip_prefix("ducklake:").unwrap_or(address);
     if is_url(bare) {
@@ -156,18 +153,16 @@ impl Operator for LakeDescriptor {
     fn run(&self, with: &Value, ctx: &OpContext) -> Result<StepOutput> {
         let cfg = LakeDescriptorConfig::parse(with)?;
         let catalog = resolve(&cfg.catalog, ctx.dir);
-        let manifest = resolve(&cfg.manifest, ctx.dir);
-        let stored = descriptor::read_stored(&catalog).map_err(lake_failed)?;
-        let manifest = descriptor::read_manifest(&manifest).map_err(lake_failed)?;
+        let lake = descriptor::read_lake(&catalog).map_err(lake_failed)?;
+        let stored = lake.stored();
 
         let mut stderr = String::new();
         let mut report = serde_json::Map::new();
         if let (Some(table), Some(out)) = (&cfg.table, &cfg.out) {
             let path = ctx.dir.join(out);
             match stored.get(table) {
-                Some(d) => {
-                    let full =
-                        descriptor::full_descriptor(table, d, &manifest).map_err(lake_failed)?;
+                Some(_) => {
+                    let full = lake.full_descriptor(table).map_err(lake_failed)?;
                     write(&path, &full)?;
                 }
                 None => {
@@ -187,7 +182,7 @@ impl Operator for LakeDescriptor {
             report.insert("in_lake".into(), json!(stored.contains_key(table)));
         }
         if let Some(all) = &cfg.all {
-            let every = descriptor::every_descriptor(&stored, &manifest).map_err(lake_failed)?;
+            let every = lake.every_descriptor().map_err(lake_failed)?;
             report.insert("tables".into(), json!(every.len()));
             write(
                 &ctx.dir.join(all),
@@ -217,12 +212,11 @@ impl Operator for LakeDescriptor {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::lake::test_server::TestServer;
+    use crate::lake::descriptor::fixture::FixtureLake;
     use serde_json::{Value as Json, json};
+    use sha2::{Digest, Sha256};
     use std::collections::HashMap;
     use tempfile::TempDir;
-
-    const FIPS_PATH: &str = "https://example.test/census/fips.parquet";
 
     fn stored(name: &str, path: &str) -> Json {
         json!({
@@ -231,34 +225,22 @@ mod tests {
         })
     }
 
-    fn manifest() -> Json {
-        json!({"datasets": {
-            "census/fips": {"url": FIPS_PATH, "bytes": 111, "published": "2026-11-16T00:16:54Z", "sha256": "ab".repeat(32)},
-        }})
-    }
-
-    /// A lake in `dir/lake/` holding one table, `census.fips`, with `manifest` beside it.
-    fn lake(dir: &Path, manifest: &Json) {
-        let d = dir.join("lake");
-        std::fs::create_dir_all(&d).unwrap();
-        let conn = crate::scratch_duckdb::open_in_memory().unwrap();
-        conn.execute_batch(&format!(
-            "LOAD ducklake; ATTACH 'ducklake:{d}/open.ducklake' AS l (DATA_PATH '{d}/data/'); \
-             CREATE SCHEMA l.meta; \
-             CREATE TABLE l.meta.descriptors (table_name VARCHAR, descriptor JSON);",
-            d = d.display()
-        ))
-        .unwrap();
-        conn.execute(
-            "INSERT INTO l.meta.descriptors VALUES (?, ?)",
-            [
-                "census.fips".to_string(),
-                stored("fips", FIPS_PATH).to_string(),
-            ],
-        )
-        .unwrap();
-        conn.execute_batch("DETACH l").unwrap();
-        std::fs::write(d.join("manifest.json"), manifest.to_string()).unwrap();
+    /// A lake in `dir/lake/`, served over http, holding one table, `census.fips`,
+    /// published once.
+    fn lake(dir: &Path) -> FixtureLake {
+        let lake = FixtureLake::new(&dir.join("lake"));
+        lake.store(
+            "census.fips",
+            &stored("fips", &format!("{}census/fips.parquet", lake.base())),
+        );
+        lake.run(
+            "run-1",
+            "2026-11-16 00:16:54",
+            &["census.fips"],
+            &[("census/fips.parquet", b"fips v1")],
+            &[],
+        );
+        lake
     }
 
     fn with(yaml: &str) -> Value {
@@ -283,12 +265,13 @@ mod tests {
         serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
     }
 
-    const LOCAL: &str = "catalog: lake/open.ducklake\nmanifest: lake/manifest.json\n";
+    /// The catalogue as a file relative to the Protocol.
+    const LOCAL: &str = "catalog: lake/catalog/open.ducklake\n";
 
     #[test]
     fn a_held_table_is_written_with_created_bytes_and_hash() {
         let dir = TempDir::new().unwrap();
-        lake(dir.path(), &manifest());
+        lake(dir.path());
         let out = run(
             dir.path(),
             &format!("{LOCAL}table: census.fips\nout: build/lake/fips.json"),
@@ -296,10 +279,10 @@ mod tests {
         .unwrap();
         let d = read(&dir.path().join("build/lake/fips.json"));
         assert_eq!(d["created"], json!("2026-11-16T00:16:54Z"));
-        assert_eq!(d["resources"][0]["bytes"], json!(111));
+        assert_eq!(d["resources"][0]["bytes"], json!(7));
         assert_eq!(
             d["resources"][0]["hash"],
-            json!(format!("sha256:{}", "ab".repeat(32)))
+            json!(format!("sha256:{:x}", Sha256::digest(b"fips v1")))
         );
         assert_eq!(
             out.report,
@@ -309,9 +292,41 @@ mod tests {
     }
 
     #[test]
+    fn a_republish_and_an_unchanged_rerun_each_give_the_publication_that_uploaded_the_copy() {
+        let dir = TempDir::new().unwrap();
+        let lake = lake(dir.path());
+        let yaml = format!("{LOCAL}table: census.fips\nout: fips.json");
+        lake.run(
+            "run-2",
+            "2026-11-20 08:00:00",
+            &["census.fips"],
+            &[("census/fips.parquet", b"fips v2, longer")],
+            &[],
+        );
+        run(dir.path(), &yaml).unwrap();
+        let d = read(&dir.path().join("fips.json"));
+        assert_eq!(d["created"], json!("2026-11-20T08:00:00Z"));
+        assert_eq!(d["resources"][0]["bytes"], json!(15));
+
+        lake.run(
+            "run-3",
+            "2026-11-25 08:00:00",
+            &["census.fips"],
+            &[],
+            &["census/fips.parquet"],
+        );
+        run(dir.path(), &yaml).unwrap();
+        let again = read(&dir.path().join("fips.json"));
+        assert_eq!(
+            again, d,
+            "an unchanged re-run leaves the descriptor as it was"
+        );
+    }
+
+    #[test]
     fn a_table_the_lake_lacks_is_a_first_publish_and_clears_a_stale_copy() {
         let dir = TempDir::new().unwrap();
-        lake(dir.path(), &manifest());
+        lake(dir.path());
         let stale = dir.path().join("build/new.json");
         std::fs::create_dir_all(stale.parent().unwrap()).unwrap();
         std::fs::write(&stale, "{\"created\": \"then\"}").unwrap();
@@ -331,7 +346,7 @@ mod tests {
     #[test]
     fn all_writes_every_table_keyed_by_name() {
         let dir = TempDir::new().unwrap();
-        lake(dir.path(), &manifest());
+        lake(dir.path());
         let out = run(
             dir.path(),
             &format!("{LOCAL}table: census.new\nout: new.json\nall: build/all.json"),
@@ -342,21 +357,19 @@ mod tests {
             all.as_object().unwrap().keys().collect::<Vec<_>>(),
             ["census.fips"]
         );
-        assert_eq!(all["census.fips"]["resources"][0]["bytes"], json!(111));
+        assert_eq!(all["census.fips"]["resources"][0]["bytes"], json!(7));
         assert_eq!(out.report.unwrap()["tables"], json!(1));
     }
 
     #[test]
     fn the_lake_is_read_over_http() {
         let dir = TempDir::new().unwrap();
-        lake(dir.path(), &manifest());
-        let server = TestServer::serve(dir.path().join("lake"));
+        let lake = lake(dir.path());
         run(
             dir.path(),
             &format!(
-                "catalog: {}\nmanifest: {}\ntable: census.fips\nout: fips.json",
-                server.url("open.ducklake"),
-                server.url("manifest.json")
+                "catalog: ducklake:{}\ntable: census.fips\nout: fips.json",
+                lake.catalog_url()
             ),
         )
         .unwrap();
@@ -376,57 +389,55 @@ mod tests {
     #[test]
     fn an_unreachable_lake_fails_the_step() {
         let dir = TempDir::new().unwrap();
-        lake(dir.path(), &manifest());
+        lake(dir.path());
         // A server that is gone: bind a port, then drop it.
         let port = std::net::TcpListener::bind("127.0.0.1:0")
             .unwrap()
             .local_addr()
             .unwrap()
             .port();
-        let gone = format!("http://127.0.0.1:{port}");
         let err = failure(
             dir.path(),
             &format!(
-                "catalog: lake/open.ducklake\nmanifest: {gone}/manifest.json\ntable: census.fips\nout: f.json"
-            ),
-        );
-        assert!(err.contains("download the manifest"), "{err}");
-        let err = failure(
-            dir.path(),
-            &format!(
-                "catalog: {gone}/open.ducklake\nmanifest: lake/manifest.json\ntable: census.fips\nout: f.json"
+                "catalog: http://127.0.0.1:{port}/open.ducklake\ntable: census.fips\nout: f.json"
             ),
         );
         assert!(err.contains("attach the catalogue"), "{err}");
-        let err = failure(
-            dir.path(),
-            "catalog: nowhere.ducklake\nmanifest: lake/manifest.json\nall: a.json",
-        );
+        let err = failure(dir.path(), "catalog: nowhere.ducklake\nall: a.json");
         assert!(err.contains("does not exist"), "{err}");
     }
 
     #[test]
-    fn a_malformed_manifest_fails_the_step_even_for_a_first_publish() {
+    fn a_missing_run_record_fails_the_step() {
         let dir = TempDir::new().unwrap();
-        lake(dir.path(), &json!({"tables": {}}));
+        lake(dir.path());
+        std::fs::remove_file(dir.path().join("lake/runs/run-1.json")).unwrap();
+        let err = failure(
+            dir.path(),
+            &format!("{LOCAL}table: census.fips\nout: f.json"),
+        );
+        assert!(err.contains("run-1.json was not found"), "{err}");
+        assert!(
+            !err.starts_with("lake_descriptor: lake descriptor:"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn a_held_table_the_lake_cannot_complete_fails_the_step() {
+        let dir = TempDir::new().unwrap();
+        let lake = lake(dir.path());
+        lake.store(
+            "census.new",
+            &stored("new", &format!("{}census/new.parquet", lake.base())),
+        );
         let err = failure(
             dir.path(),
             &format!("{LOCAL}table: census.new\nout: new.json"),
         );
-        assert!(err.contains("no `datasets` object"), "{err}");
-    }
-
-    #[test]
-    fn a_held_table_the_manifest_cannot_complete_fails_the_step() {
-        let dir = TempDir::new().unwrap();
-        lake(dir.path(), &json!({"datasets": {}}));
-        let err = failure(
-            dir.path(),
-            &format!("{LOCAL}table: census.fips\nout: fips.json"),
-        );
-        assert!(err.contains("no entry"), "{err}");
+        assert!(err.contains("no catalogue snapshot"), "{err}");
         let err = failure(dir.path(), &format!("{LOCAL}all: all.json"));
-        assert!(err.contains("no entry"), "{err}");
+        assert!(err.contains("census.new"), "{err}");
     }
 
     #[test]
@@ -456,7 +467,7 @@ mod tests {
             refusal(&format!("{LOCAL}table: t.x\nout: a.json\nall: a.json"))
                 .contains("different files")
         );
-        assert!(refusal("catalog: ' '\nmanifest: m.json\nall: a.json").contains("`catalog`"));
+        assert!(refusal("catalog: ' '\nall: a.json").contains("`catalog`"));
         for bad in ["fips", "census_fips", ".fips", "census.", "a.b.c"] {
             assert!(
                 refusal(&format!("{LOCAL}table: '{bad}'\nout: f.json")).contains("`schema.table`"),
@@ -464,6 +475,10 @@ mod tests {
             );
         }
         assert!(refusal(&format!("{LOCAL}all: a.json\nextra: 1")).contains("invalid"));
+        // The manifest is no longer read, so naming one is refused, not ignored.
+        assert!(
+            refusal(&format!("{LOCAL}manifest: m.json\nall: a.json")).contains("unknown field")
+        );
     }
 
     #[test]
