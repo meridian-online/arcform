@@ -1242,7 +1242,7 @@ mod tests {
         graph.validate_order(&step_order).unwrap();
     }
 
-    // The graph's own tests read with sqlparser-rs; these read DuckDB v2.0.0's parse, from
+    // The graph's own tests read with sqlparser-rs; these read DuckDB v2.0.1's parse, from
     // its recorded answers, as `arc run` reads a step by default.
     #[test]
     fn the_default_graph_reads_duckdbs_parse() {

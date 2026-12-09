@@ -369,6 +369,32 @@ fn the_extension_directory_setting_is_refused_as_a_repository_setting_is() {
 }
 
 #[test]
+fn a_repository_named_by_its_host_is_refused_before_a_step_runs() {
+    for (sql, named) in [
+        (
+            "CREATE EXTENSION REPOSITORY example.com;",
+            "creates the extension repository example.com",
+        ),
+        (
+            "INSTALL zipfs FROM core.example.com;",
+            "installs zipfs from the repository core.example.com",
+        ),
+        (
+            "SET allow_extension_repositories = 'hosts';",
+            "names the setting allow_extension_repositories, which decides which extension repositories DuckDB adds and trusts",
+        ),
+    ] {
+        let run = Protocol::steps(&[("s", sql)]).run(VETTED_ON);
+        run.assert_refused(sql);
+        assert!(
+            run.stderr.contains(named),
+            "[{sql}] should name {named:?}:\n{}",
+            run.stderr
+        );
+    }
+}
+
+#[test]
 fn a_parser_switch_is_refused_by_name() {
     const OVERRIDE: &str =
         "names allow_parser_override_extension, which switches DuckDB to a second parser";
@@ -521,7 +547,7 @@ fn a_vetted_extension_on_a_version_its_entry_does_not_name_warns_once_and_runs()
         ("a", "INSTALL zipfs FROM community;\n"),
         ("b", "FORCE INSTALL zipfs FROM community; LOAD zipfs;\n"),
     ])
-    .run("2.0.1");
+    .run("2.0.2");
     // The warning about the version the entry names; the one about a missing pin is
     // another's.
     let warnings: Vec<&str> = run
@@ -530,7 +556,7 @@ fn a_vetted_extension_on_a_version_its_entry_does_not_name_warns_once_and_runs()
         .filter(|l| l.contains("warning:") && l.contains("zipfs") && !l.contains("no pin"))
         .collect();
     assert_eq!(warnings.len(), 1, "one warning:\n{}", run.stderr);
-    for needle in ["zipfs", "v2.0.1", "v2.0.0"] {
+    for needle in ["zipfs", "v2.0.2", "v2.0.0"] {
         assert!(
             warnings[0].contains(needle),
             "the warning should name {needle:?}: {}",
@@ -584,7 +610,7 @@ fn a_protocol_with_no_install_prints_what_it_printed_before() {
             ("models/setup.sql".into(), "SELECT 1;\n"),
         ],
     );
-    let run = protocol.run("2.0.1");
+    let run = protocol.run("2.0.2");
     assert_eq!(run.code, Some(0), "{}", run.stderr);
     assert_eq!(run.stderr, "", "nothing on stderr");
     assert_eq!(mask_elapsed(&run.stdout), BEFORE_STDOUT);
@@ -1247,7 +1273,7 @@ fn an_extension_with_no_pin_for_this_engine_warns_once_and_runs() {
         ("no extensions: key", String::new()),
         (
             "another version alone",
-            pin_yaml("v2.0.1", PLATFORM, OTHER_PIN),
+            pin_yaml("v2.0.2", PLATFORM, OTHER_PIN),
         ),
         (
             "another platform alone",
@@ -1574,8 +1600,8 @@ fn steps_and_sql_hooks(steps: &[(&str, &str)]) -> Protocol {
 /// warning for a statement no reader can read in the words both readers now give it.
 const NO_REWRITE_BEFORE_STDERR: [&str; 3] = [
     "",
-    "warning: zipfs is vetted on DuckDB v2.0.0, and this engine is DuckDB v2.0.1; running it anyway (https://github.com/meridian-online/arcform/blob/main/docs/VETTED_EXTENSIONS.md)\n\
-warning: zipfs has no pin under the extensions: key of arcform.yaml (for DuckDB v2.0.1), so arc runs whichever build DuckDB installs; `arc upgrade zipfs` pins the build the community registry serves (https://github.com/meridian-online/arcform/blob/main/docs/VETTED_EXTENSIONS.md)\n",
+    "warning: zipfs is vetted on DuckDB v2.0.0, v2.0.1, and this engine is DuckDB v2.0.2; running it anyway (https://github.com/meridian-online/arcform/blob/main/docs/VETTED_EXTENSIONS.md)\n\
+warning: zipfs has no pin under the extensions: key of arcform.yaml (for DuckDB v2.0.2), so arc runs whichever build DuckDB installs; `arc upgrade zipfs` pins the build the community registry serves (https://github.com/meridian-online/arcform/blob/main/docs/VETTED_EXTENSIONS.md)\n",
     "warning: step 'b' (models/b.sql) can run or write SQL that is not in its file: IMPORT DATABASE on line 1. arc does not read the SQL a step builds or writes while it runs, for an extension that SQL installs; running it anyway (https://github.com/meridian-online/arcform/blob/main/docs/VETTED_EXTENSIONS.md)\n\
 warning: could not read statement 1 of b (models/b.sql:1) — treating it as reading nothing\n",
 ];
@@ -1611,7 +1637,7 @@ fn a_protocol_whose_steps_rewrite_no_sql_file_prints_what_it_printed_before() {
                 ("a", "INSTALL zipfs FROM community;\n"),
                 ("b", "FORCE INSTALL zipfs FROM community; LOAD zipfs;\n"),
             ]),
-            "2.0.1",
+            "2.0.2",
         ),
         (
             "IMPORT DATABASE",
@@ -2429,7 +2455,7 @@ fn arc_upgrade_checks_the_engine_version_as_arc_run_does() {
     // On a version inside arc's range that the entry does not name, it prints the warning
     // arc run prints, and pins the build for that version.
     let pinned = Pinned::new(ONE_STEP, "");
-    let up = pinned.arc_on_version(Registry::Serves, "2.0.1", &["upgrade", "zipfs"]);
+    let up = pinned.arc_on_version(Registry::Serves, "2.0.2", &["upgrade", "zipfs"]);
     assert_eq!(up.code, Some(0), "{}", up.stderr);
     let warnings: Vec<&str> = up
         .stderr
@@ -2438,8 +2464,8 @@ fn arc_upgrade_checks_the_engine_version_as_arc_run_does() {
         .collect();
     assert_eq!(warnings.len(), 1, "one warning:\n{}", up.stderr);
     for needle in [
-        "zipfs is vetted on DuckDB v2.0.0",
-        "this engine is DuckDB v2.0.1",
+        "zipfs is vetted on DuckDB v2.0.0, v2.0.1",
+        "this engine is DuckDB v2.0.2",
     ] {
         assert!(
             warnings[0].contains(needle),
@@ -2450,7 +2476,7 @@ fn arc_upgrade_checks_the_engine_version_as_arc_run_does() {
     let manifest = String::from_utf8(pinned.manifest()).unwrap();
     assert!(
         manifest.ends_with(&format!(
-            "extensions:\n  zipfs:\n    v2.0.1:\n      {PLATFORM}: {}\n",
+            "extensions:\n  zipfs:\n    v2.0.2:\n      {PLATFORM}: {}\n",
             served_pin()
         )),
         "{manifest}"

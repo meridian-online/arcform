@@ -15,9 +15,9 @@ FROM --platform=linux/arm64 ${RUST_IMAGE} AS build
 # The DuckDB release arc links and runs SQL steps with: the shared library and
 # the command line, each checked against the digest GitHub publishes for the
 # release asset. One version throughout, the same pin as CI's DUCKDB_VERSION.
-ARG DUCKDB_VERSION=v2.0.0
-ARG DUCKDB_LIBS_SHA256=c60eecf91143ca6bbac55c4f4d40dc22520488b0ac257c86e0fe9a2b451cf2b7
-ARG DUCKDB_CLI_SHA256=859e1875d2a9515fbb4bf8871061437a14af82320da68c753f094c4b776348fe
+ARG DUCKDB_VERSION=v2.0.1
+ARG DUCKDB_LIBS_SHA256=811e8b4d0226f5e531f583aadc798070ffb33b350e3823be563a2ebeb2c68593
+ARG DUCKDB_CLI_SHA256=84e37891fcc45c887e30220f51a4914995cd8174139e87f8efd311ac83c956a7
 # Parallel compile jobs; keep it low on a small machine.
 ARG CARGO_BUILD_JOBS=4
 
@@ -53,7 +53,8 @@ FROM --platform=linux/arm64 ${BASE_IMAGE} AS tools
 
 # uv runs the Python scripts `op: uv@1` steps carry; finetype types and checks
 # columns for `datapackage_describe` and `finetype_validate`, the second loading
-# finetype's DuckDB extension, built for the same DuckDB release arc links. Each
+# finetype's DuckDB extension, built on DuckDB's stable C API so it loads into the
+# release arc links. Each
 # download is checked against the digest GitHub publishes for the release asset.
 ARG UV_VERSION=0.13.12
 ARG UV_SHA256=33566e9a9736a658745e843cae59e9d749c46b370ec1a96394a1bbae4cfc64bc

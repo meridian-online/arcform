@@ -15,7 +15,7 @@ env:
   # crate without the `bundled-duckdb` feature provides the C library and its headers.
   # The `bundled` job below builds DuckDB into the binary instead, as release binaries
   # are built. One version throughout: this pin, the exact `duckdb` crate version in
-  # Cargo.toml (1.20000.0 is v2.0.0), the pin in text-embed-parity.yml, install.sh's
+  # Cargo.toml (1.20001.0 is v2.0.1), the pin in text-embed-parity.yml, install.sh's
   # recommendation and the versions in src/vetted_extensions.json move together,
   # because arc loads extensions into the linked library in-process and an extension
   # loads only into the version it was built for. scripts/check_duckdb_version.py,
@@ -23,7 +23,7 @@ env:
   # version Cargo.lock links. Development builds do not enable libduckdb-sys's
   # `bundled` feature, so the install step below writes the *_DIR / LD_LIBRARY_PATH
   # env vars that libduckdb-sys and the test runtime read.
-  DUCKDB_VERSION: v2.0.0
+  DUCKDB_VERSION: v2.0.1
   # The finetype CLI release the build job installs, and the SHA-256 of its
   # x86_64-unknown-linux-gnu archive (the `.sha256` asset beside it on the release).
   # A new finetype release reaches CI only when these move, so a flag it drops fails
@@ -331,8 +331,8 @@ jobs:
       # tests/reader_parity.rs, which holds that DuckDB's parse reads every SQL file in the repo,
       # the token-cache test in tests/vetted_extensions.rs, and `arc test`'s fixture round
       # trips in src/protocol_test/fixture.rs are #[ignore]d so the step
-      # above reports them as ignored; run them here on the v2.0.0 release command line
-      # the install step put in $HOME/duckdb. Every job runs 2.0.0, so this is
+      # above reports them as ignored; run them here on the v2.0.1 release command line
+      # the install step put in $HOME/duckdb. Every job runs 2.0.1, so this is
       # unconditional. The tests that read from captured answers ran above; with
       # ARC_DUCKDB_RECORD_BIN set, the refusal tests here read live tokens instead, and one
       # compares the captured tokens with them. The `arc run` tests in
@@ -571,15 +571,6 @@ jobs:
             echo "ARCFORM_REQUIRE_FINETYPE_EXT=1"
           } >> "$GITHUB_ENV"
 
-      # Stopgap for duckdb/duckdb-rs#917: libduckdb-sys vendors DuckDB with a development
-      # version ("v2.0.0-dev..."), so the bundled DuckDB would look its extensions up under
-      # a commit hash and refuse the release ones. `cc` reads CXXFLAGS, splits it on
-      # whitespace and passes each piece to the compiler without a shell, so the quotes
-      # stay and the macro is a C string. Remove this step when duckdb-rs ships the fix.
-      - name: Define DuckDB's version for the bundled build
-        shell: bash
-        run: echo "CXXFLAGS=${CXXFLAGS:-} -DDUCKDB_VERSION=\"${DUCKDB_VERSION}\"" >> "$GITHUB_ENV"
-
       # --locked, as release.yml builds: a version bump whose Cargo.lock was not
       # updated fails here, on the pull request, rather than on every leg of the tag.
       - name: test (release, mcp + bundled-duckdb)
@@ -626,11 +617,6 @@ jobs:
           chmod +x "$HOME/duckdb/duckdb"
           "$HOME/duckdb/duckdb" --version
           echo "$HOME/duckdb" >> "$GITHUB_PATH"
-
-      # As in the `bundled` job: the stopgap for duckdb/duckdb-rs#917.
-      - name: Define DuckDB's version for the bundled build
-        shell: bash
-        run: echo "CXXFLAGS=${CXXFLAGS:-} -DDUCKDB_VERSION=\"${DUCKDB_VERSION}\"" >> "$GITHUB_ENV"
 
       # The binary release.yml builds for this target, and a SQL step run through it.
       - name: the release binary links and runs a SQL step

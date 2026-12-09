@@ -66,9 +66,9 @@ owo-colors = "4"
 sqlparser = { version = "0.64", features = ["visitor"] }
 # Pinned exact: arc loads DuckDB extensions (finetype among them) into this library
 # in-process, and an extension loads only into the DuckDB version it was built for.
-# 1.20000.0 is DuckDB v2.0.0. Bump in lockstep with `DUCKDB_VERSION` in
+# 1.20001.0 is DuckDB v2.0.1. Bump in lockstep with `DUCKDB_VERSION` in
 # .github/workflows/ci.yml and the versions in src/vetted_extensions.json.
-duckdb = "=1.20000.0"
+duckdb = "=1.20001.0"
 semver = "1"
 sha2 = "0.10"
 humantime = "2"
@@ -166,18 +166,13 @@ opendal = ["dep:opendal", "dep:opendal-http-transport-reqwest", "dep:reqwest", "
 # it speaks JSON-RPC 2.0 over stdio with the `serde_json` already in the graph.
 mcp = ["cli"]
 # Compile DuckDB into the binary instead of linking the system libduckdb, with the
-# parquet and json extensions: arc reads parquet in-process, and the plain `bundled`
-# build leaves both out. ICU, the third extension the official library carries, is
-# not compiled in: the crate builds it only through its CMake backend
-# (`bundled-cmake`), which works from a duckdb-rs git checkout and not from the
-# crates.io package (whose sources carry core_functions, json and parquet alone), so
-# `cargo install` could not build it. A query that needs ICU, such as `AT TIME ZONE`,
-# loads `icu` from DuckDB's extension directory when `INSTALL icu` has put it there;
-# where it has not, DuckDB's error names `INSTALL icu`.
+# parquet, json and ICU extensions the official library carries: arc reads parquet
+# in-process, and the plain `bundled` build leaves all three out. ICU gives time-zone
+# functions such as `AT TIME ZONE` without an `INSTALL icu`.
 # Release binaries are built with `--features mcp,bundled-duckdb`. Off by default: a
 # cold build compiles DuckDB's C++ and takes tens of minutes, so everyday development
 # links the system library through `DUCKDB_LIB_DIR`.
-bundled-duckdb = ["duckdb/bundled", "duckdb/parquet", "duckdb/json"]
+bundled-duckdb = ["duckdb/bundled", "duckdb/parquet", "duckdb/json", "duckdb/bundled-icu"]
 
 [dev-dependencies]
 # The webhook test verifies arc's signature with the Standard Webhooks library a receiver

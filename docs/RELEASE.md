@@ -41,7 +41,7 @@ The script reads `release.yml` without a YAML library, so it understands only th
 | `update-install-site` | `release` | Sends `scripts/install.sh` to `meridian-online/install` as an `update-install-script` dispatch carrying the tag and repository. |
 | `publish-skills` | `tag-guard`, `release` | Replaces `skills/` in `meridian-online/data-analysis-skills` with the tag's `skills/` and commits "Skills from arc <tag>". It commits nothing when the skills are unchanged, and does nothing when the newest such commit there names a higher version than the tag (it searches the target's full history, not just its tip), so re-running an older tag cannot roll the skills back. Runs one at a time. |
 
-The Linux binaries are built on Ubuntu 22.04, so they need glibc 2.35 or later. Older systems build from source with `CXXFLAGS='-DDUCKDB_VERSION="v2.0.0"' cargo install arcform --locked --features mcp,bundled-duckdb`. The `CXXFLAGS` setting is needed until duckdb-rs fixes [#917](https://github.com/duckdb/duckdb-rs/issues/917); without it the bundled DuckDB reports a development version.
+The Linux binaries are built on Ubuntu 22.04, so they need glibc 2.35 or later. Older systems build from source with `cargo install arcform --locked --features mcp,bundled-duckdb`.
 
 ## The release, step by step
 

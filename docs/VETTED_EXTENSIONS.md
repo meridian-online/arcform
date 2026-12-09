@@ -6,22 +6,22 @@ The list arc enforces is `src/vetted_extensions.json`, compiled into the `arc` b
 
 ## The list
 
-Each extension below has a permissive licence, a build its listed source serves for `linux_amd64` and `osx_arm64`, and a statement that ran it on data and checked the result. The `community` entries were taken from the community registry's descriptors at commit `066ab4d69cfd`, probed for DuckDB v2.0.0 on both platforms on 2026-10-23, and run on v2.0.0 on `osx_arm64`. The five `query_farm` entries (`json_schema`, `minijinja`, `rapidfuzz`, `stochastic` and `textplot`) install from Query.Farm's repository (`https://duckdb-extensions.query.farm`), where from DuckDB 2.0 they are distributed instead of the community registry; each has an MIT licence at its source commit with permissive bundled libraries, v2.0.0 builds on both platforms, and a passing proof on DuckDB v2.0.0. `http_client` and `shellfs` are distributed from Query.Farm too and stay off the list. `dta` has no v2.0.0 build in the community registry; `mlpack`, `onager` and `stats_duck` return to the list only once each meets [Adding an extension](#adding-an-extension) on v2.0.0.
+Each extension below has a permissive licence, a build its listed source serves for `linux_amd64` and `osx_arm64`, and a statement that ran it on data and checked the result. The `community` entries were first probed for DuckDB v2.0.0 on both platforms on 2026-10-23 and run on v2.0.0 on `osx_arm64`. Every entry was installed and run again on DuckDB v2.0.1, on both platforms, on 2026-12-09, with the community registry's descriptors at commit `af8da9aee08b`. The five `query_farm` entries (`json_schema`, `minijinja`, `rapidfuzz`, `stochastic` and `textplot`) install from Query.Farm's repository (`https://duckdb-extensions.query.farm`), where from DuckDB 2.0 they are distributed instead of the community registry; each has an MIT licence at its source commit with permissive bundled libraries, v2.0.0 and v2.0.1 builds on both platforms, and a passing proof on each. `http_client` and `shellfs` are distributed from Query.Farm too and stay off the list. `dta` had no v2.0.0 build in the community registry; it, `mlpack`, `onager` and `stats_duck` were not probed on v2.0.1 and return to the list only once each meets [Adding an extension](#adding-an-extension).
 
 | extension | source | licence | repository | DuckDB version | what was run |
 |---|---|---|---|---|---|
-| `finetype` | `community` | MIT | `meridian-online/finetype` | v2.0.0 | the semantic type of a column and of a value is inferred from what it holds |
-| `h3` | `community` | Apache-2.0 | `isaacbrodsky/h3-duckdb` | v2.0.0 | the hexagonal cell for a point |
-| `json_schema` | `query_farm` | MIT | `query-farm/json_schema` | v2.0.0 | validate JSON documents against a JSON Schema and report broken rules |
-| `minijinja` | `query_farm` | MIT | `query-farm/minijinja` | v2.0.0 | render a template once per row and once over all rows |
-| `rapidfuzz` | `query_farm` | MIT | `query-farm/rapidfuzz` | v2.0.0 | a token-sort ratio between two strings |
-| `splink_udfs` | `community` | MIT | `moj-analytical-services/splink_udfs` | v2.0.0 | names are blocked by the soundex of the surname and compared without diacritics |
-| `stochastic` | `query_farm` | MIT | `query-farm/stochastic` | v2.0.0 | the normal distribution at its known points |
-| `subtoken` | `community` | MIT | `meridian-online/subtoken` | v2.0.0 | embed text and rank by cosine similarity |
-| `textplot` | `query_farm` | MIT | `query-farm/textplot` | v2.0.0 | a text plot from SQL |
-| `us_address_standardizer` | `community` | MIT | `ericmanning/duckdb-address-standardizer` | v2.0.0 | a US address parsed into its parts |
-| `webbed` | `community` | MIT | `teaguesterling/duckdb_webbed` | v2.0.0 | parse XML into rows; write rows as XML |
-| `zipfs` | `community` | MIT | `isaacbrodsky/duckdb-zipfs` | v2.0.0 | read a file inside a zip archive |
+| `finetype` | `community` | MIT | `meridian-online/finetype` | v2.0.0, v2.0.1 | the semantic type of a column and of a value is inferred from what it holds |
+| `h3` | `community` | Apache-2.0 | `isaacbrodsky/h3-duckdb` | v2.0.0, v2.0.1 | the hexagonal cell for a point |
+| `json_schema` | `query_farm` | MIT | `query-farm/json_schema` | v2.0.0, v2.0.1 | validate JSON documents against a JSON Schema and report broken rules |
+| `minijinja` | `query_farm` | MIT | `query-farm/minijinja` | v2.0.0, v2.0.1 | render a template once per row and once over all rows |
+| `rapidfuzz` | `query_farm` | MIT | `query-farm/rapidfuzz` | v2.0.0, v2.0.1 | a token-sort ratio between two strings |
+| `splink_udfs` | `community` | MIT | `moj-analytical-services/splink_udfs` | v2.0.0, v2.0.1 | names are blocked by the soundex of the surname and compared without diacritics |
+| `stochastic` | `query_farm` | MIT | `query-farm/stochastic` | v2.0.0, v2.0.1 | the normal distribution at its known points |
+| `subtoken` | `community` | MIT | `meridian-online/subtoken` | v2.0.0, v2.0.1 | embed text and rank by cosine similarity |
+| `textplot` | `query_farm` | MIT | `query-farm/textplot` | v2.0.0, v2.0.1 | a text plot from SQL |
+| `us_address_standardizer` | `community` | MIT | `ericmanning/duckdb-address-standardizer` | v2.0.0, v2.0.1 | a US address parsed into its parts |
+| `webbed` | `community` | MIT | `teaguesterling/duckdb_webbed` | v2.0.0, v2.0.1 | parse XML into rows; write rows as XML |
+| `zipfs` | `community` | MIT | `isaacbrodsky/duckdb-zipfs` | v2.0.0, v2.0.1 | read a file inside a zip archive |
 
 ### Query.Farm repository
 
@@ -42,11 +42,12 @@ LOAD textplot FROM query_farm;
 
 - `INSTALL <name> FROM community` or `LOAD <name> FROM community`, when `<name>` is not on the list with source `community`.
 - `INSTALL <name> FROM query_farm` or `LOAD <name> FROM query_farm`, when `<name>` is not on the list with source `query_farm` (`http_client` and `shellfs` among them).
-- `CREATE [OR REPLACE] EXTENSION REPOSITORY …`, unless it registers `query_farm` with `WITH PREFIX 'https://duckdb-extensions.query.farm'` and pins both Query.Farm public keys with `USING PUBLIC KEY` (or `USING PUBLIC KEYS`), with neither key missing and no extra key added.
+- `CREATE [OR REPLACE] EXTENSION REPOSITORY …`, unless it registers `query_farm` with `WITH PREFIX 'https://duckdb-extensions.query.farm'` and pins both Query.Farm public keys with `USING PUBLIC KEY` (or `USING PUBLIC KEYS`), with neither key missing and no extra key added. A repository named by its host, as in `CREATE EXTENSION REPOSITORY example.com`, is refused: DuckDB 2.0.1 otherwise fetches that host's definition and trusts it with no opt-in.
 - `INSTALL <name> FROM '<address>'` or `LOAD <name> FROM '<address>'`, whatever the name: a URL or a directory.
-- `INSTALL <name> FROM <repository>` or `LOAD <name> FROM <repository>`, for a repository other than `core`, `community` and `query_farm`, such as `core_nightly`.
+- `INSTALL <name> FROM <repository>` or `LOAD <name> FROM <repository>`, for a repository other than `core`, `community` and `query_farm`, such as `core_nightly`. A host name is read whole, so `FROM core.example.com` names the repository registered for that host, and not `core`.
 - `INSTALL '<path>'`, or `LOAD '<path>' FROM <repository>`, whose name is itself a file or an address. DuckDB reads a name holding a `.`, a `/` or a `\` that way.
 - A statement that names the setting `custom_extension_repository` or `autoinstall_extension_repository`. After `SET custom_extension_repository = '/tmp/ext'`, a bare `INSTALL zipfs;` fetches from `/tmp/ext`, and the second setting does the same for an extension DuckDB installs on its own when a function needs one.
+- A statement that names the setting `allow_extension_repositories`, unless it sets it to `'allowed'` (which registering `query_farm` needs), `'hosts_only'` or `'forbidden'`. DuckDB 2.0.1 defaults it to `'hosts'`.
 - A statement that names the setting `extension_directory`, `extension_directories`, `extension_repository_directory` or `home_directory`, in any form DuckDB takes, `SET`, `SET GLOBAL` and `PRAGMA` among them. Each moves where DuckDB keeps and finds the extensions it installs or the trusted extension repository definitions it verifies them against, `home_directory` because DuckDB keeps both under it when none of the others is set, so a step that sets one installs a file where the check of each pinned extension does not read it, or redirects a custom repository away from its pinned keys. A test asks the DuckDB CLI it runs for each setting whose name holds `extension_` and `director`, or is `home_directory`, and fails naming each one arc does not refuse.
 - A statement that names `allow_parser_override_extension` or `current_dialect`, in any form and whatever value it sets, and a string that names either. Each hands the SQL after it to a parser other than DuckDB's own, which an extension supplies: once `allow_parser_override_extension` is `'fallback'` or `'strict'`, an extension that registers a parser override reads each batch of SQL, and `current_dialect` selects a dialect an extension registers, with a tokenizer of its own that can read comments and strings by other rules. arc reads SQL as DuckDB's own parser does, so it refuses the switch rather than read the SQL after it by the wrong rules. DuckDB v2.0.0 ships no extension that registers either. A string is refused as well because a step can write the SQL a string holds to a file DuckDB runs later, such as `~/.duckdbrc`. DuckDB 2.0 removed `enable_peg_parser()`, the switch to 1.5's second parser, and arc no longer looks for it.
 
@@ -58,7 +59,7 @@ arc reads a SQL file as the DuckDB CLI reads a file given with `-f` with its own
 - The parser's pre-pass, which reads a byte-order mark, a zero-width space (U+200B) and the other unicode spaces it knows as a space, except inside what it reads as a string or a comment.
 - The tokens. arc asks the DuckDB that runs the step for the tokens of each batch, with `sql_tokenize`, which runs nothing and tokenises SQL its parser cannot parse. A comment is not SQL, and neither is text inside a string. A `/* */` comment nests, a `` `name` `` is a quoted name as a `"name"` is, and two `'…'` strings with a line end between them, and no `/* */` comment, are one string. An `INSTALL` takes its name as written: `INSTALL E'a\x5fb'` installs a file called `a\x5fb`, so it is refused as an install by path.
 
-A file the DuckDB gives no tokens for, or tokens arc cannot read, is refused and does not run: arc exits 2, naming the step or hook and its file. `sql_tokenize` lives in DuckDB's autocomplete extension, which DuckDB's release build includes; a build without it, such as Homebrew's 2.0.0 at the time of writing, gives no tokens for any file, so `arc run` refuses it before any step with one message that names the DuckDB and the fix, installing the release build with DuckDB's own installer (`curl https://install.duckdb.org | DUCKDB_VERSION=2.0.0 sh`). arc's install script installs it when the `duckdb` on `PATH` lacks the extension. An empty file, or one holding only dot commands and `#` lines, has no tokens and nothing to refuse. A file's tokens are asked for once for each text it holds: a file read again unchanged (below) is not asked about again.
+A file the DuckDB gives no tokens for, or tokens arc cannot read, is refused and does not run: arc exits 2, naming the step or hook and its file. `sql_tokenize` lives in DuckDB's autocomplete extension, which DuckDB's release build includes; a build without it, such as Homebrew's 2.0.0 at the time of writing, gives no tokens for any file, so `arc run` refuses it before any step with one message that names the DuckDB and the fix, installing the release build with DuckDB's own installer (`curl https://install.duckdb.org | DUCKDB_VERSION=2.0.1 sh`). arc's install script installs it when the `duckdb` on `PATH` lacks the extension. An empty file, or one holding only dot commands and `#` lines, has no tokens and nothing to refuse. A file's tokens are asked for once for each text it holds: a file read again unchanged (below) is not asked about again.
 
 The refusal names the step or hook, the file and line, and what the statement installs, or the setting or parser switch it names. No variable lifts it.
 
@@ -85,7 +86,7 @@ This is not a boundary. A `command:` step can start a DuckDB of its own and inst
 
   The warning says arc does not read the SQL the step builds or writes, and not that the step installs anything. It reads shapes and is not a boundary: a path to `.duckdbrc` assembled from pieces, such as `'~/.duck' || 'dbrc'`, draws no warning. Neither does SQL held in a database. A view or a table macro holds SQL in a database, and a step that reads from it runs that SQL, in the database arc runs the step on or in one the step attaches: after `ATTACH 'lib.duckdb' AS lib;`, `FROM lib.v;` runs what the view `v` holds, which the step's file does not show.
 - What a DuckDB CLI dot command in a SQL file runs, such as the file `.read` names or the program `.shell` starts. arc skips the dot command's line, as DuckDB does.
-- A DuckDB version other than v2.0.0. The CLI's rules above were read from v2.0.0's source, and the tests that run a real DuckDB CLI check them against v2.0.0; another version's were not compared. The tokens are the DuckDB's own, whichever version it is.
+- A DuckDB version other than v2.0.0 and v2.0.1. The CLI's rules above were read from v2.0.0's source, v2.0.1 changes none of the steps they copy, and the tests that run a real DuckDB CLI check them against v2.0.1; another version's were not compared. The tokens are the DuckDB's own, whichever version it is.
 
 ## The DuckDB version
 
