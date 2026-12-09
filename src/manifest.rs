@@ -276,8 +276,9 @@ pub struct Manifest {
     pub selected_target: Option<String>,
 }
 
-/// One entry of `targets:`. Values never appear here: a target names files and
-/// variables, as `credential:` and `notify:` do.
+/// One entry of `targets:`: dotenv files, values for declared parameters, a database
+/// path and a publish mode. It holds no secret: a secret stays in a variable a
+/// `credential:` or `notify:` names, or in a dotenv file the target lists.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TargetConfig {

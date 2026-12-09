@@ -45,7 +45,7 @@ No command but `arc run` takes a target yet. `arc table describe`, `arc table pr
 
 **What records the target.** A run on a target names it in its run log (`run.target`), on the status stream's `run_complete` line, in the `notify:` webhook's body and in a `ducklake_write` snapshot's commit metadata. Each parameter's `source` in the run log reads `target` when the target's `params:` gave its value. Every step and hook gets `ARC_TARGET`. A run on no target writes none of these, so its records read as they did before targets existed.
 
-**Secrets.** A target names files and variables, never values. Keep a secret in a variable a `credential:` or `notify:` names: those stay inside arc and never enter a spawned process's environment. A value that resolves a parameter, from any source, is passed as `ARC_PARAM_<NAME>` to the processes arc starts to do the Protocol's work (`command:` steps, hooks, precondition commands and tool version probes, SQL steps' DuckDB process and subprocess operators), so a secret never belongs in a parameter.
+**Secrets.** A target holds no secrets: it lists dotenv files, a database path, a publish mode and parameter values that are not secret. Keep a secret in a variable a `credential:` or `notify:` names: those stay inside arc and never enter a spawned process's environment. A value that resolves a parameter, from any source, is passed as `ARC_PARAM_<NAME>` to the processes arc starts to do the Protocol's work (`command:` steps, hooks, precondition commands and tool version probes, SQL steps' DuckDB process and subprocess operators), so a secret never belongs in a parameter.
 
 ## The run contract
 

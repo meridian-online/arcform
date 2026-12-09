@@ -230,8 +230,15 @@ impl ProtocolCopy {
             }
         };
         let mut skip = vec![PathBuf::from("build")];
-        let db = Manifest::load(dir).ok().and_then(|m| m.db);
-        if let Some(db) = db.as_deref().and_then(|db| normalise(Path::new(db))) {
+        // Every database the manifest names, its targets' included: a test runs on its own.
+        let dbs: Vec<String> = Manifest::load(dir)
+            .map(|m| {
+                m.db.into_iter()
+                    .chain(m.targets.into_values().filter_map(|t| t.db))
+                    .collect()
+            })
+            .unwrap_or_default();
+        for db in dbs.iter().filter_map(|db| normalise(Path::new(db))) {
             let mut wal = db.clone().into_os_string();
             wal.push(".wal");
             skip.push(PathBuf::from(wal));
@@ -566,10 +573,12 @@ LINE 1: SELECT error('x')\n         ^\n";
         for (path, text) in [
             (
                 "arcform.yaml",
-                "name: t\ndb: ./data.duckdb\nsteps:\n  - name: s\n    command: \"true\"\n",
+                "name: t\ndb: ./data.duckdb\ntargets:\n  prod:\n    db: prod.duckdb\nsteps:\n  - name: s\n    command: \"true\"\n",
             ),
             ("data.duckdb", "db"),
             ("data.duckdb.wal", "wal"),
+            ("prod.duckdb", "db"),
+            ("prod.duckdb.wal", "wal"),
             ("build/.arcform/runs/r.json", "{}"),
             ("models/m.sql", "SELECT 1;"),
         ] {
@@ -588,6 +597,8 @@ LINE 1: SELECT error('x')\n         ^\n";
         assert!(!path.join("build").exists());
         assert!(!path.join("data.duckdb").exists());
         assert!(!path.join("data.duckdb.wal").exists());
+        assert!(!path.join("prod.duckdb").exists());
+        assert!(!path.join("prod.duckdb.wal").exists());
         drop(copy);
         assert!(!path.exists(), "the copy outlived its guard");
 
