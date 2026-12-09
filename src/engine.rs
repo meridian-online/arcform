@@ -4116,8 +4116,10 @@ mod tests {
     #[test]
     fn the_linked_duckdb_has_icu() {
         let conn = duckdb::Connection::open_in_memory().unwrap();
-        conn.execute_batch("SET autoinstall_known_extensions = false")
-            .unwrap();
+        conn.execute_batch(
+            "SET autoinstall_known_extensions = false; SET autoload_known_extensions = false",
+        )
+        .unwrap();
         let hour: i64 = conn
             .query_row(
                 "SELECT hour(TIMESTAMPTZ '2026-01-01 00:00:00+00' AT TIME ZONE 'Asia/Tokyo')",

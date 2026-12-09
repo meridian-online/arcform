@@ -875,7 +875,7 @@ pub(crate) mod recorded {
     use super::*;
     use std::sync::{Mutex, OnceLock};
 
-    /// Names the DuckDB 2.0 build the ignored tests ask. `ci.yml` points it at the v2.0.0
+    /// Names the DuckDB 2.0 build the ignored tests ask. `ci.yml` points it at the v2.0.1
     /// release CLI and sets it.
     pub(crate) const BIN_ENV: &str = "ARC_DUCKDB_RECORD_BIN";
     const RECORD_ENV: &str = "ARC_RECORD_TOKENS";

@@ -490,7 +490,7 @@ mod tests {
     #[test]
     fn a_sql_step_reading_a_url_refuses_the_test() {
         use crate::introspect::test_reading;
-        // DuckDB v2.0.0's reading of this exact SQL is recorded, so no DuckDB starts.
+        // DuckDB v2.0.1's reading of this exact SQL is recorded, so no DuckDB starts.
         let sql = crate::duckdb_lineage::recorded_steps::URL_BARE;
         let err = test_reading::with(test_reading::recorded, || {
             plan(

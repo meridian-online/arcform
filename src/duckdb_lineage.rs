@@ -250,7 +250,7 @@ pub(crate) fn read_step(duckdb: &DuckDbProgram, sql: &str) -> Result<StepReading
 const GIVES_A_TREE: &str = "SELECT 1";
 
 /// The two questions the reader asks. A DuckDB process answers them, and the tests
-/// answer them from what DuckDB v2.0.0 answered.
+/// answer them from what DuckDB v2.0.1 answered.
 trait Ask {
     /// The tokens of the step's file, batch by batch, as [`crate::duckdb_tokens`] reads them.
     fn tokens(&mut self, file: &[u8]) -> Result<FileTokens, Refusal>;
@@ -1725,7 +1725,7 @@ fn quotes(v: &Value, text: &str) -> bool {
 }
 
 /// Steps `crate::introspect`'s tests read through the reader, and the reading of each
-/// from the answers DuckDB v2.0.0 gave. Each is read by a check below, so it is recorded.
+/// from the answers DuckDB v2.0.1 gave. Each is read by a check below, so it is recorded.
 #[cfg(test)]
 pub(crate) mod recorded_steps {
     pub(crate) const ASOF: &str =
@@ -1890,11 +1890,11 @@ mod tests {
     use super::*;
     use crate::duckdb_tokens::tokenize_with;
 
-    /// Names the DuckDB 2.0 build the ignored tests ask. `ci.yml` points it at the v2.0.0 release CLI
+    /// Names the DuckDB 2.0 build the ignored tests ask. `ci.yml` points it at the v2.0.1 release CLI
     /// and sets it.
     const RECORD_ENV: &str = "ARC_DUCKDB_RECORD_BIN";
 
-    /// What DuckDB v2.0.0 answered for the tree of each text the reader asked about, keyed
+    /// What DuckDB v2.0.1 answered for the tree of each text the reader asked about, keyed
     /// by that text. The tokens of each step are the ones `crate::duckdb_tokens::recorded`
     /// holds, as the refusals' tests read them. The ignored test
     /// `the_recorded_answers_are_what_duckdb_answers` compares these with what the
@@ -3200,7 +3200,7 @@ mod tests {
     }
 
     /// A DuckDB before 2.0 has no `sql_tokenize`. The answer is the recorded one with a 1.x
-    /// version, since the recorded answers are v2.0.0's. The rule is the one the
+    /// version, since the recorded answers are v2.0.1's. The rule is the one the
     /// refusals' tokens are held to, in `crate::duckdb_tokens`.
     #[test]
     fn a_duckdb_older_than_2_is_refused_naming_its_version() {

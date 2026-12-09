@@ -468,7 +468,7 @@ pub(crate) mod test_reading {
         result.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
     }
 
-    /// DuckDB v2.0.0's reading of `sql`, from the recorded answers.
+    /// DuckDB v2.0.1's reading of `sql`, from the recorded answers.
     pub(crate) fn recorded(sql: &str) -> Result<StepReading, Refusal> {
         Ok(crate::duckdb_lineage::recorded_steps::reading(sql))
     }
@@ -1928,7 +1928,7 @@ mod tests {
         );
     }
 
-    /// What the rules make of DuckDB's reading of `sql`, from the answers DuckDB v2.0.0
+    /// What the rules make of DuckDB's reading of `sql`, from the answers DuckDB v2.0.1
     /// gave for it: what [`read_sql_for_engine`] reads by default, before the fallback.
     fn read_by_duckdb(sql: &str) -> Vec<SqlAssets> {
         recorded_steps::read(sql)
@@ -1948,7 +1948,7 @@ mod tests {
     }
 
     /// [`read_by_duckdb`], as one set: for the forms sqlparser-rs does not parse. `sql` is
-    /// one of the steps DuckDB v2.0.0's answers are recorded for.
+    /// one of the steps DuckDB v2.0.1's answers are recorded for.
     fn duckdb_assets(sql: &str) -> SqlAssets {
         let mut assets = SqlAssets::default();
         for statement in read_by_duckdb(sql) {
@@ -2129,7 +2129,7 @@ mod tests {
         assert_eq!(read[0].outputs, set(&[]), "{sql}");
     }
 
-    /// What the default reader makes of `sql`, from the answers DuckDB v2.0.0 gave for it:
+    /// What the default reader makes of `sql`, from the answers DuckDB v2.0.1 gave for it:
     /// DuckDB's reading, with sqlparser-rs reading each statement it cannot.
     fn read_by_default(sql: &str) -> StepSql {
         duckdb_step(&recorded_steps::reading(sql))

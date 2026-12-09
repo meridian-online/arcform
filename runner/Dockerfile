@@ -53,7 +53,8 @@ FROM --platform=linux/arm64 ${BASE_IMAGE} AS tools
 
 # uv runs the Python scripts `op: uv@1` steps carry; finetype types and checks
 # columns for `datapackage_describe` and `finetype_validate`, the second loading
-# finetype's DuckDB extension, built for the same DuckDB release arc links. Each
+# finetype's DuckDB extension, built on DuckDB's stable C API so it loads into the
+# release arc links. Each
 # download is checked against the digest GitHub publishes for the release asset.
 ARG UV_VERSION=0.13.12
 ARG UV_SHA256=33566e9a9736a658745e843cae59e9d749c46b370ec1a96394a1bbae4cfc64bc
