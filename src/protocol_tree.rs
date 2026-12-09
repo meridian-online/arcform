@@ -383,52 +383,85 @@ fn step_kind_cell(step: &Step) -> String {
     }
 }
 
-/// The derived summary sentence stating whether the Protocol runs any `command:` steps.
-fn shell_step_sentence(steps: &[Step]) -> String {
+/// Lifecycle hooks declared on `manifest`, in execution order.
+fn declared_hooks(manifest: &Manifest) -> Vec<(&'static str, &Step)> {
+    [
+        ("on_init", manifest.hooks.on_init.as_ref()),
+        ("on_success", manifest.hooks.on_success.as_ref()),
+        ("on_failure", manifest.hooks.on_failure.as_ref()),
+        ("on_exit", manifest.hooks.on_exit.as_ref()),
+    ]
+    .into_iter()
+    .filter_map(|(label, opt)| opt.map(|step| (label, step)))
+    .collect()
+}
+
+/// The derived summary sentence stating whether the Protocol runs any `command:` steps
+/// or lifecycle hooks.
+fn shell_step_sentence(manifest: &Manifest) -> String {
+    let steps = &manifest.steps;
+    let hooks = declared_hooks(manifest);
     let total = steps.len();
-    if total == 0 {
+    let hook_count = hooks.len();
+    if total == 0 && hook_count == 0 {
         return "This Protocol declares no steps.".to_string();
     }
-    let shells: Vec<&str> = steps
+    let mut shells: Vec<String> = steps
         .iter()
         .filter(|s| s.command.is_some())
-        .map(|s| s.name.trim())
+        .map(|s| format!("`{}`", s.name.trim()))
         .collect();
+    for (label, hook) in &hooks {
+        if hook.command.is_some() {
+            shells.push(format!("`{}` (`hooks.{label}`)", hook.name.trim()));
+        }
+    }
+    let hook_note = match hook_count {
+        0 => String::new(),
+        1 => " (plus 1 lifecycle hook)".to_string(),
+        n => format!(" (plus {n} lifecycle hooks)"),
+    };
     if shells.is_empty() {
         let has_checks_or_measures = steps.iter().any(|s| s.is_check() || s.is_measure());
+        if total == 0 {
+            return format!(
+                "This Protocol declares no pipeline steps{hook_note}. This Protocol runs no \
+                 opaque `command:`/shell step."
+            );
+        }
         if total == 1 {
             if has_checks_or_measures {
-                return "This Protocol has 1 step, a `check:` or `measure:` step. This Protocol \
-                        runs no opaque `command:`/shell step."
-                    .to_string();
+                return format!(
+                    "This Protocol has 1 step{hook_note}, a `check:` or `measure:` step. This \
+                     Protocol runs no opaque `command:`/shell step."
+                );
             }
-            return "This Protocol has 1 step, a `sql:` model or typed `op:` operator from the \
-                    arcform catalog. This Protocol runs no opaque `command:`/shell step."
-                .to_string();
+            return format!(
+                "This Protocol has 1 step{hook_note}, a `sql:` model or typed `op:` operator \
+                 from the arcform catalog. This Protocol runs no opaque `command:`/shell step."
+            );
         }
         if has_checks_or_measures {
             return format!(
-                "All {total} steps are `sql:` models, `check:` or `measure:` steps, or \
-                 typed `op:` operators from the arcform catalog. This Protocol runs no \
+                "All {total} steps{hook_note} are `sql:` models, `check:` or `measure:` steps, \
+                 or typed `op:` operators from the arcform catalog. This Protocol runs no \
                  opaque `command:`/shell step."
             );
         }
         return format!(
-            "All {total} steps are `sql:` models or typed `op:` operators from the \
+            "All {total} steps{hook_note} are `sql:` models or typed `op:` operators from the \
              arcform catalog. This Protocol runs no opaque `command:`/shell step."
         );
     }
-    let named = shells
-        .iter()
-        .map(|name| format!("`{name}`"))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let lead = if total == 1 {
+    let named = shells.join(", ");
+    let lead = if total == 1 && hook_count == 0 {
         format!("1 step, which runs through an opaque `command:`/shell step: {named}.")
     } else {
+        let step_word = if total == 1 { "step" } else { "steps" };
         let verb = if shells.len() == 1 { "runs" } else { "run" };
         format!(
-            "{total} steps, of which {} {verb} through an opaque `command:`/shell step: {named}.",
+            "{total} {step_word}{hook_note}, of which {} {verb} through an opaque \
+             `command:`/shell step: {named}.",
             shells.len()
         )
     };
@@ -441,22 +474,30 @@ fn shell_step_sentence(steps: &[Step]) -> String {
 }
 
 /// Render the full generated step block, markers included.
-pub(crate) fn render_step_block(steps: &[Step]) -> String {
+pub(crate) fn render_step_block(manifest: &Manifest) -> String {
+    let hooks = declared_hooks(manifest);
     let mut lines = vec![
         OPEN_MARKER.to_string(),
         String::new(),
-        shell_step_sentence(steps),
+        shell_step_sentence(manifest),
     ];
-    if !steps.is_empty() {
+    if !manifest.steps.is_empty() || !hooks.is_empty() {
         lines.push(String::new());
         lines.push("| # | Step | How it runs |".to_string());
         lines.push("|---|---|---|".to_string());
-        for (index, step) in steps.iter().enumerate() {
+        for (index, step) in manifest.steps.iter().enumerate() {
             lines.push(format!(
                 "| {} | `{}` | {} |",
                 index + 1,
                 step.name.trim(),
                 step_kind_cell(step)
+            ));
+        }
+        for (label, hook) in &hooks {
+            lines.push(format!(
+                "| hook ({label}) | `{}` | {} |",
+                hook.name.trim(),
+                step_kind_cell(hook)
             ));
         }
     }
@@ -585,7 +626,7 @@ pub(crate) fn run_protocol_readme(
         };
 
         let eol = if text.contains("\r\n") { "\r\n" } else { "\n" };
-        let wanted = render_step_block(&manifest.steps);
+        let wanted = render_step_block(&manifest);
         let found = &text[start..end];
         let found_norm = found.replace("\r\n", "\n");
         examined += 1;
@@ -754,8 +795,9 @@ mod tests {
     }
 
     #[test]
-    fn render_step_block_handles_empty_ops_checks_and_shells() {
-        let empty = render_step_block(&[]);
+    fn render_step_block_handles_empty_ops_checks_shells_and_hooks() {
+        let empty_manifest = Manifest::from_yaml_str("name: empty\nsteps: []\n").unwrap();
+        let empty = render_step_block(&empty_manifest);
         assert!(
             empty.contains("This Protocol declares no steps."),
             "{empty}"
@@ -776,7 +818,7 @@ steps:
 ",
         )
         .unwrap();
-        let rendered_ops = render_step_block(&ops_only.steps);
+        let rendered_ops = render_step_block(&ops_only);
         assert!(
             rendered_ops.contains(
                 "All 2 steps are `sql:` models or typed `op:` operators from the arcform catalog."
@@ -800,7 +842,7 @@ steps:
 ",
         )
         .unwrap();
-        let rendered_check = render_step_block(&with_check.steps);
+        let rendered_check = render_step_block(&with_check);
         assert!(
             rendered_check.contains(
                 "All 3 steps are `sql:` models, `check:` or `measure:` steps, or typed `op:` operators"
@@ -819,7 +861,7 @@ steps:
 ",
         )
         .unwrap();
-        let rendered_solo_sql = render_step_block(&one_sql.steps);
+        let rendered_solo_sql = render_step_block(&one_sql);
         assert!(
             rendered_solo_sql.contains(
                 "This Protocol has 1 step, a `sql:` model or typed `op:` operator from the arcform catalog."
@@ -837,7 +879,7 @@ steps:
 ",
         )
         .unwrap();
-        let rendered_solo_check = render_step_block(&one_check.steps);
+        let rendered_solo_check = render_step_block(&one_check);
         assert!(
             rendered_solo_check
                 .contains("This Protocol has 1 step, a `check:` or `measure:` step."),
@@ -853,7 +895,7 @@ steps:
 ",
         )
         .unwrap();
-        let rendered_one = render_step_block(&one_shell.steps);
+        let rendered_one = render_step_block(&one_shell);
         assert!(
             rendered_one
                 .contains("1 step, which runs through an opaque `command:`/shell step: `run_sh`."),
@@ -871,7 +913,7 @@ steps:
 ",
         )
         .unwrap();
-        let rendered_two_one_shell = render_step_block(&two_steps_one_shell.steps);
+        let rendered_two_one_shell = render_step_block(&two_steps_one_shell);
         assert!(
             rendered_two_one_shell.contains(
                 "2 steps, of which 1 runs through an opaque `command:`/shell step: `run_sh`."
@@ -897,12 +939,69 @@ steps:
 ",
         )
         .unwrap();
-        let rendered_two = render_step_block(&two_shells.steps);
+        let rendered_two = render_step_block(&two_shells);
         assert!(
             rendered_two.contains(
                 "2 steps, of which 2 run through an opaque `command:`/shell step: `first`, `second`."
             ),
             "{rendered_two}"
+        );
+
+        let sql_with_shell_hook = Manifest::from_yaml_str(
+            "\
+name: hooked
+steps:
+  - name: load
+    sql: models/load.sql
+hooks:
+  on_success:
+    name: notify
+    command: \"echo ok\"
+",
+        )
+        .unwrap();
+        let rendered_hooked = render_step_block(&sql_with_shell_hook);
+        assert!(
+            rendered_hooked.contains(
+                "1 step (plus 1 lifecycle hook), of which 1 runs through an opaque `command:`/shell step: `notify` (`hooks.on_success`)."
+            ),
+            "{rendered_hooked}"
+        );
+        assert!(
+            rendered_hooked.contains(&format!(
+                "| hook (on_success) | `notify` | `command:` (shell, sha256 `{}`) |",
+                command_fingerprint("echo ok")
+            )),
+            "{rendered_hooked}"
+        );
+
+        let only_sql_hooks = Manifest::from_yaml_str(
+            "\
+name: sql_hooks
+steps: []
+hooks:
+  on_init:
+    name: setup
+    sql: hooks/setup.sql
+  on_exit:
+    name: cleanup
+    sql: hooks/cleanup.sql
+",
+        )
+        .unwrap();
+        let rendered_sql_hooks = render_step_block(&only_sql_hooks);
+        assert!(
+            rendered_sql_hooks.contains(
+                "This Protocol declares no pipeline steps (plus 2 lifecycle hooks). This Protocol runs no opaque `command:`/shell step."
+            ),
+            "{rendered_sql_hooks}"
+        );
+        assert!(
+            rendered_sql_hooks.contains("| hook (on_init) | `setup` | `sql: hooks/setup.sql` |")
+        );
+        assert!(
+            rendered_sql_hooks
+                .contains("| hook (on_exit) | `cleanup` | `sql: hooks/cleanup.sql` |")
         );
     }
 

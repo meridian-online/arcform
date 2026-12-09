@@ -1598,10 +1598,10 @@ mod tests {
     // real shipping manifest through the case-collision gate before this one, which
     // is exactly why the gate could refuse one (the real edgar_gleif manifest — see
     // `validate_no_case_collisions`'s doc for the eight-collision shape it used to
-    // trip) and nothing here would have gone red. Byte-identical copies of all four
-    // manifests `open-analytics` ships, vendored under `tests/fixtures/
-    // open_analytics/` (both repos are public) so this is self-contained on CI, which
-    // checks out only this repo. A future manifest edit — or a future narrowing of
+    // trip) and nothing here would have gone red. Vendored copies of four manifests
+    // from `open-analytics` live under `tests/fixtures/open_analytics/` (see `SOURCE.md`
+    // for the sync commit and documented adjustments) so this is self-contained on CI,
+    // which checks out only this repo. A future manifest edit — or a future narrowing of
     // this gate — that starts refusing a shape one of these four actually uses
     // reddens here.
     #[test]

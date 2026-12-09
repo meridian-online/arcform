@@ -1301,11 +1301,13 @@ impl Manifest {
         }
 
         // Top-level `assets:` overrides can also declare which step produces a path.
+        // Skip overrides naming a step absent from `self.steps` so an unknown step
+        // stays an asset-graph warning rather than a misleading two-writer refusal.
         let mut sorted_assets: Vec<(&String, &AssetOverride)> = self.assets.iter().collect();
         sorted_assets.sort_by_key(|(name, _)| *name);
         for (raw, override_entry) in sorted_assets {
             let trimmed = raw.trim();
-            if trimmed.is_empty() {
+            if trimmed.is_empty() || !seen_names.contains(&override_entry.produced_by) {
                 continue;
             }
             let kind = crate::asset_kind::default_kind_for_declared_name(trimmed);
@@ -3286,5 +3288,19 @@ steps:
             .to_string();
         assert!(err.contains("datapackage.json"), "{err}");
         assert!(err.contains("first, second"), "{err}");
+
+        let unknown_override_producer = "\
+name: demo
+steps:
+  - name: first
+    command: echo a
+    produces: [build/a.csv]
+assets:
+  build/a.csv:
+    produced_by: ghost
+";
+        Manifest::from_yaml_str(unknown_override_producer).expect(
+            "override referencing a nonexistent step must not masquerade as a second writer",
+        );
     }
 }

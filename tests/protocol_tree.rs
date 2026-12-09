@@ -924,3 +924,65 @@ fn protocol_readme_write_preserves_internal_symlink_and_updates_target() {
     let check = run_arc(&["protocol", "readme", "proto"], tmp.path());
     assert_eq!(check.code, 0, "{}", check.stderr);
 }
+
+#[test]
+fn protocol_readme_reports_command_hooks_and_catches_hook_edits() {
+    let tmp = tempfile::tempdir().unwrap();
+    let hook_v1 = "\
+name: hooked
+steps:
+  - name: load
+    sql: models/load.sql
+hooks:
+  on_success:
+    name: notify
+    command: \"echo done\"
+";
+    write_protocol_with_readme(tmp.path(), "hooked", hook_v1, "# hooked\n");
+    let wrote = run_arc(&["protocol", "readme", "--write", "hooked"], tmp.path());
+    assert_eq!(wrote.code, 0, "{}", wrote.stderr);
+
+    let readme = fs::read_to_string(tmp.path().join("hooked/README.md")).unwrap();
+    assert!(
+        readme.contains(
+            "1 step (plus 1 lifecycle hook), of which 1 runs through an opaque `command:`/shell step: `notify` (`hooks.on_success`)."
+        ),
+        "{readme}"
+    );
+    assert!(
+        readme.contains(&format!(
+            "| hook (on_success) | `notify` | {} |",
+            fingerprint("echo done")
+        )),
+        "{readme}"
+    );
+
+    // Editing the hook's command line makes check mode fail with exit 1.
+    fs::write(
+        tmp.path().join("hooked/arcform.yaml"),
+        hook_v1.replace("echo done", "echo done!"),
+    )
+    .unwrap();
+    let drift = run_arc(&["protocol", "readme", "hooked"], tmp.path());
+    assert_eq!(
+        drift.code, 1,
+        "stdout:\n{}\nstderr:\n{}",
+        drift.stdout, drift.stderr
+    );
+    assert!(
+        drift.stderr.contains(&format!(
+            "-| hook (on_success) | `notify` | {} |",
+            fingerprint("echo done")
+        )),
+        "{}",
+        drift.stderr
+    );
+    assert!(
+        drift.stderr.contains(&format!(
+            "+| hook (on_success) | `notify` | {} |",
+            fingerprint("echo done!")
+        )),
+        "{}",
+        drift.stderr
+    );
+}
