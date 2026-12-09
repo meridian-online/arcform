@@ -13,10 +13,11 @@
 //! These are auditors, so they read by a code path apart from the publish step's.
 //! The download here is its own: a ureq agent that follows no redirect, insists on
 //! a `Content-Length` and refuses a body that stops short of it, and hashes the bytes
-//! as they arrive. Every verb reaches the object through it first, so an object not
-//! served is a finding and a redirect is reported the same way in each; the reads
-//! that follow (the footer through httpfs, the catalogue and run logs through the
-//! lake reader) are of an address already shown to answer. The publish step hashes the local file it uploads and never reads
+//! as they arrive. Every verb asks for the object through it first, so an object not
+//! served is a finding and a redirect at its address is reported the same way in
+//! each. The reads after that are not held to the no-redirect rule: the footer is
+//! read through httpfs, which may still follow a redirect, and the catalogue and run
+//! logs are other addresses, read by the lake reader, which follows redirects. The publish step hashes the local file it uploads and never reads
 //! the served copy back; `arc lake descriptor` reads only the served copy's length,
 //! so a copy rewritten to other bytes of the same length is caught here and not
 //! there. What the lake recorded is read with `arc lake descriptor`'s reader of the
@@ -264,10 +265,12 @@ fn declared(url: &str, from: &Declared) -> Result<(Measured, String)> {
 /// `arc object verify`: download the object at `url` and hold its length and SHA-256
 /// to what `from` declares.
 pub(crate) fn verify(url: &str, from: &Declared, out: &mut impl Write) -> Result<()> {
-    // The object first, so one that is not served is the same finding whatever
-    // declares it, before the lake is asked about it.
-    let served = measure(url)?;
+    // The object's first byte before anything else, so one that is not served is the
+    // same finding whatever declares it; the declaration before the whole download,
+    // so a bad one is refused without fetching a large object.
+    request(url, Some("bytes=0-0"))?;
     let (expected, source) = declared(url, from)?;
+    let served = measure(url)?;
     let mut differ = Vec::new();
     if served.bytes != expected.bytes {
         differ.push(format!(
@@ -298,8 +301,9 @@ pub(crate) fn verify(url: &str, from: &Declared, out: &mut impl Write) -> Result
 /// `arc object trace`: download the object at `url` and name the Run that made it,
 /// from the lake whose catalogue is `catalog`.
 pub(crate) fn trace(url: &str, catalog: &str, out: &mut impl Write) -> Result<()> {
-    let served = measure(url)?;
+    request(url, Some("bytes=0-0"))?;
     let lake = open_lake(catalog)?;
+    let served = measure(url)?;
     let (table, publication) = match lake.served(url) {
         Ok(Served::Published { table, publication }) => (table, publication),
         Ok(Served::NoTable) => {
