@@ -720,8 +720,13 @@ impl Job<'_> {
     /// after its snapshot lands, and leaves no report in its record, still says what
     /// it uploaded (see [`crate::lake::descriptor`]).
     fn commit_info(&self, run_record: Option<String>) -> Result<serde_json::Value> {
-        let copies = self
-            .readable()
+        // A local publish serves nothing at `public_base`, so it names no copy there.
+        let readable = if run_record.is_some() {
+            self.readable()
+        } else {
+            Vec::new()
+        };
+        let copies = readable
             .into_iter()
             .map(|(file, key)| {
                 let (bytes, sha256) = file_digest(&file)?;
@@ -1984,6 +1989,25 @@ credential:
             .filter(|n| n.ends_with(".ducklake"))
             .collect();
         assert_eq!(names, ["test.ducklake"]);
+        // It serves nothing at `public_base`, so its snapshot names no copy there.
+        let conn = crate::scratch_duckdb::open_in_memory().unwrap();
+        conn.execute_batch(&format!(
+            "LOAD ducklake; ATTACH {} AS l (READ_ONLY);",
+            sql_string_literal(&format!(
+                "ducklake:{}",
+                p.join("build/lake/test.ducklake").display()
+            ))
+        ))
+        .unwrap();
+        let info: String = conn
+            .query_row(
+                "SELECT commit_extra_info FROM ducklake_snapshots('l') ORDER BY snapshot_id DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let info: serde_json::Value = serde_json::from_str(&info).unwrap();
+        assert_eq!(info["copies"], json!([]), "{info}");
     }
 
     /// A directory's kind is read from its trailing `/`, as every asset name's is, so

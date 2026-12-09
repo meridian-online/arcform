@@ -362,6 +362,8 @@ impl Lake {
         let mut intended: Option<Publication> = None;
         let mut missing = Vec::new();
         for w in writes {
+            // Only a live publish names a run record: a local one serves nothing at
+            // the live address, so its snapshot says nothing about the copy there.
             let upload = match &w.record {
                 Some(record_url) => match self.record(record_url)? {
                     Some(record) => upload_of(&record, record_url, url)?,
@@ -370,7 +372,7 @@ impl Lake {
                         Upload::Absent
                     }
                 },
-                None => Upload::Absent,
+                None => continue,
             };
             match upload {
                 Upload::Unchanged => {}
@@ -568,7 +570,7 @@ pub(crate) mod fixture {
             self.root.join("catalog/open.ducklake")
         }
 
-        fn sql(&self, sql: &str) {
+        pub fn sql(&self, sql: &str) {
             let conn = crate::scratch_duckdb::open_in_memory().unwrap();
             conn.execute_batch(&format!(
                 "LOAD ducklake; ATTACH 'ducklake:{c}' AS l (DATA_PATH '{d}/data/'); {sql} DETACH l;",
@@ -977,6 +979,31 @@ mod tests {
                 && err.contains("runs/run-1.json was not found"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn a_snapshot_naming_no_run_record_is_passed_over_with_its_copies() {
+        let dir = TempDir::new().unwrap();
+        let lake = two_tables(dir.path());
+        // A local publish of other bytes of the same length, as if it named its copy.
+        let info = json!({
+            "op": "ducklake_write",
+            "run_id": null,
+            "run_record": null,
+            "tables": [{"table": "census.fips", "rows": 2}],
+            "copies": [{
+                "url": format!("{}census/fips.parquet", lake.base()),
+                "bytes": 7,
+                "sha256": "ab".repeat(32),
+            }],
+        });
+        lake.sql(&format!(
+            "BEGIN; CALL l.set_commit_message('arcform', 'publish', extra_info => '{info}'); \
+             INSERT INTO l.meta.runs VALUES (1); COMMIT;"
+        ));
+        let d = &descriptors(&lake.catalog_url(), Some("census.fips")).unwrap()["census.fips"];
+        assert_eq!(d["created"], json!("2026-11-14T10:30:03Z"));
+        assert_eq!(d["resources"][0]["hash"], json!(sha(b"fips v1")));
     }
 
     #[test]
