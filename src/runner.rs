@@ -8275,8 +8275,10 @@ steps:
 
         let record = latest_record(dir.path());
         assert_eq!(record["run"]["target"], "prod");
-        // The webhook's body, built from the record, names it too.
+        // The webhook's body, built from the record, names it too, as does `arc runs show`.
         let contract: contract::Contract = serde_json::from_value(record.clone()).unwrap();
+        let body = serde_json::to_value(crate::notify::payload(&contract, None)).unwrap();
+        assert_eq!(body["target"], "prod");
         assert_eq!(crate::notify::checks_json(&contract)["target"], "prod");
         let prefix = record["run"]["params"]
             .as_array()
@@ -8327,6 +8329,8 @@ steps:
         let record = latest_record(dir.path());
         assert!(record["run"].get("target").is_none(), "{}", record["run"]);
         let contract: contract::Contract = serde_json::from_value(record.clone()).unwrap();
+        let body = serde_json::to_value(crate::notify::payload(&contract, None)).unwrap();
+        assert!(body.get("target").is_none(), "{body}");
         assert!(
             crate::notify::checks_json(&contract)
                 .get("target")

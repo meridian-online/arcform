@@ -368,6 +368,10 @@ fn rewrite_manifest(
     map.insert("db".into(), db.into());
     // A test never tells anyone: its webhook would report a run on fixtures as the real one.
     map.remove("notify");
+    // A test runs on the copy's own database and the top-level settings: a target could
+    // name a database outside the copy, require publishing, or share the test database
+    // with the run on no target, which arc refuses.
+    map.remove("targets");
     let Some(steps) = map.get_mut("steps").and_then(Value::as_sequence_mut) else {
         return Err(cannot("it has no list of steps".into()));
     };
@@ -423,6 +427,7 @@ fn run_child(
         .env("NO_COLOR", "1")
         .env(ERROR_FILE_ENV, &error_file)
         .env_remove(PUBLISH_ENV)
+        .env_remove(crate::manifest::TARGET_ENV)
         .env_remove(MEASURE_HISTORY_ENV)
         .stdin(Stdio::null())
         .stdout(Stdio::null())

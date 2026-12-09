@@ -238,6 +238,9 @@ pub(crate) struct Payload<'a> {
     pub failed_checks: Vec<FlaggedCheck<'a>>,
     /// The published run record's address, when the run published one.
     pub record: Option<&'a str>,
+    /// The target the run was on; left out for a run on none, so its body is unchanged.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target: Option<&'a str>,
 }
 
 /// A check that warned or failed, as the payload names it.
@@ -267,6 +270,7 @@ pub(crate) fn payload<'a>(contract: &'a Contract, record: Option<&'a str>) -> Pa
             })
             .collect(),
         record,
+        target: contract.run.target.as_deref(),
     }
 }
 

@@ -19,8 +19,8 @@ pub struct Param {
     /// Default value. If None, the parameter is required (must be provided via CLI or dotenv).
     #[serde(default)]
     pub default: Option<String>,
-    /// The value the selected target's `params:` gives it, set by
-    /// [`Manifest::apply_target`]; never read from or written to `arcform.yaml` here.
+    /// The value the selected target's `params:` gives it, set when a run selects a
+    /// target (`Manifest::select_target`); never read from or written to `arcform.yaml` here.
     /// It ranks below `--param` and above the dotenv files and the default.
     #[serde(skip)]
     pub target_value: Option<String>,

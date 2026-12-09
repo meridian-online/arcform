@@ -105,7 +105,7 @@ A step retries only when it, or `defaults:`, declares `retry:`. Without one, a f
 ```yaml
 retry:
   max_attempts: 4       # including the first
-  backoff_sec: 2        # 2, 4, 8 ... seconds between attempts
+  backoff_sec: 2        # waits 4, 8, 16 ... seconds before attempts 2, 3, 4: backoff_sec * 2^(attempt - 1)
   max_backoff_sec: 60   # no single wait longer than this
   jitter: 0.2           # each wait moves at random by up to 20% either way
   on: [75, io, http, timeout]
