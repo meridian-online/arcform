@@ -909,13 +909,35 @@ fn check_engine(
 }
 
 /// The data check: the stored descriptor held to the copy's rows.
-fn check_data(copy: &Copy, references: &BTreeMap<String, PathBuf>) -> Vec<Finding> {
+fn check_data(
+    copy: &Copy,
+    references: &BTreeMap<String, PathBuf>,
+    urls: &BTreeMap<PathBuf, String>,
+) -> Vec<Finding> {
     let table = &copy.table;
+    // The rules name a referenced copy by its file, a scratch path gone once the check
+    // ends; a finding names it by its address instead.
+    let readable = |line: String| {
+        urls.iter().fold(line, |line, (file, url)| {
+            line.replace(&file.display().to_string(), url)
+        })
+    };
     match crate::operator::descriptor_check::hold(&copy.stored, &copy.file, references) {
         Ok(()) => Vec::new(),
         Err(lines) => lines
             .into_iter()
-            .map(|line| Finding::lake("data", table, format!("{table}: {line}")))
+            .map(|line| {
+                let line = readable(line);
+                // A reference the lake holds no table for: the describe step's own fix
+                // (`references:` in its `with:`) is not this check's.
+                let line = match line.split_once(", which the step cannot read;") {
+                    Some((head, _)) => {
+                        format!("{head}, which no table in the lake has as its resource")
+                    }
+                    None => line,
+                };
+                Finding::lake("data", table, format!("{table}: {line}"))
+            })
             .collect(),
     }
 }
@@ -1096,6 +1118,10 @@ pub(crate) fn check(opts: &Options) -> Result<Outcome> {
         .filter(|c| !c.resource.is_empty())
         .map(|c| (c.resource.clone(), c.file.clone()))
         .collect();
+    let urls: BTreeMap<PathBuf, String> = copies
+        .iter()
+        .map(|c| (c.file.clone(), c.url.clone()))
+        .collect();
     let mut counted = Vec::new();
     for copy in &copies {
         let footer = match read_footer(&copy.file) {
@@ -1111,7 +1137,7 @@ pub(crate) fn check(opts: &Options) -> Result<Outcome> {
         };
         findings.extend(check_footer(copy, &footer));
         findings.extend(check_engine(&lake, copy, &footer, &published, &mut notes));
-        findings.extend(check_data(copy, &references));
+        findings.extend(check_data(copy, &references, &urls));
         counted.push((copy, footer.rows));
     }
     if let Some((rel, text)) = &readme {
@@ -1686,6 +1712,35 @@ mod tests {
             outcome.findings[0].detail.contains("maxLength"),
             "{}",
             outcome.findings[0].detail
+        );
+    }
+
+    #[test]
+    fn a_foreign_key_into_a_resource_the_lake_lacks_is_drift_in_the_lakes_words() {
+        let f = published(
+            |d| {
+                d["resources"][0]["schema"]["foreignKeys"] = json!([
+                    {"fields": ["code"], "reference": {"resource": "states", "fields": ["code"]}}
+                ]);
+            },
+            false,
+            &linked(),
+        );
+        let outcome = check(&options(&f)).unwrap();
+        assert_eq!(
+            kinds(&outcome),
+            vec![("data", DRIFT)],
+            "{:#?}",
+            outcome.findings
+        );
+        let detail = &outcome.findings[0].detail;
+        assert!(
+            detail.contains("which no table in the lake has as its resource"),
+            "{detail}"
+        );
+        assert!(
+            !detail.contains("references:") && !detail.contains("arc-lake-check-"),
+            "{detail}"
         );
     }
 

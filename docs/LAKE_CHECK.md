@@ -11,7 +11,7 @@ arc lake row-counts --catalog https://lake.example/catalog/open.ducklake --readm
 
 ## What it reads
 
-The catalogue's `meta.descriptors` names every table and its readable copy, and each snapshot's commit info names the run log of the run that published it, as `arc lake descriptor` reads them. Every table's readable copy is downloaded once, as `<path>?v=<first 16 hex of its published hash>-<a nonce for this check>` so no cache in front of the lake can answer from an earlier request, into a scratch folder removed when the check ends. Every check of that table then reads the downloaded file.
+The catalogue's `meta.descriptors` names every table and its readable copy, and each snapshot's commit info names the run log of the run that published it, as `arc lake descriptor` reads them. Every table's readable copy is downloaded once, as `<path>?v=<a nonce for this check>` (joined with `&` when the path already has a query string), following no redirect, so no cache in front of the lake can answer from an earlier request. The lake is then asked which publish accounts for a copy of the length read, so the plain address is never read, into a scratch folder removed when the check ends. Every check of that table then reads the downloaded file.
 
 `--protocols DIR` (repeatable) ties each table to the Protocol whose `ducklake_write` step publishes it, and names the address a table not yet in the lake will be published at. `--readme` names the README whose Markdown tables with a `rows` column state each table's size.
 
