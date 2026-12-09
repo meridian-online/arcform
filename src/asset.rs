@@ -1729,7 +1729,7 @@ mod tests {
             (
                 "gleif/arcform.yaml",
                 include_str!("../tests/fixtures/open_analytics/gleif/arcform.yaml"),
-                "dd53c43138be190a1b38aa7e259f603c8880af57eb53f0c4075fcd9663d2f9fd",
+                "a59636f312b761fa0a4c3c3fa5233f1b3239ec66c22f0477f2cda5c3d10682c3",
             ),
             (
                 "gleif/models/load.sql",
@@ -1764,7 +1764,7 @@ mod tests {
             (
                 "edgar/arcform.yaml",
                 include_str!("../tests/fixtures/open_analytics/edgar/arcform.yaml"),
-                "735cb0e3142bc36a6eff2a057630144b69dd7eefa855cf36361e9cfc737b151d",
+                "e7bba6564e67800f2f4a7309f5c439d7b6a44441e85869d3201bda40b991850a",
             ),
             (
                 "edgar/models/load.sql",

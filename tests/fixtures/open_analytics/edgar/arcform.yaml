@@ -165,9 +165,8 @@ steps:
   #
   # `op: uv@1` rather than a bare `python3`: the readback imports duckdb, and a
   # `python3` without it failed the step. uv resolves the interpreter and the package
-  # itself. It rewrites, in place, the Parquet `export_edgar` wrote and the
-  # build/datapackage.json `describe` wrote, so each of those files has two writers; giving
-  # each one writer, as edgar_gleif and the code lists do, is a separate restructure.
+  # itself. It reads build/stage/edgar.parquet and build/stage/described.json, and writes
+  # the published build/edgar.parquet and build/datapackage.json as their single writer.
   - name: stamp_descriptor
     op: uv@1
     with:

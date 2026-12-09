@@ -804,3 +804,58 @@ fn protocol_readme_refuses_symlinked_readme_escaping_protocol_folder() {
         "secret outside content\n"
     );
 }
+
+#[test]
+fn protocol_readme_preserves_crlf_and_reports_partial_writes_on_fault() {
+    let tmp = tempfile::tempdir().unwrap();
+    write_protocol_with_readme(
+        tmp.path(),
+        "datasets/crlf_proto",
+        ALL_OPS_MANIFEST,
+        "# alpha\r\n\r\nProse with CRLF.\r\n",
+    );
+    // A second protocol with no README triggers a fault alongside the rewrite.
+    write_manifest(
+        tmp.path(),
+        "datasets/missing_readme",
+        &plain_manifest("missing_readme"),
+    );
+
+    let partial = run_arc(&["protocol", "readme", "--write", "datasets"], tmp.path());
+    assert_eq!(
+        partial.code, 2,
+        "stdout:\n{}\nstderr:\n{}",
+        partial.stdout, partial.stderr
+    );
+    assert!(
+        partial.stdout.contains("rewrote 1 block(s)")
+            && partial
+                .stdout
+                .contains("wrote datasets/crlf_proto/README.md"),
+        "partial write must be reported before fault exit:\n{}",
+        partial.stdout
+    );
+    assert!(
+        partial.stderr.contains("has no README.md beside it"),
+        "{}",
+        partial.stderr
+    );
+
+    let written = fs::read_to_string(tmp.path().join("datasets/crlf_proto/README.md")).unwrap();
+    assert!(
+        written.contains("\r\n"),
+        "CRLF should be preserved: {written:?}"
+    );
+    assert!(
+        !written.replace("\r\n", "").contains('\n'),
+        "every line ending in a CRLF README should remain CRLF: {written:?}"
+    );
+
+    // Check mode accepts the CRLF README without false disagreement.
+    let check = run_arc(&["protocol", "readme", "datasets/crlf_proto"], tmp.path());
+    assert_eq!(
+        check.code, 0,
+        "stdout:\n{}\nstderr:\n{}",
+        check.stdout, check.stderr
+    );
+}

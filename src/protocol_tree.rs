@@ -560,21 +560,28 @@ pub(crate) fn run_protocol_readme(
             }
         };
 
+        let eol = if text.contains("\r\n") { "\r\n" } else { "\n" };
         let wanted = render_step_block(&manifest.steps);
         let found = &text[start..end];
+        let found_norm = found.replace("\r\n", "\n");
         examined += 1;
 
         if write {
-            if found != wanted {
+            if found_norm != wanted {
+                let wanted_eol = if eol == "\r\n" {
+                    wanted.replace('\n', "\r\n")
+                } else {
+                    wanted
+                };
                 let updated = if start == end {
-                    let trimmed = text.trim_end_matches('\n');
+                    let trimmed = text.trim_end_matches(['\r', '\n']);
                     if trimmed.is_empty() {
-                        format!("## The step list\n\n{wanted}\n")
+                        format!("## The step list{eol}{eol}{wanted_eol}{eol}")
                     } else {
-                        format!("{trimmed}\n\n## The step list\n\n{wanted}\n")
+                        format!("{trimmed}{eol}{eol}## The step list{eol}{eol}{wanted_eol}{eol}")
                     }
                 } else {
-                    format!("{}{}{}", &text[..start], wanted, &text[end..])
+                    format!("{}{}{}", &text[..start], wanted_eol, &text[end..])
                 };
                 if let Err(error) = write_atomic(&readme_path, updated.as_bytes()) {
                     faults.push(format!(
@@ -588,13 +595,13 @@ pub(crate) fn run_protocol_readme(
             continue;
         }
 
-        if found != wanted {
+        if found_norm != wanted {
             disagreements.push(format!(
                 "{}: its step block is not the step list {} declares",
                 readme_path.display(),
                 manifest_path.display()
             ));
-            disagreements.extend(line_diff(&readme_path, found, &wanted));
+            disagreements.extend(line_diff(&readme_path, &found_norm, &wanted));
         }
     }
 
@@ -605,6 +612,13 @@ pub(crate) fn run_protocol_readme(
     )?;
     for manifest_path in &collected.manifests {
         writeln!(out, "  {}", manifest_path.display())?;
+    }
+
+    if write && !written.is_empty() {
+        writeln!(out, "\nprotocol readme: rewrote {} block(s)", written.len())?;
+        for path in &written {
+            writeln!(out, "  wrote {}", path.display())?;
+        }
     }
 
     if !disagreements.is_empty() {
@@ -635,11 +649,6 @@ pub(crate) fn run_protocol_readme(
                 out,
                 "\nprotocol readme: every block was already what the manifest declares"
             )?;
-        } else {
-            writeln!(out, "\nprotocol readme: rewrote {} block(s)", written.len())?;
-            for path in &written {
-                writeln!(out, "  wrote {}", path.display())?;
-            }
         }
         return Ok(());
     }
