@@ -117,6 +117,35 @@ impl LakeDescriptorConfig {
     }
 }
 
+/// What a step writes: `table`'s finished descriptor to `out`, and every table's to
+/// `all`, each resolved against the Protocol's directory.
+#[cfg(any(feature = "http-fetch", test))]
+pub(super) struct Targets {
+    pub(super) table: Option<(String, std::path::PathBuf)>,
+    pub(super) all: Option<std::path::PathBuf>,
+}
+
+#[cfg(any(feature = "http-fetch", test))]
+impl LakeDescriptorConfig {
+    pub(super) fn targets(&self, dir: &std::path::Path) -> Targets {
+        Targets {
+            table: self
+                .table
+                .clone()
+                .zip(self.out.as_ref().map(|out| dir.join(out))),
+            all: self.all.as_ref().map(|all| dir.join(all)),
+        }
+    }
+}
+
+/// What a step from `with` writes, for the test that holds a key left out to
+/// taking no value.
+#[cfg(test)]
+pub(super) fn plan(with: &Value, dir: &std::path::Path) -> Result<serde_json::Value> {
+    let targets = LakeDescriptorConfig::parse(with)?.targets(dir);
+    Ok(serde_json::json!({ "table": targets.table, "all": targets.all }))
+}
+
 /// The catalogue's address as `crate::lake::descriptor` reads it: a URL as written,
 /// a file resolved against the Protocol's directory.
 #[cfg(feature = "http-fetch")]
@@ -176,16 +205,16 @@ impl Operator for LakeDescriptor {
 
         let mut stderr = String::new();
         let mut report = serde_json::Map::new();
-        if let (Some(table), Some(out)) = (&cfg.table, &cfg.out) {
-            let path = ctx.dir.join(out);
+        let targets = cfg.targets(ctx.dir);
+        if let (Some((table, path)), Some(out)) = (&targets.table, &cfg.out) {
             match stored.get(table) {
                 Some(_) => {
                     let full = lake.full_descriptor(table).map_err(lake_failed)?;
-                    write(&path, &full)?;
+                    write(path, &full)?;
                 }
                 None => {
                     // A stale copy would carry an earlier run's `created`.
-                    match std::fs::remove_file(&path) {
+                    match std::fs::remove_file(path) {
                         Ok(()) => {}
                         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                         Err(e) => return Err(failed(format!("remove {out}: {e}"))),
@@ -199,13 +228,10 @@ impl Operator for LakeDescriptor {
             report.insert("table".into(), json!(table));
             report.insert("in_lake".into(), json!(stored.contains_key(table)));
         }
-        if let Some(all) = &cfg.all {
+        if let Some(all) = &targets.all {
             let every = lake.every_descriptor().map_err(lake_failed)?;
             report.insert("tables".into(), json!(every.len()));
-            write(
-                &ctx.dir.join(all),
-                &serde_json::Value::Object(every.into_iter().collect()),
-            )?;
+            write(all, &serde_json::Value::Object(every.into_iter().collect()))?;
         }
         Ok(StepOutput {
             stderr,
@@ -307,6 +333,30 @@ mod tests {
             Some(json!({"table": "census.fips", "in_lake": true}))
         );
         assert!(out.stderr.is_empty(), "{}", out.stderr);
+    }
+
+    /// A descriptor that cannot be written fails the step: a run that reported
+    /// success would leave `out` as an earlier run wrote it, carrying that run's
+    /// `created`.
+    #[test]
+    fn a_descriptor_that_cannot_be_written_fails_the_step() {
+        let dir = TempDir::new().unwrap();
+        lake(dir.path());
+        // `out` sits under a file, so no directory can be made for it.
+        std::fs::write(dir.path().join("blocker"), b"").unwrap();
+        let refused = run(
+            dir.path(),
+            &format!("{LOCAL}table: census.fips\nout: blocker/fips.json"),
+        );
+        assert!(
+            refused.is_err(),
+            "a descriptor that cannot be written must fail the step"
+        );
+        let refused = run(dir.path(), &format!("{LOCAL}all: blocker/all.json"));
+        assert!(
+            refused.is_err(),
+            "descriptors that cannot be written to `all` must fail the step"
+        );
     }
 
     #[test]

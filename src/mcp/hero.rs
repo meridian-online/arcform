@@ -305,6 +305,9 @@ fn protocol_run_schema() -> Value {
 // operator_describe
 // ─────────────────────────────────────────────────────────────────────────────
 
+/// The operators arc holds, or one's `with:` schema: `arc operator describe`'s
+/// answer, from the same two functions, with a hint for an agent added to the
+/// listing.
 fn operator_describe(args: &Value) -> ToolResult {
     match args.get("operator").and_then(Value::as_str) {
         None => {

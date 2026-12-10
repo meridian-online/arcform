@@ -818,7 +818,7 @@ pub struct ContractInputs<'a> {
 /// engine version and measure per-table row counts.
 pub fn build_contract(inp: ContractInputs) -> Contract {
     // One connection for both the engine version and every row-count measure.
-    let conn = duckdb::Connection::open(inp.db_path).ok();
+    let conn = crate::scratch_duckdb::open(inp.db_path).ok();
     let duckdb_version = conn.as_ref().and_then(|c| {
         c.query_row("SELECT version()", [], |r| r.get::<_, String>(0))
             .ok()

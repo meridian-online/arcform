@@ -66,6 +66,24 @@ runner/           # The hosted runner image: one run of one pinned Protocol (see
   tests/run.sh    #   the image's acceptance tests, against the stub in tests/stub/
 ```
 
+### `arc mcp`'s tool surface
+
+The command line is canonical and `arc mcp` does not exceed it: each tool mirrors a verb and answers from the same function, so a tool never does what no verb does. Beyond that, `arc mcp` covers one complete loop for a client with no shell: create a Protocol, record its steps, run it, describe and query what it made, and list and restore its versions. A verb outside that loop stays on the command line.
+
+| Tool | Verb |
+|---|---|
+| `infer`, `profile`, `taxonomy`, `validate`, `generate` | `finetype`'s own verbs of those names, run as a child |
+| `protocol_create`, `protocol_read`, `protocol_edit`, `protocol_write_file` | `arc create-protocol`, `arc protocol read --json`, `arc edit-protocol`, `arc protocol write-file` |
+| `operation_describe`, `operation_search`, `operation_record`, `operation_read` | `arc operation list`/`describe` (the tool lists with no `operation`), `search --json`, `record`, `read` |
+| `operator_describe`, `operator_record`, `step_describe` | `arc operator describe` (no operator lists them), `arc operator record`, `arc step describe` |
+| `sql_recognise`, `sql_record`, `sql_rewrite`, `sql_query` | `arc sql recognise`, `record`, `rewrite`, `query` |
+| `protocol_run`, `run_checks` | `arc run`, `arc runs show --json` |
+| `table_describe`, `table_profile`, `table_validate` | `arc table describe`, `profile`, `validate` |
+| `history_list`, `history_restore` | `arc history list --json`, `arc history restore` |
+| `chart_check`, `chart_move_panels`, `report_write` | `arc chart check`, `arc chart move-panels`, `arc report write` |
+
+`tools_list_registers_every_tool` in `src/mcp/mod.rs` pins the list. There is no cap on the number of tools: an earlier aim to keep under 20 was dropped once the loop needed 30, because the rule that each tool mirrors a verb already bounds what `arc mcp` can do. Out of scope, so on the command line only: `init`, `upgrade`, `registry`, `shell`, `test`, `lake`, `object`, `assets`, `skills`, `history show`, `protocol check` and `protocol readme`. A new tool needs its verb first. `arc mcp` serves no `arcform://` resources (`protocol_read` and `history_list` answer what they would have held), and it does not proxy any tool but `finetype`. `finetype mcp` is gone: finetype's command now only names `arc mcp`.
+
 ### `arc mcp` and `protocol_run`
 
 The MCP stdio transport gives standard output to JSON-RPC alone: one message per line, and any other byte there breaks the client's reading of the stream. A run prints a great deal (step progress, the asset graph, the rows a SQL step's `SELECT` prints on the DuckDB command line, whatever a `command:` step writes), so `protocol_run` does not run the Protocol inside the server. It starts `arc run` as a child process from the server's own executable, in the Protocol's directory, with standard input closed and standard output and standard error piped into a buffer that keeps the last 4,000 bytes. When the child exits, the tool returns the run log it wrote under the Protocol's runs directory; when it wrote none, the tool's error carries the exit status and that tail of output.

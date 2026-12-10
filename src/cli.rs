@@ -301,8 +301,9 @@ pub enum Commands {
         cmd: OperationCmd,
     },
 
-    /// Record an operator step (a fetch, an entity resolution, an embedding, an
-    /// export) with its `with:` checked against the operator's schema.
+    /// List the operators arc holds and print one's `with:` schema, and record an
+    /// operator step (a fetch, an entity resolution, an embedding, an export) with
+    /// its `with:` checked against that schema.
     Operator {
         #[command(subcommand)]
         cmd: OperatorCmd,
@@ -1041,10 +1042,18 @@ pub enum StepCmd {
     },
 }
 
-/// The operator verbs. Operator names come from `arc operation describe` with an
-/// operator's name, or the `operator_describe` tool with no arguments.
+/// The operator verbs. Operator names come from `arc operator describe` with no
+/// operator.
 #[derive(Subcommand)]
 pub enum OperatorCmd {
+    /// Print, as JSON, the operators arc holds, or with an operator's name, the
+    /// JSON Schema of the `with:` block its step takes. `arc mcp`'s
+    /// `operator_describe` answers the same.
+    Describe {
+        /// The operator's name, as a step's `op:` names it (for example
+        /// `http_fetch`). Omit to list every operator.
+        operator: Option<String>,
+    },
     /// Record an operator as a new step at the end of a protocol: a step in
     /// arcform.yaml with the operator's name as `op:` and `--with` as its `with:`.
     /// The `with:` is checked against the operator's schema first, and a block
@@ -3452,6 +3461,7 @@ fn dispatch_step(cmd: StepCmd, out: &mut impl Write) -> Result<()> {
 /// to `out`.
 fn dispatch_operator(cmd: OperatorCmd, out: &mut impl Write) -> Result<()> {
     match cmd {
+        OperatorCmd::Describe { operator } => operator_describe(operator.as_deref(), out),
         OperatorCmd::Record {
             operator,
             name,
@@ -3472,6 +3482,22 @@ fn dispatch_operator(cmd: OperatorCmd, out: &mut impl Write) -> Result<()> {
             operator_record(&dir, &request, &history, out)
         }
     }
+}
+
+/// Execute `arc operator describe`: with no operator, the names of the operators
+/// this build holds as `{"operators": [...]}`; with one, its `with:` JSON Schema.
+/// A name the build does not hold is refused with nothing written to `out`.
+fn operator_describe(operator: Option<&str>, out: &mut impl Write) -> Result<()> {
+    let answer = match operator {
+        None => serde_json::json!({ "operators": crate::operator::catalog_names() }),
+        Some(name) => crate::operator::with_schema(name).ok_or_else(|| {
+            Error::Io(std::io::Error::other(format!(
+                "no operator called `{name}` — `arc operator describe` with no operator prints the operators arc holds"
+            )))
+        })?,
+    };
+    writeln!(out, "{answer:#}")?;
+    Ok(())
 }
 
 /// Execute `arc operator record`: hand the request to the record path, which
@@ -4824,6 +4850,60 @@ mod tests {
     fn operation_describe_reports_a_failed_write() {
         let err = operation_describe("filter-rows", &mut FailingWriter).unwrap_err();
         assert!(err.to_string().contains("stdout is closed"), "{err}");
+    }
+
+    #[test]
+    fn operator_describe_lists_every_operator_the_build_holds() {
+        let mut out = Vec::new();
+        dispatch_operator(OperatorCmd::Describe { operator: None }, &mut out)
+            .expect("listing succeeds");
+        let listed: serde_json::Value = serde_json::from_slice(&out).expect("JSON");
+        assert_eq!(
+            listed,
+            serde_json::json!({ "operators": crate::operator::catalog_names() })
+        );
+        assert!(
+            listed["operators"]
+                .as_array()
+                .is_some_and(|ops| ops.iter().any(|op| op == "http_fetch")),
+            "{listed}"
+        );
+    }
+
+    #[test]
+    fn operator_describe_prints_an_operators_with_schema() {
+        let mut out = Vec::new();
+        dispatch_operator(
+            OperatorCmd::Describe {
+                operator: Some("http_fetch".to_string()),
+            },
+            &mut out,
+        )
+        .expect("describe succeeds");
+        let schema: serde_json::Value = serde_json::from_slice(&out).expect("JSON");
+        assert_eq!(
+            Some(schema.clone()),
+            crate::operator::with_schema("http_fetch")
+        );
+        assert_eq!(schema["type"], "object", "{schema}");
+    }
+
+    #[test]
+    fn operator_describe_refuses_an_unknown_operator_writing_nothing() {
+        let mut out = Vec::new();
+        let err = dispatch_operator(
+            OperatorCmd::Describe {
+                operator: Some("no_such_operator".to_string()),
+            },
+            &mut out,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("no operator called `no_such_operator`"),
+            "{err}"
+        );
+        assert!(out.is_empty());
     }
 
     #[test]
