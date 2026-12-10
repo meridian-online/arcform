@@ -396,6 +396,11 @@ pub(crate) fn trace(url: &str, catalog: &str, out: &mut impl Write) -> Result<()
     let rows = [
         ("protocol", text(protocol, "name")),
         ("manifest_sha256", text(protocol, "manifest_sha256")),
+        ("git_commit", text(&protocol["git"], "commit")),
+        (
+            "git_dirty",
+            protocol["git"]["dirty"].as_bool().map(|d| d.to_string()),
+        ),
         ("engine", (!engines.is_empty()).then(|| engines.join(", "))),
         ("target", text(run, "target")),
         ("started_at", text(run, "started_at")),

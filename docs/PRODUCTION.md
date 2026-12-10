@@ -123,7 +123,7 @@ The run log's `attempts` for a step is the attempts it made, which `on:` can end
 
 ## Promotion
 
-Promote code, never data. The commit that ran green on `staging` is the commit that runs on `prod`. A run log names the target and the SHA-256 of the manifest it ran, but not the git commit, and the manifest's hash does not cover the SQL files beside it: until the run log carries the commit, have the scheduler record it (a CI run does) to show which commit passed staging. arc does not copy a staging lake's snapshots into production. A DuckLake snapshot belongs to one catalogue, and re-running a Protocol is cheap for the data arc handles.
+Promote code, never data. The commit that ran green on `staging` is the commit that runs on `prod`. A run log names the target, the SHA-256 of the manifest it ran, and, when the Protocol's folder is in a git checkout, the git commit and whether the tree was dirty (`run.protocol.git`). The manifest's hash does not cover the SQL files beside it, but the commit does: compare `run.protocol.git.commit` in the staging and prod records, and treat `dirty: true` as a run from uncommitted changes. A Protocol run outside a checkout records no commit, so have the scheduler record it. arc does not copy a staging lake's snapshots into production. A DuckLake snapshot belongs to one catalogue, and re-running a Protocol is cheap for the data arc handles.
 
 ## Backfills
 
