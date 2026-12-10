@@ -1099,9 +1099,11 @@ fn duckdb_statement(statement: &duckdb_lineage::Statement) -> SqlAssets {
             assets.destroys.insert(table.name.to_lowercase());
         }
     }
-    // The function a `CALL` runs is a table function, never a table macro, so its name is not
-    // a table: `CALL dbgen(sf = 1)` reads no table `dbgen`. Its tree is `SELECT * FROM f(…)`,
-    // so it is the statement's first call.
+    // The function a `CALL` runs is never recorded as a table: `CALL dbgen(sf = 1)` and `CALL
+    // pragma_version()` read nothing. A `CALL` of a table macro, which DuckDB also runs, so
+    // records nothing for the macro, as a `CALL` did before it was read at all; `SELECT *
+    // FROM recent()` still records `recent`. Its tree is `SELECT * FROM f(…)`, so the
+    // function is the statement's first call.
     let is_call = statement.form == duckdb_lineage::Form::NoData
         && statement
             .text
