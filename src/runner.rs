@@ -801,6 +801,9 @@ pub fn run_with_options(
     // Before DuckDB is asked anything: a Protocol of another engine is not DuckDB's to run.
     manifest.refuse_engine_arc_cannot_run(false)?;
     refuse_unparsed_commands(&manifest)?;
+    // A step this build cannot run, for want of a transport feature, is refused before
+    // DuckDB is asked anything, so a run that could never finish installs nothing.
+    operator::refuse_unrunnable(&manifest)?;
     // A caller name that cannot go in a header is refused before anything is sent.
     crate::user_agent::caller()?;
 

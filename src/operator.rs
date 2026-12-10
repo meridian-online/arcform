@@ -30,9 +30,7 @@ use crate::error::{Error, Result};
 pub(crate) mod bound;
 pub(crate) mod descriptor_check;
 mod ducklake_publish;
-#[cfg(feature = "http-fetch")]
 mod ducklake_write;
-#[cfg(feature = "http-fetch")]
 mod lake_descriptor;
 #[cfg(debug_assertions)]
 mod pack_probe;
@@ -182,6 +180,15 @@ pub trait Operator: Sync {
         false
     }
 
+    /// The cargo feature this build leaves out that the operator needs to run, or
+    /// `None` when this build can run it. An operator is in the [`catalog`] in every
+    /// build, so its step validates and is described either way; only `run` needs
+    /// the feature, and a run refuses such a step before any step runs (see
+    /// [`refuse_unrunnable`]).
+    fn missing_feature(&self) -> Option<&'static str> {
+        None
+    }
+
     /// Local asset packs this step requires at run time. Returns an empty list for
     /// operators that need no downloaded pack; revision pins come from top-level `packs:`.
     fn required_packs(&self, _with: &Value) -> Result<Vec<PackRequirement>> {
@@ -190,9 +197,7 @@ pub trait Operator: Sync {
 }
 
 static PARQUET_EXPORT: ParquetExport = ParquetExport;
-#[cfg(feature = "http-fetch")]
 static HTTP_FETCH: HttpFetch = HttpFetch;
-#[cfg(feature = "http-fetch")]
 static HTML_LINK_DISCOVER: HtmlLinkDiscover = HtmlLinkDiscover;
 static ARCHIVE_EXTRACT: ArchiveExtract = ArchiveExtract;
 static DATAPACKAGE_DESCRIBE: DatapackageDescribe = DatapackageDescribe;
@@ -204,19 +209,21 @@ static UMAP_PROJECT: UmapProject = UmapProject;
 static TEXT_EMBED: TextEmbed = TextEmbed;
 static UV: Uv = Uv;
 static DUCKLAKE_PUBLISH: ducklake_publish::DucklakePublish = ducklake_publish::DucklakePublish;
-#[cfg(feature = "http-fetch")]
 static DUCKLAKE_WRITE: ducklake_write::DucklakeWrite = ducklake_write::DucklakeWrite;
-#[cfg(feature = "http-fetch")]
 static LAKE_DESCRIPTOR: lake_descriptor::LakeDescriptor = lake_descriptor::LakeDescriptor;
-#[cfg(feature = "opendal")]
 static OPENDAL_FETCH: OpendalFetch = OpendalFetch;
 
-/// The built-in operator catalog. Some entries are feature-gated: the ureq-backed
-/// ops (`http_fetch`, `html_link_discover`, and `ducklake_write`, whose object store
-/// sends its requests with ureq) appear only under `http-fetch`
-/// (enabled via `cli`; a `default-features = false` library consumer builds without
-/// them and without ureq — see Cargo.toml), and `opendal_fetch` only under `opendal`
-/// (off by default to keep the single binary lean).
+/// The built-in operator catalog: every operator, in every build.
+///
+/// A transport feature gates only an operator's `run`, never its name, version,
+/// `with:` config or the assets it declares, so a build without the transport still
+/// validates and describes a manifest that names the operator. The ureq-backed ops
+/// (`http_fetch`, `html_link_discover`, and the lake's `ducklake_write` and
+/// `lake_descriptor`) run only under `http-fetch` (enabled via `cli`; a
+/// `default-features = false` library consumer builds without ureq, see Cargo.toml),
+/// and `opendal_fetch` runs only under `opendal` (off by default to keep the single
+/// binary lean). Run without its feature, each fails naming the feature it needs:
+/// see [`transport_missing`].
 fn catalog() -> Vec<&'static dyn Operator> {
     #[allow(unused_mut)]
     let mut ops: Vec<&'static dyn Operator> = vec![
@@ -231,16 +238,12 @@ fn catalog() -> Vec<&'static dyn Operator> {
         &TEXT_EMBED,
         &UV,
         &DUCKLAKE_PUBLISH,
+        &HTTP_FETCH,
+        &HTML_LINK_DISCOVER,
+        &DUCKLAKE_WRITE,
+        &LAKE_DESCRIPTOR,
+        &OPENDAL_FETCH,
     ];
-    #[cfg(feature = "http-fetch")]
-    ops.extend([
-        &HTTP_FETCH as &'static dyn Operator,
-        &HTML_LINK_DISCOVER as &'static dyn Operator,
-        &DUCKLAKE_WRITE as &'static dyn Operator,
-        &LAKE_DESCRIPTOR as &'static dyn Operator,
-    ]);
-    #[cfg(feature = "opendal")]
-    ops.push(&OPENDAL_FETCH);
     // A test-only operator that requires the packs its `with:` names, so the run's pack
     // handling can be tested end to end before a shipped operator needs a pack. Present
     // only in a debug build, and only when the tests ask for it.
@@ -249,6 +252,38 @@ fn catalog() -> Vec<&'static dyn Operator> {
         ops.push(&pack_probe::PACK_PROBE);
     }
     ops
+}
+
+/// The error for an operator step this build cannot run, because it leaves out
+/// the transport feature the operator runs on: the operator is in the catalog, so
+/// its step validates and is described, but nothing in this build can carry its
+/// requests. `step` is the step's name, or the operator's where the step's is not
+/// known.
+pub(crate) fn transport_missing(step: &str, op: &str, feature: &str) -> Error {
+    Error::StepExecution {
+        step: step.to_string(),
+        source: std::io::Error::other(format!(
+            "operator '{op}' needs arc built with the `{feature}` feature, which this build \
+             leaves out: the step validates here, but only such a build can run it"
+        )),
+    }
+}
+
+/// Refuse a manifest naming an operator this build cannot run, before any step
+/// runs, so a run never stops part-way at a step it could never have run. A build
+/// without the feature once refused such a manifest at load as naming an unknown
+/// operator; it now loads, validates and is described, and only running it is
+/// refused.
+pub(crate) fn refuse_unrunnable(manifest: &crate::manifest::Manifest) -> Result<()> {
+    for step in &manifest.steps {
+        let Some(op) = step.op.as_deref().and_then(|op| resolve(op).ok()) else {
+            continue;
+        };
+        if let Some(feature) = op.missing_feature() {
+            return Err(transport_missing(&step.name, op.name(), feature));
+        }
+    }
+    Ok(())
 }
 
 /// Resolve an `op:` reference (`name` or `name@<semver-req>`) from the catalog,
@@ -303,8 +338,8 @@ pub(crate) fn required_packs_for(
 
 /// Every operator in the built-in [`catalog`], by name, in catalog order.
 ///
-/// `opendal_fetch` appears only when the `opendal` feature is on (it is only in the
-/// catalog then). Used by the `arc mcp` `operator_describe` tool to enumerate the
+/// Every build lists every operator, including one it cannot run for want of a
+/// transport feature (see [`Operator::missing_feature`]). Used by the `arc mcp` `operator_describe` tool to enumerate the
 /// operators an authoring UI can pick from, and by the tests that walk every one.
 #[cfg(any(feature = "mcp", test))]
 pub(crate) fn catalog_names() -> Vec<&'static str> {
@@ -323,9 +358,8 @@ pub(crate) fn catalog_names() -> Vec<&'static str> {
 /// without one). [`description`] reads it too, for each role's `required` and
 /// `min_items` and for the `parameters` left once the roles are taken out.
 ///
-/// It answers for a name whatever the build holds: `opendal_fetch` has a schema in a
-/// build without `opendal`. Whether the build holds an operator is [`catalog`]'s
-/// answer.
+/// It answers alike in every build: `opendal_fetch` has a schema in a build without
+/// `opendal`, as it is in that build's catalog.
 pub(crate) fn with_schema(op_name: &str) -> Option<serde_json::Value> {
     use serde_json::json;
 
@@ -1492,8 +1526,8 @@ fn described(op_name: &str) -> Option<&'static Described> {
 }
 
 /// The description `arc operation describe` prints for the operator called
-/// `op_name`, in the shape it prints for an operation, or `None` when this build's
-/// catalog does not hold it.
+/// `op_name`, in the shape it prints for an operation, or `None` when the catalog
+/// does not hold it. A build describes an operator it cannot run as well.
 ///
 /// Its roles are the `with:` keys [`described`] names; `parameters` is the operator's
 /// [`with_schema`] with those keys taken out of `properties` and `required` and
@@ -1596,7 +1630,7 @@ pub(crate) struct ResolvedOperatorRoles {
 }
 
 /// Resolved roles and web source keys for any operator [`DESCRIBED`] holds,
-/// whether or not this build compiles its runtime implementation.
+/// whether or not this build can run it.
 pub(crate) fn roles_in_any_build(op_ref: &str) -> Option<ResolvedOperatorRoles> {
     let name = bare_name(op_ref);
     let (described, schema) = described(name).zip(with_schema(name))?;
@@ -1945,11 +1979,8 @@ mod with_schema_tests {
     fn configuration_fields_of(op: &str) -> BTreeMap<String, BTreeSet<String>> {
         match op {
             "parquet_export" => configuration_fields::<ParquetExportConfig>(),
-            #[cfg(feature = "http-fetch")]
             "http_fetch" => configuration_fields::<HttpFetchConfig>(),
-            #[cfg(feature = "opendal")]
             "opendal_fetch" => configuration_fields::<OpendalFetchConfig>(),
-            #[cfg(feature = "http-fetch")]
             "html_link_discover" => configuration_fields::<HtmlLinkDiscoverConfig>(),
             "archive_extract" => configuration_fields::<ArchiveExtractConfig>(),
             "datapackage_describe" => configuration_fields::<DatapackageDescribeConfig>(),
@@ -1961,9 +1992,7 @@ mod with_schema_tests {
             "text_embed" => configuration_fields::<TextEmbedConfig>(),
             "uv" => configuration_fields::<UvConfig>(),
             "ducklake_publish" => configuration_fields::<ducklake_publish::DucklakePublishConfig>(),
-            #[cfg(feature = "http-fetch")]
             "ducklake_write" => configuration_fields::<ducklake_write::DucklakeWriteConfig>(),
-            #[cfg(feature = "http-fetch")]
             "lake_descriptor" => configuration_fields::<lake_descriptor::LakeDescriptorConfig>(),
             other => panic!(
                 "operator `{other}` is in the catalogue, but configuration_fields_of does \
@@ -3728,11 +3757,8 @@ ap.add_argument("--nowhere", default=NOWHERE)
         }
         match op {
             "parquet_export" => read_as::<ParquetExportConfig>(with),
-            #[cfg(feature = "http-fetch")]
             "http_fetch" => read_as::<HttpFetchConfig>(with),
-            #[cfg(feature = "opendal")]
             "opendal_fetch" => read_as::<OpendalFetchConfig>(with),
-            #[cfg(feature = "http-fetch")]
             "html_link_discover" => read_as::<HtmlLinkDiscoverConfig>(with),
             "archive_extract" => read_as::<ArchiveExtractConfig>(with),
             "datapackage_describe" => read_as::<DatapackageDescribeConfig>(with),
@@ -3744,9 +3770,7 @@ ap.add_argument("--nowhere", default=NOWHERE)
             "text_embed" => read_as::<TextEmbedConfig>(with),
             "uv" => read_as::<UvConfig>(with),
             "ducklake_publish" => read_as::<ducklake_publish::DucklakePublishConfig>(with),
-            #[cfg(feature = "http-fetch")]
             "ducklake_write" => read_as::<ducklake_write::DucklakeWriteConfig>(with),
-            #[cfg(feature = "http-fetch")]
             "lake_descriptor" => read_as::<lake_descriptor::LakeDescriptorConfig>(with),
             other => panic!(
                 "operator `{other}` is in the catalogue, but configured does not name its \
@@ -4678,10 +4702,8 @@ impl Operator for ParquetExport {
 // which is a separate, larger surface — out of scope here.)
 // ─────────────────────────────────────────────────────────────────────────────
 
-#[cfg(feature = "http-fetch")]
 struct HttpFetch;
 
-#[cfg(feature = "http-fetch")]
 #[derive(Deserialize)]
 #[cfg_attr(test, derive(Debug))]
 #[serde(deny_unknown_fields)]
@@ -4700,7 +4722,6 @@ struct HttpFetchConfig {
     sha256: Option<String>,
 }
 
-#[cfg(feature = "http-fetch")]
 impl HttpFetchConfig {
     fn parse(with: &Value) -> Result<Self> {
         serde_yaml::from_value(with.clone()).map_err(|e| {
@@ -4950,7 +4971,6 @@ fn keep_or_materialise(
     }
 }
 
-#[cfg(feature = "http-fetch")]
 impl Operator for HttpFetch {
     fn name(&self) -> &'static str {
         "http_fetch"
@@ -4976,6 +4996,17 @@ impl Operator for HttpFetch {
         Ok(assets)
     }
 
+    #[cfg(not(feature = "http-fetch"))]
+    fn missing_feature(&self) -> Option<&'static str> {
+        Some("http-fetch")
+    }
+
+    #[cfg(not(feature = "http-fetch"))]
+    fn run(&self, _with: &Value, _ctx: &OpContext) -> Result<StepOutput> {
+        Err(transport_missing("http_fetch", "http_fetch", "http-fetch"))
+    }
+
+    #[cfg(feature = "http-fetch")]
     fn run(&self, with: &Value, ctx: &OpContext) -> Result<StepOutput> {
         use std::io::{Read, Write};
 
@@ -5273,12 +5304,13 @@ impl Operator for HttpFetch {
 // (Cargo.toml) so the default binary stays lean.
 // ─────────────────────────────────────────────────────────────────────────────
 
-#[cfg(feature = "opendal")]
 struct OpendalFetch;
 
-#[cfg(feature = "opendal")]
+// Without `opendal` only `to` is read, for the asset it declares; the rest is still
+// deserialized, so a manifest is validated alike in every build.
 #[derive(Deserialize)]
 #[cfg_attr(test, derive(Debug))]
+#[cfg_attr(not(feature = "opendal"), allow(dead_code))]
 #[serde(deny_unknown_fields)]
 struct OpendalFetchConfig {
     /// Scheme-dispatched source: `https://host/key`, `s3://bucket/key`, …
@@ -5290,7 +5322,6 @@ struct OpendalFetchConfig {
     headers: BTreeMap<String, String>,
 }
 
-#[cfg(feature = "opendal")]
 impl OpendalFetchConfig {
     fn parse(with: &Value) -> Result<Self> {
         serde_yaml::from_value(with.clone()).map_err(|e| {
@@ -5299,7 +5330,6 @@ impl OpendalFetchConfig {
     }
 }
 
-#[cfg(feature = "opendal")]
 impl Operator for OpendalFetch {
     fn name(&self) -> &'static str {
         "opendal_fetch"
@@ -5320,6 +5350,21 @@ impl Operator for OpendalFetch {
         Ok(assets)
     }
 
+    #[cfg(not(feature = "opendal"))]
+    fn missing_feature(&self) -> Option<&'static str> {
+        Some("opendal")
+    }
+
+    #[cfg(not(feature = "opendal"))]
+    fn run(&self, _with: &Value, _ctx: &OpContext) -> Result<StepOutput> {
+        Err(transport_missing(
+            "opendal_fetch",
+            "opendal_fetch",
+            "opendal",
+        ))
+    }
+
+    #[cfg(feature = "opendal")]
     fn run(&self, with: &Value, ctx: &OpContext) -> Result<StepOutput> {
         use opendal::layers::RetryLayer;
         use opendal::{Operator as DalOperator, services};
@@ -6805,10 +6850,8 @@ fn sql_lit(s: &str) -> String {
 // note beside `http_fetch` above. The pure URL helpers below (`url_origin`,
 // `absolutise`, `discover_links`, …) are ungated — they carry no ureq and their
 // unit tests run in every build.
-#[cfg(feature = "http-fetch")]
 struct HtmlLinkDiscover;
 
-#[cfg(feature = "http-fetch")]
 #[derive(Deserialize)]
 #[cfg_attr(test, derive(Debug))]
 #[serde(deny_unknown_fields)]
@@ -6824,7 +6867,6 @@ struct HtmlLinkDiscoverConfig {
     headers: BTreeMap<String, String>,
 }
 
-#[cfg(feature = "http-fetch")]
 impl HtmlLinkDiscoverConfig {
     fn parse(with: &Value) -> Result<Self> {
         serde_yaml::from_value(with.clone()).map_err(|e| {
@@ -6947,7 +6989,6 @@ fn discover_links(
     out
 }
 
-#[cfg(feature = "http-fetch")]
 impl Operator for HtmlLinkDiscover {
     fn name(&self) -> &'static str {
         "html_link_discover"
@@ -6970,6 +7011,21 @@ impl Operator for HtmlLinkDiscover {
         Ok(assets)
     }
 
+    #[cfg(not(feature = "http-fetch"))]
+    fn missing_feature(&self) -> Option<&'static str> {
+        Some("http-fetch")
+    }
+
+    #[cfg(not(feature = "http-fetch"))]
+    fn run(&self, _with: &Value, _ctx: &OpContext) -> Result<StepOutput> {
+        Err(transport_missing(
+            "html_link_discover",
+            "html_link_discover",
+            "http-fetch",
+        ))
+    }
+
+    #[cfg(feature = "http-fetch")]
     fn run(&self, with: &Value, ctx: &OpContext) -> Result<StepOutput> {
         use crate::ingress_meta::DEFAULT_UA;
 
@@ -13137,7 +13193,6 @@ out: build/records.jsonl
         }
     }
 
-    #[cfg(feature = "http-fetch")]
     #[test]
     fn http_fetch_declares_only_its_output() {
         // Ingress produces the local artifact and reads no graph node (the
@@ -13156,14 +13211,116 @@ out: build/records.jsonl
         assert!(resolve("archive_extract@^1.0").is_ok());
     }
 
-    #[cfg(feature = "http-fetch")]
     #[test]
     fn html_link_discover_is_in_catalog() {
         assert!(resolve("html_link_discover@1").is_ok());
         assert!(resolve("html_link_discover@2").is_err()); // version not satisfied
     }
 
-    #[cfg(feature = "http-fetch")]
+    /// Each operator a transport feature carries, with a `with:` block it accepts.
+    const TRANSPORT_OPERATORS: [(&str, &str, bool, &str); 5] = [
+        (
+            "http_fetch",
+            "http-fetch",
+            cfg!(feature = "http-fetch"),
+            "url: https://x.invalid/a.csv\nout: build/a.csv",
+        ),
+        (
+            "html_link_discover",
+            "http-fetch",
+            cfg!(feature = "http-fetch"),
+            "url: https://x.invalid/\npattern: 'a.*\\.zip'\nout: build/urls.txt",
+        ),
+        (
+            "ducklake_write",
+            "http-fetch",
+            cfg!(feature = "http-fetch"),
+            "public_base: https://lake.example/\ncatalog: catalog/t.ducklake\ndata_path: lake/\n\
+             local_catalog: build/lake/t.ducklake\ntables:\n  - table: demo.codes\n    \
+             from: data/codes.parquet\n    descriptor: codes.json\ncredential:\n  type: r2\n  \
+             bucket: b\n  env: { key_id: K, secret: S, account_id: A }",
+        ),
+        (
+            "lake_descriptor",
+            "http-fetch",
+            cfg!(feature = "http-fetch"),
+            "catalog: lake/open.ducklake\nall: build/all.json",
+        ),
+        (
+            "opendal_fetch",
+            "opendal",
+            cfg!(feature = "opendal"),
+            "from: s3://bucket/a.parquet\nto: build/a.parquet",
+        ),
+    ];
+
+    // A build without a transport still knows the operators it carries: each is in the
+    // catalog, validates its `with:`, declares its assets and is described, in every
+    // build. Only running one needs the feature, and a build without it says which.
+    #[test]
+    fn a_transport_operator_is_described_in_every_build_and_runs_only_with_its_feature() {
+        for (name, feature, built, with) in TRANSPORT_OPERATORS {
+            let with: Value = serde_yaml::from_str(with).unwrap();
+            let op = resolve(&format!("{name}@1")).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert!(catalog_names().contains(&name), "{name}");
+            let assets = op.assets(&with).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert!(
+                !assets.produces.is_empty() || !assets.reads.is_empty(),
+                "{name} declares its assets"
+            );
+            assert!(description(name).is_some(), "{name} is described");
+            assert!(with_schema(name).is_some(), "{name} has a `with:` schema");
+            assert_eq!(op.missing_feature(), (!built).then_some(feature), "{name}");
+            if !built {
+                let dir = tempfile::tempdir().unwrap();
+                let ctx = OpContext {
+                    dir: dir.path(),
+                    db_path: &dir.path().join("t.duckdb"),
+                    env: &HashMap::new(),
+                    dotenv: no_dotenv(),
+                    timeout: None,
+                    cache: None,
+                    packs: HashMap::new(),
+                };
+                let err = op.run(&with, &ctx).expect_err(name).to_string();
+                assert!(
+                    err.contains(&format!("`{feature}` feature")),
+                    "{name}: {err}"
+                );
+                assert!(
+                    std::fs::read_dir(dir.path()).unwrap().next().is_none(),
+                    "{name}"
+                );
+            }
+        }
+    }
+
+    // A run refuses a step this build cannot run before any step runs, naming the
+    // step and the feature, where the manifest itself still loads.
+    #[test]
+    fn a_run_refuses_an_operator_its_build_cannot_run_before_any_step() {
+        for (name, feature, built, with) in TRANSPORT_OPERATORS {
+            let indented: String = with.lines().map(|l| format!("\n      {l}")).collect();
+            let yaml = format!(
+                "name: t\nsteps:\n  - name: first\n    command: echo hi\n  \
+                 - name: fetch\n    op: {name}@1\n    with:{indented}\n"
+            );
+            let manifest = crate::manifest::Manifest::from_yaml_str(&yaml)
+                .unwrap_or_else(|e| panic!("{name} loads: {e}\n{yaml}"));
+            let refused = refuse_unrunnable(&manifest);
+            if built {
+                refused.unwrap_or_else(|e| panic!("{name}: {e}"));
+            } else {
+                let err = refused.expect_err(name).to_string();
+                assert!(err.contains("step 'fetch'"), "{name}: {err}");
+                assert!(
+                    err.contains(&format!("`{feature}` feature")),
+                    "{name}: {err}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn html_link_discover_declares_only_its_output() {
         let with: Value = serde_yaml::from_str(
@@ -13175,7 +13332,6 @@ out: build/records.jsonl
         assert!(a.reads.is_empty());
     }
 
-    #[cfg(feature = "http-fetch")]
     #[test]
     fn html_link_discover_rejects_bad_config() {
         // missing required `out`
@@ -13835,7 +13991,6 @@ out: build/records.jsonl
         assert_eq!(written.len(), 1);
     }
 
-    #[cfg(feature = "opendal")]
     #[test]
     fn opendal_fetch_declares_only_its_output() {
         let of: Value =
@@ -13846,7 +14001,6 @@ out: build/records.jsonl
         assert!(a.reads.is_empty());
     }
 
-    #[cfg(feature = "opendal")]
     #[test]
     fn opendal_fetch_accepts_headers() {
         // `headers` is a valid config field on opendal_fetch — it is carried to
@@ -14686,7 +14840,6 @@ out: build/records.jsonl
 
     // A pin that cannot be a SHA-256 is a manifest error, caught where every other
     // `with:` mistake is — at load, by `assets`, before a run starts.
-    #[cfg(feature = "http-fetch")]
     #[test]
     fn a_malformed_pin_is_a_load_time_manifest_error() {
         let with: Value = serde_yaml::from_str(

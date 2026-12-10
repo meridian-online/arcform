@@ -3,7 +3,7 @@
 
 use std::collections::BTreeSet;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::error::{Error, Result};
@@ -11,6 +11,18 @@ use crate::error::{Error, Result};
 /// The reserved schema holding the lake's descriptor tables. A table may not be
 /// published into it.
 pub const META_SCHEMA: &str = "meta";
+
+/// What a difference between a table's stored descriptor and its new one does.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum OnDescriptorChange {
+    /// Report every change and publish.
+    #[default]
+    Report,
+    /// Report every change, and refuse the publish, writing nothing, when a field's
+    /// `x-finetype-label` moved without the new field being nominated.
+    Fail,
+}
 
 /// One table's descriptor, ready to be written to `meta.descriptors` and `meta.fields`.
 #[derive(Debug, Clone, PartialEq)]

@@ -14,7 +14,7 @@
 
 use std::path::{Path, PathBuf};
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 use super::meta::{
     DescriptorChange, META_SCHEMA, TableDescriptor, descriptor_changes,
@@ -40,17 +40,7 @@ pub struct TableInput {
     pub on_descriptor_change: OnDescriptorChange,
 }
 
-/// What a difference between a table's stored descriptor and its new one does.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum OnDescriptorChange {
-    /// Report every change and publish.
-    #[default]
-    Report,
-    /// Report every change, and refuse the publish, writing nothing, when a field's
-    /// `x-finetype-label` moved without the new field being nominated.
-    Fail,
-}
+pub use super::meta::OnDescriptorChange;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
