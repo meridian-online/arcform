@@ -53,6 +53,8 @@ Reviews of this repository fail on the same few defects again and again. Get the
 
 **Before changing targets, retries, or what a run records for a scheduler:** Read `docs/PRODUCTION.md`.
 
+**Before changing `arc lake check`, `arc lake row-counts` or how their findings sort:** Read `docs/LAKE_CHECK.md`.
+
 **Before changing how a `command:` line runs, or moving the pinned brush version:** Read `docs/COMMAND_SHELL.md`. Unit tests that run a command start the `arc` binary Cargo builds beside the test harness, so run them through `cargo test`, which builds it, rather than `cargo test --lib` alone.
 
 ## Prose style — how to talk to the author

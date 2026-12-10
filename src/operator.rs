@@ -28,7 +28,7 @@ use crate::engine::StepOutput;
 use crate::error::{Error, Result};
 
 pub(crate) mod bound;
-mod descriptor_check;
+pub(crate) mod descriptor_check;
 mod ducklake_publish;
 #[cfg(feature = "http-fetch")]
 mod ducklake_write;

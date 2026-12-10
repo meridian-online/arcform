@@ -170,7 +170,7 @@ struct Probe {
 /// Hold `descriptor` to the rows of `parquet`. `references` maps a foreign key's
 /// referenced resource name to the Parquet holding it. `Ok(())` when every claim
 /// holds, else every disagreement, one per line.
-pub(super) fn hold(
+pub(crate) fn hold(
     descriptor: &Value,
     parquet: &Path,
     references: &BTreeMap<String, PathBuf>,

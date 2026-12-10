@@ -18,6 +18,12 @@ pub(crate) mod publish;
 
 pub(crate) mod rebase;
 
+pub(crate) mod row_counts;
+
+// Read only by the command line, and walks Protocols with its tree reader.
+#[cfg(feature = "cli")]
+pub(crate) mod check;
+
 #[cfg(test)]
 pub(crate) mod test_server;
 
