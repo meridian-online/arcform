@@ -163,6 +163,10 @@ pub enum Commands {
 
     /// Run the pipeline defined in arcform.yaml.
     Run {
+        /// Protocol directory (where arcform.yaml lives).
+        #[arg(long, default_value = ".")]
+        dir: PathBuf,
+
         /// Force re-execution of all steps, ignoring staleness.
         #[arg(long)]
         force: bool,
@@ -1949,6 +1953,7 @@ fn chosen_target(flag: Option<String>) -> Option<String> {
 
 /// Execute the `arc run` command.
 pub fn run_pipeline(
+    dir: &Path,
     force: bool,
     publish: bool,
     fail_on_warn: bool,
@@ -1957,13 +1962,15 @@ pub fn run_pipeline(
     target: Option<&str>,
 ) -> Result<()> {
     let cli_params = crate::runner::parse_params(raw_params)?;
-    let cwd = std::env::current_dir()?;
-    let mut manifest = Manifest::load(&cwd)?;
-    manifest.select_target(&cwd, target)?;
+    enter_protocol_dir(dir)?;
+    let dir = std::env::current_dir()?;
+    let dir = dir.as_path();
+    let mut manifest = Manifest::load(dir)?;
+    manifest.select_target(dir, target)?;
     let engine = DuckDbEngine;
-    let state = DuckDbStateBackend::for_protocol(&manifest, &cwd)?;
+    let state = DuckDbStateBackend::for_protocol(&manifest, dir)?;
     crate::runner::run_with_options(
-        &cwd,
+        dir,
         &engine,
         &state,
         force,
@@ -1973,6 +1980,49 @@ pub fn run_pipeline(
         assets,
         target,
     )
+}
+
+/// Make `dir` the working directory, as `arc run` always ran in the Protocol folder: SQL
+/// steps, `command:` steps, hooks and checks read and write paths relative to it, and a step's
+/// environment and the paths a run records name the folder in full (callers read it back with
+/// `current_dir`). A path-valued environment variable arc reads that is relative is made absolute
+/// first, so it keeps meaning the folder `arc` was started in.
+fn enter_protocol_dir(dir: &Path) -> Result<()> {
+    let abs = std::path::absolute(dir)?;
+    for var in [
+        "ARCFORM_DB_DIR",
+        "ARCFORM_HISTORY_DIR",
+        "ARCFORM_ASSETS_DIR",
+        "ARCFORM_ASSETS_CATALOGUE",
+        "ARCFORM_FETCH_CACHE",
+        "FINETYPE_DUCKDB_EXT",
+        "ARC_DUCKDB_BIN",
+    ] {
+        if let Some(value) = std::env::var_os(var)
+            && let Some(absolute) = absolute_env_path(var, &value)?
+        {
+            // SAFETY: this runs at the start of `arc run`, before any thread is started.
+            unsafe { std::env::set_var(var, absolute) };
+        }
+    }
+    std::env::set_current_dir(&abs).map_err(|e| {
+        std::io::Error::new(e.kind(), format!("cannot enter {}: {e}", abs.display()))
+    })?;
+    Ok(())
+}
+
+/// What the path-valued variable `var` should be set to so it keeps meaning the folder `arc`
+/// was started in, or `None` when it is to stay as it is: already absolute, empty or blank, or
+/// the fetch cache's `off` switch, none of which is a relative path.
+fn absolute_env_path(var: &str, value: &std::ffi::OsStr) -> Result<Option<PathBuf>> {
+    let text = value.to_string_lossy();
+    let not_a_path = text.trim().is_empty()
+        || (var == "ARCFORM_FETCH_CACHE" && text.eq_ignore_ascii_case("off"));
+    let path = Path::new(value);
+    if not_a_path || !path.is_relative() {
+        return Ok(None);
+    }
+    Ok(Some(std::path::absolute(path)?))
 }
 
 /// Execute `arc test`: run every test (or the one `name`), writing each result to `out` as it
@@ -2184,6 +2234,7 @@ pub fn dispatch(cli: Cli) -> Result<()> {
         Commands::EditProtocol { dir, op } => edit_protocol(&dir, op, &open_history()?),
         Commands::History { cmd } => dispatch_history(cmd),
         Commands::Run {
+            dir,
             force,
             params,
             publish,
@@ -2197,11 +2248,12 @@ pub fn dispatch(cli: Cli) -> Result<()> {
             verify_assets,
         } => {
             if preflight_assets {
-                let cwd = std::env::current_dir()?;
                 let cli_params = crate::runner::parse_params(&params)?;
                 let target = chosen_target(target);
+                enter_protocol_dir(&dir)?;
+                let dir = std::env::current_dir()?;
                 let report =
-                    crate::runner::preflight_assets(&cwd, force, &cli_params, target.as_deref())?;
+                    crate::runner::preflight_assets(&dir, force, &cli_params, target.as_deref())?;
                 print_preflight(&report, json, &mut std::io::stdout())
             } else {
                 let assets = crate::runner::AssetRunOptions {
@@ -2211,6 +2263,7 @@ pub fn dispatch(cli: Cli) -> Result<()> {
                 };
                 let target = chosen_target(target);
                 run_pipeline(
+                    &dir,
                     force,
                     publish,
                     fail_on_warn,
@@ -3663,6 +3716,26 @@ fn dispatch_registry(cmd: RegistryCmd, verbose: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_relative_path_variable_is_made_absolute_and_nothing_else_is() {
+        use std::ffi::OsStr;
+        let abs = |var, v: &str| absolute_env_path(var, OsStr::new(v)).unwrap();
+        let cwd = std::env::current_dir().unwrap();
+        assert_eq!(abs("ARCFORM_DB_DIR", "dbs"), Some(cwd.join("dbs")));
+        assert_eq!(
+            abs("ARC_DUCKDB_BIN", "bin/duckdb"),
+            Some(cwd.join("bin/duckdb"))
+        );
+        assert_eq!(abs("ARCFORM_DB_DIR", "/var/dbs"), None);
+        assert_eq!(abs("ARCFORM_DB_DIR", ""), None);
+        assert_eq!(abs("ARCFORM_DB_DIR", "  "), None);
+        // `off` is the fetch cache's switch, in any case; for any other variable it is a path.
+        assert_eq!(abs("ARCFORM_FETCH_CACHE", "off"), None);
+        assert_eq!(abs("ARCFORM_FETCH_CACHE", "OFF"), None);
+        assert_eq!(abs("ARCFORM_FETCH_CACHE", "cache"), Some(cwd.join("cache")));
+        assert_eq!(abs("ARCFORM_DB_DIR", "off"), Some(cwd.join("off")));
+    }
 
     // `arc init` creates arcform.yaml, models/, sources/ and a .gitignore.
     #[test]
