@@ -66,3 +66,41 @@ fn run_dir_names_a_folder_with_no_protocol() {
         .expect("spawn arc run");
     assert_ne!(out.status.code(), Some(0));
 }
+
+#[test]
+fn run_dir_keeps_a_relative_db_dir_relative_to_where_arc_started() {
+    let project = tempfile::tempdir().unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    std::fs::write(
+        project.path().join("arcform.yaml"),
+        "name: run_dir_rel\nengine: duckdb\nsteps:\n  - name: made\n    sql: made.sql\n",
+    )
+    .unwrap();
+    std::fs::write(
+        project.path().join("made.sql"),
+        "CREATE TABLE made AS SELECT 1 AS x;\n",
+    )
+    .unwrap();
+
+    let out = Command::new(env!("CARGO_BIN_EXE_arc"))
+        .current_dir(elsewhere.path())
+        .env("ARCFORM_DB_DIR", "dbs")
+        .args(["run", "--dir"])
+        .arg(project.path())
+        .output()
+        .expect("spawn arc run");
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        elsewhere.path().join("dbs").is_dir(),
+        "the database folder is where arc started"
+    );
+    assert!(
+        !project.path().join("dbs").exists(),
+        "and not in the Protocol folder"
+    );
+}
