@@ -32,7 +32,7 @@ A raw step loads the data as it arrives, with no cleaning: cleaning belongs to t
 | --- | --- | --- |
 | Fetch a file from a URL | `arc operator record http_fetch --name fetch_orders --with '{"url": "<url>", "out": "data/orders.json"}' --description "<why>" --dir <dir>` | `operator_record` with `operator`, `name`, `with`, `description`, `dir` |
 | Load a file as it arrives | `arc sql record "SELECT * FROM read_json('data/orders.json')" --name raw_orders --description "<why>" --dir <dir>` | `sql_record` with `sql`, `name`, `description`, `dir` |
-| Run the load | `arc run` (in the Protocol folder) | `protocol_run` with `dir` |
+| Run the load | `arc run --dir <dir>` | `protocol_run` with `dir` |
 
 Say before the first run that a fetch step reaches the network. Read the run log before profiling: a load that skipped or made an empty table gives you nothing to profile.
 

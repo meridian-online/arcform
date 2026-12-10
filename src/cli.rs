@@ -163,6 +163,10 @@ pub enum Commands {
 
     /// Run the pipeline defined in arcform.yaml.
     Run {
+        /// Protocol directory (where arcform.yaml lives).
+        #[arg(long, default_value = ".")]
+        dir: PathBuf,
+
         /// Force re-execution of all steps, ignoring staleness.
         #[arg(long)]
         force: bool,
@@ -1949,6 +1953,7 @@ fn chosen_target(flag: Option<String>) -> Option<String> {
 
 /// Execute the `arc run` command.
 pub fn run_pipeline(
+    dir: &Path,
     force: bool,
     publish: bool,
     fail_on_warn: bool,
@@ -1957,13 +1962,16 @@ pub fn run_pipeline(
     target: Option<&str>,
 ) -> Result<()> {
     let cli_params = crate::runner::parse_params(raw_params)?;
-    let cwd = std::env::current_dir()?;
-    let mut manifest = Manifest::load(&cwd)?;
-    manifest.select_target(&cwd, target)?;
+    // Absolute, as the working directory was before `--dir`: a step's environment and the
+    // paths a run records name the folder in full, wherever `arc` was started.
+    let dir = std::path::absolute(dir)?;
+    let dir = dir.as_path();
+    let mut manifest = Manifest::load(dir)?;
+    manifest.select_target(dir, target)?;
     let engine = DuckDbEngine;
-    let state = DuckDbStateBackend::for_protocol(&manifest, &cwd)?;
+    let state = DuckDbStateBackend::for_protocol(&manifest, dir)?;
     crate::runner::run_with_options(
-        &cwd,
+        dir,
         &engine,
         &state,
         force,
@@ -2184,6 +2192,7 @@ pub fn dispatch(cli: Cli) -> Result<()> {
         Commands::EditProtocol { dir, op } => edit_protocol(&dir, op, &open_history()?),
         Commands::History { cmd } => dispatch_history(cmd),
         Commands::Run {
+            dir,
             force,
             params,
             publish,
@@ -2197,11 +2206,11 @@ pub fn dispatch(cli: Cli) -> Result<()> {
             verify_assets,
         } => {
             if preflight_assets {
-                let cwd = std::env::current_dir()?;
                 let cli_params = crate::runner::parse_params(&params)?;
                 let target = chosen_target(target);
+                let dir = std::path::absolute(&dir)?;
                 let report =
-                    crate::runner::preflight_assets(&cwd, force, &cli_params, target.as_deref())?;
+                    crate::runner::preflight_assets(&dir, force, &cli_params, target.as_deref())?;
                 print_preflight(&report, json, &mut std::io::stdout())
             } else {
                 let assets = crate::runner::AssetRunOptions {
@@ -2211,6 +2220,7 @@ pub fn dispatch(cli: Cli) -> Result<()> {
                 };
                 let target = chosen_target(target);
                 run_pipeline(
+                    &dir,
                     force,
                     publish,
                     fail_on_warn,

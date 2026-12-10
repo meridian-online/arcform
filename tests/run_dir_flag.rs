@@ -1,0 +1,60 @@
+//! `arc run --dir <dir>` runs the Protocol in `<dir>` from any working directory, and its
+//! outputs land under that folder, as the other Protocol verbs behave.
+//!
+//! Needs a `duckdb` CLI on PATH, the same requirement as any `arc run`.
+
+use std::process::Command;
+
+#[test]
+fn run_dir_runs_a_protocol_from_outside_its_folder() {
+    let project = tempfile::tempdir().unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    std::fs::write(
+        project.path().join("arcform.yaml"),
+        "name: run_dir\nengine: duckdb\ndb: run_dir.duckdb\nsteps:\n  - name: made\n    sql: made.sql\n",
+    )
+    .unwrap();
+    std::fs::write(
+        project.path().join("made.sql"),
+        "CREATE TABLE made AS SELECT 1 AS x;\n",
+    )
+    .unwrap();
+
+    let out = Command::new(env!("CARGO_BIN_EXE_arc"))
+        .current_dir(elsewhere.path())
+        .env("ARCFORM_DB_DIR", std::env::temp_dir().join("arc-tests-db"))
+        .arg("run")
+        .arg("--dir")
+        .arg(project.path())
+        .output()
+        .expect("spawn arc run");
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let runs = project.path().join("build/.arcform/runs");
+    assert!(runs.is_dir(), "the run log goes under the Protocol folder");
+    assert!(project.path().join("run_dir.duckdb").exists());
+    assert!(
+        std::fs::read_dir(elsewhere.path())
+            .unwrap()
+            .next()
+            .is_none(),
+        "nothing is written in the working directory"
+    );
+}
+
+#[test]
+fn run_dir_names_a_folder_with_no_protocol() {
+    let empty = tempfile::tempdir().unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_arc"))
+        .args(["run", "--dir"])
+        .arg(empty.path())
+        .output()
+        .expect("spawn arc run");
+    assert_ne!(out.status.code(), Some(0));
+}

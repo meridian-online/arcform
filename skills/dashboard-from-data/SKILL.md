@@ -22,7 +22,7 @@ Load `references/exploring.md` at step 4: the query loop, the drivers to look fo
 | Make the Protocol | `arc create-protocol <dir> --name <name>` | `protocol_create` with `dir`, `name` |
 | Fetch a file from a URL | `arc operator record http_fetch --name <step> --with '{"url": "<url>", "out": "data/<file>"}' --description "<why>" --dir <dir>` | `operator_record` with `operator`, `name`, `with`, `description`, `dir` |
 | Load a file, or make the table the dashboard reads | `arc sql record "<select>" --name <step> --description "<why>" --dir <dir>` | `sql_record` with `sql`, `name`, `description`, `dir` |
-| Run | `arc run` (in the Protocol folder) | `protocol_run` with `dir` |
+| Run | `arc run --dir <dir>` | `protocol_run` with `dir` |
 | Type every column | `arc table profile <table> --sample-size <n> --dir <dir>` | `table_profile` with `table`, `sample_size`, `dir` |
 | Rows, types and nulls | `arc table describe <table> --dir <dir>` | `table_describe` with `table`, `dir` |
 | Explore: read-only queries | `arc sql query "<select>" --limit 100 --dir <dir>` | `sql_query` with `sql`, `limit`, `dir` |
