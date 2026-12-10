@@ -680,6 +680,21 @@ fn a_block_scalars_header_comment_stays_on_the_key_line() {
     );
 }
 
+/// Only a block scalar has a header comment to keep: a comment after the dash
+/// on a block sequence's first item line is the old value's, and is replaced
+/// with it.
+#[test]
+fn a_comment_on_a_sequences_first_item_line_is_replaced_with_it() {
+    let edit = SpecEdit::Replace {
+        path: vec!["steps".into()],
+        value: "\n  - z".into(),
+    };
+    assert_eq!(
+        apply_yaml_edits("steps:\n  - # first\n    a: 1\n  - b\nnext: 1\n", &[edit]).unwrap(),
+        "steps:\n  - z\nnext: 1\n"
+    );
+}
+
 // ------------------------------------------------------------- the whole path
 
 /// The one-shot library operation: apply → validate → atomic write, leaving no
