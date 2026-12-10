@@ -708,6 +708,9 @@ pub struct ContractInputs<'a> {
     pub steps_engine: Option<StepsEngine>,
     /// The files beside the Protocol's file the run named as possible copies and did not read.
     pub possible_copies: Vec<PossibleCopy>,
+    /// The checkout the Protocol ran from, read by [`git_info`] before the run began, so what
+    /// the run itself writes cannot make the tree look dirty.
+    pub git: Option<GitInfo>,
     /// The declared outputs as the run left them, from [`record_outputs`]; empty for a run
     /// that failed.
     pub outputs: Vec<OutputEntry>,
@@ -743,7 +746,7 @@ pub fn build_contract(inp: ContractInputs) -> Contract {
                 manifest_sha256: manifest_sha256(inp.dir),
                 dir: inp.dir.display().to_string(),
                 possible_copies: inp.possible_copies,
-                git: git_info(inp.dir),
+                git: inp.git,
             },
             engine: {
                 let (duckdb_cli, platform, extensions, skipped_installs, extensions_unreported) =
@@ -1469,7 +1472,7 @@ fn manifest_sha256(dir: &Path) -> Option<String> {
 
 /// The commit `dir` is checked out at and whether its tree is dirty, or `None` when `dir` is not
 /// in a git checkout, git is missing, or the checkout has no commit yet.
-fn git_info(dir: &Path) -> Option<GitInfo> {
+pub(crate) fn git_info(dir: &Path) -> Option<GitInfo> {
     let git = |args: &[&str]| {
         let out = std::process::Command::new("git")
             .arg("-C")

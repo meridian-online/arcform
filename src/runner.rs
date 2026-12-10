@@ -794,6 +794,7 @@ pub fn run_with_options(
     let publish = publish || manifest.publish_required();
 
     // Before anything else is checked, so a run refused below still names the file.
+    let git = contract::git_info(dir);
     let possible_copies = possible_copies(dir);
     for copy in &possible_copies {
         terminal::eprintln_warning(&copy.warning);
@@ -2015,6 +2016,7 @@ pub fn run_with_options(
             step_outcomes: &step_outcomes,
             steps_engine,
             possible_copies: possible_copies.clone(),
+            git: git.clone(),
             outputs,
         })
     };
@@ -9558,6 +9560,57 @@ steps:
     }
 
     // ---- Live Protocol+Run contract ----
+
+    // The record names the commit the Protocol was at, and a clean checkout reads clean with the
+    // run's own `build/` output present.
+    #[test]
+    fn test_contract_names_the_commit_the_run_began_at() {
+        use crate::contract::Contract;
+
+        let dir = tempfile::tempdir().unwrap();
+        let yaml = "name: git\nsteps:\n  - name: make\n    command: echo hi > made.txt\n";
+        setup_project(dir.path(), yaml, &[]);
+        let git = |args: &[&str]| {
+            let ok = std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir.path())
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+                .args(args)
+                .status()
+                .unwrap()
+                .success();
+            assert!(ok, "git {args:?} failed");
+        };
+        git(&["init", "-q"]);
+        std::fs::write(dir.path().join(".gitignore"), "build/\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "one"]);
+        let head = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir.path())
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap();
+        let head = String::from_utf8(head.stdout).unwrap().trim().to_string();
+
+        let engine = MockEngine::new();
+        let state = MockStateBackend::new();
+        run(dir.path(), &engine, &state, false).unwrap();
+
+        let raw =
+            std::fs::read_to_string(dir.path().join("build/.arcform/runs/run-1.json")).unwrap();
+        let contract: Contract = serde_json::from_str(&raw).unwrap();
+        let recorded = contract
+            .run
+            .protocol
+            .git
+            .expect("a checkout records its commit");
+        assert_eq!(recorded.commit, head);
+        assert!(
+            !recorded.dirty,
+            "the run's own output must not make it dirty"
+        );
+    }
 
     // A successful run persists a deserializable JSON contract with a measured
     // row-count, per-statement SQL lineage, and a per-step + run_complete status
