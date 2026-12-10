@@ -4805,13 +4805,14 @@ ap.add_argument("--nowhere", default=NOWHERE)
         reach[n][m][0] || reach[n][m][2]
     }
 
-    /// The plans of two manifests that differ in `key`, the one with it and the one
-    /// without, and the other keys of its object both leave out. `full` sets every
-    /// key, and a step may refuse it without `key` alone, since another key needs it
-    /// (`descriptor_out` needs `descriptor`). The fewest other optional keys are left
-    /// out of both that let the step take each manifest; when the key is admitted
-    /// only with another that needs it (`table` and `out`), the manifest with it is
-    /// `full`. `None` when the step refuses every manifest without the key.
+    /// The plans of a manifest with `key` and one without it, and the other keys
+    /// left out of the one without it only. `full` sets every key, and a step may
+    /// refuse it without `key` alone, since another key needs it (`descriptor_out`
+    /// needs `descriptor`). The fewest other optional keys are left out of both
+    /// manifests that let the step take each, and none is returned; when the key is
+    /// admitted only with another that needs it (`table` and `out`), the manifest
+    /// with it is `full` and those left out of the other are returned. `None` when
+    /// the step refuses every manifest without the key.
     fn left_out_pair(
         op: &str,
         full: &Json,
@@ -4839,12 +4840,11 @@ ap.add_argument("--nowhere", default=NOWHERE)
             let Ok(left) = plan_of(op, &without_key_at(&base, path, key), dir) else {
                 continue;
             };
-            let names = || dropped.iter().map(|k| k.to_string()).collect();
             if let Ok(set) = plan_of(op, &base, dir) {
-                return Some((set, left, names()));
+                return Some((set, left, Vec::new()));
             }
             if left_only.is_none() {
-                left_only = Some((left, names()));
+                left_only = Some((left, dropped.iter().map(|k| k.to_string()).collect()));
             }
         }
         let (left, dropped) = left_only?;
@@ -4906,8 +4906,12 @@ ap.add_argument("--nowhere", default=NOWHERE)
                         continue;
                     };
                     let (set, left) = (flattened(&set), flattened(&left));
-                    let mut marks = Vec::new();
-                    markers(&value, &mut marks);
+                    // Where the key's own value lands; and, for what a manifest
+                    // without it may lose, that value and those of the keys left out
+                    // with it.
+                    let mut own = Vec::new();
+                    markers(&value, &mut own);
+                    let mut marks = own.clone();
                     for other in &dropped {
                         let at = joined(&path, other);
                         let pointer = format!("/{}", at.replace('.', "/"));
@@ -4917,10 +4921,11 @@ ap.add_argument("--nowhere", default=NOWHERE)
                         );
                     }
                     let carries = |text: &str| marks.iter().any(|m| text.contains(m.as_str()));
+                    let holds_own = |text: &str| own.iter().any(|m| text.contains(m.as_str()));
 
                     let lands: Vec<&String> = set
                         .iter()
-                        .filter(|(at, text)| carries(text) && left.get(*at) != Some(*text))
+                        .filter(|(at, text)| holds_own(text) && left.get(*at) != Some(*text))
                         .map(|(at, _)| at)
                         .collect();
                     let mut taken = Vec::new();
