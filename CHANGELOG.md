@@ -9,6 +9,10 @@ Rationale for each change is recorded in the project's design notes and commit h
 
 ## [Unreleased]
 
+### Fixed
+
+- **Every in-process DuckDB connection now opens with scan read-ahead off, closing a rare crash on close.** DuckDB 2.0 reads scans ahead on worker threads, and a worker can still be dropping a finished read-ahead task when the database closes, which kills the process with SIGSEGV. Only the DuckLake connections had the setting; the run state, contract, check and `arc inspect` readers, `parquet_export` and the Parquet and descriptor checks now have it too. SQL steps run in a `duckdb` subprocess and are unchanged.
+
 ### Added
 
 - **`measure_history` takes `ignore_params:`, so runs that differ only in a per-run parameter are compared.** `measure_history: { runs: 30, ignore_params: [as_of] }` reads earlier runs under any value of `as_of`, while every other parameter still keeps runs apart; `ignore_params:` alone keeps the default window. A name no `params:` declares is refused when the manifest loads. In the library, `MeasureHistory` is now a struct of `window` (the new `HistoryWindow`, holding `Runs` and `Since`) and `ignore_params`, and `arcform::spec` re-exports `HistoryWindow`.
