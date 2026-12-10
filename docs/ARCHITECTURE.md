@@ -82,7 +82,7 @@ The command line is canonical and `arc mcp` does not exceed it: each tool mirror
 | `history_list`, `history_restore` | `arc history list --json`, `arc history restore` |
 | `chart_check`, `chart_move_panels`, `report_write` | `arc chart check`, `arc chart move-panels`, `arc report write` |
 
-`tools_list_registers_every_tool` in `src/mcp/mod.rs` pins the list. Out of scope, so on the command line only: `init`, `upgrade`, `registry`, `shell`, `test`, `lake`, `object`, `assets`, `skills`, `history show`, `protocol check` and `protocol readme`. A new tool needs its verb first. `arc mcp` serves no `arcform://` resources (`protocol_read` and `history_list` answer what they would have held), and it does not proxy any tool but `finetype`. `finetype mcp` is gone: finetype's command now only names `arc mcp`.
+`tools_list_registers_every_tool` in `src/mcp/mod.rs` pins the list. There is no cap on the number of tools: an earlier aim to keep under 20 was dropped once the loop needed 35, because the rule that each tool mirrors a verb already bounds what `arc mcp` can do. Out of scope, so on the command line only: `init`, `upgrade`, `registry`, `shell`, `test`, `lake`, `object`, `assets`, `skills`, `history show`, `protocol check` and `protocol readme`. A new tool needs its verb first. `arc mcp` serves no `arcform://` resources (`protocol_read` and `history_list` answer what they would have held), and it does not proxy any tool but `finetype`. `finetype mcp` is gone: finetype's command now only names `arc mcp`.
 
 ### `arc mcp` and `protocol_run`
 
