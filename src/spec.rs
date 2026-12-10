@@ -282,8 +282,9 @@ pub use crate::history::{
     record_step_with_history,
 };
 pub use crate::manifest::{
-    AssetOverride, Defaults, Hooks, MANIFEST_FILENAME, Manifest, MeasureHistory, Notify, NotifyOn,
-    PackPin, Param, PublishMode, RetryClass, RetryOn, RetryPolicy, Severity, Step, TargetConfig,
+    AssetOverride, Defaults, HistoryWindow, Hooks, MANIFEST_FILENAME, Manifest, MeasureHistory,
+    Notify, NotifyOn, PackPin, Param, PublishMode, RetryClass, RetryOn, RetryPolicy, Severity,
+    Step, TargetConfig,
 };
 pub use crate::precondition::{FreshConfig, ModifiedAfterConfig, Precondition, ToolConfig};
 pub use crate::protocol_read::{
