@@ -42,7 +42,11 @@ pub const CONTRACT_VERSION: &str = "b5/1";
 /// `build.rs` always sets the variable, the commit with `-dirty` appended when the source
 /// differed, and empty when the commit is unknown.
 pub(crate) fn build_commit() -> Option<GitInfo> {
-    let raw = env!("ARCFORM_BUILD_COMMIT");
+    parse_build_commit(env!("ARCFORM_BUILD_COMMIT"))
+}
+
+/// `ARCFORM_BUILD_COMMIT` as `build.rs` writes it: empty, a commit, or a commit and `-dirty`.
+fn parse_build_commit(raw: &str) -> Option<GitInfo> {
     if raw.is_empty() {
         return None;
     }
@@ -2520,6 +2524,24 @@ steps:
             extensions_unreported: Vec::new(),
         };
         let v_empty = serde_json::to_value(&engine_without).unwrap();
+        // `build.rs`'s value is empty when the commit is unknown, and carries `-dirty` when
+        // the source differed from it.
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        assert_eq!(parse_build_commit(""), None);
+        assert_eq!(
+            parse_build_commit(sha),
+            Some(GitInfo {
+                commit: sha.into(),
+                dirty: false
+            })
+        );
+        assert_eq!(
+            parse_build_commit(&format!("{sha}-dirty")),
+            Some(GitInfo {
+                commit: sha.into(),
+                dirty: true
+            })
+        );
         assert!(v_empty.get("extensions_unreported").is_none());
         // An unknown build commit is left out, and a record written before the field existed
         // reads with it `None`.
