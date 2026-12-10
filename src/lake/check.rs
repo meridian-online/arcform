@@ -512,9 +512,11 @@ fn download_all(lake: &Lake, dir: &Path, findings: &mut Vec<Finding>) -> Vec<Cop
                 None
             }
             Ok(Served::NoTable) => None,
+            // A lake that cannot say which publish this is leaves the copy unread, so no
+            // later check files its findings against a publish it does not know.
             Err(e) => {
                 findings.push(Finding::crash("verify", table, format!("{table}: {e}")));
-                None
+                continue;
             }
         };
         if let Some(p) = &publication {
@@ -913,6 +915,7 @@ fn check_data(
     copy: &Copy,
     references: &BTreeMap<String, PathBuf>,
     urls: &BTreeMap<PathBuf, String>,
+    stored: &BTreeSet<String>,
 ) -> Vec<Finding> {
     let table = &copy.table;
     // The rules name a referenced copy by its file, a scratch path gone once the check
@@ -928,15 +931,32 @@ fn check_data(
             .into_iter()
             .map(|line| {
                 let line = readable(line);
-                // A reference the lake holds no table for: the describe step's own fix
-                // (`references:` in its `with:`) is not this check's.
-                let line = match line.split_once(", which the step cannot read;") {
-                    Some((head, _)) => {
-                        format!("{head}, which no table in the lake has as its resource")
-                    }
-                    None => line,
+                // A reference with no copy read: the describe step's own fix
+                // (`references:` in its `with:`) is not this check's. A table the lake
+                // stores but whose copy could not be read leaves the key unchecked, a
+                // crash beside that table's verify finding, not drift.
+                let Some((head, _)) = line.split_once(", which the step cannot read;") else {
+                    return Finding::lake("data", table, format!("{table}: {line}"));
                 };
-                Finding::lake("data", table, format!("{table}: {line}"))
+                let resource = head
+                    .rsplit_once("references resource '")
+                    .and_then(|(_, r)| r.strip_suffix('\''))
+                    .unwrap_or_default();
+                if stored.contains(resource) {
+                    Finding::crash(
+                        "data",
+                        table,
+                        format!(
+                            "{table}: {head}, whose copy could not be read; see its verify finding"
+                        ),
+                    )
+                } else {
+                    Finding::lake(
+                        "data",
+                        table,
+                        format!("{table}: {head}, which no table in the lake has as its resource"),
+                    )
+                }
             })
             .collect(),
     }
@@ -1118,6 +1138,12 @@ pub(crate) fn check(opts: &Options) -> Result<Outcome> {
         .filter(|c| !c.resource.is_empty())
         .map(|c| (c.resource.clone(), c.file.clone()))
         .collect();
+    let stored: BTreeSet<String> = lake
+        .stored()
+        .values()
+        .filter_map(|d| resource_of(d).ok().map(|(name, _)| name))
+        .filter(|name| !name.is_empty())
+        .collect();
     let urls: BTreeMap<PathBuf, String> = copies
         .iter()
         .map(|c| (c.file.clone(), c.url.clone()))
@@ -1137,7 +1163,7 @@ pub(crate) fn check(opts: &Options) -> Result<Outcome> {
         };
         findings.extend(check_footer(copy, &footer));
         findings.extend(check_engine(&lake, copy, &footer, &published, &mut notes));
-        findings.extend(check_data(copy, &references, &urls));
+        findings.extend(check_data(copy, &references, &urls, &stored));
         counted.push((copy, footer.rows));
     }
     if let Some((rel, text)) = &readme {
@@ -1741,6 +1767,46 @@ mod tests {
         assert!(
             !detail.contains("references:") && !detail.contains("arc-lake-check-"),
             "{detail}"
+        );
+    }
+
+    #[test]
+    fn a_foreign_key_into_a_table_whose_copy_failed_is_a_crash_not_a_missing_table() {
+        let f = published(
+            |d| {
+                d["resources"][0]["schema"]["foreignKeys"] = json!([
+                    {"fields": ["code"], "reference": {"resource": "states", "fields": ["code"]}}
+                ]);
+            },
+            false,
+            &linked(),
+        );
+        // The lake stores `states`, but nothing serves its copy.
+        let mut states = descriptor(&f.lake.server.url("census/states.parquet"));
+        states["name"] = json!("states");
+        states["resources"][0]["name"] = json!("states");
+        f.lake.store("census.states", &states);
+        let outcome = check(&options(&f)).unwrap();
+        let data: Vec<&Finding> = outcome
+            .findings
+            .iter()
+            .filter(|x| x.check == "data")
+            .collect();
+        assert_eq!(data.len(), 1, "{:#?}", outcome.findings);
+        assert!(data[0].crash, "{:#?}", data[0]);
+        assert!(
+            data[0].detail.contains("whose copy could not be read")
+                && !data[0].detail.contains("no table in the lake"),
+            "{}",
+            data[0].detail
+        );
+        assert!(
+            outcome
+                .findings
+                .iter()
+                .any(|x| x.check == "verify" && x.tables == ["census.states"]),
+            "{:#?}",
+            outcome.findings
         );
     }
 
