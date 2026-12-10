@@ -4805,6 +4805,53 @@ ap.add_argument("--nowhere", default=NOWHERE)
         reach[n][m][0] || reach[n][m][2]
     }
 
+    /// The plans of two manifests that differ in `key`, the one with it and the one
+    /// without, and the other keys of its object both leave out. `full` sets every
+    /// key, and a step may refuse it without `key` alone, since another key needs it
+    /// (`descriptor_out` needs `descriptor`). The fewest other optional keys are left
+    /// out of both that let the step take each manifest; when the key is admitted
+    /// only with another that needs it (`table` and `out`), the manifest with it is
+    /// `full`. `None` when the step refuses every manifest without the key.
+    fn left_out_pair(
+        op: &str,
+        full: &Json,
+        path: &str,
+        key: &str,
+        others: &[&String],
+        dir: &Path,
+    ) -> Option<(Json, Json, Vec<String>)> {
+        let without = |manifest: &Json, keys: &[&String]| {
+            keys.iter()
+                .fold(manifest.clone(), |m, k| without_key_at(&m, path, k))
+        };
+        let mut subsets: Vec<Vec<&String>> = (0u32..1 << others.len())
+            .map(|bits| {
+                (0..others.len())
+                    .filter(|i| bits & (1 << i) != 0)
+                    .map(|i| others[i])
+                    .collect()
+            })
+            .collect();
+        subsets.sort_by_key(Vec::len);
+        let mut left_only = None;
+        for dropped in subsets {
+            let base = without(full, &dropped);
+            let Ok(left) = plan_of(op, &without_key_at(&base, path, key), dir) else {
+                continue;
+            };
+            let names = || dropped.iter().map(|k| k.to_string()).collect();
+            if let Ok(set) = plan_of(op, &base, dir) {
+                return Some((set, left, names()));
+            }
+            if left_only.is_none() {
+                left_only = Some((left, names()));
+            }
+        }
+        let (left, dropped) = left_only?;
+        let set = plan_of(op, full, dir).expect("the manifest setting the key is admitted");
+        Some((set, left, dropped))
+    }
+
     /// A key with no stated default takes no value when it is left out: wherever
     /// the value a manifest sets lands in the step's plan (the SQL, argv, request or
     /// paths its `run` builds), a manifest that leaves the key out has nothing
@@ -4839,23 +4886,36 @@ ap.add_argument("--nowhere", default=NOWHERE)
                     }
                     let name = joined(&path, key);
                     let value = marked(key, prop);
-                    let set = match plan_of(op, &with_key_at(&full, &path, key, value.clone()), dir)
-                    {
-                        Ok(plan) => flattened(&plan),
-                        Err(e) => {
-                            faults.push(format!(
-                                "{op}: a manifest setting `{name}` to {value} is refused: {e}"
-                            ));
-                            continue;
-                        }
-                    };
-                    // A manifest the step refuses without the key takes no value.
-                    let Ok(left) = plan_of(op, &without_key_at(&full, &path, key), dir) else {
+                    let set_full = with_key_at(&full, &path, key, value.clone());
+                    if let Err(e) = plan_of(op, &set_full, dir) {
+                        faults.push(format!(
+                            "{op}: a manifest setting `{name}` to {value} is refused: {e}"
+                        ));
+                        continue;
+                    }
+                    let others: Vec<&String> = properties(object)
+                        .into_iter()
+                        .filter(|(k, _)| *k != key && !object_required.contains(*k))
+                        .map(|(k, _)| k)
+                        .collect();
+                    // A manifest the step refuses without the key takes no value: the
+                    // key is skipped only when no admitted manifest leaves it out.
+                    let Some((set, left, dropped)) =
+                        left_out_pair(op, &set_full, &path, key, &others, dir)
+                    else {
                         continue;
                     };
-                    let left = flattened(&left);
+                    let (set, left) = (flattened(&set), flattened(&left));
                     let mut marks = Vec::new();
                     markers(&value, &mut marks);
+                    for other in &dropped {
+                        let at = joined(&path, other);
+                        let pointer = format!("/{}", at.replace('.', "/"));
+                        markers(
+                            &full.pointer(&pointer).cloned().unwrap_or(Json::Null),
+                            &mut marks,
+                        );
+                    }
                     let carries = |text: &str| marks.iter().any(|m| text.contains(m.as_str()));
 
                     let lands: Vec<&String> = set
