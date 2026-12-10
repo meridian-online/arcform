@@ -556,6 +556,19 @@ fn a_crlf_block_value_keeps_the_blank_line_and_comment_after_it() {
         apply_yaml_edits("params:\r\n  a: 1\r\n\r\n# section\r\nnext: 1\r\n", &[edit]).unwrap(),
         "params:\r\n  b: 2\r\n\r\n# section\r\nnext: 1\r\n"
     );
+    // A value bringing its own `\r\n` replaces the old value's whole.
+    let ended = SpecEdit::Replace {
+        path: vec!["params".into()],
+        value: "\r\n  b: 2\r\n".into(),
+    };
+    assert_eq!(
+        apply_yaml_edits(
+            "params:\r\n  a: 1\r\n\r\n# section\r\nnext: 1\r\n",
+            &[ended]
+        )
+        .unwrap(),
+        "params:\r\n  b: 2\r\n\r\n# section\r\nnext: 1\r\n"
+    );
 }
 
 /// A value that brings no line break of its own keeps the whole `\r\n` that
