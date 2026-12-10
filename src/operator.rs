@@ -3655,6 +3655,41 @@ mod with_schema_tests {
         reads
     }
 
+    /// `text` less a trailing `#` comment, read past string literals.
+    fn without_comment(text: &str) -> &str {
+        let s = text.as_bytes();
+        let mut i = 0;
+        while i < s.len() && s[i] != b'#' {
+            i = if s[i] == b'"' || s[i] == b'\'' {
+                skip_string(s, i)
+            } else {
+                i + 1
+            };
+        }
+        text[..i.min(s.len())].trim_end()
+    }
+
+    /// Whether `between`, the code from the end of a read to a following `if`, keeps
+    /// the read inside that conditional's first branch: it never leaves for a bracket
+    /// the `if` is outside of, and has no `,` or `:` at the `if`'s own level.
+    fn in_first_branch(between: &str) -> bool {
+        let mut depth = 0i32;
+        let mut lowest = 0;
+        let mut separated_at = Vec::new();
+        for b in between.bytes() {
+            match b {
+                b'(' | b'[' | b'{' => depth += 1,
+                b')' | b']' | b'}' => {
+                    depth -= 1;
+                    lowest = lowest.min(depth);
+                }
+                b',' | b':' => separated_at.push(depth),
+                _ => {}
+            }
+        }
+        depth == lowest && !separated_at.contains(&depth)
+    }
+
     /// The indent of the logical line `line`.
     fn indent(code: &str, line: (usize, usize)) -> usize {
         code[line.0..line.1]
@@ -3700,8 +3735,7 @@ mod with_schema_tests {
             if word_at(after, "or").first() == Some(&0) {
                 let from = after_at + 2;
                 let to = operand_end(code, from, le);
-                let to = from + code[from..to].trim_end().len();
-                reads.push(ParsedRead::Or(squashed(&source[from..to])));
+                reads.push(ParsedRead::Or(squashed(without_comment(&source[from..to]))));
                 continue;
             }
             // The value bound to a name: follow the name through the block it is bound in.
@@ -3775,8 +3809,7 @@ mod with_schema_tests {
             if let (Some(if_at), Some(else_at)) = (if_before, else_after) {
                 let from = end + else_at + 4;
                 let to = operand_end(code, from, le);
-                let to = from + code[from..to].trim_end().len();
-                let absent = squashed(&source[from..to]);
+                let absent = squashed(without_comment(&source[from..to]));
                 match guards(&code[expression_from + if_at + 2..end + else_at]) {
                     Some(when_falsy) => reads.push(ParsedRead::Conditional { absent, when_falsy }),
                     None => reads.push(ParsedRead::Unread(shown)),
@@ -3790,7 +3823,9 @@ mod with_schema_tests {
                 let else_at = word_at(&code[if_at..le], "else")
                     .first()
                     .map(|at| if_at + at);
-                if else_at.is_some_and(|else_at| guards(&code[if_at + 2..else_at]).is_some()) {
+                if in_first_branch(&code[end..if_at])
+                    && else_at.is_some_and(|else_at| guards(&code[if_at + 2..else_at]).is_some())
+                {
                     continue;
                 }
             }
@@ -3882,6 +3917,9 @@ def main(argv=None):
     if size > 3:
         pass
     total = size or 8
+    named = a.sample or "a#b"  # a comment
+    named = a.sample if a.sample else r"c"
+    run(a.sample, Path(a.sample) if a.sample is not None else 9)
     getattr(a, "sample", 5)
     helper(a)
 "#;
@@ -3914,6 +3952,16 @@ def main(argv=None):
                 ParsedRead::AsParsed,
                 ParsedRead::AsParsed,
                 ParsedRead::Or("8".to_string()),
+                ParsedRead::Or(r#""a#b""#.to_string()),
+                ParsedRead::Conditional {
+                    absent: r#"r"c""#.to_string(),
+                    when_falsy: true
+                },
+                ParsedRead::AsParsed,
+                ParsedRead::Conditional {
+                    absent: "9".to_string(),
+                    when_falsy: false
+                },
             ]
         );
         // A step that leaves `sample` out parses 0, which `a.sample or 5` turns to 5.
