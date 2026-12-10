@@ -4010,6 +4010,9 @@ ap.add_argument("--nowhere", default=NOWHERE)
                     key_of.extend(options_keys_reach(&schema, other, &call).0);
                 }
             }
+            if let Err(e) = script_call(op, &required_only) {
+                faults.push(format!("{op}, from a manifest of the required keys: {e}"));
+            }
             let source = &every_key.source;
             let declared = script_options(source);
             for script_key in script_keys(&schema) {
@@ -4058,7 +4061,10 @@ ap.add_argument("--nowhere", default=NOWHERE)
                         Ok(call) => call,
                         // Leaving a key with no default out may leave a step arc refuses,
                         // as an optional key that needs another does.
-                        Err(_) if stated.is_none() => continue,
+                        Err(_) if stated.is_none() && manifest == "every other key" => continue,
+                        // A refused manifest of the required keys is a fault of its own,
+                        // reported once above.
+                        Err(_) if manifest == "the required keys" => continue,
                         Err(e) => {
                             faults.push(format!(
                                 "{op}: the schema states {} as `{key}`'s default, and a step \
@@ -4095,7 +4101,7 @@ ap.add_argument("--nowhere", default=NOWHERE)
                     // as parsed (or reads it nowhere), and each fallback's where one is
                     // taken.
                     let mut taken = Vec::new();
-                    if reads.is_empty() || reads.contains(&ParsedRead::AsParsed) {
+                    if reads.is_empty() {
                         taken.push((parsed.clone(), from.clone()));
                     }
                     for read in &reads {
