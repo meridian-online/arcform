@@ -2086,9 +2086,17 @@ steps:
     fn git_info_names_the_commit_and_whether_the_tree_is_dirty() {
         let dir = tempfile::TempDir::new().unwrap();
         let p = dir.path();
-        assert_eq!(git_info(p), None, "outside a checkout there is nothing to record");
+        assert_eq!(
+            git_info(p),
+            None,
+            "outside a checkout there is nothing to record"
+        );
         run_git(p, &["init", "-q"]);
-        assert_eq!(git_info(p), None, "a checkout with no commit has no commit to name");
+        assert_eq!(
+            git_info(p),
+            None,
+            "a checkout with no commit has no commit to name"
+        );
         std::fs::write(p.join("arcform.yaml"), "name: t\n").unwrap();
         run_git(p, &["add", "."]);
         run_git(p, &["commit", "-q", "-m", "one"]);
