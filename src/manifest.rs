@@ -323,6 +323,12 @@ impl PublishMode {
 /// that every step and hook of a run on a target reads it from.
 pub(crate) const TARGET_ENV: &str = "ARC_TARGET";
 
+/// The target a command was given: `flag`, else `ARC_TARGET` when set and not empty, else
+/// none. `arc run` and every reader of a Protocol's database or run logs choose one so.
+pub(crate) fn chosen_target(flag: Option<String>) -> Option<String> {
+    flag.or_else(|| std::env::var(TARGET_ENV).ok().filter(|v| !v.is_empty()))
+}
+
 /// Whether `name` can name a target: a lower-case letter, then lower-case letters,
 /// digits, `-` and `_`. It becomes part of a database's file name, so nothing else.
 fn is_target_name(name: &str) -> bool {
@@ -919,6 +925,19 @@ impl Manifest {
             source: e,
         })?;
         Self::from_yaml_str(&contents)
+    }
+
+    /// [`Manifest::load`], pointed at `target` by [`Manifest::select_target`] when one is
+    /// given: the manifest a reader of the target's database or run state works from.
+    /// With no target it is the loaded manifest as it stands, so a reader of the database
+    /// a run on no target uses is not refused for targets that would share a database,
+    /// which only a run needs to refuse.
+    pub(crate) fn load_on_target(dir: &Path, target: Option<&str>) -> Result<Self> {
+        let mut manifest = Self::load(dir)?;
+        if target.is_some() {
+            manifest.select_target(dir, target)?;
+        }
+        Ok(manifest)
     }
 
     /// Parse and validate manifest YAML that is not (yet) on disk.
@@ -2534,6 +2553,27 @@ steps:
             dir.path().join("run.duckdb")
         );
         assert!(!m.publish_required());
+    }
+
+    // A reader on no target loads a manifest whose target shares the top-level database;
+    // a reader on that target is refused, as a run on it is.
+    #[test]
+    fn loading_on_no_target_skips_the_shared_database_check() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(MANIFEST_FILENAME),
+            "name: p\ndb: run.duckdb\ntargets:\n  prod: {}\nsteps: []\n",
+        )
+        .unwrap();
+        let m = Manifest::load_on_target(dir.path(), None).unwrap();
+        assert_eq!(
+            m.db_path(dir.path()).unwrap(),
+            dir.path().join("run.duckdb")
+        );
+        let err = Manifest::load_on_target(dir.path(), Some("prod"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("would share the database"), "{err}");
     }
 
     // A target the manifest does not declare is refused, naming the ones it does.

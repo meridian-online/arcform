@@ -15,9 +15,11 @@ use crate::error::{Error, Result};
 /// How many rows `describe_table` samples.
 const SAMPLE_ROWS: usize = 5;
 
-/// Open the Protocol's database in `dir` read-only, and say where it is.
+/// Open the Protocol's database in `dir` read-only, and say where it is: the database a
+/// run on `target` uses, or a run on no target when it is `None`.
 ///
-/// The manifest names the database (`db:`, else arc's data folder). A database that
+/// The manifest names the database (the target's `db:`, else the top-level `db:`, else
+/// arc's data folder). A target the manifest does not declare is refused. A database that
 /// does not exist yet is refused, since a read-only open would not make it and the
 /// reader should be told to run the Protocol. A file another process holds for
 /// writing is refused with a message that says to try again.
@@ -25,12 +27,16 @@ const SAMPLE_ROWS: usize = 5;
 /// DuckDB's external access stays on, so a view over a Parquet or CSV file, and a
 /// query naming a file or a URL, can be read. Installing an extension DuckDB knows
 /// is off: an extension already installed may still load, but none is fetched.
-pub(crate) fn open_read_only(dir: &Path) -> Result<(Connection, PathBuf)> {
-    let manifest = crate::manifest::Manifest::load(dir)?;
+pub(crate) fn open_read_only(dir: &Path, target: Option<&str>) -> Result<(Connection, PathBuf)> {
+    let manifest = crate::manifest::Manifest::load_on_target(dir, target)?;
     let path = manifest.db_path(dir)?;
     if !path.is_file() {
+        let run = match target {
+            Some(name) => format!("arc run --target {name}"),
+            None => "arc run".to_string(),
+        };
         return Err(refusal(format!(
-            "no database for this Protocol yet at {}: run the Protocol (arc run) to make it",
+            "no database for this Protocol yet at {}: run the Protocol ({run}) to make it",
             path.display()
         )));
     }
@@ -152,8 +158,8 @@ fn json_rows(
 ///
 /// `table` is `schema.table` or a bare name. A bare name is the one in `main` if
 /// there is one, else the one schema that holds it.
-pub(crate) fn describe_table(dir: &Path, table: &str) -> Result<Value> {
-    let (conn, path) = open_read_only(dir)?;
+pub(crate) fn describe_table(dir: &Path, table: &str, target: Option<&str>) -> Result<Value> {
+    let (conn, path) = open_read_only(dir, target)?;
     describe_in(&conn, &path, table).map_err(|e| match e {
         DescribeError::Ours(e) => e,
         DescribeError::Duck(e) => db_error(e),
@@ -353,13 +359,13 @@ const SELECT_NODES: [&str; 4] = [
 /// "error": <DuckDB's message>}` in its place, and the others' results are kept.
 /// The `Err` this returns is a refusal before anything ran: the gate, a `limit`
 /// above [`MAX_LIMIT`], a database that is missing or held by another process.
-pub(crate) fn query(dir: &Path, sql: &str, limit: usize) -> Result<Value> {
+pub(crate) fn query(dir: &Path, sql: &str, limit: usize, target: Option<&str>) -> Result<Value> {
     if limit > MAX_LIMIT {
         return Err(refusal(format!(
             "the limit is at most {MAX_LIMIT} rows for each statement; {limit} was asked for"
         )));
     }
-    let (conn, _path) = open_read_only(dir)?;
+    let (conn, _path) = open_read_only(dir, target)?;
     let statements = gate(&conn, sql)?;
     let results: Vec<Value> = statements
         .iter()
@@ -563,6 +569,7 @@ pub(crate) fn profile_table(
     table: &str,
     format: ProfileFormat,
     sample_size: Option<usize>,
+    target: Option<&str>,
 ) -> Result<Value> {
     if sample_size == Some(0) {
         return Err(refusal(
@@ -570,7 +577,7 @@ pub(crate) fn profile_table(
         ));
     }
     let limit = sample_size.unwrap_or(DEFAULT_SAMPLE_SIZE);
-    let (conn, path) = open_read_only(dir)?;
+    let (conn, path) = open_read_only(dir, target)?;
     let (schema, name) = locate_table(&conn, table, &path)?;
     let quoted = format!("{}.{}", quote(&schema), quote(&name));
     let rows = format!("SELECT * FROM {quoted} LIMIT {limit}");
@@ -642,7 +649,12 @@ pub(crate) fn profile_table(
 /// table. The answer is `{table, schema, valid, columns}`, each column with
 /// `column_name`, `total`, `rejects` and `sample_message`; `valid` is true when
 /// no row of any column is rejected.
-pub(crate) fn validate_table(dir: &Path, table: &str, schema: &Path) -> Result<Value> {
+pub(crate) fn validate_table(
+    dir: &Path,
+    table: &str,
+    schema: &Path,
+    target: Option<&str>,
+) -> Result<Value> {
     let outside = || {
         refusal(format!(
             "{} is outside the Protocol folder {}; name a file inside it",
@@ -670,7 +682,7 @@ pub(crate) fn validate_table(dir: &Path, table: &str, schema: &Path) -> Result<V
 
     // The read-only open finds the table and refuses a database that is missing or
     // held by another process; it is closed before the database is attached again.
-    let (conn, path) = open_read_only(dir)?;
+    let (conn, path) = open_read_only(dir, target)?;
     let (found_schema, found_name) = locate_table(&conn, table, &path)?;
     drop(conn);
 

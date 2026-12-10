@@ -11,7 +11,7 @@ use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::chart_check::{CheckedCharts, check_charts};
+use crate::chart_check::{CheckedCharts, check_charts_for_target};
 use crate::contract::{Contract, load_contract};
 use crate::error::Result;
 use crate::history::LocalHistory;
@@ -27,7 +27,9 @@ pub(crate) const RUN_LINE_PREFIX: &str = "- Run: ";
 
 /// Write `report.md` in the Protocol folder `dir`: `prose`, then the three
 /// sections arc generates from the run contract, and record the file in its
-/// history. The newest run's contract is used unless `run_id` names one.
+/// history. The newest run's contract is used unless `run_id` names one; with `target`,
+/// the newest run on that target, and a `run_id` of another target's run is refused. The
+/// charts are checked against the database of the target the reported run was on.
 ///
 /// Refused, with nothing written: a folder with no `arcform.yaml`, empty prose,
 /// a Protocol that has not run, and a run id with no contract. Returns the
@@ -36,6 +38,7 @@ pub(crate) fn write_report(
     dir: &Path,
     prose: &str,
     run_id: Option<&str>,
+    target: Option<&str>,
     history: &LocalHistory,
 ) -> Result<PathBuf> {
     let refuse = crate::record::refused;
@@ -50,7 +53,7 @@ pub(crate) fn write_report(
             "the report has no prose; write the answer, its caveats and the next steps".to_string(),
         ));
     }
-    let contract = load_contract(dir, run_id)?;
+    let contract = load_contract(dir, run_id, target)?;
     let (descriptions, manifest_note) = match Manifest::load(dir) {
         Ok(m) => (
             m.steps
@@ -61,7 +64,9 @@ pub(crate) fn write_report(
         ),
         Err(e) => (Default::default(), Some(e.to_string())),
     };
-    let checked = check_charts(dir).map_err(|e| e.to_string());
+    // The charts are held to the database of the target the reported run was on.
+    let checked =
+        check_charts_for_target(dir, contract.run.target.as_deref()).map_err(|e| e.to_string());
 
     let mut text = String::from(prose.trim_end());
     text.push_str("\n\n");
