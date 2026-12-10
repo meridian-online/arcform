@@ -543,6 +543,102 @@ fn a_bare_key_takes_its_value_just_after_the_colon() {
     );
 }
 
+/// In a file whose lines end in `\r\n`, a block value starting with `\r\n`
+/// replaces an old block value as it would in a `\n` file: no line of spaces
+/// under the key, and the blank line and comment after the old value stay.
+#[test]
+fn a_crlf_block_value_keeps_the_blank_line_and_comment_after_it() {
+    let edit = SpecEdit::Replace {
+        path: vec!["params".into()],
+        value: "\r\n  b: 2".into(),
+    };
+    assert_eq!(
+        apply_yaml_edits("params:\r\n  a: 1\r\n\r\n# section\r\nnext: 1\r\n", &[edit]).unwrap(),
+        "params:\r\n  b: 2\r\n\r\n# section\r\nnext: 1\r\n"
+    );
+}
+
+/// A value that brings no line break of its own keeps the whole `\r\n` that
+/// ended the old block value's last line, and the blank lines after it.
+#[test]
+fn a_crlf_block_scalar_keeps_its_line_break_and_the_blank_lines_after_it() {
+    let block = SpecEdit::Replace {
+        path: vec!["note".into()],
+        value: "\r\n  - x".into(),
+    };
+    assert_eq!(
+        apply_yaml_edits("note: |\r\n  first\r\n\r\n\r\nnext: 1\r\n", &[block]).unwrap(),
+        "note:\r\n  - x\r\n\r\n\r\nnext: 1\r\n"
+    );
+    let scalar = SpecEdit::Replace {
+        path: vec!["note".into()],
+        value: "x".into(),
+    };
+    assert_eq!(
+        apply_yaml_edits("note: |\r\n  first\r\n\r\nnext: 1\r\n", &[scalar]).unwrap(),
+        "note: x\r\n\r\nnext: 1\r\n"
+    );
+}
+
+/// In a `\r\n` file, a comment on the key's line before a block value leaves
+/// no line of spaces under the key, whether the old value was a block on the
+/// next line or a flow value on the key's own line.
+#[test]
+fn a_crlf_block_value_under_a_commented_key_leaves_no_spaces_only_line() {
+    let under = SpecEdit::Replace {
+        path: vec!["steps".into()],
+        value: "\r\n  - name: b".into(),
+    };
+    assert_eq!(
+        apply_yaml_edits("steps:  # pipeline\r\n  - name: a\r\nnext: 1\r\n", &[under]).unwrap(),
+        "steps:  # pipeline\r\n  - name: b\r\nnext: 1\r\n"
+    );
+    let after = SpecEdit::Replace {
+        path: vec!["steps".into()],
+        value: "\r\n  - x".into(),
+    };
+    assert_eq!(
+        apply_yaml_edits("steps: []  # none yet\r\nnext: 1\r\n", &[after]).unwrap(),
+        "steps:  # none yet\r\n  - x\r\nnext: 1\r\n"
+    );
+}
+
+/// A block scalar's header comment (`note: |  # header`) is on the key's line,
+/// not in the scalar's text: it stays on that line, ahead of a block value,
+/// after a one-line value, and on a new block scalar's header line.
+#[test]
+fn a_block_scalars_header_comment_stays_on_the_key_line() {
+    let text = "note: |  # header\n  first\nnext: 1\n";
+    let cases = [
+        ("\n  - x", "note:  # header\n  - x\nnext: 1\n"),
+        ("x", "note: x  # header\nnext: 1\n"),
+        ("|-\n  second", "note: |-  # header\n  second\nnext: 1\n"),
+    ];
+    for (value, expected) in cases {
+        let edit = SpecEdit::Replace {
+            path: vec!["note".into()],
+            value: value.into(),
+        };
+        assert_eq!(
+            apply_yaml_edits(text, &[edit]).unwrap(),
+            expected,
+            "{value:?}"
+        );
+    }
+    let crlf = SpecEdit::Replace {
+        path: vec!["note".into()],
+        value: "\r\n  - x".into(),
+    };
+    assert_eq!(
+        apply_yaml_edits(
+            "note: >-  # header\r\n  first\r\n\r\n# s\r\nnext: 1\r\n",
+            &[crlf]
+        )
+        .unwrap(),
+        "note:  # header\r\n  - x\r\n\r\n# s\r\nnext: 1\r\n"
+    );
+}
+
 // ------------------------------------------------------------- the whole path
 
 /// The one-shot library operation: apply → validate → atomic write, leaving no
