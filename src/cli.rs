@@ -1962,7 +1962,8 @@ pub fn run_pipeline(
     target: Option<&str>,
 ) -> Result<()> {
     let cli_params = crate::runner::parse_params(raw_params)?;
-    let dir = enter_protocol_dir(dir)?;
+    enter_protocol_dir(dir)?;
+    let dir = std::env::current_dir()?;
     let dir = dir.as_path();
     let mut manifest = Manifest::load(dir)?;
     manifest.select_target(dir, target)?;
@@ -1983,10 +1984,10 @@ pub fn run_pipeline(
 
 /// Make `dir` the working directory, as `arc run` always ran in the Protocol folder: SQL
 /// steps, `command:` steps, hooks and checks read and write paths relative to it, and a step's
-/// environment and the paths a run records name the folder in full. Returns it as an absolute
-/// path. A path-valued environment variable arc reads that is relative is made absolute
+/// environment and the paths a run records name the folder in full (callers read it back with
+/// `current_dir`). A path-valued environment variable arc reads that is relative is made absolute
 /// first, so it keeps meaning the folder `arc` was started in.
-fn enter_protocol_dir(dir: &Path) -> Result<PathBuf> {
+fn enter_protocol_dir(dir: &Path) -> Result<()> {
     let abs = std::path::absolute(dir)?;
     for var in [
         "ARCFORM_DB_DIR",
@@ -2013,7 +2014,7 @@ fn enter_protocol_dir(dir: &Path) -> Result<PathBuf> {
     std::env::set_current_dir(&abs).map_err(|e| {
         std::io::Error::new(e.kind(), format!("cannot enter {}: {e}", abs.display()))
     })?;
-    Ok(abs)
+    Ok(())
 }
 
 /// Execute `arc test`: run every test (or the one `name`), writing each result to `out` as it
@@ -2241,7 +2242,8 @@ pub fn dispatch(cli: Cli) -> Result<()> {
             if preflight_assets {
                 let cli_params = crate::runner::parse_params(&params)?;
                 let target = chosen_target(target);
-                let dir = enter_protocol_dir(&dir)?;
+                enter_protocol_dir(&dir)?;
+                let dir = std::env::current_dir()?;
                 let report =
                     crate::runner::preflight_assets(&dir, force, &cli_params, target.as_deref())?;
                 print_preflight(&report, json, &mut std::io::stdout())
