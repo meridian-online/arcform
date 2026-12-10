@@ -9,8 +9,14 @@ test is run somewhere in CI, and every file the crate embeds is in the package.
    file under src/ and tests/, finds every #[test] carrying #[ignore], works
    out the name libtest gives it, and requires some `cargo test` command in
    .github/workflows/ that runs ignored tests to select it: the right target
-   (`--lib` for src/, `--test <name>` for tests/<name>.rs) and a filter that
-   matches. A test CI deliberately leaves alone says so in its reason, which
+   (`--lib` for src/, `--test <name>` for tests/<name>.rs), a filter that
+   matches, and the Cargo features its `#[cfg(...)]` gates need: those on the
+   test, on its enclosing modules, on the file (`#![cfg(...)]`) and on the
+   `mod name;` that declares the file. A feature is on when the command names
+   it with `--features`, `-F` or `--all-features`, when it is a default the
+   command does not turn off, or when a feature that is on pulls it in. A gate
+   on anything but `test` and features (`unix`, `target_os`) is taken as met.
+   A test CI deliberately leaves alone says so in its reason, which
    then starts `not run by CI:` and gives the why:
 
        #[ignore = "not run by CI: needs a GPU"]
@@ -21,6 +27,8 @@ test is run somewhere in CI, and every file the crate embeds is in the package.
    `include` list, or the published crate does not build. So must every file
    build.rs embeds from skills/. CI's `package` job finds the same fault by
    building the packaged crate, tens of minutes in; this finds it in a second.
+   Code is test code only when it cannot compile without `test`: under
+   `#[cfg(test)]` or `#[cfg(all(test, ...))]`, never `#[cfg(any(test, ...))]`.
 
 3. roborev reads REVIEW.md, the review standard shared across Meridian's
    repos, only when .roborev.toml sets no `review_guidelines`. This repo sets
@@ -157,9 +165,79 @@ def attr_kind(tokens):
         kinds.add("ignore")
     if words[0] == "cfg_attr" and "ignore" in words[1:]:
         kinds.add("ignore")
-    if words[0] == "cfg" and "test" in words and "not" not in words:
-        kinds.add("cfg_test")
     return kinds
+
+
+def parse_cfg(tokens):
+    """The predicate of a `cfg(...)` attribute's tokens, or None when the
+    attribute is not one. A predicate is ("test",), ("feature", name),
+    ("all", [...]), ("any", [...]), ("not", p) or ("other",) for every gate
+    this check does not decide."""
+    if len(tokens) < 3 or tokens[0] != ("ident", "cfg") or tokens[1][1] != "(":
+        return None
+    p, i = _cfg_pred(tokens, 2)
+    return p if i < len(tokens) and tokens[i][1] == ")" else ("other",)
+
+
+def _cfg_pred(toks, i):
+    if i >= len(toks) or toks[i][0] != "ident":
+        return ("other",), i
+    word, i = toks[i][1], i + 1
+    if i < len(toks) and toks[i][1] == "(":
+        i += 1
+        items = []
+        while i < len(toks) and toks[i][1] != ")":
+            if toks[i][1] == ",":
+                i += 1
+                continue
+            p, j = _cfg_pred(toks, i)
+            items.append(p)
+            i = j if j > i else i + 1
+        i += 1  # the closing ')'
+        if word in ("all", "any"):
+            return (word, items), i
+        if word == "not" and len(items) == 1:
+            return ("not", items[0]), i
+        return ("other",), i
+    if i + 1 < len(toks) and toks[i][1] == "=" and toks[i + 1][0] == "str":
+        return (("feature", toks[i + 1][1]) if word == "feature" else ("other",)), i + 2
+    return (("test",) if word == "test" else ("other",)), i
+
+
+def cfg_value(p, test, features):
+    """Three-valued: True, False, or None when it turns on a gate not
+    decided here. `features` is the set that is on, or None when unknown."""
+    kind = p[0]
+    if kind == "test":
+        return test
+    if kind == "feature":
+        return None if features is None else p[1] in features
+    if kind == "not":
+        v = cfg_value(p[1], test, features)
+        return None if v is None else not v
+    if kind in ("all", "any"):
+        vals = [cfg_value(q, test, features) for q in p[1]]
+        decided, other = (False, True) if kind == "all" else (True, False)
+        if decided in vals:
+            return decided
+        return None if None in vals else other
+    return None
+
+
+def test_only(cfgs):
+    """True when code under these gates cannot compile without `test`."""
+    return cfg_value(("all", list(cfgs)), False, None) is False
+
+
+def cfg_features(p):
+    """Every feature a predicate names."""
+    if p[0] == "feature":
+        return {p[1]}
+    if p[0] == "not":
+        return cfg_features(p[1])
+    if p[0] in ("all", "any"):
+        return set().union(set(), *(cfg_features(q) for q in p[1]))
+    return set()
 
 
 def ignore_reason(tokens):
@@ -171,21 +249,23 @@ def ignore_reason(tokens):
 
 
 def scan(path, rel):
-    """Walk one Rust file. Returns (tests, embeds, test_mods): tests as dicts
-    with mods, name (None for a macro's $name), ignored, reason, line; embeds
-    as (macro, literal path, line) outside test code; test_mods as the inline
-    module path of each out-of-line `mod name;` compiled only under test."""
+    """Walk one Rust file. Returns (tests, embeds, gated_mods):
+    tests as dicts with mods, name (None for a macro's $name), ignored,
+    reason, line and cfgs (the gates it sits under); embeds as (macro, literal
+    path, line, cfgs); gated_mods as (inline module path, cfgs) for each
+    out-of-line `mod name;` under some gate. A file's own `#![cfg(...)]`
+    gates are in each of them."""
     toks = lex(path.read_text(encoding="utf-8"))
-    tests, embeds, test_mods = [], [], []
-    # Each frame: (is_mod, name, test_only)
-    stack = [(False, None, False)]
-    pending = []  # attributes waiting for their item: list of (kinds, reason)
+    tests, embeds, gated_mods = [], [], []
+    # Each frame: (is_mod, name, cfgs) with cfgs the gates enclosing it.
+    stack = [(False, None, ())]
+    pending = []  # attributes waiting for their item: list of (kinds, reason, line, cfg)
     fn = None  # (name, attrs) between `fn` and its body
     mod = None  # (name, attrs) between `mod NAME` and `{`
     i, n = 0, len(toks)
 
-    def test_only():
-        return stack[-1][2]
+    def cfgs_of(attrs):
+        return tuple(a[3] for a in attrs if a[3] is not None)
 
     while i < n:
         k, v, ln = toks[i]
@@ -203,12 +283,13 @@ def scan(path, rel):
                     j += 1
                 body = [(t[0], t[1]) for t in toks[start:j - 1]]
                 kinds = attr_kind(body)
+                cfg = parse_cfg(body)
                 if inner:
-                    if "cfg_test" in kinds:
-                        is_mod, name, _ = stack[-1]
-                        stack[-1] = (is_mod, name, True)
+                    if cfg is not None:
+                        is_mod, name, cfgs = stack[-1]
+                        stack[-1] = (is_mod, name, cfgs + (cfg,))
                 else:
-                    pending.append((kinds, ignore_reason(body), ln))
+                    pending.append((kinds, ignore_reason(body), ln, cfg))
                 i = j
                 continue
         if k == "ident" and v == "mod" and i + 1 < n and toks[i + 1][0] == "ident":
@@ -229,16 +310,16 @@ def scan(path, rel):
             continue
         if k == "ident" and v in ("include_str", "include_bytes", "include") and i + 2 < n \
                 and toks[i + 1][1] == "!" and toks[i + 2][1] == "(":
-            if i + 3 < n and toks[i + 3][0] == "str" and not test_only():
-                embeds.append((v, toks[i + 3][1], ln))
+            if i + 3 < n and toks[i + 3][0] == "str":
+                # The gates of the blocks it sits in and of the item it is in.
+                embeds.append((v, toks[i + 3][1], ln, stack[-1][2] + cfgs_of(pending)))
             i += 3
             continue
         if k == "punct" and v == "{":
-            parent_test = test_only()
+            parent = stack[-1][2]
             if mod is not None:
                 name, attrs = mod
-                cfg = any("cfg_test" in a[0] for a in attrs)
-                stack.append((True, name, parent_test or cfg))
+                stack.append((True, name, parent + cfgs_of(attrs)))
                 mod = None
             elif fn is not None:
                 name, attrs, fn_line = fn
@@ -251,12 +332,14 @@ def scan(path, rel):
                         "ignored": "ignore" in kinds,
                         "reason": reason,
                         "line": fn_line,
+                        "cfgs": parent + cfgs_of(attrs),
                     })
-                stack.append((False, None, parent_test or "test" in kinds or "cfg_test" in kinds))
+                # A #[test] function's body compiles only under test.
+                own = cfgs_of(attrs) + ((("test",),) if "test" in kinds else ())
+                stack.append((False, None, parent + own))
                 fn = None
             else:
-                cfg = any("cfg_test" in a[0] for a in pending)
-                stack.append((False, None, parent_test or cfg))
+                stack.append((False, None, parent + cfgs_of(pending)))
             pending = []
             i += 1
             continue
@@ -268,13 +351,15 @@ def scan(path, rel):
             i += 1
             continue
         if k == "punct" and v == ";":
-            if mod is not None and (test_only() or any("cfg_test" in a[0] for a in mod[1])):
-                test_mods.append([f[1] for f in stack if f[0]] + [mod[0]])
+            if mod is not None:
+                cfgs = stack[-1][2] + cfgs_of(mod[1])
+                if cfgs:
+                    gated_mods.append(([f[1] for f in stack if f[0]] + [mod[0]], cfgs))
             pending, fn, mod = [], None, None
         i += 1
     if len(stack) != 1:
         raise Fault(f"{rel}: unbalanced braces ({len(stack) - 1} left open)")
-    return tests, embeds, test_mods
+    return tests, embeds, gated_mods
 
 
 def module_dir(rel):
@@ -334,12 +419,39 @@ def cargo_test_commands(text):
     return cmds
 
 
+def feature_names(value):
+    """The features one --features value names, `pkg/feat` taken as feat."""
+    return [w.rsplit("/", 1)[-1] for w in re.split(r"[,\s]+", value) if w]
+
+
+def enabled_features(cmd, table):
+    """The features one command turns on, following each feature's list in
+    Cargo.toml's [features]; None when --all-features turns on every one."""
+    if cmd["all_features"]:
+        return None
+    todo = list(cmd["features"])
+    if cmd["default_features"]:
+        todo.append("default")
+    on = set()
+    while todo:
+        f = todo.pop()
+        if f in on:
+            continue
+        on.add(f)
+        for dep in table.get(f, []):
+            if isinstance(dep, str) and not dep.startswith("dep:") and "/" not in dep:
+                todo.append(dep)
+    return on
+
+
 def parse_cargo_test(args):
     """What one `cargo test` runs: targets (None for cargo's default set),
-    whether ignored tests run, the name filters, --exact and the --skip list."""
-    targets, filters, skips = set(), [], []
+    whether ignored tests run, the name filters, --exact, the --skip list and
+    the features it asks for."""
+    targets, filters, skips, features = set(), [], [], []
     explicit = False
-    ignored = exact = False
+    ignored = exact = all_features = False
+    default_features = True
     try:
         split = args.index("--")
     except ValueError:
@@ -360,6 +472,18 @@ def parse_cargo_test(args):
             targets.add("*"); explicit = True
         elif a.startswith("--test="):
             targets.add("test:" + a.split("=", 1)[1]); explicit = True
+        elif a in ("--features", "-F"):
+            if i + 1 < len(pre):
+                features += feature_names(pre[i + 1])
+            i += 1
+        elif a.startswith("--features="):
+            features += feature_names(a.split("=", 1)[1])
+        elif a.startswith("-F") and not a.startswith("--"):
+            features += feature_names(a[2:])
+        elif a == "--all-features":
+            all_features = True
+        elif a == "--no-default-features":
+            default_features = False
         elif a in CARGO_VALUE_FLAGS:
             i += 1
         elif a.startswith("-"):
@@ -384,7 +508,9 @@ def parse_cargo_test(args):
             filters.append(a)
         i += 1
     return {"targets": targets if explicit else None, "ignored": ignored,
-            "filters": filters, "exact": exact, "skips": skips}
+            "filters": filters, "exact": exact, "skips": skips,
+            "features": features, "all_features": all_features,
+            "default_features": default_features}
 
 
 def selects(cmd, target, mods, name):
@@ -495,11 +621,14 @@ def main():
     try:
         manifest = tomllib.loads((root / "Cargo.toml").read_text(encoding="utf-8"))
         include = manifest.get("package", {}).get("include")
+        feature_table = manifest.get("features", {})
         workflows = sorted((root / ".github" / "workflows").glob("*.y*ml"))
         commands = []
         for wf in workflows:
             for args in cargo_test_commands(wf.read_text(encoding="utf-8")):
-                commands.append(parse_cargo_test(args))
+                cmd = parse_cargo_test(args)
+                cmd["on"] = enabled_features(cmd, feature_table)
+                commands.append(cmd)
         sources = sorted(p for d in ("src", "tests") if (root / d).is_dir()
                          for p in (root / d).rglob("*.rs"))
         if (root / "build.rs").is_file():
@@ -512,9 +641,25 @@ def main():
         print(f"check_wiring: {e}", file=sys.stderr)
         return 2
 
+    # The gates each file inherits: those on the `mod name;` that declares it,
+    # or of an ancestor of it.
+    declared = []
+    for rel, _, _, gated_mods in scanned:
+        for mods, cfgs in gated_mods:
+            d = module_dir(rel).joinpath(*mods)
+            declared.append((f"{d}.rs", f"{d}/", cfgs))
+
+    def file_cfgs(rel):
+        out = ()
+        for file, folder, cfgs in declared:
+            if rel == file or rel.startswith(folder):
+                out += cfgs
+        return out
+
     problems = []
     ran = justified = 0
     for rel, tests, _, _ in scanned:
+        inherited = file_cfgs(rel)
         for t in tests:
             if not t["ignored"]:
                 continue
@@ -530,10 +675,19 @@ def main():
                 continue
             target = place[0]
             mods = base + t["mods"]
-            if any(selects(c, target, mods, t["name"]) for c in commands):
+            gate = ("all", list(inherited + t["cfgs"]))
+            chosen = [c for c in commands if selects(c, target, mods, t["name"])]
+            if any(cfg_value(gate, True, c["on"]) is not False for c in chosen):
                 ran += 1
                 continue
             how = "--lib" if target == "lib" else ("--bin arc" if target == "bin" else f"--test {target[5:]}")
+            if chosen:
+                needs = ", ".join(sorted(cfg_features(gate))) or "a gate no command meets"
+                problems.append(
+                    f"{label} is #[ignore]d and every workflow command that selects it leaves its cfg "
+                    f"gate off (features: {needs}): add `--features <feature>` to one, or start its "
+                    f"reason with \"{JUSTIFIED} <why>\"")
+                continue
             problems.append(
                 f"{label} is #[ignore]d and no workflow runs it: add `cargo test {how} -- --include-ignored "
                 f"<filter>` to the job that has what it needs, or start its reason with "
@@ -546,20 +700,14 @@ def main():
     else:
         packaged = include_matcher(include)
     embedded = 0
-    # Files of modules declared `#[cfg(test)] mod name;`, and everything beneath them.
-    test_files, test_dirs = set(), []
-    for rel, _, _, test_mods in scanned:
-        for mods in test_mods:
-            d = module_dir(rel).joinpath(*mods)
-            test_files.add(f"{d}.rs")
-            test_dirs.append(f"{d}/")
     for rel, _, embeds, _ in scanned:
         if rel.startswith("tests/"):
             continue  # integration tests are never packaged or built from the crate
-        if rel in test_files or any(rel.startswith(d) for d in test_dirs):
-            continue
+        inherited = file_cfgs(rel)
         base = PurePosixPath(rel).parent
-        for macro, lit, ln in embeds:
+        for macro, lit, ln, cfgs in embeds:
+            if test_only(inherited + cfgs):
+                continue
             target = PurePosixPath(*(base / lit).parts)
             parts = []
             for part in target.parts:
