@@ -1185,11 +1185,11 @@ fn record_table_call(call: &FunctionCall, assets: &mut SqlAssets) {
         for path in &call.paths {
             assets.record_input(path.clone(), read_path_kind(path));
         }
-    } else if reads_no_table(&call.function) {
+    } else if reads_no_table(&call.function) || reports_on_the_engine(call) {
         // DuckDB row-generators (`range(…)`, `generate_series(…)`) and catalog
         // introspection functions (`duckdb_functions()`, `duckdb_tables()`,
-        // `duckdb_secrets()`) produce rows with no backing table at all — there is
-        // nothing to record as an input, and none as the fn name either.
+        // `duckdb_secrets()`, `pragma_version()`) produce rows with no backing table at
+        // all — there is nothing to record as an input, and none as the fn name either.
     } else if call.names_something {
         // Any other table-valued function whose arguments hold a string or a quoted
         // identifier (an extension's `mlpack_…_train("X", "Y", …)`, `query('…')`): those
@@ -1793,6 +1793,15 @@ fn reads_no_table(fn_name: &str) -> bool {
     NO_TABLE.contains(&fn_name)
 }
 
+/// Whether `call` is one of DuckDB's own `duckdb_…` or `pragma_…` functions called on
+/// nothing a string names: `CALL pragma_version()`, `duckdb_settings()`. Those report the
+/// engine and its catalog, not a table's rows. One given a string, `pragma_table_info('t')`,
+/// names a table and stays unread, as any such call does.
+fn reports_on_the_engine(call: &FunctionCall) -> bool {
+    (call.function.starts_with("duckdb_") || call.function.starts_with("pragma_"))
+        && !call.names_something
+}
+
 /// Whether a table-valued function's arguments hold a string literal or a quoted
 /// identifier, at any depth — the two forms in which a DuckDB call names a table, a file
 /// or a query (`"X"`, `'x.parquet'`, `'SELECT …'`). A call with neither
@@ -2179,6 +2188,33 @@ mod tests {
             assert!(stmt.inputs.is_empty());
             assert!(stmt.outputs.is_empty());
             assert!(stmt.destroys.is_empty());
+        }
+    }
+
+    /// `CALL f(args)` reads what its function reads, and `ATTACH` of a URL reads the URL;
+    /// `CALL pragma_version()` and a local `ATTACH` read nothing.
+    #[test]
+    fn call_and_attach_read_what_reaches_a_file() {
+        let step = read_by_default(recorded_steps::CALL_AND_ATTACH);
+        assert_eq!(step.read_by, vec![ReadBy::DuckDb; 5]);
+        assert!(step.unread.is_empty());
+        let inputs: Vec<_> = step.statements.iter().map(|s| s.inputs.clone()).collect();
+        assert_eq!(
+            inputs,
+            [
+                set(&["https://example.com/a.csv"]),
+                set(&[]),
+                set(&["https://host/db.duckdb"]),
+                set(&[]),
+                set(&["s3://b/k.duckdb"]),
+            ]
+        );
+        for stmt in &step.statements {
+            assert!(stmt.outputs.is_empty(), "{:?}", stmt.outputs);
+            assert!(stmt.unread_table_functions.is_empty());
+            for input in &stmt.inputs {
+                assert_eq!(stmt.kinds.get(input), Some(&AssetKind::Remote), "{input}");
+            }
         }
     }
 
