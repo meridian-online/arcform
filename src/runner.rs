@@ -9614,6 +9614,11 @@ steps:
         assert_eq!(contract.run.run_id, "run-1");
         assert_eq!(contract.run.attempt_id, "run-1");
         assert_eq!(contract.run.engine.arc, env!("CARGO_PKG_VERSION"));
+        // The commit arc was built from, which a build from a git checkout always knows;
+        // `tests/build_commit.rs` checks it against git.
+        let commit = contract.run.engine.arc_commit.as_deref();
+        assert_eq!(commit, crate::contract::build_commit());
+        assert!(commit.is_some_and(|c| c.trim_end_matches("-dirty").len() == 40));
         assert!(contract.run.protocol.manifest_sha256.is_some());
 
         // (b) At least one asset with a dotted id + kind + a populated row_count.

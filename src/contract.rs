@@ -37,6 +37,13 @@ use crate::manifest::{Manifest, Param, Step};
 /// record reads with neither.
 pub const CONTRACT_VERSION: &str = "b5/1";
 
+/// The commit this `arc` was built from, as `run.engine.arc_commit` records it: the full
+/// commit, with `-dirty` when the source differed from it, or `None` when the build could not
+/// tell. `build.rs` always sets the variable, empty when the commit is unknown.
+pub(crate) fn build_commit() -> Option<&'static str> {
+    Some(env!("ARCFORM_BUILD_COMMIT")).filter(|c| !c.is_empty())
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Contract shape
 // ─────────────────────────────────────────────────────────────────────────────
@@ -214,6 +221,11 @@ pub struct PossibleCopy {
 pub struct EngineInfo {
     /// `arc` binary version.
     pub arc: String,
+    /// The full commit the `arc` binary was built from, with `-dirty` when its source differed
+    /// from that commit; `null` when the build could not tell (see `build_commit` in
+    /// `build.rs`). A record written before this field reads with it `null`.
+    #[serde(default)]
+    pub arc_commit: Option<String>,
     /// The version of the DuckDB library `arc` is linked with (`SELECT version()`), if
     /// reachable. The SQL steps run on the DuckDB CLI, which `duckdb_cli` names.
     pub duckdb: Option<String>,
@@ -745,6 +757,7 @@ pub fn build_contract(inp: ContractInputs) -> Contract {
                     };
                 EngineInfo {
                     arc: env!("CARGO_PKG_VERSION").to_string(),
+                    arc_commit: build_commit().map(str::to_string),
                     duckdb: duckdb_version,
                     duckdb_cli,
                     platform,
@@ -2261,6 +2274,7 @@ steps:
 
         let engine_with = EngineInfo {
             arc: "0.2.0".into(),
+            arc_commit: None,
             duckdb: None,
             duckdb_cli: None,
             platform: None,
@@ -2276,6 +2290,7 @@ steps:
 
         let engine_without = EngineInfo {
             arc: "0.2.0".into(),
+            arc_commit: None,
             duckdb: None,
             duckdb_cli: None,
             platform: None,
@@ -2285,6 +2300,14 @@ steps:
         };
         let v_empty = serde_json::to_value(&engine_without).unwrap();
         assert!(v_empty.get("extensions_unreported").is_none());
+        // An unknown build commit is written as `null`, and a record written before the
+        // field existed reads with it `None`.
+        assert_eq!(v_empty["arc_commit"], serde_json::Value::Null);
+        let old: EngineInfo = serde_json::from_value(serde_json::json!({
+            "arc": "0.2.0", "duckdb": null, "duckdb_cli": null, "platform": null, "extensions": null
+        }))
+        .unwrap();
+        assert_eq!(old.arc_commit, None);
     }
 
     #[test]

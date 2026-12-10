@@ -48,7 +48,11 @@ impl From<ColorArg> for crate::terminal::ColorChoice {
 }
 
 #[derive(Parser)]
-#[command(name = "arc", version, about = "Local-first data pipeline engine")]
+#[command(
+    name = "arc",
+    version = env!("ARCFORM_VERSION_LINE"),
+    about = "Local-first data pipeline engine"
+)]
 pub struct Cli {
     /// Verbose output (firehose). Also enabled via $ARCFORM_VERBOSE.
     #[arg(long, global = true)]
