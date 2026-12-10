@@ -14,10 +14,20 @@ use crate::history::{VersionLine, parse_version_line};
 use crate::manifest::Manifest;
 use crate::report::{REPORT_FILENAME, RUN_LINE_PREFIX};
 
-/// Where the Protocol in `dir` keeps its working database: the `db:` its manifest
-/// names, else a file in arc's data folder. The file may not exist yet.
+/// Where the Protocol in `dir` keeps the working database a run on no target uses: the
+/// `db:` its manifest names, else a file in arc's data folder. The file may not exist yet.
+/// [`protocol_db_path_for_target`] gives a target's.
 pub fn protocol_db_path(dir: &Path) -> Result<PathBuf> {
-    Manifest::load(dir)?.db_path(dir)
+    protocol_db_path_for_target(dir, None)
+}
+
+/// Where the Protocol in `dir` keeps the working database a run on `target` uses, as
+/// `arc run --target` names one from the manifest's `targets:`: the target's `db:`, else
+/// the top-level `db:`, else a file in arc's data folder named for the target. `None` is
+/// a run on no target, as [`protocol_db_path`] gives. A target the manifest does not
+/// declare is refused. The file may not exist yet.
+pub fn protocol_db_path_for_target(dir: &Path, target: Option<&str>) -> Result<PathBuf> {
+    Manifest::load_on_target(dir, target)?.db_path(dir)
 }
 
 /// The tables a run made, each with the content hash its contract records.
@@ -33,7 +43,7 @@ pub struct RunTables {
 /// the run's contract. Sources the run only read are not included. A run with no contract, and a Protocol that has not run, are
 /// refused.
 pub fn run_tables(dir: &Path, run_id: Option<&str>) -> Result<RunTables> {
-    let contract = load_contract(dir, run_id)?;
+    let contract = load_contract(dir, run_id, None)?;
     let tables = contract
         .assets
         .into_iter()

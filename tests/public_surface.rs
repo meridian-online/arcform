@@ -49,11 +49,12 @@ use std::path::{Path, PathBuf};
 
 /// Every type, constant and function `arcform::spec` re-exports, and the module that
 /// owns it. An `impl` on any of these names may only appear in its owning file.
-const EXPORTED: [(&str, &str); 71] = [
+const EXPORTED: [(&str, &str); 74] = [
     ("Manifest", "manifest.rs"),
     ("Step", "manifest.rs"),
     ("Severity", "manifest.rs"),
     ("MeasureHistory", "manifest.rs"),
+    ("HistoryWindow", "manifest.rs"),
     ("Param", "manifest.rs"),
     ("Defaults", "manifest.rs"),
     ("RetryPolicy", "manifest.rs"),
@@ -117,8 +118,10 @@ const EXPORTED: [(&str, &str); 71] = [
     ("CheckedCharts", "chart_check.rs"),
     ("check_chart", "chart_check.rs"),
     ("check_charts", "chart_check.rs"),
+    ("check_charts_for_target", "chart_check.rs"),
     ("RunTables", "protocol_read.rs"),
     ("protocol_db_path", "protocol_read.rs"),
+    ("protocol_db_path_for_target", "protocol_read.rs"),
     ("run_tables", "protocol_read.rs"),
     ("report_run", "protocol_read.rs"),
     ("read_versions", "protocol_read.rs"),
@@ -311,7 +314,7 @@ const MODULE_FILES: [&str; 83] = [
 /// `src/spec.rs`: editing an existing spec goes through the write path, which splices
 /// original bytes and never re-serialises. This freeze keeps any change to that
 /// arrangement a deliberate, version-visible act instead of a silent drift.
-const FROZEN_DERIVES: [(&str, &str, &[&str]); 52] = [
+const FROZEN_DERIVES: [(&str, &str, &[&str]); 53] = [
     (
         "words.rs",
         "Alias",
@@ -436,6 +439,11 @@ const FROZEN_DERIVES: [(&str, &str, &[&str]); 52] = [
     (
         "manifest.rs",
         "MeasureHistory",
+        &["Debug", "Clone", "PartialEq", "Eq", "Default"],
+    ),
+    (
+        "manifest.rs",
+        "HistoryWindow",
         &["Debug", "Clone", "Copy", "PartialEq", "Eq"],
     ),
     (
@@ -1373,6 +1381,7 @@ fn exported_modules_declare_only_contracted_items() {
             "Step",
             "Severity",
             "MeasureHistory",
+            "HistoryWindow",
             "Param",
             "Defaults",
             "RetryPolicy",
@@ -1517,6 +1526,7 @@ fn exported_modules_declare_only_contracted_items() {
             "CheckedCharts",
             "check_chart",
             "check_charts",
+            "check_charts_for_target",
         ]),
         "a `pub` item in `chart_check.rs` is public API once its types are re-exported; \
          use `pub(crate)` unless you mean to promise it"
@@ -1528,6 +1538,7 @@ fn exported_modules_declare_only_contracted_items() {
             // Re-exported type and entry points.
             "RunTables",
             "protocol_db_path",
+            "protocol_db_path_for_target",
             "run_tables",
             "report_run",
             "read_versions",
