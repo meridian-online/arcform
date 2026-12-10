@@ -11,12 +11,12 @@ fn run_dir_runs_a_protocol_from_outside_its_folder() {
     let elsewhere = tempfile::tempdir().unwrap();
     std::fs::write(
         project.path().join("arcform.yaml"),
-        "name: run_dir\nengine: duckdb\ndb: run_dir.duckdb\nsteps:\n  - name: made\n    sql: made.sql\n",
+        "name: run_dir\nengine: duckdb\ndb: run_dir.duckdb\nsteps:\n  - name: made\n    sql: made.sql\n  - name: shelled\n    command: echo hi > from_command.txt\n",
     )
     .unwrap();
     std::fs::write(
         project.path().join("made.sql"),
-        "CREATE TABLE made AS SELECT 1 AS x;\n",
+        "CREATE TABLE made AS SELECT 1 AS x;\nCOPY made TO 'made.csv';\n",
     )
     .unwrap();
 
@@ -39,6 +39,14 @@ fn run_dir_runs_a_protocol_from_outside_its_folder() {
     let runs = project.path().join("build/.arcform/runs");
     assert!(runs.is_dir(), "the run log goes under the Protocol folder");
     assert!(project.path().join("run_dir.duckdb").exists());
+    assert!(
+        project.path().join("made.csv").exists(),
+        "a SQL step's relative path resolves inside the Protocol folder"
+    );
+    assert!(
+        project.path().join("from_command.txt").exists(),
+        "a command step runs in the Protocol folder"
+    );
     assert!(
         std::fs::read_dir(elsewhere.path())
             .unwrap()
