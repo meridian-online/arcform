@@ -88,11 +88,19 @@ const BUILT_FROM: &[&str] = &[
 /// (a clone, a worktree, or Cargo's checkout of a git dependency), and otherwise from the
 /// `.cargo_vcs_info.json` Cargo writes into a packaged crate. A package directory inside
 /// some other repository (a vendored copy) is not the top of its tree, so that repository's
-/// commit is never taken for arc's.
+/// commit is never taken for arc's. A build from copied files with neither, such as the
+/// runner image's, passes the commit in `ARCFORM_SOURCE_COMMIT`, read only then and only
+/// when it is a full commit (40 hex characters, optionally followed by `-dirty`).
 fn build_commit() {
     let manifest_dir = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap());
+    println!("cargo:rerun-if-env-changed=ARCFORM_SOURCE_COMMIT");
     let commit = git_commit(&manifest_dir)
         .or_else(|| packaged_commit(&manifest_dir))
+        .or_else(|| {
+            std::env::var("ARCFORM_SOURCE_COMMIT")
+                .ok()
+                .filter(|c| is_commit(c.trim_end_matches("-dirty")))
+        })
         .unwrap_or_default();
     let version = std::env::var("CARGO_PKG_VERSION").unwrap();
     let line = if commit.is_empty() {
@@ -108,6 +116,11 @@ fn build_commit() {
     };
     println!("cargo:rustc-env=ARCFORM_BUILD_COMMIT={commit}");
     println!("cargo:rustc-env=ARCFORM_VERSION_LINE={line}");
+}
+
+/// A full SHA-1 commit id: 40 hex characters.
+fn is_commit(s: &str) -> bool {
+    s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 fn git(dir: &Path, args: &[&str]) -> Option<String> {
@@ -129,7 +142,7 @@ fn git_commit(dir: &Path) -> Option<String> {
         return None;
     }
     let sha = git(dir, &["rev-parse", "--verify", "HEAD"])?;
-    if sha.len() != 40 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if !is_commit(&sha) {
         return None;
     }
     // Rerun when HEAD moves (a checkout, a commit, a reset), when the branch it names moves,
@@ -169,7 +182,7 @@ fn packaged_commit(dir: &Path) -> Option<String> {
     let text = fs::read_to_string(dir.join(".cargo_vcs_info.json")).ok()?;
     println!("cargo:rerun-if-changed=.cargo_vcs_info.json");
     let sha = json_string_after(&text, "\"sha1\"")?;
-    if sha.len() != 40 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if !is_commit(&sha) {
         return None;
     }
     let dirty = text.split_once("\"dirty\"").is_some_and(|(_, rest)| {

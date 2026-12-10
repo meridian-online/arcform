@@ -108,13 +108,14 @@ jobs:
       # The binary starts, reports the tagged version, and answers an MCP
       # `initialize` with the newest protocol version it supports. tag-guard has
       # already proved the tag equals Cargo.toml's version, so the tag is the
-      # version `arc --version` must print.
+      # version `arc --version` must print, followed by the tagged commit's first
+      # 12 characters, with no `-dirty`.
       - name: Smoke-test the binary
         shell: bash
         run: |
           set -euo pipefail
           bin="target/${{ matrix.target }}/release/arc"
-          want="arc ${GITHUB_REF_NAME#v}"
+          want="arc ${GITHUB_REF_NAME#v} (${GITHUB_SHA:0:12})"
           got="$("$bin" --version)"
           if [ "$got" != "$want" ]; then
             echo "::error::arc --version printed '$got', not '$want'"
