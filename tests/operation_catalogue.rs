@@ -44,9 +44,10 @@ const JOIN_TABLES: &str = "join-tables";
 const APPEND_ROWS: &str = "append-rows";
 const READ_FILE: &str = "read-file";
 
-/// The operators the default build holds: the eleven every build holds and the four
-/// `http-fetch` adds, which `cli` turns on.
-const OPERATORS: [&str; 15] = [
+/// The operators every build holds, whether or not it can run them: a transport
+/// feature gates only running `http_fetch`, `html_link_discover`, `ducklake_write`,
+/// `lake_descriptor` and `opendal_fetch`.
+const OPERATORS: [&str; 16] = [
     "parquet_export",
     "archive_extract",
     "datapackage_describe",
@@ -62,16 +63,12 @@ const OPERATORS: [&str; 15] = [
     "html_link_discover",
     "ducklake_write",
     "lake_descriptor",
+    "opendal_fetch",
 ];
 
-/// Every operator this build holds: [`OPERATORS`], and `opendal_fetch` in a build
-/// with `opendal`.
+/// Every operator this build holds: [`OPERATORS`].
 fn operators() -> Vec<&'static str> {
-    let mut operators = OPERATORS.to_vec();
-    if cfg!(feature = "opendal") {
-        operators.push("opendal_fetch");
-    }
-    operators
+    OPERATORS.to_vec()
 }
 
 /// The keys an operation's description holds, sorted: the five every
@@ -675,10 +672,13 @@ fn describe_names_what_each_operators_step_reads_and_writes_by_role() {
 
 #[test]
 fn a_fetcher_reads_nothing_and_a_check_or_a_publish_writes_nothing() {
-    let mut fetchers = vec!["http_fetch", "html_link_discover", "dlt", "lake_descriptor"];
-    if cfg!(feature = "opendal") {
-        fetchers.push("opendal_fetch");
-    }
+    let fetchers = [
+        "http_fetch",
+        "html_link_discover",
+        "dlt",
+        "lake_descriptor",
+        "opendal_fetch",
+    ];
     for op in fetchers {
         let description = arc_json(&["operation", "describe", op]);
         assert_eq!(
@@ -814,29 +814,22 @@ fn describing_an_operation_arc_does_not_hold_is_refused_with_nothing_on_stdout()
     );
 }
 
-/// `opendal_fetch` has a `with:` schema in every build, and is an operator only in
-/// a build with `opendal`; without it, it is a name arc does not hold.
+/// `opendal_fetch` is in the catalogue in every build: a build without `opendal`
+/// cannot run it, but describes it as any other build does.
 #[cfg(not(feature = "opendal"))]
 #[test]
-fn describing_an_operator_the_build_does_not_hold_is_refused_with_nothing_on_stdout() {
+fn an_operator_the_build_cannot_run_is_still_described() {
     let out = arc(&["operation", "describe", "opendal_fetch"]);
 
     assert_eq!(
         out.status.code(),
-        Some(1),
-        "an operator the build does not hold exits 1:\n{}",
-        String::from_utf8_lossy(&out.stdout)
+        Some(0),
+        "describing it succeeds:\n{}",
+        String::from_utf8_lossy(&out.stderr)
     );
-    assert!(
-        out.stdout.is_empty(),
-        "nothing goes to stdout on a refusal:\n{}",
-        String::from_utf8_lossy(&out.stdout)
-    );
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        stderr.contains("`opendal_fetch`"),
-        "the message does not name what was asked for:\n{stderr}"
-    );
+    let description: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("the description is JSON");
+    assert_eq!(description["long_name"], "opendal_fetch", "{description}");
 }
 
 #[test]

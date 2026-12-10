@@ -84,10 +84,12 @@ humantime = "2"
 # src/operator.rs.
 ureq = { version = "2", default-features = false, features = ["tls"], optional = true }
 # `http_fetch` follows redirects itself (ureq discards every hop's headers but the
-# last), so it needs ureq's own `Url::join` to resolve a relative `Location`.
-# ureq depends on this crate unconditionally, so the gated dep adds nothing to the
-# graph that `http-fetch` does not already pull in.
-url = { version = "2", optional = true }
+# last), so it needs ureq's own `Url::join` to resolve a relative `Location`, and
+# `ducklake_write` checks its `public_base` with it when a manifest loads. That check
+# holds in every build, since a build without `http-fetch` still validates a manifest
+# naming the operator, so the crate is not gated: it is pure Rust, and ureq depends
+# on it anyway.
+url = "2"
 # lake publish: SigV4 presigning for the S3-compatible object store (R2) behind
 # `src/lake/store.rs`. Sans-IO: requests are sent with ureq. Gated with it.
 rusty-s3 = { version = "0.11", default-features = false, features = ["rustcrypto"], optional = true }
@@ -154,9 +156,11 @@ cli = ["dep:clap", "http-fetch", "dep:brush-core", "dep:brush-builtins", "dep:to
 # `default-features = false` library consumer builds without ureq and its
 # rustls/ring TLS stack. Kept a *named* feature distinct from `cli` so a future
 # engine-as-library consumer could opt the fetch path back in without the clap
-# argv parser.
-http-fetch = ["dep:ureq", "dep:url", "dep:rusty-s3"]
-# The OpenDAL-backed opendal_fetch operator (multi-backend ingress; securelake s3://).
+# argv parser. A build without it still holds these operators in its catalogue, so it
+# validates and describes a manifest naming them; only running one needs the feature.
+http-fetch = ["dep:ureq", "dep:rusty-s3"]
+# Running the OpenDAL-backed opendal_fetch operator (multi-backend ingress; securelake
+# s3://). Without it the operator is still validated and described, as above.
 opendal = ["dep:opendal", "dep:opendal-http-transport-reqwest", "dep:reqwest", "dep:tokio"]
 # The `arc mcp` entry point: a Model Context Protocol server over stdio that
 # federates the `finetype` CLI as tools and adds arc's own (the set is in src/mcp).

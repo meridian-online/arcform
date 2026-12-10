@@ -113,9 +113,9 @@ pub struct OperatorRole {
 
 /// The roles an operator reads, writes, and fetches from, as arc describes it.
 ///
-/// Answers for every operator arc describes, including operators gated behind
-/// optional runtime features (such as `opendal_fetch`), so a reader can draw
-/// the operator's edges without linking its runtime dependencies.
+/// Answers for every operator arc describes, including operators whose execution
+/// sits behind an optional transport feature (such as `opendal_fetch`), so a reader
+/// can draw the operator's edges without linking its runtime dependencies.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct OperatorRoles {
     /// The operator's bare name (e.g. `"uv"`, `"opendal_fetch"`).
@@ -134,8 +134,9 @@ pub struct OperatorRoles {
 /// as `"uv@1"`).
 ///
 /// Returns `None` when `op_ref` does not name an operator arc describes.
-/// Answers even for operators compiled out behind optional runtime features
-/// (such as `opendal_fetch`), so a graph reader can wire their edges accurately.
+/// Answers even for operators whose execution sits behind an optional transport
+/// feature (such as `opendal_fetch`), so a graph reader can wire their edges
+/// accurately.
 pub fn operator_roles(op_ref: &str) -> Option<OperatorRoles> {
     let resolved = crate::operator::roles_in_any_build(op_ref)?;
     let convert = |roles: Vec<crate::record::Role>| -> Vec<OperatorRole> {

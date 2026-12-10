@@ -55,7 +55,6 @@ mod history;
 mod ingress_meta;
 mod inspect;
 mod introspect;
-#[cfg(feature = "http-fetch")]
 mod lake;
 mod local_assets;
 mod manifest;

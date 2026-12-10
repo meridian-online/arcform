@@ -23,25 +23,41 @@
 //! only spliced into the DuckDB secret statement, whose own errors are not passed on,
 //! and the object-store client, whose errors name only keys.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(feature = "http-fetch")]
+use std::path::PathBuf;
+#[cfg(feature = "http-fetch")]
 use std::sync::Arc;
 
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
+#[cfg(feature = "http-fetch")]
+use serde::Serialize;
+#[cfg(feature = "http-fetch")]
 use serde_json::json;
 use serde_yaml::Value;
+#[cfg(feature = "http-fetch")]
 use sha2::{Digest, Sha256};
 
-use super::{OpAssets, OpContext, Operator, sql_string_literal};
+#[cfg(feature = "http-fetch")]
+use super::sql_string_literal;
+use super::{OpAssets, OpContext, Operator};
 use crate::asset_kind::AssetKind;
 use crate::engine::StepOutput;
 use crate::error::{Error, Result};
-use crate::lake::commit::{CommitOutcome, OnDescriptorChange, TableChange, TableInput};
+#[cfg(feature = "http-fetch")]
+use crate::lake::commit::{CommitOutcome, TableChange, TableInput};
+#[cfg(feature = "http-fetch")]
 use crate::lake::manifest::{ManifestEntry, update_manifest};
-use crate::lake::meta::{META_SCHEMA, table_descriptor};
+#[cfg(feature = "http-fetch")]
+use crate::lake::meta::table_descriptor;
+use crate::lake::meta::{META_SCHEMA, OnDescriptorChange};
+#[cfg(feature = "http-fetch")]
 use crate::lake::publish::{
     ExtraFile, Lake, Published, UploadedObject, Watch, publish, publish_with_landing,
 };
+#[cfg(feature = "http-fetch")]
 use crate::lake::store::{DirStore, ObjectStore, S3Store};
+#[cfg(feature = "http-fetch")]
 use crate::runner::{PUBLISH_ENV, RUN_ID_ENV};
 
 pub(super) struct DucklakeWrite;
@@ -388,6 +404,7 @@ impl DucklakeWriteConfig {
     /// The live lake, in the credential's bucket. The write path's scheme is the
     /// credential's type, since DuckDB applies a secret only within its scope: an
     /// `r2` secret covers `r2://` and an `s3` secret `s3://`.
+    #[cfg(feature = "http-fetch")]
     fn live_lake(&self, credential: &Resolved) -> Lake {
         let data_prefix = self.data_prefix();
         Lake {
@@ -483,6 +500,7 @@ impl CredentialConfig {
     }
 }
 
+#[cfg(feature = "http-fetch")]
 impl Resolved {
     fn store(&self) -> Result<S3Store> {
         match self.kind {
@@ -531,6 +549,7 @@ impl Resolved {
 }
 
 /// One table, read and checked, ready to commit.
+#[cfg(feature = "http-fetch")]
 struct Prepared {
     input: TableInput,
     /// The input's row count.
@@ -538,6 +557,7 @@ struct Prepared {
 }
 
 /// A Parquet file's column names and row count.
+#[cfg(feature = "http-fetch")]
 fn parquet_shape(path: &Path) -> Result<(Vec<String>, u64)> {
     let context = |what: &str| {
         let what = format!("{what} {}", path.display());
@@ -562,6 +582,7 @@ fn parquet_shape(path: &Path) -> Result<(Vec<String>, u64)> {
     Ok((columns, u64::try_from(rows).unwrap_or(0)))
 }
 
+#[cfg(feature = "http-fetch")]
 fn prepare(dir: &Path, t: &TableConfig) -> Result<Prepared> {
     let parquet = dir.join(&t.from);
     if !parquet.is_file() {
@@ -598,8 +619,10 @@ fn prepare(dir: &Path, t: &TableConfig) -> Result<Prepared> {
 }
 
 /// A private working folder for one publish, removed when dropped.
+#[cfg(feature = "http-fetch")]
 struct Work(PathBuf);
 
+#[cfg(feature = "http-fetch")]
 impl Work {
     fn new() -> Result<Self> {
         let nanos = std::time::SystemTime::now()
@@ -614,6 +637,7 @@ impl Work {
     }
 }
 
+#[cfg(feature = "http-fetch")]
 impl Drop for Work {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
@@ -622,6 +646,7 @@ impl Drop for Work {
 
 /// What the step reports, in the run log.
 #[derive(Serialize)]
+#[cfg(feature = "http-fetch")]
 struct Report {
     /// `live` or `local`.
     target: &'static str,
@@ -652,6 +677,7 @@ struct Report {
     missing_credential: Option<Vec<String>>,
 }
 
+#[cfg(feature = "http-fetch")]
 impl Report {
     fn new(target: &'static str, lake: &Lake, published: Published) -> Self {
         Report {
@@ -678,6 +704,7 @@ impl Report {
 }
 
 /// Everything one publish needs, whichever lake it goes to.
+#[cfg(feature = "http-fetch")]
 struct Job<'a> {
     cfg: &'a DucklakeWriteConfig,
     dir: &'a Path,
@@ -687,6 +714,7 @@ struct Job<'a> {
     target: Option<String>,
 }
 
+#[cfg(feature = "http-fetch")]
 impl Job<'_> {
     fn inputs(&self) -> Vec<TableInput> {
         self.prepared.iter().map(|p| p.input.clone()).collect()
@@ -967,6 +995,7 @@ impl Job<'_> {
 }
 
 /// A file's size and SHA-256.
+#[cfg(feature = "http-fetch")]
 fn file_digest(path: &Path) -> Result<(u64, String)> {
     let mut file =
         std::fs::File::open(path).map_err(|e| failed(format!("read {}: {e}", path.display())))?;
@@ -978,6 +1007,7 @@ fn file_digest(path: &Path) -> Result<(u64, String)> {
 
 /// The commit time of `snapshot`, RFC 3339, read from the catalogue file as a plain
 /// DuckDB database (DuckLake keeps its snapshots in `ducklake_snapshot`).
+#[cfg(feature = "http-fetch")]
 fn snapshot_time(catalog_file: &Path, snapshot: i64) -> Result<String> {
     let context = |e: duckdb::Error| failed(format!("read the snapshot's commit time: {e}"));
     let conn = crate::scratch_duckdb::open_in_memory().map_err(context)?;
@@ -1036,6 +1066,17 @@ impl Operator for DucklakeWrite {
         Ok(assets)
     }
 
+    #[cfg(not(feature = "http-fetch"))]
+    fn missing_feature(&self) -> Option<&'static str> {
+        Some("http-fetch")
+    }
+
+    #[cfg(not(feature = "http-fetch"))]
+    fn run(&self, _with: &Value, _ctx: &OpContext) -> Result<StepOutput> {
+        Err(super::transport_missing(NAME, NAME, "http-fetch"))
+    }
+
+    #[cfg(feature = "http-fetch")]
     fn run(&self, with: &Value, ctx: &OpContext) -> Result<StepOutput> {
         let cfg = DucklakeWriteConfig::parse(with)?;
         // The asset graph reads a directory's kind from its trailing `/`, as it does
@@ -1123,7 +1164,7 @@ impl Operator for DucklakeWrite {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "http-fetch"))]
 mod tests {
     use super::*;
     use std::collections::HashMap;

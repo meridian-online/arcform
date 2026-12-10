@@ -11,9 +11,11 @@
 //! stands. A catalogue, run log or readable copy that cannot be read, or a stored
 //! table the lake cannot complete, still fails the step.
 
+#[cfg(feature = "http-fetch")]
 use std::path::Path;
 
 use serde::Deserialize;
+#[cfg(feature = "http-fetch")]
 use serde_json::json;
 use serde_yaml::Value;
 
@@ -21,6 +23,7 @@ use super::{OpAssets, OpContext, Operator};
 use crate::asset_kind::AssetKind;
 use crate::engine::StepOutput;
 use crate::error::{Error, Result};
+#[cfg(feature = "http-fetch")]
 use crate::lake::descriptor;
 
 pub(super) struct LakeDescriptor;
@@ -50,6 +53,7 @@ fn refused(msg: impl std::fmt::Display) -> Error {
     Error::ManifestValidation(format!("{NAME}: {msg}"))
 }
 
+#[cfg(feature = "http-fetch")]
 fn failed(msg: impl std::fmt::Display) -> Error {
     Error::StepFailed {
         step: String::new(), // the runner fills in the step's name
@@ -59,6 +63,7 @@ fn failed(msg: impl std::fmt::Display) -> Error {
 }
 
 /// A lake read's error as the step's failure, without the command's own prefix.
+#[cfg(feature = "http-fetch")]
 fn lake_failed(e: Error) -> Error {
     let text = match e {
         Error::Io(io) => io.to_string(),
@@ -114,6 +119,7 @@ impl LakeDescriptorConfig {
 
 /// The catalogue's address as `crate::lake::descriptor` reads it: a URL as written,
 /// a file resolved against the Protocol's directory.
+#[cfg(feature = "http-fetch")]
 fn resolve(address: &str, dir: &Path) -> String {
     let bare = address.strip_prefix("ducklake:").unwrap_or(address);
     if is_url(bare) {
@@ -123,6 +129,7 @@ fn resolve(address: &str, dir: &Path) -> String {
     }
 }
 
+#[cfg(feature = "http-fetch")]
 fn write(path: &Path, value: &serde_json::Value) -> Result<()> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)
@@ -150,6 +157,17 @@ impl Operator for LakeDescriptor {
         Ok(assets)
     }
 
+    #[cfg(not(feature = "http-fetch"))]
+    fn missing_feature(&self) -> Option<&'static str> {
+        Some("http-fetch")
+    }
+
+    #[cfg(not(feature = "http-fetch"))]
+    fn run(&self, _with: &Value, _ctx: &OpContext) -> Result<StepOutput> {
+        Err(super::transport_missing(NAME, NAME, "http-fetch"))
+    }
+
+    #[cfg(feature = "http-fetch")]
     fn run(&self, with: &Value, ctx: &OpContext) -> Result<StepOutput> {
         let cfg = LakeDescriptorConfig::parse(with)?;
         let catalog = resolve(&cfg.catalog, ctx.dir);
@@ -209,7 +227,7 @@ impl Operator for LakeDescriptor {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "http-fetch"))]
 mod tests {
     use super::*;
     use crate::lake::descriptor::fixture::FixtureLake;

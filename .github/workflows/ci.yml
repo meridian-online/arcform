@@ -451,6 +451,16 @@ jobs:
           cargo test --workspace --features opendal --lib remote_freshness
           cargo test --workspace --features opendal --test remote_reads
 
+      # A library user links arc with `default-features = false` and no transport, and
+      # still reads Protocols naming the fetch and lake operators: they are in the
+      # catalogue in every build, and only running them needs a feature. Every other
+      # test here runs with the transports on, so run the operator tests, and a
+      # Protocol read through the published surface, once with them off.
+      - name: test (no default features)
+        run: |
+          cargo test --no-default-features --lib operator::
+          cargo test --no-default-features --test transport_free_reading
+
   # What crates.io would receive, checked on every pull request so a packaging fault
   # shows before a tag. arcform is published as `arcform`, and every dependency of it
   # is on crates.io. The last step builds what `cargo package` produces: the .crate

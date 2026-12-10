@@ -1219,12 +1219,10 @@ fn cargo_toml_gates_the_binary_entry_point() {
     // ureq and, as its sole runtime consumer, the whole rustls/ring TLS stack. See
     // src/operator.rs (http_fetch) for the reachability rationale.
     assert!(
-        manifest.contains("\nhttp-fetch = [\"dep:ureq\", \"dep:url\", \"dep:rusty-s3\"]"),
+        manifest.contains("\nhttp-fetch = [\"dep:ureq\", \"dep:rusty-s3\"]"),
         "`http-fetch` must be declared and own `ureq`, so turning it off (which \
          `default-features = false` does) drops the HTTP client and its TLS stack. \
-         It also owns `url`, which `http_fetch` uses to resolve a relative redirect \
-         `Location` while following redirects itself, and `rusty-s3`, the request signer \
-         the lake publish object store uses"
+         It also owns `rusty-s3`, the request signer the lake publish object store uses"
     );
     assert!(
         manifest.contains(
@@ -1232,9 +1230,12 @@ fn cargo_toml_gates_the_binary_entry_point() {
         ),
         "`ureq` must be optional, or turning `http-fetch` off still builds it"
     );
+    // `url` parses `ducklake_write`'s `public_base` when a manifest loads, which every
+    // build does: it is pure Rust and carries no TLS, so it is not gated.
     assert!(
-        manifest.contains("url = { version = \"2\", optional = true }"),
-        "`url` must be optional, or turning `http-fetch` off still builds it"
+        manifest.contains("\nurl = \"2\"\n"),
+        "`url` must be a plain dependency: a build without `http-fetch` still validates \
+         `ducklake_write`'s `public_base` with it"
     );
     // The names a consumer types: the crate is published, and imported, as
     // `arcform`; the command it installs stays `arc`.
