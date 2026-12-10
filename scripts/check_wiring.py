@@ -263,10 +263,28 @@ def scan(path, rel):
     fn = None  # (name, attrs) between `fn` and its body
     mod = None  # (name, attrs) between `mod NAME` and `{`
     item = None  # (depth, cfgs) of a gated `const`, `static` or `let` until its `;`
+    header = ()  # gates of an `impl`, `struct`, `enum`, `trait` or `union` until its `{` or `;`
+    attr_end = -1  # the token just after the last outer attribute
     i, n = 0, len(toks)
 
     def cfgs_of(attrs):
         return tuple(a[3] for a in attrs if a[3] is not None)
+
+    def heads_item(at):
+        """True when the keyword at `at` starts the item the pending
+        attributes are on: only a visibility or `unsafe` comes between."""
+        if not pending:
+            return False
+        j = attr_end
+        if j < n and toks[j][1] == "pub":
+            j += 1
+            if j < n and toks[j][1] == "(":
+                while j < n and toks[j][1] != ")":
+                    j += 1
+                j += 1
+        while j < n and toks[j][1] in ("unsafe", "default", "auto"):
+            j += 1
+        return j == at
 
     while i < n:
         k, v, ln = toks[i]
@@ -291,6 +309,7 @@ def scan(path, rel):
                         stack[-1] = (is_mod, name, cfgs + (cfg,))
                 else:
                     pending.append((kinds, ignore_reason(body), ln, cfg))
+                    attr_end = j
                 i = j
                 continue
         if k == "ident" and v == "mod" and i + 1 < n and toks[i + 1][0] == "ident":
@@ -298,9 +317,15 @@ def scan(path, rel):
             pending = []
             i += 2
             continue
-        if k == "ident" and v in ("const", "static", "let") and pending and item is None \
-                and not (i + 1 < n and toks[i + 1][1] in ("fn", "unsafe", "async", "extern")):
-            item = (len(stack), cfgs_of(pending))
+        if k == "ident" and v in ("const", "static", "let") and heads_item(i) \
+                and not (i + 1 < n and toks[i + 1][1] in ("fn", "unsafe", "async", "extern", "{")):
+            if item is None and cfgs_of(pending):
+                item = (len(stack), cfgs_of(pending))
+            pending = []
+            i += 1
+            continue
+        if k == "ident" and v in ("impl", "struct", "enum", "trait", "union") and heads_item(i):
+            header = cfgs_of(pending)
             pending = []
             i += 1
             continue
@@ -350,15 +375,15 @@ def scan(path, rel):
                 stack.append((False, None, parent + own))
                 fn = None
             else:
-                stack.append((False, None, parent + cfgs_of(pending)))
-            pending = []
+                stack.append((False, None, parent + header + cfgs_of(pending)))
+            pending, header = [], ()
             i += 1
             continue
         if k == "punct" and v == "}":
             if len(stack) == 1:
                 raise Fault(f"{rel}:{ln}: unbalanced '}}'")
             stack.pop()
-            pending, fn, mod = [], None, None
+            pending, fn, mod, header = [], None, None, ()
             if item and len(stack) < item[0]:
                 item = None
             i += 1
@@ -370,7 +395,7 @@ def scan(path, rel):
                 cfgs = stack[-1][2] + cfgs_of(mod[1])
                 if cfgs:
                     gated_mods.append(([f[1] for f in stack if f[0]] + [mod[0]], cfgs))
-            pending, fn, mod = [], None, None
+            pending, fn, mod, header = [], None, None, ()
         i += 1
     if len(stack) != 1:
         raise Fault(f"{rel}: unbalanced braces ({len(stack) - 1} left open)")

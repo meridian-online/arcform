@@ -298,6 +298,25 @@ for text in ("fn f(x: u8) -> &'static str {" '\n    match x {\n        #[cfg(tes
 code, out = run(**{"src__operator.rs": EMBED + '\n#[cfg(test)]\nconst R: Result<&str, ()> = '
                    'Ok(include_str!("../tests/fixtures/g.json"));\n'})
 expect("a gated item's commas do not end its gate", code, out, 0)
+G = 'include_str!("../tests/fixtures/g.json")'
+for name, text, want in (
+        ("an `if let` under a gate does not gate what follows it",
+         f"fn f(o: Option<u8>) -> &'static str {{\n    #[cfg(test)]\n    if let Some(_) = o {{}}\n    {G}\n}}\n", 1),
+        ("a gated struct with a const generic does not gate later items",
+         f"#[cfg(test)]\nstruct S<const N: usize> {{ a: [u8; N] }}\nfn f() -> &'static str {{ {G} }}\n", 1),
+        ("a gated const block holds its own gate only",
+         f"fn f() {{\n    #[cfg(test)]\n    const {{ let _ = {G}; }}\n}}\nfn g() -> &'static str {{ {G} }}\n", 1),
+        ("a gated const block is test code",
+         f"fn f() {{\n    #[cfg(test)]\n    const {{ let _ = {G}; }}\n}}\n", 0),
+        ("an ungated struct with a const generic leaves a later gated const to its gate",
+         f"#[derive(Debug)]\nstruct S<const N: usize> {{ a: [u8; N] }}\n#[cfg(test)]\nconst X: &str = {G};\n", 0),
+        ("a gated generic impl keeps its gate past the commas in its header",
+         f"struct Foo<A, B>(A, B);\n#[cfg(test)]\nimpl<A, B> Foo<A, B> where A: Clone, {{\n"
+         f"    fn f() -> &'static str {{ {G} }}\n}}\n", 0),
+        ("a pub(crate) gated static is test code",
+         f"#[cfg(test)]\npub(crate) static X: &str = {G};\n", 0)):
+    code, out = run(**{"src__operator.rs": EMBED + text})
+    expect(name, code, out, want, *(["tests/fixtures/g.json"] if want else []))
 code, out = run(**{"src__operator.rs": EMBED + '\n#[cfg(test)]\nconst fn f() -> u8 { 1 }\n'
                    'static G: &str = include_str!("../tests/fixtures/g.json");\n'})
 expect("a gated const fn's gate ends with its body", code, out, 1, "tests/fixtures/g.json")
