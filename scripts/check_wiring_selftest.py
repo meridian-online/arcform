@@ -256,6 +256,10 @@ code, out = gated('feature = "cli"', " --no-default-features --features x")
 expect("a feature another feature pulls in is on", code, out, 0, "4 ignored tests run")
 code, out = gated('not(feature = "x")', " --features x")
 expect("a test gated off by a feature the command turns on is refused", code, out, 1, "gated_one")
+code, out = gated('not(feature = "x")', " --all-features")
+expect("--all-features turns on every feature, so not(feature) is off", code, out, 1, "gated_one")
+code, out = gated('feature = "typo"', " --all-features")
+expect("--all-features does not turn on a feature Cargo.toml lacks", code, out, 1, "gated_one", "features: typo")
 code, out = gated('all(unix, any(feature = "x", feature = "nope"))', " -F x")
 expect("a gate this check does not decide counts as met", code, out, 0, "4 ignored tests run")
 
@@ -285,6 +289,18 @@ code, out = run(**{"src__operator.rs": EMBED + '\n#[cfg(any(test, feature = "mcp
 expect("an embed in an item under cfg(any(test, ...)) is required", code, out, 1, "tests/fixtures/g.json")
 code, out = run(**{"src__operator.rs": EMBED + '\n#[cfg(test)]\nconst G: &str = include_str!("../tests/fixtures/g.json");\n'})
 expect("an embed in an item gated #[cfg(test)] is test code", code, out, 0)
+for text in ("fn f(x: u8) -> &'static str {" '\n    match x {\n        #[cfg(test)]\n        0 => "a",\n'
+             '        _ => include_str!("../tests/fixtures/g.json"),\n    }\n}\n',
+             'const A: &[&str] = &[#[cfg(test)] "a", include_str!("../tests/fixtures/g.json")];\n'):
+    code, out = run(**{"src__operator.rs": EMBED + text})
+    expect("a gate on an earlier arm or element does not reach a later embed", code, out, 1,
+           "tests/fixtures/g.json")
+code, out = run(**{"src__operator.rs": EMBED + '\n#[cfg(test)]\nconst R: Result<&str, ()> = '
+                   'Ok(include_str!("../tests/fixtures/g.json"));\n'})
+expect("a gated item's commas do not end its gate", code, out, 0)
+code, out = run(**{"src__operator.rs": EMBED + '\n#[cfg(test)]\nconst fn f() -> u8 { 1 }\n'
+                   'static G: &str = include_str!("../tests/fixtures/g.json");\n'})
+expect("a gated const fn's gate ends with its body", code, out, 1, "tests/fixtures/g.json")
 code, out = run(**{"src__operator.rs": '#![cfg(test)]\nconst G: &str = include_str!("../tests/fixtures/g.json");\n'})
 expect("an embed in a file gated #![cfg(test)] is test code", code, out, 0)
 

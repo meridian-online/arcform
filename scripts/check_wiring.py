@@ -262,6 +262,7 @@ def scan(path, rel):
     pending = []  # attributes waiting for their item: list of (kinds, reason, line, cfg)
     fn = None  # (name, attrs) between `fn` and its body
     mod = None  # (name, attrs) between `mod NAME` and `{`
+    item = None  # (depth, cfgs) of a gated `const`, `static` or `let` until its `;`
     i, n = 0, len(toks)
 
     def cfgs_of(attrs):
@@ -297,6 +298,16 @@ def scan(path, rel):
             pending = []
             i += 2
             continue
+        if k == "ident" and v in ("const", "static", "let") and pending and item is None \
+                and not (i + 1 < n and toks[i + 1][1] in ("fn", "unsafe", "async", "extern")):
+            item = (len(stack), cfgs_of(pending))
+            pending = []
+            i += 1
+            continue
+        if k == "punct" and v == ",":
+            pending = []  # attributes on an arm, field or element end with it
+            i += 1
+            continue
         if k == "ident" and v == "fn":
             if i + 1 < n and toks[i + 1][0] == "ident":
                 name, i = toks[i + 1][1], i + 2
@@ -312,7 +323,7 @@ def scan(path, rel):
                 and toks[i + 1][1] == "!" and toks[i + 2][1] == "(":
             if i + 3 < n and toks[i + 3][0] == "str":
                 # The gates of the blocks it sits in and of the item it is in.
-                embeds.append((v, toks[i + 3][1], ln, stack[-1][2] + cfgs_of(pending)))
+                embeds.append((v, toks[i + 3][1], ln, stack[-1][2] + (item[1] if item else ())))
             i += 3
             continue
         if k == "punct" and v == "{":
@@ -348,9 +359,13 @@ def scan(path, rel):
                 raise Fault(f"{rel}:{ln}: unbalanced '}}'")
             stack.pop()
             pending, fn, mod = [], None, None
+            if item and len(stack) < item[0]:
+                item = None
             i += 1
             continue
         if k == "punct" and v == ";":
+            if item and len(stack) == item[0]:
+                item = None
             if mod is not None:
                 cfgs = stack[-1][2] + cfgs_of(mod[1])
                 if cfgs:
@@ -426,10 +441,10 @@ def feature_names(value):
 
 def enabled_features(cmd, table):
     """The features one command turns on, following each feature's list in
-    Cargo.toml's [features]; None when --all-features turns on every one."""
-    if cmd["all_features"]:
-        return None
+    Cargo.toml's [features], or every one under --all-features."""
     todo = list(cmd["features"])
+    if cmd["all_features"]:
+        todo += list(table)
     if cmd["default_features"]:
         todo.append("default")
     on = set()
