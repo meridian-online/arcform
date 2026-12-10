@@ -740,6 +740,55 @@ fn a_comparison_check_sees_the_previous_run() {
     );
 }
 
+/// A Protocol that takes a new `as_of` on every run compares with the run before once
+/// `measure_history` ignores `as_of`, and a new `release` still starts an empty history.
+#[test]
+fn a_comparison_check_sees_the_previous_run_under_another_ignored_param() {
+    let manifest = |as_of: &str, release: &str| {
+        format!(
+            "name: c\ndb: build/c.duckdb\nparams:\n  as_of:\n    default: \"{as_of}\"\n  \
+             release:\n    default: \"{release}\"\nmeasure_history: {{ runs: 30, ignore_params: [as_of] }}\n\
+             steps:\n  - name: t\n    sql: models/t.sql\n  - name: drop\n    check: checks/drop.sql\n    \
+             risk: a table shrank by half\n    severity: warn\n"
+        )
+    };
+    let compare = "SELECT name FROM measures m JOIN (SELECT name, last(value ORDER BY run_at, run_id) AS prev FROM measure_history GROUP BY name) p USING (name) WHERE m.value < p.prev * 0.5\n";
+    let rows = |n: u32| format!("CREATE OR REPLACE TABLE t AS SELECT * FROM range({n}) r(n);\n");
+    let dir = project(
+        &manifest("2026-12-08", "2018"),
+        &[("models/t.sql", &rows(4)), ("checks/drop.sql", compare)],
+    );
+    let rerun = |as_of: &str, release: &str, n: u32| {
+        std::fs::write(dir.path().join("arcform.yaml"), manifest(as_of, release)).unwrap();
+        std::fs::write(dir.path().join("models/t.sql"), rows(n)).unwrap();
+        common::arc_run(dir.path());
+    };
+    common::arc_run(dir.path());
+    // A new as_of and a quarter of the rows: the first run is the baseline.
+    rerun("2026-12-09", "2018", 1);
+    // A new release is not compared with the 2018 runs, however few rows it loads.
+    rerun("2026-12-10", "2010", 0);
+    let records = records(dir.path());
+    assert_eq!(records.len(), 3);
+    let check = |i: usize| step(&records[i], "drop")["check"].clone();
+    assert_eq!(check(0)["success"], true, "{}", check(0));
+    assert_eq!(check(1)["success"], false, "{}", check(1));
+    assert!(
+        check(1)["sample"]
+            .as_array()
+            .unwrap()
+            .contains(&serde_json::json!(["table:t.row_count"])),
+        "{}",
+        check(1)
+    );
+    assert_eq!(
+        check(2)["success"],
+        true,
+        "another release has no history: {}",
+        check(2)
+    );
+}
+
 /// The issue's acceptance: a load, a measure, a warn check, a comparison over
 /// `measure_history`, an error check and a local `ducklake_write` behind it. Run 1 passes and
 /// publishes; run 2 loads data the error check refuses, so nothing after it publishes.

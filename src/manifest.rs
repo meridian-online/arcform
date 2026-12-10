@@ -433,9 +433,21 @@ fn is_true(value: &bool) -> bool {
     *value
 }
 
+/// What `measure_history` reads: how far back (`window`), and which parameters do not keep
+/// runs apart (`ignore_params`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct MeasureHistory {
+    /// The runs to read: the newest N, or those within a span of now.
+    pub window: HistoryWindow,
+    /// Declared parameters whose values an earlier run need not share with this one to be
+    /// read, such as an `as_of` that takes a new value on every run. Every other parameter
+    /// still has to match.
+    pub ignore_params: Vec<String>,
+}
+
 /// The window `measure_history` reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MeasureHistory {
+pub enum HistoryWindow {
     /// The most recent N runs; N is at least 1.
     Runs(u32),
     /// The runs within this long of now.
@@ -448,9 +460,9 @@ impl MeasureHistory {
     }
 }
 
-impl Default for MeasureHistory {
+impl Default for HistoryWindow {
     fn default() -> Self {
-        MeasureHistory::Runs(30)
+        HistoryWindow::Runs(30)
     }
 }
 
@@ -459,6 +471,8 @@ impl Default for MeasureHistory {
 struct MeasureHistoryRaw {
     runs: Option<u32>,
     since: Option<String>,
+    #[serde(default)]
+    ignore_params: Vec<String>,
 }
 
 fn invalid<E: serde::de::Error>(message: impl std::fmt::Display) -> E {
@@ -468,35 +482,53 @@ fn invalid<E: serde::de::Error>(message: impl std::fmt::Display) -> E {
 impl<'de> Deserialize<'de> for MeasureHistory {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
         let raw = MeasureHistoryRaw::deserialize(d)?;
-        match (raw.runs, raw.since) {
-            (Some(0), None) => Err(invalid::<D::Error>(
-                "measure_history.runs must be at least 1: say how many runs to read",
-            )),
-            (Some(n), None) => Ok(MeasureHistory::Runs(n)),
+        let window = match (raw.runs, raw.since) {
+            (Some(0), _) => {
+                return Err(invalid::<D::Error>(
+                    "measure_history.runs must be at least 1: say how many runs to read",
+                ));
+            }
+            (Some(_), Some(_)) => {
+                return Err(invalid::<D::Error>(
+                    "measure_history takes runs: or since:, not both",
+                ));
+            }
+            (Some(n), None) => HistoryWindow::Runs(n),
             (None, Some(since)) => match humantime::parse_duration(&since) {
-                Ok(d) if d.is_zero() => Err(invalid::<D::Error>(
-                    "measure_history.since must be longer than zero: write one such as 90d or 12h",
-                )),
-                Ok(d) => Ok(MeasureHistory::Since(d)),
-                Err(e) => Err(invalid::<D::Error>(format!(
-                    "measure_history.since '{since}' is not a duration ({e}): write one such as 90d or 12h"
-                ))),
+                Ok(d) if d.is_zero() => {
+                    return Err(invalid::<D::Error>(
+                        "measure_history.since must be longer than zero: write one such as 90d or 12h",
+                    ));
+                }
+                Ok(d) => HistoryWindow::Since(d),
+                Err(e) => {
+                    return Err(invalid::<D::Error>(format!(
+                        "measure_history.since '{since}' is not a duration ({e}): write one such as 90d or 12h"
+                    )));
+                }
             },
-            (Some(_), Some(_)) => Err(invalid::<D::Error>(
-                "measure_history takes runs: or since:, not both",
-            )),
-            (None, None) => Err(invalid::<D::Error>("measure_history needs runs: or since:")),
-        }
+            // `ignore_params:` alone keeps the default window.
+            (None, None) if !raw.ignore_params.is_empty() => HistoryWindow::default(),
+            (None, None) => {
+                return Err(invalid::<D::Error>(
+                    "measure_history needs runs:, since: or ignore_params:",
+                ));
+            }
+        };
+        Ok(MeasureHistory {
+            window,
+            ignore_params: raw.ignore_params,
+        })
     }
 }
 
 impl Serialize for MeasureHistory {
     fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
         use serde::ser::SerializeMap;
-        let mut map = s.serialize_map(Some(1))?;
-        match self {
-            MeasureHistory::Runs(n) => map.serialize_entry("runs", n)?,
-            MeasureHistory::Since(d) => {
+        let mut map = s.serialize_map(None)?;
+        match &self.window {
+            HistoryWindow::Runs(n) => map.serialize_entry("runs", n)?,
+            HistoryWindow::Since(d) => {
                 // Whole days or hours as a manifest author writes them (`90d`, `12h`);
                 // anything finer in humantime's own words, which read back the same.
                 let secs = d.as_secs();
@@ -509,6 +541,9 @@ impl Serialize for MeasureHistory {
                 };
                 map.serialize_entry("since", &text)?
             }
+        }
+        if !self.ignore_params.is_empty() {
+            map.serialize_entry("ignore_params", &self.ignore_params)?;
         }
         map.end()
     }
@@ -1060,6 +1095,16 @@ impl Manifest {
             if target.db.as_deref().is_some_and(|db| db.trim().is_empty()) {
                 return Err(Error::ManifestValidation(format!(
                     "targets.{name}.db cannot be empty"
+                )));
+            }
+        }
+
+        // A misspelt name would ignore nothing, and the history would stay empty unseen.
+        for key in &self.measure_history.ignore_params {
+            if !self.params.contains_key(key) {
+                return Err(Error::ManifestValidation(format!(
+                    "measure_history.ignore_params: '{key}' is not a declared parameter; \
+                     declare it under params: first"
                 )));
             }
         }
@@ -2295,27 +2340,57 @@ assets:
     #[test]
     fn measure_history_defaults_to_30_runs_and_reads_runs_or_since() {
         let load = |extra: &str| Manifest::from_yaml_str(&format!("name: p\n{extra}"));
-        assert_eq!(load("").unwrap().measure_history, MeasureHistory::Runs(30));
+        let window = |extra: &str| load(extra).unwrap().measure_history.window;
+        assert_eq!(window(""), HistoryWindow::Runs(30));
+        assert!(load("").unwrap().measure_history.ignore_params.is_empty());
         assert_eq!(
-            load("measure_history: { runs: 5 }\n")
-                .unwrap()
-                .measure_history,
-            MeasureHistory::Runs(5)
+            window("measure_history: { runs: 5 }\n"),
+            HistoryWindow::Runs(5)
         );
         assert_eq!(
-            load("measure_history: { since: 90d }\n")
-                .unwrap()
-                .measure_history,
-            MeasureHistory::Since(std::time::Duration::from_secs(90 * 86_400))
+            window("measure_history: { since: 90d }\n"),
+            HistoryWindow::Since(std::time::Duration::from_secs(90 * 86_400))
         );
         for bad in [
             "measure_history: { runs: 0 }\n",
             "measure_history: { since: soon }\n",
             "measure_history: { since: 0s }\n",
             "measure_history: { runs: 5, since: 90d }\n",
+            "measure_history: {}\n",
         ] {
             assert!(load(bad).is_err(), "{bad} should be refused");
         }
+    }
+
+    // `ignore_params:` names declared parameters, alone (keeping the default window) or
+    // beside a window; a name no `params:` declares is refused, since it would ignore nothing.
+    #[test]
+    fn measure_history_ignore_params_names_declared_parameters() {
+        let load = |extra: &str| {
+            Manifest::from_yaml_str(&format!(
+                "name: p\nparams:\n  as_of: {{}}\n  release: {{}}\n{extra}"
+            ))
+        };
+        let alone = load("measure_history: { ignore_params: [as_of] }\n")
+            .unwrap()
+            .measure_history;
+        assert_eq!(alone.window, HistoryWindow::Runs(30));
+        assert_eq!(alone.ignore_params, ["as_of"]);
+        let beside = load("measure_history: { since: 90d, ignore_params: [as_of, release] }\n")
+            .unwrap()
+            .measure_history;
+        assert_eq!(
+            beside.window,
+            HistoryWindow::Since(std::time::Duration::from_secs(90 * 86_400))
+        );
+        assert_eq!(beside.ignore_params, ["as_of", "release"]);
+        let err = load("measure_history: { ignore_params: [asof] }\n")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("measure_history.ignore_params: 'asof' is not a declared parameter"),
+            "{err}"
+        );
     }
 
     /// A manifest written back keeps the window as its author wrote it.
@@ -2326,6 +2401,10 @@ assets:
             ("measure_history: { since: 12h }\n", "since: 12h"),
             ("measure_history: { since: 90m }\n", "since: 1h 30m"),
             ("measure_history: { runs: 5 }\n", "runs: 5"),
+            (
+                "params:\n  as_of: {}\nmeasure_history: { runs: 5, ignore_params: [as_of] }\n",
+                "ignore_params:\n  - as_of",
+            ),
         ] {
             let m = Manifest::from_yaml_str(&format!("name: p\n{written}")).unwrap();
             let yaml = serde_yaml::to_string(&m).unwrap();
