@@ -535,9 +535,7 @@ fn operation_record(args: &Value) -> ToolResult {
 ///
 /// [`HistoryAuthor::resolve`]: crate::author::HistoryAuthor::resolve
 fn open_history() -> Result<crate::history::LocalHistory, String> {
-    let history = crate::history::LocalHistory::open_default()
-        .map(|history| history.reached_by(crate::history::HistoryWay::MCP))
-        .map_err(|e| e.to_string())?;
+    let history = open_history_to_read()?;
     let client = super::client_name();
     let author =
         crate::author::HistoryAuthor::resolve(crate::cli::declared_author(), client.as_deref())
@@ -546,6 +544,14 @@ fn open_history() -> Result<crate::history::LocalHistory, String> {
         Some(author) => history.authored_by(author),
         None => history,
     })
+}
+
+/// The store as [`open_history`] opens it, naming no author: for a tool that writes
+/// no version, so an author setting arc cannot use stops no listing.
+fn open_history_to_read() -> Result<crate::history::LocalHistory, String> {
+    crate::history::LocalHistory::open_default()
+        .map(|history| history.reached_by(crate::history::HistoryWay::MCP))
+        .map_err(|e| e.to_string())
 }
 
 /// The string `key` of a tool's arguments, refused by name when absent or not a string.
@@ -758,7 +764,7 @@ fn optional_file(args: &Value) -> std::result::Result<Option<PathBuf>, String> {
 fn history_list(args: &Value) -> ToolResult {
     let dir = dir_arg(args)?;
     let file = optional_file(args)?;
-    let history = open_history()?;
+    let history = open_history_to_read()?;
     crate::cli::history_entries_json(&dir, file.as_deref(), &history)
         .map(ToolOutput::json)
         .map_err(|e| e.to_string())

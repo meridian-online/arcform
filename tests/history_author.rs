@@ -167,6 +167,14 @@ fn a_name_arc_cannot_keep_refuses_the_command_and_says_where_it_came_from() {
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("config.yaml"));
     assert!(!place.log_exists(), "a refused command wrote a version");
+
+    // A verb that only reads lists the versions whatever the settings hold.
+    let listed = place
+        .command(Some("hugh"), &[("ARCFORM_AUTHOR", &long)])
+        .args(["history", "list"])
+        .output()
+        .unwrap();
+    ok(&listed);
 }
 
 #[test]
