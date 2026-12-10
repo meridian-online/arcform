@@ -538,14 +538,46 @@ pub(crate) fn newest_contract(runs: &Path) -> Option<PathBuf> {
         .max()
 }
 
+/// The newest contract under `runs` whose run was on `target`. A record that cannot be read
+/// says no target, so it is passed over.
+fn newest_contract_on(runs: &Path, target: &str) -> Option<PathBuf> {
+    #[derive(Deserialize)]
+    struct Head {
+        run: HeadRun,
+    }
+    #[derive(Deserialize)]
+    struct HeadRun {
+        #[serde(default)]
+        target: Option<String>,
+    }
+    let mut paths: Vec<PathBuf> = std::fs::read_dir(runs)
+        .ok()?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.is_file() && p.extension().is_some_and(|e| e == "json"))
+        .collect();
+    paths.sort_unstable_by(|a, b| b.cmp(a));
+    paths.into_iter().find(|path| {
+        std::fs::read_to_string(path)
+            .ok()
+            .and_then(|json| serde_json::from_str::<Head>(&json).ok())
+            .is_some_and(|head| head.run.target.as_deref() == Some(target))
+    })
+}
+
 /// The contract of the run `run_id` names, or of the newest run, in the Protocol
-/// folder `dir`. Refused when the run has no contract, when the Protocol has not run,
-/// or when the contract cannot be read.
-pub(crate) fn load_contract(dir: &Path, run_id: Option<&str>) -> crate::error::Result<Contract> {
+/// folder `dir`. With `target`, only a run on that target: the newest such run, and a
+/// `run_id` whose run was on another target, or on none, is refused. Without one, a run on
+/// any target. Refused too when the run has no contract, when the Protocol has not run (on
+/// `target`, when given), or when the contract cannot be read.
+pub(crate) fn load_contract(
+    dir: &Path,
+    run_id: Option<&str>,
+    target: Option<&str>,
+) -> crate::error::Result<Contract> {
     let refuse = crate::record::refused;
     let runs = runs_dir(dir);
-    let path = match run_id {
-        Some(id) => {
+    let path = match (run_id, target) {
+        (Some(id), _) => {
             let named = Path::new(id).components().count() == 1
                 && !id.contains(['/', '\\'])
                 && id != "."
@@ -559,9 +591,16 @@ pub(crate) fn load_contract(dir: &Path, run_id: Option<&str>) -> crate::error::R
             }
             path
         }
-        None => newest_contract(&runs).ok_or_else(|| {
+        (None, None) => newest_contract(&runs).ok_or_else(|| {
             refuse(format!(
                 "{} has not run yet: run the Protocol first (arc run, or protocol_run)",
+                dir.display()
+            ))
+        })?,
+        (None, Some(name)) => newest_contract_on(&runs, name).ok_or_else(|| {
+            refuse(format!(
+                "{} has not run on target {name} yet: run it there first (arc run --target \
+                 {name}, or protocol_run with ARC_TARGET={name})",
                 dir.display()
             ))
         })?,
@@ -570,12 +609,26 @@ pub(crate) fn load_contract(dir: &Path, run_id: Option<&str>) -> crate::error::R
         path: path.clone(),
         source: e,
     })?;
-    serde_json::from_str(&json).map_err(|e| {
+    let contract: Contract = serde_json::from_str(&json).map_err(|e| {
         refuse(format!(
             "the run contract {} is unreadable: {e}",
             path.display()
         ))
-    })
+    })?;
+    if let Some(name) = target
+        && contract.run.target.as_deref() != Some(name)
+    {
+        let ran_on = match &contract.run.target {
+            Some(other) => format!("on target {other}"),
+            None => "on no target".to_string(),
+        };
+        return Err(refuse(format!(
+            "run {} ran {ran_on}, not on target {name}; leave the run out for the newest run \
+             on {name}",
+            contract.run.run_id
+        )));
+    }
+    Ok(contract)
 }
 
 /// One local asset pack a step ran with (`steps[i].packs`): the revision and digest it
@@ -2087,6 +2140,60 @@ steps:
         assert!(contract.steps.iter().all(|s| s.measure.is_none()));
     }
 
+    // With a target, the newest run on it is loaded, and a run id of a run on another
+    // target, or on none, is refused; without one, the newest run of any target.
+    #[test]
+    fn a_target_picks_the_newest_run_on_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let runs = runs_dir(dir.path());
+        std::fs::create_dir_all(&runs).unwrap();
+        let mut record: serde_json::Value =
+            serde_json::from_str(RECORD_BEFORE_STEPS_ENGINE).unwrap();
+        for (id, target) in [
+            ("20261001-000001-aaaaaaaa", Some("prod")),
+            ("20261001-000002-bbbbbbbb", Some("prod")),
+            ("20261001-000003-cccccccc", None),
+            ("20261001-000004-dddddddd", Some("staging")),
+        ] {
+            record["run"]["run_id"] = id.into();
+            record["run"]["target"] = target.into();
+            std::fs::write(runs.join(format!("{id}.json")), record.to_string()).unwrap();
+        }
+        // A record that cannot be read is passed over by the target's search.
+        std::fs::write(runs.join("20261001-000005-eeeeeeee.json"), "{").unwrap();
+        let id = |run: Option<&str>, target: Option<&str>| {
+            load_contract(dir.path(), run, target).map(|c| c.run.run_id)
+        };
+        assert_eq!(id(None, Some("prod")).unwrap(), "20261001-000002-bbbbbbbb");
+        assert_eq!(
+            id(None, Some("staging")).unwrap(),
+            "20261001-000004-dddddddd"
+        );
+        assert_eq!(
+            id(Some("20261001-000001-aaaaaaaa"), Some("prod")).unwrap(),
+            "20261001-000001-aaaaaaaa"
+        );
+        let err = id(Some("20261001-000003-cccccccc"), Some("prod"))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("ran on no target, not on target prod"),
+            "{err}"
+        );
+        let err = id(Some("20261001-000004-dddddddd"), Some("prod"))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("ran on target staging, not on target prod"),
+            "{err}"
+        );
+        let err = id(None, Some("qa")).unwrap_err().to_string();
+        assert!(err.contains("has not run on target qa"), "{err}");
+        // Without a target, the newest record of any target: here the unreadable one.
+        let err = id(None, None).unwrap_err().to_string();
+        assert!(err.contains("unreadable"), "{err}");
+    }
+
     #[test]
     fn old_record_reads() {
         let dir = tempfile::tempdir().unwrap();
@@ -2095,7 +2202,8 @@ steps:
         let id = "20261001-225417-11c7d1ec";
         assert!(!RECORD_BEFORE_STEPS_ENGINE.contains("\"outputs\""));
         std::fs::write(runs.join(format!("{id}.json")), RECORD_BEFORE_STEPS_ENGINE).unwrap();
-        let contract = load_contract(dir.path(), Some(id)).expect("a record without outputs loads");
+        let contract =
+            load_contract(dir.path(), Some(id), None).expect("a record without outputs loads");
         assert_eq!(contract.outputs, Vec::new());
     }
 

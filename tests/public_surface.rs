@@ -49,7 +49,7 @@ use std::path::{Path, PathBuf};
 
 /// Every type, constant and function `arcform::spec` re-exports, and the module that
 /// owns it. An `impl` on any of these names may only appear in its owning file.
-const EXPORTED: [(&str, &str); 72] = [
+const EXPORTED: [(&str, &str); 74] = [
     ("Manifest", "manifest.rs"),
     ("Step", "manifest.rs"),
     ("Severity", "manifest.rs"),
@@ -118,8 +118,10 @@ const EXPORTED: [(&str, &str); 72] = [
     ("CheckedCharts", "chart_check.rs"),
     ("check_chart", "chart_check.rs"),
     ("check_charts", "chart_check.rs"),
+    ("check_charts_for_target", "chart_check.rs"),
     ("RunTables", "protocol_read.rs"),
     ("protocol_db_path", "protocol_read.rs"),
+    ("protocol_db_path_for_target", "protocol_read.rs"),
     ("run_tables", "protocol_read.rs"),
     ("report_run", "protocol_read.rs"),
     ("read_versions", "protocol_read.rs"),
@@ -1524,6 +1526,7 @@ fn exported_modules_declare_only_contracted_items() {
             "CheckedCharts",
             "check_chart",
             "check_charts",
+            "check_charts_for_target",
         ]),
         "a `pub` item in `chart_check.rs` is public API once its types are re-exported; \
          use `pub(crate)` unless you mean to promise it"
@@ -1535,6 +1538,7 @@ fn exported_modules_declare_only_contracted_items() {
             // Re-exported type and entry points.
             "RunTables",
             "protocol_db_path",
+            "protocol_db_path_for_target",
             "run_tables",
             "report_run",
             "read_versions",

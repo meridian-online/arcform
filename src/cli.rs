@@ -675,6 +675,13 @@ pub enum ReportCmd {
         /// Protocol directory (where arcform.yaml lives).
         #[arg(long, default_value = ".")]
         dir: PathBuf,
+
+        /// Only a run on this target, as `arc run --target` names one: the newest run on
+        /// it, and a run id of another target's run is refused. Default: ARC_TARGET when
+        /// set, else a run on any target. The charts are checked against the database of
+        /// the target the reported run ran on.
+        #[arg(long, value_name = "NAME")]
+        target: Option<String>,
     },
 }
 
@@ -695,6 +702,12 @@ pub enum ChartCmd {
         /// Directory the protocol lives in.
         #[arg(long, default_value = ".")]
         dir: PathBuf,
+
+        /// Read the database a run on this target uses, as `arc run --target` names one
+        /// from arcform.yaml's `targets:`. Default: ARC_TARGET when set, else the
+        /// database a run on no target uses.
+        #[arg(long, value_name = "NAME")]
+        target: Option<String>,
     },
     /// Move each file under panels/, from a protocol written before charts/ and
     /// dashboards/, to dashboards/ under the same name, recording each in its
@@ -719,6 +732,12 @@ pub enum TableCmd {
         /// Directory the protocol lives in.
         #[arg(long, default_value = ".")]
         dir: PathBuf,
+
+        /// Read the database a run on this target uses, as `arc run --target` names one
+        /// from arcform.yaml's `targets:`. Default: ARC_TARGET when set, else the
+        /// database a run on no target uses.
+        #[arg(long, value_name = "NAME")]
+        target: Option<String>,
     },
 
     /// Profile a table or view in the protocol's database with FineType: the type of
@@ -742,6 +761,12 @@ pub enum TableCmd {
         /// Directory the protocol lives in.
         #[arg(long, default_value = ".")]
         dir: PathBuf,
+
+        /// Read the database a run on this target uses, as `arc run --target` names one
+        /// from arcform.yaml's `targets:`. Default: ARC_TARGET when set, else the
+        /// database a run on no target uses.
+        #[arg(long, value_name = "NAME")]
+        target: Option<String>,
     },
 
     /// Validate a table or view in the protocol's database against a JSON Schema
@@ -760,6 +785,12 @@ pub enum TableCmd {
         /// Directory the protocol lives in.
         #[arg(long, default_value = ".")]
         dir: PathBuf,
+
+        /// Read the database a run on this target uses, as `arc run --target` names one
+        /// from arcform.yaml's `targets:`. Default: ARC_TARGET when set, else the
+        /// database a run on no target uses.
+        #[arg(long, value_name = "NAME")]
+        target: Option<String>,
     },
 }
 
@@ -882,6 +913,12 @@ pub enum SqlCmd {
         /// The most rows printed for each statement, at most 100000.
         #[arg(long, default_value_t = 100)]
         limit: usize,
+
+        /// Read the database a run on this target uses, as `arc run --target` names one
+        /// from arcform.yaml's `targets:`. Default: ARC_TARGET when set, else the
+        /// database a run on no target uses.
+        #[arg(long, value_name = "NAME")]
+        target: Option<String>,
     },
 }
 
@@ -984,6 +1021,12 @@ pub enum StepCmd {
         /// Protocol directory (where arcform.yaml lives).
         #[arg(long, default_value = ".")]
         dir: PathBuf,
+
+        /// Describe the step as a run on this target would see it: the target's
+        /// parameter values, dotenv files and run state, as `arc run --target` names one
+        /// from arcform.yaml's `targets:`. Default: ARC_TARGET when set, else no target.
+        #[arg(long, value_name = "NAME")]
+        target: Option<String>,
     },
 }
 
@@ -1310,6 +1353,12 @@ pub enum RunsCmd {
         /// them, and nothing else.
         #[arg(long)]
         json: bool,
+
+        /// Only a run on this target, as `arc run --target` names one: the newest run on
+        /// it, and a run id of another target's run is refused. Default: ARC_TARGET when
+        /// set, else a run on any target.
+        #[arg(long, value_name = "NAME")]
+        target: Option<String>,
     },
 }
 
@@ -1942,15 +1991,6 @@ fn print_preflight(
     Ok(())
 }
 
-/// The target `arc run` was given: `--target`, else `ARC_TARGET` when set and not empty.
-fn chosen_target(flag: Option<String>) -> Option<String> {
-    flag.or_else(|| {
-        std::env::var(crate::manifest::TARGET_ENV)
-            .ok()
-            .filter(|v| !v.is_empty())
-    })
-}
-
 /// Execute the `arc run` command.
 pub fn run_pipeline(
     dir: &Path,
@@ -2249,7 +2289,7 @@ pub fn dispatch(cli: Cli) -> Result<()> {
         } => {
             if preflight_assets {
                 let cli_params = crate::runner::parse_params(&params)?;
-                let target = chosen_target(target);
+                let target = crate::manifest::chosen_target(target);
                 enter_protocol_dir(&dir)?;
                 let dir = std::env::current_dir()?;
                 let report =
@@ -2261,7 +2301,7 @@ pub fn dispatch(cli: Cli) -> Result<()> {
                     no_download: no_download_assets || offline,
                     verify_assets,
                 };
-                let target = chosen_target(target);
+                let target = crate::manifest::chosen_target(target);
                 run_pipeline(
                     &dir,
                     force,
@@ -2313,8 +2353,10 @@ fn dispatch_runs(cmd: RunsCmd, out: &mut impl Write) -> Result<()> {
             dir,
             checks,
             json,
+            target,
         } => {
-            let contract = crate::contract::load_contract(&dir, run.as_deref())?;
+            let target = crate::manifest::chosen_target(target);
+            let contract = crate::contract::load_contract(&dir, run.as_deref(), target.as_deref())?;
             if json {
                 let text = serde_json::to_string_pretty(&crate::notify::checks_json(&contract))
                     .map_err(std::io::Error::other)?;
@@ -3043,10 +3085,13 @@ fn dispatch_skills(cmd: SkillsCmd, out: &mut impl Write) -> Result<()> {
 /// old `panels/` folder; `move-panels` prints each move.
 fn dispatch_chart(cmd: ChartCmd, out: &mut impl Write) -> Result<()> {
     match cmd {
-        ChartCmd::Check { dir } => {
+        ChartCmd::Check { dir, target } => {
+            let target = crate::manifest::chosen_target(target);
             let mut found = 0;
             let mut old = Vec::new();
-            for (file, findings) in crate::chart_check::check_charts(&dir)?.1 {
+            for (file, findings) in
+                crate::chart_check::check_charts_for_target(&dir, target.as_deref())?.1
+            {
                 for finding in &findings {
                     writeln!(out, "{}: {finding}", file.display())?;
                 }
@@ -3241,10 +3286,17 @@ fn dispatch_report(
     out: &mut impl Write,
 ) -> Result<()> {
     match cmd {
-        ReportCmd::Write { run, dir } => {
+        ReportCmd::Write { run, dir, target } => {
+            let target = crate::manifest::chosen_target(target);
             let mut prose = String::new();
             input.read_to_string(&mut prose)?;
-            let path = crate::report::write_report(&dir, &prose, run.as_deref(), &open_history()?)?;
+            let path = crate::report::write_report(
+                &dir,
+                &prose,
+                run.as_deref(),
+                target.as_deref(),
+                &open_history()?,
+            )?;
             writeln!(out, "wrote {} in {}", path.display(), dir.display())?;
             Ok(())
         }
@@ -3255,8 +3307,9 @@ fn dispatch_report(
 /// the error, not a silent success.
 fn dispatch_table(cmd: TableCmd, out: &mut impl Write) -> Result<()> {
     match cmd {
-        TableCmd::Describe { table, dir } => {
-            let described = crate::inspect::describe_table(&dir, &table)?;
+        TableCmd::Describe { table, dir, target } => {
+            let target = crate::manifest::chosen_target(target);
+            let described = crate::inspect::describe_table(&dir, &table, target.as_deref())?;
             writeln!(out, "{described:#}")?;
             Ok(())
         }
@@ -3265,13 +3318,27 @@ fn dispatch_table(cmd: TableCmd, out: &mut impl Write) -> Result<()> {
             format,
             sample_size,
             dir,
+            target,
         } => {
-            let profile = crate::inspect::profile_table(&dir, &table, format.into(), sample_size)?;
+            let target = crate::manifest::chosen_target(target);
+            let profile = crate::inspect::profile_table(
+                &dir,
+                &table,
+                format.into(),
+                sample_size,
+                target.as_deref(),
+            )?;
             writeln!(out, "{profile:#}")?;
             Ok(())
         }
-        TableCmd::Validate { table, schema, dir } => {
-            let report = crate::inspect::validate_table(&dir, &table, &schema)?;
+        TableCmd::Validate {
+            table,
+            schema,
+            dir,
+            target,
+        } => {
+            let target = crate::manifest::chosen_target(target);
+            let report = crate::inspect::validate_table(&dir, &table, &schema, target.as_deref())?;
             writeln!(out, "{report:#}")?;
             if report["valid"] == true {
                 Ok(())
@@ -3333,8 +3400,9 @@ fn dispatch_operation(cmd: OperationCmd, out: &mut impl Write) -> Result<()> {
 /// when it is refused.
 fn dispatch_step(cmd: StepCmd, out: &mut impl Write) -> Result<()> {
     match cmd {
-        StepCmd::Describe { step, dir } => {
-            let answer = crate::step_describe::step_describe(&dir, &step)?;
+        StepCmd::Describe { step, dir, target } => {
+            let target = crate::manifest::chosen_target(target);
+            let answer = crate::step_describe::step_describe(&dir, &step, target.as_deref())?;
             writeln!(out, "{answer:#}")?;
             Ok(())
         }
@@ -3418,8 +3486,14 @@ fn dispatch_sql(cmd: SqlCmd, out: &mut impl Write) -> Result<()> {
             let history = open_history()?;
             sql_rewrite(&dir, &step, &sql, &history, out)
         }
-        SqlCmd::Query { sql, dir, limit } => {
-            let answer = crate::inspect::query(&dir, &sql, limit)?;
+        SqlCmd::Query {
+            sql,
+            dir,
+            limit,
+            target,
+        } => {
+            let target = crate::manifest::chosen_target(target);
+            let answer = crate::inspect::query(&dir, &sql, limit, target.as_deref())?;
             writeln!(out, "{answer:#}")?;
             let failed = crate::inspect::failed_statements(&answer);
             if failed.is_empty() {
@@ -4732,6 +4806,7 @@ mod tests {
             sql: "SELECT 1".to_string(),
             dir: dir.path().to_path_buf(),
             limit: 100,
+            target: None,
         };
         let err = dispatch_sql(cmd, &mut FailingWriter).unwrap_err();
         assert!(err.to_string().contains("stdout is closed"), "{err}");
@@ -4752,6 +4827,7 @@ mod tests {
         let cmd = TableCmd::Describe {
             table: "t".to_string(),
             dir: dir.path().to_path_buf(),
+            target: None,
         };
         let err = dispatch_table(cmd, &mut FailingWriter).unwrap_err();
         assert!(err.to_string().contains("stdout is closed"), "{err}");

@@ -323,6 +323,12 @@ impl PublishMode {
 /// that every step and hook of a run on a target reads it from.
 pub(crate) const TARGET_ENV: &str = "ARC_TARGET";
 
+/// The target a command was given: `flag`, else `ARC_TARGET` when set and not empty, else
+/// none. `arc run` and every reader of a Protocol's database or run logs choose one so.
+pub(crate) fn chosen_target(flag: Option<String>) -> Option<String> {
+    flag.or_else(|| std::env::var(TARGET_ENV).ok().filter(|v| !v.is_empty()))
+}
+
 /// Whether `name` can name a target: a lower-case letter, then lower-case letters,
 /// digits, `-` and `_`. It becomes part of a database's file name, so nothing else.
 fn is_target_name(name: &str) -> bool {
@@ -919,6 +925,14 @@ impl Manifest {
             source: e,
         })?;
         Self::from_yaml_str(&contents)
+    }
+
+    /// [`Manifest::load`], pointed at `target` by [`Manifest::select_target`]: the
+    /// manifest a reader of the target's database or run state works from.
+    pub(crate) fn load_on_target(dir: &Path, target: Option<&str>) -> Result<Self> {
+        let mut manifest = Self::load(dir)?;
+        manifest.select_target(dir, target)?;
+        Ok(manifest)
     }
 
     /// Parse and validate manifest YAML that is not (yet) on disk.
