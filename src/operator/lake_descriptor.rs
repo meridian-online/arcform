@@ -335,6 +335,30 @@ mod tests {
         assert!(out.stderr.is_empty(), "{}", out.stderr);
     }
 
+    /// A descriptor that cannot be written fails the step: a run that reported
+    /// success would leave `out` as an earlier run wrote it, carrying that run's
+    /// `created`.
+    #[test]
+    fn a_descriptor_that_cannot_be_written_fails_the_step() {
+        let dir = TempDir::new().unwrap();
+        lake(dir.path());
+        // `out` sits under a file, so no directory can be made for it.
+        std::fs::write(dir.path().join("blocker"), b"").unwrap();
+        let refused = run(
+            dir.path(),
+            &format!("{LOCAL}table: census.fips\nout: blocker/fips.json"),
+        );
+        assert!(
+            refused.is_err(),
+            "a descriptor that cannot be written must fail the step"
+        );
+        let refused = run(dir.path(), &format!("{LOCAL}all: blocker/all.json"));
+        assert!(
+            refused.is_err(),
+            "descriptors that cannot be written to `all` must fail the step"
+        );
+    }
+
     #[test]
     fn a_republish_and_an_unchanged_rerun_each_give_the_publication_that_uploaded_the_copy() {
         let dir = TempDir::new().unwrap();

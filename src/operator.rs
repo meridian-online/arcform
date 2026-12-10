@@ -6556,11 +6556,10 @@ impl Operator for OpendalFetch {
                 // inject a reqwest client with `default_headers` through a custom
                 // ReqwestTransport. More plumbing (+2 deps) than ureq's `.set()`,
                 // but it works: proven on the live SEC fetch.
-                let headers = cfg.request_headers();
-                if !headers.is_empty() {
+                if !cfg.headers.is_empty() {
                     use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
                     let mut hm = HeaderMap::new();
-                    for (k, v) in &headers {
+                    for (k, v) in &cfg.request_headers() {
                         let name = HeaderName::from_bytes(k.as_bytes()).map_err(|e| {
                             Error::ManifestValidation(format!(
                                 "opendal_fetch: bad header name '{}': {}",
@@ -11640,6 +11639,46 @@ mod tests {
         assert_ne!(finished["resources"][1]["hash"], "sha256:stale");
     }
 
+    /// A descriptor, or a previous copy's, that is not a descriptor fails the step,
+    /// naming the key: read as empty, the footer would carry nothing and the
+    /// previous copy's `created` would be lost without a word.
+    #[test]
+    fn parquet_export_refuses_a_descriptor_that_is_not_one() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let db = pq_fixture(dir);
+        std::fs::write(dir.join("not.json"), "not json").unwrap();
+        let refused = pq_run_output(dir, &db, "input: t\ndest: o.parquet\ndescriptor: not.json")
+            .err()
+            .map(|e| e.to_string());
+        assert!(
+            refused
+                .as_deref()
+                .is_some_and(|e| e.contains("`descriptor`")),
+            "{refused:?}"
+        );
+
+        std::fs::create_dir_all(dir.join("stage")).unwrap();
+        std::fs::write(
+            dir.join("stage/described.json"),
+            pq_descriptor("2026-01-01T00:00:00Z"),
+        )
+        .unwrap();
+        let refused = pq_run_output(
+            dir,
+            &db,
+            &format!("{PQ_DESCRIBED}\ncarry_created_from: not.json"),
+        )
+        .err()
+        .map(|e| e.to_string());
+        assert!(
+            refused
+                .as_deref()
+                .is_some_and(|e| e.contains("`carry_created_from`")),
+            "{refused:?}"
+        );
+    }
+
     /// Without `descriptor_out` the step only embeds; the descriptor is unchanged.
     #[test]
     fn parquet_export_descriptor_alone_only_embeds() {
@@ -15640,6 +15679,54 @@ out: build/records.jsonl
         assert!(to_origin.contains("cookie: session=abc"));
         assert!(!to_target.contains("authorization"), "{}", to_target);
         assert!(!to_target.contains("cookie:"), "{}", to_target);
+    }
+
+    // `html_link_discover` sends the Protocol's headers, a credential among them,
+    // with its request, after arc's own User-Agent.
+    #[cfg(feature = "http-fetch")]
+    #[test]
+    fn html_link_discover_sends_the_protocols_headers() {
+        let server = origin::Origin::start(origin::Spec::default());
+        let dir = tempfile::tempdir().unwrap();
+        let env = HashMap::new();
+        let with: Value = serde_yaml::from_str(&format!(
+            "url: {}\npattern: x\nout: links.txt\nheaders:\n  Authorization: 'Bearer hunter2'\n  X-Probe: probe",
+            server.url("/blob")
+        ))
+        .unwrap();
+        HtmlLinkDiscover
+            .run(&with, &test_ctx(dir.path(), &env))
+            .unwrap();
+        let head = server.heads().first().unwrap().to_ascii_lowercase();
+        assert!(head.contains("authorization: bearer hunter2"), "{head}");
+        assert!(head.contains("x-probe: probe"), "{head}");
+        assert!(head.contains("user-agent: arcform"), "{head}");
+    }
+
+    // `opendal_fetch` sends the Protocol's headers with its requests to an http(s)
+    // source.
+    #[cfg(all(feature = "http-fetch", feature = "opendal"))]
+    #[test]
+    fn opendal_fetch_sends_the_protocols_headers() {
+        let server = origin::Origin::start(origin::Spec::default());
+        let dir = tempfile::tempdir().unwrap();
+        let env = HashMap::new();
+        let with: Value = serde_yaml::from_str(&format!(
+            "from: {}\nto: out.bin\nheaders:\n  X-Probe: probe",
+            server.url("/blob")
+        ))
+        .unwrap();
+        OpendalFetch
+            .run(&with, &test_ctx(dir.path(), &env))
+            .unwrap();
+        let heads = server.heads();
+        assert!(!heads.is_empty(), "no request reached the origin");
+        for head in heads {
+            assert!(
+                head.to_ascii_lowercase().contains("x-probe: probe"),
+                "{head}"
+            );
+        }
     }
 
     // ── the shared fetch cache ──────────────────────────────────────────────
