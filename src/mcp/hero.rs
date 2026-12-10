@@ -543,9 +543,6 @@ fn required_string<'a>(args: &'a Value, key: &str) -> std::result::Result<&'a st
     }
 }
 
-/// The string `key` of a tool's arguments, `None` when absent or null, refused by
-/// name when it is anything other than a string — so a mistyped `dir` is an error,
-/// never the server's working directory.
 /// The target a tool's `target` argument names, else `ARC_TARGET` in the server's
 /// environment when set and not empty, as `arc run` chooses one and `protocol_run`'s
 /// child `arc run` reads it.
@@ -555,6 +552,9 @@ fn target_arg(args: &Value) -> std::result::Result<Option<String>, String> {
     ))
 }
 
+/// The string `key` of a tool's arguments, `None` when absent or null, refused by
+/// name when it is anything other than a string — so a mistyped `dir` is an error,
+/// never the server's working directory.
 fn optional_string<'a>(args: &'a Value, key: &str) -> std::result::Result<Option<&'a str>, String> {
     match args.get(key) {
         None | Some(Value::Null) => Ok(None),
@@ -1203,6 +1203,15 @@ fn chart_move_panels(args: &Value) -> ToolResult {
     Ok(ToolOutput::json(json!({ "moved": moved })))
 }
 
+fn chart_move_panels_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "dir": { "type": "string", "description": "The Protocol's directory. Defaults to the server's working directory." }
+        }
+    })
+}
+
 fn chart_check_schema() -> Value {
     json!({
         "type": "object",
@@ -1481,7 +1490,7 @@ pub(super) fn tools() -> Vec<ToolDef> {
         ToolDef {
             name: "chart_move_panels",
             description: "Move each file under panels/ of a Protocol written before charts/ and dashboards/ to dashboards/ under the same name, as `arc chart move-panels` does, so panels/ is left for the Panel. Brightfield draws dashboards/ from its first release after v0.1.9; v0.1.9 and earlier draw only panels/, so move only for a user with a newer Brightfield. Each moved file is recorded in its history, and panels/ is removed once empty. Refused with nothing moved when a name is already taken in dashboards/. Returns `moved`, each move's `from` and `to`. Runs nothing.",
-            input_schema: chart_check_schema,
+            input_schema: chart_move_panels_schema,
             handler: chart_move_panels,
             annotations: Annotations::EDITS,
         },
@@ -1536,6 +1545,12 @@ mod tests {
         ] {
             assert_eq!(schema["properties"]["target"]["type"], "string", "{schema}");
         }
+        assert!(
+            chart_move_panels_schema()["properties"]
+                .get("target")
+                .is_none(),
+            "moving panels reads no database"
+        );
 
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
