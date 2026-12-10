@@ -191,6 +191,19 @@ pub struct ProtocolInfo {
     /// a record written before it reads with the list empty.
     #[serde(default)]
     pub possible_copies: Vec<PossibleCopy>,
+    /// The git commit the Protocol's directory is checked out at, and whether it had
+    /// uncommitted changes, when the directory is inside a git checkout; absent otherwise.
+    /// Unlike `manifest_sha256` it covers the SQL files and scripts beside `arcform.yaml`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git: Option<GitInfo>,
+}
+
+/// The checkout a Protocol ran from: the full commit id and whether its working tree differed
+/// from that commit. Changes under `build/`, where a run writes its own output, do not count.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GitInfo {
+    pub commit: String,
+    pub dirty: bool,
 }
 
 /// A file beside the Protocol's file whose name says it may be a copy a synced drive set
@@ -761,6 +774,9 @@ pub struct ContractInputs<'a> {
     pub steps_engine: Option<StepsEngine>,
     /// The files beside the Protocol's file the run named as possible copies and did not read.
     pub possible_copies: Vec<PossibleCopy>,
+    /// The checkout the Protocol ran from, read by [`git_info`] before the run began, so what
+    /// the run itself writes cannot make the tree look dirty.
+    pub git: Option<GitInfo>,
     /// The declared outputs as the run left them, from [`record_outputs`]; empty for a run
     /// that failed.
     pub outputs: Vec<OutputEntry>,
@@ -796,6 +812,7 @@ pub fn build_contract(inp: ContractInputs) -> Contract {
                 manifest_sha256: manifest_sha256(inp.dir),
                 dir: inp.dir.display().to_string(),
                 possible_copies: inp.possible_copies,
+                git: inp.git,
             },
             engine: {
                 let (duckdb_cli, platform, extensions, skipped_installs, extensions_unreported) =
@@ -1519,6 +1536,27 @@ fn manifest_sha256(dir: &Path) -> Option<String> {
         .map(|bytes| crate::state::content_hash(&bytes))
 }
 
+/// The commit `dir` is checked out at and whether its tree is dirty, or `None` when `dir` is not
+/// in a git checkout, git is missing, or the checkout has no commit yet.
+pub(crate) fn git_info(dir: &Path) -> Option<GitInfo> {
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .output()
+            .ok()?;
+        out.status
+            .success()
+            .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+    };
+    let commit = git(&["rev-parse", "--verify", "HEAD"])?;
+    // A tree whose state cannot be read is not shown as clean.
+    let dirty = git(&["status", "--porcelain", "--", ".", ":(exclude)build"])
+        .is_none_or(|status| !status.is_empty());
+    Some(GitInfo { commit, dirty })
+}
+
 /// Current UTC time as an ISO-8601 second-resolution string (`YYYY-MM-DDTHH:MM:SSZ`).
 pub fn now_iso() -> String {
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -2094,6 +2132,51 @@ steps:
         assert!(engine.skipped_installs.is_empty());
         assert!(engine.extensions_unreported.is_empty());
         assert_eq!(contract.run.protocol.possible_copies, Vec::new());
+        assert_eq!(contract.run.protocol.git, None);
+    }
+
+    fn run_git(dir: &Path, args: &[&str]) {
+        let ok = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+            .args(args)
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok, "git {args:?} failed");
+    }
+
+    #[test]
+    fn git_info_names_the_commit_and_whether_the_tree_is_dirty() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let p = dir.path();
+        assert_eq!(
+            git_info(p),
+            None,
+            "outside a checkout there is nothing to record"
+        );
+        run_git(p, &["init", "-q"]);
+        assert_eq!(
+            git_info(p),
+            None,
+            "a checkout with no commit has no commit to name"
+        );
+        std::fs::write(p.join("arcform.yaml"), "name: t\n").unwrap();
+        run_git(p, &["add", "."]);
+        run_git(p, &["commit", "-q", "-m", "one"]);
+        let clean = git_info(p).unwrap();
+        assert_eq!(clean.commit.len(), 40);
+        assert!(!clean.dirty);
+        // The run's own output does not make the tree dirty.
+        std::fs::create_dir_all(p.join("build")).unwrap();
+        std::fs::write(p.join("build/out"), "x").unwrap();
+        assert!(!git_info(p).unwrap().dirty);
+        // A SQL file beside the manifest does.
+        std::fs::write(p.join("step.sql"), "select 1").unwrap();
+        let dirty = git_info(p).unwrap();
+        assert_eq!(dirty.commit, clean.commit);
+        assert!(dirty.dirty);
     }
 
     #[test]

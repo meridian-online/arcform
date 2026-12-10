@@ -396,6 +396,11 @@ pub(crate) fn trace(url: &str, catalog: &str, out: &mut impl Write) -> Result<()
     let rows = [
         ("protocol", text(protocol, "name")),
         ("manifest_sha256", text(protocol, "manifest_sha256")),
+        ("git_commit", text(&protocol["git"], "commit")),
+        (
+            "git_dirty",
+            protocol["git"]["dirty"].as_bool().map(|d| d.to_string()),
+        ),
         ("engine", (!engines.is_empty()).then(|| engines.join(", "))),
         ("target", text(run, "target")),
         ("started_at", text(run, "started_at")),
@@ -485,6 +490,11 @@ mod tests {
     /// at `census/fips.parquet`, and its run log carrying a `run` block as `arc run`
     /// writes one.
     fn lake(dir: &Path) -> FixtureLake {
+        lake_with_git(dir, None)
+    }
+
+    /// As [`lake`], its run log's `protocol` carrying `git` when given.
+    fn lake_with_git(dir: &Path, git: Option<Value>) -> FixtureLake {
         let lake = FixtureLake::new(dir);
         let url = lake.server.url("census/fips.parquet");
         lake.store(
@@ -503,9 +513,13 @@ mod tests {
         );
         let path = dir.join("runs/run-1.json");
         let mut record: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let mut protocol = json!({"name": "fips", "manifest_sha256": "abc123", "dir": "."});
+        if let Some(git) = git {
+            protocol["git"] = git;
+        }
         record["run"] = json!({
             "run_id": "run-1",
-            "protocol": {"name": "fips", "manifest_sha256": "abc123", "dir": "."},
+            "protocol": protocol,
             "engine": {"arc": "0.2.0", "duckdb": "v2.0.1"},
             "target": "prod",
             "started_at": "2026-11-14T10:30:01Z",
@@ -687,6 +701,24 @@ mod tests {
             "engine           arc 0.2.0, duckdb v2.0.1".to_string(),
             "target           prod".to_string(),
             "outcome          success".to_string(),
+            "git_commit       not recorded".to_string(),
+            "git_dirty        not recorded".to_string(),
+        ] {
+            assert!(out.contains(&want), "missing {want:?} in\n{out}");
+        }
+    }
+
+    #[test]
+    fn trace_names_the_git_commit_a_run_record_carries() {
+        let dir = TempDir::new().unwrap();
+        let commit = "0123456789abcdef0123456789abcdef01234567";
+        let lake = lake_with_git(dir.path(), Some(json!({"commit": commit, "dirty": true})));
+        let url = lake.server.url("census/fips.parquet");
+        let (result, out) = run_trace(&url, &lake.catalog_url());
+        result.unwrap();
+        for want in [
+            format!("git_commit       {commit}"),
+            "git_dirty        true".to_string(),
         ] {
             assert!(out.contains(&want), "missing {want:?} in\n{out}");
         }
