@@ -3596,61 +3596,55 @@ mod with_schema_tests {
         if let Some(&at) = word_at(&code, "set_defaults").first() {
             reads.push(ParsedRead::Unread(shown(at)));
         }
-        // Each namespace is read in the block it is bound in, so a parameter of another
-        // function that shares its name is not taken for it.
+        // Reads are found across the whole script: a binding may sit in an `if` or `try`
+        // block, or at module level under a `main()` that reads it.
         let by_name_call = regex::Regex::new(r"\b(?:getattr|setattr|delattr|vars)\s*\($")
             .expect("the pattern compiles");
         for ns in &namespaces {
-            let binding = regex::Regex::new(&format!(
-                r"(?m)^[ \t]*{}[ \t]*(?::[^=\n]*)?=[ \t]*[A-Za-z0-9_.]*parse_args[ \t]*\(",
+            let by_name = regex::Regex::new(&format!(
+                r"\b(?:getattr|setattr|delattr|vars)\s*\(\s*{}\b",
                 regex::escape(ns)
             ))
             .expect("the pattern compiles");
-            for bound in binding.find_iter(&code) {
-                let k = lines.partition_point(|&(_, end)| end < bound.start());
-                let le = lines[k].1;
-                let block = indent(&code, lines[k]);
-                let scope_end = lines[k + 1..]
-                    .iter()
-                    .find(|&&l| !code[l.0..l.1].trim().is_empty() && indent(&code, l) < block)
-                    .map_or(code.len(), |l| l.0);
-                let scope = &code[le..scope_end];
-                let by_name = regex::Regex::new(&format!(
-                    r"\b(?:getattr|setattr|delattr|vars)\s*\(\s*{}\b",
-                    regex::escape(ns)
-                ))
-                .expect("the pattern compiles");
-                if let Some(found) = by_name.find(scope) {
-                    reads.push(ParsedRead::Unread(shown(le + found.start())));
-                }
-                // The namespace handed whole to other code, which may read any value.
-                for at in word_at(scope, ns).into_iter().map(|at| le + at) {
-                    let before = code[..at].trim_end();
-                    let after = code[at + ns.len()..].trim_start();
-                    let keyword = after.starts_with('=')
-                        && !after.starts_with("==")
-                        && (before.ends_with('(') || before.ends_with(','));
-                    if !before.ends_with('.')
-                        && !after.starts_with('.')
-                        && !keyword
-                        && !by_name_call.is_match(before)
-                    {
-                        reads.push(ParsedRead::Unread(shown(at)));
-                    }
-                }
-                let read = regex::Regex::new(&format!(
-                    r"\b{}[ \t]*\.[ \t]*{}\b",
-                    regex::escape(ns),
-                    regex::escape(dest)
-                ))
-                .expect("the pattern compiles");
-                let found = read
-                    .find_iter(scope)
-                    .map(|m| (le + m.start(), le + m.end()))
-                    .collect();
-                let read_text = format!("{ns}.{dest}");
-                reads_at(&code, source, &lines, &read_text, found, 0, &mut reads);
+            if let Some(found) = by_name.find(&code) {
+                reads.push(ParsedRead::Unread(shown(found.start())));
             }
+            // The namespace handed whole to other code, which may read any value. A
+            // binding of it, a keyword argument, a `*args` parameter and a parameter
+            // of a `def` that shares its name are not.
+            for at in word_at(&code, ns) {
+                let before = code[..at].trim_end();
+                let after = code[at + ns.len()..].trim_start();
+                let k = lines.partition_point(|&(_, end)| end < at);
+                let statement = code[lines[k].0..lines[k].1].trim_start();
+                let assigned = after.starts_with('=') && !after.starts_with("==");
+                let binding = assigned && code[lines[k].0..at].trim().is_empty();
+                let keyword = assigned && (before.ends_with('(') || before.ends_with(','));
+                let parameter = before.ends_with('*')
+                    || ((statement.starts_with("def ") || statement.starts_with("async def "))
+                        && at < lines[k].0 + code[lines[k].0..lines[k].1].rfind(')').unwrap_or(0));
+                if !before.ends_with('.')
+                    && !after.starts_with('.')
+                    && !binding
+                    && !keyword
+                    && !parameter
+                    && !by_name_call.is_match(before)
+                {
+                    reads.push(ParsedRead::Unread(shown(at)));
+                }
+            }
+            let read = regex::Regex::new(&format!(
+                r"\b{}[ \t]*\.[ \t]*{}\b",
+                regex::escape(ns),
+                regex::escape(dest)
+            ))
+            .expect("the pattern compiles");
+            let found = read
+                .find_iter(&code)
+                .map(|m| (m.start(), m.end()))
+                .collect();
+            let read_text = format!("{ns}.{dest}");
+            reads_at(&code, source, &lines, &read_text, found, 0, &mut reads);
         }
         reads
     }
@@ -3688,6 +3682,22 @@ mod with_schema_tests {
             }
         }
         depth == lowest && !separated_at.contains(&depth)
+    }
+
+    /// The logical line of the `def` whose body holds line `k`, if any.
+    fn enclosing_def(code: &str, lines: &[(usize, usize)], k: usize) -> Option<usize> {
+        let mut level = indent(code, lines[k]);
+        for j in (0..k).rev() {
+            let text = code[lines[j].0..lines[j].1].trim_start();
+            if text.is_empty() || indent(code, lines[j]) >= level {
+                continue;
+            }
+            if text.starts_with("def ") || text.starts_with("async def ") {
+                return Some(j);
+            }
+            level = indent(code, lines[j]);
+        }
+        None
     }
 
     /// The indent of the logical line `line`.
@@ -3738,17 +3748,20 @@ mod with_schema_tests {
                 reads.push(ParsedRead::Or(squashed(without_comment(&source[from..to]))));
                 continue;
             }
-            // The value bound to a name: follow the name through the block it is bound in.
+            // The value bound to a name: follow the name through the function it is
+            // bound in, or the rest of the module when it is bound at module level.
             if let Some(name) = alias.captures(&squashed(line)).map(|c| c[1].to_string()) {
                 if depth >= 3 {
                     reads.push(ParsedRead::Unread(shown));
                     continue;
                 }
-                let block = indent(code, (ls, le));
-                let scope_end = lines[k + 1..]
-                    .iter()
-                    .find(|&&l| !code[l.0..l.1].trim().is_empty() && indent(code, l) < block)
-                    .map_or(code.len(), |l| l.0);
+                let scope_end = enclosing_def(code, lines, k).map_or(code.len(), |def| {
+                    let block = indent(code, lines[def]);
+                    lines[def + 1..]
+                        .iter()
+                        .find(|&&l| !code[l.0..l.1].trim().is_empty() && indent(code, l) <= block)
+                        .map_or(code.len(), |l| l.0)
+                });
                 let named = word_at(&code[le..scope_end], &name)
                     .into_iter()
                     .map(|at| le + at)
@@ -3784,7 +3797,29 @@ mod with_schema_tests {
                                     || word_at(next, "elif").first() == Some(&0)
                             }
                         });
-                    if absent.contains(&test) || (present.contains(&test) && has_else) {
+                    // A presence test whose body assigns from the value, after a default
+                    // was set before it, is an if/else in another spelling.
+                    let body_assigns = {
+                        let from_value = regex::Regex::new(&format!(
+                            r"^[A-Za-z_][A-Za-z0-9_.]* ?(?::[^=]*)?= ?[^=].*\b{}\b",
+                            regex::escape(read_text)
+                        ))
+                        .expect("the pattern compiles");
+                        let one_line = colon.map(|c| &code[c + 1..le]);
+                        let body = lines[k + 1..]
+                            .iter()
+                            .take_while(|&&l| {
+                                code[l.0..l.1].trim().is_empty() || indent(code, l) > block
+                            })
+                            .map(|&l| &code[l.0..l.1]);
+                        one_line
+                            .into_iter()
+                            .chain(body)
+                            .any(|text| from_value.is_match(&squashed(text)))
+                    };
+                    if absent.contains(&test)
+                        || (present.contains(&test) && (has_else || body_assigns))
+                    {
                         reads.push(ParsedRead::Unread(shown));
                     } else {
                         reads.push(ParsedRead::AsParsed);
@@ -3922,12 +3957,32 @@ def main(argv=None):
     run(a.sample, Path(a.sample) if a.sample is not None else 9)
     getattr(a, "sample", 5)
     helper(a)
+    m = 5
+    if a.sample:
+        m = a.sample
+    try:
+        kept = a.sample
+    finally:
+        pass
+    total = kept or 11
+
+def later(*a, **kwargs):
+    return a
+
+if __name__ == "__main__":
+    if sys.argv:
+        a = _parse_args(None)
+    else:
+        a = _parse_args([])
+    run(a.sample or 12)
 "#;
         assert_eq!(
             parsed_reads(source, "sample"),
             [
                 ParsedRead::Unread(r#"getattr(a, "sample", 5)"#.to_string()),
                 ParsedRead::Unread("helper(a)".to_string()),
+                // Another function's parameter that shares the name fails closed.
+                ParsedRead::Unread("return a".to_string()),
                 ParsedRead::Or("5".to_string()),
                 ParsedRead::Or("SAMPLE".to_string()),
                 ParsedRead::Conditional {
@@ -3944,6 +3999,8 @@ def main(argv=None):
                 ParsedRead::AsParsed,
                 ParsedRead::Unread("if (not a.sample): n = 5".to_string()),
                 ParsedRead::Unread("if a.sample is not None:".to_string()),
+                // `n`, bound to the value, is set again in the `else`.
+                ParsedRead::Unread("n = 5".to_string()),
                 ParsedRead::Or("6".to_string()),
                 ParsedRead::Conditional {
                     absent: "4".to_string(),
@@ -3962,6 +4019,9 @@ def main(argv=None):
                     absent: "9".to_string(),
                     when_falsy: false
                 },
+                ParsedRead::Unread("if a.sample:".to_string()),
+                ParsedRead::Or("11".to_string()),
+                ParsedRead::Or("12".to_string()),
             ]
         );
         // A step that leaves `sample` out parses 0, which `a.sample or 5` turns to 5.
