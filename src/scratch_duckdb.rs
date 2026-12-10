@@ -34,7 +34,7 @@ pub(crate) fn open_with_flags(
     path: &std::path::Path,
     config: duckdb::Config,
 ) -> duckdb::Result<duckdb::Connection> {
-    duckdb::Connection::open_with_flags(path, without_read_ahead(config)?)
+    without_read_ahead(config).and_then(|config| duckdb::Connection::open_with_flags(path, config))
 }
 
 /// An in-memory DuckDB with scan read-ahead turned off.
@@ -46,7 +46,7 @@ pub(crate) fn open_in_memory() -> duckdb::Result<duckdb::Connection> {
 pub(crate) fn open_in_memory_with_flags(
     config: duckdb::Config,
 ) -> duckdb::Result<duckdb::Connection> {
-    duckdb::Connection::open_in_memory_with_flags(without_read_ahead(config)?)
+    without_read_ahead(config).and_then(duckdb::Connection::open_in_memory_with_flags)
 }
 
 #[cfg(test)]
