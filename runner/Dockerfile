@@ -21,10 +21,6 @@ ARG DUCKDB_LIBS_SHA256=811e8b4d0226f5e531f583aadc798070ffb33b350e3823be563a2ebeb
 ARG DUCKDB_CLI_SHA256=84e37891fcc45c887e30220f51a4914995cd8174139e87f8efd311ac83c956a7
 # Parallel compile jobs; keep it low on a small machine.
 ARG CARGO_BUILD_JOBS=4
-# The commit these files come from, which `arc --version` and every run log name.
-# The image copies no `.git`, so pass it: --build-arg ARCFORM_SOURCE_COMMIT=$(git rev-parse HEAD).
-# Left empty, the image's arc names no commit.
-ARG ARCFORM_SOURCE_COMMIT=
 
 RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates curl \
@@ -48,6 +44,11 @@ COPY src src
 COPY skills skills
 COPY operators operators
 COPY tests/fixtures tests/fixtures
+# The commit these files come from, which `arc --version` and every run log name.
+# Declared here, after the downloads, so a new commit reuses their cached layers.
+# The image copies no `.git`, so pass it: --build-arg ARCFORM_SOURCE_COMMIT=$(git rev-parse HEAD).
+# Left empty, the image's arc names no commit.
+ARG ARCFORM_SOURCE_COMMIT=
 RUN ARCFORM_SOURCE_COMMIT="${ARCFORM_SOURCE_COMMIT}" \
     cargo build --release --locked --bin arc --jobs "${CARGO_BUILD_JOBS}" \
  && install -m 0755 target/release/arc /usr/local/bin/arc \
