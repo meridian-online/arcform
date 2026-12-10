@@ -16,8 +16,8 @@ In the CLI column, `--dir` defaults to the current directory; for `arc edit-prot
 | List the SQL operations arc holds | `arc operation list --json` | `operation_describe` (no arguments) |
 | Find an operation by a word for it: its title, another tool's name for it, or its sentence | `arc operation search --json "<words>"` | `operation_search` with `text` |
 | Say what one operation takes | `arc operation describe <long-name>` | `operation_describe` with `operation` |
-| List the operators | None: the CLI has no operator listing | `operator_describe` with no arguments |
-| Give one operator's `with:` JSON Schema | `arc operation describe <operator>` | `operator_describe` with `operator` |
+| List the operators | `arc operator describe` | `operator_describe` with no arguments |
+| Give one operator's `with:` JSON Schema | `arc operator describe <operator>` | `operator_describe` with `operator` |
 | Describe one operator step: its values as set, in force and bounded by its input | `arc step describe <step> --dir <dir>` | `step_describe` with `step`, `dir` |
 
 ## Profile and type

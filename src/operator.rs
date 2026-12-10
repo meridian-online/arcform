@@ -339,9 +339,10 @@ pub(crate) fn required_packs_for(
 /// Every operator in the built-in [`catalog`], by name, in catalog order.
 ///
 /// Every build lists every operator, including one it cannot run for want of a
-/// transport feature (see [`Operator::missing_feature`]). Used by the `arc mcp` `operator_describe` tool to enumerate the
-/// operators an authoring UI can pick from, and by the tests that walk every one.
-#[cfg(any(feature = "mcp", test))]
+/// transport feature (see [`Operator::missing_feature`]). `arc operator describe`
+/// and `arc mcp`'s `operator_describe` list the operators from it, and the tests
+/// walk every one.
+#[cfg(any(feature = "cli", test))]
 pub(crate) fn catalog_names() -> Vec<&'static str> {
     catalog().into_iter().map(|o| o.name()).collect()
 }
