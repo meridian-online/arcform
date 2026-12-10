@@ -3472,19 +3472,19 @@ mod with_schema_tests {
             .collect()
     }
 
-    /// The end of the operand that starts at `from` in `code`: the first `,`, `:`,
-    /// line end or closing bracket outside the brackets it opens, or a following
-    /// `if`, `else`, `and` or `or`.
-    fn operand_end(code: &str, from: usize) -> usize {
+    /// The end of the operand that starts at `from` in `code`, before `limit`: the
+    /// first `,`, `:` or closing bracket outside the brackets it opens, or a following
+    /// `if`, `else`, `and` or `or`. Line breaks inside a logical line are spaces.
+    fn operand_end(code: &str, from: usize, limit: usize) -> usize {
         let s = code.as_bytes();
         let mut depth = 0;
         let mut i = from;
-        while i < s.len() {
+        while i < limit {
             match s[i] {
                 b'(' | b'[' | b'{' => depth += 1,
                 b')' | b']' | b'}' if depth == 0 => return i,
                 b')' | b']' | b'}' => depth -= 1,
-                b',' | b':' | b'\n' if depth == 0 => return i,
+                b',' | b':' if depth == 0 => return i,
                 b if depth == 0 && is_ident(b) && (i == 0 || !is_ident(s[i - 1])) => {
                     let len = s[i..].iter().take_while(|&&b| is_ident(b)).count();
                     if ["if", "else", "and", "or"].contains(&&code[i..i + len]) {
@@ -3497,7 +3497,41 @@ mod with_schema_tests {
             }
             i += 1;
         }
-        s.len()
+        limit
+    }
+
+    /// Each logical line of `code` as a span: one ends at a line break outside
+    /// brackets that no `\` continues.
+    fn logical_lines(code: &str) -> Vec<(usize, usize)> {
+        let s = code.as_bytes();
+        let (mut lines, mut start, mut depth) = (Vec::new(), 0, 0i32);
+        for (i, &b) in s.iter().enumerate() {
+            match b {
+                b'(' | b'[' | b'{' => depth += 1,
+                b')' | b']' | b'}' => depth = (depth - 1).max(0),
+                b'\n' if depth == 0 && (i == 0 || s[i - 1] != b'\\') => {
+                    lines.push((start, i));
+                    start = i + 1;
+                }
+                _ => {}
+            }
+        }
+        lines.push((start, s.len()));
+        lines
+    }
+
+    /// The offset of the first `:` in `text` outside brackets.
+    fn top_level_colon(text: &str) -> Option<usize> {
+        let mut depth = 0;
+        for (i, b) in text.bytes().enumerate() {
+            match b {
+                b'(' | b'[' | b'{' => depth += 1,
+                b')' | b']' | b'}' => depth -= 1,
+                b':' if depth == 0 => return Some(i),
+                _ => {}
+            }
+        }
+        None
     }
 
     /// The names a script binds to the namespace `parse_args` returns: each name
@@ -3534,23 +3568,24 @@ mod with_schema_tests {
     }
 
     /// Each place `source`'s body reads the parsed value held as `dest`, past comments
-    /// and strings. A fallback is any read that takes a value of its own where the
-    /// parsed one is absent or falsy: `or`, a conditional expression, an `if` that
-    /// branches on the value being absent, an assignment to it, or a read of the
-    /// namespace by name (`getattr`, `setattr`, `vars`) or a `set_defaults` call,
-    /// whose values this check cannot place.
+    /// and strings, and through a name the value is bound to (`delay =
+    /// args.page_delay_seconds`) within that name's block. A fallback is any read that
+    /// takes a value of its own where the parsed one is absent or falsy: `or`, a
+    /// conditional expression, or an `if` that branches on it, with an `else`, or on
+    /// the value being absent. Those this check cannot place are faults: an `if` that
+    /// branches on it, an assignment to it or its name, the namespace read by name
+    /// (`getattr`, `setattr`, `vars`) or handed whole to other code, and a
+    /// `set_defaults` call. A read in any other form is a read of the value as parsed.
     fn parsed_reads(source: &str, dest: &str) -> Vec<ParsedRead> {
         let code = code_only(source);
-        let line_of = |at: usize| {
-            let start = code[..at].rfind('\n').map_or(0, |i| i + 1);
-            let end = code[at..].find('\n').map_or(code.len(), |i| at + i);
-            (start, end)
-        };
+        let lines = logical_lines(&code);
         let shown = |at: usize| {
-            let (start, end) = line_of(at);
-            source[start..end].trim().to_string()
+            let (start, end) = lines[lines.partition_point(|&(_, end)| end < at)];
+            source[start..end]
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
         };
-        let squashed = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
         let mut reads = Vec::new();
         let namespaces = parsed_namespaces(&code);
         if namespaces.is_empty() {
@@ -3561,79 +3596,206 @@ mod with_schema_tests {
         if let Some(&at) = word_at(&code, "set_defaults").first() {
             reads.push(ParsedRead::Unread(shown(at)));
         }
-        let assigns = regex::Regex::new(r"^(?:[-+*/%|&^@]|//|\*\*|<<|>>)?=(?:[^=]|$)")
+        // Each namespace is read in the block it is bound in, so a parameter of another
+        // function that shares its name is not taken for it.
+        let by_name_call = regex::Regex::new(r"\b(?:getattr|setattr|delattr|vars)\s*\($")
             .expect("the pattern compiles");
         for ns in &namespaces {
-            let by_name = regex::Regex::new(&format!(
-                r"\b(?:getattr|setattr|delattr|vars)\s*\(\s*{}\b",
+            let binding = regex::Regex::new(&format!(
+                r"(?m)^[ \t]*{}[ \t]*(?::[^=\n]*)?=[ \t]*[A-Za-z0-9_.]*parse_args[ \t]*\(",
                 regex::escape(ns)
             ))
             .expect("the pattern compiles");
-            if let Some(found) = by_name.find(&code) {
-                reads.push(ParsedRead::Unread(shown(found.start())));
-            }
-            let read_text = format!("{ns}.{dest}");
-            let read = regex::Regex::new(&format!(
-                r"\b{}[ \t]*\.[ \t]*{}\b",
-                regex::escape(ns),
-                regex::escape(dest)
-            ))
-            .expect("the pattern compiles");
-            for found in read.find_iter(&code) {
-                let (start, end) = (found.start(), found.end());
-                let (line_start, line_end) = line_of(start);
-                let after = code[end..line_end].trim_start();
-                let after_at = end + (code[end..line_end].len() - after.len());
-                if assigns.is_match(after) {
-                    reads.push(ParsedRead::Unread(shown(start)));
-                    continue;
-                }
-                if word_at(after, "or").first() == Some(&0) {
-                    let from = after_at + 2;
-                    let to = operand_end(&code, from);
-                    reads.push(ParsedRead::Or(source[from..to].trim().to_string()));
-                    continue;
-                }
-                let statement = code[line_start..line_end].trim();
-                let test = ["if ", "elif ", "while "]
+            for bound in binding.find_iter(&code) {
+                let k = lines.partition_point(|&(_, end)| end < bound.start());
+                let le = lines[k].1;
+                let block = indent(&code, lines[k]);
+                let scope_end = lines[k + 1..]
                     .iter()
-                    .find_map(|head| statement.strip_prefix(head))
-                    .and_then(|rest| rest.strip_suffix(':'));
-                if let Some(test) = test {
-                    let test = squashed(test);
-                    if test == format!("{read_text} is None") || test == format!("not {read_text}")
+                    .find(|&&l| !code[l.0..l.1].trim().is_empty() && indent(&code, l) < block)
+                    .map_or(code.len(), |l| l.0);
+                let scope = &code[le..scope_end];
+                let by_name = regex::Regex::new(&format!(
+                    r"\b(?:getattr|setattr|delattr|vars)\s*\(\s*{}\b",
+                    regex::escape(ns)
+                ))
+                .expect("the pattern compiles");
+                if let Some(found) = by_name.find(scope) {
+                    reads.push(ParsedRead::Unread(shown(le + found.start())));
+                }
+                // The namespace handed whole to other code, which may read any value.
+                for at in word_at(scope, ns).into_iter().map(|at| le + at) {
+                    let before = code[..at].trim_end();
+                    let after = code[at + ns.len()..].trim_start();
+                    let keyword = after.starts_with('=')
+                        && !after.starts_with("==")
+                        && (before.ends_with('(') || before.ends_with(','));
+                    if !before.ends_with('.')
+                        && !after.starts_with('.')
+                        && !keyword
+                        && !by_name_call.is_match(before)
                     {
-                        reads.push(ParsedRead::Unread(shown(start)));
+                        reads.push(ParsedRead::Unread(shown(at)));
+                    }
+                }
+                let read = regex::Regex::new(&format!(
+                    r"\b{}[ \t]*\.[ \t]*{}\b",
+                    regex::escape(ns),
+                    regex::escape(dest)
+                ))
+                .expect("the pattern compiles");
+                let found = read
+                    .find_iter(scope)
+                    .map(|m| (le + m.start(), le + m.end()))
+                    .collect();
+                let read_text = format!("{ns}.{dest}");
+                reads_at(&code, source, &lines, &read_text, found, 0, &mut reads);
+            }
+        }
+        reads
+    }
+
+    /// The indent of the logical line `line`.
+    fn indent(code: &str, line: (usize, usize)) -> usize {
+        code[line.0..line.1]
+            .bytes()
+            .take_while(|b| *b == b' ' || *b == b'\t')
+            .count()
+    }
+
+    /// Each read in `found`, spans of `code` reading `read_text`, classified into
+    /// `reads`; a read that binds the value to a name is followed through that name.
+    fn reads_at(
+        code: &str,
+        source: &str,
+        lines: &[(usize, usize)],
+        read_text: &str,
+        found: Vec<(usize, usize)>,
+        depth: usize,
+        reads: &mut Vec<ParsedRead>,
+    ) {
+        let squashed = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let assigns = regex::Regex::new(r"^(?:[-+*/%|&^@]|//|\*\*|<<|>>)?=(?:[^=]|$)")
+            .expect("the pattern compiles");
+        let alias = regex::Regex::new(&format!(
+            r"^([A-Za-z_][A-Za-z0-9_]*) ?(?::[^=]*)?= ?{}$",
+            regex::escape(read_text)
+        ))
+        .expect("the pattern compiles");
+        for (start, end) in found {
+            let k = lines.partition_point(|&(_, line_end)| line_end < start);
+            let (ls, le) = lines[k];
+            let line = &code[ls..le];
+            let shown = squashed(&source[ls..le]);
+            let after = code[end..le].trim_start_matches(|c: char| c.is_whitespace() || c == '\\');
+            let after_at = le - after.len();
+            if assigns.is_match(after) {
+                let before = code[ls..start].trim_end();
+                // A keyword argument named as the bound name is no read of it.
+                if !(depth > 0 && (before.ends_with('(') || before.ends_with(','))) {
+                    reads.push(ParsedRead::Unread(shown));
+                }
+                continue;
+            }
+            if word_at(after, "or").first() == Some(&0) {
+                let from = after_at + 2;
+                let to = operand_end(code, from, le);
+                let to = from + code[from..to].trim_end().len();
+                reads.push(ParsedRead::Or(squashed(&source[from..to])));
+                continue;
+            }
+            // The value bound to a name: follow the name through the block it is bound in.
+            if let Some(name) = alias.captures(&squashed(line)).map(|c| c[1].to_string()) {
+                if depth >= 3 {
+                    reads.push(ParsedRead::Unread(shown));
+                    continue;
+                }
+                let block = indent(code, (ls, le));
+                let scope_end = lines[k + 1..]
+                    .iter()
+                    .find(|&&l| !code[l.0..l.1].trim().is_empty() && indent(code, l) < block)
+                    .map_or(code.len(), |l| l.0);
+                let named = word_at(&code[le..scope_end], &name)
+                    .into_iter()
+                    .map(|at| le + at)
+                    .filter(|&at| !code[..at].ends_with('.'))
+                    .map(|at| (at, at + name.len()))
+                    .collect();
+                reads_at(code, source, lines, &name, named, depth + 1, reads);
+                continue;
+            }
+            let statement = line.trim_start();
+            let head = ["if ", "elif ", "while "]
+                .iter()
+                .find(|head| statement.starts_with(*head));
+            let mut expression_from = ls;
+            if let Some(head) = head {
+                let test_from = le - statement.len() + head.len();
+                let colon = top_level_colon(&code[test_from..le]).map(|c| test_from + c);
+                if colon.is_none_or(|colon| start < colon) {
+                    let mut test = squashed(&code[test_from..colon.unwrap_or(le)]);
+                    while test.starts_with('(') && test.ends_with(')') {
+                        test = test[1..test.len() - 1].trim().to_string();
+                    }
+                    let absent = [format!("{read_text} is None"), format!("not {read_text}")];
+                    let present = [read_text.to_string(), format!("{read_text} is not None")];
+                    let block = indent(code, (ls, le));
+                    let has_else = lines[k + 1..]
+                        .iter()
+                        .find(|&&l| !code[l.0..l.1].trim().is_empty() && indent(code, l) <= block)
+                        .is_some_and(|&l| {
+                            indent(code, l) == block && {
+                                let next = code[l.0..l.1].trim_start();
+                                word_at(next, "else").first() == Some(&0)
+                                    || word_at(next, "elif").first() == Some(&0)
+                            }
+                        });
+                    if absent.contains(&test) || (present.contains(&test) && has_else) {
+                        reads.push(ParsedRead::Unread(shown));
                     } else {
                         reads.push(ParsedRead::AsParsed);
                     }
                     continue;
                 }
-                let if_at = word_at(&code[line_start..start], "if").last().copied();
-                let else_at = word_at(&code[end..line_end], "else").first().copied();
-                let (Some(if_at), Some(else_at)) = (if_at, else_at) else {
-                    reads.push(ParsedRead::AsParsed);
-                    continue;
-                };
-                let test = squashed(&code[line_start + if_at + 2..end + else_at]);
-                let from = end + else_at + 4;
-                let absent = source[from..operand_end(&code, from)].trim().to_string();
+                expression_from = colon.map_or(le, |c| c + 1);
+            }
+            let guards = |test: &str| {
+                let test = squashed(test);
                 if test == read_text {
-                    reads.push(ParsedRead::Conditional {
-                        absent,
-                        when_falsy: true,
-                    });
+                    Some(true)
                 } else if test == format!("{read_text} is not None") {
-                    reads.push(ParsedRead::Conditional {
-                        absent,
-                        when_falsy: false,
-                    });
+                    Some(false)
                 } else {
-                    reads.push(ParsedRead::Unread(shown(start)));
+                    None
+                }
+            };
+            // A read in a conditional's test: its `else` is the value taken when absent.
+            let if_before = word_at(&code[expression_from..start], "if").last().copied();
+            let else_after = word_at(&code[end..le], "else").first().copied();
+            if let (Some(if_at), Some(else_at)) = (if_before, else_after) {
+                let from = end + else_at + 4;
+                let to = operand_end(code, from, le);
+                let to = from + code[from..to].trim_end().len();
+                let absent = squashed(&source[from..to]);
+                match guards(&code[expression_from + if_at + 2..end + else_at]) {
+                    Some(when_falsy) => reads.push(ParsedRead::Conditional { absent, when_falsy }),
+                    None => reads.push(ParsedRead::Unread(shown)),
+                }
+                continue;
+            }
+            // A read in a conditional's first branch, guarded by a test of the value: the
+            // read in the test stands for it.
+            let if_after = word_at(&code[end..le], "if").first().map(|at| end + at);
+            if let Some(if_at) = if_after {
+                let else_at = word_at(&code[if_at..le], "else")
+                    .first()
+                    .map(|at| if_at + at);
+                if else_at.is_some_and(|else_at| guards(&code[if_at + 2..else_at]).is_some()) {
+                    continue;
                 }
             }
+            reads.push(ParsedRead::AsParsed);
         }
-        reads
     }
 
     /// Whether Python reads `value` as false.
@@ -3692,7 +3854,7 @@ def main(argv=None):
     a = _parse_args(argv)
     # a.sample or 9 in a comment is no read
     print("a.sample or 9 in a string is no read")
-    run(a.sample or 5)
+    run(a.sample or 5)  # a trailing comment
     run(a.sample or SAMPLE, a.other or 7)
     fit = Path(a.sample) if a.sample else None
     fit = Path(a.sample) if a.sample is not None else 3
@@ -3701,20 +3863,39 @@ def main(argv=None):
         a.sample = 5
     if a.sample:
         pass
+    if (not a.sample): n = 5
+    if a.sample is not None:
+        n = a.sample
+    else:
+        n = 5
+    wrapped = (
+        a.sample
+        or 6
+    )
+    held = (
+        Path(a.sample)
+        if a.sample
+        else 4
+    )
+    size = a.sample
+    run(size, size=1)
+    if size > 3:
+        pass
+    total = size or 8
     getattr(a, "sample", 5)
+    helper(a)
 "#;
         assert_eq!(
             parsed_reads(source, "sample"),
             [
                 ParsedRead::Unread(r#"getattr(a, "sample", 5)"#.to_string()),
+                ParsedRead::Unread("helper(a)".to_string()),
                 ParsedRead::Or("5".to_string()),
                 ParsedRead::Or("SAMPLE".to_string()),
-                ParsedRead::AsParsed,
                 ParsedRead::Conditional {
                     absent: "None".to_string(),
                     when_falsy: true
                 },
-                ParsedRead::AsParsed,
                 ParsedRead::Conditional {
                     absent: "3".to_string(),
                     when_falsy: false
@@ -3723,6 +3904,16 @@ def main(argv=None):
                 ParsedRead::Unread("if a.sample is None:".to_string()),
                 ParsedRead::Unread("a.sample = 5".to_string()),
                 ParsedRead::AsParsed,
+                ParsedRead::Unread("if (not a.sample): n = 5".to_string()),
+                ParsedRead::Unread("if a.sample is not None:".to_string()),
+                ParsedRead::Or("6".to_string()),
+                ParsedRead::Conditional {
+                    absent: "4".to_string(),
+                    when_falsy: true
+                },
+                ParsedRead::AsParsed,
+                ParsedRead::AsParsed,
+                ParsedRead::Or("8".to_string()),
             ]
         );
         // A step that leaves `sample` out parses 0, which `a.sample or 5` turns to 5.
