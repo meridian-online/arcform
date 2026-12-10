@@ -191,7 +191,17 @@ jobs:
           shellcheck runner/entrypoint.sh runner/tests/run.sh
           shellcheck -s sh runner/tests/stub/make-forge.sh
       - name: Build the image
-        run: docker build --platform linux/arm64 -f runner/Dockerfile -t arc-runner .
+        run: >-
+          docker build --platform linux/arm64 -f runner/Dockerfile
+          --build-arg ARCFORM_SOURCE_COMMIT="${GITHUB_SHA}" -t arc-runner .
+      - name: The image's arc names the commit it was built from
+        run: |
+          got="$(docker run --rm --entrypoint arc arc-runner --version)"
+          echo "$got"
+          case "$got" in
+            *"(${GITHUB_SHA:0:12})") ;;
+            *) echo "::error::arc --version printed '$got', not the commit ${GITHUB_SHA:0:12}"; exit 1 ;;
+          esac
       - name: The image's size
         run: docker image inspect arc-runner --format '{{.Size}} bytes uncompressed'
       - name: Acceptance tests

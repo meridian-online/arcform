@@ -37,6 +37,29 @@ use crate::manifest::{Manifest, Param, Step};
 /// record reads with neither.
 pub const CONTRACT_VERSION: &str = "b5/1";
 
+/// The commit this `arc` was built from, as `run.engine.arc_git` records it: the full commit
+/// and whether the source compiled differed from it, or `None` when the build could not tell.
+/// `build.rs` always sets the variable, the commit with `-dirty` appended when the source
+/// differed, and empty when the commit is unknown.
+pub(crate) fn build_commit() -> Option<GitInfo> {
+    parse_build_commit(env!("ARCFORM_BUILD_COMMIT"))
+}
+
+/// `ARCFORM_BUILD_COMMIT` as `build.rs` writes it: empty, a commit, or a commit and `-dirty`.
+fn parse_build_commit(raw: &str) -> Option<GitInfo> {
+    if raw.is_empty() {
+        return None;
+    }
+    let (commit, dirty) = match raw.strip_suffix("-dirty") {
+        Some(commit) => (commit, true),
+        None => (raw, false),
+    };
+    Some(GitInfo {
+        commit: commit.to_string(),
+        dirty,
+    })
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Contract shape
 // ─────────────────────────────────────────────────────────────────────────────
@@ -198,8 +221,10 @@ pub struct ProtocolInfo {
     pub git: Option<GitInfo>,
 }
 
-/// The checkout a Protocol ran from: the full commit id and whether its working tree differed
-/// from that commit. Changes under `build/`, where a run writes its own output, do not count.
+/// The checkout a Protocol ran from, or the one `arc` was built from: the full commit id and
+/// whether its working tree differed from that commit. For a Protocol, changes under `build/`,
+/// where a run writes its own output, do not count; for `arc`, only the paths compiled into it
+/// count (`BUILT_FROM` in `build.rs`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GitInfo {
     pub commit: String,
@@ -227,6 +252,11 @@ pub struct PossibleCopy {
 pub struct EngineInfo {
     /// `arc` binary version.
     pub arc: String,
+    /// The commit the `arc` binary was built from and whether its source differed from it,
+    /// in the shape `run.protocol.git` takes; absent when the build could not tell (see
+    /// `build_commit` in `build.rs`), and in a record written before this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arc_git: Option<GitInfo>,
     /// The version of the DuckDB library `arc` is linked with (`SELECT version()`), if
     /// reachable. The SQL steps run on the DuckDB CLI, which `duckdb_cli` names.
     pub duckdb: Option<String>,
@@ -828,6 +858,7 @@ pub fn build_contract(inp: ContractInputs) -> Contract {
                     };
                 EngineInfo {
                     arc: env!("CARGO_PKG_VERSION").to_string(),
+                    arc_git: build_commit(),
                     duckdb: duckdb_version,
                     duckdb_cli,
                     platform,
@@ -2468,6 +2499,7 @@ steps:
 
         let engine_with = EngineInfo {
             arc: "0.2.0".into(),
+            arc_git: None,
             duckdb: None,
             duckdb_cli: None,
             platform: None,
@@ -2483,6 +2515,7 @@ steps:
 
         let engine_without = EngineInfo {
             arc: "0.2.0".into(),
+            arc_git: None,
             duckdb: None,
             duckdb_cli: None,
             platform: None,
@@ -2491,7 +2524,33 @@ steps:
             extensions_unreported: Vec::new(),
         };
         let v_empty = serde_json::to_value(&engine_without).unwrap();
+        // `build.rs`'s value is empty when the commit is unknown, and carries `-dirty` when
+        // the source differed from it.
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        assert_eq!(parse_build_commit(""), None);
+        assert_eq!(
+            parse_build_commit(sha),
+            Some(GitInfo {
+                commit: sha.into(),
+                dirty: false
+            })
+        );
+        assert_eq!(
+            parse_build_commit(&format!("{sha}-dirty")),
+            Some(GitInfo {
+                commit: sha.into(),
+                dirty: true
+            })
+        );
         assert!(v_empty.get("extensions_unreported").is_none());
+        // An unknown build commit is left out, and a record written before the field existed
+        // reads with it `None`.
+        assert!(v_empty.get("arc_git").is_none());
+        let old: EngineInfo = serde_json::from_value(serde_json::json!({
+            "arc": "0.2.0", "duckdb": null, "duckdb_cli": null, "platform": null, "extensions": null
+        }))
+        .unwrap();
+        assert_eq!(old.arc_git, None);
     }
 
     #[test]

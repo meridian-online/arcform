@@ -1,7 +1,8 @@
 # The hosted runner: one run of one pinned Protocol, then exit. Build it from the
 # repository root:
 #
-#   docker build --platform linux/arm64 -f runner/Dockerfile -t arc-runner .
+#   docker build --platform linux/arm64 -f runner/Dockerfile \
+#     --build-arg ARCFORM_SOURCE_COMMIT="$(git rev-parse HEAD)" -t arc-runner .
 #
 # docs/ARCHITECTURE.md ("The runner image") describes the inputs, the credential
 # exchange and the console output.
@@ -43,7 +44,13 @@ COPY src src
 COPY skills skills
 COPY operators operators
 COPY tests/fixtures tests/fixtures
-RUN cargo build --release --locked --bin arc --jobs "${CARGO_BUILD_JOBS}" \
+# The commit these files come from, which `arc --version` and every run log name.
+# Declared here, after the downloads, so a new commit reuses their cached layers.
+# The image copies no `.git`, so pass it: --build-arg ARCFORM_SOURCE_COMMIT=$(git rev-parse HEAD).
+# Left empty, the image's arc names no commit.
+ARG ARCFORM_SOURCE_COMMIT=
+RUN ARCFORM_SOURCE_COMMIT="${ARCFORM_SOURCE_COMMIT}" \
+    cargo build --release --locked --bin arc --jobs "${CARGO_BUILD_JOBS}" \
  && install -m 0755 target/release/arc /usr/local/bin/arc \
  && /usr/local/bin/arc --version \
  && rm -rf target
