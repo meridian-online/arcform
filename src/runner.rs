@@ -9593,8 +9593,17 @@ steps:
         let head = String::from_utf8(head.stdout).unwrap().trim().to_string();
 
         let engine = MockEngine::new();
+        engine.set_command_writes("echo hi > made.txt", &dir.path().join("made.txt"), b"hi\n");
         let state = MockStateBackend::new();
         run(dir.path(), &engine, &state, false).unwrap();
+        assert!(
+            dir.path().join("made.txt").exists(),
+            "the run wrote an untracked file"
+        );
+        assert!(
+            crate::contract::git_info(dir.path()).unwrap().dirty,
+            "read after the run, the tree is dirty"
+        );
 
         let raw =
             std::fs::read_to_string(dir.path().join("build/.arcform/runs/run-1.json")).unwrap();
