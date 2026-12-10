@@ -528,7 +528,27 @@ fn operation_record(args: &Value) -> ToolResult {
 /// root, reached by [`HistoryWay::MCP`](crate::history::HistoryWay::MCP). A tool
 /// that writes a version opens the store here, so every version `arc mcp`
 /// writes names `mcp` and none can name another.
+/// The handle names the author [`HistoryAuthor::resolve`] finds: an `--author` given
+/// to `arc mcp` or `$ARCFORM_AUTHOR` first, then the name the client gave for itself
+/// in the `initialize` handshake, then the explorer's configured name and the
+/// account's.
+///
+/// [`HistoryAuthor::resolve`]: crate::author::HistoryAuthor::resolve
 fn open_history() -> Result<crate::history::LocalHistory, String> {
+    let history = open_history_to_read()?;
+    let client = super::client_name();
+    let author =
+        crate::author::HistoryAuthor::resolve(crate::cli::declared_author(), client.as_deref())
+            .map_err(|e| e.to_string())?;
+    Ok(match author {
+        Some(author) => history.authored_by(author),
+        None => history,
+    })
+}
+
+/// The store as [`open_history`] opens it, naming no author: for a tool that writes
+/// no version, so an author setting arc cannot use stops no listing.
+fn open_history_to_read() -> Result<crate::history::LocalHistory, String> {
     crate::history::LocalHistory::open_default()
         .map(|history| history.reached_by(crate::history::HistoryWay::MCP))
         .map_err(|e| e.to_string())
@@ -744,7 +764,7 @@ fn optional_file(args: &Value) -> std::result::Result<Option<PathBuf>, String> {
 fn history_list(args: &Value) -> ToolResult {
     let dir = dir_arg(args)?;
     let file = optional_file(args)?;
-    let history = open_history()?;
+    let history = open_history_to_read()?;
     crate::cli::history_entries_json(&dir, file.as_deref(), &history)
         .map(ToolOutput::json)
         .map_err(|e| e.to_string())

@@ -114,6 +114,13 @@
 //! - [`HistoryWay`] — the way arc was reached when an entry was written:
 //!   `terminal`, `mcp`, or a caller's own word; a handle carries one through
 //!   [`LocalHistory::reached_by`] and every entry it records names it
+//! - [`HistoryAuthor`] — who made a version, named on its line in the folder's log
+//!   beside the way: a handle carries one through [`LocalHistory::authored_by`], and
+//!   [`HistoryAuthor::resolve`] finds it from `--author`, [`AUTHOR_ENV`], an `arc mcp`
+//!   client's name, the explorer's name in arc's configuration, then the account's.
+//!   [`configured_author`] and [`set_configured_author`] read and set that name, in
+//!   the file [`config_path`] gives ([`CONFIG_ENV`] moves it), so an app and the
+//!   command line record one person under one name; [`AUTHOR_MAX_CHARS`] bounds it
 //! - [`edit_spec_with_history`] — [`edit_spec`] on the checkpointed road: the
 //!   replaced bytes are snapshotted first, and no checkpoint means no write
 //! - [`record_step_with_history`] — [`record_step`], same discipline
@@ -272,6 +279,10 @@
 //! # }
 //! ```
 
+pub use crate::author::{
+    AUTHOR_ENV, AUTHOR_MAX_CHARS, CONFIG_ENV, HistoryAuthor, config_path, configured_author,
+    set_configured_author,
+};
 pub use crate::chart_check::{
     ChartFinding, CheckedCharts, check_chart, check_charts, check_charts_for_target,
 };

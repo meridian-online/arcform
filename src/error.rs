@@ -102,6 +102,15 @@ pub enum Error {
     #[error("history: {way:?} cannot name the way arc was reached: {detail}")]
     HistoryWay { way: String, detail: String },
 
+    // A name that cannot be a version's author: empty, too long, or holding a
+    // control character.
+    #[error("history: {author:?} cannot name a version's author: {detail}")]
+    HistoryAuthor { author: String, detail: String },
+
+    // arc's configuration file could not be read or written as settings.
+    #[error("config: {}: {detail}", path.display())]
+    Config { path: PathBuf, detail: String },
+
     #[error("engine '{engine}' not found on PATH or not executable")]
     EngineNotFound { engine: String },
 
@@ -672,6 +681,18 @@ impl Error {
                 "history: {way:?} cannot name the way arc was reached"
             ))
             .with_cause(detail.clone()),
+            Error::HistoryAuthor { author, detail } => Diagnostic::new(format!(
+                "history: {author:?} cannot name a version's author"
+            ))
+            .with_cause(detail.clone()),
+            Error::Config { path, detail } => {
+                Diagnostic::new(format!("config: could not use {}", path.display()))
+                    .with_cause(detail.clone())
+                    .with_hint(format!(
+                        "Fix the file, or set {} to another one.",
+                        crate::author::CONFIG_ENV
+                    ))
+            }
             Error::EngineNotFound { engine } => {
                 let hint = if engine == "duckdb" {
                     crate::engine::release_install_fix()
