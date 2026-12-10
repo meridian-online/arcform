@@ -135,3 +135,25 @@ fn preflight_assets_dir_reads_the_protocol_from_outside_its_folder() {
     );
     serde_json::from_slice::<serde_json::Value>(&out.stdout).expect("the report is JSON");
 }
+
+#[test]
+fn a_folder_that_does_not_exist_is_refused_by_name() {
+    let elsewhere = tempfile::tempdir().unwrap();
+    let missing = elsewhere.path().join("no-such-folder");
+    for extra in [&[][..], &["--preflight-assets"][..]] {
+        let out = Command::new(env!("CARGO_BIN_EXE_arc"))
+            .current_dir(elsewhere.path())
+            .arg("run")
+            .args(extra)
+            .arg("--dir")
+            .arg(&missing)
+            .output()
+            .expect("spawn arc run");
+        assert_ne!(out.status.code(), Some(0));
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("cannot enter") && stderr.contains("no-such-folder"),
+            "stderr: {stderr}"
+        );
+    }
+}
