@@ -2565,7 +2565,7 @@ fn with_reader(name: &str, write: impl FnOnce(&duckdb::Connection, &str) -> Stri
 fn on_reader<T>(ask: impl FnOnce(&duckdb::Connection) -> T) -> Option<T> {
     thread_local! {
         static READER: Option<std::mem::ManuallyDrop<duckdb::Connection>> =
-            duckdb::Connection::open_in_memory().ok().map(std::mem::ManuallyDrop::new);
+            crate::scratch_duckdb::open_in_memory().ok().map(std::mem::ManuallyDrop::new);
     }
     READER.with(|con| con.as_ref().map(|con| ask(con)))
 }
@@ -2943,7 +2943,7 @@ impl Statement {
                 "the DuckDB library arc is linked with {reason}, so arc cannot read the statement"
             )))
         };
-        let con = duckdb::Connection::open_in_memory()
+        let con = crate::scratch_duckdb::open_in_memory()
             .map_err(|e| refused_by(format!("opened no in-memory database ({e})")))?;
         let Some(tree) = tree(&con, text) else {
             return Err(refused_by(

@@ -5315,7 +5315,7 @@ impl Operator for ParquetExport {
         }
         let sql = parquet_export_sql(&cfg, &metadata, &dest);
 
-        let conn = duckdb::Connection::open(ctx.db_path).map_err(|e| Error::StepFailed {
+        let conn = crate::scratch_duckdb::open(ctx.db_path).map_err(|e| Error::StepFailed {
             step: String::new(),
             code: 1,
             stderr: format!("parquet_export: open db {}: {}", ctx.db_path.display(), e),
@@ -7437,7 +7437,7 @@ pub(crate) fn open_finetype_connection(
     let config = duckdb::Config::default()
         .allow_unsigned_extensions()
         .map_err(|e| format!("configure duckdb: {e}"))?;
-    let conn = duckdb::Connection::open_in_memory_with_flags(config)
+    let conn = crate::scratch_duckdb::open_in_memory_with_flags(config)
         .map_err(|e| format!("open in-memory duckdb: {e}"))?;
     conn.execute_batch(&format!("LOAD '{}';", sql_lit(&ext.display().to_string())))
         .map_err(|e| format!("LOAD finetype extension {}: {e}", ext.display()))?;
@@ -7445,8 +7445,8 @@ pub(crate) fn open_finetype_connection(
 }
 
 fn open_finetype_community() -> std::result::Result<duckdb::Connection, String> {
-    let conn =
-        duckdb::Connection::open_in_memory().map_err(|e| format!("open in-memory duckdb: {e}"))?;
+    let conn = crate::scratch_duckdb::open_in_memory()
+        .map_err(|e| format!("open in-memory duckdb: {e}"))?;
     load_finetype_community(&conn).map(|()| conn)
 }
 
