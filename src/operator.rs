@@ -2994,6 +2994,8 @@ mod with_schema_tests {
         action: Option<String>,
         /// The text of its `default=`, as written.
         default: Option<String>,
+        /// Its `dest=`, when it names one.
+        dest: Option<String>,
     }
 
     /// Every `add_argument(...)` call in a Python source, found past comments and
@@ -3096,6 +3098,7 @@ mod with_schema_tests {
             type_name: None,
             action: None,
             default: None,
+            dest: None,
         };
         for argument in arguments {
             let keyword = argument.find('=').filter(|&at| {
@@ -3115,6 +3118,7 @@ mod with_schema_tests {
                         "type" => option.type_name = Some(value.to_string()),
                         "action" => option.action = string_literal(value),
                         "default" => option.default = Some(value.to_string()),
+                        "dest" => option.dest = string_literal(value),
                         _ => {}
                     }
                 }
@@ -3415,6 +3419,639 @@ mod with_schema_tests {
         }
     }
 
+    /// The attribute an option's parsed value is held under: its `dest=`, or else its
+    /// first long flag less the leading `--`, with each `-` turned to `_`.
+    fn option_dest(option: &ScriptOption) -> Option<String> {
+        option.dest.clone().or_else(|| {
+            option
+                .flags
+                .iter()
+                .find_map(|flag| flag.strip_prefix("--"))
+                .map(|flag| flag.replace('-', "_"))
+        })
+    }
+
+    /// `source` with each comment and string literal blanked to spaces, its newlines
+    /// kept, so an offset into it is the same offset into `source`.
+    fn code_only(source: &str) -> String {
+        let s = source.as_bytes();
+        let mut out = s.to_vec();
+        let mut i = 0;
+        while i < s.len() {
+            let end = match s[i] {
+                b'#' => skip_comment(s, i),
+                b'"' | b'\'' => skip_string(s, i),
+                _ => {
+                    i += 1;
+                    continue;
+                }
+            };
+            for byte in &mut out[i..end] {
+                if *byte != b'\n' {
+                    *byte = b' ';
+                }
+            }
+            i = end;
+        }
+        String::from_utf8(out).expect("blanking whole literals and comments keeps UTF-8")
+    }
+
+    fn is_ident(byte: u8) -> bool {
+        byte.is_ascii_alphanumeric() || byte == b'_'
+    }
+
+    /// Where the word `word` starts in `text`, each time it stands alone.
+    fn word_at(text: &str, word: &str) -> Vec<usize> {
+        let s = text.as_bytes();
+        text.match_indices(word)
+            .map(|(at, _)| at)
+            .filter(|&at| {
+                (at == 0 || !is_ident(s[at - 1]))
+                    && s.get(at + word.len()).is_none_or(|&b| !is_ident(b))
+            })
+            .collect()
+    }
+
+    /// The end of the operand that starts at `from` in `code`, before `limit`: the
+    /// first `,`, `:` or closing bracket outside the brackets it opens, or a following
+    /// `if`, `else`, `and` or `or`. Line breaks inside a logical line are spaces.
+    fn operand_end(code: &str, from: usize, limit: usize) -> usize {
+        let s = code.as_bytes();
+        let mut depth = 0;
+        let mut i = from;
+        while i < limit {
+            match s[i] {
+                b'(' | b'[' | b'{' => depth += 1,
+                b')' | b']' | b'}' if depth == 0 => return i,
+                b')' | b']' | b'}' => depth -= 1,
+                b',' | b':' if depth == 0 => return i,
+                b if depth == 0 && is_ident(b) && (i == 0 || !is_ident(s[i - 1])) => {
+                    let len = s[i..].iter().take_while(|&&b| is_ident(b)).count();
+                    if ["if", "else", "and", "or"].contains(&&code[i..i + len]) {
+                        return i;
+                    }
+                    i += len;
+                    continue;
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        limit
+    }
+
+    /// Each logical line of `code` as a span: one ends at a line break outside
+    /// brackets that no `\` continues.
+    fn logical_lines(code: &str) -> Vec<(usize, usize)> {
+        let s = code.as_bytes();
+        let (mut lines, mut start, mut depth) = (Vec::new(), 0, 0i32);
+        for (i, &b) in s.iter().enumerate() {
+            match b {
+                b'(' | b'[' | b'{' => depth += 1,
+                b')' | b']' | b'}' => depth = (depth - 1).max(0),
+                b'\n' if depth == 0 && (i == 0 || s[i - 1] != b'\\') => {
+                    lines.push((start, i));
+                    start = i + 1;
+                }
+                _ => {}
+            }
+        }
+        lines.push((start, s.len()));
+        lines
+    }
+
+    /// The offset of the first `:` in `text` outside brackets.
+    fn top_level_colon(text: &str) -> Option<usize> {
+        let mut depth = 0;
+        for (i, b) in text.bytes().enumerate() {
+            match b {
+                b'(' | b'[' | b'{' => depth += 1,
+                b')' | b']' | b'}' => depth -= 1,
+                b':' if depth == 0 => return Some(i),
+                _ => {}
+            }
+        }
+        None
+    }
+
+    /// The names a script binds to the namespace `parse_args` returns: each name
+    /// assigned from a call of a function whose name ends in `parse_args`, so a helper
+    /// such as `_parse_args(argv)` that returns the namespace counts.
+    fn parsed_namespaces(code: &str) -> Vec<String> {
+        let assignment = regex::Regex::new(
+            r"(?m)^[ \t]*([A-Za-z_][A-Za-z0-9_]*)[ \t]*(?::[^=\n]*)?=[ \t]*[A-Za-z0-9_.]*parse_args[ \t]*\(",
+        )
+        .expect("the pattern compiles");
+        let mut names: Vec<String> = assignment
+            .captures_iter(code)
+            .map(|c| c[1].to_string())
+            .collect();
+        names.sort();
+        names.dedup();
+        names
+    }
+
+    /// One place a script's body reads an option's parsed value.
+    #[derive(Debug, PartialEq)]
+    enum ParsedRead {
+        /// The value as parsed.
+        AsParsed,
+        /// `ns.dest or <fallback>`: the fallback, whenever the parsed value is falsy.
+        Or(String),
+        /// `<present> if ns.dest else <absent>` (`when_falsy`), or
+        /// `<present> if ns.dest is not None else <absent>`: `absent` when the parsed
+        /// value is falsy, or `None`.
+        Conditional { absent: String, when_falsy: bool },
+        /// A read whose value when the option is absent this check cannot work out,
+        /// with the line that makes it.
+        Unread(String),
+    }
+
+    /// Each place `source`'s body reads the parsed value held as `dest`, past comments
+    /// and strings, and through a name the value is bound to (`delay =
+    /// args.page_delay_seconds`) within that name's block. A fallback is any read that
+    /// takes a value of its own where the parsed one is absent or falsy: `or`, a
+    /// conditional expression, or an `if` that branches on it, with an `else`, or on
+    /// the value being absent. Those this check cannot place are faults: an `if` that
+    /// branches on it, an assignment to it or its name, the namespace read by name
+    /// (`getattr`, `setattr`, `vars`) or handed whole to other code, and a
+    /// `set_defaults` call. A read in any other form is a read of the value as parsed.
+    fn parsed_reads(source: &str, dest: &str) -> Vec<ParsedRead> {
+        let code = code_only(source);
+        let lines = logical_lines(&code);
+        let shown = |at: usize| {
+            let (start, end) = lines[lines.partition_point(|&(_, end)| end < at)];
+            source[start..end]
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let mut reads = Vec::new();
+        let namespaces = parsed_namespaces(&code);
+        if namespaces.is_empty() {
+            reads.push(ParsedRead::Unread(
+                "the script binds no name to what parse_args returns".to_string(),
+            ));
+        }
+        if let Some(&at) = word_at(&code, "set_defaults").first() {
+            reads.push(ParsedRead::Unread(shown(at)));
+        }
+        // Reads are found across the whole script: a binding may sit in an `if` or `try`
+        // block, or at module level under a `main()` that reads it.
+        let by_name_call = regex::Regex::new(r"\b(?:getattr|setattr|delattr|vars)\s*\($")
+            .expect("the pattern compiles");
+        for ns in &namespaces {
+            let by_name = regex::Regex::new(&format!(
+                r"\b(?:getattr|setattr|delattr|vars)\s*\(\s*{}\b",
+                regex::escape(ns)
+            ))
+            .expect("the pattern compiles");
+            if let Some(found) = by_name.find(&code) {
+                reads.push(ParsedRead::Unread(shown(found.start())));
+            }
+            // The namespace handed whole to other code, which may read any value. A
+            // binding of it, a keyword argument, a `*args` parameter and a parameter
+            // of a `def` that shares its name are not.
+            for at in word_at(&code, ns) {
+                let before = code[..at].trim_end();
+                let after = code[at + ns.len()..].trim_start();
+                let k = lines.partition_point(|&(_, end)| end < at);
+                let statement = code[lines[k].0..lines[k].1].trim_start();
+                let assigned = after.starts_with('=') && !after.starts_with("==");
+                let binding = assigned && code[lines[k].0..at].trim().is_empty();
+                let keyword = assigned && (before.ends_with('(') || before.ends_with(','));
+                let parameter = before.ends_with('*')
+                    || ((statement.starts_with("def ") || statement.starts_with("async def "))
+                        && at < lines[k].0 + code[lines[k].0..lines[k].1].rfind(')').unwrap_or(0));
+                if !before.ends_with('.')
+                    && !after.starts_with('.')
+                    && !binding
+                    && !keyword
+                    && !parameter
+                    && !by_name_call.is_match(before)
+                {
+                    reads.push(ParsedRead::Unread(shown(at)));
+                }
+            }
+            let read = regex::Regex::new(&format!(
+                r"\b{}[ \t]*\.[ \t]*{}\b",
+                regex::escape(ns),
+                regex::escape(dest)
+            ))
+            .expect("the pattern compiles");
+            let found = read
+                .find_iter(&code)
+                .map(|m| (m.start(), m.end()))
+                .collect();
+            let read_text = format!("{ns}.{dest}");
+            reads_at(&code, source, &lines, &read_text, found, 0, &mut reads);
+        }
+        reads
+    }
+
+    /// `text` less a trailing `#` comment, read past string literals.
+    fn without_comment(text: &str) -> &str {
+        let s = text.as_bytes();
+        let mut i = 0;
+        while i < s.len() && s[i] != b'#' {
+            i = if s[i] == b'"' || s[i] == b'\'' {
+                skip_string(s, i)
+            } else {
+                i + 1
+            };
+        }
+        text[..i.min(s.len())].trim_end()
+    }
+
+    /// Whether `between`, the code from the end of a read to a following `if`, keeps
+    /// the read inside that conditional's first branch: it never leaves for a bracket
+    /// the `if` is outside of, and has no `,` or `:` at the `if`'s own level.
+    fn in_first_branch(between: &str) -> bool {
+        let mut depth = 0i32;
+        let mut lowest = 0;
+        let mut separated_at = Vec::new();
+        for b in between.bytes() {
+            match b {
+                b'(' | b'[' | b'{' => depth += 1,
+                b')' | b']' | b'}' => {
+                    depth -= 1;
+                    lowest = lowest.min(depth);
+                }
+                b',' | b':' => separated_at.push(depth),
+                _ => {}
+            }
+        }
+        depth == lowest && !separated_at.contains(&depth)
+    }
+
+    /// The logical line of the `def` whose body holds line `k`, if any.
+    fn enclosing_def(code: &str, lines: &[(usize, usize)], k: usize) -> Option<usize> {
+        let mut level = indent(code, lines[k]);
+        for j in (0..k).rev() {
+            let text = code[lines[j].0..lines[j].1].trim_start();
+            if text.is_empty() || indent(code, lines[j]) >= level {
+                continue;
+            }
+            if text.starts_with("def ") || text.starts_with("async def ") {
+                return Some(j);
+            }
+            level = indent(code, lines[j]);
+        }
+        None
+    }
+
+    /// The indent of the logical line `line`.
+    fn indent(code: &str, line: (usize, usize)) -> usize {
+        code[line.0..line.1]
+            .bytes()
+            .take_while(|b| *b == b' ' || *b == b'\t')
+            .count()
+    }
+
+    /// Each read in `found`, spans of `code` reading `read_text`, classified into
+    /// `reads`; a read that binds the value to a name is followed through that name.
+    fn reads_at(
+        code: &str,
+        source: &str,
+        lines: &[(usize, usize)],
+        read_text: &str,
+        found: Vec<(usize, usize)>,
+        depth: usize,
+        reads: &mut Vec<ParsedRead>,
+    ) {
+        let squashed = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let assigns = regex::Regex::new(r"^(?:[-+*/%|&^@]|//|\*\*|<<|>>)?=(?:[^=]|$)")
+            .expect("the pattern compiles");
+        let alias = regex::Regex::new(&format!(
+            r"^([A-Za-z_][A-Za-z0-9_]*) ?(?::[^=]*)?= ?{}$",
+            regex::escape(read_text)
+        ))
+        .expect("the pattern compiles");
+        for (start, end) in found {
+            let k = lines.partition_point(|&(_, line_end)| line_end < start);
+            let (ls, le) = lines[k];
+            let line = &code[ls..le];
+            let shown = squashed(&source[ls..le]);
+            let after = code[end..le].trim_start_matches(|c: char| c.is_whitespace() || c == '\\');
+            let after_at = le - after.len();
+            if assigns.is_match(after) {
+                let before = code[ls..start].trim_end();
+                // A keyword argument named as the bound name is no read of it.
+                if !(depth > 0 && (before.ends_with('(') || before.ends_with(','))) {
+                    reads.push(ParsedRead::Unread(shown));
+                }
+                continue;
+            }
+            if word_at(after, "or").first() == Some(&0) {
+                let from = after_at + 2;
+                let to = operand_end(code, from, le);
+                reads.push(ParsedRead::Or(squashed(without_comment(&source[from..to]))));
+                continue;
+            }
+            // The value bound to a name: follow the name through the function it is
+            // bound in, or the rest of the module when it is bound at module level.
+            if let Some(name) = alias.captures(&squashed(line)).map(|c| c[1].to_string()) {
+                if depth >= 3 {
+                    reads.push(ParsedRead::Unread(shown));
+                    continue;
+                }
+                let scope_end = enclosing_def(code, lines, k).map_or(code.len(), |def| {
+                    let block = indent(code, lines[def]);
+                    lines[def + 1..]
+                        .iter()
+                        .find(|&&l| !code[l.0..l.1].trim().is_empty() && indent(code, l) <= block)
+                        .map_or(code.len(), |l| l.0)
+                });
+                let named = word_at(&code[le..scope_end], &name)
+                    .into_iter()
+                    .map(|at| le + at)
+                    .filter(|&at| !code[..at].ends_with('.'))
+                    .map(|at| (at, at + name.len()))
+                    .collect();
+                reads_at(code, source, lines, &name, named, depth + 1, reads);
+                continue;
+            }
+            let statement = line.trim_start();
+            let head = ["if ", "elif ", "while "]
+                .iter()
+                .find(|head| statement.starts_with(*head));
+            let mut expression_from = ls;
+            if let Some(head) = head {
+                let test_from = le - statement.len() + head.len();
+                let colon = top_level_colon(&code[test_from..le]).map(|c| test_from + c);
+                if colon.is_none_or(|colon| start < colon) {
+                    let mut test = squashed(&code[test_from..colon.unwrap_or(le)]);
+                    while test.starts_with('(') && test.ends_with(')') {
+                        test = test[1..test.len() - 1].trim().to_string();
+                    }
+                    let absent = [format!("{read_text} is None"), format!("not {read_text}")];
+                    let present = [read_text.to_string(), format!("{read_text} is not None")];
+                    let block = indent(code, (ls, le));
+                    let has_else = lines[k + 1..]
+                        .iter()
+                        .find(|&&l| !code[l.0..l.1].trim().is_empty() && indent(code, l) <= block)
+                        .is_some_and(|&l| {
+                            indent(code, l) == block && {
+                                let next = code[l.0..l.1].trim_start();
+                                word_at(next, "else").first() == Some(&0)
+                                    || word_at(next, "elif").first() == Some(&0)
+                            }
+                        });
+                    // A presence test whose body assigns from the value, after a default
+                    // was set before it, is an if/else in another spelling.
+                    let body_assigns = {
+                        let from_value = regex::Regex::new(&format!(
+                            r"^[A-Za-z_][A-Za-z0-9_.]* ?(?::[^=]*)?= ?[^=].*\b{}\b",
+                            regex::escape(read_text)
+                        ))
+                        .expect("the pattern compiles");
+                        let one_line = colon.map(|c| &code[c + 1..le]);
+                        let body = lines[k + 1..]
+                            .iter()
+                            .take_while(|&&l| {
+                                code[l.0..l.1].trim().is_empty() || indent(code, l) > block
+                            })
+                            .map(|&l| &code[l.0..l.1]);
+                        one_line
+                            .into_iter()
+                            .chain(body)
+                            .any(|text| from_value.is_match(&squashed(text)))
+                    };
+                    if absent.contains(&test)
+                        || (present.contains(&test) && (has_else || body_assigns))
+                    {
+                        reads.push(ParsedRead::Unread(shown));
+                    } else {
+                        reads.push(ParsedRead::AsParsed);
+                    }
+                    continue;
+                }
+                expression_from = colon.map_or(le, |c| c + 1);
+            }
+            let guards = |test: &str| {
+                let test = squashed(test);
+                if test == read_text {
+                    Some(true)
+                } else if test == format!("{read_text} is not None") {
+                    Some(false)
+                } else {
+                    None
+                }
+            };
+            // A read in a conditional's test: its `else` is the value taken when absent.
+            let if_before = word_at(&code[expression_from..start], "if").last().copied();
+            let else_after = word_at(&code[end..le], "else").first().copied();
+            if let (Some(if_at), Some(else_at)) = (if_before, else_after) {
+                let from = end + else_at + 4;
+                let to = operand_end(code, from, le);
+                let absent = squashed(without_comment(&source[from..to]));
+                match guards(&code[expression_from + if_at + 2..end + else_at]) {
+                    Some(when_falsy) => reads.push(ParsedRead::Conditional { absent, when_falsy }),
+                    None => reads.push(ParsedRead::Unread(shown)),
+                }
+                continue;
+            }
+            // A read in a conditional's first branch, guarded by a test of the value: the
+            // read in the test stands for it.
+            let if_after = word_at(&code[end..le], "if").first().map(|at| end + at);
+            if let Some(if_at) = if_after {
+                let else_at = word_at(&code[if_at..le], "else")
+                    .first()
+                    .map(|at| if_at + at);
+                if in_first_branch(&code[end..if_at])
+                    && else_at.is_some_and(|else_at| guards(&code[if_at + 2..else_at]).is_some())
+                {
+                    continue;
+                }
+            }
+            reads.push(ParsedRead::AsParsed);
+        }
+    }
+
+    /// Whether Python reads `value` as false.
+    fn python_falsy(value: &Json) -> bool {
+        match value {
+            Json::Null => true,
+            Json::Bool(b) => !b,
+            Json::Number(n) => n.as_f64() == Some(0.0),
+            Json::String(s) => s.is_empty(),
+            Json::Array(items) => items.is_empty(),
+            Json::Object(fields) => fields.is_empty(),
+        }
+    }
+
+    /// The value `read` takes where the option's parsed value is `parsed`, and how;
+    /// `Err` says why it cannot be worked out.
+    fn value_read(
+        read: &ParsedRead,
+        parsed: &Json,
+        source: &str,
+    ) -> std::result::Result<Option<(Json, String)>, String> {
+        let fallback = |text: &str, how: String| {
+            python_value(text, source, 0)
+                .map(|value| Some((value, how)))
+                .map_err(|e| format!("its fallback {text} cannot be read: {e}"))
+        };
+        match read {
+            ParsedRead::AsParsed => Ok(None),
+            ParsedRead::Or(text) if python_falsy(parsed) => {
+                fallback(text, format!("the script's `or {text}`"))
+            }
+            ParsedRead::Conditional { absent, when_falsy }
+                if (*when_falsy && python_falsy(parsed)) || parsed.is_null() =>
+            {
+                fallback(absent, format!("the script's `else {absent}`"))
+            }
+            ParsedRead::Or(_) | ParsedRead::Conditional { .. } => Ok(None),
+            ParsedRead::Unread(line) => Err(format!(
+                "the script reads it in `{line}`, which takes a value this check cannot work out"
+            )),
+        }
+    }
+
+    /// A fallback a script's body takes for an absent value is read as the value the
+    /// step takes, and a read whose value cannot be worked out is named.
+    #[test]
+    fn parsed_reads_find_each_fallback_a_script_body_takes() {
+        let source = r#"
+SAMPLE = 5
+def _parse_args(argv):
+    p = argparse.ArgumentParser()
+    p.add_argument("--sample", type=int, default=0)
+    return p.parse_args(argv)
+
+def main(argv=None):
+    a = _parse_args(argv)
+    # a.sample or 9 in a comment is no read
+    print("a.sample or 9 in a string is no read")
+    run(a.sample or 5)  # a trailing comment
+    run(a.sample or SAMPLE, a.other or 7)
+    fit = Path(a.sample) if a.sample else None
+    fit = Path(a.sample) if a.sample is not None else 3
+    fit = 1 if a.sample > 2 else 2
+    if a.sample is None:
+        a.sample = 5
+    if a.sample:
+        pass
+    if (not a.sample): n = 5
+    if a.sample is not None:
+        n = a.sample
+    else:
+        n = 5
+    wrapped = (
+        a.sample
+        or 6
+    )
+    held = (
+        Path(a.sample)
+        if a.sample
+        else 4
+    )
+    size = a.sample
+    run(size, size=1)
+    if size > 3:
+        pass
+    total = size or 8
+    named = a.sample or "a#b"  # a comment
+    named = a.sample if a.sample else r"c"
+    run(a.sample, Path(a.sample) if a.sample is not None else 9)
+    getattr(a, "sample", 5)
+    helper(a)
+    m = 5
+    if a.sample:
+        m = a.sample
+    try:
+        kept = a.sample
+    finally:
+        pass
+    total = kept or 11
+
+def later(*a, **kwargs):
+    return a
+
+if __name__ == "__main__":
+    if sys.argv:
+        a = _parse_args(None)
+    else:
+        a = _parse_args([])
+    run(a.sample or 12)
+"#;
+        assert_eq!(
+            parsed_reads(source, "sample"),
+            [
+                ParsedRead::Unread(r#"getattr(a, "sample", 5)"#.to_string()),
+                ParsedRead::Unread("helper(a)".to_string()),
+                // Another function's parameter that shares the name fails closed.
+                ParsedRead::Unread("return a".to_string()),
+                ParsedRead::Or("5".to_string()),
+                ParsedRead::Or("SAMPLE".to_string()),
+                ParsedRead::Conditional {
+                    absent: "None".to_string(),
+                    when_falsy: true
+                },
+                ParsedRead::Conditional {
+                    absent: "3".to_string(),
+                    when_falsy: false
+                },
+                ParsedRead::Unread("fit = 1 if a.sample > 2 else 2".to_string()),
+                ParsedRead::Unread("if a.sample is None:".to_string()),
+                ParsedRead::Unread("a.sample = 5".to_string()),
+                ParsedRead::AsParsed,
+                ParsedRead::Unread("if (not a.sample): n = 5".to_string()),
+                ParsedRead::Unread("if a.sample is not None:".to_string()),
+                // `n`, bound to the value, is set again in the `else`.
+                ParsedRead::Unread("n = 5".to_string()),
+                ParsedRead::Or("6".to_string()),
+                ParsedRead::Conditional {
+                    absent: "4".to_string(),
+                    when_falsy: true
+                },
+                ParsedRead::AsParsed,
+                ParsedRead::AsParsed,
+                ParsedRead::Or("8".to_string()),
+                ParsedRead::Or(r#""a#b""#.to_string()),
+                ParsedRead::Conditional {
+                    absent: r#"r"c""#.to_string(),
+                    when_falsy: true
+                },
+                ParsedRead::AsParsed,
+                ParsedRead::Conditional {
+                    absent: "9".to_string(),
+                    when_falsy: false
+                },
+                ParsedRead::Unread("if a.sample:".to_string()),
+                ParsedRead::Or("11".to_string()),
+                ParsedRead::Or("12".to_string()),
+            ]
+        );
+        // A step that leaves `sample` out parses 0, which `a.sample or 5` turns to 5.
+        let taken = |read: &ParsedRead, parsed: Json| {
+            value_read(read, &parsed, source).map(|v| v.map(|(value, _)| value))
+        };
+        assert_eq!(
+            taken(&ParsedRead::Or("5".into()), json!(0)),
+            Ok(Some(json!(5)))
+        );
+        assert_eq!(
+            taken(&ParsedRead::Or("SAMPLE".into()), json!(0)),
+            Ok(Some(json!(5)))
+        );
+        assert_eq!(taken(&ParsedRead::Or("5".into()), json!(2)), Ok(None));
+        let none_on_falsy = ParsedRead::Conditional {
+            absent: "None".into(),
+            when_falsy: true,
+        };
+        assert_eq!(taken(&none_on_falsy, json!("")), Ok(Some(Json::Null)));
+        let three_on_none = ParsedRead::Conditional {
+            absent: "3".into(),
+            when_falsy: false,
+        };
+        assert_eq!(taken(&three_on_none, json!(0)), Ok(None));
+        assert_eq!(taken(&three_on_none, Json::Null), Ok(Some(json!(3))));
+        assert!(taken(&ParsedRead::Or("compute()".into()), json!(0)).is_err());
+        assert!(taken(&ParsedRead::Unread("a.sample = 5".into()), json!(0)).is_err());
+    }
+
     /// `add_argument` calls are read past comments and strings: a call that is only
     /// mentioned is not an option.
     #[test]
@@ -3615,14 +4252,18 @@ ap.add_argument("--nowhere", default=NOWHERE)
 
     /// Each value a frozen-script operator's step takes when its key is left out is the
     /// `default` its schema states for the key, and a key whose step takes none states
-    /// none. What the step takes is read where it is decided: the value the argv passes
-    /// for the key's option when the key is left out, or else the script's own default
-    /// for that option, read from the script the argv names and through a module-level
-    /// name when the `default=` gives one. Every optional key is left out at once, from
-    /// a manifest of the required keys. A required key is always set, so a `default`
-    /// stated for one is a fault as well. A key inside an object of named keys
-    /// (`expect_total.tolerance`) has its default read with that object set to its own
-    /// required keys, since the default is the one a step setting the object takes.
+    /// none. Each optional key is left out in turn, from a manifest of every other key,
+    /// and again with every optional key left out at once, from a manifest of the
+    /// required keys. What the step takes is read where it is decided: the value the argv
+    /// passes for the key's option, or else the script's own default for that option,
+    /// read through a module-level name when the `default=` gives one; and then each
+    /// place the script's body reads the parsed value, where a fallback such as
+    /// `a.sample or 5` or `x if a.fit else None` takes a value of its own. A read whose
+    /// value this check cannot work out (an `if` that branches on the value being
+    /// absent, an assignment to it, a read of the namespace by name) is a fault. A
+    /// required key is always set, so a `default` stated for one is a fault as well. A
+    /// key inside an object of named keys (`expect_total.tolerance`) is left out with
+    /// the object kept, since its default is the one a step setting the object takes.
     #[test]
     fn every_default_a_frozen_script_takes_is_the_default_its_schema_states() {
         let mut faults = Vec::new();
@@ -3654,25 +4295,25 @@ ap.add_argument("--nowhere", default=NOWHERE)
                 })
                 .collect::<serde_json::Map<_, _>>()
                 .into();
-            let (every_key, left_out) =
-                match (script_call(op, &full), script_call(op, &required_only)) {
-                    (Ok(every_key), Ok(left_out)) => (every_key, left_out),
-                    (Err(e), _) => {
-                        faults.push(format!("{op}, from a manifest of every schema key: {e}"));
-                        continue;
-                    }
-                    (_, Err(e)) => {
-                        faults.push(format!("{op}, from a manifest of the required keys: {e}"));
-                        continue;
-                    }
-                };
+            let every_key = match script_call(op, &full) {
+                Ok(every_key) => every_key,
+                Err(e) => {
+                    faults.push(format!("{op}, from a manifest of every schema key: {e}"));
+                    continue;
+                }
+            };
+            let covering = manifests_covering_every_key(&schema);
             let mut key_of = options_keys_reach(&schema, &full, &every_key).0;
-            for other in manifests_covering_every_key(&schema).iter().skip(1) {
+            for other in covering.iter().skip(1) {
                 if let Ok(call) = script_call(op, other) {
                     key_of.extend(options_keys_reach(&schema, other, &call).0);
                 }
             }
-            let declared = script_options(&left_out.source);
+            if let Err(e) = script_call(op, &required_only) {
+                faults.push(format!("{op}, from a manifest of the required keys: {e}"));
+            }
+            let source = &every_key.source;
+            let declared = script_options(source);
             for script_key in script_keys(&schema) {
                 let (key, prop) = (&script_key.name, script_key.schema);
                 let stated = prop.get("default");
@@ -3691,16 +4332,55 @@ ap.add_argument("--nowhere", default=NOWHERE)
                     ));
                     continue;
                 };
-                let script_option = declared.iter().find(|o| o.flags.contains(option));
-                let (taken, from) = match (left_out.passed.get(option), script_option) {
-                    (Some(values), _) => (
-                        argv_value(script_option, values),
-                        format!("arc passing {option} {values:?}"),
-                    ),
-                    (None, Some(script_option)) => {
-                        match script_default(script_option, &left_out.source) {
-                            Ok(taken) => (
-                                taken,
+                let Some(script_option) = declared.iter().find(|o| o.flags.contains(option)) else {
+                    faults.push(format!(
+                        "{op}: the script does not declare {option}, which `{key}` reaches"
+                    ));
+                    continue;
+                };
+                let Some(dest) = option_dest(script_option) else {
+                    faults.push(format!(
+                        "{op}: {option} names no attribute its value is held as"
+                    ));
+                    continue;
+                };
+                let reads = parsed_reads(source, &dest);
+                let (path, leaf) = key.rsplit_once('.').unwrap_or(("", key.as_str()));
+                let Some(with_key) = covering.iter().find(|m| value_at_key(m, key).is_some())
+                else {
+                    faults.push(format!("{op}: no manifest this check builds sets `{key}`"));
+                    continue;
+                };
+                let left_out = [
+                    ("every other key", without_key_at(with_key, path, leaf)),
+                    ("the required keys", required_only.clone()),
+                ];
+                for (manifest, with) in left_out {
+                    let call = match script_call(op, &with) {
+                        Ok(call) => call,
+                        // Leaving a key with no default out may leave a step arc refuses,
+                        // as an optional key that needs another does.
+                        Err(_) if stated.is_none() && manifest == "every other key" => continue,
+                        // A refused manifest of the required keys is a fault of its own,
+                        // reported once above.
+                        Err(_) if manifest == "the required keys" => continue,
+                        Err(e) => {
+                            faults.push(format!(
+                                "{op}: the schema states {} as `{key}`'s default, and a step \
+                                 from a manifest of {manifest} that leaves it out is refused: {e}",
+                                stated.unwrap()
+                            ));
+                            continue;
+                        }
+                    };
+                    let (parsed, from) = match call.passed.get(option) {
+                        Some(values) => (
+                            argv_value(Some(script_option), values),
+                            format!("arc passing {option} {values:?}"),
+                        ),
+                        None => match script_default(script_option, &call.source) {
+                            Ok(parsed) => (
+                                parsed,
                                 match &script_option.default {
                                     Some(text) => format!("the script's {option} default={text}"),
                                     None => {
@@ -3710,33 +4390,50 @@ ap.add_argument("--nowhere", default=NOWHERE)
                             ),
                             Err(e) => {
                                 faults.push(format!(
-                                "{op}: the default of `{key}`'s option {option} cannot be read: {e}"
-                            ));
+                                    "{op}: the default of `{key}`'s option {option} cannot be read: {e}"
+                                ));
                                 continue;
                             }
+                        },
+                    };
+                    // The values the step takes: the parsed one wherever the body reads it
+                    // as parsed (or reads it nowhere), and each fallback's where one is
+                    // taken.
+                    let mut taken = Vec::new();
+                    if reads.is_empty() {
+                        taken.push((parsed.clone(), from.clone()));
+                    }
+                    for read in &reads {
+                        match value_read(read, &parsed, &call.source) {
+                            Ok(Some((value, how))) => taken.push((value, format!("{from}, then {how}"))),
+                            Ok(None) => taken.push((parsed.clone(), from.clone())),
+                            Err(e) => faults.push(format!(
+                                "{op}: a step that leaves `{key}` out parses {parsed}, from {from}; {e}"
+                            )),
                         }
                     }
-                    (None, None) => {
-                        faults.push(format!(
-                            "{op}: the script does not declare {option}, which `{key}` reaches"
-                        ));
-                        continue;
+                    taken.dedup();
+                    for (taken, from) in taken {
+                        match stated {
+                            None if taken.is_null() => {}
+                            None => faults.push(format!(
+                                "{op}: a step from a manifest of {manifest} that leaves `{key}` \
+                                 out takes {taken}, from {from}, and the schema states no \
+                                 default for `{key}`"
+                            )),
+                            Some(stated) if *stated == taken => {}
+                            Some(stated) => faults.push(format!(
+                                "{op}: the schema states {stated} as `{key}`'s default, and a \
+                                 step from a manifest of {manifest} that leaves `{key}` out \
+                                 takes {taken}, from {from}"
+                            )),
+                        }
                     }
-                };
-                match stated {
-                    None if taken.is_null() => {}
-                    None => faults.push(format!(
-                        "{op}: a step that leaves `{key}` out takes {taken}, from {from}, and \
-                         the schema states no default for `{key}`"
-                    )),
-                    Some(stated) if *stated == taken => {}
-                    Some(stated) => faults.push(format!(
-                        "{op}: the schema states {stated} as `{key}`'s default, and a step that \
-                         leaves `{key}` out takes {taken}, from {from}"
-                    )),
                 }
             }
         }
+        faults.sort();
+        faults.dedup();
         fail_on(
             &faults,
             "a value a frozen script takes when its key is left out differs from the default \

@@ -62,6 +62,13 @@ pub struct Cli {
     #[arg(long, value_enum, default_value_t = ColorArg::Auto, global = true)]
     pub color: ColorArg,
 
+    /// Who is making the change: the name each version this command writes
+    /// carries in the Protocol's version log, beside the way arc was reached.
+    /// An agent declares its own name here. Also read from $ARCFORM_AUTHOR;
+    /// without either, the name in arc's configuration, else the account's.
+    #[arg(long, global = true, value_name = "NAME")]
+    pub author: Option<String>,
+
     #[command(subcommand)]
     pub command: Commands,
 }
@@ -167,6 +174,10 @@ pub enum Commands {
 
     /// Run the pipeline defined in arcform.yaml.
     Run {
+        /// Protocol directory (where arcform.yaml lives).
+        #[arg(long, default_value = ".")]
+        dir: PathBuf,
+
         /// Force re-execution of all steps, ignoring staleness.
         #[arg(long)]
         force: bool,
@@ -675,6 +686,13 @@ pub enum ReportCmd {
         /// Protocol directory (where arcform.yaml lives).
         #[arg(long, default_value = ".")]
         dir: PathBuf,
+
+        /// Only a run on this target, as `arc run --target` names one: the newest run on
+        /// it, and a run id of another target's run is refused. Default: ARC_TARGET when
+        /// set, else a run on any target. The charts are checked against the database of
+        /// the target the reported run ran on.
+        #[arg(long, value_name = "NAME")]
+        target: Option<String>,
     },
 }
 
@@ -695,6 +713,12 @@ pub enum ChartCmd {
         /// Directory the protocol lives in.
         #[arg(long, default_value = ".")]
         dir: PathBuf,
+
+        /// Read the database a run on this target uses, as `arc run --target` names one
+        /// from arcform.yaml's `targets:`. Default: ARC_TARGET when set, else the
+        /// database a run on no target uses.
+        #[arg(long, value_name = "NAME")]
+        target: Option<String>,
     },
     /// Move each file under panels/, from a protocol written before charts/ and
     /// dashboards/, to dashboards/ under the same name, recording each in its
@@ -719,6 +743,12 @@ pub enum TableCmd {
         /// Directory the protocol lives in.
         #[arg(long, default_value = ".")]
         dir: PathBuf,
+
+        /// Read the database a run on this target uses, as `arc run --target` names one
+        /// from arcform.yaml's `targets:`. Default: ARC_TARGET when set, else the
+        /// database a run on no target uses.
+        #[arg(long, value_name = "NAME")]
+        target: Option<String>,
     },
 
     /// Profile a table or view in the protocol's database with FineType: the type of
@@ -742,6 +772,12 @@ pub enum TableCmd {
         /// Directory the protocol lives in.
         #[arg(long, default_value = ".")]
         dir: PathBuf,
+
+        /// Read the database a run on this target uses, as `arc run --target` names one
+        /// from arcform.yaml's `targets:`. Default: ARC_TARGET when set, else the
+        /// database a run on no target uses.
+        #[arg(long, value_name = "NAME")]
+        target: Option<String>,
     },
 
     /// Validate a table or view in the protocol's database against a JSON Schema
@@ -760,6 +796,12 @@ pub enum TableCmd {
         /// Directory the protocol lives in.
         #[arg(long, default_value = ".")]
         dir: PathBuf,
+
+        /// Read the database a run on this target uses, as `arc run --target` names one
+        /// from arcform.yaml's `targets:`. Default: ARC_TARGET when set, else the
+        /// database a run on no target uses.
+        #[arg(long, value_name = "NAME")]
+        target: Option<String>,
     },
 }
 
@@ -882,6 +924,12 @@ pub enum SqlCmd {
         /// The most rows printed for each statement, at most 100000.
         #[arg(long, default_value_t = 100)]
         limit: usize,
+
+        /// Read the database a run on this target uses, as `arc run --target` names one
+        /// from arcform.yaml's `targets:`. Default: ARC_TARGET when set, else the
+        /// database a run on no target uses.
+        #[arg(long, value_name = "NAME")]
+        target: Option<String>,
     },
 }
 
@@ -984,6 +1032,12 @@ pub enum StepCmd {
         /// Protocol directory (where arcform.yaml lives).
         #[arg(long, default_value = ".")]
         dir: PathBuf,
+
+        /// Describe the step as a run on this target would see it: the target's
+        /// parameter values, dotenv files and run state, as `arc run --target` names one
+        /// from arcform.yaml's `targets:`. Default: ARC_TARGET when set, else no target.
+        #[arg(long, value_name = "NAME")]
+        target: Option<String>,
     },
 }
 
@@ -1310,6 +1364,12 @@ pub enum RunsCmd {
         /// them, and nothing else.
         #[arg(long)]
         json: bool,
+
+        /// Only a run on this target, as `arc run --target` names one: the newest run on
+        /// it, and a run id of another target's run is refused. Default: ARC_TARGET when
+        /// set, else a run on any target.
+        #[arg(long, value_name = "NAME")]
+        target: Option<String>,
     },
 }
 
@@ -1942,17 +2002,9 @@ fn print_preflight(
     Ok(())
 }
 
-/// The target `arc run` was given: `--target`, else `ARC_TARGET` when set and not empty.
-fn chosen_target(flag: Option<String>) -> Option<String> {
-    flag.or_else(|| {
-        std::env::var(crate::manifest::TARGET_ENV)
-            .ok()
-            .filter(|v| !v.is_empty())
-    })
-}
-
 /// Execute the `arc run` command.
 pub fn run_pipeline(
+    dir: &Path,
     force: bool,
     publish: bool,
     fail_on_warn: bool,
@@ -1961,13 +2013,15 @@ pub fn run_pipeline(
     target: Option<&str>,
 ) -> Result<()> {
     let cli_params = crate::runner::parse_params(raw_params)?;
-    let cwd = std::env::current_dir()?;
-    let mut manifest = Manifest::load(&cwd)?;
-    manifest.select_target(&cwd, target)?;
+    enter_protocol_dir(dir)?;
+    let dir = std::env::current_dir()?;
+    let dir = dir.as_path();
+    let mut manifest = Manifest::load(dir)?;
+    manifest.select_target(dir, target)?;
     let engine = DuckDbEngine;
-    let state = DuckDbStateBackend::for_protocol(&manifest, &cwd)?;
+    let state = DuckDbStateBackend::for_protocol(&manifest, dir)?;
     crate::runner::run_with_options(
-        &cwd,
+        dir,
         &engine,
         &state,
         force,
@@ -1977,6 +2031,49 @@ pub fn run_pipeline(
         assets,
         target,
     )
+}
+
+/// Make `dir` the working directory, as `arc run` always ran in the Protocol folder: SQL
+/// steps, `command:` steps, hooks and checks read and write paths relative to it, and a step's
+/// environment and the paths a run records name the folder in full (callers read it back with
+/// `current_dir`). A path-valued environment variable arc reads that is relative is made absolute
+/// first, so it keeps meaning the folder `arc` was started in.
+fn enter_protocol_dir(dir: &Path) -> Result<()> {
+    let abs = std::path::absolute(dir)?;
+    for var in [
+        "ARCFORM_DB_DIR",
+        "ARCFORM_HISTORY_DIR",
+        "ARCFORM_ASSETS_DIR",
+        "ARCFORM_ASSETS_CATALOGUE",
+        "ARCFORM_FETCH_CACHE",
+        "FINETYPE_DUCKDB_EXT",
+        "ARC_DUCKDB_BIN",
+    ] {
+        if let Some(value) = std::env::var_os(var)
+            && let Some(absolute) = absolute_env_path(var, &value)?
+        {
+            // SAFETY: this runs at the start of `arc run`, before any thread is started.
+            unsafe { std::env::set_var(var, absolute) };
+        }
+    }
+    std::env::set_current_dir(&abs).map_err(|e| {
+        std::io::Error::new(e.kind(), format!("cannot enter {}: {e}", abs.display()))
+    })?;
+    Ok(())
+}
+
+/// What the path-valued variable `var` should be set to so it keeps meaning the folder `arc`
+/// was started in, or `None` when it is to stay as it is: already absolute, empty or blank, or
+/// the fetch cache's `off` switch, none of which is a relative path.
+fn absolute_env_path(var: &str, value: &std::ffi::OsStr) -> Result<Option<PathBuf>> {
+    let text = value.to_string_lossy();
+    let not_a_path = text.trim().is_empty()
+        || (var == "ARCFORM_FETCH_CACHE" && text.eq_ignore_ascii_case("off"));
+    let path = Path::new(value);
+    if not_a_path || !path.is_relative() {
+        return Ok(None);
+    }
+    Ok(Some(std::path::absolute(path)?))
 }
 
 /// Execute `arc test`: run every test (or the one `name`), writing each result to `out` as it
@@ -2153,7 +2250,25 @@ pub fn upgrade_extension(
 /// verb writes — `create-protocol`'s first save, `edit-protocol`'s and
 /// `upgrade`'s checkpoint and save, a recording's two, and the checkpoint a
 /// restore takes — carries the way from here, so none can name another.
+///
+/// The handle names the author [`HistoryAuthor::resolve`] finds, starting from the
+/// `--author` this process was given. A verb that only reads opens the store with
+/// [`open_history_to_read`], so an author setting arc cannot use stops no listing.
+///
+/// [`HistoryAuthor::resolve`]: crate::author::HistoryAuthor::resolve
 fn open_history() -> Result<LocalHistory> {
+    let history = open_history_to_read()?;
+    Ok(
+        match crate::author::HistoryAuthor::resolve(declared_author(), None)? {
+            Some(author) => history.authored_by(author),
+            None => history,
+        },
+    )
+}
+
+/// The store as [`open_history`] opens it, naming no author: for a verb that
+/// writes no version.
+fn open_history_to_read() -> Result<LocalHistory> {
     let way = match std::env::var(crate::history::HISTORY_WAY_ENV) {
         Ok(word) if !word.is_empty() => HistoryWay::new(&word).map_err(|e| match e {
             Error::HistoryWay { way, detail } => Error::HistoryWay {
@@ -2167,9 +2282,18 @@ fn open_history() -> Result<LocalHistory> {
     Ok(LocalHistory::open_default()?.reached_by(way))
 }
 
+/// The `--author` this process was given, set once as [`dispatch`] starts.
+static DECLARED_AUTHOR: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+
+/// The name `--author` declared for this process, if it declared one.
+pub(crate) fn declared_author() -> Option<&'static str> {
+    DECLARED_AUTHOR.get().and_then(Option::as_deref)
+}
+
 /// Dispatch CLI commands.
 pub fn dispatch(cli: Cli) -> Result<()> {
     let verbose = cli.verbose || std::env::var_os(VERBOSE_ENV).is_some();
+    let _ = DECLARED_AUTHOR.set(cli.author.clone());
     match cli.command {
         Commands::Shell { command } => std::process::exit(crate::shell::run(&command)),
         Commands::Init {
@@ -2188,6 +2312,7 @@ pub fn dispatch(cli: Cli) -> Result<()> {
         Commands::EditProtocol { dir, op } => edit_protocol(&dir, op, &open_history()?),
         Commands::History { cmd } => dispatch_history(cmd),
         Commands::Run {
+            dir,
             force,
             params,
             publish,
@@ -2201,11 +2326,12 @@ pub fn dispatch(cli: Cli) -> Result<()> {
             verify_assets,
         } => {
             if preflight_assets {
-                let cwd = std::env::current_dir()?;
                 let cli_params = crate::runner::parse_params(&params)?;
-                let target = chosen_target(target);
+                let target = crate::manifest::chosen_target(target);
+                enter_protocol_dir(&dir)?;
+                let dir = std::env::current_dir()?;
                 let report =
-                    crate::runner::preflight_assets(&cwd, force, &cli_params, target.as_deref())?;
+                    crate::runner::preflight_assets(&dir, force, &cli_params, target.as_deref())?;
                 print_preflight(&report, json, &mut std::io::stdout())
             } else {
                 let assets = crate::runner::AssetRunOptions {
@@ -2213,8 +2339,9 @@ pub fn dispatch(cli: Cli) -> Result<()> {
                     no_download: no_download_assets || offline,
                     verify_assets,
                 };
-                let target = chosen_target(target);
+                let target = crate::manifest::chosen_target(target);
                 run_pipeline(
+                    &dir,
                     force,
                     publish,
                     fail_on_warn,
@@ -2264,8 +2391,10 @@ fn dispatch_runs(cmd: RunsCmd, out: &mut impl Write) -> Result<()> {
             dir,
             checks,
             json,
+            target,
         } => {
-            let contract = crate::contract::load_contract(&dir, run.as_deref())?;
+            let target = crate::manifest::chosen_target(target);
+            let contract = crate::contract::load_contract(&dir, run.as_deref(), target.as_deref())?;
             if json {
                 let text = serde_json::to_string_pretty(&crate::notify::checks_json(&contract))
                     .map_err(std::io::Error::other)?;
@@ -2994,10 +3123,13 @@ fn dispatch_skills(cmd: SkillsCmd, out: &mut impl Write) -> Result<()> {
 /// old `panels/` folder; `move-panels` prints each move.
 fn dispatch_chart(cmd: ChartCmd, out: &mut impl Write) -> Result<()> {
     match cmd {
-        ChartCmd::Check { dir } => {
+        ChartCmd::Check { dir, target } => {
+            let target = crate::manifest::chosen_target(target);
             let mut found = 0;
             let mut old = Vec::new();
-            for (file, findings) in crate::chart_check::check_charts(&dir)?.1 {
+            for (file, findings) in
+                crate::chart_check::check_charts_for_target(&dir, target.as_deref())?.1
+            {
                 for finding in &findings {
                     writeln!(out, "{}: {finding}", file.display())?;
                 }
@@ -3192,10 +3324,17 @@ fn dispatch_report(
     out: &mut impl Write,
 ) -> Result<()> {
     match cmd {
-        ReportCmd::Write { run, dir } => {
+        ReportCmd::Write { run, dir, target } => {
+            let target = crate::manifest::chosen_target(target);
             let mut prose = String::new();
             input.read_to_string(&mut prose)?;
-            let path = crate::report::write_report(&dir, &prose, run.as_deref(), &open_history()?)?;
+            let path = crate::report::write_report(
+                &dir,
+                &prose,
+                run.as_deref(),
+                target.as_deref(),
+                &open_history()?,
+            )?;
             writeln!(out, "wrote {} in {}", path.display(), dir.display())?;
             Ok(())
         }
@@ -3206,8 +3345,9 @@ fn dispatch_report(
 /// the error, not a silent success.
 fn dispatch_table(cmd: TableCmd, out: &mut impl Write) -> Result<()> {
     match cmd {
-        TableCmd::Describe { table, dir } => {
-            let described = crate::inspect::describe_table(&dir, &table)?;
+        TableCmd::Describe { table, dir, target } => {
+            let target = crate::manifest::chosen_target(target);
+            let described = crate::inspect::describe_table(&dir, &table, target.as_deref())?;
             writeln!(out, "{described:#}")?;
             Ok(())
         }
@@ -3216,13 +3356,27 @@ fn dispatch_table(cmd: TableCmd, out: &mut impl Write) -> Result<()> {
             format,
             sample_size,
             dir,
+            target,
         } => {
-            let profile = crate::inspect::profile_table(&dir, &table, format.into(), sample_size)?;
+            let target = crate::manifest::chosen_target(target);
+            let profile = crate::inspect::profile_table(
+                &dir,
+                &table,
+                format.into(),
+                sample_size,
+                target.as_deref(),
+            )?;
             writeln!(out, "{profile:#}")?;
             Ok(())
         }
-        TableCmd::Validate { table, schema, dir } => {
-            let report = crate::inspect::validate_table(&dir, &table, &schema)?;
+        TableCmd::Validate {
+            table,
+            schema,
+            dir,
+            target,
+        } => {
+            let target = crate::manifest::chosen_target(target);
+            let report = crate::inspect::validate_table(&dir, &table, &schema, target.as_deref())?;
             writeln!(out, "{report:#}")?;
             if report["valid"] == true {
                 Ok(())
@@ -3284,8 +3438,9 @@ fn dispatch_operation(cmd: OperationCmd, out: &mut impl Write) -> Result<()> {
 /// when it is refused.
 fn dispatch_step(cmd: StepCmd, out: &mut impl Write) -> Result<()> {
     match cmd {
-        StepCmd::Describe { step, dir } => {
-            let answer = crate::step_describe::step_describe(&dir, &step)?;
+        StepCmd::Describe { step, dir, target } => {
+            let target = crate::manifest::chosen_target(target);
+            let answer = crate::step_describe::step_describe(&dir, &step, target.as_deref())?;
             writeln!(out, "{answer:#}")?;
             Ok(())
         }
@@ -3369,8 +3524,14 @@ fn dispatch_sql(cmd: SqlCmd, out: &mut impl Write) -> Result<()> {
             let history = open_history()?;
             sql_rewrite(&dir, &step, &sql, &history, out)
         }
-        SqlCmd::Query { sql, dir, limit } => {
-            let answer = crate::inspect::query(&dir, &sql, limit)?;
+        SqlCmd::Query {
+            sql,
+            dir,
+            limit,
+            target,
+        } => {
+            let target = crate::manifest::chosen_target(target);
+            let answer = crate::inspect::query(&dir, &sql, limit, target.as_deref())?;
             writeln!(out, "{answer:#}")?;
             let failed = crate::inspect::failed_statements(&answer);
             if failed.is_empty() {
@@ -3563,7 +3724,11 @@ fn operation_arguments(args: &[String]) -> Result<serde_json::Map<String, serde_
 }
 
 fn dispatch_history(cmd: HistoryCmd) -> Result<()> {
-    let history = open_history()?;
+    // Only a restore writes a version, so only a restore needs an author.
+    let history = match cmd {
+        HistoryCmd::Restore { .. } => open_history()?,
+        HistoryCmd::List { .. } | HistoryCmd::Show { .. } => open_history_to_read()?,
+    };
     let mut stdout = std::io::stdout();
     match cmd {
         HistoryCmd::List {
@@ -3667,6 +3832,26 @@ fn dispatch_registry(cmd: RegistryCmd, verbose: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_relative_path_variable_is_made_absolute_and_nothing_else_is() {
+        use std::ffi::OsStr;
+        let abs = |var, v: &str| absolute_env_path(var, OsStr::new(v)).unwrap();
+        let cwd = std::env::current_dir().unwrap();
+        assert_eq!(abs("ARCFORM_DB_DIR", "dbs"), Some(cwd.join("dbs")));
+        assert_eq!(
+            abs("ARC_DUCKDB_BIN", "bin/duckdb"),
+            Some(cwd.join("bin/duckdb"))
+        );
+        assert_eq!(abs("ARCFORM_DB_DIR", "/var/dbs"), None);
+        assert_eq!(abs("ARCFORM_DB_DIR", ""), None);
+        assert_eq!(abs("ARCFORM_DB_DIR", "  "), None);
+        // `off` is the fetch cache's switch, in any case; for any other variable it is a path.
+        assert_eq!(abs("ARCFORM_FETCH_CACHE", "off"), None);
+        assert_eq!(abs("ARCFORM_FETCH_CACHE", "OFF"), None);
+        assert_eq!(abs("ARCFORM_FETCH_CACHE", "cache"), Some(cwd.join("cache")));
+        assert_eq!(abs("ARCFORM_DB_DIR", "off"), Some(cwd.join("off")));
+    }
 
     // `arc init` creates arcform.yaml, models/, sources/ and a .gitignore.
     #[test]
@@ -4663,6 +4848,7 @@ mod tests {
             sql: "SELECT 1".to_string(),
             dir: dir.path().to_path_buf(),
             limit: 100,
+            target: None,
         };
         let err = dispatch_sql(cmd, &mut FailingWriter).unwrap_err();
         assert!(err.to_string().contains("stdout is closed"), "{err}");
@@ -4683,6 +4869,7 @@ mod tests {
         let cmd = TableCmd::Describe {
             table: "t".to_string(),
             dir: dir.path().to_path_buf(),
+            target: None,
         };
         let err = dispatch_table(cmd, &mut FailingWriter).unwrap_err();
         assert!(err.to_string().contains("stdout is closed"), "{err}");

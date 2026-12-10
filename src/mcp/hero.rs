@@ -351,7 +351,8 @@ fn operator_describe_schema() -> Value {
 fn step_describe(args: &Value) -> ToolResult {
     let dir = dir_arg(args)?;
     let step = required_string(args, "step")?;
-    crate::step_describe::step_describe(&dir, step)
+    let target = target_arg(args)?;
+    crate::step_describe::step_describe(&dir, step, target.as_deref())
         .map(ToolOutput::json)
         .map_err(|e| e.to_string())
 }
@@ -367,6 +368,10 @@ fn step_describe_schema() -> Value {
             "dir": {
                 "type": "string",
                 "description": "Protocol directory (where arcform.yaml lives). Defaults to the server's working directory."
+            },
+            "target": {
+                "type": "string",
+                "description": "Describe the step as a run on this target sees it (its parameter values, dotenv files and run state), a target arcform.yaml's `targets:` declares. Defaults to ARC_TARGET in the server's environment when set, else no target."
             }
         },
         "required": ["step"]
@@ -523,7 +528,27 @@ fn operation_record(args: &Value) -> ToolResult {
 /// root, reached by [`HistoryWay::MCP`](crate::history::HistoryWay::MCP). A tool
 /// that writes a version opens the store here, so every version `arc mcp`
 /// writes names `mcp` and none can name another.
+/// The handle names the author [`HistoryAuthor::resolve`] finds: an `--author` given
+/// to `arc mcp` or `$ARCFORM_AUTHOR` first, then the name the client gave for itself
+/// in the `initialize` handshake, then the explorer's configured name and the
+/// account's.
+///
+/// [`HistoryAuthor::resolve`]: crate::author::HistoryAuthor::resolve
 fn open_history() -> Result<crate::history::LocalHistory, String> {
+    let history = open_history_to_read()?;
+    let client = super::client_name();
+    let author =
+        crate::author::HistoryAuthor::resolve(crate::cli::declared_author(), client.as_deref())
+            .map_err(|e| e.to_string())?;
+    Ok(match author {
+        Some(author) => history.authored_by(author),
+        None => history,
+    })
+}
+
+/// The store as [`open_history`] opens it, naming no author: for a tool that writes
+/// no version, so an author setting arc cannot use stops no listing.
+fn open_history_to_read() -> Result<crate::history::LocalHistory, String> {
     crate::history::LocalHistory::open_default()
         .map(|history| history.reached_by(crate::history::HistoryWay::MCP))
         .map_err(|e| e.to_string())
@@ -536,6 +561,15 @@ fn required_string<'a>(args: &'a Value, key: &str) -> std::result::Result<&'a st
         None | Some(Value::Null) => Err(format!("`{key}` is required")),
         Some(other) => Err(format!("`{key}` must be a string, not {other}")),
     }
+}
+
+/// The target a tool's `target` argument names, else `ARC_TARGET` in the server's
+/// environment when set and not empty, as `arc run` chooses one and `protocol_run`'s
+/// child `arc run` reads it.
+fn target_arg(args: &Value) -> std::result::Result<Option<String>, String> {
+    Ok(crate::manifest::chosen_target(
+        optional_string(args, "target")?.map(String::from),
+    ))
 }
 
 /// The string `key` of a tool's arguments, `None` when absent or null, refused by
@@ -730,7 +764,7 @@ fn optional_file(args: &Value) -> std::result::Result<Option<PathBuf>, String> {
 fn history_list(args: &Value) -> ToolResult {
     let dir = dir_arg(args)?;
     let file = optional_file(args)?;
-    let history = open_history()?;
+    let history = open_history_to_read()?;
     crate::cli::history_entries_json(&dir, file.as_deref(), &history)
         .map(ToolOutput::json)
         .map_err(|e| e.to_string())
@@ -741,7 +775,9 @@ fn history_list(args: &Value) -> ToolResult {
 fn run_checks(args: &Value) -> ToolResult {
     let dir = dir_arg(args)?;
     let run = args.get("run").and_then(Value::as_str);
-    let contract = crate::contract::load_contract(&dir, run).map_err(|e| e.to_string())?;
+    let target = target_arg(args)?;
+    let contract =
+        crate::contract::load_contract(&dir, run, target.as_deref()).map_err(|e| e.to_string())?;
     Ok(ToolOutput::json(crate::notify::checks_json(&contract)))
 }
 
@@ -750,7 +786,8 @@ fn run_checks_schema() -> Value {
         "type": "object",
         "properties": {
             "run": { "type": "string", "description": "The run's id, as protocol_run's contract gives it in run.run_id. Defaults to the newest run." },
-            "dir": { "type": "string", "description": "Protocol directory (where arcform.yaml lives). Defaults to the current directory." }
+            "dir": { "type": "string", "description": "Protocol directory (where arcform.yaml lives). Defaults to the current directory." },
+            "target": { "type": "string", "description": "Only a run on this target, a target arcform.yaml's `targets:` declares: the newest run on it, and a `run` of another target's run is refused. Defaults to ARC_TARGET in the server's environment when set, else a run on any target." }
         }
     })
 }
@@ -1079,9 +1116,10 @@ fn report_write(args: &Value) -> ToolResult {
     let dir = dir_arg(args)?;
     let prose = required_string(args, "prose")?;
     let run = optional_string(args, "run")?;
+    let target = target_arg(args)?;
     let history = open_history()?;
-    let path =
-        crate::report::write_report(&dir, prose, run, &history).map_err(|e| e.to_string())?;
+    let path = crate::report::write_report(&dir, prose, run, target.as_deref(), &history)
+        .map_err(|e| e.to_string())?;
     Ok(ToolOutput::json(
         json!({ "path": path.display().to_string() }),
     ))
@@ -1093,7 +1131,8 @@ fn report_write_schema() -> Value {
         "properties": {
             "prose": { "type": "string", "description": "Your part of the report: the answer, its caveats and the next steps. arc adds the sections it knows from the run." },
             "run": { "type": "string", "description": "The run whose contract to use. Defaults to the newest run." },
-            "dir": { "type": "string", "description": "Protocol directory (where arcform.yaml lives). Defaults to the current directory." }
+            "dir": { "type": "string", "description": "Protocol directory (where arcform.yaml lives). Defaults to the current directory." },
+            "target": { "type": "string", "description": "Only a run on this target, a target arcform.yaml's `targets:` declares: the newest run on it, and a `run` of another target's run is refused. Defaults to ARC_TARGET in the server's environment when set, else a run on any target. The charts are checked against the database of the target the reported run was on." }
         },
         "required": ["prose"]
     })
@@ -1112,7 +1151,8 @@ fn table_describe(args: &Value) -> ToolResult {
         Some(Value::String(dir)) => PathBuf::from(dir),
         Some(other) => return Err(format!("`dir` must be a string, not {other}")),
     };
-    crate::inspect::describe_table(&dir, table)
+    let target = target_arg(args)?;
+    crate::inspect::describe_table(&dir, table, target.as_deref())
         .map(ToolOutput::json)
         .map_err(|e| e.to_string())
 }
@@ -1122,7 +1162,8 @@ fn table_describe_schema() -> Value {
         "type": "object",
         "properties": {
             "table": { "type": "string", "description": "The table or view to describe: a bare name, or schema.table." },
-            "dir": { "type": "string", "description": "The Protocol's directory. Defaults to the server's working directory." }
+            "dir": { "type": "string", "description": "The Protocol's directory. Defaults to the server's working directory." },
+            "target": { "type": "string", "description": "Read the database a run on this target uses, a target arcform.yaml's `targets:` declares, as `arc run --target` does. Defaults to ARC_TARGET in the server's environment when set, else the database a run on no target uses." }
         },
         "required": ["table"]
     })
@@ -1138,7 +1179,8 @@ fn table_describe_schema() -> Value {
 /// `to_move`, with the place `chart_move_panels` would move it to.
 fn chart_check(args: &Value) -> ToolResult {
     let dir = dir_arg(args)?;
-    let checked = crate::chart_check::check_charts(&dir)
+    let target = target_arg(args)?;
+    let checked = crate::chart_check::check_charts_for_target(&dir, target.as_deref())
         .map_err(|e| e.to_string())?
         .1;
     let files: Vec<Value> = checked
@@ -1181,11 +1223,21 @@ fn chart_move_panels(args: &Value) -> ToolResult {
     Ok(ToolOutput::json(json!({ "moved": moved })))
 }
 
-fn chart_check_schema() -> Value {
+fn chart_move_panels_schema() -> Value {
     json!({
         "type": "object",
         "properties": {
             "dir": { "type": "string", "description": "The Protocol's directory. Defaults to the server's working directory." }
+        }
+    })
+}
+
+fn chart_check_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "dir": { "type": "string", "description": "The Protocol's directory. Defaults to the server's working directory." },
+            "target": { "type": "string", "description": "Read the database a run on this target uses, a target arcform.yaml's `targets:` declares, as `arc run --target` does. Defaults to ARC_TARGET in the server's environment when set, else the database a run on no target uses." }
         }
     })
 }
@@ -1226,7 +1278,8 @@ fn table_profile(args: &Value) -> ToolResult {
                 .ok_or_else(|| format!("`sample_size` must be a whole number, not {value}"))?,
         ),
     };
-    crate::inspect::profile_table(&dir, table, format, sample_size)
+    let target = target_arg(args)?;
+    crate::inspect::profile_table(&dir, table, format, sample_size, target.as_deref())
         .map(ToolOutput::json)
         .map_err(|e| e.to_string())
 }
@@ -1238,7 +1291,8 @@ fn table_profile_schema() -> Value {
             "table": { "type": "string", "description": "The table or view to profile: a bare name, or schema.table." },
             "format": { "type": "string", "enum": ["json", "json-schema"], "default": "json", "description": "json gives each column's type; json-schema gives a JSON Schema the rows pass, which protocol_write_file can save as schemas/<name>.json." },
             "sample_size": { "type": "integer", "minimum": 1, "description": "The most rows to copy and profile. Defaults to FineType's 100." },
-            "dir": { "type": "string", "description": "The Protocol's directory. Defaults to the server's working directory." }
+            "dir": { "type": "string", "description": "The Protocol's directory. Defaults to the server's working directory." },
+            "target": { "type": "string", "description": "Read the database a run on this target uses, a target arcform.yaml's `targets:` declares, as `arc run --target` does. Defaults to ARC_TARGET in the server's environment when set, else the database a run on no target uses." }
         },
         "required": ["table"]
     })
@@ -1251,7 +1305,8 @@ fn table_validate(args: &Value) -> ToolResult {
     let table = required_string(args, "table")?;
     let schema = required_string(args, "schema")?;
     let dir = dir_arg(args)?;
-    crate::inspect::validate_table(&dir, table, std::path::Path::new(schema))
+    let target = target_arg(args)?;
+    crate::inspect::validate_table(&dir, table, std::path::Path::new(schema), target.as_deref())
         .map(ToolOutput::json)
         .map_err(|e| e.to_string())
 }
@@ -1262,7 +1317,8 @@ fn table_validate_schema() -> Value {
         "properties": {
             "table": { "type": "string", "description": "The table or view to validate: a bare name, or schema.table." },
             "schema": { "type": "string", "description": "The JSON Schema file, relative to the Protocol's directory and inside it (e.g. schemas/orders.json)." },
-            "dir": { "type": "string", "description": "The Protocol's directory. Defaults to the server's working directory." }
+            "dir": { "type": "string", "description": "The Protocol's directory. Defaults to the server's working directory." },
+            "target": { "type": "string", "description": "Read the database a run on this target uses, a target arcform.yaml's `targets:` declares, as `arc run --target` does. Defaults to ARC_TARGET in the server's environment when set, else the database a run on no target uses." }
         },
         "required": ["table", "schema"]
     })
@@ -1289,7 +1345,8 @@ fn sql_query(args: &Value) -> ToolResult {
             .and_then(|n| usize::try_from(n).ok())
             .ok_or_else(|| format!("`limit` must be a whole number, not {value}"))?,
     };
-    crate::inspect::query(&dir, sql, limit)
+    let target = target_arg(args)?;
+    crate::inspect::query(&dir, sql, limit, target.as_deref())
         .map(ToolOutput::json)
         .map_err(|e| e.to_string())
 }
@@ -1300,7 +1357,8 @@ fn sql_query_schema() -> Value {
         "properties": {
             "sql": { "type": "string", "description": "One or more SELECT statements, separated by `;`." },
             "dir": { "type": "string", "description": "The Protocol's directory. Defaults to the server's working directory." },
-            "limit": { "type": "integer", "minimum": 0, "maximum": 100000, "description": "The most rows returned for each statement. Defaults to 100; at most 100000." }
+            "limit": { "type": "integer", "minimum": 0, "maximum": 100000, "description": "The most rows returned for each statement. Defaults to 100; at most 100000." },
+            "target": { "type": "string", "description": "Read the database a run on this target uses, a target arcform.yaml's `targets:` declares, as `arc run --target` does. Defaults to ARC_TARGET in the server's environment when set, else the database a run on no target uses." }
         },
         "required": ["sql"]
     })
@@ -1452,7 +1510,7 @@ pub(super) fn tools() -> Vec<ToolDef> {
         ToolDef {
             name: "chart_move_panels",
             description: "Move each file under panels/ of a Protocol written before charts/ and dashboards/ to dashboards/ under the same name, as `arc chart move-panels` does, so panels/ is left for the Panel. Brightfield draws dashboards/ from its first release after v0.1.9; v0.1.9 and earlier draw only panels/, so move only for a user with a newer Brightfield. Each moved file is recorded in its history, and panels/ is removed once empty. Refused with nothing moved when a name is already taken in dashboards/. Returns `moved`, each move's `from` and `to`. Runs nothing.",
-            input_schema: chart_check_schema,
+            input_schema: chart_move_panels_schema,
             handler: chart_move_panels,
             annotations: Annotations::EDITS,
         },
@@ -1490,6 +1548,63 @@ pub(super) fn tools() -> Vec<ToolDef> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // The tools that read a Protocol's database or run logs take `target`, and read the
+    // database a run on it uses; a target that is not a string is refused by name.
+    #[test]
+    fn the_reading_tools_take_a_target() {
+        for schema in [
+            table_describe_schema(),
+            table_profile_schema(),
+            table_validate_schema(),
+            sql_query_schema(),
+            chart_check_schema(),
+            step_describe_schema(),
+            run_checks_schema(),
+            report_write_schema(),
+        ] {
+            assert_eq!(schema["properties"]["target"]["type"], "string", "{schema}");
+        }
+        assert!(
+            chart_move_panels_schema()["properties"]
+                .get("target")
+                .is_none(),
+            "moving panels reads no database"
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("arcform.yaml"),
+            "name: p\ndb: run.duckdb\ntargets:\n  prod:\n    db: prod.duckdb\nsteps: []\n",
+        )
+        .unwrap();
+        duckdb::Connection::open(dir.path().join("run.duckdb"))
+            .unwrap()
+            .execute_batch("CREATE TABLE t AS SELECT 'none' AS label")
+            .unwrap();
+        duckdb::Connection::open(dir.path().join("prod.duckdb"))
+            .unwrap()
+            .execute_batch("CREATE TABLE t AS SELECT 'prod' AS label")
+            .unwrap();
+        let d = dir.path().display().to_string();
+        let label = |target: Value| {
+            let answer =
+                sql_query(&json!({ "sql": "SELECT label FROM t", "dir": d, "target": target }))
+                    .unwrap()
+                    .structured
+                    .unwrap();
+            answer["results"][0]["rows"][0][0].clone()
+        };
+        assert_eq!(label(json!("prod")), json!("prod"));
+        let described =
+            table_describe(&json!({ "table": "t", "dir": d, "target": "prod" })).unwrap();
+        assert_eq!(described.structured.unwrap()["row_count"], 1);
+
+        let err = sql_query(&json!({ "sql": "SELECT 1", "dir": d, "target": 7 })).unwrap_err();
+        assert!(err.contains("`target` must be a string"), "{err}");
+        let err = sql_query(&json!({ "sql": "SELECT 1", "dir": d, "target": "qa" })).unwrap_err();
+        assert!(err.contains("'qa' is not declared"), "{err}");
+    }
 
     #[test]
     fn operator_describe_lists_the_catalog() {

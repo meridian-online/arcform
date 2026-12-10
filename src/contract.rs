@@ -37,11 +37,23 @@ use crate::manifest::{Manifest, Param, Step};
 /// record reads with neither.
 pub const CONTRACT_VERSION: &str = "b5/1";
 
-/// The commit this `arc` was built from, as `run.engine.arc_commit` records it: the full
-/// commit, with `-dirty` when the source differed from it, or `None` when the build could not
-/// tell. `build.rs` always sets the variable, empty when the commit is unknown.
-pub(crate) fn build_commit() -> Option<&'static str> {
-    Some(env!("ARCFORM_BUILD_COMMIT")).filter(|c| !c.is_empty())
+/// The commit this `arc` was built from, as `run.engine.arc_git` records it: the full commit
+/// and whether the source compiled differed from it, or `None` when the build could not tell.
+/// `build.rs` always sets the variable, the commit with `-dirty` appended when the source
+/// differed, and empty when the commit is unknown.
+pub(crate) fn build_commit() -> Option<GitInfo> {
+    let raw = env!("ARCFORM_BUILD_COMMIT");
+    if raw.is_empty() {
+        return None;
+    }
+    let (commit, dirty) = match raw.strip_suffix("-dirty") {
+        Some(commit) => (commit, true),
+        None => (raw, false),
+    };
+    Some(GitInfo {
+        commit: commit.to_string(),
+        dirty,
+    })
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -198,6 +210,21 @@ pub struct ProtocolInfo {
     /// a record written before it reads with the list empty.
     #[serde(default)]
     pub possible_copies: Vec<PossibleCopy>,
+    /// The git commit the Protocol's directory is checked out at, and whether it had
+    /// uncommitted changes, when the directory is inside a git checkout; absent otherwise.
+    /// Unlike `manifest_sha256` it covers the SQL files and scripts beside `arcform.yaml`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git: Option<GitInfo>,
+}
+
+/// The checkout a Protocol ran from, or the one `arc` was built from: the full commit id and
+/// whether its working tree differed from that commit. For a Protocol, changes under `build/`,
+/// where a run writes its own output, do not count; for `arc`, only the paths compiled into it
+/// count (`BUILT_FROM` in `build.rs`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GitInfo {
+    pub commit: String,
+    pub dirty: bool,
 }
 
 /// A file beside the Protocol's file whose name says it may be a copy a synced drive set
@@ -221,11 +248,11 @@ pub struct PossibleCopy {
 pub struct EngineInfo {
     /// `arc` binary version.
     pub arc: String,
-    /// The full commit the `arc` binary was built from, with `-dirty` when its source differed
-    /// from that commit; `null` when the build could not tell (see `build_commit` in
-    /// `build.rs`). A record written before this field reads with it `null`.
-    #[serde(default)]
-    pub arc_commit: Option<String>,
+    /// The commit the `arc` binary was built from and whether its source differed from it,
+    /// in the shape `run.protocol.git` takes; absent when the build could not tell (see
+    /// `build_commit` in `build.rs`), and in a record written before this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arc_git: Option<GitInfo>,
     /// The version of the DuckDB library `arc` is linked with (`SELECT version()`), if
     /// reachable. The SQL steps run on the DuckDB CLI, which `duckdb_cli` names.
     pub duckdb: Option<String>,
@@ -550,14 +577,59 @@ pub(crate) fn newest_contract(runs: &Path) -> Option<PathBuf> {
         .max()
 }
 
+/// The newest contract under `runs` whose run was on `target`, or `None` when no run was.
+/// A record newer than that run that cannot be read is refused, as the newest record is
+/// without a target: it may be the target's newest run.
+fn newest_contract_on(runs: &Path, target: &str) -> crate::error::Result<Option<PathBuf>> {
+    #[derive(Deserialize)]
+    struct Head {
+        run: HeadRun,
+    }
+    #[derive(Deserialize)]
+    struct HeadRun {
+        #[serde(default)]
+        target: Option<String>,
+    }
+    let Ok(entries) = std::fs::read_dir(runs) else {
+        return Ok(None);
+    };
+    let mut paths: Vec<PathBuf> = entries
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.is_file() && p.extension().is_some_and(|e| e == "json"))
+        .collect();
+    paths.sort_unstable_by(|a, b| b.cmp(a));
+    for path in paths {
+        let json = std::fs::read_to_string(&path).map_err(|e| crate::error::Error::FileRead {
+            path: path.clone(),
+            source: e,
+        })?;
+        let head: Head = serde_json::from_str(&json).map_err(|e| {
+            crate::record::refused(format!(
+                "the run contract {} is unreadable: {e}",
+                path.display()
+            ))
+        })?;
+        if head.run.target.as_deref() == Some(target) {
+            return Ok(Some(path));
+        }
+    }
+    Ok(None)
+}
+
 /// The contract of the run `run_id` names, or of the newest run, in the Protocol
-/// folder `dir`. Refused when the run has no contract, when the Protocol has not run,
-/// or when the contract cannot be read.
-pub(crate) fn load_contract(dir: &Path, run_id: Option<&str>) -> crate::error::Result<Contract> {
+/// folder `dir`. With `target`, only a run on that target: the newest such run, and a
+/// `run_id` whose run was on another target, or on none, is refused. Without one, a run on
+/// any target. Refused too when the run has no contract, when the Protocol has not run (on
+/// `target`, when given), or when the contract cannot be read.
+pub(crate) fn load_contract(
+    dir: &Path,
+    run_id: Option<&str>,
+    target: Option<&str>,
+) -> crate::error::Result<Contract> {
     let refuse = crate::record::refused;
     let runs = runs_dir(dir);
-    let path = match run_id {
-        Some(id) => {
+    let path = match (run_id, target) {
+        (Some(id), _) => {
             let named = Path::new(id).components().count() == 1
                 && !id.contains(['/', '\\'])
                 && id != "."
@@ -571,9 +643,16 @@ pub(crate) fn load_contract(dir: &Path, run_id: Option<&str>) -> crate::error::R
             }
             path
         }
-        None => newest_contract(&runs).ok_or_else(|| {
+        (None, None) => newest_contract(&runs).ok_or_else(|| {
             refuse(format!(
                 "{} has not run yet: run the Protocol first (arc run, or protocol_run)",
+                dir.display()
+            ))
+        })?,
+        (None, Some(name)) => newest_contract_on(&runs, name)?.ok_or_else(|| {
+            refuse(format!(
+                "{} has not run on target {name} yet: run it there first (arc run --target \
+                 {name}, or protocol_run with ARC_TARGET={name})",
                 dir.display()
             ))
         })?,
@@ -582,12 +661,26 @@ pub(crate) fn load_contract(dir: &Path, run_id: Option<&str>) -> crate::error::R
         path: path.clone(),
         source: e,
     })?;
-    serde_json::from_str(&json).map_err(|e| {
+    let contract: Contract = serde_json::from_str(&json).map_err(|e| {
         refuse(format!(
             "the run contract {} is unreadable: {e}",
             path.display()
         ))
-    })
+    })?;
+    if let Some(name) = target
+        && contract.run.target.as_deref() != Some(name)
+    {
+        let ran_on = match &contract.run.target {
+            Some(other) => format!("on target {other}"),
+            None => "on no target".to_string(),
+        };
+        return Err(refuse(format!(
+            "run {} ran {ran_on}, not on target {name}; leave the run out for the newest run \
+             on {name}",
+            contract.run.run_id
+        )));
+    }
+    Ok(contract)
 }
 
 /// One local asset pack a step ran with (`steps[i].packs`): the revision and digest it
@@ -707,6 +800,9 @@ pub struct ContractInputs<'a> {
     pub steps_engine: Option<StepsEngine>,
     /// The files beside the Protocol's file the run named as possible copies and did not read.
     pub possible_copies: Vec<PossibleCopy>,
+    /// The checkout the Protocol ran from, read by [`git_info`] before the run began, so what
+    /// the run itself writes cannot make the tree look dirty.
+    pub git: Option<GitInfo>,
     /// The declared outputs as the run left them, from [`record_outputs`]; empty for a run
     /// that failed.
     pub outputs: Vec<OutputEntry>,
@@ -742,6 +838,7 @@ pub fn build_contract(inp: ContractInputs) -> Contract {
                 manifest_sha256: manifest_sha256(inp.dir),
                 dir: inp.dir.display().to_string(),
                 possible_copies: inp.possible_copies,
+                git: inp.git,
             },
             engine: {
                 let (duckdb_cli, platform, extensions, skipped_installs, extensions_unreported) =
@@ -757,7 +854,7 @@ pub fn build_contract(inp: ContractInputs) -> Contract {
                     };
                 EngineInfo {
                     arc: env!("CARGO_PKG_VERSION").to_string(),
-                    arc_commit: build_commit().map(str::to_string),
+                    arc_git: build_commit(),
                     duckdb: duckdb_version,
                     duckdb_cli,
                     platform,
@@ -1466,6 +1563,27 @@ fn manifest_sha256(dir: &Path) -> Option<String> {
         .map(|bytes| crate::state::content_hash(&bytes))
 }
 
+/// The commit `dir` is checked out at and whether its tree is dirty, or `None` when `dir` is not
+/// in a git checkout, git is missing, or the checkout has no commit yet.
+pub(crate) fn git_info(dir: &Path) -> Option<GitInfo> {
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .output()
+            .ok()?;
+        out.status
+            .success()
+            .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+    };
+    let commit = git(&["rev-parse", "--verify", "HEAD"])?;
+    // A tree whose state cannot be read is not shown as clean.
+    let dirty = git(&["status", "--porcelain", "--", ".", ":(exclude)build"])
+        .is_none_or(|status| !status.is_empty());
+    Some(GitInfo { commit, dirty })
+}
+
 /// Current UTC time as an ISO-8601 second-resolution string (`YYYY-MM-DDTHH:MM:SSZ`).
 pub fn now_iso() -> String {
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -2041,6 +2159,51 @@ steps:
         assert!(engine.skipped_installs.is_empty());
         assert!(engine.extensions_unreported.is_empty());
         assert_eq!(contract.run.protocol.possible_copies, Vec::new());
+        assert_eq!(contract.run.protocol.git, None);
+    }
+
+    fn run_git(dir: &Path, args: &[&str]) {
+        let ok = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+            .args(args)
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok, "git {args:?} failed");
+    }
+
+    #[test]
+    fn git_info_names_the_commit_and_whether_the_tree_is_dirty() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let p = dir.path();
+        assert_eq!(
+            git_info(p),
+            None,
+            "outside a checkout there is nothing to record"
+        );
+        run_git(p, &["init", "-q"]);
+        assert_eq!(
+            git_info(p),
+            None,
+            "a checkout with no commit has no commit to name"
+        );
+        std::fs::write(p.join("arcform.yaml"), "name: t\n").unwrap();
+        run_git(p, &["add", "."]);
+        run_git(p, &["commit", "-q", "-m", "one"]);
+        let clean = git_info(p).unwrap();
+        assert_eq!(clean.commit.len(), 40);
+        assert!(!clean.dirty);
+        // The run's own output does not make the tree dirty.
+        std::fs::create_dir_all(p.join("build")).unwrap();
+        std::fs::write(p.join("build/out"), "x").unwrap();
+        assert!(!git_info(p).unwrap().dirty);
+        // A SQL file beside the manifest does.
+        std::fs::write(p.join("step.sql"), "select 1").unwrap();
+        let dirty = git_info(p).unwrap();
+        assert_eq!(dirty.commit, clean.commit);
+        assert!(dirty.dirty);
     }
 
     #[test]
@@ -2100,6 +2263,63 @@ steps:
         assert!(contract.steps.iter().all(|s| s.measure.is_none()));
     }
 
+    // With a target, the newest run on it is loaded, and a run id of a run on another
+    // target, or on none, is refused; without one, the newest run of any target.
+    #[test]
+    fn a_target_picks_the_newest_run_on_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let runs = runs_dir(dir.path());
+        std::fs::create_dir_all(&runs).unwrap();
+        let mut record: serde_json::Value =
+            serde_json::from_str(RECORD_BEFORE_STEPS_ENGINE).unwrap();
+        for (id, target) in [
+            ("20261001-000001-aaaaaaaa", Some("prod")),
+            ("20261001-000002-bbbbbbbb", Some("prod")),
+            ("20261001-000003-cccccccc", None),
+            ("20261001-000004-dddddddd", Some("staging")),
+        ] {
+            record["run"]["run_id"] = id.into();
+            record["run"]["target"] = target.into();
+            std::fs::write(runs.join(format!("{id}.json")), record.to_string()).unwrap();
+        }
+        let id = |run: Option<&str>, target: Option<&str>| {
+            load_contract(dir.path(), run, target).map(|c| c.run.run_id)
+        };
+        assert_eq!(id(None, None).unwrap(), "20261001-000004-dddddddd");
+        assert_eq!(id(None, Some("prod")).unwrap(), "20261001-000002-bbbbbbbb");
+        assert_eq!(
+            id(None, Some("staging")).unwrap(),
+            "20261001-000004-dddddddd"
+        );
+        assert_eq!(
+            id(Some("20261001-000001-aaaaaaaa"), Some("prod")).unwrap(),
+            "20261001-000001-aaaaaaaa"
+        );
+        let err = id(Some("20261001-000003-cccccccc"), Some("prod"))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("ran on no target, not on target prod"),
+            "{err}"
+        );
+        let err = id(Some("20261001-000004-dddddddd"), Some("prod"))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("ran on target staging, not on target prod"),
+            "{err}"
+        );
+        let err = id(None, Some("qa")).unwrap_err().to_string();
+        assert!(err.contains("has not run on target qa"), "{err}");
+        // A newest record that cannot be read is refused with a target as without one: it
+        // may be the target's newest run, so an older one is not shown in its place.
+        std::fs::write(runs.join("20261001-000005-eeeeeeee.json"), "{").unwrap();
+        for target in [None, Some("prod")] {
+            let err = id(None, target).unwrap_err().to_string();
+            assert!(err.contains("unreadable"), "{target:?}: {err}");
+        }
+    }
+
     #[test]
     fn old_record_reads() {
         let dir = tempfile::tempdir().unwrap();
@@ -2108,7 +2328,8 @@ steps:
         let id = "20261001-225417-11c7d1ec";
         assert!(!RECORD_BEFORE_STEPS_ENGINE.contains("\"outputs\""));
         std::fs::write(runs.join(format!("{id}.json")), RECORD_BEFORE_STEPS_ENGINE).unwrap();
-        let contract = load_contract(dir.path(), Some(id)).expect("a record without outputs loads");
+        let contract =
+            load_contract(dir.path(), Some(id), None).expect("a record without outputs loads");
         assert_eq!(contract.outputs, Vec::new());
     }
 
@@ -2274,7 +2495,7 @@ steps:
 
         let engine_with = EngineInfo {
             arc: "0.2.0".into(),
-            arc_commit: None,
+            arc_git: None,
             duckdb: None,
             duckdb_cli: None,
             platform: None,
@@ -2290,7 +2511,7 @@ steps:
 
         let engine_without = EngineInfo {
             arc: "0.2.0".into(),
-            arc_commit: None,
+            arc_git: None,
             duckdb: None,
             duckdb_cli: None,
             platform: None,
@@ -2300,14 +2521,14 @@ steps:
         };
         let v_empty = serde_json::to_value(&engine_without).unwrap();
         assert!(v_empty.get("extensions_unreported").is_none());
-        // An unknown build commit is written as `null`, and a record written before the
-        // field existed reads with it `None`.
-        assert_eq!(v_empty["arc_commit"], serde_json::Value::Null);
+        // An unknown build commit is left out, and a record written before the field existed
+        // reads with it `None`.
+        assert!(v_empty.get("arc_git").is_none());
         let old: EngineInfo = serde_json::from_value(serde_json::json!({
             "arc": "0.2.0", "duckdb": null, "duckdb_cli": null, "platform": null, "extensions": null
         }))
         .unwrap();
-        assert_eq!(old.arc_commit, None);
+        assert_eq!(old.arc_git, None);
     }
 
     #[test]

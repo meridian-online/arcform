@@ -114,6 +114,13 @@
 //! - [`HistoryWay`] — the way arc was reached when an entry was written:
 //!   `terminal`, `mcp`, or a caller's own word; a handle carries one through
 //!   [`LocalHistory::reached_by`] and every entry it records names it
+//! - [`HistoryAuthor`] — who made a version, named on its line in the folder's log
+//!   beside the way: a handle carries one through [`LocalHistory::authored_by`], and
+//!   [`HistoryAuthor::resolve`] finds it from `--author`, [`AUTHOR_ENV`], an `arc mcp`
+//!   client's name, the explorer's name in arc's configuration, then the account's.
+//!   [`configured_author`] and [`set_configured_author`] read and set that name, in
+//!   the file [`config_path`] gives ([`CONFIG_ENV`] moves it), so an app and the
+//!   command line record one person under one name; [`AUTHOR_MAX_CHARS`] bounds it
 //! - [`edit_spec_with_history`] — [`edit_spec`] on the checkpointed road: the
 //!   replaced bytes are snapshotted first, and no checkpoint means no write
 //! - [`record_step_with_history`] — [`record_step`], same discipline
@@ -127,9 +134,11 @@
 //! Reading a Protocol written by someone else (the `protocol_read` module's docs
 //! carry the detail; each call reads the filesystem and writes nothing):
 //!
-//! - [`protocol_db_path`] — where the Protocol's database is, by arc's own rule
-//! - [`check_charts`], [`check_chart`], [`ChartFinding`], [`CheckedCharts`] — what a
-//!   chart or dashboard names that the Protocol does not make
+//! - [`protocol_db_path`] — where the Protocol's database is, by arc's own rule, and
+//!   [`protocol_db_path_for_target`] — where a target's is
+//! - [`check_charts`], [`check_charts_for_target`], [`check_chart`], [`ChartFinding`],
+//!   [`CheckedCharts`] — what a chart or dashboard names that the Protocol does not make,
+//!   held to the database a run on no target, or on a target, uses
 //! - [`run_tables`], [`RunTables`] — the tables a run made, with their content hashes,
 //!   from the run's contract (sources it only read are not included)
 //! - [`report_run`] — the run `report.md` names
@@ -270,7 +279,13 @@
 //! # }
 //! ```
 
-pub use crate::chart_check::{ChartFinding, CheckedCharts, check_chart, check_charts};
+pub use crate::author::{
+    AUTHOR_ENV, AUTHOR_MAX_CHARS, CONFIG_ENV, HistoryAuthor, config_path, configured_author,
+    set_configured_author,
+};
+pub use crate::chart_check::{
+    ChartFinding, CheckedCharts, check_chart, check_charts, check_charts_for_target,
+};
 pub use crate::edit::{
     Landing, PathPart, SpecEdit, ValidatedSpec, apply_edits, apply_yaml_edits, create_spec,
     edit_spec,
@@ -282,12 +297,13 @@ pub use crate::history::{
     record_step_with_history,
 };
 pub use crate::manifest::{
-    AssetOverride, Defaults, Hooks, MANIFEST_FILENAME, Manifest, MeasureHistory, Notify, NotifyOn,
-    PackPin, Param, PublishMode, RetryClass, RetryOn, RetryPolicy, Severity, Step, TargetConfig,
+    AssetOverride, Defaults, HistoryWindow, Hooks, MANIFEST_FILENAME, Manifest, MeasureHistory,
+    Notify, NotifyOn, PackPin, Param, PublishMode, RetryClass, RetryOn, RetryPolicy, Severity,
+    Step, TargetConfig,
 };
 pub use crate::precondition::{FreshConfig, ModifiedAfterConfig, Precondition, ToolConfig};
 pub use crate::protocol_read::{
-    RunTables, protocol_db_path, read_versions, report_run, run_tables,
+    RunTables, protocol_db_path, protocol_db_path_for_target, read_versions, report_run, run_tables,
 };
 pub use crate::protocol_reading::{
     AssetReading, Declared, OperatorRef, OperatorRole, OperatorRoles, ProtocolReading, ReadOptions,

@@ -64,8 +64,8 @@ Over MCP, `edit` is "add", `path` is "steps[name=<step>]" (the step named `<step
 
 | Step | CLI | MCP |
 | --- | --- | --- |
-| Run the Protocol and get its run log | `arc run` (in the Protocol folder) | `protocol_run` with `dir` |
-| Re-run every step, fresh or not | `arc run --force` | `protocol_run` with `dir`, `force` |
+| Run the Protocol and get its run log | `arc run --dir <dir>` | `protocol_run` with `dir` |
+| Re-run every step, fresh or not | `arc run --force --dir <dir>` | `protocol_run` with `dir`, `force` |
 
 Before the first run of a fetch step, say that it reaches the network. A run skips each step whose inputs and SQL are unchanged, and each fetch inside its precondition's period. **Offer `force`; do not default to it.** It re-runs every step, and every fetch goes back to the network. Offer it when something arc cannot see has changed, such as a source updated within its 24-hour window, and say what it will re-fetch.
 

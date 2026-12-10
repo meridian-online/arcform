@@ -1099,8 +1099,23 @@ fn duckdb_statement(statement: &duckdb_lineage::Statement) -> SqlAssets {
             assets.destroys.insert(table.name.to_lowercase());
         }
     }
-    for call in &statement.calls {
-        record_table_call(&duckdb_call(call), &mut assets);
+    // The function a `CALL` runs is never recorded as a table: `CALL dbgen(sf = 1)` and `CALL
+    // pragma_version()` read nothing. A `CALL` of a table macro, which DuckDB also runs, so
+    // records nothing for the macro, as a `CALL` did before it was read at all; `SELECT *
+    // FROM recent()` still records `recent`. Its tree is `SELECT * FROM f(…)`, so the
+    // function is the statement's first call.
+    let is_call = statement.form == duckdb_lineage::Form::NoData
+        && statement
+            .text
+            .split_whitespace()
+            .next()
+            .is_some_and(|word| word.eq_ignore_ascii_case("call"));
+    for (i, call) in statement.calls.iter().enumerate() {
+        let mut call = duckdb_call(call);
+        if is_call && i == 0 {
+            call.name_is_a_table = false;
+        }
+        record_table_call(&call, &mut assets);
     }
     // DuckDB's reading leaves a `WITH` name out of the reads of the statement it is in scope
     // in; it is the step's own, as sqlparser-rs's reading records it.
@@ -1155,6 +1170,7 @@ fn duckdb_call(call: &TableCall) -> FunctionCall {
             .args
             .iter()
             .any(|arg| matches!(arg.value, ArgValue::Query)),
+        name_is_a_table: true,
     }
 }
 
@@ -1174,6 +1190,9 @@ struct FunctionCall {
     /// `summary((SELECT src, dst FROM edges))`. The reader has read that query's tables
     /// as the statement's own, so the call's name is not one.
     reads_a_query: bool,
+    /// Whether the function's name may be a table macro's, and so recorded as a table when
+    /// nothing else is: false for the function a `CALL` runs.
+    name_is_a_table: bool,
 }
 
 /// What a table function call reads, by the same rules whichever reader found it.
@@ -1201,7 +1220,7 @@ fn record_table_call(call: &FunctionCall, assets: &mut SqlAssets) {
         // A function called on a query (`onager_pth_dijkstra((SELECT src, dst, w FROM
         // edges))`): the query's tables are what the call reads, and the reader has
         // recorded them. The function's own name is not a table.
-    } else {
+    } else if call.name_is_a_table {
         // A table macro (`recent()`), or a function called with numbers and bare names
         // only: record the name itself as the input, as before.
         assets.record_input(call.function.clone(), AssetKind::Table);
@@ -1707,6 +1726,7 @@ fn extract_inputs_from_table_factor(factor: &TableFactor, assets: &mut SqlAssets
                     paths,
                     names_something: args_name_something(table_args),
                     reads_a_query,
+                    name_is_a_table: true,
                 };
                 record_table_call(&call, assets);
             }
@@ -2179,6 +2199,35 @@ mod tests {
             assert!(stmt.inputs.is_empty());
             assert!(stmt.outputs.is_empty());
             assert!(stmt.destroys.is_empty());
+        }
+    }
+
+    /// `CALL f(args)` reads what its function reads, and `ATTACH` of a URL reads the URL;
+    /// `CALL pragma_version()`, `CALL dbgen(sf = 1)` and a local `ATTACH` read nothing: the
+    /// function a `CALL` runs is not a table.
+    #[test]
+    fn call_and_attach_read_what_reaches_a_file() {
+        let step = read_by_default(recorded_steps::CALL_AND_ATTACH);
+        assert_eq!(step.read_by, vec![ReadBy::DuckDb; 6]);
+        assert!(step.unread.is_empty());
+        let inputs: Vec<_> = step.statements.iter().map(|s| s.inputs.clone()).collect();
+        assert_eq!(
+            inputs,
+            [
+                set(&["https://example.com/a.csv"]),
+                set(&[]),
+                set(&[]),
+                set(&["https://host/db.duckdb"]),
+                set(&[]),
+                set(&["s3://b/k.duckdb"]),
+            ]
+        );
+        for stmt in &step.statements {
+            assert!(stmt.outputs.is_empty(), "{:?}", stmt.outputs);
+            assert!(stmt.unread_table_functions.is_empty());
+            for input in &stmt.inputs {
+                assert_eq!(stmt.kinds.get(input), Some(&AssetKind::Remote), "{input}");
+            }
         }
     }
 

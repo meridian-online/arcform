@@ -137,7 +137,7 @@ fn read_versions_parses_every_line_kind() {
     let dir = tempfile::tempdir().unwrap();
     assert!(read_versions(dir.path()).unwrap().is_empty());
     let lines = [
-        r#"{"at":"2026-10-17T01:02:03.004Z","protocol":"orders","file":"arcform.yaml","kind":"save","interface":"mcp","version":"v1","step":"load","change":"added"}"#,
+        r#"{"at":"2026-10-17T01:02:03.004Z","protocol":"orders","file":"arcform.yaml","kind":"save","author":"claude-code","interface":"mcp","version":"v1","step":"load","change":"added"}"#,
         r#"{"at":"2026-10-17T01:02:04.004Z","file":"arcform.yaml","kind":"checkpoint","interface":"terminal","version":"v2","steps":[{"step":"a","change":"edited"},{"step":"b","change":"removed"}]}"#,
         r#"{"at":"2026-10-17T01:02:05.004Z","file":"charts/a.yaml","kind":"save","version":"v3"}"#,
         "this is not a log line",
@@ -155,6 +155,7 @@ fn read_versions_parses_every_line_kind() {
         protocol: None,
         file: file.into(),
         kind: kind.into(),
+        author: None,
         interface: interface.map(Into::into),
         version: version.into(),
         steps: steps
@@ -164,6 +165,7 @@ fn read_versions_parses_every_line_kind() {
     };
     let named = |mut line: VersionLine| {
         line.protocol = Some("orders".into());
+        line.author = Some("claude-code".into());
         line
     };
     assert_eq!(

@@ -794,6 +794,7 @@ pub fn run_with_options(
     let publish = publish || manifest.publish_required();
 
     // Before anything else is checked, so a run refused below still names the file.
+    let git = contract::git_info(dir);
     let possible_copies = possible_copies(dir);
     for copy in &possible_copies {
         terminal::eprintln_warning(&copy.warning);
@@ -2015,6 +2016,7 @@ pub fn run_with_options(
             step_outcomes: &step_outcomes,
             steps_engine,
             possible_copies: possible_copies.clone(),
+            git: git.clone(),
             outputs,
         })
     };
@@ -9559,6 +9561,65 @@ steps:
 
     // ---- Live Protocol+Run contract ----
 
+    // The record names the commit the Protocol was at when the run began, and a clean checkout
+    // reads clean though the run wrote an untracked file and its own `build/` output.
+    #[test]
+    fn test_contract_names_the_commit_the_run_began_at() {
+        use crate::contract::Contract;
+
+        let dir = tempfile::tempdir().unwrap();
+        let yaml = "name: git\nsteps:\n  - name: make\n    command: echo hi > made.txt\n";
+        setup_project(dir.path(), yaml, &[]);
+        let git = |args: &[&str]| {
+            let ok = std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir.path())
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+                .args(args)
+                .status()
+                .unwrap()
+                .success();
+            assert!(ok, "git {args:?} failed");
+        };
+        git(&["init", "-q"]);
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "one"]);
+        let head = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir.path())
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap();
+        let head = String::from_utf8(head.stdout).unwrap().trim().to_string();
+
+        let engine = MockEngine::new();
+        engine.set_command_writes("echo hi > made.txt", &dir.path().join("made.txt"), b"hi\n");
+        let state = MockStateBackend::new();
+        run(dir.path(), &engine, &state, false).unwrap();
+        assert!(
+            dir.path().join("made.txt").exists(),
+            "the run wrote an untracked file"
+        );
+        assert!(
+            crate::contract::git_info(dir.path()).unwrap().dirty,
+            "read after the run, the tree is dirty"
+        );
+
+        let raw =
+            std::fs::read_to_string(dir.path().join("build/.arcform/runs/run-1.json")).unwrap();
+        let contract: Contract = serde_json::from_str(&raw).unwrap();
+        let recorded = contract
+            .run
+            .protocol
+            .git
+            .expect("a checkout records its commit");
+        assert_eq!(recorded.commit, head);
+        assert!(
+            !recorded.dirty,
+            "the run's own output must not make it dirty"
+        );
+    }
+
     // A successful run persists a deserializable JSON contract with a measured
     // row-count, per-statement SQL lineage, and a per-step + run_complete status
     // stream. Row-count is measured against a real DuckDB table pre-seeded into the
@@ -9616,9 +9677,9 @@ steps:
         assert_eq!(contract.run.engine.arc, env!("CARGO_PKG_VERSION"));
         // The commit arc was built from, which a build from a git checkout always knows;
         // `tests/build_commit.rs` checks it against git.
-        let commit = contract.run.engine.arc_commit.as_deref();
+        let commit = contract.run.engine.arc_git.clone();
         assert_eq!(commit, crate::contract::build_commit());
-        assert!(commit.is_some_and(|c| c.trim_end_matches("-dirty").len() == 40));
+        assert!(commit.is_some_and(|c| c.commit.len() == 40));
         assert!(contract.run.protocol.manifest_sha256.is_some());
 
         // (b) At least one asset with a dotted id + kind + a populated row_count.

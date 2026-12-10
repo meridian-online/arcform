@@ -230,9 +230,29 @@ fn dispatch(method: &str, params: &Value) -> std::result::Result<Value, (i64, St
     }
 }
 
+/// The name the client gave for itself in the `initialize` handshake, its
+/// `clientInfo.name`, kept for the life of the server: one `arc mcp` process
+/// serves one client.
+static CLIENT_NAME: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// The name the client of this server gave for itself, once it has said hello.
+pub(crate) fn client_name() -> Option<String> {
+    CLIENT_NAME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
 /// The `initialize` handshake result. Negotiates the client's requested `protocolVersion`:
 /// when this server supports it, else offers the newest it does.
 fn initialize_result(params: &Value) -> Value {
+    if let Some(name) = params
+        .get("clientInfo")
+        .and_then(|info| info.get("name"))
+        .and_then(Value::as_str)
+    {
+        *CLIENT_NAME.lock().unwrap_or_else(|e| e.into_inner()) = Some(name.to_string());
+    }
     let protocol_version = negotiate(params.get("protocolVersion").and_then(Value::as_str));
     json!({
         "protocolVersion": protocol_version,

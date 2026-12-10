@@ -38,6 +38,7 @@
 
 mod asset;
 mod asset_kind;
+mod author;
 mod bridge;
 mod chart_check;
 mod check;

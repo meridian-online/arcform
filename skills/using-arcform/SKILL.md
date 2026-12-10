@@ -22,6 +22,7 @@ A folder holding `arcform.yaml`, which lists the steps in order, and `models/`, 
 - **Recording runs nothing.** `sql_record`, `operation_record` and `operator_record` write a step into the spec. Nothing touches the data.
 - **A run runs.** `protocol_run` executes the steps: it writes tables and files and may reach the network. Say so before the first run of a step that fetches.
 - **History undoes edits.** Recording a step, editing the spec, and writing a schema, chart, dashboard, README or report through `protocol_write_file` or `report_write` each keep what they replaced. `history_list` and `history_restore` roll the spec, or one of those files, back.
+- **Versions name who made them.** Through MCP, arc names your versions with your client's name. From a shell, pass `--author <your name>` to each `arc` command that records (for example `--author claude-code`), or your versions are recorded under the user's name.
 - **A run keeps no versions.** History does not cover what a run writes: a run replaces its tables, and the files an export step writes, with no earlier version kept. Before re-running, say which tables and files it will overwrite.
 - **Looking is read-only.** `table_describe`, `sql_query`, `table_profile` and `table_validate` never write the database.
 
@@ -29,7 +30,7 @@ A folder holding `arcform.yaml`, which lists the steps in order, and `models/`, 
 | --- | --- | --- |
 | Make a Protocol | `arc create-protocol <dir> --name <name>` | `protocol_create` with `dir`, `name` |
 | Record a step | `arc sql record "<select>" --name <step> --description "<why>" --dir <dir>` | `sql_record` with `sql`, `name`, `description`, `dir` |
-| Run it | `arc run` | `protocol_run` with `dir` |
+| Run it | `arc run --dir <dir>` | `protocol_run` with `dir` |
 | Undo a change | `arc history restore <id> --file <file> --dir <dir>` | `history_restore` with `id`, `file`, `dir` |
 
 ## Where results land
