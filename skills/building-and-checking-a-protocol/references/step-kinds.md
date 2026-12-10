@@ -48,7 +48,7 @@ Address a step by its name, `steps[name=<step>]`, rather than by its place, `ste
 
 ## 3. An operator
 
-Use an operator for work that is not a query over tables already in the database. arc 0.2.0 holds these; `operator_describe` with no arguments lists the current set.
+Use an operator for work that is not a query over tables already in the database. arc 0.2.0 holds these; `operator_describe` with no arguments (`arc operator describe`) lists the current set.
 
 | Purpose | Operators |
 | --- | --- |
@@ -63,7 +63,7 @@ Read the operator's `with:` before recording it, and pass it as JSON. `operator_
 
 | Step | CLI | MCP |
 | --- | --- | --- |
-| The operator's `with:` schema | `arc operation describe <operator>` | `operator_describe` with `operator` |
+| The operator's `with:` schema | `arc operator describe <operator>` | `operator_describe` with `operator` |
 | Record it | `arc operator record <operator> --name <step> --with '<json>' --description "<why>" --dir <dir>` | `operator_record` with `operator`, `name`, `with`, `description`, `dir` |
 | Change one value of its `with:` | `arc edit-protocol --dir <dir> replace 'steps[name=<step>].with.<key>' <value>` | `protocol_edit` with `edit`, `path`, `value`, `dir` |
 

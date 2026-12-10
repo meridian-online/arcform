@@ -24,8 +24,8 @@ Before recording anything, know what the Protocol already makes and what arc can
 | Read the spec and its models | Read `arcform.yaml` and `models/` in the Protocol folder | `sql_query` with `sql`, `dir`: `SELECT content FROM read_text('<dir>/arcform.yaml')`, with the absolute path. Before the first run there is no database to query: the replies of the record tools you called are the spec |
 | List the operations arc holds | `arc operation list --json` | `operation_describe` (no arguments) |
 | Find an operation by another tool's word for it, such as `keep only` | `arc operation search --json "<words>"` | `operation_search` with `text` |
-| List the operators | None: the CLI has no listing; `arc operation describe <operator>` describes one | `operator_describe` with no arguments |
-| One operator's `with:` | `arc operation describe <operator>` | `operator_describe` with `operator` |
+| List the operators | `arc operator describe` | `operator_describe` with no arguments |
+| One operator's `with:` | `arc operator describe <operator>` | `operator_describe` with `operator` |
 | One operator step's values as set, in force and bounded by its input | `arc step describe <step> --dir <dir>` | `step_describe` with `step`, `dir` |
 | Each input table: rows, types, nulls | `arc table describe <table> --dir <dir>` | `table_describe` with `table`, `dir` |
 
@@ -47,7 +47,7 @@ Take the first that fits; `references/step-kinds.md` has the forms and the reaso
 
 1. **An operation arc holds**, when `sql_recognise` names one for your statement (`arc sql recognise "<statement>"`).
 2. **A SQL step** for any other statement: `sql_record` (`arc sql record`).
-3. **An operator** for fetching, entity resolution, embedding, projection, export or publishing: `operator_record` (`arc operator record`), with its `with:` from `operator_describe`.
+3. **An operator** for fetching, entity resolution, embedding, projection, export or publishing: `operator_record` (`arc operator record`), with its `with:` from `operator_describe` (`arc operator describe <operator>`).
 4. **A shell command**, last, only when none of these can do it.
 
 ## 4. Describe every step
