@@ -224,6 +224,105 @@ expect("review guidelines that no longer carry REVIEW.md are refused", code, out
 code, out = run(**{"DOTroborevDOTtoml": "[kata_context]\nmode = \"open\"\n"})
 expect("a .roborev.toml with no review_guidelines leaves REVIEW.md to roborev", code, out, 0)
 
+FEATURES = '\n[features]\ndefault = ["cli"]\ncli = ["http", "dep:clap"]\nhttp = []\nx = ["cli"]\n'
+GATED = ENGINE.replace("    fn runs_everywhere() {}\n", """    fn runs_everywhere() {}
+
+    #[cfg(GATE)]
+    mod gated {
+        #[test]
+        #[ignore = "needs a service"]
+        fn gated_one() {}
+    }
+""")
+LIB_LINE = "cargo test --workspace --lib -- --include-ignored"
+
+
+def gated(gate, flags=""):
+    return run(**{"Cargo.toml": CARGO + FEATURES, "src__engine.rs": GATED.replace("GATE", gate),
+                  "DOTgithub__workflows__ci.yml": WORKFLOW.replace(LIB_LINE, LIB_LINE.replace(" --lib", f" --lib{flags}"))})
+
+
+code, out = gated('feature = "x"')
+expect("an ignored test gated on a feature no command turns on is refused", code, out, 1,
+       "engine::extension_tests::gated::gated_one", "features: x")
+for flags in (" --features x", " -F x", " --features=cli,x", " -Fx", " --all-features"):
+    code, out = gated('feature = "x"', flags)
+    expect(f"a feature turned on by{flags} lets the command run the test", code, out, 0, "4 ignored tests run")
+code, out = gated('feature = "http"')
+expect("a feature a default pulls in is on", code, out, 0, "4 ignored tests run")
+code, out = gated('feature = "http"', " --no-default-features")
+expect("--no-default-features turns the defaults off", code, out, 1, "gated_one", "features: http")
+code, out = gated('feature = "cli"', " --no-default-features --features x")
+expect("a feature another feature pulls in is on", code, out, 0, "4 ignored tests run")
+code, out = gated('not(feature = "x")', " --features x")
+expect("a test gated off by a feature the command turns on is refused", code, out, 1, "gated_one")
+code, out = gated('not(feature = "x")', " --all-features")
+expect("--all-features turns on every feature, so not(feature) is off", code, out, 1, "gated_one")
+code, out = gated('feature = "typo"', " --all-features")
+expect("--all-features does not turn on a feature Cargo.toml lacks", code, out, 1, "gated_one", "features: typo")
+code, out = gated('all(unix, any(feature = "x", feature = "nope"))', " -F x")
+expect("a gate this check does not decide counts as met", code, out, 0, "4 ignored tests run")
+
+code, out = run(**{"src__lib.rs": LIB + '#[cfg(feature = "x")]\nmod gated;\n',
+                   "src__gated.rs": '#[test]\n#[ignore = "needs a service"]\nfn one() {}\n',
+                   "DOTgithub__workflows__ci.yml": WORKFLOW.replace("protocol_test\n", "protocol_test gated\n")})
+expect("a file declared under a feature gate carries it", code, out, 1, "src/gated.rs", "features: x")
+code, out = run(**{"src__lib.rs": LIB + '#[cfg(feature = "x")]\nmod gated;\n',
+                   "src__gated.rs": '#[test]\n#[ignore = "needs a service"]\nfn one() {}\n',
+                   "Cargo.toml": CARGO + FEATURES,
+                   "DOTgithub__workflows__ci.yml": WORKFLOW.replace("protocol_test\n", "protocol_test gated\n")
+                   .replace(LIB_LINE, LIB_LINE.replace(" --lib", " --lib --features x"))})
+expect("a file declared under a feature gate runs where the feature is on", code, out, 0, "4 ignored tests run")
+code, out = run(**{"tests__uv_operator.rs": '#![cfg(feature = "x")]\n' + INTEGRATION})
+expect("an integration test file gated with #![cfg(feature)] carries it", code, out, 1,
+       "a_uv_step_runs", "features: x")
+
+code, out = run(**{"src__operator.rs": EMBED + '\n#[cfg(any(test, feature = "mcp"))]\nmod more {\n'
+                   '    const G: &str = include_str!("../tests/fixtures/g.json");\n}\n'})
+expect("an embed under cfg(any(test, ...)) compiles into the crate and is required", code, out, 1,
+       "src/operator.rs", "tests/fixtures/g.json")
+code, out = run(**{"src__operator.rs": EMBED + '\n#[cfg(all(unix, test))]\nmod more {\n'
+                   '    const G: &str = include_str!("../tests/fixtures/g.json");\n}\n'})
+expect("an embed under cfg(all(test, ...)) is test code", code, out, 0)
+code, out = run(**{"src__operator.rs": EMBED + '\n#[cfg(any(test, feature = "mcp"))]\n'
+                   'const G: &str = include_str!("../tests/fixtures/g.json");\n'})
+expect("an embed in an item under cfg(any(test, ...)) is required", code, out, 1, "tests/fixtures/g.json")
+code, out = run(**{"src__operator.rs": EMBED + '\n#[cfg(test)]\nconst G: &str = include_str!("../tests/fixtures/g.json");\n'})
+expect("an embed in an item gated #[cfg(test)] is test code", code, out, 0)
+for text in ("fn f(x: u8) -> &'static str {" '\n    match x {\n        #[cfg(test)]\n        0 => "a",\n'
+             '        _ => include_str!("../tests/fixtures/g.json"),\n    }\n}\n',
+             'const A: &[&str] = &[#[cfg(test)] "a", include_str!("../tests/fixtures/g.json")];\n'):
+    code, out = run(**{"src__operator.rs": EMBED + text})
+    expect("a gate on an earlier arm or element does not reach a later embed", code, out, 1,
+           "tests/fixtures/g.json")
+code, out = run(**{"src__operator.rs": EMBED + '\n#[cfg(test)]\nconst R: Result<&str, ()> = '
+                   'Ok(include_str!("../tests/fixtures/g.json"));\n'})
+expect("a gated item's commas do not end its gate", code, out, 0)
+G = 'include_str!("../tests/fixtures/g.json")'
+for name, text, want in (
+        ("an `if let` under a gate does not gate what follows it",
+         f"fn f(o: Option<u8>) -> &'static str {{\n    #[cfg(test)]\n    if let Some(_) = o {{}}\n    {G}\n}}\n", 1),
+        ("a gated struct with a const generic does not gate later items",
+         f"#[cfg(test)]\nstruct S<const N: usize> {{ a: [u8; N] }}\nfn f() -> &'static str {{ {G} }}\n", 1),
+        ("a gated const block holds its own gate only",
+         f"fn f() {{\n    #[cfg(test)]\n    const {{ let _ = {G}; }}\n}}\nfn g() -> &'static str {{ {G} }}\n", 1),
+        ("a gated const block is test code",
+         f"fn f() {{\n    #[cfg(test)]\n    const {{ let _ = {G}; }}\n}}\n", 0),
+        ("an ungated struct with a const generic leaves a later gated const to its gate",
+         f"#[derive(Debug)]\nstruct S<const N: usize> {{ a: [u8; N] }}\n#[cfg(test)]\nconst X: &str = {G};\n", 0),
+        ("a gated generic impl keeps its gate past the commas in its header",
+         f"struct Foo<A, B>(A, B);\n#[cfg(test)]\nimpl<A, B> Foo<A, B> where A: Clone, {{\n"
+         f"    fn f() -> &'static str {{ {G} }}\n}}\n", 0),
+        ("a pub(crate) gated static is test code",
+         f"#[cfg(test)]\npub(crate) static X: &str = {G};\n", 0)):
+    code, out = run(**{"src__operator.rs": EMBED + text})
+    expect(name, code, out, want, *(["tests/fixtures/g.json"] if want else []))
+code, out = run(**{"src__operator.rs": EMBED + '\n#[cfg(test)]\nconst fn f() -> u8 { 1 }\n'
+                   'static G: &str = include_str!("../tests/fixtures/g.json");\n'})
+expect("a gated const fn's gate ends with its body", code, out, 1, "tests/fixtures/g.json")
+code, out = run(**{"src__operator.rs": '#![cfg(test)]\nconst G: &str = include_str!("../tests/fixtures/g.json");\n'})
+expect("an embed in a file gated #![cfg(test)] is test code", code, out, 0)
+
 code, out = run(**{"src__engine.rs": ENGINE + "\n}\n"})
 expect("an unbalanced file is an error, not a pass", code, out, 2, "unbalanced")
 
