@@ -214,6 +214,29 @@ impl DucklakePublishConfig {
     }
 }
 
+/// The statements a step from `with` runs for its keys: the credential's secret,
+/// with `lookup` standing in for the environment, and the catalog's `ATTACH`. For
+/// the test that holds a key left out to taking no value.
+#[cfg(test)]
+pub(super) fn plan(
+    with: &Value,
+    dir: &Path,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> Result<serde_json::Value> {
+    let cfg = DucklakePublishConfig::parse(with)?;
+    let secret = match &cfg.credential {
+        None => None,
+        Some(credential) => Some(
+            credential.create_secret_sql(
+                &credential
+                    .resolve(lookup)
+                    .map_err(|missing| invalid(format!("unset: {}", missing.join(", "))))?,
+            ),
+        ),
+    };
+    Ok(serde_json::json!({ "secret": secret, "attach": cfg.attach_sql(dir) }))
+}
+
 impl CredentialConfig {
     fn validate(&self) -> Result<()> {
         if !is_identifier(&self.kind) {

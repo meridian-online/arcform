@@ -444,11 +444,13 @@ jobs:
       - name: test (mcp feature)
         run: cargo test --workspace --features mcp
 
-      # `opendal` is off by default, so run the OpenDAL S3 remote freshness tests here
-      # (the opendal dependency graph is already built by the clippy step above).
+      # `opendal` is off by default, so run the OpenDAL S3 remote freshness tests and
+      # the opendal_fetch operator tests here (the opendal dependency graph is already
+      # built by the clippy step above).
       - name: test (opendal remote freshness)
         run: |
           cargo test --workspace --features opendal --lib remote_freshness
+          cargo test --workspace --features opendal --lib operator::tests::opendal_fetch
           cargo test --workspace --features opendal --test remote_reads
 
       # A library user links arc with `default-features = false` and no transport, and

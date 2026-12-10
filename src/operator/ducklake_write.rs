@@ -387,6 +387,29 @@ impl DucklakeWriteConfig {
         Ok(())
     }
 
+    /// Each table's file and the key its readable copy is uploaded to, for the
+    /// tables that name one.
+    #[cfg(any(feature = "http-fetch", test))]
+    fn readable_copies(&self, dir: &Path) -> Vec<(std::path::PathBuf, String)> {
+        self.tables
+            .iter()
+            .filter_map(|t| {
+                t.readable_copy
+                    .as_ref()
+                    .map(|key| (dir.join(&t.from), key.clone()))
+            })
+            .collect()
+    }
+
+    /// Each extra file and the key it is uploaded to.
+    #[cfg(any(feature = "http-fetch", test))]
+    fn extra_files(&self, dir: &Path) -> Vec<(std::path::PathBuf, String)> {
+        self.files
+            .iter()
+            .map(|f| (dir.join(&f.from), f.to.clone()))
+            .collect()
+    }
+
     /// The key the run log is uploaded to.
     fn log_key(&self, run_id: &str) -> String {
         format!("{}{run_id}.json", self.runs)
@@ -419,6 +442,55 @@ impl DucklakeWriteConfig {
             pinned_prefix: Some(pinned_prefix(&self.catalog)),
         }
     }
+}
+
+impl TableConfig {
+    /// The columns rows are matched on: `key`, or when it is left out the
+    /// descriptor's `primaryKey`, as the schema says.
+    #[cfg(any(feature = "http-fetch", test))]
+    fn match_key(&self, primary_key: &[String]) -> Vec<String> {
+        self.key.clone().unwrap_or_else(|| primary_key.to_vec())
+    }
+}
+
+/// What a step from `with` acts on for each key: the files it uploads and their
+/// keys, the manifest it keeps, each table's match key and manifest keys, and the
+/// credential's values, with `lookup` standing in for the environment and
+/// `primary_key` for each descriptor's. For the test that holds a key left out to
+/// taking no value.
+#[cfg(test)]
+pub(super) fn plan(
+    with: &Value,
+    dir: &Path,
+    primary_key: &[String],
+    lookup: impl Fn(&str) -> Option<String>,
+) -> Result<serde_json::Value> {
+    let cfg = DucklakeWriteConfig::parse(with)?;
+    let credential = cfg
+        .credential
+        .resolve(lookup)
+        .map_err(|missing| invalid(format!("unset: {}", missing.join(", "))))?;
+    Ok(serde_json::json!({
+        // By file, so a copy left out of one table leaves the others where they were.
+        "readable_copies": cfg
+            .readable_copies(dir)
+            .into_iter()
+            .map(|(from, key)| (from.display().to_string(), serde_json::json!(key)))
+            .collect::<serde_json::Map<_, _>>(),
+        "files": cfg.extra_files(dir),
+        "manifest": cfg.manifest,
+        "tables": cfg.tables.iter().map(|t| serde_json::json!({
+            "key": t.match_key(primary_key),
+            "manifest_extra": t.manifest_extra,
+        })).collect::<Vec<_>>(),
+        "credential": {
+            "bucket": credential.bucket,
+            "key_id": credential.key_id,
+            "secret": credential.secret,
+            "location": credential.location,
+            "region": credential.region,
+        },
+    }))
 }
 
 /// `catalog/open.ducklake` → `catalog/open-`.
@@ -604,7 +676,7 @@ fn prepare(dir: &Path, t: &TableConfig) -> Result<Prepared> {
         })?;
     let (columns, rows) = parquet_shape(&parquet)?;
     let descriptor = table_descriptor(&t.table, &descriptor, &columns)?;
-    let key = t.key.clone().unwrap_or_else(|| descriptor.key.clone());
+    let key = t.match_key(&descriptor.key);
     Ok(Prepared {
         input: TableInput {
             table: t.table.clone(),
@@ -721,26 +793,14 @@ impl Job<'_> {
     }
 
     fn readable(&self) -> Vec<(PathBuf, String)> {
-        self.cfg
-            .tables
-            .iter()
-            .zip(&self.prepared)
-            .filter_map(|(t, p)| {
-                t.readable_copy
-                    .as_ref()
-                    .map(|key| (p.input.parquet.clone(), key.clone()))
-            })
-            .collect()
+        self.cfg.readable_copies(self.dir)
     }
 
     fn extra(&self) -> Vec<ExtraFile> {
         self.cfg
-            .files
-            .iter()
-            .map(|f| ExtraFile {
-                from: self.dir.join(&f.from),
-                to: f.to.clone(),
-            })
+            .extra_files(self.dir)
+            .into_iter()
+            .map(|(from, to)| ExtraFile { from, to })
             .collect()
     }
 
