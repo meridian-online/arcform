@@ -212,15 +212,40 @@ fn the_run_log_readers_take_the_newest_run_on_the_chosen_target() {
         text(&out.stderr)
     );
 
-    // `arc report write` reports the newest run on the target.
-    let out = arc(
-        p,
-        &["report", "write", "--target", "prod"],
-        None,
-        "The answer.\n",
+    // `arc report write` reports the newest run on the target, and checks the charts
+    // against the database of the target the reported run was on: here a chart reads a
+    // column only prod's `t` has.
+    duckdb::Connection::open(p.join("run.duckdb"))
+        .unwrap()
+        .execute_batch("CREATE TABLE t AS SELECT 'none' AS label")
+        .unwrap();
+    duckdb::Connection::open(p.join("prod.duckdb"))
+        .unwrap()
+        .execute_batch("CREATE TABLE t AS SELECT 'prod' AS label, 1 AS prod_only")
+        .unwrap();
+    std::fs::create_dir_all(p.join("charts")).unwrap();
+    std::fs::write(
+        p.join("charts/c.yaml"),
+        "plot:\n  - mark: barY\n    data: { from: t }\n    x: label\n    y: prod_only\n",
+    )
+    .unwrap();
+    let report = |args: &[&str]| {
+        let mut all = vec!["report", "write"];
+        all.extend_from_slice(args);
+        let out = arc(p, &all, None, "The answer.\n");
+        assert!(out.status.success(), "{}", text(&out.stderr));
+        std::fs::read_to_string(p.join("report.md")).unwrap()
+    };
+    for args in [&["--target", "prod"][..], &["--run", &prod][..]] {
+        let written = report(args);
+        assert!(written.contains(&prod), "{args:?}: {written}");
+        assert!(!written.contains(&untargeted), "{args:?}: {written}");
+        assert!(!written.contains("- Check:"), "{args:?}: {written}");
+    }
+    let written = report(&[]);
+    assert!(written.contains(&untargeted), "{written}");
+    assert!(
+        written.contains("- Check:") && written.contains("prod_only"),
+        "the untargeted run's t has no prod_only: {written}"
     );
-    assert!(out.status.success(), "{}", text(&out.stderr));
-    let report = std::fs::read_to_string(p.join("report.md")).unwrap();
-    assert!(report.contains(&prod), "{report}");
-    assert!(!report.contains(&untargeted), "{report}");
 }

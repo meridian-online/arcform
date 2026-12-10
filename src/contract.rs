@@ -538,9 +538,10 @@ pub(crate) fn newest_contract(runs: &Path) -> Option<PathBuf> {
         .max()
 }
 
-/// The newest contract under `runs` whose run was on `target`. A record that cannot be read
-/// says no target, so it is passed over.
-fn newest_contract_on(runs: &Path, target: &str) -> Option<PathBuf> {
+/// The newest contract under `runs` whose run was on `target`, or `None` when no run was.
+/// A record newer than that run that cannot be read is refused, as the newest record is
+/// without a target: it may be the target's newest run.
+fn newest_contract_on(runs: &Path, target: &str) -> crate::error::Result<Option<PathBuf>> {
     #[derive(Deserialize)]
     struct Head {
         run: HeadRun,
@@ -550,18 +551,30 @@ fn newest_contract_on(runs: &Path, target: &str) -> Option<PathBuf> {
         #[serde(default)]
         target: Option<String>,
     }
-    let mut paths: Vec<PathBuf> = std::fs::read_dir(runs)
-        .ok()?
+    let Ok(entries) = std::fs::read_dir(runs) else {
+        return Ok(None);
+    };
+    let mut paths: Vec<PathBuf> = entries
         .filter_map(|e| e.ok().map(|e| e.path()))
         .filter(|p| p.is_file() && p.extension().is_some_and(|e| e == "json"))
         .collect();
     paths.sort_unstable_by(|a, b| b.cmp(a));
-    paths.into_iter().find(|path| {
-        std::fs::read_to_string(path)
-            .ok()
-            .and_then(|json| serde_json::from_str::<Head>(&json).ok())
-            .is_some_and(|head| head.run.target.as_deref() == Some(target))
-    })
+    for path in paths {
+        let json = std::fs::read_to_string(&path).map_err(|e| crate::error::Error::FileRead {
+            path: path.clone(),
+            source: e,
+        })?;
+        let head: Head = serde_json::from_str(&json).map_err(|e| {
+            crate::record::refused(format!(
+                "the run contract {} is unreadable: {e}",
+                path.display()
+            ))
+        })?;
+        if head.run.target.as_deref() == Some(target) {
+            return Ok(Some(path));
+        }
+    }
+    Ok(None)
 }
 
 /// The contract of the run `run_id` names, or of the newest run, in the Protocol
@@ -597,7 +610,7 @@ pub(crate) fn load_contract(
                 dir.display()
             ))
         })?,
-        (None, Some(name)) => newest_contract_on(&runs, name).ok_or_else(|| {
+        (None, Some(name)) => newest_contract_on(&runs, name)?.ok_or_else(|| {
             refuse(format!(
                 "{} has not run on target {name} yet: run it there first (arc run --target \
                  {name}, or protocol_run with ARC_TARGET={name})",
@@ -2159,11 +2172,10 @@ steps:
             record["run"]["target"] = target.into();
             std::fs::write(runs.join(format!("{id}.json")), record.to_string()).unwrap();
         }
-        // A record that cannot be read is passed over by the target's search.
-        std::fs::write(runs.join("20261001-000005-eeeeeeee.json"), "{").unwrap();
         let id = |run: Option<&str>, target: Option<&str>| {
             load_contract(dir.path(), run, target).map(|c| c.run.run_id)
         };
+        assert_eq!(id(None, None).unwrap(), "20261001-000004-dddddddd");
         assert_eq!(id(None, Some("prod")).unwrap(), "20261001-000002-bbbbbbbb");
         assert_eq!(
             id(None, Some("staging")).unwrap(),
@@ -2189,9 +2201,13 @@ steps:
         );
         let err = id(None, Some("qa")).unwrap_err().to_string();
         assert!(err.contains("has not run on target qa"), "{err}");
-        // Without a target, the newest record of any target: here the unreadable one.
-        let err = id(None, None).unwrap_err().to_string();
-        assert!(err.contains("unreadable"), "{err}");
+        // A newest record that cannot be read is refused with a target as without one: it
+        // may be the target's newest run, so an older one is not shown in its place.
+        std::fs::write(runs.join("20261001-000005-eeeeeeee.json"), "{").unwrap();
+        for target in [None, Some("prod")] {
+            let err = id(None, target).unwrap_err().to_string();
+            assert!(err.contains("unreadable"), "{target:?}: {err}");
+        }
     }
 
     #[test]
