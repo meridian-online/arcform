@@ -6,7 +6,7 @@ use std::path::Path;
 use std::process::Command;
 
 /// What git says about this checkout: the full `HEAD` commit, with `-dirty` when a path
-/// that goes into the binary differs from it. `None` when git cannot answer here, or the
+/// that goes into the binary (`BUILT_FROM` in `build.rs`) differs from it. `None` when git cannot answer here, or the
 /// crate is not the top of a git working tree (a packaged copy), so the commit is unknown.
 fn checkout_commit() -> Option<String> {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -32,6 +32,7 @@ fn checkout_commit() -> Option<String> {
         "--",
         "src",
         "skills",
+        "operators",
         "Cargo.toml",
         "Cargo.lock",
         "build.rs",

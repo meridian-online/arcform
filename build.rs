@@ -65,9 +65,18 @@ fn link_bundled_duckdb() {
     }
 }
 
-/// The paths whose contents go into the binary. A change under one of them reruns this
-/// script, so the `-dirty` mark follows an edit to the source as well as a new commit.
-const BUILT_FROM: &[&str] = &["src", "skills", "Cargo.toml", "Cargo.lock", "build.rs"];
+/// The paths whose contents go into the binary: the source, the skills, the operator scripts
+/// `src/operator.rs` embeds with `include_str!`, and the files that set how it is built. A
+/// change under one of them reruns this script, so the `-dirty` mark follows an edit to any
+/// of them as well as a new commit. `tests/build_commit.rs` holds the same list.
+const BUILT_FROM: &[&str] = &[
+    "src",
+    "skills",
+    "operators",
+    "Cargo.toml",
+    "Cargo.lock",
+    "build.rs",
+];
 
 /// Sets `ARCFORM_BUILD_COMMIT` to the full commit arc is built from, with `-dirty` when a
 /// path in `BUILT_FROM` differs from that commit, and `ARCFORM_VERSION_LINE` to what
@@ -99,7 +108,6 @@ fn build_commit() {
     };
     println!("cargo:rustc-env=ARCFORM_BUILD_COMMIT={commit}");
     println!("cargo:rustc-env=ARCFORM_VERSION_LINE={line}");
-    println!("cargo:rerun-if-changed=.cargo_vcs_info.json");
 }
 
 fn git(dir: &Path, args: &[&str]) -> Option<String> {
@@ -125,7 +133,10 @@ fn git_commit(dir: &Path) -> Option<String> {
         return None;
     }
     // Rerun when HEAD moves (a checkout, a commit, a reset), when the branch it names moves,
-    // when refs are packed, when the index changes, and when a built path is edited.
+    // when refs are packed, when the index changes, and when a built path is edited. Cargo
+    // takes a path that does not exist as changed on every build, so a missing one is
+    // watched through the nearest folder above it that exists: a branch held only in
+    // `packed-refs` gets its own file there when it next moves.
     let mut watch = vec!["HEAD".to_string(), "packed-refs".into(), "index".into()];
     if let Some(head_ref) = git(dir, &["symbolic-ref", "-q", "HEAD"]) {
         watch.push(head_ref);
@@ -137,11 +148,15 @@ fn git_commit(dir: &Path) -> Option<String> {
             } else {
                 dir.join(path)
             };
-            println!("cargo:rerun-if-changed={}", path.display());
+            if let Some(existing) = path.ancestors().find(|p| p.exists()) {
+                println!("cargo:rerun-if-changed={}", existing.display());
+            }
         }
     }
     for path in BUILT_FROM {
-        println!("cargo:rerun-if-changed={path}");
+        if dir.join(path).exists() {
+            println!("cargo:rerun-if-changed={path}");
+        }
     }
     let mut status = vec!["status", "--porcelain", "--"];
     status.extend(BUILT_FROM);
@@ -152,6 +167,7 @@ fn git_commit(dir: &Path) -> Option<String> {
 /// `git.sha1` (and `git.dirty`) from the `.cargo_vcs_info.json` that `cargo package` writes.
 fn packaged_commit(dir: &Path) -> Option<String> {
     let text = fs::read_to_string(dir.join(".cargo_vcs_info.json")).ok()?;
+    println!("cargo:rerun-if-changed=.cargo_vcs_info.json");
     let sha = json_string_after(&text, "\"sha1\"")?;
     if sha.len() != 40 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
