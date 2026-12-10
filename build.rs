@@ -99,7 +99,7 @@ fn build_commit() {
         .or_else(|| {
             std::env::var("ARCFORM_SOURCE_COMMIT")
                 .ok()
-                .filter(|c| is_commit(c.trim_end_matches("-dirty")))
+                .filter(|c| is_commit(c.strip_suffix("-dirty").unwrap_or(c)))
         })
         .unwrap_or_default();
     let version = std::env::var("CARGO_PKG_VERSION").unwrap();
@@ -149,19 +149,27 @@ fn git_commit(dir: &Path) -> Option<String> {
     // when refs are packed, when the index changes, and when a built path is edited. Cargo
     // takes a path that does not exist as changed on every build, so a missing one is
     // watched through the nearest folder above it that exists: a branch held only in
-    // `packed-refs` gets its own file there when it next moves.
-    let mut watch = vec!["HEAD".to_string(), "packed-refs".into(), "index".into()];
+    // `packed-refs` gets its own file there when it next moves. A missing `packed-refs` is
+    // left unwatched rather than watched through the whole git folder, which every fetch
+    // touches: refs are packed only by moving loose refs, whose folder is watched.
+    let mut watch = vec![("HEAD".to_string(), false), ("index".into(), false)];
+    watch.push(("packed-refs".into(), true));
     if let Some(head_ref) = git(dir, &["symbolic-ref", "-q", "HEAD"]) {
-        watch.push(head_ref);
+        watch.push((head_ref, false));
     }
-    for name in watch {
+    for (name, only_if_present) in watch {
         if let Some(path) = git(dir, &["rev-parse", "--git-path", &name]) {
             let path = if Path::new(&path).is_absolute() {
                 PathBuf::from(path)
             } else {
                 dir.join(path)
             };
-            if let Some(existing) = path.ancestors().find(|p| p.exists()) {
+            let existing = if only_if_present {
+                path.exists().then_some(path.as_path())
+            } else {
+                path.ancestors().find(|p| p.exists())
+            };
+            if let Some(existing) = existing {
                 println!("cargo:rerun-if-changed={}", existing.display());
             }
         }
