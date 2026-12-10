@@ -9561,8 +9561,8 @@ steps:
 
     // ---- Live Protocol+Run contract ----
 
-    // The record names the commit the Protocol was at, and a clean checkout reads clean with the
-    // run's own `build/` output present.
+    // The record names the commit the Protocol was at when the run began, and a clean checkout
+    // reads clean though the run wrote an untracked file and its own `build/` output.
     #[test]
     fn test_contract_names_the_commit_the_run_began_at() {
         use crate::contract::Contract;
@@ -9582,7 +9582,6 @@ steps:
             assert!(ok, "git {args:?} failed");
         };
         git(&["init", "-q"]);
-        std::fs::write(dir.path().join(".gitignore"), "build/\n").unwrap();
         git(&["add", "."]);
         git(&["commit", "-q", "-m", "one"]);
         let head = std::process::Command::new("git")
