@@ -175,7 +175,7 @@ pub(crate) fn hold(
     parquet: &Path,
     references: &BTreeMap<String, PathBuf>,
 ) -> Result<(), Vec<String>> {
-    let conn = duckdb::Connection::open_in_memory()
+    let conn = crate::scratch_duckdb::open_in_memory()
         .map_err(|e| vec![format!("could not open DuckDB to read the data: {e}")])?;
     // An offset-free datetime bound or enum member means the same instant on every host.
     // Without ICU there is no TimeZone setting and DuckDB already reads them as UTC.
@@ -784,7 +784,7 @@ mod tests {
     fn parquet(select: &str) -> (tempfile::TempDir, PathBuf) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("data.parquet");
-        let conn = duckdb::Connection::open_in_memory().unwrap();
+        let conn = crate::scratch_duckdb::open_in_memory().unwrap();
         conn.execute_batch(&format!(
             "COPY ({select}) TO '{}' (FORMAT parquet);",
             path.display().to_string().replace('\'', "''")

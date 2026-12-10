@@ -44,7 +44,7 @@ pub(crate) fn open_read_only(dir: &Path, target: Option<&str>) -> Result<(Connec
         .access_mode(AccessMode::ReadOnly)
         .and_then(|c| c.with("autoinstall_known_extensions", "false"))
         .map_err(db_error)?;
-    let conn = Connection::open_with_flags(&path, config).map_err(|e| {
+    let conn = crate::scratch_duckdb::open_with_flags(&path, config).map_err(|e| {
         if is_lock_error(&e.to_string()) {
             lock_refusal(&path)
         } else {

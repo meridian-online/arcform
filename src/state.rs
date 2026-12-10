@@ -257,7 +257,7 @@ impl DuckDbStateBackend {
         {
             let _ = std::fs::create_dir_all(parent);
         }
-        duckdb::Connection::open(&self.db_path).map_err(|e| Error::StateBackend(e.to_string()))
+        crate::scratch_duckdb::open(&self.db_path).map_err(|e| Error::StateBackend(e.to_string()))
     }
 }
 
@@ -433,7 +433,7 @@ impl DuckDbStateBackend {
             .access_mode(duckdb::AccessMode::ReadOnly)
             .and_then(|c| c.with("autoinstall_known_extensions", "false"))
             .map_err(failed)?;
-        let conn = duckdb::Connection::open_with_flags(&self.db_path, config).map_err(failed)?;
+        let conn = crate::scratch_duckdb::open_with_flags(&self.db_path, config).map_err(failed)?;
         let columns: Vec<String> = conn
             .prepare(
                 "SELECT column_name FROM information_schema.columns \

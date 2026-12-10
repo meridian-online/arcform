@@ -184,7 +184,7 @@ pub(crate) fn history_from_csv(path: &Path) -> Result<Vec<HistoryRow>> {
         path: path.to_path_buf(),
         reason,
     };
-    let conn = duckdb::Connection::open_in_memory().map_err(|e| refuse(e.to_string()))?;
+    let conn = crate::scratch_duckdb::open_in_memory().map_err(|e| refuse(e.to_string()))?;
     let literal = path.to_string_lossy().replace('\'', "''");
     let sql = format!(
         "SELECT run_id, run_at, name, value FROM read_csv('{literal}', columns = \
@@ -506,7 +506,7 @@ pub(crate) fn measure_tables(db_path: &Path, tables: &[String]) -> IndexMap<Stri
     else {
         return values;
     };
-    let Ok(conn) = duckdb::Connection::open_with_flags(db_path, config) else {
+    let Ok(conn) = crate::scratch_duckdb::open_with_flags(db_path, config) else {
         return values;
     };
     for table in tables {
