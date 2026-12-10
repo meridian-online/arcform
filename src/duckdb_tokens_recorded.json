@@ -36,6 +36,7 @@
 "ATTACH IF NOT EXISTS 'https://host/db.duckdb' AS r (READ_ONLY);":[[0,"ATTACH"],[7,"IF"],[10,"NOT"],[14,"EXISTS"],[21,"'https://host/db.duckdb'"],[46,"AS"],[49,"r"],[51,"("],[52,"READ_ONLY"],[61,")"],[62,";"]],
 "ATTACH IF NOT EXISTS 'side.db' AS side;":[[0,"ATTACH"],[7,"IF"],[10,"NOT"],[14,"EXISTS"],[21,"'side.db'"],[31,"AS"],[34,"side"],[38,";"]],
 "ATTACH OR REPLACE DATABASE 's3://b/k.duckdb' AS s;":[[0,"ATTACH"],[7,"OR"],[10,"REPLACE"],[18,"DATABASE"],[27,"'s3://b/k.duckdb'"],[45,"AS"],[48,"s"],[49,";"]],
+"CALL dbgen(sf = 1);":[[0,"CALL"],[5,"dbgen"],[10,"("],[11,"sf"],[14,"="],[16,"1"],[17,")"],[18,";"]],
 "CALL ducklake_add_data_files('open', 'naics', 'dist/naics.parquet');":[[0,"CALL"],[5,"ducklake_add_data_files"],[28,"("],[29,"'open'"],[35,","],[37,"'naics'"],[44,","],[46,"'dist/naics.parquet'"],[66,")"],[67,";"]],
 "CALL enable_peg_parser();":[[0,"CALL"],[5,"enable_peg_parser"],[22,"("],[23,")"],[24,";"]],
 "CALL pragma_version();":[[0,"CALL"],[5,"pragma_version"],[19,"("],[20,")"],[21,";"]],
