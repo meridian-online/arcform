@@ -1992,14 +1992,19 @@ fn enter_protocol_dir(dir: &Path) -> Result<PathBuf> {
         "ARCFORM_DB_DIR",
         "ARCFORM_HISTORY_DIR",
         "ARCFORM_ASSETS_DIR",
+        "ARCFORM_ASSETS_CATALOGUE",
+        "ARCFORM_FETCH_CACHE",
+        "FINETYPE_DUCKDB_EXT",
         "ARC_DUCKDB_BIN",
     ] {
         if let Some(value) = std::env::var_os(var) {
             let path = Path::new(&value);
-            // A bare program name (`duckdb`) is looked up on PATH, not in a folder.
-            let bare = var == "ARC_DUCKDB_BIN" && path.components().count() == 1;
-            // An empty value is left for the reader that refuses it by name.
-            if path.is_relative() && !bare && !value.is_empty() {
+            // Empty, blank and `off` (the fetch cache's switch) are not paths: each reader
+            // handles them itself.
+            let text = value.to_string_lossy();
+            let not_a_path = text.trim().is_empty()
+                || (var == "ARCFORM_FETCH_CACHE" && text.eq_ignore_ascii_case("off"));
+            if path.is_relative() && !not_a_path {
                 // SAFETY: this runs at the start of `arc run`, before any thread is started.
                 unsafe { std::env::set_var(var, std::path::absolute(path)?) };
             }
