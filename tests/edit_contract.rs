@@ -638,6 +638,34 @@ fn a_block_scalars_header_comment_stays_on_the_key_line() {
             "{value:?}"
         );
     }
+    // A value whose last line is inside a block scalar body takes the comment
+    // on its first line, where it is still a comment.
+    let tagged = SpecEdit::Replace {
+        path: vec!["note".into()],
+        value: "!!str |\n  second".into(),
+    };
+    assert_eq!(
+        apply_yaml_edits(text, &[tagged]).unwrap(),
+        "note: !!str |  # header\n  second\nnext: 1\n"
+    );
+    let item = SpecEdit::Replace {
+        path: vec!["steps".into(), 0.into()],
+        value: "name: a\n  sql: |\n    select 1".into(),
+    };
+    assert_eq!(
+        apply_yaml_edits("steps:\n- |  # header\n    first\n- x\n", &[item]).unwrap(),
+        "steps:\n- name: a  # header\n  sql: |\n    select 1\n- x\n"
+    );
+    // A quoted value over two lines takes it on its last line, after the
+    // closing quote, not inside the string.
+    let quoted = SpecEdit::Replace {
+        path: vec!["note".into()],
+        value: "\"a\n  b\"".into(),
+    };
+    assert_eq!(
+        apply_yaml_edits(text, &[quoted]).unwrap(),
+        "note: \"a\n  b\"  # header\nnext: 1\n"
+    );
     let crlf = SpecEdit::Replace {
         path: vec!["note".into()],
         value: "\r\n  - x".into(),

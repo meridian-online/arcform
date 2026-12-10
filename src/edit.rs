@@ -781,18 +781,38 @@ fn replace_value(text: &str, path: &[PathPart], value: &str) -> Result<String> {
     let Some(comment) = header_comment else {
         return Ok(splice(text, start, end, value));
     };
-    // The old block scalar's header comment stays on the key's line: ahead of
-    // a block value, at the end of a new block scalar's header line, and
-    // otherwise after the new value.
-    let at = if block_value {
-        0
-    } else if value.starts_with(['|', '>']) {
-        value.find(['\r', '\n']).unwrap_or(value.len())
-    } else {
-        value.trim_end_matches(['\r', '\n']).len()
+    // The old block scalar's header comment stays on the key's line, ahead of
+    // a block value. Otherwise it goes at the end of the new value's first
+    // line (a new block scalar's header line, a one-line value) or, failing
+    // that, its last line: whichever leaves it a comment, not text inside the
+    // new value, which the document's loaded value shows. With neither, the
+    // edit is refused rather than dropping the comment.
+    if block_value {
+        return Ok(splice(text, start, end, &format!("{comment}{value}")));
+    }
+    let uncommented = splice(text, start, end, value);
+    let Ok(wanted) = serde_yaml::from_str::<serde_yaml::Value>(&uncommented) else {
+        // The edit breaks the document whatever happens to the comment; the
+        // caller's check refuses it.
+        return Ok(uncommented);
     };
-    let replacement = format!("{}{comment}{}", &value[..at], &value[at..]);
-    Ok(splice(text, start, end, &replacement))
+    let first_line = value.find(['\r', '\n']).unwrap_or(value.len());
+    let last_line = value.trim_end_matches(['\r', '\n']).len();
+    for at in [first_line, last_line] {
+        let replacement = format!("{}{comment}{}", &value[..at], &value[at..]);
+        let commented = splice(text, start, end, &replacement);
+        if serde_yaml::from_str::<serde_yaml::Value>(&commented).is_ok_and(|got| got == wanted) {
+            return Ok(commented);
+        }
+    }
+    Err(target_err(
+        path,
+        format!(
+            "the old block scalar's header comment {:?} has no place in the new value \
+             where it stays a comment",
+            comment.trim_start()
+        ),
+    ))
 }
 
 /// The comment on a block scalar's header line (`|  # header`), with the
