@@ -14650,6 +14650,25 @@ out: build/records.jsonl
         );
     }
 
+    /// A step's run takes its extraction from `extraction`, so a `pattern` that is
+    /// no regex is refused there, and never read as selecting nothing.
+    #[test]
+    fn archive_extract_extraction_refuses_a_pattern_that_is_no_regex() {
+        let with: Value =
+            serde_yaml::from_str("archive: a.zip\npattern: '(unclosed'\ndest: out").unwrap();
+        let cfg = ArchiveExtractConfig::parse(&with).expect("the config reads");
+        let refused = cfg
+            .extraction(Path::new("/protocol"))
+            .err()
+            .map(|e| e.to_string());
+        assert!(
+            refused
+                .as_deref()
+                .is_some_and(|e| e.contains("invalid `pattern` regex")),
+            "an extraction from a pattern that is no regex must be refused, got {refused:?}"
+        );
+    }
+
     #[test]
     fn archive_extract_rejects_bad_config() {
         // neither `members` nor `pattern` — nothing to select
