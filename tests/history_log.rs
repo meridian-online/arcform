@@ -32,8 +32,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use arcform::spec::{
-    HistoryKind, HistoryWay, LocalHistory, MANIFEST_FILENAME, RecordedStep, SpecEdit,
-    VERSIONS_FILENAME, edit_spec_with_history, record_step_with_history,
+    HistoryAuthor, HistoryKind, HistoryWay, LocalHistory, MANIFEST_FILENAME, RecordedStep,
+    SpecEdit, VERSIONS_FILENAME, edit_spec_with_history, record_step_with_history,
 };
 
 const MANIFEST: &str = "\
@@ -50,6 +50,9 @@ const ORDERS_SQL: &str = "\
 CREATE OR REPLACE TABLE orders AS
 SELECT * FROM (VALUES (1, 50), (2, 150)) AS t(id, amount);
 ";
+
+/// The account name every `arc` these tests run records under.
+const ACCOUNT: &str = "tester";
 
 /// A Protocol whose folder holds no log yet, and a history store of its own
 /// outside it.
@@ -79,11 +82,18 @@ impl Protocol {
         LocalHistory::at_root(&self.store).reached_by(way)
     }
 
-    /// `arc` with `args`, run in the Protocol's folder against its store.
+    /// `arc` with `args`, run in the Protocol's folder against its store, by the
+    /// account [`ACCOUNT`] with no author declared or configured.
     fn arc(&self, args: &[&str]) -> Output {
         Command::new(env!("CARGO_BIN_EXE_arc"))
             .current_dir(&self.dir)
             .env("ARCFORM_HISTORY_DIR", &self.store)
+            .env(
+                "ARCFORM_CONFIG",
+                self.store.with_file_name("no-config.yaml"),
+            )
+            .env_remove("ARCFORM_AUTHOR")
+            .env("USER", ACCOUNT)
             .args(args)
             .output()
             .expect("spawn arc")
@@ -129,6 +139,8 @@ struct Line {
     at: String,
     file: String,
     kind: String,
+    /// `None` for a version recorded by a handle that names no author.
+    author: Option<String>,
     /// `None` for a version recorded by a handle that names no way.
     interface: Option<String>,
     version: String,
@@ -190,6 +202,7 @@ impl Line {
             at: need("at"),
             file: need("file"),
             kind: need("kind"),
+            author: text("author"),
             interface: text("interface"),
             version: need("version"),
             step: text("step"),
@@ -337,6 +350,7 @@ fn an_operation_recorded_at_the_terminal_writes_its_checkpoint_and_its_save_nami
         at: time_of(&history, &protocol.dir, id),
         file: MANIFEST_FILENAME.to_string(),
         kind: kind.clone(),
+        author: Some(ACCOUNT.to_string()),
         interface: Some("terminal".to_string()),
         version: id.clone(),
         step: step.map(str::to_string),
@@ -636,6 +650,7 @@ fn every_line_is_one_json_object_with_the_readme_keys_and_odd_names_read_back_as
         keys,
         [
             "at",
+            "author",
             "change",
             "file",
             "interface",
@@ -713,6 +728,46 @@ fn a_version_recorded_by_a_handle_with_no_way_has_no_interface_and_reads_back() 
         (lines[0].kind.as_str(), lines[0].interface.as_deref()),
         ("save", None)
     );
+}
+
+#[test]
+fn a_handle_that_names_an_author_writes_it_on_every_line_beside_the_way() {
+    let protocol = Protocol::new();
+    let history = protocol
+        .history(HistoryWay::new("app").unwrap())
+        .authored_by(HistoryAuthor::new("Zoë Rivera").unwrap());
+    // A checkpointed edit holds the checkpoint's line until the write lands, and
+    // that held line names the author too.
+    let rename = SpecEdit::Replace {
+        path: vec!["name".into()],
+        value: "renamed".to_string(),
+    };
+    edit_spec_with_history(&protocol.dir, &[rename], &history).unwrap();
+    let lines = protocol.lines();
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert!(lines.iter().any(|l| l.kind == "checkpoint"), "{lines:?}");
+    for line in &lines {
+        assert_eq!(line.author.as_deref(), Some("Zoë Rivera"), "{line:?}");
+        assert_eq!(line.interface.as_deref(), Some("app"), "{line:?}");
+    }
+    let read = arcform::spec::read_versions(&protocol.dir).unwrap();
+    assert!(
+        read.iter()
+            .all(|l| l.author.as_deref() == Some("Zoë Rivera")),
+        "{read:?}"
+    );
+}
+
+#[test]
+fn a_handle_that_names_no_author_writes_no_author() {
+    let protocol = Protocol::new();
+    protocol
+        .history(HistoryWay::new("app").unwrap())
+        .record_save(&protocol.dir, MANIFEST)
+        .unwrap()
+        .unwrap();
+    let log = fs::read_to_string(protocol.dir.join(VERSIONS_FILENAME)).unwrap();
+    assert!(!log.contains("author"), "{log}");
 }
 
 #[test]

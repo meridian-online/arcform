@@ -298,7 +298,7 @@ The two libraries are designed to complement each other. FineType's JSON Schema 
 
 ## The version history in a Protocol's folder
 
-Each version arc's local history records of `arcform.yaml`, or of a file beside it such as a chart file under `charts/`, adds one line to `protocol-versions.jsonl` in the Protocol's folder. The snapshots themselves stay outside the Protocol, in `$ARCFORM_HISTORY_DIR` or `~/.arcform/history`, where `arc history` lists, shows and restores them on the machine that recorded them. The version history goes with the folder, through git, a synced drive or an archive, and says which file was recorded, when, through which interface and with which steps. A line holds no contents of any file. The ignore list `arc create-protocol` and `arc init` write does not name the version history, so `git add` stages it beside `arcform.yaml`, and `arc history list` ends by saying where it is.
+Each version arc's local history records of `arcform.yaml`, or of a file beside it such as a chart file under `charts/`, adds one line to `protocol-versions.jsonl` in the Protocol's folder. The snapshots themselves stay outside the Protocol, in `$ARCFORM_HISTORY_DIR` or `~/.arcform/history`, where `arc history` lists, shows and restores them on the machine that recorded them. The version history goes with the folder, through git, a synced drive or an archive, and says which file was recorded, when, by whom, through which interface and with which steps. A line holds no contents of any file. The ignore list `arc create-protocol` and `arc init` write does not name the version history, so `git add` stages it beside `arcform.yaml`, and `arc history list` ends by saying where it is.
 
 A folder renamed, moved or copied on the same machine keeps its versions. The snapshots are keyed to the folder's path, and `arc history` in the folder's new place finds them again through the version history: each version the version history names that this machine's store holds for a file of the same name is copied under the new path, so `arc history list` prints what it printed before and `arc history restore` writes the bytes it wrote before. A copy and its original list the same versions when the copy is made, and from the first version either records after it, each lists its own. A version is found by the id its line names and never by a file's contents, so a fresh Protocol with the same files, or a clone on another machine, lists from its own first version on.
 
@@ -309,13 +309,13 @@ A folder whose version history is still `arcform-log.txt`, its earlier name, has
 Each line is one JSON object, so the version history is newline-delimited JSON that any JSON reader parses line by line:
 
 ```json
-{"at":"2026-10-03T07:15:02.123Z","protocol":"orders","file":"arcform.yaml","kind":"save","interface":"app","version":"1791011702123-000-save","step":"big_orders","change":"changed"}
+{"at":"2026-10-03T07:15:02.123Z","protocol":"orders","file":"arcform.yaml","kind":"save","author":"Ana Rivera","interface":"app","version":"1791011702123-000-save","step":"big_orders","change":"changed"}
 ```
 
-At that time the `arcform.yaml` of the Protocol `orders` was saved in the app, as the version `arc history list` prints with that id, and the save changed the step `big_orders`. A save that touched several steps names each of them in one line:
+At that time Ana Rivera saved the `arcform.yaml` of the Protocol `orders` in the app, as the version `arc history list` prints with that id, and the save changed the step `big_orders`. A save that touched several steps names each of them in one line, here one an agent made through `arc mcp`:
 
 ```json
-{"at":"2026-10-03T07:16:40.456Z","protocol":"orders","file":"arcform.yaml","kind":"save","interface":"app","version":"1791011800456-000-save","steps":[{"step":"tally","change":"changed"},{"step":"big_orders","change":"added"}]}
+{"at":"2026-10-03T07:16:40.456Z","protocol":"orders","file":"arcform.yaml","kind":"save","author":"claude-code","interface":"mcp","version":"1791011800456-000-save","steps":[{"step":"tally","change":"changed"},{"step":"big_orders","change":"added"}]}
 ```
 
 The keys:
@@ -324,6 +324,7 @@ The keys:
 - `protocol`: the Protocol's name, the `name:` its `arcform.yaml` held when the line was written, so a line read on its own says which Protocol it is about. The name is in each line rather than in the file's name, so renaming the Protocol leaves the file where it is. A line written before arc named the Protocol has no `protocol`.
 - `file`: the file's path inside the folder, with `/` between its parts.
 - `kind`: `save`, `checkpoint` or `unsaved`.
+- `author`: who made the version, so an agent's change reads apart from the explorer's by name. See [Who made a version](#who-made-a-version) for where the name comes from. A line written before arc named authors, or by a library caller that names none, has no `author`.
 - `interface`: the way arc was reached, `terminal` for the `arc` command line, `mcp` for a tool of `arc mcp`, or the word the app or another library caller names for itself. A version recorded with no way has no `interface`.
 - `version`: the version's id, as `arc history list` prints it.
 - `step` and `change`: the name of the one step the version touched and what happened to it, `added`, `removed` or `changed`. `arc operation record`, `arc sql record` and their `arc mcp` tools name the step they add. For a plain save of `arcform.yaml`, whether from the app or from a library caller, arc compares the saved text with the state its history held before and names each step the save added, removed or changed. A step that was renamed reads as one removed and one added.
@@ -332,6 +333,23 @@ The keys:
 A version with neither names the file and no step: a checkpoint, an unsaved text, a file that is not `arcform.yaml`, a save that touched no step, and a save of `arcform.yaml` when the history holds no earlier state to compare with, because it is new on this machine or because that state is gone. A key at the manifest's top, a comment, the order of a step's keys and the order of the steps are no change to a step.
 
 The folder of a file not named `arcform.yaml` is the nearest directory at or above it that holds one, so a Protocol has one log, and each line names its file. A line is appended in one write, so a reader never sees half of one. A checkpoint taken before a write gets its line when the write lands, just before the save's, so a write arc refuses leaves the folder as it was. A version arc does not record, because its text equals the newest one, gets no line. A line outlives its snapshot: pruning and the merging of quick saves remove snapshots and never lines, so a line's id finds a version only on a machine that still holds it. When arc cannot write a line, because the folder is read-only, the version is recorded all the same.
+
+### Who made a version
+
+Each line names its author, found in this order, first found first:
+
+1. `arc --author <NAME>`, which an agent running `arc` passes to declare its own name. The flag goes before or after the verb, and `arc mcp --author <NAME>` names every version that server writes.
+2. `$ARCFORM_AUTHOR`, when set and not empty.
+3. For `arc mcp`, the name the client gives for itself when it connects (its MCP `clientInfo.name`, such as `claude-code`), so an agent is named without being told to declare itself.
+4. The explorer's name: `author` in arc's configuration file, `~/.arcform/config.yaml` unless `$ARCFORM_CONFIG` names another. The app sets the same file through arc's library, so a person is one author in the app and in their terminal.
+
+   ```yaml
+   author: Ana Rivera
+   ```
+
+5. The machine's account name, from `$USER`, `$USERNAME` or `$LOGNAME`.
+
+A name is trimmed, holds 1 to 64 characters and no control character, and may hold spaces. A name given by `--author`, `$ARCFORM_AUTHOR` or the configuration that breaks this rule refuses the command and says where it came from; a client's or account's name that breaks it is passed over. An agent that declares nothing, and whose client gives no name, records under the explorer's name, so a flag or the handshake is how its versions read as its own.
 
 ---
 

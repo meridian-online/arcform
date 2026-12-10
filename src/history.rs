@@ -100,14 +100,16 @@
 //! it, the log as a whole being newline-delimited JSON:
 //!
 //! ```text
-//! {"at":"2026-10-03T07:15:02.123Z","protocol":"orders","file":"arcform.yaml","kind":"save","interface":"terminal","version":"1791011702123-000-save","step":"big_orders","change":"added"}
+//! {"at":"2026-10-03T07:15:02.123Z","protocol":"orders","file":"arcform.yaml","kind":"save","author":"Ana Rivera","interface":"terminal","version":"1791011702123-000-save","step":"big_orders","change":"added"}
 //! ```
 //!
 //! — `at`, the time the version was recorded (RFC 3339, UTC, to the
 //! millisecond); `protocol`, the `name:` of the folder's `arcform.yaml` when
 //! the line was written, left out when it has none, so a line read on its own
 //! still says which Protocol it is about; `file`, the file's path inside the folder, with `/` between
-//! its parts; `kind`, `save`, `checkpoint` or `unsaved`; `interface`, the way
+//! its parts; `kind`, `save`, `checkpoint` or `unsaved`; `author`, who made the
+//! version, the name the handle carries ([`LocalHistory::authored_by`], found by
+//! [`HistoryAuthor::resolve`]), left out for a handle that names none; `interface`, the way
 //! arc was reached, left out for a handle that names none; `version`, the id
 //! `arc history list` prints; and the steps the version touched, as `step`
 //! with `change` (`added`, `removed` or `changed`) when it touched one, or as
@@ -243,6 +245,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256};
 
+use crate::author::HistoryAuthor;
 use crate::edit::{SpecEdit, ValidatedSpec, apply_edits, write_atomic};
 use crate::error::{Error, Result};
 use crate::manifest::MANIFEST_FILENAME;
@@ -456,13 +459,20 @@ pub(crate) struct HeldLine {
     /// The spec the checkpoint is of, whose folder's log takes the line.
     spec_path: PathBuf,
     entry: HistoryEntry,
+    /// The author the handle that took the checkpoint named.
+    author: Option<HistoryAuthor>,
 }
 
 impl HeldLine {
     /// Append the line, now that the write has landed. Best-effort, as every
     /// line is.
     pub(crate) fn land(self) {
-        let _ = append_log_line(&self.spec_path, &self.entry, StepNote::Unnamed);
+        let _ = append_log_line(
+            &self.spec_path,
+            &self.entry,
+            self.author.as_ref(),
+            StepNote::Unnamed,
+        );
     }
 }
 
@@ -572,6 +582,7 @@ pub struct HistoryEntry {
 pub struct LocalHistory {
     root: PathBuf,
     way: Option<HistoryWay>,
+    author: Option<HistoryAuthor>,
 }
 
 impl LocalHistory {
@@ -589,6 +600,7 @@ impl LocalHistory {
         LocalHistory {
             root: root.into(),
             way: None,
+            author: None,
         }
     }
 
@@ -599,6 +611,21 @@ impl LocalHistory {
     pub fn reached_by(self, way: HistoryWay) -> Self {
         LocalHistory {
             way: Some(way),
+            ..self
+        }
+    }
+
+    /// This store, naming `author` on the line in the folder's log of every
+    /// version it records from here on, beside the way. Set once where a process
+    /// opens the store, from [`HistoryAuthor::resolve`]: the author is who made
+    /// the change, as the way is the door it came through. A handle that names no
+    /// author writes lines that name none.
+    ///
+    /// The author is kept on the line and not in the store's snapshot names,
+    /// which hold the way: an entry read back from the store names no author.
+    pub fn authored_by(self, author: HistoryAuthor) -> Self {
+        LocalHistory {
+            author: Some(author),
             ..self
         }
     }
@@ -877,7 +904,11 @@ impl LocalHistory {
             false,
             None,
         )?;
-        Ok(entry.map(|entry| HeldLine { spec_path, entry }))
+        Ok(entry.map(|entry| HeldLine {
+            spec_path,
+            entry,
+            author: self.author.clone(),
+        }))
     }
 
     /// Record `text` as a checkpoint for the spec in `dir`, as
@@ -898,6 +929,7 @@ impl LocalHistory {
         Ok(entry.map(|entry| HeldLine {
             spec_path: dir.join(MANIFEST_FILENAME),
             entry,
+            author: self.author.clone(),
         }))
     }
 
@@ -981,7 +1013,7 @@ impl LocalHistory {
                 StepNote::Compare => name_steps(&spec_path, before.as_deref(), text),
                 other => other,
             };
-            let _ = append_log_line(&spec_path, &entry, note);
+            let _ = append_log_line(&spec_path, &entry, self.author.as_ref(), note);
         }
 
         Ok(Some(entry))
@@ -1412,7 +1444,12 @@ fn steps_of(text: &str) -> Option<Vec<(String, serde_yaml::Value)>> {
 /// lands in one write, so no reader sees half of it; a log whose last byte is
 /// not a newline gets one in the same write, ahead of the line. A file in no
 /// protocol's folder gets no line.
-fn append_log_line(file: &Path, entry: &HistoryEntry, note: StepNote) -> std::io::Result<()> {
+fn append_log_line(
+    file: &Path,
+    entry: &HistoryEntry,
+    author: Option<&HistoryAuthor>,
+    note: StepNote,
+) -> std::io::Result<()> {
     use std::io::{Read, Seek, SeekFrom, Write};
 
     let Some((folder, name)) = log_place(file) else {
@@ -1435,7 +1472,8 @@ fn append_log_line(file: &Path, entry: &HistoryEntry, note: StepNote) -> std::io
             bytes.push(b'\n');
         }
     }
-    bytes.extend_from_slice(log_line(&protocol_name(folder), &name, entry, note).as_bytes());
+    bytes
+        .extend_from_slice(log_line(&protocol_name(folder), &name, entry, author, note).as_bytes());
     log.write_all(&bytes)
 }
 
@@ -1507,6 +1545,9 @@ pub struct VersionLine {
     pub file: String,
     /// The kind word of the entry, for example `save` or `checkpoint`.
     pub kind: String,
+    /// Who made the version, a person's name or the name an agent gave; `None`
+    /// for a line that names none, as lines written before arc named authors do.
+    pub author: Option<String>,
     /// The way arc was reached when the line was written; `None` for a line that
     /// names none.
     pub interface: Option<String>,
@@ -1532,6 +1573,7 @@ pub(crate) fn parse_version_line(text: &str) -> Option<VersionLine> {
         protocol: Option<String>,
         file: String,
         kind: String,
+        author: Option<String>,
         interface: Option<String>,
         version: String,
         step: Option<String>,
@@ -1549,6 +1591,7 @@ pub(crate) fn parse_version_line(text: &str) -> Option<VersionLine> {
         protocol: raw.protocol,
         file: raw.file,
         kind: raw.kind,
+        author: raw.author,
         interface: raw.interface,
         version: raw.version,
         steps,
@@ -1558,7 +1601,13 @@ pub(crate) fn parse_version_line(text: &str) -> Option<VersionLine> {
 /// The log's line for `entry`, a version of the file named `name` inside its
 /// protocol folder: one JSON object with the keys the module docs give,
 /// newline included.
-fn log_line(protocol: &Option<String>, name: &str, entry: &HistoryEntry, note: StepNote) -> String {
+fn log_line(
+    protocol: &Option<String>,
+    name: &str,
+    entry: &HistoryEntry,
+    author: Option<&HistoryAuthor>,
+    note: StepNote,
+) -> String {
     /// One line of the log. The fields serialise in this order, and a field
     /// that is `None` is left out of the object.
     #[derive(serde::Serialize)]
@@ -1568,6 +1617,8 @@ fn log_line(protocol: &Option<String>, name: &str, entry: &HistoryEntry, note: S
         protocol: Option<&'a str>,
         file: &'a str,
         kind: &'static str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        author: Option<&'a str>,
         #[serde(skip_serializing_if = "Option::is_none")]
         interface: Option<&'a str>,
         version: &'a str,
@@ -1608,6 +1659,7 @@ fn log_line(protocol: &Option<String>, name: &str, entry: &HistoryEntry, note: S
         protocol: protocol.as_deref(),
         file: name,
         kind: entry.kind.tag(),
+        author: author.map(HistoryAuthor::as_str),
         interface: entry.way.as_ref().map(HistoryWay::as_str),
         version: &entry.id,
         step,

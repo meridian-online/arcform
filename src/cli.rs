@@ -58,6 +58,13 @@ pub struct Cli {
     #[arg(long, value_enum, default_value_t = ColorArg::Auto, global = true)]
     pub color: ColorArg,
 
+    /// Who is making the change: the name each version this command writes
+    /// carries in the Protocol's version log, beside the way arc was reached.
+    /// An agent declares its own name here. Also read from $ARCFORM_AUTHOR;
+    /// without either, the name in arc's configuration, else the account's.
+    #[arg(long, global = true, value_name = "NAME")]
+    pub author: Option<String>,
+
     #[command(subcommand)]
     pub command: Commands,
 }
@@ -2239,6 +2246,11 @@ pub fn upgrade_extension(
 /// verb writes — `create-protocol`'s first save, `edit-protocol`'s and
 /// `upgrade`'s checkpoint and save, a recording's two, and the checkpoint a
 /// restore takes — carries the way from here, so none can name another.
+///
+/// The handle names the author [`HistoryAuthor::resolve`] finds, starting from the
+/// `--author` this process was given.
+///
+/// [`HistoryAuthor::resolve`]: crate::author::HistoryAuthor::resolve
 fn open_history() -> Result<LocalHistory> {
     let way = match std::env::var(crate::history::HISTORY_WAY_ENV) {
         Ok(word) if !word.is_empty() => HistoryWay::new(&word).map_err(|e| match e {
@@ -2250,12 +2262,27 @@ fn open_history() -> Result<LocalHistory> {
         })?,
         _ => HistoryWay::TERMINAL,
     };
-    Ok(LocalHistory::open_default()?.reached_by(way))
+    let history = LocalHistory::open_default()?.reached_by(way);
+    Ok(
+        match crate::author::HistoryAuthor::resolve(declared_author(), None)? {
+            Some(author) => history.authored_by(author),
+            None => history,
+        },
+    )
+}
+
+/// The `--author` this process was given, set once as [`dispatch`] starts.
+static DECLARED_AUTHOR: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+
+/// The name `--author` declared for this process, if it declared one.
+pub(crate) fn declared_author() -> Option<&'static str> {
+    DECLARED_AUTHOR.get().and_then(Option::as_deref)
 }
 
 /// Dispatch CLI commands.
 pub fn dispatch(cli: Cli) -> Result<()> {
     let verbose = cli.verbose || std::env::var_os(VERBOSE_ENV).is_some();
+    let _ = DECLARED_AUTHOR.set(cli.author.clone());
     match cli.command {
         Commands::Shell { command } => std::process::exit(crate::shell::run(&command)),
         Commands::Init {

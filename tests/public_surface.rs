@@ -49,7 +49,7 @@ use std::path::{Path, PathBuf};
 
 /// Every type, constant and function `arcform::spec` re-exports, and the module that
 /// owns it. An `impl` on any of these names may only appear in its owning file.
-const EXPORTED: [(&str, &str); 74] = [
+const EXPORTED: [(&str, &str); 81] = [
     ("Manifest", "manifest.rs"),
     ("Step", "manifest.rs"),
     ("Severity", "manifest.rs"),
@@ -109,6 +109,16 @@ const EXPORTED: [(&str, &str); 74] = [
     ("VersionLine", "history.rs"),
     // The variable that names the way the command line records under.
     ("HISTORY_WAY_ENV", "history.rs"),
+    // Who made a version, named on its line beside the way, and the explorer's
+    // name in arc's configuration, which an app reads and sets so a person is
+    // one author in the app and the terminal.
+    ("HistoryAuthor", "author.rs"),
+    ("AUTHOR_ENV", "author.rs"),
+    ("AUTHOR_MAX_CHARS", "author.rs"),
+    ("CONFIG_ENV", "author.rs"),
+    ("config_path", "author.rs"),
+    ("configured_author", "author.rs"),
+    ("set_configured_author", "author.rs"),
     ("edit_spec_with_history", "history.rs"),
     ("record_step_with_history", "history.rs"),
     // Reading a Protocol an agent wrote, with arc's own rules: the chart check,
@@ -157,9 +167,11 @@ const WORDS_EXPORTED: [(&str, &str); 7] = [
 
 /// Every module file in the crate. Frozen so a new one cannot be added without
 /// passing under the checks below.
-const MODULE_FILES: [&str; 83] = [
+const MODULE_FILES: [&str; 84] = [
     "asset.rs",
     "asset_kind.rs",
+    // Who made a version, and the configuration file that names the explorer.
+    "author.rs",
     "bridge.rs",
     "chart_check.rs",
     // Reads a check or measure step's file as one query. Private to the crate.
@@ -314,7 +326,7 @@ const MODULE_FILES: [&str; 83] = [
 /// `src/spec.rs`: editing an existing spec goes through the write path, which splices
 /// original bytes and never re-serialises. This freeze keeps any change to that
 /// arrangement a deliberate, version-visible act instead of a silent drift.
-const FROZEN_DERIVES: [(&str, &str, &[&str]); 53] = [
+const FROZEN_DERIVES: [(&str, &str, &[&str]); 54] = [
     (
         "words.rs",
         "Alias",
@@ -553,6 +565,12 @@ const FROZEN_DERIVES: [(&str, &str, &[&str]); 53] = [
     (
         "history.rs",
         "HistoryWay",
+        &["Debug", "Clone", "PartialEq", "Eq"],
+    ),
+    // An author is a value a caller passes and compares, like the way.
+    (
+        "author.rs",
+        "HistoryAuthor",
         &["Debug", "Clone", "PartialEq", "Eq"],
     ),
     (
@@ -1490,6 +1508,8 @@ fn exported_modules_declare_only_contracted_items() {
             // the store, so every recording call keeps its signature and a
             // checkpoint and the save after it cannot name different ways.
             "reached_by",
+            // The author travels on the handle as the way does.
+            "authored_by",
             "root",
             "record_save",
             // A save with the merge off: kind `Save`, an entry of its own
@@ -1515,6 +1535,27 @@ fn exported_modules_declare_only_contracted_items() {
             "record_step_with_history",
         ]),
         "a `pub` item in `history.rs` is public API once its types are re-exported; \
+         use `pub(crate)` unless you mean to promise it"
+    );
+
+    assert_eq!(
+        pub_items(&src("author.rs")),
+        frozen(&[
+            // Re-exported type, constants and entry points.
+            "HistoryAuthor",
+            "AUTHOR_ENV",
+            "AUTHOR_MAX_CHARS",
+            "CONFIG_ENV",
+            "config_path",
+            "configured_author",
+            "set_configured_author",
+            // The one constructor, which refuses what cannot be kept; the name to
+            // print; and the order the process's author is found in.
+            "new",
+            "as_str",
+            "resolve",
+        ]),
+        "a `pub` item in `author.rs` is public API once its types are re-exported; \
          use `pub(crate)` unless you mean to promise it"
     );
 

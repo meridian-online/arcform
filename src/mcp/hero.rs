@@ -528,10 +528,24 @@ fn operation_record(args: &Value) -> ToolResult {
 /// root, reached by [`HistoryWay::MCP`](crate::history::HistoryWay::MCP). A tool
 /// that writes a version opens the store here, so every version `arc mcp`
 /// writes names `mcp` and none can name another.
+/// The handle names the author [`HistoryAuthor::resolve`] finds: an `--author` given
+/// to `arc mcp` or `$ARCFORM_AUTHOR` first, then the name the client gave for itself
+/// in the `initialize` handshake, then the explorer's configured name and the
+/// account's.
+///
+/// [`HistoryAuthor::resolve`]: crate::author::HistoryAuthor::resolve
 fn open_history() -> Result<crate::history::LocalHistory, String> {
-    crate::history::LocalHistory::open_default()
+    let history = crate::history::LocalHistory::open_default()
         .map(|history| history.reached_by(crate::history::HistoryWay::MCP))
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    let client = super::client_name();
+    let author =
+        crate::author::HistoryAuthor::resolve(crate::cli::declared_author(), client.as_deref())
+            .map_err(|e| e.to_string())?;
+    Ok(match author {
+        Some(author) => history.authored_by(author),
+        None => history,
+    })
 }
 
 /// The string `key` of a tool's arguments, refused by name when absent or not a string.
