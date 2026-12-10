@@ -4568,6 +4568,362 @@ ap.add_argument("--nowhere", default=NOWHERE)
              schema states",
         );
     }
+
+    /// What a step from `with` acts on for each of its keys, built by the functions
+    /// its `run` builds it with: the SQL it runs, the argv it spawns, the headers it
+    /// sends, and the paths it reads and writes. `Err` when the operator refuses
+    /// the manifest. Environment variables read as `value_of_<name>`, a descriptor's
+    /// primary key as `primary_key`, and no `FINETYPE_DUCKDB_EXT` is set.
+    fn plan_of(op: &str, with: &Json, dir: &Path) -> std::result::Result<Json, String> {
+        let mut with = with.clone();
+        if op == "uv" {
+            // The argv is built only once the script's bytes match the pin.
+            let script = dir.join(with["script"].as_str().expect("uv names its script"));
+            std::fs::write(&script, b"print('probe')\n").expect("write the probe script");
+            with["sha256"] = json!(crate::state::content_hash(b"print('probe')\n"));
+        }
+        let with: Value = serde_yaml::to_value(&with).expect("a JSON value converts to YAML");
+        let refused = |e: Error| e.to_string();
+        let lookup = |var: &str| Some(format!("value_of_{var}"));
+        Ok(match op {
+            "parquet_export" => {
+                let cfg = ParquetExportConfig::parse(&with).map_err(refused)?;
+                let files = cfg.descriptor_files(dir);
+                json!({
+                    "sql": parquet_export_sql(&cfg, &cfg.metadata, &dir.join(&cfg.dest)),
+                    "descriptor": files.descriptor,
+                    "out": files.out,
+                    "resource": files.resource,
+                    "previous": files.previous,
+                })
+            }
+            "http_fetch" => {
+                let cfg = HttpFetchConfig::parse(&with).map_err(refused)?;
+                json!({
+                    "headers": request_headers(&cfg.headers, true),
+                    "headers_after_a_redirect": request_headers(&cfg.headers, false),
+                    "pin": cfg.pinned_digest().map_err(refused)?,
+                })
+            }
+            "opendal_fetch" => {
+                let cfg = OpendalFetchConfig::parse(&with).map_err(refused)?;
+                json!({ "headers": cfg.request_headers() })
+            }
+            "html_link_discover" => {
+                let cfg = HtmlLinkDiscoverConfig::parse(&with).map_err(refused)?;
+                cfg.compiled_pattern().map_err(refused)?;
+                json!({ "headers": request_headers(&cfg.headers, true) })
+            }
+            "archive_extract" => {
+                let plan = ArchiveExtractConfig::parse(&with)
+                    .and_then(|cfg| cfg.extraction(dir))
+                    .map_err(refused)?;
+                json!({
+                    "archive": plan.archive,
+                    "dest": plan.dest,
+                    "members": plan.members,
+                    "pattern": plan.pattern.map(|p| p.as_str().to_string()),
+                    "dates": plan.dates,
+                })
+            }
+            "datapackage_describe" => {
+                let inputs = DatapackageDescribeConfig::parse(&with)
+                    .map_err(refused)?
+                    .finetype_inputs(dir);
+                json!({
+                    "nominations": inputs.nominations,
+                    "expect_version": inputs.expect_version,
+                    "references": inputs.references,
+                })
+            }
+            "finetype_validate" => {
+                let cfg = FinetypeValidateConfig::parse(&with).map_err(refused)?;
+                match resolve_finetype_ext_from(cfg.extension.as_deref(), Some(dir), None)
+                    .map_err(|(_, e)| e)?
+                {
+                    FinetypeExtension::File(path) => json!({ "extension": path }),
+                    FinetypeExtension::Community => json!({ "extension": "community" }),
+                }
+            }
+            "uv" => {
+                let cfg = UvConfig::parse(&with).map_err(refused)?;
+                json!({ "argv": uv_invocation(&cfg, dir).map_err(refused)? })
+            }
+            "ducklake_publish" => ducklake_publish::plan(&with, dir, lookup).map_err(refused)?,
+            "ducklake_write" => {
+                ducklake_write::plan(&with, dir, &["primary_key".to_string()], lookup)
+                    .map_err(refused)?
+            }
+            "lake_descriptor" => lake_descriptor::plan(&with, dir).map_err(refused)?,
+            other => panic!(
+                "operator `{other}` is in the catalogue, but plan_of does not build its plan \
+                 — add it there"
+            ),
+        })
+    }
+
+    /// Keys with no stated default whose step, left without them, takes a value the
+    /// schema describes in words: one read from another key, a file or the
+    /// environment, which no `default` could state. Each is listed with that reason.
+    const DESCRIBED_FALLBACKS: &[(&str, &str, &str)] = &[
+        (
+            "parquet_export",
+            "carry_created_from",
+            "omitted, the step reads `descriptor_out` as the last run left it",
+        ),
+        (
+            "finetype_validate",
+            "extension",
+            "omitted, FINETYPE_DUCKDB_EXT, else DuckDB's community finetype extension",
+        ),
+        (
+            "ducklake_write",
+            "tables.0.key",
+            "omitted, the descriptor's primaryKey",
+        ),
+    ];
+
+    /// Keys with no stated default that a step from the probe manifest sets and its
+    /// plan does not show, each with the reason.
+    const NOT_IN_THE_PLAN: &[(&str, &str, &str)] = &[(
+        "ducklake_write",
+        "credential.env.account_id",
+        "read only for a credential of type r2, and the probe's type is s3",
+    )];
+
+    /// A value `prop` admits that is easy to find in a plan: the probe, with an
+    /// integer moved well away from the small numbers a statement carries anyway.
+    fn marked(key: &str, prop: &Json) -> Json {
+        match prop["type"].as_str() {
+            Some("integer") if prop.get("enum").is_none() => {
+                json!(prop["minimum"].as_i64().unwrap_or(0) + 7919)
+            }
+            _ => probe(key, prop),
+        }
+    }
+
+    /// Each string, number and object key in `value`: the text a plan carries
+    /// where the value lands.
+    fn markers(value: &Json, out: &mut Vec<String>) {
+        match value {
+            Json::String(s) if !s.is_empty() => out.push(s.clone()),
+            Json::Number(n) => out.push(n.to_string()),
+            Json::Array(items) => items.iter().for_each(|v| markers(v, out)),
+            Json::Object(map) => {
+                for (k, v) in map {
+                    out.push(k.clone());
+                    markers(v, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// A plan as one line of text per place in it, by JSON pointer. A null, an empty
+    /// list and an empty object hold no value, so give no line; a list of plain
+    /// values (an argv, a key's columns) is one line, its items apart.
+    fn flattened(plan: &Json) -> BTreeMap<String, String> {
+        fn scalar(v: &Json) -> Option<String> {
+            match v {
+                Json::String(s) => Some(s.clone()),
+                Json::Number(n) => Some(n.to_string()),
+                Json::Bool(b) => Some(b.to_string()),
+                _ => None,
+            }
+        }
+        fn walk(at: String, v: &Json, out: &mut BTreeMap<String, String>) {
+            match v {
+                Json::Null => {}
+                Json::Array(items) if items.is_empty() => {}
+                Json::Object(map) if map.is_empty() => {}
+                Json::Array(items) if items.iter().all(|i| scalar(i).is_some()) => {
+                    let texts: Vec<String> = items.iter().filter_map(scalar).collect();
+                    out.insert(at, texts.join(" \u{1f} "));
+                }
+                Json::Array(items) => {
+                    for (i, item) in items.iter().enumerate() {
+                        walk(format!("{at}/{i}"), item, out);
+                    }
+                }
+                Json::Object(map) => {
+                    for (k, item) in map {
+                        walk(format!("{at}/{k}"), item, out);
+                    }
+                }
+                other => {
+                    out.insert(at, scalar(other).expect("a plain value"));
+                }
+            }
+        }
+        let mut out = BTreeMap::new();
+        walk(String::new(), plan, &mut out);
+        out
+    }
+
+    /// Whether `left` is `set` with only text deleted, each run of it deleted
+    /// carrying one of `markers`: the clause, flag or entry the value brought, and
+    /// nothing put in its place. Read by words and single marks.
+    fn only_the_value_removed(set: &str, left: &str, markers: &[String]) -> bool {
+        let words = regex::Regex::new(r"[A-Za-z0-9_]+|\S").expect("the word pattern compiles");
+        let marked: Vec<(usize, usize)> = markers
+            .iter()
+            .flat_map(|m| {
+                set.match_indices(m.as_str())
+                    .map(|(at, s)| (at, at + s.len()))
+            })
+            .collect();
+        let set: Vec<(&str, bool)> = words
+            .find_iter(set)
+            .map(|w| {
+                let hit = marked.iter().any(|&(a, b)| w.start() < b && a < w.end());
+                (w.as_str(), hit)
+            })
+            .collect();
+        let left: Vec<&str> = words.find_iter(left).map(|w| w.as_str()).collect();
+        // reach[i][j][run]: the first i words of `set` read against the first j of
+        // `left`, with no deleted run open (0), one open that carries no marker yet
+        // (1), or one open that does (2).
+        let (n, m) = (set.len(), left.len());
+        let mut reach = vec![vec![[false; 3]; m + 1]; n + 1];
+        reach[0][0][0] = true;
+        for i in 0..=n {
+            for j in 0..=m {
+                for run in 0..3 {
+                    if !reach[i][j][run] {
+                        continue;
+                    }
+                    if i < n {
+                        let next = if run == 2 || set[i].1 { 2 } else { 1 };
+                        reach[i + 1][j][next] = true;
+                        if j < m && run != 1 && set[i].0 == left[j] {
+                            reach[i + 1][j + 1][0] = true;
+                        }
+                    }
+                }
+            }
+        }
+        reach[n][m][0] || reach[n][m][2]
+    }
+
+    /// A key with no stated default takes no value when it is left out: wherever
+    /// the value a manifest sets lands in the step's plan (the SQL, argv, request or
+    /// paths its `run` builds), a manifest that leaves the key out has nothing
+    /// there. A fallback such as `row_group_size.unwrap_or(100_000)` puts a value
+    /// where the set one stood. The configuration test above cannot see it, since
+    /// the configuration reads the key as unset either way. A key whose fallback
+    /// the schema describes in words is listed in [`DESCRIBED_FALLBACKS`]. A
+    /// frozen-script operator's values are its script's, held by the tests above.
+    #[test]
+    fn a_key_with_no_stated_default_left_out_puts_nothing_in_the_plan() {
+        let dir = tempfile::tempdir().expect("a scratch directory");
+        let dir = dir.path();
+        // `extension` names a file the step refuses unless it is there.
+        std::fs::write(dir.join("probe_extension"), b"").expect("write the probe extension");
+        let mut faults = Vec::new();
+        let mut used = BTreeSet::new();
+        for op in catalog_names() {
+            if SCRIPT_OPERATORS.contains(&op) {
+                continue;
+            }
+            let schema = with_schema(op).expect("every catalogue operator has a schema");
+            let full = probe("", &schema);
+            if let Err(e) = plan_of(op, &full, dir) {
+                faults.push(format!("{op}: the probe manifest is refused: {e}"));
+                continue;
+            }
+            for (path, object) in schema_objects(&schema) {
+                let object_required = required(object);
+                for (key, prop) in properties(object) {
+                    if object_required.contains(key) || prop.get("default").is_some() {
+                        continue;
+                    }
+                    let name = joined(&path, key);
+                    let value = marked(key, prop);
+                    let set = match plan_of(op, &with_key_at(&full, &path, key, value.clone()), dir)
+                    {
+                        Ok(plan) => flattened(&plan),
+                        Err(e) => {
+                            faults.push(format!(
+                                "{op}: a manifest setting `{name}` to {value} is refused: {e}"
+                            ));
+                            continue;
+                        }
+                    };
+                    // A manifest the step refuses without the key takes no value.
+                    let Ok(left) = plan_of(op, &without_key_at(&full, &path, key), dir) else {
+                        continue;
+                    };
+                    let left = flattened(&left);
+                    let mut marks = Vec::new();
+                    markers(&value, &mut marks);
+                    let carries = |text: &str| marks.iter().any(|m| text.contains(m.as_str()));
+
+                    let lands: Vec<&String> = set
+                        .iter()
+                        .filter(|(at, text)| carries(text) && left.get(*at) != Some(*text))
+                        .map(|(at, _)| at)
+                        .collect();
+                    let mut taken = Vec::new();
+                    for (at, text) in &left {
+                        match set.get(at) {
+                            None => taken.push(format!("{at} holds {text:?}")),
+                            Some(s) if s == text => {}
+                            Some(s) if carries(s) && only_the_value_removed(s, text, &marks) => {}
+                            Some(s) => taken.push(format!(
+                                "{at} holds {text:?} where the set value gives {s:?}"
+                            )),
+                        }
+                    }
+
+                    let listed = |list: &[(&str, &str, &str)]| {
+                        list.iter().any(|(o, k, _)| *o == op && *k == name)
+                    };
+                    if listed(DESCRIBED_FALLBACKS) {
+                        used.insert((op, name.clone()));
+                        if taken.is_empty() {
+                            faults.push(format!(
+                                "{op}: `{name}` is listed as taking a described fallback, and a \
+                                 step that leaves it out takes nothing — take it off the list"
+                            ));
+                        }
+                    } else if !taken.is_empty() {
+                        faults.push(format!(
+                            "{op}: a step that leaves `{name}` out takes a value, and the schema \
+                             states no default for it: {}",
+                            taken.join("; ")
+                        ));
+                    }
+                    if listed(NOT_IN_THE_PLAN) {
+                        used.insert((op, name.clone()));
+                        if !lands.is_empty() {
+                            faults.push(format!(
+                                "{op}: `{name}` is listed as not in the plan, and its value lands \
+                                 at {lands:?} — take it off the list"
+                            ));
+                        }
+                    } else if lands.is_empty() {
+                        faults.push(format!(
+                            "{op}: a step that sets `{name}` to {value} shows it nowhere in its \
+                             plan, so the plan cannot show it left out — build the plan from \
+                             what `run` acts on, or list it in NOT_IN_THE_PLAN with the reason"
+                        ));
+                    }
+                }
+            }
+        }
+        for (op, name, _) in DESCRIBED_FALLBACKS.iter().chain(NOT_IN_THE_PLAN) {
+            if !used.contains(&(*op, name.to_string())) {
+                faults.push(format!(
+                    "{op}: `{name}` is listed, and is no optional key without a stated default \
+                     there — take it off the list"
+                ));
+            }
+        }
+        fail_on(
+            &faults,
+            "a step that leaves out a key with no stated default takes a value for it",
+        );
+    }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -4943,7 +5299,39 @@ fn default_zstd() -> String {
     "zstd".to_string()
 }
 
+/// The files the descriptor half of an export reads and writes, resolved against
+/// the Protocol's directory: what `run` acts on for those keys.
+struct DescriptorFiles {
+    /// The descriptor written into the footer.
+    descriptor: Option<PathBuf>,
+    /// Where the finished descriptor goes.
+    out: Option<PathBuf>,
+    /// The resource `out` measures, by name.
+    resource: Option<String>,
+    /// The finished descriptor of the copy published before, read for its
+    /// `created`, with the key that names it.
+    previous: Option<(&'static str, PathBuf)>,
+}
+
 impl ParquetExportConfig {
+    /// The descriptor files this export reads and writes. With `descriptor_out`
+    /// set and `carry_created_from` left out, the previous copy is `descriptor_out`
+    /// as the last run left it, as the schema says.
+    fn descriptor_files(&self, dir: &Path) -> DescriptorFiles {
+        DescriptorFiles {
+            descriptor: self.descriptor.as_ref().map(|p| dir.join(p)),
+            out: self.descriptor_out.as_ref().map(|p| dir.join(p)),
+            resource: self.resource.clone(),
+            previous: self
+                .descriptor_out
+                .as_ref()
+                .map(|out| match &self.carry_created_from {
+                    Some(from) => ("carry_created_from", dir.join(from)),
+                    None => ("descriptor_out", dir.join(out)),
+                }),
+        }
+    }
+
     fn parse(with: &Value) -> Result<Self> {
         let cfg: Self = serde_yaml::from_value(with.clone()).map_err(|e| {
             Error::ManifestValidation(format!("parquet_export: invalid `with:` config: {}", e))
@@ -5277,33 +5665,23 @@ impl Operator for ParquetExport {
             stderr: format!("parquet_export: {msg}"),
         };
 
-        let descriptor = match &cfg.descriptor {
-            Some(path) => Some(read_descriptor(&ctx.dir.join(path), "descriptor")?),
+        let files = cfg.descriptor_files(ctx.dir);
+        let descriptor = match &files.descriptor {
+            Some(path) => Some(read_descriptor(path, "descriptor")?),
             None => None,
         };
-        let resource = match (&descriptor, &cfg.descriptor_out) {
+        let resource = match (&descriptor, &files.out) {
             (Some(descriptor), Some(_)) => Some(
-                chosen_resource(descriptor, cfg.resource.as_deref())
+                chosen_resource(descriptor, files.resource.as_deref())
                     .map_err(|e| failed(format!("`descriptor` {e}")))?,
             ),
             _ => None,
         };
         // Read before the export, since by default it is the finished descriptor
         // this step is about to replace.
-        let previous = match &cfg.descriptor_out {
-            Some(out) => {
-                let (key, path) = match &cfg.carry_created_from {
-                    Some(from) => ("carry_created_from", from),
-                    None => ("descriptor_out", out),
-                };
-                let path = ctx.dir.join(path);
-                if path.exists() {
-                    Some(read_descriptor(&path, key)?)
-                } else {
-                    None
-                }
-            }
-            None => None,
+        let previous = match &files.previous {
+            Some((key, path)) if path.exists() => Some(read_descriptor(path, key)?),
+            _ => None,
         };
 
         let mut metadata = cfg.metadata.clone();
@@ -5347,11 +5725,11 @@ impl Operator for ParquetExport {
                 .expect("read_descriptor admits only object resources");
             entry.insert("bytes".into(), OrderedJson::Scalar(size.into()));
             entry.insert("hash".into(), OrderedJson::Scalar(hash.into()));
-            let out_path = ctx.dir.join(out);
+            let out_path = files.out.as_ref().expect("`descriptor_out` is set");
             if let Some(parent) = out_path.parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
-            crate::edit::write_atomic(&out_path, descriptor_text(&finished).as_bytes())
+            crate::edit::write_atomic(out_path, descriptor_text(&finished).as_bytes())
                 .map_err(|e| failed(format!("write `descriptor_out` {out}: {e}")))?;
         }
 
@@ -5451,6 +5829,25 @@ impl HttpFetchConfig {
             .keys()
             .any(|k| k.eq_ignore_ascii_case("authorization") || k.eq_ignore_ascii_case("cookie"))
     }
+}
+
+/// The headers a request from `http_fetch` or `html_link_discover` carries, in the
+/// order they are set: arc's User-Agent first, then the Protocol's `headers`, so a
+/// `User-Agent` key there wins. With `credentials` false, `Authorization` and
+/// `Cookie` are left out, as a request following a redirect must leave them.
+#[cfg(any(feature = "http-fetch", test))]
+fn request_headers(headers: &BTreeMap<String, String>, credentials: bool) -> Vec<(String, String)> {
+    let user_agent = crate::user_agent::naming_caller(crate::ingress_meta::DEFAULT_UA);
+    let mut out = vec![("User-Agent".to_string(), user_agent)];
+    for (k, v) in headers {
+        let credential =
+            k.eq_ignore_ascii_case("authorization") || k.eq_ignore_ascii_case("cookie");
+        if credential && !credentials {
+            continue;
+        }
+        out.push((k.clone(), v.clone()));
+    }
+    out
 }
 
 /// Header carrying the validator of the content a redirect points at, as opposed to
@@ -5709,7 +6106,7 @@ impl Operator for HttpFetch {
 
         use sha2::{Digest, Sha256};
 
-        use crate::ingress_meta::{self, DEFAULT_UA, FetchMeta};
+        use crate::ingress_meta::{self, FetchMeta};
 
         let cfg = HttpFetchConfig::parse(with)?;
         let pin = cfg.pinned_digest()?;
@@ -5791,20 +6188,12 @@ impl Operator for HttpFetch {
         let mut identity = RemoteIdentity::default();
 
         let resp = loop {
-            // Default UA first, then Protocol overrides (a `User-Agent` key wins).
-            let mut req = agent
-                .get(&url)
-                .set("User-Agent", &crate::user_agent::naming_caller(DEFAULT_UA));
-            for (k, v) in &cfg.headers {
-                // ureq drops `Authorization` and `Cookie` when it follows a redirect;
-                // following by hand has to drop them too, or a Protocol's credential
-                // reaches whichever host the origin points at.
-                if hop > 0
-                    && (k.eq_ignore_ascii_case("authorization") || k.eq_ignore_ascii_case("cookie"))
-                {
-                    continue;
-                }
-                req = req.set(k, v);
+            // ureq drops `Authorization` and `Cookie` when it follows a redirect;
+            // following by hand has to drop them too, or a Protocol's credential
+            // reaches whichever host the origin points at.
+            let mut req = agent.get(&url);
+            for (k, v) in request_headers(&cfg.headers, hop == 0) {
+                req = req.set(&k, &v);
             }
             // The freshness contract: where this artifact has been fetched before —
             // by this Protocol, or by any Protocol, into the shared cache — replay the
@@ -6025,6 +6414,16 @@ impl OpendalFetchConfig {
             Error::ManifestValidation(format!("opendal_fetch: invalid `with:` config: {}", e))
         })
     }
+
+    /// The headers the http(s) backend's client sends with every request: the
+    /// Protocol's `headers`, and nothing of its own.
+    #[cfg(any(feature = "opendal", test))]
+    fn request_headers(&self) -> Vec<(String, String)> {
+        self.headers
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect()
+    }
 }
 
 impl Operator for OpendalFetch {
@@ -6092,10 +6491,11 @@ impl Operator for OpendalFetch {
                 // inject a reqwest client with `default_headers` through a custom
                 // ReqwestTransport. More plumbing (+2 deps) than ureq's `.set()`,
                 // but it works: proven on the live SEC fetch.
-                if !cfg.headers.is_empty() {
+                let headers = cfg.request_headers();
+                if !headers.is_empty() {
                     use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
                     let mut hm = HeaderMap::new();
-                    for (k, v) in &cfg.headers {
+                    for (k, v) in &headers {
                         let name = HeaderName::from_bytes(k.as_bytes()).map_err(|e| {
                             Error::ManifestValidation(format!(
                                 "opendal_fetch: bad header name '{}': {}",
@@ -6897,6 +7297,29 @@ impl DatapackageDescribeConfig {
             ))
         })
     }
+    /// What the optional keys give the run, resolved against the Protocol's
+    /// directory.
+    fn finetype_inputs(&self, dir: &Path) -> DescribeInputs {
+        DescribeInputs {
+            nominations: self.nominations.as_deref().map(|n| dir.join(n)),
+            expect_version: self.expect_finetype_version.clone(),
+            references: self
+                .references
+                .iter()
+                .map(|r| (r.resource.clone(), dir.join(&r.parquet)))
+                .collect(),
+        }
+    }
+}
+
+/// The inputs a describe step takes from its optional keys.
+struct DescribeInputs {
+    /// The declared column types passed to `finetype profile --nominations`.
+    nominations: Option<PathBuf>,
+    /// The one finetype release the run is pinned to.
+    expect_version: Option<String>,
+    /// Each referenced resource's name and the Parquet holding it.
+    references: Vec<(String, PathBuf)>,
 }
 
 impl Operator for DatapackageDescribe {
@@ -6932,13 +7355,14 @@ impl Operator for DatapackageDescribe {
         let parquet = ctx.dir.join(&cfg.parquet);
         let overrides_path = ctx.dir.join(&cfg.overrides);
         let out = ctx.dir.join(&cfg.out);
-        let nominations = cfg.nominations.as_deref().map(|n| ctx.dir.join(n));
+        let inputs = cfg.finetype_inputs(ctx.dir);
+        let nominations = inputs.nominations;
         if let Some(parent) = out.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
 
         let version = require_finetype(MIN_FINETYPE_VERSION, nominations.is_some(), ctx)?;
-        if let Some(expect) = cfg.expect_finetype_version.as_deref() {
+        if let Some(expect) = inputs.expect_version.as_deref() {
             require_exact_finetype_version(&version, expect)?;
         }
 
@@ -6962,11 +7386,7 @@ impl Operator for DatapackageDescribe {
         let mut descriptor = merge_datapackage(base, &overrides)?;
         // Hold what the descriptor now claims to the rows it describes, before writing
         // it: a constraint, key or foreign key the data breaks stops the run here.
-        let references = cfg
-            .references
-            .iter()
-            .map(|r| (r.resource.clone(), ctx.dir.join(&r.parquet)))
-            .collect();
+        let references = inputs.references.into_iter().collect();
         if let Err(found) = descriptor_check::hold(&descriptor, &parquet, &references) {
             return Err(fetch_failed(format!(
                 "datapackage_describe: the descriptor does not hold over the data in {}; \
@@ -7724,8 +8144,6 @@ impl Operator for HtmlLinkDiscover {
 
     #[cfg(feature = "http-fetch")]
     fn run(&self, with: &Value, ctx: &OpContext) -> Result<StepOutput> {
-        use crate::ingress_meta::DEFAULT_UA;
-
         let cfg = HtmlLinkDiscoverConfig::parse(with)?;
         let pattern = cfg.compiled_pattern()?;
         let out = ctx.dir.join(&cfg.out);
@@ -7733,11 +8151,9 @@ impl Operator for HtmlLinkDiscover {
             let _ = std::fs::create_dir_all(parent);
         }
 
-        // Default UA first, then Protocol overrides (a `User-Agent` key wins).
-        let mut req =
-            ureq::get(&cfg.url).set("User-Agent", &crate::user_agent::naming_caller(DEFAULT_UA));
-        for (k, v) in &cfg.headers {
-            req = req.set(k, v);
+        let mut req = ureq::get(&cfg.url);
+        for (k, v) in request_headers(&cfg.headers, true) {
+            req = req.set(&k, &v);
         }
         let resp = req
             .call()
@@ -7857,6 +8273,26 @@ impl ArchiveExtractConfig {
             }),
         }
     }
+    /// What `run` extracts, from where to where, resolved against the Protocol's
+    /// directory.
+    fn extraction(&self, dir: &Path) -> Result<Extraction> {
+        Ok(Extraction {
+            archive: dir.join(&self.archive),
+            dest: dir.join(&self.dest),
+            members: self.members.clone(),
+            pattern: self.compiled_pattern()?,
+            dates: self.dates.as_deref().map(|d| dir.join(d)),
+        })
+    }
+}
+
+/// The arguments an `archive_extract` step hands [`extract_members`].
+struct Extraction {
+    archive: PathBuf,
+    dest: PathBuf,
+    members: Vec<String>,
+    pattern: Option<regex::Regex>,
+    dates: Option<PathBuf>,
 }
 
 /// Whether a zip member is selected: an exact name in `members`, or a `pattern` hit.
@@ -8293,23 +8729,20 @@ impl Operator for ArchiveExtract {
 
     fn run(&self, with: &Value, ctx: &OpContext) -> Result<StepOutput> {
         let cfg = ArchiveExtractConfig::parse(with)?;
-        let pattern = cfg.compiled_pattern()?;
-        let archive_path = ctx.dir.join(&cfg.archive);
-        let dest = ctx.dir.join(&cfg.dest);
-        let dates_path = cfg.dates.as_deref().map(|d| ctx.dir.join(d));
-        let file = std::fs::File::open(&archive_path).map_err(|e| {
+        let plan = cfg.extraction(ctx.dir)?;
+        let file = std::fs::File::open(&plan.archive).map_err(|e| {
             fetch_failed(format!(
                 "archive_extract: open {}: {}",
-                archive_path.display(),
+                plan.archive.display(),
                 e
             ))
         })?;
         extract_members(
             file,
-            &dest,
-            &cfg.members,
-            pattern.as_ref(),
-            dates_path.as_deref(),
+            &plan.dest,
+            &plan.members,
+            plan.pattern.as_ref(),
+            plan.dates.as_deref(),
         )?;
         Ok(StepOutput {
             stderr: String::new(),
