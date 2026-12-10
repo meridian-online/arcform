@@ -1485,14 +1485,10 @@ pub(crate) fn git_info(dir: &Path) -> Option<GitInfo> {
             .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
     };
     let commit = git(&["rev-parse", "--verify", "HEAD"])?;
-    if commit.len() < 40 || !commit.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return None;
-    }
-    let status = git(&["status", "--porcelain", "--", ".", ":(exclude)build"])?;
-    Some(GitInfo {
-        commit,
-        dirty: !status.is_empty(),
-    })
+    // A tree whose state cannot be read is not shown as clean.
+    let dirty = git(&["status", "--porcelain", "--", ".", ":(exclude)build"])
+        .is_none_or(|status| !status.is_empty());
+    Some(GitInfo { commit, dirty })
 }
 
 /// Current UTC time as an ISO-8601 second-resolution string (`YYYY-MM-DDTHH:MM:SSZ`).
