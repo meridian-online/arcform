@@ -693,11 +693,11 @@ pub(crate) struct Operation {
     /// together, and [`LIMIT_ROWS`]' `order_by` is followed by the step's
     /// `LIMIT`, and is probed with it.
     checks: Option<Checks>,
-    /// A check of the tables read taken together, run by the record path once
-    /// [`Operation::admit_reads`] has admitted them, or `None` when each role
-    /// admitted alone is enough. [`JOIN_TABLES`] refuses one table in both its
-    /// roles.
-    reads_checks: Option<fn(&Reads) -> Result<()>>,
+    /// A check of the tables read taken together (with the admitted arguments),
+    /// run by the record path once [`Operation::admit_reads`] has admitted them,
+    /// or `None` when each role admitted alone is enough. [`JOIN_TABLES`]
+    /// refuses one table in both its roles.
+    reads_checks: Option<ReadsChecks>,
     /// What a person is told once the step is recorded, a sentence each, from
     /// the arguments it was recorded with, or `None` for an operation that has
     /// nothing to say. A note is not a refusal: the step is recorded, and the
@@ -708,6 +708,10 @@ pub(crate) struct Operation {
 
 /// A check of an operation's arguments taken together: `Ok`, or the refusal.
 type Checks = fn(&serde_json::Map<String, serde_json::Value>) -> Result<()>;
+
+/// A check of an operation's admitted reads (and arguments) taken together:
+/// `Ok`, or the refusal.
+type ReadsChecks = fn(&Reads, &serde_json::Map<String, serde_json::Value>) -> Result<()>;
 
 /// What is said of a recording once it is made: a sentence each, from the
 /// arguments it was made with.
@@ -751,6 +755,11 @@ impl Reads {
     /// required table is present by then.
     pub(crate) fn one(&self, role: &str) -> &str {
         self.list(role).first().map_or("", String::as_str)
+    }
+
+    /// The table in an optional single role `role`, or `None` when omitted.
+    pub(crate) fn maybe_one(&self, role: &str) -> Option<&str> {
+        self.list(role).first().map(String::as_str)
     }
 
     /// The tables in the role `role`, in the order given, or none when the role
@@ -2231,7 +2240,13 @@ fn limit_rows_checks(arguments: &serde_json::Map<String, serde_json::Value>) -> 
     else {
         return Ok(());
     };
-    ends_no_statement("SELECT 1 ORDER BY ", "order", "order_by", order_by)?;
+    probe_order_alone(LIMIT_ROWS, "order_by", order_by)
+}
+
+/// Checks that `order_by` parses as a bare `ORDER BY` clause with no trailing
+/// `LIMIT`, `OFFSET`, set operation or statement terminator.
+fn probe_order_alone(operation: &str, key: &str, order_by: &str) -> Result<()> {
+    ends_no_statement("SELECT 1 ORDER BY ", "order", key, order_by)?;
     let probe = format!("SELECT 1 ORDER BY {order_by}\nLIMIT 1");
     let limited = on_reader(|con| tree(con, &probe))
         .flatten()
@@ -2253,10 +2268,15 @@ fn limit_rows_checks(arguments: &serde_json::Map<String, serde_json::Value>) -> 
         });
     if limited {
         Ok(())
+    } else if operation == LIMIT_ROWS {
+        Err(refused(format!(
+            "the order `{key}` of `{operation}` does not read as one `ORDER BY` the step's \
+             `LIMIT` can follow: {order_by}"
+        )))
     } else {
         Err(refused(format!(
-            "the order `order_by` of `{LIMIT_ROWS}` does not read as one `ORDER BY` the step's \
-             `LIMIT` can follow: {order_by}"
+            "the order `{key}` of `{operation}` does not read as one bare `ORDER BY` clause: \
+             {order_by}"
         )))
     }
 }
@@ -3422,7 +3442,10 @@ fn patch_rows_checks(arguments: &serde_json::Map<String, serde_json::Value>) -> 
 
 /// Whether the tables [`PATCH_ROWS`] reads are distinct: `table` and `patch`
 /// cannot name the same table in any case.
-fn patch_rows_reads_checks(reads: &Reads) -> Result<()> {
+fn patch_rows_reads_checks(
+    reads: &Reads,
+    _arguments: &serde_json::Map<String, serde_json::Value>,
+) -> Result<()> {
     let (table, patch) = (reads.one("table"), reads.one("patch"));
     if table.to_lowercase() == patch.to_lowercase() {
         return Err(refused(format!(
@@ -3676,21 +3699,7 @@ fn join_tables_checks(arguments: &serde_json::Map<String, serde_json::Value>) ->
                  `table`'s columns alone: {prefix}"
             )));
         }
-        let fault = if prefix.is_empty() {
-            Some("is empty")
-        } else if prefix.contains('\\') {
-            Some("holds a `\\`")
-        } else if prefix.chars().any(char::is_control) {
-            Some("holds a control character")
-        } else {
-            None
-        };
-        if let Some(fault) = fault {
-            return Err(refused(format!(
-                "the `prefix` of `{JOIN_TABLES}` {fault}, which the rename pattern \
-                 `AS '<prefix>\\0'` it is written into cannot carry: {prefix:?}"
-            )));
-        }
+        validate_prefix(JOIN_TABLES, prefix)?;
     }
     if let Some(condition) = text("condition") {
         ends_no_statement(
@@ -3703,11 +3712,35 @@ fn join_tables_checks(arguments: &serde_json::Map<String, serde_json::Value>) ->
     Ok(())
 }
 
+/// Validates a `prefix` written into DuckDB's `AS '<prefix>\0'` rename pattern:
+/// non-empty, no `\`, and no control characters.
+fn validate_prefix(operation: &str, prefix: &str) -> Result<()> {
+    let fault = if prefix.is_empty() {
+        Some("is empty")
+    } else if prefix.contains('\\') {
+        Some("holds a `\\`")
+    } else if prefix.chars().any(char::is_control) {
+        Some("holds a control character")
+    } else {
+        None
+    };
+    if let Some(fault) = fault {
+        return Err(refused(format!(
+            "the `prefix` of `{operation}` {fault}, which the rename pattern \
+             `AS '<prefix>\\0'` it is written into cannot carry: {prefix:?}"
+        )));
+    }
+    Ok(())
+}
+
 /// Whether the tables [`JOIN_TABLES`] reads make one join: `table` and `other`
 /// are not one table, in any case, as [`made_by_a_step`] compares names. A
 /// table joined to itself needs an alias for each side, which a condition would
 /// have to name and arc does not write.
-fn join_tables_reads_checks(reads: &Reads) -> Result<()> {
+fn join_tables_reads_checks(
+    reads: &Reads,
+    _arguments: &serde_json::Map<String, serde_json::Value>,
+) -> Result<()> {
     let (table, other) = (reads.one("table"), reads.one("other"));
     if table.to_lowercase() == other.to_lowercase() {
         return Err(refused(format!(
@@ -4037,6 +4070,11 @@ pub(crate) fn typed_arguments(
                 {
                     Some(list_of_strings(long_name, &key, text)?)
                 }
+                Some(text)
+                    if property["type"] == "array" && property["items"]["type"] == "object" =>
+                {
+                    Some(list_of_objects(long_name, &key, text)?)
+                }
                 _ => None,
             };
             Ok((key, typed.unwrap_or(value)))
@@ -4058,6 +4096,18 @@ fn list_of_strings(long_name: &str, key: &str, text: &str) -> Result<serde_json:
             "the argument `{key}` of `{long_name}` opens with `[` but is not a JSON list: \
              give its items comma-separated, or as a JSON list of strings such as \
              `{key}=[\"a, b\", \"c\"]`, which also gives an item opening with `[`"
+        ))),
+    }
+}
+
+/// The command line's `text` for a list-of-objects argument `key` of
+/// `long_name`, as [`typed_arguments`] reads it: a JSON array of objects,
+/// refused when it does not parse as a JSON list.
+fn list_of_objects(long_name: &str, key: &str, text: &str) -> Result<serde_json::Value> {
+    match serde_json::from_str::<serde_json::Value>(text) {
+        Ok(list @ serde_json::Value::Array(_)) => Ok(list),
+        _ => Err(refused(format!(
+            "the argument `{key}` of `{long_name}` must be a JSON array of objects"
         ))),
     }
 }
@@ -4643,7 +4693,7 @@ impl Operation {
         self.admit(arguments)?;
         let reads = self.admit_reads(on, reads)?;
         if let Some(reads_checks) = self.reads_checks {
-            reads_checks(&reads)?;
+            reads_checks(&reads, arguments)?;
         }
         let provenance = provenance(self.long_name, &reads);
         one_line(&provenance)?;
@@ -5326,6 +5376,20 @@ impl Operation {
     /// `checks`, when it has them, run last, on the arguments together.
     fn admit(&self, arguments: &serde_json::Map<String, serde_json::Value>) -> Result<()> {
         let schema = (self.parameters)();
+        self.admit_object(&schema, arguments, None)?;
+        self.checks.map_or(Ok(()), |checks| checks(arguments))
+    }
+
+    /// Validates an object `arguments` against a JSON Schema `schema` object.
+    /// When `prefix` is `None`, validates top-level arguments with the
+    /// catalogue's top-level refusal wording; when `Some(label)`, qualifies
+    /// nested item keys as `{label}.{key}`.
+    fn admit_object(
+        &self,
+        schema: &serde_json::Value,
+        arguments: &serde_json::Map<String, serde_json::Value>,
+        prefix: Option<&str>,
+    ) -> Result<()> {
         let empty = serde_json::Map::new();
         let properties = schema["properties"].as_object().unwrap_or(&empty);
         let taken = || {
@@ -5335,12 +5399,17 @@ impl Operation {
                 .collect::<Vec<_>>()
                 .join(", ")
         };
+        let named = |key: &str| match prefix {
+            Some(p) => format!("{p}.{key}"),
+            None => key.to_string(),
+        };
 
         if schema["additionalProperties"] == serde_json::Value::Bool(false) {
             for key in arguments.keys() {
                 if !properties.contains_key(key) {
+                    let full = named(key);
                     return Err(refused(format!(
-                        "`{}` takes no argument `{key}`; it takes {}",
+                        "`{}` takes no argument `{full}`; it takes {}",
                         self.long_name,
                         taken()
                     )));
@@ -5350,8 +5419,9 @@ impl Operation {
         let required = schema["required"].as_array().into_iter().flatten();
         for required in required.filter_map(serde_json::Value::as_str) {
             if !arguments.contains_key(required) {
+                let full = named(required);
                 return Err(refused(format!(
-                    "`{}` needs the argument `{required}`, and none was given",
+                    "`{}` needs the argument `{full}`, and none was given",
                     self.long_name
                 )));
             }
@@ -5364,8 +5434,10 @@ impl Operation {
             let needs = needs.as_array().into_iter().flatten();
             for needed in needs.filter_map(serde_json::Value::as_str) {
                 if !arguments.contains_key(needed) {
+                    let given_name = named(given);
+                    let needed_name = named(needed);
                     return Err(refused(format!(
-                        "the argument `{given}` of `{}` needs `{needed}` as well, and none was given",
+                        "the argument `{given_name}` of `{}` needs `{needed_name}` as well, and none was given",
                         self.long_name
                     )));
                 }
@@ -5375,13 +5447,14 @@ impl Operation {
             let Some(property) = properties.get(key) else {
                 continue;
             };
+            let full = named(key);
             for (bound, beyond, limit) in [
                 ("minimum", Ordering::Less, &property["minimum"]),
                 ("maximum", Ordering::Greater, &property["maximum"]),
             ] {
                 if compare_numbers(value, limit) == Some(beyond) {
                     return Err(refused(format!(
-                        "the argument `{key}` of `{}` has a {bound} of {limit}, not {value}",
+                        "the argument `{full}` of `{}` has a {bound} of {limit}, not {value}",
                         self.long_name
                     )));
                 }
@@ -5391,7 +5464,7 @@ impl Operation {
                 Some(Ordering::Less | Ordering::Equal)
             ) {
                 return Err(refused(format!(
-                    "the argument `{key}` of `{}` must be greater than {}, not {value}",
+                    "the argument `{full}` of `{}` must be greater than {}, not {value}",
                     self.long_name, property["exclusiveMinimum"]
                 )));
             }
@@ -5400,7 +5473,7 @@ impl Operation {
                 Some(Ordering::Greater | Ordering::Equal)
             ) {
                 return Err(refused(format!(
-                    "the argument `{key}` of `{}` must be less than {}, not {value}",
+                    "the argument `{full}` of `{}` must be less than {}, not {value}",
                     self.long_name, property["exclusiveMaximum"]
                 )));
             }
@@ -5408,7 +5481,7 @@ impl Operation {
                 && !is_of_type(value, ty)
             {
                 return Err(refused(format!(
-                    "the argument `{key}` of `{}` is {} {ty}, not {value}",
+                    "the argument `{full}` of `{}` is {} {ty}, not {value}",
                     self.long_name,
                     article(ty)
                 )));
@@ -5424,29 +5497,29 @@ impl Operation {
                     })
                     .collect();
                 return Err(refused(format!(
-                    "the argument `{key}` of `{}` is one of {}, not {value}",
+                    "the argument `{full}` of `{}` is one of {}, not {value}",
                     self.long_name,
                     allowed.join(", ")
                 )));
             }
             if let Some(items) = value.as_array() {
-                self.admit_items(key, property, items)?;
+                self.admit_items(&full, property, items)?;
             }
             if let Some(clause) = Clause::of(&property["x-kind"])
                 && let Some(text) = value.as_str()
             {
-                one_statement(key, clause, text)?;
+                one_statement(&full, clause, text)?;
             }
             if let Some(probe) = Probe::of(&property["x-kind"])
                 && let Some(text) = value.as_str()
             {
-                probed(self.long_name, key, probe, text)?;
+                probed(self.long_name, &full, probe, text)?;
             }
             if property["x-kind"] == "column"
                 && value.as_str().is_some_and(|name| name.trim().is_empty())
             {
                 return Err(refused(format!(
-                    "the column `{key}` of `{}` is empty or blank",
+                    "the column `{full}` of `{}` is empty or blank",
                     self.long_name
                 )));
             }
@@ -5462,19 +5535,20 @@ impl Operation {
                 };
                 if let Some(wrong) = wrong {
                     return Err(refused(format!(
-                        "the path `{key}` of `{}` {wrong}",
+                        "the path `{full}` of `{}` {wrong}",
                         self.long_name
                     )));
                 }
             }
         }
-        self.checks.map_or(Ok(()), |checks| checks(arguments))
+        Ok(())
     }
 
     /// Whether `items`, the list given for the argument `key`, is what its
     /// `property` admits: at least its `minItems`, each item of the type its
-    /// `items` gives, and each item its `items` annotates as a `column` a name,
-    /// not empty or blank, as [`Operation::admit`] checks a `column` argument.
+    /// `items` gives, each item its `items` annotates as a `column` a name,
+    /// not empty or blank, and each object item admitted against `items`'s
+    /// schema.
     fn admit_items(
         &self,
         key: &str,
@@ -5491,7 +5565,7 @@ impl Operation {
                 serde_json::Value::from(items)
             )));
         }
-        for item in items {
+        for (idx, item) in items.iter().enumerate() {
             if let Some(ty) = shape["type"].as_str()
                 && !is_of_type(item, ty)
             {
@@ -5505,6 +5579,12 @@ impl Operation {
                     "the column `{key}` of `{long_name}` holds a name that is empty or blank: {}",
                     serde_json::Value::from(items)
                 )));
+            }
+            if shape["type"] == "object"
+                && let Some(obj) = item.as_object()
+            {
+                let item_label = format!("{key}[{idx}]");
+                self.admit_object(shape, obj, Some(&item_label))?;
             }
         }
         Ok(())
@@ -7029,26 +7109,12 @@ mod tests {
     #[test]
     fn every_column_argument_says_whether_it_names_a_column_of_a_read_or_a_new_one() {
         let mut seen = 0;
-        for op in CATALOGUE {
-            let tables: Vec<&str> = op
-                .reads
-                .iter()
-                .filter(|role| role.kind == "table")
-                .map(|role| role.name)
-                .collect();
-            let schema = (op.parameters)();
-            let properties = schema["properties"].as_object().expect("properties");
-            for (key, property) in properties {
-                let shape = if property["type"] == "array" {
-                    &property["items"]
-                } else {
-                    property
-                };
+        let check_shape =
+            |at: String, shape: &serde_json::Value, tables: &[&str], seen: &mut usize| {
                 if shape["x-kind"] != "column" {
-                    continue;
+                    return;
                 }
-                seen += 1;
-                let at = format!("`{}`'s `{key}`", op.long_name);
+                *seen += 1;
                 match (shape.get("x-of"), shape.get("x-new")) {
                     (Some(of), None) => {
                         let of = of.as_array().expect("`x-of` is a list");
@@ -7066,6 +7132,41 @@ mod tests {
                     (of, new) => panic!(
                         "{at} needs exactly one of `x-of` and `x-new`, and has {of:?} and {new:?}"
                     ),
+                }
+            };
+        for op in CATALOGUE {
+            let tables: Vec<&str> = op
+                .reads
+                .iter()
+                .filter(|role| role.kind == "table")
+                .map(|role| role.name)
+                .collect();
+            let schema = (op.parameters)();
+            let properties = schema["properties"].as_object().expect("properties");
+            for (key, property) in properties {
+                if property["type"] == "array" && property["items"]["type"] == "object" {
+                    if let Some(sub) = property["items"]["properties"].as_object() {
+                        for (sub_key, sub_prop) in sub {
+                            check_shape(
+                                format!("`{}`'s `{key}[].{sub_key}`", op.long_name),
+                                sub_prop,
+                                &tables,
+                                &mut seen,
+                            );
+                        }
+                    }
+                } else {
+                    let shape = if property["type"] == "array" {
+                        &property["items"]
+                    } else {
+                        property
+                    };
+                    check_shape(
+                        format!("`{}`'s `{key}`", op.long_name),
+                        shape,
+                        &tables,
+                        &mut seen,
+                    );
                 }
             }
         }
@@ -8509,7 +8610,7 @@ mod tests {
             ("table", vec!["orders".to_string()]),
             ("patch", vec!["ORDERS".to_string()]),
         ]);
-        let err = patch_rows_reads_checks(&self_reads)
+        let err = patch_rows_reads_checks(&self_reads, &serde_json::Map::new())
             .expect_err("self-patch refused")
             .to_string();
         assert!(err.contains("both `table` and `patch`"), "{err}");
@@ -8878,7 +8979,7 @@ mod tests {
                 &arguments(serde_json::json!({ "other": "Orders" })),
             )
             .unwrap();
-        let err = checks(&reads).unwrap_err().to_string();
+        let err = checks(&reads, &serde_json::Map::new()).unwrap_err().to_string();
         assert!(
             err.contains("`table`") && err.contains("`other`") && err.contains("itself"),
             "{err}"
@@ -8889,7 +8990,7 @@ mod tests {
                 &arguments(serde_json::json!({ "other": "customers" })),
             )
             .unwrap();
-        assert!(checks(&reads).is_ok());
+        assert!(checks(&reads, &serde_json::Map::new()).is_ok());
     }
 
     #[test]
@@ -9226,6 +9327,93 @@ mod tests {
             operation(JOIN_TABLES).unwrap().admit(&numbers).is_err(),
             "a JSON list of numbers is admitted as column names"
         );
+    }
+
+    #[test]
+    fn list_of_objects_and_nested_object_items_admit_and_refuse() {
+        let parsed =
+            list_of_objects("test-op", "rules", r#"[{"col":"a","expr":"x + 1"}]"#).unwrap();
+        assert_eq!(parsed, serde_json::json!([{"col": "a", "expr": "x + 1"}]));
+        for bad in ["not-json", "{\"a\":1}", "[unclosed"] {
+            let err = list_of_objects("test-op", "rules", bad)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("must be a JSON array of objects"),
+                "{bad:?}: {err}"
+            );
+        }
+
+        let op = operation_taking(|| {
+            serde_json::json!({
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["rules"],
+                "properties": {
+                    "rules": {
+                        "type": "array",
+                        "minItems": 1,
+                        "items": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": ["column", "strategy"],
+                            "properties": {
+                                "column": { "type": "string", "x-kind": "column", "x-of": ["table"] },
+                                "strategy": { "type": "string", "enum": ["latest", "max"] },
+                                "order_by": { "type": "string", "x-kind": "expression" }
+                            }
+                        }
+                    }
+                }
+            })
+        });
+        assert!(
+            op.admit(&arguments(serde_json::json!({
+                "rules": [{ "column": "name", "strategy": "latest", "order_by": "updated" }]
+            })))
+            .is_ok()
+        );
+        for (case, expected) in [
+            (
+                serde_json::json!({ "rules": [{ "strategy": "max" }] }),
+                "rules[0].column",
+            ),
+            (
+                serde_json::json!({ "rules": [{ "column": "name", "strategy": "max", "bogus": 1 }] }),
+                "rules[0].bogus",
+            ),
+            (
+                serde_json::json!({ "rules": [{ "column": "  ", "strategy": "max" }] }),
+                "rules[0].column",
+            ),
+            (
+                serde_json::json!({ "rules": [{ "column": "name", "strategy": "nope" }] }),
+                "rules[0].strategy",
+            ),
+            (
+                serde_json::json!({ "rules": [{ "column": "name", "strategy": "latest", "order_by": "a; DROP TABLE t" }] }),
+                "rules[0].order_by",
+            ),
+        ] {
+            let err = op.admit(&arguments(case)).unwrap_err().to_string();
+            assert!(err.contains(expected), "expected `{expected}` in: {err}");
+        }
+    }
+
+    #[test]
+    fn reads_maybe_one_and_shared_order_and_prefix_helpers() {
+        let reads = Reads(vec![("table", vec!["orders".to_string()])]);
+        assert_eq!(reads.maybe_one("table"), Some("orders"));
+        assert_eq!(reads.maybe_one("nodes"), None);
+
+        assert!(validate_prefix("join-test", "r_").is_ok());
+        assert!(validate_prefix("join-test", "").is_err());
+        assert!(validate_prefix("join-test", "a\\b").is_err());
+        assert!(validate_prefix("join-test", "a\nb").is_err());
+
+        assert!(probe_order_alone("join-test", "order_by", "id desc").is_ok());
+        assert!(probe_order_alone("join-test", "order_by", "id LIMIT 5").is_err());
+        assert!(probe_order_alone("join-test", "order_by", "id; DROP TABLE t").is_err());
     }
 
     #[test]
