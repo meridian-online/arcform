@@ -611,7 +611,7 @@ fn transpose_table_sql(recording: &Recording) -> String {
            FROM {}\n\
          ),\n\
          __arc_src AS (\n\
-           SELECT CASE WHEN count(*) OVER (PARTITION BY __arc_header) > 1\n\
+           SELECT CASE WHEN count(*) OVER (PARTITION BY lower(__arc_header)) > 1\n\
                        THEN error('duplicate header value in transpose-table: ' || __arc_header)\n\
                        ELSE __arc_header END AS __arc_header,\n\
                   * EXCLUDE (__arc_header)\n\

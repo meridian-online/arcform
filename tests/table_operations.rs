@@ -1023,4 +1023,51 @@ fn duplicate_transpose_headers_and_output_column_clashes_fail_run_cleanly() {
             "failed crosstab matrix must not leave output table behind: {tables:?}"
         );
     }
+
+    // 7. `transpose-table` fails cleanly when `header_column` values differ only in case
+    //    (e.g. 'Alice' and 'ALICE'), which DuckDB would otherwise suffix `_1`.
+    {
+        let root = tempfile::tempdir().expect("tempdir");
+        let dir = root.path().join("dup_transpose_case");
+        let history = root.path().join("history");
+        std::fs::create_dir_all(dir.join("models")).unwrap();
+        std::fs::write(
+            dir.join("arcform.yaml"),
+            "name: dup_transpose_case\nengine: duckdb\ndb: dup_transpose_case.duckdb\nsteps:\n  - name: seed\n    sql: models/01_seed.sql\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("models/01_seed.sql"),
+            "CREATE OR REPLACE TABLE people AS SELECT * FROM (VALUES ('Alice', 10), ('ALICE', 20)) AS t(person, score);\n",
+        )
+        .unwrap();
+        let proto = Protocol {
+            _root: root,
+            dir,
+            history,
+        };
+        proto.record_op(
+            "transpose-table",
+            "people",
+            "transposed_case",
+            &["header_column=person"],
+        );
+        let out = proto.arc(&["run"]);
+        assert!(
+            !out.status.success(),
+            "transpose-table should fail on case-colliding header_column values"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("duplicate header value"),
+            "expected duplicate header error, got:\n{stderr}"
+        );
+        let tables = proto.query(
+            "SELECT table_name FROM information_schema.tables WHERE table_name = 'transposed_case'",
+        );
+        assert!(
+            tables.is_empty(),
+            "failed transpose-table must not leave output table behind: {tables:?}"
+        );
+    }
 }
