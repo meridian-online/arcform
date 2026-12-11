@@ -229,7 +229,8 @@ fn split_column_runs_delimiter_position_and_list_modes() {
     p.ok(&["run"]);
 
     let db = p.db();
-    let tag_rows: Vec<(i32, Option<String>, Option<String>, Option<String>)> = db
+    type TagRow = (i32, Option<String>, Option<String>, Option<String>);
+    let tag_rows: Vec<TagRow> = db
         .prepare("SELECT id, t1, t2, t3 FROM split_tags ORDER BY id")
         .unwrap()
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
@@ -518,9 +519,11 @@ fn encode_column_runs_one_hot_label_target_and_collapse() {
 
     let db = p.db();
     let missing_flag: i32 = db
-        .query_row("SELECT region_missing FROM oh_region WHERE id = 5", [], |r| {
-            r.get(0)
-        })
+        .query_row(
+            "SELECT region_missing FROM oh_region WHERE id = 5",
+            [],
+            |r| r.get(0),
+        )
         .unwrap();
     assert_eq!(missing_flag, 1);
 
@@ -823,7 +826,14 @@ fn cli_and_mcp_record_identical_models_for_all_eight_operations() {
         (
             "split-column",
             "s_split",
-            &["--arg", "column=tags", "--arg", "delimiter=|", "--arg", "into=a, b"],
+            &[
+                "--arg",
+                "column=tags",
+                "--arg",
+                "delimiter=|",
+                "--arg",
+                "into=a, b",
+            ],
             json!({ "column": "tags", "delimiter": "|", "into": ["a", "b"] }),
         ),
         (
@@ -841,19 +851,38 @@ fn cli_and_mcp_record_identical_models_for_all_eight_operations() {
         (
             "encode-column",
             "s_encode",
-            &["--arg", "method=label", "--arg", "column=region", "--arg", "into=rc"],
+            &[
+                "--arg",
+                "method=label",
+                "--arg",
+                "column=region",
+                "--arg",
+                "into=rc",
+            ],
             json!({ "method": "label", "column": "region", "into": "rc" }),
         ),
         (
             "scale-column",
             "s_scale",
-            &["--arg", "column=amount", "--arg", "method=minmax", "--arg", "min=0", "--arg", "max=100"],
+            &[
+                "--arg",
+                "column=amount",
+                "--arg",
+                "method=minmax",
+                "--arg",
+                "min=0",
+                "--arg",
+                "max=100",
+            ],
             json!({ "column": "amount", "method": "minmax", "min": 0, "max": 100 }),
         ),
         (
             "map-schema",
             "s_map",
-            &["--arg", r#"mapping=[{"to":"amt","from":"amount","type":"DOUBLE"}]"#],
+            &[
+                "--arg",
+                r#"mapping=[{"to":"amt","from":"amount","type":"DOUBLE"}]"#,
+            ],
             json!({ "mapping": [{ "to": "amt", "from": "amount", "type": "DOUBLE" }] }),
         ),
         (
@@ -931,12 +960,31 @@ fn protocol_read_discovers_input_and_output_lineage_for_all_eight_operations() {
     let p = Protocol::new();
     let specs: [(&str, &str, &[&str]); 8] = [
         ("reorder-columns", "s_reorder", &["--arg", "columns=amount"]),
-        ("split-column", "s_split", &["--arg", "column=tags", "--arg", "delimiter=|", "--arg", "into=a,b"]),
+        (
+            "split-column",
+            "s_split",
+            &[
+                "--arg",
+                "column=tags",
+                "--arg",
+                "delimiter=|",
+                "--arg",
+                "into=a,b",
+            ],
+        ),
         ("promote-headers", "s_headers", &["--arg", "mode=promote"]),
-        ("set-column-metadata", "s_meta", &["--arg", "column=amount", "--arg", "role=measure"]),
+        (
+            "set-column-metadata",
+            "s_meta",
+            &["--arg", "column=amount", "--arg", "role=measure"],
+        ),
         ("encode-column", "s_encode", &["--arg", "column=product"]),
         ("scale-column", "s_scale", &["--arg", "column=amount"]),
-        ("map-schema", "s_map", &["--arg", r#"mapping=[{"to":"amt","from":"amount"}]"#]),
+        (
+            "map-schema",
+            "s_map",
+            &["--arg", r#"mapping=[{"to":"amt","from":"amount"}]"#],
+        ),
         ("cluster-values", "s_cluster", &["--arg", "column=customer"]),
     ];
     for (op, name, flags) in specs {
