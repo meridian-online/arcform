@@ -39,6 +39,11 @@ const CAST_COLUMN: &str = "cast-column";
 const SUMMARISE_ROWS: &str = "summarise-rows";
 const DEDUPE_ROWS: &str = "dedupe-rows";
 const LIMIT_ROWS: &str = "limit-rows";
+const SAMPLE_ROWS: &str = "sample-rows";
+const NUMBER_ROWS: &str = "number-rows";
+const FILL_ROWS: &str = "fill-rows";
+const EXPAND_ROWS: &str = "expand-rows";
+const PATCH_ROWS: &str = "patch-rows";
 const FILL_NULLS: &str = "fill-nulls";
 const JOIN_TABLES: &str = "join-tables";
 const APPEND_ROWS: &str = "append-rows";
@@ -262,6 +267,11 @@ fn list_prints_each_operation_with_a_sentence() {
         SUMMARISE_ROWS,
         DEDUPE_ROWS,
         LIMIT_ROWS,
+        SAMPLE_ROWS,
+        NUMBER_ROWS,
+        FILL_ROWS,
+        EXPAND_ROWS,
+        PATCH_ROWS,
         FILL_NULLS,
         JOIN_TABLES,
         APPEND_ROWS,
@@ -286,6 +296,11 @@ fn list_prints_each_operation_with_a_sentence() {
         SUMMARISE_ROWS,
         DEDUPE_ROWS,
         LIMIT_ROWS,
+        SAMPLE_ROWS,
+        NUMBER_ROWS,
+        FILL_ROWS,
+        EXPAND_ROWS,
+        PATCH_ROWS,
         FILL_NULLS,
         JOIN_TABLES,
         APPEND_ROWS,
@@ -489,6 +504,11 @@ fn describe_prints_each_operator_and_each_operation_in_its_own_keys() {
         SUMMARISE_ROWS,
         DEDUPE_ROWS,
         LIMIT_ROWS,
+        SAMPLE_ROWS,
+        NUMBER_ROWS,
+        FILL_ROWS,
+        EXPAND_ROWS,
+        PATCH_ROWS,
         FILL_NULLS,
         JOIN_TABLES,
         APPEND_ROWS,
@@ -851,6 +871,11 @@ fn list_prints_the_operations_and_no_operator() {
             SUMMARISE_ROWS,
             DEDUPE_ROWS,
             LIMIT_ROWS,
+            SAMPLE_ROWS,
+            NUMBER_ROWS,
+            FILL_ROWS,
+            EXPAND_ROWS,
+            PATCH_ROWS,
             FILL_NULLS,
             JOIN_TABLES,
             APPEND_ROWS,
