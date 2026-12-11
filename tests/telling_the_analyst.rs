@@ -472,3 +472,166 @@ fn run_checks_returns_what_runs_show_json_prints() {
     assert_eq!(reply["result"]["isError"], false, "{reply}");
     assert_eq!(reply["result"]["structuredContent"], printed);
 }
+
+#[test]
+fn a_failed_on_init_writes_a_record_runs_on_exit_and_sends_a_signed_fail_webhook() {
+    let (url, handle) = receiver(vec![Some(200)]);
+    let dir = project(
+        "targets:\n  prod:\n    db: build/prod.duckdb\nnotify:\n  webhook: ARC_NOTIFY_URL\n  secret: ARC_NOTIFY_SECRET\nhooks:\n  on_init:\n    name: setup\n    command: \"exit 3\"\n  on_failure:\n    name: nope\n    command: \"touch build/failure_ran\"\n  on_exit:\n    name: tell\n    command: \"printf '%s|%s|%s|%s' \\\"$ARC_PIPELINE_STATUS\\\" \\\"$ARC_CHECKS_STATUS\\\" \\\"${ARC_FAILED_STEP:-}\\\" \\\"${ARC_EXIT_CODE:-}\\\" > build/exit_env && cp \\\"$ARC_RUN_LOG\\\" build/seen.json\"\n",
+    );
+    let (code, stdout, stderr) = arc(
+        dir.path(),
+        &["run", "--target", "prod"],
+        &[("ARC_NOTIFY_URL", &url), ("ARC_NOTIFY_SECRET", SECRET)],
+    );
+    assert_eq!(code, Some(2), "{stdout}\n{stderr}");
+    assert!(
+        stderr.contains("on_init hook 'setup' failed"),
+        "expected on_init failure on stderr:\n{stderr}"
+    );
+    assert!(
+        !dir.path().join("build/failure_ran").exists(),
+        "on_failure must not run when on_init fails"
+    );
+
+    let exit_env = std::fs::read_to_string(dir.path().join("build/exit_env")).unwrap();
+    assert_eq!(exit_env, "init_failed|failed||");
+
+    let seen: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.path().join("build/seen.json")).unwrap())
+            .unwrap();
+    let (record, text) = read_record(dir.path());
+    assert_eq!(seen["run"]["run_id"], record["run"]["run_id"]);
+    assert_eq!(seen["run"]["outcome"], "error");
+    assert_eq!(seen["run"]["target"], "prod");
+    assert!(
+        seen["run"].get("notify").is_none(),
+        "on_exit ran before the webhook: {}",
+        seen["run"]
+    );
+
+    assert_eq!(record["run"]["outcome"], "error");
+    assert_eq!(record["run"]["target"], "prod");
+    assert_eq!(
+        record["run"]["checks"],
+        serde_json::json!({ "passed": 0, "warned": 0, "failed": 0 })
+    );
+    for step in record["steps"].as_array().unwrap() {
+        assert_eq!(step["status"]["state"], "skipped", "{step}");
+        assert!(step["status"]["skip_reason"].is_null(), "{step}");
+        assert_eq!(step["attempts"], 0, "{step}");
+    }
+
+    let received = handle.join().unwrap();
+    assert_eq!(received.len(), 1);
+    let request = &received[0];
+    let mut headers = http::HeaderMap::new();
+    for (name, value) in &request.headers {
+        headers.insert(
+            http::HeaderName::from_bytes(name.as_bytes()).unwrap(),
+            http::HeaderValue::from_str(value).unwrap(),
+        );
+    }
+    standardwebhooks::Webhook::new(SECRET)
+        .unwrap()
+        .verify(&request.body, &headers)
+        .expect("the receiver verifies the signature");
+
+    let payload: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+    assert_eq!(
+        payload,
+        serde_json::json!({
+            "version": "v1",
+            "run_id": record["run"]["run_id"],
+            "protocol": "hierarchy",
+            "outcome": "error",
+            "checks": { "passed": 0, "warned": 0, "failed": 0 },
+            "failed_checks": [],
+            "log": null,
+            "target": "prod",
+        })
+    );
+    assert_eq!(
+        record["run"]["notify"],
+        serde_json::json!({ "delivered": true, "attempts": 1, "status": 200 })
+    );
+
+    let run_id = record["run"]["run_id"].as_str().unwrap();
+    let stream_path = dir
+        .path()
+        .join(format!("build/.arcform/runs/{run_id}.jsonl"));
+    let stream_text = std::fs::read_to_string(&stream_path).unwrap();
+    let last: serde_json::Value =
+        serde_json::from_str(stream_text.lines().last().expect("stream line")).unwrap();
+    assert_eq!(last["event"], "run_complete");
+    assert_eq!(last["outcome"], "error");
+    assert_eq!(last["target"], "prod");
+
+    let (show_code, brief, show_stderr) =
+        arc(dir.path(), &["runs", "show", "--target", "prod"], &[]);
+    assert_eq!(show_code, Some(0), "{show_stderr}");
+    assert!(brief.contains("outcome   error (failed)"), "{brief}");
+    assert!(
+        brief.contains("notify    delivered (1 attempt, answered 200)"),
+        "{brief}"
+    );
+
+    let (json_code, json_out, json_stderr) = arc(
+        dir.path(),
+        &["runs", "show", "--target", "prod", "--json"],
+        &[],
+    );
+    assert_eq!(json_code, Some(0), "{json_stderr}");
+    let json: serde_json::Value = serde_json::from_str(&json_out).unwrap();
+    assert_eq!(json["run_id"], run_id);
+    assert_eq!(json["outcome"], "error");
+    assert_eq!(json["status"], "failed");
+    assert_eq!(json["target"], "prod");
+    assert_eq!(json["notify"]["delivered"], true);
+
+    assert_never_names(&url, &[&stdout, &stderr, &text]);
+}
+
+#[test]
+fn a_failed_on_init_respects_notify_on_and_records_undelivered_webhook() {
+    // notify.on without `fail` sends nothing and leaves run.notify absent.
+    let dir = project(
+        "notify:\n  webhook: ARC_NOTIFY_URL\n  on: [warn]\nhooks:\n  on_init:\n    name: setup\n    command: \"exit 3\"\n",
+    );
+    let (code, stdout, stderr) = arc(
+        dir.path(),
+        &["run"],
+        &[(
+            "ARC_NOTIFY_URL",
+            "http://127.0.0.1:9/hooks/never-print-this-path",
+        )],
+    );
+    assert_eq!(code, Some(2), "{stdout}\n{stderr}");
+    let (record, _) = read_record(dir.path());
+    assert_eq!(record["run"]["outcome"], "error");
+    assert!(record["run"].get("notify").is_none(), "{}", record["run"]);
+
+    // A receiver returning 500 still exits with on_init's failure, records the failed
+    // delivery, warns on stderr, and never leaks the URL.
+    let (url, handle) = receiver(vec![Some(500), Some(500), Some(500)]);
+    let dir = project(
+        "notify:\n  webhook: ARC_NOTIFY_URL\nhooks:\n  on_init:\n    name: setup\n    command: \"exit 3\"\n",
+    );
+    let (code, stdout, stderr) = arc(dir.path(), &["run"], &[("ARC_NOTIFY_URL", &url)]);
+    assert_eq!(code, Some(2), "{stdout}\n{stderr}");
+    assert_eq!(handle.join().unwrap().len(), 3, "a 500 is retried");
+    let (record, text) = read_record(dir.path());
+    assert_eq!(record["run"]["outcome"], "error");
+    assert_eq!(
+        record["run"]["notify"],
+        serde_json::json!({
+            "delivered": false, "attempts": 3, "status": 500,
+            "error": "the receiver answered 500"
+        })
+    );
+    assert!(
+        stderr.contains("warning: the notify webhook was not delivered: the receiver answered 500"),
+        "{stderr}"
+    );
+    assert_never_names(&url, &[&stdout, &stderr, &text]);
+}
