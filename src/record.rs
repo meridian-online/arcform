@@ -1786,6 +1786,43 @@ fn summarise_rows_checks(arguments: &serde_json::Map<String, serde_json::Value>)
     Ok(())
 }
 
+/// Whether `partition_by`, already admitted as a `partition` fragment, reads
+/// inside `OVER (PARTITION BY <partition_by>\n)` as one default-frame window
+/// with no `ORDER BY`, no alias, no frame escape and no literal constant.
+fn probe_partition_in_window(long_name: &str, key: &str, partition_by: &str) -> Result<()> {
+    ends_no_statement("SELECT ", "partition key", key, partition_by)?;
+    let probe = format!("SELECT avg(1) OVER (PARTITION BY {partition_by}\n) AS {SENTINEL}");
+    let items = probe_items(&probe).filter(|_| !partition_by.to_ascii_lowercase().contains(SENTINEL));
+    let window = match items.as_deref() {
+        Some([item])
+            if item["alias"] == SENTINEL
+                && item["class"] == "WINDOW"
+                && item["function_name"] == "avg"
+                && item["orders"].as_array().is_some_and(Vec::is_empty)
+                && item["start"] == "UNBOUNDED_PRECEDING"
+                && item["end"] == "CURRENT_ROW_RANGE"
+                && item["exclude_clause"] == "NO_OTHER" =>
+        {
+            item
+        }
+        _ => {
+            return Err(refused(format!(
+                "the partition key `{key}` of `{long_name}` does not read as a plain \
+                 `PARTITION BY` clause inside a window: {partition_by}"
+            )));
+        }
+    };
+    let mut partitions = window["partitions"].as_array().into_iter().flatten();
+    if partitions.any(is_constant) {
+        return Err(refused(format!(
+            "the partition key `{key}` of `{long_name}` holds a constant, which inside the \
+             window is the same value for every row, not a column, so it puts every row in one \
+             partition: {partition_by}"
+        )));
+    }
+    Ok(())
+}
+
 /// Whether `node`, an item of DuckDB's tree, is a literal constant — a number,
 /// a string or `NULL` — which is the same value for every row it is written
 /// into. [`summarise_rows_checks`] and [`dedupe_rows_checks`] refuse one where it
@@ -2642,10 +2679,22 @@ pub(crate) fn typed_arguments(
             let property = &schema["properties"][key.as_str()];
             let typed = match value.as_str() {
                 Some(text) if property["type"] == "integer" => whole_number(text),
+                Some(text) if property["type"] == "number" => finite_number(text),
+                Some(text) if property["type"] == "boolean" => boolean_value(text),
                 Some(text)
                     if property["type"] == "array" && property["items"]["type"] == "string" =>
                 {
                     Some(list_of_strings(long_name, &key, text)?)
+                }
+                Some(text)
+                    if property["type"] == "array" && property["items"]["type"] == "integer" =>
+                {
+                    Some(list_of_integers(long_name, &key, text)?)
+                }
+                Some(text)
+                    if property["type"] == "array" && property["items"]["type"] == "object" =>
+                {
+                    Some(list_of_objects(long_name, &key, text)?)
                 }
                 _ => None,
             };
@@ -2670,6 +2719,70 @@ fn list_of_strings(long_name: &str, key: &str, text: &str) -> Result<serde_json:
              `{key}=[\"a, b\", \"c\"]`, which also gives an item opening with `[`"
         ))),
     }
+}
+
+/// The command line's `text` for the integer list argument `key` of
+/// `long_name`: a JSON list when it opens with `[` after any leading
+/// whitespace, refused when it does not read as one, and otherwise split on
+/// each `,` with each trimmed item turned into a whole number where it reads as
+/// one (leaving non-numbers as strings for [`Operation::admit_items`] to
+/// refuse).
+fn list_of_integers(long_name: &str, key: &str, text: &str) -> Result<serde_json::Value> {
+    if text.trim_start().starts_with('[') {
+        return match serde_json::from_str::<serde_json::Value>(text) {
+            Ok(list @ serde_json::Value::Array(_)) => Ok(list),
+            _ => Err(refused(format!(
+                "the argument `{key}` of `{long_name}` opens with `[` but is not a JSON list: \
+                 give its items comma-separated, or as a JSON list of integers such as \
+                 `{key}=[4, 2, 2]`"
+            ))),
+        };
+    }
+    let items: Vec<serde_json::Value> = text
+        .split(',')
+        .map(str::trim)
+        .map(|item| whole_number(item).unwrap_or_else(|| serde_json::Value::from(item)))
+        .collect();
+    Ok(serde_json::Value::Array(items))
+}
+
+/// The command line's `text` for an array-of-objects argument `key` of
+/// `long_name`: parsed as a JSON list, refused when it does not read as one.
+fn list_of_objects(long_name: &str, key: &str, text: &str) -> Result<serde_json::Value> {
+    match serde_json::from_str::<serde_json::Value>(text) {
+        Ok(list @ serde_json::Value::Array(_)) => Ok(list),
+        _ => Err(refused(format!(
+            "the argument `{key}` of `{long_name}` is a JSON list of objects, such as \
+             `{key}=[{{\"to\":\"id\",\"from\":\"order_id\"}}]`"
+        ))),
+    }
+}
+
+/// `text` as a JSON boolean when it is `"true"` or `"false"`, else `None` so
+/// [`Operation::admit`] refuses anything else as not a boolean.
+fn boolean_value(text: &str) -> Option<serde_json::Value> {
+    match text {
+        "true" => Some(serde_json::Value::Bool(true)),
+        "false" => Some(serde_json::Value::Bool(false)),
+        _ => None,
+    }
+}
+
+/// `text` as a finite JSON number when it reads as a whole number or a finite
+/// decimal without surrounding whitespace, else `None` so [`Operation::admit`]
+/// refuses non-numbers and non-finite tokens (`NaN`, `inf`).
+fn finite_number(text: &str) -> Option<serde_json::Value> {
+    if let Some(whole) = whole_number(text) {
+        return Some(whole);
+    }
+    if text != text.trim() || text.is_empty() {
+        return None;
+    }
+    let parsed: f64 = text.parse().ok()?;
+    parsed
+        .is_finite()
+        .then(|| serde_json::Number::from_f64(parsed).map(serde_json::Value::Number))
+        .flatten()
 }
 
 /// The `--read ROLE=TABLE` pairs the command line gives, in the order given, as
@@ -4033,9 +4146,10 @@ impl Operation {
     }
 
     /// Whether `items`, the list given for the argument `key`, is what its
-    /// `property` admits: at least its `minItems`, each item of the type its
-    /// `items` gives, and each item its `items` annotates as a `column` a name,
-    /// not empty or blank, as [`Operation::admit`] checks a `column` argument.
+    /// `property` admits: at least its `minItems`, each item within any numeric
+    /// bounds and of the type its `items` gives, each `column` item not empty
+    /// or blank, and each object item admitted against its nested `properties`,
+    /// `required` and `additionalProperties`.
     fn admit_items(
         &self,
         key: &str,
@@ -4052,7 +4166,17 @@ impl Operation {
                 serde_json::Value::from(items)
             )));
         }
-        for item in items {
+        for (index, item) in items.iter().enumerate() {
+            for (bound, beyond, limit) in [
+                ("minimum", Ordering::Less, &shape["minimum"]),
+                ("maximum", Ordering::Greater, &shape["maximum"]),
+            ] {
+                if compare_numbers(item, limit) == Some(beyond) {
+                    return Err(refused(format!(
+                        "each item of the argument `{key}` of `{long_name}` has a {bound} of {limit}, not {item}"
+                    )));
+                }
+            }
             if let Some(ty) = shape["type"].as_str()
                 && !is_of_type(item, ty)
             {
@@ -4065,6 +4189,107 @@ impl Operation {
                 return Err(refused(format!(
                     "the column `{key}` of `{long_name}` holds a name that is empty or blank: {}",
                     serde_json::Value::from(items)
+                )));
+            }
+            if shape["type"] == "object"
+                && let Some(object) = item.as_object()
+            {
+                self.admit_object_item(key, index, shape, object)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether one object item at `index` inside the list argument `key` fits
+    /// its nested JSON Schema `shape`, applying the same closed-object,
+    /// required, type, enum, bound and `x-kind` checks as [`Operation::admit`].
+    fn admit_object_item(
+        &self,
+        key: &str,
+        index: usize,
+        shape: &serde_json::Value,
+        object: &serde_json::Map<String, serde_json::Value>,
+    ) -> Result<()> {
+        let long_name = self.long_name;
+        let empty = serde_json::Map::new();
+        let properties = shape["properties"].as_object().unwrap_or(&empty);
+        let item_label = format!("{key}[{index}]");
+        if shape["additionalProperties"] == serde_json::Value::Bool(false) {
+            let taken: Vec<String> = properties.keys().map(|k| format!("`{k}`")).collect();
+            for field in object.keys() {
+                if !properties.contains_key(field) {
+                    return Err(refused(format!(
+                        "entry `{item_label}` of `{long_name}` takes no field `{field}`; it takes {}",
+                        taken.join(", ")
+                    )));
+                }
+            }
+        }
+        for required in shape["required"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(serde_json::Value::as_str)
+        {
+            if !object.contains_key(required) {
+                return Err(refused(format!(
+                    "entry `{item_label}` of `{long_name}` needs the field `{required}`, and none was given"
+                )));
+            }
+        }
+        for (field, value) in object {
+            let Some(property) = properties.get(field) else {
+                continue;
+            };
+            let qualified = format!("{item_label}.{field}");
+            for (bound, beyond, limit) in [
+                ("minimum", Ordering::Less, &property["minimum"]),
+                ("maximum", Ordering::Greater, &property["maximum"]),
+            ] {
+                if compare_numbers(value, limit) == Some(beyond) {
+                    return Err(refused(format!(
+                        "the field `{qualified}` of `{long_name}` has a {bound} of {limit}, not {value}"
+                    )));
+                }
+            }
+            if let Some(ty) = property["type"].as_str()
+                && !is_of_type(value, ty)
+            {
+                return Err(refused(format!(
+                    "the field `{qualified}` of `{long_name}` is {} {ty}, not {value}",
+                    article(ty)
+                )));
+            }
+            if let Some(allowed) = property["enum"].as_array()
+                && !allowed.contains(value)
+            {
+                let allowed: Vec<String> = allowed
+                    .iter()
+                    .map(|v| {
+                        v.as_str()
+                            .map_or_else(|| v.to_string(), |v| format!("`{v}`"))
+                    })
+                    .collect();
+                return Err(refused(format!(
+                    "the field `{qualified}` of `{long_name}` is one of {}, not {value}",
+                    allowed.join(", ")
+                )));
+            }
+            if let Some(clause) = Clause::of(&property["x-kind"])
+                && let Some(text) = value.as_str()
+            {
+                one_statement(&qualified, clause, text)?;
+            }
+            if let Some(probe) = Probe::of(&property["x-kind"])
+                && let Some(text) = value.as_str()
+            {
+                probed(long_name, &qualified, probe, text)?;
+            }
+            if property["x-kind"] == "column"
+                && value.as_str().is_some_and(|name| name.trim().is_empty())
+            {
+                return Err(refused(format!(
+                    "the column `{qualified}` of `{long_name}` is empty or blank"
                 )));
             }
         }
@@ -8322,5 +8547,64 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn cli_coercion_handles_booleans_numbers_integer_lists_and_object_lists() {
+        assert_eq!(boolean_value("true"), Some(serde_json::json!(true)));
+        assert_eq!(boolean_value("false"), Some(serde_json::json!(false)));
+        assert_eq!(boolean_value("yes"), None);
+        assert_eq!(boolean_value("TRUE"), None);
+
+        assert_eq!(finite_number("0"), Some(serde_json::json!(0)));
+        assert_eq!(finite_number("-2.5"), Some(serde_json::json!(-2.5)));
+        assert_eq!(finite_number("1e2"), Some(serde_json::json!(100.0)));
+        assert_eq!(finite_number("NaN"), None);
+        assert_eq!(finite_number("inf"), None);
+        assert_eq!(finite_number(" 1.0"), None);
+        assert_eq!(finite_number("abc"), None);
+
+        assert_eq!(
+            list_of_integers("split-column", "widths", "4, 2, 2").unwrap(),
+            serde_json::json!([4, 2, 2])
+        );
+        assert_eq!(
+            list_of_integers("split-column", "widths", "[4, 2, 2]").unwrap(),
+            serde_json::json!([4, 2, 2])
+        );
+        assert_eq!(
+            list_of_integers("split-column", "widths", "4, nope").unwrap(),
+            serde_json::json!([4, "nope"])
+        );
+        assert!(list_of_integers("split-column", "widths", "[4,").is_err());
+
+        assert_eq!(
+            list_of_objects("map-schema", "mapping", r#"[{"to":"a","from":"b"}]"#).unwrap(),
+            serde_json::json!([{"to": "a", "from": "b"}])
+        );
+        assert!(list_of_objects("map-schema", "mapping", r#"{"to":"a"}"#).is_err());
+        assert!(list_of_objects("map-schema", "mapping", "not json").is_err());
+    }
+
+    #[test]
+    fn partition_window_probe_admits_columns_and_refuses_escapes_orders_and_constants() {
+        assert!(probe_partition_in_window("scale-column", "partition_by", "region").is_ok());
+        assert!(
+            probe_partition_in_window("scale-column", "partition_by", "region, lower(product)")
+                .is_ok()
+        );
+        for bad in [
+            "region ORDER BY id",
+            "region) + (1",
+            "region AS r",
+            "1",
+            "'north'",
+            "region; DROP TABLE orders",
+        ] {
+            assert!(
+                probe_partition_in_window("scale-column", "partition_by", bad).is_err(),
+                "{bad:?} should be refused"
+            );
+        }
     }
 }
