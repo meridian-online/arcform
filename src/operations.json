@@ -1,5 +1,5 @@
 {
- "landscape_commit": "e647009",
+ "landscape_commit": "153fd41",
  "operations": [
   {
    "aliases": [
@@ -2426,6 +2426,136 @@
    "long_name": "read-file",
    "sentence": "Read a delimited, Parquet or JSON file into a table, picking the reader from the file's ending.",
    "title": "Read a file"
+  },
+  {
+   "aliases": [
+    {
+     "source": "SQLMesh",
+     "word": "@PIVOT"
+    },
+    {
+     "source": "OpenRefine",
+     "word": "Columnize by key/value columns"
+    },
+    {
+     "word": "Cross Tab"
+    },
+    {
+     "source": "KNIME",
+     "word": "DB Pivot"
+    },
+    {
+     "source": "DuckDB",
+     "word": "PIVOT"
+    },
+    {
+     "word": "Pivot Rows to Columns"
+    },
+    {
+     "word": "Table.Pivot"
+    },
+    {
+     "word": "tPivotToColumnsDelimited"
+    },
+    {
+     "source": "Polars",
+     "word": "unstack"
+    }
+   ],
+   "long_name": "pivot-table",
+   "sentence": "Turn distinct values of one or more columns into new columns, aggregating a measure for each cell.",
+   "title": "Pivot a table"
+  },
+  {
+   "aliases": [
+    {
+     "word": "Arrange"
+    },
+    {
+     "word": "De-Pivot"
+    },
+    {
+     "source": "Polars",
+     "word": "melt"
+    },
+    {
+     "source": "VisiData",
+     "word": "melt-regex"
+    },
+    {
+     "word": "Pivot"
+    },
+    {
+     "word": "Pivot columns to rows"
+    },
+    {
+     "word": "Table.Unpivot"
+    },
+    {
+     "word": "Table.UnpivotOtherColumns"
+    },
+    {
+     "word": "Transpose"
+    },
+    {
+     "source": "OpenRefine",
+     "word": "Transpose cells across columns into rows"
+    },
+    {
+     "source": "DuckDB",
+     "word": "UNPIVOT"
+    },
+    {
+     "word": "Unpivot Columns To Rows"
+    },
+    {
+     "word": "Use wildcard search to pivot"
+    }
+   ],
+   "long_name": "unpivot-table",
+   "sentence": "Melt chosen columns into rows with a name column and a value column.",
+   "title": "Unpivot a table"
+  },
+  {
+   "aliases": [
+    {
+     "source": "KNIME",
+     "word": "Table Transposer"
+    },
+    {
+     "word": "Table.Transpose"
+    },
+    {
+     "source": "Polars",
+     "word": "transpose"
+    }
+   ],
+   "long_name": "transpose-table",
+   "sentence": "Swap a table's rows and columns so each row becomes a column and each column becomes a row.",
+   "title": "Transpose a table"
+  },
+  {
+   "aliases": [
+    {
+     "source": "DataFusion",
+     "word": "CUBE"
+    },
+    {
+     "source": "DataFusion",
+     "word": "grouping"
+    },
+    {
+     "source": "DuckDB",
+     "word": "GROUPING SETS"
+    },
+    {
+     "source": "DataFusion",
+     "word": "ROLLUP"
+    }
+   ],
+   "long_name": "rollup-rows",
+   "sentence": "Summarise rows with hierarchical subtotals, all grouping combinations, or custom grouping sets.",
+   "title": "Add subtotals"
   }
  ],
  "version": 1
