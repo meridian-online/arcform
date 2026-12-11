@@ -819,3 +819,123 @@ fn reserved_keyword_table_and_column_names_execute_cleanly() {
     let split = proto.query("SELECT count(*) AS n FROM kw_split");
     assert_eq!(split, vec![json!({ "n": 2 })]);
 }
+
+#[test]
+fn duplicate_transpose_headers_and_output_column_clashes_fail_run_cleanly() {
+    // 1. Duplicate header in transpose-table fails the run and rolls back.
+    {
+        let proto = Protocol::new();
+        // `orders` has repeated `customer` ('Alice', 'Bob').
+        proto.record_op(
+            "transpose-table",
+            "orders",
+            "dup_transpose",
+            &["header_column=customer", "columns=amount"],
+        );
+        let out = proto.arc(&["run"]);
+        assert!(
+            !out.status.success(),
+            "expected duplicate transpose header to fail `arc run`"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("duplicate header value"),
+            "expected duplicate header error, got: {stderr}"
+        );
+        let tables = proto.query(
+            "SELECT table_name FROM information_schema.tables WHERE table_name = 'dup_transpose'",
+        );
+        assert!(
+            tables.is_empty(),
+            "partial table survived rollback: {tables:?}"
+        );
+    }
+
+    // 2. `rollup-rows` grouping_column clashing with an aggregates alias fails and rolls back.
+    {
+        let proto = Protocol::new();
+        proto.record_op(
+            "rollup-rows",
+            "orders",
+            "clashing_rollup",
+            &[
+                "group_by=region",
+                "aggregates=count(*) AS level",
+                "grouping_column=level",
+            ],
+        );
+        let out = proto.arc(&["run"]);
+        assert!(
+            !out.status.success(),
+            "expected rollup grouping_column clash to fail `arc run`"
+        );
+        let tables = proto.query(
+            "SELECT table_name FROM information_schema.tables WHERE table_name = 'clashing_rollup'",
+        );
+        assert!(
+            tables.is_empty(),
+            "partial table survived rollback: {tables:?}"
+        );
+    }
+
+    // 3. `unpivot-table` name_column clashing with a kept column fails and rolls back.
+    {
+        let proto = Protocol::new();
+        // `wide` keeps `customer`; naming `name_column=customer` clashes.
+        proto.record_op(
+            "unpivot-table",
+            "wide",
+            "clashing_unpivot",
+            &["columns=q1,q2", "name_column=customer"],
+        );
+        let out = proto.arc(&["run"]);
+        assert!(
+            !out.status.success(),
+            "expected unpivot name_column clash to fail `arc run`"
+        );
+        let tables = proto.query(
+            "SELECT table_name FROM information_schema.tables WHERE table_name = 'clashing_unpivot'",
+        );
+        assert!(
+            tables.is_empty(),
+            "partial table survived rollback: {tables:?}"
+        );
+    }
+
+    // 4. `transpose-table` without header_column zero-pads 12 rows (`row_01`..`row_12`) in order.
+    {
+        let root = tempfile::tempdir().expect("tempdir");
+        let dir = root.path().join("dozen");
+        let history = root.path().join("history");
+        std::fs::create_dir_all(dir.join("models")).unwrap();
+        std::fs::write(
+            dir.join("arcform.yaml"),
+            "name: dozen\nengine: duckdb\ndb: dozen.duckdb\nsteps:\n  - name: seed\n    sql: models/01_seed.sql\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("models/01_seed.sql"),
+            "CREATE OR REPLACE TABLE items AS SELECT range AS v FROM range(1, 13);\n",
+        )
+        .unwrap();
+        let proto = Protocol {
+            _root: root,
+            dir,
+            history,
+        };
+        proto.record_op("transpose-table", "items", "transposed_dozen", &[]);
+        proto.arc_ok(&["run"]);
+        let cols = proto.query("SELECT column_name FROM (DESCRIBE transposed_dozen)");
+        let names: Vec<&str> = cols
+            .iter()
+            .map(|r| r["column_name"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "column", "row_01", "row_02", "row_03", "row_04", "row_05", "row_06", "row_07",
+                "row_08", "row_09", "row_10", "row_11", "row_12"
+            ]
+        );
+    }
+}

@@ -462,6 +462,7 @@ fn unpivot_table_parameters() -> serde_json::Value {
 }
 
 fn unpivot_table_sql(recording: &Recording) -> String {
+    let table = quote_ident(recording.name);
     let cols = column_list(recording.arguments, "columns");
     let name_col = column_ident(
         recording
@@ -487,8 +488,14 @@ fn unpivot_table_sql(recording: &Recording) -> String {
         _ => "EXCLUDE NULLS",
     };
     format!(
-        "CREATE OR REPLACE TABLE {} AS\nSELECT *\nFROM {}\nUNPIVOT {nulls} ({value_col} FOR {name_col} IN ({cols}));\n",
-        quote_ident(recording.name),
+        "BEGIN TRANSACTION;\n\
+         CREATE OR REPLACE TABLE {table} AS\n\
+         SELECT *\n\
+         FROM {}\n\
+         UNPIVOT {nulls} (__arc_unpivot_val FOR __arc_unpivot_name IN ({cols}));\n\
+         ALTER TABLE {table} RENAME COLUMN __arc_unpivot_name TO {name_col};\n\
+         ALTER TABLE {table} RENAME COLUMN __arc_unpivot_val TO {value_col};\n\
+         COMMIT;\n",
         from_ident(recording.on),
     )
 }
@@ -523,8 +530,8 @@ fn transpose_table_parameters() -> serde_json::Value {
         "properties": {
             "header_column": {
                 "type": "string",
-                "description": "The column whose values (cast to `VARCHAR`) name the transposed columns; \
-                    when omitted, rows become `row_1`, `row_2` and so on.",
+                "description": "The column whose values (cast to `VARCHAR`, must be unique) name the transposed columns; \
+                    when omitted, rows become zero-padded `row_1`, `row_2` (or `row_01` for 10+ rows) so pivoted columns follow row order.",
                 "x-kind": "column",
                 "x-of": ["table"],
             },
@@ -532,13 +539,13 @@ fn transpose_table_parameters() -> serde_json::Value {
                 "type": "array",
                 "items": { "type": "string", "x-kind": "column", "x-of": ["table"] },
                 "minItems": 1,
-                "description": "The columns to become rows in the transposed table; \
+                "description": "The columns to become rows in the transposed table (ordered alphabetically by name); \
                     when omitted, every column other than `header_column` is transposed.",
             },
             "name_column": {
                 "type": "string",
                 "description": "The name of the first output column holding original column names; \
-                    `column` by default. Internal names `__arc_header` and `__arc_val` are reserved.",
+                    `column` by default. Internal names `__arc_header`, `__arc_name` and `__arc_val` are reserved.",
                 "x-kind": "column",
                 "x-new": true,
             },
@@ -553,13 +560,14 @@ fn transpose_table_parameters() -> serde_json::Value {
 }
 
 fn transpose_table_sql(recording: &Recording) -> String {
+    let table = quote_ident(recording.name);
     let header_col = recording
         .arguments
         .get("header_column")
         .and_then(serde_json::Value::as_str);
     let header_expr = match header_col {
         Some(h) => format!("coalesce(CAST({} AS VARCHAR), 'NULL')", column_ident(h)),
-        None => "'row_' || CAST(row_number() OVER () AS VARCHAR)".to_string(),
+        None => "'row_' || lpad(CAST(row_number() OVER () AS VARCHAR), CAST(length(CAST(count(*) OVER () AS VARCHAR)) AS INTEGER), '0')".to_string(),
     };
     let name_col = column_ident(
         recording
@@ -596,18 +604,27 @@ fn transpose_table_sql(recording: &Recording) -> String {
         (select_expr, idents.join(", "))
     };
     format!(
-        "CREATE OR REPLACE TABLE {} AS\n\
-         WITH __arc_src AS (\n\
+        "BEGIN TRANSACTION;\n\
+         CREATE OR REPLACE TABLE {table} AS\n\
+         WITH __arc_raw AS (\n\
            SELECT {header_expr} AS __arc_header, {select_cols}\n\
            FROM {}\n\
          ),\n\
+         __arc_src AS (\n\
+           SELECT CASE WHEN count(*) OVER (PARTITION BY __arc_header) > 1\n\
+                       THEN error('duplicate header value in transpose-table: ' || __arc_header)\n\
+                       ELSE __arc_header END AS __arc_header,\n\
+                  * EXCLUDE (__arc_header)\n\
+           FROM __arc_raw\n\
+         ),\n\
          __arc_unpivoted AS (\n\
-           SELECT __arc_header, {name_col}, __arc_val\n\
+           SELECT __arc_header, __arc_name, __arc_val\n\
            FROM __arc_src\n\
-           UNPIVOT INCLUDE NULLS (__arc_val FOR {name_col} IN ({unpivot_in}))\n\
+           UNPIVOT INCLUDE NULLS (__arc_val FOR __arc_name IN ({unpivot_in}))\n\
          )\n\
-         PIVOT __arc_unpivoted ON __arc_header USING first(__arc_val) GROUP BY {name_col} ORDER BY {name_col};\n",
-        quote_ident(recording.name),
+         PIVOT __arc_unpivoted ON __arc_header USING first(__arc_val) GROUP BY __arc_name ORDER BY __arc_name;\n\
+         ALTER TABLE {table} RENAME COLUMN __arc_name TO {name_col};\n\
+         COMMIT;\n",
         from_ident(recording.on),
     )
 }
@@ -676,16 +693,9 @@ fn rollup_rows_parameters() -> serde_json::Value {
 }
 
 fn rollup_rows_sql(recording: &Recording) -> String {
+    let table = quote_ident(recording.name);
     let group_cols = column_list(recording.arguments, "group_by");
     let aggregates = recording.text("aggregates");
-    let grouping_expr = match recording
-        .arguments
-        .get("grouping_column")
-        .and_then(serde_json::Value::as_str)
-    {
-        Some(col) => format!(", grouping({group_cols}) AS {}", column_ident(col)),
-        None => String::new(),
-    };
     let mode = recording
         .arguments
         .get("mode")
@@ -696,11 +706,27 @@ fn rollup_rows_sql(recording: &Recording) -> String {
         "grouping_sets" => format!("GROUPING SETS ({}\n)", recording.text("sets")),
         _ => format!("ROLLUP ({group_cols})"),
     };
-    format!(
-        "CREATE OR REPLACE TABLE {} AS\nSELECT {group_cols}, {aggregates}{grouping_expr}\nFROM {}\nGROUP BY {group_clause};\n",
-        quote_ident(recording.name),
-        from_ident(recording.on),
-    )
+    match recording
+        .arguments
+        .get("grouping_column")
+        .and_then(serde_json::Value::as_str)
+    {
+        Some(col) => format!(
+            "BEGIN TRANSACTION;\n\
+             CREATE OR REPLACE TABLE {table} AS\n\
+             SELECT {group_cols}, {aggregates}, grouping({group_cols}) AS __arc_derived\n\
+             FROM {}\n\
+             GROUP BY {group_clause};\n\
+             ALTER TABLE {table} RENAME COLUMN __arc_derived TO {};\n\
+             COMMIT;\n",
+            from_ident(recording.on),
+            column_ident(col),
+        ),
+        None => format!(
+            "CREATE OR REPLACE TABLE {table} AS\nSELECT {group_cols}, {aggregates}\nFROM {}\nGROUP BY {group_clause};\n",
+            from_ident(recording.on),
+        ),
+    }
 }
 
 fn rollup_rows_checks(arguments: &serde_json::Map<String, serde_json::Value>) -> Result<()> {
@@ -1581,11 +1607,11 @@ fn correlate_columns_sql(recording: &Recording) -> String {
         .map(|(raw, ident)| format!("({}, CAST({ident} AS DOUBLE))", sql_string(raw)))
         .collect();
     let base_ctes = format!(
-        "WITH __arc_src AS (\n\
+        "WITH __arc_src AS MATERIALIZED (\n\
            SELECT row_number() OVER () AS __arc_row_id, {}\n\
            FROM {from}\n\
          ),\n\
-         __arc_cells AS (\n\
+         __arc_cells AS MATERIALIZED (\n\
            SELECT __arc_row_id, __arc_c.col, __arc_c.v\n\
            FROM __arc_src, LATERAL (VALUES {}) __arc_c(col, v)\n\
          )",
@@ -1671,11 +1697,23 @@ fn correlate_columns_checks(arguments: &serde_json::Map<String, serde_json::Valu
         .get("method")
         .and_then(serde_json::Value::as_str)
         .unwrap_or(CORRELATION_METHODS[0]);
-    if method == "crosstab" && cols.len() != 2 {
-        return Err(refused(format!(
-            "`crosstab` of `{CORRELATE_COLUMNS}` takes exactly two columns, not {}",
-            cols.len()
-        )));
+    let shape = arguments
+        .get("shape")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or(CORRELATION_SHAPES[0]);
+    if method == "crosstab" {
+        if cols.len() != 2 {
+            return Err(refused(format!(
+                "`crosstab` of `{CORRELATE_COLUMNS}` takes exactly two columns, not {}",
+                cols.len()
+            )));
+        }
+        if shape == "pairs" && cols.iter().any(|c| c.eq_ignore_ascii_case("n")) {
+            return Err(refused(format!(
+                "`crosstab` in `pairs` shape of `{CORRELATE_COLUMNS}` emits the count as `n`, \
+                 which clashes with a source column named `n`; rename the column first or use `matrix` shape"
+            )));
+        }
     }
     Ok(())
 }
@@ -1777,7 +1815,14 @@ mod tests {
         );
         assert_eq!(
             default_sql,
-            "CREATE OR REPLACE TABLE \"long_sales\" AS\nSELECT *\nFROM sales\nUNPIVOT EXCLUDE NULLS (value FOR name IN (q1, q2));\n"
+            "BEGIN TRANSACTION;\n\
+             CREATE OR REPLACE TABLE \"long_sales\" AS\n\
+             SELECT *\n\
+             FROM sales\n\
+             UNPIVOT EXCLUDE NULLS (__arc_unpivot_val FOR __arc_unpivot_name IN (q1, q2));\n\
+             ALTER TABLE \"long_sales\" RENAME COLUMN __arc_unpivot_name TO name;\n\
+             ALTER TABLE \"long_sales\" RENAME COLUMN __arc_unpivot_val TO value;\n\
+             COMMIT;\n"
         );
 
         let custom_sql = model_sql(
@@ -1793,7 +1838,14 @@ mod tests {
         );
         assert_eq!(
             custom_sql,
-            "CREATE OR REPLACE TABLE \"long_sales\" AS\nSELECT *\nFROM sales\nUNPIVOT INCLUDE NULLS (amount FOR quarter IN (q1, \"select\"));\n"
+            "BEGIN TRANSACTION;\n\
+             CREATE OR REPLACE TABLE \"long_sales\" AS\n\
+             SELECT *\n\
+             FROM sales\n\
+             UNPIVOT INCLUDE NULLS (__arc_unpivot_val FOR __arc_unpivot_name IN (q1, \"select\"));\n\
+             ALTER TABLE \"long_sales\" RENAME COLUMN __arc_unpivot_name TO quarter;\n\
+             ALTER TABLE \"long_sales\" RENAME COLUMN __arc_unpivot_val TO amount;\n\
+             COMMIT;\n"
         );
     }
 
@@ -1829,10 +1881,13 @@ mod tests {
     fn transpose_table_writes_each_combination_of_header_columns_and_type() {
         let op = operation(TRANSPOSE_TABLE).expect("transpose-table is held");
         let bare = model_sql(op, "metrics", "t_bare", json!({}));
-        assert!(
-            bare.contains("'row_' || CAST(row_number() OVER () AS VARCHAR) AS __arc_header, *")
-        );
-        assert!(bare.contains("UNPIVOT INCLUDE NULLS (__arc_val FOR \"column\" IN (COLUMNS(* EXCLUDE (__arc_header))))"));
+        assert!(bare.contains(
+            "'row_' || lpad(CAST(row_number() OVER () AS VARCHAR), CAST(length(CAST(count(*) OVER () AS VARCHAR)) AS INTEGER), '0') AS __arc_header, *"
+        ));
+        assert!(bare.contains(
+            "UNPIVOT INCLUDE NULLS (__arc_val FOR __arc_name IN (COLUMNS(* EXCLUDE (__arc_header))))"
+        ));
+        assert!(bare.contains("ALTER TABLE \"t_bare\" RENAME COLUMN __arc_name TO \"column\";"));
 
         let with_all = model_sql(
             op,
@@ -1846,8 +1901,12 @@ mod tests {
             }),
         );
         assert!(with_all.contains("coalesce(CAST(customer AS VARCHAR), 'NULL') AS __arc_header"));
+        assert!(with_all.contains("duplicate header value in transpose-table"));
         assert!(with_all.contains("CAST(lat AS VARCHAR) AS lat, CAST(lon AS VARCHAR) AS lon"));
-        assert!(with_all.contains("UNPIVOT INCLUDE NULLS (__arc_val FOR measure IN (lat, lon))"));
+        assert!(
+            with_all.contains("UNPIVOT INCLUDE NULLS (__arc_val FOR __arc_name IN (lat, lon))")
+        );
+        assert!(with_all.contains("ALTER TABLE \"t_full\" RENAME COLUMN __arc_name TO measure;"));
 
         let star_cast = model_sql(
             op,
@@ -1905,7 +1964,13 @@ mod tests {
         );
         assert_eq!(
             rollup,
-            "CREATE OR REPLACE TABLE \"subtotals\" AS\nSELECT region, product, sum(amount) AS total, grouping(region, product) AS level\nFROM orders\nGROUP BY ROLLUP (region, product);\n"
+            "BEGIN TRANSACTION;\n\
+             CREATE OR REPLACE TABLE \"subtotals\" AS\n\
+             SELECT region, product, sum(amount) AS total, grouping(region, product) AS __arc_derived\n\
+             FROM orders\n\
+             GROUP BY ROLLUP (region, product);\n\
+             ALTER TABLE \"subtotals\" RENAME COLUMN __arc_derived TO level;\n\
+             COMMIT;\n"
         );
 
         let cube = model_sql(
@@ -2476,6 +2541,10 @@ mod tests {
             (
                 json!({ "columns": ["a", "b", "c"], "method": "crosstab" }),
                 "takes exactly two columns, not 3",
+            ),
+            (
+                json!({ "columns": ["region", "N"], "method": "crosstab" }),
+                "clashes with a source column named `n`",
             ),
             (
                 json!({ "columns": ["a", "b"], "method": "kendall" }),
