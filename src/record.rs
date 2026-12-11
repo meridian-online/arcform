@@ -2081,7 +2081,8 @@ fn summarise_rows_checks(arguments: &serde_json::Map<String, serde_json::Value>)
 fn probe_partition_in_window(long_name: &str, key: &str, partition_by: &str) -> Result<()> {
     ends_no_statement("SELECT ", "partition key", key, partition_by)?;
     let probe = format!("SELECT avg(1) OVER (PARTITION BY {partition_by}\n) AS {SENTINEL}");
-    let items = probe_items(&probe).filter(|_| !partition_by.to_ascii_lowercase().contains(SENTINEL));
+    let items =
+        probe_items(&probe).filter(|_| !partition_by.to_ascii_lowercase().contains(SENTINEL));
     let window = match items.as_deref() {
         Some([item])
             if item["alias"] == SENTINEL
@@ -2884,7 +2885,10 @@ fn split_column_checks(arguments: &serde_json::Map<String, serde_json::Value>) -
     }
     match mode {
         "delimiter" | "list" => {
-            match arguments.get("delimiter").and_then(serde_json::Value::as_str) {
+            match arguments
+                .get("delimiter")
+                .and_then(serde_json::Value::as_str)
+            {
                 Some(d) if !d.is_empty() => {}
                 Some(_) => {
                     return Err(refused(format!(
@@ -3165,10 +3169,18 @@ fn promote_headers_sql(recording: &Recording) -> String {
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or(HEADER_CLEAN_STYLES[0]);
             let base_expr = match style {
-                "lower" => "coalesce(nullif(lower(trim(column_name)), ''), 'column_' || (column_index - 1))",
-                "upper" => "coalesce(nullif(upper(trim(column_name)), ''), 'column_' || (column_index - 1))",
-                "trim" => "coalesce(nullif(trim(column_name), ''), 'column_' || (column_index - 1))",
-                _ => "coalesce(nullif(trim(regexp_replace(lower(strip_accents(column_name)), '[^a-z0-9]+', '_', 'g'), '_'), ''), 'column_' || (column_index - 1))",
+                "lower" => {
+                    "coalesce(nullif(lower(trim(column_name)), ''), 'column_' || (column_index - 1))"
+                }
+                "upper" => {
+                    "coalesce(nullif(upper(trim(column_name)), ''), 'column_' || (column_index - 1))"
+                }
+                "trim" => {
+                    "coalesce(nullif(trim(column_name), ''), 'column_' || (column_index - 1))"
+                }
+                _ => {
+                    "coalesce(nullif(trim(regexp_replace(lower(strip_accents(column_name)), '[^a-z0-9]+', '_', 'g'), '_'), ''), 'column_' || (column_index - 1))"
+                }
             };
             format!(
                 "WITH __arc_named AS (\
@@ -3330,7 +3342,11 @@ fn set_column_metadata_sql(recording: &Recording) -> String {
     let col = recording.column("column");
     let mut payload = serde_json::Map::new();
     for key in ["description", "format", "role", "unit"] {
-        if let Some(value) = recording.arguments.get(key).and_then(serde_json::Value::as_str) {
+        if let Some(value) = recording
+            .arguments
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+        {
             payload.insert(key.to_string(), value.into());
         }
     }
@@ -3620,7 +3636,9 @@ fn encode_column_sql(recording: &Recording) -> String {
                 let key_expr = if include_null {
                     format!("'{pref_lit}' || coalesce(CAST({col} AS VARCHAR), 'missing')")
                 } else {
-                    format!("CASE WHEN {col} IS NOT NULL THEN '{pref_lit}' || CAST({col} AS VARCHAR) END")
+                    format!(
+                        "CASE WHEN {col} IS NOT NULL THEN '{pref_lit}' || CAST({col} AS VARCHAR) END"
+                    )
                 };
                 format!(
                     "CREATE OR REPLACE TABLE {table} AS\n\
@@ -3648,13 +3666,23 @@ fn encode_column_sql(recording: &Recording) -> String {
                         .enumerate()
                         .map(|(i, c)| format!("WHEN '{}' THEN {i}", sql_string(c)))
                         .collect();
-                    format!("CASE CAST({col} AS VARCHAR) {} ELSE NULL END", branches.join(" "))
+                    format!(
+                        "CASE CAST({col} AS VARCHAR) {} ELSE NULL END",
+                        branches.join(" ")
+                    )
                 }
                 None => format!(
                     "CASE WHEN {col} IS NULL THEN NULL ELSE dense_rank() OVER (ORDER BY {col} NULLS LAST) - 1 END"
                 ),
             };
-            write_replace_or_add_column(&table, &from, &col, &expr, recording.arguments.get("into"), "__arc_encoded")
+            write_replace_or_add_column(
+                &table,
+                &from,
+                &col,
+                &expr,
+                recording.arguments.get("into"),
+                "__arc_encoded",
+            )
         }
         "target" => {
             let col = recording.column("column");
@@ -3662,7 +3690,14 @@ fn encode_column_sql(recording: &Recording) -> String {
             let expr = format!(
                 "CASE WHEN {col} IS NULL THEN NULL ELSE avg(CAST({target} AS DOUBLE)) OVER (PARTITION BY {col}) END"
             );
-            write_replace_or_add_column(&table, &from, &col, &expr, recording.arguments.get("into"), "__arc_encoded")
+            write_replace_or_add_column(
+                &table,
+                &from,
+                &col,
+                &expr,
+                recording.arguments.get("into"),
+                "__arc_encoded",
+            )
         }
         "collapse" => {
             let cols: Vec<&str> = recording
@@ -4128,7 +4163,10 @@ fn cluster_values_sql(recording: &Recording) -> String {
         .get("output")
         .and_then(serde_json::Value::as_str)
         .unwrap_or(CLUSTER_OUTPUTS[0]);
-    let into = recording.arguments.get("into").and_then(serde_json::Value::as_str);
+    let into = recording
+        .arguments
+        .get("into")
+        .and_then(serde_json::Value::as_str);
 
     let fp_of = |expr: &str| {
         format!(
@@ -7769,7 +7807,10 @@ mod tests {
                     && let Some(nested) = shape["properties"].as_object()
                 {
                     for (field, nested_prop) in nested {
-                        check_column(format!("`{}`'s `{key}[].{field}`", op.long_name), nested_prop);
+                        check_column(
+                            format!("`{}`'s `{key}[].{field}`", op.long_name),
+                            nested_prop,
+                        );
                     }
                 } else {
                     check_column(format!("`{}`'s `{key}`", op.long_name), shape);
@@ -10586,7 +10627,9 @@ mod tests {
             arguments: &delim,
         });
         assert!(sql.contains("string_split(CAST(customer AS VARCHAR), ' ')[1] AS __arc_split_1"));
-        assert!(sql.contains("ALTER TABLE \"split_names\" RENAME COLUMN __arc_split_2 TO last_name;"));
+        assert!(
+            sql.contains("ALTER TABLE \"split_names\" RENAME COLUMN __arc_split_2 TO last_name;")
+        );
 
         let pos = arguments(serde_json::json!({
             "column": "order_date",
@@ -10765,7 +10808,10 @@ mod tests {
                 reads: &reads,
                 arguments: &args,
             });
-            assert!(sql.contains("CREATE OR REPLACE TABLE \"scaled\" AS"), "{sql}");
+            assert!(
+                sql.contains("CREATE OR REPLACE TABLE \"scaled\" AS"),
+                "{sql}"
+            );
         }
 
         for bad in [
@@ -10802,9 +10848,18 @@ mod tests {
             reads: &reads,
             arguments: &args,
         });
-        assert!(sql.contains("TRY_CAST(customer AS VARCHAR) AS customer_name"), "{sql}");
-        assert!(sql.contains("coalesce(TRY_CAST(raw_qty AS INTEGER), CAST(0 AS INTEGER)) AS qty"), "{sql}");
-        assert!(sql.contains("TRY_CAST('web' AS VARCHAR) AS source"), "{sql}");
+        assert!(
+            sql.contains("TRY_CAST(customer AS VARCHAR) AS customer_name"),
+            "{sql}"
+        );
+        assert!(
+            sql.contains("coalesce(TRY_CAST(raw_qty AS INTEGER), CAST(0 AS INTEGER)) AS qty"),
+            "{sql}"
+        );
+        assert!(
+            sql.contains("TRY_CAST('web' AS VARCHAR) AS source"),
+            "{sql}"
+        );
         assert!(sql.contains("CAST(NULL AS DATE) AS placeholder"), "{sql}");
         assert!(sql.contains("* EXCLUDE (customer, raw_qty)"), "{sql}");
 
@@ -10841,7 +10896,10 @@ mod tests {
                 reads: &reads,
                 arguments: &args,
             });
-            assert!(sql.contains("CREATE OR REPLACE TABLE \"clustered\" AS"), "{sql}");
+            assert!(
+                sql.contains("CREATE OR REPLACE TABLE \"clustered\" AS"),
+                "{sql}"
+            );
         }
 
         for bad in [
