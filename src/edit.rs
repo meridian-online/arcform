@@ -643,100 +643,7 @@ fn splice_edits(original: &str, edits: &[SpecEdit]) -> Result<String> {
 /// Apply a single edit to `text`, returning the new text or the refusal.
 fn apply_one(text: &str, edit: &SpecEdit) -> Result<String> {
     match edit {
-        SpecEdit::Replace { path, value } => {
-            let doc = parse(text)?;
-            let (mut start, mut end) = value_span(text, &doc, path)?;
-            let value_start = start;
-            // The colon before the value, when only spaces and line breaks
-            // separate them: the key's line is the line it is on.
-            let before = text[..start].trim_end_matches([' ', '\n']);
-            let colon = before.ends_with(':').then_some(before.len());
-            // An old value over several lines may have a span that runs past its
-            // last line, over blank lines and comment lines after it. Those
-            // belong to what follows, so they stay byte for byte, whatever the
-            // new value's form. A line is after the value when it is blank or a
-            // comment indented no further than the key; a `#` line indented
-            // further is the value's own (text, in a block scalar). The key is
-            // measured from its own column, so the first key of a sequence item
-            // (`  - params:`) counts from `params`, not from the dash. With no
-            // key (a sequence item), a comment indented no further than the
-            // item's dash is after it. An old value on one line is replaced
-            // exactly as before.
-            if text[start..end].contains('\n') {
-                let key = match path.last() {
-                    Some(PathPart::Key(_)) => doc
-                        .query_key_only(&route_of(path))
-                        .ok()
-                        .map(|key| key.location.byte_span.0),
-                    _ => None,
-                };
-                let limit = match key {
-                    Some(at) => (at - line_start(text, at)) as isize,
-                    // A sequence item: measured from the dash that introduces
-                    // it, since a block scalar item may indent its text less
-                    // than its `|`. Its text is always deeper than the dash.
-                    None => {
-                        let item = text[..value_start].trim_end_matches([' ', '\n']);
-                        match item.strip_suffix('-') {
-                            Some(dash) => (dash.len() - line_start(text, dash.len())) as isize,
-                            None => (value_start - line_start(text, value_start)) as isize - 1,
-                        }
-                    }
-                };
-                let mut content_end = if text.as_bytes()[end - 1] == b'\n' {
-                    end - 1
-                } else {
-                    end
-                };
-                loop {
-                    let last = line_start(text, content_end);
-                    let indent = indent_of(text, last);
-                    let line = &text[last + indent..content_end];
-                    let blank = line.trim_end_matches('\r').is_empty();
-                    let comment = line.starts_with('#') && indent as isize <= limit;
-                    if last > start && (blank || comment) {
-                        content_end = last - 1;
-                    } else {
-                        break;
-                    }
-                }
-                // The line break ending the old value's last line stays, unless
-                // the new value brings its own.
-                end = if value.ends_with('\n') && content_end < end {
-                    content_end + 1
-                } else {
-                    content_end
-                };
-            }
-            if value.starts_with('\n') {
-                // A block value starts on the next line: the spaces (and, for an
-                // old block value, the line break) between the colon and the old
-                // value go with it, so no line ends in a space.
-                if let Some(at) = colon {
-                    start = at;
-                } else {
-                    // The key's line carries a comment, so the old value starts
-                    // on a later line: when only spaces precede it there, the
-                    // line break before that line goes too, or a line of
-                    // spaces is left under the key.
-                    let line = line_start(text, start);
-                    if line > 0 && text[line..start].bytes().all(|b| b == b' ') {
-                        start = line - 1;
-                    }
-                }
-                // A comment after an old value on the key's own line
-                // (`steps: []  # none yet`) stays on that line, ahead of the
-                // block, rather than ending up after the block's last line. Only
-                // text on the old value's own line counts.
-                let same_line = end > 0 && text.as_bytes()[end - 1] != b'\n';
-                let comment = text[end..line_end(text, end)].trim_end_matches('\n');
-                if same_line && comment.trim_start_matches(' ').starts_with('#') {
-                    let replacement = format!("{comment}{value}");
-                    return Ok(splice(text, start, end + comment.len(), &replacement));
-                }
-            }
-            Ok(splice(text, start, end, value))
-        }
+        SpecEdit::Replace { path, value } => replace_value(text, path, value),
         SpecEdit::RewriteFragment { path, from, to } => {
             let doc = parse(text)?;
             let (start, end) = value_span(text, &doc, path)?;
@@ -767,6 +674,174 @@ fn apply_one(text: &str, edit: &SpecEdit) -> Result<String> {
             sha256,
         } => set_pack_pin(text, pack_id, rev, sha256),
         SpecEdit::RemovePackPin { pack_id } => remove_pack_pin(text, pack_id),
+    }
+}
+
+/// Replace the value at `path` with `value`. Every byte the edit does not
+/// target is kept, whether the file's lines end in `\n` or `\r\n`: a block
+/// value is one that starts with a line break of either kind.
+fn replace_value(text: &str, path: &[PathPart], value: &str) -> Result<String> {
+    let doc = parse(text)?;
+    let (mut start, mut end) = value_span(text, &doc, path)?;
+    let value_start = start;
+    let block_value = value.starts_with('\n') || value.starts_with("\r\n");
+    // The colon before the value, when only spaces and line breaks separate
+    // them: the key's line is the line it is on.
+    let before = text[..start].trim_end_matches([' ', '\r', '\n']);
+    let colon = before.ends_with(':').then_some(before.len());
+    // A block scalar's header comment (`note: |  # header`) is on the key's
+    // line, inside the old value's span: it is kept, not replaced.
+    let mut header_comment = None;
+    // An old value over several lines may have a span that runs past its last
+    // line, over blank lines and comment lines after it. Those belong to what
+    // follows, so they stay byte for byte, whatever the new value's form. A
+    // line is after the value when it is blank or a comment indented no
+    // further than the key; a `#` line indented further is the value's own
+    // (text, in a block scalar). The key is measured from its own column, so
+    // the first key of a sequence item (`  - params:`) counts from `params`,
+    // not from the dash. With no key (a sequence item), a comment indented no
+    // further than the item's dash is after it. An old value on one line is
+    // replaced exactly as before.
+    if text[start..end].contains('\n') {
+        header_comment = block_scalar_header_comment(text, start);
+        let key = match path.last() {
+            Some(PathPart::Key(_)) => doc
+                .query_key_only(&route_of(path))
+                .ok()
+                .map(|key| key.location.byte_span.0),
+            _ => None,
+        };
+        let limit = match key {
+            Some(at) => (at - line_start(text, at)) as isize,
+            // A sequence item: measured from the dash that introduces it,
+            // since a block scalar item may indent its text less than its
+            // `|`. Its text is always deeper than the dash.
+            None => {
+                let item = text[..value_start].trim_end_matches([' ', '\r', '\n']);
+                match item.strip_suffix('-') {
+                    Some(dash) => (dash.len() - line_start(text, dash.len())) as isize,
+                    None => (value_start - line_start(text, value_start)) as isize - 1,
+                }
+            }
+        };
+        // `content_end` is where the old value's last line's text ends: the
+        // start of the line break after it, `\r` and all.
+        let mut content_end = if text.as_bytes()[end - 1] == b'\n' {
+            break_before(text, end)
+        } else {
+            end
+        };
+        loop {
+            let last = line_start(text, content_end);
+            let indent = indent_of(text, last);
+            let line = &text[last + indent..content_end];
+            let blank = line.is_empty();
+            let comment = line.starts_with('#') && indent as isize <= limit;
+            if last > start && (blank || comment) {
+                content_end = break_before(text, last);
+            } else {
+                break;
+            }
+        }
+        // The line break ending the old value's last line stays, unless the
+        // new value brings its own.
+        end = if value.ends_with('\n') && content_end < end {
+            line_end(text, content_end)
+        } else {
+            content_end
+        };
+    }
+    if block_value {
+        // A block value starts on the next line: the spaces (and, for an old
+        // block value, the line break) between the colon and the old value go
+        // with it, so no line ends in a space.
+        if let Some(at) = colon {
+            start = at;
+        } else {
+            // The key's line carries a comment, so the old value starts on a
+            // later line: when only spaces precede it there, the line break
+            // before that line goes too, or a line of spaces is left under the
+            // key.
+            let line = line_start(text, start);
+            if line > 0 && text[line..start].bytes().all(|b| b == b' ') {
+                start = break_before(text, line);
+            }
+        }
+        // A comment after an old value on the key's own line (`steps: []  #
+        // none yet`) stays on that line, ahead of the block, rather than
+        // ending up after the block's last line. Only text on the old value's
+        // own line counts.
+        let same_line = end > 0 && text.as_bytes()[end - 1] != b'\n';
+        let comment = text[end..line_end(text, end)].trim_end_matches(['\r', '\n']);
+        if same_line && comment.trim_start_matches(' ').starts_with('#') {
+            let replacement = format!("{comment}{value}");
+            return Ok(splice(text, start, end + comment.len(), &replacement));
+        }
+    }
+    let Some(comment) = header_comment else {
+        return Ok(splice(text, start, end, value));
+    };
+    // The old block scalar's header comment stays on the key's line, ahead of
+    // a block value. Otherwise it goes at the end of the new value's first
+    // line (a new block scalar's header line, a one-line value) or, failing
+    // that, its last line: whichever leaves it a comment, not text inside the
+    // new value, which the document's loaded value shows. With neither, the
+    // edit is refused rather than dropping the comment.
+    if block_value {
+        return Ok(splice(text, start, end, &format!("{comment}{value}")));
+    }
+    let uncommented = splice(text, start, end, value);
+    let Ok(wanted) = serde_yaml::from_str::<serde_yaml::Value>(&uncommented) else {
+        // The edit breaks the document whatever happens to the comment; the
+        // caller's check refuses it.
+        return Ok(uncommented);
+    };
+    let first_line = value.find(['\r', '\n']).unwrap_or(value.len());
+    let last_line = value.trim_end_matches(['\r', '\n']).len();
+    for at in [first_line, last_line] {
+        let replacement = format!("{}{comment}{}", &value[..at], &value[at..]);
+        let commented = splice(text, start, end, &replacement);
+        if serde_yaml::from_str::<serde_yaml::Value>(&commented).is_ok_and(|got| got == wanted) {
+            return Ok(commented);
+        }
+    }
+    Err(target_err(
+        path,
+        format!(
+            "the old block scalar's header comment {:?} has no place in the new value \
+             where it stays a comment",
+            comment.trim_start()
+        ),
+    ))
+}
+
+/// The comment on a block scalar's header line (`|  # header`), with the
+/// spaces before it, when the value starting at `at` is a block scalar whose
+/// header carries one.
+fn block_scalar_header_comment(text: &str, at: usize) -> Option<&str> {
+    let header = text[at..line_end(text, at)].trim_end_matches(['\r', '\n']);
+    if !header.starts_with(['|', '>']) {
+        return None;
+    }
+    // A block scalar's header holds only its indicators before any comment.
+    let indicators = header
+        .bytes()
+        .take_while(|b| matches!(b, b'|' | b'>' | b'+' | b'-' | b'1'..=b'9'))
+        .count();
+    let rest = &header[indicators..];
+    rest.trim_start_matches([' ', '\t'])
+        .starts_with('#')
+        .then_some(rest)
+}
+
+/// The start of the line break that ends just before `at`, a line start: the
+/// `\r` of a `\r\n`, or the `\n` alone.
+fn break_before(text: &str, at: usize) -> usize {
+    let lf = at - 1;
+    if lf > 0 && text.as_bytes()[lf - 1] == b'\r' {
+        lf - 1
+    } else {
+        lf
     }
 }
 
