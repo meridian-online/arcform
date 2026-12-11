@@ -1504,6 +1504,503 @@ fn record_limit_with_offset_and_skip_only_runs_on_duckdb() {
 }
 
 #[test]
+fn record_sample_rows_runs_repeatable_stratified_and_split_on_duckdb() {
+    let protocol = Protocol::new();
+    std::fs::write(
+        protocol.dir.join("models/01_orders.sql"),
+        "CREATE OR REPLACE TABLE orders AS SELECT i AS id, CASE WHEN i <= 5 THEN 'east' ELSE 'west' END AS region, i * 10 AS amount FROM range(1, 11) r(i);\n",
+    )
+    .unwrap();
+    ok(
+        &protocol.arc(&[
+            "operation",
+            "record",
+            "sample-rows",
+            "--on",
+            "orders",
+            "--name",
+            "draw_a",
+            "--arg",
+            "count=4",
+            "--arg",
+            "seed=42",
+        ]),
+        "sample draw_a",
+    );
+    ok(
+        &protocol.arc(&[
+            "operation",
+            "record",
+            "sample-rows",
+            "--on",
+            "orders",
+            "--name",
+            "draw_b",
+            "--arg",
+            "count=4",
+            "--arg",
+            "seed=42",
+        ]),
+        "sample draw_b",
+    );
+    ok(
+        &protocol.arc(&[
+            "operation",
+            "record",
+            "sample-rows",
+            "--on",
+            "orders",
+            "--name",
+            "strat_two",
+            "--arg",
+            "count=2",
+            "--arg",
+            "stratify_by=region",
+            "--arg",
+            "seed=7",
+        ]),
+        "sample stratified",
+    );
+    ok(
+        &protocol.arc(&[
+            "operation",
+            "record",
+            "sample-rows",
+            "--on",
+            "orders",
+            "--name",
+            "split_orders",
+            "--arg",
+            "split_column=split",
+            "--arg",
+            "percent=60",
+            "--arg",
+            "validation_percent=20",
+            "--arg",
+            "stratify_by=region",
+            "--arg",
+            "seed=42",
+        ]),
+        "sample split",
+    );
+    ok(&protocol.arc(&["run"]), "arc run");
+
+    let mut a = protocol.ids("draw_a");
+    let mut b = protocol.ids("draw_b");
+    a.sort();
+    b.sort();
+    assert_eq!(a.len(), 4);
+    assert_eq!(a, b, "same seed must reproduce the same sample");
+
+    let con = duckdb::Connection::open(protocol.dir.join("shop.duckdb")).unwrap();
+    let strat_counts: Vec<(String, i64)> = {
+        let mut stmt = con
+            .prepare("SELECT region, count(*) FROM strat_two GROUP BY region ORDER BY region")
+            .unwrap();
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    };
+    assert_eq!(
+        strat_counts,
+        vec![("east".to_string(), 2), ("west".to_string(), 2)]
+    );
+
+    let split_counts: Vec<(String, i64)> = {
+        let mut stmt = con
+            .prepare("SELECT split, count(*) FROM split_orders GROUP BY split ORDER BY split")
+            .unwrap();
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    };
+    assert_eq!(
+        split_counts,
+        vec![
+            ("test".to_string(), 2),
+            ("train".to_string(), 6),
+            ("validation".to_string(), 2),
+        ]
+    );
+
+    let read_out = protocol.arc(&["operation", "read", "split_orders"]);
+    ok(&read_out, "arc operation read split_orders");
+    let read_json: serde_json::Value = serde_json::from_slice(&read_out.stdout).unwrap();
+    assert_eq!(read_json["operation"], "sample-rows");
+    assert_eq!(read_json["as_recorded"], true);
+}
+
+#[test]
+fn record_number_rows_runs_all_kinds_and_refuses_clash_at_run() {
+    let protocol = Protocol::new();
+    std::fs::write(
+        protocol.dir.join("models/01_orders.sql"),
+        "CREATE OR REPLACE TABLE orders AS SELECT * FROM (VALUES (1, 'east', 100), (2, 'east', 200), (3, 'east', 200), (4, 'west', 50)) t(id, region, amount);\n",
+    )
+    .unwrap();
+    ok(
+        &protocol.arc(&[
+            "operation",
+            "record",
+            "number-rows",
+            "--on",
+            "orders",
+            "--name",
+            "with_rn",
+            "--arg",
+            "column=rn",
+            "--arg",
+            "order_by=id",
+            "--arg",
+            "start=0",
+        ]),
+        "number row_number",
+    );
+    ok(
+        &protocol.arc(&[
+            "operation",
+            "record",
+            "number-rows",
+            "--on",
+            "with_rn",
+            "--name",
+            "with_rank",
+            "--arg",
+            "column=rk",
+            "--arg",
+            "kind=dense_rank",
+            "--arg",
+            "partition_by=region",
+            "--arg",
+            "order_by=amount desc",
+        ]),
+        "number dense_rank",
+    );
+    ok(
+        &protocol.arc(&[
+            "operation",
+            "record",
+            "number-rows",
+            "--on",
+            "with_rank",
+            "--name",
+            "with_tile",
+            "--arg",
+            "column=bucket",
+            "--arg",
+            "kind=ntile",
+            "--arg",
+            "buckets=2",
+            "--arg",
+            "order_by=id",
+        ]),
+        "number ntile",
+    );
+    ok(&protocol.arc(&["run"]), "arc run");
+
+    let con = duckdb::Connection::open(protocol.dir.join("shop.duckdb")).unwrap();
+    let rows: Vec<(i32, i64, i64, i64)> = {
+        let mut stmt = con
+            .prepare("SELECT id, rn, rk, bucket FROM with_tile ORDER BY id")
+            .unwrap();
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    };
+    assert_eq!(
+        rows,
+        vec![(1, 0, 2, 1), (2, 1, 1, 1), (3, 2, 1, 2), (4, 3, 1, 2)]
+    );
+
+    // Column clash fails cleanly at run time without leaving a table
+    ok(
+        &protocol.arc(&[
+            "operation",
+            "record",
+            "number-rows",
+            "--on",
+            "orders",
+            "--name",
+            "clashing",
+            "--arg",
+            "column=amount",
+        ]),
+        "number clashing",
+    );
+    assert!(
+        !protocol.arc(&["run"]).status.success(),
+        "clashing new column name must fail the run"
+    );
+}
+
+#[test]
+fn record_fill_rows_runs_down_up_and_blank_down_on_duckdb() {
+    let protocol = Protocol::new();
+    std::fs::write(
+        protocol.dir.join("models/01_orders.sql"),
+        "CREATE OR REPLACE TABLE orders AS SELECT * FROM (VALUES (1, 'east', 'a'), (2, NULL, 'a'), (3, NULL, 'b'), (4, 'west', 'b'), (5, NULL, 'b')) t(id, region, grp);\n",
+    )
+    .unwrap();
+    ok(
+        &protocol.arc(&[
+            "operation",
+            "record",
+            "fill-rows",
+            "--on",
+            "orders",
+            "--name",
+            "filled_down",
+            "--arg",
+            "columns=region",
+            "--arg",
+            "order_by=id",
+        ]),
+        "fill down",
+    );
+    ok(
+        &protocol.arc(&[
+            "operation",
+            "record",
+            "fill-rows",
+            "--on",
+            "orders",
+            "--name",
+            "filled_up",
+            "--arg",
+            "columns=region",
+            "--arg",
+            "direction=up",
+            "--arg",
+            "order_by=id",
+        ]),
+        "fill up",
+    );
+    ok(
+        &protocol.arc(&[
+            "operation",
+            "record",
+            "fill-rows",
+            "--on",
+            "filled_down",
+            "--name",
+            "blanked",
+            "--arg",
+            "columns=region",
+            "--arg",
+            "direction=blank_down",
+            "--arg",
+            "order_by=id",
+        ]),
+        "blank down",
+    );
+    ok(&protocol.arc(&["run"]), "arc run");
+
+    let con = duckdb::Connection::open(protocol.dir.join("shop.duckdb")).unwrap();
+    let fetch = |tbl: &str| -> Vec<Option<String>> {
+        let mut stmt = con
+            .prepare(&format!("SELECT region FROM {tbl} ORDER BY id"))
+            .unwrap();
+        stmt.query_map([], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    };
+    let s = |v: &str| Some(v.to_string());
+    assert_eq!(
+        fetch("filled_down"),
+        vec![s("east"), s("east"), s("east"), s("west"), s("west")]
+    );
+    assert_eq!(
+        fetch("filled_up"),
+        vec![s("east"), s("west"), s("west"), s("west"), None]
+    );
+    assert_eq!(
+        fetch("blanked"),
+        vec![s("east"), None, None, s("west"), None]
+    );
+}
+
+#[test]
+fn record_expand_rows_runs_list_split_and_range_modes_on_duckdb() {
+    let protocol = Protocol::new();
+    std::fs::write(
+        protocol.dir.join("models/01_orders.sql"),
+        "CREATE OR REPLACE TABLE orders AS SELECT * FROM (VALUES (1, ['x', 'y'], 'a|b', 2), (2, [], NULL, 0), (3, ['z'], 'c', 1)) t(id, items, tags, copies);\n",
+    )
+    .unwrap();
+    ok(
+        &protocol.arc(&[
+            "operation",
+            "record",
+            "expand-rows",
+            "--on",
+            "orders",
+            "--name",
+            "unnested",
+            "--arg",
+            "column=items",
+            "--arg",
+            "keep_empty=true",
+        ]),
+        "expand list keep_empty",
+    );
+    ok(
+        &protocol.arc(&[
+            "operation",
+            "record",
+            "expand-rows",
+            "--on",
+            "orders",
+            "--name",
+            "split_tags",
+            "--arg",
+            "column=tags",
+            "--arg",
+            "separator=|",
+            "--arg",
+            "into=tag",
+        ]),
+        "expand split into",
+    );
+    ok(
+        &protocol.arc(&[
+            "operation",
+            "record",
+            "expand-rows",
+            "--on",
+            "orders",
+            "--name",
+            "repeated",
+            "--arg",
+            "range_start=1",
+            "--arg",
+            "range_stop=copies",
+            "--arg",
+            "into=copy_num",
+        ]),
+        "expand range",
+    );
+    ok(&protocol.arc(&["run"]), "arc run");
+
+    let con = duckdb::Connection::open(protocol.dir.join("shop.duckdb")).unwrap();
+    let unnested: Vec<(i32, Option<String>)> = {
+        let mut stmt = con
+            .prepare("SELECT id, items FROM unnested ORDER BY id, items NULLS LAST")
+            .unwrap();
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    };
+    assert_eq!(
+        unnested,
+        vec![
+            (1, Some("x".to_string())),
+            (1, Some("y".to_string())),
+            (2, None),
+            (3, Some("z".to_string())),
+        ]
+    );
+    let split_tags: Vec<(i32, String)> = {
+        let mut stmt = con
+            .prepare("SELECT id, tag FROM split_tags ORDER BY id, tag")
+            .unwrap();
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    };
+    assert_eq!(
+        split_tags,
+        vec![
+            (1, "a".to_string()),
+            (1, "b".to_string()),
+            (3, "c".to_string()),
+        ]
+    );
+    let repeated: Vec<(i32, i64)> = {
+        let mut stmt = con
+            .prepare("SELECT id, copy_num FROM repeated ORDER BY id, copy_num")
+            .unwrap();
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    };
+    assert_eq!(repeated, vec![(1, 1), (1, 2), (3, 1)]);
+}
+
+#[test]
+fn record_patch_rows_runs_simple_and_action_patches_on_duckdb() {
+    let protocol = Protocol::new();
+    std::fs::write(
+        protocol.dir.join("arcform.yaml"),
+        "name: shop\nengine: duckdb\ndb: shop.duckdb\nsteps:\n  - name: load_orders\n    sql: models/01_orders.sql\n  - name: load_edits\n    sql: models/02_edits.sql\n",
+    )
+    .unwrap();
+    std::fs::write(
+        protocol.dir.join("models/01_orders.sql"),
+        "CREATE OR REPLACE TABLE orders AS SELECT * FROM (VALUES (1, 50, 'east'), (2, 150, 'west'), (3, 300, 'north')) t(id, amount, region);\n",
+    )
+    .unwrap();
+    std::fs::write(
+        protocol.dir.join("models/02_edits.sql"),
+        "CREATE OR REPLACE TABLE edits AS SELECT * FROM (VALUES (1, 75, NULL, 'update'), (2, NULL, NULL, 'delete'), (3, NULL, 'south', 'replace'), (4, 99, 'central', 'insert')) p(id, amount, region, _action);\n",
+    )
+    .unwrap();
+    ok(
+        &protocol.arc(&[
+            "operation",
+            "record",
+            "patch-rows",
+            "--on",
+            "orders",
+            "--read",
+            "patch=edits",
+            "--name",
+            "patched",
+            "--arg",
+            "keys=id",
+            "--arg",
+            "columns=amount,region",
+            "--arg",
+            "action_column=_action",
+        ]),
+        "patch-rows with actions",
+    );
+    ok(&protocol.arc(&["run"]), "arc run");
+
+    let con = duckdb::Connection::open(protocol.dir.join("shop.duckdb")).unwrap();
+    let rows: Vec<(i32, Option<i32>, Option<String>)> = {
+        let mut stmt = con
+            .prepare("SELECT id, amount, region FROM patched ORDER BY id")
+            .unwrap();
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    };
+    assert_eq!(
+        rows,
+        vec![
+            (1, Some(75), Some("east".to_string())),
+            (3, None, Some("south".to_string())),
+            (4, Some(99), Some("central".to_string())),
+        ]
+    );
+
+    let read_out = protocol.arc(&["operation", "read", "patched"]);
+    ok(&read_out, "arc operation read patched");
+    let read_json: serde_json::Value = serde_json::from_slice(&read_out.stdout).unwrap();
+    assert_eq!(read_json["operation"], "patch-rows");
+    assert_eq!(read_json["reads"]["patch"], "edits");
+    assert_eq!(read_json["as_recorded"], true);
+}
+
+#[test]
 fn a_limit_count_that_is_not_a_whole_number_from_zero_or_an_order_the_limit_cannot_follow_is_refused_with_the_directory_untouched()
  {
     let protocol = Protocol::new();
@@ -2557,6 +3054,78 @@ mod mcp {
             "the Protocol the agent recorded into differs from the one the terminal did"
         );
         assert_eq!(agent.read("models/02_top_orders.sql"), TOP_ORDERS_MODEL);
+    }
+
+    #[test]
+    fn the_tool_records_number_and_boolean_arguments_as_the_terminal_does() {
+        let terminal = Protocol::new();
+        let agent = Protocol::new();
+
+        ok(
+            &terminal.arc(&[
+                "operation",
+                "record",
+                "sample-rows",
+                "--on",
+                "orders",
+                "--name",
+                "sampled",
+                "--arg",
+                "percent=25.5",
+                "--arg",
+                "seed=42",
+            ]),
+            "terminal sample-rows",
+        );
+        let result = call_operation_record(
+            agent.history.parent().unwrap(),
+            &agent.history,
+            json!({
+                "dir": agent.dir.to_str().unwrap(),
+                "operation": "sample-rows",
+                "on": "orders",
+                "name": "sampled",
+                "arguments": { "percent": 25.5, "seed": 42 },
+            }),
+        );
+        assert_eq!(result["isError"], false, "sample-rows mcp: {result}");
+
+        ok(
+            &terminal.arc(&[
+                "operation",
+                "record",
+                "expand-rows",
+                "--on",
+                "orders",
+                "--name",
+                "expanded",
+                "--arg",
+                "column=note",
+                "--arg",
+                "separator=;",
+                "--arg",
+                "keep_empty=true",
+            ]),
+            "terminal expand-rows",
+        );
+        let result = call_operation_record(
+            agent.history.parent().unwrap(),
+            &agent.history,
+            json!({
+                "dir": agent.dir.to_str().unwrap(),
+                "operation": "expand-rows",
+                "on": "orders",
+                "name": "expanded",
+                "arguments": { "column": "note", "separator": ";", "keep_empty": true },
+            }),
+        );
+        assert_eq!(result["isError"], false, "expand-rows mcp: {result}");
+
+        assert_eq!(
+            agent.files(),
+            terminal.files(),
+            "MCP and CLI wrote different bytes for number/boolean arguments"
+        );
     }
 
     #[test]
