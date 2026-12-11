@@ -1057,6 +1057,7 @@ pub fn run_with_options(
 
     // Track whether on_init was attempted (for on_exit try/finally guarantee).
     let mut init_attempted = false;
+    let mut init_error: Option<Error> = None;
 
     // --- on_init hook ---
     if let Some(ref init_hook) = manifest.hooks.on_init {
@@ -1078,61 +1079,32 @@ pub fn run_with_options(
                 false,
                 hook_start.elapsed(),
             );
-            // on_init failure is fatal — no steps execute.
-            // But on_exit still runs.
+            // on_init failure is fatal: no steps execute, and on_failure does not run.
+            // The run still writes its record (outcome error, no steps executed), runs
+            // on_exit with ARC_PIPELINE_STATUS=init_failed, completes the status stream
+            // and sends any notify webhook.
             terminal::eprintln_error_msg(format!("on_init hook '{}' failed: {e}", init_hook.name));
-
-            // Run on_exit with ARC_PIPELINE_STATUS=init_failed.
-            if let Some(ref exit_hook) = manifest.hooks.on_exit {
-                let mut exit_env = env_map.clone();
-                exit_env.insert("ARC_PIPELINE_STATUS".to_string(), "init_failed".to_string());
-                let exit_start = Instant::now();
-                if let Err(exit_err) = execute_hook(
-                    "on_exit",
-                    exit_hook,
-                    engine,
-                    &mut extensions,
-                    &db_path,
-                    dir,
-                    &exit_env,
-                ) {
-                    print_hook_result(
-                        stdout_style,
-                        "on_exit",
-                        &exit_hook.name,
-                        false,
-                        exit_start.elapsed(),
-                    );
-                    report_hook_failure("on_exit", exit_hook, &exit_err);
-                } else {
-                    print_hook_result(
-                        stdout_style,
-                        "on_exit",
-                        &exit_hook.name,
-                        true,
-                        exit_start.elapsed(),
-                    );
-                }
-            }
-
             let _ = state.finish_run(&run_id, executed, "init_failed", total_retries);
-            if let Err(changed) = recheck_extension_pins(extensions.pinned()) {
-                terminal::eprintln_error(&changed);
-            }
-            return Err(e);
+            init_error = Some(e);
+        } else {
+            print_hook_result(
+                stdout_style,
+                "on_init",
+                &init_hook.name,
+                true,
+                hook_start.elapsed(),
+            );
         }
-        print_hook_result(
-            stdout_style,
-            "on_init",
-            &init_hook.name,
-            true,
-            hook_start.elapsed(),
-        );
     }
+
+    let init_failed = init_error.is_some();
 
     // --- Step execution loop ---
     // Run the step loop, capturing the result for hook dispatch.
     let step_loop_result: std::result::Result<(), Error> = (|| {
+        if let Some(e) = init_error {
+            return Err(e);
+        }
         for step in &manifest.steps {
             let mut is_stale = staleness.stale.contains(&step.name);
             let mut skip_reason = staleness.skip_reasons.get(&step.name).copied();
@@ -1888,6 +1860,7 @@ pub fn run_with_options(
                 }
             }
         }
+        Err(_) if init_failed => {}
         Err(e) => {
             // --- on_failure hook ---
             if let Some(ref failure_hook) = manifest.hooks.on_failure {
@@ -2064,6 +2037,9 @@ pub fn run_with_options(
         match &step_loop_result {
             Ok(()) => {
                 exit_env.insert("ARC_PIPELINE_STATUS".to_string(), "success".to_string());
+            }
+            Err(_) if init_failed => {
+                exit_env.insert("ARC_PIPELINE_STATUS".to_string(), "init_failed".to_string());
             }
             Err(e) => {
                 exit_env.insert("ARC_PIPELINE_STATUS".to_string(), "failed".to_string());
@@ -9145,11 +9121,108 @@ steps:
                 env.get("ARC_PIPELINE_STATUS"),
                 Some(&"init_failed".to_string())
             );
+            assert_eq!(env.get(CHECKS_STATUS_ENV), Some(&"failed".to_string()));
+            assert!(
+                env.get(RUN_LOG_ENV).is_some(),
+                "on_exit should receive ARC_RUN_LOG on init failure"
+            );
             assert!(
                 env.get("ARC_FAILED_STEP").is_none(),
                 "no ARC_FAILED_STEP on init failure"
             );
+            assert!(
+                env.get("ARC_EXIT_CODE").is_none(),
+                "no ARC_EXIT_CODE on init failure"
+            );
         }
+    }
+
+    // on_init failure skips steps and on_failure, writes an error run log, passes
+    // ARC_RUN_LOG and ARC_CHECKS_STATUS=failed to on_exit, and completes the status stream.
+    #[test]
+    fn test_hook_init_failure_writes_record_and_completes_stream() {
+        let dir = tempfile::tempdir().unwrap();
+        let yaml = r#"
+name: test
+hooks:
+  on_init:
+    name: setup
+    command: "echo init"
+  on_failure:
+    name: alert
+    command: "echo fail"
+  on_exit:
+    name: teardown
+    command: "echo exit"
+steps:
+  - name: load
+    command: "echo loading"
+  - name: transform
+    command: "echo transforming"
+"#;
+        setup_project(dir.path(), yaml, &[]);
+        let engine = MockEngine::new();
+        engine.set_fail_on_call(0, 3, "init boom");
+        let state = MockStateBackend::new();
+        let result = run(dir.path(), &engine, &state, false);
+        assert!(result.is_err(), "should fail when on_init fails");
+
+        let calls = engine.calls.borrow();
+        let cmd_calls: Vec<_> = calls
+            .iter()
+            .filter_map(|c| match c {
+                MockCall::Command { command, .. } => Some(command.as_str()),
+                _ => None,
+            })
+            .collect();
+        // on_init fails -> no steps, no on_failure, on_exit still runs.
+        assert_eq!(cmd_calls, vec!["echo init", "echo exit"]);
+
+        let exit_env = calls
+            .iter()
+            .find_map(|c| match c {
+                MockCall::Command { command, env, .. } if command == "echo exit" => Some(env),
+                _ => None,
+            })
+            .expect("on_exit call");
+        assert_eq!(
+            exit_env.get("ARC_PIPELINE_STATUS"),
+            Some(&"init_failed".to_string())
+        );
+        assert_eq!(exit_env.get(CHECKS_STATUS_ENV), Some(&"failed".to_string()));
+        assert!(exit_env.get("ARC_FAILED_STEP").is_none());
+        assert!(exit_env.get("ARC_EXIT_CODE").is_none());
+
+        let record_path = PathBuf::from(exit_env.get(RUN_LOG_ENV).expect("ARC_RUN_LOG"));
+        assert!(record_path.is_file(), "run log written at {record_path:?}");
+        let record: contract::Contract =
+            serde_json::from_str(&std::fs::read_to_string(&record_path).unwrap()).unwrap();
+        assert_eq!(record.run.outcome, "error");
+        assert_eq!(record.run.checks, contract::ChecksSummary::default());
+        assert!(record.outputs.is_empty());
+        assert_eq!(record.steps.len(), 2);
+        for step in &record.steps {
+            assert_eq!(step.status.state, "skipped");
+            assert_eq!(step.status.skip_reason, None);
+            assert_eq!(step.attempts, 0);
+            assert_eq!(step.start_sec, None);
+            assert_eq!(step.duration_sec, None);
+        }
+
+        // The .jsonl stream must hold only the terminal run_complete line with the same outcome.
+        let stream_path = record_path.with_extension("jsonl");
+        let stream_text = std::fs::read_to_string(&stream_path).unwrap();
+        let lines: Vec<&str> = stream_text.lines().collect();
+        assert_eq!(lines.len(), 1, "no step lines on init failure: {lines:?}");
+        let last: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
+        assert_eq!(last["event"], "run_complete");
+        assert_eq!(last["outcome"], "error");
+        assert!(last["ts"].is_string());
+
+        // State backend records init_failed with 0 steps executed.
+        let runs = state.runs.borrow();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].1, Some((0, "init_failed".to_string())));
     }
 
     // Non-fatal — on_success failure doesn't change pipeline result.

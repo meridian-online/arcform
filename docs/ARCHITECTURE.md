@@ -431,7 +431,7 @@ notify:
 - *A named secret that is unset sends nothing.* An unsigned post where a signed one was asked for would teach a receiver to accept unsigned posts.
 - *The end of `arc run` shows five sample rows of each flagged check; `arc runs show --checks` shows every row the record holds* (at most 20). The terminal list is a pointer, the record the full account.
 - *The MCP tool is `run_checks` and returns exactly what `arc runs show --json` prints,* from one function, so an agent and a person read the same thing.
-- *A run whose `on_init` fails writes no record, so it sends no webhook and sets no `ARC_RUN_LOG`,* as before this work. Its `on_exit` still runs with `ARC_PIPELINE_STATUS=init_failed`.
+- *A run whose `on_init` fails writes its run log and sends the webhook.* No step runs and `on_failure` does not run, so every declared step is recorded as unreached (`skipped`, 0 attempts) with `outcome: "error"`, the `.jsonl` status stream closes with `run_complete` (`error`), `on_exit` reads `ARC_RUN_LOG` and `ARC_CHECKS_STATUS=failed` alongside `ARC_PIPELINE_STATUS=init_failed` (with no `ARC_FAILED_STEP` or `ARC_EXIT_CODE`), and `notify:` posts with `outcome: "error"` whenever `fail` is in `notify.on`.
 
 ### Protocol tests
 
