@@ -641,6 +641,23 @@ const APPEND_ROWS: &str = "append-rows";
 /// files or a URL, written once as [`FILTER_ROWS`] is.
 const READ_FILE: &str = "read-file";
 
+/// The long name of the operation that places named columns first, keeping or
+/// dropping the rest, written once as [`FILTER_ROWS`] is.
+const REORDER_COLUMNS: &str = "reorder-columns";
+
+/// The long name of the operation that splits one column into new columns or a
+/// list column, written once as [`FILTER_ROWS`] is.
+const SPLIT_COLUMN: &str = "split-column";
+
+/// The long name of the operation that promotes a row to column headers,
+/// demotes headers to a row, or cleans column names, written once as
+/// [`FILTER_ROWS`] is.
+const PROMOTE_HEADERS: &str = "promote-headers";
+
+/// The long name of the operation that attaches structured metadata or a role
+/// to a column as a DuckDB column comment, written once as [`FILTER_ROWS`] is.
+const SET_COLUMN_METADATA: &str = "set-column-metadata";
+
 /// One SQL operation arc holds: what it is called, what it does, what it reads
 /// and writes, and what it takes — described so that it can be recorded as a
 /// step by name. The catalogue holds the description and nothing that runs.
@@ -1282,6 +1299,134 @@ const CATALOGUE: &[Operation] = &[
         checks: None,
         reads_checks: None,
         notes: Some(read_file_notes),
+    },
+    Operation {
+        long_name: REORDER_COLUMNS,
+        stage: Stage::Shape,
+        summary: "Places named columns first in the order given, keeping or dropping the rest.",
+        reads: &[
+            Role {
+                name: "table",
+                kind: "table",
+                list: false,
+                required: true,
+                of: None,
+                min_items: None,
+                description: "The table whose columns are reordered or selected.",
+            },
+            Role {
+                name: "column",
+                kind: "column",
+                list: false,
+                required: false,
+                of: Some("table"),
+                min_items: None,
+                description: "A column to reorder, which the `columns` argument may name with others.",
+            },
+        ],
+        writes: &[STEP_TABLE],
+        parameters: reorder_columns_parameters,
+        sql: reorder_columns_sql,
+        recognised: None,
+        checks: Some(reorder_columns_checks),
+        reads_checks: None,
+        notes: None,
+    },
+    Operation {
+        long_name: SPLIT_COLUMN,
+        stage: Stage::Shape,
+        summary: "Splits one column into new columns by delimiter or character position, or into a list column.",
+        reads: &[
+            Role {
+                name: "table",
+                kind: "table",
+                list: false,
+                required: true,
+                of: None,
+                min_items: None,
+                description: "The table a column is split in.",
+            },
+            Role {
+                name: "column",
+                kind: "column",
+                list: false,
+                required: false,
+                of: Some("table"),
+                min_items: None,
+                description: "The column split, which the `column` argument names.",
+            },
+        ],
+        writes: &[STEP_TABLE],
+        parameters: split_column_parameters,
+        sql: split_column_sql,
+        recognised: None,
+        checks: Some(split_column_checks),
+        reads_checks: None,
+        notes: None,
+    },
+    Operation {
+        long_name: PROMOTE_HEADERS,
+        stage: Stage::Shape,
+        summary: "Promotes a row to column headers, demotes headers into a first row, or cleans column names.",
+        reads: &[
+            Role {
+                name: "table",
+                kind: "table",
+                list: false,
+                required: true,
+                of: None,
+                min_items: None,
+                description: "The table whose headers are promoted, demoted or cleaned.",
+            },
+            Role {
+                name: "column",
+                kind: "column",
+                list: false,
+                required: false,
+                of: Some("table"),
+                min_items: None,
+                description: "A column of the table, for a caller that names one.",
+            },
+        ],
+        writes: &[STEP_TABLE],
+        parameters: promote_headers_parameters,
+        sql: promote_headers_sql,
+        recognised: None,
+        checks: Some(promote_headers_checks),
+        reads_checks: None,
+        notes: None,
+    },
+    Operation {
+        long_name: SET_COLUMN_METADATA,
+        stage: Stage::Shape,
+        summary: "Attaches structured metadata or an analytical role to a column as a DuckDB column comment, leaving its values unchanged.",
+        reads: &[
+            Role {
+                name: "table",
+                kind: "table",
+                list: false,
+                required: true,
+                of: None,
+                min_items: None,
+                description: "The table a column is annotated in.",
+            },
+            Role {
+                name: "column",
+                kind: "column",
+                list: false,
+                required: false,
+                of: Some("table"),
+                min_items: None,
+                description: "The column annotated, which the `column` argument names.",
+            },
+        ],
+        writes: &[STEP_TABLE],
+        parameters: set_column_metadata_parameters,
+        sql: set_column_metadata_sql,
+        recognised: None,
+        checks: Some(set_column_metadata_checks),
+        reads_checks: None,
+        notes: None,
     },
 ];
 
@@ -2423,6 +2568,633 @@ fn read_file_parameters() -> serde_json::Value {
             }
         },
     })
+}
+
+/// Escape `text` for inclusion inside a single-quoted SQL string literal by
+/// doubling every `'`.
+fn sql_string(text: &str) -> String {
+    text.replace('\'', "''")
+}
+
+/// The `parameters` schema of [`REORDER_COLUMNS`]: a required list of column
+/// names `columns` and an optional boolean `keep_others` (`true` by default).
+fn reorder_columns_parameters() -> serde_json::Value {
+    serde_json::json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+            "columns": {
+                "type": "array",
+                "items": { "type": "string", "x-kind": "column", "x-of": ["table"] },
+                "minItems": 1,
+                "description": "The columns placed first, in the order given: names, not SQL, \
+                    so a name that needs quotes is given without them. \
+                    A name the table does not have fails the run.",
+            },
+            "keep_others": {
+                "type": "boolean",
+                "default": true,
+                "description": "Whether the remaining columns of the table follow `columns` in \
+                    their existing order (`true`, the default) or are dropped (`false`).",
+            }
+        },
+        "required": ["columns"],
+    })
+}
+
+/// Refuse duplicate column names in `columns` of [`REORDER_COLUMNS`], compared
+/// case-insensitively as DuckDB folds identifiers.
+fn reorder_columns_checks(arguments: &serde_json::Map<String, serde_json::Value>) -> Result<()> {
+    let mut seen = std::collections::HashSet::new();
+    for col in arguments
+        .get("columns")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(serde_json::Value::as_str)
+    {
+        if !seen.insert(col.to_lowercase()) {
+            return Err(refused(format!(
+                "the column `{col}` is in `columns` of `{REORDER_COLUMNS}` twice, in any case, \
+                 as DuckDB folds a name; name each column once"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// The SQL step of [`REORDER_COLUMNS`]: `SELECT <cols>, * EXCLUDE (<cols>)`
+/// when `keep_others` is true (default), or `SELECT <cols>` when false.
+fn reorder_columns_sql(recording: &Recording) -> String {
+    let cols: Vec<String> = recording
+        .arguments
+        .get("columns")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(serde_json::Value::as_str)
+        .map(column_ident)
+        .collect();
+    let list = cols.join(", ");
+    let keep_others = recording
+        .arguments
+        .get("keep_others")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(true);
+    let select = if keep_others {
+        format!("{list}, * EXCLUDE ({list})")
+    } else {
+        list
+    };
+    format!(
+        "CREATE OR REPLACE TABLE {} AS\nSELECT {select}\nFROM {};\n",
+        quote_ident(recording.name),
+        from_ident(recording.on),
+    )
+}
+
+/// The modes [`SPLIT_COLUMN`] supports, in schema order. The first is default.
+const SPLIT_MODES: [&str; 3] = ["delimiter", "position", "list"];
+
+/// The `parameters` schema of [`SPLIT_COLUMN`].
+fn split_column_parameters() -> serde_json::Value {
+    serde_json::json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+            "column": {
+                "type": "string",
+                "description": "The name of the column split, as the table names it; \
+                    a name, not SQL, so a name that needs quotes is given without them.",
+                "x-kind": "column",
+                "x-of": ["table"],
+            },
+            "into": {
+                "type": "array",
+                "items": { "type": "string", "x-kind": "column", "x-new": true },
+                "minItems": 1,
+                "description": "The names of the new columns created from the split: one name \
+                    per part in `delimiter` or `position` mode, and exactly one name in `list` mode. \
+                    A name that clashes with an existing column (other than a dropped `column`) fails the run.",
+            },
+            "mode": {
+                "type": "string",
+                "enum": SPLIT_MODES,
+                "default": SPLIT_MODES[0],
+                "description": "How `column` is split: `delimiter` splits on `delimiter` into one \
+                    column per part (`string_split(...)[i]`), `position` cuts fixed-width or \
+                    positional slices with `substr`, and `list` splits on `delimiter` into one list column.",
+            },
+            "delimiter": {
+                "type": "string",
+                "description": "The non-empty separator string for `delimiter` and `list` modes.",
+            },
+            "widths": {
+                "type": "array",
+                "items": { "type": "integer", "minimum": 1, "maximum": i64::MAX },
+                "minItems": 1,
+                "description": "Character width of each output column in `position` mode, one \
+                    positive integer per name in `into`.",
+            },
+            "starts": {
+                "type": "array",
+                "items": { "type": "integer", "minimum": 1, "maximum": i64::MAX },
+                "minItems": 1,
+                "description": "Optional 1-based start positions in `position` mode, one per name \
+                    in `into`; when omitted, slices follow contiguously from position 1.",
+            },
+            "keep_source": {
+                "type": "boolean",
+                "default": true,
+                "description": "Whether to keep the original `column` (`true`, the default) or \
+                    drop it (`false`).",
+            }
+        },
+        "required": ["column", "into"],
+    })
+}
+
+/// Validate mode-dependent arguments and target uniqueness for [`SPLIT_COLUMN`].
+fn split_column_checks(arguments: &serde_json::Map<String, serde_json::Value>) -> Result<()> {
+    let mode = arguments
+        .get("mode")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or(SPLIT_MODES[0]);
+    let into: Vec<&str> = arguments
+        .get("into")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(serde_json::Value::as_str)
+        .collect();
+    let mut seen = std::collections::HashSet::new();
+    for name in &into {
+        if !seen.insert(name.to_lowercase()) {
+            return Err(refused(format!(
+                "the target column `{name}` is in `into` of `{SPLIT_COLUMN}` twice, in any case, \
+                 as DuckDB folds a name; give each output column its own name"
+            )));
+        }
+    }
+    match mode {
+        "delimiter" | "list" => {
+            match arguments.get("delimiter").and_then(serde_json::Value::as_str) {
+                Some(d) if !d.is_empty() => {}
+                Some(_) => {
+                    return Err(refused(format!(
+                        "the `delimiter` of `{SPLIT_COLUMN}` cannot be empty in `{mode}` mode"
+                    )));
+                }
+                None => {
+                    return Err(refused(format!(
+                        "`{SPLIT_COLUMN}` in `{mode}` mode needs `delimiter`, and none was given"
+                    )));
+                }
+            }
+            for forbidden in ["widths", "starts"] {
+                if arguments.contains_key(forbidden) {
+                    return Err(refused(format!(
+                        "`{forbidden}` of `{SPLIT_COLUMN}` is only for `position` mode, not `{mode}`"
+                    )));
+                }
+            }
+            if mode == "list" && into.len() != 1 {
+                return Err(refused(format!(
+                    "`{SPLIT_COLUMN}` in `list` mode writes one list column, so `into` must name \
+                     exactly 1 column, not {}",
+                    into.len()
+                )));
+            }
+        }
+        "position" => {
+            if arguments.contains_key("delimiter") {
+                return Err(refused(format!(
+                    "`delimiter` of `{SPLIT_COLUMN}` is not used in `position` mode"
+                )));
+            }
+            let Some(widths) = arguments
+                .get("widths")
+                .and_then(serde_json::Value::as_array)
+            else {
+                return Err(refused(format!(
+                    "`{SPLIT_COLUMN}` in `position` mode needs `widths`, and none was given"
+                )));
+            };
+            if widths.len() != into.len() {
+                return Err(refused(format!(
+                    "`widths` of `{SPLIT_COLUMN}` has {} entries, which must match the {} names in `into`",
+                    widths.len(),
+                    into.len()
+                )));
+            }
+            if let Some(starts) = arguments
+                .get("starts")
+                .and_then(serde_json::Value::as_array)
+            {
+                if starts.len() != into.len() {
+                    return Err(refused(format!(
+                        "`starts` of `{SPLIT_COLUMN}` has {} entries, which must match the {} names in `into`",
+                        starts.len(),
+                        into.len()
+                    )));
+                }
+            } else {
+                let mut pos: i128 = 1;
+                for w in widths.iter().filter_map(serde_json::Value::as_i64) {
+                    if pos > i128::from(i64::MAX) {
+                        return Err(refused(format!(
+                            "`widths` of `{SPLIT_COLUMN}` sums past the largest 64-bit position"
+                        )));
+                    }
+                    pos += i128::from(w);
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// The SQL step of [`SPLIT_COLUMN`]: creates temporary `__arc_split_<i>`
+/// columns and renames them in one transaction so name clashes fail cleanly.
+fn split_column_sql(recording: &Recording) -> String {
+    let table = quote_ident(recording.name);
+    let source = recording.column("column");
+    let from = from_ident(recording.on);
+    let mode = recording
+        .arguments
+        .get("mode")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or(SPLIT_MODES[0]);
+    let keep_source = recording
+        .arguments
+        .get("keep_source")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(true);
+    let into: Vec<&str> = recording
+        .arguments
+        .get("into")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(serde_json::Value::as_str)
+        .collect();
+    let base = if keep_source {
+        "*".to_string()
+    } else {
+        format!("* EXCLUDE ({source})")
+    };
+    let mut projections = Vec::with_capacity(into.len());
+    let mut renames = String::new();
+    match mode {
+        "delimiter" => {
+            let delim = sql_string(recording.text("delimiter"));
+            for (i, target) in into.iter().enumerate() {
+                let idx = i + 1;
+                let tmp = format!("__arc_split_{idx}");
+                projections.push(format!(
+                    "string_split(CAST({source} AS VARCHAR), '{delim}')[{idx}] AS {tmp}"
+                ));
+                renames.push_str(&format!(
+                    "ALTER TABLE {table} RENAME COLUMN {tmp} TO {};\n",
+                    column_ident(target)
+                ));
+            }
+        }
+        "list" => {
+            let delim = sql_string(recording.text("delimiter"));
+            if let Some(target) = into.first() {
+                projections.push(format!(
+                    "string_split(CAST({source} AS VARCHAR), '{delim}') AS __arc_split_1"
+                ));
+                renames.push_str(&format!(
+                    "ALTER TABLE {table} RENAME COLUMN __arc_split_1 TO {};\n",
+                    column_ident(target)
+                ));
+            }
+        }
+        "position" => {
+            let widths: Vec<i64> = recording
+                .arguments
+                .get("widths")
+                .and_then(serde_json::Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(serde_json::Value::as_i64)
+                .collect();
+            let starts: Vec<i64> = match recording
+                .arguments
+                .get("starts")
+                .and_then(serde_json::Value::as_array)
+            {
+                Some(list) => list.iter().filter_map(serde_json::Value::as_i64).collect(),
+                None => {
+                    let mut acc = 1i64;
+                    widths
+                        .iter()
+                        .map(|&w| {
+                            let here = acc;
+                            acc = acc.saturating_add(w);
+                            here
+                        })
+                        .collect()
+                }
+            };
+            for (i, ((target, start), width)) in into
+                .iter()
+                .zip(starts.iter())
+                .zip(widths.iter())
+                .enumerate()
+            {
+                let idx = i + 1;
+                let tmp = format!("__arc_split_{idx}");
+                projections.push(format!(
+                    "substr(CAST({source} AS VARCHAR), {start}, {width}) AS {tmp}"
+                ));
+                renames.push_str(&format!(
+                    "ALTER TABLE {table} RENAME COLUMN {tmp} TO {};\n",
+                    column_ident(target)
+                ));
+            }
+        }
+        _ => {}
+    }
+    format!(
+        "BEGIN TRANSACTION;\nCREATE OR REPLACE TABLE {table} AS\nSELECT {base}, {}\nFROM {from};\n{renames}COMMIT;\n",
+        projections.join(", "),
+    )
+}
+
+/// The modes [`PROMOTE_HEADERS`] supports, in schema order.
+const HEADER_MODES: [&str; 3] = ["promote", "demote", "clean"];
+
+/// The naming styles `clean` mode of [`PROMOTE_HEADERS`] supports.
+const HEADER_CLEAN_STYLES: [&str; 4] = ["snake", "lower", "upper", "trim"];
+
+/// The `parameters` schema of [`PROMOTE_HEADERS`].
+fn promote_headers_parameters() -> serde_json::Value {
+    serde_json::json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+            "mode": {
+                "type": "string",
+                "enum": HEADER_MODES,
+                "default": HEADER_MODES[0],
+                "description": "Whether to `promote` a data row to column headers (default), \
+                    `demote` the current column headers into a new first data row under default \
+                    names (`column0`, `column1`, …), or `clean` the existing column names.",
+            },
+            "row": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": i64::MAX,
+                "default": 1,
+                "description": "The 1-based row number to promote to column headers in `promote` \
+                    mode (1 by default); rows up to and including `row` are removed from the data.",
+            },
+            "style": {
+                "type": "string",
+                "enum": HEADER_CLEAN_STYLES,
+                "default": HEADER_CLEAN_STYLES[0],
+                "description": "How column names are normalised in `clean` mode: `snake` \
+                    (strip accents, lower case, underscores), `lower`, `upper` or `trim`.",
+            }
+        },
+    })
+}
+
+/// Validate mode-dependent options for [`PROMOTE_HEADERS`].
+fn promote_headers_checks(arguments: &serde_json::Map<String, serde_json::Value>) -> Result<()> {
+    let mode = arguments
+        .get("mode")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or(HEADER_MODES[0]);
+    if arguments.contains_key("row") && mode != "promote" {
+        return Err(refused(format!(
+            "`row` of `{PROMOTE_HEADERS}` is only for `promote` mode, not `{mode}`"
+        )));
+    }
+    if arguments.contains_key("style") && mode != "clean" {
+        return Err(refused(format!(
+            "`style` of `{PROMOTE_HEADERS}` is only for `clean` mode, not `{mode}`"
+        )));
+    }
+    Ok(())
+}
+
+/// The SQL step of [`PROMOTE_HEADERS`]: builds the projection dynamically into
+/// `__arc_headers_sql` referencing the input table directly so DuckDB lineage
+/// records the read edge, then materialises the table through `query()`.
+fn promote_headers_sql(recording: &Recording) -> String {
+    let table = quote_ident(recording.name);
+    let from = from_ident(recording.on);
+    let from_lit = sql_string(&from);
+    let raw_lit = sql_string(recording.on);
+    let mode = recording
+        .arguments
+        .get("mode")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or(HEADER_MODES[0]);
+    let builder = match mode {
+        "demote" => format!(
+            "SELECT 'SELECT ' || string_agg(\
+                '''' || replace(column_name, '''', '''''') || ''' AS column' || (column_index - 1), \
+                ', ' ORDER BY column_index\
+             ) || ' UNION ALL SELECT ' || string_agg(\
+                'CAST(\"' || replace(column_name, '\"', '\"\"') || '\" AS VARCHAR) AS column' || (column_index - 1), \
+                ', ' ORDER BY column_index\
+             ) || ' FROM {from_lit}' \
+             FROM duckdb_columns() \
+             WHERE lower(table_name) = lower('{raw_lit}') \
+               AND database_name = current_database() \
+               AND schema_name = current_schema() \
+               AND EXISTS (SELECT 1 FROM (SELECT count(*) FROM {from}))"
+        ),
+        "clean" => {
+            let style = recording
+                .arguments
+                .get("style")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or(HEADER_CLEAN_STYLES[0]);
+            let base_expr = match style {
+                "lower" => "coalesce(nullif(lower(trim(column_name)), ''), 'column_' || (column_index - 1))",
+                "upper" => "coalesce(nullif(upper(trim(column_name)), ''), 'column_' || (column_index - 1))",
+                "trim" => "coalesce(nullif(trim(column_name), ''), 'column_' || (column_index - 1))",
+                _ => "coalesce(nullif(trim(regexp_replace(lower(strip_accents(column_name)), '[^a-z0-9]+', '_', 'g'), '_'), ''), 'column_' || (column_index - 1))",
+            };
+            format!(
+                "WITH __arc_named AS (\
+                    SELECT column_index, column_name, {base_expr} AS base_name \
+                    FROM duckdb_columns() \
+                    WHERE lower(table_name) = lower('{raw_lit}') \
+                      AND database_name = current_database() \
+                      AND schema_name = current_schema() \
+                      AND EXISTS (SELECT 1 FROM (SELECT count(*) FROM {from}))\
+                 ), \
+                 __arc_deduped AS (\
+                    SELECT column_index, column_name, \
+                           CASE WHEN row_number() OVER (PARTITION BY lower(base_name) ORDER BY column_index) = 1 \
+                                THEN base_name \
+                                ELSE base_name || '_' || row_number() OVER (PARTITION BY lower(base_name) ORDER BY column_index) \
+                           END AS final_name \
+                    FROM __arc_named\
+                 ) \
+                 SELECT 'SELECT ' || string_agg(\
+                    '\"' || replace(column_name, '\"', '\"\"') || '\" AS \"' || replace(final_name, '\"', '\"\"') || '\"', \
+                    ', ' ORDER BY column_index\
+                 ) || ' FROM {from_lit}' \
+                 FROM __arc_deduped"
+            )
+        }
+        _ => {
+            let row = recording
+                .arguments
+                .get("row")
+                .and_then(serde_json::Value::as_i64)
+                .unwrap_or(1);
+            format!(
+                "WITH __arc_numbered AS (\
+                    SELECT row_number() OVER () AS __arc_rn, * FROM {from}\
+                 ), \
+                 __arc_hdr AS (\
+                    SELECT col, val \
+                    FROM (SELECT COLUMNS(* EXCLUDE (__arc_rn))::VARCHAR FROM __arc_numbered WHERE __arc_rn = {row}) \
+                    UNPIVOT INCLUDE NULLS (val FOR col IN (COLUMNS(*)))\
+                 ), \
+                 __arc_named AS (\
+                    SELECT c.column_index, c.column_name, \
+                           coalesce(nullif(trim(h.val), ''), c.column_name) AS base_name \
+                    FROM duckdb_columns() c \
+                    LEFT JOIN __arc_hdr h ON h.col = c.column_name \
+                    WHERE lower(c.table_name) = lower('{raw_lit}') \
+                      AND c.database_name = current_database() \
+                      AND c.schema_name = current_schema()\
+                 ), \
+                 __arc_deduped AS (\
+                    SELECT column_index, column_name, \
+                           CASE WHEN row_number() OVER (PARTITION BY lower(base_name) ORDER BY column_index) = 1 \
+                                THEN base_name \
+                                ELSE base_name || '_' || row_number() OVER (PARTITION BY lower(base_name) ORDER BY column_index) \
+                           END AS final_name \
+                    FROM __arc_named\
+                 ) \
+                 SELECT 'SELECT ' || string_agg(\
+                    '\"' || replace(column_name, '\"', '\"\"') || '\" AS \"' || replace(final_name, '\"', '\"\"') || '\"', \
+                    ', ' ORDER BY column_index\
+                 ) || ' FROM (SELECT *, row_number() OVER () AS __arc_rn FROM {from_lit}) WHERE __arc_rn > {row}' \
+                 FROM __arc_deduped"
+            )
+        }
+    };
+    format!(
+        "SET VARIABLE __arc_headers_sql = ({builder});\n\
+         CREATE OR REPLACE TABLE {table} AS\n\
+         SELECT * FROM query(getvariable('__arc_headers_sql'));\n"
+    )
+}
+
+/// The analytical roles [`SET_COLUMN_METADATA`] offers for `role`.
+const COLUMN_ROLES: [&str; 9] = [
+    "key",
+    "dimension",
+    "measure",
+    "label",
+    "identifier",
+    "timestamp",
+    "feature",
+    "target",
+    "ignore",
+];
+
+/// The `parameters` schema of [`SET_COLUMN_METADATA`].
+fn set_column_metadata_parameters() -> serde_json::Value {
+    serde_json::json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+            "column": {
+                "type": "string",
+                "description": "The name of the column annotated, as the table names it; \
+                    a name, not SQL, so a name that needs quotes is given without them. \
+                    A name the table does not have fails the run.",
+                "x-kind": "column",
+                "x-of": ["table"],
+            },
+            "role": {
+                "type": "string",
+                "enum": COLUMN_ROLES,
+                "description": "The analytical role of the column, stored under `role` in the \
+                    column's JSON comment.",
+            },
+            "description": {
+                "type": "string",
+                "description": "A single-line description of what the column holds, stored under \
+                    `description` in the column's JSON comment.",
+            },
+            "format": {
+                "type": "string",
+                "description": "A display format hint for the column (such as `currency`, `percent` \
+                    or `0.00`), stored under `format` in the column's JSON comment.",
+            },
+            "unit": {
+                "type": "string",
+                "description": "The unit of measurement for the column (such as `USD`, `kg` or \
+                    `ms`), stored under `unit` in the column's JSON comment.",
+            }
+        },
+        "required": ["column"],
+    })
+}
+
+/// Require at least one metadata field and refuse blank or control-bearing
+/// metadata strings in [`SET_COLUMN_METADATA`].
+fn set_column_metadata_checks(
+    arguments: &serde_json::Map<String, serde_json::Value>,
+) -> Result<()> {
+    let fields = ["role", "description", "format", "unit"];
+    if !fields.iter().any(|k| arguments.contains_key(*k)) {
+        return Err(refused(format!(
+            "`{SET_COLUMN_METADATA}` needs at least one of `role`, `description`, `format` or `unit`"
+        )));
+    }
+    for key in ["description", "format", "unit"] {
+        if let Some(text) = arguments.get(key).and_then(serde_json::Value::as_str) {
+            if text.trim().is_empty() {
+                return Err(refused(format!(
+                    "the `{key}` of `{SET_COLUMN_METADATA}` is empty or blank"
+                )));
+            }
+            if text.chars().any(char::is_control) {
+                return Err(refused(format!(
+                    "the `{key}` of `{SET_COLUMN_METADATA}` holds a control character"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The SQL step of [`SET_COLUMN_METADATA`]: copies the table and attaches a
+/// sorted-key JSON comment to the target column inside one transaction.
+fn set_column_metadata_sql(recording: &Recording) -> String {
+    let table = quote_ident(recording.name);
+    let col = recording.column("column");
+    let mut payload = serde_json::Map::new();
+    for key in ["description", "format", "role", "unit"] {
+        if let Some(value) = recording.arguments.get(key).and_then(serde_json::Value::as_str) {
+            payload.insert(key.to_string(), value.into());
+        }
+    }
+    let comment = sql_string(&serde_json::Value::Object(payload).to_string());
+    format!(
+        "BEGIN TRANSACTION;\nCREATE OR REPLACE TABLE {table} AS\nSELECT *\nFROM {};\nCOMMENT ON COLUMN {table}.{col} IS '{comment}';\nCOMMIT;\n",
+        from_ident(recording.on),
+    )
 }
 
 /// The SQL step of [`READ_FILE`]: a table named for the step, made by every
@@ -5855,7 +6627,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(seen, 7, "the column arguments the catalogue holds changed");
+        assert_eq!(seen, 11, "the column arguments the catalogue holds changed");
         let new_ones = |op: &str| -> Vec<String> {
             let schema = (operation(op).unwrap().parameters)();
             schema["properties"]
@@ -8605,6 +9377,180 @@ mod tests {
                 probe_partition_in_window("scale-column", "partition_by", bad).is_err(),
                 "{bad:?} should be refused"
             );
+        }
+    }
+
+    #[test]
+    fn reorder_columns_writes_exclude_by_default_and_plain_select_when_dropping_others() {
+        let op = operation(REORDER_COLUMNS).unwrap();
+        let keep = arguments(serde_json::json!({ "columns": ["amount", "order"] }));
+        op.admit(&keep).unwrap();
+        let reads = Reads(vec![("table", vec!["orders".to_string()])]);
+        let sql = (op.sql)(&Recording {
+            name: "reordered",
+            on: "orders",
+            reads: &reads,
+            arguments: &keep,
+        });
+        assert_eq!(
+            sql,
+            "CREATE OR REPLACE TABLE \"reordered\" AS\n\
+             SELECT amount, \"order\", * EXCLUDE (amount, \"order\")\n\
+             FROM orders;\n"
+        );
+
+        let drop = arguments(serde_json::json!({
+            "columns": ["amount", "id"],
+            "keep_others": false
+        }));
+        op.admit(&drop).unwrap();
+        let sql_drop = (op.sql)(&Recording {
+            name: "subset",
+            on: "orders",
+            reads: &reads,
+            arguments: &drop,
+        });
+        assert_eq!(
+            sql_drop,
+            "CREATE OR REPLACE TABLE \"subset\" AS\nSELECT amount, id\nFROM orders;\n"
+        );
+
+        let dup = arguments(serde_json::json!({ "columns": ["Amount", "amount"] }));
+        assert!(op.admit(&dup).is_err());
+    }
+
+    #[test]
+    fn split_column_admits_each_mode_and_refuses_mismatched_options() {
+        let op = operation(SPLIT_COLUMN).unwrap();
+        let reads = Reads(vec![("table", vec!["orders".to_string()])]);
+
+        let delim = arguments(serde_json::json!({
+            "column": "customer",
+            "delimiter": " ",
+            "into": ["first_name", "last_name"]
+        }));
+        op.admit(&delim).unwrap();
+        let sql = (op.sql)(&Recording {
+            name: "split_names",
+            on: "orders",
+            reads: &reads,
+            arguments: &delim,
+        });
+        assert!(sql.contains("string_split(CAST(customer AS VARCHAR), ' ')[1] AS __arc_split_1"));
+        assert!(sql.contains("ALTER TABLE \"split_names\" RENAME COLUMN __arc_split_2 TO last_name;"));
+
+        let pos = arguments(serde_json::json!({
+            "column": "order_date",
+            "mode": "position",
+            "starts": [1, 6, 9],
+            "widths": [4, 2, 2],
+            "into": ["year", "month", "day"],
+            "keep_source": false
+        }));
+        op.admit(&pos).unwrap();
+        let pos_sql = (op.sql)(&Recording {
+            name: "split_dates",
+            on: "orders",
+            reads: &reads,
+            arguments: &pos,
+        });
+        assert!(pos_sql.contains("SELECT * EXCLUDE (order_date), substr(CAST(order_date AS VARCHAR), 1, 4) AS __arc_split_1"));
+        assert!(pos_sql.contains("substr(CAST(order_date AS VARCHAR), 9, 2) AS __arc_split_3"));
+
+        let list = arguments(serde_json::json!({
+            "column": "tags",
+            "mode": "list",
+            "delimiter": "|",
+            "into": ["tag_list"]
+        }));
+        op.admit(&list).unwrap();
+        let list_sql = (op.sql)(&Recording {
+            name: "tag_lists",
+            on: "orders",
+            reads: &reads,
+            arguments: &list,
+        });
+        assert!(list_sql.contains("string_split(CAST(tags AS VARCHAR), '|') AS __arc_split_1"));
+
+        for bad in [
+            serde_json::json!({ "column": "c", "into": ["a"], "delimiter": "" }),
+            serde_json::json!({ "column": "c", "into": ["a", "A"], "delimiter": "," }),
+            serde_json::json!({ "column": "c", "mode": "list", "delimiter": ",", "into": ["a", "b"] }),
+            serde_json::json!({ "column": "c", "mode": "position", "into": ["a", "b"], "widths": [2] }),
+            serde_json::json!({ "column": "c", "mode": "position", "into": ["a"], "widths": [2], "delimiter": "," }),
+            serde_json::json!({ "column": "c", "mode": "delimiter", "into": ["a"], "delimiter": ",", "widths": [2] }),
+        ] {
+            assert!(op.admit(&arguments(bad.clone())).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn promote_headers_admits_modes_and_refuses_cross_mode_options() {
+        let op = operation(PROMOTE_HEADERS).unwrap();
+        let reads = Reads(vec![("table", vec!["raw".to_string()])]);
+
+        for ok_args in [
+            serde_json::json!({}),
+            serde_json::json!({ "mode": "promote", "row": 2 }),
+            serde_json::json!({ "mode": "demote" }),
+            serde_json::json!({ "mode": "clean", "style": "snake" }),
+        ] {
+            let args = arguments(ok_args);
+            op.admit(&args).unwrap();
+            let sql = (op.sql)(&Recording {
+                name: "hdrs",
+                on: "raw",
+                reads: &reads,
+                arguments: &args,
+            });
+            assert!(sql.contains("SET VARIABLE __arc_headers_sql ="));
+            assert!(sql.contains("CREATE OR REPLACE TABLE \"hdrs\" AS"));
+        }
+
+        for bad in [
+            serde_json::json!({ "mode": "demote", "row": 2 }),
+            serde_json::json!({ "mode": "promote", "style": "snake" }),
+            serde_json::json!({ "mode": "promote", "row": 0 }),
+        ] {
+            assert!(op.admit(&arguments(bad.clone())).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn set_column_metadata_writes_sorted_json_comment_and_requires_a_field() {
+        let op = operation(SET_COLUMN_METADATA).unwrap();
+        let reads = Reads(vec![("table", vec!["orders".to_string()])]);
+        let args = arguments(serde_json::json!({
+            "column": "amount",
+            "unit": "USD",
+            "role": "measure",
+            "format": "currency",
+            "description": "Order's gross total"
+        }));
+        op.admit(&args).unwrap();
+        let sql = (op.sql)(&Recording {
+            name: "annotated",
+            on: "orders",
+            reads: &reads,
+            arguments: &args,
+        });
+        assert_eq!(
+            sql,
+            "BEGIN TRANSACTION;\n\
+             CREATE OR REPLACE TABLE \"annotated\" AS\n\
+             SELECT *\n\
+             FROM orders;\n\
+             COMMENT ON COLUMN \"annotated\".amount IS '{\"description\":\"Order''s gross total\",\"format\":\"currency\",\"role\":\"measure\",\"unit\":\"USD\"}';\n\
+             COMMIT;\n"
+        );
+
+        for bad in [
+            serde_json::json!({ "column": "amount" }),
+            serde_json::json!({ "column": "amount", "role": "unknown_role" }),
+            serde_json::json!({ "column": "amount", "unit": "  " }),
+            serde_json::json!({ "column": "amount", "description": "line1\nline2" }),
+        ] {
+            assert!(op.admit(&arguments(bad.clone())).is_err(), "{bad}");
         }
     }
 }
