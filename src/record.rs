@@ -658,6 +658,22 @@ const PROMOTE_HEADERS: &str = "promote-headers";
 /// to a column as a DuckDB column comment, written once as [`FILTER_ROWS`] is.
 const SET_COLUMN_METADATA: &str = "set-column-metadata";
 
+/// The long name of the operation that encodes categorical values as numbers
+/// or collapses indicator columns, written once as [`FILTER_ROWS`] is.
+const ENCODE_COLUMN: &str = "encode-column";
+
+/// The long name of the operation that rescales a numeric column, written once
+/// as [`FILTER_ROWS`] is.
+const SCALE_COLUMN: &str = "scale-column";
+
+/// The long name of the operation that fits columns to a target schema,
+/// written once as [`FILTER_ROWS`] is.
+const MAP_SCHEMA: &str = "map-schema";
+
+/// The long name of the operation that clusters near-duplicate text values,
+/// written once as [`FILTER_ROWS`] is.
+const CLUSTER_VALUES: &str = "cluster-values";
+
 /// One SQL operation arc holds: what it is called, what it does, what it reads
 /// and writes, and what it takes — described so that it can be recorded as a
 /// step by name. The catalogue holds the description and nothing that runs.
@@ -1425,6 +1441,134 @@ const CATALOGUE: &[Operation] = &[
         sql: set_column_metadata_sql,
         recognised: None,
         checks: Some(set_column_metadata_checks),
+        reads_checks: None,
+        notes: None,
+    },
+    Operation {
+        long_name: ENCODE_COLUMN,
+        stage: Stage::Shape,
+        summary: "Encodes a categorical column as one-hot indicators, integer labels or target means, or collapses indicator columns into one.",
+        reads: &[
+            Role {
+                name: "table",
+                kind: "table",
+                list: false,
+                required: true,
+                of: None,
+                min_items: None,
+                description: "The table whose categories are encoded or collapsed.",
+            },
+            Role {
+                name: "column",
+                kind: "column",
+                list: false,
+                required: false,
+                of: Some("table"),
+                min_items: None,
+                description: "The column encoded, which `column` or `columns` names.",
+            },
+        ],
+        writes: &[STEP_TABLE],
+        parameters: encode_column_parameters,
+        sql: encode_column_sql,
+        recognised: None,
+        checks: Some(encode_column_checks),
+        reads_checks: None,
+        notes: None,
+    },
+    Operation {
+        long_name: SCALE_COLUMN,
+        stage: Stage::Shape,
+        summary: "Rescales a numeric column by z-score, min-max, robust IQR or logarithm, across the table or within partitions.",
+        reads: &[
+            Role {
+                name: "table",
+                kind: "table",
+                list: false,
+                required: true,
+                of: None,
+                min_items: None,
+                description: "The table whose numeric column is rescaled.",
+            },
+            Role {
+                name: "column",
+                kind: "column",
+                list: false,
+                required: false,
+                of: Some("table"),
+                min_items: None,
+                description: "The column rescaled, which the `column` argument names.",
+            },
+        ],
+        writes: &[STEP_TABLE],
+        parameters: scale_column_parameters,
+        sql: scale_column_sql,
+        recognised: None,
+        checks: Some(scale_column_checks),
+        reads_checks: None,
+        notes: None,
+    },
+    Operation {
+        long_name: MAP_SCHEMA,
+        stage: Stage::Shape,
+        summary: "Maps, renames, casts and fills columns to fit a declared target schema.",
+        reads: &[
+            Role {
+                name: "table",
+                kind: "table",
+                list: false,
+                required: true,
+                of: None,
+                min_items: None,
+                description: "The table fitted to the target schema.",
+            },
+            Role {
+                name: "column",
+                kind: "column",
+                list: false,
+                required: false,
+                of: Some("table"),
+                min_items: None,
+                description: "A column of the table, which entries in `mapping` may name.",
+            },
+        ],
+        writes: &[STEP_TABLE],
+        parameters: map_schema_parameters,
+        sql: map_schema_sql,
+        recognised: None,
+        checks: Some(map_schema_checks),
+        reads_checks: None,
+        notes: None,
+    },
+    Operation {
+        long_name: CLUSTER_VALUES,
+        stage: Stage::Shape,
+        summary: "Clusters near-duplicate text values by fingerprint, Soundex or edit distance and merges each cluster to its most common spelling or adds a matching key column.",
+        reads: &[
+            Role {
+                name: "table",
+                kind: "table",
+                list: false,
+                required: true,
+                of: None,
+                min_items: None,
+                description: "The table whose text column is clustered.",
+            },
+            Role {
+                name: "column",
+                kind: "column",
+                list: false,
+                required: false,
+                of: Some("table"),
+                min_items: None,
+                description: "The column clustered, which the `column` argument names.",
+            },
+        ],
+        writes: &[STEP_TABLE],
+        parameters: cluster_values_parameters,
+        sql: cluster_values_sql,
+        recognised: None,
+        checks: Some(cluster_values_checks),
         reads_checks: None,
         notes: None,
     },
@@ -3195,6 +3339,1001 @@ fn set_column_metadata_sql(recording: &Recording) -> String {
         "BEGIN TRANSACTION;\nCREATE OR REPLACE TABLE {table} AS\nSELECT *\nFROM {};\nCOMMENT ON COLUMN {table}.{col} IS '{comment}';\nCOMMIT;\n",
         from_ident(recording.on),
     )
+}
+
+/// The encoding methods [`ENCODE_COLUMN`] supports, in schema order.
+const ENCODE_METHODS: [&str; 4] = ["one_hot", "label", "target", "collapse"];
+
+/// The `parameters` schema of [`ENCODE_COLUMN`].
+fn encode_column_parameters() -> serde_json::Value {
+    serde_json::json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+            "method": {
+                "type": "string",
+                "enum": ENCODE_METHODS,
+                "default": ENCODE_METHODS[0],
+                "description": "How categories are encoded: `one_hot` creates 0/1 indicator \
+                    columns, `label` assigns 0-based integer codes, `target` encodes each \
+                    category by the mean of `target`, and `collapse` turns 0/1 indicator \
+                    `columns` back into one categorical column.",
+            },
+            "column": {
+                "type": "string",
+                "description": "The categorical column to encode in `one_hot`, `label` or \
+                    `target` mode.",
+                "x-kind": "column",
+                "x-of": ["table"],
+            },
+            "columns": {
+                "type": "array",
+                "items": { "type": "string", "x-kind": "column", "x-of": ["table"] },
+                "minItems": 1,
+                "description": "The 0/1 indicator columns to collapse into one column in \
+                    `collapse` mode.",
+            },
+            "into": {
+                "type": "string",
+                "description": "The name of the new output column: required in `collapse` mode, \
+                    optional in `label` and `target` modes (omitting replaces `column` in place).",
+                "x-kind": "column",
+                "x-new": true,
+            },
+            "target": {
+                "type": "string",
+                "description": "The numeric target column averaged per category in `target` mode.",
+                "x-kind": "column",
+                "x-of": ["table"],
+            },
+            "categories": {
+                "type": "array",
+                "items": { "type": "string" },
+                "minItems": 1,
+                "description": "Optional explicit category list for `one_hot` (fixed indicator \
+                    columns) or `label` (ordinal 0..N-1 mapping in the order given).",
+            },
+            "prefix": {
+                "type": "string",
+                "description": "Prefix placed before each indicator column name in `one_hot` \
+                    mode (`<column>_` by default; `\"\"` writes bare category names).",
+            },
+            "include_null": {
+                "type": "boolean",
+                "default": false,
+                "description": "Whether `one_hot` adds a `<prefix>missing` indicator column for \
+                    NULL values (`false` by default, leaving NULL rows with 0 in every indicator).",
+            },
+            "keep_source": {
+                "type": "boolean",
+                "default": true,
+                "description": "Whether to keep the source column(s) in `one_hot` and `collapse` \
+                    modes (`true` by default) or drop them (`false`).",
+            }
+        },
+    })
+}
+
+/// Validate method-dependent parameters and column/category uniqueness for
+/// [`ENCODE_COLUMN`].
+fn encode_column_checks(arguments: &serde_json::Map<String, serde_json::Value>) -> Result<()> {
+    let method = arguments
+        .get("method")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or(ENCODE_METHODS[0]);
+    let forbid = |keys: &[&str]| -> Result<()> {
+        for key in keys {
+            if arguments.contains_key(*key) {
+                return Err(refused(format!(
+                    "`{key}` of `{ENCODE_COLUMN}` is not used in `{method}` mode"
+                )));
+            }
+        }
+        Ok(())
+    };
+    let require = |key: &str| -> Result<()> {
+        if !arguments.contains_key(key) {
+            return Err(refused(format!(
+                "`{ENCODE_COLUMN}` in `{method}` mode needs `{key}`, and none was given"
+            )));
+        }
+        Ok(())
+    };
+    match method {
+        "one_hot" => {
+            require("column")?;
+            forbid(&["columns", "into", "target"])?;
+            let col = arguments
+                .get("column")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default();
+            let prefix = match arguments.get("prefix").and_then(serde_json::Value::as_str) {
+                Some(p) => {
+                    if p.chars().any(char::is_control) {
+                        return Err(refused(format!(
+                            "the `prefix` of `{ENCODE_COLUMN}` holds a control character: {p:?}"
+                        )));
+                    }
+                    p.to_string()
+                }
+                None => format!("{col}_"),
+            };
+            let include_null = arguments
+                .get("include_null")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            if let Some(cats) = arguments
+                .get("categories")
+                .and_then(serde_json::Value::as_array)
+            {
+                let mut seen = std::collections::HashSet::new();
+                for cat in cats.iter().filter_map(serde_json::Value::as_str) {
+                    let out_name = format!("{prefix}{cat}");
+                    if out_name.trim().is_empty() {
+                        return Err(refused(format!(
+                            "a category of `{ENCODE_COLUMN}` produces an empty or blank column name"
+                        )));
+                    }
+                    if !seen.insert(out_name.to_lowercase()) {
+                        return Err(refused(format!(
+                            "the category `{cat}` of `{ENCODE_COLUMN}` produces a duplicate \
+                             column name `{out_name}`"
+                        )));
+                    }
+                }
+                if include_null {
+                    let missing_name = format!("{prefix}missing");
+                    if seen.contains(&missing_name.to_lowercase()) {
+                        return Err(refused(format!(
+                            "`include_null` of `{ENCODE_COLUMN}` clashes with a category column \
+                             named `{missing_name}`"
+                        )));
+                    }
+                }
+            }
+        }
+        "label" => {
+            require("column")?;
+            forbid(&["columns", "target", "prefix", "include_null", "keep_source"])?;
+            if let Some(cats) = arguments
+                .get("categories")
+                .and_then(serde_json::Value::as_array)
+            {
+                let mut seen = std::collections::HashSet::new();
+                for cat in cats.iter().filter_map(serde_json::Value::as_str) {
+                    if !seen.insert(cat) {
+                        return Err(refused(format!(
+                            "the category `{cat}` is in `categories` of `{ENCODE_COLUMN}` twice"
+                        )));
+                    }
+                }
+            }
+        }
+        "target" => {
+            require("column")?;
+            require("target")?;
+            forbid(&[
+                "columns",
+                "categories",
+                "prefix",
+                "include_null",
+                "keep_source",
+            ])?;
+        }
+        "collapse" => {
+            require("columns")?;
+            require("into")?;
+            forbid(&["column", "target", "categories", "prefix", "include_null"])?;
+            let mut seen = std::collections::HashSet::new();
+            for col in arguments
+                .get("columns")
+                .and_then(serde_json::Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(serde_json::Value::as_str)
+            {
+                if !seen.insert(col.to_lowercase()) {
+                    return Err(refused(format!(
+                        "the column `{col}` is in `columns` of `{ENCODE_COLUMN}` twice, in any \
+                         case, as DuckDB folds a name; name each indicator once"
+                    )));
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// The SQL step of [`ENCODE_COLUMN`].
+fn encode_column_sql(recording: &Recording) -> String {
+    let table = quote_ident(recording.name);
+    let from = from_ident(recording.on);
+    let method = recording
+        .arguments
+        .get("method")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or(ENCODE_METHODS[0]);
+    match method {
+        "one_hot" => {
+            let raw_col = recording.text("column");
+            let col = column_ident(raw_col);
+            let keep_source = recording
+                .arguments
+                .get("keep_source")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(true);
+            let include_null = recording
+                .arguments
+                .get("include_null")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            let prefix = recording
+                .arguments
+                .get("prefix")
+                .and_then(serde_json::Value::as_str)
+                .map_or_else(|| format!("{raw_col}_"), str::to_string);
+            let base = if keep_source {
+                "*".to_string()
+            } else {
+                format!("* EXCLUDE ({col})")
+            };
+            if let Some(cats) = recording
+                .arguments
+                .get("categories")
+                .and_then(serde_json::Value::as_array)
+            {
+                let mut projs = Vec::new();
+                let mut renames = String::new();
+                for (i, cat) in cats
+                    .iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .enumerate()
+                {
+                    let idx = i + 1;
+                    let tmp = format!("__arc_enc_{idx}");
+                    let cat_lit = sql_string(cat);
+                    let out_col = column_ident(&format!("{prefix}{cat}"));
+                    projs.push(format!(
+                        "CASE WHEN CAST({col} AS VARCHAR) = '{cat_lit}' THEN 1 ELSE 0 END AS {tmp}"
+                    ));
+                    renames.push_str(&format!(
+                        "ALTER TABLE {table} RENAME COLUMN {tmp} TO {out_col};\n"
+                    ));
+                }
+                if include_null {
+                    let out_col = column_ident(&format!("{prefix}missing"));
+                    projs.push(format!(
+                        "CASE WHEN {col} IS NULL THEN 1 ELSE 0 END AS __arc_enc_null"
+                    ));
+                    renames.push_str(&format!(
+                        "ALTER TABLE {table} RENAME COLUMN __arc_enc_null TO {out_col};\n"
+                    ));
+                }
+                format!(
+                    "BEGIN TRANSACTION;\nCREATE OR REPLACE TABLE {table} AS\nSELECT {base}, {}\nFROM {from};\n{renames}COMMIT;\n",
+                    projs.join(", "),
+                )
+            } else {
+                let pref_lit = sql_string(&prefix);
+                let key_expr = if include_null {
+                    format!("'{pref_lit}' || coalesce(CAST({col} AS VARCHAR), 'missing')")
+                } else {
+                    format!("CASE WHEN {col} IS NOT NULL THEN '{pref_lit}' || CAST({col} AS VARCHAR) END")
+                };
+                format!(
+                    "CREATE OR REPLACE TABLE {table} AS\n\
+                     WITH __arc_src AS (\n\
+                       SELECT {base}, row_number() OVER () AS __arc_row_id, {key_expr} AS __arc_key, 1 AS __arc_present\n\
+                       FROM {from}\n\
+                     )\n\
+                     SELECT * EXCLUDE (__arc_row_id)\n\
+                     FROM (PIVOT __arc_src ON __arc_key USING coalesce(max(__arc_present), 0))\n\
+                     ORDER BY __arc_row_id;\n"
+                )
+            }
+        }
+        "label" => {
+            let col = recording.column("column");
+            let expr = match recording
+                .arguments
+                .get("categories")
+                .and_then(serde_json::Value::as_array)
+            {
+                Some(cats) => {
+                    let branches: Vec<String> = cats
+                        .iter()
+                        .filter_map(serde_json::Value::as_str)
+                        .enumerate()
+                        .map(|(i, c)| format!("WHEN '{}' THEN {i}", sql_string(c)))
+                        .collect();
+                    format!("CASE CAST({col} AS VARCHAR) {} ELSE NULL END", branches.join(" "))
+                }
+                None => format!(
+                    "CASE WHEN {col} IS NULL THEN NULL ELSE dense_rank() OVER (ORDER BY {col} NULLS LAST) - 1 END"
+                ),
+            };
+            write_replace_or_add_column(&table, &from, &col, &expr, recording.arguments.get("into"), "__arc_encoded")
+        }
+        "target" => {
+            let col = recording.column("column");
+            let target = recording.column("target");
+            let expr = format!(
+                "CASE WHEN {col} IS NULL THEN NULL ELSE avg(CAST({target} AS DOUBLE)) OVER (PARTITION BY {col}) END"
+            );
+            write_replace_or_add_column(&table, &from, &col, &expr, recording.arguments.get("into"), "__arc_encoded")
+        }
+        "collapse" => {
+            let cols: Vec<&str> = recording
+                .arguments
+                .get("columns")
+                .and_then(serde_json::Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(serde_json::Value::as_str)
+                .collect();
+            let idents: Vec<String> = cols.iter().map(|c| column_ident(c)).collect();
+            let keep_source = recording
+                .arguments
+                .get("keep_source")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(true);
+            let base = if keep_source {
+                "*".to_string()
+            } else {
+                format!("* EXCLUDE ({})", idents.join(", "))
+            };
+            let sum_expr = idents
+                .iter()
+                .map(|c| format!("coalesce(CAST({c} AS BIGINT), 0)"))
+                .collect::<Vec<_>>()
+                .join(" + ");
+            let branches = cols
+                .iter()
+                .zip(idents.iter())
+                .map(|(raw, ident)| format!("WHEN {ident} = 1 THEN '{}'", sql_string(raw)))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let into = recording.column("into");
+            format!(
+                "BEGIN TRANSACTION;\nCREATE OR REPLACE TABLE {table} AS\nSELECT {base}, CASE WHEN {sum_expr} > 1 THEN 'multiple' {branches} END AS __arc_collapsed\nFROM {from};\nALTER TABLE {table} RENAME COLUMN __arc_collapsed TO {into};\nCOMMIT;\n"
+            )
+        }
+        _ => String::new(),
+    }
+}
+
+/// Shared SQL writer for single-column transformations that replace `col` in
+/// place when `into` is omitted, or add a new column via transaction +
+/// temporary rename (`tmp_name`) when `into` is provided.
+fn write_replace_or_add_column(
+    table: &str,
+    from: &str,
+    col: &str,
+    expr: &str,
+    into: Option<&serde_json::Value>,
+    tmp_name: &str,
+) -> String {
+    match into.and_then(serde_json::Value::as_str) {
+        Some(target) => format!(
+            "BEGIN TRANSACTION;\nCREATE OR REPLACE TABLE {table} AS\nSELECT *, {expr} AS {tmp_name}\nFROM {from};\nALTER TABLE {table} RENAME COLUMN {tmp_name} TO {};\nCOMMIT;\n",
+            column_ident(target),
+        ),
+        None => format!(
+            "CREATE OR REPLACE TABLE {table} AS\nSELECT * REPLACE ({expr} AS {col})\nFROM {from};\n"
+        ),
+    }
+}
+
+/// The scaling methods [`SCALE_COLUMN`] supports, in schema order.
+const SCALE_METHODS: [&str; 6] = ["zscore", "minmax", "robust", "log", "log1p", "log10"];
+
+/// The `parameters` schema of [`SCALE_COLUMN`].
+fn scale_column_parameters() -> serde_json::Value {
+    serde_json::json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+            "column": {
+                "type": "string",
+                "description": "The numeric column rescaled, as the table names it.",
+                "x-kind": "column",
+                "x-of": ["table"],
+            },
+            "method": {
+                "type": "string",
+                "enum": SCALE_METHODS,
+                "default": SCALE_METHODS[0],
+                "description": "How values are rescaled: `zscore` (zero mean, unit sample \
+                    standard deviation), `minmax` (mapped to `[min, max]`), `robust` (centred on \
+                    median, scaled by interquartile range), `log` (natural log), `log1p` \
+                    (`ln(x + 1)`) or `log10`.",
+            },
+            "into": {
+                "type": "string",
+                "description": "Optional name for a new rescaled column; when omitted, `column` \
+                    is replaced in place.",
+                "x-kind": "column",
+                "x-new": true,
+            },
+            "partition_by": {
+                "type": "string",
+                "description": "Optional SQL partition list (`region`, `region, product`) to \
+                    rescale within groups; allowed for `zscore`, `minmax` and `robust`.",
+                "x-kind": "partition",
+            },
+            "min": {
+                "type": "number",
+                "default": 0,
+                "description": "Lower bound of the target range in `minmax` mode (0 by default).",
+            },
+            "max": {
+                "type": "number",
+                "default": 1,
+                "description": "Upper bound of the target range in `minmax` mode (1 by default).",
+            }
+        },
+        "required": ["column"],
+    })
+}
+
+/// Validate method-specific bounds and window partition for [`SCALE_COLUMN`].
+fn scale_column_checks(arguments: &serde_json::Map<String, serde_json::Value>) -> Result<()> {
+    let method = arguments
+        .get("method")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or(SCALE_METHODS[0]);
+    if (arguments.contains_key("min") || arguments.contains_key("max")) && method != "minmax" {
+        return Err(refused(format!(
+            "`min` and `max` of `{SCALE_COLUMN}` are only for `minmax` mode, not `{method}`"
+        )));
+    }
+    if method == "minmax" {
+        let min = arguments
+            .get("min")
+            .and_then(serde_json::Value::as_f64)
+            .unwrap_or(0.0);
+        let max = arguments
+            .get("max")
+            .and_then(serde_json::Value::as_f64)
+            .unwrap_or(1.0);
+        if !min.is_finite() || !max.is_finite() || min >= max {
+            return Err(refused(format!(
+                "`min` ({min}) of `{SCALE_COLUMN}` must be strictly less than `max` ({max})"
+            )));
+        }
+    }
+    if let Some(partition_by) = arguments
+        .get("partition_by")
+        .and_then(serde_json::Value::as_str)
+    {
+        if matches!(method, "log" | "log1p" | "log10") {
+            return Err(refused(format!(
+                "`partition_by` of `{SCALE_COLUMN}` is not used in `{method}` mode"
+            )));
+        }
+        probe_partition_in_window(SCALE_COLUMN, "partition_by", partition_by)?;
+    }
+    Ok(())
+}
+
+/// The SQL step of [`SCALE_COLUMN`].
+fn scale_column_sql(recording: &Recording) -> String {
+    let table = quote_ident(recording.name);
+    let from = from_ident(recording.on);
+    let col = recording.column("column");
+    let method = recording
+        .arguments
+        .get("method")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or(SCALE_METHODS[0]);
+    let win = match recording
+        .arguments
+        .get("partition_by")
+        .and_then(serde_json::Value::as_str)
+    {
+        Some(part) => format!("PARTITION BY {part}\n"),
+        None => String::new(),
+    };
+    let val = format!("CAST({col} AS DOUBLE)");
+    let expr = match method {
+        "minmax" => {
+            let min_v = recording.arguments.get("min");
+            let max_v = recording.arguments.get("max");
+            let min_f = min_v.and_then(serde_json::Value::as_f64).unwrap_or(0.0);
+            let max_f = max_v.and_then(serde_json::Value::as_f64).unwrap_or(1.0);
+            let unit = format!(
+                "({val} - min({val}) OVER ({win})) / nullif(max({val}) OVER ({win}) - min({val}) OVER ({win}), 0)"
+            );
+            if min_f == 0.0 && max_f == 1.0 {
+                unit
+            } else {
+                let min_s = min_v.map_or_else(|| "0".to_string(), ToString::to_string);
+                let max_s = max_v.map_or_else(|| "1".to_string(), ToString::to_string);
+                format!("{min_s} + ({max_s} - {min_s}) * ({unit})")
+            }
+        }
+        "robust" => format!(
+            "({val} - median({val}) OVER ({win})) / nullif(quantile_cont({val}, 0.75) OVER ({win}) - quantile_cont({val}, 0.25) OVER ({win}), 0)"
+        ),
+        "log" => format!("ln({val})"),
+        "log1p" => format!("ln({val} + 1)"),
+        "log10" => format!("log10({val})"),
+        _ => format!(
+            "({val} - avg({val}) OVER ({win})) / nullif(stddev_samp({val}) OVER ({win}), 0)"
+        ),
+    };
+    write_replace_or_add_column(
+        &table,
+        &from,
+        &col,
+        &expr,
+        recording.arguments.get("into"),
+        "__arc_scaled",
+    )
+}
+
+/// The `parameters` schema of [`MAP_SCHEMA`].
+fn map_schema_parameters() -> serde_json::Value {
+    serde_json::json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+            "mapping": {
+                "type": "array",
+                "minItems": 1,
+                "description": "Ordered list of target columns to produce. Each entry names `to`, \
+                    an optional source column `from`, an optional DuckDB `type` to cast to, and \
+                    an optional SQL `default` expression.",
+                "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["to"],
+                    "properties": {
+                        "to": {
+                            "type": "string",
+                            "description": "Target column name in the output table.",
+                            "x-kind": "column",
+                            "x-new": true,
+                        },
+                        "from": {
+                            "type": "string",
+                            "description": "Optional source column name in `table`; omit to fill \
+                                from `default` or NULL.",
+                            "x-kind": "column",
+                            "x-of": ["table"],
+                        },
+                        "type": {
+                            "type": "string",
+                            "description": "Optional DuckDB type to cast the column to (`VARCHAR`, \
+                                `INTEGER`, `DECIMAL(10, 2)`).",
+                            "x-kind": "type",
+                        },
+                        "default": {
+                            "type": "string",
+                            "description": "Optional SQL expression used when `from` is NULL or \
+                                omitted.",
+                            "x-kind": "expression",
+                        }
+                    }
+                }
+            },
+            "try_cast": {
+                "type": "boolean",
+                "default": false,
+                "description": "Whether casts use `TRY_CAST` (`true`, turning unparseable values \
+                    into NULL or `default`) or `CAST` (`false`, the default, failing the run).",
+            },
+            "keep_unmapped": {
+                "type": "boolean",
+                "default": false,
+                "description": "Whether to append unmapped columns from `table` after the mapped \
+                    schema (`true`) or keep only the declared `mapping` columns (`false`, default).",
+            }
+        },
+        "required": ["mapping"],
+    })
+}
+
+/// Refuse duplicate target names in `mapping` of [`MAP_SCHEMA`].
+fn map_schema_checks(arguments: &serde_json::Map<String, serde_json::Value>) -> Result<()> {
+    let mut seen = std::collections::HashSet::new();
+    for entry in arguments
+        .get("mapping")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(serde_json::Value::as_object)
+    {
+        if let Some(to) = entry.get("to").and_then(serde_json::Value::as_str)
+            && !seen.insert(to.to_lowercase())
+        {
+            return Err(refused(format!(
+                "the target column `{to}` appears twice in `mapping` of `{MAP_SCHEMA}`, in any \
+                 case, as DuckDB folds a name; name each output column once"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// The SQL step of [`MAP_SCHEMA`].
+fn map_schema_sql(recording: &Recording) -> String {
+    let table = quote_ident(recording.name);
+    let from = from_ident(recording.on);
+    let try_cast = recording
+        .arguments
+        .get("try_cast")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let keep_unmapped = recording
+        .arguments
+        .get("keep_unmapped")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let cast_kw = if try_cast { "TRY_CAST" } else { "CAST" };
+
+    let mut select_items = Vec::new();
+    let mut seen_from = std::collections::HashSet::new();
+    let mut excluded_from = Vec::new();
+
+    for entry in recording
+        .arguments
+        .get("mapping")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(serde_json::Value::as_object)
+    {
+        let to = column_ident(
+            entry
+                .get("to")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default(),
+        );
+        let src_raw = entry.get("from").and_then(serde_json::Value::as_str);
+        let ty = entry.get("type").and_then(serde_json::Value::as_str);
+        let default = entry.get("default").and_then(serde_json::Value::as_str);
+
+        if let Some(src) = src_raw
+            && seen_from.insert(src.to_lowercase())
+        {
+            excluded_from.push(column_ident(src));
+        }
+
+        let expr = match (src_raw, ty, default) {
+            (Some(src), Some(ty), Some(def)) => {
+                let s = column_ident(src);
+                format!("coalesce({cast_kw}({s} AS {ty}), CAST({def} AS {ty}))")
+            }
+            (Some(src), Some(ty), None) => format!("{cast_kw}({} AS {ty})", column_ident(src)),
+            (Some(src), None, Some(def)) => format!("coalesce({}, {def})", column_ident(src)),
+            (Some(src), None, None) => column_ident(src),
+            (None, Some(ty), Some(def)) => format!("{cast_kw}({def} AS {ty})"),
+            (None, Some(ty), None) => format!("CAST(NULL AS {ty})"),
+            (None, None, Some(def)) => def.to_string(),
+            (None, None, None) => "NULL".to_string(),
+        };
+        select_items.push(format!("{expr} AS {to}"));
+    }
+
+    if keep_unmapped {
+        if excluded_from.is_empty() {
+            select_items.push("*".to_string());
+        } else {
+            select_items.push(format!("* EXCLUDE ({})", excluded_from.join(", ")));
+        }
+    }
+
+    format!(
+        "CREATE OR REPLACE TABLE {table} AS\nSELECT {}\nFROM {from};\n",
+        select_items.join(", "),
+    )
+}
+
+/// The clustering methods [`CLUSTER_VALUES`] supports, in schema order.
+const CLUSTER_METHODS: [&str; 3] = ["fingerprint", "soundex", "levenshtein"];
+
+/// The output modes [`CLUSTER_VALUES`] supports, in schema order.
+const CLUSTER_OUTPUTS: [&str; 2] = ["merge", "key"];
+
+/// The `parameters` schema of [`CLUSTER_VALUES`].
+fn cluster_values_parameters() -> serde_json::Value {
+    serde_json::json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+            "column": {
+                "type": "string",
+                "description": "The text column whose near-duplicate values are clustered.",
+                "x-kind": "column",
+                "x-of": ["table"],
+            },
+            "method": {
+                "type": "string",
+                "enum": CLUSTER_METHODS,
+                "default": CLUSTER_METHODS[0],
+                "description": "How values are grouped: `fingerprint` (accent-stripped, \
+                    lower-cased, sorted unique tokens), `soundex` (American Soundex phonetic \
+                    key) or `levenshtein` (transitive edit-distance clusters).",
+            },
+            "output": {
+                "type": "string",
+                "enum": CLUSTER_OUTPUTS,
+                "default": CLUSTER_OUTPUTS[0],
+                "description": "Whether to `merge` each cluster to its most common value \
+                    (default, breaking ties lexicographically) or emit the clustering `key` \
+                    (`fingerprint` and `soundex` only).",
+            },
+            "max_distance": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 5,
+                "default": 1,
+                "description": "Maximum Levenshtein edit distance linking two values in \
+                    `levenshtein` mode (1 by default, at most 5).",
+            },
+            "into": {
+                "type": "string",
+                "description": "Optional name for a new column holding the merged values or \
+                    clustering key; when omitted, `column` is replaced in place.",
+                "x-kind": "column",
+                "x-new": true,
+            }
+        },
+        "required": ["column"],
+    })
+}
+
+/// Validate method/output combinations for [`CLUSTER_VALUES`].
+fn cluster_values_checks(arguments: &serde_json::Map<String, serde_json::Value>) -> Result<()> {
+    let method = arguments
+        .get("method")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or(CLUSTER_METHODS[0]);
+    let output = arguments
+        .get("output")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or(CLUSTER_OUTPUTS[0]);
+    if method == "levenshtein" && output == "key" {
+        return Err(refused(format!(
+            "`output` `key` of `{CLUSTER_VALUES}` is only for `fingerprint` and `soundex`, not \
+             `levenshtein`"
+        )));
+    }
+    if arguments.contains_key("max_distance") && method != "levenshtein" {
+        return Err(refused(format!(
+            "`max_distance` of `{CLUSTER_VALUES}` is only for `levenshtein` mode, not `{method}`"
+        )));
+    }
+    Ok(())
+}
+
+/// The SQL step of [`CLUSTER_VALUES`].
+fn cluster_values_sql(recording: &Recording) -> String {
+    let table = quote_ident(recording.name);
+    let from = from_ident(recording.on);
+    let col = recording.column("column");
+    let method = recording
+        .arguments
+        .get("method")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or(CLUSTER_METHODS[0]);
+    let output = recording
+        .arguments
+        .get("output")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or(CLUSTER_OUTPUTS[0]);
+    let into = recording.arguments.get("into").and_then(serde_json::Value::as_str);
+
+    let fp_of = |expr: &str| {
+        format!(
+            "array_to_string(list_sort(list_distinct(\
+                regexp_split_to_array(\
+                    regexp_replace(trim(lower(strip_accents(CAST({expr} AS VARCHAR)))), '[^a-z0-9\\s]', '', 'g'), \
+                    '\\s+'\
+                )\
+             )), ' ')"
+        )
+    };
+
+    if method == "fingerprint" && output == "key" {
+        let expr = format!("CASE WHEN {col} IS NULL THEN NULL ELSE {} END", fp_of(&col));
+        return write_replace_or_add_column(
+            &table,
+            &from,
+            &col,
+            &expr,
+            recording.arguments.get("into"),
+            "__arc_clustered",
+        );
+    }
+
+    let (with_prefix, cte_body, join_table, value_expr) = match (method, output) {
+        ("fingerprint", _) => {
+            let fp = fp_of(&col);
+            let cte = format!(
+                "__arc_keyed AS (\n\
+                   SELECT {col} AS __arc_val, {fp} AS __arc_key\n\
+                   FROM {from}\n\
+                   WHERE {col} IS NOT NULL\n\
+                 ),\n\
+                 __arc_counts AS (\n\
+                   SELECT __arc_key, __arc_val, count(*) AS __arc_n\n\
+                   FROM __arc_keyed\n\
+                   GROUP BY __arc_key, __arc_val\n\
+                 ),\n\
+                 __arc_canon AS (\n\
+                   SELECT __arc_key, arg_min(__arc_val, (-__arc_n, __arc_val)) AS __arc_canonical\n\
+                   FROM __arc_counts\n\
+                   GROUP BY __arc_key\n\
+                 ),\n\
+                 __arc_map AS (\n\
+                   SELECT DISTINCT k.__arc_val, c.__arc_canonical\n\
+                   FROM __arc_counts AS k\n\
+                   JOIN __arc_canon AS c USING (__arc_key)\n\
+                 )"
+            );
+            (
+                "WITH",
+                cte,
+                "__arc_map",
+                format!("coalesce(__arc_m.__arc_canonical, __arc_t.{col})"),
+            )
+        }
+        ("soundex", "key") => {
+            let cte = format!(
+                "__arc_vals AS (\n\
+                   SELECT DISTINCT {col} AS __arc_val, \
+                          regexp_replace(upper(strip_accents(CAST({col} AS VARCHAR))), '[^A-Z]', '', 'g') AS __arc_l\n\
+                   FROM {from}\n\
+                   WHERE {col} IS NOT NULL\n\
+                 ),\n\
+                 __arc_coded AS (\n\
+                   SELECT __arc_val, __arc_l, \
+                          string_split(translate(__arc_l[1] || replace(replace(__arc_l[2:], 'H', ''), 'W', ''), \
+                                                 'BFPVCGJKQSXZDTLMNR', '111122222222334556'), '') AS __arc_chars\n\
+                   FROM __arc_vals\n\
+                   WHERE __arc_l <> ''\n\
+                 ),\n\
+                 __arc_deduped AS (\n\
+                   SELECT __arc_val, __arc_l, \
+                          list_filter(__arc_chars, lambda c, i: i = 1 OR c <> __arc_chars[i - 1]) AS __arc_d\n\
+                   FROM __arc_coded\n\
+                 ),\n\
+                 __arc_keys AS (\n\
+                   SELECT __arc_val, \
+                          __arc_l[1] || left(rpad(regexp_replace(array_to_string(__arc_d[2:], ''), '[^0-9]', '', 'g'), 3, '0'), 3) AS __arc_key\n\
+                   FROM __arc_deduped\n\
+                 )"
+            );
+            ("WITH", cte, "__arc_keys", "__arc_m.__arc_key".to_string())
+        }
+        ("soundex", _) => {
+            let cte = format!(
+                "__arc_vals AS (\n\
+                   SELECT DISTINCT {col} AS __arc_val, \
+                          regexp_replace(upper(strip_accents(CAST({col} AS VARCHAR))), '[^A-Z]', '', 'g') AS __arc_l\n\
+                   FROM {from}\n\
+                   WHERE {col} IS NOT NULL\n\
+                 ),\n\
+                 __arc_coded AS (\n\
+                   SELECT __arc_val, __arc_l, \
+                          string_split(translate(__arc_l[1] || replace(replace(__arc_l[2:], 'H', ''), 'W', ''), \
+                                                 'BFPVCGJKQSXZDTLMNR', '111122222222334556'), '') AS __arc_chars\n\
+                   FROM __arc_vals\n\
+                   WHERE __arc_l <> ''\n\
+                 ),\n\
+                 __arc_deduped AS (\n\
+                   SELECT __arc_val, __arc_l, \
+                          list_filter(__arc_chars, lambda c, i: i = 1 OR c <> __arc_chars[i - 1]) AS __arc_d\n\
+                   FROM __arc_coded\n\
+                 ),\n\
+                 __arc_keys AS (\n\
+                   SELECT __arc_val, \
+                          __arc_l[1] || left(rpad(regexp_replace(array_to_string(__arc_d[2:], ''), '[^0-9]', '', 'g'), 3, '0'), 3) AS __arc_key\n\
+                   FROM __arc_deduped\n\
+                 ),\n\
+                 __arc_counts AS (\n\
+                   SELECT k.__arc_key, t.{col} AS __arc_val, count(*) AS __arc_n\n\
+                   FROM {from} AS t\n\
+                   JOIN __arc_keys AS k ON t.{col} = k.__arc_val\n\
+                   GROUP BY k.__arc_key, t.{col}\n\
+                 ),\n\
+                 __arc_canon AS (\n\
+                   SELECT __arc_key, arg_min(__arc_val, (-__arc_n, __arc_val)) AS __arc_canonical\n\
+                   FROM __arc_counts\n\
+                   GROUP BY __arc_key\n\
+                 ),\n\
+                 __arc_map AS (\n\
+                   SELECT k.__arc_val, c.__arc_canonical\n\
+                   FROM __arc_keys AS k\n\
+                   JOIN __arc_canon AS c USING (__arc_key)\n\
+                 )"
+            );
+            (
+                "WITH",
+                cte,
+                "__arc_map",
+                format!("coalesce(__arc_m.__arc_canonical, __arc_t.{col})"),
+            )
+        }
+        _ => {
+            let max_distance = recording
+                .arguments
+                .get("max_distance")
+                .and_then(serde_json::Value::as_i64)
+                .unwrap_or(1);
+            let cte = format!(
+                "__arc_counts AS (\n\
+                   SELECT {col} AS __arc_val, count(*) AS __arc_n\n\
+                   FROM {from}\n\
+                   WHERE {col} IS NOT NULL\n\
+                   GROUP BY {col}\n\
+                 ),\n\
+                 __arc_pairs AS (\n\
+                   SELECT a.__arc_val AS __arc_a, b.__arc_val AS __arc_b\n\
+                   FROM __arc_counts AS a\n\
+                   JOIN __arc_counts AS b \
+                     ON levenshtein(lower(CAST(a.__arc_val AS VARCHAR)), lower(CAST(b.__arc_val AS VARCHAR))) <= {max_distance}\n\
+                 ),\n\
+                 __arc_reach(__arc_val, __arc_root) AS (\n\
+                   SELECT __arc_val, __arc_val FROM __arc_counts\n\
+                   UNION\n\
+                   SELECT p.__arc_b, r.__arc_root FROM __arc_reach AS r JOIN __arc_pairs AS p ON p.__arc_a = r.__arc_val\n\
+                 ),\n\
+                 __arc_clusters AS (\n\
+                   SELECT __arc_val, min(__arc_root) AS __arc_cluster_id\n\
+                   FROM __arc_reach\n\
+                   GROUP BY __arc_val\n\
+                 ),\n\
+                 __arc_canon AS (\n\
+                   SELECT cl.__arc_cluster_id, arg_min(c.__arc_val, (-c.__arc_n, c.__arc_val)) AS __arc_canonical\n\
+                   FROM __arc_clusters AS cl\n\
+                   JOIN __arc_counts AS c USING (__arc_val)\n\
+                   GROUP BY cl.__arc_cluster_id\n\
+                 ),\n\
+                 __arc_map AS (\n\
+                   SELECT cl.__arc_val, c.__arc_canonical\n\
+                   FROM __arc_clusters AS cl\n\
+                   JOIN __arc_canon AS c USING (__arc_cluster_id)\n\
+                 )"
+            );
+            (
+                "WITH RECURSIVE",
+                cte,
+                "__arc_map",
+                format!("coalesce(__arc_m.__arc_canonical, __arc_t.{col})"),
+            )
+        }
+    };
+
+    match into {
+        Some(target) => format!(
+            "BEGIN TRANSACTION;\n\
+             CREATE OR REPLACE TABLE {table} AS\n\
+             {with_prefix}\n\
+             {cte_body}\n\
+             SELECT __arc_t.*, {value_expr} AS __arc_clustered\n\
+             FROM {from} AS __arc_t\n\
+             LEFT JOIN {join_table} AS __arc_m ON __arc_t.{col} = __arc_m.__arc_val;\n\
+             ALTER TABLE {table} RENAME COLUMN __arc_clustered TO {};\n\
+             COMMIT;\n",
+            column_ident(target),
+        ),
+        None => format!(
+            "CREATE OR REPLACE TABLE {table} AS\n\
+             {with_prefix}\n\
+             {cte_body}\n\
+             SELECT __arc_t.* REPLACE ({value_expr} AS {col})\n\
+             FROM {from} AS __arc_t\n\
+             LEFT JOIN {join_table} AS __arc_m ON __arc_t.{col} = __arc_m.__arc_val;\n"
+        ),
+    }
 }
 
 /// The SQL step of [`READ_FILE`]: a table named for the step, made by every
@@ -6596,17 +7735,11 @@ mod tests {
                 .collect();
             let schema = (op.parameters)();
             let properties = schema["properties"].as_object().expect("properties");
-            for (key, property) in properties {
-                let shape = if property["type"] == "array" {
-                    &property["items"]
-                } else {
-                    property
-                };
+            let mut check_column = |at: String, shape: &serde_json::Value| {
                 if shape["x-kind"] != "column" {
-                    continue;
+                    return;
                 }
                 seen += 1;
-                let at = format!("`{}`'s `{key}`", op.long_name);
                 match (shape.get("x-of"), shape.get("x-new")) {
                     (Some(of), None) => {
                         let of = of.as_array().expect("`x-of` is a list");
@@ -6625,9 +7758,25 @@ mod tests {
                         "{at} needs exactly one of `x-of` and `x-new`, and has {of:?} and {new:?}"
                     ),
                 }
+            };
+            for (key, property) in properties {
+                let shape = if property["type"] == "array" {
+                    &property["items"]
+                } else {
+                    property
+                };
+                if shape["type"] == "object"
+                    && let Some(nested) = shape["properties"].as_object()
+                {
+                    for (field, nested_prop) in nested {
+                        check_column(format!("`{}`'s `{key}[].{field}`", op.long_name), nested_prop);
+                    }
+                } else {
+                    check_column(format!("`{}`'s `{key}`", op.long_name), shape);
+                }
             }
         }
-        assert_eq!(seen, 11, "the column arguments the catalogue holds changed");
+        assert_eq!(seen, 21, "the column arguments the catalogue holds changed");
         let new_ones = |op: &str| -> Vec<String> {
             let schema = (operation(op).unwrap().parameters)();
             schema["properties"]
@@ -9549,6 +10698,157 @@ mod tests {
             serde_json::json!({ "column": "amount", "role": "unknown_role" }),
             serde_json::json!({ "column": "amount", "unit": "  " }),
             serde_json::json!({ "column": "amount", "description": "line1\nline2" }),
+        ] {
+            assert!(op.admit(&arguments(bad.clone())).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn encode_column_admits_all_four_methods_and_refuses_bad_combinations() {
+        let op = operation(ENCODE_COLUMN).unwrap();
+        let reads = Reads(vec![("table", vec!["orders".to_string()])]);
+
+        for ok_args in [
+            serde_json::json!({ "column": "product" }),
+            serde_json::json!({ "column": "product", "prefix": "", "include_null": true, "keep_source": false }),
+            serde_json::json!({ "column": "product", "categories": ["widget", "gadget"], "include_null": true }),
+            serde_json::json!({ "method": "label", "column": "product" }),
+            serde_json::json!({ "method": "label", "column": "product", "categories": ["low", "high"], "into": "rank" }),
+            serde_json::json!({ "method": "target", "column": "region", "target": "amount", "into": "region_mean" }),
+            serde_json::json!({ "method": "collapse", "columns": ["widget", "gadget"], "into": "product", "keep_source": false }),
+        ] {
+            let args = arguments(ok_args.clone());
+            op.admit(&args).unwrap_or_else(|e| panic!("{ok_args}: {e}"));
+            let sql = (op.sql)(&Recording {
+                name: "enc",
+                on: "orders",
+                reads: &reads,
+                arguments: &args,
+            });
+            assert!(sql.contains("CREATE OR REPLACE TABLE \"enc\" AS"), "{sql}");
+        }
+
+        for bad in [
+            serde_json::json!({}),
+            serde_json::json!({ "column": "product", "prefix": "a\nb" }),
+            serde_json::json!({ "column": "product", "prefix": "", "categories": [""] }),
+            serde_json::json!({ "column": "product", "categories": ["A", "a"] }),
+            serde_json::json!({ "column": "product", "categories": ["missing"], "include_null": true }),
+            serde_json::json!({ "method": "label", "column": "product", "prefix": "p_" }),
+            serde_json::json!({ "method": "target", "column": "region" }),
+            serde_json::json!({ "method": "collapse", "columns": ["a", "A"], "into": "out" }),
+            serde_json::json!({ "method": "collapse", "columns": ["a"] }),
+        ] {
+            assert!(op.admit(&arguments(bad.clone())).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn scale_column_admits_each_method_and_probes_partition_and_bounds() {
+        let op = operation(SCALE_COLUMN).unwrap();
+        let reads = Reads(vec![("table", vec!["orders".to_string()])]);
+
+        for ok_args in [
+            serde_json::json!({ "column": "amount" }),
+            serde_json::json!({ "column": "amount", "method": "zscore", "partition_by": "region", "into": "z" }),
+            serde_json::json!({ "column": "amount", "method": "minmax", "min": -1, "max": 1 }),
+            serde_json::json!({ "column": "amount", "method": "robust", "into": "rob" }),
+            serde_json::json!({ "column": "amount", "method": "log" }),
+            serde_json::json!({ "column": "amount", "method": "log1p" }),
+            serde_json::json!({ "column": "amount", "method": "log10" }),
+        ] {
+            let args = arguments(ok_args.clone());
+            op.admit(&args).unwrap_or_else(|e| panic!("{ok_args}: {e}"));
+            let sql = (op.sql)(&Recording {
+                name: "scaled",
+                on: "orders",
+                reads: &reads,
+                arguments: &args,
+            });
+            assert!(sql.contains("CREATE OR REPLACE TABLE \"scaled\" AS"), "{sql}");
+        }
+
+        for bad in [
+            serde_json::json!({ "column": "amount", "method": "zscore", "min": 0 }),
+            serde_json::json!({ "column": "amount", "method": "minmax", "min": 5, "max": 5 }),
+            serde_json::json!({ "column": "amount", "method": "minmax", "min": 10, "max": 2 }),
+            serde_json::json!({ "column": "amount", "method": "log", "partition_by": "region" }),
+            serde_json::json!({ "column": "amount", "partition_by": "1" }),
+            serde_json::json!({ "column": "amount", "partition_by": "region ORDER BY id" }),
+        ] {
+            assert!(op.admit(&arguments(bad.clone())).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn map_schema_admits_nested_mapping_entries_and_refuses_bad_types_or_expressions() {
+        let op = operation(MAP_SCHEMA).unwrap();
+        let reads = Reads(vec![("table", vec!["orders".to_string()])]);
+
+        let args = arguments(serde_json::json!({
+            "mapping": [
+                { "to": "customer_name", "from": "customer", "type": "VARCHAR" },
+                { "to": "qty", "from": "raw_qty", "type": "INTEGER", "default": "0" },
+                { "to": "source", "default": "'web'", "type": "VARCHAR" },
+                { "to": "placeholder", "type": "DATE" }
+            ],
+            "try_cast": true,
+            "keep_unmapped": true
+        }));
+        op.admit(&args).unwrap();
+        let sql = (op.sql)(&Recording {
+            name: "mapped",
+            on: "orders",
+            reads: &reads,
+            arguments: &args,
+        });
+        assert!(sql.contains("TRY_CAST(customer AS VARCHAR) AS customer_name"), "{sql}");
+        assert!(sql.contains("coalesce(TRY_CAST(raw_qty AS INTEGER), CAST(0 AS INTEGER)) AS qty"), "{sql}");
+        assert!(sql.contains("TRY_CAST('web' AS VARCHAR) AS source"), "{sql}");
+        assert!(sql.contains("CAST(NULL AS DATE) AS placeholder"), "{sql}");
+        assert!(sql.contains("* EXCLUDE (customer, raw_qty)"), "{sql}");
+
+        for bad in [
+            serde_json::json!({ "mapping": [] }),
+            serde_json::json!({ "mapping": [{ "from": "a" }] }),
+            serde_json::json!({ "mapping": [{ "to": "a" }, { "to": "A" }] }),
+            serde_json::json!({ "mapping": [{ "to": "a", "extra": 1 }] }),
+            serde_json::json!({ "mapping": [{ "to": "a", "type": "INTEGER) AS x, (1" }] }),
+            serde_json::json!({ "mapping": [{ "to": "a", "default": "1; DROP TABLE orders" }] }),
+            serde_json::json!({ "mapping": [{ "to": "  " }] }),
+        ] {
+            assert!(op.admit(&arguments(bad.clone())).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn cluster_values_admits_all_methods_and_refuses_levenshtein_key_or_bad_distance() {
+        let op = operation(CLUSTER_VALUES).unwrap();
+        let reads = Reads(vec![("table", vec!["orders".to_string()])]);
+
+        for ok_args in [
+            serde_json::json!({ "column": "customer" }),
+            serde_json::json!({ "column": "customer", "output": "key", "into": "fp" }),
+            serde_json::json!({ "column": "customer", "method": "soundex" }),
+            serde_json::json!({ "column": "customer", "method": "soundex", "output": "key", "into": "sdx" }),
+            serde_json::json!({ "column": "customer", "method": "levenshtein", "max_distance": 2, "into": "canon" }),
+        ] {
+            let args = arguments(ok_args.clone());
+            op.admit(&args).unwrap_or_else(|e| panic!("{ok_args}: {e}"));
+            let sql = (op.sql)(&Recording {
+                name: "clustered",
+                on: "orders",
+                reads: &reads,
+                arguments: &args,
+            });
+            assert!(sql.contains("CREATE OR REPLACE TABLE \"clustered\" AS"), "{sql}");
+        }
+
+        for bad in [
+            serde_json::json!({ "column": "customer", "method": "levenshtein", "output": "key" }),
+            serde_json::json!({ "column": "customer", "method": "fingerprint", "max_distance": 2 }),
+            serde_json::json!({ "column": "customer", "method": "levenshtein", "max_distance": 0 }),
+            serde_json::json!({ "column": "customer", "method": "levenshtein", "max_distance": 6 }),
         ] {
             assert!(op.admit(&arguments(bad.clone())).is_err(), "{bad}");
         }

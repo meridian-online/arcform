@@ -2786,6 +2786,269 @@
    "long_name": "set-column-metadata",
    "sentence": "Attach an analytical role, description, display format or unit to a column without changing its values.",
    "title": "Set column metadata or role"
+  },
+  {
+   "aliases": [
+    {
+     "source": "KNIME",
+     "word": "Category to Number"
+    },
+    {
+     "source": "KNIME",
+     "word": "Category to Number (Apply)"
+    },
+    {
+     "word": "Convert values to columns"
+    },
+    {
+     "source": "KNIME",
+     "word": "Create Bit Vector"
+    },
+    {
+     "source": "KNIME",
+     "word": "Create Byte Vector"
+    },
+    {
+     "word": "Label encode"
+    },
+    {
+     "source": "KNIME",
+     "word": "Many to One"
+    },
+    {
+     "source": "KNIME",
+     "word": "Many to One (PMML)"
+    },
+    {
+     "source": "mlpack",
+     "word": "mlpack_preprocess_one_hot_encoding"
+    },
+    {
+     "word": "Nominal to Binominal"
+    },
+    {
+     "word": "Nominal to Numerical"
+    },
+    {
+     "source": "mlpack",
+     "word": "Normalizing labels"
+    },
+    {
+     "source": "KNIME",
+     "word": "Number to Category (Apply)"
+    },
+    {
+     "word": "One hot encode"
+    },
+    {
+     "source": "KNIME",
+     "word": "One to Many"
+    },
+    {
+     "source": "KNIME",
+     "word": "One to Many (PMML)"
+    },
+    {
+     "word": "One-hot encode"
+    },
+    {
+     "word": "One-Hot Encoding"
+    },
+    {
+     "word": "Target Encoding"
+    },
+    {
+     "word": "tModelEncoder"
+    },
+    {
+     "source": "Polars",
+     "word": "to_dummies"
+    },
+    {
+     "word": "Transformation"
+    },
+    {
+     "word": "Valuestocols"
+    },
+    {
+     "word": "Weight of Evidence"
+    }
+   ],
+   "long_name": "encode-column",
+   "sentence": "Turn categorical values into 0 or 1 indicators, integer codes or target means, or collapse indicators back into one column.",
+   "title": "Encode categories as numbers"
+  },
+  {
+   "aliases": [
+    {
+     "word": "De-Normalize"
+    },
+    {
+     "source": "KNIME",
+     "word": "Denormalizer"
+    },
+    {
+     "source": "KNIME",
+     "word": "Denormalizer (PMML)"
+    },
+    {
+     "word": "Generate Power"
+    },
+    {
+     "word": "Logarithm"
+    },
+    {
+     "word": "Min-max scale"
+    },
+    {
+     "source": "mlpack",
+     "word": "mlpack_preprocess_scale"
+    },
+    {
+     "word": "Normalize"
+    },
+    {
+     "word": "Normalize (Series)"
+    },
+    {
+     "source": "KNIME",
+     "word": "Normalizer"
+    },
+    {
+     "source": "KNIME",
+     "word": "Normalizer (Apply)"
+    },
+    {
+     "source": "KNIME",
+     "word": "Normalizer (PMML)"
+    },
+    {
+     "source": "KNIME",
+     "word": "Normalizer Apply (PMML)"
+    },
+    {
+     "word": "Scale by Weights"
+    },
+    {
+     "word": "Scale to mean"
+    },
+    {
+     "word": "Scale to min max"
+    },
+    {
+     "word": "Z-Score"
+    }
+   ],
+   "long_name": "scale-column",
+   "sentence": "Rescale a numeric column by z-score, min-max range, robust IQR or logarithm, across the table or within groups.",
+   "title": "Rescale a number column"
+  },
+  {
+   "aliases": [
+    {
+     "word": "Apply schema"
+    },
+    {
+     "source": "Apache NiFi",
+     "word": "ConvertRecord"
+    },
+    {
+     "source": "OpenRefine",
+     "word": "Edit Wikidata schema"
+    },
+    {
+     "word": "Map schema"
+    },
+    {
+     "word": "Schema Fit"
+    },
+    {
+     "word": "Superset"
+    }
+   ],
+   "long_name": "map-schema",
+   "sentence": "Map, rename, cast and fill columns so a table fits a target schema.",
+   "title": "Fit columns to a layout"
+  },
+  {
+   "aliases": [
+    {
+     "source": "OpenRefine",
+     "word": "Beider-Morse"
+    },
+    {
+     "source": "OpenRefine",
+     "word": "Cluster and edit"
+    },
+    {
+     "source": "OpenRefine",
+     "word": "Cologne Phonetic"
+    },
+    {
+     "word": "Common Characters"
+    },
+    {
+     "source": "OpenRefine",
+     "word": "Custom clustering methods"
+    },
+    {
+     "source": "OpenRefine",
+     "word": "Daitch-Mokotoff"
+    },
+    {
+     "source": "OpenRefine",
+     "word": "Fingerprint"
+    },
+    {
+     "word": "Generate Phonetic Encodings"
+    },
+    {
+     "word": "Group Values"
+    },
+    {
+     "source": "OpenRefine",
+     "word": "Levenshtein"
+    },
+    {
+     "source": "OpenRefine",
+     "word": "Metaphone3"
+    },
+    {
+     "source": "OpenRefine",
+     "word": "N-gram Fingerprint"
+    },
+    {
+     "source": "OpenRefine",
+     "word": "PPM"
+    },
+    {
+     "word": "Precision Match"
+    },
+    {
+     "word": "Pronunciation"
+    },
+    {
+     "word": "Pronunciation + Spelling"
+    },
+    {
+     "word": "Soundex"
+    },
+    {
+     "word": "Spelling"
+    },
+    {
+     "word": "Standardize column"
+    },
+    {
+     "word": "Table.AddFuzzyClusterColumn"
+    },
+    {
+     "word": "tGenKey"
+    }
+   ],
+   "long_name": "cluster-values",
+   "sentence": "Group near-duplicate text values by fingerprint, Soundex or edit distance and merge each cluster or add a matching key column.",
+   "title": "Merge near-duplicate values"
   }
  ],
  "version": 1
