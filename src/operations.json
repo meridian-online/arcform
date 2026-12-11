@@ -1801,7 +1801,13 @@
      "word": "FETCH FIRST"
     },
     {
+     "word": "Filter Example Range"
+    },
+    {
      "word": "Filter from top"
+    },
+    {
+     "word": "Filter range"
     },
     {
      "source": "Polars",
@@ -1821,6 +1827,27 @@
     {
      "source": "Polars",
      "word": "limit"
+    },
+    {
+     "source": "DuckDB",
+     "word": "LIMIT and OFFSET"
+    },
+    {
+     "source": "DataFusion",
+     "word": "OFFSET"
+    },
+    {
+     "word": "Sample"
+    },
+    {
+     "word": "Set header and data start row"
+    },
+    {
+     "word": "Skip / Offset"
+    },
+    {
+     "source": "Polars",
+     "word": "slice"
     },
     {
      "source": "KNIME",
@@ -1845,6 +1872,21 @@
      "word": "Table.MinN"
     },
     {
+     "word": "Table.Range"
+    },
+    {
+     "word": "Table.RemoveFirstN"
+    },
+    {
+     "word": "Table.RemoveLastN"
+    },
+    {
+     "word": "Table.RemoveRows"
+    },
+    {
+     "word": "Table.Skip"
+    },
+    {
      "source": "Polars",
      "word": "tail"
     },
@@ -1867,8 +1909,83 @@
     }
    ],
    "long_name": "limit-rows",
-   "sentence": "Keep only the first rows, the last rows or the top few by a value.",
+   "sentence": "Keep only the first rows, the last rows, the top few by a value, or skip a number of rows.",
    "title": "Take the first or last rows"
+  },
+  {
+   "aliases": [
+    {
+     "word": "Create Samples"
+    },
+    {
+     "word": "Data sample"
+    },
+    {
+     "source": "mlpack",
+     "word": "Dataset splitting"
+    },
+    {
+     "source": "KNIME",
+     "word": "DB Row Sampler"
+    },
+    {
+     "source": "KNIME",
+     "word": "DB Table Partitioner"
+    },
+    {
+     "source": "DuckDB",
+     "word": "duckdb_table_sample"
+    },
+    {
+     "source": "KNIME",
+     "word": "Equal Size Sampling"
+    },
+    {
+     "word": "Random % Sample"
+    },
+    {
+     "source": "VisiData",
+     "word": "random-rows"
+    },
+    {
+     "source": "Apache Hop",
+     "word": "Reservoir Sampling"
+    },
+    {
+     "source": "KNIME",
+     "word": "Row Sampler"
+    },
+    {
+     "source": "DuckDB",
+     "word": "SAMPLE"
+    },
+    {
+     "word": "Sample (Reproducible %)"
+    },
+    {
+     "word": "Sample (Stratified)"
+    },
+    {
+     "source": "Apache NiFi",
+     "word": "SampleRecord"
+    },
+    {
+     "word": "Split Data"
+    },
+    {
+     "source": "KNIME",
+     "word": "Table Partitioner"
+    },
+    {
+     "word": "tReservoirSampling"
+    },
+    {
+     "word": "tSample"
+    }
+   ],
+   "long_name": "sample-rows",
+   "sentence": "Take a repeatable random or stratified sample of rows, or label rows into training and test splits.",
+   "title": "Sample rows"
   },
   {
    "aliases": [

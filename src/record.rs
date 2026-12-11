@@ -625,6 +625,10 @@ const DEDUPE_ROWS: &str = "dedupe-rows";
 /// the first in an order or as they come, written once as [`FILTER_ROWS`] is.
 const LIMIT_ROWS: &str = "limit-rows";
 
+/// The long name of the operation that samples rows or labels a train/test
+/// split, written once as [`FILTER_ROWS`] is.
+const SAMPLE_ROWS: &str = "sample-rows";
+
 /// The long name of the operation that fills a column's missing values, written
 /// once as [`FILTER_ROWS`] is.
 const FILL_NULLS: &str = "fill-nulls";
@@ -1153,6 +1157,38 @@ const CATALOGUE: &[Operation] = &[
         sql: limit_rows_sql,
         recognised: None,
         checks: Some(limit_rows_checks),
+        reads_checks: None,
+        notes: None,
+    },
+    Operation {
+        long_name: SAMPLE_ROWS,
+        stage: Stage::Shape,
+        summary: "Takes a random or stratified sample of rows from a table, or adds a column labelling rows into training, validation and test splits.",
+        reads: &[
+            Role {
+                name: "table",
+                kind: "table",
+                list: false,
+                required: true,
+                of: None,
+                min_items: None,
+                description: "The table whose rows are sampled or split.",
+            },
+            Role {
+                name: "column",
+                kind: "column",
+                list: false,
+                required: false,
+                of: Some("table"),
+                min_items: None,
+                description: "A column the sample or split may stratify by, which `stratify_by` may name with others.",
+            },
+        ],
+        writes: &[STEP_TABLE],
+        parameters: sample_rows_parameters,
+        sql: sample_rows_sql,
+        recognised: None,
+        checks: Some(sample_rows_checks),
         reads_checks: None,
         notes: None,
     },
@@ -2070,6 +2106,312 @@ fn limit_rows_checks(arguments: &serde_json::Map<String, serde_json::Value>) -> 
              `LIMIT` can follow: {order_by}"
         )))
     }
+}
+
+/// The sampling methods DuckDB's `USING SAMPLE` takes, as [`SAMPLE_ROWS`]
+/// offers them.
+const SAMPLE_METHODS: [&str; 3] = ["reservoir", "bernoulli", "system"];
+
+/// The `parameters` schema of [`SAMPLE_ROWS`]: `count` or `percent` for random
+/// or stratified sampling, optional `method` (`reservoir`, `bernoulli`,
+/// `system`), optional `seed` for repeatability, optional `stratify_by` for
+/// per-group sampling or splitting, and optional `split_column` (with
+/// `percent` and optional `validation_percent`) to label every row into
+/// `'train'`, `'validation'` and `'test'` splits. Closed to any other key.
+fn sample_rows_parameters() -> serde_json::Value {
+    serde_json::json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+            "count": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": i64::MAX,
+                "description": "How many rows to draw, a whole number from 0 (total, or per group when `stratify_by` is set). \
+                    Mutually exclusive with `percent` and `split_column`.",
+            },
+            "percent": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 100,
+                "description": "What percentage of rows to draw (from 0 to 100), or the training share when `split_column` is set. \
+                    Mutually exclusive with `count`.",
+            },
+            "method": {
+                "type": "string",
+                "enum": SAMPLE_METHODS,
+                "description": "The DuckDB `USING SAMPLE` method: `reservoir` (default for `count`), \
+                    `bernoulli` (default for `percent`; cannot be used with `count`) or `system`. \
+                    Not used with `stratify_by` or `split_column`.",
+            },
+            "seed": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": i64::MAX,
+                "description": "Seed for repeatable sampling (`REPEATABLE (<seed>)` or a seeded row hash), a whole number from 0.",
+            },
+            "stratify_by": {
+                "type": "string",
+                "description": "A SQL list of expressions to stratify by, recorded as written, with no alias (`product`, `region, product`). \
+                    Sampling or splitting runs independently within each stratum; a constant is refused.",
+                "x-kind": "partition",
+            },
+            "split_column": {
+                "type": "string",
+                "description": "When set, keeps every row and adds a new column of this name holding `'train'` or `'test'` \
+                    (and `'validation'` when `validation_percent` is set), using `percent` as the training share. \
+                    A name, not SQL; a name the table already has fails the run. \
+                    The step adds the column as `__arc_split` first and then renames it.",
+                "x-kind": "column",
+                "x-new": true,
+            },
+            "validation_percent": {
+                "type": "number",
+                "exclusiveMinimum": 0,
+                "maximum": 100,
+                "description": "Validation share percentage for a three-way split (`'train'`, `'validation'`, `'test'`). \
+                    Requires `split_column`, and `percent + validation_percent` must be at most 100.",
+            }
+        },
+    })
+}
+
+/// The SQL step of [`SAMPLE_ROWS`]:
+///
+/// - Plain sample (no `stratify_by`, no `split_column`): `USING SAMPLE
+///   <method>(<count> ROWS|<percent> PERCENT)[ REPEATABLE (<seed>)]`.
+/// - Stratified sample (`stratify_by`, no `split_column`): `QUALIFY
+///   row_number() OVER (PARTITION BY <stratify_by> ORDER BY <hash_or_rand>) <=
+///   <count_or_round_share>`.
+/// - Train/test or train/validation/test split (`split_column`): a transaction
+///   computing `__arc_rn` and `__arc_n` once, labelling `__arc_split`, and
+///   renaming it to `split_column` with `ALTER TABLE` so column clashes fail.
+fn sample_rows_sql(recording: &Recording) -> String {
+    let table = quote_ident(recording.name);
+    let from = from_ident(recording.on);
+    let stratify = recording
+        .arguments
+        .get("stratify_by")
+        .and_then(serde_json::Value::as_str);
+    let seed = recording.arguments.get("seed");
+
+    if recording.arguments.contains_key("split_column") {
+        let split_col = recording.column("split_column");
+        let part = stratify
+            .map(|s| format!("PARTITION BY {s}\n"))
+            .unwrap_or_default();
+        let train_pct = &recording.arguments["percent"];
+        let case_expr = match recording.arguments.get("validation_percent") {
+            Some(val_pct) => format!(
+                "CASE WHEN __arc_rn <= round(__arc_n * {train_pct} / 100.0) THEN 'train' \
+                 WHEN __arc_rn <= round(__arc_n * ({train_pct} + {val_pct}) / 100.0) THEN 'validation' \
+                 ELSE 'test' END"
+            ),
+            None => format!(
+                "CASE WHEN __arc_rn <= round(__arc_n * {train_pct} / 100.0) THEN 'train' \
+                 ELSE 'test' END"
+            ),
+        };
+        let query = match seed {
+            Some(seed) => format!(
+                "SELECT * EXCLUDE (__arc_rn, __arc_n), {case_expr} AS __arc_split\n\
+                 FROM (\n\
+                 SELECT __arc_src.*, row_number() OVER ({part}ORDER BY hash(__arc_src, {seed})) AS __arc_rn, \
+                 count(*) OVER ({part}) AS __arc_n\n\
+                 FROM {from} AS __arc_src\n\
+                 )"
+            ),
+            None => format!(
+                "SELECT * EXCLUDE (__arc_rand, __arc_rn, __arc_n), {case_expr} AS __arc_split\n\
+                 FROM (\n\
+                 SELECT *, row_number() OVER ({part}ORDER BY __arc_rand) AS __arc_rn, \
+                 count(*) OVER ({part}) AS __arc_n\n\
+                 FROM (\n\
+                 SELECT __arc_src.*, random() AS __arc_rand\n\
+                 FROM {from} AS __arc_src\n\
+                 )\n\
+                 )"
+            ),
+        };
+        return format!(
+            "BEGIN TRANSACTION;\nCREATE OR REPLACE TABLE {table} AS\n{query};\nALTER TABLE {table} RENAME COLUMN __arc_split TO {split_col};\nCOMMIT;\n"
+        );
+    }
+
+    if let Some(stratify_by) = stratify {
+        let part = format!("PARTITION BY {stratify_by}\n");
+        let bound = match (
+            recording.arguments.get("count"),
+            recording.arguments.get("percent"),
+        ) {
+            (Some(count), _) => count.to_string(),
+            (_, Some(percent)) => format!("round(count(*) OVER ({part}) * {percent} / 100.0)"),
+            _ => String::new(),
+        };
+        let query = match seed {
+            Some(seed) => format!(
+                "SELECT __arc_src.*\nFROM {from} AS __arc_src\n\
+                 QUALIFY row_number() OVER ({part}ORDER BY hash(__arc_src, {seed})) <= {bound}"
+            ),
+            None => format!(
+                "SELECT * EXCLUDE (__arc_rand)\nFROM (\n\
+                 SELECT __arc_src.*, random() AS __arc_rand\nFROM {from} AS __arc_src\n)\n\
+                 QUALIFY row_number() OVER ({part}ORDER BY __arc_rand) <= {bound}"
+            ),
+        };
+        return format!("CREATE OR REPLACE TABLE {table} AS\n{query};\n");
+    }
+
+    let method = recording
+        .arguments
+        .get("method")
+        .and_then(serde_json::Value::as_str);
+    let sample = match (
+        recording.arguments.get("count"),
+        recording.arguments.get("percent"),
+    ) {
+        (Some(count), _) => format!("{}({count} ROWS)", method.unwrap_or("reservoir")),
+        (_, Some(percent)) => format!("{}({percent} PERCENT)", method.unwrap_or("bernoulli")),
+        _ => String::new(),
+    };
+    let repeatable = match seed {
+        Some(seed) => format!(" REPEATABLE ({seed})"),
+        None => String::new(),
+    };
+    format!(
+        "CREATE OR REPLACE TABLE {table} AS\nSELECT *\nFROM {from}\nUSING SAMPLE {sample}{repeatable};\n"
+    )
+}
+
+/// Whether `sample-rows`' arguments form a valid random sample, stratified
+/// sample or train/test split, and whether `stratify_by` stays inside its
+/// `PARTITION BY` window clause with no constant.
+fn sample_rows_checks(arguments: &serde_json::Map<String, serde_json::Value>) -> Result<()> {
+    let has_count = arguments.contains_key("count");
+    let has_percent = arguments.contains_key("percent");
+    let has_split = arguments.contains_key("split_column");
+    let has_val = arguments.contains_key("validation_percent");
+    let method = arguments.get("method").and_then(serde_json::Value::as_str);
+    let stratify = arguments
+        .get("stratify_by")
+        .and_then(serde_json::Value::as_str);
+
+    if has_split {
+        if has_count {
+            return Err(refused(format!(
+                "`{SAMPLE_ROWS}` with `split_column` labels every row by `percent` and does not \
+                 take `count`"
+            )));
+        }
+        if !has_percent {
+            return Err(refused(format!(
+                "`{SAMPLE_ROWS}` with `split_column` needs `percent` for the training share"
+            )));
+        }
+        if method.is_some() {
+            return Err(refused(format!(
+                "`{SAMPLE_ROWS}` with `split_column` does not use `USING SAMPLE`, so it takes no \
+                 `method`"
+            )));
+        }
+        if let (Some(train), Some(val)) = (
+            arguments.get("percent").and_then(serde_json::Value::as_f64),
+            arguments
+                .get("validation_percent")
+                .and_then(serde_json::Value::as_f64),
+        ) && train + val > 100.0
+        {
+            return Err(refused(format!(
+                "`percent` ({train}) and `validation_percent` ({val}) of `{SAMPLE_ROWS}` add up \
+                 to more than 100"
+            )));
+        }
+    } else {
+        if has_val {
+            return Err(refused(format!(
+                "the argument `validation_percent` of `{SAMPLE_ROWS}` needs `split_column` as well"
+            )));
+        }
+        match (has_count, has_percent) {
+            (false, false) => {
+                return Err(refused(format!(
+                    "`{SAMPLE_ROWS}` needs `count` or `percent`, and neither was given"
+                )));
+            }
+            (true, true) => {
+                return Err(refused(format!(
+                    "`{SAMPLE_ROWS}` takes `count` or `percent`, not both"
+                )));
+            }
+            _ => {}
+        }
+        if stratify.is_some() && method.is_some() {
+            return Err(refused(format!(
+                "`{SAMPLE_ROWS}` with `stratify_by` does not use `USING SAMPLE`, so it takes no \
+                 `method`"
+            )));
+        }
+        if has_count && method == Some("bernoulli") {
+            return Err(refused(format!(
+                "`{SAMPLE_ROWS}` cannot use method `bernoulli` with `count`; use `reservoir` or \
+                 `system`, or give `percent`"
+            )));
+        }
+    }
+
+    if let Some(stratify_by) = stratify {
+        probe_partition_in_window(SAMPLE_ROWS, "stratify_by", stratify_by)?;
+    }
+    Ok(())
+}
+
+/// Whether `partition`, already admitted as a `partition` key, stays inside a
+/// `PARTITION BY` window clause with no alias, no escape into `ORDER BY` or a
+/// frame, and no literal constant. Shared by operations that write a user
+/// partition key into a window alongside their own ordering (`sample-rows`).
+fn probe_partition_in_window(operation: &str, key: &str, partition: &str) -> Result<()> {
+    if partition.to_ascii_lowercase().contains(SENTINEL) {
+        return Err(refused(format!(
+            "the partition key `{key}` of `{operation}` holds `{SENTINEL}`, the name arc's check \
+             of it reserves: {partition}"
+        )));
+    }
+    let probe = format!(
+        "SELECT row_number() OVER (PARTITION BY {partition}\nORDER BY __arc_k) AS {SENTINEL}"
+    );
+    let items = probe_items(&probe);
+    let window = match items.as_deref() {
+        Some([item])
+            if item["alias"] == SENTINEL
+                && item["class"] == "WINDOW"
+                && item["function_name"] == "row_number"
+                && item["start"] == "UNBOUNDED_PRECEDING"
+                && item["end"] == "CURRENT_ROW_RANGE"
+                && item["exclude_clause"] == "NO_OTHER"
+                && item["orders"].as_array().is_some_and(|orders| {
+                    orders.len() == 1
+                        && orders[0]["expression"]["class"] == "COLUMN_REF"
+                        && orders[0]["expression"]["column_names"] == serde_json::json!(["__arc_k"])
+                }) =>
+        {
+            item
+        }
+        _ => {
+            return Err(refused(format!(
+                "the partition key `{key}` of `{operation}` does not read as one `PARTITION BY` \
+                 clause: {partition}"
+            )));
+        }
+    };
+    let mut partitions = window["partitions"].as_array().into_iter().flatten();
+    if partitions.any(is_constant) {
+        return Err(refused(format!(
+            "the partition key `{key}` of `{operation}` holds a constant, which inside the window \
+             is the same value for every row, not a column: {partition}"
+        )));
+    }
+    Ok(())
 }
 
 /// The `parameters` schema of [`FILL_NULLS`]: two required strings, `column`
@@ -5708,7 +6050,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(seen, 7, "the column arguments the catalogue holds changed");
+        assert_eq!(seen, 8, "the column arguments the catalogue holds changed");
         let new_ones = |op: &str| -> Vec<String> {
             let schema = (operation(op).unwrap().parameters)();
             schema["properties"]
@@ -5721,6 +6063,7 @@ mod tests {
         };
         assert_eq!(new_ones(RENAME_COLUMN), ["to"]);
         assert_eq!(new_ones(DERIVE_COLUMN), ["column"]);
+        assert_eq!(new_ones(SAMPLE_ROWS), ["split_column"]);
         assert!(new_ones(HIDE_COLUMN).is_empty());
     }
 
@@ -6639,6 +6982,149 @@ mod tests {
                 ),
                 "{order_by:?} was refused with another message: {err}"
             );
+        }
+    }
+
+    #[test]
+    fn the_sample_takes_count_or_percent_method_seed_stratify_or_split() {
+        let schema = sample_rows_parameters();
+        assert!(schema.get("required").is_none());
+        assert_eq!(schema["additionalProperties"], serde_json::json!(false));
+        assert_eq!(schema["properties"]["count"]["type"], "integer");
+        assert_eq!(schema["properties"]["count"]["minimum"], 0);
+        assert_eq!(schema["properties"]["percent"]["type"], "number");
+        assert_eq!(schema["properties"]["percent"]["minimum"], 0);
+        assert_eq!(schema["properties"]["percent"]["maximum"], 100);
+        assert_eq!(
+            schema["properties"]["method"]["enum"],
+            serde_json::json!(SAMPLE_METHODS)
+        );
+        assert_eq!(schema["properties"]["seed"]["type"], "integer");
+        assert_eq!(schema["properties"]["stratify_by"]["x-kind"], "partition");
+        assert_eq!(schema["properties"]["split_column"]["x-kind"], "column");
+        assert_eq!(schema["properties"]["split_column"]["x-new"], true);
+        assert_eq!(
+            schema["properties"]["validation_percent"]["exclusiveMinimum"],
+            0
+        );
+    }
+
+    #[test]
+    fn the_sample_writes_using_sample_stratified_and_split_sql() {
+        let sql_of = |given: serde_json::Value| {
+            let given = arguments(given);
+            sample_rows_sql(&Recording {
+                name: "sampled",
+                on: "orders",
+                reads: &Reads::default(),
+                arguments: &given,
+            })
+        };
+        assert_eq!(
+            sql_of(serde_json::json!({ "count": 4, "seed": 42 })),
+            "CREATE OR REPLACE TABLE \"sampled\" AS\nSELECT *\nFROM orders\nUSING SAMPLE reservoir(4 ROWS) REPEATABLE (42);\n"
+        );
+        assert_eq!(
+            sql_of(serde_json::json!({ "percent": 25.5 })),
+            "CREATE OR REPLACE TABLE \"sampled\" AS\nSELECT *\nFROM orders\nUSING SAMPLE bernoulli(25.5 PERCENT);\n"
+        );
+        assert_eq!(
+            sql_of(serde_json::json!({ "percent": 50, "method": "system", "seed": 7 })),
+            "CREATE OR REPLACE TABLE \"sampled\" AS\nSELECT *\nFROM orders\nUSING SAMPLE system(50 PERCENT) REPEATABLE (7);\n"
+        );
+        assert_eq!(
+            sql_of(serde_json::json!({ "count": 2, "stratify_by": "product", "seed": 7 })),
+            "CREATE OR REPLACE TABLE \"sampled\" AS\nSELECT __arc_src.*\nFROM orders AS __arc_src\nQUALIFY row_number() OVER (PARTITION BY product\nORDER BY hash(__arc_src, 7)) <= 2;\n"
+        );
+        let split_sql = sql_of(serde_json::json!({
+            "split_column": "split",
+            "percent": 60,
+            "validation_percent": 20,
+            "seed": 42,
+        }));
+        assert!(split_sql.starts_with("BEGIN TRANSACTION;\n"));
+        assert!(split_sql.contains("THEN 'train' WHEN __arc_rn <= round(__arc_n * (60 + 20) / 100.0) THEN 'validation' ELSE 'test'"));
+        assert!(
+            split_sql.ends_with(
+                "ALTER TABLE \"sampled\" RENAME COLUMN __arc_split TO split;\nCOMMIT;\n"
+            )
+        );
+    }
+
+    #[test]
+    fn sample_rows_admits_valid_requests_and_refuses_invalid_combinations() {
+        let op = operation(SAMPLE_ROWS).unwrap();
+        for ok_case in [
+            serde_json::json!({ "count": 0 }),
+            serde_json::json!({ "count": 4, "seed": 42 }),
+            serde_json::json!({ "count": 4, "method": "system" }),
+            serde_json::json!({ "percent": 25.5, "method": "bernoulli", "seed": 1 }),
+            serde_json::json!({ "percent": 20, "stratify_by": "region, product" }),
+            serde_json::json!({ "split_column": "split", "percent": 80, "seed": 42 }),
+            serde_json::json!({ "split_column": "split", "percent": 60, "validation_percent": 20, "stratify_by": "product" }),
+        ] {
+            let res = op.admit(&arguments(ok_case.clone()));
+            assert!(res.is_ok(), "{ok_case} refused: {res:?}");
+        }
+        for (bad, expected) in [
+            (
+                serde_json::json!({}),
+                "`sample-rows` needs `count` or `percent`, and neither was given",
+            ),
+            (
+                serde_json::json!({ "count": 5, "percent": 50 }),
+                "`sample-rows` takes `count` or `percent`, not both",
+            ),
+            (
+                serde_json::json!({ "count": 5, "method": "bernoulli" }),
+                "cannot use method `bernoulli` with `count`",
+            ),
+            (
+                serde_json::json!({ "count": 5, "stratify_by": "region", "method": "reservoir" }),
+                "with `stratify_by` does not use `USING SAMPLE`",
+            ),
+            (
+                serde_json::json!({ "percent": 50, "validation_percent": 10 }),
+                "needs `split_column` as well",
+            ),
+            (
+                serde_json::json!({ "split_column": "split", "count": 5 }),
+                "labels every row by `percent` and does not take `count`",
+            ),
+            (
+                serde_json::json!({ "split_column": "split" }),
+                "needs `percent` for the training share",
+            ),
+            (
+                serde_json::json!({ "split_column": "split", "percent": 80, "method": "bernoulli" }),
+                "with `split_column` does not use `USING SAMPLE`",
+            ),
+            (
+                serde_json::json!({ "split_column": "split", "percent": 70, "validation_percent": 40 }),
+                "add up to more than 100",
+            ),
+            (
+                serde_json::json!({ "split_column": "split", "percent": 70, "validation_percent": 0 }),
+                "must be greater than 0",
+            ),
+            (
+                serde_json::json!({ "percent": 101 }),
+                "has a maximum of 100",
+            ),
+            (
+                serde_json::json!({ "count": 2, "stratify_by": "1" }),
+                "holds a constant",
+            ),
+            (
+                serde_json::json!({ "count": 2, "stratify_by": "region AS r" }),
+                "does not read as one `PARTITION BY` clause",
+            ),
+        ] {
+            let err = op
+                .admit(&arguments(bad.clone()))
+                .expect_err(expected)
+                .to_string();
+            assert!(err.contains(expected), "{bad}: got {err}");
         }
     }
 
