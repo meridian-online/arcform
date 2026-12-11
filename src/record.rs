@@ -1127,7 +1127,7 @@ const CATALOGUE: &[Operation] = &[
     Operation {
         long_name: LIMIT_ROWS,
         stage: Stage::Shape,
-        summary: "Keeps a given number of the rows of a table: the first in a SQL `ORDER BY` order, or the first that come.",
+        summary: "Keeps or skips a given number of the rows of a table, in a SQL `ORDER BY` order or as they come.",
         reads: &[
             Role {
                 name: "table",
@@ -1136,7 +1136,7 @@ const CATALOGUE: &[Operation] = &[
                 required: true,
                 of: None,
                 min_items: None,
-                description: "The table whose first rows are kept.",
+                description: "The table whose rows are kept or skipped.",
             },
             Role {
                 name: "column",
@@ -1939,17 +1939,19 @@ fn dedupe_rows_checks(arguments: &serde_json::Map<String, serde_json::Value>) ->
     Ok(())
 }
 
-/// The `parameters` schema of [`LIMIT_ROWS`]: one required integer, `count`, at
-/// least `0` and at most the largest `BIGINT`, the type of DuckDB's `LIMIT`, and
-/// one optional string, `order_by`. Closed to any other key, as
-/// [`hide_column_parameters`] is.
+/// The `parameters` schema of [`LIMIT_ROWS`]: two optional integers, `count`
+/// and `offset`, each at least `0` and at most the largest `BIGINT`, the type
+/// of DuckDB's `LIMIT` and `OFFSET`, and one optional string, `order_by`.
+/// Closed to any other key, as [`hide_column_parameters`] is.
 ///
-/// `count` is a JSON integer, and [`Operation::admit`] holds it to its type, its
-/// `minimum` and its `maximum`; the command line gives every `--arg` as a string, and
-/// [`typed_arguments`] turns one that reads as an integer into that integer
-/// first. `order_by` keeps [`sort_rows_parameters`]' annotation, an `order` with
-/// its `x-directions`, and is checked as that clause; [`limit_rows_checks`] then
-/// probes it with the `LIMIT` the step writes after it.
+/// At least one of `count` or `offset` must be given, held by
+/// [`limit_rows_checks`]. Both are JSON integers, and [`Operation::admit`]
+/// holds each to its type, its `minimum` and its `maximum`; the command line
+/// gives every `--arg` as a string, and [`typed_arguments`] turns one that
+/// reads as an integer into that integer first. `order_by` keeps
+/// [`sort_rows_parameters`]' annotation, an `order` with its `x-directions`,
+/// and is checked as that clause; [`limit_rows_checks`] then probes it with
+/// the `LIMIT` the step writes after it.
 fn limit_rows_parameters() -> serde_json::Value {
     serde_json::json!({
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -1960,13 +1962,22 @@ fn limit_rows_parameters() -> serde_json::Value {
                 "type": "integer",
                 "minimum": 0,
                 "maximum": i64::MAX,
-                "description": "How many rows the step keeps, a whole number from 0: the first this many in `order_by`'s order. \
-                    Without an order, the rows kept are whichever come first, which DuckDB does not promise \
-                    to be the same rows from one run to the next. A table with fewer rows keeps them all.",
+                "description": "How many rows the step keeps, a whole number from 0: the first this many in `order_by`'s order \
+                    (after skipping `offset` rows when given). Without an order, the rows kept are whichever come first, \
+                    which DuckDB does not promise to be the same rows from one run to the next. \
+                    A table with fewer rows keeps them all. At least one of `count` or `offset` is required.",
+            },
+            "offset": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": i64::MAX,
+                "description": "How many leading rows the step skips, a whole number from 0, in `order_by`'s order \
+                    (or whichever come first without an order). Given without `count`, skips this many rows and keeps \
+                    every remaining row. At least one of `count` or `offset` is required.",
             },
             "order_by": {
                 "type": "string",
-                "description": "Which rows are first: the order this SQL `ORDER BY` clause gives, recorded as written; \
+                "description": "Which rows come first: the order this SQL `ORDER BY` clause gives, recorded as written; \
                     the step's table holds the rows kept in that order. Where rows tie on the order at the cut, \
                     which of them are kept may differ from one run to the next. \
                     The directions listed are the ones offered by word, not a limit.",
@@ -1974,45 +1985,57 @@ fn limit_rows_parameters() -> serde_json::Value {
                 "x-directions": directions(),
             }
         },
-        "required": ["count"],
     })
 }
 
-/// The SQL step of [`LIMIT_ROWS`]: a table named for the step, holding the first
-/// `count` rows of the table it is applied to, `ORDER BY` the order when one is
-/// given. The table read is written as [`from_ident`] writes it, the order as
-/// given, and the count from the JSON integer, so it is a number and nothing
-/// else. The `LIMIT` opens a line of its own, which ends a `--` comment the order
-/// closes with, so the comment cannot swallow the count.
+/// The SQL step of [`LIMIT_ROWS`]: a table named for the step, holding `count`
+/// rows after skipping `offset` rows of the table it is applied to, `ORDER BY`
+/// the order when one is given. With `count` alone it writes `LIMIT <count>`,
+/// with both `LIMIT <count> OFFSET <offset>`, and with `offset` alone
+/// `OFFSET <offset>`. The table read is written as [`from_ident`] writes it,
+/// the order as given, and the counts from their JSON integers. The `LIMIT` or
+/// `OFFSET` opens a line of its own, which ends a `--` comment the order closes
+/// with, so the comment cannot swallow the clause.
 fn limit_rows_sql(recording: &Recording) -> String {
     let order = match recording.arguments.get("order_by").and_then(|v| v.as_str()) {
         Some(order_by) => format!("ORDER BY {order_by}\n"),
         None => String::new(),
     };
-    let count = recording
-        .arguments
-        .get("count")
-        .map_or_else(String::new, ToString::to_string);
+    let slice = match (
+        recording.arguments.get("count"),
+        recording.arguments.get("offset"),
+    ) {
+        (Some(count), Some(offset)) => format!("LIMIT {count} OFFSET {offset}"),
+        (Some(count), None) => format!("LIMIT {count}"),
+        (None, Some(offset)) => format!("OFFSET {offset}"),
+        (None, None) => String::new(),
+    };
     format!(
-        "CREATE OR REPLACE TABLE {} AS\nSELECT *\nFROM {}\n{order}LIMIT {count};\n",
+        "CREATE OR REPLACE TABLE {} AS\nSELECT *\nFROM {}\n{order}{slice};\n",
         quote_ident(recording.name),
         from_ident(recording.on),
     )
 }
 
-/// Whether `order_by`, already admitted as an order, stays an order once the
-/// step's `LIMIT` follows it: DuckDB must read `SELECT 1 ORDER BY <order_by>`,
-/// a newline and `LIMIT 1`, the shape of the step, as one select whose modifiers
-/// are one `ORDER_MODIFIER` and then one `LIMIT_MODIFIER` with no `OFFSET`, and
-/// nothing else. An order that brings a `LIMIT` of its own, `amount LIMIT 1`,
-/// does not parse with the step's after it; one that brings an `OFFSET`,
-/// `amount OFFSET 2`, parses into the step's `LIMIT` and would skip rows; and one
-/// that ends its statement, `amount desc;`, would leave the step's `LIMIT` a
-/// second, and is refused for its `;` first ([`ends_no_statement`]). A
-/// constant is not refused: at the top of a statement `ORDER BY 2` orders by the
-/// second column, as it does in `sort-rows`. Without an order there is nothing to
-/// check.
+/// Whether `limit-rows`' arguments keep or skip rows and whether `order_by`,
+/// already admitted as an order, stays an order once the step's `LIMIT` or
+/// `OFFSET` follows it: at least one of `count` or `offset` must be given; and
+/// when `order_by` is given, DuckDB must read `SELECT 1 ORDER BY <order_by>`, a
+/// newline and `LIMIT 1`, as one select whose modifiers are one
+/// `ORDER_MODIFIER` and then one `LIMIT_MODIFIER` with no `OFFSET`, and nothing
+/// else. An order that brings a `LIMIT` of its own, `amount LIMIT 1`, does not
+/// parse with `LIMIT 1` after it; one that brings an `OFFSET`, `amount OFFSET
+/// 2`, parses into the probe's `LIMIT` with a non-null offset; and one that
+/// ends its statement, `amount desc;`, is refused for its `;` first
+/// ([`ends_no_statement`]). A constant is not refused: at the top of a
+/// statement `ORDER BY 2` orders by the second column, as it does in
+/// `sort-rows`.
 fn limit_rows_checks(arguments: &serde_json::Map<String, serde_json::Value>) -> Result<()> {
+    if !arguments.contains_key("count") && !arguments.contains_key("offset") {
+        return Err(refused(format!(
+            "`{LIMIT_ROWS}` needs `count`, `offset`, or both, and neither was given"
+        )));
+    }
     let Some(order_by) = arguments
         .get("order_by")
         .and_then(serde_json::Value::as_str)
@@ -2642,6 +2665,12 @@ pub(crate) fn typed_arguments(
             let property = &schema["properties"][key.as_str()];
             let typed = match value.as_str() {
                 Some(text) if property["type"] == "integer" => whole_number(text),
+                Some(text) if property["type"] == "number" => decimal_number(text),
+                Some(text) if property["type"] == "boolean" => match text {
+                    "true" => Some(serde_json::Value::Bool(true)),
+                    "false" => Some(serde_json::Value::Bool(false)),
+                    _ => None,
+                },
                 Some(text)
                     if property["type"] == "array" && property["items"]["type"] == "string" =>
                 {
@@ -2711,6 +2740,37 @@ fn reads_from_pairs(
         }
     }
     reads
+}
+
+/// `text` as the JSON number it writes, when it reads as a finite number
+/// (whole, decimal or scientific notation) with no surrounding whitespace.
+/// Whole numbers keep their integer representation through [`whole_number`];
+/// non-finite spellings (`"NaN"`, `"inf"`, `"infinity"`) return `None` so
+/// [`Operation::admit`] refuses them as not a number. A numeric spelling that
+/// overflows `f64` stands in as `+/-f64::MAX` so admit refuses it against its
+/// bound.
+fn decimal_number(text: &str) -> Option<serde_json::Value> {
+    if text.is_empty() || text != text.trim() {
+        return None;
+    }
+    if let Some(whole) = whole_number(text) {
+        return Some(whole);
+    }
+    let body = text.strip_prefix(['+', '-']).unwrap_or(text);
+    // Reject Rust float spellings like "inf", "infinity", "NaN": a number must
+    // open with a digit or a decimal point followed by a digit.
+    let opens_numeric = body.as_bytes().first().is_some_and(u8::is_ascii_digit)
+        || (body.starts_with('.') && body.as_bytes().get(1).is_some_and(u8::is_ascii_digit));
+    if !opens_numeric {
+        return None;
+    }
+    let number = text.parse::<f64>().ok()?;
+    let finite = if number.is_finite() {
+        number
+    } else {
+        f64::MAX.copysign(number)
+    };
+    serde_json::Number::from_f64(finite).map(serde_json::Value::Number)
 }
 
 /// `text` as the JSON number it writes, when it reads as a whole number: an
@@ -3964,6 +4024,24 @@ impl Operation {
                         self.long_name
                     )));
                 }
+            }
+            if matches!(
+                compare_numbers(value, &property["exclusiveMinimum"]),
+                Some(Ordering::Less | Ordering::Equal)
+            ) {
+                return Err(refused(format!(
+                    "the argument `{key}` of `{}` must be greater than {}, not {value}",
+                    self.long_name, property["exclusiveMinimum"]
+                )));
+            }
+            if matches!(
+                compare_numbers(value, &property["exclusiveMaximum"]),
+                Some(Ordering::Greater | Ordering::Equal)
+            ) {
+                return Err(refused(format!(
+                    "the argument `{key}` of `{}` must be less than {}, not {value}",
+                    self.long_name, property["exclusiveMaximum"]
+                )));
             }
             if let Some(ty) = property["type"].as_str()
                 && !is_of_type(value, ty)
@@ -6316,17 +6394,19 @@ mod tests {
     }
 
     #[test]
-    fn the_limit_takes_a_count_of_at_least_zero_and_an_optional_order() {
+    fn the_limit_takes_a_count_an_offset_and_an_optional_order() {
         let schema = limit_rows_parameters();
-        assert_eq!(schema["required"], serde_json::json!(["count"]));
+        assert!(schema.get("required").is_none());
         assert_eq!(
             schema["additionalProperties"],
             serde_json::json!(false),
             "the schema is open to a key it does not name"
         );
-        assert_eq!(schema["properties"]["count"]["type"], "integer");
-        assert_eq!(schema["properties"]["count"]["minimum"], 0);
-        assert_eq!(schema["properties"]["count"]["maximum"], i64::MAX);
+        for key in ["count", "offset"] {
+            assert_eq!(schema["properties"][key]["type"], "integer", "{key}");
+            assert_eq!(schema["properties"][key]["minimum"], 0, "{key}");
+            assert_eq!(schema["properties"][key]["maximum"], i64::MAX, "{key}");
+        }
         assert_eq!(schema["properties"]["order_by"]["x-kind"], "order");
         assert_eq!(
             schema["properties"]["order_by"]["x-directions"],
@@ -6336,7 +6416,7 @@ mod tests {
     }
 
     #[test]
-    fn the_limit_keeps_the_first_rows_in_the_order_or_as_they_come() {
+    fn the_limit_keeps_or_skips_rows_in_the_order_or_as_they_come() {
         for (given, query) in [
             (
                 serde_json::json!({ "count": 2 }),
@@ -6350,6 +6430,22 @@ mod tests {
                 serde_json::json!({ "count": 0, "order_by": "amount -- c" }),
                 "SELECT *\nFROM orders\nORDER BY amount -- c\nLIMIT 0",
             ),
+            (
+                serde_json::json!({ "count": 2, "offset": 3 }),
+                "SELECT *\nFROM orders\nLIMIT 2 OFFSET 3",
+            ),
+            (
+                serde_json::json!({ "count": 2, "offset": 3, "order_by": "amount desc" }),
+                "SELECT *\nFROM orders\nORDER BY amount desc\nLIMIT 2 OFFSET 3",
+            ),
+            (
+                serde_json::json!({ "offset": 3 }),
+                "SELECT *\nFROM orders\nOFFSET 3",
+            ),
+            (
+                serde_json::json!({ "offset": 3, "order_by": "amount -- c" }),
+                "SELECT *\nFROM orders\nORDER BY amount -- c\nOFFSET 3",
+            ),
         ] {
             let given = arguments(given);
             let recording = Recording {
@@ -6362,6 +6458,22 @@ mod tests {
                 limit_rows_sql(&recording),
                 format!("CREATE OR REPLACE TABLE \"top_orders\" AS\n{query};\n")
             );
+        }
+    }
+
+    #[test]
+    fn decimal_number_parses_finite_numbers_and_rejects_non_numbers() {
+        assert_eq!(decimal_number("25"), Some(serde_json::json!(25)));
+        assert_eq!(decimal_number("12.5"), Some(serde_json::json!(12.5)));
+        assert_eq!(decimal_number("0.25"), Some(serde_json::json!(0.25)));
+        assert_eq!(decimal_number(".5"), Some(serde_json::json!(0.5)));
+        assert_eq!(decimal_number("-1.5"), Some(serde_json::json!(-1.5)));
+        assert_eq!(decimal_number("1e2"), Some(serde_json::json!(100.0)));
+        assert_eq!(decimal_number("1e400"), Some(serde_json::json!(f64::MAX)));
+        for bad in [
+            "", " 1.5", "1.5 ", "ten", "NaN", "nan", "inf", "-inf", "infinity", ".",
+        ] {
+            assert_eq!(decimal_number(bad), None, "{bad:?}");
         }
     }
 
@@ -6440,8 +6552,20 @@ mod tests {
                 "the argument `count` of `limit-rows` is an integer",
             ),
             (
+                serde_json::json!({ "offset": -1 }),
+                "the argument `offset` of `limit-rows` has a minimum of 0, not -1",
+            ),
+            (
+                serde_json::json!({ "offset": "ten" }),
+                "the argument `offset` of `limit-rows` is an integer",
+            ),
+            (
                 serde_json::json!({ "order_by": "amount" }),
-                "`limit-rows` needs the argument `count`",
+                "`limit-rows` needs `count`, `offset`, or both, and neither was given",
+            ),
+            (
+                serde_json::json!({}),
+                "`limit-rows` needs `count`, `offset`, or both, and neither was given",
             ),
         ] {
             let err = op
@@ -6472,6 +6596,16 @@ mod tests {
         assert!(
             op.admit(&arguments(serde_json::json!({ "count": 2 })))
                 .is_ok()
+        );
+        assert!(
+            op.admit(&arguments(serde_json::json!({ "offset": 3 })))
+                .is_ok()
+        );
+        assert!(
+            op.admit(&arguments(
+                serde_json::json!({ "count": 2, "offset": 3, "order_by": "amount desc" })
+            ))
+            .is_ok()
         );
         for order_by in [
             "amount LIMIT 1",

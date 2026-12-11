@@ -1462,6 +1462,48 @@ fn record_limit_keeps_the_first_rows_in_the_order_given() {
 }
 
 #[test]
+fn record_limit_with_offset_and_skip_only_runs_on_duckdb() {
+    let protocol = Protocol::new();
+    ok(
+        &protocol.arc(&[
+            "operation",
+            "record",
+            "limit-rows",
+            "--on",
+            "orders",
+            "--name",
+            "second_order",
+            "--arg",
+            "count=1",
+            "--arg",
+            "offset=1",
+            "--arg",
+            "order_by=amount desc",
+        ]),
+        "arc operation record limit-rows with offset",
+    );
+    ok(
+        &protocol.arc(&[
+            "operation",
+            "record",
+            "limit-rows",
+            "--on",
+            "orders",
+            "--name",
+            "after_first",
+            "--arg",
+            "offset=1",
+            "--arg",
+            "order_by=amount desc",
+        ]),
+        "arc operation record limit-rows skip only",
+    );
+    ok(&protocol.arc(&["run"]), "arc run");
+    assert_eq!(protocol.ids("second_order"), [2]);
+    assert_eq!(protocol.ids("after_first"), [2, 4, 1]);
+}
+
+#[test]
 fn a_limit_count_that_is_not_a_whole_number_from_zero_or_an_order_the_limit_cannot_follow_is_refused_with_the_directory_untouched()
  {
     let protocol = Protocol::new();
@@ -1485,7 +1527,11 @@ fn a_limit_count_that_is_not_a_whole_number_from_zero_or_an_order_the_limit_cann
         ),
         (
             &["order_by=amount"][..],
-            &["`limit-rows` needs the argument `count`"][..],
+            &["`limit-rows` needs `count`, `offset`, or both"][..],
+        ),
+        (
+            &["offset=-1"][..],
+            &["the argument `offset` of `limit-rows` has a minimum of 0"][..],
         ),
         (
             &["count=2", "order_by=amount LIMIT 1"][..],
