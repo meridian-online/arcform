@@ -262,6 +262,14 @@ fn called_with_each_operator_and_operation_it_returns_what_arc_operation_describ
                 "join-tables",
                 "append-rows",
                 "read-file",
+                "reorder-columns",
+                "split-column",
+                "promote-headers",
+                "set-column-metadata",
+                "encode-column",
+                "scale-column",
+                "map-schema",
+                "cluster-values",
             ]
             .map(String::from),
         )
@@ -309,7 +317,15 @@ fn called_with_no_argument_it_lists_no_operator() {
             "fill-nulls",
             "join-tables",
             "append-rows",
-            "read-file"
+            "read-file",
+            "reorder-columns",
+            "split-column",
+            "promote-headers",
+            "set-column-metadata",
+            "encode-column",
+            "scale-column",
+            "map-schema",
+            "cluster-values"
         ],
         "the listing holds the operations alone, not the operators {operators:?}"
     );
