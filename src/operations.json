@@ -2144,6 +2144,257 @@
   {
    "aliases": [
     {
+     "word": "Backward Fill"
+    },
+    {
+     "source": "Polars",
+     "word": "backward_fill"
+    },
+    {
+     "source": "OpenRefine",
+     "word": "Blank down"
+    },
+    {
+     "word": "FILL"
+    },
+    {
+     "source": "OpenRefine",
+     "word": "Fill down"
+    },
+    {
+     "word": "Forward Fill"
+    },
+    {
+     "source": "Polars",
+     "word": "forward_fill"
+    },
+    {
+     "word": "LAST_VALUE"
+    },
+    {
+     "source": "Apache Hop",
+     "word": "Repeat fields"
+    },
+    {
+     "word": "Replace Missing Values (Series)"
+    },
+    {
+     "source": "VisiData",
+     "word": "setcol-fill"
+    },
+    {
+     "word": "Table.ClearDown"
+    },
+    {
+     "word": "Table.FillDown"
+    },
+    {
+     "word": "Table.FillUp"
+    }
+   ],
+   "long_name": "fill-rows",
+   "sentence": "Fill missing values from the nearest non-null value above or below, or blank out repeated values.",
+   "title": "Fill down or up"
+  },
+  {
+   "aliases": [
+    {
+     "source": "Apache Hop",
+     "word": "Clone row"
+    },
+    {
+     "word": "Expand Array to rows"
+    },
+    {
+     "source": "Polars",
+     "word": "explode"
+    },
+    {
+     "word": "Explode / Unnest"
+    },
+    {
+     "word": "Explode Array or Map Into Rows"
+    },
+    {
+     "word": "Flatten"
+    },
+    {
+     "source": "Apache NiFi",
+     "word": "ForkRecord"
+    },
+    {
+     "word": "Generate Rows"
+    },
+    {
+     "word": "LATERAL VIEW EXPLODE"
+    },
+    {
+     "word": "Normalize"
+    },
+    {
+     "word": "Repeat rows"
+    },
+    {
+     "word": "Split delimited text into rows"
+    },
+    {
+     "word": "Split field to rows"
+    },
+    {
+     "source": "Apache Hop",
+     "word": "Split fields to rows"
+    },
+    {
+     "word": "Split into rows"
+    },
+    {
+     "word": "Split JSON array"
+    },
+    {
+     "source": "OpenRefine",
+     "word": "Split multi-valued cells"
+    },
+    {
+     "source": "Apache NiFi",
+     "word": "SplitJson"
+    },
+    {
+     "word": "Splitrows"
+    },
+    {
+     "word": "Table.ExpandListColumn"
+    },
+    {
+     "word": "Table.Repeat"
+    },
+    {
+     "source": "Ibis",
+     "word": "TableUnnest"
+    },
+    {
+     "word": "tDuplicateRow"
+    },
+    {
+     "word": "tNormalize"
+    },
+    {
+     "source": "VisiData",
+     "word": "unfurl-col"
+    },
+    {
+     "source": "KNIME",
+     "word": "Ungroup"
+    },
+    {
+     "source": "DuckDB",
+     "word": "unnest"
+    },
+    {
+     "source": "DataFusion",
+     "word": "unnest_columns"
+    },
+    {
+     "source": "DataFusion",
+     "word": "unnest_outer"
+    },
+    {
+     "source": "DuckDB",
+     "word": "Unnesting"
+    }
+   ],
+   "long_name": "expand-rows",
+   "sentence": "Expand a list column, delimited text or a per-row range into one row per element.",
+   "title": "Split a list into rows"
+  },
+  {
+   "aliases": [
+    {
+     "source": "Polars",
+     "word": "__setitem__"
+    },
+    {
+     "source": "OpenRefine",
+     "word": "Add blank rows"
+    },
+    {
+     "source": "VisiData",
+     "word": "add-row"
+    },
+    {
+     "source": "VisiData",
+     "word": "add-rows"
+    },
+    {
+     "source": "VisiData",
+     "word": "autoedit-N"
+    },
+    {
+     "source": "KNIME",
+     "word": "Cell Updater"
+    },
+    {
+     "source": "KNIME",
+     "word": "Constant Value Row Appender"
+    },
+    {
+     "source": "DuckDB",
+     "word": "DELETE"
+    },
+    {
+     "source": "VisiData",
+     "word": "delete-row"
+    },
+    {
+     "source": "OpenRefine",
+     "word": "Edit one cell at a time"
+    },
+    {
+     "word": "Edit Value"
+    },
+    {
+     "source": "VisiData",
+     "word": "edit-cell"
+    },
+    {
+     "word": "Set Data"
+    },
+    {
+     "source": "VisiData",
+     "word": "setcol-input"
+    },
+    {
+     "source": "VisiData",
+     "word": "sysedit-cell"
+    },
+    {
+     "source": "VisiData",
+     "word": "sysedit-selected"
+    },
+    {
+     "source": "KNIME",
+     "word": "Table Editor (JavaScript) (legacy)"
+    },
+    {
+     "word": "Table.InsertRows"
+    },
+    {
+     "word": "Table.ReplaceMatchingRows"
+    },
+    {
+     "word": "Table.ReplaceRows"
+    },
+    {
+     "source": "DuckDB",
+     "word": "UPDATE"
+    }
+   ],
+   "long_name": "patch-rows",
+   "sentence": "Apply a patch table joined on key columns to update cells, replace rows, delete rows or insert new rows.",
+   "title": "Edit cells by hand"
+  },
+  {
+   "aliases": [
+    {
      "source": "SQLMesh",
      "word": "@JOIN"
     },

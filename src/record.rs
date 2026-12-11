@@ -633,6 +633,18 @@ const SAMPLE_ROWS: &str = "sample-rows";
 /// [`FILTER_ROWS`] is.
 const NUMBER_ROWS: &str = "number-rows";
 
+/// The long name of the operation that fills missing values down or up across
+/// rows (or blanks out repeated values), written once as [`FILTER_ROWS`] is.
+const FILL_ROWS: &str = "fill-rows";
+
+/// The long name of the operation that expands each row into several rows from
+/// a list column, delimited text or a range, written once as [`FILTER_ROWS`] is.
+const EXPAND_ROWS: &str = "expand-rows";
+
+/// The long name of the operation that applies a patch table joined on key
+/// columns, written once as [`FILTER_ROWS`] is.
+const PATCH_ROWS: &str = "patch-rows";
+
 /// The long name of the operation that fills a column's missing values, written
 /// once as [`FILTER_ROWS`] is.
 const FILL_NULLS: &str = "fill-nulls";
@@ -1226,6 +1238,111 @@ const CATALOGUE: &[Operation] = &[
         recognised: None,
         checks: Some(number_rows_checks),
         reads_checks: None,
+        notes: None,
+    },
+    Operation {
+        long_name: FILL_ROWS,
+        stage: Stage::Shape,
+        summary: "Fills missing values down or up across rows, or blanks out repeated values, in order or within groups.",
+        reads: &[
+            Role {
+                name: "table",
+                kind: "table",
+                list: false,
+                required: true,
+                of: None,
+                min_items: None,
+                description: "The table whose rows are filled or blanked.",
+            },
+            Role {
+                name: "column",
+                kind: "column",
+                list: false,
+                required: false,
+                of: Some("table"),
+                min_items: None,
+                description: "A column to fill or blank, which `columns` names.",
+            },
+        ],
+        writes: &[STEP_TABLE],
+        parameters: fill_rows_parameters,
+        sql: fill_rows_sql,
+        recognised: None,
+        checks: Some(fill_rows_checks),
+        reads_checks: None,
+        notes: None,
+    },
+    Operation {
+        long_name: EXPAND_ROWS,
+        stage: Stage::Shape,
+        summary: "Expands each row into several rows from a list column, delimited text or a per-row range.",
+        reads: &[
+            Role {
+                name: "table",
+                kind: "table",
+                list: false,
+                required: true,
+                of: None,
+                min_items: None,
+                description: "The table whose rows are expanded.",
+            },
+            Role {
+                name: "column",
+                kind: "column",
+                list: false,
+                required: false,
+                of: Some("table"),
+                min_items: None,
+                description: "A list or delimited text column to expand, which `column` names.",
+            },
+        ],
+        writes: &[STEP_TABLE],
+        parameters: expand_rows_parameters,
+        sql: expand_rows_sql,
+        recognised: None,
+        checks: Some(expand_rows_checks),
+        reads_checks: None,
+        notes: None,
+    },
+    Operation {
+        long_name: PATCH_ROWS,
+        stage: Stage::Shape,
+        summary: "Applies a patch table joined on key columns to update cells, replace rows, delete rows or insert new rows.",
+        reads: &[
+            Role {
+                name: "table",
+                kind: "table",
+                list: false,
+                required: true,
+                of: None,
+                min_items: None,
+                description: "The table whose rows are patched.",
+            },
+            Role {
+                name: "column",
+                kind: "column",
+                list: false,
+                required: false,
+                of: Some("table"),
+                min_items: None,
+                description: "A column of the table, which `keys` or `columns` may name with others.",
+            },
+            Role {
+                name: "patch",
+                kind: "table",
+                list: false,
+                required: true,
+                of: None,
+                min_items: None,
+                description: "The patch table holding edits keyed by `keys`.",
+            },
+        ],
+        writes: &[STEP_TABLE],
+        parameters: patch_rows_parameters,
+        sql: patch_rows_sql,
+        recognised: None,
+        checks: Some(patch_rows_checks),
+        reads_checks: Some(patch_rows_reads_checks),
         notes: None,
     },
     Operation {
@@ -2734,6 +2851,554 @@ fn probe_window(
         return Err(refused(format!(
             "the order `order_by` of `{operation}` holds a constant, which inside the window is \
              the same value for every row, not a column, so every row would tie: {o}"
+        )));
+    }
+    Ok(())
+}
+
+/// The directions [`FILL_ROWS`] offers: forward fill (`down`), backward fill
+/// (`up`), and erasing consecutive repeated values (`blank_down`). The first
+/// is the default.
+const FILL_DIRECTIONS: [&str; 3] = ["down", "up", "blank_down"];
+
+/// The `parameters` schema of [`FILL_ROWS`]: a required non-empty list of
+/// column names `columns`, optional `direction` (`down` by default), optional
+/// `order_by` and optional `partition_by`. Closed to any other key.
+fn fill_rows_parameters() -> serde_json::Value {
+    serde_json::json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+            "columns": {
+                "type": "array",
+                "items": { "type": "string", "x-kind": "column", "x-of": ["table"] },
+                "minItems": 1,
+                "description": "The columns to fill or blank, as the table names them; names, not SQL, \
+                    so a name that needs quotes is given without them. On the command line a comma separates \
+                    them (`columns=region,product`), or give a JSON list (`columns=[\"north, south\"]`).",
+            },
+            "direction": {
+                "type": "string",
+                "enum": FILL_DIRECTIONS,
+                "default": FILL_DIRECTIONS[0],
+                "description": "How values propagate across rows: `down` fills each null from the nearest \
+                    non-null value above it, `up` from the nearest non-null value below it, and `blank_down` \
+                    replaces a value with null when it repeats the row immediately above it.",
+            },
+            "order_by": {
+                "type": "string",
+                "description": "How rows are ordered before filling or blanking: any SQL `ORDER BY` clause, \
+                    recorded as written. Without an order, DuckDB fills in scan order, which it does not promise \
+                    to be the same from one run to the next. A literal constant is refused. \
+                    The directions listed are the ones offered by word, not a limit.",
+                "x-kind": "order",
+                "x-directions": directions(),
+            },
+            "partition_by": {
+                "type": "string",
+                "description": "A SQL list of expressions to fill or blank within each group without crossing \
+                    group boundaries, recorded as written, with no alias (`region`, `region, product`). \
+                    A literal constant is refused.",
+                "x-kind": "partition",
+            }
+        },
+        "required": ["columns"],
+    })
+}
+
+/// The SQL step of [`FILL_ROWS`]: replaces each column in `columns` in place
+/// via `SELECT * REPLACE (...)` with `last_value(... IGNORE NULLS)` (`down`),
+/// `first_value(... IGNORE NULLS)` (`up`), or a `lag(...)` comparison
+/// (`blank_down`).
+fn fill_rows_sql(recording: &Recording) -> String {
+    let direction = recording
+        .arguments
+        .get("direction")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or(FILL_DIRECTIONS[0]);
+    let partition_by = recording
+        .arguments
+        .get("partition_by")
+        .and_then(serde_json::Value::as_str);
+    let order_by = recording
+        .arguments
+        .get("order_by")
+        .and_then(serde_json::Value::as_str);
+    let frame = match direction {
+        "down" => Some("ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW"),
+        "up" => Some("ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING"),
+        _ => None,
+    };
+    let spec = window_spec(partition_by, order_by, frame);
+    let replacements: Vec<String> = recording
+        .arguments
+        .get("columns")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(serde_json::Value::as_str)
+        .map(|col| {
+            let c = column_ident(col);
+            match direction {
+                "down" => format!("last_value({c} IGNORE NULLS) OVER ({spec}) AS {c}"),
+                "up" => format!("first_value({c} IGNORE NULLS) OVER ({spec}) AS {c}"),
+                _ => format!(
+                    "CASE WHEN row_number() OVER ({spec}) > 1 AND {c} IS NOT DISTINCT FROM lag({c}) OVER ({spec}) THEN NULL ELSE {c} END AS {c}"
+                ),
+            }
+        })
+        .collect();
+    format!(
+        "CREATE OR REPLACE TABLE {} AS\nSELECT * REPLACE ({})\nFROM {};\n",
+        quote_ident(recording.name),
+        replacements.join(", "),
+        from_ident(recording.on),
+    )
+}
+
+/// Whether `fill-rows`' columns are distinct (case-insensitive) and whether
+/// `partition_by` and `order_by` read as one window with the expected frame
+/// and no literal constants.
+fn fill_rows_checks(arguments: &serde_json::Map<String, serde_json::Value>) -> Result<()> {
+    let mut seen = std::collections::HashSet::new();
+    for col in arguments
+        .get("columns")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(serde_json::Value::as_str)
+    {
+        if !seen.insert(col.to_lowercase()) {
+            return Err(refused(format!(
+                "the column `{col}` is in `columns` of `{FILL_ROWS}` twice, in any case, as \
+                 DuckDB folds a name; each column is filled once"
+            )));
+        }
+    }
+    let partition_by = arguments
+        .get("partition_by")
+        .and_then(serde_json::Value::as_str);
+    let order_by = arguments
+        .get("order_by")
+        .and_then(serde_json::Value::as_str);
+    if partition_by.is_some() || order_by.is_some() {
+        let direction = arguments
+            .get("direction")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or(FILL_DIRECTIONS[0]);
+        let (call, expected_fn, frame, start, end) = match direction {
+            "down" => (
+                "last_value(x IGNORE NULLS)",
+                "last_value",
+                Some("ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW"),
+                "UNBOUNDED_PRECEDING",
+                "CURRENT_ROW_ROWS",
+            ),
+            "up" => (
+                "first_value(x IGNORE NULLS)",
+                "first_value",
+                Some("ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING"),
+                "CURRENT_ROW_ROWS",
+                "UNBOUNDED_FOLLOWING",
+            ),
+            _ => (
+                "lag(x)",
+                "lag",
+                None,
+                "UNBOUNDED_PRECEDING",
+                "CURRENT_ROW_RANGE",
+            ),
+        };
+        probe_window(
+            FILL_ROWS,
+            call,
+            expected_fn,
+            partition_by,
+            order_by,
+            frame,
+            start,
+            end,
+        )?;
+    }
+    Ok(())
+}
+
+/// The `parameters` schema of [`EXPAND_ROWS`]: either column expansion
+/// (`column`, optional `separator`, optional `into`) or range expansion
+/// (`range_start`, `range_stop`, optional `range_step`, required `into`), both
+/// with optional `keep_empty`. Closed to any other key.
+fn expand_rows_parameters() -> serde_json::Value {
+    serde_json::json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+            "column": {
+                "type": "string",
+                "description": "The list/array column to unnest into rows, or (with `separator`) the text column \
+                    to split and unnest; a name, not SQL. Mutually exclusive with `range_start`/`range_stop`/`range_step`.",
+                "x-kind": "column",
+                "x-of": ["table"],
+            },
+            "separator": {
+                "type": "string",
+                "description": "Literal delimiter string to split `column` on with `string_split` before unnesting \
+                    (`|`, `, `). Requires `column`.",
+            },
+            "range_start": {
+                "type": "string",
+                "description": "Start SQL expression for a per-row `generate_series` range (`1`, `start_date`). \
+                    Given with `range_stop` and `into`; mutually exclusive with `column`.",
+                "x-kind": "expression",
+            },
+            "range_stop": {
+                "type": "string",
+                "description": "Inclusive stop SQL expression for a per-row `generate_series` range (`3`, `copies`, `end_date`). \
+                    Given with `range_start` and `into`; mutually exclusive with `column`.",
+                "x-kind": "expression",
+            },
+            "range_step": {
+                "type": "string",
+                "description": "Optional step SQL expression for `generate_series` (`1`, `INTERVAL 1 DAY`). \
+                    Requires `range_start` and `range_stop`.",
+                "x-kind": "expression",
+            },
+            "into": {
+                "type": "string",
+                "description": "Name of a new column to hold each expanded value; a name, not SQL. \
+                    Optional in `column` mode (when omitted, replaces `column` in place); required in range mode. \
+                    A name the table already has fails the run; added as `__arc_expanded` first and renamed.",
+                "x-kind": "column",
+                "x-new": true,
+            },
+            "keep_empty": {
+                "type": "boolean",
+                "default": false,
+                "description": "When `true`, rows whose list, split or range is empty or null are kept as one row \
+                    with a null expanded value instead of dropped.",
+            }
+        },
+    })
+}
+
+/// The SQL step of [`EXPAND_ROWS`]: unnests a list column, a `string_split`
+/// result, or a `generate_series` range, optionally preserving empty/null rows
+/// with `CASE WHEN len(...) > 0 THEN ... ELSE [NULL] END`. Writes
+/// `SELECT * REPLACE` when expanding `column` in place, or a transaction with
+/// `ALTER TABLE ... RENAME COLUMN __arc_expanded TO <into>` when adding a new
+/// column.
+fn expand_rows_sql(recording: &Recording) -> String {
+    let table = quote_ident(recording.name);
+    let from = from_ident(recording.on);
+    let keep_empty = recording
+        .arguments
+        .get("keep_empty")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let inner = if recording.arguments.contains_key("column") {
+        let col = recording.column("column");
+        match recording
+            .arguments
+            .get("separator")
+            .and_then(serde_json::Value::as_str)
+        {
+            Some(sep) => format!("string_split({col}, '{}')", sep.replace('\'', "''")),
+            None => col,
+        }
+    } else {
+        let start = recording.text("range_start");
+        let stop = recording.text("range_stop");
+        match recording
+            .arguments
+            .get("range_step")
+            .and_then(serde_json::Value::as_str)
+        {
+            Some(step) => format!("generate_series({start}, {stop}, {step})"),
+            None => format!("generate_series({start}, {stop})"),
+        }
+    };
+    let list_expr = if keep_empty {
+        format!("CASE WHEN len({inner}) > 0 THEN {inner} ELSE [NULL] END")
+    } else {
+        inner
+    };
+    if recording.arguments.contains_key("into") {
+        let into = recording.column("into");
+        format!(
+            "BEGIN TRANSACTION;\nCREATE OR REPLACE TABLE {table} AS\nSELECT *, unnest({list_expr}) AS __arc_expanded\nFROM {from};\nALTER TABLE {table} RENAME COLUMN __arc_expanded TO {into};\nCOMMIT;\n"
+        )
+    } else {
+        let col = recording.column("column");
+        format!(
+            "CREATE OR REPLACE TABLE {table} AS\nSELECT * REPLACE (unnest({list_expr}) AS {col})\nFROM {from};\n"
+        )
+    }
+}
+
+/// Whether `expand-rows`' arguments pick exactly one mode (column or range),
+/// hold a safe `separator`, and form one `generate_series(...)` expression in
+/// range mode.
+fn expand_rows_checks(arguments: &serde_json::Map<String, serde_json::Value>) -> Result<()> {
+    let has_col = arguments.contains_key("column");
+    let has_sep = arguments.contains_key("separator");
+    let has_start = arguments.contains_key("range_start");
+    let has_stop = arguments.contains_key("range_stop");
+    let has_step = arguments.contains_key("range_step");
+    let has_into = arguments.contains_key("into");
+    let has_range = has_start || has_stop || has_step;
+
+    if has_col && has_range {
+        return Err(refused(format!(
+            "`{EXPAND_ROWS}` expands either `column` or a range (`range_start` and `range_stop`), \
+             not both"
+        )));
+    }
+    if !has_col && !has_range {
+        return Err(refused(format!(
+            "`{EXPAND_ROWS}` needs either `column` or both `range_start` and `range_stop`"
+        )));
+    }
+    if has_sep && !has_col {
+        return Err(refused(format!(
+            "`separator` of `{EXPAND_ROWS}` needs `column` as well"
+        )));
+    }
+    if let Some(sep) = arguments
+        .get("separator")
+        .and_then(serde_json::Value::as_str)
+        && sep.contains('\0')
+    {
+        return Err(refused(format!(
+            "`separator` of `{EXPAND_ROWS}` holds a NUL byte"
+        )));
+    }
+    if has_range {
+        if !has_start || !has_stop {
+            return Err(refused(format!(
+                "`{EXPAND_ROWS}` range mode needs both `range_start` and `range_stop`"
+            )));
+        }
+        if !has_into {
+            return Err(refused(format!(
+                "`{EXPAND_ROWS}` range mode needs `into` to name the new column"
+            )));
+        }
+        let start = arguments["range_start"].as_str().unwrap_or_default();
+        let stop = arguments["range_stop"].as_str().unwrap_or_default();
+        let call = match arguments
+            .get("range_step")
+            .and_then(serde_json::Value::as_str)
+        {
+            Some(step) => format!("generate_series({start}, {stop}, {step})"),
+            None => format!("generate_series({start}, {stop})"),
+        };
+        let probe = format!("SELECT 1, {call} AS {SENTINEL}");
+        let ok = probe_items(&probe).is_some_and(|items| {
+            matches!(
+                items.as_slice(),
+                [_, item]
+                    if item["alias"] == SENTINEL
+                        && item["class"] == "FUNCTION"
+                        && item["function_name"] == "generate_series"
+                        && one_value_per_row(item).is_ok()
+            )
+        });
+        if !ok {
+            return Err(refused(format!(
+                "the range expressions of `{EXPAND_ROWS}` do not read as one `generate_series` \
+                 call: {call}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// The `parameters` schema of [`PATCH_ROWS`]: required `keys` (column names
+/// shared by `table` and `patch`), optional `columns` (columns of `table`
+/// updated from `patch`), and optional `action_column` (column of `patch`
+/// holding `'update'`, `'replace'`, `'delete'` or `'insert'`). At least one of
+/// `columns` or `action_column` must be given. Closed to any other key.
+fn patch_rows_parameters() -> serde_json::Value {
+    serde_json::json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+            "keys": {
+                "type": "array",
+                "items": { "type": "string", "x-kind": "column", "x-of": ["table", "patch"] },
+                "minItems": 1,
+                "description": "Key columns present in both `table` and `patch` that match rows to edit; \
+                    names, not SQL. Each key in `patch` should appear at most once for non-insert actions.",
+            },
+            "columns": {
+                "type": "array",
+                "items": { "type": "string", "x-kind": "column", "x-of": ["table", "patch"] },
+                "minItems": 1,
+                "description": "Columns of `table` to overwrite from `patch` when matched: a non-null value in \
+                    `patch` replaces `table`'s value while null leaves it unchanged (or sets null under \
+                    `action_column = 'replace'`). Required unless `action_column` is given.",
+            },
+            "action_column": {
+                "type": "string",
+                "description": "Optional column of `patch` naming the edit action for each row: `'update'` \
+                    (or null, default: coalesce non-null cells in `columns`), `'replace'` (overwrite cells in \
+                    `columns` including with null), `'delete'` (remove the matching row), or `'insert'` \
+                    (append the patch row, excluding `action_column`, matched by column name).",
+                "x-kind": "column",
+                "x-of": ["patch"],
+            }
+        },
+        "required": ["keys"],
+    })
+}
+
+/// The SQL step of [`PATCH_ROWS`]: left-joins `table` (`__arc_base`) to
+/// `patch` (`__arc_patch`) on `keys` and updates `columns` in place with
+/// `REPLACE`. When `action_column` is set, `'insert'` rows are held out of the
+/// join and appended with `UNION ALL BY NAME`, `'delete'` rows are filtered
+/// out, and `'replace'` overwrites `columns` without coalescing.
+fn patch_rows_sql(recording: &Recording) -> String {
+    let table = quote_ident(recording.name);
+    let base = from_ident(recording.on);
+    let patch = from_ident(recording.reads.one("patch"));
+    let keys = recording
+        .arguments
+        .get("keys")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(serde_json::Value::as_str)
+        .map(column_ident)
+        .collect::<Vec<_>>()
+        .join(", ");
+    let cols: Vec<String> = recording
+        .arguments
+        .get("columns")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(serde_json::Value::as_str)
+        .map(column_ident)
+        .collect();
+
+    if recording.arguments.contains_key("action_column") {
+        let act = recording.column("action_column");
+        let select_base = if cols.is_empty() {
+            "__arc_base.*".to_string()
+        } else {
+            let replaces = cols
+                .iter()
+                .map(|c| {
+                    format!(
+                        "CASE WHEN __arc_patch.{act} = 'replace' THEN __arc_patch.{c} ELSE coalesce(__arc_patch.{c}, __arc_base.{c}) END AS {c}"
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("__arc_base.* REPLACE ({replaces})")
+        };
+        format!(
+            "CREATE OR REPLACE TABLE {table} AS\n\
+             SELECT {select_base}\n\
+             FROM {base} AS __arc_base\n\
+             LEFT JOIN (SELECT * FROM {patch} WHERE {act} IS DISTINCT FROM 'insert') AS __arc_patch USING ({keys})\n\
+             WHERE __arc_patch.{act} IS DISTINCT FROM 'delete'\n\
+             UNION ALL BY NAME\n\
+             SELECT * EXCLUDE ({act})\n\
+             FROM {patch}\n\
+             WHERE {act} = 'insert';\n"
+        )
+    } else {
+        let replaces = cols
+            .iter()
+            .map(|c| format!("coalesce(__arc_patch.{c}, __arc_base.{c}) AS {c}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(
+            "CREATE OR REPLACE TABLE {table} AS\n\
+             SELECT __arc_base.* REPLACE ({replaces})\n\
+             FROM {base} AS __arc_base\n\
+             LEFT JOIN {patch} AS __arc_patch USING ({keys});\n"
+        )
+    }
+}
+
+/// Whether `patch-rows`' arguments specify at least one of `columns` or
+/// `action_column`, have no duplicate column names in `keys` or `columns`, and
+/// keep `keys`, `columns`, and `action_column` disjoint (case-insensitive).
+fn patch_rows_checks(arguments: &serde_json::Map<String, serde_json::Value>) -> Result<()> {
+    let has_cols = arguments.contains_key("columns");
+    let action = arguments
+        .get("action_column")
+        .and_then(serde_json::Value::as_str);
+    if !has_cols && action.is_none() {
+        return Err(refused(format!(
+            "`{PATCH_ROWS}` needs `columns`, `action_column`, or both, and neither was given"
+        )));
+    }
+    let mut key_set = std::collections::HashSet::new();
+    for key in arguments
+        .get("keys")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(serde_json::Value::as_str)
+    {
+        if !key_set.insert(key.to_lowercase()) {
+            return Err(refused(format!(
+                "the key `{key}` is in `keys` of `{PATCH_ROWS}` twice, in any case, as DuckDB \
+                 folds a name; a patch joins on each key once"
+            )));
+        }
+    }
+    let mut col_set = std::collections::HashSet::new();
+    for col in arguments
+        .get("columns")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(serde_json::Value::as_str)
+    {
+        let folded = col.to_lowercase();
+        if !col_set.insert(folded.clone()) {
+            return Err(refused(format!(
+                "the column `{col}` is in `columns` of `{PATCH_ROWS}` twice, in any case, as \
+                 DuckDB folds a name; each column is patched once"
+            )));
+        }
+        if key_set.contains(&folded) {
+            return Err(refused(format!(
+                "the column `{col}` of `{PATCH_ROWS}` is in both `keys` and `columns`; a key \
+                 column identifies rows and cannot be patched in place"
+            )));
+        }
+    }
+    if let Some(act) = action {
+        let folded = act.to_lowercase();
+        if key_set.contains(&folded) {
+            return Err(refused(format!(
+                "`action_column` `{act}` of `{PATCH_ROWS}` is also in `keys`"
+            )));
+        }
+        if col_set.contains(&folded) {
+            return Err(refused(format!(
+                "`action_column` `{act}` of `{PATCH_ROWS}` is also in `columns`"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Whether the tables [`PATCH_ROWS`] reads are distinct: `table` and `patch`
+/// cannot name the same table in any case.
+fn patch_rows_reads_checks(reads: &Reads) -> Result<()> {
+    let (table, patch) = (reads.one("table"), reads.one("patch"));
+    if table.to_lowercase() == patch.to_lowercase() {
+        return Err(refused(format!(
+            "`{PATCH_ROWS}` reads `{patch}` as both `table` and `patch`; a table is not patched \
+             against itself"
         )));
     }
     Ok(())
@@ -6375,7 +7040,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(seen, 9, "the column arguments the catalogue holds changed");
+        assert_eq!(seen, 15, "the column arguments the catalogue holds changed");
         let new_ones = |op: &str| -> Vec<String> {
             let schema = (operation(op).unwrap().parameters)();
             schema["properties"]
@@ -6390,7 +7055,10 @@ mod tests {
         assert_eq!(new_ones(DERIVE_COLUMN), ["column"]);
         assert_eq!(new_ones(SAMPLE_ROWS), ["split_column"]);
         assert_eq!(new_ones(NUMBER_ROWS), ["column"]);
+        assert_eq!(new_ones(EXPAND_ROWS), ["into"]);
         assert!(new_ones(HIDE_COLUMN).is_empty());
+        assert!(new_ones(FILL_ROWS).is_empty());
+        assert!(new_ones(PATCH_ROWS).is_empty());
     }
 
     #[test]
@@ -7562,6 +8230,282 @@ mod tests {
                 .to_string();
             assert!(err.contains(expected), "{bad}: got {err}");
         }
+    }
+
+    #[test]
+    fn fill_rows_writes_down_up_and_blank_down_sql_and_validates_inputs() {
+        let op = operation(FILL_ROWS).unwrap();
+        let schema = fill_rows_parameters();
+        assert_eq!(schema["required"], serde_json::json!(["columns"]));
+        assert_eq!(schema["additionalProperties"], serde_json::json!(false));
+        assert_eq!(
+            schema["properties"]["direction"]["enum"],
+            serde_json::json!(FILL_DIRECTIONS)
+        );
+
+        let sql_of = |given: serde_json::Value| {
+            let given = arguments(given);
+            fill_rows_sql(&Recording {
+                name: "filled",
+                on: "orders",
+                reads: &Reads::default(),
+                arguments: &given,
+            })
+        };
+        assert_eq!(
+            sql_of(serde_json::json!({ "columns": ["region"], "order_by": "id" })),
+            "CREATE OR REPLACE TABLE \"filled\" AS\nSELECT * REPLACE (last_value(region IGNORE NULLS) OVER (ORDER BY id\nROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS region)\nFROM orders;\n"
+        );
+        assert_eq!(
+            sql_of(
+                serde_json::json!({ "columns": ["region"], "direction": "up", "partition_by": "product", "order_by": "id" })
+            ),
+            "CREATE OR REPLACE TABLE \"filled\" AS\nSELECT * REPLACE (first_value(region IGNORE NULLS) OVER (PARTITION BY product\nORDER BY id\nROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) AS region)\nFROM orders;\n"
+        );
+        let blank = sql_of(
+            serde_json::json!({ "columns": ["region"], "direction": "blank_down", "order_by": "id" }),
+        );
+        assert!(blank.contains("IS NOT DISTINCT FROM lag(region)"));
+
+        for ok_case in [
+            serde_json::json!({ "columns": ["region"] }),
+            serde_json::json!({ "columns": ["region", "product"], "direction": "up", "order_by": "id" }),
+            serde_json::json!({ "columns": ["region"], "direction": "blank_down", "partition_by": "product", "order_by": "id" }),
+        ] {
+            let res = op.admit(&arguments(ok_case.clone()));
+            assert!(res.is_ok(), "{ok_case} refused: {res:?}");
+        }
+        for (bad, expected) in [
+            (
+                serde_json::json!({ "columns": [] }),
+                "shorter than its `minItems`",
+            ),
+            (
+                serde_json::json!({ "columns": ["region", "REGION"] }),
+                "in `columns` of `fill-rows` twice",
+            ),
+            (
+                serde_json::json!({ "columns": ["region"], "direction": "sideways" }),
+                "is one of",
+            ),
+            (
+                serde_json::json!({ "columns": ["region"], "order_by": "1" }),
+                "holds a constant",
+            ),
+            (
+                serde_json::json!({ "columns": ["region"], "partition_by": "'x'" }),
+                "holds a constant",
+            ),
+            (
+                serde_json::json!({ "columns": ["region"], "order_by": "id LIMIT 1" }),
+                "do not read as one `last_value` window",
+            ),
+        ] {
+            let err = op
+                .admit(&arguments(bad.clone()))
+                .expect_err(expected)
+                .to_string();
+            assert!(err.contains(expected), "{bad}: got {err}");
+        }
+    }
+
+    #[test]
+    fn expand_rows_writes_list_split_and_range_sql_and_validates_inputs() {
+        let op = operation(EXPAND_ROWS).unwrap();
+        let sql_of = |given: serde_json::Value| {
+            let given = arguments(given);
+            expand_rows_sql(&Recording {
+                name: "expanded",
+                on: "orders",
+                reads: &Reads::default(),
+                arguments: &given,
+            })
+        };
+        assert_eq!(
+            sql_of(serde_json::json!({ "column": "items" })),
+            "CREATE OR REPLACE TABLE \"expanded\" AS\nSELECT * REPLACE (unnest(items) AS items)\nFROM orders;\n"
+        );
+        assert_eq!(
+            sql_of(
+                serde_json::json!({ "column": "tags", "separator": "|", "into": "tag", "keep_empty": true })
+            ),
+            "BEGIN TRANSACTION;\nCREATE OR REPLACE TABLE \"expanded\" AS\nSELECT *, unnest(CASE WHEN len(string_split(tags, '|')) > 0 THEN string_split(tags, '|') ELSE [NULL] END) AS __arc_expanded\nFROM orders;\nALTER TABLE \"expanded\" RENAME COLUMN __arc_expanded TO tag;\nCOMMIT;\n"
+        );
+        assert_eq!(
+            sql_of(
+                serde_json::json!({ "range_start": "start_d", "range_stop": "end_d", "range_step": "INTERVAL 1 DAY", "into": "day" })
+            ),
+            "BEGIN TRANSACTION;\nCREATE OR REPLACE TABLE \"expanded\" AS\nSELECT *, unnest(generate_series(start_d, end_d, INTERVAL 1 DAY)) AS __arc_expanded\nFROM orders;\nALTER TABLE \"expanded\" RENAME COLUMN __arc_expanded TO day;\nCOMMIT;\n"
+        );
+
+        for ok_case in [
+            serde_json::json!({ "column": "items" }),
+            serde_json::json!({ "column": "items", "keep_empty": true }),
+            serde_json::json!({ "column": "tags", "separator": ",", "into": "tag" }),
+            serde_json::json!({ "range_start": "1", "range_stop": "copies", "into": "copy" }),
+            serde_json::json!({ "range_start": "start_d", "range_stop": "end_d", "range_step": "INTERVAL 1 DAY", "into": "day", "keep_empty": true }),
+        ] {
+            let res = op.admit(&arguments(ok_case.clone()));
+            assert!(res.is_ok(), "{ok_case} refused: {res:?}");
+        }
+        for (bad, expected) in [
+            (
+                serde_json::json!({}),
+                "needs either `column` or both `range_start` and `range_stop`",
+            ),
+            (
+                serde_json::json!({ "column": "items", "range_start": "1", "range_stop": "3", "into": "x" }),
+                "expands either `column` or a range",
+            ),
+            (
+                serde_json::json!({ "separator": "|" }),
+                "needs either `column` or both `range_start` and `range_stop`",
+            ),
+            (
+                serde_json::json!({ "range_start": "1", "range_stop": "3", "separator": "|", "into": "x" }),
+                "`separator` of `expand-rows` needs `column` as well",
+            ),
+            (
+                serde_json::json!({ "range_start": "1", "into": "x" }),
+                "range mode needs both `range_start` and `range_stop`",
+            ),
+            (
+                serde_json::json!({ "range_start": "1", "range_stop": "3" }),
+                "range mode needs `into` to name the new column",
+            ),
+            (
+                serde_json::json!({ "column": "tags", "separator": "a\0b" }),
+                "holds a NUL byte",
+            ),
+            (
+                serde_json::json!({ "column": "items", "keep_empty": "yes" }),
+                "is a boolean",
+            ),
+        ] {
+            let err = op
+                .admit(&arguments(bad.clone()))
+                .expect_err(expected)
+                .to_string();
+            assert!(err.contains(expected), "{bad}: got {err}");
+        }
+    }
+
+    #[test]
+    fn patch_rows_writes_join_and_action_sql_and_validates_reads_and_args() {
+        let op = operation(PATCH_ROWS).unwrap();
+        let reads = Reads(vec![
+            ("table", vec!["orders".to_string()]),
+            ("patch", vec!["edits".to_string()]),
+        ]);
+        let sql_of = |given: serde_json::Value| {
+            let given = arguments(given);
+            patch_rows_sql(&Recording {
+                name: "patched",
+                on: "orders",
+                reads: &reads,
+                arguments: &given,
+            })
+        };
+        assert_eq!(
+            sql_of(serde_json::json!({ "keys": ["order_id"], "columns": ["amount"] })),
+            "CREATE OR REPLACE TABLE \"patched\" AS\nSELECT __arc_base.* REPLACE (coalesce(__arc_patch.amount, __arc_base.amount) AS amount)\nFROM orders AS __arc_base\nLEFT JOIN edits AS __arc_patch USING (order_id);\n"
+        );
+        let with_action = sql_of(serde_json::json!({
+            "keys": ["order_id"],
+            "columns": ["amount"],
+            "action_column": "_action",
+        }));
+        assert!(with_action.contains("CASE WHEN __arc_patch._action = 'replace'"));
+        assert!(with_action.contains("WHERE _action IS DISTINCT FROM 'insert'"));
+        assert!(with_action.contains("WHERE __arc_patch._action IS DISTINCT FROM 'delete'"));
+        assert!(with_action.contains(
+            "UNION ALL BY NAME\nSELECT * EXCLUDE (_action)\nFROM edits\nWHERE _action = 'insert';\n"
+        ));
+
+        let delete_insert_only = sql_of(serde_json::json!({
+            "keys": ["order_id"],
+            "action_column": "_action",
+        }));
+        assert!(delete_insert_only.contains("SELECT __arc_base.*\nFROM orders AS __arc_base"));
+
+        for ok_case in [
+            serde_json::json!({ "keys": ["order_id"], "columns": ["amount", "region"] }),
+            serde_json::json!({ "keys": ["order_id"], "action_column": "_action" }),
+            serde_json::json!({ "keys": ["order_id"], "columns": ["amount"], "action_column": "_action" }),
+        ] {
+            let res = op.admit(&arguments(ok_case.clone()));
+            assert!(res.is_ok(), "{ok_case} refused: {res:?}");
+        }
+        for (bad, expected) in [
+            (
+                serde_json::json!({ "keys": ["order_id"] }),
+                "needs `columns`, `action_column`, or both",
+            ),
+            (
+                serde_json::json!({ "keys": ["id", "ID"], "columns": ["amount"] }),
+                "in `keys` of `patch-rows` twice",
+            ),
+            (
+                serde_json::json!({ "keys": ["id"], "columns": ["a", "A"] }),
+                "in `columns` of `patch-rows` twice",
+            ),
+            (
+                serde_json::json!({ "keys": ["id"], "columns": ["ID"] }),
+                "in both `keys` and `columns`",
+            ),
+            (
+                serde_json::json!({ "keys": ["id"], "columns": ["amount"], "action_column": "ID" }),
+                "also in `keys`",
+            ),
+            (
+                serde_json::json!({ "keys": ["id"], "columns": ["amount"], "action_column": "AMOUNT" }),
+                "also in `columns`",
+            ),
+        ] {
+            let err = op
+                .admit(&arguments(bad.clone()))
+                .expect_err(expected)
+                .to_string();
+            assert!(err.contains(expected), "{bad}: got {err}");
+        }
+
+        // Self-patch refused
+        let self_reads = Reads(vec![
+            ("table", vec!["orders".to_string()]),
+            ("patch", vec!["ORDERS".to_string()]),
+        ]);
+        let err = patch_rows_reads_checks(&self_reads)
+            .expect_err("self-patch refused")
+            .to_string();
+        assert!(err.contains("both `table` and `patch`"), "{err}");
+    }
+
+    #[test]
+    fn typed_arguments_coerces_number_and_boolean_arguments() {
+        let typed = typed_arguments(
+            SAMPLE_ROWS,
+            arguments(serde_json::json!({ "percent": "25.5", "seed": "42" })),
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::Value::Object(typed),
+            serde_json::json!({ "percent": 25.5, "seed": 42 })
+        );
+        let typed = typed_arguments(
+            EXPAND_ROWS,
+            arguments(serde_json::json!({ "column": "items", "keep_empty": "true" })),
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::Value::Object(typed),
+            serde_json::json!({ "column": "items", "keep_empty": true })
+        );
+        let kept = typed_arguments(
+            EXPAND_ROWS,
+            arguments(serde_json::json!({ "column": "items", "keep_empty": "yes" })),
+        )
+        .unwrap();
+        assert_eq!(kept["keep_empty"], serde_json::json!("yes"));
     }
 
     #[test]
