@@ -266,6 +266,10 @@ fn called_with_each_operator_and_operation_it_returns_what_arc_operation_describ
                 "unpivot-table",
                 "transpose-table",
                 "rollup-rows",
+                "window-column",
+                "normalise-table",
+                "split-table",
+                "correlate-columns",
             ]
             .map(String::from),
         )
@@ -317,7 +321,11 @@ fn called_with_no_argument_it_lists_no_operator() {
             "pivot-table",
             "unpivot-table",
             "transpose-table",
-            "rollup-rows"
+            "rollup-rows",
+            "window-column",
+            "normalise-table",
+            "split-table",
+            "correlate-columns"
         ],
         "the listing holds the operations alone, not the operators {operators:?}"
     );

@@ -1,6 +1,6 @@
 //! Table-shaping and correlation catalogue operations: `pivot-table`,
-//! `unpivot-table`, `transpose-table`, and `rollup-rows` (with the remaining
-//! four operations in the batch added beside them).
+//! `unpivot-table`, `transpose-table`, `rollup-rows`, `window-column`,
+//! `normalise-table`, `split-table`, and `correlate-columns`.
 //!
 //! Kept in a private submodule of `record` so `src/record.rs` stays focused on
 //! the recording pipeline and shared probes while every catalogue entry still
@@ -14,9 +14,23 @@ pub(super) const PIVOT_TABLE: &str = "pivot-table";
 pub(super) const UNPIVOT_TABLE: &str = "unpivot-table";
 pub(super) const TRANSPOSE_TABLE: &str = "transpose-table";
 pub(super) const ROLLUP_ROWS: &str = "rollup-rows";
+pub(super) const WINDOW_COLUMN: &str = "window-column";
+pub(super) const NORMALISE_TABLE: &str = "normalise-table";
+pub(super) const SPLIT_TABLE: &str = "split-table";
+pub(super) const CORRELATE_COLUMNS: &str = "correlate-columns";
 
 const UNPIVOT_NULLS: [&str; 2] = ["exclude", "include"];
 const ROLLUP_MODES: [&str; 3] = ["rollup", "cube", "grouping_sets"];
+const SPLIT_MODES: [&str; 4] = ["by_key", "by_size", "by_parts", "by_condition"];
+const SPLIT_BRANCHES: [&str; 3] = ["all", "matching", "remainder"];
+const CORRELATION_METHODS: [&str; 5] = [
+    "pearson",
+    "spearman",
+    "covariance_sample",
+    "covariance_population",
+    "crosstab",
+];
+const CORRELATION_SHAPES: [&str; 2] = ["pairs", "matrix"];
 
 pub(super) const PIVOT_TABLE_OP: Operation = Operation {
     long_name: PIVOT_TABLE,
@@ -146,6 +160,138 @@ pub(super) const ROLLUP_ROWS_OP: Operation = Operation {
     sql: rollup_rows_sql,
     recognised: None,
     checks: Some(rollup_rows_checks),
+    reads_checks: None,
+    notes: None,
+};
+
+pub(super) const WINDOW_COLUMN_OP: Operation = Operation {
+    long_name: WINDOW_COLUMN,
+    stage: Stage::Shape,
+    summary: "Adds one column computed over a SQL window (`OVER`), keeping every other column and every row.",
+    reads: &[
+        Role {
+            name: "table",
+            kind: "table",
+            list: false,
+            required: true,
+            of: None,
+            min_items: None,
+            description: "The table a window column is added to.",
+        },
+        Role {
+            name: "column",
+            kind: "column",
+            list: false,
+            required: false,
+            of: Some("table"),
+            min_items: None,
+            description: "A column of the table, which `expression`, `partition_by` or `order_by` may name.",
+        },
+    ],
+    writes: &[STEP_TABLE],
+    parameters: window_column_parameters,
+    sql: window_column_sql,
+    recognised: None,
+    checks: Some(window_column_checks),
+    reads_checks: None,
+    notes: None,
+};
+
+pub(super) const NORMALISE_TABLE_OP: Operation = Operation {
+    long_name: NORMALISE_TABLE,
+    stage: Stage::Shape,
+    summary: "Groups rows by key columns and gathers a column's values into numbered positional columns using DuckDB `list()` indexing.",
+    reads: &[
+        Role {
+            name: "table",
+            kind: "table",
+            list: false,
+            required: true,
+            of: None,
+            min_items: None,
+            description: "The table whose row groups are flattened into numbered columns.",
+        },
+        Role {
+            name: "column",
+            kind: "column",
+            list: false,
+            required: false,
+            of: Some("table"),
+            min_items: None,
+            description: "A column of the table, which `group_by`, `value` or `order_by` may name.",
+        },
+    ],
+    writes: &[STEP_TABLE],
+    parameters: normalise_table_parameters,
+    sql: normalise_table_sql,
+    recognised: None,
+    checks: Some(normalise_table_checks),
+    reads_checks: None,
+    notes: None,
+};
+
+pub(super) const SPLIT_TABLE_OP: Operation = Operation {
+    long_name: SPLIT_TABLE,
+    stage: Stage::Shape,
+    summary: "Splits a table by key, fixed chunk size, equal or hash-partitioned parts, or a SQL condition, tagging every row or extracting one branch.",
+    reads: &[
+        Role {
+            name: "table",
+            kind: "table",
+            list: false,
+            required: true,
+            of: None,
+            min_items: None,
+            description: "The table divided into branches or chunks.",
+        },
+        Role {
+            name: "column",
+            kind: "column",
+            list: false,
+            required: false,
+            of: Some("table"),
+            min_items: None,
+            description: "A column of the table, which `column`, `order_by` or `condition` may name.",
+        },
+    ],
+    writes: &[STEP_TABLE],
+    parameters: split_table_parameters,
+    sql: split_table_sql,
+    recognised: None,
+    checks: Some(split_table_checks),
+    reads_checks: None,
+    notes: None,
+};
+
+pub(super) const CORRELATE_COLUMNS_OP: Operation = Operation {
+    long_name: CORRELATE_COLUMNS,
+    stage: Stage::Shape,
+    summary: "Computes pairwise Pearson or Spearman correlation, sample or population covariance, or a two-column contingency table, as pairs or a matrix.",
+    reads: &[
+        Role {
+            name: "table",
+            kind: "table",
+            list: false,
+            required: true,
+            of: None,
+            min_items: None,
+            description: "The table whose columns are correlated or cross-tabulated.",
+        },
+        Role {
+            name: "column",
+            kind: "column",
+            list: false,
+            required: false,
+            of: Some("table"),
+            min_items: None,
+            description: "A column of the table, which `columns` may name with others.",
+        },
+    ],
+    writes: &[STEP_TABLE],
+    parameters: correlate_columns_parameters,
+    sql: correlate_columns_sql,
+    recognised: None,
+    checks: Some(correlate_columns_checks),
     reads_checks: None,
     notes: None,
 };
@@ -655,6 +801,885 @@ fn check_grouping_sets(sets: &str) -> Result<()> {
     Ok(())
 }
 
+// ------------------------------------------------------------- window-column
+
+fn window_column_parameters() -> serde_json::Value {
+    serde_json::json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+            "column": {
+                "type": "string",
+                "description": "The name of the new window column; a name, not SQL, so a name that needs \
+                    quotes is given without them. A name the table already has fails the run. \
+                    The step adds the column as `__arc_derived` first and then renames it.",
+                "x-kind": "column",
+                "x-new": true,
+            },
+            "expression": {
+                "type": "string",
+                "description": "The window or aggregate function call without `OVER (...)`, recorded as written \
+                    (`sum(amount)`, `lag(amount)`, `avg(amount)`, `row_number()`).",
+                "x-kind": "expression",
+            },
+            "partition_by": {
+                "type": "string",
+                "description": "Optional SQL `PARTITION BY` list of expressions, recorded as written, with no alias \
+                    and no literal constants (`product`, `region, product`).",
+                "x-kind": "partition",
+            },
+            "order_by": {
+                "type": "string",
+                "description": "Optional SQL `ORDER BY` clause inside `OVER (...)`, recorded as written, \
+                    with no literal constants (`order_date asc, order_id asc`).",
+                "x-kind": "order",
+                "x-directions": directions(),
+            },
+            "frame": {
+                "type": "string",
+                "description": "Optional SQL window frame clause inside `OVER (...)`, such as \
+                    `ROWS BETWEEN 2 PRECEDING AND CURRENT ROW` or `ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW`.",
+            },
+        },
+        "required": ["column", "expression"],
+    })
+}
+
+/// Format the clause inside `OVER (...)` for `window-column`.
+fn window_spec(arguments: &serde_json::Map<String, serde_json::Value>) -> String {
+    let text = |k| arguments.get(k).and_then(serde_json::Value::as_str);
+    let mut parts = Vec::new();
+    if let Some(p) = text("partition_by") {
+        parts.push(format!("PARTITION BY {p}"));
+    }
+    if let Some(o) = text("order_by") {
+        parts.push(format!("ORDER BY {o}"));
+    }
+    if let Some(f) = text("frame") {
+        parts.push(f.to_string());
+    }
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!("{}\n", parts.join(" "))
+    }
+}
+
+fn window_column_sql(recording: &Recording) -> String {
+    let table = quote_ident(recording.name);
+    let spec = window_spec(recording.arguments);
+    format!(
+        "BEGIN TRANSACTION;\n\
+         CREATE OR REPLACE TABLE {table} AS\n\
+         SELECT *, {} OVER ({spec}) AS __arc_derived\n\
+         FROM {};\n\
+         ALTER TABLE {table} RENAME COLUMN __arc_derived TO {};\n\
+         COMMIT;\n",
+        recording.text("expression"),
+        from_ident(recording.on),
+        recording.column("column"),
+    )
+}
+
+fn window_column_checks(arguments: &serde_json::Map<String, serde_json::Value>) -> Result<()> {
+    let text = |k| arguments.get(k).and_then(serde_json::Value::as_str);
+    let expression = text("expression").unwrap_or_default();
+    if let Some(order_by) = text("order_by") {
+        if order_by.to_ascii_lowercase().contains(SENTINEL) {
+            return Err(refused(format!(
+                "the order `order_by` of `{WINDOW_COLUMN}` holds `{SENTINEL}`, which arc's check reserves: {order_by}"
+            )));
+        }
+        ends_no_statement("SELECT 1 ORDER BY ", "order", "order_by", order_by)?;
+    }
+    if let Some(frame) = text("frame") {
+        if frame.trim().is_empty() {
+            return Err(refused(format!(
+                "the window frame `frame` of `{WINDOW_COLUMN}` is empty or blank"
+            )));
+        }
+        if frame.to_ascii_lowercase().contains(SENTINEL) {
+            return Err(refused(format!(
+                "the window frame `frame` of `{WINDOW_COLUMN}` holds `{SENTINEL}`, which arc's check reserves: {frame}"
+            )));
+        }
+        ends_no_statement("SELECT sum(1) OVER (", "window frame", "frame", frame)?;
+    }
+    let spec = window_spec(arguments);
+    let probe = format!("SELECT {expression} OVER ({spec}) AS {SENTINEL}");
+    let items = probe_items(&probe);
+    let window = match items.as_deref() {
+        Some([item]) if item["alias"] == SENTINEL && item["class"] == "WINDOW" => item,
+        _ => {
+            return Err(refused(format!(
+                "the arguments of `{WINDOW_COLUMN}` do not read as one SQL window expression \
+                 `{expression} OVER (...)`"
+            )));
+        }
+    };
+    if let Some(partition_by) = text("partition_by")
+        && window["partitions"]
+            .as_array()
+            .is_some_and(|p| p.iter().any(is_constant))
+    {
+        return Err(refused(format!(
+            "the partition key `partition_by` of `{WINDOW_COLUMN}` holds a constant, which inside \
+             the window is the same value for every row and partitions nothing: {partition_by}"
+        )));
+    }
+    if let Some(order_by) = text("order_by")
+        && window["orders"]
+            .as_array()
+            .is_some_and(|o| o.iter().any(|item| is_constant(&item["expression"])))
+    {
+        return Err(refused(format!(
+            "the order `order_by` of `{WINDOW_COLUMN}` holds a constant, which inside the window \
+             is the same value for every row and ties every row: {order_by}"
+        )));
+    }
+    Ok(())
+}
+
+// ----------------------------------------------------------- normalise-table
+
+fn normalise_table_parameters() -> serde_json::Value {
+    serde_json::json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+            "group_by": {
+                "type": "array",
+                "items": { "type": "string", "x-kind": "column", "x-of": ["table"] },
+                "minItems": 1,
+                "description": "The columns identifying each group (one output row per group): names, not SQL.",
+            },
+            "value": {
+                "type": "string",
+                "description": "The column whose values across each group's rows are gathered into numbered columns: a name, not SQL.",
+                "x-kind": "column",
+                "x-of": ["table"],
+            },
+            "count": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 1000,
+                "description": "How many numbered positional columns (`1` to `count`) to extract for each group.",
+            },
+            "order_by": {
+                "type": "string",
+                "description": "Optional SQL `ORDER BY` clause ordering rows within each group before gathering \
+                    (`order_date asc`); literal constants are refused.",
+                "x-kind": "order",
+                "x-directions": directions(),
+            },
+            "prefix": {
+                "type": "string",
+                "description": "Optional prefix for the numbered output columns (`<prefix>1`, `<prefix>2`, ...); \
+                    `<value>_` by default. Empty or control-character prefixes are refused.",
+            },
+        },
+        "required": ["group_by", "value", "count"],
+    })
+}
+
+fn normalise_prefix(arguments: &serde_json::Map<String, serde_json::Value>) -> String {
+    match arguments.get("prefix").and_then(serde_json::Value::as_str) {
+        Some(prefix) => prefix.to_string(),
+        None => {
+            let value = arguments
+                .get("value")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default();
+            format!("{value}_")
+        }
+    }
+}
+
+fn normalise_table_sql(recording: &Recording) -> String {
+    let group_cols = column_list(recording.arguments, "group_by");
+    let value_col = recording.column("value");
+    let count = recording
+        .arguments
+        .get("count")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(1);
+    let order = match recording
+        .arguments
+        .get("order_by")
+        .and_then(serde_json::Value::as_str)
+    {
+        Some(order_by) => format!(" ORDER BY {order_by}\n"),
+        None => String::new(),
+    };
+    let prefix = normalise_prefix(recording.arguments);
+    let indexed: Vec<String> = (1..=count)
+        .map(|i| {
+            format!(
+                "__arc_items[{i}] AS {}",
+                column_ident(&format!("{prefix}{i}"))
+            )
+        })
+        .collect();
+    format!(
+        "CREATE OR REPLACE TABLE {} AS\n\
+         WITH __arc_grouped AS (\n\
+           SELECT {group_cols}, list({value_col}{order}) AS __arc_items\n\
+           FROM {}\n\
+           GROUP BY {group_cols}\n\
+         )\n\
+         SELECT {group_cols}, {}\n\
+         FROM __arc_grouped;\n",
+        quote_ident(recording.name),
+        from_ident(recording.on),
+        indexed.join(", "),
+    )
+}
+
+fn normalise_table_checks(arguments: &serde_json::Map<String, serde_json::Value>) -> Result<()> {
+    let group_by = string_list(arguments, "group_by");
+    check_no_duplicate_columns(NORMALISE_TABLE, "group_by", &group_by)?;
+    if let Some(prefix) = arguments.get("prefix").and_then(serde_json::Value::as_str) {
+        if prefix.is_empty() {
+            return Err(refused(format!(
+                "the `prefix` of `{NORMALISE_TABLE}` is empty"
+            )));
+        }
+        if prefix.chars().any(char::is_control) {
+            return Err(refused(format!(
+                "the `prefix` of `{NORMALISE_TABLE}` holds a control character: {prefix:?}"
+            )));
+        }
+    }
+    let count = arguments
+        .get("count")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    let prefix = normalise_prefix(arguments);
+    let group_folded: HashSet<String> = group_by.iter().map(|c| c.to_lowercase()).collect();
+    for i in 1..=count {
+        let generated = format!("{prefix}{i}");
+        if group_folded.contains(&generated.to_lowercase()) {
+            return Err(refused(format!(
+                "the generated column `{generated}` of `{NORMALISE_TABLE}` clashes with a column \
+                 in `group_by`; give another `prefix` to avoid it"
+            )));
+        }
+    }
+    if let Some(order_by) = arguments
+        .get("order_by")
+        .and_then(serde_json::Value::as_str)
+    {
+        if order_by.to_ascii_lowercase().contains(SENTINEL) {
+            return Err(refused(format!(
+                "the order `order_by` of `{NORMALISE_TABLE}` holds `{SENTINEL}`, which arc's check reserves: {order_by}"
+            )));
+        }
+        ends_no_statement("SELECT 1 ORDER BY ", "order", "order_by", order_by)?;
+        let probe = format!("SELECT list(1 ORDER BY {order_by}\n) AS {SENTINEL}");
+        let items = probe_items(&probe);
+        let list_fn = match items.as_deref() {
+            Some([item])
+                if item["alias"] == SENTINEL
+                    && item["class"] == "FUNCTION"
+                    && item["function_name"] == "list"
+                    && item["filter"].is_null()
+                    && item["arguments"].as_array().is_some_and(|a| a.len() == 1)
+                    && item["order_bys"]["orders"]
+                        .as_array()
+                        .is_some_and(|o| !o.is_empty()) =>
+            {
+                item
+            }
+            _ => {
+                return Err(refused(format!(
+                    "the order `order_by` of `{NORMALISE_TABLE}` does not stay inside \
+                     `list(... ORDER BY ...)`: {order_by}"
+                )));
+            }
+        };
+        if list_fn["order_bys"]["orders"]
+            .as_array()
+            .is_some_and(|o| o.iter().any(|item| is_constant(&item["expression"])))
+        {
+            return Err(refused(format!(
+                "the order `order_by` of `{NORMALISE_TABLE}` holds a constant, which inside \
+                 `list()` is the same value for every row and ties every row: {order_by}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+// --------------------------------------------------------------- split-table
+
+fn split_table_parameters() -> serde_json::Value {
+    serde_json::json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+            "mode": {
+                "type": "string",
+                "enum": SPLIT_MODES,
+                "default": SPLIT_MODES[0],
+                "description": "How rows are divided: `by_key` by values of `column`, `by_size` into fixed-row chunks, \
+                    `by_parts` into N equal or hash-partitioned parts, or `by_condition` by a SQL condition.",
+            },
+            "column": {
+                "type": "string",
+                "description": "Required for `by_key`, optional for `by_parts` (hash-partitions on `column` so identical \
+                    keys stay together), and refused for other modes: a column name, not SQL.",
+                "x-kind": "column",
+                "x-of": ["table"],
+            },
+            "value": {
+                "type": "string",
+                "description": "Optional SQL expression for `by_key` (mutually exclusive with `part` and `split_column`): \
+                    extracts only rows where `column` matches this value (`'north'`, `42`).",
+                "x-kind": "expression",
+            },
+            "size": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": i64::MAX,
+                "description": "Required for `by_size` and refused for other modes: number of rows per chunk.",
+            },
+            "parts": {
+                "type": "integer",
+                "minimum": 2,
+                "maximum": i64::MAX,
+                "description": "Required for `by_parts` and refused for other modes: number of parts to divide into.",
+            },
+            "part": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": i64::MAX,
+                "description": "Optional 1-based part or chunk number to extract for `by_key`, `by_size` or `by_parts` \
+                    (at most `parts` for `by_parts`); when omitted, every row is kept with its split label in `split_column`.",
+            },
+            "condition": {
+                "type": "string",
+                "description": "Required for `by_condition` and refused for other modes: any SQL condition splitting rows \
+                    into matching and remainder.",
+                "x-kind": "condition",
+            },
+            "branch": {
+                "type": "string",
+                "enum": SPLIT_BRANCHES,
+                "default": SPLIT_BRANCHES[0],
+                "description": "Only for `by_condition`: `all` tags every row with a boolean `split_column`, \
+                    `matching` keeps rows where `condition` holds, and `remainder` keeps rows where it does not.",
+            },
+            "order_by": {
+                "type": "string",
+                "description": "Optional SQL `ORDER BY` clause for `by_size` and for `by_parts` without `column`, \
+                    ordering rows before chunking or tiling; literal constants are refused.",
+                "x-kind": "order",
+                "x-directions": directions(),
+            },
+            "split_column": {
+                "type": "string",
+                "description": "Name of the new tag column when keeping all rows (`split` by default); \
+                    refused when extracting a single branch or part. Uses `__arc_derived` as a temporary name.",
+                "x-kind": "column",
+                "x-new": true,
+            },
+        },
+    })
+}
+
+/// Whether a `split-table` request extracts a single branch/part rather than
+/// tagging every row with `split_column`.
+fn split_extracts_branch(arguments: &serde_json::Map<String, serde_json::Value>) -> bool {
+    let branch = arguments
+        .get("branch")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or(SPLIT_BRANCHES[0]);
+    arguments.contains_key("value")
+        || arguments.contains_key("part")
+        || matches!(branch, "matching" | "remainder")
+}
+
+/// Build the `OVER (...)` clause for `by_size` or `by_parts` row numbering/tiling.
+fn split_over(arguments: &serde_json::Map<String, serde_json::Value>) -> String {
+    match arguments
+        .get("order_by")
+        .and_then(serde_json::Value::as_str)
+    {
+        Some(order_by) => format!("OVER (ORDER BY {order_by}\n)"),
+        None => "OVER ()".to_string(),
+    }
+}
+
+/// Write a `split-table` step that adds `<expr>` as `<split_column>` using the
+/// same transaction + rename pattern as `derive-column`.
+fn split_tag_sql(recording: &Recording, expr: &str) -> String {
+    let table = quote_ident(recording.name);
+    let split_col = column_ident(
+        recording
+            .arguments
+            .get("split_column")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("split"),
+    );
+    format!(
+        "BEGIN TRANSACTION;\n\
+         CREATE OR REPLACE TABLE {table} AS\n\
+         SELECT *, {expr} AS __arc_derived\n\
+         FROM {};\n\
+         ALTER TABLE {table} RENAME COLUMN __arc_derived TO {split_col};\n\
+         COMMIT;\n",
+        from_ident(recording.on),
+    )
+}
+
+fn split_table_sql(recording: &Recording) -> String {
+    let mode = recording
+        .arguments
+        .get("mode")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or(SPLIT_MODES[0]);
+    let table = quote_ident(recording.name);
+    let from = from_ident(recording.on);
+    let part = recording
+        .arguments
+        .get("part")
+        .and_then(serde_json::Value::as_i64);
+
+    match mode {
+        "by_size" => {
+            let size = recording
+                .arguments
+                .get("size")
+                .and_then(serde_json::Value::as_i64)
+                .unwrap_or(1);
+            let expr = format!(
+                "((row_number() {} - 1) // {size}) + 1",
+                split_over(recording.arguments)
+            );
+            match part {
+                Some(p) => format!(
+                    "CREATE OR REPLACE TABLE {table} AS\nSELECT *\nFROM {from}\nQUALIFY {expr} = {p};\n"
+                ),
+                None => split_tag_sql(recording, &expr),
+            }
+        }
+        "by_parts" => {
+            let parts = recording
+                .arguments
+                .get("parts")
+                .and_then(serde_json::Value::as_i64)
+                .unwrap_or(2);
+            if let Some(col) = recording
+                .arguments
+                .get("column")
+                .and_then(serde_json::Value::as_str)
+            {
+                let expr = format!(
+                    "(hash({}) % {parts}::UBIGINT)::BIGINT + 1",
+                    column_ident(col)
+                );
+                match part {
+                    Some(p) => format!(
+                        "CREATE OR REPLACE TABLE {table} AS\nSELECT *\nFROM {from}\nWHERE {expr} = {p};\n"
+                    ),
+                    None => split_tag_sql(recording, &expr),
+                }
+            } else {
+                let expr = format!("ntile({parts}) {}", split_over(recording.arguments));
+                match part {
+                    Some(p) => format!(
+                        "CREATE OR REPLACE TABLE {table} AS\nSELECT *\nFROM {from}\nQUALIFY {expr} = {p};\n"
+                    ),
+                    None => split_tag_sql(recording, &expr),
+                }
+            }
+        }
+        "by_condition" => {
+            let condition = recording.text("condition");
+            let branch = recording
+                .arguments
+                .get("branch")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or(SPLIT_BRANCHES[0]);
+            match branch {
+                "matching" => format!(
+                    "CREATE OR REPLACE TABLE {table} AS\nSELECT *\nFROM {from}\nWHERE ({condition}\n);\n"
+                ),
+                "remainder" => format!(
+                    "CREATE OR REPLACE TABLE {table} AS\nSELECT *\nFROM {from}\nWHERE NOT coalesce(({condition}\n), false);\n"
+                ),
+                _ => split_tag_sql(recording, &format!("coalesce(({condition}\n), false)")),
+            }
+        }
+        _ => {
+            let col = recording.column("column");
+            if let Some(value) = recording
+                .arguments
+                .get("value")
+                .and_then(serde_json::Value::as_str)
+            {
+                format!(
+                    "CREATE OR REPLACE TABLE {table} AS\nSELECT *\nFROM {from}\nWHERE {col} IS NOT DISTINCT FROM ({value});\n"
+                )
+            } else {
+                let expr = format!("dense_rank() OVER (ORDER BY {col})");
+                match part {
+                    Some(p) => format!(
+                        "CREATE OR REPLACE TABLE {table} AS\nSELECT *\nFROM {from}\nQUALIFY {expr} = {p};\n"
+                    ),
+                    None => split_tag_sql(recording, &expr),
+                }
+            }
+        }
+    }
+}
+
+fn split_table_checks(arguments: &serde_json::Map<String, serde_json::Value>) -> Result<()> {
+    let mode = arguments
+        .get("mode")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or(SPLIT_MODES[0]);
+    let forbid = |keys: &[&str]| -> Result<()> {
+        for &key in keys {
+            if arguments.contains_key(key) {
+                return Err(refused(format!(
+                    "the argument `{key}` of `{SPLIT_TABLE}` is not used when `mode` is `{mode}`"
+                )));
+            }
+        }
+        Ok(())
+    };
+    let require = |key: &str| -> Result<()> {
+        if !arguments.contains_key(key) {
+            return Err(refused(format!(
+                "`{SPLIT_TABLE}` with `mode` `{mode}` needs the argument `{key}`"
+            )));
+        }
+        Ok(())
+    };
+
+    match mode {
+        "by_key" => {
+            require("column")?;
+            forbid(&["size", "parts", "condition", "branch", "order_by"])?;
+            if arguments.contains_key("value") && arguments.contains_key("part") {
+                return Err(refused(format!(
+                    "`value` and `part` of `{SPLIT_TABLE}` cannot be given together"
+                )));
+            }
+        }
+        "by_size" => {
+            require("size")?;
+            forbid(&["column", "value", "parts", "condition", "branch"])?;
+        }
+        "by_parts" => {
+            require("parts")?;
+            forbid(&["value", "size", "condition", "branch"])?;
+            if arguments.contains_key("column") && arguments.contains_key("order_by") {
+                return Err(refused(format!(
+                    "`order_by` of `{SPLIT_TABLE}` has no effect when `by_parts` hash-partitions on `column`"
+                )));
+            }
+            if let (Some(part), Some(parts)) = (
+                arguments.get("part").and_then(serde_json::Value::as_i64),
+                arguments.get("parts").and_then(serde_json::Value::as_i64),
+            ) && part > parts
+            {
+                return Err(refused(format!(
+                    "`part` ({part}) of `{SPLIT_TABLE}` cannot exceed `parts` ({parts})"
+                )));
+            }
+        }
+        "by_condition" => {
+            require("condition")?;
+            forbid(&["column", "value", "size", "parts", "part", "order_by"])?;
+        }
+        _ => {}
+    }
+
+    if split_extracts_branch(arguments) && arguments.contains_key("split_column") {
+        return Err(refused(format!(
+            "`split_column` of `{SPLIT_TABLE}` is only used when keeping all rows, not when \
+             extracting a single branch or part"
+        )));
+    }
+
+    if let Some(order_by) = arguments
+        .get("order_by")
+        .and_then(serde_json::Value::as_str)
+    {
+        if order_by.to_ascii_lowercase().contains(SENTINEL) {
+            return Err(refused(format!(
+                "the order `order_by` of `{SPLIT_TABLE}` holds `{SENTINEL}`, which arc's check reserves: {order_by}"
+            )));
+        }
+        ends_no_statement("SELECT 1 ORDER BY ", "order", "order_by", order_by)?;
+        let probe = format!("SELECT row_number() OVER (ORDER BY {order_by}\n) AS {SENTINEL}");
+        let items = probe_items(&probe);
+        let window = match items.as_deref() {
+            Some([item])
+                if item["alias"] == SENTINEL
+                    && item["class"] == "WINDOW"
+                    && item["function_name"] == "row_number"
+                    && item["start"] == "UNBOUNDED_PRECEDING"
+                    && item["end"] == "CURRENT_ROW_RANGE"
+                    && item["exclude_clause"] == "NO_OTHER" =>
+            {
+                item
+            }
+            _ => {
+                return Err(refused(format!(
+                    "the order `order_by` of `{SPLIT_TABLE}` does not stay inside `OVER (ORDER BY ...)`: {order_by}"
+                )));
+            }
+        };
+        if window["orders"]
+            .as_array()
+            .is_some_and(|o| o.iter().any(|item| is_constant(&item["expression"])))
+        {
+            return Err(refused(format!(
+                "the order `order_by` of `{SPLIT_TABLE}` holds a constant, which inside the window \
+                 is the same value for every row and ties every row: {order_by}"
+            )));
+        }
+    }
+
+    if let Some(condition) = arguments
+        .get("condition")
+        .and_then(serde_json::Value::as_str)
+    {
+        ends_no_statement("SELECT 1 WHERE ", "condition", "condition", condition)?;
+        let is_bare_where = |query: &str| {
+            on_reader(|con| tree(con, query))
+                .flatten()
+                .is_some_and(|t| {
+                    let Some([stmt]) = t["statements"].as_array().map(Vec::as_slice) else {
+                        return false;
+                    };
+                    let node = &stmt["node"];
+                    let empty =
+                        |field: &serde_json::Value| field.as_array().is_some_and(Vec::is_empty);
+                    node["type"] == "SELECT_NODE"
+                        && node["from_table"]["type"] == "EMPTY"
+                        && !node["where_clause"].is_null()
+                        && ["having", "qualify", "sample"]
+                            .iter()
+                            .all(|f| node[f].is_null())
+                        && ["group_expressions", "group_sets", "modifiers"]
+                            .iter()
+                            .all(|f| empty(&node[f]))
+                        && empty(&node["cte_map"]["map"])
+                        && node["aggregate_handling"] == "STANDARD_HANDLING"
+                })
+        };
+        if !is_bare_where(&format!("SELECT 1 WHERE {condition}"))
+            || !is_bare_where(&format!("SELECT 1 WHERE ({condition}\n)"))
+        {
+            return Err(refused(format!(
+                "the condition `condition` of `{SPLIT_TABLE}` does not stay inside `WHERE (...)`: {condition}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+// --------------------------------------------------------- correlate-columns
+
+fn correlate_columns_parameters() -> serde_json::Value {
+    serde_json::json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+            "columns": {
+                "type": "array",
+                "items": { "type": "string", "x-kind": "column", "x-of": ["table"] },
+                "minItems": 2,
+                "description": "The columns to correlate or cross-tabulate: names, not SQL. \
+                    At least two columns for numeric methods, and exactly two for `crosstab`.",
+            },
+            "method": {
+                "type": "string",
+                "enum": CORRELATION_METHODS,
+                "default": CORRELATION_METHODS[0],
+                "description": "Association measure: `pearson` correlation, `spearman` rank correlation, \
+                    `covariance_sample`, `covariance_population`, or `crosstab` (counts across a full two-column grid).",
+            },
+            "shape": {
+                "type": "string",
+                "enum": CORRELATION_SHAPES,
+                "default": CORRELATION_SHAPES[0],
+                "description": "Output layout: `pairs` for one row per pair (`column_a`, `column_b`, `value`, `n`, \
+                    or the two columns and `n` for `crosstab`), or `matrix` for a pivoted square or contingency table.",
+            },
+        },
+        "required": ["columns"],
+    })
+}
+
+fn sql_string(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "''"))
+}
+
+fn correlate_columns_sql(recording: &Recording) -> String {
+    let cols = string_list(recording.arguments, "columns");
+    let method = recording
+        .arguments
+        .get("method")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or(CORRELATION_METHODS[0]);
+    let shape = recording
+        .arguments
+        .get("shape")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or(CORRELATION_SHAPES[0]);
+    let table = quote_ident(recording.name);
+    let from = from_ident(recording.on);
+
+    if method == "crosstab" {
+        let row_col = column_ident(cols[0]);
+        let col_col = column_ident(cols[1]);
+        if shape == "matrix" {
+            return format!(
+                "CREATE OR REPLACE TABLE {table} AS\n\
+                 WITH __arc_r AS (SELECT DISTINCT {row_col} AS __arc_row FROM {from}),\n\
+                      __arc_c AS (SELECT DISTINCT {col_col} AS __arc_col FROM {from}),\n\
+                      __arc_src AS (SELECT {row_col} AS __arc_sr, {col_col} AS __arc_sc, 1 AS __arc_hit FROM {from}),\n\
+                      __arc_pairs AS (\n\
+                        SELECT __arc_r.__arc_row AS {row_col},\n\
+                               coalesce(CAST(__arc_c.__arc_col AS VARCHAR), 'NULL') AS __arc_col_key,\n\
+                               count(__arc_src.__arc_hit) AS n\n\
+                        FROM __arc_r\n\
+                        CROSS JOIN __arc_c\n\
+                        LEFT JOIN __arc_src ON __arc_src.__arc_sr IS NOT DISTINCT FROM __arc_r.__arc_row AND __arc_src.__arc_sc IS NOT DISTINCT FROM __arc_c.__arc_col\n\
+                        GROUP BY __arc_r.__arc_row, __arc_c.__arc_col\n\
+                      )\n\
+                 PIVOT __arc_pairs ON __arc_col_key USING first(n) GROUP BY {row_col} ORDER BY {row_col} NULLS LAST;\n"
+            );
+        }
+        return format!(
+            "CREATE OR REPLACE TABLE {table} AS\n\
+             WITH __arc_r AS (SELECT DISTINCT {row_col} AS __arc_row FROM {from}),\n\
+                  __arc_c AS (SELECT DISTINCT {col_col} AS __arc_col FROM {from}),\n\
+                  __arc_src AS (SELECT {row_col} AS __arc_sr, {col_col} AS __arc_sc, 1 AS __arc_hit FROM {from})\n\
+             SELECT __arc_r.__arc_row AS {row_col}, __arc_c.__arc_col AS {col_col}, count(__arc_src.__arc_hit) AS n\n\
+             FROM __arc_r\n\
+             CROSS JOIN __arc_c\n\
+             LEFT JOIN __arc_src ON __arc_src.__arc_sr IS NOT DISTINCT FROM __arc_r.__arc_row AND __arc_src.__arc_sc IS NOT DISTINCT FROM __arc_c.__arc_col\n\
+             GROUP BY __arc_r.__arc_row, __arc_c.__arc_col\n\
+             ORDER BY __arc_r.__arc_row NULLS LAST, __arc_c.__arc_col NULLS LAST;\n"
+        );
+    }
+
+    let col_idents: Vec<String> = cols.iter().map(|c| column_ident(c)).collect();
+    let lateral_values: Vec<String> = cols
+        .iter()
+        .zip(&col_idents)
+        .map(|(raw, ident)| format!("({}, CAST({ident} AS DOUBLE))", sql_string(raw)))
+        .collect();
+    let base_ctes = format!(
+        "WITH __arc_src AS (\n\
+           SELECT row_number() OVER () AS __arc_row_id, {}\n\
+           FROM {from}\n\
+         ),\n\
+         __arc_cells AS (\n\
+           SELECT __arc_row_id, __arc_c.col, __arc_c.v\n\
+           FROM __arc_src, LATERAL (VALUES {}) __arc_c(col, v)\n\
+         )",
+        col_idents.join(", "),
+        lateral_values.join(", "),
+    );
+
+    if method == "spearman" {
+        let rank_ctes = format!(
+            "{base_ctes},\n\
+             __arc_valid AS (\n\
+               SELECT a.col AS column_a, b.col AS column_b, a.v AS va, b.v AS vb,\n\
+                      row_number() OVER (PARTITION BY a.col, b.col ORDER BY a.v) AS rna,\n\
+                      row_number() OVER (PARTITION BY a.col, b.col ORDER BY b.v) AS rnb\n\
+               FROM __arc_cells a\n\
+               JOIN __arc_cells b USING (__arc_row_id)\n\
+               WHERE a.v IS NOT NULL AND b.v IS NOT NULL\n\
+             ),\n\
+             __arc_ranked AS (\n\
+               SELECT column_a, column_b,\n\
+                      avg(rna) OVER (PARTITION BY column_a, column_b, va) AS ra,\n\
+                      avg(rnb) OVER (PARTITION BY column_a, column_b, vb) AS rb\n\
+               FROM __arc_valid\n\
+             )"
+        );
+        if shape == "matrix" {
+            return format!(
+                "CREATE OR REPLACE TABLE {table} AS\n\
+                 {rank_ctes},\n\
+                 __arc_pairs AS (\n\
+                   SELECT column_a, column_b, corr(ra, rb) AS value\n\
+                   FROM __arc_ranked\n\
+                   GROUP BY column_a, column_b\n\
+                 )\n\
+                 PIVOT __arc_pairs ON column_b USING first(value) GROUP BY column_a ORDER BY column_a;\n"
+            );
+        }
+        return format!(
+            "CREATE OR REPLACE TABLE {table} AS\n\
+             {rank_ctes}\n\
+             SELECT column_a, column_b, corr(ra, rb) AS value, count(*) AS n\n\
+             FROM __arc_ranked\n\
+             GROUP BY column_a, column_b\n\
+             ORDER BY column_a, column_b;\n"
+        );
+    }
+
+    let agg_fn = match method {
+        "covariance_sample" => "covar_samp",
+        "covariance_population" => "covar_pop",
+        _ => "corr",
+    };
+    if shape == "matrix" {
+        format!(
+            "CREATE OR REPLACE TABLE {table} AS\n\
+             {base_ctes},\n\
+             __arc_pairs AS (\n\
+               SELECT a.col AS column_a, b.col AS column_b, {agg_fn}(a.v, b.v) AS value\n\
+               FROM __arc_cells a\n\
+               JOIN __arc_cells b USING (__arc_row_id)\n\
+               GROUP BY a.col, b.col\n\
+             )\n\
+             PIVOT __arc_pairs ON column_b USING first(value) GROUP BY column_a ORDER BY column_a;\n"
+        )
+    } else {
+        format!(
+            "CREATE OR REPLACE TABLE {table} AS\n\
+             {base_ctes}\n\
+             SELECT a.col AS column_a, b.col AS column_b, {agg_fn}(a.v, b.v) AS value, \
+             count(*) FILTER (WHERE a.v IS NOT NULL AND b.v IS NOT NULL) AS n\n\
+             FROM __arc_cells a\n\
+             JOIN __arc_cells b USING (__arc_row_id)\n\
+             GROUP BY a.col, b.col\n\
+             ORDER BY a.col, b.col;\n"
+        )
+    }
+}
+
+fn correlate_columns_checks(arguments: &serde_json::Map<String, serde_json::Value>) -> Result<()> {
+    let cols = string_list(arguments, "columns");
+    check_no_duplicate_columns(CORRELATE_COLUMNS, "columns", &cols)?;
+    let method = arguments
+        .get("method")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or(CORRELATION_METHODS[0]);
+    if method == "crosstab" && cols.len() != 2 {
+        return Err(refused(format!(
+            "`crosstab` of `{CORRELATE_COLUMNS}` takes exactly two columns, not {}",
+            cols.len()
+        )));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -966,6 +1991,499 @@ mod tests {
             (
                 json!({ "group_by": ["region"], "aggregates": "count(*) AS n", "mode": "grouping_sets", "sets": "not valid (" }),
                 "is not a valid SQL `GROUPING SETS` list",
+            ),
+        ] {
+            let err = op
+                .admit(&args(bad.clone()))
+                .expect_err(&format!("expected refusal for {bad}"));
+            assert!(err.to_string().contains(expected), "for {bad}, got: {err}");
+        }
+    }
+
+    #[test]
+    fn window_column_writes_transaction_with_over_clauses() {
+        let op = operation(WINDOW_COLUMN).expect("window-column is held");
+        let full = model_sql(
+            op,
+            "orders",
+            "running",
+            json!({
+                "column": "running_total",
+                "expression": "sum(amount)",
+                "partition_by": "product",
+                "order_by": "order_date asc, order_id asc",
+                "frame": "ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW"
+            }),
+        );
+        assert_eq!(
+            full,
+            "BEGIN TRANSACTION;\n\
+             CREATE OR REPLACE TABLE \"running\" AS\n\
+             SELECT *, sum(amount) OVER (PARTITION BY product ORDER BY order_date asc, order_id asc ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW\n) AS __arc_derived\n\
+             FROM orders;\n\
+             ALTER TABLE \"running\" RENAME COLUMN __arc_derived TO running_total;\n\
+             COMMIT;\n"
+        );
+
+        let grand = model_sql(
+            op,
+            "orders",
+            "with_grand",
+            json!({ "column": "grand total", "expression": "sum(amount)" }),
+        );
+        assert!(grand.contains("SELECT *, sum(amount) OVER () AS __arc_derived"));
+        assert!(grand.contains("RENAME COLUMN __arc_derived TO \"grand total\";"));
+    }
+
+    #[test]
+    fn window_column_refuses_bad_expressions_constants_and_breakouts() {
+        let op = operation(WINDOW_COLUMN).unwrap();
+        for (bad, expected) in [
+            (
+                json!({ "column": "x", "expression": "amount + 1" }),
+                "do not read as one SQL window expression",
+            ),
+            (
+                json!({ "column": "x", "expression": "sum(amount) OVER ()" }),
+                "do not read as one SQL window expression",
+            ),
+            (
+                json!({ "column": "x", "expression": "sum(amount)", "partition_by": "1" }),
+                "holds a constant",
+            ),
+            (
+                json!({ "column": "x", "expression": "sum(amount)", "order_by": "1 desc" }),
+                "holds a constant",
+            ),
+            (
+                json!({ "column": "x", "expression": "sum(amount)", "order_by": "__arc_probe" }),
+                "reserves",
+            ),
+            (
+                json!({ "column": "x", "expression": "sum(amount)", "order_by": "amount; DROP TABLE orders" }),
+                "holds a `;`",
+            ),
+            (
+                json!({ "column": "x", "expression": "sum(amount)", "order_by": "amount LIMIT 1" }),
+                "do not read as one SQL window expression",
+            ),
+            (
+                json!({ "column": "x", "expression": "sum(amount)", "frame": "   " }),
+                "is empty or blank",
+            ),
+            (
+                json!({ "column": "x", "expression": "sum(amount)", "frame": "__arc_probe" }),
+                "reserves",
+            ),
+            (
+                json!({ "column": "x", "expression": "sum(amount)", "frame": "ROWS UNBOUNDED PRECEDING); DROP TABLE orders" }),
+                "holds a `;`",
+            ),
+            (
+                json!({ "column": "x", "expression": "sum(amount)", "frame": "ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) + (1" }),
+                "do not read as one SQL window expression",
+            ),
+        ] {
+            let err = op
+                .admit(&args(bad.clone()))
+                .expect_err(&format!("expected refusal for {bad}"));
+            assert!(err.to_string().contains(expected), "for {bad}, got: {err}");
+        }
+    }
+
+    #[test]
+    fn normalise_table_writes_list_and_indexed_columns() {
+        let op = operation(NORMALISE_TABLE).expect("normalise-table is held");
+        let sql = model_sql(
+            op,
+            "orders",
+            "customer_items",
+            json!({
+                "group_by": ["customer"],
+                "value": "product",
+                "count": 2,
+                "order_by": "order_date asc"
+            }),
+        );
+        assert_eq!(
+            sql,
+            "CREATE OR REPLACE TABLE \"customer_items\" AS\n\
+             WITH __arc_grouped AS (\n\
+               SELECT customer, list(product ORDER BY order_date asc\n) AS __arc_items\n\
+               FROM orders\n\
+               GROUP BY customer\n\
+             )\n\
+             SELECT customer, __arc_items[1] AS product_1, __arc_items[2] AS product_2\n\
+             FROM __arc_grouped;\n"
+        );
+
+        let custom = model_sql(
+            op,
+            "orders",
+            "customer_items",
+            json!({
+                "group_by": ["customer"],
+                "value": "product",
+                "count": 2,
+                "prefix": "item "
+            }),
+        );
+        assert!(custom.contains("list(product) AS __arc_items"));
+        assert!(custom.contains("__arc_items[1] AS \"item 1\", __arc_items[2] AS \"item 2\""));
+    }
+
+    #[test]
+    fn normalise_table_refuses_duplicates_clashes_bad_prefix_and_bad_order() {
+        let op = operation(NORMALISE_TABLE).unwrap();
+        for (bad, expected) in [
+            (
+                json!({ "group_by": ["customer", "CUSTOMER"], "value": "product", "count": 2 }),
+                "appears twice in `group_by`",
+            ),
+            (
+                json!({ "group_by": ["customer"], "value": "product", "count": 2, "prefix": "" }),
+                "is empty",
+            ),
+            (
+                json!({ "group_by": ["customer"], "value": "product", "count": 2, "prefix": "a\nb" }),
+                "holds a control character",
+            ),
+            (
+                json!({ "group_by": ["product_1"], "value": "product", "count": 2 }),
+                "clashes with a column in `group_by`",
+            ),
+            (
+                json!({ "group_by": ["customer"], "value": "product", "count": 0 }),
+                "has a minimum of 1",
+            ),
+            (
+                json!({ "group_by": ["customer"], "value": "product", "count": 2, "order_by": "__arc_probe" }),
+                "reserves",
+            ),
+            (
+                json!({ "group_by": ["customer"], "value": "product", "count": 2, "order_by": "order_date; DROP TABLE orders" }),
+                "holds a `;`",
+            ),
+            (
+                json!({ "group_by": ["customer"], "value": "product", "count": 2, "order_by": "1 desc" }),
+                "holds a constant",
+            ),
+            (
+                json!({ "group_by": ["customer"], "value": "product", "count": 2, "order_by": "order_date LIMIT 1" }),
+                "does not stay inside `list(... ORDER BY ...)`",
+            ),
+        ] {
+            let err = op
+                .admit(&args(bad.clone()))
+                .expect_err(&format!("expected refusal for {bad}"));
+            assert!(err.to_string().contains(expected), "for {bad}, got: {err}");
+        }
+    }
+
+    #[test]
+    fn split_table_writes_all_four_modes_for_tagging_and_extraction() {
+        let op = operation(SPLIT_TABLE).expect("split-table is held");
+
+        let by_key_tag = model_sql(op, "orders", "s1", json!({ "column": "region" }));
+        assert!(by_key_tag.contains("dense_rank() OVER (ORDER BY region) AS __arc_derived"));
+        assert!(by_key_tag.contains("RENAME COLUMN __arc_derived TO split;"));
+
+        let by_key_val = model_sql(
+            op,
+            "orders",
+            "s2",
+            json!({ "column": "region", "value": "'north'" }),
+        );
+        assert_eq!(
+            by_key_val,
+            "CREATE OR REPLACE TABLE \"s2\" AS\nSELECT *\nFROM orders\nWHERE region IS NOT DISTINCT FROM ('north');\n"
+        );
+
+        let by_key_part = model_sql(op, "orders", "s3", json!({ "column": "region", "part": 2 }));
+        assert_eq!(
+            by_key_part,
+            "CREATE OR REPLACE TABLE \"s3\" AS\nSELECT *\nFROM orders\nQUALIFY dense_rank() OVER (ORDER BY region) = 2;\n"
+        );
+
+        let by_size_tag = model_sql(
+            op,
+            "orders",
+            "s4",
+            json!({ "mode": "by_size", "size": 100, "order_by": "id asc", "split_column": "chunk" }),
+        );
+        assert!(
+            by_size_tag.contains(
+                "((row_number() OVER (ORDER BY id asc\n) - 1) // 100) + 1 AS __arc_derived"
+            )
+        );
+        assert!(by_size_tag.contains("RENAME COLUMN __arc_derived TO chunk;"));
+
+        let by_size_part = model_sql(
+            op,
+            "orders",
+            "s5",
+            json!({ "mode": "by_size", "size": 50, "part": 1 }),
+        );
+        assert!(by_size_part.contains("QUALIFY ((row_number() OVER () - 1) // 50) + 1 = 1;"));
+
+        let by_parts_tile = model_sql(
+            op,
+            "orders",
+            "s6",
+            json!({ "mode": "by_parts", "parts": 4, "part": 2, "order_by": "amount desc" }),
+        );
+        assert!(by_parts_tile.contains("QUALIFY ntile(4) OVER (ORDER BY amount desc\n) = 2;"));
+
+        let by_parts_tile_tag = model_sql(
+            op,
+            "orders",
+            "s6b",
+            json!({ "mode": "by_parts", "parts": 4 }),
+        );
+        assert!(by_parts_tile_tag.contains("ntile(4) OVER () AS __arc_derived"));
+
+        let by_parts_hash = model_sql(
+            op,
+            "orders",
+            "s7",
+            json!({ "mode": "by_parts", "parts": 3, "column": "customer", "part": 1 }),
+        );
+        assert!(by_parts_hash.contains("WHERE (hash(customer) % 3::UBIGINT)::BIGINT + 1 = 1;"));
+
+        let by_parts_hash_tag = model_sql(
+            op,
+            "orders",
+            "s7b",
+            json!({ "mode": "by_parts", "parts": 3, "column": "customer" }),
+        );
+        assert!(
+            by_parts_hash_tag
+                .contains("(hash(customer) % 3::UBIGINT)::BIGINT + 1 AS __arc_derived")
+        );
+
+        let by_cond_all = model_sql(
+            op,
+            "orders",
+            "s8",
+            json!({ "mode": "by_condition", "condition": "amount > 100" }),
+        );
+        assert!(by_cond_all.contains("coalesce((amount > 100\n), false) AS __arc_derived"));
+
+        let by_cond_match = model_sql(
+            op,
+            "orders",
+            "s9",
+            json!({ "mode": "by_condition", "condition": "amount > 100", "branch": "matching" }),
+        );
+        assert_eq!(
+            by_cond_match,
+            "CREATE OR REPLACE TABLE \"s9\" AS\nSELECT *\nFROM orders\nWHERE (amount > 100\n);\n"
+        );
+
+        let by_cond_rem = model_sql(
+            op,
+            "orders",
+            "s10",
+            json!({ "mode": "by_condition", "condition": "amount > 100", "branch": "remainder" }),
+        );
+        assert_eq!(
+            by_cond_rem,
+            "CREATE OR REPLACE TABLE \"s10\" AS\nSELECT *\nFROM orders\nWHERE NOT coalesce((amount > 100\n), false);\n"
+        );
+    }
+
+    #[test]
+    fn split_table_refuses_invalid_mode_combinations_and_injections() {
+        let op = operation(SPLIT_TABLE).unwrap();
+        for (bad, expected) in [
+            (json!({}), "needs the argument `column`"),
+            (
+                json!({ "column": "region", "size": 10 }),
+                "is not used when `mode` is `by_key`",
+            ),
+            (
+                json!({ "column": "region", "value": "'a'", "part": 1 }),
+                "cannot be given together",
+            ),
+            (
+                json!({ "column": "region", "value": "'a'", "split_column": "s" }),
+                "only used when keeping all rows",
+            ),
+            (json!({ "mode": "by_size" }), "needs the argument `size`"),
+            (
+                json!({ "mode": "by_size", "size": 10, "column": "region" }),
+                "is not used when `mode` is `by_size`",
+            ),
+            (
+                json!({ "mode": "by_size", "size": 10, "part": 1, "split_column": "s" }),
+                "only used when keeping all rows",
+            ),
+            (
+                json!({ "mode": "by_size", "size": 10, "order_by": "__arc_probe" }),
+                "reserves",
+            ),
+            (
+                json!({ "mode": "by_size", "size": 10, "order_by": "id; DROP TABLE orders" }),
+                "holds a `;`",
+            ),
+            (
+                json!({ "mode": "by_size", "size": 10, "order_by": "1 desc" }),
+                "holds a constant",
+            ),
+            (
+                json!({ "mode": "by_size", "size": 10, "order_by": "id LIMIT 1" }),
+                "does not stay inside `OVER (ORDER BY ...)`",
+            ),
+            (json!({ "mode": "by_parts" }), "needs the argument `parts`"),
+            (
+                json!({ "mode": "by_parts", "parts": 2, "size": 10 }),
+                "is not used when `mode` is `by_parts`",
+            ),
+            (
+                json!({ "mode": "by_parts", "parts": 2, "column": "k", "order_by": "id" }),
+                "has no effect when `by_parts` hash-partitions on `column`",
+            ),
+            (
+                json!({ "mode": "by_parts", "parts": 2, "part": 3 }),
+                "cannot exceed `parts`",
+            ),
+            (
+                json!({ "mode": "by_condition" }),
+                "needs the argument `condition`",
+            ),
+            (
+                json!({ "mode": "by_condition", "condition": "a > 1", "column": "a" }),
+                "is not used when `mode` is `by_condition`",
+            ),
+            (
+                json!({ "mode": "by_condition", "condition": "a > 1", "branch": "matching", "split_column": "s" }),
+                "only used when keeping all rows",
+            ),
+            (
+                json!({ "mode": "by_condition", "condition": "a > 1; DROP TABLE orders" }),
+                "holds a `;`",
+            ),
+            (
+                json!({ "mode": "by_condition", "condition": "a > 1) OR (1 = 1" }),
+                "not one SQL statement",
+            ),
+            (
+                json!({ "mode": "by_condition", "condition": "a > 1 ORDER BY id" }),
+                "does not stay inside `WHERE (...)`",
+            ),
+        ] {
+            let err = op
+                .admit(&args(bad.clone()))
+                .expect_err(&format!("expected refusal for {bad}"));
+            assert!(err.to_string().contains(expected), "for {bad}, got: {err}");
+        }
+    }
+
+    #[test]
+    fn correlate_columns_writes_numeric_and_crosstab_pairs_and_matrices() {
+        let op = operation(CORRELATE_COLUMNS).expect("correlate-columns is held");
+
+        let pearson_pairs = model_sql(op, "nums", "c1", json!({ "columns": ["x", "y's"] }));
+        assert!(pearson_pairs.contains("('y''s', CAST(\"y's\" AS DOUBLE))"));
+        assert!(pearson_pairs.contains("corr(a.v, b.v) AS value"));
+
+        let pearson_matrix = model_sql(
+            op,
+            "nums",
+            "c2",
+            json!({ "columns": ["x", "y"], "shape": "matrix" }),
+        );
+        assert!(
+            pearson_matrix
+                .contains("PIVOT __arc_pairs ON column_b USING first(value) GROUP BY column_a")
+        );
+
+        let cov_samp = model_sql(
+            op,
+            "nums",
+            "c3",
+            json!({ "columns": ["x", "y"], "method": "covariance_sample" }),
+        );
+        assert!(cov_samp.contains("covar_samp(a.v, b.v) AS value"));
+
+        let cov_pop = model_sql(
+            op,
+            "nums",
+            "c4",
+            json!({ "columns": ["x", "y"], "method": "covariance_population" }),
+        );
+        assert!(cov_pop.contains("covar_pop(a.v, b.v) AS value"));
+
+        let spearman_pairs = model_sql(
+            op,
+            "nums",
+            "c5",
+            json!({ "columns": ["x", "y"], "method": "spearman" }),
+        );
+        assert!(spearman_pairs.contains("__arc_ranked"));
+        assert!(
+            spearman_pairs
+                .contains("SELECT column_a, column_b, corr(ra, rb) AS value, count(*) AS n")
+        );
+
+        let spearman_matrix = model_sql(
+            op,
+            "nums",
+            "c6",
+            json!({ "columns": ["x", "y"], "method": "spearman", "shape": "matrix" }),
+        );
+        assert!(
+            spearman_matrix
+                .contains("PIVOT __arc_pairs ON column_b USING first(value) GROUP BY column_a")
+        );
+
+        let xtab_pairs = model_sql(
+            op,
+            "orders",
+            "c7",
+            json!({ "columns": ["region", "product"], "method": "crosstab" }),
+        );
+        assert!(xtab_pairs.contains("count(__arc_src.__arc_hit) AS n"));
+        assert!(
+            xtab_pairs
+                .contains("ORDER BY __arc_r.__arc_row NULLS LAST, __arc_c.__arc_col NULLS LAST;")
+        );
+
+        let xtab_matrix = model_sql(
+            op,
+            "orders",
+            "c8",
+            json!({ "columns": ["region", "product"], "method": "crosstab", "shape": "matrix" }),
+        );
+        assert!(
+            xtab_matrix
+                .contains("PIVOT __arc_pairs ON __arc_col_key USING first(n) GROUP BY region")
+        );
+    }
+
+    #[test]
+    fn correlate_columns_refuses_too_few_duplicates_and_three_column_crosstab() {
+        let op = operation(CORRELATE_COLUMNS).unwrap();
+        for (bad, expected) in [
+            (
+                json!({ "columns": ["x"] }),
+                "shorter than its `minItems` of 2",
+            ),
+            (
+                json!({ "columns": ["x", "X"] }),
+                "appears twice in `columns`",
+            ),
+            (
+                json!({ "columns": ["a", "b", "c"], "method": "crosstab" }),
+                "takes exactly two columns, not 3",
+            ),
+            (
+                json!({ "columns": ["a", "b"], "method": "kendall" }),
+                "is one of",
+            ),
+            (
+                json!({ "columns": ["a", "b"], "shape": "wide" }),
+                "is one of `pairs`, `matrix`",
             ),
         ] {
             let err = op
