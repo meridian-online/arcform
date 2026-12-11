@@ -629,6 +629,10 @@ const LIMIT_ROWS: &str = "limit-rows";
 /// split, written once as [`FILTER_ROWS`] is.
 const SAMPLE_ROWS: &str = "sample-rows";
 
+/// The long name of the operation that numbers or ranks rows, written once as
+/// [`FILTER_ROWS`] is.
+const NUMBER_ROWS: &str = "number-rows";
+
 /// The long name of the operation that fills a column's missing values, written
 /// once as [`FILTER_ROWS`] is.
 const FILL_NULLS: &str = "fill-nulls";
@@ -1189,6 +1193,38 @@ const CATALOGUE: &[Operation] = &[
         sql: sample_rows_sql,
         recognised: None,
         checks: Some(sample_rows_checks),
+        reads_checks: None,
+        notes: None,
+    },
+    Operation {
+        long_name: NUMBER_ROWS,
+        stage: Stage::Shape,
+        summary: "Adds a column numbering or ranking the rows of a table, in order or within groups.",
+        reads: &[
+            Role {
+                name: "table",
+                kind: "table",
+                list: false,
+                required: true,
+                of: None,
+                min_items: None,
+                description: "The table whose rows are numbered or ranked.",
+            },
+            Role {
+                name: "column",
+                kind: "column",
+                list: false,
+                required: false,
+                of: Some("table"),
+                min_items: None,
+                description: "A column the rows are ordered or grouped by, which `order_by` or `partition_by` may name with others.",
+            },
+        ],
+        writes: &[STEP_TABLE],
+        parameters: number_rows_parameters,
+        sql: number_rows_sql,
+        recognised: None,
+        checks: Some(number_rows_checks),
         reads_checks: None,
         notes: None,
     },
@@ -2409,6 +2445,295 @@ fn probe_partition_in_window(operation: &str, key: &str, partition: &str) -> Res
         return Err(refused(format!(
             "the partition key `{key}` of `{operation}` holds a constant, which inside the window \
              is the same value for every row, not a column: {partition}"
+        )));
+    }
+    Ok(())
+}
+
+/// The numbering and ranking window functions [`NUMBER_ROWS`] offers, in the
+/// order its `kind` enum lists them. The first is the default.
+const NUMBER_KINDS: [&str; 6] = [
+    "row_number",
+    "rank",
+    "dense_rank",
+    "ntile",
+    "percent_rank",
+    "cume_dist",
+];
+
+/// The `parameters` schema of [`NUMBER_ROWS`]: a required new column name
+/// `column`, optional `kind` (`row_number` by default), optional `order_by`
+/// (required for every kind but `row_number`), optional `partition_by`,
+/// optional `buckets` (required for `ntile`), and optional `start` (for
+/// `row_number`). Closed to any other key.
+fn number_rows_parameters() -> serde_json::Value {
+    serde_json::json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+            "column": {
+                "type": "string",
+                "description": "The name of the new numbering or ranking column; a name, not SQL, \
+                    so a name that needs quotes is given without them. A name the table already has fails the run. \
+                    The step adds the column as `__arc_numbered` first and then renames it.",
+                "x-kind": "column",
+                "x-new": true,
+            },
+            "kind": {
+                "type": "string",
+                "enum": NUMBER_KINDS,
+                "default": NUMBER_KINDS[0],
+                "description": "Which numbering or ranking function to compute: `row_number` (1, 2, 3, …), \
+                    `rank` (ties share a rank, next rank skips), `dense_rank` (ties share a rank, no gaps), \
+                    `ntile` (equal-sized buckets 1..`buckets`), `percent_rank` (relative rank 0..1), \
+                    or `cume_dist` (cumulative distribution 0..1).",
+            },
+            "order_by": {
+                "type": "string",
+                "description": "How rows are ordered when numbering or ranking: any SQL `ORDER BY` clause, \
+                    recorded as written. Optional for `row_number` (without it, rows are numbered as DuckDB scans them); \
+                    required for every other kind. A literal constant is refused. \
+                    The directions listed are the ones offered by word, not a limit.",
+                "x-kind": "order",
+                "x-directions": directions(),
+            },
+            "partition_by": {
+                "type": "string",
+                "description": "A SQL list of expressions to restart numbering or ranking within each group, \
+                    recorded as written, with no alias (`region`, `region, product`). A literal constant is refused.",
+                "x-kind": "partition",
+            },
+            "buckets": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": i64::MAX,
+                "description": "Number of equal-sized buckets for `kind: ntile`, a whole number from 1. \
+                    Required when `kind` is `ntile`, and refused for any other kind.",
+            },
+            "start": {
+                "type": "integer",
+                "minimum": i64::MIN,
+                "maximum": i64::MAX,
+                "description": "Starting number for `kind: row_number` (1 by default; e.g. 0 for zero-based row numbers). \
+                    Refused for any other kind.",
+            }
+        },
+        "required": ["column"],
+    })
+}
+
+/// The window specification inside `OVER (...)` built from optional
+/// `partition_by`, optional `order_by`, and an optional frame clause. Each
+/// clause ends in a newline before the next or closing `)` so a trailing `--`
+/// comment cannot swallow what follows it.
+fn window_spec(partition_by: Option<&str>, order_by: Option<&str>, frame: Option<&str>) -> String {
+    let mut parts = Vec::new();
+    if let Some(p) = partition_by {
+        parts.push(format!("PARTITION BY {p}"));
+    }
+    if let Some(o) = order_by {
+        parts.push(format!("ORDER BY {o}"));
+    }
+    if let Some(f) = frame {
+        parts.push(f.to_string());
+    }
+    if parts.is_empty() {
+        String::new()
+    } else if frame.is_some() {
+        parts.join("\n")
+    } else {
+        format!("{}\n", parts.join("\n"))
+    }
+}
+
+/// The SQL step of [`NUMBER_ROWS`]: a transaction that copies the table with
+/// the window expression as `__arc_numbered` and renames it to `column` via
+/// `ALTER TABLE`, so a clash with an existing column fails the run and leaves
+/// no table behind.
+fn number_rows_sql(recording: &Recording) -> String {
+    let table = quote_ident(recording.name);
+    let kind = recording
+        .arguments
+        .get("kind")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or(NUMBER_KINDS[0]);
+    let call = if kind == "ntile" {
+        let buckets = recording
+            .arguments
+            .get("buckets")
+            .map_or_else(String::new, ToString::to_string);
+        format!("ntile({buckets})")
+    } else {
+        format!("{kind}()")
+    };
+    let spec = window_spec(
+        recording
+            .arguments
+            .get("partition_by")
+            .and_then(serde_json::Value::as_str),
+        recording
+            .arguments
+            .get("order_by")
+            .and_then(serde_json::Value::as_str),
+        None,
+    );
+    let window = format!("{call} OVER ({spec})");
+    let expr = match (
+        kind,
+        recording
+            .arguments
+            .get("start")
+            .and_then(serde_json::Value::as_i64),
+    ) {
+        ("row_number", Some(start)) => match i128::from(start) - 1 {
+            0 => window,
+            delta if delta > 0 => format!("{window} + {delta}"),
+            delta => format!("{window} - {}", delta.unsigned_abs()),
+        },
+        _ => window,
+    };
+    format!(
+        "BEGIN TRANSACTION;\nCREATE OR REPLACE TABLE {table} AS\nSELECT *, {expr} AS __arc_numbered\nFROM {};\nALTER TABLE {table} RENAME COLUMN __arc_numbered TO {};\nCOMMIT;\n",
+        from_ident(recording.on),
+        recording.column("column"),
+    )
+}
+
+/// Whether `number-rows`' arguments match its `kind` and whether its
+/// `partition_by` and `order_by` read as one window with the default frame and
+/// no literal constants.
+fn number_rows_checks(arguments: &serde_json::Map<String, serde_json::Value>) -> Result<()> {
+    let kind = arguments
+        .get("kind")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or(NUMBER_KINDS[0]);
+    let has_buckets = arguments.contains_key("buckets");
+    let has_start = arguments.contains_key("start");
+    let partition_by = arguments
+        .get("partition_by")
+        .and_then(serde_json::Value::as_str);
+    let order_by = arguments
+        .get("order_by")
+        .and_then(serde_json::Value::as_str);
+
+    if kind == "ntile" && !has_buckets {
+        return Err(refused(format!(
+            "`{NUMBER_ROWS}` with kind `ntile` needs `buckets`"
+        )));
+    }
+    if kind != "ntile" && has_buckets {
+        return Err(refused(format!(
+            "`buckets` of `{NUMBER_ROWS}` is only for kind `ntile`, not `{kind}`"
+        )));
+    }
+    if kind != "row_number" && has_start {
+        return Err(refused(format!(
+            "`start` of `{NUMBER_ROWS}` is only for kind `row_number`, not `{kind}`"
+        )));
+    }
+    if kind != "row_number" && order_by.is_none() {
+        return Err(refused(format!(
+            "`{NUMBER_ROWS}` with kind `{kind}` needs `order_by`"
+        )));
+    }
+
+    if partition_by.is_some() || order_by.is_some() {
+        let call = if kind == "ntile" {
+            format!("ntile({})", arguments["buckets"])
+        } else {
+            format!("{kind}()")
+        };
+        probe_window(
+            NUMBER_ROWS,
+            &call,
+            kind,
+            partition_by,
+            order_by,
+            None,
+            "UNBOUNDED_PRECEDING",
+            "CURRENT_ROW_RANGE",
+        )?;
+    }
+    Ok(())
+}
+
+/// Probe a window expression `SELECT {call} OVER ({spec}) AS __arc_probe` in
+/// DuckDB's parser, verifying:
+/// - `order_by` holds no `;` statement terminator (`ends_no_statement`);
+/// - neither `partition_by` nor `order_by` names [`SENTINEL`];
+/// - the probe parses as a bare select of one `WINDOW` node with the expected
+///   function name and frame (`start`, `end`, `NO_OTHER`);
+/// - `partitions` is empty when `partition_by` is absent and `orders` is empty
+///   when `order_by` is absent (preventing one clause from smuggling the other);
+/// - neither `partitions` nor `orders` holds a literal constant ([`is_constant`]).
+#[allow(clippy::too_many_arguments)]
+fn probe_window(
+    operation: &str,
+    call: &str,
+    expected_fn: &str,
+    partition_by: Option<&str>,
+    order_by: Option<&str>,
+    frame: Option<&str>,
+    expected_start: &str,
+    expected_end: &str,
+) -> Result<()> {
+    if let Some(o) = order_by {
+        ends_no_statement("SELECT 1 ORDER BY ", "order", "order_by", o)?;
+        if o.to_ascii_lowercase().contains(SENTINEL) {
+            return Err(refused(format!(
+                "the order `order_by` of `{operation}` holds `{SENTINEL}`, the name arc's check \
+                 of it reserves: {o}"
+            )));
+        }
+    }
+    if let Some(p) = partition_by
+        && p.to_ascii_lowercase().contains(SENTINEL)
+    {
+        return Err(refused(format!(
+            "the partition key `partition_by` of `{operation}` holds `{SENTINEL}`, the name arc's \
+             check of it reserves: {p}"
+        )));
+    }
+    let spec = window_spec(partition_by, order_by, frame);
+    let probe = format!("SELECT {call} OVER ({spec}) AS {SENTINEL}");
+    let items = probe_items(&probe);
+    let window = match items.as_deref() {
+        Some([item])
+            if item["alias"] == SENTINEL
+                && item["class"] == "WINDOW"
+                && item["function_name"] == expected_fn
+                && item["start"] == expected_start
+                && item["end"] == expected_end
+                && item["exclude_clause"] == "NO_OTHER"
+                && (partition_by.is_some()
+                    || item["partitions"].as_array().is_some_and(Vec::is_empty))
+                && (order_by.is_some() || item["orders"].as_array().is_some_and(Vec::is_empty)) =>
+        {
+            item
+        }
+        _ => {
+            return Err(refused(format!(
+                "the window clauses of `{operation}` do not read as one `{expected_fn}` window"
+            )));
+        }
+    };
+    let mut partitions = window["partitions"].as_array().into_iter().flatten();
+    if let Some(p) = partition_by
+        && partitions.any(is_constant)
+    {
+        return Err(refused(format!(
+            "the partition key `partition_by` of `{operation}` holds a constant, which inside the \
+             window is the same value for every row, not a column: {p}"
+        )));
+    }
+    let mut orders = window["orders"].as_array().into_iter().flatten();
+    if let Some(o) = order_by
+        && orders.any(|order| is_constant(&order["expression"]))
+    {
+        return Err(refused(format!(
+            "the order `order_by` of `{operation}` holds a constant, which inside the window is \
+             the same value for every row, not a column, so every row would tie: {o}"
         )));
     }
     Ok(())
@@ -6050,7 +6375,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(seen, 8, "the column arguments the catalogue holds changed");
+        assert_eq!(seen, 9, "the column arguments the catalogue holds changed");
         let new_ones = |op: &str| -> Vec<String> {
             let schema = (operation(op).unwrap().parameters)();
             schema["properties"]
@@ -6064,6 +6389,7 @@ mod tests {
         assert_eq!(new_ones(RENAME_COLUMN), ["to"]);
         assert_eq!(new_ones(DERIVE_COLUMN), ["column"]);
         assert_eq!(new_ones(SAMPLE_ROWS), ["split_column"]);
+        assert_eq!(new_ones(NUMBER_ROWS), ["column"]);
         assert!(new_ones(HIDE_COLUMN).is_empty());
     }
 
@@ -7118,6 +7444,116 @@ mod tests {
             (
                 serde_json::json!({ "count": 2, "stratify_by": "region AS r" }),
                 "does not read as one `PARTITION BY` clause",
+            ),
+        ] {
+            let err = op
+                .admit(&arguments(bad.clone()))
+                .expect_err(expected)
+                .to_string();
+            assert!(err.contains(expected), "{bad}: got {err}");
+        }
+    }
+
+    #[test]
+    fn the_number_rows_takes_column_kind_order_partition_buckets_and_start() {
+        let schema = number_rows_parameters();
+        assert_eq!(schema["required"], serde_json::json!(["column"]));
+        assert_eq!(schema["additionalProperties"], serde_json::json!(false));
+        assert_eq!(schema["properties"]["column"]["x-kind"], "column");
+        assert_eq!(schema["properties"]["column"]["x-new"], true);
+        assert_eq!(
+            schema["properties"]["kind"]["enum"],
+            serde_json::json!(NUMBER_KINDS)
+        );
+        assert_eq!(schema["properties"]["kind"]["default"], "row_number");
+        assert_eq!(schema["properties"]["order_by"]["x-kind"], "order");
+        assert_eq!(schema["properties"]["partition_by"]["x-kind"], "partition");
+        assert_eq!(schema["properties"]["buckets"]["minimum"], 1);
+        assert_eq!(schema["properties"]["start"]["type"], "integer");
+    }
+
+    #[test]
+    fn the_number_rows_writes_window_sql_in_a_transaction() {
+        let sql_of = |given: serde_json::Value| {
+            let given = arguments(given);
+            number_rows_sql(&Recording {
+                name: "numbered",
+                on: "orders",
+                reads: &Reads::default(),
+                arguments: &given,
+            })
+        };
+        assert_eq!(
+            sql_of(serde_json::json!({ "column": "rn" })),
+            "BEGIN TRANSACTION;\nCREATE OR REPLACE TABLE \"numbered\" AS\nSELECT *, row_number() OVER () AS __arc_numbered\nFROM orders;\nALTER TABLE \"numbered\" RENAME COLUMN __arc_numbered TO rn;\nCOMMIT;\n"
+        );
+        assert_eq!(
+            sql_of(serde_json::json!({ "column": "rn", "order_by": "amount desc", "start": 0 })),
+            "BEGIN TRANSACTION;\nCREATE OR REPLACE TABLE \"numbered\" AS\nSELECT *, row_number() OVER (ORDER BY amount desc\n) - 1 AS __arc_numbered\nFROM orders;\nALTER TABLE \"numbered\" RENAME COLUMN __arc_numbered TO rn;\nCOMMIT;\n"
+        );
+        assert_eq!(
+            sql_of(serde_json::json!({ "column": "rn", "start": 10 })),
+            "BEGIN TRANSACTION;\nCREATE OR REPLACE TABLE \"numbered\" AS\nSELECT *, row_number() OVER () + 9 AS __arc_numbered\nFROM orders;\nALTER TABLE \"numbered\" RENAME COLUMN __arc_numbered TO rn;\nCOMMIT;\n"
+        );
+        assert_eq!(
+            sql_of(
+                serde_json::json!({ "column": "q", "kind": "ntile", "buckets": 4, "partition_by": "region", "order_by": "amount" })
+            ),
+            "BEGIN TRANSACTION;\nCREATE OR REPLACE TABLE \"numbered\" AS\nSELECT *, ntile(4) OVER (PARTITION BY region\nORDER BY amount\n) AS __arc_numbered\nFROM orders;\nALTER TABLE \"numbered\" RENAME COLUMN __arc_numbered TO q;\nCOMMIT;\n"
+        );
+    }
+
+    #[test]
+    fn number_rows_admits_valid_requests_and_refuses_invalid_ones() {
+        let op = operation(NUMBER_ROWS).unwrap();
+        for ok_case in [
+            serde_json::json!({ "column": "rn" }),
+            serde_json::json!({ "column": "rn", "start": 0, "partition_by": "region" }),
+            serde_json::json!({ "column": "rk", "kind": "rank", "order_by": "amount desc" }),
+            serde_json::json!({ "column": "drk", "kind": "dense_rank", "order_by": "amount desc", "partition_by": "region" }),
+            serde_json::json!({ "column": "q", "kind": "ntile", "buckets": 4, "order_by": "amount" }),
+            serde_json::json!({ "column": "pr", "kind": "percent_rank", "order_by": "amount" }),
+            serde_json::json!({ "column": "cd", "kind": "cume_dist", "order_by": "amount" }),
+        ] {
+            let res = op.admit(&arguments(ok_case.clone()));
+            assert!(res.is_ok(), "{ok_case} refused: {res:?}");
+        }
+        for (bad, expected) in [
+            (
+                serde_json::json!({}),
+                "`number-rows` needs the argument `column`",
+            ),
+            (
+                serde_json::json!({ "column": "q", "kind": "ntile", "order_by": "amount" }),
+                "with kind `ntile` needs `buckets`",
+            ),
+            (
+                serde_json::json!({ "column": "rn", "buckets": 4 }),
+                "`buckets` of `number-rows` is only for kind `ntile`",
+            ),
+            (
+                serde_json::json!({ "column": "rk", "kind": "rank", "order_by": "amount", "start": 0 }),
+                "`start` of `number-rows` is only for kind `row_number`",
+            ),
+            (
+                serde_json::json!({ "column": "rk", "kind": "rank" }),
+                "with kind `rank` needs `order_by`",
+            ),
+            (
+                serde_json::json!({ "column": "rn", "partition_by": "1" }),
+                "holds a constant",
+            ),
+            (
+                serde_json::json!({ "column": "rn", "order_by": "2 desc" }),
+                "holds a constant",
+            ),
+            (
+                serde_json::json!({ "column": "rn", "order_by": "amount LIMIT 1" }),
+                "do not read as one `row_number` window",
+            ),
+            (
+                serde_json::json!({ "column": "rn", "partition_by": "region AS r" }),
+                "do not read as one `row_number` window",
             ),
         ] {
             let err = op

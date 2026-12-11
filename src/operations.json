@@ -1990,6 +1990,160 @@
   {
    "aliases": [
     {
+     "source": "Apache Hop",
+     "word": "Add Sequence"
+    },
+    {
+     "source": "VisiData",
+     "word": "addcol-incr"
+    },
+    {
+     "source": "VisiData",
+     "word": "addcol-incr-step"
+    },
+    {
+     "source": "VisiData",
+     "word": "addcol-rank-sheet"
+    },
+    {
+     "source": "VisiData",
+     "word": "addcol-rownum"
+    },
+    {
+     "source": "DuckDB",
+     "word": "CREATE SEQUENCE"
+    },
+    {
+     "source": "DuckDB",
+     "word": "cume_dist"
+    },
+    {
+     "source": "Ibis",
+     "word": "CumeDist"
+    },
+    {
+     "word": "Dense Rank"
+    },
+    {
+     "source": "DuckDB",
+     "word": "dense_rank"
+    },
+    {
+     "source": "Ibis",
+     "word": "DenseRank"
+    },
+    {
+     "word": "Enumerate groups"
+    },
+    {
+     "word": "Enumerate rows"
+    },
+    {
+     "word": "Generate Batch"
+    },
+    {
+     "word": "Generate ID"
+    },
+    {
+     "word": "Generate Rank"
+    },
+    {
+     "word": "Get ID from slave server"
+    },
+    {
+     "word": "Identifier"
+    },
+    {
+     "source": "Ibis",
+     "word": "MinRank"
+    },
+    {
+     "source": "DuckDB",
+     "word": "ntile"
+    },
+    {
+     "source": "DuckDB",
+     "word": "percent_rank"
+    },
+    {
+     "source": "Ibis",
+     "word": "PercentRank"
+    },
+    {
+     "source": "DuckDB",
+     "word": "rank"
+    },
+    {
+     "source": "DuckDB",
+     "word": "rank_dense"
+    },
+    {
+     "word": "RANK_MODIFIED"
+    },
+    {
+     "word": "RANK_PERCENTILE"
+    },
+    {
+     "word": "Record ID"
+    },
+    {
+     "word": "Row Number"
+    },
+    {
+     "source": "Polars",
+     "word": "row_index"
+    },
+    {
+     "source": "DuckDB",
+     "word": "row_number"
+    },
+    {
+     "source": "Ibis",
+     "word": "RowID"
+    },
+    {
+     "source": "Ibis",
+     "word": "RowNumber"
+    },
+    {
+     "source": "VisiData",
+     "word": "setcol-incr"
+    },
+    {
+     "source": "VisiData",
+     "word": "setcol-incr-step"
+    },
+    {
+     "word": "Source Row Number"
+    },
+    {
+     "word": "sourcerownumber"
+    },
+    {
+     "word": "Surrogate key"
+    },
+    {
+     "word": "Table.AddIndexColumn"
+    },
+    {
+     "word": "Table.AddRankColumn"
+    },
+    {
+     "source": "Polars",
+     "word": "with_row_count"
+    },
+    {
+     "source": "Polars",
+     "word": "with_row_index"
+    }
+   ],
+   "long_name": "number-rows",
+   "sentence": "Add a column numbering or ranking rows in order, optionally within groups.",
+   "title": "Number or rank rows"
+  },
+  {
+   "aliases": [
+    {
      "source": "SQLMesh",
      "word": "@JOIN"
     },
