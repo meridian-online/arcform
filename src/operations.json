@@ -1,5 +1,5 @@
 {
- "landscape_commit": "e647009",
+ "landscape_commit": "153fd41",
  "operations": [
   {
    "aliases": [
@@ -2389,7 +2389,7 @@
     }
    ],
    "long_name": "patch-rows",
-   "sentence": "Apply a patch table joined on key columns to update cells, replace rows, delete rows or insert new rows.",
+   "sentence": "Apply a patch table joined on key columns to update cells, overwrite cells including nulls, delete rows or insert new rows.",
    "title": "Edit cells by hand"
   },
   {

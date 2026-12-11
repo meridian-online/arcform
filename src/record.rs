@@ -1307,7 +1307,7 @@ const CATALOGUE: &[Operation] = &[
     Operation {
         long_name: PATCH_ROWS,
         stage: Stage::Shape,
-        summary: "Applies a patch table joined on key columns to update cells, replace rows, delete rows or insert new rows.",
+        summary: "Applies a patch table joined on key columns to update cells, overwrite cells including nulls, delete rows or insert new rows.",
         reads: &[
             Role {
                 name: "table",
@@ -3230,7 +3230,7 @@ fn patch_rows_parameters() -> serde_json::Value {
                 "items": { "type": "string", "x-kind": "column", "x-of": ["table", "patch"] },
                 "minItems": 1,
                 "description": "Key columns present in both `table` and `patch` that match rows to edit; \
-                    names, not SQL. Each key in `patch` should appear at most once for non-insert actions.",
+                    names, not SQL. Duplicate non-insert keys in `patch` fail the run.",
             },
             "columns": {
                 "type": "array",
@@ -3238,14 +3238,16 @@ fn patch_rows_parameters() -> serde_json::Value {
                 "minItems": 1,
                 "description": "Columns of `table` to overwrite from `patch` when matched: a non-null value in \
                     `patch` replaces `table`'s value while null leaves it unchanged (or sets null under \
-                    `action_column = 'replace'`). Required unless `action_column` is given.",
+                    `action_column = 'replace'`). Required unless `action_column` is given for delete/insert-only patches.",
             },
             "action_column": {
                 "type": "string",
                 "description": "Optional column of `patch` naming the edit action for each row: `'update'` \
                     (or null, default: coalesce non-null cells in `columns`), `'replace'` (overwrite cells in \
                     `columns` including with null), `'delete'` (remove the matching row), or `'insert'` \
-                    (append the patch row, excluding `action_column`, matched by column name).",
+                    (append the patch row, excluding `action_column`, matched by column name via `UNION ALL BY NAME`; \
+                    extra columns on `patch` widen the output). Any other action value, or `'update'`/`'replace'`/null \
+                    when `columns` is omitted, fails the run.",
                 "x-kind": "column",
                 "x-of": ["patch"],
             }
@@ -3285,8 +3287,14 @@ fn patch_rows_sql(recording: &Recording) -> String {
 
     if recording.arguments.contains_key("action_column") {
         let act = recording.column("action_column");
-        let select_base = if cols.is_empty() {
-            "__arc_base.*".to_string()
+        let (action_guard, select_base) = if cols.is_empty() {
+            (
+                format!(
+                    "SELECT CASE WHEN EXISTS (SELECT 1 FROM {patch} WHERE {act} IS NULL OR {act} NOT IN ('delete', 'insert')) \
+                     THEN error('patch-rows: action requires columns unless every patch row is delete or insert') END;"
+                ),
+                "__arc_base.*".to_string(),
+            )
         } else {
             let replaces = cols
                 .iter()
@@ -3297,10 +3305,23 @@ fn patch_rows_sql(recording: &Recording) -> String {
                 })
                 .collect::<Vec<_>>()
                 .join(", ");
-            format!("__arc_base.* REPLACE ({replaces})")
+            (
+                format!(
+                    "SELECT CASE WHEN EXISTS (SELECT 1 FROM {patch} WHERE {act} IS NOT NULL AND {act} NOT IN ('update', 'replace', 'delete', 'insert')) \
+                     THEN error('patch-rows: unknown action value (expected update, replace, delete, insert or NULL)') END;"
+                ),
+                format!("__arc_base.* REPLACE ({replaces})"),
+            )
         };
+        let dup_guard = format!(
+            "SELECT CASE WHEN EXISTS (SELECT 1 FROM {patch} WHERE {act} IS DISTINCT FROM 'insert' GROUP BY {keys} HAVING count(*) > 1) \
+             THEN error('patch-rows: duplicate keys in patch table') END;"
+        );
         format!(
-            "CREATE OR REPLACE TABLE {table} AS\n\
+            "BEGIN TRANSACTION;\n\
+             {action_guard}\n\
+             {dup_guard}\n\
+             CREATE OR REPLACE TABLE {table} AS\n\
              SELECT {select_base}\n\
              FROM {base} AS __arc_base\n\
              LEFT JOIN (SELECT * FROM {patch} WHERE {act} IS DISTINCT FROM 'insert') AS __arc_patch USING ({keys})\n\
@@ -3308,19 +3329,27 @@ fn patch_rows_sql(recording: &Recording) -> String {
              UNION ALL BY NAME\n\
              SELECT * EXCLUDE ({act})\n\
              FROM {patch}\n\
-             WHERE {act} = 'insert';\n"
+             WHERE {act} = 'insert';\n\
+             COMMIT;\n"
         )
     } else {
+        let dup_guard = format!(
+            "SELECT CASE WHEN EXISTS (SELECT 1 FROM {patch} GROUP BY {keys} HAVING count(*) > 1) \
+             THEN error('patch-rows: duplicate keys in patch table') END;"
+        );
         let replaces = cols
             .iter()
             .map(|c| format!("coalesce(__arc_patch.{c}, __arc_base.{c}) AS {c}"))
             .collect::<Vec<_>>()
             .join(", ");
         format!(
-            "CREATE OR REPLACE TABLE {table} AS\n\
+            "BEGIN TRANSACTION;\n\
+             {dup_guard}\n\
+             CREATE OR REPLACE TABLE {table} AS\n\
              SELECT __arc_base.* REPLACE ({replaces})\n\
              FROM {base} AS __arc_base\n\
-             LEFT JOIN {patch} AS __arc_patch USING ({keys});\n"
+             LEFT JOIN {patch} AS __arc_patch USING ({keys});\n\
+             COMMIT;\n"
         )
     }
 }
@@ -8408,24 +8437,30 @@ mod tests {
         };
         assert_eq!(
             sql_of(serde_json::json!({ "keys": ["order_id"], "columns": ["amount"] })),
-            "CREATE OR REPLACE TABLE \"patched\" AS\nSELECT __arc_base.* REPLACE (coalesce(__arc_patch.amount, __arc_base.amount) AS amount)\nFROM orders AS __arc_base\nLEFT JOIN edits AS __arc_patch USING (order_id);\n"
+            "BEGIN TRANSACTION;\nSELECT CASE WHEN EXISTS (SELECT 1 FROM edits GROUP BY order_id HAVING count(*) > 1) THEN error('patch-rows: duplicate keys in patch table') END;\nCREATE OR REPLACE TABLE \"patched\" AS\nSELECT __arc_base.* REPLACE (coalesce(__arc_patch.amount, __arc_base.amount) AS amount)\nFROM orders AS __arc_base\nLEFT JOIN edits AS __arc_patch USING (order_id);\nCOMMIT;\n"
         );
         let with_action = sql_of(serde_json::json!({
             "keys": ["order_id"],
             "columns": ["amount"],
             "action_column": "_action",
         }));
+        assert!(with_action.contains("unknown action value"));
+        assert!(with_action.contains("duplicate keys in patch table"));
         assert!(with_action.contains("CASE WHEN __arc_patch._action = 'replace'"));
         assert!(with_action.contains("WHERE _action IS DISTINCT FROM 'insert'"));
         assert!(with_action.contains("WHERE __arc_patch._action IS DISTINCT FROM 'delete'"));
         assert!(with_action.contains(
-            "UNION ALL BY NAME\nSELECT * EXCLUDE (_action)\nFROM edits\nWHERE _action = 'insert';\n"
+            "UNION ALL BY NAME\nSELECT * EXCLUDE (_action)\nFROM edits\nWHERE _action = 'insert';\nCOMMIT;\n"
         ));
 
         let delete_insert_only = sql_of(serde_json::json!({
             "keys": ["order_id"],
             "action_column": "_action",
         }));
+        assert!(
+            delete_insert_only
+                .contains("action requires columns unless every patch row is delete or insert")
+        );
         assert!(delete_insert_only.contains("SELECT __arc_base.*\nFROM orders AS __arc_base"));
 
         for ok_case in [

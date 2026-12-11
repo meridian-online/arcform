@@ -1624,12 +1624,51 @@ fn record_sample_rows_runs_repeatable_stratified_and_split_on_duckdb() {
             ("validation".to_string(), 2),
         ]
     );
+    drop(con);
 
     let read_out = protocol.arc(&["operation", "read", "split_orders"]);
     ok(&read_out, "arc operation read split_orders");
     let read_json: serde_json::Value = serde_json::from_slice(&read_out.stdout).unwrap();
     assert_eq!(read_json["operation"], "sample-rows");
     assert_eq!(read_json["as_recorded"], true);
+
+    // Verify DuckDB 2.0.1 accepts system sampling with discrete row count and 64-bit seeds
+    ok(
+        &protocol.arc(&[
+            "operation",
+            "record",
+            "sample-rows",
+            "--on",
+            "orders",
+            "--name",
+            "sys_rows",
+            "--arg",
+            "count=3",
+            "--arg",
+            "method=system",
+            "--arg",
+            "seed=3000000000",
+        ]),
+        "sample system count + seed > i32::MAX",
+    );
+    ok(
+        &protocol.arc(&[
+            "operation",
+            "record",
+            "sample-rows",
+            "--on",
+            "orders",
+            "--name",
+            "max_seed",
+            "--arg",
+            "count=3",
+            "--arg",
+            "seed=9223372036854775807",
+        ]),
+        "sample reservoir i64::MAX seed",
+    );
+    ok(&protocol.arc(&["run"]), "arc run system + large seeds");
+    assert_eq!(protocol.ids("max_seed").len(), 3);
 }
 
 #[test]
@@ -1998,6 +2037,67 @@ fn record_patch_rows_runs_simple_and_action_patches_on_duckdb() {
     assert_eq!(read_json["operation"], "patch-rows");
     assert_eq!(read_json["reads"]["patch"], "edits");
     assert_eq!(read_json["as_recorded"], true);
+}
+
+#[test]
+fn record_patch_rows_fails_run_on_duplicate_keys_unknown_action_and_uncolumned_replace() {
+    let make_proto = |patch_sql: &str, extra_args: &[&str]| {
+        let protocol = Protocol::new();
+        std::fs::write(
+            protocol.dir.join("arcform.yaml"),
+            "name: shop\nengine: duckdb\ndb: shop.duckdb\nsteps:\n  - name: load_orders\n    sql: models/01_orders.sql\n  - name: load_edits\n    sql: models/02_edits.sql\n",
+        )
+        .unwrap();
+        std::fs::write(
+            protocol.dir.join("models/01_orders.sql"),
+            "CREATE OR REPLACE TABLE orders AS SELECT * FROM (VALUES (1, 50), (2, 150)) t(id, amount);\n",
+        )
+        .unwrap();
+        std::fs::write(protocol.dir.join("models/02_edits.sql"), patch_sql).unwrap();
+        let mut cmd = vec![
+            "operation",
+            "record",
+            "patch-rows",
+            "--on",
+            "orders",
+            "--read",
+            "patch=edits",
+            "--name",
+            "patched",
+            "--arg",
+            "keys=id",
+        ];
+        cmd.extend_from_slice(extra_args);
+        ok(&protocol.arc(&cmd), "record patch-rows");
+        protocol
+    };
+
+    // 1. Duplicate keys in simple patch fail cleanly
+    let dup = make_proto(
+        "CREATE OR REPLACE TABLE edits AS SELECT * FROM (VALUES (1, 75), (1, 80)) p(id, amount);\n",
+        &["--arg", "columns=amount"],
+    );
+    let out = dup.arc(&["run"]);
+    assert!(!out.status.success(), "duplicate patch keys must fail run");
+
+    // 2. Unknown action value ('DELETE') fails cleanly
+    let bad_act = make_proto(
+        "CREATE OR REPLACE TABLE edits AS SELECT * FROM (VALUES (1, 75, 'DELETE')) p(id, amount, _action);\n",
+        &["--arg", "columns=amount", "--arg", "action_column=_action"],
+    );
+    let out = bad_act.arc(&["run"]);
+    assert!(!out.status.success(), "unknown action value must fail run");
+
+    // 3. 'replace' row without `columns` fails cleanly instead of silently doing nothing
+    let no_cols = make_proto(
+        "CREATE OR REPLACE TABLE edits AS SELECT * FROM (VALUES (1, 75, 'replace')) p(id, amount, _action);\n",
+        &["--arg", "action_column=_action"],
+    );
+    let out = no_cols.arc(&["run"]);
+    assert!(
+        !out.status.success(),
+        "replace row without columns must fail run"
+    );
 }
 
 #[test]
