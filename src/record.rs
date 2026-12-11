@@ -627,6 +627,26 @@ const DEDUPE_ROWS: &str = "dedupe-rows";
 /// the first in an order or as they come, written once as [`FILTER_ROWS`] is.
 const LIMIT_ROWS: &str = "limit-rows";
 
+/// The long name of the operation that samples rows or labels a train/test
+/// split, written once as [`FILTER_ROWS`] is.
+const SAMPLE_ROWS: &str = "sample-rows";
+
+/// The long name of the operation that numbers or ranks rows, written once as
+/// [`FILTER_ROWS`] is.
+const NUMBER_ROWS: &str = "number-rows";
+
+/// The long name of the operation that fills missing values down or up across
+/// rows (or blanks out repeated values), written once as [`FILTER_ROWS`] is.
+const FILL_ROWS: &str = "fill-rows";
+
+/// The long name of the operation that expands each row into several rows from
+/// a list column, delimited text or a range, written once as [`FILTER_ROWS`] is.
+const EXPAND_ROWS: &str = "expand-rows";
+
+/// The long name of the operation that applies a patch table joined on key
+/// columns, written once as [`FILTER_ROWS`] is.
+const PATCH_ROWS: &str = "patch-rows";
+
 /// The long name of the operation that fills a column's missing values, written
 /// once as [`FILTER_ROWS`] is.
 const FILL_NULLS: &str = "fill-nulls";
@@ -1129,7 +1149,7 @@ const CATALOGUE: &[Operation] = &[
     Operation {
         long_name: LIMIT_ROWS,
         stage: Stage::Shape,
-        summary: "Keeps a given number of the rows of a table: the first in a SQL `ORDER BY` order, or the first that come.",
+        summary: "Keeps or skips a given number of the rows of a table, in a SQL `ORDER BY` order or as they come.",
         reads: &[
             Role {
                 name: "table",
@@ -1138,7 +1158,7 @@ const CATALOGUE: &[Operation] = &[
                 required: true,
                 of: None,
                 min_items: None,
-                description: "The table whose first rows are kept.",
+                description: "The table whose rows are kept or skipped.",
             },
             Role {
                 name: "column",
@@ -1156,6 +1176,175 @@ const CATALOGUE: &[Operation] = &[
         recognised: None,
         checks: Some(limit_rows_checks),
         reads_checks: None,
+        notes: None,
+    },
+    Operation {
+        long_name: SAMPLE_ROWS,
+        stage: Stage::Shape,
+        summary: "Takes a random or stratified sample of rows from a table, or adds a column labelling rows into training, validation and test splits.",
+        reads: &[
+            Role {
+                name: "table",
+                kind: "table",
+                list: false,
+                required: true,
+                of: None,
+                min_items: None,
+                description: "The table whose rows are sampled or split.",
+            },
+            Role {
+                name: "column",
+                kind: "column",
+                list: false,
+                required: false,
+                of: Some("table"),
+                min_items: None,
+                description: "A column the sample or split may stratify by, which `stratify_by` may name with others.",
+            },
+        ],
+        writes: &[STEP_TABLE],
+        parameters: sample_rows_parameters,
+        sql: sample_rows_sql,
+        recognised: None,
+        checks: Some(sample_rows_checks),
+        reads_checks: None,
+        notes: None,
+    },
+    Operation {
+        long_name: NUMBER_ROWS,
+        stage: Stage::Shape,
+        summary: "Adds a column numbering or ranking the rows of a table, in order or within groups.",
+        reads: &[
+            Role {
+                name: "table",
+                kind: "table",
+                list: false,
+                required: true,
+                of: None,
+                min_items: None,
+                description: "The table whose rows are numbered or ranked.",
+            },
+            Role {
+                name: "column",
+                kind: "column",
+                list: false,
+                required: false,
+                of: Some("table"),
+                min_items: None,
+                description: "A column the rows are ordered or grouped by, which `order_by` or `partition_by` may name with others.",
+            },
+        ],
+        writes: &[STEP_TABLE],
+        parameters: number_rows_parameters,
+        sql: number_rows_sql,
+        recognised: None,
+        checks: Some(number_rows_checks),
+        reads_checks: None,
+        notes: None,
+    },
+    Operation {
+        long_name: FILL_ROWS,
+        stage: Stage::Shape,
+        summary: "Fills missing values down or up across rows, or blanks out repeated values, in order or within groups.",
+        reads: &[
+            Role {
+                name: "table",
+                kind: "table",
+                list: false,
+                required: true,
+                of: None,
+                min_items: None,
+                description: "The table whose rows are filled or blanked.",
+            },
+            Role {
+                name: "column",
+                kind: "column",
+                list: false,
+                required: false,
+                of: Some("table"),
+                min_items: None,
+                description: "A column to fill or blank, which `columns` names.",
+            },
+        ],
+        writes: &[STEP_TABLE],
+        parameters: fill_rows_parameters,
+        sql: fill_rows_sql,
+        recognised: None,
+        checks: Some(fill_rows_checks),
+        reads_checks: None,
+        notes: None,
+    },
+    Operation {
+        long_name: EXPAND_ROWS,
+        stage: Stage::Shape,
+        summary: "Expands each row into several rows from a list column, delimited text or a per-row range.",
+        reads: &[
+            Role {
+                name: "table",
+                kind: "table",
+                list: false,
+                required: true,
+                of: None,
+                min_items: None,
+                description: "The table whose rows are expanded.",
+            },
+            Role {
+                name: "column",
+                kind: "column",
+                list: false,
+                required: false,
+                of: Some("table"),
+                min_items: None,
+                description: "A list or delimited text column to expand, which `column` names.",
+            },
+        ],
+        writes: &[STEP_TABLE],
+        parameters: expand_rows_parameters,
+        sql: expand_rows_sql,
+        recognised: None,
+        checks: Some(expand_rows_checks),
+        reads_checks: None,
+        notes: None,
+    },
+    Operation {
+        long_name: PATCH_ROWS,
+        stage: Stage::Shape,
+        summary: "Applies a patch table joined on key columns to update cells, overwrite cells including nulls, delete rows or insert new rows.",
+        reads: &[
+            Role {
+                name: "table",
+                kind: "table",
+                list: false,
+                required: true,
+                of: None,
+                min_items: None,
+                description: "The table whose rows are patched.",
+            },
+            Role {
+                name: "column",
+                kind: "column",
+                list: false,
+                required: false,
+                of: Some("table"),
+                min_items: None,
+                description: "A column of the table, which `keys` or `columns` may name with others.",
+            },
+            Role {
+                name: "patch",
+                kind: "table",
+                list: false,
+                required: true,
+                of: None,
+                min_items: None,
+                description: "The patch table holding edits keyed by `keys`.",
+            },
+        ],
+        writes: &[STEP_TABLE],
+        parameters: patch_rows_parameters,
+        sql: patch_rows_sql,
+        recognised: None,
+        checks: Some(patch_rows_checks),
+        reads_checks: Some(patch_rows_reads_checks),
         notes: None,
     },
     Operation {
@@ -1949,17 +2138,19 @@ fn dedupe_rows_checks(arguments: &serde_json::Map<String, serde_json::Value>) ->
     Ok(())
 }
 
-/// The `parameters` schema of [`LIMIT_ROWS`]: one required integer, `count`, at
-/// least `0` and at most the largest `BIGINT`, the type of DuckDB's `LIMIT`, and
-/// one optional string, `order_by`. Closed to any other key, as
-/// [`hide_column_parameters`] is.
+/// The `parameters` schema of [`LIMIT_ROWS`]: two optional integers, `count`
+/// and `offset`, each at least `0` and at most the largest `BIGINT`, the type
+/// of DuckDB's `LIMIT` and `OFFSET`, and one optional string, `order_by`.
+/// Closed to any other key, as [`hide_column_parameters`] is.
 ///
-/// `count` is a JSON integer, and [`Operation::admit`] holds it to its type, its
-/// `minimum` and its `maximum`; the command line gives every `--arg` as a string, and
-/// [`typed_arguments`] turns one that reads as an integer into that integer
-/// first. `order_by` keeps [`sort_rows_parameters`]' annotation, an `order` with
-/// its `x-directions`, and is checked as that clause; [`limit_rows_checks`] then
-/// probes it with the `LIMIT` the step writes after it.
+/// At least one of `count` or `offset` must be given, held by
+/// [`limit_rows_checks`]. Both are JSON integers, and [`Operation::admit`]
+/// holds each to its type, its `minimum` and its `maximum`; the command line
+/// gives every `--arg` as a string, and [`typed_arguments`] turns one that
+/// reads as an integer into that integer first. `order_by` keeps
+/// [`sort_rows_parameters`]' annotation, an `order` with its `x-directions`,
+/// and is checked as that clause; [`limit_rows_checks`] then probes it with
+/// the `LIMIT` the step writes after it.
 fn limit_rows_parameters() -> serde_json::Value {
     serde_json::json!({
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -1970,13 +2161,22 @@ fn limit_rows_parameters() -> serde_json::Value {
                 "type": "integer",
                 "minimum": 0,
                 "maximum": i64::MAX,
-                "description": "How many rows the step keeps, a whole number from 0: the first this many in `order_by`'s order. \
-                    Without an order, the rows kept are whichever come first, which DuckDB does not promise \
-                    to be the same rows from one run to the next. A table with fewer rows keeps them all.",
+                "description": "How many rows the step keeps, a whole number from 0: the first this many in `order_by`'s order \
+                    (after skipping `offset` rows when given). Without an order, the rows kept are whichever come first, \
+                    which DuckDB does not promise to be the same rows from one run to the next. \
+                    A table with fewer rows keeps them all. At least one of `count` or `offset` is required.",
+            },
+            "offset": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": i64::MAX,
+                "description": "How many leading rows the step skips, a whole number from 0, in `order_by`'s order \
+                    (or whichever come first without an order). Given without `count`, skips this many rows and keeps \
+                    every remaining row. At least one of `count` or `offset` is required.",
             },
             "order_by": {
                 "type": "string",
-                "description": "Which rows are first: the order this SQL `ORDER BY` clause gives, recorded as written; \
+                "description": "Which rows come first: the order this SQL `ORDER BY` clause gives, recorded as written; \
                     the step's table holds the rows kept in that order. Where rows tie on the order at the cut, \
                     which of them are kept may differ from one run to the next. \
                     The directions listed are the ones offered by word, not a limit.",
@@ -1984,45 +2184,57 @@ fn limit_rows_parameters() -> serde_json::Value {
                 "x-directions": directions(),
             }
         },
-        "required": ["count"],
     })
 }
 
-/// The SQL step of [`LIMIT_ROWS`]: a table named for the step, holding the first
-/// `count` rows of the table it is applied to, `ORDER BY` the order when one is
-/// given. The table read is written as [`from_ident`] writes it, the order as
-/// given, and the count from the JSON integer, so it is a number and nothing
-/// else. The `LIMIT` opens a line of its own, which ends a `--` comment the order
-/// closes with, so the comment cannot swallow the count.
+/// The SQL step of [`LIMIT_ROWS`]: a table named for the step, holding `count`
+/// rows after skipping `offset` rows of the table it is applied to, `ORDER BY`
+/// the order when one is given. With `count` alone it writes `LIMIT <count>`,
+/// with both `LIMIT <count> OFFSET <offset>`, and with `offset` alone
+/// `OFFSET <offset>`. The table read is written as [`from_ident`] writes it,
+/// the order as given, and the counts from their JSON integers. The `LIMIT` or
+/// `OFFSET` opens a line of its own, which ends a `--` comment the order closes
+/// with, so the comment cannot swallow the clause.
 fn limit_rows_sql(recording: &Recording) -> String {
     let order = match recording.arguments.get("order_by").and_then(|v| v.as_str()) {
         Some(order_by) => format!("ORDER BY {order_by}\n"),
         None => String::new(),
     };
-    let count = recording
-        .arguments
-        .get("count")
-        .map_or_else(String::new, ToString::to_string);
+    let slice = match (
+        recording.arguments.get("count"),
+        recording.arguments.get("offset"),
+    ) {
+        (Some(count), Some(offset)) => format!("LIMIT {count} OFFSET {offset}"),
+        (Some(count), None) => format!("LIMIT {count}"),
+        (None, Some(offset)) => format!("OFFSET {offset}"),
+        (None, None) => String::new(),
+    };
     format!(
-        "CREATE OR REPLACE TABLE {} AS\nSELECT *\nFROM {}\n{order}LIMIT {count};\n",
+        "CREATE OR REPLACE TABLE {} AS\nSELECT *\nFROM {}\n{order}{slice};\n",
         quote_ident(recording.name),
         from_ident(recording.on),
     )
 }
 
-/// Whether `order_by`, already admitted as an order, stays an order once the
-/// step's `LIMIT` follows it: DuckDB must read `SELECT 1 ORDER BY <order_by>`,
-/// a newline and `LIMIT 1`, the shape of the step, as one select whose modifiers
-/// are one `ORDER_MODIFIER` and then one `LIMIT_MODIFIER` with no `OFFSET`, and
-/// nothing else. An order that brings a `LIMIT` of its own, `amount LIMIT 1`,
-/// does not parse with the step's after it; one that brings an `OFFSET`,
-/// `amount OFFSET 2`, parses into the step's `LIMIT` and would skip rows; and one
-/// that ends its statement, `amount desc;`, would leave the step's `LIMIT` a
-/// second, and is refused for its `;` first ([`ends_no_statement`]). A
-/// constant is not refused: at the top of a statement `ORDER BY 2` orders by the
-/// second column, as it does in `sort-rows`. Without an order there is nothing to
-/// check.
+/// Whether `limit-rows`' arguments keep or skip rows and whether `order_by`,
+/// already admitted as an order, stays an order once the step's `LIMIT` or
+/// `OFFSET` follows it: at least one of `count` or `offset` must be given; and
+/// when `order_by` is given, DuckDB must read `SELECT 1 ORDER BY <order_by>`, a
+/// newline and `LIMIT 1`, as one select whose modifiers are one
+/// `ORDER_MODIFIER` and then one `LIMIT_MODIFIER` with no `OFFSET`, and nothing
+/// else. An order that brings a `LIMIT` of its own, `amount LIMIT 1`, does not
+/// parse with `LIMIT 1` after it; one that brings an `OFFSET`, `amount OFFSET
+/// 2`, parses into the probe's `LIMIT` with a non-null offset; and one that
+/// ends its statement, `amount desc;`, is refused for its `;` first
+/// ([`ends_no_statement`]). A constant is not refused: at the top of a
+/// statement `ORDER BY 2` orders by the second column, as it does in
+/// `sort-rows`.
 fn limit_rows_checks(arguments: &serde_json::Map<String, serde_json::Value>) -> Result<()> {
+    if !arguments.contains_key("count") && !arguments.contains_key("offset") {
+        return Err(refused(format!(
+            "`{LIMIT_ROWS}` needs `count`, `offset`, or both, and neither was given"
+        )));
+    }
     let Some(order_by) = arguments
         .get("order_by")
         .and_then(serde_json::Value::as_str)
@@ -2057,6 +2269,1178 @@ fn limit_rows_checks(arguments: &serde_json::Map<String, serde_json::Value>) -> 
              `LIMIT` can follow: {order_by}"
         )))
     }
+}
+
+/// The sampling methods DuckDB's `USING SAMPLE` takes, as [`SAMPLE_ROWS`]
+/// offers them.
+const SAMPLE_METHODS: [&str; 3] = ["reservoir", "bernoulli", "system"];
+
+/// The `parameters` schema of [`SAMPLE_ROWS`]: `count` or `percent` for random
+/// or stratified sampling, optional `method` (`reservoir`, `bernoulli`,
+/// `system`), optional `seed` for repeatability, optional `stratify_by` for
+/// per-group sampling or splitting, and optional `split_column` (with
+/// `percent` and optional `validation_percent`) to label every row into
+/// `'train'`, `'validation'` and `'test'` splits. Closed to any other key.
+fn sample_rows_parameters() -> serde_json::Value {
+    serde_json::json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+            "count": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": i64::MAX,
+                "description": "How many rows to draw, a whole number from 0 (total, or per group when `stratify_by` is set). \
+                    Mutually exclusive with `percent` and `split_column`.",
+            },
+            "percent": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 100,
+                "description": "What percentage of rows to draw (from 0 to 100), or the training share when `split_column` is set. \
+                    Mutually exclusive with `count`.",
+            },
+            "method": {
+                "type": "string",
+                "enum": SAMPLE_METHODS,
+                "description": "The DuckDB `USING SAMPLE` method: `reservoir` (default for `count`), \
+                    `bernoulli` (default for `percent`; cannot be used with `count`) or `system`. \
+                    Not used with `stratify_by` or `split_column`.",
+            },
+            "seed": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": i64::MAX,
+                "description": "Seed for repeatable sampling (`REPEATABLE (<seed>)` or a seeded row hash), a whole number from 0.",
+            },
+            "stratify_by": {
+                "type": "string",
+                "description": "A SQL list of expressions to stratify by, recorded as written, with no alias (`product`, `region, product`). \
+                    Sampling or splitting runs independently within each stratum; a constant is refused.",
+                "x-kind": "partition",
+            },
+            "split_column": {
+                "type": "string",
+                "description": "When set, keeps every row and adds a new column of this name holding `'train'` or `'test'` \
+                    (and `'validation'` when `validation_percent` is set), using `percent` as the training share. \
+                    A name, not SQL; a name the table already has fails the run. \
+                    The step adds the column as `__arc_split` first and then renames it.",
+                "x-kind": "column",
+                "x-new": true,
+            },
+            "validation_percent": {
+                "type": "number",
+                "exclusiveMinimum": 0,
+                "maximum": 100,
+                "description": "Validation share percentage for a three-way split (`'train'`, `'validation'`, `'test'`). \
+                    Requires `split_column`, and `percent + validation_percent` must be at most 100.",
+            }
+        },
+    })
+}
+
+/// The SQL step of [`SAMPLE_ROWS`]:
+///
+/// - Plain sample (no `stratify_by`, no `split_column`): `USING SAMPLE
+///   <method>(<count> ROWS|<percent> PERCENT)[ REPEATABLE (<seed>)]`.
+/// - Stratified sample (`stratify_by`, no `split_column`): `QUALIFY
+///   row_number() OVER (PARTITION BY <stratify_by> ORDER BY <hash_or_rand>) <=
+///   <count_or_round_share>`.
+/// - Train/test or train/validation/test split (`split_column`): a transaction
+///   computing `__arc_rn` and `__arc_n` once, labelling `__arc_split`, and
+///   renaming it to `split_column` with `ALTER TABLE` so column clashes fail.
+fn sample_rows_sql(recording: &Recording) -> String {
+    let table = quote_ident(recording.name);
+    let from = from_ident(recording.on);
+    let stratify = recording
+        .arguments
+        .get("stratify_by")
+        .and_then(serde_json::Value::as_str);
+    let seed = recording.arguments.get("seed");
+
+    if recording.arguments.contains_key("split_column") {
+        let split_col = recording.column("split_column");
+        let part = stratify
+            .map(|s| format!("PARTITION BY {s}\n"))
+            .unwrap_or_default();
+        let train_pct = &recording.arguments["percent"];
+        let case_expr = match recording.arguments.get("validation_percent") {
+            Some(val_pct) => format!(
+                "CASE WHEN __arc_rn <= round(__arc_n * {train_pct} / 100.0) THEN 'train' \
+                 WHEN __arc_rn <= round(__arc_n * ({train_pct} + {val_pct}) / 100.0) THEN 'validation' \
+                 ELSE 'test' END"
+            ),
+            None => format!(
+                "CASE WHEN __arc_rn <= round(__arc_n * {train_pct} / 100.0) THEN 'train' \
+                 ELSE 'test' END"
+            ),
+        };
+        let query = match seed {
+            Some(seed) => format!(
+                "SELECT * EXCLUDE (__arc_rn, __arc_n), {case_expr} AS __arc_split\n\
+                 FROM (\n\
+                 SELECT __arc_src.*, row_number() OVER ({part}ORDER BY hash(__arc_src, {seed})) AS __arc_rn, \
+                 count(*) OVER ({part}) AS __arc_n\n\
+                 FROM {from} AS __arc_src\n\
+                 )"
+            ),
+            None => format!(
+                "SELECT * EXCLUDE (__arc_rand, __arc_rn, __arc_n), {case_expr} AS __arc_split\n\
+                 FROM (\n\
+                 SELECT *, row_number() OVER ({part}ORDER BY __arc_rand) AS __arc_rn, \
+                 count(*) OVER ({part}) AS __arc_n\n\
+                 FROM (\n\
+                 SELECT __arc_src.*, random() AS __arc_rand\n\
+                 FROM {from} AS __arc_src\n\
+                 )\n\
+                 )"
+            ),
+        };
+        return format!(
+            "BEGIN TRANSACTION;\nCREATE OR REPLACE TABLE {table} AS\n{query};\nALTER TABLE {table} RENAME COLUMN __arc_split TO {split_col};\nCOMMIT;\n"
+        );
+    }
+
+    if let Some(stratify_by) = stratify {
+        let part = format!("PARTITION BY {stratify_by}\n");
+        let bound = match (
+            recording.arguments.get("count"),
+            recording.arguments.get("percent"),
+        ) {
+            (Some(count), _) => count.to_string(),
+            (_, Some(percent)) => format!("round(count(*) OVER ({part}) * {percent} / 100.0)"),
+            _ => String::new(),
+        };
+        let query = match seed {
+            Some(seed) => format!(
+                "SELECT __arc_src.*\nFROM {from} AS __arc_src\n\
+                 QUALIFY row_number() OVER ({part}ORDER BY hash(__arc_src, {seed})) <= {bound}"
+            ),
+            None => format!(
+                "SELECT * EXCLUDE (__arc_rand)\nFROM (\n\
+                 SELECT __arc_src.*, random() AS __arc_rand\nFROM {from} AS __arc_src\n)\n\
+                 QUALIFY row_number() OVER ({part}ORDER BY __arc_rand) <= {bound}"
+            ),
+        };
+        return format!("CREATE OR REPLACE TABLE {table} AS\n{query};\n");
+    }
+
+    let method = recording
+        .arguments
+        .get("method")
+        .and_then(serde_json::Value::as_str);
+    let sample = match (
+        recording.arguments.get("count"),
+        recording.arguments.get("percent"),
+    ) {
+        (Some(count), _) => format!("{}({count} ROWS)", method.unwrap_or("reservoir")),
+        (_, Some(percent)) => format!("{}({percent} PERCENT)", method.unwrap_or("bernoulli")),
+        _ => String::new(),
+    };
+    let repeatable = match seed {
+        Some(seed) => format!(" REPEATABLE ({seed})"),
+        None => String::new(),
+    };
+    format!(
+        "CREATE OR REPLACE TABLE {table} AS\nSELECT *\nFROM {from}\nUSING SAMPLE {sample}{repeatable};\n"
+    )
+}
+
+/// Whether `sample-rows`' arguments form a valid random sample, stratified
+/// sample or train/test split, and whether `stratify_by` stays inside its
+/// `PARTITION BY` window clause with no constant.
+fn sample_rows_checks(arguments: &serde_json::Map<String, serde_json::Value>) -> Result<()> {
+    let has_count = arguments.contains_key("count");
+    let has_percent = arguments.contains_key("percent");
+    let has_split = arguments.contains_key("split_column");
+    let has_val = arguments.contains_key("validation_percent");
+    let method = arguments.get("method").and_then(serde_json::Value::as_str);
+    let stratify = arguments
+        .get("stratify_by")
+        .and_then(serde_json::Value::as_str);
+
+    if has_split {
+        if has_count {
+            return Err(refused(format!(
+                "`{SAMPLE_ROWS}` with `split_column` labels every row by `percent` and does not \
+                 take `count`"
+            )));
+        }
+        if !has_percent {
+            return Err(refused(format!(
+                "`{SAMPLE_ROWS}` with `split_column` needs `percent` for the training share"
+            )));
+        }
+        if method.is_some() {
+            return Err(refused(format!(
+                "`{SAMPLE_ROWS}` with `split_column` does not use `USING SAMPLE`, so it takes no \
+                 `method`"
+            )));
+        }
+        if let (Some(train), Some(val)) = (
+            arguments.get("percent").and_then(serde_json::Value::as_f64),
+            arguments
+                .get("validation_percent")
+                .and_then(serde_json::Value::as_f64),
+        ) && train + val > 100.0
+        {
+            return Err(refused(format!(
+                "`percent` ({train}) and `validation_percent` ({val}) of `{SAMPLE_ROWS}` add up \
+                 to more than 100"
+            )));
+        }
+    } else {
+        if has_val {
+            return Err(refused(format!(
+                "the argument `validation_percent` of `{SAMPLE_ROWS}` needs `split_column` as well"
+            )));
+        }
+        match (has_count, has_percent) {
+            (false, false) => {
+                return Err(refused(format!(
+                    "`{SAMPLE_ROWS}` needs `count` or `percent`, and neither was given"
+                )));
+            }
+            (true, true) => {
+                return Err(refused(format!(
+                    "`{SAMPLE_ROWS}` takes `count` or `percent`, not both"
+                )));
+            }
+            _ => {}
+        }
+        if stratify.is_some() && method.is_some() {
+            return Err(refused(format!(
+                "`{SAMPLE_ROWS}` with `stratify_by` does not use `USING SAMPLE`, so it takes no \
+                 `method`"
+            )));
+        }
+        if has_count && method == Some("bernoulli") {
+            return Err(refused(format!(
+                "`{SAMPLE_ROWS}` cannot use method `bernoulli` with `count`; use `reservoir` or \
+                 `system`, or give `percent`"
+            )));
+        }
+    }
+
+    if let Some(stratify_by) = stratify {
+        probe_partition_in_window(SAMPLE_ROWS, "stratify_by", stratify_by)?;
+    }
+    Ok(())
+}
+
+/// Whether `partition`, already admitted as a `partition` key, stays inside a
+/// `PARTITION BY` window clause with no alias, no escape into `ORDER BY` or a
+/// frame, and no literal constant. Shared by operations that write a user
+/// partition key into a window alongside their own ordering (`sample-rows`).
+fn probe_partition_in_window(operation: &str, key: &str, partition: &str) -> Result<()> {
+    if partition.to_ascii_lowercase().contains(SENTINEL) {
+        return Err(refused(format!(
+            "the partition key `{key}` of `{operation}` holds `{SENTINEL}`, the name arc's check \
+             of it reserves: {partition}"
+        )));
+    }
+    let probe = format!(
+        "SELECT row_number() OVER (PARTITION BY {partition}\nORDER BY __arc_k) AS {SENTINEL}"
+    );
+    let items = probe_items(&probe);
+    let window = match items.as_deref() {
+        Some([item])
+            if item["alias"] == SENTINEL
+                && item["class"] == "WINDOW"
+                && item["function_name"] == "row_number"
+                && item["start"] == "UNBOUNDED_PRECEDING"
+                && item["end"] == "CURRENT_ROW_RANGE"
+                && item["exclude_clause"] == "NO_OTHER"
+                && item["orders"].as_array().is_some_and(|orders| {
+                    orders.len() == 1
+                        && orders[0]["expression"]["class"] == "COLUMN_REF"
+                        && orders[0]["expression"]["column_names"] == serde_json::json!(["__arc_k"])
+                }) =>
+        {
+            item
+        }
+        _ => {
+            return Err(refused(format!(
+                "the partition key `{key}` of `{operation}` does not read as one `PARTITION BY` \
+                 clause: {partition}"
+            )));
+        }
+    };
+    let mut partitions = window["partitions"].as_array().into_iter().flatten();
+    if partitions.any(is_constant) {
+        return Err(refused(format!(
+            "the partition key `{key}` of `{operation}` holds a constant, which inside the window \
+             is the same value for every row, not a column: {partition}"
+        )));
+    }
+    Ok(())
+}
+
+/// The numbering and ranking window functions [`NUMBER_ROWS`] offers, in the
+/// order its `kind` enum lists them. The first is the default.
+const NUMBER_KINDS: [&str; 6] = [
+    "row_number",
+    "rank",
+    "dense_rank",
+    "ntile",
+    "percent_rank",
+    "cume_dist",
+];
+
+/// The `parameters` schema of [`NUMBER_ROWS`]: a required new column name
+/// `column`, optional `kind` (`row_number` by default), optional `order_by`
+/// (required for every kind but `row_number`), optional `partition_by`,
+/// optional `buckets` (required for `ntile`), and optional `start` (for
+/// `row_number`). Closed to any other key.
+fn number_rows_parameters() -> serde_json::Value {
+    serde_json::json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+            "column": {
+                "type": "string",
+                "description": "The name of the new numbering or ranking column; a name, not SQL, \
+                    so a name that needs quotes is given without them. A name the table already has fails the run. \
+                    The step adds the column as `__arc_numbered` first and then renames it.",
+                "x-kind": "column",
+                "x-new": true,
+            },
+            "kind": {
+                "type": "string",
+                "enum": NUMBER_KINDS,
+                "default": NUMBER_KINDS[0],
+                "description": "Which numbering or ranking function to compute: `row_number` (1, 2, 3, …), \
+                    `rank` (ties share a rank, next rank skips), `dense_rank` (ties share a rank, no gaps), \
+                    `ntile` (equal-sized buckets 1..`buckets`), `percent_rank` (relative rank 0..1), \
+                    or `cume_dist` (cumulative distribution 0..1).",
+            },
+            "order_by": {
+                "type": "string",
+                "description": "How rows are ordered when numbering or ranking: any SQL `ORDER BY` clause, \
+                    recorded as written. Optional for `row_number` (without it, rows are numbered as DuckDB scans them); \
+                    required for every other kind. A literal constant is refused. \
+                    The directions listed are the ones offered by word, not a limit.",
+                "x-kind": "order",
+                "x-directions": directions(),
+            },
+            "partition_by": {
+                "type": "string",
+                "description": "A SQL list of expressions to restart numbering or ranking within each group, \
+                    recorded as written, with no alias (`region`, `region, product`). A literal constant is refused.",
+                "x-kind": "partition",
+            },
+            "buckets": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": i64::MAX,
+                "description": "Number of equal-sized buckets for `kind: ntile`, a whole number from 1. \
+                    Required when `kind` is `ntile`, and refused for any other kind.",
+            },
+            "start": {
+                "type": "integer",
+                "minimum": i64::MIN,
+                "maximum": i64::MAX,
+                "description": "Starting number for `kind: row_number` (1 by default; e.g. 0 for zero-based row numbers). \
+                    Refused for any other kind.",
+            }
+        },
+        "required": ["column"],
+    })
+}
+
+/// The window specification inside `OVER (...)` built from optional
+/// `partition_by`, optional `order_by`, and an optional frame clause. Each
+/// clause ends in a newline before the next or closing `)` so a trailing `--`
+/// comment cannot swallow what follows it.
+fn window_spec(partition_by: Option<&str>, order_by: Option<&str>, frame: Option<&str>) -> String {
+    let mut parts = Vec::new();
+    if let Some(p) = partition_by {
+        parts.push(format!("PARTITION BY {p}"));
+    }
+    if let Some(o) = order_by {
+        parts.push(format!("ORDER BY {o}"));
+    }
+    if let Some(f) = frame {
+        parts.push(f.to_string());
+    }
+    if parts.is_empty() {
+        String::new()
+    } else if frame.is_some() {
+        parts.join("\n")
+    } else {
+        format!("{}\n", parts.join("\n"))
+    }
+}
+
+/// The SQL step of [`NUMBER_ROWS`]: a transaction that copies the table with
+/// the window expression as `__arc_numbered` and renames it to `column` via
+/// `ALTER TABLE`, so a clash with an existing column fails the run and leaves
+/// no table behind.
+fn number_rows_sql(recording: &Recording) -> String {
+    let table = quote_ident(recording.name);
+    let kind = recording
+        .arguments
+        .get("kind")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or(NUMBER_KINDS[0]);
+    let call = if kind == "ntile" {
+        let buckets = recording
+            .arguments
+            .get("buckets")
+            .map_or_else(String::new, ToString::to_string);
+        format!("ntile({buckets})")
+    } else {
+        format!("{kind}()")
+    };
+    let spec = window_spec(
+        recording
+            .arguments
+            .get("partition_by")
+            .and_then(serde_json::Value::as_str),
+        recording
+            .arguments
+            .get("order_by")
+            .and_then(serde_json::Value::as_str),
+        None,
+    );
+    let window = format!("{call} OVER ({spec})");
+    let expr = match (
+        kind,
+        recording
+            .arguments
+            .get("start")
+            .and_then(serde_json::Value::as_i64),
+    ) {
+        ("row_number", Some(start)) => match i128::from(start) - 1 {
+            0 => window,
+            delta if delta > 0 => format!("{window} + {delta}"),
+            delta => format!("{window} - {}", delta.unsigned_abs()),
+        },
+        _ => window,
+    };
+    format!(
+        "BEGIN TRANSACTION;\nCREATE OR REPLACE TABLE {table} AS\nSELECT *, {expr} AS __arc_numbered\nFROM {};\nALTER TABLE {table} RENAME COLUMN __arc_numbered TO {};\nCOMMIT;\n",
+        from_ident(recording.on),
+        recording.column("column"),
+    )
+}
+
+/// Whether `number-rows`' arguments match its `kind` and whether its
+/// `partition_by` and `order_by` read as one window with the default frame and
+/// no literal constants.
+fn number_rows_checks(arguments: &serde_json::Map<String, serde_json::Value>) -> Result<()> {
+    let kind = arguments
+        .get("kind")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or(NUMBER_KINDS[0]);
+    let has_buckets = arguments.contains_key("buckets");
+    let has_start = arguments.contains_key("start");
+    let partition_by = arguments
+        .get("partition_by")
+        .and_then(serde_json::Value::as_str);
+    let order_by = arguments
+        .get("order_by")
+        .and_then(serde_json::Value::as_str);
+
+    if kind == "ntile" && !has_buckets {
+        return Err(refused(format!(
+            "`{NUMBER_ROWS}` with kind `ntile` needs `buckets`"
+        )));
+    }
+    if kind != "ntile" && has_buckets {
+        return Err(refused(format!(
+            "`buckets` of `{NUMBER_ROWS}` is only for kind `ntile`, not `{kind}`"
+        )));
+    }
+    if kind != "row_number" && has_start {
+        return Err(refused(format!(
+            "`start` of `{NUMBER_ROWS}` is only for kind `row_number`, not `{kind}`"
+        )));
+    }
+    if kind != "row_number" && order_by.is_none() {
+        return Err(refused(format!(
+            "`{NUMBER_ROWS}` with kind `{kind}` needs `order_by`"
+        )));
+    }
+
+    if partition_by.is_some() || order_by.is_some() {
+        let call = if kind == "ntile" {
+            format!("ntile({})", arguments["buckets"])
+        } else {
+            format!("{kind}()")
+        };
+        probe_window(
+            NUMBER_ROWS,
+            &call,
+            kind,
+            partition_by,
+            order_by,
+            None,
+            "UNBOUNDED_PRECEDING",
+            "CURRENT_ROW_RANGE",
+        )?;
+    }
+    Ok(())
+}
+
+/// Probe a window expression `SELECT {call} OVER ({spec}) AS __arc_probe` in
+/// DuckDB's parser, verifying:
+/// - `order_by` holds no `;` statement terminator (`ends_no_statement`);
+/// - neither `partition_by` nor `order_by` names [`SENTINEL`];
+/// - the probe parses as a bare select of one `WINDOW` node with the expected
+///   function name and frame (`start`, `end`, `NO_OTHER`);
+/// - `partitions` is empty when `partition_by` is absent and `orders` is empty
+///   when `order_by` is absent (preventing one clause from smuggling the other);
+/// - neither `partitions` nor `orders` holds a literal constant ([`is_constant`]).
+#[allow(clippy::too_many_arguments)]
+fn probe_window(
+    operation: &str,
+    call: &str,
+    expected_fn: &str,
+    partition_by: Option<&str>,
+    order_by: Option<&str>,
+    frame: Option<&str>,
+    expected_start: &str,
+    expected_end: &str,
+) -> Result<()> {
+    if let Some(o) = order_by {
+        ends_no_statement("SELECT 1 ORDER BY ", "order", "order_by", o)?;
+        if o.to_ascii_lowercase().contains(SENTINEL) {
+            return Err(refused(format!(
+                "the order `order_by` of `{operation}` holds `{SENTINEL}`, the name arc's check \
+                 of it reserves: {o}"
+            )));
+        }
+    }
+    if let Some(p) = partition_by
+        && p.to_ascii_lowercase().contains(SENTINEL)
+    {
+        return Err(refused(format!(
+            "the partition key `partition_by` of `{operation}` holds `{SENTINEL}`, the name arc's \
+             check of it reserves: {p}"
+        )));
+    }
+    let spec = window_spec(partition_by, order_by, frame);
+    let probe = format!("SELECT {call} OVER ({spec}) AS {SENTINEL}");
+    let items = probe_items(&probe);
+    let window = match items.as_deref() {
+        Some([item])
+            if item["alias"] == SENTINEL
+                && item["class"] == "WINDOW"
+                && item["function_name"] == expected_fn
+                && item["start"] == expected_start
+                && item["end"] == expected_end
+                && item["exclude_clause"] == "NO_OTHER"
+                && (partition_by.is_some()
+                    || item["partitions"].as_array().is_some_and(Vec::is_empty))
+                && (order_by.is_some() || item["orders"].as_array().is_some_and(Vec::is_empty)) =>
+        {
+            item
+        }
+        _ => {
+            return Err(refused(format!(
+                "the window clauses of `{operation}` do not read as one `{expected_fn}` window"
+            )));
+        }
+    };
+    let mut partitions = window["partitions"].as_array().into_iter().flatten();
+    if let Some(p) = partition_by
+        && partitions.any(is_constant)
+    {
+        return Err(refused(format!(
+            "the partition key `partition_by` of `{operation}` holds a constant, which inside the \
+             window is the same value for every row, not a column: {p}"
+        )));
+    }
+    let mut orders = window["orders"].as_array().into_iter().flatten();
+    if let Some(o) = order_by
+        && orders.any(|order| is_constant(&order["expression"]))
+    {
+        return Err(refused(format!(
+            "the order `order_by` of `{operation}` holds a constant, which inside the window is \
+             the same value for every row, not a column, so every row would tie: {o}"
+        )));
+    }
+    Ok(())
+}
+
+/// The directions [`FILL_ROWS`] offers: forward fill (`down`), backward fill
+/// (`up`), and erasing consecutive repeated values (`blank_down`). The first
+/// is the default.
+const FILL_DIRECTIONS: [&str; 3] = ["down", "up", "blank_down"];
+
+/// The `parameters` schema of [`FILL_ROWS`]: a required non-empty list of
+/// column names `columns`, optional `direction` (`down` by default), optional
+/// `order_by` and optional `partition_by`. Closed to any other key.
+fn fill_rows_parameters() -> serde_json::Value {
+    serde_json::json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+            "columns": {
+                "type": "array",
+                "items": { "type": "string", "x-kind": "column", "x-of": ["table"] },
+                "minItems": 1,
+                "description": "The columns to fill or blank, as the table names them; names, not SQL, \
+                    so a name that needs quotes is given without them. On the command line a comma separates \
+                    them (`columns=region,product`), or give a JSON list (`columns=[\"north, south\"]`).",
+            },
+            "direction": {
+                "type": "string",
+                "enum": FILL_DIRECTIONS,
+                "default": FILL_DIRECTIONS[0],
+                "description": "How values propagate across rows: `down` fills each null from the nearest \
+                    non-null value above it, `up` from the nearest non-null value below it, and `blank_down` \
+                    replaces a value with null when it repeats the row immediately above it.",
+            },
+            "order_by": {
+                "type": "string",
+                "description": "How rows are ordered before filling or blanking: any SQL `ORDER BY` clause, \
+                    recorded as written. Without an order, DuckDB fills in scan order, which it does not promise \
+                    to be the same from one run to the next. A literal constant is refused. \
+                    The directions listed are the ones offered by word, not a limit.",
+                "x-kind": "order",
+                "x-directions": directions(),
+            },
+            "partition_by": {
+                "type": "string",
+                "description": "A SQL list of expressions to fill or blank within each group without crossing \
+                    group boundaries, recorded as written, with no alias (`region`, `region, product`). \
+                    A literal constant is refused.",
+                "x-kind": "partition",
+            }
+        },
+        "required": ["columns"],
+    })
+}
+
+/// The SQL step of [`FILL_ROWS`]: replaces each column in `columns` in place
+/// via `SELECT * REPLACE (...)` with `last_value(... IGNORE NULLS)` (`down`),
+/// `first_value(... IGNORE NULLS)` (`up`), or a `lag(...)` comparison
+/// (`blank_down`).
+fn fill_rows_sql(recording: &Recording) -> String {
+    let direction = recording
+        .arguments
+        .get("direction")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or(FILL_DIRECTIONS[0]);
+    let partition_by = recording
+        .arguments
+        .get("partition_by")
+        .and_then(serde_json::Value::as_str);
+    let order_by = recording
+        .arguments
+        .get("order_by")
+        .and_then(serde_json::Value::as_str);
+    let frame = match direction {
+        "down" => Some("ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW"),
+        "up" => Some("ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING"),
+        _ => None,
+    };
+    let spec = window_spec(partition_by, order_by, frame);
+    let replacements: Vec<String> = recording
+        .arguments
+        .get("columns")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(serde_json::Value::as_str)
+        .map(|col| {
+            let c = column_ident(col);
+            match direction {
+                "down" => format!("last_value({c} IGNORE NULLS) OVER ({spec}) AS {c}"),
+                "up" => format!("first_value({c} IGNORE NULLS) OVER ({spec}) AS {c}"),
+                _ => format!(
+                    "CASE WHEN row_number() OVER ({spec}) > 1 AND {c} IS NOT DISTINCT FROM lag({c}) OVER ({spec}) THEN NULL ELSE {c} END AS {c}"
+                ),
+            }
+        })
+        .collect();
+    format!(
+        "CREATE OR REPLACE TABLE {} AS\nSELECT * REPLACE ({})\nFROM {};\n",
+        quote_ident(recording.name),
+        replacements.join(", "),
+        from_ident(recording.on),
+    )
+}
+
+/// Whether `fill-rows`' columns are distinct (case-insensitive) and whether
+/// `partition_by` and `order_by` read as one window with the expected frame
+/// and no literal constants.
+fn fill_rows_checks(arguments: &serde_json::Map<String, serde_json::Value>) -> Result<()> {
+    let mut seen = std::collections::HashSet::new();
+    for col in arguments
+        .get("columns")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(serde_json::Value::as_str)
+    {
+        if !seen.insert(col.to_lowercase()) {
+            return Err(refused(format!(
+                "the column `{col}` is in `columns` of `{FILL_ROWS}` twice, in any case, as \
+                 DuckDB folds a name; each column is filled once"
+            )));
+        }
+    }
+    let partition_by = arguments
+        .get("partition_by")
+        .and_then(serde_json::Value::as_str);
+    let order_by = arguments
+        .get("order_by")
+        .and_then(serde_json::Value::as_str);
+    if partition_by.is_some() || order_by.is_some() {
+        let direction = arguments
+            .get("direction")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or(FILL_DIRECTIONS[0]);
+        let (call, expected_fn, frame, start, end) = match direction {
+            "down" => (
+                "last_value(x IGNORE NULLS)",
+                "last_value",
+                Some("ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW"),
+                "UNBOUNDED_PRECEDING",
+                "CURRENT_ROW_ROWS",
+            ),
+            "up" => (
+                "first_value(x IGNORE NULLS)",
+                "first_value",
+                Some("ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING"),
+                "CURRENT_ROW_ROWS",
+                "UNBOUNDED_FOLLOWING",
+            ),
+            _ => (
+                "lag(x)",
+                "lag",
+                None,
+                "UNBOUNDED_PRECEDING",
+                "CURRENT_ROW_RANGE",
+            ),
+        };
+        probe_window(
+            FILL_ROWS,
+            call,
+            expected_fn,
+            partition_by,
+            order_by,
+            frame,
+            start,
+            end,
+        )?;
+    }
+    Ok(())
+}
+
+/// The `parameters` schema of [`EXPAND_ROWS`]: either column expansion
+/// (`column`, optional `separator`, optional `into`) or range expansion
+/// (`range_start`, `range_stop`, optional `range_step`, required `into`), both
+/// with optional `keep_empty`. Closed to any other key.
+fn expand_rows_parameters() -> serde_json::Value {
+    serde_json::json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+            "column": {
+                "type": "string",
+                "description": "The list/array column to unnest into rows, or (with `separator`) the text column \
+                    to split and unnest; a name, not SQL. Mutually exclusive with `range_start`/`range_stop`/`range_step`.",
+                "x-kind": "column",
+                "x-of": ["table"],
+            },
+            "separator": {
+                "type": "string",
+                "description": "Literal delimiter string to split `column` on with `string_split` before unnesting \
+                    (`|`, `, `). Requires `column`.",
+            },
+            "range_start": {
+                "type": "string",
+                "description": "Start SQL expression for a per-row `generate_series` range (`1`, `start_date`). \
+                    Given with `range_stop` and `into`; mutually exclusive with `column`.",
+                "x-kind": "expression",
+            },
+            "range_stop": {
+                "type": "string",
+                "description": "Inclusive stop SQL expression for a per-row `generate_series` range (`3`, `copies`, `end_date`). \
+                    Given with `range_start` and `into`; mutually exclusive with `column`.",
+                "x-kind": "expression",
+            },
+            "range_step": {
+                "type": "string",
+                "description": "Optional step SQL expression for `generate_series` (`1`, `INTERVAL 1 DAY`). \
+                    Requires `range_start` and `range_stop`.",
+                "x-kind": "expression",
+            },
+            "into": {
+                "type": "string",
+                "description": "Name of a new column to hold each expanded value; a name, not SQL. \
+                    Optional in `column` mode (when omitted, replaces `column` in place); required in range mode. \
+                    A name the table already has fails the run; added as `__arc_expanded` first and renamed.",
+                "x-kind": "column",
+                "x-new": true,
+            },
+            "keep_empty": {
+                "type": "boolean",
+                "default": false,
+                "description": "When `true`, rows whose list, split or range is empty or null are kept as one row \
+                    with a null expanded value instead of dropped.",
+            }
+        },
+    })
+}
+
+/// The SQL step of [`EXPAND_ROWS`]: unnests a list column, a `string_split`
+/// result, or a `generate_series` range, optionally preserving empty/null rows
+/// with `CASE WHEN len(...) > 0 THEN ... ELSE [NULL] END`. Writes
+/// `SELECT * REPLACE` when expanding `column` in place, or a transaction with
+/// `ALTER TABLE ... RENAME COLUMN __arc_expanded TO <into>` when adding a new
+/// column.
+fn expand_rows_sql(recording: &Recording) -> String {
+    let table = quote_ident(recording.name);
+    let from = from_ident(recording.on);
+    let keep_empty = recording
+        .arguments
+        .get("keep_empty")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let inner = if recording.arguments.contains_key("column") {
+        let col = recording.column("column");
+        match recording
+            .arguments
+            .get("separator")
+            .and_then(serde_json::Value::as_str)
+        {
+            Some(sep) => format!("string_split({col}, '{}')", sep.replace('\'', "''")),
+            None => col,
+        }
+    } else {
+        let start = recording.text("range_start");
+        let stop = recording.text("range_stop");
+        match recording
+            .arguments
+            .get("range_step")
+            .and_then(serde_json::Value::as_str)
+        {
+            Some(step) => format!("generate_series({start}, {stop}, {step})"),
+            None => format!("generate_series({start}, {stop})"),
+        }
+    };
+    let list_expr = if keep_empty {
+        format!("CASE WHEN len({inner}) > 0 THEN {inner} ELSE [NULL] END")
+    } else {
+        inner
+    };
+    if recording.arguments.contains_key("into") {
+        let into = recording.column("into");
+        format!(
+            "BEGIN TRANSACTION;\nCREATE OR REPLACE TABLE {table} AS\nSELECT *, unnest({list_expr}) AS __arc_expanded\nFROM {from};\nALTER TABLE {table} RENAME COLUMN __arc_expanded TO {into};\nCOMMIT;\n"
+        )
+    } else {
+        let col = recording.column("column");
+        format!(
+            "CREATE OR REPLACE TABLE {table} AS\nSELECT * REPLACE (unnest({list_expr}) AS {col})\nFROM {from};\n"
+        )
+    }
+}
+
+/// Whether `expand-rows`' arguments pick exactly one mode (column or range),
+/// hold a safe `separator`, and form one `generate_series(...)` expression in
+/// range mode.
+fn expand_rows_checks(arguments: &serde_json::Map<String, serde_json::Value>) -> Result<()> {
+    let has_col = arguments.contains_key("column");
+    let has_sep = arguments.contains_key("separator");
+    let has_start = arguments.contains_key("range_start");
+    let has_stop = arguments.contains_key("range_stop");
+    let has_step = arguments.contains_key("range_step");
+    let has_into = arguments.contains_key("into");
+    let has_range = has_start || has_stop || has_step;
+
+    if has_col && has_range {
+        return Err(refused(format!(
+            "`{EXPAND_ROWS}` expands either `column` or a range (`range_start` and `range_stop`), \
+             not both"
+        )));
+    }
+    if !has_col && !has_range {
+        return Err(refused(format!(
+            "`{EXPAND_ROWS}` needs either `column` or both `range_start` and `range_stop`"
+        )));
+    }
+    if has_sep && !has_col {
+        return Err(refused(format!(
+            "`separator` of `{EXPAND_ROWS}` needs `column` as well"
+        )));
+    }
+    if let Some(sep) = arguments
+        .get("separator")
+        .and_then(serde_json::Value::as_str)
+        && sep.contains('\0')
+    {
+        return Err(refused(format!(
+            "`separator` of `{EXPAND_ROWS}` holds a NUL byte"
+        )));
+    }
+    if has_range {
+        if !has_start || !has_stop {
+            return Err(refused(format!(
+                "`{EXPAND_ROWS}` range mode needs both `range_start` and `range_stop`"
+            )));
+        }
+        if !has_into {
+            return Err(refused(format!(
+                "`{EXPAND_ROWS}` range mode needs `into` to name the new column"
+            )));
+        }
+        let start = arguments["range_start"].as_str().unwrap_or_default();
+        let stop = arguments["range_stop"].as_str().unwrap_or_default();
+        let call = match arguments
+            .get("range_step")
+            .and_then(serde_json::Value::as_str)
+        {
+            Some(step) => format!("generate_series({start}, {stop}, {step})"),
+            None => format!("generate_series({start}, {stop})"),
+        };
+        let probe = format!("SELECT 1, {call} AS {SENTINEL}");
+        let ok = probe_items(&probe).is_some_and(|items| {
+            matches!(
+                items.as_slice(),
+                [_, item]
+                    if item["alias"] == SENTINEL
+                        && item["class"] == "FUNCTION"
+                        && item["function_name"] == "generate_series"
+                        && one_value_per_row(item).is_ok()
+            )
+        });
+        if !ok {
+            return Err(refused(format!(
+                "the range expressions of `{EXPAND_ROWS}` do not read as one `generate_series` \
+                 call: {call}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// The `parameters` schema of [`PATCH_ROWS`]: required `keys` (column names
+/// shared by `table` and `patch`), optional `columns` (columns of `table`
+/// updated from `patch`), and optional `action_column` (column of `patch`
+/// holding `'update'`, `'replace'`, `'delete'` or `'insert'`). At least one of
+/// `columns` or `action_column` must be given. Closed to any other key.
+fn patch_rows_parameters() -> serde_json::Value {
+    serde_json::json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+            "keys": {
+                "type": "array",
+                "items": { "type": "string", "x-kind": "column", "x-of": ["table", "patch"] },
+                "minItems": 1,
+                "description": "Key columns present in both `table` and `patch` that match rows to edit; \
+                    names, not SQL. Duplicate non-insert keys in `patch` fail the run.",
+            },
+            "columns": {
+                "type": "array",
+                "items": { "type": "string", "x-kind": "column", "x-of": ["table", "patch"] },
+                "minItems": 1,
+                "description": "Columns of `table` to overwrite from `patch` when matched: a non-null value in \
+                    `patch` replaces `table`'s value while null leaves it unchanged (or sets null under \
+                    `action_column = 'replace'`). Required unless `action_column` is given for delete/insert-only patches.",
+            },
+            "action_column": {
+                "type": "string",
+                "description": "Optional column of `patch` naming the edit action for each row: `'update'` \
+                    (or null, default: coalesce non-null cells in `columns`), `'replace'` (overwrite cells in \
+                    `columns` including with null), `'delete'` (remove the matching row), or `'insert'` \
+                    (append the patch row, excluding `action_column`, matched by column name via `UNION ALL BY NAME`; \
+                    extra columns on `patch` widen the output). Any other action value, or `'update'`/`'replace'`/null \
+                    when `columns` is omitted, fails the run.",
+                "x-kind": "column",
+                "x-of": ["patch"],
+            }
+        },
+        "required": ["keys"],
+    })
+}
+
+/// The SQL step of [`PATCH_ROWS`]: left-joins `table` (`__arc_base`) to
+/// `patch` (`__arc_patch`) on `keys` and updates `columns` in place with
+/// `REPLACE`. When `action_column` is set, `'insert'` rows are held out of the
+/// join and appended with `UNION ALL BY NAME`, `'delete'` rows are filtered
+/// out, and `'replace'` overwrites `columns` without coalescing.
+fn patch_rows_sql(recording: &Recording) -> String {
+    let table = quote_ident(recording.name);
+    let base = from_ident(recording.on);
+    let patch = from_ident(recording.reads.one("patch"));
+    let keys = recording
+        .arguments
+        .get("keys")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(serde_json::Value::as_str)
+        .map(column_ident)
+        .collect::<Vec<_>>()
+        .join(", ");
+    let cols: Vec<String> = recording
+        .arguments
+        .get("columns")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(serde_json::Value::as_str)
+        .map(column_ident)
+        .collect();
+
+    if recording.arguments.contains_key("action_column") {
+        let act = recording.column("action_column");
+        let (action_guard, select_base) = if cols.is_empty() {
+            (
+                format!(
+                    "SELECT CASE WHEN EXISTS (SELECT 1 FROM {patch} WHERE {act} IS NULL OR {act} NOT IN ('delete', 'insert')) \
+                     THEN error('patch-rows: action requires columns unless every patch row is delete or insert') END;"
+                ),
+                "__arc_base.*".to_string(),
+            )
+        } else {
+            let replaces = cols
+                .iter()
+                .map(|c| {
+                    format!(
+                        "CASE WHEN __arc_patch.{act} = 'replace' THEN __arc_patch.{c} ELSE coalesce(__arc_patch.{c}, __arc_base.{c}) END AS {c}"
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            (
+                format!(
+                    "SELECT CASE WHEN EXISTS (SELECT 1 FROM {patch} WHERE {act} IS NOT NULL AND {act} NOT IN ('update', 'replace', 'delete', 'insert')) \
+                     THEN error('patch-rows: unknown action value (expected update, replace, delete, insert or NULL)') END;"
+                ),
+                format!("__arc_base.* REPLACE ({replaces})"),
+            )
+        };
+        let dup_guard = format!(
+            "SELECT CASE WHEN EXISTS (SELECT 1 FROM {patch} WHERE {act} IS DISTINCT FROM 'insert' GROUP BY {keys} HAVING count(*) > 1) \
+             THEN error('patch-rows: duplicate keys in patch table') END;"
+        );
+        format!(
+            "BEGIN TRANSACTION;\n\
+             {action_guard}\n\
+             {dup_guard}\n\
+             CREATE OR REPLACE TABLE {table} AS\n\
+             SELECT {select_base}\n\
+             FROM {base} AS __arc_base\n\
+             LEFT JOIN (SELECT * FROM {patch} WHERE {act} IS DISTINCT FROM 'insert') AS __arc_patch USING ({keys})\n\
+             WHERE __arc_patch.{act} IS DISTINCT FROM 'delete'\n\
+             UNION ALL BY NAME\n\
+             SELECT * EXCLUDE ({act})\n\
+             FROM {patch}\n\
+             WHERE {act} = 'insert';\n\
+             COMMIT;\n"
+        )
+    } else {
+        let dup_guard = format!(
+            "SELECT CASE WHEN EXISTS (SELECT 1 FROM {patch} GROUP BY {keys} HAVING count(*) > 1) \
+             THEN error('patch-rows: duplicate keys in patch table') END;"
+        );
+        let replaces = cols
+            .iter()
+            .map(|c| format!("coalesce(__arc_patch.{c}, __arc_base.{c}) AS {c}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(
+            "BEGIN TRANSACTION;\n\
+             {dup_guard}\n\
+             CREATE OR REPLACE TABLE {table} AS\n\
+             SELECT __arc_base.* REPLACE ({replaces})\n\
+             FROM {base} AS __arc_base\n\
+             LEFT JOIN {patch} AS __arc_patch USING ({keys});\n\
+             COMMIT;\n"
+        )
+    }
+}
+
+/// Whether `patch-rows`' arguments specify at least one of `columns` or
+/// `action_column`, have no duplicate column names in `keys` or `columns`, and
+/// keep `keys`, `columns`, and `action_column` disjoint (case-insensitive).
+fn patch_rows_checks(arguments: &serde_json::Map<String, serde_json::Value>) -> Result<()> {
+    let has_cols = arguments.contains_key("columns");
+    let action = arguments
+        .get("action_column")
+        .and_then(serde_json::Value::as_str);
+    if !has_cols && action.is_none() {
+        return Err(refused(format!(
+            "`{PATCH_ROWS}` needs `columns`, `action_column`, or both, and neither was given"
+        )));
+    }
+    let mut key_set = std::collections::HashSet::new();
+    for key in arguments
+        .get("keys")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(serde_json::Value::as_str)
+    {
+        if !key_set.insert(key.to_lowercase()) {
+            return Err(refused(format!(
+                "the key `{key}` is in `keys` of `{PATCH_ROWS}` twice, in any case, as DuckDB \
+                 folds a name; a patch joins on each key once"
+            )));
+        }
+    }
+    let mut col_set = std::collections::HashSet::new();
+    for col in arguments
+        .get("columns")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(serde_json::Value::as_str)
+    {
+        let folded = col.to_lowercase();
+        if !col_set.insert(folded.clone()) {
+            return Err(refused(format!(
+                "the column `{col}` is in `columns` of `{PATCH_ROWS}` twice, in any case, as \
+                 DuckDB folds a name; each column is patched once"
+            )));
+        }
+        if key_set.contains(&folded) {
+            return Err(refused(format!(
+                "the column `{col}` of `{PATCH_ROWS}` is in both `keys` and `columns`; a key \
+                 column identifies rows and cannot be patched in place"
+            )));
+        }
+    }
+    if let Some(act) = action {
+        let folded = act.to_lowercase();
+        if key_set.contains(&folded) {
+            return Err(refused(format!(
+                "`action_column` `{act}` of `{PATCH_ROWS}` is also in `keys`"
+            )));
+        }
+        if col_set.contains(&folded) {
+            return Err(refused(format!(
+                "`action_column` `{act}` of `{PATCH_ROWS}` is also in `columns`"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Whether the tables [`PATCH_ROWS`] reads are distinct: `table` and `patch`
+/// cannot name the same table in any case.
+fn patch_rows_reads_checks(reads: &Reads) -> Result<()> {
+    let (table, patch) = (reads.one("table"), reads.one("patch"));
+    if table.to_lowercase() == patch.to_lowercase() {
+        return Err(refused(format!(
+            "`{PATCH_ROWS}` reads `{patch}` as both `table` and `patch`; a table is not patched \
+             against itself"
+        )));
+    }
+    Ok(())
 }
 
 /// The `parameters` schema of [`FILL_NULLS`]: two required strings, `column`
@@ -2652,6 +4036,12 @@ pub(crate) fn typed_arguments(
             let property = &schema["properties"][key.as_str()];
             let typed = match value.as_str() {
                 Some(text) if property["type"] == "integer" => whole_number(text),
+                Some(text) if property["type"] == "number" => decimal_number(text),
+                Some(text) if property["type"] == "boolean" => match text {
+                    "true" => Some(serde_json::Value::Bool(true)),
+                    "false" => Some(serde_json::Value::Bool(false)),
+                    _ => None,
+                },
                 Some(text)
                     if property["type"] == "array" && property["items"]["type"] == "string" =>
                 {
@@ -2721,6 +4111,37 @@ fn reads_from_pairs(
         }
     }
     reads
+}
+
+/// `text` as the JSON number it writes, when it reads as a finite number
+/// (whole, decimal or scientific notation) with no surrounding whitespace.
+/// Whole numbers keep their integer representation through [`whole_number`];
+/// non-finite spellings (`"NaN"`, `"inf"`, `"infinity"`) return `None` so
+/// [`Operation::admit`] refuses them as not a number. A numeric spelling that
+/// overflows `f64` stands in as `+/-f64::MAX` so admit refuses it against its
+/// bound.
+fn decimal_number(text: &str) -> Option<serde_json::Value> {
+    if text.is_empty() || text != text.trim() {
+        return None;
+    }
+    if let Some(whole) = whole_number(text) {
+        return Some(whole);
+    }
+    let body = text.strip_prefix(['+', '-']).unwrap_or(text);
+    // Reject Rust float spellings like "inf", "infinity", "NaN": a number must
+    // open with a digit or a decimal point followed by a digit.
+    let opens_numeric = body.as_bytes().first().is_some_and(u8::is_ascii_digit)
+        || (body.starts_with('.') && body.as_bytes().get(1).is_some_and(u8::is_ascii_digit));
+    if !opens_numeric {
+        return None;
+    }
+    let number = text.parse::<f64>().ok()?;
+    let finite = if number.is_finite() {
+        number
+    } else {
+        f64::MAX.copysign(number)
+    };
+    serde_json::Number::from_f64(finite).map(serde_json::Value::Number)
 }
 
 /// `text` as the JSON number it writes, when it reads as a whole number: an
@@ -3974,6 +5395,24 @@ impl Operation {
                         self.long_name
                     )));
                 }
+            }
+            if matches!(
+                compare_numbers(value, &property["exclusiveMinimum"]),
+                Some(Ordering::Less | Ordering::Equal)
+            ) {
+                return Err(refused(format!(
+                    "the argument `{key}` of `{}` must be greater than {}, not {value}",
+                    self.long_name, property["exclusiveMinimum"]
+                )));
+            }
+            if matches!(
+                compare_numbers(value, &property["exclusiveMaximum"]),
+                Some(Ordering::Greater | Ordering::Equal)
+            ) {
+                return Err(refused(format!(
+                    "the argument `{key}` of `{}` must be less than {}, not {value}",
+                    self.long_name, property["exclusiveMaximum"]
+                )));
             }
             if let Some(ty) = property["type"].as_str()
                 && !is_of_type(value, ty)
@@ -5640,7 +7079,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(seen, 23, "the column arguments the catalogue holds changed");
+        assert_eq!(seen, 31, "the column arguments the catalogue holds changed");
         let new_ones = |op: &str| -> Vec<String> {
             let schema = (operation(op).unwrap().parameters)();
             schema["properties"]
@@ -5653,7 +7092,12 @@ mod tests {
         };
         assert_eq!(new_ones(RENAME_COLUMN), ["to"]);
         assert_eq!(new_ones(DERIVE_COLUMN), ["column"]);
+        assert_eq!(new_ones(SAMPLE_ROWS), ["split_column"]);
+        assert_eq!(new_ones(NUMBER_ROWS), ["column"]);
+        assert_eq!(new_ones(EXPAND_ROWS), ["into"]);
         assert!(new_ones(HIDE_COLUMN).is_empty());
+        assert!(new_ones(FILL_ROWS).is_empty());
+        assert!(new_ones(PATCH_ROWS).is_empty());
     }
 
     #[test]
@@ -6326,17 +7770,19 @@ mod tests {
     }
 
     #[test]
-    fn the_limit_takes_a_count_of_at_least_zero_and_an_optional_order() {
+    fn the_limit_takes_a_count_an_offset_and_an_optional_order() {
         let schema = limit_rows_parameters();
-        assert_eq!(schema["required"], serde_json::json!(["count"]));
+        assert!(schema.get("required").is_none());
         assert_eq!(
             schema["additionalProperties"],
             serde_json::json!(false),
             "the schema is open to a key it does not name"
         );
-        assert_eq!(schema["properties"]["count"]["type"], "integer");
-        assert_eq!(schema["properties"]["count"]["minimum"], 0);
-        assert_eq!(schema["properties"]["count"]["maximum"], i64::MAX);
+        for key in ["count", "offset"] {
+            assert_eq!(schema["properties"][key]["type"], "integer", "{key}");
+            assert_eq!(schema["properties"][key]["minimum"], 0, "{key}");
+            assert_eq!(schema["properties"][key]["maximum"], i64::MAX, "{key}");
+        }
         assert_eq!(schema["properties"]["order_by"]["x-kind"], "order");
         assert_eq!(
             schema["properties"]["order_by"]["x-directions"],
@@ -6346,7 +7792,7 @@ mod tests {
     }
 
     #[test]
-    fn the_limit_keeps_the_first_rows_in_the_order_or_as_they_come() {
+    fn the_limit_keeps_or_skips_rows_in_the_order_or_as_they_come() {
         for (given, query) in [
             (
                 serde_json::json!({ "count": 2 }),
@@ -6360,6 +7806,22 @@ mod tests {
                 serde_json::json!({ "count": 0, "order_by": "amount -- c" }),
                 "SELECT *\nFROM orders\nORDER BY amount -- c\nLIMIT 0",
             ),
+            (
+                serde_json::json!({ "count": 2, "offset": 3 }),
+                "SELECT *\nFROM orders\nLIMIT 2 OFFSET 3",
+            ),
+            (
+                serde_json::json!({ "count": 2, "offset": 3, "order_by": "amount desc" }),
+                "SELECT *\nFROM orders\nORDER BY amount desc\nLIMIT 2 OFFSET 3",
+            ),
+            (
+                serde_json::json!({ "offset": 3 }),
+                "SELECT *\nFROM orders\nOFFSET 3",
+            ),
+            (
+                serde_json::json!({ "offset": 3, "order_by": "amount -- c" }),
+                "SELECT *\nFROM orders\nORDER BY amount -- c\nOFFSET 3",
+            ),
         ] {
             let given = arguments(given);
             let recording = Recording {
@@ -6372,6 +7834,22 @@ mod tests {
                 limit_rows_sql(&recording),
                 format!("CREATE OR REPLACE TABLE \"top_orders\" AS\n{query};\n")
             );
+        }
+    }
+
+    #[test]
+    fn decimal_number_parses_finite_numbers_and_rejects_non_numbers() {
+        assert_eq!(decimal_number("25"), Some(serde_json::json!(25)));
+        assert_eq!(decimal_number("12.5"), Some(serde_json::json!(12.5)));
+        assert_eq!(decimal_number("0.25"), Some(serde_json::json!(0.25)));
+        assert_eq!(decimal_number(".5"), Some(serde_json::json!(0.5)));
+        assert_eq!(decimal_number("-1.5"), Some(serde_json::json!(-1.5)));
+        assert_eq!(decimal_number("1e2"), Some(serde_json::json!(100.0)));
+        assert_eq!(decimal_number("1e400"), Some(serde_json::json!(f64::MAX)));
+        for bad in [
+            "", " 1.5", "1.5 ", "ten", "NaN", "nan", "inf", "-inf", "infinity", ".",
+        ] {
+            assert_eq!(decimal_number(bad), None, "{bad:?}");
         }
     }
 
@@ -6450,8 +7928,20 @@ mod tests {
                 "the argument `count` of `limit-rows` is an integer",
             ),
             (
+                serde_json::json!({ "offset": -1 }),
+                "the argument `offset` of `limit-rows` has a minimum of 0, not -1",
+            ),
+            (
+                serde_json::json!({ "offset": "ten" }),
+                "the argument `offset` of `limit-rows` is an integer",
+            ),
+            (
                 serde_json::json!({ "order_by": "amount" }),
-                "`limit-rows` needs the argument `count`",
+                "`limit-rows` needs `count`, `offset`, or both, and neither was given",
+            ),
+            (
+                serde_json::json!({}),
+                "`limit-rows` needs `count`, `offset`, or both, and neither was given",
             ),
         ] {
             let err = op
@@ -6482,6 +7972,16 @@ mod tests {
         assert!(
             op.admit(&arguments(serde_json::json!({ "count": 2 })))
                 .is_ok()
+        );
+        assert!(
+            op.admit(&arguments(serde_json::json!({ "offset": 3 })))
+                .is_ok()
+        );
+        assert!(
+            op.admit(&arguments(
+                serde_json::json!({ "count": 2, "offset": 3, "order_by": "amount desc" })
+            ))
+            .is_ok()
         );
         for order_by in [
             "amount LIMIT 1",
@@ -6516,6 +8016,541 @@ mod tests {
                 "{order_by:?} was refused with another message: {err}"
             );
         }
+    }
+
+    #[test]
+    fn the_sample_takes_count_or_percent_method_seed_stratify_or_split() {
+        let schema = sample_rows_parameters();
+        assert!(schema.get("required").is_none());
+        assert_eq!(schema["additionalProperties"], serde_json::json!(false));
+        assert_eq!(schema["properties"]["count"]["type"], "integer");
+        assert_eq!(schema["properties"]["count"]["minimum"], 0);
+        assert_eq!(schema["properties"]["percent"]["type"], "number");
+        assert_eq!(schema["properties"]["percent"]["minimum"], 0);
+        assert_eq!(schema["properties"]["percent"]["maximum"], 100);
+        assert_eq!(
+            schema["properties"]["method"]["enum"],
+            serde_json::json!(SAMPLE_METHODS)
+        );
+        assert_eq!(schema["properties"]["seed"]["type"], "integer");
+        assert_eq!(schema["properties"]["stratify_by"]["x-kind"], "partition");
+        assert_eq!(schema["properties"]["split_column"]["x-kind"], "column");
+        assert_eq!(schema["properties"]["split_column"]["x-new"], true);
+        assert_eq!(
+            schema["properties"]["validation_percent"]["exclusiveMinimum"],
+            0
+        );
+    }
+
+    #[test]
+    fn the_sample_writes_using_sample_stratified_and_split_sql() {
+        let sql_of = |given: serde_json::Value| {
+            let given = arguments(given);
+            sample_rows_sql(&Recording {
+                name: "sampled",
+                on: "orders",
+                reads: &Reads::default(),
+                arguments: &given,
+            })
+        };
+        assert_eq!(
+            sql_of(serde_json::json!({ "count": 4, "seed": 42 })),
+            "CREATE OR REPLACE TABLE \"sampled\" AS\nSELECT *\nFROM orders\nUSING SAMPLE reservoir(4 ROWS) REPEATABLE (42);\n"
+        );
+        assert_eq!(
+            sql_of(serde_json::json!({ "percent": 25.5 })),
+            "CREATE OR REPLACE TABLE \"sampled\" AS\nSELECT *\nFROM orders\nUSING SAMPLE bernoulli(25.5 PERCENT);\n"
+        );
+        assert_eq!(
+            sql_of(serde_json::json!({ "percent": 50, "method": "system", "seed": 7 })),
+            "CREATE OR REPLACE TABLE \"sampled\" AS\nSELECT *\nFROM orders\nUSING SAMPLE system(50 PERCENT) REPEATABLE (7);\n"
+        );
+        assert_eq!(
+            sql_of(serde_json::json!({ "count": 2, "stratify_by": "product", "seed": 7 })),
+            "CREATE OR REPLACE TABLE \"sampled\" AS\nSELECT __arc_src.*\nFROM orders AS __arc_src\nQUALIFY row_number() OVER (PARTITION BY product\nORDER BY hash(__arc_src, 7)) <= 2;\n"
+        );
+        let split_sql = sql_of(serde_json::json!({
+            "split_column": "split",
+            "percent": 60,
+            "validation_percent": 20,
+            "seed": 42,
+        }));
+        assert!(split_sql.starts_with("BEGIN TRANSACTION;\n"));
+        assert!(split_sql.contains("THEN 'train' WHEN __arc_rn <= round(__arc_n * (60 + 20) / 100.0) THEN 'validation' ELSE 'test'"));
+        assert!(
+            split_sql.ends_with(
+                "ALTER TABLE \"sampled\" RENAME COLUMN __arc_split TO split;\nCOMMIT;\n"
+            )
+        );
+    }
+
+    #[test]
+    fn sample_rows_admits_valid_requests_and_refuses_invalid_combinations() {
+        let op = operation(SAMPLE_ROWS).unwrap();
+        for ok_case in [
+            serde_json::json!({ "count": 0 }),
+            serde_json::json!({ "count": 4, "seed": 42 }),
+            serde_json::json!({ "count": 4, "method": "system" }),
+            serde_json::json!({ "percent": 25.5, "method": "bernoulli", "seed": 1 }),
+            serde_json::json!({ "percent": 20, "stratify_by": "region, product" }),
+            serde_json::json!({ "split_column": "split", "percent": 80, "seed": 42 }),
+            serde_json::json!({ "split_column": "split", "percent": 60, "validation_percent": 20, "stratify_by": "product" }),
+        ] {
+            let res = op.admit(&arguments(ok_case.clone()));
+            assert!(res.is_ok(), "{ok_case} refused: {res:?}");
+        }
+        for (bad, expected) in [
+            (
+                serde_json::json!({}),
+                "`sample-rows` needs `count` or `percent`, and neither was given",
+            ),
+            (
+                serde_json::json!({ "count": 5, "percent": 50 }),
+                "`sample-rows` takes `count` or `percent`, not both",
+            ),
+            (
+                serde_json::json!({ "count": 5, "method": "bernoulli" }),
+                "cannot use method `bernoulli` with `count`",
+            ),
+            (
+                serde_json::json!({ "count": 5, "stratify_by": "region", "method": "reservoir" }),
+                "with `stratify_by` does not use `USING SAMPLE`",
+            ),
+            (
+                serde_json::json!({ "percent": 50, "validation_percent": 10 }),
+                "needs `split_column` as well",
+            ),
+            (
+                serde_json::json!({ "split_column": "split", "count": 5 }),
+                "labels every row by `percent` and does not take `count`",
+            ),
+            (
+                serde_json::json!({ "split_column": "split" }),
+                "needs `percent` for the training share",
+            ),
+            (
+                serde_json::json!({ "split_column": "split", "percent": 80, "method": "bernoulli" }),
+                "with `split_column` does not use `USING SAMPLE`",
+            ),
+            (
+                serde_json::json!({ "split_column": "split", "percent": 70, "validation_percent": 40 }),
+                "add up to more than 100",
+            ),
+            (
+                serde_json::json!({ "split_column": "split", "percent": 70, "validation_percent": 0 }),
+                "must be greater than 0",
+            ),
+            (
+                serde_json::json!({ "percent": 101 }),
+                "has a maximum of 100",
+            ),
+            (
+                serde_json::json!({ "count": 2, "stratify_by": "1" }),
+                "holds a constant",
+            ),
+            (
+                serde_json::json!({ "count": 2, "stratify_by": "region AS r" }),
+                "does not read as one `PARTITION BY` clause",
+            ),
+        ] {
+            let err = op
+                .admit(&arguments(bad.clone()))
+                .expect_err(expected)
+                .to_string();
+            assert!(err.contains(expected), "{bad}: got {err}");
+        }
+    }
+
+    #[test]
+    fn the_number_rows_takes_column_kind_order_partition_buckets_and_start() {
+        let schema = number_rows_parameters();
+        assert_eq!(schema["required"], serde_json::json!(["column"]));
+        assert_eq!(schema["additionalProperties"], serde_json::json!(false));
+        assert_eq!(schema["properties"]["column"]["x-kind"], "column");
+        assert_eq!(schema["properties"]["column"]["x-new"], true);
+        assert_eq!(
+            schema["properties"]["kind"]["enum"],
+            serde_json::json!(NUMBER_KINDS)
+        );
+        assert_eq!(schema["properties"]["kind"]["default"], "row_number");
+        assert_eq!(schema["properties"]["order_by"]["x-kind"], "order");
+        assert_eq!(schema["properties"]["partition_by"]["x-kind"], "partition");
+        assert_eq!(schema["properties"]["buckets"]["minimum"], 1);
+        assert_eq!(schema["properties"]["start"]["type"], "integer");
+    }
+
+    #[test]
+    fn the_number_rows_writes_window_sql_in_a_transaction() {
+        let sql_of = |given: serde_json::Value| {
+            let given = arguments(given);
+            number_rows_sql(&Recording {
+                name: "numbered",
+                on: "orders",
+                reads: &Reads::default(),
+                arguments: &given,
+            })
+        };
+        assert_eq!(
+            sql_of(serde_json::json!({ "column": "rn" })),
+            "BEGIN TRANSACTION;\nCREATE OR REPLACE TABLE \"numbered\" AS\nSELECT *, row_number() OVER () AS __arc_numbered\nFROM orders;\nALTER TABLE \"numbered\" RENAME COLUMN __arc_numbered TO rn;\nCOMMIT;\n"
+        );
+        assert_eq!(
+            sql_of(serde_json::json!({ "column": "rn", "order_by": "amount desc", "start": 0 })),
+            "BEGIN TRANSACTION;\nCREATE OR REPLACE TABLE \"numbered\" AS\nSELECT *, row_number() OVER (ORDER BY amount desc\n) - 1 AS __arc_numbered\nFROM orders;\nALTER TABLE \"numbered\" RENAME COLUMN __arc_numbered TO rn;\nCOMMIT;\n"
+        );
+        assert_eq!(
+            sql_of(serde_json::json!({ "column": "rn", "start": 10 })),
+            "BEGIN TRANSACTION;\nCREATE OR REPLACE TABLE \"numbered\" AS\nSELECT *, row_number() OVER () + 9 AS __arc_numbered\nFROM orders;\nALTER TABLE \"numbered\" RENAME COLUMN __arc_numbered TO rn;\nCOMMIT;\n"
+        );
+        assert_eq!(
+            sql_of(
+                serde_json::json!({ "column": "q", "kind": "ntile", "buckets": 4, "partition_by": "region", "order_by": "amount" })
+            ),
+            "BEGIN TRANSACTION;\nCREATE OR REPLACE TABLE \"numbered\" AS\nSELECT *, ntile(4) OVER (PARTITION BY region\nORDER BY amount\n) AS __arc_numbered\nFROM orders;\nALTER TABLE \"numbered\" RENAME COLUMN __arc_numbered TO q;\nCOMMIT;\n"
+        );
+    }
+
+    #[test]
+    fn number_rows_admits_valid_requests_and_refuses_invalid_ones() {
+        let op = operation(NUMBER_ROWS).unwrap();
+        for ok_case in [
+            serde_json::json!({ "column": "rn" }),
+            serde_json::json!({ "column": "rn", "start": 0, "partition_by": "region" }),
+            serde_json::json!({ "column": "rk", "kind": "rank", "order_by": "amount desc" }),
+            serde_json::json!({ "column": "drk", "kind": "dense_rank", "order_by": "amount desc", "partition_by": "region" }),
+            serde_json::json!({ "column": "q", "kind": "ntile", "buckets": 4, "order_by": "amount" }),
+            serde_json::json!({ "column": "pr", "kind": "percent_rank", "order_by": "amount" }),
+            serde_json::json!({ "column": "cd", "kind": "cume_dist", "order_by": "amount" }),
+        ] {
+            let res = op.admit(&arguments(ok_case.clone()));
+            assert!(res.is_ok(), "{ok_case} refused: {res:?}");
+        }
+        for (bad, expected) in [
+            (
+                serde_json::json!({}),
+                "`number-rows` needs the argument `column`",
+            ),
+            (
+                serde_json::json!({ "column": "q", "kind": "ntile", "order_by": "amount" }),
+                "with kind `ntile` needs `buckets`",
+            ),
+            (
+                serde_json::json!({ "column": "rn", "buckets": 4 }),
+                "`buckets` of `number-rows` is only for kind `ntile`",
+            ),
+            (
+                serde_json::json!({ "column": "rk", "kind": "rank", "order_by": "amount", "start": 0 }),
+                "`start` of `number-rows` is only for kind `row_number`",
+            ),
+            (
+                serde_json::json!({ "column": "rk", "kind": "rank" }),
+                "with kind `rank` needs `order_by`",
+            ),
+            (
+                serde_json::json!({ "column": "rn", "partition_by": "1" }),
+                "holds a constant",
+            ),
+            (
+                serde_json::json!({ "column": "rn", "order_by": "2 desc" }),
+                "holds a constant",
+            ),
+            (
+                serde_json::json!({ "column": "rn", "order_by": "amount LIMIT 1" }),
+                "do not read as one `row_number` window",
+            ),
+            (
+                serde_json::json!({ "column": "rn", "partition_by": "region AS r" }),
+                "do not read as one `row_number` window",
+            ),
+        ] {
+            let err = op
+                .admit(&arguments(bad.clone()))
+                .expect_err(expected)
+                .to_string();
+            assert!(err.contains(expected), "{bad}: got {err}");
+        }
+    }
+
+    #[test]
+    fn fill_rows_writes_down_up_and_blank_down_sql_and_validates_inputs() {
+        let op = operation(FILL_ROWS).unwrap();
+        let schema = fill_rows_parameters();
+        assert_eq!(schema["required"], serde_json::json!(["columns"]));
+        assert_eq!(schema["additionalProperties"], serde_json::json!(false));
+        assert_eq!(
+            schema["properties"]["direction"]["enum"],
+            serde_json::json!(FILL_DIRECTIONS)
+        );
+
+        let sql_of = |given: serde_json::Value| {
+            let given = arguments(given);
+            fill_rows_sql(&Recording {
+                name: "filled",
+                on: "orders",
+                reads: &Reads::default(),
+                arguments: &given,
+            })
+        };
+        assert_eq!(
+            sql_of(serde_json::json!({ "columns": ["region"], "order_by": "id" })),
+            "CREATE OR REPLACE TABLE \"filled\" AS\nSELECT * REPLACE (last_value(region IGNORE NULLS) OVER (ORDER BY id\nROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS region)\nFROM orders;\n"
+        );
+        assert_eq!(
+            sql_of(
+                serde_json::json!({ "columns": ["region"], "direction": "up", "partition_by": "product", "order_by": "id" })
+            ),
+            "CREATE OR REPLACE TABLE \"filled\" AS\nSELECT * REPLACE (first_value(region IGNORE NULLS) OVER (PARTITION BY product\nORDER BY id\nROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) AS region)\nFROM orders;\n"
+        );
+        let blank = sql_of(
+            serde_json::json!({ "columns": ["region"], "direction": "blank_down", "order_by": "id" }),
+        );
+        assert!(blank.contains("IS NOT DISTINCT FROM lag(region)"));
+
+        for ok_case in [
+            serde_json::json!({ "columns": ["region"] }),
+            serde_json::json!({ "columns": ["region", "product"], "direction": "up", "order_by": "id" }),
+            serde_json::json!({ "columns": ["region"], "direction": "blank_down", "partition_by": "product", "order_by": "id" }),
+        ] {
+            let res = op.admit(&arguments(ok_case.clone()));
+            assert!(res.is_ok(), "{ok_case} refused: {res:?}");
+        }
+        for (bad, expected) in [
+            (
+                serde_json::json!({ "columns": [] }),
+                "shorter than its `minItems`",
+            ),
+            (
+                serde_json::json!({ "columns": ["region", "REGION"] }),
+                "in `columns` of `fill-rows` twice",
+            ),
+            (
+                serde_json::json!({ "columns": ["region"], "direction": "sideways" }),
+                "is one of",
+            ),
+            (
+                serde_json::json!({ "columns": ["region"], "order_by": "1" }),
+                "holds a constant",
+            ),
+            (
+                serde_json::json!({ "columns": ["region"], "partition_by": "'x'" }),
+                "holds a constant",
+            ),
+            (
+                serde_json::json!({ "columns": ["region"], "order_by": "id LIMIT 1" }),
+                "do not read as one `last_value` window",
+            ),
+        ] {
+            let err = op
+                .admit(&arguments(bad.clone()))
+                .expect_err(expected)
+                .to_string();
+            assert!(err.contains(expected), "{bad}: got {err}");
+        }
+    }
+
+    #[test]
+    fn expand_rows_writes_list_split_and_range_sql_and_validates_inputs() {
+        let op = operation(EXPAND_ROWS).unwrap();
+        let sql_of = |given: serde_json::Value| {
+            let given = arguments(given);
+            expand_rows_sql(&Recording {
+                name: "expanded",
+                on: "orders",
+                reads: &Reads::default(),
+                arguments: &given,
+            })
+        };
+        assert_eq!(
+            sql_of(serde_json::json!({ "column": "items" })),
+            "CREATE OR REPLACE TABLE \"expanded\" AS\nSELECT * REPLACE (unnest(items) AS items)\nFROM orders;\n"
+        );
+        assert_eq!(
+            sql_of(
+                serde_json::json!({ "column": "tags", "separator": "|", "into": "tag", "keep_empty": true })
+            ),
+            "BEGIN TRANSACTION;\nCREATE OR REPLACE TABLE \"expanded\" AS\nSELECT *, unnest(CASE WHEN len(string_split(tags, '|')) > 0 THEN string_split(tags, '|') ELSE [NULL] END) AS __arc_expanded\nFROM orders;\nALTER TABLE \"expanded\" RENAME COLUMN __arc_expanded TO tag;\nCOMMIT;\n"
+        );
+        assert_eq!(
+            sql_of(
+                serde_json::json!({ "range_start": "start_d", "range_stop": "end_d", "range_step": "INTERVAL 1 DAY", "into": "day" })
+            ),
+            "BEGIN TRANSACTION;\nCREATE OR REPLACE TABLE \"expanded\" AS\nSELECT *, unnest(generate_series(start_d, end_d, INTERVAL 1 DAY)) AS __arc_expanded\nFROM orders;\nALTER TABLE \"expanded\" RENAME COLUMN __arc_expanded TO day;\nCOMMIT;\n"
+        );
+
+        for ok_case in [
+            serde_json::json!({ "column": "items" }),
+            serde_json::json!({ "column": "items", "keep_empty": true }),
+            serde_json::json!({ "column": "tags", "separator": ",", "into": "tag" }),
+            serde_json::json!({ "range_start": "1", "range_stop": "copies", "into": "copy" }),
+            serde_json::json!({ "range_start": "start_d", "range_stop": "end_d", "range_step": "INTERVAL 1 DAY", "into": "day", "keep_empty": true }),
+        ] {
+            let res = op.admit(&arguments(ok_case.clone()));
+            assert!(res.is_ok(), "{ok_case} refused: {res:?}");
+        }
+        for (bad, expected) in [
+            (
+                serde_json::json!({}),
+                "needs either `column` or both `range_start` and `range_stop`",
+            ),
+            (
+                serde_json::json!({ "column": "items", "range_start": "1", "range_stop": "3", "into": "x" }),
+                "expands either `column` or a range",
+            ),
+            (
+                serde_json::json!({ "separator": "|" }),
+                "needs either `column` or both `range_start` and `range_stop`",
+            ),
+            (
+                serde_json::json!({ "range_start": "1", "range_stop": "3", "separator": "|", "into": "x" }),
+                "`separator` of `expand-rows` needs `column` as well",
+            ),
+            (
+                serde_json::json!({ "range_start": "1", "into": "x" }),
+                "range mode needs both `range_start` and `range_stop`",
+            ),
+            (
+                serde_json::json!({ "range_start": "1", "range_stop": "3" }),
+                "range mode needs `into` to name the new column",
+            ),
+            (
+                serde_json::json!({ "column": "tags", "separator": "a\0b" }),
+                "holds a NUL byte",
+            ),
+            (
+                serde_json::json!({ "column": "items", "keep_empty": "yes" }),
+                "is a boolean",
+            ),
+        ] {
+            let err = op
+                .admit(&arguments(bad.clone()))
+                .expect_err(expected)
+                .to_string();
+            assert!(err.contains(expected), "{bad}: got {err}");
+        }
+    }
+
+    #[test]
+    fn patch_rows_writes_join_and_action_sql_and_validates_reads_and_args() {
+        let op = operation(PATCH_ROWS).unwrap();
+        let reads = Reads(vec![
+            ("table", vec!["orders".to_string()]),
+            ("patch", vec!["edits".to_string()]),
+        ]);
+        let sql_of = |given: serde_json::Value| {
+            let given = arguments(given);
+            patch_rows_sql(&Recording {
+                name: "patched",
+                on: "orders",
+                reads: &reads,
+                arguments: &given,
+            })
+        };
+        assert_eq!(
+            sql_of(serde_json::json!({ "keys": ["order_id"], "columns": ["amount"] })),
+            "BEGIN TRANSACTION;\nSELECT CASE WHEN EXISTS (SELECT 1 FROM edits GROUP BY order_id HAVING count(*) > 1) THEN error('patch-rows: duplicate keys in patch table') END;\nCREATE OR REPLACE TABLE \"patched\" AS\nSELECT __arc_base.* REPLACE (coalesce(__arc_patch.amount, __arc_base.amount) AS amount)\nFROM orders AS __arc_base\nLEFT JOIN edits AS __arc_patch USING (order_id);\nCOMMIT;\n"
+        );
+        let with_action = sql_of(serde_json::json!({
+            "keys": ["order_id"],
+            "columns": ["amount"],
+            "action_column": "_action",
+        }));
+        assert!(with_action.contains("unknown action value"));
+        assert!(with_action.contains("duplicate keys in patch table"));
+        assert!(with_action.contains("CASE WHEN __arc_patch._action = 'replace'"));
+        assert!(with_action.contains("WHERE _action IS DISTINCT FROM 'insert'"));
+        assert!(with_action.contains("WHERE __arc_patch._action IS DISTINCT FROM 'delete'"));
+        assert!(with_action.contains(
+            "UNION ALL BY NAME\nSELECT * EXCLUDE (_action)\nFROM edits\nWHERE _action = 'insert';\nCOMMIT;\n"
+        ));
+
+        let delete_insert_only = sql_of(serde_json::json!({
+            "keys": ["order_id"],
+            "action_column": "_action",
+        }));
+        assert!(
+            delete_insert_only
+                .contains("action requires columns unless every patch row is delete or insert")
+        );
+        assert!(delete_insert_only.contains("SELECT __arc_base.*\nFROM orders AS __arc_base"));
+
+        for ok_case in [
+            serde_json::json!({ "keys": ["order_id"], "columns": ["amount", "region"] }),
+            serde_json::json!({ "keys": ["order_id"], "action_column": "_action" }),
+            serde_json::json!({ "keys": ["order_id"], "columns": ["amount"], "action_column": "_action" }),
+        ] {
+            let res = op.admit(&arguments(ok_case.clone()));
+            assert!(res.is_ok(), "{ok_case} refused: {res:?}");
+        }
+        for (bad, expected) in [
+            (
+                serde_json::json!({ "keys": ["order_id"] }),
+                "needs `columns`, `action_column`, or both",
+            ),
+            (
+                serde_json::json!({ "keys": ["id", "ID"], "columns": ["amount"] }),
+                "in `keys` of `patch-rows` twice",
+            ),
+            (
+                serde_json::json!({ "keys": ["id"], "columns": ["a", "A"] }),
+                "in `columns` of `patch-rows` twice",
+            ),
+            (
+                serde_json::json!({ "keys": ["id"], "columns": ["ID"] }),
+                "in both `keys` and `columns`",
+            ),
+            (
+                serde_json::json!({ "keys": ["id"], "columns": ["amount"], "action_column": "ID" }),
+                "also in `keys`",
+            ),
+            (
+                serde_json::json!({ "keys": ["id"], "columns": ["amount"], "action_column": "AMOUNT" }),
+                "also in `columns`",
+            ),
+        ] {
+            let err = op
+                .admit(&arguments(bad.clone()))
+                .expect_err(expected)
+                .to_string();
+            assert!(err.contains(expected), "{bad}: got {err}");
+        }
+
+        // Self-patch refused
+        let self_reads = Reads(vec![
+            ("table", vec!["orders".to_string()]),
+            ("patch", vec!["ORDERS".to_string()]),
+        ]);
+        let err = patch_rows_reads_checks(&self_reads)
+            .expect_err("self-patch refused")
+            .to_string();
+        assert!(err.contains("both `table` and `patch`"), "{err}");
+    }
+
+    #[test]
+    fn typed_arguments_coerces_number_and_boolean_arguments() {
+        let typed = typed_arguments(
+            SAMPLE_ROWS,
+            arguments(serde_json::json!({ "percent": "25.5", "seed": "42" })),
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::Value::Object(typed),
+            serde_json::json!({ "percent": 25.5, "seed": 42 })
+        );
+        let typed = typed_arguments(
+            EXPAND_ROWS,
+            arguments(serde_json::json!({ "column": "items", "keep_empty": "true" })),
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::Value::Object(typed),
+            serde_json::json!({ "column": "items", "keep_empty": true })
+        );
+        let kept = typed_arguments(
+            EXPAND_ROWS,
+            arguments(serde_json::json!({ "column": "items", "keep_empty": "yes" })),
+        )
+        .unwrap();
+        assert_eq!(kept["keep_empty"], serde_json::json!("yes"));
     }
 
     #[test]
