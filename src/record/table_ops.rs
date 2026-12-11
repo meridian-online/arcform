@@ -1570,20 +1570,23 @@ fn correlate_columns_sql(recording: &Recording) -> String {
         let col_col = column_ident(cols[1]);
         if shape == "matrix" {
             return format!(
-                "CREATE OR REPLACE TABLE {table} AS\n\
+                "BEGIN TRANSACTION;\n\
+                 CREATE OR REPLACE TABLE {table} AS\n\
                  WITH __arc_r AS (SELECT DISTINCT {row_col} AS __arc_row FROM {from}),\n\
                       __arc_c AS (SELECT DISTINCT {col_col} AS __arc_col FROM {from}),\n\
                       __arc_src AS (SELECT {row_col} AS __arc_sr, {col_col} AS __arc_sc, 1 AS __arc_hit FROM {from}),\n\
                       __arc_pairs AS (\n\
-                        SELECT __arc_r.__arc_row AS {row_col},\n\
+                        SELECT __arc_r.__arc_row,\n\
                                coalesce(CAST(__arc_c.__arc_col AS VARCHAR), 'NULL') AS __arc_col_key,\n\
-                               count(__arc_src.__arc_hit) AS n\n\
+                               count(__arc_src.__arc_hit) AS __arc_n\n\
                         FROM __arc_r\n\
                         CROSS JOIN __arc_c\n\
                         LEFT JOIN __arc_src ON __arc_src.__arc_sr IS NOT DISTINCT FROM __arc_r.__arc_row AND __arc_src.__arc_sc IS NOT DISTINCT FROM __arc_c.__arc_col\n\
                         GROUP BY __arc_r.__arc_row, __arc_c.__arc_col\n\
                       )\n\
-                 PIVOT __arc_pairs ON __arc_col_key USING first(n) GROUP BY {row_col} ORDER BY {row_col} NULLS LAST;\n"
+                 PIVOT __arc_pairs ON __arc_col_key USING first(__arc_n) GROUP BY __arc_row ORDER BY __arc_row NULLS LAST;\n\
+                 ALTER TABLE {table} RENAME COLUMN __arc_row TO {row_col};\n\
+                 COMMIT;\n"
             );
         }
         return format!(
@@ -2520,10 +2523,10 @@ mod tests {
             "c8",
             json!({ "columns": ["region", "product"], "method": "crosstab", "shape": "matrix" }),
         );
-        assert!(
-            xtab_matrix
-                .contains("PIVOT __arc_pairs ON __arc_col_key USING first(n) GROUP BY region")
-        );
+        assert!(xtab_matrix.contains(
+            "PIVOT __arc_pairs ON __arc_col_key USING first(__arc_n) GROUP BY __arc_row"
+        ));
+        assert!(xtab_matrix.contains("ALTER TABLE \"c8\" RENAME COLUMN __arc_row TO region;"));
     }
 
     #[test]

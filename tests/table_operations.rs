@@ -938,4 +938,42 @@ fn duplicate_transpose_headers_and_output_column_clashes_fail_run_cleanly() {
             ]
         );
     }
+
+    // 5. `correlate-columns` crosstab in `matrix` shape handles a first column named `n` accurately.
+    {
+        let root = tempfile::tempdir().expect("tempdir");
+        let dir = root.path().join("xtab_n");
+        let history = root.path().join("history");
+        std::fs::create_dir_all(dir.join("models")).unwrap();
+        std::fs::write(
+            dir.join("arcform.yaml"),
+            "name: xtab_n\nengine: duckdb\ndb: xtab_n.duckdb\nsteps:\n  - name: seed\n    sql: models/01_seed.sql\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("models/01_seed.sql"),
+            "CREATE OR REPLACE TABLE tagged AS SELECT * FROM (VALUES ('a', 'widget'), ('a', 'widget'), ('b', 'gadget')) AS t(n, product);\n",
+        )
+        .unwrap();
+        let proto = Protocol {
+            _root: root,
+            dir,
+            history,
+        };
+        proto.record_op(
+            "correlate-columns",
+            "tagged",
+            "xtab_n_mat",
+            &["columns=n,product", "method=crosstab", "shape=matrix"],
+        );
+        proto.arc_ok(&["run"]);
+        let rows = proto.query("SELECT n, gadget, widget FROM xtab_n_mat ORDER BY n");
+        assert_eq!(
+            rows,
+            vec![
+                json!({ "n": "a", "gadget": 0, "widget": 2 }),
+                json!({ "n": "b", "gadget": 1, "widget": 0 }),
+            ]
+        );
+    }
 }
