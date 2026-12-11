@@ -1573,16 +1573,27 @@ fn correlate_columns_sql(recording: &Recording) -> String {
                 "BEGIN TRANSACTION;\n\
                  CREATE OR REPLACE TABLE {table} AS\n\
                  WITH __arc_r AS (SELECT DISTINCT {row_col} AS __arc_row FROM {from}),\n\
-                      __arc_c AS (SELECT DISTINCT {col_col} AS __arc_col FROM {from}),\n\
+                      __arc_c AS MATERIALIZED (\n\
+                        SELECT __arc_col,\n\
+                               CASE WHEN count(*) OVER (PARTITION BY lower(__arc_col_key)) > 1\n\
+                                    THEN error('correlate-columns: duplicate crosstab column label: ' || __arc_col_key)\n\
+                                    ELSE __arc_col_key\n\
+                               END AS __arc_col_key\n\
+                        FROM (\n\
+                          SELECT DISTINCT {col_col} AS __arc_col,\n\
+                                 coalesce(CAST({col_col} AS VARCHAR), 'NULL') AS __arc_col_key\n\
+                          FROM {from}\n\
+                        )\n\
+                      ),\n\
                       __arc_src AS (SELECT {row_col} AS __arc_sr, {col_col} AS __arc_sc, 1 AS __arc_hit FROM {from}),\n\
                       __arc_pairs AS (\n\
                         SELECT __arc_r.__arc_row,\n\
-                               coalesce(CAST(__arc_c.__arc_col AS VARCHAR), 'NULL') AS __arc_col_key,\n\
+                               __arc_c.__arc_col_key,\n\
                                count(__arc_src.__arc_hit) AS __arc_n\n\
                         FROM __arc_r\n\
                         CROSS JOIN __arc_c\n\
                         LEFT JOIN __arc_src ON __arc_src.__arc_sr IS NOT DISTINCT FROM __arc_r.__arc_row AND __arc_src.__arc_sc IS NOT DISTINCT FROM __arc_c.__arc_col\n\
-                        GROUP BY __arc_r.__arc_row, __arc_c.__arc_col\n\
+                        GROUP BY __arc_r.__arc_row, __arc_c.__arc_col_key\n\
                       )\n\
                  PIVOT __arc_pairs ON __arc_col_key USING first(__arc_n) GROUP BY __arc_row ORDER BY __arc_row NULLS LAST;\n\
                  ALTER TABLE {table} RENAME COLUMN __arc_row TO {row_col};\n\
@@ -1717,6 +1728,11 @@ fn correlate_columns_checks(arguments: &serde_json::Map<String, serde_json::Valu
                  which clashes with a source column named `n`; rename the column first or use `matrix` shape"
             )));
         }
+    } else if shape == "matrix" && cols.iter().any(|c| c.eq_ignore_ascii_case("column_a")) {
+        return Err(refused(format!(
+            "`{method}` in `matrix` shape of `{CORRELATE_COLUMNS}` names the row column `column_a`, \
+             which clashes with a source column named `column_a`; rename the column first or use `pairs` shape"
+        )));
     }
     Ok(())
 }
@@ -2523,6 +2539,7 @@ mod tests {
             "c8",
             json!({ "columns": ["region", "product"], "method": "crosstab", "shape": "matrix" }),
         );
+        assert!(xtab_matrix.contains("duplicate crosstab column label"));
         assert!(xtab_matrix.contains(
             "PIVOT __arc_pairs ON __arc_col_key USING first(__arc_n) GROUP BY __arc_row"
         ));
@@ -2550,6 +2567,14 @@ mod tests {
                 "clashes with a source column named `n`",
             ),
             (
+                json!({ "columns": ["column_a", "y"], "shape": "matrix" }),
+                "clashes with a source column named `column_a`",
+            ),
+            (
+                json!({ "columns": ["x", "COLUMN_A"], "method": "spearman", "shape": "matrix" }),
+                "clashes with a source column named `column_a`",
+            ),
+            (
                 json!({ "columns": ["a", "b"], "method": "kendall" }),
                 "is one of",
             ),
@@ -2563,5 +2588,8 @@ mod tests {
                 .expect_err(&format!("expected refusal for {bad}"));
             assert!(err.to_string().contains(expected), "for {bad}, got: {err}");
         }
+        // `pairs` shape still admits a source column named `column_a`.
+        op.admit(&args(json!({ "columns": ["column_a", "y"] })))
+            .expect("pairs shape admits `column_a`");
     }
 }

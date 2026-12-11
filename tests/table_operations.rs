@@ -976,4 +976,51 @@ fn duplicate_transpose_headers_and_output_column_clashes_fail_run_cleanly() {
             ]
         );
     }
+
+    // 6. `correlate-columns` crosstab in `matrix` shape fails cleanly when the second column
+    //    contains both SQL NULL and the literal text 'NULL' (which map to the same output column).
+    {
+        let root = tempfile::tempdir().expect("tempdir");
+        let dir = root.path().join("xtab_null_collision");
+        let history = root.path().join("history");
+        std::fs::create_dir_all(dir.join("models")).unwrap();
+        std::fs::write(
+            dir.join("arcform.yaml"),
+            "name: xtab_null_collision\nengine: duckdb\ndb: xtab_null_collision.duckdb\nsteps:\n  - name: seed\n    sql: models/01_seed.sql\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("models/01_seed.sql"),
+            "CREATE OR REPLACE TABLE raw_tags AS SELECT * FROM (VALUES ('a', NULL), ('a', 'NULL'), ('b', 'widget')) AS t(region, label);\n",
+        )
+        .unwrap();
+        let proto = Protocol {
+            _root: root,
+            dir,
+            history,
+        };
+        proto.record_op(
+            "correlate-columns",
+            "raw_tags",
+            "xtab_collide",
+            &["columns=region,label", "method=crosstab", "shape=matrix"],
+        );
+        let out = proto.arc(&["run"]);
+        assert!(
+            !out.status.success(),
+            "crosstab matrix should fail when second column holds both NULL and 'NULL'"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("duplicate crosstab column label"),
+            "expected duplicate label error, got:\n{stderr}"
+        );
+        let tables = proto.query(
+            "SELECT table_name FROM information_schema.tables WHERE table_name = 'xtab_collide'",
+        );
+        assert!(
+            tables.is_empty(),
+            "failed crosstab matrix must not leave output table behind: {tables:?}"
+        );
+    }
 }
