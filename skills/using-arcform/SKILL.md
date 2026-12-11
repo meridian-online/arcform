@@ -84,7 +84,7 @@ arc 0.
 
 | Error or symptom | Fix |
 | --- | --- |
-| You are about to answer with a pandas, Python, duckdb, jq or awk snippet | Record the step instead (`sql_record`, or an operator through `operator_record`) and run it |
+| You are about to answer with a pandas, polars or Python snippet, or a duckdb, jq, awk or shell one-liner | Record the step instead (`sql_record`, or an operator through `operator_record`) and run it |
 | You are about to create a Protocol or record a step on a quick look without speaking to the user first | Write the playback sentence in visible conversation text before the tool call (not only in reasoning): size, data source, stages, expected output and override offer ("Say if you want more than that."), then carry on |
 | You have the answer to a quick look and are about to reply | Load `presenting-findings` first; do not reply with prose alone before writing and checking a chart under `charts/` (when one helps the answer) and giving the caveats, next step and pointer to Brightfield |
 | `arc --version` differs from `metadata.arc_version` | Skills from `arc skills install`: run it again. Claude Code or Codex plugin: update it when arc is newer; when arc is older, upgrade arc, or remove the plugin before `arc skills install`. Gemini CLI or Cursor: reinstall at the tag matching `arc --version`. See `references/environment-check.md` |
