@@ -1604,7 +1604,7 @@ const CATALOGUE: &[Operation] = &[
     Operation {
         long_name: SET_COLUMN_METADATA,
         stage: Stage::Shape,
-        summary: "Attaches structured metadata or an analytical role to a column as a DuckDB column comment, leaving its values unchanged.",
+        summary: "Attaches structured metadata or an analytical role to one or more columns as DuckDB column comments, leaving their values unchanged.",
         reads: &[
             Role {
                 name: "table",
@@ -1613,7 +1613,7 @@ const CATALOGUE: &[Operation] = &[
                 required: true,
                 of: None,
                 min_items: None,
-                description: "The table a column is annotated in.",
+                description: "The table whose columns are annotated.",
             },
             Role {
                 name: "column",
@@ -1622,7 +1622,7 @@ const CATALOGUE: &[Operation] = &[
                 required: false,
                 of: Some("table"),
                 min_items: None,
-                description: "The column annotated, which the `column` argument names.",
+                description: "The column annotated, which `column` (or an entry of `columns`) names.",
             },
         ],
         writes: &[STEP_TABLE],
@@ -4637,8 +4637,9 @@ fn set_column_metadata_parameters() -> serde_json::Value {
         "properties": {
             "column": {
                 "type": "string",
-                "description": "The name of the column annotated, as the table names it; \
-                    a name, not SQL, so a name that needs quotes is given without them. \
+                "description": "The name of one column annotated, as the table names it; \
+                    give with at least one of `role`, `description`, `format` or `unit` \
+                    (or use `columns` to annotate multiple columns in one step). \
                     A name the table does not have fails the run.",
                 "x-kind": "column",
                 "x-of": ["table"],
@@ -4646,50 +4647,88 @@ fn set_column_metadata_parameters() -> serde_json::Value {
             "role": {
                 "type": "string",
                 "enum": COLUMN_ROLES,
-                "description": "The analytical role of the column, stored under `role` in the \
+                "description": "The analytical role of `column`, stored under `role` in the \
                     column's JSON comment.",
             },
             "description": {
                 "type": "string",
-                "description": "A single-line description of what the column holds, stored under \
+                "description": "A single-line description of what `column` holds, stored under \
                     `description` in the column's JSON comment.",
             },
             "format": {
                 "type": "string",
-                "description": "A display format hint for the column (such as `currency`, `percent` \
+                "description": "A display format hint for `column` (such as `currency`, `percent` \
                     or `0.00`), stored under `format` in the column's JSON comment.",
             },
             "unit": {
                 "type": "string",
-                "description": "The unit of measurement for the column (such as `USD`, `kg` or \
+                "description": "The unit of measurement for `column` (such as `USD`, `kg` or \
                     `ms`), stored under `unit` in the column's JSON comment.",
+            },
+            "columns": {
+                "type": "array",
+                "minItems": 1,
+                "description": "Annotate multiple columns on the same table in one transaction \
+                    (use instead of `column` and top-level metadata fields, because DuckDB \
+                    `CREATE TABLE AS` does not carry column comments onto later tables). Each \
+                    entry names `column` and at least one of `role`, `description`, `format` \
+                    or `unit`.",
+                "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["column"],
+                    "properties": {
+                        "column": {
+                            "type": "string",
+                            "description": "The name of the column annotated, as the table names it.",
+                            "x-kind": "column",
+                            "x-of": ["table"],
+                        },
+                        "role": {
+                            "type": "string",
+                            "enum": COLUMN_ROLES,
+                            "description": "The analytical role of the column.",
+                        },
+                        "description": {
+                            "type": "string",
+                            "description": "A single-line description of what the column holds.",
+                        },
+                        "format": {
+                            "type": "string",
+                            "description": "A display format hint for the column.",
+                        },
+                        "unit": {
+                            "type": "string",
+                            "description": "The unit of measurement for the column.",
+                        }
+                    }
+                }
             }
-        },
-        "required": ["column"],
+        }
     })
 }
 
-/// Require at least one metadata field and refuse blank or control-bearing
-/// metadata strings in [`SET_COLUMN_METADATA`].
-fn set_column_metadata_checks(
-    arguments: &serde_json::Map<String, serde_json::Value>,
+/// Check that a metadata object holds at least one of `role`, `description`,
+/// `format` or `unit`, and that string metadata fields are neither blank nor
+/// control-bearing.
+fn check_metadata_fields(
+    map: &serde_json::Map<String, serde_json::Value>,
+    owner: &str,
 ) -> Result<()> {
     let fields = ["role", "description", "format", "unit"];
-    if !fields.iter().any(|k| arguments.contains_key(*k)) {
+    if !fields.iter().any(|k| map.contains_key(*k)) {
         return Err(refused(format!(
-            "`{SET_COLUMN_METADATA}` needs at least one of `role`, `description`, `format` or `unit`"
+            "{owner} needs at least one of `role`, `description`, `format` or `unit`"
         )));
     }
     for key in ["description", "format", "unit"] {
-        if let Some(text) = arguments.get(key).and_then(serde_json::Value::as_str) {
+        if let Some(text) = map.get(key).and_then(serde_json::Value::as_str) {
             if text.trim().is_empty() {
-                return Err(refused(format!(
-                    "the `{key}` of `{SET_COLUMN_METADATA}` is empty or blank"
-                )));
+                return Err(refused(format!("the `{key}` of {owner} is empty or blank")));
             }
             if text.chars().any(char::is_control) {
                 return Err(refused(format!(
-                    "the `{key}` of `{SET_COLUMN_METADATA}` holds a control character"
+                    "the `{key}` of {owner} holds a control character"
                 )));
             }
         }
@@ -4697,24 +4736,103 @@ fn set_column_metadata_checks(
     Ok(())
 }
 
-/// The SQL step of [`SET_COLUMN_METADATA`]: copies the table and attaches a
-/// sorted-key JSON comment to the target column inside one transaction.
-fn set_column_metadata_sql(recording: &Recording) -> String {
-    let table = quote_ident(recording.name);
-    let col = recording.column("column");
+/// Require either `column` + metadata fields or `columns` (not both, not
+/// neither), and refuse duplicate columns or blank/control-bearing metadata
+/// strings in [`SET_COLUMN_METADATA`].
+fn set_column_metadata_checks(
+    arguments: &serde_json::Map<String, serde_json::Value>,
+) -> Result<()> {
+    let single_fields = ["column", "role", "description", "format", "unit"];
+    let has_single = single_fields.iter().any(|k| arguments.contains_key(*k));
+    let has_multi = arguments.contains_key("columns");
+    if has_single && has_multi {
+        return Err(refused(format!(
+            "`{SET_COLUMN_METADATA}` takes either `column` with metadata fields or `columns`, \
+             not both"
+        )));
+    }
+    if !has_single && !has_multi {
+        return Err(refused(format!(
+            "`{SET_COLUMN_METADATA}` needs either `column` with metadata fields or `columns`"
+        )));
+    }
+    if has_single {
+        if !arguments.contains_key("column") {
+            return Err(refused(format!(
+                "`{SET_COLUMN_METADATA}` needs `column` when setting top-level metadata fields"
+            )));
+        }
+        check_metadata_fields(arguments, &format!("`{SET_COLUMN_METADATA}`"))?;
+    } else if let Some(entries) = arguments
+        .get("columns")
+        .and_then(serde_json::Value::as_array)
+    {
+        let mut seen = std::collections::HashSet::new();
+        for (idx, entry) in entries.iter().enumerate() {
+            if let Some(obj) = entry.as_object() {
+                if let Some(col) = obj.get("column").and_then(serde_json::Value::as_str)
+                    && !seen.insert(col.to_lowercase())
+                {
+                    return Err(refused(format!(
+                        "the column `{col}` appears twice in `columns` of \
+                         `{SET_COLUMN_METADATA}`, in any case, as DuckDB folds a name; \
+                         annotate each column once"
+                    )));
+                }
+                check_metadata_fields(
+                    obj,
+                    &format!("entry `columns[{idx}]` of `{SET_COLUMN_METADATA}`"),
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Format one `COMMENT ON COLUMN` statement with a sorted-key JSON payload.
+fn metadata_comment_sql(
+    table: &str,
+    col_raw: &str,
+    map: &serde_json::Map<String, serde_json::Value>,
+) -> String {
+    let col = column_ident(col_raw);
     let mut payload = serde_json::Map::new();
     for key in ["description", "format", "role", "unit"] {
-        if let Some(value) = recording
-            .arguments
-            .get(key)
-            .and_then(serde_json::Value::as_str)
-        {
+        if let Some(value) = map.get(key).and_then(serde_json::Value::as_str) {
             payload.insert(key.to_string(), value.into());
         }
     }
     let comment = sql_string(&serde_json::Value::Object(payload).to_string());
+    format!("COMMENT ON COLUMN {table}.{col} IS '{comment}';\n")
+}
+
+/// The SQL step of [`SET_COLUMN_METADATA`]: copies the table and attaches a
+/// sorted-key JSON comment to each target column inside one transaction.
+fn set_column_metadata_sql(recording: &Recording) -> String {
+    let table = quote_ident(recording.name);
+    let mut comments = String::new();
+    if let Some(entries) = recording
+        .arguments
+        .get("columns")
+        .and_then(serde_json::Value::as_array)
+    {
+        for entry in entries.iter().filter_map(serde_json::Value::as_object) {
+            let col_raw = entry
+                .get("column")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default();
+            comments.push_str(&metadata_comment_sql(&table, col_raw, entry));
+        }
+    } else {
+        let col_raw = recording
+            .arguments
+            .get("column")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default();
+        comments.push_str(&metadata_comment_sql(&table, col_raw, recording.arguments));
+    }
     format!(
-        "BEGIN TRANSACTION;\nCREATE OR REPLACE TABLE {table} AS\nSELECT *\nFROM {};\nCOMMENT ON COLUMN {table}.{col} IS '{comment}';\nCOMMIT;\n",
+        "BEGIN TRANSACTION;\nCREATE OR REPLACE TABLE {table} AS\nSELECT *\nFROM {};\n{comments}COMMIT;\n",
         from_ident(recording.on),
     )
 }
@@ -5388,16 +5506,18 @@ fn map_schema_sql(recording: &Recording) -> String {
     let cast_kw = if try_cast { "TRY_CAST" } else { "CAST" };
 
     let mut select_items = Vec::new();
+    let mut renames = Vec::new();
     let mut seen_from = std::collections::HashSet::new();
     let mut excluded_from = Vec::new();
 
-    for entry in recording
+    for (idx, entry) in recording
         .arguments
         .get("mapping")
         .and_then(serde_json::Value::as_array)
         .into_iter()
         .flatten()
         .filter_map(serde_json::Value::as_object)
+        .enumerate()
     {
         let to = column_ident(
             entry
@@ -5428,7 +5548,15 @@ fn map_schema_sql(recording: &Recording) -> String {
             (None, None, Some(def)) => def.to_string(),
             (None, None, None) => "NULL".to_string(),
         };
-        select_items.push(format!("{expr} AS {to}"));
+        if keep_unmapped {
+            let tmp = format!("__arc_map_{idx}");
+            select_items.push(format!("{expr} AS {tmp}"));
+            renames.push(format!(
+                "ALTER TABLE {table} RENAME COLUMN {tmp} TO {to};\n"
+            ));
+        } else {
+            select_items.push(format!("{expr} AS {to}"));
+        }
     }
 
     if keep_unmapped {
@@ -5437,12 +5565,17 @@ fn map_schema_sql(recording: &Recording) -> String {
         } else {
             select_items.push(format!("* EXCLUDE ({})", excluded_from.join(", ")));
         }
+        format!(
+            "BEGIN TRANSACTION;\nCREATE OR REPLACE TABLE {table} AS\nSELECT {}\nFROM {from};\n{}COMMIT;\n",
+            select_items.join(", "),
+            renames.concat(),
+        )
+    } else {
+        format!(
+            "CREATE OR REPLACE TABLE {table} AS\nSELECT {}\nFROM {from};\n",
+            select_items.join(", "),
+        )
     }
-
-    format!(
-        "CREATE OR REPLACE TABLE {table} AS\nSELECT {}\nFROM {from};\n",
-        select_items.join(", "),
-    )
 }
 
 /// The clustering methods [`CLUSTER_VALUES`] supports, in schema order.
@@ -9217,7 +9350,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(seen, 29, "the column arguments the catalogue holds changed");
+        assert_eq!(seen, 30, "the column arguments the catalogue holds changed");
         let new_ones = |op: &str| -> Vec<String> {
             let schema = (operation(op).unwrap().parameters)();
             schema["properties"]
@@ -12732,11 +12865,51 @@ mod tests {
              COMMIT;\n"
         );
 
+        let multi = arguments(serde_json::json!({
+            "columns": [
+                { "column": "amount", "role": "measure", "unit": "USD" },
+                { "column": "region", "role": "dimension", "description": "Sales region" }
+            ]
+        }));
+        op.admit(&multi).unwrap();
+        let multi_sql = (op.sql)(&Recording {
+            name: "annotated",
+            on: "orders",
+            reads: &reads,
+            arguments: &multi,
+        });
+        assert_eq!(
+            multi_sql,
+            "BEGIN TRANSACTION;\n\
+             CREATE OR REPLACE TABLE \"annotated\" AS\n\
+             SELECT *\n\
+             FROM orders;\n\
+             COMMENT ON COLUMN \"annotated\".amount IS '{\"role\":\"measure\",\"unit\":\"USD\"}';\n\
+             COMMENT ON COLUMN \"annotated\".region IS '{\"description\":\"Sales region\",\"role\":\"dimension\"}';\n\
+             COMMIT;\n"
+        );
+
         for bad in [
+            serde_json::json!({}),
+            serde_json::json!({ "role": "measure" }),
             serde_json::json!({ "column": "amount" }),
             serde_json::json!({ "column": "amount", "role": "unknown_role" }),
             serde_json::json!({ "column": "amount", "unit": "  " }),
             serde_json::json!({ "column": "amount", "description": "line1\nline2" }),
+            serde_json::json!({
+                "column": "amount",
+                "role": "measure",
+                "columns": [{ "column": "region", "role": "dimension" }]
+            }),
+            serde_json::json!({
+                "columns": [{ "column": "amount" }]
+            }),
+            serde_json::json!({
+                "columns": [
+                    { "column": "amount", "role": "measure" },
+                    { "column": "AMOUNT", "unit": "USD" }
+                ]
+            }),
         ] {
             assert!(op.admit(&arguments(bad.clone())).is_err(), "{bad}");
         }
@@ -12844,20 +13017,49 @@ mod tests {
             reads: &reads,
             arguments: &args,
         });
+        assert!(sql.starts_with("BEGIN TRANSACTION;\n"), "{sql}");
         assert!(
-            sql.contains("TRY_CAST(customer AS VARCHAR) AS customer_name"),
+            sql.contains("TRY_CAST(customer AS VARCHAR) AS __arc_map_0"),
             "{sql}"
         );
         assert!(
-            sql.contains("coalesce(TRY_CAST(raw_qty AS INTEGER), CAST(0 AS INTEGER)) AS qty"),
+            sql.contains(
+                "coalesce(TRY_CAST(raw_qty AS INTEGER), CAST(0 AS INTEGER)) AS __arc_map_1"
+            ),
             "{sql}"
         );
         assert!(
-            sql.contains("TRY_CAST('web' AS VARCHAR) AS source"),
+            sql.contains("TRY_CAST('web' AS VARCHAR) AS __arc_map_2"),
             "{sql}"
         );
-        assert!(sql.contains("CAST(NULL AS DATE) AS placeholder"), "{sql}");
+        assert!(sql.contains("CAST(NULL AS DATE) AS __arc_map_3"), "{sql}");
         assert!(sql.contains("* EXCLUDE (customer, raw_qty)"), "{sql}");
+        assert!(
+            sql.contains("ALTER TABLE \"mapped\" RENAME COLUMN __arc_map_0 TO customer_name;"),
+            "{sql}"
+        );
+        assert!(
+            sql.contains("ALTER TABLE \"mapped\" RENAME COLUMN __arc_map_3 TO placeholder;"),
+            "{sql}"
+        );
+
+        let tight = arguments(serde_json::json!({
+            "mapping": [
+                { "to": "customer_name", "from": "customer", "type": "VARCHAR" }
+            ]
+        }));
+        op.admit(&tight).unwrap();
+        let tight_sql = (op.sql)(&Recording {
+            name: "mapped",
+            on: "orders",
+            reads: &reads,
+            arguments: &tight,
+        });
+        assert!(!tight_sql.contains("BEGIN TRANSACTION"), "{tight_sql}");
+        assert!(
+            tight_sql.contains("CAST(customer AS VARCHAR) AS customer_name"),
+            "{tight_sql}"
+        );
 
         for bad in [
             serde_json::json!({ "mapping": [] }),

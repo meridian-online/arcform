@@ -393,7 +393,19 @@ fn set_column_metadata_persists_json_comment_and_rolls_back_missing_column() {
         "--arg",
         "description=Order gross amount",
     ]);
+    p.ok(&[
+        "operation",
+        "record",
+        "set-column-metadata",
+        "--on",
+        "orders",
+        "--name",
+        "annotated_multi",
+        "--arg",
+        r#"columns=[{"column":"amount","role":"measure","unit":"USD"},{"column":"region","role":"dimension","description":"Sales region"}]"#,
+    ]);
     assert_eq!(p.read_op("annotated")["as_recorded"], true);
+    assert_eq!(p.read_op("annotated_multi")["as_recorded"], true);
 
     p.ok(&["run"]);
 
@@ -414,6 +426,24 @@ fn set_column_metadata_persists_json_comment_and_rolls_back_missing_column() {
             "currency".into(),
             "Order gross amount".into()
         )
+    );
+
+    let multi_meta: Vec<(String, String)> = db
+        .prepare(
+            "SELECT column_name, comment->>'$.role' FROM duckdb_columns() \
+             WHERE table_name = 'annotated_multi' AND comment IS NOT NULL ORDER BY column_name",
+        )
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(
+        multi_meta,
+        vec![
+            ("amount".into(), "measure".into()),
+            ("region".into(), "dimension".into()),
+        ]
     );
 
     // Missing column fails the run and leaves no partial table behind.
@@ -860,13 +890,42 @@ fn map_schema_maps_casts_fills_defaults_and_keeps_unmapped() {
         "--arg",
         "try_cast=true",
     ]);
+    p.ok(&[
+        "operation",
+        "record",
+        "map-schema",
+        "--on",
+        "orders",
+        "--name",
+        "fitted_keep",
+        "--arg",
+        r#"mapping=[{"to":"quantity","from":"raw_qty","type":"INTEGER","default":"0"}]"#,
+        "--arg",
+        "try_cast=true",
+        "--arg",
+        "keep_unmapped=true",
+    ]);
     assert_eq!(p.read_op("fitted")["as_recorded"], true);
+    assert_eq!(p.read_op("fitted_keep")["as_recorded"], true);
 
     p.ok(&["run"]);
 
     assert_eq!(
         p.columns("fitted"),
         ["order_id", "quantity", "channel", "notes"]
+    );
+    assert_eq!(
+        p.columns("fitted_keep"),
+        [
+            "quantity",
+            "id",
+            "customer",
+            "region",
+            "product",
+            "amount",
+            "order_date",
+            "tags"
+        ]
     );
     let db = p.db();
     let qtys: Vec<(i64, i32, String, Option<String>)> = db
@@ -885,6 +944,39 @@ fn map_schema_maps_casts_fills_defaults_and_keeps_unmapped() {
             (4, 7, "direct".into(), None),
             (5, 10, "direct".into(), None),
         ]
+    );
+
+    // With keep_unmapped=true, a `to` name clashing with an unmapped column fails and rolls back.
+    let clash = Protocol::new();
+    clash.ok(&[
+        "operation",
+        "record",
+        "map-schema",
+        "--on",
+        "orders",
+        "--name",
+        "clash_map",
+        "--arg",
+        r#"mapping=[{"to":"region","from":"product"}]"#,
+        "--arg",
+        "keep_unmapped=true",
+    ]);
+    let clash_run = clash.arc(&["run"]);
+    assert!(
+        !clash_run.status.success(),
+        "keep_unmapped clash with an existing unmapped column must fail the run"
+    );
+    let clash_exists: i64 = clash
+        .db()
+        .query_row(
+            "SELECT count(*) FROM information_schema.tables WHERE table_name = 'clash_map'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        clash_exists, 0,
+        "failed keep_unmapped rename must roll back cleanly"
     );
 }
 
