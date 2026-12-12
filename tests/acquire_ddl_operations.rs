@@ -196,9 +196,10 @@ fn read_delimited_handles_fixed_width_with_skip_crlf_and_empty_file() {
     let p = Protocol::new();
     p.write_file(
         "data/fixed.txt",
-        b"HEADER LINE TO SKIP\r\n001Alice Ng     120.50\r\n002Bob Okafor         \r\n",
+        b"HEADER LINE TO SKIP\r\n001Alice Ng     120.50\r\n\r\n002Bob Okafor         \r\n\r\n",
     );
     p.write_file("data/empty.txt", b"");
+    p.write_file("data/newline_only.txt", b"\n");
 
     p.ok(&[
         "operation",
@@ -223,6 +224,19 @@ fn read_delimited_handles_fixed_width_with_skip_crlf_and_empty_file() {
         "fixed_empty",
         "--arg",
         "path=data/empty.txt",
+        "--arg",
+        "mode=fixed_width",
+        "--arg",
+        r#"fields=[{"name":"id","start":1,"width":3,"type":"INTEGER"}]"#,
+    ]);
+    p.ok(&[
+        "operation",
+        "record",
+        "read-delimited",
+        "--name",
+        "fixed_newline_only",
+        "--arg",
+        "path=data/newline_only.txt",
         "--arg",
         "mode=fixed_width",
         "--arg",
@@ -285,6 +299,10 @@ fn read_delimited_handles_fixed_width_with_skip_crlf_and_empty_file() {
         .query_row("SELECT count(*) FROM fixed_empty", [], |r| r.get(0))
         .unwrap();
     assert_eq!(empty_count, 0);
+    let newline_count: i64 = db
+        .query_row("SELECT count(*) FROM fixed_newline_only", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(newline_count, 0);
 }
 
 #[test]
@@ -1586,6 +1604,67 @@ fn manage_ddl_refuses_invalid_combinations_and_injections() {
         ])
         .contains("takes no `target`")
     );
+    // Referenced existing tables must be made by an earlier step (except `if_exists` drops).
+    assert!(
+        p.refuse(&[
+            "operation",
+            "record",
+            "manage-ddl",
+            "--name",
+            "missing_view_source",
+            "--arg",
+            "action=create_view",
+            "--arg",
+            "source=no_such_table",
+        ])
+        .contains("no step of the protocol makes a table called `no_such_table`")
+    );
+    assert!(
+        p.refuse(&[
+            "operation",
+            "record",
+            "manage-ddl",
+            "--name",
+            "missing_alter_target",
+            "--arg",
+            "action=alter_table",
+            "--arg",
+            "target=no_such_table",
+            "--arg",
+            "alter_action=drop_column",
+            "--arg",
+            "column=x",
+        ])
+        .contains("no step of the protocol makes a table called `no_such_table`")
+    );
+    assert!(
+        p.refuse(&[
+            "operation",
+            "record",
+            "manage-ddl",
+            "--name",
+            "missing_drop_target",
+            "--arg",
+            "action=drop_table",
+            "--arg",
+            "target=no_such_table",
+        ])
+        .contains("no step of the protocol makes a table called `no_such_table`")
+    );
+    // `if_exists: true` drop is admitted even when no step makes the target.
+    p.ok(&[
+        "operation",
+        "record",
+        "manage-ddl",
+        "--name",
+        "safe_drop_absent",
+        "--arg",
+        "action=drop_table",
+        "--arg",
+        "target=no_such_table",
+        "--arg",
+        "if_exists=true",
+    ]);
 }
 
 #[test]

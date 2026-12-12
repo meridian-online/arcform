@@ -965,11 +965,13 @@ const STEP_TABLE: Role = Role {
 /// Every operation arc holds, in the order `arc operation list` prints them.
 ///
 /// The `connect`-stage readers and generators (`read-file`, `read-delimited`,
-/// `list-files`, `generate-rows`) and `manage-ddl` read no table; every other
-/// operation reads a required `table` first, then the column it is asked from,
-/// and any secondary table roles after them. The column is not required:
-/// `arc operation record` records a step from the tables and the arguments
-/// alone.
+/// `list-files`, `generate-rows`) and `manage-ddl` declare no `reads` role
+/// (keeping the invariant that non-empty `reads` starts with a required `table`
+/// role, while `Operation::record` still checks `manage-ddl`'s `source` and
+/// `target` references against earlier steps); every other operation reads a
+/// required `table` first, then the column it is asked from, and any secondary
+/// table roles after them. The column is not required: `arc operation record`
+/// records a step from the tables and the arguments alone.
 const CATALOGUE: &[Operation] = &[
     Operation {
         long_name: FILTER_ROWS,
@@ -9419,6 +9421,11 @@ impl Operation {
         let (reads, contents) = self.model(on, reads, name, arguments)?;
         for table in reads.tables() {
             made_by_a_step(dir, table)?;
+        }
+        if self.long_name == acquire_ddl_ops::MANAGE_DDL {
+            for table in acquire_ddl_ops::manage_ddl_referenced_tables(arguments) {
+                made_by_a_step(dir, table)?;
+            }
         }
 
         let step = SqlStep {

@@ -106,7 +106,24 @@ pub(super) const MANAGE_DDL_OP: Operation = Operation {
     notes: None,
 };
 
-// ------------------------------------------------------------ shared helpers
+/// Existing tables referenced by a [`MANAGE_DDL`] request that must be made
+/// by an earlier step of the Protocol at record time (`source` for
+/// `create_view`, `target` for `alter_table`, `truncate_table`, `create_index`,
+/// and non-`if_exists` `drop_table`/`drop_view`).
+pub(super) fn manage_ddl_referenced_tables(
+    arguments: &serde_json::Map<String, serde_json::Value>,
+) -> Vec<&str> {
+    match arg_str(arguments, "action") {
+        Some("create_view") => arg_str(arguments, "source").into_iter().collect(),
+        Some("alter_table" | "truncate_table" | "create_index") => {
+            arg_str(arguments, "target").into_iter().collect()
+        }
+        Some("drop_table" | "drop_view") if !arg_bool(arguments, "if_exists", false) => {
+            arg_str(arguments, "target").into_iter().collect()
+        }
+        _ => Vec::new(),
+    }
+}
 
 fn check_identifier(long_name: &str, key: &str, value: &str) -> Result<()> {
     if value.trim().is_empty() {
@@ -461,9 +478,9 @@ fn read_delimited_sql(recording: &Recording) -> String {
             })
             .collect();
         let where_clause = if skip > 0 {
-            format!("\nWHERE __arc_line_no > {skip}")
+            format!("\nWHERE __arc_line_no > {skip} AND __arc_line <> ''")
         } else {
-            String::new()
+            "\nWHERE __arc_line <> ''".to_string()
         };
         return format!(
             "CREATE OR REPLACE TABLE {table} AS\n\
