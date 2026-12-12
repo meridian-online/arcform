@@ -577,7 +577,9 @@ mod tests {
                 "join-tables" | "append-rows" | "join-positional" | "set-operation"
                 | "compare-tables" | "join-range" | "join-fuzzy" | "group-matches"
                 | "merge-tables" | "pick-survivor" | "find-similar" | "find-outliers"
-                | "find-itemsets" => Stage::Model,
+                | "find-itemsets" | "evaluate-model" | "build-features" | "walk-graph" => {
+                    Stage::Model
+                }
                 _ => Stage::Shape,
             };
             assert_eq!(stage(op.long_name), Some(expected), "{}", op.long_name);

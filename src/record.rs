@@ -1846,6 +1846,9 @@ const CATALOGUE: &[Operation] = &[
     model_ops::FIND_SIMILAR_OP,
     model_ops::FIND_OUTLIERS_OP,
     model_ops::FIND_ITEMSETS_OP,
+    model_ops::EVALUATE_MODEL_OP,
+    model_ops::BUILD_FEATURES_OP,
+    model_ops::WALK_GRAPH_OP,
 ];
 
 /// The `parameters` schema of [`FILTER_ROWS`]: one required string, `where`.
@@ -6650,6 +6653,11 @@ pub(crate) fn typed_arguments(
                     Some(list_of_strings(long_name, &key, text)?)
                 }
                 Some(text)
+                    if property["type"] == "array" && property["items"]["type"] == "integer" =>
+                {
+                    Some(list_of_integers(long_name, &key, text)?)
+                }
+                Some(text)
                     if property["type"] == "array" && property["items"]["type"] == "object" =>
                 {
                     Some(list_of_objects(long_name, &key, text)?)
@@ -6675,6 +6683,30 @@ fn list_of_strings(long_name: &str, key: &str, text: &str) -> Result<serde_json:
             "the argument `{key}` of `{long_name}` opens with `[` but is not a JSON list: \
              give its items comma-separated, or as a JSON list of strings such as \
              `{key}=[\"a, b\", \"c\"]`, which also gives an item opening with `[`"
+        ))),
+    }
+}
+
+/// The command line's `text` for a list-of-integers argument `key` of
+/// `long_name`, as [`typed_arguments`] reads it: a JSON list when it opens
+/// with `[`, refused when it does not read as one, and otherwise split on `,`,
+/// each trimmed item parsed with [`whole_number`] (leaving non-integers as
+/// strings so [`Operation::admit_items`] reports the standard type refusal).
+fn list_of_integers(long_name: &str, key: &str, text: &str) -> Result<serde_json::Value> {
+    if !text.trim_start().starts_with('[') {
+        let items: Vec<serde_json::Value> = text
+            .split(',')
+            .map(str::trim)
+            .map(|part| {
+                whole_number(part).unwrap_or_else(|| serde_json::Value::String(part.into()))
+            })
+            .collect();
+        return Ok(serde_json::Value::Array(items));
+    }
+    match serde_json::from_str::<serde_json::Value>(text) {
+        Ok(list @ serde_json::Value::Array(_)) => Ok(list),
+        _ => Err(refused(format!(
+            "the argument `{key}` of `{long_name}` opens with `[` but is not a JSON list of integers"
         ))),
     }
 }
@@ -9749,7 +9781,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(seen, 71, "the column arguments the catalogue holds changed");
+        assert_eq!(seen, 83, "the column arguments the catalogue holds changed");
         let new_ones = |op: &str| -> Vec<String> {
             let schema = (operation(op).unwrap().parameters)();
             schema["properties"]
@@ -9775,6 +9807,9 @@ mod tests {
             ["flag_column", "score_column"]
         );
         assert!(new_ones(model_ops::FIND_ITEMSETS).is_empty());
+        assert!(new_ones(model_ops::EVALUATE_MODEL).is_empty());
+        assert_eq!(new_ones(model_ops::BUILD_FEATURES), ["into"]);
+        assert!(new_ones(model_ops::WALK_GRAPH).is_empty());
         assert!(new_ones(HIDE_COLUMN).is_empty());
         assert!(new_ones(FILL_ROWS).is_empty());
         assert!(new_ones(PATCH_ROWS).is_empty());
@@ -12581,6 +12616,27 @@ mod tests {
             operation(JOIN_TABLES).unwrap().admit(&numbers).is_err(),
             "a JSON list of numbers is admitted as column names"
         );
+    }
+
+    #[test]
+    fn list_of_integers_parses_csv_and_json_and_refuses_bad_json() {
+        assert_eq!(
+            list_of_integers("build-features", "lags", "1, 7, 14").unwrap(),
+            serde_json::json!([1, 7, 14])
+        );
+        assert_eq!(
+            list_of_integers("build-features", "lags", "[1, 7]").unwrap(),
+            serde_json::json!([1, 7])
+        );
+        // Non-integer tokens stay strings so `admit_items` reports the standard type refusal.
+        assert_eq!(
+            list_of_integers("build-features", "lags", "1, two").unwrap(),
+            serde_json::json!([1, "two"])
+        );
+        let err = list_of_integers("build-features", "lags", "[1, ")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("not a JSON list of integers"), "{err}");
     }
 
     #[test]

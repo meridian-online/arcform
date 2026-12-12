@@ -1,6 +1,5 @@
 //! SQL modelling catalogue operations: `find-similar`, `find-outliers`,
-//! `find-itemsets`, `evaluate-model`, `build-features`, `walk-graph`,
-//! `fit-regression`, `classify-neighbours`, and `resample-series`.
+//! `find-itemsets`, `evaluate-model`, `build-features`, and `walk-graph`.
 //!
 //! Kept in a private submodule of `record` so `src/record.rs` stays focused on
 //! the recording pipeline and shared probes while every catalogue entry still
@@ -8,11 +7,15 @@
 
 use std::collections::HashSet;
 
+use super::table_ops::{check_disjoint_columns, check_no_duplicate_columns, sql_string};
 use super::*;
 
 pub(super) const FIND_SIMILAR: &str = "find-similar";
 pub(super) const FIND_OUTLIERS: &str = "find-outliers";
 pub(super) const FIND_ITEMSETS: &str = "find-itemsets";
+pub(super) const EVALUATE_MODEL: &str = "evaluate-model";
+pub(super) const BUILD_FEATURES: &str = "build-features";
+pub(super) const WALK_GRAPH: &str = "walk-graph";
 
 const SIMILARITY_METRICS: [&str; 4] = [
     "euclidean",
@@ -26,6 +29,27 @@ const OUTLIER_METHODS: [&str; 3] = ["iqr", "zscore", "modified_zscore"];
 const OUTLIER_ACTIONS: [&str; 3] = ["flag", "keep_outliers", "drop_outliers"];
 
 const ITEMSET_MODES: [&str; 2] = ["pairs", "rules"];
+
+const EVALUATE_TASKS: [&str; 4] = [
+    "classification",
+    "confusion_matrix",
+    "regression",
+    "roc_curve",
+];
+
+const FEATURE_MODES: [&str; 5] = ["scale", "encode", "lag_roll", "weight_rows", "bin"];
+const FEATURE_SCALERS: [&str; 4] = ["zscore", "minmax", "robust", "log1p"];
+const FEATURE_ENCODINGS: [&str; 2] = ["one_hot", "frequency"];
+const FEATURE_WEIGHT_SCHEMES: [&str; 2] = ["balanced", "equal_total"];
+const FEATURE_BIN_STRATEGIES: [&str; 2] = ["quantile", "width"];
+
+const GRAPH_MODES: [&str; 5] = [
+    "reachability",
+    "hierarchy_paths",
+    "closure",
+    "rollup",
+    "degree",
+];
 
 pub(super) const FIND_SIMILAR_OP: Operation = Operation {
     long_name: FIND_SIMILAR,
@@ -135,52 +159,153 @@ pub(super) const FIND_ITEMSETS_OP: Operation = Operation {
     notes: None,
 };
 
+pub(super) const EVALUATE_MODEL_OP: Operation = Operation {
+    long_name: EVALUATE_MODEL,
+    stage: Stage::Model,
+    summary: "Evaluates predictions against actual outcomes with classification metrics, a confusion matrix, regression error metrics, or a ROC and lift curve.",
+    reads: &[
+        Role {
+            name: "table",
+            kind: "table",
+            list: false,
+            required: true,
+            of: None,
+            min_items: None,
+            description: "The table holding actual outcomes and model predictions or scores.",
+        },
+        Role {
+            name: "column",
+            kind: "column",
+            list: false,
+            required: false,
+            of: Some("table"),
+            min_items: None,
+            description: "An actual or predicted column of `table`.",
+        },
+    ],
+    writes: &[STEP_TABLE],
+    parameters: evaluate_model_parameters,
+    sql: evaluate_model_sql,
+    recognised: None,
+    checks: Some(evaluate_model_checks),
+    reads_checks: None,
+    notes: None,
+};
+
+pub(super) const BUILD_FEATURES_OP: Operation = Operation {
+    long_name: BUILD_FEATURES,
+    stage: Stage::Model,
+    summary: "Adds model features or training row weights to a table by scaling, encoding, lagging and rolling, class-weighting, or binning columns.",
+    reads: &[
+        Role {
+            name: "table",
+            kind: "table",
+            list: false,
+            required: true,
+            of: None,
+            min_items: None,
+            description: "The table to add feature or row-weight columns to.",
+        },
+        Role {
+            name: "column",
+            kind: "column",
+            list: false,
+            required: false,
+            of: Some("table"),
+            min_items: None,
+            description: "A column of `table` used to build features or weights.",
+        },
+    ],
+    writes: &[STEP_TABLE],
+    parameters: build_features_parameters,
+    sql: build_features_sql,
+    recognised: None,
+    checks: Some(build_features_checks),
+    reads_checks: None,
+    notes: None,
+};
+
+pub(super) const WALK_GRAPH_OP: Operation = Operation {
+    long_name: WALK_GRAPH,
+    stage: Stage::Model,
+    summary: "Analyses a graph or parent-child hierarchy with recursive reachability, ancestor paths, transitive closure, rolled-up totals, or node degree.",
+    reads: &[
+        Role {
+            name: "table",
+            kind: "table",
+            list: false,
+            required: true,
+            of: None,
+            min_items: None,
+            description: "The edge list or parent-child node table to walk.",
+        },
+        Role {
+            name: "column",
+            kind: "column",
+            list: false,
+            required: false,
+            of: Some("table"),
+            min_items: None,
+            description: "A node, source, target, or parent column of `table`.",
+        },
+    ],
+    writes: &[STEP_TABLE],
+    parameters: walk_graph_parameters,
+    sql: walk_graph_sql,
+    recognised: None,
+    checks: Some(walk_graph_checks),
+    reads_checks: None,
+    notes: None,
+};
+
 // ------------------------------------------------------------------ helpers
 
-/// Extract the strings of an array argument `key`, in order.
-fn string_list<'a>(
-    arguments: &'a serde_json::Map<String, serde_json::Value>,
-    key: &str,
-) -> Vec<&'a str> {
+/// Extract the integers of an array argument `key`, in order.
+fn int_list(arguments: &serde_json::Map<String, serde_json::Value>, key: &str) -> Vec<i64> {
     arguments
         .get(key)
         .and_then(serde_json::Value::as_array)
-        .map(|items| items.iter().filter_map(serde_json::Value::as_str).collect())
+        .map(|items| items.iter().filter_map(serde_json::Value::as_i64).collect())
         .unwrap_or_default()
 }
 
-/// Refuse duplicate column names in a list argument, compared case-insensitively
-/// as DuckDB folds identifiers.
-fn check_no_duplicate_columns(operation: &str, key: &str, cols: &[&str]) -> Result<()> {
-    let mut seen = HashSet::new();
-    for &col in cols {
-        if !seen.insert(col.to_lowercase()) {
-            return Err(refused(format!(
-                "the column `{col}` appears twice in `{key}` of `{operation}`, in any case; \
-                 name each column once"
-            )));
-        }
+/// Probe a SQL `ORDER BY` list inside `SELECT row_number() OVER (ORDER BY <o>\n) AS __arc_probe`
+/// and refuse literal constants or anything that escapes `ORDER BY (...)`.
+fn check_window_order_by(operation: &str, key: &str, order_by: &str) -> Result<()> {
+    if order_by.to_ascii_lowercase().contains(SENTINEL) {
+        return Err(refused(format!(
+            "the order `{key}` of `{operation}` holds `{SENTINEL}`, which arc's check reserves: {order_by}"
+        )));
     }
-    Ok(())
-}
-
-/// Refuse any column name present in both `first` and `second`, compared
-/// case-insensitively.
-fn check_disjoint_columns(
-    operation: &str,
-    first_key: &str,
-    first: &[&str],
-    second_key: &str,
-    second: &[&str],
-) -> Result<()> {
-    let first_folded: HashSet<String> = first.iter().map(|c| c.to_lowercase()).collect();
-    for &col in second {
-        if first_folded.contains(&col.to_lowercase()) {
+    ends_no_statement("SELECT 1 ORDER BY ", "order", key, order_by)?;
+    let probe = format!("SELECT row_number() OVER (ORDER BY {order_by}\n) AS {SENTINEL}");
+    let items = probe_items(&probe);
+    let window = match items.as_deref() {
+        Some([item])
+            if item["alias"] == SENTINEL
+                && item["class"] == "WINDOW"
+                && item["function_name"] == "row_number"
+                && item["partitions"].as_array().is_some_and(Vec::is_empty)
+                && item["start"] == "UNBOUNDED_PRECEDING"
+                && item["end"] == "CURRENT_ROW_RANGE"
+                && item["exclude_clause"] == "NO_OTHER" =>
+        {
+            item
+        }
+        _ => {
             return Err(refused(format!(
-                "the column `{col}` appears in both `{first_key}` and `{second_key}` of \
-                 `{operation}`, in any case; a column cannot play both roles"
+                "the order `{key}` of `{operation}` does not stay inside `OVER (ORDER BY ...)`: {order_by}"
             )));
         }
+    };
+    if window["orders"]
+        .as_array()
+        .is_some_and(|o| o.iter().any(|item| is_constant(&item["expression"])))
+    {
+        return Err(refused(format!(
+            "the order `{key}` of `{operation}` holds a constant, which inside the window \
+             is the same value for every row and ties every row: {order_by}"
+        )));
     }
     Ok(())
 }
@@ -715,14 +840,14 @@ fn find_outliers_sql(recording: &Recording) -> String {
                  )"
             ),
             format!(
-                "CASE WHEN {col} IS NULL OR __arc_q1 IS NULL OR __arc_q3 IS NULL THEN false \
+                "CASE WHEN {col} IS NULL OR __arc_q1 IS NULL OR __arc_q3 IS NULL OR __arc_q3 = __arc_q1 THEN false \
                  ELSE ({val} > __arc_q3 + {threshold} * (__arc_q3 - __arc_q1) \
                  OR {val} < __arc_q1 - {threshold} * (__arc_q3 - __arc_q1)) END"
             ),
             format!(
-                "CASE WHEN {col} IS NULL OR __arc_q1 IS NULL OR __arc_q3 IS NULL THEN NULL \
-                 WHEN {val} > __arc_q3 THEN ({val} - __arc_q3) / nullif(__arc_q3 - __arc_q1, 0.0) \
-                 WHEN {val} < __arc_q1 THEN ({val} - __arc_q1) / nullif(__arc_q3 - __arc_q1, 0.0) \
+                "CASE WHEN {col} IS NULL OR __arc_q1 IS NULL OR __arc_q3 IS NULL OR __arc_q3 = __arc_q1 THEN NULL \
+                 WHEN {val} > __arc_q3 THEN ({val} - __arc_q3) / (__arc_q3 - __arc_q1) \
+                 WHEN {val} < __arc_q1 THEN ({val} - __arc_q1) / (__arc_q3 - __arc_q1) \
                  ELSE 0.0 END"
             ),
             "__arc_q1, __arc_q3",
@@ -1031,6 +1156,1526 @@ fn find_itemsets_checks(arguments: &serde_json::Map<String, serde_json::Value>) 
     Ok(())
 }
 
+// ------------------------------------------------------------ evaluate-model
+
+fn evaluate_model_parameters() -> serde_json::Value {
+    serde_json::json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+            "actual_column": {
+                "type": "string",
+                "x-kind": "column",
+                "x-of": ["table"],
+                "description": "Column holding the ground-truth actual outcome.",
+            },
+            "predicted_column": {
+                "type": "string",
+                "x-kind": "column",
+                "x-of": ["table"],
+                "description": "Column holding the predicted label, numeric prediction, or numeric score (for `roc_curve`). Must differ from `actual_column`.",
+            },
+            "task": {
+                "type": "string",
+                "enum": EVALUATE_TASKS,
+                "default": EVALUATE_TASKS[0],
+                "description": "Evaluation report: `classification` (accuracy and precision/recall/F1), `confusion_matrix` (counts per actual/predicted pair), `regression` (MAE, MSE, RMSE, R², MAPE), or `roc_curve` (cut-off gain, FPR, lift, and trapezoid AUC).",
+            },
+            "positive_label": {
+                "type": "string",
+                "description": "Label identifying the positive class (compared as text). Gives binary `tp`/`fp`/`tn`/`fn`/`precision`/`recall`/`f1` in `classification` and defines positives in `roc_curve`. Refused in `confusion_matrix` and `regression`.",
+            },
+            "group_by": {
+                "type": "array",
+                "items": { "type": "string", "x-kind": "column", "x-of": ["table"] },
+                "minItems": 1,
+                "description": "Optional grouping columns to evaluate separately per model, fold, or segment. Allowed in `classification`, `confusion_matrix`, and `regression`; refused in `roc_curve`.",
+            },
+        },
+        "required": ["actual_column", "predicted_column"],
+    })
+}
+
+fn evaluate_model_sql(recording: &Recording) -> String {
+    let table = quote_ident(recording.name);
+    let from = from_ident(recording.on);
+    let actual = recording.column("actual_column");
+    let predicted = recording.column("predicted_column");
+    let task = recording
+        .arguments
+        .get("task")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or(EVALUATE_TASKS[0]);
+    let positive_label = recording
+        .arguments
+        .get("positive_label")
+        .and_then(serde_json::Value::as_str);
+    let group_cols = string_list(recording.arguments, "group_by");
+    let group_idents: Vec<String> = group_cols.iter().map(|c| column_ident(c)).collect();
+
+    match task {
+        "confusion_matrix" => {
+            let group_prefix = if group_idents.is_empty() {
+                String::new()
+            } else {
+                format!("{}, ", group_idents.join(", "))
+            };
+            let share_over = if group_idents.is_empty() {
+                "OVER ()".to_string()
+            } else {
+                format!("OVER (PARTITION BY {})", group_idents.join(", "))
+            };
+            let group_clause = if group_idents.is_empty() {
+                format!("{actual}, {predicted}")
+            } else {
+                format!("{}, {actual}, {predicted}", group_idents.join(", "))
+            };
+            let order_clause = if group_idents.is_empty() {
+                "actual ASC, predicted ASC".to_string()
+            } else {
+                format!("{}, actual ASC, predicted ASC", group_idents.join(", "))
+            };
+            format!(
+                "CREATE OR REPLACE TABLE {table} AS\n\
+                 SELECT {group_prefix}{actual} AS actual,\n\
+                        {predicted} AS predicted,\n\
+                        count(*) AS n,\n\
+                        count(*)::DOUBLE / sum(count(*)) {share_over} AS share\n\
+                 FROM {from}\n\
+                 WHERE {actual} IS NOT NULL AND {predicted} IS NOT NULL\n\
+                 GROUP BY {group_clause}\n\
+                 ORDER BY {order_clause};\n"
+            )
+        }
+        "regression" => {
+            if group_idents.is_empty() {
+                format!(
+                    "CREATE OR REPLACE TABLE {table} AS\n\
+                     WITH __arc_base AS (\n\
+                       SELECT CAST({actual} AS DOUBLE) AS __arc_a,\n\
+                              CAST({predicted} AS DOUBLE) AS __arc_p\n\
+                       FROM {from}\n\
+                       WHERE {actual} IS NOT NULL AND {predicted} IS NOT NULL\n\
+                     ),\n\
+                          __arc_mean AS (\n\
+                       SELECT avg(__arc_a) AS __arc_mu FROM __arc_base\n\
+                     )\n\
+                     SELECT count(*) AS n,\n\
+                            avg(abs(__arc_a - __arc_p)) AS mae,\n\
+                            avg(power(__arc_a - __arc_p, 2)) AS mse,\n\
+                            sqrt(avg(power(__arc_a - __arc_p, 2))) AS rmse,\n\
+                            1.0 - sum(power(__arc_a - __arc_p, 2)) / nullif(sum(power(__arc_a - __arc_mean.__arc_mu, 2)), 0.0) AS r2,\n\
+                            avg(abs(__arc_a - __arc_p) / nullif(abs(__arc_a), 0.0)) AS mape\n\
+                     FROM __arc_base\n\
+                     CROSS JOIN __arc_mean;\n"
+                )
+            } else {
+                let g_select = group_idents.join(", ");
+                let g_base: String = group_idents
+                    .iter()
+                    .enumerate()
+                    .map(|(i, c)| format!("{c} AS __arc_g{i}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let g_alias_list: String = (0..group_idents.len())
+                    .map(|i| format!("__arc_g{i}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let g_join: String = (0..group_idents.len())
+                    .map(|i| format!("b.__arc_g{i} IS NOT DISTINCT FROM m.__arc_g{i}"))
+                    .collect::<Vec<_>>()
+                    .join(" AND ");
+                let g_out: String = group_idents
+                    .iter()
+                    .enumerate()
+                    .map(|(i, c)| format!("b.__arc_g{i} AS {c}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let g_group: String = (0..group_idents.len())
+                    .map(|i| format!("b.__arc_g{i}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!(
+                    "CREATE OR REPLACE TABLE {table} AS\n\
+                     WITH __arc_base AS (\n\
+                       SELECT {g_base},\n\
+                              CAST({actual} AS DOUBLE) AS __arc_a,\n\
+                              CAST({predicted} AS DOUBLE) AS __arc_p\n\
+                       FROM {from}\n\
+                       WHERE {actual} IS NOT NULL AND {predicted} IS NOT NULL\n\
+                     ),\n\
+                          __arc_mean AS (\n\
+                       SELECT {g_alias_list}, avg(__arc_a) AS __arc_mu\n\
+                       FROM __arc_base\n\
+                       GROUP BY {g_alias_list}\n\
+                     )\n\
+                     SELECT {g_out},\n\
+                            count(*) AS n,\n\
+                            avg(abs(b.__arc_a - b.__arc_p)) AS mae,\n\
+                            avg(power(b.__arc_a - b.__arc_p, 2)) AS mse,\n\
+                            sqrt(avg(power(b.__arc_a - b.__arc_p, 2))) AS rmse,\n\
+                            1.0 - sum(power(b.__arc_a - b.__arc_p, 2)) / nullif(sum(power(b.__arc_a - m.__arc_mu, 2)), 0.0) AS r2,\n\
+                            avg(abs(b.__arc_a - b.__arc_p) / nullif(abs(b.__arc_a), 0.0)) AS mape\n\
+                     FROM __arc_base b\n\
+                     JOIN __arc_mean m ON {g_join}\n\
+                     GROUP BY {g_group}\n\
+                     ORDER BY {g_select};\n"
+                )
+            }
+        }
+        "roc_curve" => {
+            let pos_expr = match positive_label {
+                Some(lbl) => format!(
+                    "CASE WHEN CAST({actual} AS VARCHAR) = {} THEN 1 ELSE 0 END",
+                    sql_string(lbl)
+                ),
+                None => format!(
+                    "CASE WHEN coalesce(TRY_CAST({actual} AS BOOLEAN), false) THEN 1 ELSE 0 END"
+                ),
+            };
+            format!(
+                "CREATE OR REPLACE TABLE {table} AS\n\
+                 WITH __arc_scored AS MATERIALIZED (\n\
+                   SELECT CAST({predicted} AS DOUBLE) AS __arc_score,\n\
+                          {pos_expr} AS __arc_pos\n\
+                   FROM {from}\n\
+                   WHERE {actual} IS NOT NULL AND {predicted} IS NOT NULL\n\
+                 ),\n\
+                      __arc_totals AS (\n\
+                   SELECT count(*)::DOUBLE AS __arc_n,\n\
+                          sum(__arc_pos)::DOUBLE AS __arc_p,\n\
+                          sum(1 - __arc_pos)::DOUBLE AS __arc_neg\n\
+                   FROM __arc_scored\n\
+                 ),\n\
+                      __arc_cutoffs AS (\n\
+                   SELECT __arc_score AS cutoff,\n\
+                          sum(sum(__arc_pos)) OVER w AS tp,\n\
+                          sum(sum(1 - __arc_pos)) OVER w AS fp,\n\
+                          sum(count(*)) OVER w AS flagged\n\
+                   FROM __arc_scored\n\
+                   GROUP BY __arc_score\n\
+                   WINDOW w AS (ORDER BY __arc_score DESC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)\n\
+                 ),\n\
+                      __arc_curve AS (\n\
+                   SELECT c.cutoff,\n\
+                          c.tp::BIGINT AS tp,\n\
+                          c.fp::BIGINT AS fp,\n\
+                          c.tp::DOUBLE / nullif(t.__arc_p, 0.0) AS tpr,\n\
+                          c.fp::DOUBLE / nullif(t.__arc_neg, 0.0) AS fpr,\n\
+                          c.tp::DOUBLE / nullif(c.flagged::DOUBLE, 0.0) AS precision,\n\
+                          c.flagged::DOUBLE / nullif(t.__arc_n, 0.0) AS share_flagged,\n\
+                          (c.tp::DOUBLE / nullif(c.flagged::DOUBLE, 0.0)) / nullif(t.__arc_p / nullif(t.__arc_n, 0.0), 0.0) AS lift\n\
+                   FROM __arc_cutoffs c\n\
+                   CROSS JOIN __arc_totals t\n\
+                 ),\n\
+                      __arc_auc_steps AS (\n\
+                   SELECT fpr - coalesce(lag(fpr) OVER o, 0.0) AS __arc_w,\n\
+                          tpr + coalesce(lag(tpr) OVER o, 0.0) AS __arc_h\n\
+                   FROM __arc_curve\n\
+                   WINDOW o AS (ORDER BY cutoff DESC)\n\
+                 ),\n\
+                      __arc_auc AS (\n\
+                   SELECT sum(__arc_w * __arc_h / 2.0) AS auc FROM __arc_auc_steps\n\
+                 )\n\
+                 SELECT c.cutoff, c.tp, c.fp, c.tpr, c.fpr, c.precision, c.share_flagged, c.lift, a.auc\n\
+                 FROM __arc_curve c\n\
+                 CROSS JOIN __arc_auc a\n\
+                 ORDER BY c.cutoff DESC;\n"
+            )
+        }
+        _ => {
+            if let Some(lbl) = positive_label {
+                let pos_lit = sql_string(lbl);
+                let (g_select, g_group, g_order) = if group_idents.is_empty() {
+                    (String::new(), String::new(), String::new())
+                } else {
+                    let list = group_idents.join(", ");
+                    (
+                        format!("{list}, "),
+                        format!("\nGROUP BY {list}"),
+                        format!("\nORDER BY {list}"),
+                    )
+                };
+                format!(
+                    "CREATE OR REPLACE TABLE {table} AS\n\
+                     WITH __arc_base AS (\n\
+                       SELECT {g_select}CAST({actual} AS VARCHAR) AS __arc_a,\n\
+                              CAST({predicted} AS VARCHAR) AS __arc_p\n\
+                       FROM {from}\n\
+                       WHERE {actual} IS NOT NULL AND {predicted} IS NOT NULL\n\
+                     ),\n\
+                          __arc_counts AS (\n\
+                       SELECT {g_select}count(*) AS n,\n\
+                              count(*) FILTER (WHERE __arc_a = __arc_p) AS correct,\n\
+                              count(*) FILTER (WHERE __arc_a = {pos_lit} AND __arc_p = {pos_lit}) AS tp,\n\
+                              count(*) FILTER (WHERE __arc_a <> {pos_lit} AND __arc_p = {pos_lit}) AS fp,\n\
+                              count(*) FILTER (WHERE __arc_a <> {pos_lit} AND __arc_p <> {pos_lit}) AS tn,\n\
+                              count(*) FILTER (WHERE __arc_a = {pos_lit} AND __arc_p <> {pos_lit}) AS fn\n\
+                       FROM __arc_base{g_group}\n\
+                     )\n\
+                     SELECT {g_select}n,\n\
+                            correct,\n\
+                            correct::DOUBLE / nullif(n::DOUBLE, 0.0) AS accuracy,\n\
+                            tp,\n\
+                            fp,\n\
+                            tn,\n\
+                            fn,\n\
+                            tp::DOUBLE / nullif((tp + fp)::DOUBLE, 0.0) AS precision,\n\
+                            tp::DOUBLE / nullif((tp + fn)::DOUBLE, 0.0) AS recall,\n\
+                            (2.0 * tp::DOUBLE) / nullif((2 * tp + fp + fn)::DOUBLE, 0.0) AS f1\n\
+                     FROM __arc_counts{g_order};\n"
+                )
+            } else if group_idents.is_empty() {
+                format!(
+                    "CREATE OR REPLACE TABLE {table} AS\n\
+                     WITH __arc_base AS MATERIALIZED (\n\
+                       SELECT CAST({actual} AS VARCHAR) AS __arc_a,\n\
+                              CAST({predicted} AS VARCHAR) AS __arc_p\n\
+                       FROM {from}\n\
+                       WHERE {actual} IS NOT NULL AND {predicted} IS NOT NULL\n\
+                     ),\n\
+                          __arc_overall AS (\n\
+                       SELECT count(*) AS n,\n\
+                              count(*) FILTER (WHERE __arc_a = __arc_p) AS correct\n\
+                       FROM __arc_base\n\
+                     ),\n\
+                          __arc_labels AS (\n\
+                       SELECT __arc_a AS __arc_lbl FROM __arc_base\n\
+                       UNION\n\
+                       SELECT __arc_p AS __arc_lbl FROM __arc_base\n\
+                     ),\n\
+                          __arc_per_label AS (\n\
+                       SELECT l.__arc_lbl,\n\
+                              count(*) FILTER (WHERE b.__arc_a = l.__arc_lbl AND b.__arc_p = l.__arc_lbl)::DOUBLE AS __arc_tp,\n\
+                              count(*) FILTER (WHERE b.__arc_p = l.__arc_lbl)::DOUBLE AS __arc_pred,\n\
+                              count(*) FILTER (WHERE b.__arc_a = l.__arc_lbl)::DOUBLE AS __arc_act\n\
+                       FROM __arc_labels l\n\
+                       CROSS JOIN __arc_base b\n\
+                       GROUP BY l.__arc_lbl\n\
+                     ),\n\
+                          __arc_macro AS (\n\
+                       SELECT avg(__arc_tp / nullif(__arc_pred, 0.0)) AS macro_precision,\n\
+                              avg(__arc_tp / nullif(__arc_act, 0.0)) AS macro_recall,\n\
+                              avg((2.0 * __arc_tp) / nullif(__arc_pred + __arc_act, 0.0)) AS macro_f1\n\
+                       FROM __arc_per_label\n\
+                     )\n\
+                     SELECT o.n,\n\
+                            o.correct,\n\
+                            o.correct::DOUBLE / nullif(o.n::DOUBLE, 0.0) AS accuracy,\n\
+                            m.macro_precision,\n\
+                            m.macro_recall,\n\
+                            m.macro_f1\n\
+                     FROM __arc_overall o\n\
+                     CROSS JOIN __arc_macro m;\n"
+                )
+            } else {
+                let g_base: String = group_idents
+                    .iter()
+                    .enumerate()
+                    .map(|(i, c)| format!("{c} AS __arc_g{i}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let g_aliases: String = (0..group_idents.len())
+                    .map(|i| format!("__arc_g{i}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let g_l: String = (0..group_idents.len())
+                    .map(|i| format!("l.__arc_g{i}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let g_lb_join: String = (0..group_idents.len())
+                    .map(|i| format!("l.__arc_g{i} IS NOT DISTINCT FROM b.__arc_g{i}"))
+                    .collect::<Vec<_>>()
+                    .join(" AND ");
+                let g_om_join: String = (0..group_idents.len())
+                    .map(|i| format!("o.__arc_g{i} IS NOT DISTINCT FROM m.__arc_g{i}"))
+                    .collect::<Vec<_>>()
+                    .join(" AND ");
+                let g_out: String = group_idents
+                    .iter()
+                    .enumerate()
+                    .map(|(i, c)| format!("o.__arc_g{i} AS {c}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let g_order = group_idents.join(", ");
+                format!(
+                    "CREATE OR REPLACE TABLE {table} AS\n\
+                     WITH __arc_base AS MATERIALIZED (\n\
+                       SELECT {g_base},\n\
+                              CAST({actual} AS VARCHAR) AS __arc_a,\n\
+                              CAST({predicted} AS VARCHAR) AS __arc_p\n\
+                       FROM {from}\n\
+                       WHERE {actual} IS NOT NULL AND {predicted} IS NOT NULL\n\
+                     ),\n\
+                          __arc_overall AS (\n\
+                       SELECT {g_aliases},\n\
+                              count(*) AS n,\n\
+                              count(*) FILTER (WHERE __arc_a = __arc_p) AS correct\n\
+                       FROM __arc_base\n\
+                       GROUP BY {g_aliases}\n\
+                     ),\n\
+                          __arc_labels AS (\n\
+                       SELECT {g_aliases}, __arc_a AS __arc_lbl FROM __arc_base\n\
+                       UNION\n\
+                       SELECT {g_aliases}, __arc_p AS __arc_lbl FROM __arc_base\n\
+                     ),\n\
+                          __arc_per_label AS (\n\
+                       SELECT {g_l}, l.__arc_lbl,\n\
+                              count(*) FILTER (WHERE b.__arc_a = l.__arc_lbl AND b.__arc_p = l.__arc_lbl)::DOUBLE AS __arc_tp,\n\
+                              count(*) FILTER (WHERE b.__arc_p = l.__arc_lbl)::DOUBLE AS __arc_pred,\n\
+                              count(*) FILTER (WHERE b.__arc_a = l.__arc_lbl)::DOUBLE AS __arc_act\n\
+                       FROM __arc_labels l\n\
+                       JOIN __arc_base b ON {g_lb_join}\n\
+                       GROUP BY {g_l}, l.__arc_lbl\n\
+                     ),\n\
+                          __arc_macro AS (\n\
+                       SELECT {g_aliases},\n\
+                              avg(__arc_tp / nullif(__arc_pred, 0.0)) AS macro_precision,\n\
+                              avg(__arc_tp / nullif(__arc_act, 0.0)) AS macro_recall,\n\
+                              avg((2.0 * __arc_tp) / nullif(__arc_pred + __arc_act, 0.0)) AS macro_f1\n\
+                       FROM __arc_per_label\n\
+                       GROUP BY {g_aliases}\n\
+                     )\n\
+                     SELECT {g_out},\n\
+                            o.n,\n\
+                            o.correct,\n\
+                            o.correct::DOUBLE / nullif(o.n::DOUBLE, 0.0) AS accuracy,\n\
+                            m.macro_precision,\n\
+                            m.macro_recall,\n\
+                            m.macro_f1\n\
+                     FROM __arc_overall o\n\
+                     LEFT JOIN __arc_macro m ON {g_om_join}\n\
+                     ORDER BY {g_order};\n"
+                )
+            }
+        }
+    }
+}
+
+fn evaluate_model_checks(arguments: &serde_json::Map<String, serde_json::Value>) -> Result<()> {
+    let actual = arguments
+        .get("actual_column")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default();
+    let predicted = arguments
+        .get("predicted_column")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default();
+    check_disjoint_columns(
+        EVALUATE_MODEL,
+        "actual_column",
+        &[actual],
+        "predicted_column",
+        &[predicted],
+    )?;
+
+    let task = arguments
+        .get("task")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or(EVALUATE_TASKS[0]);
+
+    if let Some(pos) = arguments
+        .get("positive_label")
+        .and_then(serde_json::Value::as_str)
+    {
+        if !matches!(task, "classification" | "roc_curve") {
+            return Err(refused(format!(
+                "`positive_label` of `{EVALUATE_MODEL}` is only used for `classification` and \
+                 `roc_curve`, not `{task}`"
+            )));
+        }
+        if pos.trim().is_empty() {
+            return Err(refused(format!(
+                "`positive_label` of `{EVALUATE_MODEL}` is empty or blank"
+            )));
+        }
+    }
+
+    let group_by = string_list(arguments, "group_by");
+    if !group_by.is_empty() {
+        if task == "roc_curve" {
+            return Err(refused(format!(
+                "`group_by` of `{EVALUATE_MODEL}` is not supported when `task` is `roc_curve`"
+            )));
+        }
+        check_no_duplicate_columns(EVALUATE_MODEL, "group_by", &group_by)?;
+        check_disjoint_columns(
+            EVALUATE_MODEL,
+            "actual_column",
+            &[actual],
+            "group_by",
+            &group_by,
+        )?;
+        check_disjoint_columns(
+            EVALUATE_MODEL,
+            "predicted_column",
+            &[predicted],
+            "group_by",
+            &group_by,
+        )?;
+        let reserved: &[&str] = match task {
+            "confusion_matrix" => &["actual", "predicted", "n", "share"],
+            "regression" => &["n", "mae", "mse", "rmse", "r2", "mape"],
+            _ if arguments.contains_key("positive_label") => &[
+                "n",
+                "correct",
+                "accuracy",
+                "tp",
+                "fp",
+                "tn",
+                "fn",
+                "precision",
+                "recall",
+                "f1",
+            ],
+            _ => &[
+                "n",
+                "correct",
+                "accuracy",
+                "macro_precision",
+                "macro_recall",
+                "macro_f1",
+            ],
+        };
+        check_no_reserved_output_collision(EVALUATE_MODEL, "group_by", &group_by, reserved)?;
+    }
+
+    Ok(())
+}
+
+// ------------------------------------------------------------ build-features
+
+fn build_features_parameters() -> serde_json::Value {
+    serde_json::json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+            "mode": {
+                "type": "string",
+                "enum": FEATURE_MODES,
+                "default": FEATURE_MODES[0],
+                "description": "Feature transform: `scale` (z-score, min-max, robust, or log1p), `encode` (one-hot or frequency encoding), `lag_roll` (lag and prior rolling-average features), `weight_rows` (class-balanced row weights), or `bin` (quantile or equal-width discretisation).",
+            },
+            "columns": {
+                "type": "array",
+                "items": { "type": "string", "x-kind": "column", "x-of": ["table"] },
+                "minItems": 1,
+                "description": "Numeric input columns for `scale` and `lag_roll` modes. Refused in `encode`, `weight_rows`, and `bin`.",
+            },
+            "column": {
+                "type": "string",
+                "x-kind": "column",
+                "x-of": ["table"],
+                "description": "Single input column for `encode`, `weight_rows`, and `bin` modes. Refused in `scale` and `lag_roll`.",
+            },
+            "scaler": {
+                "type": "string",
+                "enum": FEATURE_SCALERS,
+                "default": FEATURE_SCALERS[0],
+                "description": "Scaling formula for `scale` mode: `zscore`, `minmax`, `robust` (median/IQR), or `log1p`.",
+            },
+            "suffix": {
+                "type": "string",
+                "description": "Suffix appended to each column name in `scale` mode (defaults to `_<scaler>`).",
+            },
+            "encoding": {
+                "type": "string",
+                "enum": FEATURE_ENCODINGS,
+                "default": FEATURE_ENCODINGS[0],
+                "description": "Categorical encoding for `encode` mode: `one_hot` (0/1 columns for explicit `categories`) or `frequency` (class proportion).",
+            },
+            "categories": {
+                "type": "array",
+                "items": { "type": "string" },
+                "minItems": 1,
+                "description": "Explicit category values for `encode` with `one_hot` encoding. Refused otherwise.",
+            },
+            "prefix": {
+                "type": "string",
+                "description": "Column prefix for `encode` with `one_hot` encoding (defaults to `<column>_`).",
+            },
+            "into": {
+                "type": "string",
+                "x-kind": "column",
+                "x-new": true,
+                "description": "Output column name for `encode` (`frequency`), `weight_rows` (default `sample_weight`), or `bin` (default `<column>_bin`).",
+            },
+            "partition_by": {
+                "type": "string",
+                "x-kind": "partition",
+                "description": "Optional SQL `PARTITION BY` list for `scale`, `lag_roll`, or `bin` modes.",
+            },
+            "order_by": {
+                "type": "string",
+                "x-kind": "order",
+                "x-directions": directions(),
+                "description": "SQL `ORDER BY` clause required in `lag_roll` mode; refused in other modes.",
+            },
+            "lags": {
+                "type": "array",
+                "items": { "type": "integer", "minimum": 1 },
+                "minItems": 1,
+                "description": "Positive lag offsets to generate (`<col>_lag_<k>`) in `lag_roll` mode.",
+            },
+            "windows": {
+                "type": "array",
+                "items": { "type": "integer", "minimum": 1 },
+                "minItems": 1,
+                "description": "Positive prior rolling window widths (`ROWS BETWEEN <w> PRECEDING AND 1 PRECEDING`, `<col>_roll_avg_<w>`) in `lag_roll` mode.",
+            },
+            "weight_scheme": {
+                "type": "string",
+                "enum": FEATURE_WEIGHT_SCHEMES,
+                "default": FEATURE_WEIGHT_SCHEMES[0],
+                "description": "Row weighting formula in `weight_rows` mode: `balanced` (mean weight 1.0, equal total per class) or `equal_total` (weights sum to 1.0 per class).",
+            },
+            "buckets": {
+                "type": "integer",
+                "minimum": 2,
+                "description": "Number of bins (at least 2) required in `bin` mode; refused in other modes.",
+            },
+            "bin_strategy": {
+                "type": "string",
+                "enum": FEATURE_BIN_STRATEGIES,
+                "default": FEATURE_BIN_STRATEGIES[0],
+                "description": "Binning strategy in `bin` mode: `quantile` (equal-frequency `ntile`) or `width` (equal-width intervals).",
+            },
+        },
+    })
+}
+
+fn build_features_sql(recording: &Recording) -> String {
+    let table = quote_ident(recording.name);
+    let from = from_ident(recording.on);
+    let mode = recording
+        .arguments
+        .get("mode")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or(FEATURE_MODES[0]);
+    let partition_by = recording
+        .arguments
+        .get("partition_by")
+        .and_then(serde_json::Value::as_str);
+    let over_part = match partition_by {
+        Some(p) => format!("OVER (PARTITION BY {p}\n)"),
+        None => "OVER ()".to_string(),
+    };
+
+    match mode {
+        "encode" => {
+            let col_raw = recording.text("column");
+            let col = column_ident(col_raw);
+            let encoding = recording
+                .arguments
+                .get("encoding")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or(FEATURE_ENCODINGS[0]);
+            if encoding == "frequency" {
+                let default_into = format!("{col_raw}_freq");
+                let into = recording
+                    .arguments
+                    .get("into")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or(&default_into);
+                format!(
+                    "BEGIN TRANSACTION;\n\
+                     CREATE OR REPLACE TABLE {table} AS\n\
+                     WITH __arc_tot AS (\n\
+                       SELECT count(*)::DOUBLE AS __arc_n FROM {from} WHERE {col} IS NOT NULL\n\
+                     )\n\
+                     SELECT __arc_t.*,\n\
+                            CASE WHEN __arc_t.{col} IS NULL THEN NULL \
+                            ELSE count(*) OVER (PARTITION BY __arc_t.{col})::DOUBLE / nullif(__arc_tot.__arc_n, 0.0) END AS __arc_feat_0\n\
+                     FROM {from} __arc_t\n\
+                     CROSS JOIN __arc_tot;\n\
+                     ALTER TABLE {table} RENAME COLUMN __arc_feat_0 TO {};\n\
+                     COMMIT;\n",
+                    column_ident(into),
+                )
+            } else {
+                let cats = string_list(recording.arguments, "categories");
+                let default_prefix = format!("{col_raw}_");
+                let prefix = recording
+                    .arguments
+                    .get("prefix")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or(&default_prefix);
+                let mut exprs = Vec::with_capacity(cats.len());
+                let mut renames = Vec::with_capacity(cats.len());
+                for (i, cat) in cats.iter().enumerate() {
+                    exprs.push(format!(
+                        "CASE WHEN CAST({col} AS VARCHAR) = {} THEN 1 ELSE 0 END AS __arc_feat_{i}",
+                        sql_string(cat)
+                    ));
+                    renames.push(format!(
+                        "ALTER TABLE {table} RENAME COLUMN __arc_feat_{i} TO {};",
+                        column_ident(&format!("{prefix}{cat}"))
+                    ));
+                }
+                format!(
+                    "BEGIN TRANSACTION;\n\
+                     CREATE OR REPLACE TABLE {table} AS\n\
+                     SELECT *,\n\
+                            {}\n\
+                     FROM {from};\n\
+                     {}\n\
+                     COMMIT;\n",
+                    exprs.join(",\n       "),
+                    renames.join("\n"),
+                )
+            }
+        }
+        "lag_roll" => {
+            let cols = string_list(recording.arguments, "columns");
+            let order_by = recording.text("order_by");
+            let lags = int_list(recording.arguments, "lags");
+            let windows = int_list(recording.arguments, "windows");
+            let win_head = match partition_by {
+                Some(p) => format!("PARTITION BY {p}\nORDER BY {order_by}\n"),
+                None => format!("ORDER BY {order_by}\n"),
+            };
+            let mut exprs = Vec::new();
+            let mut renames = Vec::new();
+            for col_raw in cols {
+                let col = column_ident(col_raw);
+                for lag in &lags {
+                    let idx = exprs.len();
+                    exprs.push(format!(
+                        "lag({col}, {lag}) OVER ({win_head}) AS __arc_feat_{idx}"
+                    ));
+                    renames.push(format!(
+                        "ALTER TABLE {table} RENAME COLUMN __arc_feat_{idx} TO {};",
+                        column_ident(&format!("{col_raw}_lag_{lag}"))
+                    ));
+                }
+                for w in &windows {
+                    let idx = exprs.len();
+                    exprs.push(format!(
+                        "avg(CAST({col} AS DOUBLE)) OVER ({win_head}ROWS BETWEEN {w} PRECEDING AND 1 PRECEDING) AS __arc_feat_{idx}"
+                    ));
+                    renames.push(format!(
+                        "ALTER TABLE {table} RENAME COLUMN __arc_feat_{idx} TO {};",
+                        column_ident(&format!("{col_raw}_roll_avg_{w}"))
+                    ));
+                }
+            }
+            format!(
+                "BEGIN TRANSACTION;\n\
+                 CREATE OR REPLACE TABLE {table} AS\n\
+                 SELECT *,\n\
+                        {}\n\
+                 FROM {from};\n\
+                 {}\n\
+                 COMMIT;\n",
+                exprs.join(",\n       "),
+                renames.join("\n"),
+            )
+        }
+        "weight_rows" => {
+            let col = recording.column("column");
+            let scheme = recording
+                .arguments
+                .get("weight_scheme")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or(FEATURE_WEIGHT_SCHEMES[0]);
+            let into = recording
+                .arguments
+                .get("into")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("sample_weight");
+            let weight_expr = if scheme == "equal_total" {
+                "1.0 / nullif(__arc_cls.__arc_cnt, 0.0)"
+            } else {
+                "__arc_meta.__arc_n / nullif(__arc_meta.__arc_k * __arc_cls.__arc_cnt, 0.0)"
+            };
+            format!(
+                "BEGIN TRANSACTION;\n\
+                 CREATE OR REPLACE TABLE {table} AS\n\
+                 WITH __arc_cls AS (\n\
+                   SELECT {col} AS __arc_lbl, count(*)::DOUBLE AS __arc_cnt\n\
+                   FROM {from}\n\
+                   WHERE {col} IS NOT NULL\n\
+                   GROUP BY {col}\n\
+                 ),\n\
+                      __arc_meta AS (\n\
+                   SELECT count(*)::DOUBLE AS __arc_k, sum(__arc_cnt) AS __arc_n\n\
+                   FROM __arc_cls\n\
+                 )\n\
+                 SELECT __arc_t.*,\n\
+                        CASE WHEN __arc_t.{col} IS NULL THEN NULL ELSE {weight_expr} END AS __arc_feat_0\n\
+                 FROM {from} __arc_t\n\
+                 LEFT JOIN __arc_cls ON __arc_cls.__arc_lbl = __arc_t.{col}\n\
+                 CROSS JOIN __arc_meta;\n\
+                 ALTER TABLE {table} RENAME COLUMN __arc_feat_0 TO {};\n\
+                 COMMIT;\n",
+                column_ident(into),
+            )
+        }
+        "bin" => {
+            let col_raw = recording.text("column");
+            let col = column_ident(col_raw);
+            let buckets = recording
+                .arguments
+                .get("buckets")
+                .and_then(serde_json::Value::as_i64)
+                .unwrap_or(4);
+            let strategy = recording
+                .arguments
+                .get("bin_strategy")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or(FEATURE_BIN_STRATEGIES[0]);
+            let default_into = format!("{col_raw}_bin");
+            let into = recording
+                .arguments
+                .get("into")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or(&default_into);
+            if strategy == "width" {
+                let val = format!("CAST({col} AS DOUBLE)");
+                format!(
+                    "BEGIN TRANSACTION;\n\
+                     CREATE OR REPLACE TABLE {table} AS\n\
+                     WITH __arc_bounds AS (\n\
+                       SELECT *,\n\
+                              min({val}) {over_part} AS __arc_min,\n\
+                              max({val}) {over_part} AS __arc_max\n\
+                       FROM {from}\n\
+                     )\n\
+                     SELECT * EXCLUDE (__arc_min, __arc_max),\n\
+                            CASE WHEN {col} IS NULL THEN NULL \
+                            WHEN __arc_max = __arc_min THEN 1 \
+                            ELSE least({buckets}, floor(({val} - __arc_min) / ((__arc_max - __arc_min) / {buckets}.0))::INTEGER + 1) END AS __arc_feat_0\n\
+                     FROM __arc_bounds;\n\
+                     ALTER TABLE {table} RENAME COLUMN __arc_feat_0 TO {};\n\
+                     COMMIT;\n",
+                    column_ident(into),
+                )
+            } else {
+                let ntile_over = match partition_by {
+                    Some(p) => format!(
+                        "OVER (PARTITION BY {p}\nORDER BY CAST({col} AS DOUBLE) ASC, __arc_rn ASC)"
+                    ),
+                    None => format!("OVER (ORDER BY CAST({col} AS DOUBLE) ASC, __arc_rn ASC)"),
+                };
+                format!(
+                    "BEGIN TRANSACTION;\n\
+                     CREATE OR REPLACE TABLE {table} AS\n\
+                     WITH __arc_src AS MATERIALIZED (\n\
+                       SELECT *, row_number() OVER () AS __arc_rn\n\
+                       FROM {from}\n\
+                     ),\n\
+                          __arc_binned AS (\n\
+                       SELECT __arc_rn,\n\
+                              ntile({buckets}) {ntile_over} AS __arc_feat_0\n\
+                       FROM __arc_src\n\
+                       WHERE {col} IS NOT NULL\n\
+                     )\n\
+                     SELECT __arc_src.* EXCLUDE (__arc_rn), __arc_binned.__arc_feat_0\n\
+                     FROM __arc_src\n\
+                     LEFT JOIN __arc_binned USING (__arc_rn)\n\
+                     ORDER BY __arc_src.__arc_rn;\n\
+                     ALTER TABLE {table} RENAME COLUMN __arc_feat_0 TO {};\n\
+                     COMMIT;\n",
+                    column_ident(into),
+                )
+            }
+        }
+        _ => {
+            let cols = string_list(recording.arguments, "columns");
+            let scaler = recording
+                .arguments
+                .get("scaler")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or(FEATURE_SCALERS[0]);
+            let default_suffix = format!("_{scaler}");
+            let suffix = recording
+                .arguments
+                .get("suffix")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or(&default_suffix);
+            let mut exprs = Vec::with_capacity(cols.len());
+            let mut renames = Vec::with_capacity(cols.len());
+            for (i, col_raw) in cols.iter().enumerate() {
+                let col = column_ident(col_raw);
+                let val = format!("CAST({col} AS DOUBLE)");
+                let expr = match scaler {
+                    "minmax" => format!(
+                        "({val} - min({val}) {over_part}) / nullif(max({val}) {over_part} - min({val}) {over_part}, 0.0)"
+                    ),
+                    "robust" => format!(
+                        "({val} - median({val}) {over_part}) / nullif(quantile_cont({val}, 0.75) {over_part} - quantile_cont({val}, 0.25) {over_part}, 0.0)"
+                    ),
+                    "log1p" => format!("CASE WHEN {val} > -1.0 THEN ln(1.0 + {val}) ELSE NULL END"),
+                    _ => format!(
+                        "({val} - avg({val}) {over_part}) / nullif(stddev_samp({val}) {over_part}, 0.0)"
+                    ),
+                };
+                exprs.push(format!("{expr} AS __arc_feat_{i}"));
+                renames.push(format!(
+                    "ALTER TABLE {table} RENAME COLUMN __arc_feat_{i} TO {};",
+                    column_ident(&format!("{col_raw}{suffix}"))
+                ));
+            }
+            format!(
+                "BEGIN TRANSACTION;\n\
+                 CREATE OR REPLACE TABLE {table} AS\n\
+                 SELECT *,\n\
+                        {}\n\
+                 FROM {from};\n\
+                 {}\n\
+                 COMMIT;\n",
+                exprs.join(",\n       "),
+                renames.join("\n"),
+            )
+        }
+    }
+}
+
+fn build_features_checks(arguments: &serde_json::Map<String, serde_json::Value>) -> Result<()> {
+    let mode = arguments
+        .get("mode")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or(FEATURE_MODES[0]);
+    let forbid = |keys: &[&str]| -> Result<()> {
+        for &key in keys {
+            if arguments.contains_key(key) {
+                return Err(refused(format!(
+                    "the argument `{key}` of `{BUILD_FEATURES}` is not used when `mode` is `{mode}`"
+                )));
+            }
+        }
+        Ok(())
+    };
+    let require = |key: &str| -> Result<()> {
+        if !arguments.contains_key(key) {
+            return Err(refused(format!(
+                "`{BUILD_FEATURES}` with `mode` `{mode}` needs the argument `{key}`"
+            )));
+        }
+        Ok(())
+    };
+
+    match mode {
+        "scale" => {
+            require("columns")?;
+            forbid(&[
+                "column",
+                "encoding",
+                "categories",
+                "prefix",
+                "into",
+                "order_by",
+                "lags",
+                "windows",
+                "weight_scheme",
+                "buckets",
+                "bin_strategy",
+            ])?;
+            let cols = string_list(arguments, "columns");
+            check_no_duplicate_columns(BUILD_FEATURES, "columns", &cols)?;
+            if let Some(suffix) = arguments.get("suffix").and_then(serde_json::Value::as_str)
+                && (suffix.trim().is_empty() || suffix.chars().any(char::is_control))
+            {
+                return Err(refused(format!(
+                    "`suffix` of `{BUILD_FEATURES}` cannot be empty, blank, or hold a control character"
+                )));
+            }
+            if arguments.get("scaler").and_then(serde_json::Value::as_str) == Some("log1p")
+                && arguments.contains_key("partition_by")
+            {
+                return Err(refused(format!(
+                    "`partition_by` of `{BUILD_FEATURES}` has no effect when `scaler` is `log1p`"
+                )));
+            }
+        }
+        "encode" => {
+            require("column")?;
+            forbid(&[
+                "columns",
+                "scaler",
+                "suffix",
+                "partition_by",
+                "order_by",
+                "lags",
+                "windows",
+                "weight_scheme",
+                "buckets",
+                "bin_strategy",
+            ])?;
+            let encoding = arguments
+                .get("encoding")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or(FEATURE_ENCODINGS[0]);
+            if encoding == "one_hot" {
+                require("categories")?;
+                if arguments.contains_key("into") {
+                    return Err(refused(format!(
+                        "`into` of `{BUILD_FEATURES}` is only used with `frequency` encoding, not `one_hot`"
+                    )));
+                }
+                let cats = string_list(arguments, "categories");
+                let mut seen = HashSet::new();
+                for &cat in &cats {
+                    if cat.trim().is_empty() || cat.chars().any(char::is_control) {
+                        return Err(refused(format!(
+                            "each category in `categories` of `{BUILD_FEATURES}` must be non-empty \
+                             with no control characters: {cat:?}"
+                        )));
+                    }
+                    if !seen.insert(cat.to_lowercase()) {
+                        return Err(refused(format!(
+                            "the category `{cat}` appears twice in `categories` of `{BUILD_FEATURES}`, in any case"
+                        )));
+                    }
+                }
+                if let Some(prefix) = arguments.get("prefix").and_then(serde_json::Value::as_str)
+                    && (prefix.is_empty() || prefix.chars().any(char::is_control))
+                {
+                    return Err(refused(format!(
+                        "`prefix` of `{BUILD_FEATURES}` cannot be empty or hold a control character"
+                    )));
+                }
+            } else {
+                for key in ["categories", "prefix"] {
+                    if arguments.contains_key(key) {
+                        return Err(refused(format!(
+                            "`{key}` of `{BUILD_FEATURES}` is only used with `one_hot` encoding, not `frequency`"
+                        )));
+                    }
+                }
+            }
+        }
+        "lag_roll" => {
+            require("columns")?;
+            require("order_by")?;
+            forbid(&[
+                "column",
+                "scaler",
+                "suffix",
+                "encoding",
+                "categories",
+                "prefix",
+                "into",
+                "weight_scheme",
+                "buckets",
+                "bin_strategy",
+            ])?;
+            let cols = string_list(arguments, "columns");
+            check_no_duplicate_columns(BUILD_FEATURES, "columns", &cols)?;
+            let lags = int_list(arguments, "lags");
+            let windows = int_list(arguments, "windows");
+            if lags.is_empty() && windows.is_empty() {
+                return Err(refused(format!(
+                    "`{BUILD_FEATURES}` with `mode` `lag_roll` needs at least one of `lags` or `windows`"
+                )));
+            }
+            let mut seen_lags = HashSet::new();
+            for &l in &lags {
+                if l < 1 {
+                    return Err(refused(format!(
+                        "each item of `lags` in `{BUILD_FEATURES}` must be at least 1, not {l}"
+                    )));
+                }
+                if !seen_lags.insert(l) {
+                    return Err(refused(format!(
+                        "`lags` of `{BUILD_FEATURES}` names lag {l} more than once"
+                    )));
+                }
+            }
+            let mut seen_windows = HashSet::new();
+            for &w in &windows {
+                if w < 1 {
+                    return Err(refused(format!(
+                        "each item of `windows` in `{BUILD_FEATURES}` must be at least 1, not {w}"
+                    )));
+                }
+                if !seen_windows.insert(w) {
+                    return Err(refused(format!(
+                        "`windows` of `{BUILD_FEATURES}` names window {w} more than once"
+                    )));
+                }
+            }
+            if let Some(order_by) = arguments
+                .get("order_by")
+                .and_then(serde_json::Value::as_str)
+            {
+                check_window_order_by(BUILD_FEATURES, "order_by", order_by)?;
+            }
+        }
+        "weight_rows" => {
+            require("column")?;
+            forbid(&[
+                "columns",
+                "scaler",
+                "suffix",
+                "encoding",
+                "categories",
+                "prefix",
+                "partition_by",
+                "order_by",
+                "lags",
+                "windows",
+                "buckets",
+                "bin_strategy",
+            ])?;
+        }
+        "bin" => {
+            require("column")?;
+            require("buckets")?;
+            forbid(&[
+                "columns",
+                "scaler",
+                "suffix",
+                "encoding",
+                "categories",
+                "prefix",
+                "order_by",
+                "lags",
+                "windows",
+                "weight_scheme",
+            ])?;
+        }
+        _ => {}
+    }
+
+    if let Some(partition_by) = arguments
+        .get("partition_by")
+        .and_then(serde_json::Value::as_str)
+    {
+        check_partition_by(BUILD_FEATURES, "partition_by", partition_by)?;
+    }
+
+    Ok(())
+}
+
+// ---------------------------------------------------------------- walk-graph
+
+fn walk_graph_parameters() -> serde_json::Value {
+    serde_json::json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+            "mode": {
+                "type": "string",
+                "enum": GRAPH_MODES,
+                "default": GRAPH_MODES[0],
+                "description": "Graph analysis: `reachability` (nodes reachable from `start` with hop depth and path), `hierarchy_paths` (root-to-node ancestor paths), `closure` (transitive ancestor-descendant pairs with distance), `rollup` (totals rolled up a parent-child hierarchy), or `degree` (in/out/total degree per node).",
+            },
+            "source_column": {
+                "type": "string",
+                "x-kind": "column",
+                "x-of": ["table"],
+                "description": "Edge source node column, required in `reachability` and `degree` modes.",
+            },
+            "target_column": {
+                "type": "string",
+                "x-kind": "column",
+                "x-of": ["table"],
+                "description": "Edge target node column, required in `reachability` and `degree` modes. Must differ from `source_column`.",
+            },
+            "start": {
+                "type": "string",
+                "x-kind": "expression",
+                "description": "SQL literal or expression for the starting node in `reachability` mode (such as `'a'` or `1`). Refused in other modes.",
+            },
+            "directed": {
+                "type": "boolean",
+                "default": true,
+                "description": "Whether edges are followed in one direction (`true`) or both (`false`) in `reachability` mode.",
+            },
+            "id_column": {
+                "type": "string",
+                "x-kind": "column",
+                "x-of": ["table"],
+                "description": "Node identifier column, required in `hierarchy_paths`, `closure`, and `rollup` modes.",
+            },
+            "parent_column": {
+                "type": "string",
+                "x-kind": "column",
+                "x-of": ["table"],
+                "description": "Parent node identifier column (`NULL` at roots), required in `hierarchy_paths`, `closure`, and `rollup` modes. Must differ from `id_column`.",
+            },
+            "label_column": {
+                "type": "string",
+                "x-kind": "column",
+                "x-of": ["table"],
+                "description": "Optional display label column joined into paths in `hierarchy_paths` mode (defaults to `id_column`).",
+            },
+            "separator": {
+                "type": "string",
+                "default": " > ",
+                "description": "Path delimiter between ancestor labels in `hierarchy_paths` mode.",
+            },
+            "value_column": {
+                "type": "string",
+                "x-kind": "column",
+                "x-of": ["table"],
+                "description": "Numeric column summed across each node and all its descendants in `rollup` mode.",
+            },
+            "max_depth": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 1000,
+                "default": 50,
+                "description": "Maximum recursive hop depth in `reachability`, `hierarchy_paths`, `closure`, and `rollup` modes. Refused in `degree` mode.",
+            },
+        },
+    })
+}
+
+fn walk_graph_sql(recording: &Recording) -> String {
+    let table = quote_ident(recording.name);
+    let from = from_ident(recording.on);
+    let mode = recording
+        .arguments
+        .get("mode")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or(GRAPH_MODES[0]);
+    let max_depth = recording
+        .arguments
+        .get("max_depth")
+        .and_then(serde_json::Value::as_i64)
+        .unwrap_or(50);
+
+    match mode {
+        "hierarchy_paths" => {
+            let id_col = recording.column("id_column");
+            let parent_col = recording.column("parent_column");
+            let label_col = recording
+                .arguments
+                .get("label_column")
+                .and_then(serde_json::Value::as_str)
+                .map_or_else(|| id_col.clone(), column_ident);
+            let sep = sql_string(
+                recording
+                    .arguments
+                    .get("separator")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or(" > "),
+            );
+            format!(
+                "CREATE OR REPLACE TABLE {table} AS\n\
+                 WITH RECURSIVE __arc_nodes AS MATERIALIZED (\n\
+                   SELECT {id_col} AS __arc_id,\n\
+                          {parent_col} AS __arc_parent,\n\
+                          CAST({label_col} AS VARCHAR) AS __arc_lbl\n\
+                   FROM {from}\n\
+                   WHERE {id_col} IS NOT NULL\n\
+                 ),\n\
+                      __arc_walk(__arc_id, __arc_depth, __arc_path, __arc_seen) AS (\n\
+                   SELECT __arc_id, 0, __arc_lbl, [__arc_id]\n\
+                   FROM __arc_nodes\n\
+                   WHERE __arc_parent IS NULL\n\
+                   UNION ALL\n\
+                   SELECT n.__arc_id,\n\
+                          w.__arc_depth + 1,\n\
+                          w.__arc_path || {sep} || n.__arc_lbl,\n\
+                          list_append(w.__arc_seen, n.__arc_id)\n\
+                   FROM __arc_walk w\n\
+                   JOIN __arc_nodes n ON n.__arc_parent = w.__arc_id\n\
+                   WHERE w.__arc_depth < {max_depth} AND NOT list_contains(w.__arc_seen, n.__arc_id)\n\
+                 )\n\
+                 SELECT __arc_id AS id, __arc_depth AS depth, __arc_path AS path\n\
+                 FROM __arc_walk\n\
+                 ORDER BY depth ASC, id ASC;\n"
+            )
+        }
+        "closure" => {
+            let id_col = recording.column("id_column");
+            let parent_col = recording.column("parent_column");
+            format!(
+                "CREATE OR REPLACE TABLE {table} AS\n\
+                 WITH RECURSIVE __arc_nodes AS MATERIALIZED (\n\
+                   SELECT {id_col} AS __arc_id, {parent_col} AS __arc_parent\n\
+                   FROM {from}\n\
+                   WHERE {id_col} IS NOT NULL\n\
+                 ),\n\
+                      __arc_rooted(__arc_id, __arc_depth, __arc_seen) AS (\n\
+                   SELECT __arc_id, 0, [__arc_id]\n\
+                   FROM __arc_nodes\n\
+                   WHERE __arc_parent IS NULL\n\
+                   UNION ALL\n\
+                   SELECT n.__arc_id, r.__arc_depth + 1, list_append(r.__arc_seen, n.__arc_id)\n\
+                   FROM __arc_rooted r\n\
+                   JOIN __arc_nodes n ON n.__arc_parent = r.__arc_id\n\
+                   WHERE r.__arc_depth < {max_depth} AND NOT list_contains(r.__arc_seen, n.__arc_id)\n\
+                 ),\n\
+                      __arc_up(__arc_desc, __arc_anc, __arc_dist, __arc_seen) AS (\n\
+                   SELECT DISTINCT __arc_id, __arc_id, 0, [__arc_id]\n\
+                   FROM __arc_rooted\n\
+                   UNION ALL\n\
+                   SELECT u.__arc_desc,\n\
+                          n.__arc_parent,\n\
+                          u.__arc_dist + 1,\n\
+                          list_append(u.__arc_seen, n.__arc_parent)\n\
+                   FROM __arc_up u\n\
+                   JOIN __arc_nodes n ON n.__arc_id = u.__arc_anc\n\
+                   WHERE n.__arc_parent IS NOT NULL\n\
+                     AND u.__arc_dist < {max_depth}\n\
+                     AND NOT list_contains(u.__arc_seen, n.__arc_parent)\n\
+                 )\n\
+                 SELECT __arc_anc AS ancestor, __arc_desc AS descendant, __arc_dist AS distance\n\
+                 FROM __arc_up\n\
+                 ORDER BY ancestor ASC, distance ASC, descendant ASC;\n"
+            )
+        }
+        "rollup" => {
+            let id_col = recording.column("id_column");
+            let parent_col = recording.column("parent_column");
+            let val_col = recording.column("value_column");
+            format!(
+                "CREATE OR REPLACE TABLE {table} AS\n\
+                 WITH RECURSIVE __arc_nodes AS MATERIALIZED (\n\
+                   SELECT {id_col} AS __arc_id,\n\
+                          {parent_col} AS __arc_parent,\n\
+                          {val_col} AS __arc_val\n\
+                   FROM {from}\n\
+                   WHERE {id_col} IS NOT NULL\n\
+                 ),\n\
+                      __arc_rooted(__arc_id, __arc_depth, __arc_seen) AS (\n\
+                   SELECT __arc_id, 0, [__arc_id]\n\
+                   FROM __arc_nodes\n\
+                   WHERE __arc_parent IS NULL\n\
+                   UNION ALL\n\
+                   SELECT n.__arc_id, r.__arc_depth + 1, list_append(r.__arc_seen, n.__arc_id)\n\
+                   FROM __arc_rooted r\n\
+                   JOIN __arc_nodes n ON n.__arc_parent = r.__arc_id\n\
+                   WHERE r.__arc_depth < {max_depth} AND NOT list_contains(r.__arc_seen, n.__arc_id)\n\
+                 ),\n\
+                      __arc_up(__arc_desc, __arc_anc, __arc_dist, __arc_seen) AS (\n\
+                   SELECT DISTINCT __arc_id, __arc_id, 0, [__arc_id]\n\
+                   FROM __arc_rooted\n\
+                   UNION ALL\n\
+                   SELECT u.__arc_desc,\n\
+                          n.__arc_parent,\n\
+                          u.__arc_dist + 1,\n\
+                          list_append(u.__arc_seen, n.__arc_parent)\n\
+                   FROM __arc_up u\n\
+                   JOIN __arc_nodes n ON n.__arc_id = u.__arc_anc\n\
+                   WHERE n.__arc_parent IS NOT NULL\n\
+                     AND u.__arc_dist < {max_depth}\n\
+                     AND NOT list_contains(u.__arc_seen, n.__arc_parent)\n\
+                 )\n\
+                 SELECT u.__arc_anc AS id,\n\
+                        sum(n.__arc_val) AS total,\n\
+                        count(*) - 1 AS descendants\n\
+                 FROM __arc_up u\n\
+                 JOIN __arc_nodes n ON n.__arc_id = u.__arc_desc\n\
+                 GROUP BY u.__arc_anc\n\
+                 ORDER BY id ASC;\n"
+            )
+        }
+        "degree" => {
+            let src_col = recording.column("source_column");
+            let dst_col = recording.column("target_column");
+            format!(
+                "CREATE OR REPLACE TABLE {table} AS\n\
+                 WITH __arc_edges AS MATERIALIZED (\n\
+                   SELECT {src_col} AS __arc_src, {dst_col} AS __arc_dst\n\
+                   FROM {from}\n\
+                   WHERE {src_col} IS NOT NULL AND {dst_col} IS NOT NULL\n\
+                 ),\n\
+                      __arc_nodes AS (\n\
+                   SELECT __arc_src AS __arc_node FROM __arc_edges\n\
+                   UNION\n\
+                   SELECT __arc_dst AS __arc_node FROM __arc_edges\n\
+                 ),\n\
+                      __arc_out AS (\n\
+                   SELECT __arc_src AS __arc_node, count(*) AS out_degree\n\
+                   FROM __arc_edges\n\
+                   GROUP BY __arc_src\n\
+                 ),\n\
+                      __arc_in AS (\n\
+                   SELECT __arc_dst AS __arc_node, count(*) AS in_degree\n\
+                   FROM __arc_edges\n\
+                   GROUP BY __arc_dst\n\
+                 )\n\
+                 SELECT n.__arc_node AS node,\n\
+                        coalesce(i.in_degree, 0) AS in_degree,\n\
+                        coalesce(o.out_degree, 0) AS out_degree,\n\
+                        coalesce(i.in_degree, 0) + coalesce(o.out_degree, 0) AS total_degree\n\
+                 FROM __arc_nodes n\n\
+                 LEFT JOIN __arc_in i ON i.__arc_node = n.__arc_node\n\
+                 LEFT JOIN __arc_out o ON o.__arc_node = n.__arc_node\n\
+                 ORDER BY total_degree DESC, node ASC;\n"
+            )
+        }
+        _ => {
+            let src_col = recording.column("source_column");
+            let dst_col = recording.column("target_column");
+            let start = recording.text("start");
+            let directed = recording
+                .arguments
+                .get("directed")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(true);
+            let edges_sql = if directed {
+                format!(
+                    "SELECT {src_col} AS __arc_src, {dst_col} AS __arc_dst\n\
+                     FROM {from}\n\
+                     WHERE {src_col} IS NOT NULL AND {dst_col} IS NOT NULL"
+                )
+            } else {
+                format!(
+                    "SELECT {src_col} AS __arc_src, {dst_col} AS __arc_dst\n\
+                     FROM {from}\n\
+                     WHERE {src_col} IS NOT NULL AND {dst_col} IS NOT NULL\n\
+                     UNION ALL\n\
+                     SELECT {dst_col} AS __arc_src, {src_col} AS __arc_dst\n\
+                     FROM {from}\n\
+                     WHERE {src_col} IS NOT NULL AND {dst_col} IS NOT NULL"
+                )
+            };
+            format!(
+                "CREATE OR REPLACE TABLE {table} AS\n\
+                 WITH RECURSIVE __arc_edges AS MATERIALIZED (\n\
+                   {edges_sql}\n\
+                 ),\n\
+                      __arc_start AS (\n\
+                   SELECT __arc_src AS __arc_node FROM __arc_edges WHERE __arc_src = ({start}\n)\n\
+                   UNION\n\
+                   SELECT __arc_dst AS __arc_node FROM __arc_edges WHERE __arc_dst = ({start}\n)\n\
+                 ),\n\
+                      __arc_walk(__arc_node, __arc_depth, __arc_path) AS (\n\
+                   SELECT __arc_node, 0, [__arc_node] FROM __arc_start\n\
+                   UNION ALL\n\
+                   SELECT e.__arc_dst,\n\
+                          w.__arc_depth + 1,\n\
+                          list_append(w.__arc_path, e.__arc_dst)\n\
+                   FROM __arc_walk w\n\
+                   JOIN __arc_edges e ON e.__arc_src = w.__arc_node\n\
+                   WHERE w.__arc_depth < {max_depth} AND NOT list_contains(w.__arc_path, e.__arc_dst)\n\
+                 )\n\
+                 SELECT __arc_node AS node, __arc_depth AS depth, __arc_path AS path\n\
+                 FROM __arc_walk\n\
+                 QUALIFY row_number() OVER (PARTITION BY __arc_node ORDER BY __arc_depth ASC, __arc_path ASC) = 1\n\
+                 ORDER BY depth ASC, node ASC;\n"
+            )
+        }
+    }
+}
+
+fn walk_graph_checks(arguments: &serde_json::Map<String, serde_json::Value>) -> Result<()> {
+    let mode = arguments
+        .get("mode")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or(GRAPH_MODES[0]);
+    let forbid = |keys: &[&str]| -> Result<()> {
+        for &key in keys {
+            if arguments.contains_key(key) {
+                return Err(refused(format!(
+                    "the argument `{key}` of `{WALK_GRAPH}` is not used when `mode` is `{mode}`"
+                )));
+            }
+        }
+        Ok(())
+    };
+    let require = |key: &str| -> Result<()> {
+        if !arguments.contains_key(key) {
+            return Err(refused(format!(
+                "`{WALK_GRAPH}` with `mode` `{mode}` needs the argument `{key}`"
+            )));
+        }
+        Ok(())
+    };
+
+    match mode {
+        "reachability" => {
+            require("source_column")?;
+            require("target_column")?;
+            require("start")?;
+            forbid(&[
+                "id_column",
+                "parent_column",
+                "label_column",
+                "separator",
+                "value_column",
+            ])?;
+            let src = arguments["source_column"].as_str().unwrap_or_default();
+            let dst = arguments["target_column"].as_str().unwrap_or_default();
+            check_disjoint_columns(WALK_GRAPH, "source_column", &[src], "target_column", &[dst])?;
+        }
+        "hierarchy_paths" => {
+            require("id_column")?;
+            require("parent_column")?;
+            forbid(&[
+                "source_column",
+                "target_column",
+                "start",
+                "directed",
+                "value_column",
+            ])?;
+            let id = arguments["id_column"].as_str().unwrap_or_default();
+            let parent = arguments["parent_column"].as_str().unwrap_or_default();
+            check_disjoint_columns(WALK_GRAPH, "id_column", &[id], "parent_column", &[parent])?;
+        }
+        "closure" => {
+            require("id_column")?;
+            require("parent_column")?;
+            forbid(&[
+                "source_column",
+                "target_column",
+                "start",
+                "directed",
+                "label_column",
+                "separator",
+                "value_column",
+            ])?;
+            let id = arguments["id_column"].as_str().unwrap_or_default();
+            let parent = arguments["parent_column"].as_str().unwrap_or_default();
+            check_disjoint_columns(WALK_GRAPH, "id_column", &[id], "parent_column", &[parent])?;
+        }
+        "rollup" => {
+            require("id_column")?;
+            require("parent_column")?;
+            require("value_column")?;
+            forbid(&[
+                "source_column",
+                "target_column",
+                "start",
+                "directed",
+                "label_column",
+                "separator",
+            ])?;
+            let id = arguments["id_column"].as_str().unwrap_or_default();
+            let parent = arguments["parent_column"].as_str().unwrap_or_default();
+            let val = arguments["value_column"].as_str().unwrap_or_default();
+            check_disjoint_columns(WALK_GRAPH, "id_column", &[id], "parent_column", &[parent])?;
+            check_disjoint_columns(WALK_GRAPH, "id_column", &[id], "value_column", &[val])?;
+            check_disjoint_columns(
+                WALK_GRAPH,
+                "parent_column",
+                &[parent],
+                "value_column",
+                &[val],
+            )?;
+        }
+        "degree" => {
+            require("source_column")?;
+            require("target_column")?;
+            forbid(&[
+                "start",
+                "directed",
+                "id_column",
+                "parent_column",
+                "label_column",
+                "separator",
+                "value_column",
+                "max_depth",
+            ])?;
+            let src = arguments["source_column"].as_str().unwrap_or_default();
+            let dst = arguments["target_column"].as_str().unwrap_or_default();
+            check_disjoint_columns(WALK_GRAPH, "source_column", &[src], "target_column", &[dst])?;
+        }
+        _ => {}
+    }
+
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1224,5 +2869,219 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("only used when `mode` is `rules`"), "{err}");
+    }
+
+    #[test]
+    fn evaluate_model_admits_valid_and_refuses_invalid_arguments() {
+        let op = operation(EVALUATE_MODEL).expect("evaluate-model is held");
+        assert!(
+            op.admit(&args(json!({
+                "actual_column": "actual",
+                "predicted_column": "predicted",
+                "positive_label": "y"
+            })))
+            .is_ok()
+        );
+        assert!(
+            op.admit(&args(json!({
+                "actual_column": "actual",
+                "predicted_column": "score",
+                "task": "roc_curve",
+                "positive_label": "1"
+            })))
+            .is_ok()
+        );
+
+        let err = op
+            .admit(&args(json!({
+                "actual_column": "y",
+                "predicted_column": "Y"
+            })))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("cannot play both roles"), "{err}");
+
+        let err = op
+            .admit(&args(json!({
+                "actual_column": "actual",
+                "predicted_column": "predicted",
+                "task": "regression",
+                "positive_label": "1"
+            })))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("only used for `classification`"), "{err}");
+
+        let err = op
+            .admit(&args(json!({
+                "actual_column": "actual",
+                "predicted_column": "score",
+                "task": "roc_curve",
+                "group_by": ["fold"]
+            })))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("not supported when `task` is `roc_curve`"),
+            "{err}"
+        );
+
+        let err = op
+            .admit(&args(json!({
+                "actual_column": "actual",
+                "predicted_column": "predicted",
+                "task": "regression",
+                "group_by": ["rmse"]
+            })))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("clashes with the output column"), "{err}");
+    }
+
+    #[test]
+    fn build_features_admits_valid_and_refuses_invalid_arguments() {
+        let op = operation(BUILD_FEATURES).expect("build-features is held");
+        assert!(
+            op.admit(&args(json!({
+                "mode": "scale",
+                "columns": ["amount", "qty"],
+                "scaler": "robust",
+                "partition_by": "region"
+            })))
+            .is_ok()
+        );
+        assert!(
+            op.admit(&args(json!({
+                "mode": "encode",
+                "column": "region",
+                "encoding": "one_hot",
+                "categories": ["north", "south"]
+            })))
+            .is_ok()
+        );
+        assert!(
+            op.admit(&args(json!({
+                "mode": "lag_roll",
+                "columns": ["amount"],
+                "order_by": "order_date asc",
+                "lags": [1, 7],
+                "windows": [3]
+            })))
+            .is_ok()
+        );
+        assert!(
+            op.admit(&args(json!({
+                "mode": "weight_rows",
+                "column": "label",
+                "weight_scheme": "balanced"
+            })))
+            .is_ok()
+        );
+        assert!(
+            op.admit(&args(json!({
+                "mode": "bin",
+                "column": "amount",
+                "buckets": 4,
+                "bin_strategy": "width"
+            })))
+            .is_ok()
+        );
+
+        let err = op
+            .admit(&args(json!({
+                "mode": "lag_roll",
+                "columns": ["amount"],
+                "order_by": "order_date asc"
+            })))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("at least one of `lags` or `windows`"), "{err}");
+
+        let err = op
+            .admit(&args(json!({
+                "mode": "lag_roll",
+                "columns": ["amount"],
+                "order_by": "1",
+                "lags": [1]
+            })))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("holds a constant"), "{err}");
+
+        let err = op
+            .admit(&args(json!({
+                "mode": "encode",
+                "column": "region",
+                "categories": ["north", "NORTH"]
+            })))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("appears twice"), "{err}");
+
+        let err = op
+            .admit(&args(json!({
+                "mode": "bin",
+                "column": "amount",
+                "buckets": 1
+            })))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("minimum of 2"), "{err}");
+    }
+
+    #[test]
+    fn walk_graph_admits_valid_and_refuses_invalid_arguments() {
+        let op = operation(WALK_GRAPH).expect("walk-graph is held");
+        assert!(
+            op.admit(&args(json!({
+                "mode": "reachability",
+                "source_column": "src",
+                "target_column": "dst",
+                "start": "'a'",
+                "directed": false
+            })))
+            .is_ok()
+        );
+        assert!(
+            op.admit(&args(json!({
+                "mode": "rollup",
+                "id_column": "id",
+                "parent_column": "parent",
+                "value_column": "amount"
+            })))
+            .is_ok()
+        );
+
+        let err = op
+            .admit(&args(json!({
+                "mode": "reachability",
+                "source_column": "src",
+                "target_column": "dst"
+            })))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("needs the argument `start`"), "{err}");
+
+        let err = op
+            .admit(&args(json!({
+                "mode": "degree",
+                "source_column": "src",
+                "target_column": "dst",
+                "max_depth": 10
+            })))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("not used when `mode` is `degree`"), "{err}");
+
+        let err = op
+            .admit(&args(json!({
+                "mode": "rollup",
+                "id_column": "id",
+                "parent_column": "parent",
+                "value_column": "ID"
+            })))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("cannot play both roles"), "{err}");
     }
 }

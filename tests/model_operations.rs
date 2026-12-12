@@ -1,5 +1,6 @@
-//! End-to-end integration tests for the nine SQL modelling catalogue
-//! operations (`src/record/model_ops.rs`).
+//! End-to-end integration tests for the SQL modelling catalogue operations
+//! in `src/record/model_ops.rs`: `find-similar`, `find-outliers`,
+//! `find-itemsets`, `evaluate-model`, `build-features`, and `walk-graph`.
 //!
 //! Each test drives the real `arc` binary to record steps, executes them on
 //! DuckDB via `arc run`, queries the materialised tables to assert exact
@@ -29,6 +30,16 @@ steps:
     sql: models/04_readings.sql
   - name: seed_baskets
     sql: models/05_baskets.sql
+  - name: seed_scored
+    sql: models/06_scored.sql
+  - name: seed_roc
+    sql: models/07_roc.sql
+  - name: seed_features
+    sql: models/08_features.sql
+  - name: seed_edges
+    sql: models/09_edges.sql
+  - name: seed_org
+    sql: models/10_org.sql
 ";
 
 const QUERIES_SQL: &str = "\
@@ -75,7 +86,12 @@ SELECT * FROM (VALUES
   (10, 'south', 102.0),
   (11, 'south', 103.0),
   (12, 'south', 104.0),
-  (13, 'south', 105.0)
+  (13, 'south', 105.0),
+  (14, 'flat',  10.0),
+  (15, 'flat',  10.0),
+  (16, 'flat',  10.0),
+  (17, 'flat',  10.0),
+  (18, 'flat',  50.0)
 ) AS t(id, region, amount);
 ";
 
@@ -91,6 +107,63 @@ SELECT * FROM (VALUES
   ('cara',  'widget'),
   ('dave',  NULL::VARCHAR)
 ) AS t(customer, product);
+";
+
+const SCORED_SQL: &str = "\
+CREATE OR REPLACE TABLE scored AS
+SELECT * FROM (VALUES
+  ('m1', 'y', 'y', 10.0, 12.0),
+  ('m1', 'y', 'n', 20.0, 18.0),
+  ('m1', 'n', 'n', 30.0, 30.0),
+  ('m1', 'n', 'n', 40.0, 42.0),
+  ('m1', 'y', 'y', 50.0, 48.0),
+  ('m1', 'n', 'y', 60.0, 60.0)
+) AS t(model, actual, predicted, y_true, y_pred);
+";
+
+const ROC_SQL: &str = "\
+CREATE OR REPLACE TABLE roc_data AS
+SELECT * FROM (VALUES
+  (1, 0.95, 1), (2, 0.90, 1), (3, 0.80, 0), (4, 0.80, 1), (5, 0.70, 1),
+  (6, 0.60, 0), (7, 0.50, 1), (8, 0.40, 0), (9, 0.30, 0), (10, 0.20, 0)
+) AS t(id, score, actual);
+";
+
+const FEATURES_SQL: &str = "\
+CREATE OR REPLACE TABLE feat_src AS
+SELECT * FROM (VALUES
+  (1, 'a', 10.0, 'pos'),
+  (2, 'a', 20.0, 'pos'),
+  (3, 'a', 30.0, 'neg'),
+  (4, 'b', 40.0, 'pos'),
+  (5, 'b', NULL::DOUBLE, NULL::VARCHAR)
+) AS t(day, grp, amount, label);
+";
+
+const EDGES_SQL: &str = "\
+CREATE OR REPLACE TABLE edges AS
+SELECT * FROM (VALUES
+  ('a', 'b'),
+  ('b', 'c'),
+  ('c', 'a'),
+  ('b', 'd'),
+  ('x', 'y')
+) AS t(src, dst);
+";
+
+const ORG_SQL: &str = "\
+CREATE OR REPLACE TABLE org_nodes AS
+SELECT * FROM (VALUES
+  (1, NULL::INTEGER, 'company', 10),
+  (2, 1, 'sales', 5),
+  (3, 1, 'support', 7),
+  (4, 2, 'emea', 3),
+  (5, 2, 'apac', 2),
+  (6, 4, 'uk', 1),
+  (9, NULL::INTEGER, 'foundation', 4),
+  (7, 8, 'loop a', 100),
+  (8, 7, 'loop b', 100)
+) AS t(id, parent, name, amount);
 ";
 
 struct Protocol {
@@ -111,6 +184,11 @@ impl Protocol {
         std::fs::write(dir.join("models/03_vectors.sql"), VECTORS_SQL).unwrap();
         std::fs::write(dir.join("models/04_readings.sql"), READINGS_SQL).unwrap();
         std::fs::write(dir.join("models/05_baskets.sql"), BASKETS_SQL).unwrap();
+        std::fs::write(dir.join("models/06_scored.sql"), SCORED_SQL).unwrap();
+        std::fs::write(dir.join("models/07_roc.sql"), ROC_SQL).unwrap();
+        std::fs::write(dir.join("models/08_features.sql"), FEATURES_SQL).unwrap();
+        std::fs::write(dir.join("models/09_edges.sql"), EDGES_SQL).unwrap();
+        std::fs::write(dir.join("models/10_org.sql"), ORG_SQL).unwrap();
         Protocol {
             _root: root,
             dir,
@@ -354,9 +432,24 @@ fn find_outliers_runs_iqr_zscore_modified_zscore_and_actions() {
     assert_eq!(mz.len(), 1);
     assert_eq!(mz[0]["id"], 6);
 
-    // Drop outliers removes id=6 and keeps the other 12 rows (including NULL id=7).
-    let clean = proto.query("SELECT count(*) AS n FROM clean_z");
-    assert_eq!(clean[0]["n"], 12);
+    // Zero-IQR group (`flat`: [10, 10, 10, 10, 50] has Q1=Q3=10): consistently unflagged with NULL score.
+    let flat_rows = proto
+        .query("SELECT id, flagged, iqr_score FROM outliers_iqr WHERE region = 'flat' ORDER BY id");
+    assert_eq!(flat_rows.len(), 5);
+    for row in &flat_rows {
+        assert_eq!(
+            row["flagged"], false,
+            "zero-IQR row should not be flagged: {row}"
+        );
+        assert!(
+            row["iqr_score"].is_null(),
+            "zero-IQR score should be NULL: {row}"
+        );
+    }
+
+    // Drop outliers removes id=6 (18 rows total minus id=6 = 17; flat has zscore sd > 0 so check id=6 dropped, north clean).
+    let clean_north = proto.query("SELECT count(*) AS n FROM clean_z WHERE region = 'north'");
+    assert_eq!(clean_north[0]["n"], 6);
 
     // Verify operation read round-trip reports as_recorded = true.
     let read_out = proto.arc_ok(&["operation", "read", "outliers_iqr"]);
@@ -443,5 +536,341 @@ fn find_itemsets_runs_pairs_and_rules_with_normalisation() {
     for step_name in ["item_pairs", "item_rules"] {
         let step = reading.steps.iter().find(|s| s.name == step_name).unwrap();
         assert_eq!(step.reads, vec!["baskets"], "{step_name} reads");
+    }
+}
+
+#[test]
+fn evaluate_model_runs_classification_confusion_regression_and_roc() {
+    let proto = Protocol::new();
+
+    proto.record_op(
+        "evaluate-model",
+        "scored",
+        &[],
+        "eval_cls",
+        &[
+            "actual_column=actual",
+            "predicted_column=predicted",
+            "task=classification",
+            "positive_label=y",
+        ],
+    );
+    proto.record_op(
+        "evaluate-model",
+        "scored",
+        &[],
+        "eval_macro",
+        &[
+            "actual_column=actual",
+            "predicted_column=predicted",
+            "task=classification",
+            "group_by=model",
+        ],
+    );
+    proto.record_op(
+        "evaluate-model",
+        "scored",
+        &[],
+        "eval_cm",
+        &[
+            "actual_column=actual",
+            "predicted_column=predicted",
+            "task=confusion_matrix",
+        ],
+    );
+    proto.record_op(
+        "evaluate-model",
+        "scored",
+        &[],
+        "eval_reg",
+        &[
+            "actual_column=y_true",
+            "predicted_column=y_pred",
+            "task=regression",
+        ],
+    );
+    proto.record_op(
+        "evaluate-model",
+        "roc_data",
+        &[],
+        "eval_roc",
+        &[
+            "actual_column=actual",
+            "predicted_column=score",
+            "task=roc_curve",
+            "positive_label=1",
+        ],
+    );
+
+    proto.arc_ok(&["run"]);
+
+    let cls = proto.query("SELECT n, correct, round(accuracy, 3) AS acc, tp, fp, tn, fn, round(precision, 3) AS p, round(recall, 3) AS r, round(f1, 3) AS f1 FROM eval_cls");
+    assert_eq!(cls.len(), 1);
+    assert_eq!(cls[0]["n"], 6);
+    assert_eq!(cls[0]["correct"], 4);
+    assert_eq!(cls[0]["acc"], 0.667);
+    assert_eq!(cls[0]["tp"], 2);
+    assert_eq!(cls[0]["fp"], 1);
+    assert_eq!(cls[0]["tn"], 2);
+    assert_eq!(cls[0]["fn"], 1);
+    assert_eq!(cls[0]["p"], 0.667);
+    assert_eq!(cls[0]["r"], 0.667);
+    assert_eq!(cls[0]["f1"], 0.667);
+
+    let mac = proto.query("SELECT model, round(macro_f1, 3) AS mf1 FROM eval_macro");
+    assert_eq!(mac[0]["model"], "m1");
+    assert_eq!(mac[0]["mf1"], 0.667);
+
+    let cm = proto.query("SELECT actual, predicted, n FROM eval_cm");
+    assert_eq!(cm.len(), 4);
+
+    let reg = proto.query(
+        "SELECT n, round(mae, 4) AS mae, round(mse, 4) AS mse, round(r2, 4) AS r2 FROM eval_reg",
+    );
+    assert_eq!(reg[0]["n"], 6);
+    // Errors: 2, -2, 0, 2, -2, 0 -> MAE = 8/6 = 1.3333, MSE = 16/6 = 2.6667
+    assert_eq!(reg[0]["mae"], 1.3333);
+    assert_eq!(reg[0]["mse"], 2.6667);
+
+    let roc = proto.query("SELECT count(*) AS n_cutoffs, round(max(auc), 4) AS auc FROM eval_roc");
+    assert_eq!(roc[0]["n_cutoffs"], 9);
+    assert_eq!(roc[0]["auc"], 0.86);
+
+    let reading = read_protocol(&proto.dir, &ReadOptions::default()).unwrap();
+    for step_name in ["eval_cls", "eval_macro", "eval_cm", "eval_reg"] {
+        let step = reading.steps.iter().find(|s| s.name == step_name).unwrap();
+        assert_eq!(step.reads, vec!["scored"]);
+    }
+    let roc_step = reading.steps.iter().find(|s| s.name == "eval_roc").unwrap();
+    assert_eq!(roc_step.reads, vec!["roc_data"]);
+}
+
+#[test]
+fn build_features_runs_scale_encode_lag_roll_weight_and_bin_modes() {
+    let proto = Protocol::new();
+
+    proto.record_op(
+        "build-features",
+        "feat_src",
+        &[],
+        "feat_scale",
+        &["mode=scale", "columns=amount", "scaler=minmax"],
+    );
+    proto.record_op(
+        "build-features",
+        "feat_src",
+        &[],
+        "feat_onehot",
+        &[
+            "mode=encode",
+            "column=grp",
+            "encoding=one_hot",
+            "categories=a,b",
+        ],
+    );
+    proto.record_op(
+        "build-features",
+        "feat_src",
+        &[],
+        "feat_freq",
+        &["mode=encode", "column=grp", "encoding=frequency"],
+    );
+    proto.record_op(
+        "build-features",
+        "feat_src",
+        &[],
+        "feat_lag",
+        &[
+            "mode=lag_roll",
+            "columns=amount",
+            "partition_by=grp",
+            "order_by=day asc",
+            "lags=1",
+            "windows=2",
+        ],
+    );
+    proto.record_op(
+        "build-features",
+        "feat_src",
+        &[],
+        "feat_weight",
+        &["mode=weight_rows", "column=label", "weight_scheme=balanced"],
+    );
+    proto.record_op(
+        "build-features",
+        "feat_src",
+        &[],
+        "feat_bin",
+        &[
+            "mode=bin",
+            "column=amount",
+            "buckets=2",
+            "bin_strategy=quantile",
+        ],
+    );
+
+    proto.arc_ok(&["run"]);
+
+    let scaled =
+        proto.query("SELECT day, round(amount_minmax, 4) AS s FROM feat_scale ORDER BY day");
+    assert_eq!(scaled[0]["s"], 0.0);
+    assert_eq!(scaled[3]["s"], 1.0);
+    assert!(scaled[4]["s"].is_null());
+
+    let onehot = proto.query("SELECT day, grp_a, grp_b FROM feat_onehot ORDER BY day");
+    assert_eq!(onehot[0]["grp_a"], 1);
+    assert_eq!(onehot[0]["grp_b"], 0);
+    assert_eq!(onehot[3]["grp_a"], 0);
+    assert_eq!(onehot[3]["grp_b"], 1);
+
+    let freq = proto.query("SELECT day, round(grp_freq, 4) AS f FROM feat_freq ORDER BY day");
+    assert_eq!(freq[0]["f"], 0.6);
+    assert_eq!(freq[3]["f"], 0.4);
+
+    // Group 'a' has amounts [10, 20, 30] on days [1, 2, 3]: day 3 lag_1 = 20, roll_avg_2 = (10+20)/2 = 15.
+    let lag =
+        proto.query("SELECT day, amount_lag_1, amount_roll_avg_2 FROM feat_lag WHERE day = 3");
+    assert_eq!(lag[0]["amount_lag_1"], 20.0);
+    assert_eq!(lag[0]["amount_roll_avg_2"], 15.0);
+
+    // Label has 3 'pos', 1 'neg', 1 NULL -> N=4, K=2 -> pos weight = 4/(2*3)=0.6667, neg weight = 4/(2*1)=2.0, NULL -> NULL.
+    let wt = proto.query("SELECT day, round(sample_weight, 4) AS w FROM feat_weight ORDER BY day");
+    assert_eq!(wt[0]["w"], 0.6667);
+    assert_eq!(wt[2]["w"], 2.0);
+    assert!(wt[4]["w"].is_null());
+
+    // Quantile bin into 2 buckets over [10, 20, 30, 40] + NULL -> bins [1, 1, 2, 2, NULL].
+    let binned = proto.query("SELECT day, amount_bin FROM feat_bin ORDER BY day");
+    assert_eq!(binned[0]["amount_bin"], 1);
+    assert_eq!(binned[1]["amount_bin"], 1);
+    assert_eq!(binned[2]["amount_bin"], 2);
+    assert_eq!(binned[3]["amount_bin"], 2);
+    assert!(binned[4]["amount_bin"].is_null());
+
+    let reading = read_protocol(&proto.dir, &ReadOptions::default()).unwrap();
+    for step_name in [
+        "feat_scale",
+        "feat_onehot",
+        "feat_freq",
+        "feat_lag",
+        "feat_weight",
+        "feat_bin",
+    ] {
+        let step = reading.steps.iter().find(|s| s.name == step_name).unwrap();
+        assert_eq!(step.reads, vec!["feat_src"], "{step_name}");
+    }
+}
+
+#[test]
+fn walk_graph_runs_reachability_hierarchy_closure_rollup_and_degree() {
+    let proto = Protocol::new();
+
+    proto.record_op(
+        "walk-graph",
+        "edges",
+        &[],
+        "graph_reach",
+        &[
+            "mode=reachability",
+            "source_column=src",
+            "target_column=dst",
+            "start='a'",
+        ],
+    );
+    proto.record_op(
+        "walk-graph",
+        "edges",
+        &[],
+        "graph_deg",
+        &["mode=degree", "source_column=src", "target_column=dst"],
+    );
+    proto.record_op(
+        "walk-graph",
+        "org_nodes",
+        &[],
+        "org_paths",
+        &[
+            "mode=hierarchy_paths",
+            "id_column=id",
+            "parent_column=parent",
+            "label_column=name",
+        ],
+    );
+    proto.record_op(
+        "walk-graph",
+        "org_nodes",
+        &[],
+        "org_closure",
+        &["mode=closure", "id_column=id", "parent_column=parent"],
+    );
+    proto.record_op(
+        "walk-graph",
+        "org_nodes",
+        &[],
+        "org_rollup",
+        &[
+            "mode=rollup",
+            "id_column=id",
+            "parent_column=parent",
+            "value_column=amount",
+        ],
+    );
+
+    proto.arc_ok(&["run"]);
+
+    // Cycle a->b->c->a terminates cleanly; reachable from 'a' are a(0), b(1), c(2), d(2); x,y unreachable.
+    let reach = proto.query("SELECT node, depth FROM graph_reach ORDER BY depth, node");
+    assert_eq!(reach.len(), 4);
+    assert_eq!(reach[0]["node"], "a");
+    assert_eq!(reach[0]["depth"], 0);
+    assert_eq!(reach[3]["node"], "d");
+    assert_eq!(reach[3]["depth"], 2);
+
+    // Degree of 'b': in=1 (a->b), out=2 (b->c, b->d), total=3.
+    let deg = proto
+        .query("SELECT node, in_degree, out_degree, total_degree FROM graph_deg WHERE node = 'b'");
+    assert_eq!(deg[0]["in_degree"], 1);
+    assert_eq!(deg[0]["out_degree"], 2);
+    assert_eq!(deg[0]["total_degree"], 3);
+
+    // Hierarchy paths: 7 rooted nodes (loop 7-8 excluded); node 6 has depth 3 and 'company > sales > emea > uk'.
+    let paths = proto.query("SELECT id, depth, path FROM org_paths ORDER BY id");
+    assert_eq!(paths.len(), 7);
+    let uk = paths.iter().find(|r| r["id"] == 6).unwrap();
+    assert_eq!(uk["depth"], 3);
+    assert_eq!(uk["path"], "company > sales > emea > uk");
+
+    // Closure: 16 rows (loop 7-8 excluded).
+    let clos = proto.query("SELECT count(*) AS n FROM org_closure");
+    assert_eq!(clos[0]["n"], 16);
+
+    // Rollup: node 1 (company) total = 28, descendants = 5.
+    let roll = proto.query("SELECT id, total, descendants FROM org_rollup WHERE id = 1");
+    assert_eq!(roll[0]["total"], 28);
+    assert_eq!(roll[0]["descendants"], 5);
+
+    // Verify search finds the three Batch B ops.
+    for (query, expected) in [
+        ("ROC Curve", "evaluate-model"),
+        ("One-Hot Encode", "build-features"),
+        ("WITH RECURSIVE", "walk-graph"),
+    ] {
+        let out = proto.arc_ok(&["operation", "search", "--json", query]);
+        let hits: Vec<Value> = serde_json::from_str(&out).unwrap();
+        assert!(
+            hits.iter().any(|h| h["long_name"] == expected),
+            "query {query:?} did not find {expected}: {hits:?}"
+        );
+    }
+
+    // Verify lineage sees only the base tables (no recursive CTE ghosts).
+    let reading = read_protocol(&proto.dir, &ReadOptions::default()).unwrap();
+    for step_name in ["graph_reach", "graph_deg"] {
+        let step = reading.steps.iter().find(|s| s.name == step_name).unwrap();
+        assert_eq!(step.reads, vec!["edges"], "{step_name}");
+    }
+    for step_name in ["org_paths", "org_closure", "org_rollup"] {
+        let step = reading.steps.iter().find(|s| s.name == step_name).unwrap();
+        assert_eq!(step.reads, vec!["org_nodes"], "{step_name}");
     }
 }

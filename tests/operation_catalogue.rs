@@ -67,6 +67,9 @@ const CORRELATE_COLUMNS: &str = "correlate-columns";
 const FIND_SIMILAR: &str = "find-similar";
 const FIND_OUTLIERS: &str = "find-outliers";
 const FIND_ITEMSETS: &str = "find-itemsets";
+const EVALUATE_MODEL: &str = "evaluate-model";
+const BUILD_FEATURES: &str = "build-features";
+const WALK_GRAPH: &str = "walk-graph";
 
 /// The operators every build holds, whether or not it can run them: a transport
 /// feature gates only running `http_fetch`, `html_link_discover`, `ducklake_write`,
@@ -314,6 +317,9 @@ fn list_prints_each_operation_with_a_sentence() {
         FIND_SIMILAR,
         FIND_OUTLIERS,
         FIND_ITEMSETS,
+        EVALUATE_MODEL,
+        BUILD_FEATURES,
+        WALK_GRAPH,
     ] {
         let line = line_opening_with(&text, op);
         assert!(
@@ -362,6 +368,9 @@ fn list_prints_each_operation_with_a_sentence() {
         FIND_SIMILAR,
         FIND_OUTLIERS,
         FIND_ITEMSETS,
+        EVALUATE_MODEL,
+        BUILD_FEATURES,
+        WALK_GRAPH,
     ] {
         let entry = entries
             .iter()
@@ -589,6 +598,9 @@ fn describe_prints_each_operator_and_each_operation_in_its_own_keys() {
         FIND_SIMILAR,
         FIND_OUTLIERS,
         FIND_ITEMSETS,
+        EVALUATE_MODEL,
+        BUILD_FEATURES,
+        WALK_GRAPH,
     ]) {
         let out = arc(&["operation", "describe", op]);
         assert_eq!(
@@ -974,7 +986,10 @@ fn list_prints_the_operations_and_no_operator() {
             CORRELATE_COLUMNS,
             FIND_SIMILAR,
             FIND_OUTLIERS,
-            FIND_ITEMSETS
+            FIND_ITEMSETS,
+            EVALUATE_MODEL,
+            BUILD_FEATURES,
+            WALK_GRAPH
         ],
         "`arc operation list` prints the operations and nothing else:\n{text}"
     );

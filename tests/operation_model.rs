@@ -495,6 +495,75 @@ fn cases() -> Vec<Case> {
                 "min_count=2",
             ],
         },
+        Case {
+            long_name: "evaluate-model",
+            on: Some("orders"),
+            reads: json!({}),
+            name: "eval_reg",
+            arguments: json!({
+                "actual_column": "id",
+                "predicted_column": "amount",
+                "task": "regression"
+            }),
+            description: None,
+            flags: &[
+                "--arg",
+                "actual_column=id",
+                "--arg",
+                "predicted_column=amount",
+                "--arg",
+                "task=regression",
+            ],
+        },
+        Case {
+            long_name: "build-features",
+            on: Some("orders"),
+            reads: json!({}),
+            name: "lagged_orders",
+            arguments: json!({
+                "mode": "lag_roll",
+                "columns": ["amount"],
+                "order_by": "id asc",
+                "lags": [1, 2],
+                "windows": [3]
+            }),
+            description: None,
+            flags: &[
+                "--arg",
+                "mode=lag_roll",
+                "--arg",
+                "columns=amount",
+                "--arg",
+                "order_by=id asc",
+                "--arg",
+                "lags=1,2",
+                "--arg",
+                "windows=3",
+            ],
+        },
+        Case {
+            long_name: "walk-graph",
+            on: Some("orders"),
+            reads: json!({}),
+            name: "reach_a",
+            arguments: json!({
+                "mode": "reachability",
+                "source_column": "id",
+                "target_column": "amount",
+                "start": "1"
+            }),
+            description: None,
+            flags: &[
+                "--arg",
+                "mode=reachability",
+                "--arg",
+                "source_column=id",
+                "--arg",
+                "target_column=amount",
+                "--arg",
+                "start=1",
+            ],
+        },
     ]
 }
 

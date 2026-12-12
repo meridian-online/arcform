@@ -4160,6 +4160,105 @@
    "long_name": "find-itemsets",
    "sentence": "Find items bought or occurring together across transactions, as pairs or association rules with support, confidence and lift.",
    "title": "Find items that occur together"
+  },
+  {
+   "aliases": [
+    {
+     "word": "Confusion Matrix"
+    },
+    {
+     "source": "mlpack",
+     "word": "Cross-validation"
+    },
+    {
+     "source": "KNIME",
+     "word": "Entropy Scorer"
+    },
+    {
+     "source": "YDF",
+     "word": "Evaluation"
+    },
+    {
+     "word": "Lift Chart"
+    },
+    {
+     "word": "Model Comparison"
+    },
+    {
+     "source": "KNIME",
+     "word": "Numeric Scorer"
+    },
+    {
+     "source": "mlpack",
+     "word": "Performance measures"
+    },
+    {
+     "word": "ROC Curve"
+    },
+    {
+     "source": "KNIME",
+     "word": "Scorer"
+    }
+   ],
+   "long_name": "evaluate-model",
+   "sentence": "Compare actual outcomes against predictions to compute classification metrics, a confusion matrix, regression errors or a ROC and lift curve.",
+   "title": "Evaluate a model"
+  },
+  {
+   "aliases": [
+    {
+     "word": "Build Features"
+    },
+    {
+     "word": "Feature Scaling"
+    },
+    {
+     "word": "Generate Weight (Stratification)"
+    },
+    {
+     "word": "One-Hot Encode"
+    },
+    {
+     "source": "mlpack",
+     "word": "Signal processing"
+    },
+    {
+     "word": "Weight rows"
+    }
+   ],
+   "long_name": "build-features",
+   "sentence": "Derive model feature columns or class-balanced training weights by scaling, encoding, lagging, rolling or binning columns.",
+   "title": "Build features for a model"
+  },
+  {
+   "aliases": [
+    {
+     "source": "Apache Hop",
+     "word": "Closure"
+    },
+    {
+     "word": "Closure Generator"
+    },
+    {
+     "word": "Hierarchy path"
+    },
+    {
+     "word": "Network Analysis"
+    },
+    {
+     "word": "Roll up"
+    },
+    {
+     "word": "Transition Graph"
+    },
+    {
+     "source": "SQL",
+     "word": "WITH RECURSIVE"
+    }
+   ],
+   "long_name": "walk-graph",
+   "sentence": "Walk edges or parent-child hierarchies to compute reachability, ancestor paths, transitive closure, rolled-up totals or node degree.",
+   "title": "Analyse a network"
   }
  ],
  "version": 1
