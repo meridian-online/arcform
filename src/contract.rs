@@ -581,10 +581,13 @@ pub(crate) fn newest_contract(runs: &Path) -> Option<PathBuf> {
         .max()
 }
 
-/// The newest contract under `runs` whose run was on `target`, or `None` when no run was.
-/// A record newer than that run that cannot be read is refused, as the newest record is
-/// without a target: it may be the target's newest run.
-fn newest_contract_on(runs: &Path, target: &str) -> crate::error::Result<Option<PathBuf>> {
+/// The newest contract under `runs` whose run target satisfies `predicate`, or `None` when no
+/// matching run exists. A record newer than the match that cannot be read is refused, as the
+/// newest record is without a target: it may be the matching newest run.
+fn newest_contract_matching(
+    runs: &Path,
+    predicate: impl Fn(Option<&str>) -> bool,
+) -> crate::error::Result<Option<PathBuf>> {
     #[derive(Deserialize)]
     struct Head {
         run: HeadRun,
@@ -613,11 +616,24 @@ fn newest_contract_on(runs: &Path, target: &str) -> crate::error::Result<Option<
                 path.display()
             ))
         })?;
-        if head.run.target.as_deref() == Some(target) {
+        if predicate(head.run.target.as_deref()) {
             return Ok(Some(path));
         }
     }
     Ok(None)
+}
+
+fn read_contract_file(path: &Path) -> crate::error::Result<Contract> {
+    let json = std::fs::read_to_string(path).map_err(|e| crate::error::Error::FileRead {
+        path: path.to_path_buf(),
+        source: e,
+    })?;
+    serde_json::from_str(&json).map_err(|e| {
+        crate::record::refused(format!(
+            "the run contract {} is unreadable: {e}",
+            path.display()
+        ))
+    })
 }
 
 /// The contract of the run `run_id` names, or of the newest run, in the Protocol
@@ -653,24 +669,17 @@ pub(crate) fn load_contract(
                 dir.display()
             ))
         })?,
-        (None, Some(name)) => newest_contract_on(&runs, name)?.ok_or_else(|| {
-            refuse(format!(
-                "{} has not run on target {name} yet: run it there first (arc run --target \
-                 {name}, or protocol_run with ARC_TARGET={name})",
-                dir.display()
-            ))
-        })?,
+        (None, Some(name)) => {
+            newest_contract_matching(&runs, |t| t == Some(name))?.ok_or_else(|| {
+                refuse(format!(
+                    "{} has not run on target {name} yet: run it there first (arc run --target \
+                     {name}, or protocol_run with ARC_TARGET={name})",
+                    dir.display()
+                ))
+            })?
+        }
     };
-    let json = std::fs::read_to_string(&path).map_err(|e| crate::error::Error::FileRead {
-        path: path.clone(),
-        source: e,
-    })?;
-    let contract: Contract = serde_json::from_str(&json).map_err(|e| {
-        refuse(format!(
-            "the run contract {} is unreadable: {e}",
-            path.display()
-        ))
-    })?;
+    let contract = read_contract_file(&path)?;
     if let Some(name) = target
         && contract.run.target.as_deref() != Some(name)
     {
@@ -685,6 +694,29 @@ pub(crate) fn load_contract(
         )));
     }
     Ok(contract)
+}
+
+/// The newest contract in `dir` matching `target` strictly: when `target` is `Some(name)`,
+/// the newest run on `name`; when `target` is `None`, the newest run on no target
+/// (`run.target.is_none()`), never a targeted run.
+pub(crate) fn load_contract_exact_target(
+    dir: &Path,
+    target: Option<&str>,
+) -> crate::error::Result<Contract> {
+    match target {
+        Some(name) => load_contract(dir, None, Some(name)),
+        None => {
+            let runs = runs_dir(dir);
+            let path = newest_contract_matching(&runs, |t| t.is_none())?.ok_or_else(|| {
+                crate::record::refused(format!(
+                    "{} has not run without a target yet: run the Protocol first (arc run, or \
+                     protocol_run)",
+                    dir.display()
+                ))
+            })?;
+            read_contract_file(&path)
+        }
+    }
 }
 
 /// One local asset pack a step ran with (`steps[i].packs`): the revision and digest it

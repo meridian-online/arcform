@@ -919,3 +919,266 @@ Guarded text.
         );
     }
 }
+
+#[test]
+fn resolve_and_check_keep_targeted_and_untargeted_runs_isolated() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+
+    let manifest = "\
+name: targeted_proto
+db: default.duckdb
+params:
+  env_label:
+    default: default_env
+targets:
+  prod:
+    db: prod.duckdb
+    params:
+      env_label: prod_env
+steps:
+  - name: build
+    sql: models/build.sql
+  - name: env_measure
+    measure: measures/env_measure.sql
+  - name: env_guard
+    check: checks/env_guard.sql
+    risk: prod value triggered warn guard
+    severity: warn
+";
+    let build_sql = "\
+CREATE OR REPLACE TABLE env_tbl AS
+SELECT getenv('ARC_PARAM_ENV_LABEL') AS label,
+       CASE WHEN getenv('ARC_PARAM_ENV_LABEL') = 'prod_env' THEN 99.0 ELSE 10.0 END AS score;
+";
+    let measure_sql = "\
+SELECT CASE WHEN getenv('ARC_PARAM_ENV_LABEL') = 'prod_env' THEN 200.0 ELSE 100.0 END AS metric
+";
+    let guard_sql = "SELECT label FROM env_tbl WHERE score > 50.0;\n";
+    let report_md = "\
+<!-- guard: env_guard -->
+Env={{ tables.env_tbl.label }}, score={{ tables.env_tbl.score }}, metric={{ measures.env_measure.metric }}.
+<!-- /guard -->
+";
+
+    write_files(
+        dir,
+        manifest,
+        &[
+            ("models/build.sql", build_sql),
+            ("measures/env_measure.sql", measure_sql),
+            ("checks/env_guard.sql", guard_sql),
+            ("report.md", report_md),
+        ],
+    );
+
+    // 1. Run untargeted first (default.duckdb, metric=100, guard passes).
+    common::arc_run(dir);
+
+    // Run IDs sort at second resolution; advance to the next second before running --target prod.
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+
+    let prod_out = std::process::Command::new(env!("CARGO_BIN_EXE_arc"))
+        .current_dir(dir)
+        .env("ARCFORM_DB_DIR", std::env::temp_dir().join("arc-tests-db"))
+        .args(["run", "--target", "prod"])
+        .output()
+        .expect("spawn arc run --target prod");
+    assert!(
+        prod_out.status.success(),
+        "prod run failed: {}",
+        String::from_utf8_lossy(&prod_out.stderr)
+    );
+
+    let default_resolved =
+        resolve_report(dir, &TableSource::Database(dir.join("default.duckdb"))).unwrap();
+    let prod_resolved =
+        resolve_report(dir, &TableSource::Database(dir.join("prod.duckdb"))).unwrap();
+
+    assert_ne!(
+        default_resolved.provenance.run_id,
+        prod_resolved.provenance.run_id
+    );
+    assert!(default_resolved.failed_guards.is_empty());
+    assert_eq!(
+        prod_resolved.failed_guards,
+        vec![GuardStatus::Failed {
+            name: "env_guard".into(),
+            risk: "prod value triggered warn guard".into(),
+            rows_returned: 1,
+        }]
+    );
+
+    let default_text = match &default_resolved.blocks[0] {
+        ResolvedBlock::Guarded { children, .. } => match &children[0] {
+            ResolvedBlock::Markdown(s) => s.clone(),
+            other => panic!("expected markdown, got {other:?}"),
+        },
+        other => panic!("expected guarded, got {other:?}"),
+    };
+    let prod_text = match &prod_resolved.blocks[0] {
+        ResolvedBlock::Guarded { children, .. } => match &children[0] {
+            ResolvedBlock::Markdown(s) => s.clone(),
+            other => panic!("expected markdown, got {other:?}"),
+        },
+        other => panic!("expected guarded, got {other:?}"),
+    };
+    assert_eq!(default_text, "Env=default_env, score=10, metric=100.\n");
+    assert_eq!(prod_text, "Env=prod_env, score=99, metric=200.\n");
+
+    // check_report with no target picks the newest run (prod) and checks prod.duckdb consistently
+    // (never mixing prod's contract with default.duckdb).
+    let check_newest = check_report_markdown(
+        dir,
+        "Prod only match: {{ tables.env_tbl[label=\"prod_env\"].score }}.\n",
+    )
+    .unwrap();
+    assert!(
+        !check_newest.has_errors(),
+        "untargeted check_report should pair newest run with its matching DB: {:?}",
+        check_newest.diagnostics
+    );
+
+    // A default-only value lookup fails cleanly against the newest (prod) DB + contract.
+    let check_default_val_against_prod = check_report_markdown(
+        dir,
+        "Default only match: {{ tables.env_tbl[label=\"default_env\"].score }}.\n",
+    )
+    .unwrap();
+    assert!(check_default_val_against_prod.has_errors());
+}
+
+#[test]
+fn run_summary_scrubs_check_errors_and_host_paths() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let missing_abs = dir.join("missing/secret.csv");
+    let home_probe = std::env::var("HOME")
+        .ok()
+        .filter(|h| !h.is_empty() && h != "/");
+
+    let risk_with_paths = match &home_probe {
+        Some(h) => format!("failed reading {} and {h}/private.csv", dir.display()),
+        None => format!("failed reading {}", dir.display()),
+    };
+    let desc_with_paths = match &home_probe {
+        Some(h) => format!("Validate against {} and {h}/cache", dir.display()),
+        None => format!("Validate against {}", dir.display()),
+    };
+
+    let manifest = format!(
+        "name: scrub_proto\ndb: data.duckdb\nsteps:\n  - name: broken_check\n    check: checks/broken.sql\n    description: \"{desc_with_paths}\"\n    risk: \"{risk_with_paths}\"\n"
+    );
+    let broken_sql = format!(
+        "SELECT * FROM read_csv('{}');\n",
+        missing_abs.display().to_string().replace('\'', "''")
+    );
+
+    write_files(dir, &manifest, &[("checks/broken.sql", &broken_sql)]);
+    let (code, _, _) = common::arc_run_raw(dir);
+    assert_ne!(code, Some(0));
+
+    let summary = run_summary(dir).unwrap();
+    let check = summary
+        .checks
+        .get("broken_check")
+        .expect("broken_check recorded");
+    assert_eq!(
+        check.error.as_deref(),
+        Some("the check's query did not run; the local run log holds DuckDB's message")
+    );
+
+    let json = serde_json::to_string(&summary).unwrap();
+    assert!(
+        !json.contains(&dir.to_string_lossy().to_string()),
+        "RunSummary JSON leaked protocol dir: {json}"
+    );
+    assert!(
+        !json.contains("No files found") && !json.contains("IO Error"),
+        "RunSummary JSON leaked raw DuckDB error message: {json}"
+    );
+    assert!(
+        summary
+            .assets
+            .iter()
+            .any(|a| a.name == "<redacted>/missing/secret.csv"),
+        "expected scrubbed asset path in summary.assets: {:?}",
+        summary.assets
+    );
+    if let Some(home) = &home_probe {
+        assert!(
+            !json.contains(home),
+            "RunSummary JSON leaked HOME path `{home}`: {json}"
+        );
+    }
+    assert!(
+        summary.steps[0]
+            .description
+            .as_deref()
+            .is_some_and(|d| d.contains("<redacted>")),
+        "expected redacted path in description: {:?}",
+        summary.steps[0].description
+    );
+    assert!(
+        check.risk.contains("<redacted>"),
+        "expected redacted path in risk: {}",
+        check.risk
+    );
+}
+
+#[test]
+fn resolve_and_check_refuse_views_without_executing_view_sql() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+
+    let manifest = "\
+name: view_refusal
+db: data.duckdb
+steps:
+  - name: build
+    sql: models/build.sql
+";
+    let sql = "\
+CREATE OR REPLACE TABLE base_t AS SELECT 0 AS divisor, 'ok' AS label;
+CREATE OR REPLACE VIEW v_boom AS SELECT 10 / divisor AS ratio, label FROM base_t;
+";
+    write_files(
+        dir,
+        manifest,
+        &[
+            ("models/build.sql", sql),
+            ("report.md", "Ratio: {{ tables.v_boom[0].ratio }}\n"),
+        ],
+    );
+    common::arc_run(dir);
+
+    let db = TableSource::Database(dir.join("data.duckdb"));
+    let resolve_err = resolve_report(dir, &db).unwrap_err().to_string();
+    assert!(
+        resolve_err.contains("v_boom") && resolve_err.contains("view"),
+        "resolve_report must refuse views cleanly without running view SQL: {resolve_err}"
+    );
+    assert!(
+        !resolve_err.contains("Division by zero") && !resolve_err.contains("Out of Range"),
+        "view SQL must not have been executed: {resolve_err}"
+    );
+
+    let check_res = check_report_markdown(
+        dir,
+        "Cell: {{ tables.v_boom[0].ratio }}\n\n{{ table(\"v_boom\") }}\n",
+    )
+    .unwrap();
+    assert!(check_res.has_errors());
+    assert_eq!(
+        check_res
+            .diagnostics
+            .iter()
+            .filter(|d| d.severity == DiagnosticSeverity::Error
+                && d.message.contains("v_boom")
+                && d.message.contains("view"))
+            .count(),
+        2,
+        "expected view refusal for both binding and table directive: {:?}",
+        check_res.diagnostics
+    );
+}

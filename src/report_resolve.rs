@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::asset::AssetGraph;
 use crate::chart_check::{CHARTS_DIR, check_chart_for_target, not_a_chart, not_a_dashboard};
-use crate::contract::{Contract, load_contract, quote_ident};
+use crate::contract::{Contract, load_contract, load_contract_exact_target, quote_ident};
 use crate::error::{Error, Result};
 use crate::manifest::{MANIFEST_FILENAME, Manifest, Severity};
 use crate::protocol_files::{resolves_inside, stays_inside_by_name};
@@ -178,25 +178,41 @@ impl ReportCheckResult {
 
 // ---------------------------------------------------------------- RunSummary
 
-/// Build a host-path-free [`RunSummary`] from a run [`Contract`] and [`Manifest`].
-pub(crate) fn run_summary_from_contract(contract: &Contract, manifest: &Manifest) -> RunSummary {
+/// Message placed in [`SummaryCheck::error`] instead of DuckDB's raw error string so
+/// local host paths never leave the local run log.
+const SCRUBBED_CHECK_ERROR: &str =
+    "the check's query did not run; the local run log holds DuckDB's message";
+
+/// Build a host-path-free [`RunSummary`] from a run [`Contract`], [`Manifest`], and Protocol directory.
+pub(crate) fn run_summary_from_contract(
+    contract: &Contract,
+    manifest: &Manifest,
+    dir: &Path,
+) -> RunSummary {
     let manifest_descriptions: HashMap<&str, Option<&str>> = manifest
         .steps
         .iter()
         .map(|s| (s.name.as_str(), s.description.as_deref()))
         .collect();
+    let mut host_roots = vec![dir.to_string_lossy().into_owned()];
+    let contract_dir = contract.run.protocol.dir.as_str();
+    if !contract_dir.is_empty() && Path::new(contract_dir).is_absolute() {
+        host_roots.push(contract_dir.to_string());
+    }
+    let prefixes = collect_host_prefixes(&host_roots);
 
     let mut made_by_step: HashMap<&str, Vec<String>> = HashMap::new();
     let mut assets = Vec::with_capacity(contract.assets.len());
     for asset in &contract.assets {
+        let scrubbed_name = scrub_host_paths(&asset.name, &prefixes);
         if let Some(producer) = asset.produced_by.as_deref() {
             made_by_step
                 .entry(producer)
                 .or_default()
-                .push(asset.name.clone());
+                .push(scrubbed_name.clone());
         }
         assets.push(SummaryAsset {
-            name: asset.name.clone(),
+            name: scrubbed_name,
             kind: asset.kind.clone(),
             row_count: asset.row_count,
             content_hash: asset.content_hash.clone(),
@@ -217,7 +233,8 @@ pub(crate) fn run_summary_from_contract(contract: &Contract, manifest: &Manifest
                 manifest_descriptions
                     .get(step.name.as_str())
                     .and_then(|d| d.map(str::to_string))
-            });
+            })
+            .map(|d| scrub_host_paths(&d, &prefixes));
         let made = made_by_step.remove(step.name.as_str()).unwrap_or_default();
         steps.push(SummaryStep {
             name: step.name.clone(),
@@ -236,11 +253,11 @@ pub(crate) fn run_summary_from_contract(contract: &Contract, manifest: &Manifest
                 step.name.clone(),
                 SummaryCheck {
                     name: c.name.clone(),
-                    risk: c.risk.clone(),
+                    risk: scrub_host_paths(&c.risk, &prefixes),
                     severity: c.severity.clone(),
                     success: c.success,
                     rows_returned: c.rows_returned,
-                    error: c.error.clone(),
+                    error: c.error.as_ref().map(|_| SCRUBBED_CHECK_ERROR.to_string()),
                 },
             );
         }
@@ -258,6 +275,82 @@ pub(crate) fn run_summary_from_contract(contract: &Contract, manifest: &Manifest
     }
 }
 
+fn collect_host_prefixes(extra_roots: &[String]) -> Vec<String> {
+    let mut prefixes = Vec::new();
+    let mut push_prefix = |raw: &str| {
+        let trimmed = raw.trim_end_matches(['/', '\\']);
+        if !trimmed.is_empty() && trimmed != "/" {
+            prefixes.push(trimmed.to_string());
+        }
+        if let Ok(canon) = fs::canonicalize(raw) {
+            let s = canon.to_string_lossy();
+            let ctrimmed = s.trim_end_matches(['/', '\\']);
+            if !ctrimmed.is_empty() && ctrimmed != "/" {
+                prefixes.push(ctrimmed.to_string());
+            }
+        }
+    };
+    for root in extra_roots {
+        push_prefix(root);
+    }
+    for var in ["HOME", "USERPROFILE", "TMPDIR"] {
+        if let Ok(val) = std::env::var(var) {
+            push_prefix(&val);
+        }
+    }
+    let temp = std::env::temp_dir();
+    push_prefix(&temp.to_string_lossy());
+    prefixes.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    prefixes.dedup();
+    prefixes
+}
+
+fn scrub_host_paths(text: &str, prefixes: &[String]) -> String {
+    let path_char = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.');
+    let mut out = text.to_string();
+    for prefix in prefixes {
+        let prefix_lower = prefix.to_ascii_lowercase();
+        let out_lower = out.to_ascii_lowercase();
+        let ascii_case_safe = out_lower.len() == out.len();
+        let haystack = if ascii_case_safe {
+            out_lower.as_str()
+        } else {
+            out.as_str()
+        };
+        let needle = if ascii_case_safe {
+            prefix_lower.as_str()
+        } else {
+            prefix.as_str()
+        };
+        let mut rebuilt = String::with_capacity(out.len());
+        let mut cursor = 0usize;
+        while let Some(rel) = haystack[cursor..].find(needle) {
+            let at = cursor + rel;
+            let after = at + needle.len();
+            let mut rest = out[after..].chars();
+            let is_path_boundary = match rest.next() {
+                None | Some('/' | '\\') => true,
+                Some('.') => rest.find(|c| *c != '.').is_none_or(|c| !path_char(c)),
+                Some(c) => !path_char(c),
+            };
+            if is_path_boundary {
+                rebuilt.push_str(&out[cursor..at]);
+                rebuilt.push_str("<redacted>");
+                cursor = after;
+            } else {
+                let step = out[at..].chars().next().map_or(1, char::len_utf8);
+                rebuilt.push_str(&out[cursor..at + step]);
+                cursor = at + step;
+            }
+        }
+        if cursor > 0 {
+            rebuilt.push_str(&out[cursor..]);
+            out = rebuilt;
+        }
+    }
+    out
+}
+
 /// Build a [`RunSummary`] from the newest run of the Protocol in `dir`.
 pub fn run_summary(dir: &Path) -> Result<RunSummary> {
     run_summary_for_target(dir, None)
@@ -265,9 +358,10 @@ pub fn run_summary(dir: &Path) -> Result<RunSummary> {
 
 /// Build a [`RunSummary`] from the newest run of the Protocol in `dir` on `target`.
 pub(crate) fn run_summary_for_target(dir: &Path, target: Option<&str>) -> Result<RunSummary> {
-    let manifest = Manifest::load_on_target(dir, target)?;
     let contract = load_contract(dir, None, target)?;
-    Ok(run_summary_from_contract(&contract, &manifest))
+    let effective_target = target.or(contract.run.target.as_deref());
+    let manifest = Manifest::load_on_target(dir, effective_target)?;
+    Ok(run_summary_from_contract(&contract, &manifest, dir))
 }
 
 // ------------------------------------------------------------ Public checks
@@ -302,7 +396,7 @@ pub(crate) fn check_report_markdown_for_target(
     markdown: &str,
     target: Option<&str>,
 ) -> Result<ReportCheckResult> {
-    let manifest = Manifest::load_on_target(dir, target)?;
+    let mut manifest = Manifest::load_on_target(dir, target)?;
     let parsed = match parse_report(markdown) {
         Ok(parsed) => parsed,
         Err(Error::ReportParse { line, detail }) => {
@@ -339,10 +433,17 @@ pub(crate) fn check_report_markdown_for_target(
 
     let mut summary: Option<RunSummary> = None;
     let mut backend: Option<TableBackend> = None;
+    let mut effective_target: Option<String> = target.map(str::to_string);
 
     match load_contract(dir, None, target) {
         Ok(contract) => {
-            let s = run_summary_from_contract(&contract, &manifest);
+            if effective_target.is_none()
+                && let Some(run_target) = contract.run.target.as_deref()
+            {
+                effective_target = Some(run_target.to_string());
+                manifest = Manifest::load_on_target(dir, Some(run_target))?;
+            }
+            let s = run_summary_from_contract(&contract, &manifest, dir);
             if let Err(err) = ensure_run_green(&s, Some(&contract)) {
                 result.diagnostics.push(ReportDiagnostic {
                     line: None,
@@ -450,7 +551,7 @@ pub(crate) fn check_report_markdown_for_target(
 
     let mut ctx = CheckCtx {
         dir,
-        target,
+        target: effective_target.as_deref(),
         manifest: &manifest,
         summary: summary.as_ref(),
         backend: backend.as_mut(),
@@ -482,8 +583,8 @@ pub fn resolve_report(dir: &Path, source: &TableSource) -> Result<ResolvedReport
             } else {
                 manifest.clone()
             };
-            let contract = load_contract(dir, None, target.as_deref())?;
-            let summary = run_summary_from_contract(&contract, &manifest_target);
+            let contract = load_contract_exact_target(dir, target.as_deref())?;
+            let summary = run_summary_from_contract(&contract, &manifest_target, dir);
             ensure_run_green(&summary, Some(&contract))?;
             if let Some((file, detail)) = detect_stale_edit(dir, &contract, &manifest_target)? {
                 return Err(Error::ReportStale { file, detail });
@@ -1244,10 +1345,16 @@ struct TableMeta {
     row_count: usize,
 }
 
+struct DbTableEntry {
+    schema: String,
+    name: String,
+    table_type: String,
+}
+
 struct TableBackend {
     conn: Connection,
     kind: BackendKind,
-    db_tables: Option<Vec<(String, String)>>,
+    db_tables: Option<Vec<DbTableEntry>>,
     cache: HashMap<String, std::result::Result<TableMeta, String>>,
 }
 
@@ -1325,12 +1432,18 @@ impl TableBackend {
                     let mut stmt = self
                         .conn
                         .prepare(
-                            "SELECT table_schema, table_name FROM information_schema.tables \
+                            "SELECT table_schema, table_name, table_type FROM information_schema.tables \
                              WHERE table_schema NOT IN ('information_schema', 'pg_catalog')",
                         )
                         .map_err(|e| format!("database error listing tables: {e}"))?;
                     let rows = stmt
-                        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                        .query_map([], |r| {
+                            Ok(DbTableEntry {
+                                schema: r.get::<_, String>(0)?,
+                                name: r.get::<_, String>(1)?,
+                                table_type: r.get::<_, String>(2)?,
+                            })
+                        })
                         .map_err(|e| format!("database error reading tables: {e}"))?;
                     let mut list = Vec::new();
                     for row in rows {
@@ -1341,18 +1454,44 @@ impl TableBackend {
                 let list = self.db_tables.as_ref().expect("populated above");
                 let found = list
                     .iter()
-                    .find(|(s, t)| s == "main" && t == table)
+                    .find(|e| e.schema == "main" && e.name == table && e.table_type == "BASE TABLE")
+                    .or_else(|| {
+                        list.iter().find(|e| {
+                            e.schema == "main"
+                                && e.name.eq_ignore_ascii_case(table)
+                                && e.table_type == "BASE TABLE"
+                        })
+                    })
+                    .or_else(|| list.iter().find(|e| e.schema == "main" && e.name == table))
                     .or_else(|| {
                         list.iter()
-                            .find(|(s, t)| s == "main" && t.eq_ignore_ascii_case(table))
+                            .find(|e| e.schema == "main" && e.name.eq_ignore_ascii_case(table))
                     })
-                    .or_else(|| list.iter().find(|(_, t)| t == table))
-                    .or_else(|| list.iter().find(|(_, t)| t.eq_ignore_ascii_case(table)))
+                    .or_else(|| {
+                        list.iter()
+                            .find(|e| e.name == table && e.table_type == "BASE TABLE")
+                    })
+                    .or_else(|| {
+                        list.iter().find(|e| {
+                            e.name.eq_ignore_ascii_case(table) && e.table_type == "BASE TABLE"
+                        })
+                    })
+                    .or_else(|| list.iter().find(|e| e.name == table))
+                    .or_else(|| list.iter().find(|e| e.name.eq_ignore_ascii_case(table)))
                     .ok_or_else(|| format!("table '{table}' does not exist in the database"))?;
-                if found.0 == "main" {
-                    quote_ident(&found.1)
+                if found.table_type != "BASE TABLE" {
+                    return Err(format!(
+                        "table '{table}' is a view, not a materialized table; materialize it as a table to bind it in a report"
+                    ));
+                }
+                if found.schema == "main" {
+                    quote_ident(&found.name)
                 } else {
-                    format!("{}.{}", quote_ident(&found.0), quote_ident(&found.1))
+                    format!(
+                        "{}.{}",
+                        quote_ident(&found.schema),
+                        quote_ident(&found.name)
+                    )
                 }
             }
             BackendKind::ParquetResults { results_dir } => {
