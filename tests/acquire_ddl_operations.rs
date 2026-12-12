@@ -1745,6 +1745,77 @@ fn manage_ddl_rename_table_preserves_comments_and_reruns_with_user_comment() {
 }
 
 #[test]
+fn manage_ddl_rename_table_rebuilds_propagated_creator_after_edit() {
+    let p = Protocol::new();
+    // Step 1: a command step with no preconditions that runs on every run and
+    // rewrites identical bytes to `data/fetched.csv`.
+    let manifest_path = p.dir.join("arcform.yaml");
+    std::fs::write(
+        &manifest_path,
+        "\
+name: acquire_ddl
+engine: duckdb
+db: work.duckdb
+
+steps:
+  - name: fetch_items
+    command: mkdir -p data && printf 'id,label\\n1,alpha\\n2,beta\\n' > data/fetched.csv
+    produces:
+      - data/fetched.csv
+",
+    )
+    .unwrap();
+    p.ok(&[
+        "operation",
+        "record",
+        "read-delimited",
+        "--name",
+        "items",
+        "--arg",
+        "path=data/fetched.csv",
+        "--arg",
+        "header=true",
+    ]);
+    p.ok(&[
+        "operation",
+        "record",
+        "manage-ddl",
+        "--name",
+        "rename_items",
+        "--arg",
+        "action=alter_table",
+        "--arg",
+        "target=items",
+        "--arg",
+        "alter_action=rename_table",
+        "--arg",
+        "new_name=catalogue_items",
+    ]);
+
+    p.ok(&["run"]);
+
+    // Edit `new_name` to `catalogue_v2`: `fetch_items` writes identical bytes, so
+    // `items` would otherwise be skipped via `upstream_unchanged` (propagated only).
+    // Phase 2b must still force `items` to rebuild so `rename_items` succeeds.
+    let rename_meta = p.read_op("rename_items");
+    let rename_sql_path = p.dir.join(rename_meta["model"].as_str().unwrap());
+    let rename_sql = std::fs::read_to_string(&rename_sql_path).unwrap();
+    std::fs::write(
+        &rename_sql_path,
+        rename_sql.replace("catalogue_items", "catalogue_v2"),
+    )
+    .unwrap();
+
+    p.ok(&["run"]);
+
+    let db = p.db();
+    let count: i64 = db
+        .query_row("SELECT count(*) FROM catalogue_v2", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(count, 2);
+}
+
+#[test]
 fn read_delimited_supports_unquoted_ragged_and_ignore_errors_options() {
     let p = Protocol::new();
     p.write_file("data/ragged.psv", b"a|b\n1|2|3\n");

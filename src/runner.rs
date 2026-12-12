@@ -2877,6 +2877,7 @@ fn compute_staleness(
             let target_lower = target.to_lowercase();
             let already_rebuilding = manifest.steps[..step_pos].iter().any(|earlier| {
                 stale.contains(&earlier.name)
+                    && !reasons.contains_key(&earlier.name)
                     && asset_graph
                         .steps
                         .get(&earlier.name)

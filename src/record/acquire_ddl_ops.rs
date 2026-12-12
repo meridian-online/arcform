@@ -1407,7 +1407,9 @@ fn manage_ddl_parameters() -> serde_json::Value {
             },
             "new_name": {
                 "type": "string",
-                "description": "New column or table name for `rename_column` or `rename_table`.",
+                "description": "New column or table name for `rename_column` or `rename_table`. \
+                    Editing `new_name` on a previously run `rename_table` step leaves the earlier \
+                    destination table in the database.",
             },
             "default": {
                 "type": "string",
