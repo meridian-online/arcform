@@ -18,7 +18,7 @@
 use std::path::PathBuf;
 use std::process::{Command, Output};
 
-use serde_json::{Value, json};
+use serde_json::Value;
 
 const MANIFEST: &str = "\
 name: shape_cols
@@ -109,6 +109,7 @@ impl Protocol {
         .collect()
     }
 
+    #[cfg(feature = "mcp")]
     fn model_of(&self, step: &str) -> String {
         let manifest = arcform::spec::Manifest::load(&self.dir).unwrap();
         let found = manifest.steps.iter().find(|s| s.name == step).unwrap();
@@ -1087,6 +1088,7 @@ SELECT * FROM (VALUES
 #[cfg(feature = "mcp")]
 #[test]
 fn cli_and_mcp_record_identical_models_for_all_eight_operations() {
+    use serde_json::json;
     use std::io::Write;
     use std::process::Stdio;
 
