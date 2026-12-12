@@ -9687,6 +9687,19 @@ pub(crate) fn manage_ddl_drop_index_target(sql: &str) -> Option<String> {
         .map(str::to_string)
 }
 
+/// Source table consumed by a recorded `manage-ddl` `rename_table` step when
+/// `new_name` differs case-insensitively from `target`. Used by
+/// `compute_staleness` so that whenever the rename step itself is stale (e.g.
+/// after a failed attempt or a `new_name` edit), the earlier step that creates
+/// `target` is also marked stale and rebuilds `target` before the rename runs.
+pub(crate) fn manage_ddl_rename_source_from_sql(sql: &str) -> Option<String> {
+    let args = recorded_manage_ddl_args(sql)?;
+    acquire_ddl_ops::manage_ddl_rename_destination(&args)?;
+    args.get("target")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string)
+}
+
 /// Quoted destination table of an unmodified recorded `manage-ddl`
 /// `rename_table` step when `new_name` differs case-insensitively from
 /// `target`. Used by the runner when re-running a previously succeeded rename

@@ -2853,6 +2853,62 @@ fn compute_staleness(
         stale.insert(step_name);
     }
 
+    // Phase 2b: A stale `manage-ddl` `rename_table` step (whose `new_name` differs
+    // case-insensitively from `target`) consumes its source table when it runs; if
+    // no earlier stale creator is already rebuilding `target`, pull the last earlier
+    // creator of `target` (and its downstream steps) into `stale` so `target` is
+    // rebuilt before the rename runs again.
+    let mut pulled_any = true;
+    while pulled_any {
+        pulled_any = false;
+        for (step_pos, step) in manifest.steps.iter().enumerate() {
+            if !stale.contains(&step.name) {
+                continue;
+            }
+            let Some(sql_rel) = step.sql_file() else {
+                continue;
+            };
+            let Ok(sql_text) = std::fs::read_to_string(dir.join(sql_rel)) else {
+                continue;
+            };
+            let Some(target) = crate::record::manage_ddl_rename_source_from_sql(&sql_text) else {
+                continue;
+            };
+            let target_lower = target.to_lowercase();
+            let already_rebuilding = manifest.steps[..step_pos].iter().any(|earlier| {
+                stale.contains(&earlier.name)
+                    && asset_graph
+                        .steps
+                        .get(&earlier.name)
+                        .is_some_and(|sa| sa.creates.contains(&target_lower))
+            });
+            if already_rebuilding {
+                continue;
+            }
+            if let Some(creator) = manifest.steps[..step_pos].iter().rev().find(|earlier| {
+                asset_graph
+                    .steps
+                    .get(&earlier.name)
+                    .is_some_and(|sa| sa.creates.contains(&target_lower))
+            }) {
+                let creator_name = creator.name.clone();
+                stale.insert(creator_name.clone());
+                stale_reasons
+                    .entry(creator_name.clone())
+                    .or_insert_with(|| {
+                        format!("rebuild '{target}' for rename step '{}'", step.name)
+                    });
+                // Clear any skip reason so Phase 3 treats this creator as directly
+                // stale rather than provisionally skippable via `propagated`.
+                reasons.remove(&creator_name);
+                for ds in asset_graph.downstream_steps(&[creator_name]) {
+                    stale.insert(ds);
+                }
+                pulled_any = true;
+            }
+        }
+    }
+
     // Phase 3: A fresh step dragged stale by an upstream change executes unless, at its
     // turn, what it reads from upstream proves unchanged: keep its provisional reason
     // for that case, and drop it from the skips.

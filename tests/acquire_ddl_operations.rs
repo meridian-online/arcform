@@ -1696,9 +1696,10 @@ fn manage_ddl_rename_table_preserves_comments_and_reruns_with_user_comment() {
             .unwrap();
     }
 
-    // Force a real failing attempt of `rename_items` while `items` is already renamed
-    // away, so `runner.rs` records `StepStatus::Failed` while `last_success_sql_hash`
-    // is preserved and `catalogue_items` survives the rolled-back transaction.
+    // Simulate an intervening failed attempt of `rename_items` while `items` is already
+    // renamed away: `compute_staleness` pulls `items` (the creator of `target`) into
+    // `stale` so the next `arc run` automatically rebuilds `items` and recovers via
+    // `last_success_sql_hash` even though `catalogue_items` carries a user-set comment.
     {
         let db = p.db();
         db.execute_batch(
@@ -1706,38 +1707,39 @@ fn manage_ddl_rename_table_preserves_comments_and_reruns_with_user_comment() {
         )
         .unwrap();
     }
-    p.refuse(&["run"]);
+    p.ok(&["run"]);
     {
         let db = p.db();
-        let (status, last_ok): (String, String) = db
-            .query_row(
-                "SELECT status, last_success_sql_hash FROM _arcform_state WHERE step_name = 'rename_items'",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .unwrap();
-        assert_eq!(status, "failed");
-        assert!(
-            !last_ok.is_empty(),
-            "failed attempt must preserve last_success_sql_hash"
-        );
-        let survived: i64 = db
+        let recovered: i64 = db
             .query_row("SELECT count(*) FROM catalogue_items", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(
-            survived, 2,
-            "rolled-back rename attempt must preserve catalogue_items"
-        );
+        assert_eq!(recovered, 2);
     }
 
-    // Rebuild `items`: re-running `rename_items` after an intervening failure and
-    // user-set table comment must still succeed via `last_success_sql_hash`.
+    // Editing `rename_items` to a new destination (`catalogue_v2`) while `items` is
+    // already renamed away must also rebuild `items` automatically instead of failing
+    // with missing `items`.
+    let rename_meta = p.read_op("rename_items");
+    let rename_sql_path = p.dir.join(rename_meta["model"].as_str().unwrap());
+    let rename_sql = std::fs::read_to_string(&rename_sql_path).unwrap();
+    let updated_sql = rename_sql.replace("catalogue_items", "catalogue_v2");
+    std::fs::write(&rename_sql_path, updated_sql).unwrap();
+    p.ok(&["run"]);
+    {
+        let db = p.db();
+        let count: i64 = db
+            .query_row("SELECT count(*) FROM catalogue_v2", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 2);
+    }
+
+    // Rebuilding `items` via new source data re-runs `rename_items` onto `catalogue_v2`.
     p.write_file("data/items.csv", b"id,label\n1,alpha\n2,beta\n3,gamma\n");
     p.ok(&["run"]);
 
     let db = p.db();
     let count: i64 = db
-        .query_row("SELECT count(*) FROM catalogue_items", [], |r| r.get(0))
+        .query_row("SELECT count(*) FROM catalogue_v2", [], |r| r.get(0))
         .unwrap();
     assert_eq!(count, 3);
 }

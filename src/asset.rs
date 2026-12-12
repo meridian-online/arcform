@@ -578,9 +578,11 @@ impl AssetGraph {
 
     /// Compute the transitive set of downstream steps affected when the
     /// given steps are stale. A step is downstream if it reads an asset
-    /// produced by a stale step (directly or transitively), or if it appears
-    /// later in `step_order` and changes or destroys an asset produced by an
-    /// earlier stale step.
+    /// produced by an affected step (directly or transitively), or if it
+    /// appears later in `step_order` and changes, destroys, or tracks
+    /// (`tracks_creates`) an asset that an earlier affected step creates or
+    /// rebuilds (`creates`). In-place mutators (`changes` only) do not
+    /// propagate through that second rule to later mutators or index steps.
     ///
     /// Returns step names in arbitrary order (callers should not rely on ordering).
     pub fn downstream_steps(&self, stale_steps: &[String]) -> Vec<String> {
