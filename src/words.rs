@@ -566,14 +566,17 @@ mod tests {
         assert!(stage("fill").is_none());
     }
 
-    /// Reading a file connects to data, joining and appending relate tables,
+    /// Reading a file connects to data, joining, combining, comparing,
+    /// grouping, merging and survivorship operations relate tables (`model`),
     /// and every other operation shapes one. No operation publishes yet.
     #[test]
     fn each_operation_declares_its_stage() {
         for op in crate::record::operations() {
             let expected = match op.long_name {
                 "read-file" => Stage::Connect,
-                "join-tables" | "append-rows" => Stage::Model,
+                "join-tables" | "append-rows" | "join-positional" | "set-operation"
+                | "compare-tables" | "join-range" | "join-fuzzy" | "group-matches"
+                | "merge-tables" | "pick-survivor" => Stage::Model,
                 _ => Stage::Shape,
             };
             assert_eq!(stage(op.long_name), Some(expected), "{}", op.long_name);

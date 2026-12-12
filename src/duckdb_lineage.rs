@@ -1664,7 +1664,15 @@ fn base_table(node: &Value, text: &str, with: &[String]) -> Option<Relation> {
     let name = part("table_name")?;
     let schema = part("schema_name");
     let catalog = part("catalog_name");
-    if schema.is_none() && catalog.is_none() && with.contains(&name.to_lowercase()) {
+    // DuckDB's `WITH RECURSIVE ... USING KEY` references the accumulated CTE
+    // state as `recurring.<cte_name>`.
+    let is_recurring_cte = schema
+        .as_deref()
+        .is_some_and(|s| s.eq_ignore_ascii_case("recurring"));
+    if (schema.is_none() || is_recurring_cte)
+        && catalog.is_none()
+        && with.contains(&name.to_lowercase())
+    {
         return None;
     }
     // `FROM 'data.csv'` names a file DuckDB scans; `FROM "data.csv"` names a table.
@@ -3739,6 +3747,40 @@ mod tests {
         assert_eq!(frame(&create_stmt).form, Form::NoData);
         let drop_stmt = piece_of("DROP EXTENSION REPOSITORY query_farm");
         assert_eq!(frame(&drop_stmt).form, Form::NoData);
+    }
+
+    #[test]
+    fn recurring_cte_reference_is_treated_as_internal() {
+        let with = vec!["reach".to_string()];
+        let recurring_cte = serde_json::json!({
+            "type": "BASE_TABLE",
+            "catalog_name": "",
+            "schema_name": "recurring",
+            "table_name": "reach",
+            "query_location": 0,
+            "query_location_length": 15
+        });
+        assert!(base_table(&recurring_cte, "recurring.reach", &with).is_none());
+
+        let other_schema = serde_json::json!({
+            "type": "BASE_TABLE",
+            "catalog_name": "",
+            "schema_name": "main",
+            "table_name": "reach",
+            "query_location": 0,
+            "query_location_length": 10
+        });
+        assert!(base_table(&other_schema, "main.reach", &with).is_some());
+
+        let unknown_recurring = serde_json::json!({
+            "type": "BASE_TABLE",
+            "catalog_name": "",
+            "schema_name": "recurring",
+            "table_name": "other",
+            "query_location": 0,
+            "query_location_length": 15
+        });
+        assert!(base_table(&unknown_recurring, "recurring.other", &with).is_some());
     }
 
     /// The reader takes nothing from the parser arc reads other steps with.
