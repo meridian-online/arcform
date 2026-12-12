@@ -1830,6 +1830,68 @@ steps:
 }
 
 #[test]
+fn manage_ddl_rename_table_first_run_does_not_rebuild_existing_if_not_exists_creator() {
+    let p = Protocol::new();
+    p.ok(&[
+        "operation",
+        "record",
+        "manage-ddl",
+        "--name",
+        "items",
+        "--arg",
+        "action=create_table",
+        "--arg",
+        r#"columns=[{"name":"id","type":"INTEGER"}]"#,
+        "--arg",
+        "if_not_exists=true",
+    ]);
+    p.write_file(
+        "models/02_seed_items.sql",
+        b"INSERT INTO items VALUES (1), (2);\n",
+    );
+    let manifest_path = p.dir.join("arcform.yaml");
+    let mut yaml = std::fs::read_to_string(&manifest_path).unwrap();
+    yaml.push_str("  - name: seed_items\n    sql: models/02_seed_items.sql\n");
+    std::fs::write(&manifest_path, yaml).unwrap();
+
+    p.ok(&["run"]);
+
+    // Now append a brand-new `rename_table` step that has never succeeded:
+    // Phase 2b must NOT pull `items` into `stale` (which would re-run `seed_items`
+    // and duplicate rows into the still-existing `items` table).
+    p.ok(&[
+        "operation",
+        "record",
+        "manage-ddl",
+        "--name",
+        "rename_items",
+        "--arg",
+        "action=alter_table",
+        "--arg",
+        "target=items",
+        "--arg",
+        "alter_action=rename_table",
+        "--arg",
+        "new_name=catalogue_items",
+    ]);
+
+    let out = p.ok(&["run"]);
+    for skipped in ["items", "seed_items"] {
+        assert!(
+            out.lines()
+                .any(|l| l.contains("Skipped") && l.contains(skipped)),
+            "expected {skipped} to stay skipped on first run of a newly added rename step:\n{out}"
+        );
+    }
+
+    let db = p.db();
+    let count: i64 = db
+        .query_row("SELECT count(*) FROM catalogue_items", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(count, 2, "rows must not be duplicated when adding a rename");
+}
+
+#[test]
 fn read_delimited_supports_unquoted_ragged_and_ignore_errors_options() {
     let p = Protocol::new();
     p.write_file("data/ragged.psv", b"a|b\n1|2|3\n");

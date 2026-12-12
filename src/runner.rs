@@ -2854,17 +2854,26 @@ fn compute_staleness(
     }
 
     // Phase 2b: A directly stale `manage-ddl` `rename_table` step (whose `new_name`
-    // differs case-insensitively from `target`) consumes its source table when it
-    // runs; if no earlier directly stale creator is already rebuilding `target`,
-    // pull the last earlier creator of `target` (and its downstream steps) into
-    // `stale` so `target` is rebuilt before the rename runs again. Provisionally
-    // stale (propagated) rename steps are left alone so unchanged upstream outputs
-    // keep skipping both the creator and the rename.
+    // differs case-insensitively from `target`) that has previously succeeded has
+    // already consumed its source table; if no earlier directly stale creator is
+    // already rebuilding `target`, pull the last earlier creator of `target` (and
+    // its downstream steps) into `stale` so `target` is rebuilt before the rename
+    // runs again. Provisionally stale (propagated) rename steps and rename steps
+    // that have never succeeded are left alone so unchanged upstream outputs keep
+    // skipping and an intact `target` is not needlessly rebuilt.
     let mut pulled_any = true;
     while pulled_any {
         pulled_any = false;
         for (step_pos, step) in manifest.steps.iter().enumerate() {
             if !stale.contains(&step.name) || reasons.contains_key(&step.name) {
+                continue;
+            }
+            let has_prior_success = state
+                .get_step_state(&step.name)
+                .ok()
+                .flatten()
+                .is_some_and(|prev| !prev.last_success_sql_hash.is_empty());
+            if !has_prior_success {
                 continue;
             }
             let Some(sql_rel) = step.sql_file() else {
