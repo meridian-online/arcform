@@ -3955,16 +3955,17 @@ fn upstream_input_hash(
             }
         }
     }
-    // Steps that change or destroy an asset produced by an earlier step (such as
-    // ALTER TABLE, TRUNCATE or DROP) depend on that earlier producer's execution so
-    // rebuilding the table re-runs them instead of skipping them as unchanged.
+    // Steps that change or destroy an asset created/rebuilt by an earlier step (such as
+    // ALTER TABLE, TRUNCATE or DROP) depend on that earlier creator's execution so
+    // rebuilding the table re-runs them, while an earlier in-place mutator (such as
+    // UPDATE) does not force later non-idempotent mutators to repeat.
     if let Some(step_pos) = steps.iter().position(|s| s.name == step.name) {
         for mutated in assets.changes.iter().chain(&assets.destroys) {
             for earlier in &steps[..step_pos] {
                 if asset_graph
                     .steps
                     .get(&earlier.name)
-                    .is_some_and(|sa| sa.produces.contains(mutated))
+                    .is_some_and(|sa| sa.creates.contains(mutated))
                 {
                     entries.insert(
                         format!("ran\u{1f}{}", earlier.name),

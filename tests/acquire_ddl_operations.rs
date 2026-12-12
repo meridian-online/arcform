@@ -1472,6 +1472,80 @@ fn manage_ddl_steps_rerun_when_upstream_table_rebuilds() {
 }
 
 #[test]
+fn earlier_in_place_update_does_not_rerun_later_non_idempotent_alter() {
+    let p = Protocol::new();
+    p.write_file("data/rates.csv", b"mult\n2\n");
+
+    p.ok(&[
+        "operation",
+        "record",
+        "generate-rows",
+        "--name",
+        "orders",
+        "--arg",
+        "mode=values",
+        "--arg",
+        r#"columns=[{"name":"id","type":"INTEGER"},{"name":"amount","type":"DOUBLE"}]"#,
+        "--arg",
+        r#"rows=[{"id":1,"amount":10.0}]"#,
+    ]);
+    p.ok(&[
+        "operation",
+        "record",
+        "read-delimited",
+        "--name",
+        "rates",
+        "--arg",
+        "path=data/rates.csv",
+        "--arg",
+        "header=true",
+    ]);
+    // Add an in-place UPDATE step on `orders` reading `rates`.
+    p.write_file(
+        "models/03_reprice.sql",
+        b"UPDATE orders SET amount = amount * (SELECT mult FROM rates LIMIT 1);\n",
+    );
+    let manifest_path = p.dir.join("arcform.yaml");
+    let mut yaml = std::fs::read_to_string(&manifest_path).unwrap();
+    yaml.push_str("  - name: reprice\n    sql: models/03_reprice.sql\n");
+    std::fs::write(&manifest_path, yaml).unwrap();
+
+    // Non-idempotent ADD COLUMN (no `if_not_exists`): would fail if re-run when `orders` was not rebuilt.
+    p.ok(&[
+        "operation",
+        "record",
+        "manage-ddl",
+        "--name",
+        "add_flag",
+        "--arg",
+        "action=alter_table",
+        "--arg",
+        "target=orders",
+        "--arg",
+        "alter_action=add_column",
+        "--arg",
+        "column=flag",
+        "--arg",
+        "column_type=VARCHAR",
+    ]);
+
+    p.ok(&["run"]);
+
+    // Update the rates file: `rates` and `reprice` re-run, while `orders` and `add_flag` stay skipped.
+    p.write_file("data/rates.csv", b"mult\n3\n");
+    let out = p.ok(&["run"]);
+    assert!(
+        out.contains("Skipped") && out.contains("add_flag"),
+        "expected add_flag to stay skipped when only an in-place UPDATE re-ran:\n{out}"
+    );
+    let db = p.db();
+    let amount: f64 = db
+        .query_row("SELECT amount FROM orders WHERE id = 1", [], |r| r.get(0))
+        .unwrap();
+    assert!((amount - 60.0).abs() < 1e-9);
+}
+
+#[test]
 fn read_delimited_supports_unquoted_ragged_and_ignore_errors_options() {
     let p = Protocol::new();
     p.write_file("data/ragged.psv", b"a|b\n1|2|3\n");

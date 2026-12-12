@@ -598,7 +598,7 @@ impl AssetGraph {
                             .is_some_and(|sa| sa.produces.contains(read_asset))
                     })
                 });
-                // Or if it runs later and mutates/destroys an asset produced by an earlier affected step.
+                // Or if it runs later and mutates/destroys an asset created/rebuilt by an earlier affected step.
                 let mutates_earlier_affected =
                     index_of.get(step_name.as_str()).is_some_and(|&step_pos| {
                         step_assets
@@ -611,7 +611,7 @@ impl AssetGraph {
                                         && self
                                             .steps
                                             .get(s)
-                                            .is_some_and(|sa| sa.produces.contains(mutated))
+                                            .is_some_and(|sa| sa.creates.contains(mutated))
                                 })
                             })
                     });

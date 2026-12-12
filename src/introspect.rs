@@ -1075,8 +1075,15 @@ fn duckdb_statement(statement: &duckdb_lineage::Statement) -> SqlAssets {
         .iter()
         .map(|option| (option.name.clone(), duckdb_copy_option(&option.value)))
         .collect();
-    for produced in &statement.produces {
-        let verb = duckdb_output_verb(statement, produced);
+    for (idx, produced) in statement.produces.iter().enumerate() {
+        // ALTER TABLE ... RENAME TO lists the original table first (changed) and the new
+        // table name second (created) so downstream mutating steps see the renamed table as
+        // created by this step.
+        let verb = if statement.form == duckdb_lineage::Form::Alter && idx > 0 {
+            OutputVerb::Create
+        } else {
+            duckdb_output_verb(statement, produced)
+        };
         match produced {
             Relation::Table(table) => {
                 assets.record_output(table.name.to_lowercase(), AssetKind::Table, verb)
@@ -1586,7 +1593,7 @@ fn extract_from_statement(stmt: &Statement, assets: &mut SqlAssets) {
             }
         }
 
-        // ALTER TABLE — modifies the asset (change), and RENAME TO produces the new name
+        // ALTER TABLE — modifies the asset (change), and RENAME TO creates the new name
         Statement::AlterTable(AlterTable {
             name, operations, ..
         }) => {
@@ -1603,7 +1610,7 @@ fn extract_from_statement(stmt: &Statement, assets: &mut SqlAssets) {
                     assets.record_output(
                         object_name_to_string(new_name),
                         AssetKind::Table,
-                        OutputVerb::Change,
+                        OutputVerb::Create,
                     );
                 }
             }
@@ -2940,8 +2947,8 @@ mod tests {
         assert!(assets.inputs.is_empty(), "truncate reads no table");
     }
 
-    // ALTER TABLE ... RENAME TO records both old and new table names as changed,
-    // matching DuckDB's Form::Alter framing.
+    // ALTER TABLE ... RENAME TO records the old name as changed and the new name as created,
+    // matching across both readers.
     #[test]
     fn test_alter_table_rename_to_records_new_name() {
         let sql = "ALTER TABLE items RENAME TO catalogue_items;";
@@ -2951,12 +2958,12 @@ mod tests {
             "old table is changed"
         );
         assert!(
-            sqlparser_out.changes.contains("catalogue_items"),
-            "renamed table is recorded under changes"
+            !sqlparser_out.changes.contains("catalogue_items"),
+            "renamed table is created, not merely changed"
         );
         assert!(
-            sqlparser_out.creates.is_empty(),
-            "rename matches Form::Alter OutputVerb::Change"
+            sqlparser_out.creates.contains("catalogue_items"),
+            "renamed table is recorded under creates"
         );
         assert!(
             sqlparser_out.outputs.contains("catalogue_items"),
