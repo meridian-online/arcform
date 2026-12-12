@@ -270,6 +270,12 @@ pub struct Manifest {
     #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
     pub targets: IndexMap<String, TargetConfig>,
 
+    /// Path to the Protocol's bound Markdown report, relative to the manifest directory.
+    /// When unset, [`crate::spec::report_path`] looks for `report.md` in that directory.
+    /// Left out of a manifest serialised from this struct when unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report: Option<String>,
+
     /// The target `Manifest::select_target` applied, if any. Never read from or written
     /// to `arcform.yaml`.
     #[serde(skip)]
@@ -908,6 +914,91 @@ fn validate_retry_policy(policy: &RetryPolicy, context: &str) -> Result<()> {
     Ok(())
 }
 
+/// Validate and lexically normalise a manifest `report:` path so it stays a
+/// non-empty relative file path inside the Protocol directory (no `/`, `\`, `..`,
+/// empty-file `.`, or trailing `/`).
+pub(crate) fn normalise_report_path(raw: &str) -> Result<PathBuf> {
+    use std::path::Component;
+
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(Error::ManifestValidation(
+            "report: path cannot be empty".to_string(),
+        ));
+    }
+    if raw != trimmed {
+        return Err(Error::ManifestValidation(format!(
+            "report: '{raw}' cannot have leading or trailing whitespace"
+        )));
+    }
+    if raw.ends_with('/') || raw.ends_with('\\') {
+        return Err(Error::ManifestValidation(format!(
+            "report: '{raw}' must name a file, not a directory"
+        )));
+    }
+    if raw.contains('\\') || raw.contains('\0') {
+        return Err(Error::ManifestValidation(format!(
+            "report: '{raw}' is not a valid relative file path"
+        )));
+    }
+    let mut out = PathBuf::new();
+    for component in Path::new(raw).components() {
+        match component {
+            Component::Normal(part) => out.push(part),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                return Err(Error::ManifestValidation(format!(
+                    "report: '{raw}' has a '..' component: a report stays inside the Protocol's folder"
+                )));
+            }
+            Component::RootDir | Component::Prefix(_) => {
+                return Err(Error::ManifestValidation(format!(
+                    "report: '{raw}' is absolute: a report is a path relative to the Protocol's folder"
+                )));
+            }
+        }
+    }
+    if out.as_os_str().is_empty() {
+        return Err(Error::ManifestValidation(format!(
+            "report: '{raw}' does not name a file inside the Protocol's folder"
+        )));
+    }
+    Ok(out)
+}
+
+/// Whether `rel` (already lexically normalised inside `dir`) stays inside `dir` on disk,
+/// catching both escaping ancestor/target symlinks and dangling symlinks pointing outside.
+pub(crate) fn report_resolves_inside(dir: &Path, rel: &Path) -> Result<bool> {
+    let target = dir.join(rel);
+    if !crate::protocol_files::resolves_inside(dir, &target)? {
+        return Ok(false);
+    }
+    let root = std::fs::canonicalize(dir)?;
+    let mut probe = root.join(rel);
+    for _ in 0..32 {
+        let Ok(meta) = std::fs::symlink_metadata(&probe) else {
+            break;
+        };
+        if !meta.file_type().is_symlink() {
+            break;
+        }
+        let dest = std::fs::read_link(&probe)?;
+        probe = if dest.is_absolute() {
+            dest
+        } else {
+            let parent_canon = probe
+                .parent()
+                .map(canonical_beyond_existing)
+                .unwrap_or_else(|| root.clone());
+            parent_canon.join(dest)
+        };
+        if !canonical_beyond_existing(&probe).starts_with(&root) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 impl Manifest {
     /// Load and validate `arcform.yaml` from the given directory.
     ///
@@ -924,7 +1015,16 @@ impl Manifest {
             path: path.clone(),
             source: e,
         })?;
-        Self::from_yaml_str(&contents)
+        let manifest = Self::from_yaml_str(&contents)?;
+        if let Some(ref report) = manifest.report {
+            let rel = normalise_report_path(report)?;
+            if !report_resolves_inside(dir, &rel)? {
+                return Err(Error::ManifestValidation(format!(
+                    "report: '{report}' resolves outside the Protocol's folder"
+                )));
+            }
+        }
+        Ok(manifest)
     }
 
     /// [`Manifest::load`], pointed at `target` by [`Manifest::select_target`] when one is
@@ -1095,6 +1195,10 @@ impl Manifest {
     /// Validate manifest constraints.
     fn validate(&self) -> Result<()> {
         check_protocol_name(&self.name)?;
+
+        if let Some(ref report) = self.report {
+            normalise_report_path(report)?;
+        }
 
         for (name, target) in &self.targets {
             if !is_target_name(name) {
@@ -1603,6 +1707,7 @@ impl Manifest {
             check_samples: true,
             notify: None,
             targets: Default::default(),
+            report: None,
             selected_target: None,
         }
     }
@@ -1802,6 +1907,7 @@ mod tests {
             check_samples: true,
             notify: None,
             targets: Default::default(),
+            report: None,
             selected_target: None,
         }
     }

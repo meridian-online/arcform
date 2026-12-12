@@ -49,7 +49,7 @@ use std::path::{Path, PathBuf};
 
 /// Every type, constant and function `arcform::spec` re-exports, and the module that
 /// owns it. An `impl` on any of these names may only appear in its owning file.
-const EXPORTED: [(&str, &str); 81] = [
+const EXPORTED: [(&str, &str); 96] = [
     ("Manifest", "manifest.rs"),
     ("Step", "manifest.rs"),
     ("Severity", "manifest.rs"),
@@ -148,6 +148,22 @@ const EXPORTED: [(&str, &str); 81] = [
     ("StatementReading", "protocol_reading.rs"),
     ("Declared", "protocol_reading.rs"),
     ("AssetReading", "protocol_reading.rs"),
+    // Parsing a Protocol-bound Markdown report and extracting its dependencies.
+    ("DEFAULT_REPORT_FILENAME", "report_parse.rs"),
+    ("report_path", "report_parse.rs"),
+    ("ReportFrontmatter", "report_parse.rs"),
+    ("ValueRef", "report_parse.rs"),
+    ("LookupLiteral", "report_parse.rs"),
+    ("RunField", "report_parse.rs"),
+    ("ValueFormat", "report_parse.rs"),
+    ("ValueBinding", "report_parse.rs"),
+    ("TableDirective", "report_parse.rs"),
+    ("ChartEmbed", "report_parse.rs"),
+    ("ReportNode", "report_parse.rs"),
+    ("ParsedReport", "report_parse.rs"),
+    ("ReportDependencies", "report_parse.rs"),
+    ("parse_report", "report_parse.rs"),
+    ("report_dependencies", "report_parse.rs"),
     ("Error", "error.rs"),
     ("Result", "error.rs"),
 ];
@@ -167,7 +183,7 @@ const WORDS_EXPORTED: [(&str, &str); 7] = [
 
 /// Every module file in the crate. Frozen so a new one cannot be added without
 /// passing under the checks below.
-const MODULE_FILES: [&str; 87] = [
+const MODULE_FILES: [&str; 88] = [
     "asset.rs",
     "asset_kind.rs",
     // Who made a version, and the configuration file that names the explorer.
@@ -286,6 +302,8 @@ const MODULE_FILES: [&str; 87] = [
     "remote_freshness.rs",
     // The report `arc report write` writes beside a Protocol. Private to the crate.
     "report.rs",
+    // Parser and dependency extraction for Protocol-bound Markdown reports.
+    "report_parse.rs",
     "runner.rs",
     // The in-memory DuckDB the DuckLake code opens, with scan read-ahead off.
     // Private to the crate.
@@ -329,7 +347,7 @@ const MODULE_FILES: [&str; 87] = [
 /// `src/spec.rs`: editing an existing spec goes through the write path, which splices
 /// original bytes and never re-serialises. This freeze keeps any change to that
 /// arrangement a deliberate, version-visible act instead of a silent drift.
-const FROZEN_DERIVES: [(&str, &str, &[&str]); 54] = [
+const FROZEN_DERIVES: [(&str, &str, &[&str]); 65] = [
     (
         "words.rs",
         "Alias",
@@ -646,6 +664,61 @@ const FROZEN_DERIVES: [(&str, &str, &[&str]); 54] = [
         "protocol_reading.rs",
         "AssetReading",
         &["Debug", "Clone", "PartialEq", "Eq", "Serialize"],
+    ),
+    (
+        "report_parse.rs",
+        "ReportFrontmatter",
+        &["Debug", "Clone", "PartialEq", "Eq"],
+    ),
+    (
+        "report_parse.rs",
+        "ValueRef",
+        &["Debug", "Clone", "PartialEq", "Eq"],
+    ),
+    (
+        "report_parse.rs",
+        "LookupLiteral",
+        &["Debug", "Clone", "PartialEq", "Eq"],
+    ),
+    (
+        "report_parse.rs",
+        "RunField",
+        &["Debug", "Clone", "Copy", "PartialEq", "Eq"],
+    ),
+    (
+        "report_parse.rs",
+        "ValueFormat",
+        &["Debug", "Clone", "Copy", "PartialEq", "Eq"],
+    ),
+    (
+        "report_parse.rs",
+        "ValueBinding",
+        &["Debug", "Clone", "PartialEq", "Eq"],
+    ),
+    (
+        "report_parse.rs",
+        "TableDirective",
+        &["Debug", "Clone", "PartialEq", "Eq"],
+    ),
+    (
+        "report_parse.rs",
+        "ChartEmbed",
+        &["Debug", "Clone", "PartialEq", "Eq"],
+    ),
+    (
+        "report_parse.rs",
+        "ReportNode",
+        &["Debug", "Clone", "PartialEq", "Eq"],
+    ),
+    (
+        "report_parse.rs",
+        "ParsedReport",
+        &["Debug", "Clone", "PartialEq", "Eq"],
+    ),
+    (
+        "report_parse.rs",
+        "ReportDependencies",
+        &["Debug", "Clone", "PartialEq", "Eq", "Default"],
     ),
     ("error.rs", "Error", &["Debug", "thiserror::Error"]),
 ];
@@ -1632,6 +1705,29 @@ fn exported_modules_declare_only_contracted_items() {
         "a `pub` item in `record.rs` is public API once its type is re-exported; \
          use `pub(crate)` unless you mean to promise it"
     );
+
+    assert_eq!(
+        pub_items(&src("report_parse.rs")),
+        frozen(&[
+            "DEFAULT_REPORT_FILENAME",
+            "report_path",
+            "ReportFrontmatter",
+            "ValueRef",
+            "LookupLiteral",
+            "RunField",
+            "ValueFormat",
+            "ValueBinding",
+            "TableDirective",
+            "ChartEmbed",
+            "ReportNode",
+            "ParsedReport",
+            "ReportDependencies",
+            "parse_report",
+            "report_dependencies",
+        ]),
+        "a `pub` item in `report_parse.rs` is public API once its types are re-exported; \
+         use `pub(crate)` unless you mean to promise it"
+    );
 }
 
 /// A derive on an exported type is part of the surface. Freeze the lists so neither
@@ -1649,6 +1745,7 @@ fn the_schema_types_derive_exactly_what_is_recorded() {
         "chart_check.rs",
         "protocol_read.rs",
         "protocol_reading.rs",
+        "report_parse.rs",
         "error.rs",
         "words.rs",
     ] {

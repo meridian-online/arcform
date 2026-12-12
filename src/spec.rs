@@ -156,6 +156,19 @@
 //!   described operator reads, writes, and fetches from by `with:` role,
 //!   including operators gated behind optional runtime features
 //!
+//! Parsing a Protocol-bound Markdown report (the `report_parse` module's docs
+//! carry the detail; reads the manifest/filesystem only in [`report_path`]):
+//!
+//! - [`DEFAULT_REPORT_FILENAME`], [`report_path`]: discover the report path
+//!   configured by `report:` or defaulting to `report.md`, confined inside the
+//!   Protocol folder
+//! - [`parse_report`], [`ParsedReport`], [`ReportFrontmatter`], [`ReportNode`],
+//!   [`ValueBinding`], [`ValueRef`], [`LookupLiteral`], [`RunField`],
+//!   [`ValueFormat`], [`TableDirective`], [`ChartEmbed`]: parse frontmatter, value
+//!   bindings, table directives, chart embeds, and nested narrative guards
+//! - [`report_dependencies`], [`ReportDependencies`]: collect referenced tables,
+//!   measures, checks, and charts across a parsed report
+//!
 //! Exported error types:
 //!
 //! - [`Error`] — `#[non_exhaustive]`; new variants are not a breaking change
@@ -312,4 +325,9 @@ pub use crate::protocol_reading::{
 pub use crate::record::{
     GENERATED_MARKER, OperationModel, OperationRequest, RecordedStep, amend_step_sql,
     operation_model, record_step, sql_is_generated,
+};
+pub use crate::report_parse::{
+    ChartEmbed, DEFAULT_REPORT_FILENAME, LookupLiteral, ParsedReport, ReportDependencies,
+    ReportFrontmatter, ReportNode, RunField, TableDirective, ValueBinding, ValueFormat, ValueRef,
+    parse_report, report_dependencies, report_path,
 };

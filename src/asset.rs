@@ -815,6 +815,7 @@ mod tests {
             check_samples: true,
             notify: None,
             targets: Default::default(),
+            report: None,
             selected_target: None,
         };
 

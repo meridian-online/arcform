@@ -25,6 +25,10 @@ pub enum Error {
     #[error("invalid manifest: {0}")]
     ManifestValidation(String),
 
+    /// A bound report could not be parsed.
+    #[error("report parse error at line {line}: {detail}")]
+    ReportParse { line: usize, detail: String },
+
     /// A Protocol's `tests.yaml` is missing, unreadable or refused. `reason` is the
     /// whole message and starts with `tests.yaml`.
     #[error("{reason}")]
@@ -629,6 +633,10 @@ impl Error {
             }
             Error::ManifestValidation(msg) => {
                 Diagnostic::new("invalid manifest").with_cause(msg.clone())
+            }
+            Error::ReportParse { line, detail } => {
+                Diagnostic::new(format!("report parse error at line {line}"))
+                    .with_cause(detail.clone())
             }
             Error::EditTarget { path, detail } => {
                 Diagnostic::new(format!("edit: {path}")).with_cause(detail.clone())
