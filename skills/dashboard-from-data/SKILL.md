@@ -2,7 +2,7 @@
 name: dashboard-from-data
 description: "Use when the user wants to see what is in a dataset or a folder of related files, or asks for a dashboard, rather than having a specific question answered. Sizes the work from the data instead of by interview, profiles it through arc, explores it with queries each chosen from the last result to find what drives it, states that story as a claim, and composes one linked, crossfiltered dashboard in the Protocol's dashboards/ folder that Brightfield draws: a focal view that carries the claim, the views that let the user test it by brushing, the data's quality beside them and the table's grid within reach. The views follow from what the data says; no view type or count is fixed. Hands a dataset with no story back as its profile. Do not use it for a specific question, which goes to scoping-an-analysis."
 metadata:
-  arc_version: "0.2.0"
+  arc_version: "0.3.0"
 ---
 
 # Dashboard from data
