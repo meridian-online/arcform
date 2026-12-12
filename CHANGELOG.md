@@ -11,6 +11,7 @@ Rationale for each change is recorded in the project's design notes and commit h
 
 ### Added
 
+- **Eight column-shaping SQL operations join arc's operation catalogue (`reorder-columns`, `split-column`, `promote-headers`, `set-column-metadata`, `encode-column`, `scale-column`, `map-schema` and `cluster-values`).** All eight sit in the `shape` stage, carry titles, sentences and search aliases in `src/operations.json`, and work through `arc operation list|describe|search|record|read`, `arcform::spec::operation_model` and `arc mcp`. Supporting CLI coercion in `typed_arguments` now also handles integer-list and JSON object-list arguments, and `Operation::admit` validates numeric bounds and nested object schemas (including `x-kind` column, type and expression probes) on array items.
 - **Eight new join and table-combination operations join arc's operation catalogue.** All eight belong to the `model` stage, write new step tables without mutating upstream tables, and work identically through `arc operation list|describe|search|record|read`, `arcform::spec::operation_model` and `arc mcp`.
   - **`join-positional`** puts two tables side by side row by row (`POSITIONAL JOIN`), with optional `order_by` / `other_order_by` clauses and `prefix`.
   - **`set-operation`** intersects (`INTERSECT [ALL]`) or subtracts (`EXCEPT [ALL]`) two tables, with optional `columns` projection.

@@ -64,6 +64,14 @@ const WINDOW_COLUMN: &str = "window-column";
 const NORMALISE_TABLE: &str = "normalise-table";
 const SPLIT_TABLE: &str = "split-table";
 const CORRELATE_COLUMNS: &str = "correlate-columns";
+const REORDER_COLUMNS: &str = "reorder-columns";
+const SPLIT_COLUMN: &str = "split-column";
+const PROMOTE_HEADERS: &str = "promote-headers";
+const SET_COLUMN_METADATA: &str = "set-column-metadata";
+const ENCODE_COLUMN: &str = "encode-column";
+const SCALE_COLUMN: &str = "scale-column";
+const MAP_SCHEMA: &str = "map-schema";
+const CLUSTER_VALUES: &str = "cluster-values";
 
 /// The operators every build holds, whether or not it can run them: a transport
 /// feature gates only running `http_fetch`, `html_link_discover`, `ducklake_write`,
@@ -308,6 +316,14 @@ fn list_prints_each_operation_with_a_sentence() {
         NORMALISE_TABLE,
         SPLIT_TABLE,
         CORRELATE_COLUMNS,
+        REORDER_COLUMNS,
+        SPLIT_COLUMN,
+        PROMOTE_HEADERS,
+        SET_COLUMN_METADATA,
+        ENCODE_COLUMN,
+        SCALE_COLUMN,
+        MAP_SCHEMA,
+        CLUSTER_VALUES,
     ] {
         let line = line_opening_with(&text, op);
         assert!(
@@ -353,6 +369,14 @@ fn list_prints_each_operation_with_a_sentence() {
         NORMALISE_TABLE,
         SPLIT_TABLE,
         CORRELATE_COLUMNS,
+        REORDER_COLUMNS,
+        SPLIT_COLUMN,
+        PROMOTE_HEADERS,
+        SET_COLUMN_METADATA,
+        ENCODE_COLUMN,
+        SCALE_COLUMN,
+        MAP_SCHEMA,
+        CLUSTER_VALUES,
     ] {
         let entry = entries
             .iter()
@@ -577,6 +601,14 @@ fn describe_prints_each_operator_and_each_operation_in_its_own_keys() {
         NORMALISE_TABLE,
         SPLIT_TABLE,
         CORRELATE_COLUMNS,
+        REORDER_COLUMNS,
+        SPLIT_COLUMN,
+        PROMOTE_HEADERS,
+        SET_COLUMN_METADATA,
+        ENCODE_COLUMN,
+        SCALE_COLUMN,
+        MAP_SCHEMA,
+        CLUSTER_VALUES,
     ]) {
         let out = arc(&["operation", "describe", op]);
         assert_eq!(
@@ -959,7 +991,15 @@ fn list_prints_the_operations_and_no_operator() {
             WINDOW_COLUMN,
             NORMALISE_TABLE,
             SPLIT_TABLE,
-            CORRELATE_COLUMNS
+            CORRELATE_COLUMNS,
+            REORDER_COLUMNS,
+            SPLIT_COLUMN,
+            PROMOTE_HEADERS,
+            SET_COLUMN_METADATA,
+            ENCODE_COLUMN,
+            SCALE_COLUMN,
+            MAP_SCHEMA,
+            CLUSTER_VALUES,
         ],
         "`arc operation list` prints the operations and nothing else:\n{text}"
     );
