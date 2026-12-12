@@ -70,6 +70,7 @@ use crate::error::{Error, Result};
 use crate::manifest::{MANIFEST_FILENAME, Manifest};
 use crate::words::Stage;
 
+mod model_ops;
 mod table_ops;
 
 /// The one-line header every generated model file opens with. The text after
@@ -2131,6 +2132,15 @@ const CATALOGUE: &[Operation] = &[
         reads_checks: None,
         notes: None,
     },
+    model_ops::FIND_SIMILAR_OP,
+    model_ops::FIND_OUTLIERS_OP,
+    model_ops::FIND_ITEMSETS_OP,
+    model_ops::EVALUATE_MODEL_OP,
+    model_ops::BUILD_FEATURES_OP,
+    model_ops::WALK_GRAPH_OP,
+    model_ops::FIT_REGRESSION_OP,
+    model_ops::CLASSIFY_NEIGHBOURS_OP,
+    model_ops::RESAMPLE_SERIES_OP,
 ];
 
 /// The `parameters` schema of [`FILTER_ROWS`]: one required string, `where`.
@@ -11922,7 +11932,10 @@ mod tests {
                 }
             }
         }
-        assert_eq!(seen, 76, "the column arguments the catalogue holds changed");
+        assert_eq!(
+            seen, 112,
+            "the column arguments the catalogue holds changed"
+        );
         let new_ones = |op: &str| -> Vec<String> {
             let schema = (operation(op).unwrap().parameters)();
             schema["properties"]
@@ -11942,6 +11955,27 @@ mod tests {
         assert_eq!(new_ones(JOIN_FUZZY), ["score_column"]);
         assert_eq!(new_ones(GROUP_MATCHES), ["group_column", "id_column"]);
         assert_eq!(new_ones(PICK_SURVIVOR), ["count_column"]);
+        assert_eq!(new_ones(model_ops::FIND_SIMILAR), ["score_column"]);
+        assert_eq!(
+            new_ones(model_ops::FIND_OUTLIERS),
+            ["flag_column", "score_column"]
+        );
+        assert!(new_ones(model_ops::FIND_ITEMSETS).is_empty());
+        assert!(new_ones(model_ops::EVALUATE_MODEL).is_empty());
+        assert_eq!(new_ones(model_ops::BUILD_FEATURES), ["into"]);
+        assert!(new_ones(model_ops::WALK_GRAPH).is_empty());
+        assert_eq!(
+            new_ones(model_ops::FIT_REGRESSION),
+            ["predicted_column", "residual_column"]
+        );
+        assert_eq!(
+            new_ones(model_ops::CLASSIFY_NEIGHBOURS),
+            ["prediction_column"]
+        );
+        assert_eq!(
+            new_ones(model_ops::RESAMPLE_SERIES),
+            ["inserted_column", "into"]
+        );
         assert!(new_ones(HIDE_COLUMN).is_empty());
         assert!(new_ones(FILL_ROWS).is_empty());
         assert!(new_ones(PATCH_ROWS).is_empty());
@@ -14747,6 +14781,30 @@ mod tests {
         assert!(
             operation(JOIN_TABLES).unwrap().admit(&numbers).is_err(),
             "a JSON list of numbers is admitted as column names"
+        );
+    }
+
+    #[test]
+    fn list_of_integers_parses_csv_and_json_and_refuses_bad_json() {
+        assert_eq!(
+            list_of_integers("build-features", "lags", "1, 7, 14").unwrap(),
+            serde_json::json!([1, 7, 14])
+        );
+        assert_eq!(
+            list_of_integers("build-features", "lags", "[1, 7]").unwrap(),
+            serde_json::json!([1, 7])
+        );
+        // Non-integer tokens stay strings so `admit_items` reports the standard type refusal.
+        assert_eq!(
+            list_of_integers("build-features", "lags", "1, two").unwrap(),
+            serde_json::json!([1, "two"])
+        );
+        let err = list_of_integers("build-features", "lags", "[1, ")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("opens with `[` but is not a JSON list"),
+            "{err}"
         );
     }
 

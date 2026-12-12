@@ -298,18 +298,6 @@ pub(super) const CORRELATE_COLUMNS_OP: Operation = Operation {
 
 // ------------------------------------------------------------------ helpers
 
-/// Extract the strings of an array argument `key`, in order.
-fn string_list<'a>(
-    arguments: &'a serde_json::Map<String, serde_json::Value>,
-    key: &str,
-) -> Vec<&'a str> {
-    arguments
-        .get(key)
-        .and_then(serde_json::Value::as_array)
-        .map(|items| items.iter().filter_map(serde_json::Value::as_str).collect())
-        .unwrap_or_default()
-}
-
 /// Format an array argument of column names as comma-separated SQL identifiers.
 fn column_list(arguments: &serde_json::Map<String, serde_json::Value>, key: &str) -> String {
     string_list(arguments, key)
@@ -321,7 +309,7 @@ fn column_list(arguments: &serde_json::Map<String, serde_json::Value>, key: &str
 
 /// Refuse duplicate column names in a list argument, compared case-insensitively
 /// as DuckDB folds identifiers.
-fn check_no_duplicate_columns(operation: &str, key: &str, cols: &[&str]) -> Result<()> {
+pub(super) fn check_no_duplicate_columns(operation: &str, key: &str, cols: &[&str]) -> Result<()> {
     let mut seen = HashSet::new();
     for &col in cols {
         if !seen.insert(col.to_lowercase()) {
@@ -336,7 +324,7 @@ fn check_no_duplicate_columns(operation: &str, key: &str, cols: &[&str]) -> Resu
 
 /// Refuse any column name present in both `first` and `second`, compared
 /// case-insensitively.
-fn check_disjoint_columns(
+pub(super) fn check_disjoint_columns(
     operation: &str,
     first_key: &str,
     first: &[&str],
@@ -1637,7 +1625,7 @@ fn correlate_columns_parameters() -> serde_json::Value {
     })
 }
 
-fn sql_string(text: &str) -> String {
+pub(super) fn sql_string(text: &str) -> String {
     format!("'{}'", text.replace('\'', "''"))
 }
 

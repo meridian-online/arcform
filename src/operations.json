@@ -4673,6 +4673,295 @@
    "long_name": "cluster-values",
    "sentence": "Group near-duplicate text values by fingerprint, Soundex or edit distance and merge each cluster or add a matching key column.",
    "title": "Merge near-duplicate values"
+  },
+  {
+   "aliases": [
+    {
+     "source": "subtoken",
+     "word": "array_cosine_distance"
+    },
+    {
+     "source": "subtoken",
+     "word": "array_cosine_similarity"
+    },
+    {
+     "source": "subtoken",
+     "word": "array_distance"
+    },
+    {
+     "source": "subtoken",
+     "word": "array_inner_product"
+    },
+    {
+     "word": "Cross Distances"
+    },
+    {
+     "word": "Data to Similarity"
+    },
+    {
+     "source": "YDF",
+     "word": "distance"
+    },
+    {
+     "source": "mlpack",
+     "word": "Distances"
+    },
+    {
+     "word": "Find Nearest Neighbors"
+    },
+    {
+     "source": "mlpack",
+     "word": "KNN"
+    },
+    {
+     "source": "DuckDB",
+     "word": "list_cosine_similarity"
+    },
+    {
+     "source": "DuckDB",
+     "word": "list_distance"
+    },
+    {
+     "word": "Vector Similarity Search"
+    }
+   ],
+   "long_name": "find-similar",
+   "sentence": "Measure vector distance or similarity across rows and return the closest matches or pairwise scores.",
+   "title": "Find similar rows"
+  },
+  {
+   "aliases": [
+    {
+     "source": "YDF",
+     "word": "ANOMALY_DETECTION"
+    },
+    {
+     "word": "Detect Outlier (Distances)"
+    },
+    {
+     "word": "Detect Outlier (LOF)"
+    },
+    {
+     "word": "DetectAnomalies"
+    },
+    {
+     "word": "IQR"
+    },
+    {
+     "word": "Outlier detection"
+    },
+    {
+     "word": "Z-score"
+    }
+   ],
+   "long_name": "find-outliers",
+   "sentence": "Flag, keep or drop numeric outliers using interquartile range, z-score or modified z-score rules.",
+   "title": "Find outliers"
+  },
+  {
+   "aliases": [
+    {
+     "source": "KNIME",
+     "word": "Association Rule Learner"
+    },
+    {
+     "word": "Create Association Rules"
+    },
+    {
+     "word": "FP-Growth"
+    },
+    {
+     "word": "Market Basket"
+    },
+    {
+     "word": "MB Affinity"
+    },
+    {
+     "word": "MB Rules"
+    }
+   ],
+   "long_name": "find-itemsets",
+   "sentence": "Find items bought or occurring together across transactions, as pairs or association rules with support, confidence and lift.",
+   "title": "Find items that occur together"
+  },
+  {
+   "aliases": [
+    {
+     "word": "Confusion Matrix"
+    },
+    {
+     "source": "mlpack",
+     "word": "Cross-validation"
+    },
+    {
+     "source": "KNIME",
+     "word": "Entropy Scorer"
+    },
+    {
+     "source": "YDF",
+     "word": "Evaluation"
+    },
+    {
+     "word": "Lift Chart"
+    },
+    {
+     "word": "Model Comparison"
+    },
+    {
+     "source": "KNIME",
+     "word": "Numeric Scorer"
+    },
+    {
+     "source": "mlpack",
+     "word": "Performance measures"
+    },
+    {
+     "word": "ROC Curve"
+    },
+    {
+     "source": "KNIME",
+     "word": "Scorer"
+    }
+   ],
+   "long_name": "evaluate-model",
+   "sentence": "Compare actual outcomes against predictions to compute classification metrics, a confusion matrix, regression errors or a ROC and lift curve.",
+   "title": "Evaluate a model"
+  },
+  {
+   "aliases": [
+    {
+     "word": "Build Features"
+    },
+    {
+     "word": "Feature Scaling"
+    },
+    {
+     "word": "Generate Weight (Stratification)"
+    },
+    {
+     "word": "One-Hot Encode"
+    },
+    {
+     "source": "mlpack",
+     "word": "Signal processing"
+    },
+    {
+     "word": "Weight rows"
+    }
+   ],
+   "long_name": "build-features",
+   "sentence": "Derive model feature columns or class-balanced training weights by scaling, encoding, lagging, rolling or binning columns.",
+   "title": "Build features for a model"
+  },
+  {
+   "aliases": [
+    {
+     "source": "Apache Hop",
+     "word": "Closure"
+    },
+    {
+     "word": "Closure Generator"
+    },
+    {
+     "word": "Hierarchy path"
+    },
+    {
+     "word": "Network Analysis"
+    },
+    {
+     "word": "Roll up"
+    },
+    {
+     "word": "Transition Graph"
+    },
+    {
+     "source": "SQL",
+     "word": "WITH RECURSIVE"
+    }
+   ],
+   "long_name": "walk-graph",
+   "sentence": "Walk edges or parent-child hierarchies to compute reachability, ancestor paths, transitive closure, rolled-up totals or node degree.",
+   "title": "Analyse a network"
+  },
+  {
+   "aliases": [
+    {
+     "word": "Function Fitting"
+    },
+    {
+     "word": "Linear Regression"
+    },
+    {
+     "source": "KNIME",
+     "word": "Linear Regression Learner"
+    },
+    {
+     "source": "DuckDB",
+     "word": "regr_intercept"
+    },
+    {
+     "source": "DuckDB",
+     "word": "regr_r2"
+    },
+    {
+     "source": "DuckDB",
+     "word": "regr_slope"
+    }
+   ],
+   "long_name": "fit-regression",
+   "sentence": "Fit a simple linear regression for one predictor to return slope, intercept, R-squared and error metrics, or score rows with predictions and residuals.",
+   "title": "Fit a regression"
+  },
+  {
+   "aliases": [
+    {
+     "source": "KNIME",
+     "word": "K Nearest Neighbor"
+    },
+    {
+     "word": "k-NN"
+    },
+    {
+     "word": "k-nearest neighbours"
+    }
+   ],
+   "long_name": "classify-neighbours",
+   "sentence": "Classify or predict each row from its k nearest labelled neighbours in a training table.",
+   "title": "Classify by nearest neighbours"
+  },
+  {
+   "aliases": [
+    {
+     "word": "Autocorrelation / Autocovariance"
+    },
+    {
+     "word": "Classic Decomposition"
+    },
+    {
+     "word": "Differentiate"
+    },
+    {
+     "source": "Polars",
+     "word": "group_by_dynamic"
+    },
+    {
+     "word": "New Rows"
+    },
+    {
+     "source": "DuckDB",
+     "word": "time_bucket"
+    },
+    {
+     "word": "TS Filler"
+    },
+    {
+     "source": "Polars",
+     "word": "upsample"
+    }
+   ],
+   "long_name": "resample-series",
+   "sentence": "Bucket a time series into regular intervals, fill missing periods, difference or smooth values, decompose trend and season, or compute autocorrelation.",
+   "title": "Resample a time series"
   }
  ],
  "version": 1
