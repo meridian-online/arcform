@@ -2742,6 +2742,1230 @@ fn a_sort_missing_its_order_or_given_a_where_is_refused_with_the_directory_untou
     }
 }
 
+/// Builds a Protocol containing the given `(step_name, sql)` pairs so multi-table
+/// join catalogue operations can be recorded, read and run end-to-end on DuckDB.
+fn protocol_with_tables(tables: &[(&str, &str)]) -> Protocol {
+    let protocol = Protocol::new();
+    let mut manifest = String::from("name: shop\nengine: duckdb\ndb: shop.duckdb\nsteps:\n");
+    std::fs::remove_file(protocol.dir.join("models/01_orders.sql")).unwrap();
+    for (idx, (name, sql)) in tables.iter().enumerate() {
+        let filename = format!("models/{:02}_{name}.sql", idx + 1);
+        std::fs::write(protocol.dir.join(&filename), sql).unwrap();
+        manifest.push_str(&format!("  - name: {name}\n    sql: {filename}\n"));
+    }
+    std::fs::write(protocol.dir.join("arcform.yaml"), manifest).unwrap();
+    protocol
+}
+
+/// Asserts that `arc protocol read --json` parses every statement of `step_name`
+/// with DuckDB (`read_by == "duckdb"`) and records the expected `reads` and `creates`.
+fn assert_step_lineage(protocol: &Protocol, step_name: &str, expected_reads: &[&str]) {
+    let out = protocol.arc(&["protocol", "read", "--json"]);
+    ok(&out, "arc protocol read --json");
+    let stdout = String::from_utf8(out.stdout).expect("protocol read utf8");
+    let reading: serde_json::Value = serde_json::from_str(&stdout).expect("protocol read json");
+    let step = reading["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["name"] == step_name)
+        .unwrap_or_else(|| panic!("step `{step_name}` missing in protocol read:\n{reading}"));
+    for stmt in step["statements"].as_array().unwrap() {
+        assert_eq!(
+            stmt["read_by"], "duckdb",
+            "step `{step_name}` had statement not read by duckdb:\n{stmt}"
+        );
+    }
+    let mut actual_reads: Vec<&str> = step["reads"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .collect();
+    actual_reads.sort_unstable();
+    let mut want_reads: Vec<&str> = expected_reads.to_vec();
+    want_reads.sort_unstable();
+    assert_eq!(
+        actual_reads, want_reads,
+        "step `{step_name}` reads mismatch:\n{step}"
+    );
+    let creates: Vec<&str> = step["creates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .collect();
+    assert!(
+        creates.contains(&step_name),
+        "step `{step_name}` does not create itself:\n{step}"
+    );
+}
+
+#[test]
+fn record_join_positional_runs_aligned_with_and_without_order() {
+    let protocol = protocol_with_tables(&[
+        (
+            "left_tbl",
+            "CREATE OR REPLACE TABLE left_tbl AS SELECT * FROM (VALUES (2, 'b'), (1, 'a')) t(id, label);\n",
+        ),
+        (
+            "right_tbl",
+            "CREATE OR REPLACE TABLE right_tbl AS SELECT * FROM (VALUES (20, 'second'), (10, 'first')) t(score, tag);\n",
+        ),
+    ]);
+    ok(
+        &protocol.arc(&[
+            "operation",
+            "record",
+            "join-positional",
+            "--on",
+            "left_tbl",
+            "--read",
+            "other=right_tbl",
+            "--name",
+            "aligned",
+            "--arg",
+            "order_by=id asc",
+            "--arg",
+            "other_order_by=score asc",
+            "--arg",
+            "prefix=r_",
+        ]),
+        "record join-positional",
+    );
+    assert_step_lineage(&protocol, "aligned", &["left_tbl", "right_tbl"]);
+    ok(&protocol.arc(&["run"]), "arc run");
+    assert_eq!(
+        columns(&protocol, "aligned"),
+        ["id", "label", "r_score", "r_tag"]
+    );
+    let db = duckdb::Connection::open(protocol.dir.join("shop.duckdb")).unwrap();
+    let rows: Vec<(i32, String, i32, String)> = db
+        .prepare("SELECT id, label, r_score, r_tag FROM aligned ORDER BY id")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(
+        rows,
+        vec![
+            (1, "a".to_string(), 10, "first".to_string()),
+            (2, "b".to_string(), 20, "second".to_string()),
+        ]
+    );
+}
+
+#[test]
+fn record_set_operation_runs_intersect_and_except_with_and_without_all() {
+    let protocol = protocol_with_tables(&[
+        (
+            "a",
+            "CREATE OR REPLACE TABLE a AS SELECT * FROM (VALUES (1, 'x'), (1, 'x'), (2, 'y'), (NULL, 'z'), (NULL, 'z'), (3, 'w')) t(k, v);\n",
+        ),
+        (
+            "b",
+            "CREATE OR REPLACE TABLE b AS SELECT * FROM (VALUES (1, 'x'), (1, 'x'), (1, 'x'), (NULL, 'z'), (2, 'y'), (4, 'u')) t(k, v);\n",
+        ),
+    ]);
+    ok(
+        &protocol.arc(&[
+            "operation",
+            "record",
+            "set-operation",
+            "--on",
+            "a",
+            "--read",
+            "other=b",
+            "--name",
+            "inter_set",
+            "--arg",
+            "kind=intersect",
+        ]),
+        "record intersect",
+    );
+    ok(
+        &protocol.arc(&[
+            "operation",
+            "record",
+            "set-operation",
+            "--on",
+            "a",
+            "--read",
+            "other=b",
+            "--name",
+            "inter_all",
+            "--arg",
+            "kind=intersect",
+            "--arg",
+            "all=true",
+        ]),
+        "record intersect all",
+    );
+    ok(
+        &protocol.arc(&[
+            "operation",
+            "record",
+            "set-operation",
+            "--on",
+            "a",
+            "--read",
+            "other=b",
+            "--name",
+            "exc_all",
+            "--arg",
+            "kind=except",
+            "--arg",
+            "all=true",
+            "--arg",
+            "columns=k,v",
+        ]),
+        "record except all",
+    );
+    assert_step_lineage(&protocol, "inter_set", &["a", "b"]);
+    assert_step_lineage(&protocol, "exc_all", &["a", "b"]);
+    ok(&protocol.arc(&["run"]), "arc run");
+    let db = duckdb::Connection::open(protocol.dir.join("shop.duckdb")).unwrap();
+    let query_kv = |tbl: &str| -> Vec<(Option<i32>, String)> {
+        db.prepare(&format!("SELECT k, v FROM {tbl} ORDER BY k NULLS LAST, v"))
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    };
+    assert_eq!(
+        query_kv("inter_set"),
+        vec![
+            (Some(1), "x".to_string()),
+            (Some(2), "y".to_string()),
+            (None, "z".to_string()),
+        ]
+    );
+    assert_eq!(
+        query_kv("inter_all"),
+        vec![
+            (Some(1), "x".to_string()),
+            (Some(1), "x".to_string()),
+            (Some(2), "y".to_string()),
+            (None, "z".to_string()),
+        ]
+    );
+    assert_eq!(
+        query_kv("exc_all"),
+        vec![(Some(3), "w".to_string()), (None, "z".to_string())]
+    );
+}
+
+#[test]
+fn record_compare_tables_runs_rows_cells_and_summary_and_guards_bad_keys() {
+    let protocol = protocol_with_tables(&[
+        (
+            "v1",
+            "CREATE OR REPLACE TABLE v1 AS SELECT * FROM (VALUES (1, 'ann', 10), (2, 'bob', NULL), (3, 'cy', 7), (4, 'di', 1)) t(id, name, qty);\n",
+        ),
+        (
+            "v2",
+            "CREATE OR REPLACE TABLE v2 AS SELECT * FROM (VALUES (1, 'ann', 12), (2, 'bob', 5), (3, 'cy', 7), (5, 'ed', 2)) t(id, name, qty);\n",
+        ),
+        (
+            "v1_copy",
+            "CREATE OR REPLACE TABLE v1_copy AS SELECT * FROM (VALUES (4, 'di', 1), (1, 'ann', 10), (3, 'cy', 7), (2, 'bob', NULL)) t(id, name, qty);\n",
+        ),
+    ]);
+    ok(
+        &protocol.arc(&[
+            "operation",
+            "record",
+            "compare-tables",
+            "--on",
+            "v1",
+            "--read",
+            "other=v2",
+            "--name",
+            "diff_rows",
+            "--arg",
+            "keys=id",
+            "--arg",
+            "columns=name,qty",
+        ]),
+        "record compare-tables rows",
+    );
+    ok(
+        &protocol.arc(&[
+            "operation",
+            "record",
+            "compare-tables",
+            "--on",
+            "v1",
+            "--read",
+            "other=v2",
+            "--name",
+            "diff_cells",
+            "--arg",
+            "mode=cells",
+            "--arg",
+            "keys=id",
+            "--arg",
+            "columns=name,qty",
+        ]),
+        "record compare-tables cells",
+    );
+    ok(
+        &protocol.arc(&[
+            "operation",
+            "record",
+            "compare-tables",
+            "--on",
+            "v1",
+            "--read",
+            "other=v2",
+            "--name",
+            "diff_summary",
+            "--arg",
+            "mode=summary",
+            "--arg",
+            "keys=id",
+        ]),
+        "record compare-tables keyed summary",
+    );
+    ok(
+        &protocol.arc(&[
+            "operation",
+            "record",
+            "compare-tables",
+            "--on",
+            "v1",
+            "--read",
+            "other=v1_copy",
+            "--name",
+            "same_multiset",
+            "--arg",
+            "mode=summary",
+        ]),
+        "record compare-tables keyless summary",
+    );
+    assert_step_lineage(&protocol, "diff_rows", &["v1", "v2"]);
+    assert_step_lineage(&protocol, "diff_cells", &["v1", "v2"]);
+    assert_step_lineage(&protocol, "diff_summary", &["v1", "v2"]);
+    assert_step_lineage(&protocol, "same_multiset", &["v1", "v1_copy"]);
+    ok(&protocol.arc(&["run"]), "arc run");
+
+    let db = duckdb::Connection::open(protocol.dir.join("shop.duckdb")).unwrap();
+    let row_statuses: Vec<(i32, String)> = db
+        .prepare("SELECT id, status FROM diff_rows ORDER BY id")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(
+        row_statuses,
+        vec![
+            (1, "changed".to_string()),
+            (2, "changed".to_string()),
+            (4, "removed".to_string()),
+            (5, "added".to_string()),
+        ]
+    );
+
+    let cells: Vec<(i32, String, Option<String>, Option<String>)> = db
+        .prepare(
+            "SELECT id, column_name, old_value, new_value FROM diff_cells ORDER BY id, column_name",
+        )
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(
+        cells,
+        vec![
+            (
+                1,
+                "qty".to_string(),
+                Some("10".to_string()),
+                Some("12".to_string())
+            ),
+            (2, "qty".to_string(), None, Some("5".to_string())),
+        ]
+    );
+
+    let summary: (i64, i64, i64, i64, i64, i64, i64, bool) = db
+        .query_row(
+            "SELECT rows_left, rows_right, matched, changed, same, removed, added, identical FROM diff_summary",
+            [],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                ))
+            },
+        )
+        .unwrap();
+    assert_eq!(summary, (4, 4, 3, 2, 1, 1, 1, false));
+
+    let same_ms: (i64, i64, bool) = db
+        .query_row(
+            "SELECT only_in_left, only_in_right, identical FROM same_multiset",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(same_ms, (0, 0, true));
+
+    // Null key in keyed compare fails run cleanly.
+    let null_key_proto = protocol_with_tables(&[
+        (
+            "a",
+            "CREATE OR REPLACE TABLE a AS SELECT * FROM (VALUES (1, 'x'), (NULL, 'y')) t(id, v);\n",
+        ),
+        (
+            "b",
+            "CREATE OR REPLACE TABLE b AS SELECT * FROM (VALUES (1, 'x'), (NULL, 'y')) t(id, v);\n",
+        ),
+    ]);
+    ok(
+        &null_key_proto.arc(&[
+            "operation",
+            "record",
+            "compare-tables",
+            "--on",
+            "a",
+            "--read",
+            "other=b",
+            "--name",
+            "bad_null",
+            "--arg",
+            "mode=summary",
+            "--arg",
+            "keys=id",
+        ]),
+        "record compare-tables with null key",
+    );
+    let out = null_key_proto.arc(&["run"]);
+    assert!(
+        !out.status.success(),
+        "null key in keyed compare must fail run"
+    );
+
+    // Duplicate key in keyed compare fails run cleanly.
+    let dup_key_proto = protocol_with_tables(&[
+        (
+            "a",
+            "CREATE OR REPLACE TABLE a AS SELECT * FROM (VALUES (1, 'x'), (1, 'z')) t(id, v);\n",
+        ),
+        (
+            "b",
+            "CREATE OR REPLACE TABLE b AS SELECT * FROM (VALUES (1, 'x')) t(id, v);\n",
+        ),
+    ]);
+    ok(
+        &dup_key_proto.arc(&[
+            "operation",
+            "record",
+            "compare-tables",
+            "--on",
+            "a",
+            "--read",
+            "other=b",
+            "--name",
+            "bad_dup",
+            "--arg",
+            "keys=id",
+        ]),
+        "record compare-tables with duplicate key",
+    );
+    let out = dup_key_proto.arc(&["run"]);
+    assert!(
+        !out.status.success(),
+        "duplicate key in keyed compare must fail run"
+    );
+}
+
+#[test]
+fn record_join_range_runs_asof_nearest_tolerance_between_and_overlap() {
+    let protocol = protocol_with_tables(&[
+        (
+            "orders",
+            "CREATE OR REPLACE TABLE orders AS SELECT * FROM (VALUES \
+             (1, 'a', DATE '2026-01-05'), (2, 'a', DATE '2026-01-09'), \
+             (3, 'a', DATE '2026-01-20'), (4, 'b', DATE '2026-01-10')) t(order_id, product, order_date);\n",
+        ),
+        (
+            "prices",
+            "CREATE OR REPLACE TABLE prices AS SELECT * FROM (VALUES \
+             ('a', DATE '2026-01-01', 10), ('a', DATE '2026-01-10', 12)) t(product, valid_from, unit_price);\n",
+        ),
+        (
+            "events",
+            "CREATE OR REPLACE TABLE events AS SELECT * FROM (VALUES (1, 3), (2, 10), (3, 25)) t(e, v);\n",
+        ),
+        (
+            "bands",
+            "CREATE OR REPLACE TABLE bands AS SELECT * FROM (VALUES ('low', 0, 10), ('mid', 10, 20)) t(band, lo, hi);\n",
+        ),
+        (
+            "spans_a",
+            "CREATE OR REPLACE TABLE spans_a AS SELECT * FROM (VALUES (1, 1, 5), (2, 5, 8)) t(id, s, f);\n",
+        ),
+        (
+            "spans_b",
+            "CREATE OR REPLACE TABLE spans_b AS SELECT * FROM (VALUES (10, 4, 6), (20, 8, 10)) t(bid, rs, rf);\n",
+        ),
+    ]);
+    ok(
+        &protocol.arc(&[
+            "operation",
+            "record",
+            "join-range",
+            "--on",
+            "orders",
+            "--read",
+            "other=prices",
+            "--name",
+            "asof_back",
+            "--arg",
+            "on=order_date",
+            "--arg",
+            "other_on=valid_from",
+            "--arg",
+            "by=product",
+        ]),
+        "record asof backward",
+    );
+    ok(
+        &protocol.arc(&[
+            "operation",
+            "record",
+            "join-range",
+            "--on",
+            "orders",
+            "--read",
+            "other=prices",
+            "--name",
+            "asof_nearest",
+            "--arg",
+            "on=order_date",
+            "--arg",
+            "other_on=valid_from",
+            "--arg",
+            "by=product",
+            "--arg",
+            "direction=nearest",
+            "--arg",
+            "tolerance=3",
+        ]),
+        "record asof nearest with tolerance",
+    );
+    ok(
+        &protocol.arc(&[
+            "operation",
+            "record",
+            "join-range",
+            "--on",
+            "events",
+            "--read",
+            "other=bands",
+            "--name",
+            "in_band",
+            "--arg",
+            "mode=between",
+            "--arg",
+            "kind=inner",
+            "--arg",
+            "on=v",
+            "--arg",
+            "range_start=lo",
+            "--arg",
+            "range_end=hi",
+            "--arg",
+            "bounds=half_open",
+        ]),
+        "record between half_open",
+    );
+    ok(
+        &protocol.arc(&[
+            "operation",
+            "record",
+            "join-range",
+            "--on",
+            "spans_a",
+            "--read",
+            "other=spans_b",
+            "--name",
+            "overlapped",
+            "--arg",
+            "mode=overlap",
+            "--arg",
+            "kind=inner",
+            "--arg",
+            "on=s",
+            "--arg",
+            "end_column=f",
+            "--arg",
+            "range_start=rs",
+            "--arg",
+            "range_end=rf",
+            "--arg",
+            "bounds=half_open",
+        ]),
+        "record overlap half_open",
+    );
+    assert_step_lineage(&protocol, "asof_back", &["orders", "prices"]);
+    assert_step_lineage(&protocol, "asof_nearest", &["orders", "prices"]);
+    assert_step_lineage(&protocol, "in_band", &["events", "bands"]);
+    assert_step_lineage(&protocol, "overlapped", &["spans_a", "spans_b"]);
+    ok(&protocol.arc(&["run"]), "arc run");
+
+    let db = duckdb::Connection::open(protocol.dir.join("shop.duckdb")).unwrap();
+    let back: Vec<(i32, Option<i32>)> = db
+        .prepare("SELECT order_id, prices_unit_price FROM asof_back ORDER BY order_id")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(
+        back,
+        vec![(1, Some(10)), (2, Some(10)), (3, Some(12)), (4, None)]
+    );
+
+    let nearest: Vec<(i32, Option<i32>)> = db
+        .prepare("SELECT order_id, prices_unit_price FROM asof_nearest ORDER BY order_id")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(
+        nearest,
+        vec![(1, None), (2, Some(12)), (3, None), (4, None)]
+    );
+
+    let bands: Vec<(i32, String)> = db
+        .prepare("SELECT e, bands_band FROM in_band ORDER BY e, bands_band")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(bands, vec![(1, "low".to_string()), (2, "mid".to_string())]);
+
+    let overlaps: Vec<(i32, i32)> = db
+        .prepare("SELECT id, spans_b_bid FROM overlapped ORDER BY id, spans_b_bid")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(overlaps, vec![(1, 10), (2, 10)]);
+}
+
+#[test]
+fn record_join_fuzzy_runs_normalised_best_only_scored_and_catches_collision() {
+    let protocol = protocol_with_tables(&[
+        (
+            "raw_names",
+            "CREATE OR REPLACE TABLE raw_names AS SELECT * FROM (VALUES \
+             (1, 'Bob  Okafor', 'uk'), (2, 'Carla Díaz', 'uk'), (3, 'Stranger', 'uk'), (4, NULL, 'uk')) t(id, customer, region);\n",
+        ),
+        (
+            "canon",
+            "CREATE OR REPLACE TABLE canon AS SELECT * FROM (VALUES \
+             (10, 'Bob Okafor', 'uk'), (11, 'Bob Okaforr', 'uk'), (12, 'Carla Diaz', 'uk'), (13, 'Bob Okafor', 'us')) t(cid, name, region);\n",
+        ),
+    ]);
+    ok(
+        &protocol.arc(&[
+            "operation",
+            "record",
+            "join-fuzzy",
+            "--on",
+            "raw_names",
+            "--read",
+            "other=canon",
+            "--name",
+            "matched",
+            "--arg",
+            "left_column=customer",
+            "--arg",
+            "right_column=name",
+            "--arg",
+            "metric=jaro_winkler",
+            "--arg",
+            "threshold=0.9",
+            "--arg",
+            "kind=left",
+            "--arg",
+            "block_by=region",
+            "--arg",
+            "best_only=true",
+            "--arg",
+            "score_column=sim",
+            "--arg",
+            "prefix=c_",
+        ]),
+        "record join-fuzzy",
+    );
+    assert_step_lineage(&protocol, "matched", &["raw_names", "canon"]);
+    ok(&protocol.arc(&["run"]), "arc run");
+
+    let db = duckdb::Connection::open(protocol.dir.join("shop.duckdb")).unwrap();
+    let rows: Vec<(i32, Option<i32>, Option<f64>)> = db
+        .prepare("SELECT id, c_cid, sim FROM matched ORDER BY id")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(rows.len(), 4);
+    assert_eq!(rows[0].0, 1);
+    assert_eq!(rows[0].1, Some(10));
+    assert!(rows[0].2.unwrap() > 0.95);
+    assert_eq!(rows[1].0, 2);
+    assert_eq!(rows[1].1, Some(12));
+    assert!((rows[1].2.unwrap() - 1.0).abs() < 1e-9);
+    assert_eq!(rows[2], (3, None, None));
+    assert_eq!(rows[3], (4, None, None));
+
+    // Score column colliding with existing column fails run via transaction ALTER RENAME.
+    let collide = protocol_with_tables(&[
+        (
+            "a",
+            "CREATE OR REPLACE TABLE a AS SELECT 1 AS id, 'alice' AS name;\n",
+        ),
+        (
+            "b",
+            "CREATE OR REPLACE TABLE b AS SELECT 1 AS id, 'alice' AS name;\n",
+        ),
+    ]);
+    ok(
+        &collide.arc(&[
+            "operation",
+            "record",
+            "join-fuzzy",
+            "--on",
+            "a",
+            "--read",
+            "other=b",
+            "--name",
+            "bad_score",
+            "--arg",
+            "left_column=name",
+            "--arg",
+            "threshold=0.9",
+            "--arg",
+            "score_column=id",
+        ]),
+        "record join-fuzzy colliding score_column",
+    );
+    let out = collide.arc(&["run"]);
+    assert!(
+        !out.status.success(),
+        "colliding score_column must fail run"
+    );
+}
+
+#[test]
+fn record_group_matches_runs_connected_components_with_cycles_and_optional_nodes() {
+    let protocol = protocol_with_tables(&[
+        (
+            "pairs",
+            "CREATE OR REPLACE TABLE pairs AS SELECT * FROM (VALUES (1, 2), (2, 3), (3, 1), (4, 5), (NULL, 9)) t(a, b);\n",
+        ),
+        (
+            "all_nodes",
+            "CREATE OR REPLACE TABLE all_nodes AS SELECT * FROM (VALUES (1), (2), (3), (4), (5), (6), (NULL)) t(rec_id);\n",
+        ),
+    ]);
+    ok(
+        &protocol.arc(&[
+            "operation",
+            "record",
+            "group-matches",
+            "--on",
+            "pairs",
+            "--name",
+            "pairs_only",
+            "--arg",
+            "left_column=a",
+            "--arg",
+            "right_column=b",
+        ]),
+        "record group-matches pairs only",
+    );
+    ok(
+        &protocol.arc(&[
+            "operation",
+            "record",
+            "group-matches",
+            "--on",
+            "pairs",
+            "--read",
+            "nodes=all_nodes",
+            "--name",
+            "with_singletons",
+            "--arg",
+            "left_column=a",
+            "--arg",
+            "right_column=b",
+            "--arg",
+            "node_column=rec_id",
+            "--arg",
+            "id_column=record_id",
+            "--arg",
+            "group_column=cluster_id",
+        ]),
+        "record group-matches with nodes",
+    );
+    assert_step_lineage(&protocol, "pairs_only", &["pairs"]);
+    assert_step_lineage(&protocol, "with_singletons", &["pairs", "all_nodes"]);
+    ok(&protocol.arc(&["run"]), "arc run");
+
+    let db = duckdb::Connection::open(protocol.dir.join("shop.duckdb")).unwrap();
+    let pairs_only: Vec<(i32, i32)> = db
+        .prepare("SELECT id, group_id FROM pairs_only ORDER BY id")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(pairs_only, vec![(1, 1), (2, 1), (3, 1), (4, 4), (5, 4)]);
+
+    let with_singletons: Vec<(i32, i32)> = db
+        .prepare("SELECT record_id, cluster_id FROM with_singletons ORDER BY record_id")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(
+        with_singletons,
+        vec![(1, 1), (2, 1), (3, 1), (4, 4), (5, 4), (6, 6)]
+    );
+
+    // 5,000-node chain runs in O(V) state via USING KEY and collapses into group 1.
+    let chain = protocol_with_tables(&[(
+        "chain_pairs",
+        "CREATE OR REPLACE TABLE chain_pairs AS SELECT i AS a, i + 1 AS b FROM range(1, 5000) t(i);\n",
+    )]);
+    ok(
+        &chain.arc(&[
+            "operation",
+            "record",
+            "group-matches",
+            "--on",
+            "chain_pairs",
+            "--name",
+            "chain_groups",
+            "--arg",
+            "left_column=a",
+            "--arg",
+            "right_column=b",
+        ]),
+        "record group-matches 5000-node chain",
+    );
+    assert_step_lineage(&chain, "chain_groups", &["chain_pairs"]);
+    ok(&chain.arc(&["run"]), "arc run 5000-node chain");
+    let cdb = duckdb::Connection::open(chain.dir.join("shop.duckdb")).unwrap();
+    let stats: (i64, i64, i64) = cdb
+        .query_row(
+            "SELECT count(*), min(group_id), max(group_id) FROM chain_groups",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(stats, (5000, 1, 1));
+}
+
+#[test]
+fn record_merge_tables_runs_all_six_modes_and_guards_errors() {
+    let protocol = protocol_with_tables(&[
+        (
+            "target",
+            "CREATE OR REPLACE TABLE target AS SELECT * FROM (VALUES (1, 'a', 10), (2, 'b', 20), (3, 'c', 30)) t(id, name, qty);\n",
+        ),
+        (
+            "inc",
+            "CREATE OR REPLACE TABLE inc AS SELECT * FROM (VALUES (2, 'B', 25), (4, 'd', 40), (NULL, 'nk', 0)) t(id, name, qty);\n",
+        ),
+        (
+            "flagged",
+            "CREATE OR REPLACE TABLE flagged AS SELECT * FROM (VALUES (1, 'U', 'A', 11), (2, 'D', NULL, NULL), (5, 'I', 'e', 50)) t(id, flag, name, qty);\n",
+        ),
+        (
+            "sales",
+            "CREATE OR REPLACE TABLE sales AS SELECT * FROM (VALUES \
+             (1, 'north', DATE '2026-01-03', 10), (2, 'north', DATE '2026-01-20', 20), \
+             (3, 'south', DATE '2026-01-05', 30), (4, NULL, DATE '2026-01-06', 40), \
+             (9, 'south', DATE '2026-01-10', 90)) t(order_id, region, order_date, amount);\n",
+        ),
+        (
+            "fresh",
+            "CREATE OR REPLACE TABLE fresh AS SELECT * FROM (VALUES \
+             (2, 'north', DATE '2026-01-20', 21), (7, 'north', DATE '2026-01-25', 70), \
+             (8, NULL, DATE '2026-01-07', 80)) t(order_id, region, order_date, amount);\n",
+        ),
+        (
+            "dim",
+            "CREATE OR REPLACE TABLE dim AS SELECT * FROM (VALUES \
+             (1, 'Leeds', DATE '2025-01-01', NULL::DATE), (2, 'York', DATE '2025-01-01', NULL), \
+             (3, NULL, DATE '2025-01-01', NULL), (5, 'Hull', DATE '2025-01-01', NULL), \
+             (2, 'Ely', DATE '2024-01-01', DATE '2025-01-01')) t(id, city, valid_from, valid_to);\n",
+        ),
+        (
+            "dim_inc",
+            "CREATE OR REPLACE TABLE dim_inc AS SELECT * FROM (VALUES (1, 'Bath'), (2, 'York'), (3, 'Wells'), (4, 'Rye'), (NULL, 'x')) t(id, city);\n",
+        ),
+    ]);
+
+    ok(
+        &protocol.arc(&[
+            "operation",
+            "record",
+            "merge-tables",
+            "--on",
+            "target",
+            "--read",
+            "other=inc",
+            "--name",
+            "m_upsert",
+            "--arg",
+            "keys=id",
+        ]),
+        "record upsert",
+    );
+    ok(
+        &protocol.arc(&[
+            "operation",
+            "record",
+            "merge-tables",
+            "--on",
+            "target",
+            "--read",
+            "other=inc",
+            "--name",
+            "m_update",
+            "--arg",
+            "mode=update_only",
+            "--arg",
+            "keys=id",
+            "--arg",
+            "columns=qty",
+        ]),
+        "record update_only",
+    );
+    ok(
+        &protocol.arc(&[
+            "operation",
+            "record",
+            "merge-tables",
+            "--on",
+            "target",
+            "--read",
+            "other=inc",
+            "--name",
+            "m_insert",
+            "--arg",
+            "mode=insert_new",
+            "--arg",
+            "keys=id",
+        ]),
+        "record insert_new",
+    );
+    ok(
+        &protocol.arc(&[
+            "operation",
+            "record",
+            "merge-tables",
+            "--on",
+            "target",
+            "--read",
+            "other=flagged",
+            "--name",
+            "m_sync",
+            "--arg",
+            "mode=sync_flag",
+            "--arg",
+            "keys=id",
+            "--arg",
+            "flag_column=flag",
+        ]),
+        "record sync_flag",
+    );
+    ok(
+        &protocol.arc(&[
+            "operation",
+            "record",
+            "merge-tables",
+            "--on",
+            "sales",
+            "--read",
+            "other=fresh",
+            "--name",
+            "m_slice_part",
+            "--arg",
+            "mode=replace_slice",
+            "--arg",
+            "slice_by=region",
+        ]),
+        "record replace_slice partition",
+    );
+    ok(
+        &protocol.arc(&[
+            "operation",
+            "record",
+            "merge-tables",
+            "--on",
+            "sales",
+            "--read",
+            "other=fresh",
+            "--name",
+            "m_slice_range",
+            "--arg",
+            "mode=replace_slice",
+            "--arg",
+            "range_column=order_date",
+        ]),
+        "record replace_slice range",
+    );
+    ok(
+        &protocol.arc(&[
+            "operation",
+            "record",
+            "merge-tables",
+            "--on",
+            "dim",
+            "--read",
+            "other=dim_inc",
+            "--name",
+            "m_history",
+            "--arg",
+            "mode=history",
+            "--arg",
+            "keys=id",
+            "--arg",
+            "columns=city",
+            "--arg",
+            "effective_at=DATE '2026-03-01'",
+        ]),
+        "record history",
+    );
+    assert_step_lineage(&protocol, "m_upsert", &["target", "inc"]);
+    assert_step_lineage(&protocol, "m_sync", &["target", "flagged"]);
+    assert_step_lineage(&protocol, "m_slice_part", &["sales", "fresh"]);
+    assert_step_lineage(&protocol, "m_history", &["dim", "dim_inc", "m_history"]);
+    ok(&protocol.arc(&["run"]), "arc run");
+
+    let db = duckdb::Connection::open(protocol.dir.join("shop.duckdb")).unwrap();
+    let read_triples = |tbl: &str| -> Vec<(i32, String, i32)> {
+        db.prepare(&format!("SELECT id, name, qty FROM {tbl} ORDER BY id"))
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    };
+    // Baseline `target` stays untouched.
+    assert_eq!(
+        read_triples("target"),
+        vec![
+            (1, "a".to_string(), 10),
+            (2, "b".to_string(), 20),
+            (3, "c".to_string(), 30),
+        ]
+    );
+    assert_eq!(
+        read_triples("m_upsert"),
+        vec![
+            (1, "a".to_string(), 10),
+            (2, "B".to_string(), 25),
+            (3, "c".to_string(), 30),
+            (4, "d".to_string(), 40),
+        ]
+    );
+    assert_eq!(
+        read_triples("m_update"),
+        vec![
+            (1, "a".to_string(), 10),
+            (2, "b".to_string(), 25),
+            (3, "c".to_string(), 30),
+        ]
+    );
+    assert_eq!(
+        read_triples("m_insert"),
+        vec![
+            (1, "a".to_string(), 10),
+            (2, "b".to_string(), 20),
+            (3, "c".to_string(), 30),
+            (4, "d".to_string(), 40),
+        ]
+    );
+    assert_eq!(
+        read_triples("m_sync"),
+        vec![
+            (1, "A".to_string(), 11),
+            (3, "c".to_string(), 30),
+            (5, "e".to_string(), 50),
+        ]
+    );
+    let part_ids: Vec<i32> = db
+        .prepare("SELECT order_id FROM m_slice_part ORDER BY order_id")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(part_ids, vec![2, 3, 7, 8, 9]);
+
+    let range_ids: Vec<i32> = db
+        .prepare("SELECT order_id FROM m_slice_range ORDER BY order_id")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(range_ids, vec![1, 2, 3, 4, 7, 8]);
+
+    let hist_count: i64 = db
+        .query_row("SELECT count(*) FROM m_history", [], |r| r.get(0))
+        .unwrap();
+    let hist_open: i64 = db
+        .query_row(
+            "SELECT count(*) FROM m_history WHERE valid_to IS NULL",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!((hist_count, hist_open), (8, 5));
+
+    // Duplicate key in incoming fails cleanly.
+    let bad_dup = protocol_with_tables(&[
+        (
+            "t",
+            "CREATE OR REPLACE TABLE t AS SELECT 1 AS id, 'a' AS v;\n",
+        ),
+        (
+            "s",
+            "CREATE OR REPLACE TABLE s AS SELECT * FROM (VALUES (1, 'x'), (1, 'y')) p(id, v);\n",
+        ),
+    ]);
+    ok(
+        &bad_dup.arc(&[
+            "operation",
+            "record",
+            "merge-tables",
+            "--on",
+            "t",
+            "--read",
+            "other=s",
+            "--name",
+            "out",
+            "--arg",
+            "keys=id",
+        ]),
+        "record merge dup",
+    );
+    assert!(!bad_dup.arc(&["run"]).status.success());
+
+    // Unknown sync flag fails cleanly.
+    let bad_flag = protocol_with_tables(&[
+        (
+            "t",
+            "CREATE OR REPLACE TABLE t AS SELECT 1 AS id, 'a' AS v;\n",
+        ),
+        (
+            "s",
+            "CREATE OR REPLACE TABLE s AS SELECT 1 AS id, 'X' AS flag, 'b' AS v;\n",
+        ),
+    ]);
+    ok(
+        &bad_flag.arc(&[
+            "operation",
+            "record",
+            "merge-tables",
+            "--on",
+            "t",
+            "--read",
+            "other=s",
+            "--name",
+            "out",
+            "--arg",
+            "mode=sync_flag",
+            "--arg",
+            "keys=id",
+            "--arg",
+            "flag_column=flag",
+        ]),
+        "record merge bad flag",
+    );
+    assert!(!bad_flag.arc(&["run"]).status.success());
+}
+
+#[test]
+fn record_pick_survivor_runs_per_field_rules_and_filter_nulls() {
+    let protocol = protocol_with_tables(&[(
+        "recs",
+        "CREATE OR REPLACE TABLE recs AS SELECT * FROM (VALUES \
+         (1, 'Bob Okafor', NULL, DATE '2026-01-01', 'vip'), \
+         (1, 'Bob  Okafor', 'bob@example.org', DATE '2025-06-01', 'beta'), \
+         (1, 'B. Okafor', 'bob.old@example.org', DATE '2024-01-01', 'vip'), \
+         (4, 'Carla Diaz', NULL, DATE '2026-02-01', NULL)) t(group_id, name, email, updated, tag);\n",
+    )]);
+    ok(
+        &protocol.arc(&[
+            "operation",
+            "record",
+            "pick-survivor",
+            "--on",
+            "recs",
+            "--name",
+            "survivors",
+            "--arg",
+            "group_by=group_id",
+            "--arg",
+            "default_order_by=updated",
+            "--arg",
+            r#"rules=[{"column":"name","strategy":"latest","as":"name_latest","ignore_nulls":false},{"column":"email","strategy":"latest","as":"email_latest_known"},{"column":"updated","strategy":"max"},{"column":"tag","strategy":"concat","separator":"|","as":"tags"}]"#,
+            "--arg",
+            "count_column=merged",
+        ]),
+        "record pick-survivor",
+    );
+    assert_step_lineage(&protocol, "survivors", &["recs"]);
+    ok(&protocol.arc(&["run"]), "arc run");
+
+    type SurvivorRow = (i32, String, Option<String>, Option<String>, i64);
+    let db = duckdb::Connection::open(protocol.dir.join("shop.duckdb")).unwrap();
+    let rows: Vec<SurvivorRow> = db
+        .prepare("SELECT group_id, name_latest, email_latest_known, tags, merged FROM survivors ORDER BY group_id")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(
+        rows,
+        vec![
+            (
+                1,
+                "Bob Okafor".to_string(),
+                Some("bob@example.org".to_string()),
+                Some("beta|vip".to_string()),
+                3,
+            ),
+            (4, "Carla Diaz".to_string(), None, None, 1),
+        ]
+    );
+}
+
 // --------------------------------------------------------------------- mcp
 
 #[cfg(feature = "mcp")]
@@ -3225,6 +4449,48 @@ mod mcp {
             agent.files(),
             terminal.files(),
             "MCP and CLI wrote different bytes for number/boolean arguments"
+        );
+    }
+
+    #[test]
+    fn mcp_and_cli_record_pick_survivor_object_array_identically() {
+        let terminal = Protocol::new();
+        let agent = Protocol::new();
+        ok(
+            &terminal.arc(&[
+                "operation",
+                "record",
+                "pick-survivor",
+                "--on",
+                "orders",
+                "--name",
+                "golden",
+                "--arg",
+                "group_by=id",
+                "--arg",
+                r#"rules=[{"column":"amount","strategy":"max","as":"best_amount"}]"#,
+            ]),
+            "terminal pick-survivor",
+        );
+        let result = call_operation_record(
+            agent.history.parent().unwrap(),
+            &agent.history,
+            json!({
+                "dir": agent.dir.to_str().unwrap(),
+                "operation": "pick-survivor",
+                "on": "orders",
+                "name": "golden",
+                "arguments": {
+                    "group_by": ["id"],
+                    "rules": [{ "column": "amount", "strategy": "max", "as": "best_amount" }],
+                },
+            }),
+        );
+        assert_eq!(result["isError"], false, "pick-survivor mcp: {result}");
+        assert_eq!(
+            agent.files(),
+            terminal.files(),
+            "MCP and CLI wrote different bytes for array-of-object arguments"
         );
     }
 

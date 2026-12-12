@@ -5459,8 +5459,8 @@ fn group_matches_parameters() -> serde_json::Value {
 }
 
 /// The SQL step of [`GROUP_MATCHES`]: computes undirected connected components
-/// with `WITH RECURSIVE`, assigning each record the minimum id reachable from
-/// it.
+/// with `WITH RECURSIVE ... USING KEY`, keeping one row per record (`O(V)`
+/// working state) while propagating the minimum reachable id across edges.
 fn group_matches_sql(recording: &Recording) -> String {
     let step = quote_ident(recording.name);
     let t = from_ident(recording.on);
@@ -5501,14 +5501,18 @@ fn group_matches_sql(recording: &Recording) -> String {
            __arc_nodes AS (\n    \
              SELECT __arc_a AS __arc_id FROM __arc_edges{nodes_union}\n  \
            ),\n  \
-           __arc_reach(__arc_id, __arc_member) AS (\n    \
+           __arc_reach(__arc_id, __arc_group) USING KEY (__arc_id) AS (\n    \
              SELECT __arc_id, __arc_id FROM __arc_nodes\n    \
              UNION\n    \
-             SELECT r.__arc_id, e.__arc_b FROM __arc_reach AS r JOIN __arc_edges AS e ON e.__arc_a = r.__arc_member\n  \
+             SELECT e.__arc_b, min(r.__arc_group)\n    \
+             FROM __arc_reach AS r\n    \
+             JOIN __arc_edges AS e ON e.__arc_a = r.__arc_id\n    \
+             JOIN recurring.__arc_reach AS cur ON cur.__arc_id = e.__arc_b\n    \
+             WHERE r.__arc_group < cur.__arc_group\n    \
+             GROUP BY e.__arc_b\n  \
            )\n\
-         SELECT __arc_id AS {id_col}, min(__arc_member) AS {group_col}\n\
+         SELECT __arc_id AS {id_col}, __arc_group AS {group_col}\n\
          FROM __arc_reach\n\
-         GROUP BY __arc_id\n\
          ORDER BY __arc_id;\n"
     )
 }
@@ -5586,7 +5590,7 @@ fn merge_tables_parameters() -> serde_json::Value {
                 "items": { "type": "string", "x-kind": "column", "x-of": ["table", "other"] },
                 "minItems": 1,
                 "description": "Key columns matching rows between `table` and `other`. Required for every mode except `replace_slice` (where it is refused). \
-                    Duplicate non-null keys in `other` fail the run.",
+                    Duplicate non-null keys in `other` fail the run; incoming rows in `other` whose key is NULL are ignored.",
             },
             "columns": {
                 "type": "array",
@@ -11563,7 +11567,8 @@ mod tests {
             arguments: &args,
         });
         assert!(sql.contains("WITH RECURSIVE"));
-        assert!(sql.contains("SELECT __arc_id AS id, min(__arc_member) AS group_id"));
+        assert!(sql.contains("USING KEY (__arc_id)"));
+        assert!(sql.contains("SELECT __arc_id AS id, __arc_group AS group_id"));
         assert!(!sql.contains("FROM people"));
 
         let with_nodes = Reads(vec![
@@ -11589,7 +11594,7 @@ mod tests {
             node_sql
                 .contains("SELECT person_id AS __arc_id FROM people WHERE person_id IS NOT NULL")
         );
-        assert!(node_sql.contains("SELECT __arc_id AS record_id, min(__arc_member) AS cluster_id"));
+        assert!(node_sql.contains("SELECT __arc_id AS record_id, __arc_group AS cluster_id"));
 
         assert!(group_matches_reads_checks(&with_nodes, &args).is_err());
         assert!(group_matches_reads_checks(&pairs_only, &node_args).is_err());
