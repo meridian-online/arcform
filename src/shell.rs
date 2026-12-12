@@ -540,14 +540,27 @@ mod tests {
             ),
         ] {
             let dir = tempfile::tempdir().unwrap();
-            let mut cmd = command(line);
-            cmd.current_dir(dir.path()).process_group(0);
-            // SAFETY: `signal` is async-signal-safe and takes no pointers.
-            unsafe {
-                cmd.pre_exec(|| {
-                    libc::signal(libc::SIGINT, libc::SIG_IGN);
-                    Ok(())
-                });
+            // Ignore SIGINT in a small `sh` wrapper before `exec`ing brush so
+            // `Command::spawn` stays on `posix_spawn` instead of `fork()`ing the
+            // full unit-test process (which can hit Linux ENOMEM after DuckDB tests).
+            let inner = command(line);
+            let mut cmd = Command::new("sh");
+            cmd.arg("-c")
+                .arg("trap '' INT; exec \"$@\"")
+                .arg("sh")
+                .arg(inner.get_program())
+                .args(inner.get_args())
+                .current_dir(dir.path())
+                .process_group(0);
+            for (k, v) in inner.get_envs() {
+                match v {
+                    Some(v) => {
+                        cmd.env(k, v);
+                    }
+                    None => {
+                        cmd.env_remove(k);
+                    }
+                }
             }
             let mut child = cmd.spawn().unwrap();
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);

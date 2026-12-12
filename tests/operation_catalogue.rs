@@ -72,6 +72,15 @@ const ENCODE_COLUMN: &str = "encode-column";
 const SCALE_COLUMN: &str = "scale-column";
 const MAP_SCHEMA: &str = "map-schema";
 const CLUSTER_VALUES: &str = "cluster-values";
+const FIND_SIMILAR: &str = "find-similar";
+const FIND_OUTLIERS: &str = "find-outliers";
+const FIND_ITEMSETS: &str = "find-itemsets";
+const EVALUATE_MODEL: &str = "evaluate-model";
+const BUILD_FEATURES: &str = "build-features";
+const WALK_GRAPH: &str = "walk-graph";
+const FIT_REGRESSION: &str = "fit-regression";
+const CLASSIFY_NEIGHBOURS: &str = "classify-neighbours";
+const RESAMPLE_SERIES: &str = "resample-series";
 const READ_DELIMITED: &str = "read-delimited";
 const LIST_FILES: &str = "list-files";
 const GENERATE_ROWS: &str = "generate-rows";
@@ -328,6 +337,15 @@ fn list_prints_each_operation_with_a_sentence() {
         SCALE_COLUMN,
         MAP_SCHEMA,
         CLUSTER_VALUES,
+        FIND_SIMILAR,
+        FIND_OUTLIERS,
+        FIND_ITEMSETS,
+        EVALUATE_MODEL,
+        BUILD_FEATURES,
+        WALK_GRAPH,
+        FIT_REGRESSION,
+        CLASSIFY_NEIGHBOURS,
+        RESAMPLE_SERIES,
         READ_DELIMITED,
         LIST_FILES,
         GENERATE_ROWS,
@@ -385,6 +403,15 @@ fn list_prints_each_operation_with_a_sentence() {
         SCALE_COLUMN,
         MAP_SCHEMA,
         CLUSTER_VALUES,
+        FIND_SIMILAR,
+        FIND_OUTLIERS,
+        FIND_ITEMSETS,
+        EVALUATE_MODEL,
+        BUILD_FEATURES,
+        WALK_GRAPH,
+        FIT_REGRESSION,
+        CLASSIFY_NEIGHBOURS,
+        RESAMPLE_SERIES,
         READ_DELIMITED,
         LIST_FILES,
         GENERATE_ROWS,
@@ -621,6 +648,15 @@ fn describe_prints_each_operator_and_each_operation_in_its_own_keys() {
         SCALE_COLUMN,
         MAP_SCHEMA,
         CLUSTER_VALUES,
+        FIND_SIMILAR,
+        FIND_OUTLIERS,
+        FIND_ITEMSETS,
+        EVALUATE_MODEL,
+        BUILD_FEATURES,
+        WALK_GRAPH,
+        FIT_REGRESSION,
+        CLASSIFY_NEIGHBOURS,
+        RESAMPLE_SERIES,
         READ_DELIMITED,
         LIST_FILES,
         GENERATE_ROWS,
@@ -1016,6 +1052,15 @@ fn list_prints_the_operations_and_no_operator() {
             SCALE_COLUMN,
             MAP_SCHEMA,
             CLUSTER_VALUES,
+            FIND_SIMILAR,
+            FIND_OUTLIERS,
+            FIND_ITEMSETS,
+            EVALUATE_MODEL,
+            BUILD_FEATURES,
+            WALK_GRAPH,
+            FIT_REGRESSION,
+            CLASSIFY_NEIGHBOURS,
+            RESAMPLE_SERIES,
             READ_DELIMITED,
             LIST_FILES,
             GENERATE_ROWS,

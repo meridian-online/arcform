@@ -574,9 +574,25 @@ mod tests {
         for op in crate::record::operations() {
             let expected = match op.long_name {
                 "read-file" | "read-delimited" | "list-files" | "generate-rows" => Stage::Connect,
-                "join-tables" | "append-rows" | "join-positional" | "set-operation"
-                | "compare-tables" | "join-range" | "join-fuzzy" | "group-matches"
-                | "merge-tables" | "pick-survivor" => Stage::Model,
+                "join-tables"
+                | "append-rows"
+                | "join-positional"
+                | "set-operation"
+                | "compare-tables"
+                | "join-range"
+                | "join-fuzzy"
+                | "group-matches"
+                | "merge-tables"
+                | "pick-survivor"
+                | "find-similar"
+                | "find-outliers"
+                | "find-itemsets"
+                | "evaluate-model"
+                | "build-features"
+                | "walk-graph"
+                | "fit-regression"
+                | "classify-neighbours"
+                | "resample-series" => Stage::Model,
                 _ => Stage::Shape,
             };
             assert_eq!(stage(op.long_name), Some(expected), "{}", op.long_name);

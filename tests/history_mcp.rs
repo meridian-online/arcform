@@ -94,6 +94,12 @@ impl Protocol {
     fn call_ok(&self, tool: &str, arguments: Value) -> Value {
         let result = self.call(tool, arguments);
         assert_ne!(result["isError"], true, "{result}");
+        if let Some(structured) = result.get("structuredContent") {
+            assert!(
+                structured.is_object(),
+                "{tool}: structuredContent must be a JSON object per MCP schema, got {structured}"
+            );
+        }
         serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap()
     }
 }
