@@ -4480,6 +4480,36 @@ fn promote_headers_checks(arguments: &serde_json::Map<String, serde_json::Value>
     Ok(())
 }
 
+/// Shared recursive deduplication CTE for [`PROMOTE_HEADERS`] `promote` and
+/// `clean` modes: walks `__arc_named` in column order and assigns each column
+/// either its `base_name` or the first `<base_name>_<k>` not yet in the
+/// case-folded `used` list.
+const HEADER_DEDUPE_CTE: &str = "\
+__arc_cnt AS (SELECT count(*) AS n FROM __arc_named), \
+__arc_deduped(column_index, column_name, final_name, used) AS (\
+   SELECT r.column_index, r.column_name, r.base_name, [lower(r.base_name)] \
+   FROM __arc_named r \
+   WHERE r.column_index = (SELECT min(column_index) FROM __arc_named) \
+   UNION ALL \
+   SELECT nxt.column_index, nxt.column_name, pick.cand, \
+          list_append(res.used, lower(pick.cand)) \
+   FROM __arc_deduped res \
+   JOIN __arc_named nxt ON nxt.column_index = (\
+       SELECT min(column_index) FROM __arc_named WHERE column_index > res.column_index\
+   ) \
+   CROSS JOIN LATERAL (\
+       SELECT cand FROM (\
+           SELECT nxt.base_name AS cand, 0 AS ord \
+           UNION ALL \
+           SELECT nxt.base_name || '_' || s.k AS cand, s.k AS ord \
+           FROM generate_series(2, (SELECT n FROM __arc_cnt) + 1) s(k)\
+       ) \
+       WHERE NOT list_contains(res.used, lower(cand)) \
+       ORDER BY ord \
+       LIMIT 1\
+   ) pick\
+)";
+
 /// The SQL step of [`PROMOTE_HEADERS`]: builds the projection dynamically into
 /// `__arc_headers_sql` referencing the input table directly so DuckDB lineage
 /// records the read edge, then materialises the table through `query()`.
@@ -4528,31 +4558,6 @@ fn promote_headers_sql(recording: &Recording) -> String {
                     "coalesce(nullif(trim(regexp_replace(lower(strip_accents(column_name)), '[^a-z0-9]+', '_', 'g'), '_'), ''), 'column_' || (column_index - 1))"
                 }
             };
-            let dedupe_cte = "\
-                 __arc_cnt AS (SELECT count(*) AS n FROM __arc_named), \
-                 __arc_deduped(column_index, column_name, final_name, used) AS (\
-                    SELECT r.column_index, r.column_name, r.base_name, [lower(r.base_name)] \
-                    FROM __arc_named r \
-                    WHERE r.column_index = (SELECT min(column_index) FROM __arc_named) \
-                    UNION ALL \
-                    SELECT nxt.column_index, nxt.column_name, pick.cand, \
-                           list_append(res.used, lower(pick.cand)) \
-                    FROM __arc_deduped res \
-                    JOIN __arc_named nxt ON nxt.column_index = (\
-                        SELECT min(column_index) FROM __arc_named WHERE column_index > res.column_index\
-                    ) \
-                    CROSS JOIN LATERAL (\
-                        SELECT cand FROM (\
-                            SELECT nxt.base_name AS cand, 0 AS ord \
-                            UNION ALL \
-                            SELECT nxt.base_name || '_' || s.k AS cand, s.k AS ord \
-                            FROM generate_series(2, (SELECT n FROM __arc_cnt) + 1) s(k)\
-                        ) \
-                        WHERE NOT list_contains(res.used, lower(cand)) \
-                        ORDER BY ord \
-                        LIMIT 1\
-                    ) pick\
-                 )";
             format!(
                 "WITH RECURSIVE __arc_named AS (\
                     SELECT column_index, column_name, {base_expr} AS base_name \
@@ -4562,7 +4567,7 @@ fn promote_headers_sql(recording: &Recording) -> String {
                       AND schema_name = current_schema() \
                       AND EXISTS (SELECT 1 FROM (SELECT count(*) FROM {from}))\
                  ), \
-                 {dedupe_cte} \
+                 {HEADER_DEDUPE_CTE} \
                  SELECT 'SELECT ' || string_agg(\
                     '\"' || replace(column_name, '\"', '\"\"') || '\" AS \"' || replace(final_name, '\"', '\"\"') || '\"', \
                     ', ' ORDER BY column_index\
@@ -4576,31 +4581,6 @@ fn promote_headers_sql(recording: &Recording) -> String {
                 .get("row")
                 .and_then(serde_json::Value::as_i64)
                 .unwrap_or(1);
-            let dedupe_cte = "\
-                 __arc_cnt AS (SELECT count(*) AS n FROM __arc_named), \
-                 __arc_deduped(column_index, column_name, final_name, used) AS (\
-                    SELECT r.column_index, r.column_name, r.base_name, [lower(r.base_name)] \
-                    FROM __arc_named r \
-                    WHERE r.column_index = (SELECT min(column_index) FROM __arc_named) \
-                    UNION ALL \
-                    SELECT nxt.column_index, nxt.column_name, pick.cand, \
-                           list_append(res.used, lower(pick.cand)) \
-                    FROM __arc_deduped res \
-                    JOIN __arc_named nxt ON nxt.column_index = (\
-                        SELECT min(column_index) FROM __arc_named WHERE column_index > res.column_index\
-                    ) \
-                    CROSS JOIN LATERAL (\
-                        SELECT cand FROM (\
-                            SELECT nxt.base_name AS cand, 0 AS ord \
-                            UNION ALL \
-                            SELECT nxt.base_name || '_' || s.k AS cand, s.k AS ord \
-                            FROM generate_series(2, (SELECT n FROM __arc_cnt) + 1) s(k)\
-                        ) \
-                        WHERE NOT list_contains(res.used, lower(cand)) \
-                        ORDER BY ord \
-                        LIMIT 1\
-                    ) pick\
-                 )";
             format!(
                 "WITH RECURSIVE __arc_numbered AS (\
                     SELECT row_number() OVER () AS __arc_rn, * FROM {from}\
@@ -4619,7 +4599,7 @@ fn promote_headers_sql(recording: &Recording) -> String {
                       AND c.database_name = current_database() \
                       AND c.schema_name = current_schema()\
                  ), \
-                 {dedupe_cte} \
+                 {HEADER_DEDUPE_CTE} \
                  SELECT 'SELECT ' || string_agg(\
                     '\"' || replace(column_name, '\"', '\"\"') || '\" AS \"' || replace(final_name, '\"', '\"\"') || '\"', \
                     ', ' ORDER BY column_index\
@@ -5178,8 +5158,9 @@ fn scale_column_parameters() -> serde_json::Value {
                 "default": SCALE_METHODS[0],
                 "description": "How values are rescaled: `zscore` (zero mean, unit sample \
                     standard deviation), `minmax` (mapped to `[min, max]`), `robust` (centred on \
-                    median, scaled by interquartile range), `log` (natural log), `log1p` \
-                    (`ln(x + 1)`) or `log10`.",
+                    median, scaled by interquartile range), `log` (natural log; `<= 0` becomes \
+                    NULL), `log1p` (`ln(x + 1)`; `<= -1` becomes NULL) or `log10` (`<= 0` becomes \
+                    NULL).",
             },
             "into": {
                 "type": "string",
@@ -5288,9 +5269,9 @@ fn scale_column_sql(recording: &Recording) -> String {
         "robust" => format!(
             "({val} - median({val}) OVER ({win})) / nullif(quantile_cont({val}, 0.75) OVER ({win}) - quantile_cont({val}, 0.25) OVER ({win}), 0)"
         ),
-        "log" => format!("ln({val})"),
-        "log1p" => format!("ln({val} + 1)"),
-        "log10" => format!("log10({val})"),
+        "log" => format!("CASE WHEN {val} > 0 THEN ln({val}) END"),
+        "log1p" => format!("CASE WHEN {val} > -1 THEN ln({val} + 1) END"),
+        "log10" => format!("CASE WHEN {val} > 0 THEN log10({val}) END"),
         _ => format!(
             "({val} - avg({val}) OVER ({win})) / nullif(stddev_samp({val}) OVER ({win}), 0)"
         ),
@@ -5543,6 +5524,37 @@ fn cluster_values_checks(arguments: &serde_json::Map<String, serde_json::Value>)
     Ok(())
 }
 
+/// Shared American Soundex CTE chain for [`CLUSTER_VALUES`] (`key` and `merge`
+/// modes), producing `__arc_keys(__arc_val, __arc_key)` for distinct non-null
+/// values of `col` in `from`.
+fn soundex_keys_cte(col: &str, from: &str) -> String {
+    format!(
+        "__arc_vals AS (\n\
+           SELECT DISTINCT {col} AS __arc_val, \
+                  regexp_replace(upper(strip_accents(CAST({col} AS VARCHAR))), '[^A-Z]', '', 'g') AS __arc_l\n\
+           FROM {from}\n\
+           WHERE {col} IS NOT NULL\n\
+         ),\n\
+         __arc_coded AS (\n\
+           SELECT __arc_val, __arc_l, \
+                  string_split(translate(__arc_l[1] || replace(replace(__arc_l[2:], 'H', ''), 'W', ''), \
+                                         'BFPVCGJKQSXZDTLMNR', '111122222222334556'), '') AS __arc_chars\n\
+           FROM __arc_vals\n\
+           WHERE __arc_l <> ''\n\
+         ),\n\
+         __arc_deduped AS (\n\
+           SELECT __arc_val, __arc_l, \
+                  list_filter(__arc_chars, lambda c, i: i = 1 OR c <> __arc_chars[i - 1]) AS __arc_d\n\
+           FROM __arc_coded\n\
+         ),\n\
+         __arc_keys AS (\n\
+           SELECT __arc_val, \
+                  __arc_l[1] || left(rpad(regexp_replace(array_to_string(__arc_d[2:], ''), '[^0-9]', '', 'g'), 3, '0'), 3) AS __arc_key\n\
+           FROM __arc_deduped\n\
+         )"
+    )
+}
+
 /// The SQL step of [`CLUSTER_VALUES`].
 fn cluster_values_sql(recording: &Recording) -> String {
     let table = quote_ident(recording.name);
@@ -5625,58 +5637,13 @@ fn cluster_values_sql(recording: &Recording) -> String {
             )
         }
         ("soundex", "key") => {
-            let cte = format!(
-                "__arc_vals AS (\n\
-                   SELECT DISTINCT {col} AS __arc_val, \
-                          regexp_replace(upper(strip_accents(CAST({col} AS VARCHAR))), '[^A-Z]', '', 'g') AS __arc_l\n\
-                   FROM {from}\n\
-                   WHERE {col} IS NOT NULL\n\
-                 ),\n\
-                 __arc_coded AS (\n\
-                   SELECT __arc_val, __arc_l, \
-                          string_split(translate(__arc_l[1] || replace(replace(__arc_l[2:], 'H', ''), 'W', ''), \
-                                                 'BFPVCGJKQSXZDTLMNR', '111122222222334556'), '') AS __arc_chars\n\
-                   FROM __arc_vals\n\
-                   WHERE __arc_l <> ''\n\
-                 ),\n\
-                 __arc_deduped AS (\n\
-                   SELECT __arc_val, __arc_l, \
-                          list_filter(__arc_chars, lambda c, i: i = 1 OR c <> __arc_chars[i - 1]) AS __arc_d\n\
-                   FROM __arc_coded\n\
-                 ),\n\
-                 __arc_keys AS (\n\
-                   SELECT __arc_val, \
-                          __arc_l[1] || left(rpad(regexp_replace(array_to_string(__arc_d[2:], ''), '[^0-9]', '', 'g'), 3, '0'), 3) AS __arc_key\n\
-                   FROM __arc_deduped\n\
-                 )"
-            );
+            let cte = soundex_keys_cte(&col, &from);
             ("WITH", cte, "__arc_keys", "__arc_m.__arc_key".to_string())
         }
         ("soundex", _) => {
+            let keys = soundex_keys_cte(&col, &from);
             let cte = format!(
-                "__arc_vals AS (\n\
-                   SELECT DISTINCT {col} AS __arc_val, \
-                          regexp_replace(upper(strip_accents(CAST({col} AS VARCHAR))), '[^A-Z]', '', 'g') AS __arc_l\n\
-                   FROM {from}\n\
-                   WHERE {col} IS NOT NULL\n\
-                 ),\n\
-                 __arc_coded AS (\n\
-                   SELECT __arc_val, __arc_l, \
-                          string_split(translate(__arc_l[1] || replace(replace(__arc_l[2:], 'H', ''), 'W', ''), \
-                                                 'BFPVCGJKQSXZDTLMNR', '111122222222334556'), '') AS __arc_chars\n\
-                   FROM __arc_vals\n\
-                   WHERE __arc_l <> ''\n\
-                 ),\n\
-                 __arc_deduped AS (\n\
-                   SELECT __arc_val, __arc_l, \
-                          list_filter(__arc_chars, lambda c, i: i = 1 OR c <> __arc_chars[i - 1]) AS __arc_d\n\
-                   FROM __arc_coded\n\
-                 ),\n\
-                 __arc_keys AS (\n\
-                   SELECT __arc_val, \
-                          __arc_l[1] || left(rpad(regexp_replace(array_to_string(__arc_d[2:], ''), '[^0-9]', '', 'g'), 3, '0'), 3) AS __arc_key\n\
-                   FROM __arc_deduped\n\
-                 ),\n\
+                "{keys},\n\
                  __arc_counts AS (\n\
                    SELECT k.__arc_key, t.{col} AS __arc_val, count(*) AS __arc_n\n\
                    FROM {from} AS t\n\

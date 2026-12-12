@@ -759,6 +759,88 @@ fn scale_column_runs_zscore_minmax_robust_and_log_methods() {
         })
         .unwrap();
     assert!((log1 - 2.0).abs() < 1e-9, "log10(100) = 2");
+
+    // Out-of-domain inputs (0, -1, -2) yield NULL cleanly rather than failing the run.
+    let domain = Protocol::with_seed(
+        "CREATE OR REPLACE TABLE orders AS SELECT * FROM (VALUES (1, -2.0), (2, -1.0), (3, 0.0), (4, 10.0)) AS t(id, amount);",
+    );
+    domain.ok(&[
+        "operation",
+        "record",
+        "scale-column",
+        "--on",
+        "orders",
+        "--name",
+        "s_log",
+        "--arg",
+        "column=amount",
+        "--arg",
+        "method=log",
+        "--arg",
+        "into=v",
+    ]);
+    domain.ok(&[
+        "operation",
+        "record",
+        "scale-column",
+        "--on",
+        "orders",
+        "--name",
+        "s_log1p",
+        "--arg",
+        "column=amount",
+        "--arg",
+        "method=log1p",
+        "--arg",
+        "into=v",
+    ]);
+    domain.ok(&[
+        "operation",
+        "record",
+        "scale-column",
+        "--on",
+        "orders",
+        "--name",
+        "s_log10",
+        "--arg",
+        "column=amount",
+        "--arg",
+        "method=log10",
+        "--arg",
+        "into=v",
+    ]);
+    domain.ok(&["run"]);
+    let ddb = domain.db();
+    let log_vals: Vec<Option<f64>> = ddb
+        .prepare("SELECT v FROM s_log ORDER BY id")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert!(log_vals[0].is_none() && log_vals[1].is_none() && log_vals[2].is_none());
+    assert!((log_vals[3].unwrap() - 10.0_f64.ln()).abs() < 1e-9);
+
+    let log1p_vals: Vec<Option<f64>> = ddb
+        .prepare("SELECT v FROM s_log1p ORDER BY id")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert!(log1p_vals[0].is_none() && log1p_vals[1].is_none());
+    assert!(log1p_vals[2].unwrap().abs() < 1e-9);
+    assert!((log1p_vals[3].unwrap() - 11.0_f64.ln()).abs() < 1e-9);
+
+    let log10_vals: Vec<Option<f64>> = ddb
+        .prepare("SELECT v FROM s_log10 ORDER BY id")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert!(log10_vals[0].is_none() && log10_vals[1].is_none() && log10_vals[2].is_none());
+    assert!((log10_vals[3].unwrap() - 1.0).abs() < 1e-9);
 }
 
 #[test]
@@ -1150,7 +1232,7 @@ fn cli_and_mcp_record_identical_models_for_all_eight_operations() {
 #[test]
 fn protocol_read_discovers_input_and_output_lineage_for_all_eight_operations() {
     let p = Protocol::new();
-    let specs: [(&str, &str, &[&str]); 8] = [
+    let specs: [(&str, &str, &[&str]); 10] = [
         ("reorder-columns", "s_reorder", &["--arg", "columns=amount"]),
         (
             "split-column",
@@ -1165,6 +1247,16 @@ fn protocol_read_discovers_input_and_output_lineage_for_all_eight_operations() {
             ],
         ),
         ("promote-headers", "s_headers", &["--arg", "mode=promote"]),
+        (
+            "promote-headers",
+            "s_headers_demote",
+            &["--arg", "mode=demote"],
+        ),
+        (
+            "promote-headers",
+            "s_headers_clean",
+            &["--arg", "mode=clean", "--arg", "style=snake"],
+        ),
         (
             "set-column-metadata",
             "s_meta",
