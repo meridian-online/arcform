@@ -573,7 +573,7 @@ mod tests {
     fn each_operation_declares_its_stage() {
         for op in crate::record::operations() {
             let expected = match op.long_name {
-                "read-file" => Stage::Connect,
+                "read-file" | "read-delimited" | "list-files" | "generate-rows" => Stage::Connect,
                 "join-tables" | "append-rows" | "join-positional" | "set-operation"
                 | "compare-tables" | "join-range" | "join-fuzzy" | "group-matches"
                 | "merge-tables" | "pick-survivor" => Stage::Model,

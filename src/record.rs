@@ -70,6 +70,7 @@ use crate::error::{Error, Result};
 use crate::manifest::{MANIFEST_FILENAME, Manifest};
 use crate::words::Stage;
 
+mod acquire_ddl_ops;
 mod table_ops;
 
 /// The one-line header every generated model file opens with. The text after
@@ -2131,6 +2132,10 @@ const CATALOGUE: &[Operation] = &[
         reads_checks: None,
         notes: None,
     },
+    acquire_ddl_ops::READ_DELIMITED_OP,
+    acquire_ddl_ops::LIST_FILES_OP,
+    acquire_ddl_ops::GENERATE_ROWS_OP,
+    acquire_ddl_ops::MANAGE_DDL_OP,
 ];
 
 /// The `parameters` schema of [`FILTER_ROWS`]: one required string, `where`.
@@ -11922,7 +11927,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(seen, 76, "the column arguments the catalogue holds changed");
+        assert_eq!(seen, 81, "the column arguments the catalogue holds changed");
         let new_ones = |op: &str| -> Vec<String> {
             let schema = (operation(op).unwrap().parameters)();
             schema["properties"]
@@ -11942,6 +11947,10 @@ mod tests {
         assert_eq!(new_ones(JOIN_FUZZY), ["score_column"]);
         assert_eq!(new_ones(GROUP_MATCHES), ["group_column", "id_column"]);
         assert_eq!(new_ones(PICK_SURVIVOR), ["count_column"]);
+        assert_eq!(new_ones(acquire_ddl_ops::GENERATE_ROWS), ["column"]);
+        assert!(new_ones(acquire_ddl_ops::READ_DELIMITED).is_empty());
+        assert!(new_ones(acquire_ddl_ops::LIST_FILES).is_empty());
+        assert!(new_ones(acquire_ddl_ops::MANAGE_DDL).is_empty());
         assert!(new_ones(HIDE_COLUMN).is_empty());
         assert!(new_ones(FILL_ROWS).is_empty());
         assert!(new_ones(PATCH_ROWS).is_empty());

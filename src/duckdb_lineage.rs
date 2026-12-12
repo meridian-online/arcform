@@ -491,6 +491,8 @@ fn frame(piece: &Piece) -> Frame {
         update(&mut w)
     } else if w.eat("delete") {
         delete(&mut w)
+    } else if w.eat("truncate") {
+        truncate(&mut w)
     } else if w.eat("merge") {
         merge(&mut w)
     } else if w.eat("copy") {
@@ -690,6 +692,21 @@ fn alter(w: &mut Words) -> Option<Frame> {
     Some(Frame {
         produces: vec![Relation::Table(w.name()?)],
         ..Frame::empty(Form::Alter)
+    })
+}
+
+/// `TRUNCATE [TABLE] [IF EXISTS] name` removes every row of the table it names, changing
+/// it without destroying it.
+fn truncate(w: &mut Words) -> Option<Frame> {
+    w.eat("table");
+    w.eat_all(&["if", "exists"]);
+    let name = w.name()?;
+    if w.word(0).is_some() {
+        return None;
+    }
+    Some(Frame {
+        produces: vec![Relation::Table(name)],
+        ..Frame::empty(Form::Delete)
     })
 }
 
@@ -3747,6 +3764,42 @@ mod tests {
         assert_eq!(frame(&create_stmt).form, Form::NoData);
         let drop_stmt = piece_of("DROP EXTENSION REPOSITORY query_farm");
         assert_eq!(frame(&drop_stmt).form, Form::NoData);
+    }
+
+    #[test]
+    fn truncate_statements_frame_as_delete_producing_target() {
+        let piece_of = |sql: &str| {
+            let mut tokens = Vec::new();
+            let mut at = 0;
+            for word in sql.split_whitespace() {
+                let start = sql[at..].find(word).unwrap() + at;
+                tokens.push(Token {
+                    start,
+                    token_type: String::new(),
+                    word: word.to_string(),
+                });
+                at = start + word.len();
+            }
+            Piece {
+                text: sql.to_string(),
+                tokens,
+                line: 1,
+                byte_range: Some((0, sql.len())),
+            }
+        };
+        let f1 = frame(&piece_of("TRUNCATE TABLE scratch"));
+        assert_eq!(f1.form, Form::Delete);
+        assert_eq!(
+            f1.produces,
+            vec![Relation::Table(TableName {
+                catalog: None,
+                schema: None,
+                name: "scratch".to_string(),
+            })]
+        );
+        let f2 = frame(&piece_of("TRUNCATE scratch"));
+        assert_eq!(f2.form, Form::Delete);
+        assert_eq!(f2.produces, f1.produces);
     }
 
     #[test]

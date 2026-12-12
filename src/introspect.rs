@@ -1566,6 +1566,17 @@ fn extract_from_statement(stmt: &Statement, assets: &mut SqlAssets) {
             }
         }
 
+        // TRUNCATE TABLE — empties rows, changing the table without dropping it
+        Statement::Truncate(truncate) => {
+            for target in &truncate.table_names {
+                assets.record_output(
+                    object_name_to_string(&target.name),
+                    AssetKind::Table,
+                    OutputVerb::Change,
+                );
+            }
+        }
+
         // ALTER TABLE — modifies the asset (change), does not read data from it
         Statement::AlterTable(AlterTable { name, .. }) => {
             assets.record_output(
@@ -2887,6 +2898,23 @@ mod tests {
         );
         assert!(assets.outputs.is_empty(), "drop should not add to outputs");
         assert!(assets.inputs.is_empty(), "drop should not add to inputs");
+    }
+
+    // TRUNCATE TABLE changes the table without destroying it.
+    #[test]
+    fn test_truncate_table_changes_without_destroying() {
+        let sql = "TRUNCATE TABLE foo;";
+        let assets = sqlparser_assets(sql).unwrap();
+        assert!(assets.changes.contains("foo"), "truncated table is changed");
+        assert!(
+            assets.outputs.contains("foo"),
+            "truncated table is in outputs"
+        );
+        assert!(
+            assets.destroys.is_empty(),
+            "truncate does not destroy the table"
+        );
+        assert!(assets.inputs.is_empty(), "truncate reads no table");
     }
 
     // DROP VIEW also populates destroys.

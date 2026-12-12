@@ -291,6 +291,10 @@ fn called_with_each_operator_and_operation_it_returns_what_arc_operation_describ
                 "scale-column",
                 "map-schema",
                 "cluster-values",
+                "read-delimited",
+                "list-files",
+                "generate-rows",
+                "manage-ddl",
             ]
             .map(String::from),
         )
@@ -367,7 +371,11 @@ fn called_with_no_argument_it_lists_no_operator() {
             "encode-column",
             "scale-column",
             "map-schema",
-            "cluster-values"
+            "cluster-values",
+            "read-delimited",
+            "list-files",
+            "generate-rows",
+            "manage-ddl"
         ],
         "the listing holds the operations alone, not the operators {operators:?}"
     );

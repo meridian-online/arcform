@@ -4673,6 +4673,183 @@
    "long_name": "cluster-values",
    "sentence": "Group near-duplicate text values by fingerprint, Soundex or edit distance and merge each cluster or add a matching key column.",
    "title": "Merge near-duplicate values"
+  },
+  {
+   "aliases": [
+    {
+     "source": "DataFusion",
+     "word": "CSV"
+    },
+    {
+     "source": "Apache Hop",
+     "word": "CSV file input"
+    },
+    {
+     "source": "KNIME",
+     "word": "CSV Reader"
+    },
+    {
+     "word": "Delimited text format (source)"
+    },
+    {
+     "word": "Fixed-width"
+    },
+    {
+     "source": "KNIME",
+     "word": "Fixed Width File Reader"
+    },
+    {
+     "word": "Import delimited text file"
+    },
+    {
+     "word": "Import fixed width text"
+    },
+    {
+     "source": "DuckDB",
+     "word": "read_csv"
+    },
+    {
+     "source": "DuckDB",
+     "word": "read_csv_auto"
+    },
+    {
+     "source": "dbt",
+     "word": "seed"
+    },
+    {
+     "source": "Apache Hop",
+     "word": "Text File Input"
+    },
+    {
+     "word": "TSV"
+    }
+   ],
+   "long_name": "read-delimited",
+   "sentence": "Read a CSV, TSV, custom-delimited or fixed-width text file into a table with explicit delimiter, header, skip, type and slice options.",
+   "title": "Read a CSV or delimited file"
+  },
+  {
+   "aliases": [
+    {
+     "word": "Directory"
+    },
+    {
+     "word": "File List"
+    },
+    {
+     "word": "Get Metadata"
+    },
+    {
+     "source": "DuckDB",
+     "word": "glob"
+    },
+    {
+     "word": "List of files"
+    },
+    {
+     "source": "DuckDB",
+     "word": "read_blob"
+    }
+   ],
+   "long_name": "list-files",
+   "sentence": "List files matching a path or glob pattern with their sizes and modification timestamps.",
+   "title": "List files and folders"
+  },
+  {
+   "aliases": [
+    {
+     "word": "Calendar"
+    },
+    {
+     "source": "Apache Hop",
+     "word": "Data Grid"
+    },
+    {
+     "source": "dbt",
+     "word": "date_spine"
+    },
+    {
+     "source": "DuckDB",
+     "word": "generate_series"
+    },
+    {
+     "word": "Inline Rows"
+    },
+    {
+     "source": "DuckDB",
+     "word": "range"
+    },
+    {
+     "source": "DuckDB",
+     "word": "repeat_row"
+    },
+    {
+     "word": "Sequence"
+    },
+    {
+     "word": "Synthetic Input"
+    },
+    {
+     "word": "Text Input"
+    },
+    {
+     "source": "SQL",
+     "word": "VALUES"
+    }
+   ],
+   "long_name": "generate-rows",
+   "sentence": "Generate a synthetic table of integer sequences, date or timestamp spines, repeated rows or inline typed values.",
+   "title": "Generate rows"
+  },
+  {
+   "aliases": [
+    {
+     "source": "SQL",
+     "word": "ALTER TABLE"
+    },
+    {
+     "source": "SQL",
+     "word": "CREATE INDEX"
+    },
+    {
+     "source": "SQL",
+     "word": "CREATE TABLE"
+    },
+    {
+     "source": "SQL",
+     "word": "CREATE VIEW"
+    },
+    {
+     "source": "Apache Hop",
+     "word": "DDL Generator"
+    },
+    {
+     "source": "SQL",
+     "word": "DROP INDEX"
+    },
+    {
+     "source": "SQL",
+     "word": "DROP TABLE"
+    },
+    {
+     "source": "SQL",
+     "word": "DROP VIEW"
+    },
+    {
+     "word": "tCreateTable"
+    },
+    {
+     "source": "SQL",
+     "word": "TRUNCATE TABLE"
+    },
+    {
+     "source": "Apache Hop",
+     "word": "Truncate tables"
+    }
+   ],
+   "long_name": "manage-ddl",
+   "sentence": "Create, alter, truncate, drop or index a table or view using DuckDB DDL statements.",
+   "title": "Create or change tables"
   }
  ],
  "version": 1

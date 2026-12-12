@@ -72,6 +72,10 @@ const ENCODE_COLUMN: &str = "encode-column";
 const SCALE_COLUMN: &str = "scale-column";
 const MAP_SCHEMA: &str = "map-schema";
 const CLUSTER_VALUES: &str = "cluster-values";
+const READ_DELIMITED: &str = "read-delimited";
+const LIST_FILES: &str = "list-files";
+const GENERATE_ROWS: &str = "generate-rows";
+const MANAGE_DDL: &str = "manage-ddl";
 
 /// The operators every build holds, whether or not it can run them: a transport
 /// feature gates only running `http_fetch`, `html_link_discover`, `ducklake_write`,
@@ -324,6 +328,10 @@ fn list_prints_each_operation_with_a_sentence() {
         SCALE_COLUMN,
         MAP_SCHEMA,
         CLUSTER_VALUES,
+        READ_DELIMITED,
+        LIST_FILES,
+        GENERATE_ROWS,
+        MANAGE_DDL,
     ] {
         let line = line_opening_with(&text, op);
         assert!(
@@ -377,6 +385,10 @@ fn list_prints_each_operation_with_a_sentence() {
         SCALE_COLUMN,
         MAP_SCHEMA,
         CLUSTER_VALUES,
+        READ_DELIMITED,
+        LIST_FILES,
+        GENERATE_ROWS,
+        MANAGE_DDL,
     ] {
         let entry = entries
             .iter()
@@ -609,6 +621,10 @@ fn describe_prints_each_operator_and_each_operation_in_its_own_keys() {
         SCALE_COLUMN,
         MAP_SCHEMA,
         CLUSTER_VALUES,
+        READ_DELIMITED,
+        LIST_FILES,
+        GENERATE_ROWS,
+        MANAGE_DDL,
     ]) {
         let out = arc(&["operation", "describe", op]);
         assert_eq!(
@@ -1000,6 +1016,10 @@ fn list_prints_the_operations_and_no_operator() {
             SCALE_COLUMN,
             MAP_SCHEMA,
             CLUSTER_VALUES,
+            READ_DELIMITED,
+            LIST_FILES,
+            GENERATE_ROWS,
+            MANAGE_DDL,
         ],
         "`arc operation list` prints the operations and nothing else:\n{text}"
     );
