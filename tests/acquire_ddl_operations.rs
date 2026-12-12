@@ -1794,9 +1794,23 @@ steps:
 
     p.ok(&["run"]);
 
+    // With no edits, `fetch_items` runs again and writes identical bytes; both
+    // `items` and `rename_items` must stay skipped via `upstream_unchanged`
+    // (Phase 2b must not pull `items` for a provisionally stale rename step).
+    let second = p.ok(&["run"]);
+    for skipped in ["items", "rename_items"] {
+        assert!(
+            second
+                .lines()
+                .any(|l| l.contains("Skipped") && l.contains(skipped)),
+            "expected {skipped} to stay skipped when fetched bytes are unchanged:\n{second}"
+        );
+    }
+
     // Edit `new_name` to `catalogue_v2`: `fetch_items` writes identical bytes, so
     // `items` would otherwise be skipped via `upstream_unchanged` (propagated only).
-    // Phase 2b must still force `items` to rebuild so `rename_items` succeeds.
+    // Because `rename_items` is now directly stale, Phase 2b must force `items` to
+    // rebuild so `rename_items` succeeds.
     let rename_meta = p.read_op("rename_items");
     let rename_sql_path = p.dir.join(rename_meta["model"].as_str().unwrap());
     let rename_sql = std::fs::read_to_string(&rename_sql_path).unwrap();
