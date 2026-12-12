@@ -2746,6 +2746,155 @@
   {
    "aliases": [
     {
+     "source": "Polars",
+     "word": "hstack"
+    },
+    {
+     "word": "Merge Attributes"
+    },
+    {
+     "source": "DuckDB",
+     "word": "POSITIONAL JOIN"
+    },
+    {
+     "source": "Polars",
+     "word": "with_context"
+    }
+   ],
+   "long_name": "join-positional",
+   "sentence": "Put two tables side by side, matching rows by their position.",
+   "title": "Put tables side by side"
+  },
+  {
+   "aliases": [
+    {
+     "source": "Ibis",
+     "word": "Difference"
+    },
+    {
+     "source": "DataFusion",
+     "word": "EXCEPT"
+    },
+    {
+     "word": "Except / Minus"
+    },
+    {
+     "source": "DataFusion",
+     "word": "except_distinct"
+    },
+    {
+     "source": "DataFusion",
+     "word": "INTERSECT"
+    },
+    {
+     "source": "DataFusion",
+     "word": "intersect_distinct"
+    },
+    {
+     "source": "Ibis",
+     "word": "Intersection"
+    },
+    {
+     "source": "DuckDB",
+     "word": "Set Operations"
+    },
+    {
+     "source": "DataFusion",
+     "word": "Set Operations (UNION [ALL], INTERSECT [ALL], EXCEPT[ALL])"
+    },
+    {
+     "source": "KNIME",
+     "word": "Set Operator"
+    }
+   ],
+   "long_name": "set-operation",
+   "sentence": "Keep rows found in both tables or rows present in the first table and absent from the second.",
+   "title": "Intersect or subtract tables"
+  },
+  {
+   "aliases": [
+    {
+     "word": "Compare tables"
+    },
+    {
+     "word": "data-diff"
+    },
+    {
+     "word": "DatasetMatch"
+    },
+    {
+     "word": "Diff Detect"
+    },
+    {
+     "word": "DuckLake Data Diff"
+    },
+    {
+     "source": "Polars",
+     "word": "equals"
+    },
+    {
+     "source": "Apache Hop",
+     "word": "Merge rows (diff)"
+    },
+    {
+     "word": "Reconcile (Source vs Target)"
+    },
+    {
+     "source": "VisiData",
+     "word": "setdiff-sheet"
+    },
+    {
+     "source": "Apache Hop",
+     "word": "Table Compare"
+    },
+    {
+     "source": "KNIME",
+     "word": "Table Difference Finder"
+    },
+    {
+     "source": "SQLMesh",
+     "word": "table_diff"
+    }
+   ],
+   "long_name": "compare-tables",
+   "sentence": "Compare two tables to report added, removed and changed rows, differing cells or summary counts.",
+   "title": "Compare two tables"
+  },
+  {
+   "aliases": [
+    {
+     "source": "DataFusion",
+     "word": "ASOF JOIN"
+    },
+    {
+     "word": "Calculate Overlaps"
+    },
+    {
+     "word": "Interval merge"
+    },
+    {
+     "source": "Polars",
+     "word": "join_asof"
+    },
+    {
+     "source": "Polars",
+     "word": "join_where"
+    },
+    {
+     "source": "KNIME",
+     "word": "Subset Matcher"
+    },
+    {
+     "word": "tIntervalMatch"
+    }
+   ],
+   "long_name": "join-range",
+   "sentence": "Join two tables to the nearest earlier, later or closest row, or where values fall in a range or intervals overlap.",
+   "title": "Join on a range or nearest time"
+  },
+  {
+   "aliases": [
+    {
      "source": "mlpack",
      "word": "ArmaASCII"
     },

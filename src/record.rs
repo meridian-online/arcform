@@ -657,6 +657,22 @@ const JOIN_TABLES: &str = "join-tables";
 /// table's, written once as [`FILTER_ROWS`] is.
 const APPEND_ROWS: &str = "append-rows";
 
+/// The long name of the operation that puts two tables side by side row by row,
+/// written once as [`FILTER_ROWS`] is.
+const JOIN_POSITIONAL: &str = "join-positional";
+
+/// The long name of the operation that intersects or subtracts two tables,
+/// written once as [`FILTER_ROWS`] is.
+const SET_OPERATION: &str = "set-operation";
+
+/// The long name of the operation that compares two tables for differences,
+/// written once as [`FILTER_ROWS`] is.
+const COMPARE_TABLES: &str = "compare-tables";
+
+/// The long name of the operation that joins two tables by as-of, range or
+/// overlapping intervals, written once as [`FILTER_ROWS`] is.
+const JOIN_RANGE: &str = "join-range";
+
 /// The long name of the operation that makes a table from a file, a glob of
 /// files or a URL, written once as [`FILTER_ROWS`] is.
 const READ_FILE: &str = "read-file";
@@ -758,6 +774,7 @@ impl Reads {
     }
 
     /// The table in an optional single role `role`, or `None` when omitted.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn maybe_one(&self, role: &str) -> Option<&str> {
         self.list(role).first().map(String::as_str)
     }
@@ -1466,6 +1483,170 @@ const CATALOGUE: &[Operation] = &[
         recognised: None,
         checks: None,
         reads_checks: None,
+        notes: None,
+    },
+    Operation {
+        long_name: JOIN_POSITIONAL,
+        stage: Stage::Model,
+        summary: "Combines two tables side by side, row by row, by their row positions.",
+        reads: &[
+            Role {
+                name: "table",
+                kind: "table",
+                list: false,
+                required: true,
+                of: None,
+                min_items: None,
+                description: "The table whose columns come first and keep their names.",
+            },
+            Role {
+                name: "column",
+                kind: "column",
+                list: false,
+                required: false,
+                of: Some("table"),
+                min_items: None,
+                description: "A column of the table, which `order_by` may name with others.",
+            },
+            Role {
+                name: "other",
+                kind: "table",
+                list: false,
+                required: true,
+                of: None,
+                min_items: None,
+                description: "The table aligned beside `table` row by row, whose columns come through under `prefix`.",
+            },
+        ],
+        writes: &[STEP_TABLE],
+        parameters: join_positional_parameters,
+        sql: join_positional_sql,
+        recognised: None,
+        checks: Some(join_positional_checks),
+        reads_checks: None,
+        notes: None,
+    },
+    Operation {
+        long_name: SET_OPERATION,
+        stage: Stage::Model,
+        summary: "Keeps rows found in both tables (`intersect`) or rows in the first table absent from the second (`except`).",
+        reads: &[
+            Role {
+                name: "table",
+                kind: "table",
+                list: false,
+                required: true,
+                of: None,
+                min_items: None,
+                description: "The first table in the set operation, whose column names and types the result takes.",
+            },
+            Role {
+                name: "column",
+                kind: "column",
+                list: false,
+                required: false,
+                of: Some("table"),
+                min_items: None,
+                description: "A column of the table, which `columns` may name with others.",
+            },
+            Role {
+                name: "other",
+                kind: "table",
+                list: false,
+                required: true,
+                of: None,
+                min_items: None,
+                description: "The second table intersected with or subtracted from `table`.",
+            },
+        ],
+        writes: &[STEP_TABLE],
+        parameters: set_operation_parameters,
+        sql: set_operation_sql,
+        recognised: None,
+        checks: Some(set_operation_checks),
+        reads_checks: None,
+        notes: None,
+    },
+    Operation {
+        long_name: COMPARE_TABLES,
+        stage: Stage::Model,
+        summary: "Compares two tables to flag added, removed and changed rows, list differing cells, or summarise differences.",
+        reads: &[
+            Role {
+                name: "table",
+                kind: "table",
+                list: false,
+                required: true,
+                of: None,
+                min_items: None,
+                description: "The baseline table compared against `other`.",
+            },
+            Role {
+                name: "column",
+                kind: "column",
+                list: false,
+                required: false,
+                of: Some("table"),
+                min_items: None,
+                description: "A column of the table, which `keys` or `columns` may name with others.",
+            },
+            Role {
+                name: "other",
+                kind: "table",
+                list: false,
+                required: true,
+                of: None,
+                min_items: None,
+                description: "The second table compared against `table` to find additions, removals and changes.",
+            },
+        ],
+        writes: &[STEP_TABLE],
+        parameters: compare_tables_parameters,
+        sql: compare_tables_sql,
+        recognised: None,
+        checks: Some(compare_tables_checks),
+        reads_checks: Some(compare_tables_reads_checks),
+        notes: None,
+    },
+    Operation {
+        long_name: JOIN_RANGE,
+        stage: Stage::Model,
+        summary: "Joins two tables by nearest ordered key (`asof`), value in range (`between`), or overlapping intervals (`overlap`).",
+        reads: &[
+            Role {
+                name: "table",
+                kind: "table",
+                list: false,
+                required: true,
+                of: None,
+                min_items: None,
+                description: "The table joined to `other`, whose columns keep their names.",
+            },
+            Role {
+                name: "column",
+                kind: "column",
+                list: false,
+                required: false,
+                of: Some("table"),
+                min_items: None,
+                description: "An ordered key or interval-start column of `table`, which `on` names.",
+            },
+            Role {
+                name: "other",
+                kind: "table",
+                list: false,
+                required: true,
+                of: None,
+                min_items: None,
+                description: "The table joined to `table` on an as-of or range condition, whose columns come through under `prefix`.",
+            },
+        ],
+        writes: &[STEP_TABLE],
+        parameters: join_range_parameters,
+        sql: join_range_sql,
+        recognised: None,
+        checks: Some(join_range_checks),
+        reads_checks: Some(join_range_reads_checks),
         notes: None,
     },
     Operation {
@@ -3778,6 +3959,978 @@ fn append_rows_sql(recording: &Recording) -> String {
         quote_ident(recording.name),
         selects.join("\nUNION ALL BY NAME\n"),
     )
+}
+
+/// The `parameters` schema of [`JOIN_POSITIONAL`]: optional `order_by` for
+/// `table`, optional `other_order_by` for `other`, and optional `prefix` for
+/// `other`'s columns. Closed to any other key.
+fn join_positional_parameters() -> serde_json::Value {
+    serde_json::json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+            "order_by": {
+                "type": "string",
+                "description": "Optional SQL `ORDER BY` clause ordering `table` before aligning rows by position.",
+                "x-kind": "order",
+                "x-directions": directions(),
+            },
+            "other_order_by": {
+                "type": "string",
+                "description": "Optional SQL `ORDER BY` clause ordering `other` before aligning rows by position.",
+                "x-kind": "order",
+                "x-directions": directions(),
+            },
+            "prefix": {
+                "type": "string",
+                "description": "What each column of `other` is renamed with, put before its name; `<other>_` by default. \
+                    A prefix that is empty or holds a `\\` or a control character is refused.",
+            }
+        },
+    })
+}
+
+/// The SQL step of [`JOIN_POSITIONAL`]: aligns `table` and `other` row by row
+/// with DuckDB's `POSITIONAL JOIN`, optionally ordering each input first and
+/// prefixing `other`'s columns with `prefix` (`<other>_` by default).
+fn join_positional_sql(recording: &Recording) -> String {
+    let other = recording.reads.one("other");
+    let (t, o) = (from_ident(recording.on), from_ident(other));
+    let left_src = match recording
+        .arguments
+        .get("order_by")
+        .and_then(serde_json::Value::as_str)
+    {
+        Some(order) => format!("(SELECT * FROM {t} ORDER BY {order}) AS __arc_left"),
+        None => format!("{t} AS __arc_left"),
+    };
+    let right_src = match recording
+        .arguments
+        .get("other_order_by")
+        .and_then(serde_json::Value::as_str)
+    {
+        Some(order) => format!("(SELECT * FROM {o} ORDER BY {order}) AS __arc_right"),
+        None => format!("{o} AS __arc_right"),
+    };
+    let prefix = join_prefix(recording.arguments.get("prefix"), other);
+    format!(
+        "CREATE OR REPLACE TABLE {} AS\nSELECT __arc_left.*, COLUMNS(__arc_right.*) AS '{prefix}\\0'\nFROM {left_src}\nPOSITIONAL JOIN {right_src};\n",
+        quote_ident(recording.name),
+    )
+}
+
+/// Checks `join-positional`'s optional `order_by`, `other_order_by`, and
+/// `prefix`.
+fn join_positional_checks(arguments: &serde_json::Map<String, serde_json::Value>) -> Result<()> {
+    if let Some(order) = arguments
+        .get("order_by")
+        .and_then(serde_json::Value::as_str)
+    {
+        probe_order_alone(JOIN_POSITIONAL, "order_by", order)?;
+    }
+    if let Some(order) = arguments
+        .get("other_order_by")
+        .and_then(serde_json::Value::as_str)
+    {
+        probe_order_alone(JOIN_POSITIONAL, "other_order_by", order)?;
+    }
+    if let Some(prefix) = arguments.get("prefix").and_then(serde_json::Value::as_str) {
+        validate_prefix(JOIN_POSITIONAL, prefix)?;
+    }
+    Ok(())
+}
+
+/// The kinds of set operation [`SET_OPERATION`] writes.
+const SET_OPERATION_KINDS: [&str; 2] = ["intersect", "except"];
+
+/// The `parameters` schema of [`SET_OPERATION`]: required `kind` (`intersect`
+/// or `except`), optional boolean `all` (default `false`), and optional
+/// `columns` projection. Closed to any other key.
+fn set_operation_parameters() -> serde_json::Value {
+    serde_json::json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["kind"],
+        "properties": {
+            "kind": {
+                "type": "string",
+                "enum": SET_OPERATION_KINDS,
+                "description": "Which set operation to apply: `intersect` keeps rows appearing in both `table` and `other`, \
+                    and `except` keeps rows in `table` that do not appear in `other`.",
+            },
+            "all": {
+                "type": "boolean",
+                "default": false,
+                "description": "Whether to preserve duplicate multiplicities (`true` for `INTERSECT ALL` / `EXCEPT ALL`) \
+                    or deduplicate as sets (`false`, default).",
+            },
+            "columns": {
+                "type": "array",
+                "items": { "type": "string", "x-kind": "column", "x-of": ["table", "other"] },
+                "minItems": 1,
+                "description": "Optional columns projected in order from both `table` and `other` before applying the set operation; \
+                    when omitted, all columns are compared by position (`SELECT *`).",
+            }
+        },
+    })
+}
+
+/// The SQL step of [`SET_OPERATION`]: `INTERSECT [ALL]` or `EXCEPT [ALL]`
+/// between `table` and `other`, projecting `columns` when given or `*`
+/// otherwise.
+fn set_operation_sql(recording: &Recording) -> String {
+    let kind = recording.text("kind").to_ascii_uppercase();
+    let all = recording
+        .arguments
+        .get("all")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let op = if all { format!("{kind} ALL") } else { kind };
+    let proj = recording
+        .arguments
+        .get("columns")
+        .and_then(serde_json::Value::as_array)
+        .map(|cols| {
+            cols.iter()
+                .filter_map(serde_json::Value::as_str)
+                .map(column_ident)
+                .collect::<Vec<_>>()
+                .join(", ")
+        })
+        .unwrap_or_else(|| "*".to_string());
+    let (t, o) = (
+        from_ident(recording.on),
+        from_ident(recording.reads.one("other")),
+    );
+    format!(
+        "CREATE OR REPLACE TABLE {} AS\nSELECT {proj}\nFROM {t}\n{op}\nSELECT {proj}\nFROM {o};\n",
+        quote_ident(recording.name),
+    )
+}
+
+/// Checks that `set-operation`'s optional `columns` lists each column once.
+fn set_operation_checks(arguments: &serde_json::Map<String, serde_json::Value>) -> Result<()> {
+    let mut seen = std::collections::HashSet::new();
+    for col in arguments
+        .get("columns")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(serde_json::Value::as_str)
+    {
+        if !seen.insert(col.to_lowercase()) {
+            return Err(refused(format!(
+                "the column `{col}` is in `columns` of `{SET_OPERATION}` twice, in any case, as \
+                 DuckDB folds a name"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// The comparison modes [`COMPARE_TABLES`] writes.
+const COMPARE_MODES: [&str; 3] = ["rows", "cells", "summary"];
+
+/// The `parameters` schema of [`COMPARE_TABLES`]. Closed to any other key.
+fn compare_tables_parameters() -> serde_json::Value {
+    serde_json::json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+            "mode": {
+                "type": "string",
+                "enum": COMPARE_MODES,
+                "default": COMPARE_MODES[0],
+                "description": "What the comparison outputs: `rows` (default) flags each key as `added`, `removed`, `changed` or `same`; \
+                    `cells` lists each differing cell (`column_name`, `old_value`, `new_value`) among matched keys; \
+                    `summary` returns a single reconciliation row with counts and an `identical` flag.",
+            },
+            "keys": {
+                "type": "array",
+                "items": { "type": "string", "x-kind": "column", "x-of": ["table", "other"] },
+                "minItems": 1,
+                "description": "Key columns present in both `table` and `other` that match rows across versions. \
+                    Required for `rows` and `cells` modes; optional for `summary` mode (omitting `keys` compares full multisets via `EXCEPT ALL`). \
+                    Duplicate non-null keys in either table fail the run.",
+            },
+            "columns": {
+                "type": "array",
+                "items": { "type": "string", "x-kind": "column", "x-of": ["table", "other"] },
+                "minItems": 1,
+                "description": "Non-key columns to compare across matched rows. Required for `cells` mode; \
+                    optional in `rows` mode (emits `old_<col>` and `new_<col>` value columns alongside status) \
+                    and keyed `summary` mode; refused in keyless `summary` mode.",
+            },
+            "include_same": {
+                "type": "boolean",
+                "default": false,
+                "description": "In `rows` mode, keep unchanged (`same`) rows in the output when `true` or only differences when `false` (default). \
+                    Refused in `cells` and `summary` modes.",
+            },
+            "status_column": {
+                "type": "string",
+                "default": "status",
+                "description": "Name of the status column (`added`, `removed`, `changed`, `same`) in `rows` mode; `status` by default. \
+                    Refused in `cells` and `summary` modes.",
+                "x-kind": "column",
+                "x-new": true,
+            }
+        },
+    })
+}
+
+/// Helper to read a string-array argument as a `Vec<&str>`.
+fn string_list<'a>(
+    arguments: &'a serde_json::Map<String, serde_json::Value>,
+    key: &str,
+) -> Vec<&'a str> {
+    arguments
+        .get(key)
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(serde_json::Value::as_str)
+        .collect()
+}
+
+/// The SQL step of [`COMPARE_TABLES`]: keyed row-level diff (`rows`),
+/// cell-by-cell diff (`cells`), or single-row summary (`summary`, keyed or
+/// keyless multiset).
+fn compare_tables_sql(recording: &Recording) -> String {
+    let step = quote_ident(recording.name);
+    let (t, o) = (
+        from_ident(recording.on),
+        from_ident(recording.reads.one("other")),
+    );
+    let mode = recording
+        .arguments
+        .get("mode")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or(COMPARE_MODES[0]);
+    let raw_keys = string_list(recording.arguments, "keys");
+    let raw_cols = string_list(recording.arguments, "columns");
+
+    if mode == "summary" && raw_keys.is_empty() {
+        return format!(
+            "CREATE OR REPLACE TABLE {step} AS\n\
+             WITH __arc_counts AS (\n  \
+               SELECT (SELECT count(*) FROM {t}) AS rows_left,\n         \
+                      (SELECT count(*) FROM {o}) AS rows_right,\n         \
+                      (SELECT count(*) FROM (SELECT * FROM {t} EXCEPT ALL SELECT * FROM {o})) AS only_in_left,\n         \
+                      (SELECT count(*) FROM (SELECT * FROM {o} EXCEPT ALL SELECT * FROM {t})) AS only_in_right\n\
+             )\n\
+             SELECT rows_left, rows_right, only_in_left, only_in_right,\n       \
+                    (only_in_left = 0 AND only_in_right = 0) AS identical\n\
+             FROM __arc_counts;\n"
+        );
+    }
+
+    let keys: Vec<String> = raw_keys.iter().map(|k| column_ident(k)).collect();
+    let keys_csv = keys.join(", ");
+    let not_null_keys = keys
+        .iter()
+        .map(|k| format!("{k} IS NOT NULL"))
+        .collect::<Vec<_>>()
+        .join(" AND ");
+    let dup_guards = format!(
+        "SELECT CASE WHEN EXISTS (SELECT 1 FROM {t} WHERE {not_null_keys} GROUP BY {keys_csv} HAVING count(*) > 1) \
+         THEN error('compare-tables: duplicate keys in table') END;\n\
+         SELECT CASE WHEN EXISTS (SELECT 1 FROM {o} WHERE {not_null_keys} GROUP BY {keys_csv} HAVING count(*) > 1) \
+         THEN error('compare-tables: duplicate keys in other') END;"
+    );
+
+    if mode == "cells" {
+        let cols: Vec<String> = raw_cols.iter().map(|c| column_ident(c)).collect();
+        let cols_csv = cols.join(", ");
+        let cast_cols = cols
+            .iter()
+            .map(|c| format!("CAST({c} AS VARCHAR) AS {c}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let old_keys = keys
+            .iter()
+            .map(|k| format!("__arc_old_cells.{k}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let cell_key_eq = keys
+            .iter()
+            .map(|k| format!("__arc_old_cells.{k} = __arc_new_cells.{k}"))
+            .collect::<Vec<_>>()
+            .join(" AND ");
+        return format!(
+            "BEGIN TRANSACTION;\n\
+             {dup_guards}\n\
+             CREATE OR REPLACE TABLE {step} AS\n\
+             WITH __arc_old_cells AS (\n  \
+               FROM (SELECT {keys_csv}, {cast_cols} FROM {t} WHERE {not_null_keys})\n  \
+               UNPIVOT INCLUDE NULLS (__arc_val FOR __arc_col IN ({cols_csv}))\n\
+             ),\n\
+             __arc_new_cells AS (\n  \
+               FROM (SELECT {keys_csv}, {cast_cols} FROM {o} WHERE {not_null_keys})\n  \
+               UNPIVOT INCLUDE NULLS (__arc_val FOR __arc_col IN ({cols_csv}))\n\
+             )\n\
+             SELECT {old_keys}, __arc_old_cells.__arc_col AS column_name,\n       \
+                    __arc_old_cells.__arc_val AS old_value,\n       \
+                    __arc_new_cells.__arc_val AS new_value\n\
+             FROM __arc_old_cells\n\
+             JOIN __arc_new_cells ON {cell_key_eq} AND __arc_old_cells.__arc_col = __arc_new_cells.__arc_col\n\
+             WHERE __arc_old_cells.__arc_val IS DISTINCT FROM __arc_new_cells.__arc_val;\n\
+             COMMIT;\n"
+        );
+    }
+
+    let key_eq = keys
+        .iter()
+        .map(|k| format!("__arc_old.{k} = __arc_new.{k}"))
+        .collect::<Vec<_>>()
+        .join(" AND ");
+    let coalesced_keys = keys
+        .iter()
+        .map(|k| format!("coalesce(__arc_old.{k}, __arc_new.{k}) AS {k}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let (old_sub, new_sub, change_expr) = if raw_cols.is_empty() {
+        (
+            format!(
+                "(SELECT 1 AS __arc_present, __arc_src AS __arc_row, * FROM {t} AS __arc_src) AS __arc_old"
+            ),
+            format!(
+                "(SELECT 1 AS __arc_present, __arc_src AS __arc_row, * FROM {o} AS __arc_src) AS __arc_new"
+            ),
+            "__arc_old.__arc_row IS DISTINCT FROM __arc_new.__arc_row".to_string(),
+        )
+    } else {
+        let cols: Vec<String> = raw_cols.iter().map(|c| column_ident(c)).collect();
+        let cmp = if cols.len() == 1 {
+            format!(
+                "__arc_old.{} IS DISTINCT FROM __arc_new.{}",
+                cols[0], cols[0]
+            )
+        } else {
+            let lhs = cols
+                .iter()
+                .map(|c| format!("__arc_old.{c}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let rhs = cols
+                .iter()
+                .map(|c| format!("__arc_new.{c}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("({lhs}) IS DISTINCT FROM ({rhs})")
+        };
+        (
+            format!("(SELECT 1 AS __arc_present, * FROM {t}) AS __arc_old"),
+            format!("(SELECT 1 AS __arc_present, * FROM {o}) AS __arc_new"),
+            cmp,
+        )
+    };
+
+    if mode == "summary" {
+        return format!(
+            "BEGIN TRANSACTION;\n\
+             {dup_guards}\n\
+             CREATE OR REPLACE TABLE {step} AS\n\
+             WITH __arc_diff AS (\n  \
+               SELECT CASE\n           \
+                        WHEN __arc_old.__arc_present IS NULL THEN 'added'\n           \
+                        WHEN __arc_new.__arc_present IS NULL THEN 'removed'\n           \
+                        WHEN {change_expr} THEN 'changed'\n           \
+                        ELSE 'same'\n         \
+                      END AS __arc_status\n  \
+               FROM {old_sub}\n  \
+               FULL JOIN {new_sub}\n    \
+                 ON {key_eq}\n\
+             )\n\
+             SELECT (SELECT count(*) FROM {t}) AS rows_left,\n       \
+                    (SELECT count(*) FROM {o}) AS rows_right,\n       \
+                    count(*) FILTER (WHERE __arc_status IN ('changed', 'same')) AS matched,\n       \
+                    count(*) FILTER (WHERE __arc_status = 'changed') AS changed,\n       \
+                    count(*) FILTER (WHERE __arc_status = 'same') AS same,\n       \
+                    count(*) FILTER (WHERE __arc_status = 'removed') AS removed,\n       \
+                    count(*) FILTER (WHERE __arc_status = 'added') AS added,\n       \
+                    (count(*) FILTER (WHERE __arc_status <> 'same') = 0) AS identical\n\
+             FROM __arc_diff;\n\
+             COMMIT;\n"
+        );
+    }
+
+    let status_col = column_ident(
+        recording
+            .arguments
+            .get("status_column")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("status"),
+    );
+    let include_same = recording
+        .arguments
+        .get("include_same")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let value_cols = if raw_cols.is_empty() {
+        String::new()
+    } else {
+        let pairs = raw_cols
+            .iter()
+            .map(|raw| {
+                let c = column_ident(raw);
+                let old_alias = column_ident(&format!("old_{raw}"));
+                let new_alias = column_ident(&format!("new_{raw}"));
+                format!("__arc_old.{c} AS {old_alias}, __arc_new.{c} AS {new_alias}")
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(", {pairs}")
+    };
+    let where_clause = if include_same {
+        String::new()
+    } else {
+        format!("\nWHERE {status_col} <> 'same'")
+    };
+    format!(
+        "BEGIN TRANSACTION;\n\
+         {dup_guards}\n\
+         CREATE OR REPLACE TABLE {step} AS\n\
+         WITH __arc_diff AS (\n  \
+           SELECT {coalesced_keys},\n         \
+                  CASE\n           \
+                    WHEN __arc_old.__arc_present IS NULL THEN 'added'\n           \
+                    WHEN __arc_new.__arc_present IS NULL THEN 'removed'\n           \
+                    WHEN {change_expr} THEN 'changed'\n           \
+                    ELSE 'same'\n         \
+                  END AS {status_col}{value_cols}\n  \
+           FROM {old_sub}\n  \
+           FULL JOIN {new_sub}\n    \
+             ON {key_eq}\n\
+         )\n\
+         SELECT *\n\
+         FROM __arc_diff{where_clause};\n\
+         COMMIT;\n"
+    )
+}
+
+/// Checks `compare-tables`' mode-specific arguments, uniqueness, and output
+/// column collisions.
+fn compare_tables_checks(arguments: &serde_json::Map<String, serde_json::Value>) -> Result<()> {
+    let mode = arguments
+        .get("mode")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or(COMPARE_MODES[0]);
+    let keys = string_list(arguments, "keys");
+    let cols = string_list(arguments, "columns");
+
+    match mode {
+        "rows" => {
+            if keys.is_empty() {
+                return Err(refused(format!(
+                    "`{COMPARE_TABLES}` in `rows` mode needs `keys`, and none was given"
+                )));
+            }
+        }
+        "cells" => {
+            if keys.is_empty() {
+                return Err(refused(format!(
+                    "`{COMPARE_TABLES}` in `cells` mode needs `keys`, and none was given"
+                )));
+            }
+            if cols.is_empty() {
+                return Err(refused(format!(
+                    "`{COMPARE_TABLES}` in `cells` mode needs `columns`, and none was given"
+                )));
+            }
+            for forbidden in ["include_same", "status_column"] {
+                if arguments.contains_key(forbidden) {
+                    return Err(refused(format!(
+                        "`{forbidden}` of `{COMPARE_TABLES}` applies only to `rows` mode, not `cells`"
+                    )));
+                }
+            }
+        }
+        "summary" => {
+            for forbidden in ["include_same", "status_column"] {
+                if arguments.contains_key(forbidden) {
+                    return Err(refused(format!(
+                        "`{forbidden}` of `{COMPARE_TABLES}` applies only to `rows` mode, not `summary`"
+                    )));
+                }
+            }
+            if keys.is_empty() && !cols.is_empty() {
+                return Err(refused(format!(
+                    "`columns` of `{COMPARE_TABLES}` in `summary` mode needs `keys` as well"
+                )));
+            }
+        }
+        _ => {}
+    }
+
+    let mut key_set = std::collections::HashSet::new();
+    for key in &keys {
+        let folded = key.to_lowercase();
+        if !key_set.insert(folded.clone()) {
+            return Err(refused(format!(
+                "the key `{key}` is in `keys` of `{COMPARE_TABLES}` twice, in any case, as \
+                 DuckDB folds a name"
+            )));
+        }
+        if mode == "cells" && matches!(folded.as_str(), "column_name" | "old_value" | "new_value") {
+            return Err(refused(format!(
+                "the key `{key}` of `{COMPARE_TABLES}` in `cells` mode collides with the fixed \
+                 output column `{folded}`"
+            )));
+        }
+    }
+
+    let mut col_set = std::collections::HashSet::new();
+    for col in &cols {
+        let folded = col.to_lowercase();
+        if !col_set.insert(folded.clone()) {
+            return Err(refused(format!(
+                "the column `{col}` is in `columns` of `{COMPARE_TABLES}` twice, in any case, as \
+                 DuckDB folds a name"
+            )));
+        }
+        if key_set.contains(&folded) {
+            return Err(refused(format!(
+                "the column `{col}` of `{COMPARE_TABLES}` is in both `keys` and `columns`"
+            )));
+        }
+    }
+
+    if mode == "rows" {
+        let status_raw = arguments
+            .get("status_column")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("status");
+        let status_folded = status_raw.to_lowercase();
+        if key_set.contains(&status_folded) {
+            return Err(refused(format!(
+                "`status_column` `{status_raw}` of `{COMPARE_TABLES}` collides with a column in `keys`"
+            )));
+        }
+        let mut out_names = key_set.clone();
+        out_names.insert(status_folded);
+        for col in &cols {
+            for candidate in [format!("old_{col}"), format!("new_{col}")] {
+                if !out_names.insert(candidate.to_lowercase()) {
+                    return Err(refused(format!(
+                        "the output column `{candidate}` of `{COMPARE_TABLES}` collides with another \
+                         output column"
+                    )));
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Refuses comparing a table to itself in any case.
+fn compare_tables_reads_checks(
+    reads: &Reads,
+    _arguments: &serde_json::Map<String, serde_json::Value>,
+) -> Result<()> {
+    let (table, other) = (reads.one("table"), reads.one("other"));
+    if table.to_lowercase() == other.to_lowercase() {
+        return Err(refused(format!(
+            "`{COMPARE_TABLES}` reads `{other}` as both `table` and `other`; a table is not \
+             compared against itself"
+        )));
+    }
+    Ok(())
+}
+
+/// The modes [`JOIN_RANGE`] writes.
+const RANGE_MODES: [&str; 3] = ["asof", "between", "overlap"];
+
+/// The join kinds [`JOIN_RANGE`] writes.
+const RANGE_JOIN_KINDS: [&str; 2] = ["left", "inner"];
+
+/// The as-of directions [`JOIN_RANGE`] writes.
+const ASOF_DIRECTIONS: [&str; 5] = [
+    "backward",
+    "strictly_backward",
+    "forward",
+    "strictly_forward",
+    "nearest",
+];
+
+/// The range boundary modes [`JOIN_RANGE`] writes.
+const RANGE_BOUNDS: [&str; 2] = ["inclusive", "half_open"];
+
+/// The `parameters` schema of [`JOIN_RANGE`]. Closed to any other key.
+fn join_range_parameters() -> serde_json::Value {
+    serde_json::json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["on"],
+        "properties": {
+            "mode": {
+                "type": "string",
+                "enum": RANGE_MODES,
+                "default": RANGE_MODES[0],
+                "description": "How rows match: `asof` (default) pairs each row of `table` with the nearest ordered row of `other`, \
+                    `between` matches rows whose `on` value falls inside `other`'s `[range_start, range_end]` range, \
+                    and `overlap` matches rows whose `[on, end_column]` interval overlaps `other`'s `[range_start, range_end]` interval.",
+            },
+            "kind": {
+                "type": "string",
+                "enum": RANGE_JOIN_KINDS,
+                "default": RANGE_JOIN_KINDS[0],
+                "description": "Which rows to keep: `left` (default) keeps every row of `table` with nulls where no row of `other` matches, \
+                    and `inner` keeps only matched rows.",
+            },
+            "on": {
+                "type": "string",
+                "description": "The ordered key column of `table` (for `asof` and `between`) or interval start column of `table` (for `overlap`).",
+                "x-kind": "column",
+                "x-of": ["table"],
+            },
+            "other_on": {
+                "type": "string",
+                "description": "The ordered key column of `other` in `asof` mode; defaults to `on`. Refused in `between` and `overlap` modes.",
+                "x-kind": "column",
+                "x-of": ["other"],
+            },
+            "direction": {
+                "type": "string",
+                "enum": ASOF_DIRECTIONS,
+                "default": ASOF_DIRECTIONS[0],
+                "description": "Direction of an `asof` join: `backward` (`>=`, latest at or before, default), \
+                    `strictly_backward` (`>`), `forward` (`<=`, earliest at or after), `strictly_forward` (`<`), \
+                    or `nearest` (closest on either side, breaking ties backward). Refused in `between` and `overlap` modes.",
+            },
+            "by": {
+                "type": "array",
+                "items": { "type": "string", "x-kind": "column", "x-of": ["table", "other"] },
+                "minItems": 1,
+                "description": "Optional exact-match grouping columns present in both `table` and `other` that must be equal before matching on the range.",
+            },
+            "tolerance": {
+                "type": "string",
+                "description": "Optional SQL expression giving the maximum allowed gap between `table.<on>` and `other.<other_on>` in `asof` mode \
+                    (such as `INTERVAL '1 day'` for timestamps or `7` for dates/numbers). Refused in `between` and `overlap` modes.",
+                "x-kind": "expression",
+            },
+            "end_column": {
+                "type": "string",
+                "description": "Interval end column of `table`, required for `overlap` mode and refused for `asof` and `between`.",
+                "x-kind": "column",
+                "x-of": ["table"],
+            },
+            "range_start": {
+                "type": "string",
+                "description": "Range or interval start column of `other`, required for `between` and `overlap` modes and refused for `asof`.",
+                "x-kind": "column",
+                "x-of": ["other"],
+            },
+            "range_end": {
+                "type": "string",
+                "description": "Range or interval end column of `other`, required for `between` and `overlap` modes and refused for `asof`.",
+                "x-kind": "column",
+                "x-of": ["other"],
+            },
+            "bounds": {
+                "type": "string",
+                "enum": RANGE_BOUNDS,
+                "default": RANGE_BOUNDS[0],
+                "description": "Boundary inclusivity for `between` and `overlap`: `inclusive` (default, `[start, end]`) \
+                    or `half_open` (`[start, end)`). Refused for `asof`.",
+            },
+            "prefix": {
+                "type": "string",
+                "description": "What each column of `other` is renamed with, put before its name; `<other>_` by default. \
+                    A prefix that is empty or holds a `\\` or a control character is refused.",
+            }
+        },
+    })
+}
+
+/// Builds exact equality join predicates for `by` columns between `lhs_alias`
+/// and `rhs_alias`.
+fn by_equalities(by: &[&str], lhs_alias: &str, rhs_alias: &str) -> Vec<String> {
+    by.iter()
+        .map(|col| {
+            let c = column_ident(col);
+            format!("{lhs_alias}.{c} = {rhs_alias}.{c}")
+        })
+        .collect()
+}
+
+/// The SQL step of [`JOIN_RANGE`].
+fn join_range_sql(recording: &Recording) -> String {
+    let step = quote_ident(recording.name);
+    let other = recording.reads.one("other");
+    let (t, o) = (from_ident(recording.on), from_ident(other));
+    let mode = recording
+        .arguments
+        .get("mode")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or(RANGE_MODES[0]);
+    let kind = recording
+        .arguments
+        .get("kind")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or(RANGE_JOIN_KINDS[0]);
+    let join_kw = kind.to_ascii_uppercase();
+    let prefix = join_prefix(recording.arguments.get("prefix"), other);
+    let on = recording.column("on");
+    let by = string_list(recording.arguments, "by");
+
+    if mode == "asof" {
+        let other_on_raw = recording
+            .arguments
+            .get("other_on")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_else(|| recording.text("on"));
+        let other_on = column_ident(other_on_raw);
+        let direction = recording
+            .arguments
+            .get("direction")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or(ASOF_DIRECTIONS[0]);
+        let tolerance = recording
+            .arguments
+            .get("tolerance")
+            .and_then(serde_json::Value::as_str);
+
+        if direction != "nearest" && tolerance.is_none() {
+            let op = match direction {
+                "backward" => ">=",
+                "strictly_backward" => ">",
+                "forward" => "<=",
+                "strictly_forward" => "<",
+                _ => ">=",
+            };
+            let mut terms = by_equalities(&by, "__arc_left", "__arc_right");
+            terms.push(format!("__arc_left.{on} {op} __arc_right.{other_on}"));
+            return format!(
+                "CREATE OR REPLACE TABLE {step} AS\n\
+                 SELECT __arc_left.*, COLUMNS(__arc_right.*) AS '{prefix}\\0'\n\
+                 FROM {t} AS __arc_left\n\
+                 ASOF {join_kw} JOIN {o} AS __arc_right\n  \
+                   ON {};\n",
+                terms.join(" AND ")
+            );
+        }
+
+        if direction != "nearest" {
+            let tol = tolerance.unwrap();
+            let (op, gap) = match direction {
+                "backward" => (">=", format!("(__arc_left.{on} - __arc_m.{other_on})")),
+                "strictly_backward" => (">", format!("(__arc_left.{on} - __arc_m.{other_on})")),
+                "forward" => ("<=", format!("(__arc_m.{other_on} - __arc_left.{on})")),
+                "strictly_forward" => ("<", format!("(__arc_m.{other_on} - __arc_left.{on})")),
+                _ => (">=", format!("(__arc_left.{on} - __arc_m.{other_on})")),
+            };
+            let mut terms = by_equalities(&by, "__arc_left", "__arc_m");
+            terms.push(format!("__arc_left.{on} {op} __arc_m.{other_on}"));
+            return format!(
+                "CREATE OR REPLACE TABLE {step} AS\n\
+                 WITH __arc_r AS (\n  \
+                   SELECT *, row_number() OVER () AS __arc_rid\n  \
+                   FROM {o}\n\
+                 ),\n\
+                 __arc_picked AS (\n  \
+                   SELECT __arc_left.*,\n         \
+                          CASE WHEN __arc_m.__arc_rid IS NOT NULL AND {gap} <= ({tol}) THEN __arc_m.__arc_rid ELSE NULL END AS __arc_win_rid\n  \
+                   FROM {t} AS __arc_left\n  \
+                   ASOF LEFT JOIN __arc_r AS __arc_m\n    \
+                     ON {}\n\
+                 )\n\
+                 SELECT __arc_picked.* EXCLUDE (__arc_win_rid), COLUMNS(__arc_r.* EXCLUDE (__arc_rid)) AS '{prefix}\\0'\n\
+                 FROM __arc_picked\n\
+                 {join_kw} JOIN __arc_r\n  \
+                   ON __arc_r.__arc_rid = __arc_picked.__arc_win_rid;\n",
+                terms.join(" AND ")
+            );
+        }
+
+        let mut prev_terms = by_equalities(&by, "__arc_left", "__arc_prev");
+        prev_terms.push(format!("__arc_left.{on} >= __arc_prev.{other_on}"));
+        let mut next_terms = by_equalities(&by, "__arc_left", "__arc_next");
+        next_terms.push(format!("__arc_left.{on} <= __arc_next.{other_on}"));
+        let prev_gap = format!("(__arc_left.{on} - __arc_prev.{other_on})");
+        let next_gap = format!("(__arc_next.{other_on} - __arc_left.{on})");
+        let win_expr = match tolerance {
+            Some(tol) => format!(
+                "CASE\n           \
+                   WHEN __arc_prev.__arc_rid IS NOT NULL AND {prev_gap} <= ({tol})\n                \
+                        AND (__arc_next.__arc_rid IS NULL OR {next_gap} > ({tol}) OR {prev_gap} <= {next_gap})\n             \
+                     THEN __arc_prev.__arc_rid\n           \
+                   WHEN __arc_next.__arc_rid IS NOT NULL AND {next_gap} <= ({tol})\n             \
+                     THEN __arc_next.__arc_rid\n           \
+                   ELSE NULL\n         \
+                 END"
+            ),
+            None => format!(
+                "CASE\n           \
+                   WHEN __arc_prev.__arc_rid IS NULL THEN __arc_next.__arc_rid\n           \
+                   WHEN __arc_next.__arc_rid IS NULL THEN __arc_prev.__arc_rid\n           \
+                   WHEN {next_gap} < {prev_gap} THEN __arc_next.__arc_rid\n           \
+                   ELSE __arc_prev.__arc_rid\n         \
+                 END"
+            ),
+        };
+        return format!(
+            "CREATE OR REPLACE TABLE {step} AS\n\
+             WITH __arc_r AS (\n  \
+               SELECT *, row_number() OVER () AS __arc_rid\n  \
+               FROM {o}\n\
+             ),\n\
+             __arc_picked AS (\n  \
+               SELECT __arc_left.*,\n         \
+                      {win_expr} AS __arc_win_rid\n  \
+               FROM {t} AS __arc_left\n  \
+               ASOF LEFT JOIN __arc_r AS __arc_prev\n    \
+                 ON {}\n  \
+               ASOF LEFT JOIN __arc_r AS __arc_next\n    \
+                 ON {}\n\
+             )\n\
+             SELECT __arc_picked.* EXCLUDE (__arc_win_rid), COLUMNS(__arc_r.* EXCLUDE (__arc_rid)) AS '{prefix}\\0'\n\
+             FROM __arc_picked\n\
+             {join_kw} JOIN __arc_r\n  \
+               ON __arc_r.__arc_rid = __arc_picked.__arc_win_rid;\n",
+            prev_terms.join(" AND "),
+            next_terms.join(" AND "),
+        );
+    }
+
+    let rs = recording.column("range_start");
+    let re = recording.column("range_end");
+    let bounds = recording
+        .arguments
+        .get("bounds")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or(RANGE_BOUNDS[0]);
+    let mut terms = by_equalities(&by, "__arc_left", "__arc_right");
+    if mode == "between" {
+        if bounds == "half_open" {
+            terms.push(format!("__arc_left.{on} >= __arc_right.{rs}"));
+            terms.push(format!("__arc_left.{on} < __arc_right.{re}"));
+        } else {
+            terms.push(format!("__arc_left.{on} >= __arc_right.{rs}"));
+            terms.push(format!("__arc_left.{on} <= __arc_right.{re}"));
+        }
+    } else {
+        let end = recording.column("end_column");
+        if bounds == "half_open" {
+            terms.push(format!("__arc_left.{on} < __arc_right.{re}"));
+            terms.push(format!("__arc_right.{rs} < __arc_left.{end}"));
+        } else {
+            terms.push(format!("__arc_left.{on} <= __arc_right.{re}"));
+            terms.push(format!("__arc_right.{rs} <= __arc_left.{end}"));
+        }
+    }
+    format!(
+        "CREATE OR REPLACE TABLE {step} AS\n\
+         SELECT __arc_left.*, COLUMNS(__arc_right.*) AS '{prefix}\\0'\n\
+         FROM {t} AS __arc_left\n\
+         {join_kw} JOIN {o} AS __arc_right\n  \
+           ON {};\n",
+        terms.join(" AND ")
+    )
+}
+
+/// Checks `join-range`'s mode-specific arguments, `by` uniqueness, distinct
+/// interval endpoints, and `prefix`.
+fn join_range_checks(arguments: &serde_json::Map<String, serde_json::Value>) -> Result<()> {
+    let text = |key| arguments.get(key).and_then(serde_json::Value::as_str);
+    let mode = text("mode").unwrap_or(RANGE_MODES[0]);
+    let mut seen_by = std::collections::HashSet::new();
+    for col in string_list(arguments, "by") {
+        if !seen_by.insert(col.to_lowercase()) {
+            return Err(refused(format!(
+                "the column `{col}` is in `by` of `{JOIN_RANGE}` twice, in any case, as DuckDB \
+                 folds a name"
+            )));
+        }
+    }
+    if let Some(prefix) = text("prefix") {
+        validate_prefix(JOIN_RANGE, prefix)?;
+    }
+    match mode {
+        "asof" => {
+            for forbidden in ["end_column", "range_start", "range_end", "bounds"] {
+                if arguments.contains_key(forbidden) {
+                    return Err(refused(format!(
+                        "`{forbidden}` of `{JOIN_RANGE}` does not apply to `asof` mode"
+                    )));
+                }
+            }
+        }
+        "between" => {
+            for forbidden in ["other_on", "direction", "tolerance", "end_column"] {
+                if arguments.contains_key(forbidden) {
+                    return Err(refused(format!(
+                        "`{forbidden}` of `{JOIN_RANGE}` does not apply to `between` mode"
+                    )));
+                }
+            }
+            for needed in ["range_start", "range_end"] {
+                if !arguments.contains_key(needed) {
+                    return Err(refused(format!(
+                        "`{JOIN_RANGE}` in `between` mode needs `{needed}`, and none was given"
+                    )));
+                }
+            }
+            if text("range_start").map(str::to_lowercase)
+                == text("range_end").map(str::to_lowercase)
+            {
+                return Err(refused(format!(
+                    "`range_start` and `range_end` of `{JOIN_RANGE}` must name different columns"
+                )));
+            }
+        }
+        "overlap" => {
+            for forbidden in ["other_on", "direction", "tolerance"] {
+                if arguments.contains_key(forbidden) {
+                    return Err(refused(format!(
+                        "`{forbidden}` of `{JOIN_RANGE}` does not apply to `overlap` mode"
+                    )));
+                }
+            }
+            for needed in ["end_column", "range_start", "range_end"] {
+                if !arguments.contains_key(needed) {
+                    return Err(refused(format!(
+                        "`{JOIN_RANGE}` in `overlap` mode needs `{needed}`, and none was given"
+                    )));
+                }
+            }
+            if text("on").map(str::to_lowercase) == text("end_column").map(str::to_lowercase) {
+                return Err(refused(format!(
+                    "`on` and `end_column` of `{JOIN_RANGE}` must name different columns"
+                )));
+            }
+            if text("range_start").map(str::to_lowercase)
+                == text("range_end").map(str::to_lowercase)
+            {
+                return Err(refused(format!(
+                    "`range_start` and `range_end` of `{JOIN_RANGE}` must name different columns"
+                )));
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Refuses range-joining a table to itself in any case.
+fn join_range_reads_checks(
+    reads: &Reads,
+    _arguments: &serde_json::Map<String, serde_json::Value>,
+) -> Result<()> {
+    let (table, other) = (reads.one("table"), reads.one("other"));
+    if table.to_lowercase() == other.to_lowercase() {
+        return Err(refused(format!(
+            "`{JOIN_RANGE}` reads `{other}` as both `table` and `other`; a table is not range-joined \
+             to itself"
+        )));
+    }
+    Ok(())
 }
 
 /// The `parameters` schema of [`READ_FILE`]: one required string, `path`,
@@ -7170,7 +8323,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(seen, 15, "the column arguments the catalogue holds changed");
+        assert_eq!(seen, 25, "the column arguments the catalogue holds changed");
         let new_ones = |op: &str| -> Vec<String> {
             let schema = (operation(op).unwrap().parameters)();
             schema["properties"]
@@ -7186,9 +8339,12 @@ mod tests {
         assert_eq!(new_ones(SAMPLE_ROWS), ["split_column"]);
         assert_eq!(new_ones(NUMBER_ROWS), ["column"]);
         assert_eq!(new_ones(EXPAND_ROWS), ["into"]);
+        assert_eq!(new_ones(COMPARE_TABLES), ["status_column"]);
         assert!(new_ones(HIDE_COLUMN).is_empty());
         assert!(new_ones(FILL_ROWS).is_empty());
         assert!(new_ones(PATCH_ROWS).is_empty());
+        assert!(new_ones(SET_OPERATION).is_empty());
+        assert!(new_ones(JOIN_RANGE).is_empty());
     }
 
     #[test]
@@ -8617,6 +9773,277 @@ mod tests {
     }
 
     #[test]
+    fn join_positional_writes_sql_and_validates_inputs() {
+        let op = operation(JOIN_POSITIONAL).unwrap();
+        let reads = Reads(vec![
+            ("table", vec!["a".to_string()]),
+            ("other", vec!["b".to_string()]),
+        ]);
+        let sql_of = |args: serde_json::Value| {
+            let map = arguments(args);
+            op.admit(&map).unwrap();
+            (op.sql)(&Recording {
+                name: "paired",
+                on: "a",
+                reads: &reads,
+                arguments: &map,
+            })
+        };
+        let plain = sql_of(serde_json::json!({}));
+        assert_eq!(
+            plain,
+            "CREATE OR REPLACE TABLE \"paired\" AS\n\
+             SELECT __arc_left.*, COLUMNS(__arc_right.*) AS 'b_\\0'\n\
+             FROM a AS __arc_left\n\
+             POSITIONAL JOIN b AS __arc_right;\n"
+        );
+        let ordered = sql_of(serde_json::json!({
+            "order_by": "id asc",
+            "other_order_by": "seq desc",
+            "prefix": "rhs_"
+        }));
+        assert!(ordered.contains("(SELECT * FROM a ORDER BY id asc) AS __arc_left"));
+        assert!(ordered.contains("(SELECT * FROM b ORDER BY seq desc) AS __arc_right"));
+        assert!(ordered.contains("AS 'rhs_\\0'"));
+
+        for (bad, expected) in [
+            (serde_json::json!({ "order_by": "id LIMIT 1" }), "order_by"),
+            (
+                serde_json::json!({ "other_order_by": "id; DROP TABLE b" }),
+                "other_order_by",
+            ),
+            (serde_json::json!({ "prefix": "" }), "prefix"),
+            (serde_json::json!({ "prefix": "a\\b" }), "prefix"),
+        ] {
+            let err = op.admit(&arguments(bad)).unwrap_err().to_string();
+            assert!(err.contains(expected), "expected `{expected}` in {err}");
+        }
+    }
+
+    #[test]
+    fn set_operation_writes_sql_and_validates_inputs() {
+        let op = operation(SET_OPERATION).unwrap();
+        let reads = Reads(vec![
+            ("table", vec!["a".to_string()]),
+            ("other", vec!["b".to_string()]),
+        ]);
+        let sql_of = |args: serde_json::Value| {
+            let map = arguments(args);
+            op.admit(&map).unwrap();
+            (op.sql)(&Recording {
+                name: "res",
+                on: "a",
+                reads: &reads,
+                arguments: &map,
+            })
+        };
+        assert_eq!(
+            sql_of(serde_json::json!({ "kind": "intersect" })),
+            "CREATE OR REPLACE TABLE \"res\" AS\nSELECT *\nFROM a\nINTERSECT\nSELECT *\nFROM b;\n"
+        );
+        assert_eq!(
+            sql_of(
+                serde_json::json!({ "kind": "except", "all": true, "columns": ["id", "order"] })
+            ),
+            "CREATE OR REPLACE TABLE \"res\" AS\nSELECT id, \"order\"\nFROM a\nEXCEPT ALL\nSELECT id, \"order\"\nFROM b;\n"
+        );
+        for (bad, expected) in [
+            (serde_json::json!({}), "kind"),
+            (serde_json::json!({ "kind": "union" }), "kind"),
+            (
+                serde_json::json!({ "kind": "intersect", "columns": ["id", "ID"] }),
+                "twice",
+            ),
+        ] {
+            let err = op.admit(&arguments(bad)).unwrap_err().to_string();
+            assert!(err.contains(expected), "expected `{expected}` in {err}");
+        }
+    }
+
+    #[test]
+    fn compare_tables_writes_all_modes_and_validates_inputs() {
+        let op = operation(COMPARE_TABLES).unwrap();
+        let reads = Reads(vec![
+            ("table", vec!["v1".to_string()]),
+            ("other", vec!["v2".to_string()]),
+        ]);
+        let sql_of = |args: serde_json::Value| {
+            let map = arguments(args);
+            op.admit(&map).unwrap();
+            (op.sql)(&Recording {
+                name: "diff",
+                on: "v1",
+                reads: &reads,
+                arguments: &map,
+            })
+        };
+        let rows = sql_of(serde_json::json!({ "keys": ["id"] }));
+        assert!(rows.contains("BEGIN TRANSACTION;"));
+        assert!(rows.contains("__arc_old.__arc_present IS NULL THEN 'added'"));
+        assert!(rows.contains("WHERE status <> 'same'"));
+
+        let rows_cols = sql_of(serde_json::json!({
+            "keys": ["id"],
+            "columns": ["amount"],
+            "include_same": true,
+            "status_column": "change_kind"
+        }));
+        assert!(rows_cols.contains("AS old_amount"));
+        assert!(rows_cols.contains("AS new_amount"));
+        assert!(rows_cols.contains("AS change_kind"));
+        assert!(!rows_cols.contains("WHERE change_kind <> 'same'"));
+
+        let cells = sql_of(serde_json::json!({
+            "mode": "cells",
+            "keys": ["id"],
+            "columns": ["name", "qty"]
+        }));
+        assert!(cells.contains("UNPIVOT INCLUDE NULLS"));
+        assert!(cells.contains("AS column_name"));
+
+        let summary_keyed = sql_of(serde_json::json!({ "mode": "summary", "keys": ["id"] }));
+        assert!(summary_keyed.contains("AS identical"));
+        assert!(summary_keyed.contains("AS removed"));
+
+        let summary_keyless = sql_of(serde_json::json!({ "mode": "summary" }));
+        assert!(summary_keyless.contains("EXCEPT ALL"));
+        assert!(summary_keyless.contains("only_in_left = 0 AND only_in_right = 0"));
+
+        for (bad, expected) in [
+            (serde_json::json!({}), "needs `keys`"),
+            (
+                serde_json::json!({ "mode": "cells", "keys": ["id"] }),
+                "needs `columns`",
+            ),
+            (
+                serde_json::json!({ "mode": "cells", "keys": ["id"], "columns": ["a"], "include_same": true }),
+                "include_same",
+            ),
+            (
+                serde_json::json!({ "mode": "summary", "columns": ["a"] }),
+                "needs `keys`",
+            ),
+            (serde_json::json!({ "keys": ["id", "ID"] }), "twice"),
+            (
+                serde_json::json!({ "keys": ["id"], "columns": ["ID"] }),
+                "both `keys` and `columns`",
+            ),
+            (serde_json::json!({ "keys": ["status"] }), "status_column"),
+            (
+                serde_json::json!({ "mode": "cells", "keys": ["column_name"], "columns": ["v"] }),
+                "collides",
+            ),
+            (
+                serde_json::json!({ "keys": ["old_price"], "columns": ["price"] }),
+                "collides",
+            ),
+        ] {
+            let err = op.admit(&arguments(bad)).unwrap_err().to_string();
+            assert!(err.contains(expected), "expected `{expected}` in {err}");
+        }
+
+        let self_reads = Reads(vec![
+            ("table", vec!["v1".to_string()]),
+            ("other", vec!["V1".to_string()]),
+        ]);
+        assert!(compare_tables_reads_checks(&self_reads, &serde_json::Map::new()).is_err());
+    }
+
+    #[test]
+    fn join_range_writes_asof_between_overlap_and_validates_inputs() {
+        let op = operation(JOIN_RANGE).unwrap();
+        let reads = Reads(vec![
+            ("table", vec!["orders".to_string()]),
+            ("other", vec!["prices".to_string()]),
+        ]);
+        let sql_of = |args: serde_json::Value| {
+            let map = arguments(args);
+            op.admit(&map).unwrap();
+            (op.sql)(&Recording {
+                name: "priced",
+                on: "orders",
+                reads: &reads,
+                arguments: &map,
+            })
+        };
+        let asof = sql_of(serde_json::json!({
+            "on": "order_date",
+            "other_on": "valid_from",
+            "by": ["product"]
+        }));
+        assert!(asof.contains("ASOF LEFT JOIN prices AS __arc_right"));
+        assert!(asof.contains("__arc_left.product = __arc_right.product AND __arc_left.order_date >= __arc_right.valid_from"));
+
+        let nearest_tol = sql_of(serde_json::json!({
+            "on": "order_date",
+            "other_on": "valid_from",
+            "direction": "nearest",
+            "tolerance": "3",
+            "kind": "inner"
+        }));
+        assert!(nearest_tol.contains("ASOF LEFT JOIN __arc_r AS __arc_prev"));
+        assert!(nearest_tol.contains("ASOF LEFT JOIN __arc_r AS __arc_next"));
+        assert!(nearest_tol.contains("INNER JOIN __arc_r"));
+
+        let between = sql_of(serde_json::json!({
+            "mode": "between",
+            "on": "v",
+            "range_start": "lo",
+            "range_end": "hi",
+            "bounds": "half_open"
+        }));
+        assert!(
+            between.contains("__arc_left.v >= __arc_right.lo AND __arc_left.v < __arc_right.hi")
+        );
+
+        let overlap = sql_of(serde_json::json!({
+            "mode": "overlap",
+            "on": "s",
+            "end_column": "f",
+            "range_start": "rs",
+            "range_end": "rf",
+            "bounds": "half_open"
+        }));
+        assert!(
+            overlap.contains("__arc_left.s < __arc_right.rf AND __arc_right.rs < __arc_left.f")
+        );
+
+        for (bad, expected) in [
+            (
+                serde_json::json!({ "on": "d", "bounds": "half_open" }),
+                "bounds",
+            ),
+            (
+                serde_json::json!({ "mode": "between", "on": "v" }),
+                "range_start",
+            ),
+            (
+                serde_json::json!({ "mode": "between", "on": "v", "range_start": "a", "range_end": "A" }),
+                "different columns",
+            ),
+            (
+                serde_json::json!({ "mode": "overlap", "on": "s", "range_start": "a", "range_end": "b" }),
+                "end_column",
+            ),
+            (
+                serde_json::json!({ "mode": "overlap", "on": "s", "end_column": "S", "range_start": "a", "range_end": "b" }),
+                "different columns",
+            ),
+            (serde_json::json!({ "on": "d", "by": ["p", "P"] }), "twice"),
+            (serde_json::json!({ "on": "d", "prefix": "" }), "prefix"),
+        ] {
+            let err = op.admit(&arguments(bad)).unwrap_err().to_string();
+            assert!(err.contains(expected), "expected `{expected}` in {err}");
+        }
+
+        let self_reads = Reads(vec![
+            ("table", vec!["orders".to_string()]),
+            ("other", vec!["ORDERS".to_string()]),
+        ]);
+        assert!(join_range_reads_checks(&self_reads, &serde_json::Map::new()).is_err());
+    }
+
+    #[test]
     fn typed_arguments_coerces_number_and_boolean_arguments() {
         let typed = typed_arguments(
             SAMPLE_ROWS,
@@ -8979,7 +10406,9 @@ mod tests {
                 &arguments(serde_json::json!({ "other": "Orders" })),
             )
             .unwrap();
-        let err = checks(&reads, &serde_json::Map::new()).unwrap_err().to_string();
+        let err = checks(&reads, &serde_json::Map::new())
+            .unwrap_err()
+            .to_string();
         assert!(
             err.contains("`table`") && err.contains("`other`") && err.contains("itself"),
             "{err}"
