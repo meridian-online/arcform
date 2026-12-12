@@ -49,6 +49,11 @@ pub struct StepState {
     /// `upstream_input_hash`). Empty for a step that cannot skip, for a failure, and for
     /// a row written before this column existed, which never matches.
     pub input_hash: String,
+    /// SHA-256 hex digest of the step's SQL/config at its most recent
+    /// `StepStatus::Success`, preserved across subsequent failed attempts so a
+    /// rename step that once succeeded stays recognised as owning its target on
+    /// recovery. Empty when the step has never succeeded.
+    pub last_success_sql_hash: String,
     /// When this row was last written, as text: the identity of the step's last
     /// execution, which changes every time it runs. A step reading a table another step
     /// produces records it in its `input_hash`, since a table has no bytes to compare.
@@ -303,7 +308,10 @@ impl StateBackend for DuckDbStateBackend {
             -- Migration: a state db created before upstream input hashing has no
             -- input_hash. The empty default never matches a computed hash, so a step an
             -- upstream re-run reaches runs once more and records one.
-            ALTER TABLE _arcform_state ADD COLUMN IF NOT EXISTS input_hash TEXT DEFAULT '';",
+            ALTER TABLE _arcform_state ADD COLUMN IF NOT EXISTS input_hash TEXT DEFAULT '';
+            -- Migration: preserve the SQL hash of each step's last successful run across
+            -- later failures so idempotent rename re-runs recover cleanly.
+            ALTER TABLE _arcform_state ADD COLUMN IF NOT EXISTS last_success_sql_hash TEXT DEFAULT '';",
         )
         .map_err(|e| Error::StateBackend(e.to_string()))?;
         Ok(())
@@ -315,7 +323,9 @@ impl StateBackend for DuckDbStateBackend {
             .prepare(
                 "SELECT sql_hash, coalesce(artifact_hash, ''), coalesce(pack_hash, ''), \
                  coalesce(param_hash, ''), coalesce(remote_state, ''), status, \
-                 coalesce(input_hash, ''), CAST(last_run_at AS VARCHAR) \
+                 coalesce(input_hash, ''), CAST(last_run_at AS VARCHAR), \
+                 CASE WHEN coalesce(last_success_sql_hash, '') <> '' THEN last_success_sql_hash \
+                      WHEN status = 'success' THEN sql_hash ELSE '' END \
                  FROM _arcform_state WHERE step_name = ?1",
             )
             .map_err(|e| Error::StateBackend(e.to_string()))?;
@@ -329,6 +339,7 @@ impl StateBackend for DuckDbStateBackend {
             let status: String = row.get(5)?;
             let input_hash: String = row.get(6)?;
             let last_run_at: String = row.get(7)?;
+            let last_success_sql_hash: String = row.get(8)?;
             Ok(StepState {
                 sql_hash: hash,
                 artifact_hash,
@@ -336,6 +347,7 @@ impl StateBackend for DuckDbStateBackend {
                 param_hash,
                 remote_state,
                 input_hash,
+                last_success_sql_hash,
                 last_run_at,
                 status: StepStatus::from_str(&status),
             })
@@ -360,9 +372,22 @@ impl StateBackend for DuckDbStateBackend {
         status: StepStatus,
     ) -> Result<()> {
         let conn = self.open()?;
+        let last_success_sql_hash = if status == StepStatus::Success {
+            sql_hash.to_string()
+        } else {
+            conn.query_row(
+                "SELECT CASE WHEN coalesce(last_success_sql_hash, '') <> '' \
+                 THEN last_success_sql_hash \
+                 WHEN status = 'success' THEN sql_hash ELSE '' END \
+                 FROM _arcform_state WHERE step_name = ?1",
+                [step_name],
+                |row| row.get::<_, String>(0),
+            )
+            .unwrap_or_default()
+        };
         conn.execute(
-            "INSERT OR REPLACE INTO _arcform_state (step_name, sql_hash, artifact_hash, pack_hash, param_hash, remote_state, input_hash, last_run_at, status)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, current_timestamp, ?8)",
+            "INSERT OR REPLACE INTO _arcform_state (step_name, sql_hash, artifact_hash, pack_hash, param_hash, remote_state, input_hash, last_success_sql_hash, last_run_at, status)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, current_timestamp, ?9)",
             duckdb::params![
                 step_name,
                 sql_hash,
@@ -371,6 +396,7 @@ impl StateBackend for DuckDbStateBackend {
                 param_hash,
                 remote_state,
                 input_hash,
+                last_success_sql_hash,
                 status.as_str()
             ],
         )
@@ -472,9 +498,14 @@ impl DuckDbStateBackend {
         } else {
             "''"
         };
+        let last_success_sql_hash = if columns.iter().any(|c| c == "last_success_sql_hash") {
+            "CASE WHEN coalesce(last_success_sql_hash, '') <> '' THEN last_success_sql_hash WHEN status = 'success' THEN sql_hash ELSE '' END"
+        } else {
+            "CASE WHEN status = 'success' THEN sql_hash ELSE '' END"
+        };
         let mut stmt = conn
             .prepare(&format!(
-                "SELECT step_name, sql_hash, {artifact_hash}, {pack_hash}, {param_hash}, {remote_state}, status, {input_hash}, CAST(last_run_at AS VARCHAR) FROM _arcform_state"
+                "SELECT step_name, sql_hash, {artifact_hash}, {pack_hash}, {param_hash}, {remote_state}, status, {input_hash}, CAST(last_run_at AS VARCHAR), {last_success_sql_hash} FROM _arcform_state"
             ))
             .map_err(failed)?;
         let rows = stmt
@@ -489,6 +520,7 @@ impl DuckDbStateBackend {
                         param_hash: row.get(4)?,
                         remote_state: row.get(5)?,
                         input_hash: row.get(7)?,
+                        last_success_sql_hash: row.get(9)?,
                         last_run_at: row.get(8)?,
                         status: StepStatus::from_str(&status),
                     },
@@ -646,7 +678,16 @@ pub mod mock {
             input_hash: &str,
             status: StepStatus,
         ) -> Result<()> {
-            self.states.borrow_mut().insert(
+            let mut states = self.states.borrow_mut();
+            let last_success_sql_hash = if status == StepStatus::Success {
+                sql_hash.to_string()
+            } else {
+                states
+                    .get(step_name)
+                    .map(|prev| prev.last_success_sql_hash.clone())
+                    .unwrap_or_default()
+            };
+            states.insert(
                 step_name.to_string(),
                 StepState {
                     sql_hash: sql_hash.to_string(),
@@ -655,6 +696,7 @@ pub mod mock {
                     param_hash: param_hash.to_string(),
                     remote_state: remote_state.to_string(),
                     input_hash: input_hash.to_string(),
+                    last_success_sql_hash,
                     last_run_at: {
                         self.writes.set(self.writes.get() + 1);
                         self.writes.get().to_string()

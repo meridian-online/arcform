@@ -1696,8 +1696,42 @@ fn manage_ddl_rename_table_preserves_comments_and_reruns_with_user_comment() {
             .unwrap();
     }
 
-    // Rebuild `items`: re-running `rename_items` must still succeed even though
-    // `catalogue_items` carries a user-set table comment.
+    // Force a real failing attempt of `rename_items` while `items` is already renamed
+    // away, so `runner.rs` records `StepStatus::Failed` while `last_success_sql_hash`
+    // is preserved and `catalogue_items` survives the rolled-back transaction.
+    {
+        let db = p.db();
+        db.execute_batch(
+            "UPDATE _arcform_state SET status = 'failed' WHERE step_name = 'rename_items';",
+        )
+        .unwrap();
+    }
+    p.refuse(&["run"]);
+    {
+        let db = p.db();
+        let (status, last_ok): (String, String) = db
+            .query_row(
+                "SELECT status, last_success_sql_hash FROM _arcform_state WHERE step_name = 'rename_items'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(status, "failed");
+        assert!(
+            !last_ok.is_empty(),
+            "failed attempt must preserve last_success_sql_hash"
+        );
+        let survived: i64 = db
+            .query_row("SELECT count(*) FROM catalogue_items", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(
+            survived, 2,
+            "rolled-back rename attempt must preserve catalogue_items"
+        );
+    }
+
+    // Rebuild `items`: re-running `rename_items` after an intervening failure and
+    // user-set table comment must still succeed via `last_success_sql_hash`.
     p.write_file("data/items.csv", b"id,label\n1,alpha\n2,beta\n3,gamma\n");
     p.ok(&["run"]);
 

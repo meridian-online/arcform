@@ -1225,7 +1225,8 @@ pub fn run_with_options(
                 String::new()
             };
 
-            // Whether this exact SQL step previously succeeded in `_arcform_state`,
+            // Whether this exact SQL step has previously succeeded in `_arcform_state`
+            // (preserved across any intervening failed attempt via `last_success_sql_hash`),
             // used to safely drop a previously created `manage-ddl` `rename_table`
             // destination on re-run without touching untracked tables or table comments.
             let rerun_owned_rename = !sql_hash.is_empty()
@@ -1233,9 +1234,7 @@ pub fn run_with_options(
                     .get_step_state(&step.name)
                     .ok()
                     .flatten()
-                    .is_some_and(|prev| {
-                        prev.status == StepStatus::Success && prev.sql_hash == sql_hash
-                    });
+                    .is_some_and(|prev| prev.last_success_sql_hash == sql_hash);
 
             let capture_stdout = step.output.is_some();
 
