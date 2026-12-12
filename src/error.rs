@@ -29,6 +29,22 @@ pub enum Error {
     #[error("report parse error at line {line}: {detail}")]
     ReportParse { line: usize, detail: String },
 
+    /// The latest Protocol run did not succeed, so a bound report cannot resolve.
+    #[error("report: latest run did not succeed (outcome: {outcome}){detail}")]
+    ReportRunNotGreen { outcome: String, detail: String },
+
+    /// A manifest or SQL step file changed after the latest run started.
+    #[error("report: '{file}' was modified after the latest run ({detail})")]
+    ReportStale { file: String, detail: String },
+
+    /// One or more bound report references could not be resolved.
+    #[error(
+        "report: could not resolve {}:\n{}",
+        if errors.len() == 1 { "binding" } else { "bindings" },
+        indented(errors)
+    )]
+    ReportResolve { errors: Vec<String> },
+
     /// A Protocol's `tests.yaml` is missing, unreadable or refused. `reason` is the
     /// whole message and starts with `tests.yaml`.
     #[error("{reason}")]
@@ -638,6 +654,30 @@ impl Error {
                 Diagnostic::new(format!("report parse error at line {line}"))
                     .with_cause(detail.clone())
             }
+            Error::ReportRunNotGreen { outcome, detail } => {
+                let mut diag = Diagnostic::new(format!(
+                    "report: latest run did not succeed (outcome: {outcome})"
+                ));
+                let trimmed = detail.trim_start_matches(": ").trim();
+                if !trimmed.is_empty() {
+                    diag = diag.with_cause(trimmed);
+                }
+                diag.with_hint("Run the Protocol cleanly (`arc run`) before rendering its report.")
+            }
+            Error::ReportStale { file, detail } => Diagnostic::new(format!(
+                "report: '{file}' was modified after the latest run"
+            ))
+            .with_cause(detail.clone())
+            .with_hint("Re-run the Protocol (`arc run`) so the report reads fresh tables."),
+            Error::ReportResolve { errors } => Diagnostic::new(format!(
+                "report: could not resolve {}",
+                if errors.len() == 1 {
+                    "binding"
+                } else {
+                    "bindings"
+                }
+            ))
+            .with_causes(errors.iter().cloned()),
             Error::EditTarget { path, detail } => {
                 Diagnostic::new(format!("edit: {path}")).with_cause(detail.clone())
             }

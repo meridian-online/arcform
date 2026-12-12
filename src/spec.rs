@@ -169,6 +169,19 @@
 //! - [`report_dependencies`], [`ReportDependencies`]: collect referenced tables,
 //!   measures, checks, and charts across a parsed report
 //!
+//! Validating and resolving a Protocol-bound Markdown report (the `report_resolve`
+//! module's docs carry the detail; opens DuckDB read-only or reads `.results/` Parquet
+//! without executing SQL from the report or Protocol):
+//!
+//! - [`RunSummary`], [`SummaryStep`], [`SummaryAsset`], [`SummaryCheck`],
+//!   [`run_summary`]: host-path-free run provenance and metrics/checks summary
+//! - [`TableSource`], [`GuardStatus`], [`ResolvedTable`], [`ResolvedChart`],
+//!   [`ResolvedBlock`], [`ResolvedReport`], [`resolve_report`]: resolve values,
+//!   inline tables, charts, and narrative guards against a green run
+//! - [`DiagnosticSeverity`], [`ReportDiagnostic`], [`ReportCheckResult`],
+//!   [`check_report`], [`check_report_markdown`]: validate report syntax,
+//!   bindings, charts, and guards with line-numbered diagnostics
+//!
 //! Exported error types:
 //!
 //! - [`Error`] — `#[non_exhaustive]`; new variants are not a breaking change
@@ -330,4 +343,9 @@ pub use crate::report_parse::{
     ChartEmbed, DEFAULT_REPORT_FILENAME, LookupLiteral, ParsedReport, ReportDependencies,
     ReportFrontmatter, ReportNode, RunField, TableDirective, ValueBinding, ValueFormat, ValueRef,
     parse_report, report_dependencies, report_path,
+};
+pub use crate::report_resolve::{
+    DiagnosticSeverity, GuardStatus, ReportCheckResult, ReportDiagnostic, ResolvedBlock,
+    ResolvedChart, ResolvedReport, ResolvedTable, RunSummary, SummaryAsset, SummaryCheck,
+    SummaryStep, TableSource, check_report, check_report_markdown, resolve_report, run_summary,
 };
