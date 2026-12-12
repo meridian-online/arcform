@@ -13,51 +13,8 @@ use std::path::PathBuf;
 use std::process::{Command, Output};
 
 use arcform::spec::{OperationRequest, ReadOptions, operation_model, read_protocol};
+use duckdb::types::ValueRef;
 use serde_json::{Map, Value, json};
-
-const MANIFEST: &str = "\
-name: model_ops
-engine: duckdb
-db: model_ops.duckdb
-
-steps:
-  - name: seed_queries
-    sql: models/01_queries.sql
-  - name: seed_candidates
-    sql: models/02_candidates.sql
-  - name: seed_vectors
-    sql: models/03_vectors.sql
-  - name: seed_readings
-    sql: models/04_readings.sql
-  - name: seed_baskets
-    sql: models/05_baskets.sql
-  - name: seed_scored
-    sql: models/06_scored.sql
-  - name: seed_roc
-    sql: models/07_roc.sql
-  - name: seed_features
-    sql: models/08_features.sql
-  - name: seed_edges
-    sql: models/09_edges.sql
-  - name: seed_org
-    sql: models/10_org.sql
-  - name: seed_dense_graph
-    sql: models/11_dense_graph.sql
-  - name: seed_reg_pts
-    sql: models/12_reg_pts.sql
-  - name: seed_knn_train
-    sql: models/13_knn_train.sql
-  - name: seed_knn_query
-    sql: models/14_knn_query.sql
-  - name: seed_ts_daily
-    sql: models/15_ts_daily.sql
-  - name: seed_ts_quarterly
-    sql: models/16_ts_quarterly.sql
-  - name: seed_ts_hourly
-    sql: models/17_ts_hourly.sql
-  - name: seed_unpredicted
-    sql: models/18_unpredicted.sql
-";
 
 const QUERIES_SQL: &str = "\
 CREATE OR REPLACE TABLE queries AS
@@ -265,30 +222,22 @@ struct Protocol {
 }
 
 impl Protocol {
-    fn new() -> Self {
+    fn with_seeds(seeds: &[&str]) -> Self {
         let root = tempfile::tempdir().expect("tempdir");
         let dir = root.path().join("proto");
         let history = root.path().join("history");
         std::fs::create_dir_all(dir.join("models")).unwrap();
-        std::fs::write(dir.join("arcform.yaml"), MANIFEST).unwrap();
-        std::fs::write(dir.join("models/01_queries.sql"), QUERIES_SQL).unwrap();
-        std::fs::write(dir.join("models/02_candidates.sql"), CANDIDATES_SQL).unwrap();
-        std::fs::write(dir.join("models/03_vectors.sql"), VECTORS_SQL).unwrap();
-        std::fs::write(dir.join("models/04_readings.sql"), READINGS_SQL).unwrap();
-        std::fs::write(dir.join("models/05_baskets.sql"), BASKETS_SQL).unwrap();
-        std::fs::write(dir.join("models/06_scored.sql"), SCORED_SQL).unwrap();
-        std::fs::write(dir.join("models/07_roc.sql"), ROC_SQL).unwrap();
-        std::fs::write(dir.join("models/08_features.sql"), FEATURES_SQL).unwrap();
-        std::fs::write(dir.join("models/09_edges.sql"), EDGES_SQL).unwrap();
-        std::fs::write(dir.join("models/10_org.sql"), ORG_SQL).unwrap();
-        std::fs::write(dir.join("models/11_dense_graph.sql"), DENSE_GRAPH_SQL).unwrap();
-        std::fs::write(dir.join("models/12_reg_pts.sql"), REG_PTS_SQL).unwrap();
-        std::fs::write(dir.join("models/13_knn_train.sql"), KNN_TRAIN_SQL).unwrap();
-        std::fs::write(dir.join("models/14_knn_query.sql"), KNN_QUERY_SQL).unwrap();
-        std::fs::write(dir.join("models/15_ts_daily.sql"), TS_DAILY_SQL).unwrap();
-        std::fs::write(dir.join("models/16_ts_quarterly.sql"), TS_QUARTERLY_SQL).unwrap();
-        std::fs::write(dir.join("models/17_ts_hourly.sql"), TS_HOURLY_SQL).unwrap();
-        std::fs::write(dir.join("models/18_unpredicted.sql"), UNPREDICTED_SQL).unwrap();
+        let manifest = "\
+name: model_ops
+engine: duckdb
+db: model_ops.duckdb
+
+steps:
+  - name: seed
+    sql: models/01_seed.sql
+";
+        std::fs::write(dir.join("arcform.yaml"), manifest).unwrap();
+        std::fs::write(dir.join("models/01_seed.sql"), seeds.join("\n")).unwrap();
         Protocol {
             _root: root,
             dir,
@@ -342,35 +291,48 @@ impl Protocol {
     }
 
     fn query(&self, sql: &str) -> Vec<Value> {
-        let out = self.arc_ok(&["sql", "query", sql]);
-        let doc: Value = serde_json::from_str(&out).expect("query json");
-        let first = &doc["results"][0];
-        let cols: Vec<&str> = first["columns"]
-            .as_array()
-            .unwrap_or_else(|| panic!("expected columns array in {doc}"))
-            .iter()
-            .map(|c| c["name"].as_str().expect("column name"))
-            .collect();
-        first["rows"]
-            .as_array()
-            .unwrap_or_else(|| panic!("expected rows array in {doc}"))
-            .iter()
-            .map(|row| {
-                let cells = row.as_array().expect("row array");
-                let obj: Map<String, Value> = cols
-                    .iter()
-                    .zip(cells.iter())
-                    .map(|(k, v)| ((*k).to_string(), v.clone()))
-                    .collect();
-                Value::Object(obj)
-            })
-            .collect()
+        let db = duckdb::Connection::open(self.dir.join("model_ops.duckdb"))
+            .expect("open model_ops.duckdb");
+        let mut stmt = db.prepare(sql).expect("prepare query");
+        let mut rows = stmt.query([]).expect("execute query");
+        let cols: Vec<String> = rows.as_ref().expect("statement metadata").column_names();
+        let mut out = Vec::new();
+        while let Some(row) = rows.next().expect("next row") {
+            let mut obj = Map::with_capacity(cols.len());
+            for (idx, col) in cols.iter().enumerate() {
+                let val = match row.get_ref(idx).expect("read cell") {
+                    ValueRef::Null => Value::Null,
+                    ValueRef::Boolean(b) => Value::Bool(b),
+                    ValueRef::TinyInt(n) => json!(n),
+                    ValueRef::SmallInt(n) => json!(n),
+                    ValueRef::Int(n) => json!(n),
+                    ValueRef::BigInt(n) => json!(n),
+                    ValueRef::HugeInt(n) => json!(n),
+                    ValueRef::UTinyInt(n) => json!(n),
+                    ValueRef::USmallInt(n) => json!(n),
+                    ValueRef::UInt(n) => json!(n),
+                    ValueRef::UBigInt(n) => json!(n),
+                    ValueRef::Float(f) => json!(f),
+                    ValueRef::Double(f) => json!(f),
+                    ValueRef::Decimal(d) => json!(d.to_string().parse::<f64>().unwrap()),
+                    ValueRef::Text(bytes) => {
+                        Value::String(String::from_utf8_lossy(bytes).into_owned())
+                    }
+                    other => {
+                        panic!("unsupported DuckDB cell type in test query `{sql}`: {other:?}")
+                    }
+                };
+                obj.insert(col.clone(), val);
+            }
+            out.push(Value::Object(obj));
+        }
+        out
     }
 }
 
 #[test]
 fn find_similar_runs_nearest_cross_table_and_pairwise_vector_modes() {
-    let proto = Protocol::new();
+    let proto = Protocol::with_seeds(&[QUERIES_SQL, CANDIDATES_SQL, VECTORS_SQL]);
 
     // 1. Cross-table top-2 nearest by Euclidean distance over numeric features.
     proto.record_op(
@@ -470,7 +432,7 @@ fn find_similar_runs_nearest_cross_table_and_pairwise_vector_modes() {
 
 #[test]
 fn find_outliers_runs_iqr_zscore_modified_zscore_and_actions() {
-    let proto = Protocol::new();
+    let proto = Protocol::with_seeds(&[READINGS_SQL]);
 
     // 1. Flag by IQR partitioned by region, with anomaly score column.
     proto.record_op(
@@ -567,7 +529,7 @@ fn find_outliers_runs_iqr_zscore_modified_zscore_and_actions() {
 
 #[test]
 fn find_itemsets_runs_pairs_and_rules_with_normalisation() {
-    let proto = Protocol::new();
+    let proto = Protocol::with_seeds(&[BASKETS_SQL]);
 
     // 1. Pairs with normalisation: alice={widget, gadget}, bob={widget, gadget, gizmo}, cara={widget}.
     // Total non-null baskets = 3.
@@ -641,7 +603,7 @@ fn find_itemsets_runs_pairs_and_rules_with_normalisation() {
 
 #[test]
 fn evaluate_model_runs_classification_confusion_regression_and_roc() {
-    let proto = Protocol::new();
+    let proto = Protocol::with_seeds(&[SCORED_SQL, ROC_SQL, UNPREDICTED_SQL]);
 
     proto.record_op(
         "evaluate-model",
@@ -763,7 +725,7 @@ fn evaluate_model_runs_classification_confusion_regression_and_roc() {
 
 #[test]
 fn build_features_runs_scale_encode_lag_roll_weight_and_bin_modes() {
-    let proto = Protocol::new();
+    let proto = Protocol::with_seeds(&[FEATURES_SQL]);
 
     proto.record_op(
         "build-features",
@@ -879,7 +841,7 @@ fn build_features_runs_scale_encode_lag_roll_weight_and_bin_modes() {
 
 #[test]
 fn walk_graph_runs_reachability_hierarchy_closure_rollup_and_degree() {
-    let proto = Protocol::new();
+    let proto = Protocol::with_seeds(&[EDGES_SQL, ORG_SQL, DENSE_GRAPH_SQL]);
 
     proto.record_op(
         "walk-graph",
@@ -1022,7 +984,7 @@ fn walk_graph_runs_reachability_hierarchy_closure_rollup_and_degree() {
 
 #[test]
 fn fit_regression_runs_summary_and_predict_grouped() {
-    let proto = Protocol::new();
+    let proto = Protocol::with_seeds(&[REG_PTS_SQL]);
 
     proto.record_op(
         "fit-regression",
@@ -1074,7 +1036,7 @@ fn fit_regression_runs_summary_and_predict_grouped() {
 
 #[test]
 fn classify_neighbours_runs_classification_and_regression_with_null_preservation() {
-    let proto = Protocol::new();
+    let proto = Protocol::with_seeds(&[KNN_TRAIN_SQL, KNN_QUERY_SQL]);
 
     proto.record_op(
         "classify-neighbours",
@@ -1145,8 +1107,8 @@ fn classify_neighbours_runs_classification_and_regression_with_null_preservation
 }
 
 #[test]
-fn resample_series_runs_bucket_fill_gaps_difference_decompose_and_acf() {
-    let proto = Protocol::new();
+fn resample_series_runs_bucket_and_fill_gaps() {
+    let proto = Protocol::with_seeds(&[TS_DAILY_SQL, TS_HOURLY_SQL]);
 
     proto.record_op(
         "resample-series",
@@ -1174,46 +1136,6 @@ fn resample_series_runs_bucket_fill_gaps_difference_decompose_and_acf() {
             "interval=1 day",
             "fill=linear",
             "inserted_column=inserted",
-        ],
-    );
-    proto.record_op(
-        "resample-series",
-        "ts_daily",
-        &[],
-        "ts_diff",
-        &[
-            "time_column=day",
-            "value_column=sales",
-            "mode=difference",
-            "transform=diff",
-            "lag=1",
-            "into=delta",
-        ],
-    );
-    proto.record_op(
-        "resample-series",
-        "ts_quarterly",
-        &[],
-        "ts_decomp",
-        &[
-            "time_column=t",
-            "value_column=y",
-            "mode=decompose",
-            "period=4",
-            "group_by=s",
-        ],
-    );
-    proto.record_op(
-        "resample-series",
-        "ts_quarterly",
-        &[],
-        "ts_acf",
-        &[
-            "time_column=t",
-            "value_column=y",
-            "mode=autocorrelation",
-            "max_lag=4",
-            "group_by=s",
         ],
     );
     // Unfilled bucket mode where the source time_column is literally named `bucket`.
@@ -1276,7 +1198,89 @@ fn resample_series_runs_bucket_fill_gaps_difference_decompose_and_acf() {
             "group_by=grp",
         ],
     );
-    // Additional difference transforms: cumsum, pct_change, rolling_avg.
+
+    proto.arc_ok(&["run"]);
+
+    // 5 days (Jan 1..5); missing Jan 3 and Jan 4 filled with 0.0.
+    let bkt = proto.query("SELECT count(*) AS n, sum(value) AS total FROM ts_bucket_zero");
+    assert_eq!(bkt[0]["n"], 5);
+    assert_eq!(bkt[0]["total"], 80.0);
+
+    // Linear interpolation between Jan 2 (20) and Jan 5 (50): Jan 3 = 30, Jan 4 = 40, both inserted=true.
+    let lin = proto.query("SELECT sales, inserted FROM ts_linear ORDER BY day");
+    assert_eq!(lin.len(), 5);
+    assert_eq!(lin[2]["sales"], 30.0);
+    assert_eq!(lin[2]["inserted"], true);
+    assert_eq!(lin[3]["sales"], 40.0);
+    assert_eq!(lin[3]["inserted"], true);
+
+    // Unfilled bucket mode with source column literally named `bucket`:
+    // group 'a' 00:00 (10) + 00:30 (14) collapse into one 00:00 bucket = 24.0; 3 buckets for 'a' + 2 for 'b' = 5 rows.
+    let bkt_col = proto.query(
+        "SELECT grp, bucket::VARCHAR AS b, value FROM ts_bkt_col_collision ORDER BY grp, bucket",
+    );
+    assert_eq!(bkt_col.len(), 5);
+    assert_eq!(bkt_col[0]["grp"], "a");
+    assert_eq!(bkt_col[0]["value"], 24.0);
+
+    // Off-grid observations (00:30=14, 02:30=50) survive in fill_gaps and missing 02:00 slot interpolates between 01:00 (20) and 02:30 (50) -> 40.0;
+    // group 'b' missing 01:00 interpolates between 00:00 (100) and 02:00 (200) -> 150.0.
+    let off_a = proto.query("SELECT bucket::VARCHAR AS ts, round(v, 4) AS v, inserted FROM ts_offgrid_lin WHERE grp = 'a' ORDER BY bucket");
+    assert_eq!(off_a.len(), 5);
+    assert_eq!(off_a[1]["v"], 14.0);
+    assert_eq!(off_a[1]["inserted"], false);
+    assert_eq!(off_a[3]["v"], 40.0);
+    assert_eq!(off_a[3]["inserted"], true);
+    assert_eq!(off_a[4]["v"], 50.0);
+    assert_eq!(off_a[4]["inserted"], false);
+
+    let off_b = proto.query(
+        "SELECT round(v, 4) AS v, inserted FROM ts_offgrid_lin WHERE grp = 'b' ORDER BY bucket",
+    );
+    assert_eq!(off_b.len(), 3);
+    assert_eq!(off_b[1]["v"], 150.0);
+    assert_eq!(off_b[1]["inserted"], true);
+
+    // ffill/bfill for group 'b' at 01:00 -> ffill=100.0, bfill=200.0.
+    let ff = proto.query("SELECT v FROM ts_ffill WHERE grp = 'b' ORDER BY bucket");
+    assert_eq!(ff[1]["v"], 100.0);
+    let bf = proto.query("SELECT v FROM ts_bfill WHERE grp = 'b' ORDER BY bucket");
+    assert_eq!(bf[1]["v"], 200.0);
+
+    let reading = read_protocol(&proto.dir, &ReadOptions::default()).unwrap();
+    for step_name in ["ts_bucket_zero", "ts_linear"] {
+        let step = reading.steps.iter().find(|s| s.name == step_name).unwrap();
+        assert_eq!(step.reads, vec!["ts_daily"], "{step_name}");
+    }
+    for step_name in [
+        "ts_bkt_col_collision",
+        "ts_offgrid_lin",
+        "ts_ffill",
+        "ts_bfill",
+    ] {
+        let step = reading.steps.iter().find(|s| s.name == step_name).unwrap();
+        assert_eq!(step.reads, vec!["ts_hourly"], "{step_name}");
+    }
+}
+
+#[test]
+fn resample_series_runs_difference_decompose_and_acf() {
+    let proto = Protocol::with_seeds(&[TS_DAILY_SQL, TS_QUARTERLY_SQL]);
+
+    proto.record_op(
+        "resample-series",
+        "ts_daily",
+        &[],
+        "ts_diff",
+        &[
+            "time_column=day",
+            "value_column=sales",
+            "mode=difference",
+            "transform=diff",
+            "lag=1",
+            "into=delta",
+        ],
+    );
     proto.record_op(
         "resample-series",
         "ts_daily",
@@ -1318,6 +1322,32 @@ fn resample_series_runs_bucket_fill_gaps_difference_decompose_and_acf() {
             "into=ma2",
         ],
     );
+    proto.record_op(
+        "resample-series",
+        "ts_quarterly",
+        &[],
+        "ts_decomp",
+        &[
+            "time_column=t",
+            "value_column=y",
+            "mode=decompose",
+            "period=4",
+            "group_by=s",
+        ],
+    );
+    proto.record_op(
+        "resample-series",
+        "ts_quarterly",
+        &[],
+        "ts_acf",
+        &[
+            "time_column=t",
+            "value_column=y",
+            "mode=autocorrelation",
+            "max_lag=4",
+            "group_by=s",
+        ],
+    );
     // Odd-period decompose and ungrouped autocorrelation.
     proto.record_op(
         "resample-series",
@@ -1346,24 +1376,22 @@ fn resample_series_runs_bucket_fill_gaps_difference_decompose_and_acf() {
 
     proto.arc_ok(&["run"]);
 
-    // 5 days (Jan 1..5); missing Jan 3 and Jan 4 filled with 0.0.
-    let bkt = proto.query("SELECT count(*) AS n, sum(value) AS total FROM ts_bucket_zero");
-    assert_eq!(bkt[0]["n"], 5);
-    assert_eq!(bkt[0]["total"], 80.0);
-
-    // Linear interpolation between Jan 2 (20) and Jan 5 (50): Jan 3 = 30, Jan 4 = 40, both inserted=true.
-    let lin = proto.query("SELECT sales, inserted FROM ts_linear ORDER BY day");
-    assert_eq!(lin.len(), 5);
-    assert_eq!(lin[2]["sales"], 30.0);
-    assert_eq!(lin[2]["inserted"], true);
-    assert_eq!(lin[3]["sales"], 40.0);
-    assert_eq!(lin[3]["inserted"], true);
-
     // Diff over [10, 20, 50] -> [NULL, 10, 30].
     let diff = proto.query("SELECT delta FROM ts_diff ORDER BY day");
     assert!(diff[0]["delta"].is_null());
     assert_eq!(diff[1]["delta"], 10.0);
     assert_eq!(diff[2]["delta"], 30.0);
+
+    // cumsum: [10, 30, 80]; pct_change: [NULL, 1.0, 1.5]; rolling_avg(2): [10, 15, 35].
+    let cs = proto.query("SELECT running FROM ts_cumsum ORDER BY day");
+    assert_eq!(cs[2]["running"], 80.0);
+    let pc = proto.query("SELECT round(pct, 4) AS pct FROM ts_pct ORDER BY day");
+    assert!(pc[0]["pct"].is_null());
+    assert_eq!(pc[1]["pct"], 1.0);
+    assert_eq!(pc[2]["pct"], 1.5);
+    let ma = proto.query("SELECT round(ma2, 4) AS ma2 FROM ts_roll ORDER BY day");
+    assert_eq!(ma[1]["ma2"], 15.0);
+    assert_eq!(ma[2]["ma2"], 35.0);
 
     // Exact linear + seasonal series: trend recovers 100 - 3*t and remainder is 0 everywhere trend is defined.
     let dec = proto.query("SELECT count(trend) AS n_trend, round(max(abs(remainder)), 9) AS max_rem, round(sum(seasonal) FILTER (WHERE t <= 4), 9) AS seas_sum FROM ts_decomp");
@@ -1376,50 +1404,6 @@ fn resample_series_runs_bucket_fill_gaps_difference_decompose_and_acf() {
     assert_eq!(acf.len(), 5);
     assert_eq!(acf[0]["lag"], 0);
     assert_eq!(acf[0]["r"], 1.0);
-
-    // Unfilled bucket mode with source column literally named `bucket`:
-    // group 'a' 00:00 (10) + 00:30 (14) collapse into one 00:00 bucket = 24.0; 3 buckets for 'a' + 2 for 'b' = 5 rows.
-    let bkt_col = proto.query(
-        "SELECT grp, bucket::VARCHAR AS b, value FROM ts_bkt_col_collision ORDER BY grp, bucket",
-    );
-    assert_eq!(bkt_col.len(), 5);
-    assert_eq!(bkt_col[0]["grp"], "a");
-    assert_eq!(bkt_col[0]["value"], 24.0);
-
-    // Off-grid observations (00:30=14, 02:30=50) survive in fill_gaps and missing 02:00 slot interpolates between 01:00 (20) and 02:30 (50) -> 40.0;
-    // group 'b' missing 01:00 interpolates between 00:00 (100) and 02:00 (200) -> 150.0.
-    let off_a = proto.query("SELECT bucket::VARCHAR AS ts, round(v, 4) AS v, inserted FROM ts_offgrid_lin WHERE grp = 'a' ORDER BY bucket");
-    assert_eq!(off_a.len(), 5);
-    assert_eq!(off_a[1]["v"], 14.0);
-    assert_eq!(off_a[1]["inserted"], false);
-    assert_eq!(off_a[3]["v"], 40.0);
-    assert_eq!(off_a[3]["inserted"], true);
-    assert_eq!(off_a[4]["v"], 50.0);
-    assert_eq!(off_a[4]["inserted"], false);
-
-    let off_b = proto.query(
-        "SELECT round(v, 4) AS v, inserted FROM ts_offgrid_lin WHERE grp = 'b' ORDER BY bucket",
-    );
-    assert_eq!(off_b.len(), 3);
-    assert_eq!(off_b[1]["v"], 150.0);
-    assert_eq!(off_b[1]["inserted"], true);
-
-    // ffill/bfill for group 'b' at 01:00 -> ffill=100.0, bfill=200.0.
-    let ff = proto.query("SELECT v FROM ts_ffill WHERE grp = 'b' ORDER BY bucket");
-    assert_eq!(ff[1]["v"], 100.0);
-    let bf = proto.query("SELECT v FROM ts_bfill WHERE grp = 'b' ORDER BY bucket");
-    assert_eq!(bf[1]["v"], 200.0);
-
-    // cumsum: [10, 30, 80]; pct_change: [NULL, 1.0, 1.5]; rolling_avg(2): [10, 15, 35].
-    let cs = proto.query("SELECT running FROM ts_cumsum ORDER BY day");
-    assert_eq!(cs[2]["running"], 80.0);
-    let pc = proto.query("SELECT round(pct, 4) AS pct FROM ts_pct ORDER BY day");
-    assert!(pc[0]["pct"].is_null());
-    assert_eq!(pc[1]["pct"], 1.0);
-    assert_eq!(pc[2]["pct"], 1.5);
-    let ma = proto.query("SELECT round(ma2, 4) AS ma2 FROM ts_roll ORDER BY day");
-    assert_eq!(ma[1]["ma2"], 15.0);
-    assert_eq!(ma[2]["ma2"], 35.0);
 
     // Odd-period decompose (period=3): 10 defined trend rows (first and last are NULL).
     let odd = proto.query("SELECT count(trend) AS n_trend FROM ts_decomp_odd");
@@ -1447,11 +1431,11 @@ fn resample_series_runs_bucket_fill_gaps_difference_decompose_and_acf() {
 
     // Verify lineage sees only the base tables.
     let reading = read_protocol(&proto.dir, &ReadOptions::default()).unwrap();
-    for step_name in ["ts_bucket_zero", "ts_linear", "ts_diff"] {
+    for step_name in ["ts_diff", "ts_cumsum", "ts_pct", "ts_roll"] {
         let step = reading.steps.iter().find(|s| s.name == step_name).unwrap();
         assert_eq!(step.reads, vec!["ts_daily"], "{step_name}");
     }
-    for step_name in ["ts_decomp", "ts_acf"] {
+    for step_name in ["ts_decomp", "ts_acf", "ts_decomp_odd", "ts_acf_ungrouped"] {
         let step = reading.steps.iter().find(|s| s.name == step_name).unwrap();
         assert_eq!(step.reads, vec!["ts_quarterly"], "{step_name}");
     }
