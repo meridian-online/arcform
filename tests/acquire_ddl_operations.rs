@@ -1253,6 +1253,8 @@ fn manage_ddl_covers_remaining_alter_actions_unique_index_and_custom_target() {
         "--arg",
         "action=drop_index",
         "--arg",
+        "target=items",
+        "--arg",
         "index_name=ux_sku",
         "--arg",
         "if_exists=true",
@@ -1391,6 +1393,36 @@ fn manage_ddl_steps_rerun_when_upstream_table_rebuilds() {
         "record",
         "manage-ddl",
         "--name",
+        "idx_scratch_drop_me",
+        "--arg",
+        "action=create_index",
+        "--arg",
+        "target=scratch",
+        "--arg",
+        "index_name=idx_temp",
+        "--arg",
+        "index_columns=note",
+    ]);
+    p.ok(&[
+        "operation",
+        "record",
+        "manage-ddl",
+        "--name",
+        "drop_idx_temp",
+        "--arg",
+        "action=drop_index",
+        "--arg",
+        "target=scratch",
+        "--arg",
+        "index_name=idx_temp",
+        "--arg",
+        "if_exists=true",
+    ]);
+    p.ok(&[
+        "operation",
+        "record",
+        "manage-ddl",
+        "--name",
         "empty_scratch",
         "--arg",
         "action=truncate_table",
@@ -1407,7 +1439,7 @@ fn manage_ddl_steps_rerun_when_upstream_table_rebuilds() {
         .replace("generate_series(1, 3, 1)", "generate_series(1, 5, 1)");
     std::fs::write(&scratch_sql, updated).unwrap();
 
-    // Run without --force: alter_table, create_index and truncate_table must all re-run.
+    // Run without --force: alter_table, create_index, drop_index and truncate_table must all re-run.
     p.ok(&["run"]);
 
     assert_eq!(
@@ -1755,9 +1787,54 @@ fn manage_ddl_refuses_invalid_combinations_and_injections() {
             "--arg",
             "index_name=idx_a",
             "--arg",
-            "target=orders",
+            "source=orders",
         ])
-        .contains("takes no `target`")
+        .contains("takes no `source`")
+    );
+    // rename_table refuses colliding with a table an existing step already produces.
+    p.ok(&[
+        "operation",
+        "record",
+        "generate-rows",
+        "--name",
+        "existing_a",
+        "--arg",
+        "mode=series",
+        "--arg",
+        "start=1",
+        "--arg",
+        "stop=2",
+    ]);
+    p.ok(&[
+        "operation",
+        "record",
+        "generate-rows",
+        "--name",
+        "existing_b",
+        "--arg",
+        "mode=series",
+        "--arg",
+        "start=1",
+        "--arg",
+        "stop=2",
+    ]);
+    assert!(
+        p.refuse(&[
+            "operation",
+            "record",
+            "manage-ddl",
+            "--name",
+            "clashing_rename",
+            "--arg",
+            "action=alter_table",
+            "--arg",
+            "target=existing_a",
+            "--arg",
+            "alter_action=rename_table",
+            "--arg",
+            "new_name=existing_b",
+        ])
+        .contains("already makes a table called `existing_b`")
     );
     // Referenced existing tables must be made by an earlier step (except `if_exists` drops).
     assert!(

@@ -109,19 +109,40 @@ pub(super) const MANAGE_DDL_OP: Operation = Operation {
 /// Existing tables referenced by a [`MANAGE_DDL`] request that must be made
 /// by an earlier step of the Protocol at record time (`source` for
 /// `create_view`, `target` for `alter_table`, `truncate_table`, `create_index`,
-/// and non-`if_exists` `drop_table`/`drop_view`).
+/// non-`if_exists` `drop_table`/`drop_view`, and `drop_index` when `target` is
+/// supplied).
 pub(super) fn manage_ddl_referenced_tables(
     arguments: &serde_json::Map<String, serde_json::Value>,
 ) -> Vec<&str> {
     match arg_str(arguments, "action") {
         Some("create_view") => arg_str(arguments, "source").into_iter().collect(),
-        Some("alter_table" | "truncate_table" | "create_index") => {
+        Some("alter_table" | "truncate_table" | "create_index" | "drop_index") => {
             arg_str(arguments, "target").into_iter().collect()
         }
         Some("drop_table" | "drop_view") if !arg_bool(arguments, "if_exists", false) => {
             arg_str(arguments, "target").into_iter().collect()
         }
         _ => Vec::new(),
+    }
+}
+
+/// Destination table name for [`MANAGE_DDL`] `rename_table` when it differs
+/// case-insensitively from `target`, which must not collide with any table
+/// already made by an existing step of the Protocol.
+pub(super) fn manage_ddl_rename_destination(
+    arguments: &serde_json::Map<String, serde_json::Value>,
+) -> Option<&str> {
+    if arg_str(arguments, "action") != Some("alter_table")
+        || arg_str(arguments, "alter_action") != Some("rename_table")
+    {
+        return None;
+    }
+    let target = arg_str(arguments, "target")?;
+    let new_name = arg_str(arguments, "new_name")?;
+    if target.to_lowercase() == new_name.to_lowercase() {
+        None
+    } else {
+        Some(new_name)
     }
 }
 
@@ -1299,9 +1320,10 @@ fn manage_ddl_parameters() -> serde_json::Value {
             "target": {
                 "type": "string",
                 "description": "Table or view name to create, alter, truncate, drop or index. \
-                    Optional for `create_table` and `create_view` (defaults to the step name); \
-                    required for `alter_table`, `truncate_table`, `drop_table`, `drop_view` and \
-                    `create_index`.",
+                    Optional for `create_table` and `create_view` (defaults to the step name) and \
+                    optional for `drop_index` (when given, links the drop step to rebuilds of that \
+                    table); required for `alter_table`, `truncate_table`, `drop_table`, \
+                    `drop_view` and `create_index`.",
             },
             "source": {
                 "type": "string",
@@ -1793,7 +1815,6 @@ fn manage_ddl_checks(arguments: &serde_json::Map<String, serde_json::Value>) -> 
                 "for `drop_index`",
                 arguments,
                 &[
-                    "target",
                     "source",
                     "columns",
                     "primary_key",
@@ -1811,6 +1832,7 @@ fn manage_ddl_checks(arguments: &serde_json::Map<String, serde_json::Value>) -> 
                     "cascade",
                 ],
             )?;
+            check_opt_ident("target")?;
             check_req_ident("for `drop_index`", "index_name")?;
         }
         _ => unreachable!("admitted ddl action"),
@@ -2048,7 +2070,13 @@ fn manage_ddl_sql(recording: &Recording) -> String {
             } else {
                 ""
             };
-            format!("DROP INDEX {ie}{index_name};\n")
+            match arg_str(args, "target") {
+                Some(target) => {
+                    let target = from_ident(target);
+                    format!("SELECT 1 FROM {target} WHERE false;\nDROP INDEX {ie}{index_name};\n")
+                }
+                None => format!("DROP INDEX {ie}{index_name};\n"),
+            }
         }
         _ => unreachable!("admitted ddl action"),
     }

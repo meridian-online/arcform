@@ -9426,6 +9426,9 @@ impl Operation {
             for table in acquire_ddl_ops::manage_ddl_referenced_tables(arguments) {
                 made_by_a_step(dir, table)?;
             }
+            if let Some(dest) = acquire_ddl_ops::manage_ddl_rename_destination(arguments) {
+                not_made_by_any_step(dir, dest)?;
+            }
         }
 
         let step = SqlStep {
@@ -10935,6 +10938,25 @@ fn duckdb_statement_count(sql: &str) -> usize {
 /// does; a file a step writes is not a table.
 fn made_by_a_step(dir: &Path, on: &str) -> Result<()> {
     made_by_a_step_before(dir, on, None)
+}
+
+/// Refuses when an existing step of the Protocol already produces a table named
+/// `table`, so a re-runnable `rename_table` cannot overwrite another step's
+/// table via `DROP TABLE IF EXISTS`.
+fn not_made_by_any_step(dir: &Path, table: &str) -> Result<()> {
+    let manifest = Manifest::load(dir)?;
+    let graph = crate::asset::AssetGraph::build(&manifest, dir);
+    let wanted = table.to_lowercase();
+    if let Some((step, _)) = graph.steps.iter().find(|(_, assets)| {
+        assets.produces.contains(&wanted)
+            && assets.declared_kind.get(&wanted) == Some(&crate::asset_kind::AssetKind::Table)
+    }) {
+        return Err(refused(format!(
+            "the step `{step}` already makes a table called `{table}`; rename to a name no \
+             existing step produces"
+        )));
+    }
+    Ok(())
 }
 
 /// [`made_by_a_step`], counting only the steps before the step named `before`
