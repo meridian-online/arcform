@@ -128,6 +128,10 @@ pub(crate) enum Form {
     Query,
     CreateTable,
     CreateView,
+    /// `CREATE [UNIQUE] INDEX ... ON table (...)`: creates no table asset and does
+    /// not read row data, but tracks earlier creators of the indexed table so
+    /// rebuilding the table re-runs the index step while in-place mutations do not.
+    CreateIndex,
     Drop,
     /// `ALTER TABLE`: it changes the table it names and reads none.
     Alter,
@@ -491,6 +495,8 @@ fn frame(piece: &Piece) -> Frame {
         update(&mut w)
     } else if w.eat("delete") {
         delete(&mut w)
+    } else if w.eat("truncate") {
+        truncate(&mut w)
     } else if w.eat("merge") {
         merge(&mut w)
     } else if w.eat("copy") {
@@ -578,12 +584,11 @@ fn create(w: &mut Words) -> Option<Frame> {
     if w.eat("type") {
         return Some(create_type(w));
     }
+    if w.eat("index") || w.eat_all(&["unique", "index"]) {
+        return Some(create_index(w));
+    }
     const NON_TABLE_CREATES: [&str; 3] = ["schema", "secret", "sequence"];
-    if NON_TABLE_CREATES.iter().any(|kw| w.eat(kw))
-        || w.eat("index")
-        || w.eat_all(&["unique", "index"])
-        || w.eat_all(&["extension", "repository"])
-    {
+    if NON_TABLE_CREATES.iter().any(|kw| w.eat(kw)) || w.eat_all(&["extension", "repository"]) {
         return Some(Frame::no_data());
     }
     let form = if w.eat("table") {
@@ -628,6 +633,27 @@ fn create(w: &mut Words) -> Option<Frame> {
         queries: vec![query],
         ..Frame::empty(form)
     })
+}
+
+/// `CREATE [UNIQUE] INDEX [IF NOT EXISTS] [name] ON table (…)` makes no table asset,
+/// and tracks the table it indexes under [`Form::CreateIndex`] so rebuilding the table
+/// re-runs the index step while in-place table mutations leave it skipped.
+fn create_index(w: &mut Words) -> Frame {
+    w.eat_all(&["if", "not", "exists"]);
+    if !w.is(0, "on") {
+        let _ = w.name();
+    }
+    let reads = if w.eat("on")
+        && let Some(table) = w.name()
+    {
+        vec![Relation::Table(table)]
+    } else {
+        Vec::new()
+    };
+    Frame {
+        reads,
+        ..Frame::empty(Form::CreateIndex)
+    }
 }
 
 /// `CREATE TYPE [IF NOT EXISTS] name AS …` makes no asset. `AS ENUM (query)` takes its labels
@@ -680,16 +706,44 @@ fn attach(w: &mut Words) -> Frame {
     }
 }
 
-/// `ALTER TABLE [IF EXISTS] name …` changes the table it names. An `ALTER` of anything else
-/// is not framed.
+/// `ALTER TABLE [IF EXISTS] name …` changes the table it names, and `RENAME TO new_name`
+/// also produces the new table name (inheriting the original table's catalog and schema
+/// when `new_name` is unqualified) so downstream steps can reference it. An `ALTER` of
+/// anything else is not framed.
 fn alter(w: &mut Words) -> Option<Frame> {
     if !w.eat("table") {
         return None;
     }
     w.eat_all(&["if", "exists"]);
+    let target = w.name()?;
+    let mut produces = vec![Relation::Table(target.clone())];
+    if w.eat_all(&["rename", "to"])
+        && let Some(mut new_name) = w.name()
+    {
+        if new_name.schema.is_none() && new_name.catalog.is_none() {
+            new_name.catalog = target.catalog;
+            new_name.schema = target.schema;
+        }
+        produces.push(Relation::Table(new_name));
+    }
     Some(Frame {
-        produces: vec![Relation::Table(w.name()?)],
+        produces,
         ..Frame::empty(Form::Alter)
+    })
+}
+
+/// `TRUNCATE [TABLE] [IF EXISTS] name` removes every row of the table it names, changing
+/// it without destroying it.
+fn truncate(w: &mut Words) -> Option<Frame> {
+    w.eat("table");
+    w.eat_all(&["if", "exists"]);
+    let name = w.name()?;
+    if w.word(0).is_some() {
+        return None;
+    }
+    Some(Frame {
+        produces: vec![Relation::Table(name)],
+        ..Frame::empty(Form::Delete)
     })
 }
 
@@ -2689,10 +2743,10 @@ mod tests {
                 expect(Form::CreateView, &["b"], &["v"]),
                 expect(Form::CreateView, &["c"], &["w"]),
                 expect(Form::NoData, &[], &[]),
-                expect(Form::NoData, &[], &[]),
+                expect(Form::CreateIndex, &["a"], &[]),
             ],
             "CREATE TABLE and CREATE VIEW produce their name and read their query; \
-             CREATE MACRO and CREATE INDEX frame as no-data"
+             CREATE MACRO frames as no-data and CREATE INDEX tracks the indexed table"
         );
     }
 
@@ -3024,9 +3078,18 @@ mod tests {
              COMMENT ON COLUMN keyed.amount IS 'role: measure';",
         );
         assert_eq!(no_data.len(), 7);
-        for stmt in &no_data {
-            assert_eq!(shape(stmt), expect(Form::NoData, &[], &[]), "{}", stmt.text);
-        }
+        assert_eq!(
+            no_data.iter().map(shape).collect::<Vec<_>>(),
+            [
+                expect(Form::NoData, &[], &[]),
+                expect(Form::NoData, &[], &[]),
+                expect(Form::NoData, &[], &[]),
+                expect(Form::NoData, &[], &[]),
+                expect(Form::CreateIndex, &["emp"], &[]),
+                expect(Form::CreateIndex, &["emp"], &[]),
+                expect(Form::NoData, &[], &[]),
+            ]
+        );
 
         let labels_from_a_query = read(
             ask,
@@ -3052,7 +3115,7 @@ mod tests {
             alter.iter().map(shape).collect::<Vec<_>>(),
             [
                 expect(Form::Alter, &[], &["t"]),
-                expect(Form::Alter, &[], &["s.t"]),
+                expect(Form::Alter, &[], &["s.t", "s.u"]),
                 expect(Form::Unread("ALTER".to_string()), &[], &[]),
             ]
         );
@@ -3747,6 +3810,42 @@ mod tests {
         assert_eq!(frame(&create_stmt).form, Form::NoData);
         let drop_stmt = piece_of("DROP EXTENSION REPOSITORY query_farm");
         assert_eq!(frame(&drop_stmt).form, Form::NoData);
+    }
+
+    #[test]
+    fn truncate_statements_frame_as_delete_producing_target() {
+        let piece_of = |sql: &str| {
+            let mut tokens = Vec::new();
+            let mut at = 0;
+            for word in sql.split_whitespace() {
+                let start = sql[at..].find(word).unwrap() + at;
+                tokens.push(Token {
+                    start,
+                    token_type: String::new(),
+                    word: word.to_string(),
+                });
+                at = start + word.len();
+            }
+            Piece {
+                text: sql.to_string(),
+                tokens,
+                line: 1,
+                byte_range: Some((0, sql.len())),
+            }
+        };
+        let f1 = frame(&piece_of("TRUNCATE TABLE scratch"));
+        assert_eq!(f1.form, Form::Delete);
+        assert_eq!(
+            f1.produces,
+            vec![Relation::Table(TableName {
+                catalog: None,
+                schema: None,
+                name: "scratch".to_string(),
+            })]
+        );
+        let f2 = frame(&piece_of("TRUNCATE scratch"));
+        assert_eq!(f2.form, Form::Delete);
+        assert_eq!(f2.produces, f1.produces);
     }
 
     #[test]

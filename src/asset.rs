@@ -36,6 +36,10 @@ pub struct StepAssets {
     pub internal: BTreeSet<String>,
     /// Asset names this step destroys (DROP operations).
     pub destroys: BTreeSet<String>,
+    /// Asset names whose earlier creators (`creates`) this step tracks without
+    /// reading row data or producing the table (such as `CREATE [UNIQUE] INDEX`
+    /// and a `manage-ddl` `drop_index` linked to a `target` table).
+    pub(crate) tracks_creates: BTreeSet<String>,
     /// For every lowercased name in `produces` or `reads`, every RAW (case-preserved,
     /// exactly as declared) spelling that lowercased to it — almost always exactly
     /// one. More than one means two declarations collapsed onto the same graph node
@@ -129,6 +133,9 @@ pub(crate) struct BuiltAssetGraph {
 pub struct AssetGraph {
     /// Per-step asset information, keyed by step name.
     pub steps: BTreeMap<String, StepAssets>,
+    /// Declared order of steps in the manifest, used to propagate staleness
+    /// from producers to later steps that change or destroy the same table.
+    pub(crate) step_order: Vec<String>,
     /// Warnings generated during graph construction (e.g. parse failures).
     pub warnings: Vec<String>,
     /// Each SQL step a DuckDB 2 answered for with an answer arc could not read, which
@@ -180,6 +187,7 @@ impl AssetGraph {
     ) -> BuiltAssetGraph {
         let mut graph = AssetGraph {
             steps: BTreeMap::new(),
+            step_order: manifest.steps.iter().map(|s| s.name.clone()).collect(),
             warnings: Vec::new(),
             unreadable: Vec::new(),
         };
@@ -261,6 +269,12 @@ impl AssetGraph {
                         }
                         step_assets.internal.extend(sql_assets.internal);
                         step_assets.destroys.extend(sql_assets.destroys);
+                        step_assets.tracks_creates.extend(sql_assets.tracks_creates);
+                        if let Some(target) =
+                            crate::record::manage_ddl_drop_index_target(&sql_content)
+                        {
+                            step_assets.tracks_creates.insert(target.to_lowercase());
+                        }
                         unread_calls.extend(
                             sql_assets
                                 .unread_table_functions
@@ -517,8 +531,8 @@ impl AssetGraph {
                 continue;
             };
 
-            // Check: does this step read any asset that hasn't been produced yet?
-            for read_asset in &step_assets.reads {
+            // Check: does this step read or track any asset that hasn't been produced yet?
+            for read_asset in step_assets.reads.iter().chain(&step_assets.tracks_creates) {
                 // Skip self-references: a step that reads and writes the same
                 // table (e.g. INSERT INTO t SELECT * FROM t) is a self-contained
                 // operation, not a cross-step dependency violation.
@@ -564,11 +578,21 @@ impl AssetGraph {
 
     /// Compute the transitive set of downstream steps affected when the
     /// given steps are stale. A step is downstream if it reads an asset
-    /// produced by a stale step (directly or transitively).
+    /// produced by an affected step (directly or transitively), or if it
+    /// appears later in `step_order` and changes, destroys, or tracks
+    /// (`tracks_creates`) an asset that an earlier affected step creates or
+    /// rebuilds (`creates`). In-place mutators (`changes` only) do not
+    /// propagate through that second rule to later mutators or index steps.
     ///
     /// Returns step names in arbitrary order (callers should not rely on ordering).
     pub fn downstream_steps(&self, stale_steps: &[String]) -> Vec<String> {
         let mut affected: std::collections::HashSet<String> = stale_steps.iter().cloned().collect();
+        let index_of: HashMap<&str, usize> = self
+            .step_order
+            .iter()
+            .enumerate()
+            .map(|(i, name)| (name.as_str(), i))
+            .collect();
         let mut changed = true;
 
         // Iterate until no new steps are added (fixed-point).
@@ -579,17 +603,34 @@ impl AssetGraph {
                     continue;
                 }
                 // Check if this step reads any asset produced by an affected step.
-                for read_asset in &step_assets.reads {
-                    let produced_by_affected = affected.iter().any(|s| {
+                let reads_affected = step_assets.reads.iter().any(|read_asset| {
+                    affected.iter().any(|s| {
                         self.steps
                             .get(s)
                             .is_some_and(|sa| sa.produces.contains(read_asset))
+                    })
+                });
+                // Or if it runs later and mutates, destroys, or tracks an asset created/rebuilt by an earlier affected step.
+                let mutates_earlier_affected =
+                    index_of.get(step_name.as_str()).is_some_and(|&step_pos| {
+                        step_assets
+                            .changes
+                            .iter()
+                            .chain(&step_assets.destroys)
+                            .chain(&step_assets.tracks_creates)
+                            .any(|mutated| {
+                                affected.iter().any(|s| {
+                                    index_of.get(s.as_str()).is_some_and(|&p| p < step_pos)
+                                        && self
+                                            .steps
+                                            .get(s)
+                                            .is_some_and(|sa| sa.creates.contains(mutated))
+                                })
+                            })
                     });
-                    if produced_by_affected {
-                        affected.insert(step_name.clone());
-                        changed = true;
-                        break;
-                    }
+                if reads_affected || mutates_earlier_affected {
+                    affected.insert(step_name.clone());
+                    changed = true;
                 }
             }
         }
@@ -1439,6 +1480,7 @@ mod tests {
             |names: &[&str]| -> BTreeSet<String> { names.iter().map(|n| n.to_string()).collect() };
         let empty = || AssetGraph {
             steps: BTreeMap::new(),
+            step_order: vec![],
             warnings: vec![],
             unreadable: vec![],
         };

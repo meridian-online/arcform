@@ -70,6 +70,7 @@ use crate::error::{Error, Result};
 use crate::manifest::{MANIFEST_FILENAME, Manifest};
 use crate::words::Stage;
 
+mod acquire_ddl_ops;
 mod model_ops;
 mod table_ops;
 
@@ -794,9 +795,11 @@ type Reading = (
     serde_json::Map<String, serde_json::Value>,
 );
 
-/// What an operation's SQL is written from: the new step's name, which is also
-/// the name of the table the step makes; the table the operation is applied to,
-/// as given; every table it reads, by role; and the operation's arguments.
+/// What an operation's SQL is written from: the new step's name (which is also
+/// the name of the table the step makes, except for `manage-ddl` which may act
+/// on a `target` other than the step name or make no table at all); the table
+/// the operation is applied to, as given; every table it reads, by role; and
+/// the operation's arguments.
 pub(crate) struct Recording<'a> {
     name: &'a str,
     /// The table in the role `table`, as `reads` holds it, or `""` for an
@@ -946,8 +949,10 @@ const DIRECTIONS: &[Comparison] = &[
     },
 ];
 
-/// What an operation's step writes: the one table it makes, which the step's
-/// name names.
+/// What an operation's step writes for table-producing operations: the one
+/// table it makes, which the step's name names. Operations whose output is
+/// optional or targets another object (such as `manage-ddl`) declare their own
+/// write role.
 const STEP_TABLE: Role = Role {
     name: "out",
     kind: "table",
@@ -960,10 +965,14 @@ const STEP_TABLE: Role = Role {
 
 /// Every operation arc holds, in the order `arc operation list` prints them.
 ///
-/// Each of these but [`READ_FILE`] reads a table, then the column it is asked
-/// from, and a join the table it is joined to after them; the file read reads
-/// no table. The column is not required: `arc operation record` records a step
-/// from the tables and the arguments alone.
+/// The `connect`-stage readers and generators (`read-file`, `read-delimited`,
+/// `list-files`, `generate-rows`) and `manage-ddl` declare no `reads` role
+/// (keeping the invariant that non-empty `reads` starts with a required `table`
+/// role, while `Operation::record` still checks `manage-ddl`'s `source` and
+/// `target` references against earlier steps); every other operation reads a
+/// required `table` first, then the column it is asked from, and any secondary
+/// table roles after them. The column is not required: `arc operation record`
+/// records a step from the tables and the arguments alone.
 const CATALOGUE: &[Operation] = &[
     Operation {
         long_name: FILTER_ROWS,
@@ -2141,6 +2150,10 @@ const CATALOGUE: &[Operation] = &[
     model_ops::FIT_REGRESSION_OP,
     model_ops::CLASSIFY_NEIGHBOURS_OP,
     model_ops::RESAMPLE_SERIES_OP,
+    acquire_ddl_ops::READ_DELIMITED_OP,
+    acquire_ddl_ops::LIST_FILES_OP,
+    acquire_ddl_ops::GENERATE_ROWS_OP,
+    acquire_ddl_ops::MANAGE_DDL_OP,
 ];
 
 /// The `parameters` schema of [`FILTER_ROWS`]: one required string, `where`.
@@ -9419,6 +9432,14 @@ impl Operation {
         for table in reads.tables() {
             made_by_a_step(dir, table)?;
         }
+        if self.long_name == acquire_ddl_ops::MANAGE_DDL {
+            for table in acquire_ddl_ops::manage_ddl_referenced_tables(arguments) {
+                made_by_a_step(dir, table)?;
+            }
+            if let Some(dest) = acquire_ddl_ops::manage_ddl_rename_destination(arguments) {
+                not_made_by_any_step(dir, dest)?;
+            }
+        }
 
         let step = SqlStep {
             name,
@@ -9630,6 +9651,70 @@ pub(crate) fn read_step(dir: &Path, step_name: &str) -> Result<serde_json::Value
     }
     answer.insert("as_recorded".to_string(), as_recorded.into());
     Ok(answer.into())
+}
+
+/// Parse the recorded `manage-ddl` arguments from a generated SQL file when
+/// line 1 carries [`GENERATED_MARKER`] and line 2 carries [`OPERATION_RECORD`].
+fn recorded_manage_ddl_args(sql: &str) -> Option<serde_json::Map<String, serde_json::Value>> {
+    if !sql_is_generated(sql) {
+        return None;
+    }
+    let line = sql.lines().nth(1)?.strip_prefix(OPERATION_RECORD)?;
+    let serde_json::Value::Object(mut record) = serde_json::from_str(line.trim()).ok()? else {
+        return None;
+    };
+    if record.get("operation").and_then(serde_json::Value::as_str)
+        != Some(acquire_ddl_ops::MANAGE_DDL)
+    {
+        return None;
+    }
+    match record.remove("arguments") {
+        Some(serde_json::Value::Object(args)) => Some(args),
+        _ => None,
+    }
+}
+
+/// Target table linked to a recorded `manage-ddl` `drop_index` step, so
+/// `AssetGraph` and `upstream_input_hash` track rebuilds of that table's
+/// earlier creators without triggering on in-place table mutators.
+pub(crate) fn manage_ddl_drop_index_target(sql: &str) -> Option<String> {
+    let args = recorded_manage_ddl_args(sql)?;
+    if args.get("action").and_then(serde_json::Value::as_str) != Some("drop_index") {
+        return None;
+    }
+    args.get("target")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string)
+}
+
+/// Source table consumed by a recorded `manage-ddl` `rename_table` step when
+/// `new_name` differs case-insensitively from `target`. Used by
+/// `compute_staleness` so that whenever the rename step itself is stale (e.g.
+/// after a failed attempt or a `new_name` edit), the earlier step that creates
+/// `target` is also marked stale and rebuilds `target` before the rename runs.
+pub(crate) fn manage_ddl_rename_source_from_sql(sql: &str) -> Option<String> {
+    let args = recorded_manage_ddl_args(sql)?;
+    acquire_ddl_ops::manage_ddl_rename_destination(&args)?;
+    args.get("target")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string)
+}
+
+/// Quoted destination table of an unmodified recorded `manage-ddl`
+/// `rename_table` step when `new_name` differs case-insensitively from
+/// `target`. Used by the runner when re-running a previously succeeded rename
+/// step to drop its own prior output inside a transaction without touching
+/// table comments or untracked tables.
+pub(crate) fn manage_ddl_rename_destination_from_sql(step_name: &str, sql: &str) -> Option<String> {
+    let args = recorded_manage_ddl_args(sql)?;
+    let dest = acquire_ddl_ops::manage_ddl_rename_destination(&args)?;
+    let op = operation(acquire_ddl_ops::MANAGE_DDL)?;
+    let empty = serde_json::Map::new();
+    let (_, expected) = op.model(None, &empty, step_name, &args).ok()?;
+    if expected != sql {
+        return None;
+    }
+    Some(quote_ident(dest))
 }
 
 // ----------------------------------------------- recording an operator step
@@ -10929,6 +11014,25 @@ fn made_by_a_step(dir: &Path, on: &str) -> Result<()> {
     made_by_a_step_before(dir, on, None)
 }
 
+/// Refuses when an existing step of the Protocol already produces a table named
+/// `table`, so a re-runnable `rename_table` cannot overwrite another step's
+/// table via `DROP TABLE IF EXISTS`.
+fn not_made_by_any_step(dir: &Path, table: &str) -> Result<()> {
+    let manifest = Manifest::load(dir)?;
+    let graph = crate::asset::AssetGraph::build(&manifest, dir);
+    let wanted = table.to_lowercase();
+    if let Some((step, _)) = graph.steps.iter().find(|(_, assets)| {
+        assets.produces.contains(&wanted)
+            && assets.declared_kind.get(&wanted) == Some(&crate::asset_kind::AssetKind::Table)
+    }) {
+        return Err(refused(format!(
+            "the step `{step}` already makes a table called `{table}`; rename to a name no \
+             existing step produces"
+        )));
+    }
+    Ok(())
+}
+
 /// [`made_by_a_step`], counting only the steps before the step named `before`
 /// when one is named: a step rewritten in place reads only what the steps ahead
 /// of it make, not its own table or a later step's.
@@ -11933,7 +12037,7 @@ mod tests {
             }
         }
         assert_eq!(
-            seen, 112,
+            seen, 117,
             "the column arguments the catalogue holds changed"
         );
         let new_ones = |op: &str| -> Vec<String> {
@@ -11976,6 +12080,10 @@ mod tests {
             new_ones(model_ops::RESAMPLE_SERIES),
             ["inserted_column", "into"]
         );
+        assert_eq!(new_ones(acquire_ddl_ops::GENERATE_ROWS), ["column"]);
+        assert!(new_ones(acquire_ddl_ops::READ_DELIMITED).is_empty());
+        assert!(new_ones(acquire_ddl_ops::LIST_FILES).is_empty());
+        assert!(new_ones(acquire_ddl_ops::MANAGE_DDL).is_empty());
         assert!(new_ones(HIDE_COLUMN).is_empty());
         assert!(new_ones(FILL_ROWS).is_empty());
         assert!(new_ones(PATCH_ROWS).is_empty());

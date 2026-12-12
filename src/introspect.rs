@@ -24,10 +24,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::ControlFlow;
 
 use sqlparser::ast::{
-    AlterTable, AlterView, AlterViewOperation, CopySource, CopyTarget, CreateView, Expr, FromTable,
-    FunctionArg, FunctionArgExpr, InTarget, Insert, Merge, MergeAction, MergeInsertKind,
-    MergeUpdateKind, ObjectName, Statement, TableFactor, TableFunctionArgs, TableObject,
-    TableWithJoins, Update, UpdateTableFromKind, Value, visit_expressions,
+    AlterTable, AlterTableOperation, AlterView, AlterViewOperation, CopySource, CopyTarget,
+    CreateView, Expr, FromTable, FunctionArg, FunctionArgExpr, InTarget, Insert, Merge,
+    MergeAction, MergeInsertKind, MergeUpdateKind, ObjectName, RenameTableNameKind, Statement,
+    TableFactor, TableFunctionArgs, TableObject, TableWithJoins, Update, UpdateTableFromKind,
+    Value, visit_expressions,
 };
 use sqlparser::dialect::{
     BigQueryDialect, Dialect, DuckDbDialect, GenericDialect, MySqlDialect, PostgreSqlDialect,
@@ -58,6 +59,9 @@ pub struct SqlAssets {
     pub internal: BTreeSet<String>,
     /// Tables/views this SQL drops — destructive operations tracked separately.
     pub destroys: BTreeSet<String>,
+    /// Tables whose rebuilds (`creates`) this SQL tracks without reading row data
+    /// or producing the table (such as `CREATE [UNIQUE] INDEX ... ON <table>`).
+    pub tracks_creates: BTreeSet<String>,
     /// What each name in `outputs`/`inputs` actually is — set here, at the one place
     /// that already knows. A bare identifier from CREATE/FROM/JOIN is a `Table`. A
     /// path literal lifted from a file-reader argument is a `File`, or a `Pattern`
@@ -312,6 +316,7 @@ fn merge(into: &mut SqlAssets, from: SqlAssets) {
     into.inputs.extend(from.inputs);
     into.internal.extend(from.internal);
     into.destroys.extend(from.destroys);
+    into.tracks_creates.extend(from.tracks_creates);
     into.kinds.extend(from.kinds);
     into.unread_table_functions
         .extend(from.unread_table_functions);
@@ -1058,9 +1063,15 @@ fn duckdb_output_verb(statement: &duckdb_lineage::Statement, produced: &Relation
                 OutputVerb::Change
             }
         }
-        (Form::Query | Form::Pivot | Form::SetVariable | Form::Drop | Form::NoData, _) => {
-            OutputVerb::Change
-        }
+        (
+            Form::Query
+            | Form::Pivot
+            | Form::SetVariable
+            | Form::Drop
+            | Form::CreateIndex
+            | Form::NoData,
+            _,
+        ) => OutputVerb::Change,
     }
 }
 
@@ -1074,8 +1085,15 @@ fn duckdb_statement(statement: &duckdb_lineage::Statement) -> SqlAssets {
         .iter()
         .map(|option| (option.name.clone(), duckdb_copy_option(&option.value)))
         .collect();
-    for produced in &statement.produces {
-        let verb = duckdb_output_verb(statement, produced);
+    for (idx, produced) in statement.produces.iter().enumerate() {
+        // ALTER TABLE ... RENAME TO lists the original table first (changed) and the new
+        // table name second (created) so downstream mutating steps see the renamed table as
+        // created by this step.
+        let verb = if statement.form == duckdb_lineage::Form::Alter && idx > 0 {
+            OutputVerb::Create
+        } else {
+            duckdb_output_verb(statement, produced)
+        };
         match produced {
             Relation::Table(table) => {
                 assets.record_output(table.name.to_lowercase(), AssetKind::Table, verb)
@@ -1089,7 +1107,11 @@ fn duckdb_statement(statement: &duckdb_lineage::Statement) -> SqlAssets {
     for read in &statement.reads {
         match read {
             Relation::Table(table) => {
-                assets.record_input(table.name.to_lowercase(), AssetKind::Table)
+                if statement.form == duckdb_lineage::Form::CreateIndex {
+                    assets.tracks_creates.insert(table.name.to_lowercase());
+                } else {
+                    assets.record_input(table.name.to_lowercase(), AssetKind::Table);
+                }
             }
             Relation::File(path) => assets.record_input(path.clone(), read_path_kind(path)),
         }
@@ -1559,6 +1581,14 @@ fn extract_from_statement(stmt: &Statement, assets: &mut SqlAssets) {
             }
         }
 
+        // CREATE INDEX — makes no table asset and reads no row data, but tracks
+        // earlier creators of the indexed table so rebuilds re-run the index step
+        Statement::CreateIndex(create_index) => {
+            assets
+                .tracks_creates
+                .insert(object_name_to_string(&create_index.table_name));
+        }
+
         // DROP TABLE/VIEW — destructive operation
         Statement::Drop { names, .. } => {
             for name in names {
@@ -1566,13 +1596,38 @@ fn extract_from_statement(stmt: &Statement, assets: &mut SqlAssets) {
             }
         }
 
-        // ALTER TABLE — modifies the asset (change), does not read data from it
-        Statement::AlterTable(AlterTable { name, .. }) => {
+        // TRUNCATE TABLE — empties rows, changing the table without dropping it
+        Statement::Truncate(truncate) => {
+            for target in &truncate.table_names {
+                assets.record_output(
+                    object_name_to_string(&target.name),
+                    AssetKind::Table,
+                    OutputVerb::Change,
+                );
+            }
+        }
+
+        // ALTER TABLE — modifies the asset (change), and RENAME TO creates the new name
+        Statement::AlterTable(AlterTable {
+            name, operations, ..
+        }) => {
             assets.record_output(
                 object_name_to_string(name),
                 AssetKind::Table,
                 OutputVerb::Change,
             );
+            for op in operations {
+                if let AlterTableOperation::RenameTable { table_name } = op {
+                    let new_name = match table_name {
+                        RenameTableNameKind::As(n) | RenameTableNameKind::To(n) => n,
+                    };
+                    assets.record_output(
+                        object_name_to_string(new_name),
+                        AssetKind::Table,
+                        OutputVerb::Create,
+                    );
+                }
+            }
         }
 
         // ALTER VIEW — modifies the view (change), new query reads from tables (inputs)
@@ -2887,6 +2942,139 @@ mod tests {
         );
         assert!(assets.outputs.is_empty(), "drop should not add to outputs");
         assert!(assets.inputs.is_empty(), "drop should not add to inputs");
+    }
+
+    // TRUNCATE TABLE changes the table without destroying it.
+    #[test]
+    fn test_truncate_table_changes_without_destroying() {
+        let sql = "TRUNCATE TABLE foo;";
+        let assets = sqlparser_assets(sql).unwrap();
+        assert!(assets.changes.contains("foo"), "truncated table is changed");
+        assert!(
+            assets.outputs.contains("foo"),
+            "truncated table is in outputs"
+        );
+        assert!(
+            assets.destroys.is_empty(),
+            "truncate does not destroy the table"
+        );
+        assert!(assets.inputs.is_empty(), "truncate reads no table");
+    }
+
+    // ALTER TABLE ... RENAME TO records the old name as changed and the new name as created,
+    // matching across both readers.
+    #[test]
+    fn test_alter_table_rename_to_records_new_name() {
+        let sql = "ALTER TABLE items RENAME TO catalogue_items;";
+        let sqlparser_out = sqlparser_assets(sql).unwrap();
+        assert!(
+            sqlparser_out.changes.contains("items"),
+            "old table is changed"
+        );
+        assert!(
+            !sqlparser_out.changes.contains("catalogue_items"),
+            "renamed table is created, not merely changed"
+        );
+        assert!(
+            sqlparser_out.creates.contains("catalogue_items"),
+            "renamed table is recorded under creates"
+        );
+        assert!(
+            sqlparser_out.outputs.contains("catalogue_items"),
+            "renamed table is in outputs"
+        );
+        let duckdb_stmt = duckdb_lineage::Statement {
+            text: "ALTER TABLE items RENAME TO catalogue_items".to_string(),
+            line: 1,
+            byte_range: Some((0, sql.len())),
+            form: duckdb_lineage::Form::Alter,
+            reads: Vec::new(),
+            produces: vec![
+                Relation::Table(duckdb_lineage::TableName {
+                    catalog: None,
+                    schema: None,
+                    name: "items".to_string(),
+                }),
+                Relation::Table(duckdb_lineage::TableName {
+                    catalog: None,
+                    schema: None,
+                    name: "catalogue_items".to_string(),
+                }),
+            ],
+            destroys: Vec::new(),
+            with: Vec::new(),
+            calls: Vec::new(),
+            options: Vec::new(),
+        };
+        let duckdb_out = duckdb_statement(&duckdb_stmt);
+        assert_eq!(duckdb_out.creates, sqlparser_out.creates);
+        assert_eq!(duckdb_out.changes, sqlparser_out.changes);
+        assert_eq!(duckdb_out.outputs, sqlparser_out.outputs);
+
+        // Schema-qualified rename agrees across both readers as well.
+        let sql_q = "ALTER TABLE s.t RENAME TO u;";
+        let sp_q = sqlparser_assets(sql_q).unwrap();
+        let db_q_stmt = duckdb_lineage::Statement {
+            text: "ALTER TABLE s.t RENAME TO u".to_string(),
+            line: 1,
+            byte_range: Some((0, sql_q.len())),
+            form: duckdb_lineage::Form::Alter,
+            reads: Vec::new(),
+            produces: vec![
+                Relation::Table(duckdb_lineage::TableName {
+                    catalog: None,
+                    schema: Some("s".to_string()),
+                    name: "t".to_string(),
+                }),
+                Relation::Table(duckdb_lineage::TableName {
+                    catalog: None,
+                    schema: Some("s".to_string()),
+                    name: "u".to_string(),
+                }),
+            ],
+            destroys: Vec::new(),
+            with: Vec::new(),
+            calls: Vec::new(),
+            options: Vec::new(),
+        };
+        let db_q = duckdb_statement(&db_q_stmt);
+        assert_eq!(db_q.creates, sp_q.creates);
+        assert_eq!(db_q.changes, sp_q.changes);
+        assert_eq!(db_q.outputs, sp_q.outputs);
+    }
+
+    // CREATE INDEX tracks the indexed table's creators without recording a data read
+    // or a table output, matching across both readers.
+    #[test]
+    fn test_create_index_tracks_indexed_table_creators() {
+        let sql = "CREATE UNIQUE INDEX IF NOT EXISTS ux_email ON people (email);";
+        let sp = sqlparser_assets(sql).unwrap();
+        assert!(
+            sp.tracks_creates.contains("people"),
+            "index tracks people creators"
+        );
+        assert!(sp.inputs.is_empty(), "index is not a row-data read");
+        assert!(sp.outputs.is_empty(), "index creates no table asset");
+        let db_stmt = duckdb_lineage::Statement {
+            text: "CREATE UNIQUE INDEX IF NOT EXISTS ux_email ON people (email)".to_string(),
+            line: 1,
+            byte_range: Some((0, sql.len())),
+            form: duckdb_lineage::Form::CreateIndex,
+            reads: vec![Relation::Table(duckdb_lineage::TableName {
+                catalog: None,
+                schema: None,
+                name: "people".to_string(),
+            })],
+            produces: Vec::new(),
+            destroys: Vec::new(),
+            with: Vec::new(),
+            calls: Vec::new(),
+            options: Vec::new(),
+        };
+        let db = duckdb_statement(&db_stmt);
+        assert_eq!(db.tracks_creates, sp.tracks_creates);
+        assert_eq!(db.inputs, sp.inputs);
+        assert_eq!(db.outputs, sp.outputs);
     }
 
     // DROP VIEW also populates destroys.

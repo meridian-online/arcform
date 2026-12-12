@@ -81,6 +81,10 @@ const WALK_GRAPH: &str = "walk-graph";
 const FIT_REGRESSION: &str = "fit-regression";
 const CLASSIFY_NEIGHBOURS: &str = "classify-neighbours";
 const RESAMPLE_SERIES: &str = "resample-series";
+const READ_DELIMITED: &str = "read-delimited";
+const LIST_FILES: &str = "list-files";
+const GENERATE_ROWS: &str = "generate-rows";
+const MANAGE_DDL: &str = "manage-ddl";
 
 /// The operators every build holds, whether or not it can run them: a transport
 /// feature gates only running `http_fetch`, `html_link_discover`, `ducklake_write`,
@@ -342,6 +346,10 @@ fn list_prints_each_operation_with_a_sentence() {
         FIT_REGRESSION,
         CLASSIFY_NEIGHBOURS,
         RESAMPLE_SERIES,
+        READ_DELIMITED,
+        LIST_FILES,
+        GENERATE_ROWS,
+        MANAGE_DDL,
     ] {
         let line = line_opening_with(&text, op);
         assert!(
@@ -404,6 +412,10 @@ fn list_prints_each_operation_with_a_sentence() {
         FIT_REGRESSION,
         CLASSIFY_NEIGHBOURS,
         RESAMPLE_SERIES,
+        READ_DELIMITED,
+        LIST_FILES,
+        GENERATE_ROWS,
+        MANAGE_DDL,
     ] {
         let entry = entries
             .iter()
@@ -645,6 +657,10 @@ fn describe_prints_each_operator_and_each_operation_in_its_own_keys() {
         FIT_REGRESSION,
         CLASSIFY_NEIGHBOURS,
         RESAMPLE_SERIES,
+        READ_DELIMITED,
+        LIST_FILES,
+        GENERATE_ROWS,
+        MANAGE_DDL,
     ]) {
         let out = arc(&["operation", "describe", op]);
         assert_eq!(
@@ -1045,6 +1061,10 @@ fn list_prints_the_operations_and_no_operator() {
             FIT_REGRESSION,
             CLASSIFY_NEIGHBOURS,
             RESAMPLE_SERIES,
+            READ_DELIMITED,
+            LIST_FILES,
+            GENERATE_ROWS,
+            MANAGE_DDL,
         ],
         "`arc operation list` prints the operations and nothing else:\n{text}"
     );

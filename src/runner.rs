@@ -1225,6 +1225,17 @@ pub fn run_with_options(
                 String::new()
             };
 
+            // Whether this exact SQL step has previously succeeded in `_arcform_state`
+            // (preserved across any intervening failed attempt via `last_success_sql_hash`),
+            // used to safely drop a previously created `manage-ddl` `rename_table`
+            // destination on re-run without touching untracked tables or table comments.
+            let rerun_owned_rename = !sql_hash.is_empty()
+                && state
+                    .get_step_state(&step.name)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|prev| prev.last_success_sql_hash == sql_hash);
+
             let capture_stdout = step.output.is_some();
 
             // Resolve effective retry policy: step-level overrides defaults wholesale.
@@ -1382,6 +1393,29 @@ pub fn run_with_options(
                     // Before each attempt: a step earlier in the run, or an earlier attempt of
                     // this one, can have written over the file since a check read it.
                     check_and_prepare(&mut extensions, engine, &source).and_then(|prepared| {
+                        let prepared = if rerun_owned_rename {
+                            let sql_text =
+                                std::fs::read_to_string(prepared.path()).map_err(|e| {
+                                    Error::StepExecution {
+                                        step: source.path.display().to_string(),
+                                        source: e,
+                                    }
+                                })?;
+                            if let Some(dest) =
+                                crate::record::manage_ddl_rename_destination_from_sql(
+                                    &step.name, &sql_text,
+                                )
+                            {
+                                let wrapped = format!(
+                                    "BEGIN TRANSACTION;\nDROP TABLE IF EXISTS {dest};\n{sql_text}COMMIT;\n"
+                                );
+                                PreparedSql::copy(&source.path, wrapped.as_bytes())?
+                            } else {
+                                prepared
+                            }
+                        } else {
+                            prepared
+                        };
                         execute_prepared_sql(
                             engine,
                             &db_path,
@@ -2819,6 +2853,74 @@ fn compute_staleness(
         stale.insert(step_name);
     }
 
+    // Phase 2b: A directly stale `manage-ddl` `rename_table` step (whose `new_name`
+    // differs case-insensitively from `target`) that has previously succeeded has
+    // already consumed its source table; if no earlier directly stale creator is
+    // already rebuilding `target`, pull the last earlier creator of `target` (and
+    // its downstream steps) into `stale` so `target` is rebuilt before the rename
+    // runs again. Provisionally stale (propagated) rename steps and rename steps
+    // that have never succeeded are left alone so unchanged upstream outputs keep
+    // skipping and an intact `target` is not needlessly rebuilt.
+    let mut pulled_any = true;
+    while pulled_any {
+        pulled_any = false;
+        for (step_pos, step) in manifest.steps.iter().enumerate() {
+            if !stale.contains(&step.name) || reasons.contains_key(&step.name) {
+                continue;
+            }
+            let has_prior_success = state
+                .get_step_state(&step.name)
+                .ok()
+                .flatten()
+                .is_some_and(|prev| !prev.last_success_sql_hash.is_empty());
+            if !has_prior_success {
+                continue;
+            }
+            let Some(sql_rel) = step.sql_file() else {
+                continue;
+            };
+            let Ok(sql_text) = std::fs::read_to_string(dir.join(sql_rel)) else {
+                continue;
+            };
+            let Some(target) = crate::record::manage_ddl_rename_source_from_sql(&sql_text) else {
+                continue;
+            };
+            let target_lower = target.to_lowercase();
+            let already_rebuilding = manifest.steps[..step_pos].iter().any(|earlier| {
+                stale.contains(&earlier.name)
+                    && !reasons.contains_key(&earlier.name)
+                    && asset_graph
+                        .steps
+                        .get(&earlier.name)
+                        .is_some_and(|sa| sa.creates.contains(&target_lower))
+            });
+            if already_rebuilding {
+                continue;
+            }
+            if let Some(creator) = manifest.steps[..step_pos].iter().rev().find(|earlier| {
+                asset_graph
+                    .steps
+                    .get(&earlier.name)
+                    .is_some_and(|sa| sa.creates.contains(&target_lower))
+            }) {
+                let creator_name = creator.name.clone();
+                stale.insert(creator_name.clone());
+                stale_reasons
+                    .entry(creator_name.clone())
+                    .or_insert_with(|| {
+                        format!("rebuild '{target}' for rename step '{}'", step.name)
+                    });
+                // Clear any skip reason so Phase 3 treats this creator as directly
+                // stale rather than provisionally skippable via `propagated`.
+                reasons.remove(&creator_name);
+                for ds in asset_graph.downstream_steps(&[creator_name]) {
+                    stale.insert(ds);
+                }
+                pulled_any = true;
+            }
+        }
+    }
+
     // Phase 3: A fresh step dragged stale by an upstream change executes unless, at its
     // turn, what it reads from upstream proves unchanged: keep its provisional reason
     // for that case, and drop it from the skips.
@@ -3951,6 +4053,32 @@ fn upstream_input_hash(
             _ => {
                 for (name, _) in &producers {
                     entries.insert(format!("ran\u{1f}{name}"), last_run(name)?);
+                }
+            }
+        }
+    }
+    // Steps that change, destroy, or track rebuilds of an asset created/rebuilt by an
+    // earlier step (such as ALTER TABLE, TRUNCATE, DROP, CREATE INDEX or a target-linked
+    // drop_index) depend on that earlier creator's execution so rebuilding the table
+    // re-runs them, while an earlier in-place mutator (such as UPDATE) does not force
+    // later non-idempotent mutators or index steps to repeat.
+    if let Some(step_pos) = steps.iter().position(|s| s.name == step.name) {
+        for mutated in assets
+            .changes
+            .iter()
+            .chain(&assets.destroys)
+            .chain(&assets.tracks_creates)
+        {
+            for earlier in &steps[..step_pos] {
+                if asset_graph
+                    .steps
+                    .get(&earlier.name)
+                    .is_some_and(|sa| sa.creates.contains(mutated))
+                {
+                    entries.insert(
+                        format!("ran\u{1f}{}", earlier.name),
+                        last_run(&earlier.name)?,
+                    );
                 }
             }
         }
