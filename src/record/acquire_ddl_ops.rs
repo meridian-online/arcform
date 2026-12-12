@@ -1954,9 +1954,19 @@ fn manage_ddl_sql(recording: &Recording) -> String {
                     format!("ALTER TABLE {target} ALTER COLUMN {col} DROP DEFAULT;\n")
                 }
                 "rename_table" => {
-                    let new_name =
-                        quote_ident(arg_str(args, "new_name").expect("admitted new_name"));
-                    format!("ALTER TABLE {target} RENAME TO {new_name};\n")
+                    let target_raw = arg_str(args, "target").expect("admitted target");
+                    let new_name_raw = arg_str(args, "new_name").expect("admitted new_name");
+                    let new_name = quote_ident(new_name_raw);
+                    if target_raw.to_lowercase() == new_name_raw.to_lowercase() {
+                        format!("ALTER TABLE {target} RENAME TO {new_name};\n")
+                    } else {
+                        format!(
+                            "BEGIN TRANSACTION;\n\
+                             DROP TABLE IF EXISTS {new_name};\n\
+                             ALTER TABLE {target} RENAME TO {new_name};\n\
+                             COMMIT;\n"
+                        )
+                    }
                 }
                 "add_primary_key" => {
                     let pk_cols: Vec<String> = args["primary_key"]

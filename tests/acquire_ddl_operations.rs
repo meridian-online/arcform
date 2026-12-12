@@ -1321,6 +1321,122 @@ fn manage_ddl_covers_remaining_alter_actions_unique_index_and_custom_target() {
             ("sku".to_string(), "VARCHAR".to_string()),
         ]
     );
+
+    // Re-running with --force exercises transactional DROP IF EXISTS + RENAME TO idempotency.
+    let rerun_out = p.arc(&["run", "--force"]);
+    assert!(
+        rerun_out.status.success(),
+        "second arc run --force failed:\n{}",
+        String::from_utf8_lossy(&rerun_out.stderr)
+    );
+    assert_eq!(
+        p.columns_with_types("catalogue_items"),
+        vec![
+            ("id".to_string(), "INTEGER".to_string()),
+            ("sku".to_string(), "VARCHAR".to_string()),
+        ]
+    );
+}
+
+#[test]
+fn manage_ddl_steps_rerun_when_upstream_table_rebuilds() {
+    let p = Protocol::new();
+    p.ok(&[
+        "operation",
+        "record",
+        "generate-rows",
+        "--name",
+        "scratch",
+        "--arg",
+        "mode=series",
+        "--arg",
+        "start=1",
+        "--arg",
+        "stop=3",
+    ]);
+    p.ok(&[
+        "operation",
+        "record",
+        "manage-ddl",
+        "--name",
+        "add_note",
+        "--arg",
+        "action=alter_table",
+        "--arg",
+        "target=scratch",
+        "--arg",
+        "alter_action=add_column",
+        "--arg",
+        "column=note",
+        "--arg",
+        "column_type=VARCHAR",
+    ]);
+    p.ok(&[
+        "operation",
+        "record",
+        "manage-ddl",
+        "--name",
+        "idx_scratch",
+        "--arg",
+        "action=create_index",
+        "--arg",
+        "target=scratch",
+        "--arg",
+        "index_name=idx_scratch_val",
+        "--arg",
+        "index_columns=value",
+    ]);
+    p.ok(&[
+        "operation",
+        "record",
+        "manage-ddl",
+        "--name",
+        "empty_scratch",
+        "--arg",
+        "action=truncate_table",
+        "--arg",
+        "target=scratch",
+    ]);
+
+    p.ok(&["run"]);
+
+    // Edit the upstream generate-rows SQL so `scratch` becomes stale and rebuilds with 5 rows.
+    let scratch_sql = p.dir.join("models/01_scratch.sql");
+    let updated = std::fs::read_to_string(&scratch_sql)
+        .unwrap()
+        .replace("generate_series(1, 3, 1)", "generate_series(1, 5, 1)");
+    std::fs::write(&scratch_sql, updated).unwrap();
+
+    // Run without --force: alter_table, create_index and truncate_table must all re-run.
+    p.ok(&["run"]);
+
+    assert_eq!(
+        p.columns_with_types("scratch"),
+        vec![
+            ("value".to_string(), "BIGINT".to_string()),
+            ("note".to_string(), "VARCHAR".to_string()),
+        ]
+    );
+    let db = p.db();
+    let count: i64 = db
+        .query_row("SELECT count(*) FROM scratch", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(
+        count, 0,
+        "truncate_table must re-run after scratch rebuilds"
+    );
+    let indexes: Vec<String> = db
+        .prepare("SELECT index_name FROM duckdb_indexes() ORDER BY index_name")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(
+        indexes,
+        vec!["idx_scratch_val"],
+        "create_index must re-run after scratch rebuilds"
+    );
 }
 
 #[test]

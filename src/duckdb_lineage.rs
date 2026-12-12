@@ -580,12 +580,11 @@ fn create(w: &mut Words) -> Option<Frame> {
     if w.eat("type") {
         return Some(create_type(w));
     }
+    if w.eat("index") || w.eat_all(&["unique", "index"]) {
+        return Some(create_index(w));
+    }
     const NON_TABLE_CREATES: [&str; 3] = ["schema", "secret", "sequence"];
-    if NON_TABLE_CREATES.iter().any(|kw| w.eat(kw))
-        || w.eat("index")
-        || w.eat_all(&["unique", "index"])
-        || w.eat_all(&["extension", "repository"])
-    {
+    if NON_TABLE_CREATES.iter().any(|kw| w.eat(kw)) || w.eat_all(&["extension", "repository"]) {
         return Some(Frame::no_data());
     }
     let form = if w.eat("table") {
@@ -630,6 +629,26 @@ fn create(w: &mut Words) -> Option<Frame> {
         queries: vec![query],
         ..Frame::empty(form)
     })
+}
+
+/// `CREATE [UNIQUE] INDEX [IF NOT EXISTS] [name] ON table (…)` makes no table asset,
+/// but reads the table it indexes so rebuilding the table re-runs the index step.
+fn create_index(w: &mut Words) -> Frame {
+    w.eat_all(&["if", "not", "exists"]);
+    if !w.is(0, "on") {
+        let _ = w.name();
+    }
+    let reads = if w.eat("on")
+        && let Some(table) = w.name()
+    {
+        vec![Relation::Table(table)]
+    } else {
+        Vec::new()
+    };
+    Frame {
+        reads,
+        ..Frame::no_data()
+    }
 }
 
 /// `CREATE TYPE [IF NOT EXISTS] name AS …` makes no asset. `AS ENUM (query)` takes its labels
@@ -683,7 +702,8 @@ fn attach(w: &mut Words) -> Frame {
 }
 
 /// `ALTER TABLE [IF EXISTS] name …` changes the table it names, and `RENAME TO new_name`
-/// also produces the new table name so downstream steps can reference it. An `ALTER` of
+/// also produces the new table name (inheriting the original table's catalog and schema
+/// when `new_name` is unqualified) so downstream steps can reference it. An `ALTER` of
 /// anything else is not framed.
 fn alter(w: &mut Words) -> Option<Frame> {
     if !w.eat("table") {
@@ -691,10 +711,14 @@ fn alter(w: &mut Words) -> Option<Frame> {
     }
     w.eat_all(&["if", "exists"]);
     let target = w.name()?;
-    let mut produces = vec![Relation::Table(target)];
+    let mut produces = vec![Relation::Table(target.clone())];
     if w.eat_all(&["rename", "to"])
-        && let Some(new_name) = w.name()
+        && let Some(mut new_name) = w.name()
     {
+        if new_name.schema.is_none() && new_name.catalog.is_none() {
+            new_name.catalog = target.catalog;
+            new_name.schema = target.schema;
+        }
         produces.push(Relation::Table(new_name));
     }
     Some(Frame {
@@ -2714,10 +2738,10 @@ mod tests {
                 expect(Form::CreateView, &["b"], &["v"]),
                 expect(Form::CreateView, &["c"], &["w"]),
                 expect(Form::NoData, &[], &[]),
-                expect(Form::NoData, &[], &[]),
+                expect(Form::NoData, &["a"], &[]),
             ],
             "CREATE TABLE and CREATE VIEW produce their name and read their query; \
-             CREATE MACRO and CREATE INDEX frame as no-data"
+             CREATE MACRO frames as no-data and CREATE INDEX reads the indexed table"
         );
     }
 
@@ -3049,9 +3073,18 @@ mod tests {
              COMMENT ON COLUMN keyed.amount IS 'role: measure';",
         );
         assert_eq!(no_data.len(), 7);
-        for stmt in &no_data {
-            assert_eq!(shape(stmt), expect(Form::NoData, &[], &[]), "{}", stmt.text);
-        }
+        assert_eq!(
+            no_data.iter().map(shape).collect::<Vec<_>>(),
+            [
+                expect(Form::NoData, &[], &[]),
+                expect(Form::NoData, &[], &[]),
+                expect(Form::NoData, &[], &[]),
+                expect(Form::NoData, &[], &[]),
+                expect(Form::NoData, &["emp"], &[]),
+                expect(Form::NoData, &["emp"], &[]),
+                expect(Form::NoData, &[], &[]),
+            ]
+        );
 
         let labels_from_a_query = read(
             ask,
@@ -3077,7 +3110,7 @@ mod tests {
             alter.iter().map(shape).collect::<Vec<_>>(),
             [
                 expect(Form::Alter, &[], &["t"]),
-                expect(Form::Alter, &[], &["s.t", "u"]),
+                expect(Form::Alter, &[], &["s.t", "s.u"]),
                 expect(Form::Unread("ALTER".to_string()), &[], &[]),
             ]
         );

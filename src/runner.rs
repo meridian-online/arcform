@@ -3955,6 +3955,25 @@ fn upstream_input_hash(
             }
         }
     }
+    // Steps that change or destroy an asset produced by an earlier step (such as
+    // ALTER TABLE, TRUNCATE or DROP) depend on that earlier producer's execution so
+    // rebuilding the table re-runs them instead of skipping them as unchanged.
+    if let Some(step_pos) = steps.iter().position(|s| s.name == step.name) {
+        for mutated in assets.changes.iter().chain(&assets.destroys) {
+            for earlier in &steps[..step_pos] {
+                if asset_graph
+                    .steps
+                    .get(&earlier.name)
+                    .is_some_and(|sa| sa.produces.contains(mutated))
+                {
+                    entries.insert(
+                        format!("ran\u{1f}{}", earlier.name),
+                        last_run(&earlier.name)?,
+                    );
+                }
+            }
+        }
+    }
     // A captured value reaches every later step as `ARC_PARAM_<NAME>`, through any
     // number of steps in between, so every capturing step upstream of this one counts.
     let mut upstream: std::collections::BTreeSet<&String> = std::collections::BTreeSet::new();

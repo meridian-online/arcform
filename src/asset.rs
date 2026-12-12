@@ -129,6 +129,9 @@ pub(crate) struct BuiltAssetGraph {
 pub struct AssetGraph {
     /// Per-step asset information, keyed by step name.
     pub steps: BTreeMap<String, StepAssets>,
+    /// Declared order of steps in the manifest, used to propagate staleness
+    /// from producers to later steps that change or destroy the same table.
+    pub(crate) step_order: Vec<String>,
     /// Warnings generated during graph construction (e.g. parse failures).
     pub warnings: Vec<String>,
     /// Each SQL step a DuckDB 2 answered for with an answer arc could not read, which
@@ -180,6 +183,7 @@ impl AssetGraph {
     ) -> BuiltAssetGraph {
         let mut graph = AssetGraph {
             steps: BTreeMap::new(),
+            step_order: manifest.steps.iter().map(|s| s.name.clone()).collect(),
             warnings: Vec::new(),
             unreadable: Vec::new(),
         };
@@ -564,11 +568,19 @@ impl AssetGraph {
 
     /// Compute the transitive set of downstream steps affected when the
     /// given steps are stale. A step is downstream if it reads an asset
-    /// produced by a stale step (directly or transitively).
+    /// produced by a stale step (directly or transitively), or if it appears
+    /// later in `step_order` and changes or destroys an asset produced by an
+    /// earlier stale step.
     ///
     /// Returns step names in arbitrary order (callers should not rely on ordering).
     pub fn downstream_steps(&self, stale_steps: &[String]) -> Vec<String> {
         let mut affected: std::collections::HashSet<String> = stale_steps.iter().cloned().collect();
+        let index_of: HashMap<&str, usize> = self
+            .step_order
+            .iter()
+            .enumerate()
+            .map(|(i, name)| (name.as_str(), i))
+            .collect();
         let mut changed = true;
 
         // Iterate until no new steps are added (fixed-point).
@@ -579,17 +591,33 @@ impl AssetGraph {
                     continue;
                 }
                 // Check if this step reads any asset produced by an affected step.
-                for read_asset in &step_assets.reads {
-                    let produced_by_affected = affected.iter().any(|s| {
+                let reads_affected = step_assets.reads.iter().any(|read_asset| {
+                    affected.iter().any(|s| {
                         self.steps
                             .get(s)
                             .is_some_and(|sa| sa.produces.contains(read_asset))
+                    })
+                });
+                // Or if it runs later and mutates/destroys an asset produced by an earlier affected step.
+                let mutates_earlier_affected =
+                    index_of.get(step_name.as_str()).is_some_and(|&step_pos| {
+                        step_assets
+                            .changes
+                            .iter()
+                            .chain(&step_assets.destroys)
+                            .any(|mutated| {
+                                affected.iter().any(|s| {
+                                    index_of.get(s.as_str()).is_some_and(|&p| p < step_pos)
+                                        && self
+                                            .steps
+                                            .get(s)
+                                            .is_some_and(|sa| sa.produces.contains(mutated))
+                                })
+                            })
                     });
-                    if produced_by_affected {
-                        affected.insert(step_name.clone());
-                        changed = true;
-                        break;
-                    }
+                if reads_affected || mutates_earlier_affected {
+                    affected.insert(step_name.clone());
+                    changed = true;
                 }
             }
         }
@@ -1439,6 +1467,7 @@ mod tests {
             |names: &[&str]| -> BTreeSet<String> { names.iter().map(|n| n.to_string()).collect() };
         let empty = || AssetGraph {
             steps: BTreeMap::new(),
+            step_order: vec![],
             warnings: vec![],
             unreadable: vec![],
         };

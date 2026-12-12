@@ -1560,6 +1560,14 @@ fn extract_from_statement(stmt: &Statement, assets: &mut SqlAssets) {
             }
         }
 
+        // CREATE INDEX — makes no table asset, but reads the indexed table
+        Statement::CreateIndex(create_index) => {
+            assets.record_input(
+                object_name_to_string(&create_index.table_name),
+                AssetKind::Table,
+            );
+        }
+
         // DROP TABLE/VIEW — destructive operation
         Statement::Drop { names, .. } => {
             for name in names {
@@ -2981,6 +2989,46 @@ mod tests {
         assert_eq!(duckdb_out.creates, sqlparser_out.creates);
         assert_eq!(duckdb_out.changes, sqlparser_out.changes);
         assert_eq!(duckdb_out.outputs, sqlparser_out.outputs);
+
+        // Schema-qualified rename agrees across both readers as well.
+        let sql_q = "ALTER TABLE s.t RENAME TO u;";
+        let sp_q = sqlparser_assets(sql_q).unwrap();
+        let db_q_stmt = duckdb_lineage::Statement {
+            text: "ALTER TABLE s.t RENAME TO u".to_string(),
+            line: 1,
+            byte_range: Some((0, sql_q.len())),
+            form: duckdb_lineage::Form::Alter,
+            reads: Vec::new(),
+            produces: vec![
+                Relation::Table(duckdb_lineage::TableName {
+                    catalog: None,
+                    schema: Some("s".to_string()),
+                    name: "t".to_string(),
+                }),
+                Relation::Table(duckdb_lineage::TableName {
+                    catalog: None,
+                    schema: Some("s".to_string()),
+                    name: "u".to_string(),
+                }),
+            ],
+            destroys: Vec::new(),
+            with: Vec::new(),
+            calls: Vec::new(),
+            options: Vec::new(),
+        };
+        let db_q = duckdb_statement(&db_q_stmt);
+        assert_eq!(db_q.creates, sp_q.creates);
+        assert_eq!(db_q.changes, sp_q.changes);
+        assert_eq!(db_q.outputs, sp_q.outputs);
+    }
+
+    // CREATE INDEX reads the indexed table and produces no table asset.
+    #[test]
+    fn test_create_index_reads_indexed_table() {
+        let sql = "CREATE UNIQUE INDEX IF NOT EXISTS ux_email ON people (email);";
+        let assets = sqlparser_assets(sql).unwrap();
+        assert!(assets.inputs.contains("people"), "index reads people");
+        assert!(assets.outputs.is_empty(), "index creates no table asset");
     }
 
     // DROP VIEW also populates destroys.
