@@ -5113,6 +5113,32 @@ fn encode_column_sql(recording: &Recording) -> String {
                 )
             } else {
                 let pref_lit = sql_string(&prefix);
+                let raw_lit = sql_string(recording.on);
+                let kept_filter = if keep_source {
+                    String::new()
+                } else {
+                    format!(
+                        " AND lower(c.column_name) <> lower('{}')",
+                        sql_string(raw_col)
+                    )
+                };
+                let guards = format!(
+                    "SELECT CASE WHEN EXISTS (\n\
+                       SELECT 1\n\
+                       FROM (SELECT DISTINCT '{pref_lit}' || CAST({col} AS VARCHAR) AS __arc_n FROM {from} WHERE {col} IS NOT NULL) AS __arc_d\n\
+                       JOIN duckdb_columns() AS c\n\
+                         ON lower(c.column_name) = lower(__arc_d.__arc_n)\n\
+                        AND lower(c.table_name) = lower('{raw_lit}')\n\
+                        AND c.database_name = current_database()\n\
+                        AND c.schema_name = current_schema(){kept_filter}\n\
+                     ) THEN error('encode-column: an indicator column clashes with an existing column') END;\n\
+                     SELECT CASE WHEN EXISTS (\n\
+                       SELECT 1\n\
+                       FROM (SELECT DISTINCT CAST({col} AS VARCHAR) AS __arc_v FROM {from} WHERE {col} IS NOT NULL) AS __arc_d\n\
+                       GROUP BY lower(__arc_d.__arc_v)\n\
+                       HAVING count(*) > 1\n\
+                     ) THEN error('encode-column: distinct categories differ only in case') END;\n"
+                );
                 let key_expr = format!(
                     "CASE WHEN {col} IS NOT NULL THEN '{pref_lit}' || CAST({col} AS VARCHAR) END"
                 );
@@ -5120,6 +5146,7 @@ fn encode_column_sql(recording: &Recording) -> String {
                     let out_null = column_ident(&format!("{prefix}missing"));
                     format!(
                         "BEGIN TRANSACTION;\n\
+                         {guards}\
                          CREATE OR REPLACE TABLE {table} AS\n\
                          WITH __arc_src AS (\n\
                            SELECT {base}, row_number() OVER () AS __arc_row_id, {key_expr} AS __arc_key, 1 AS __arc_present, CASE WHEN {col} IS NULL THEN 1 ELSE 0 END AS __arc_null\n\
@@ -5133,14 +5160,17 @@ fn encode_column_sql(recording: &Recording) -> String {
                     )
                 } else {
                     format!(
-                        "CREATE OR REPLACE TABLE {table} AS\n\
+                        "BEGIN TRANSACTION;\n\
+                         {guards}\
+                         CREATE OR REPLACE TABLE {table} AS\n\
                          WITH __arc_src AS (\n\
                            SELECT {base}, row_number() OVER () AS __arc_row_id, {key_expr} AS __arc_key, 1 AS __arc_present\n\
                            FROM {from}\n\
                          )\n\
                          SELECT * EXCLUDE (__arc_row_id)\n\
                          FROM (PIVOT __arc_src ON __arc_key USING coalesce(max(__arc_present), 0))\n\
-                         ORDER BY __arc_row_id;\n"
+                         ORDER BY __arc_row_id;\n\
+                         COMMIT;\n"
                     )
                 }
             }

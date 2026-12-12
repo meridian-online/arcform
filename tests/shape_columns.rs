@@ -640,6 +640,74 @@ fn encode_column_runs_one_hot_label_target_and_collapse() {
         "failed include_null rename must roll back cleanly"
     );
 
+    // Dynamic one_hot with prefix="" clashes with a kept column name and fails cleanly.
+    let col_clash = Protocol::with_seed(
+        "CREATE OR REPLACE TABLE orders AS SELECT * FROM (VALUES (1, 'id'), (2, 'north')) AS t(id, region);",
+    );
+    col_clash.ok(&[
+        "operation",
+        "record",
+        "encode-column",
+        "--on",
+        "orders",
+        "--name",
+        "oh_col_clash",
+        "--arg",
+        "column=region",
+        "--arg",
+        "prefix=",
+    ]);
+    let col_clash_run = col_clash.arc(&["run"]);
+    assert!(
+        !col_clash_run.status.success(),
+        "dynamic one_hot indicator clashing with kept column must fail"
+    );
+    let col_clash_exists: i64 = col_clash
+        .db()
+        .query_row(
+            "SELECT count(*) FROM information_schema.tables WHERE table_name = 'oh_col_clash'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        col_clash_exists, 0,
+        "clashing dynamic one_hot must roll back"
+    );
+
+    // Distinct categories differing only in case fail cleanly rather than suffixing _1.
+    let case_clash = Protocol::with_seed(
+        "CREATE OR REPLACE TABLE orders AS SELECT * FROM (VALUES (1, 'North'), (2, 'north')) AS t(id, region);",
+    );
+    case_clash.ok(&[
+        "operation",
+        "record",
+        "encode-column",
+        "--on",
+        "orders",
+        "--name",
+        "oh_case_clash",
+        "--arg",
+        "column=region",
+    ]);
+    let case_clash_run = case_clash.arc(&["run"]);
+    assert!(
+        !case_clash_run.status.success(),
+        "case-colliding categories in dynamic one_hot must fail"
+    );
+    let case_clash_exists: i64 = case_clash
+        .db()
+        .query_row(
+            "SELECT count(*) FROM information_schema.tables WHERE table_name = 'oh_case_clash'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        case_clash_exists, 0,
+        "case-colliding dynamic one_hot must roll back"
+    );
+
     let collapsed_vals: Vec<String> = db
         .prepare("SELECT product_back FROM collapsed ORDER BY id")
         .unwrap()
