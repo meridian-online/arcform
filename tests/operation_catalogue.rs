@@ -47,6 +47,14 @@ const PATCH_ROWS: &str = "patch-rows";
 const FILL_NULLS: &str = "fill-nulls";
 const JOIN_TABLES: &str = "join-tables";
 const APPEND_ROWS: &str = "append-rows";
+const JOIN_POSITIONAL: &str = "join-positional";
+const SET_OPERATION: &str = "set-operation";
+const COMPARE_TABLES: &str = "compare-tables";
+const JOIN_RANGE: &str = "join-range";
+const JOIN_FUZZY: &str = "join-fuzzy";
+const GROUP_MATCHES: &str = "group-matches";
+const MERGE_TABLES: &str = "merge-tables";
+const PICK_SURVIVOR: &str = "pick-survivor";
 const READ_FILE: &str = "read-file";
 
 /// The operators every build holds, whether or not it can run them: a transport
@@ -275,6 +283,14 @@ fn list_prints_each_operation_with_a_sentence() {
         FILL_NULLS,
         JOIN_TABLES,
         APPEND_ROWS,
+        JOIN_POSITIONAL,
+        SET_OPERATION,
+        COMPARE_TABLES,
+        JOIN_RANGE,
+        JOIN_FUZZY,
+        GROUP_MATCHES,
+        MERGE_TABLES,
+        PICK_SURVIVOR,
         READ_FILE,
     ] {
         let line = line_opening_with(&text, op);
@@ -304,6 +320,14 @@ fn list_prints_each_operation_with_a_sentence() {
         FILL_NULLS,
         JOIN_TABLES,
         APPEND_ROWS,
+        JOIN_POSITIONAL,
+        SET_OPERATION,
+        COMPARE_TABLES,
+        JOIN_RANGE,
+        JOIN_FUZZY,
+        GROUP_MATCHES,
+        MERGE_TABLES,
+        PICK_SURVIVOR,
         READ_FILE,
     ] {
         let entry = entries
@@ -512,6 +536,14 @@ fn describe_prints_each_operator_and_each_operation_in_its_own_keys() {
         FILL_NULLS,
         JOIN_TABLES,
         APPEND_ROWS,
+        JOIN_POSITIONAL,
+        SET_OPERATION,
+        COMPARE_TABLES,
+        JOIN_RANGE,
+        JOIN_FUZZY,
+        GROUP_MATCHES,
+        MERGE_TABLES,
+        PICK_SURVIVOR,
         READ_FILE,
     ]) {
         let out = arc(&["operation", "describe", op]);
@@ -879,6 +911,14 @@ fn list_prints_the_operations_and_no_operator() {
             FILL_NULLS,
             JOIN_TABLES,
             APPEND_ROWS,
+            JOIN_POSITIONAL,
+            SET_OPERATION,
+            COMPARE_TABLES,
+            JOIN_RANGE,
+            JOIN_FUZZY,
+            GROUP_MATCHES,
+            MERGE_TABLES,
+            PICK_SURVIVOR,
             READ_FILE
         ],
         "`arc operation list` prints the operations and nothing else:\n{text}"
