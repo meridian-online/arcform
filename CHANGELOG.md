@@ -11,6 +11,7 @@ Rationale for each change is recorded in the project's design notes and commit h
 
 ### Added
 
+- **Eight table-shaping and correlation operations join arc's operation catalogue:** `pivot-table`, `unpivot-table`, `transpose-table`, `rollup-rows`, `window-column`, `normalise-table`, `split-table` and `correlate-columns`. Each is reachable through `arc operation list|describe|search|record|read`, `arcform::spec::operation_model`, `arcform::words` and `arc mcp`'s operation tools, with DuckDB parser-gated argument checks, embedded titles, sentences and aliases in `src/operations.json`, and DuckDB lineage support.
 - **Five new row-shaping operations join arc's operation catalogue, and `limit-rows` gains `offset` and skip-only support.** All six belong to the `shape` stage and work identically through `arc operation list|describe|search|record|read`, `arcform::spec::operation_model` and `arc mcp`.
   - **`limit-rows`** now accepts an optional `offset` alongside or without `count`, writing `LIMIT <count> OFFSET <offset>` or `OFFSET <offset>` while leaving `count`-only models byte-identical.
   - **`sample-rows`** draws repeatable random samples (`USING SAMPLE <method>(...) REPEATABLE (<seed>)`), stratified per-group samples (`stratify_by`), or adds a `'train'`/`'validation'`/`'test'` split column (`split_column`, `percent`, optional `validation_percent`).

@@ -48,6 +48,14 @@ const FILL_NULLS: &str = "fill-nulls";
 const JOIN_TABLES: &str = "join-tables";
 const APPEND_ROWS: &str = "append-rows";
 const READ_FILE: &str = "read-file";
+const PIVOT_TABLE: &str = "pivot-table";
+const UNPIVOT_TABLE: &str = "unpivot-table";
+const TRANSPOSE_TABLE: &str = "transpose-table";
+const ROLLUP_ROWS: &str = "rollup-rows";
+const WINDOW_COLUMN: &str = "window-column";
+const NORMALISE_TABLE: &str = "normalise-table";
+const SPLIT_TABLE: &str = "split-table";
+const CORRELATE_COLUMNS: &str = "correlate-columns";
 
 /// The operators every build holds, whether or not it can run them: a transport
 /// feature gates only running `http_fetch`, `html_link_discover`, `ducklake_write`,
@@ -276,6 +284,14 @@ fn list_prints_each_operation_with_a_sentence() {
         JOIN_TABLES,
         APPEND_ROWS,
         READ_FILE,
+        PIVOT_TABLE,
+        UNPIVOT_TABLE,
+        TRANSPOSE_TABLE,
+        ROLLUP_ROWS,
+        WINDOW_COLUMN,
+        NORMALISE_TABLE,
+        SPLIT_TABLE,
+        CORRELATE_COLUMNS,
     ] {
         let line = line_opening_with(&text, op);
         assert!(
@@ -305,6 +321,14 @@ fn list_prints_each_operation_with_a_sentence() {
         JOIN_TABLES,
         APPEND_ROWS,
         READ_FILE,
+        PIVOT_TABLE,
+        UNPIVOT_TABLE,
+        TRANSPOSE_TABLE,
+        ROLLUP_ROWS,
+        WINDOW_COLUMN,
+        NORMALISE_TABLE,
+        SPLIT_TABLE,
+        CORRELATE_COLUMNS,
     ] {
         let entry = entries
             .iter()
@@ -513,6 +537,14 @@ fn describe_prints_each_operator_and_each_operation_in_its_own_keys() {
         JOIN_TABLES,
         APPEND_ROWS,
         READ_FILE,
+        PIVOT_TABLE,
+        UNPIVOT_TABLE,
+        TRANSPOSE_TABLE,
+        ROLLUP_ROWS,
+        WINDOW_COLUMN,
+        NORMALISE_TABLE,
+        SPLIT_TABLE,
+        CORRELATE_COLUMNS,
     ]) {
         let out = arc(&["operation", "describe", op]);
         assert_eq!(
@@ -879,7 +911,15 @@ fn list_prints_the_operations_and_no_operator() {
             FILL_NULLS,
             JOIN_TABLES,
             APPEND_ROWS,
-            READ_FILE
+            READ_FILE,
+            PIVOT_TABLE,
+            UNPIVOT_TABLE,
+            TRANSPOSE_TABLE,
+            ROLLUP_ROWS,
+            WINDOW_COLUMN,
+            NORMALISE_TABLE,
+            SPLIT_TABLE,
+            CORRELATE_COLUMNS
         ],
         "`arc operation list` prints the operations and nothing else:\n{text}"
     );
