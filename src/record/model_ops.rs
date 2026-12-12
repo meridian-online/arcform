@@ -3429,7 +3429,7 @@ fn resample_series_parameters() -> serde_json::Value {
                 "type": "string",
                 "enum": SERIES_MODES,
                 "default": SERIES_MODES[0],
-                "description": "Time-series operation: `bucket` (aggregate into regular intervals), `fill_gaps` (insert missing periods and fill/interpolate), `difference` (diff, pct_change, cumsum, or rolling_avg), `decompose` (additive trend, seasonal, remainder), or `autocorrelation` (lagged ACF).",
+                "description": "Time-series operation: `bucket` (aggregate into regular intervals), `fill_gaps` (keep all observed rows, insert missing spine periods on `generate_series`, and fill or interpolate), `difference` (diff, pct_change, cumsum, or rolling_avg), `decompose` (additive trend, seasonal, remainder), or `autocorrelation` (lagged ACF).",
             },
             "interval": {
                 "type": "string",
@@ -3502,7 +3502,6 @@ fn resample_series_parameters() -> serde_json::Value {
 /// Emit SQL filling `__arc_val` on a regular spine table `__arc_joined`
 /// (`[__arc_g0, ...], __arc_ts, __arc_val, __arc_inserted`) according to `fill`.
 fn series_fill_sql(
-    table: &str,
     out_time_col: &str,
     out_val_col: &str,
     inserted_col: Option<&str>,
@@ -3582,7 +3581,6 @@ fn series_fill_sql(
             ),
             _ => "__arc_val".to_string(),
         };
-        let _ = table;
         format!(
             ",\n     __arc_out AS (\n\
                SELECT *, {filled_expr} AS __arc_filled\n\
@@ -3631,22 +3629,45 @@ fn resample_series_sql(recording: &Recording) -> String {
                 _ => format!("sum(CAST({v_col} AS DOUBLE))"),
             };
             if fill == "none" {
-                let g_sel = if group_idents.is_empty() {
-                    String::new()
-                } else {
-                    format!("{}, ", group_idents.join(", "))
-                };
+                let g_base: String = group_idents
+                    .iter()
+                    .enumerate()
+                    .map(|(i, c)| format!("{c} AS __arc_g{i}, "))
+                    .collect();
+                let g_out: String = group_idents
+                    .iter()
+                    .enumerate()
+                    .map(|(i, c)| format!("__arc_g{i} AS {c}, "))
+                    .collect();
                 let g_grp = if group_idents.is_empty() {
-                    "bucket".to_string()
+                    "__arc_ts".to_string()
                 } else {
-                    format!("{}, bucket", group_idents.join(", "))
+                    let aliases: Vec<String> = (0..group_idents.len())
+                        .map(|i| format!("__arc_g{i}"))
+                        .collect();
+                    format!("{}, __arc_ts", aliases.join(", "))
+                };
+                let bkt_agg = match agg {
+                    "avg" => "avg(CAST(__arc_v AS DOUBLE))",
+                    "min" => "min(CAST(__arc_v AS DOUBLE))",
+                    "max" => "max(CAST(__arc_v AS DOUBLE))",
+                    "count" => "count(__arc_v)::DOUBLE",
+                    "first" => "arg_min(CAST(__arc_v AS DOUBLE), __arc_t)",
+                    "last" => "arg_max(CAST(__arc_v AS DOUBLE), __arc_t)",
+                    _ => "sum(CAST(__arc_v AS DOUBLE))",
                 };
                 format!(
                     "CREATE OR REPLACE TABLE {table} AS\n\
-                     SELECT {g_sel}time_bucket(CAST({iv} AS INTERVAL), CAST({t_col} AS TIMESTAMP)) AS bucket,\n\
-                            {agg_expr} AS value\n\
-                     FROM {from}\n\
-                     WHERE {t_col} IS NOT NULL\n\
+                     WITH __arc_bkt AS (\n\
+                       SELECT {g_base}time_bucket(CAST({iv} AS INTERVAL), CAST({t_col} AS TIMESTAMP)) AS __arc_ts,\n\
+                              {v_col} AS __arc_v,\n\
+                              {t_col} AS __arc_t\n\
+                       FROM {from}\n\
+                       WHERE {t_col} IS NOT NULL\n\
+                     )\n\
+                     SELECT {g_out}__arc_ts AS bucket,\n\
+                            {bkt_agg} AS value\n\
+                     FROM __arc_bkt\n\
                      GROUP BY {g_grp}\n\
                      ORDER BY {g_grp};\n"
                 )
@@ -3698,8 +3719,7 @@ fn resample_series_sql(recording: &Recording) -> String {
                         format!("{g_eq}s.__arc_ts = b.__arc_ts"),
                     )
                 };
-                let fill_tail =
-                    series_fill_sql(&table, "bucket", "value", None, &group_idents, fill);
+                let fill_tail = series_fill_sql("bucket", "value", None, &group_idents, fill);
                 format!(
                     "CREATE OR REPLACE TABLE {table} AS\n\
                      WITH __arc_bkt AS MATERIALIZED (\n\
@@ -3746,38 +3766,41 @@ fn resample_series_sql(recording: &Recording) -> String {
                 .map(|i| format!("__arc_g{i}"))
                 .collect::<Vec<_>>()
                 .join(", ");
-            let (bounds_sel, bounds_grp, spine_sel, join_sel, join_on) = if group_idents.is_empty()
-            {
-                (
-                    "min(__arc_ts) AS __arc_lo, max(__arc_ts) AS __arc_hi".to_string(),
-                    String::new(),
-                    format!(
-                        "unnest(generate_series(__arc_lo, __arc_hi, CAST({iv} AS INTERVAL))) AS __arc_ts"
-                    ),
-                    "s.__arc_ts, d.__arc_val, d.__arc_ts IS NULL AS __arc_inserted".to_string(),
-                    "s.__arc_ts = d.__arc_ts".to_string(),
-                )
-            } else {
-                let s_cols: String = (0..group_idents.len())
-                    .map(|i| format!("s.__arc_g{i}, "))
-                    .collect();
-                let g_eq: String = (0..group_idents.len())
-                    .map(|i| format!("s.__arc_g{i} IS NOT DISTINCT FROM d.__arc_g{i} AND "))
-                    .collect();
-                (
-                    format!("{g_aliases}, min(__arc_ts) AS __arc_lo, max(__arc_ts) AS __arc_hi"),
-                    format!("\n       GROUP BY {g_aliases}"),
-                    format!(
-                        "{g_aliases}, unnest(generate_series(__arc_lo, __arc_hi, CAST({iv} AS INTERVAL))) AS __arc_ts"
-                    ),
-                    format!(
-                        "{s_cols}s.__arc_ts, d.__arc_val, d.__arc_ts IS NULL AS __arc_inserted"
-                    ),
-                    format!("{g_eq}s.__arc_ts = d.__arc_ts"),
-                )
-            };
-            let fill_tail =
-                series_fill_sql(&table, &t_col, &v_col, inserted_col, &group_idents, fill);
+            let (bounds_sel, bounds_grp, spine_sel, src_sel, missing_sel, exists_on) =
+                if group_idents.is_empty() {
+                    (
+                        "min(__arc_ts) AS __arc_lo, max(__arc_ts) AS __arc_hi".to_string(),
+                        String::new(),
+                        format!(
+                            "unnest(generate_series(__arc_lo, __arc_hi, CAST({iv} AS INTERVAL))) AS __arc_ts"
+                        ),
+                        "__arc_ts, __arc_val, false AS __arc_inserted".to_string(),
+                        "s.__arc_ts, NULL::DOUBLE AS __arc_val, true AS __arc_inserted".to_string(),
+                        "d.__arc_ts = s.__arc_ts".to_string(),
+                    )
+                } else {
+                    let s_cols: String = (0..group_idents.len())
+                        .map(|i| format!("s.__arc_g{i}, "))
+                        .collect();
+                    let g_eq: String = (0..group_idents.len())
+                        .map(|i| format!("d.__arc_g{i} IS NOT DISTINCT FROM s.__arc_g{i} AND "))
+                        .collect();
+                    (
+                        format!(
+                            "{g_aliases}, min(__arc_ts) AS __arc_lo, max(__arc_ts) AS __arc_hi"
+                        ),
+                        format!("\n       GROUP BY {g_aliases}"),
+                        format!(
+                            "{g_aliases}, unnest(generate_series(__arc_lo, __arc_hi, CAST({iv} AS INTERVAL))) AS __arc_ts"
+                        ),
+                        format!("{g_aliases}, __arc_ts, __arc_val, false AS __arc_inserted"),
+                        format!(
+                            "{s_cols}s.__arc_ts, NULL::DOUBLE AS __arc_val, true AS __arc_inserted"
+                        ),
+                        format!("{g_eq}d.__arc_ts = s.__arc_ts"),
+                    )
+                };
+            let fill_tail = series_fill_sql(&t_col, &v_col, inserted_col, &group_idents, fill);
             format!(
                 "CREATE OR REPLACE TABLE {table} AS\n\
                  WITH __arc_src AS MATERIALIZED (\n\
@@ -3796,9 +3819,12 @@ fn resample_series_sql(recording: &Recording) -> String {
                    WHERE __arc_lo IS NOT NULL AND __arc_hi IS NOT NULL\n\
                  ),\n\
                       __arc_joined AS (\n\
-                   SELECT {join_sel}\n\
+                   SELECT {src_sel}\n\
+                   FROM __arc_src\n\
+                   UNION ALL\n\
+                   SELECT {missing_sel}\n\
                    FROM __arc_spine s\n\
-                   LEFT JOIN __arc_src d ON {join_on}\n\
+                   WHERE NOT EXISTS (SELECT 1 FROM __arc_src d WHERE {exists_on})\n\
                  ){fill_tail}"
             )
         }

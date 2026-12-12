@@ -53,6 +53,8 @@ steps:
     sql: models/15_ts_daily.sql
   - name: seed_ts_quarterly
     sql: models/16_ts_quarterly.sql
+  - name: seed_ts_hourly
+    sql: models/17_ts_hourly.sql
 ";
 
 const QUERIES_SQL: &str = "\
@@ -230,6 +232,19 @@ SELECT 'b' AS s, t, (100 - 3 * t + [1, -2, 3, -2][(t - 1) % 4 + 1])::DOUBLE AS y
 FROM range(1, 13) r(t);
 ";
 
+const TS_HOURLY_SQL: &str = "\
+CREATE OR REPLACE TABLE ts_hourly AS
+SELECT grp, ts::TIMESTAMP AS bucket, v::DOUBLE AS v
+FROM (VALUES
+  ('a', '2026-01-01 00:00:00', 10.0),
+  ('a', '2026-01-01 00:30:00', 14.0),
+  ('a', '2026-01-01 01:00:00', 20.0),
+  ('a', '2026-01-01 02:30:00', 50.0),
+  ('b', '2026-01-01 00:00:00', 100.0),
+  ('b', '2026-01-01 02:00:00', 200.0)
+) AS t(grp, ts, v);
+";
+
 struct Protocol {
     _root: tempfile::TempDir,
     dir: PathBuf,
@@ -259,6 +274,7 @@ impl Protocol {
         std::fs::write(dir.join("models/14_knn_query.sql"), KNN_QUERY_SQL).unwrap();
         std::fs::write(dir.join("models/15_ts_daily.sql"), TS_DAILY_SQL).unwrap();
         std::fs::write(dir.join("models/16_ts_quarterly.sql"), TS_QUARTERLY_SQL).unwrap();
+        std::fs::write(dir.join("models/17_ts_hourly.sql"), TS_HOURLY_SQL).unwrap();
         Protocol {
             _root: root,
             dir,
@@ -1052,6 +1068,19 @@ fn classify_neighbours_runs_classification_and_regression_with_null_preservation
             "prediction_column=est_val",
         ],
     );
+    proto.record_op(
+        "classify-neighbours",
+        "knn_query",
+        &[("train", "knn_train")],
+        "knn_cos_dist",
+        &[
+            "features=x1,x2",
+            "label_column=label",
+            "k=3",
+            "metric=cosine_distance",
+            "weights=distance",
+        ],
+    );
 
     proto.arc_ok(&["run"]);
 
@@ -1067,8 +1096,15 @@ fn classify_neighbours_runs_classification_and_regression_with_null_preservation
     assert_eq!(reg[1]["est_val"], 42.0);
     assert!(reg[2]["est_val"].is_null());
 
+    // Distance-weighted cosine kNN also predicts non-null labels for valid queries and NULL for NULL query.
+    let cos = proto.query("SELECT nid, predicted FROM knn_cos_dist ORDER BY nid");
+    assert_eq!(cos.len(), 3);
+    assert!(!cos[0]["predicted"].is_null());
+    assert!(!cos[1]["predicted"].is_null());
+    assert!(cos[2]["predicted"].is_null());
+
     let reading = read_protocol(&proto.dir, &ReadOptions::default()).unwrap();
-    for step_name in ["knn_cls", "knn_reg"] {
+    for step_name in ["knn_cls", "knn_reg", "knn_cos_dist"] {
         let step = reading.steps.iter().find(|s| s.name == step_name).unwrap();
         assert_eq!(step.reads, vec!["knn_query", "knn_train"], "{step_name}");
     }
@@ -1146,6 +1182,133 @@ fn resample_series_runs_bucket_fill_gaps_difference_decompose_and_acf() {
             "group_by=s",
         ],
     );
+    // Unfilled bucket mode where the source time_column is literally named `bucket`.
+    proto.record_op(
+        "resample-series",
+        "ts_hourly",
+        &[],
+        "ts_bkt_col_collision",
+        &[
+            "time_column=bucket",
+            "value_column=v",
+            "mode=bucket",
+            "interval=1 hour",
+            "aggregate=sum",
+            "group_by=grp",
+        ],
+    );
+    // Grouped fill_gaps with linear interpolation and off-grid timestamps (00:30, 02:30).
+    proto.record_op(
+        "resample-series",
+        "ts_hourly",
+        &[],
+        "ts_offgrid_lin",
+        &[
+            "time_column=bucket",
+            "value_column=v",
+            "mode=fill_gaps",
+            "interval=1 hour",
+            "fill=linear",
+            "group_by=grp",
+            "inserted_column=inserted",
+        ],
+    );
+    // Grouped ffill and bfill.
+    proto.record_op(
+        "resample-series",
+        "ts_hourly",
+        &[],
+        "ts_ffill",
+        &[
+            "time_column=bucket",
+            "value_column=v",
+            "mode=fill_gaps",
+            "interval=1 hour",
+            "fill=ffill",
+            "group_by=grp",
+        ],
+    );
+    proto.record_op(
+        "resample-series",
+        "ts_hourly",
+        &[],
+        "ts_bfill",
+        &[
+            "time_column=bucket",
+            "value_column=v",
+            "mode=fill_gaps",
+            "interval=1 hour",
+            "fill=bfill",
+            "group_by=grp",
+        ],
+    );
+    // Additional difference transforms: cumsum, pct_change, rolling_avg.
+    proto.record_op(
+        "resample-series",
+        "ts_daily",
+        &[],
+        "ts_cumsum",
+        &[
+            "time_column=day",
+            "value_column=sales",
+            "mode=difference",
+            "transform=cumsum",
+            "into=running",
+        ],
+    );
+    proto.record_op(
+        "resample-series",
+        "ts_daily",
+        &[],
+        "ts_pct",
+        &[
+            "time_column=day",
+            "value_column=sales",
+            "mode=difference",
+            "transform=pct_change",
+            "lag=1",
+            "into=pct",
+        ],
+    );
+    proto.record_op(
+        "resample-series",
+        "ts_daily",
+        &[],
+        "ts_roll",
+        &[
+            "time_column=day",
+            "value_column=sales",
+            "mode=difference",
+            "transform=rolling_avg",
+            "window=2",
+            "into=ma2",
+        ],
+    );
+    // Odd-period decompose and ungrouped autocorrelation.
+    proto.record_op(
+        "resample-series",
+        "ts_quarterly",
+        &[],
+        "ts_decomp_odd",
+        &[
+            "time_column=t",
+            "value_column=y",
+            "mode=decompose",
+            "period=3",
+        ],
+    );
+    proto.record_op(
+        "resample-series",
+        "ts_quarterly",
+        &[],
+        "ts_acf_ungrouped",
+        &[
+            "time_column=t",
+            "value_column=y",
+            "mode=autocorrelation",
+            "max_lag=3",
+        ],
+    );
 
     proto.arc_ok(&["run"]);
 
@@ -1179,6 +1342,60 @@ fn resample_series_runs_bucket_fill_gaps_difference_decompose_and_acf() {
     assert_eq!(acf.len(), 5);
     assert_eq!(acf[0]["lag"], 0);
     assert_eq!(acf[0]["r"], 1.0);
+
+    // Unfilled bucket mode with source column literally named `bucket`:
+    // group 'a' 00:00 (10) + 00:30 (14) collapse into one 00:00 bucket = 24.0; 3 buckets for 'a' + 2 for 'b' = 5 rows.
+    let bkt_col = proto.query(
+        "SELECT grp, bucket::VARCHAR AS b, value FROM ts_bkt_col_collision ORDER BY grp, bucket",
+    );
+    assert_eq!(bkt_col.len(), 5);
+    assert_eq!(bkt_col[0]["grp"], "a");
+    assert_eq!(bkt_col[0]["value"], 24.0);
+
+    // Off-grid observations (00:30=14, 02:30=50) survive in fill_gaps and missing 02:00 slot interpolates between 01:00 (20) and 02:30 (50) -> 40.0;
+    // group 'b' missing 01:00 interpolates between 00:00 (100) and 02:00 (200) -> 150.0.
+    let off_a = proto.query("SELECT bucket::VARCHAR AS ts, round(v, 4) AS v, inserted FROM ts_offgrid_lin WHERE grp = 'a' ORDER BY bucket");
+    assert_eq!(off_a.len(), 5);
+    assert_eq!(off_a[1]["v"], 14.0);
+    assert_eq!(off_a[1]["inserted"], false);
+    assert_eq!(off_a[3]["v"], 40.0);
+    assert_eq!(off_a[3]["inserted"], true);
+    assert_eq!(off_a[4]["v"], 50.0);
+    assert_eq!(off_a[4]["inserted"], false);
+
+    let off_b = proto.query(
+        "SELECT round(v, 4) AS v, inserted FROM ts_offgrid_lin WHERE grp = 'b' ORDER BY bucket",
+    );
+    assert_eq!(off_b.len(), 3);
+    assert_eq!(off_b[1]["v"], 150.0);
+    assert_eq!(off_b[1]["inserted"], true);
+
+    // ffill/bfill for group 'b' at 01:00 -> ffill=100.0, bfill=200.0.
+    let ff = proto.query("SELECT v FROM ts_ffill WHERE grp = 'b' ORDER BY bucket");
+    assert_eq!(ff[1]["v"], 100.0);
+    let bf = proto.query("SELECT v FROM ts_bfill WHERE grp = 'b' ORDER BY bucket");
+    assert_eq!(bf[1]["v"], 200.0);
+
+    // cumsum: [10, 30, 80]; pct_change: [NULL, 1.0, 1.5]; rolling_avg(2): [10, 15, 35].
+    let cs = proto.query("SELECT running FROM ts_cumsum ORDER BY day");
+    assert_eq!(cs[2]["running"], 80.0);
+    let pc = proto.query("SELECT round(pct, 4) AS pct FROM ts_pct ORDER BY day");
+    assert!(pc[0]["pct"].is_null());
+    assert_eq!(pc[1]["pct"], 1.0);
+    assert_eq!(pc[2]["pct"], 1.5);
+    let ma = proto.query("SELECT round(ma2, 4) AS ma2 FROM ts_roll ORDER BY day");
+    assert_eq!(ma[1]["ma2"], 15.0);
+    assert_eq!(ma[2]["ma2"], 35.0);
+
+    // Odd-period decompose (period=3): 10 defined trend rows (first and last are NULL).
+    let odd = proto.query("SELECT count(trend) AS n_trend FROM ts_decomp_odd");
+    assert_eq!(odd[0]["n_trend"], 10);
+
+    // Ungrouped ACF: lag 0 = 1.0, 4 rows (lags 0..=3).
+    let uacf = proto
+        .query("SELECT lag, round(autocorrelation, 6) AS r FROM ts_acf_ungrouped ORDER BY lag");
+    assert_eq!(uacf.len(), 4);
+    assert_eq!(uacf[0]["r"], 1.0);
 
     // Verify search finds the three Batch C ops.
     for (query, expected) in [
