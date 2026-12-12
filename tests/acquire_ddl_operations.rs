@@ -196,7 +196,7 @@ fn read_delimited_handles_fixed_width_with_skip_crlf_and_empty_file() {
     let p = Protocol::new();
     p.write_file(
         "data/fixed.txt",
-        b"HEADER LINE TO SKIP\r\n001Alice Ng     120.50\r\n\r\n002Bob Okafor         \r\n\r\n",
+        b"HEADER LINE TO SKIP\r\n001Alice Ng     120.50\r\n   \t  \r\n002Bob Okafor         \r\n     \r\n",
     );
     p.write_file("data/empty.txt", b"");
     p.write_file("data/newline_only.txt", b"\n");
@@ -653,9 +653,9 @@ fn generate_rows_supports_series_dates_repeat_and_values() {
         "--arg",
         "mode=values",
         "--arg",
-        r#"columns=[{"name":"id","type":"INTEGER"},{"name":"name","type":"VARCHAR"},{"name":"joined","type":"DATE"},{"name":"score","type":"DECIMAL(5, 2)"},{"name":"note"}]"#,
+        r#"columns=[{"name":"id","type":"INTEGER"},{"name":"name","type":"VARCHAR"},{"name":"zip","type":"VARCHAR"},{"name":"joined","type":"DATE"},{"name":"score","type":"DECIMAL(5, 2)"},{"name":"note"}]"#,
         "--arg",
-        r#"rows=[{"id":1,"name":"Ann","joined":"2026-01-05","score":9.5},{"id":2,"name":"Bo"},{"id":3,"name":"Cy","joined":"2026-03-09","score":7.25}]"#,
+        r#"rows=[{"id":1,"name":"Ann","zip":2000,"joined":"2026-01-05","score":9.5},{"id":2,"name":"Bo","zip":"007"},{"id":3,"name":"Cy","zip":"SW1A","joined":"2026-03-09","score":7.25}]"#,
     ]);
     p.ok(&[
         "operation",
@@ -738,11 +738,20 @@ fn generate_rows_supports_series_dates_repeat_and_values() {
         vec![
             ("id".to_string(), "INTEGER".to_string()),
             ("name".to_string(), "VARCHAR".to_string()),
+            ("zip".to_string(), "VARCHAR".to_string()),
             ("joined".to_string(), "DATE".to_string()),
             ("score".to_string(), "DECIMAL(5,2)".to_string()),
             ("note".to_string(), "VARCHAR".to_string()),
         ]
     );
+    let zips: Vec<String> = db
+        .prepare("SELECT zip FROM typed_rows ORDER BY id")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(zips, vec!["2000", "007", "SW1A"]);
     let (row_count, score_sum): (i64, f64) = db
         .query_row(
             "SELECT count(*), sum(score)::DOUBLE FROM typed_rows",

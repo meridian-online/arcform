@@ -478,9 +478,9 @@ fn read_delimited_sql(recording: &Recording) -> String {
             })
             .collect();
         let where_clause = if skip > 0 {
-            format!("\nWHERE __arc_line_no > {skip} AND __arc_line <> ''")
+            format!("\nWHERE __arc_line_no > {skip} AND regexp_matches(__arc_line, '\\S')")
         } else {
-            "\nWHERE __arc_line <> ''".to_string()
+            "\nWHERE regexp_matches(__arc_line, '\\S')".to_string()
         };
         return format!(
             "CREATE OR REPLACE TABLE {table} AS\n\
@@ -1225,19 +1225,22 @@ fn generate_rows_sql(recording: &Recording) -> String {
                     let col_name = col["name"].as_str().expect("column name");
                     let name = quote_ident(col_name);
                     let alias = &raw_aliases[i];
-                    match col.get("type").and_then(serde_json::Value::as_str) {
-                        Some(ty) => format!("    CAST({alias} AS {ty}) AS {name}"),
-                        None => {
-                            let all_null = rows.iter().all(|row| {
-                                row.as_object()
-                                    .and_then(|obj| obj.get(col_name))
-                                    .is_none_or(serde_json::Value::is_null)
-                            });
-                            if all_null {
-                                format!("    CAST({alias} AS VARCHAR) AS {name}")
-                            } else {
-                                format!("    {alias} AS {name}")
-                            }
+                    if col
+                        .get("type")
+                        .and_then(serde_json::Value::as_str)
+                        .is_some()
+                    {
+                        format!("    {alias} AS {name}")
+                    } else {
+                        let all_null = rows.iter().all(|row| {
+                            row.as_object()
+                                .and_then(|obj| obj.get(col_name))
+                                .is_none_or(serde_json::Value::is_null)
+                        });
+                        if all_null {
+                            format!("    CAST({alias} AS VARCHAR) AS {name}")
+                        } else {
+                            format!("    {alias} AS {name}")
                         }
                     }
                 })
@@ -1250,8 +1253,13 @@ fn generate_rows_sql(recording: &Recording) -> String {
                         .iter()
                         .map(|col| {
                             let col_name = col["name"].as_str().expect("column name");
-                            obj.get(col_name)
-                                .map_or_else(|| "NULL".to_string(), json_scalar_sql)
+                            let lit = obj
+                                .get(col_name)
+                                .map_or_else(|| "NULL".to_string(), json_scalar_sql);
+                            match col.get("type").and_then(serde_json::Value::as_str) {
+                                Some(ty) => format!("CAST({lit} AS {ty})"),
+                                None => lit,
+                            }
                         })
                         .collect();
                     format!("    ({})", cells.join(", "))
