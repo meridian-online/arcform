@@ -64,6 +64,14 @@ const WINDOW_COLUMN: &str = "window-column";
 const NORMALISE_TABLE: &str = "normalise-table";
 const SPLIT_TABLE: &str = "split-table";
 const CORRELATE_COLUMNS: &str = "correlate-columns";
+const REORDER_COLUMNS: &str = "reorder-columns";
+const SPLIT_COLUMN: &str = "split-column";
+const PROMOTE_HEADERS: &str = "promote-headers";
+const SET_COLUMN_METADATA: &str = "set-column-metadata";
+const ENCODE_COLUMN: &str = "encode-column";
+const SCALE_COLUMN: &str = "scale-column";
+const MAP_SCHEMA: &str = "map-schema";
+const CLUSTER_VALUES: &str = "cluster-values";
 const FIND_SIMILAR: &str = "find-similar";
 const FIND_OUTLIERS: &str = "find-outliers";
 const FIND_ITEMSETS: &str = "find-itemsets";
@@ -317,6 +325,14 @@ fn list_prints_each_operation_with_a_sentence() {
         NORMALISE_TABLE,
         SPLIT_TABLE,
         CORRELATE_COLUMNS,
+        REORDER_COLUMNS,
+        SPLIT_COLUMN,
+        PROMOTE_HEADERS,
+        SET_COLUMN_METADATA,
+        ENCODE_COLUMN,
+        SCALE_COLUMN,
+        MAP_SCHEMA,
+        CLUSTER_VALUES,
         FIND_SIMILAR,
         FIND_OUTLIERS,
         FIND_ITEMSETS,
@@ -371,6 +387,14 @@ fn list_prints_each_operation_with_a_sentence() {
         NORMALISE_TABLE,
         SPLIT_TABLE,
         CORRELATE_COLUMNS,
+        REORDER_COLUMNS,
+        SPLIT_COLUMN,
+        PROMOTE_HEADERS,
+        SET_COLUMN_METADATA,
+        ENCODE_COLUMN,
+        SCALE_COLUMN,
+        MAP_SCHEMA,
+        CLUSTER_VALUES,
         FIND_SIMILAR,
         FIND_OUTLIERS,
         FIND_ITEMSETS,
@@ -604,6 +628,14 @@ fn describe_prints_each_operator_and_each_operation_in_its_own_keys() {
         NORMALISE_TABLE,
         SPLIT_TABLE,
         CORRELATE_COLUMNS,
+        REORDER_COLUMNS,
+        SPLIT_COLUMN,
+        PROMOTE_HEADERS,
+        SET_COLUMN_METADATA,
+        ENCODE_COLUMN,
+        SCALE_COLUMN,
+        MAP_SCHEMA,
+        CLUSTER_VALUES,
         FIND_SIMILAR,
         FIND_OUTLIERS,
         FIND_ITEMSETS,
@@ -996,6 +1028,14 @@ fn list_prints_the_operations_and_no_operator() {
             NORMALISE_TABLE,
             SPLIT_TABLE,
             CORRELATE_COLUMNS,
+            REORDER_COLUMNS,
+            SPLIT_COLUMN,
+            PROMOTE_HEADERS,
+            SET_COLUMN_METADATA,
+            ENCODE_COLUMN,
+            SCALE_COLUMN,
+            MAP_SCHEMA,
+            CLUSTER_VALUES,
             FIND_SIMILAR,
             FIND_OUTLIERS,
             FIND_ITEMSETS,
@@ -1004,7 +1044,7 @@ fn list_prints_the_operations_and_no_operator() {
             WALK_GRAPH,
             FIT_REGRESSION,
             CLASSIFY_NEIGHBOURS,
-            RESAMPLE_SERIES
+            RESAMPLE_SERIES,
         ],
         "`arc operation list` prints the operations and nothing else:\n{text}"
     );

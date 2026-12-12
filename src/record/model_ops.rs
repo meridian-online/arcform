@@ -1606,9 +1606,9 @@ fn evaluate_model_sql(recording: &Recording) -> String {
                        GROUP BY l.__arc_lbl\n\
                      ),\n\
                           __arc_macro AS (\n\
-                       SELECT avg(__arc_tp / nullif(__arc_pred, 0.0)) AS macro_precision,\n\
-                              avg(__arc_tp / nullif(__arc_act, 0.0)) AS macro_recall,\n\
-                              avg((2.0 * __arc_tp) / nullif(__arc_pred + __arc_act, 0.0)) AS macro_f1\n\
+                       SELECT avg(coalesce(__arc_tp / nullif(__arc_pred, 0.0), 0.0)) AS macro_precision,\n\
+                              avg(coalesce(__arc_tp / nullif(__arc_act, 0.0), 0.0)) AS macro_recall,\n\
+                              avg(coalesce((2.0 * __arc_tp) / nullif(__arc_pred + __arc_act, 0.0), 0.0)) AS macro_f1\n\
                        FROM __arc_per_label\n\
                      )\n\
                      SELECT o.n,\n\
@@ -1682,9 +1682,9 @@ fn evaluate_model_sql(recording: &Recording) -> String {
                      ),\n\
                           __arc_macro AS (\n\
                        SELECT {g_aliases},\n\
-                              avg(__arc_tp / nullif(__arc_pred, 0.0)) AS macro_precision,\n\
-                              avg(__arc_tp / nullif(__arc_act, 0.0)) AS macro_recall,\n\
-                              avg((2.0 * __arc_tp) / nullif(__arc_pred + __arc_act, 0.0)) AS macro_f1\n\
+                              avg(coalesce(__arc_tp / nullif(__arc_pred, 0.0), 0.0)) AS macro_precision,\n\
+                              avg(coalesce(__arc_tp / nullif(__arc_act, 0.0), 0.0)) AS macro_recall,\n\
+                              avg(coalesce((2.0 * __arc_tp) / nullif(__arc_pred + __arc_act, 0.0), 0.0)) AS macro_f1\n\
                        FROM __arc_per_label\n\
                        GROUP BY {g_aliases}\n\
                      )\n\
@@ -2459,7 +2459,7 @@ fn walk_graph_parameters() -> serde_json::Value {
                 "type": "string",
                 "x-kind": "column",
                 "x-of": ["table"],
-                "description": "Optional display label column joined into paths in `hierarchy_paths` mode (defaults to `id_column`).",
+                "description": "Optional display label column joined into paths in `hierarchy_paths` mode (defaults to `id_column`, and falls back to `id_column` for any row whose label is `NULL`).",
             },
             "separator": {
                 "type": "string",
@@ -2518,7 +2518,7 @@ fn walk_graph_sql(recording: &Recording) -> String {
                  WITH RECURSIVE __arc_nodes AS MATERIALIZED (\n\
                    SELECT {id_col} AS __arc_id,\n\
                           {parent_col} AS __arc_parent,\n\
-                          CAST({label_col} AS VARCHAR) AS __arc_lbl\n\
+                          coalesce(CAST({label_col} AS VARCHAR), CAST({id_col} AS VARCHAR)) AS __arc_lbl\n\
                    FROM {from}\n\
                    WHERE {id_col} IS NOT NULL\n\
                  ),\n\
@@ -4290,12 +4290,25 @@ fn resample_series_checks(arguments: &serde_json::Map<String, serde_json::Value>
                 "into",
                 "max_lag",
             ])?;
+            let reserved = ["trend", "seasonal", "remainder"];
+            check_no_reserved_output_collision(
+                RESAMPLE_SERIES,
+                "time_column",
+                &[time_col],
+                &reserved,
+            )?;
+            check_no_reserved_output_collision(
+                RESAMPLE_SERIES,
+                "value_column",
+                &[val_col],
+                &reserved,
+            )?;
             if !group_by.is_empty() {
                 check_no_reserved_output_collision(
                     RESAMPLE_SERIES,
                     "group_by",
                     &group_by,
-                    &["trend", "seasonal", "remainder"],
+                    &reserved,
                 )?;
             }
         }
@@ -4924,5 +4937,16 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("needs the argument `period`"), "{err}");
+
+        let err = op
+            .admit(&args(json!({
+                "time_column": "day",
+                "value_column": "trend",
+                "mode": "decompose",
+                "period": 4
+            })))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("clashes with the output column"), "{err}");
     }
 }

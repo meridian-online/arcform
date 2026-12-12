@@ -55,6 +55,8 @@ steps:
     sql: models/16_ts_quarterly.sql
   - name: seed_ts_hourly
     sql: models/17_ts_hourly.sql
+  - name: seed_unpredicted
+    sql: models/18_unpredicted.sql
 ";
 
 const QUERIES_SQL: &str = "\
@@ -136,6 +138,15 @@ SELECT * FROM (VALUES
 ) AS t(model, actual, predicted, y_true, y_pred);
 ";
 
+const UNPREDICTED_SQL: &str = "\
+CREATE OR REPLACE TABLE scored_unpredicted AS
+SELECT * FROM (VALUES
+  ('a', 'a'),
+  ('a', 'a'),
+  ('b', 'a')
+) AS t(actual, predicted);
+";
+
 const ROC_SQL: &str = "\
 CREATE OR REPLACE TABLE roc_data AS
 SELECT * FROM (VALUES
@@ -175,6 +186,8 @@ SELECT * FROM (VALUES
   (4, 2, 'emea', 3),
   (5, 2, 'apac', 2),
   (6, 4, 'uk', 1),
+  (10, 4, NULL::VARCHAR, 2),
+  (11, 10, 'london', 1),
   (9, NULL::INTEGER, 'foundation', 4),
   (7, 8, 'loop a', 100),
   (8, 7, 'loop b', 100)
@@ -275,6 +288,7 @@ impl Protocol {
         std::fs::write(dir.join("models/15_ts_daily.sql"), TS_DAILY_SQL).unwrap();
         std::fs::write(dir.join("models/16_ts_quarterly.sql"), TS_QUARTERLY_SQL).unwrap();
         std::fs::write(dir.join("models/17_ts_hourly.sql"), TS_HOURLY_SQL).unwrap();
+        std::fs::write(dir.join("models/18_unpredicted.sql"), UNPREDICTED_SQL).unwrap();
         Protocol {
             _root: root,
             dir,
@@ -687,6 +701,17 @@ fn evaluate_model_runs_classification_confusion_regression_and_roc() {
             "positive_label=1",
         ],
     );
+    proto.record_op(
+        "evaluate-model",
+        "scored_unpredicted",
+        &[],
+        "eval_unpredicted",
+        &[
+            "actual_column=actual",
+            "predicted_column=predicted",
+            "task=classification",
+        ],
+    );
 
     proto.arc_ok(&["run"]);
 
@@ -721,6 +746,11 @@ fn evaluate_model_runs_classification_confusion_regression_and_roc() {
     let roc = proto.query("SELECT count(*) AS n_cutoffs, round(max(auc), 4) AS auc FROM eval_roc");
     assert_eq!(roc[0]["n_cutoffs"], 9);
     assert_eq!(roc[0]["auc"], 0.86);
+
+    // Unpredicted class 'b' contributes 0.0 to macro_precision: avg(2/3, 0.0) = 1/3 = 0.3333.
+    let unpred = proto.query("SELECT round(macro_precision, 4) AS mp, round(macro_recall, 4) AS mr FROM eval_unpredicted");
+    assert_eq!(unpred[0]["mp"], 0.3333);
+    assert_eq!(unpred[0]["mr"], 0.5);
 
     let reading = read_protocol(&proto.dir, &ReadOptions::default()).unwrap();
     for step_name in ["eval_cls", "eval_macro", "eval_cm", "eval_reg"] {
@@ -932,21 +962,25 @@ fn walk_graph_runs_reachability_hierarchy_closure_rollup_and_degree() {
     assert_eq!(deg[0]["out_degree"], 2);
     assert_eq!(deg[0]["total_degree"], 3);
 
-    // Hierarchy paths: 7 rooted nodes (loop 7-8 excluded); node 6 has depth 3 and 'company > sales > emea > uk'.
+    // Hierarchy paths: 9 rooted nodes (loop 7-8 excluded); interior node 10 has NULL label so falls back to id '10'
+    // and descendant 11 keeps a non-NULL path 'company > sales > emea > 10 > london'.
     let paths = proto.query("SELECT id, depth, path FROM org_paths ORDER BY id");
-    assert_eq!(paths.len(), 7);
+    assert_eq!(paths.len(), 9);
     let uk = paths.iter().find(|r| r["id"] == 6).unwrap();
     assert_eq!(uk["depth"], 3);
     assert_eq!(uk["path"], "company > sales > emea > uk");
+    let london = paths.iter().find(|r| r["id"] == 11).unwrap();
+    assert_eq!(london["depth"], 4);
+    assert_eq!(london["path"], "company > sales > emea > 10 > london");
 
-    // Closure: 16 rows (loop 7-8 excluded).
+    // Closure: 16 original + 4 ancestors for node 10 + 5 ancestors for node 11 = 25 rows (loop 7-8 excluded).
     let clos = proto.query("SELECT count(*) AS n FROM org_closure");
-    assert_eq!(clos[0]["n"], 16);
+    assert_eq!(clos[0]["n"], 25);
 
-    // Rollup: node 1 (company) total = 28, descendants = 5.
+    // Rollup: node 1 (company) total = 28 + 2 + 1 = 31, descendants = 7.
     let roll = proto.query("SELECT id, total, descendants FROM org_rollup WHERE id = 1");
-    assert_eq!(roll[0]["total"], 28);
-    assert_eq!(roll[0]["descendants"], 5);
+    assert_eq!(roll[0]["total"], 31);
+    assert_eq!(roll[0]["descendants"], 7);
 
     // Verify search finds the three Batch B ops.
     for (query, expected) in [
