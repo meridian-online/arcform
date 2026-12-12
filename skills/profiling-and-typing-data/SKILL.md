@@ -2,7 +2,7 @@
 name: profiling-and-typing-data
 description: "Use after scoping, once the Protocol exists and before any analysis step is built, whenever data needs to be understood before it is trusted: a CSV, JSON, a spreadsheet, a file at a URL or a table already in a Protocol. Gets the data into the Protocol, types every column with FineType through arc, saves a table-level JSON Schema into the Protocol's schemas folder, validates the data against it, describes row and null counts, and tells the user what the findings mean for their question. Do not stop after profiling: a profile alone catches no bad rows. Covers FineType's version floor and everything FineType's own agent skills teach, routed through arc."
 metadata:
-  arc_version: "0.2.0"
+  arc_version: "0.3.0"
 ---
 
 # Profiling and typing data

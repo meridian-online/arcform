@@ -2,7 +2,7 @@
 name: building-and-checking-a-protocol
 description: "Use once the data is profiled and its quality findings are reported (and, past a quick look, agreed), to turn it into the tables that answer the question, and again whenever a run looks wrong. Records each step into the Protocol (raw, then cleaned and conformed, then aggregated, one purpose and one description per step), choosing the step kind in order: an operation arc holds, then SQL, then an operator for fetching, matching, embedding or export, and a shell command last. Runs the Protocol, reads the run log rather than the exit status (the run's outcome, each step's status, each table's row count), traces an empty or wrong table upstream to the step that caused it, and undoes edits through history. Do not use it to compute an answer outside the Protocol, or to fix a table by hand."
 metadata:
-  arc_version: "0.2.0"
+  arc_version: "0.3.0"
 ---
 
 # Building and checking a Protocol

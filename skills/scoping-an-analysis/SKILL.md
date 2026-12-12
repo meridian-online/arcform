@@ -2,7 +2,7 @@
 name: scoping-an-analysis
 description: "Use at the start of every data question handled through arc, before any data is loaded or any step recorded, and again whenever the user changes the question. Restates the question and the end state in the user's words, chooses the size of the work (a quick look, an analysis or a project) and says it, plays the plan back so the user can redirect it, writes agreed requirements into the Protocol's README.md for a project, and creates the Protocol. Keeps a one-number question quick and gives a shared report the requirements it needs."
 metadata:
-  arc_version: "0.2.0"
+  arc_version: "0.3.0"
 ---
 
 # Scoping an analysis
