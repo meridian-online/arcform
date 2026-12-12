@@ -9,6 +9,10 @@ Rationale for each change is recorded in the project's design notes and commit h
 
 ## [Unreleased]
 
+### Added
+
+- **Four local acquisition and DDL SQL operations join arc's operation catalogue (`read-delimited`, `list-files`, `generate-rows` and `manage-ddl`).** `read-delimited`, `list-files` and `generate-rows` sit in the `connect` stage and `manage-ddl` sits in `shape`; all four carry titles, sentences and search aliases in `src/operations.json` and work through `arc operation list|describe|search|record|read`, `arcform::spec::operation_model` and `arc mcp`. DuckDB SQL lineage and the sqlparser fallback now frame `TRUNCATE [TABLE]` as a table-changing statement rather than unread, track the indexed table's earlier creators for `CREATE [UNIQUE] INDEX` (`Form::CreateIndex`), and record the new table name produced by `ALTER TABLE ... RENAME TO` as created. Steps that change, drop or index an earlier step's table (`INSERT`, `UPDATE`, `DELETE`, `MERGE`, `ALTER`, `TRUNCATE`, `DROP`, `CREATE INDEX` and target-linked `drop_index`) now propagate staleness and re-run whenever that earlier table creator rebuilds while staying skipped when only an in-place mutator runs.
+
 ## [0.3.0] - 2026-12-12
 
 arc 0.3.0 ships the analyst skills, expands `arc mcp` for end-to-end analysis, widens the SQL operation catalogue across connect, shape and model stages, and adds checks, measures, tests, targets and DuckLake publishing.
@@ -21,7 +25,6 @@ Install a release build for macOS or Linux (`x86_64` and `aarch64`) with `curl -
 
 ### Added
 
-- **Four local acquisition and DDL SQL operations join arc's operation catalogue (`read-delimited`, `list-files`, `generate-rows` and `manage-ddl`).** `read-delimited`, `list-files` and `generate-rows` sit in the `connect` stage and `manage-ddl` sits in `shape`; all four carry titles, sentences and search aliases in `src/operations.json` and work through `arc operation list|describe|search|record|read`, `arcform::spec::operation_model` and `arc mcp`. DuckDB SQL lineage and the sqlparser fallback now frame `TRUNCATE [TABLE]` as a table-changing statement rather than unread, track the indexed table's earlier creators for `CREATE [UNIQUE] INDEX` (`Form::CreateIndex`), and record the new table name produced by `ALTER TABLE ... RENAME TO` as created. Steps that change, drop or index an earlier step's table (`INSERT`, `UPDATE`, `DELETE`, `MERGE`, `ALTER`, `TRUNCATE`, `DROP`, `CREATE INDEX` and target-linked `drop_index`) now propagate staleness and re-run whenever that earlier table creator rebuilds while staying skipped when only an in-place mutator runs.
 - **Nine SQL modelling operations join arc's operation catalogue.** All nine belong to the `model` stage, run on DuckDB 2.0 core SQL with no extensions, and work identically through `arc operation list|describe|search|record|read`, `arcform::spec::operation_model`, `arcform::words` and `arc mcp`.
   - **`find-similar`** measures vector distance or similarity (`euclidean`, `cosine_distance`, `cosine_similarity`, `inner_product`) across rows of two tables or within one table, returning top-`k` nearest matches or pairwise scores.
   - **`find-outliers`** detects numeric outliers by `iqr`, `zscore` or `modified_zscore` (optionally partitioned by `partition_by`) and flags, keeps or drops them.
