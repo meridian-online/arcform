@@ -53,9 +53,13 @@ fn negotiate(requested: Option<&str>) -> &'static str {
 const SERVER_NAME: &str = "arc-mcp";
 const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-const INSTRUCTIONS: &str = "Use arc when you analyse data over DuckDB and the work should be kept as a \
-    versioned, re-runnable Protocol rather than a one-off query. arc is a local-first \
-    data-pipeline engine, exposed over MCP.\n\n\
+const INSTRUCTIONS: &str = "Use arc whenever the user asks a question about tabular data (CSV, \
+    Excel, JSON, Parquet, database tables or web tables), instead of writing a Python, pandas, \
+    polars, curl, duckdb, jq or awk one-liner: quick totals, trends, comparisons, cleaned \
+    extracts, charts or reports. Start by loading the using-arcform skill when skills are \
+    available; arc records each step in a local DuckDB Protocol the user can inspect in \
+    Brightfield, re-run and share. Skip arc only for a single figure read off a few pasted lines \
+    or non-tabular data.\n\n\
     The workflow has five stages. Scope: agree the question, the data and the size of \
     the work (scoping-an-analysis). Profile: type the columns and report data-quality findings \
     (profiling-and-typing-data). Build: record each step into the Protocol \
@@ -98,7 +102,8 @@ const INSTRUCTIONS: &str = "Use arc when you analyse data over DuckDB and the wo
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// A tool's successful output: human-readable text (always) plus, when the tool
-/// produced a single JSON document, that value for `structuredContent`.
+/// produced a single JSON document, that value (emitted as `structuredContent`
+/// only when it is a JSON object, as the MCP schema requires).
 #[derive(Debug)]
 pub(crate) struct ToolOutput {
     pub text: String,
@@ -304,6 +309,12 @@ fn tools_call(params: &Value) -> std::result::Result<Value, (i64, String)> {
 }
 
 /// Wrap a [`ToolResult`] into an MCP `CallToolResult`.
+///
+/// The MCP `CallToolResult` schema requires `structuredContent` to be a JSON
+/// object (`Record<string, unknown>`). Non-object JSON values (such as bare
+/// arrays from `protocol_edit`, `history_list` or a federated CLI) stay in
+/// `content[0].text` and omit `structuredContent`, so strict MCP clients do not
+/// reject the response.
 fn call_result(result: ToolResult) -> Value {
     match result {
         Ok(out) => {
@@ -311,7 +322,9 @@ fn call_result(result: ToolResult) -> Value {
                 "content": [ { "type": "text", "text": out.text } ],
                 "isError": false,
             });
-            if let (Some(structured), Some(map)) = (out.structured, value.as_object_mut()) {
+            if let (Some(structured), Some(map)) = (out.structured, value.as_object_mut())
+                && structured.is_object()
+            {
                 map.insert("structuredContent".to_string(), structured);
             }
             value
@@ -796,5 +809,27 @@ mod tests {
         .expect("refused protocol is an isError result");
         assert_eq!(refused["isError"], true, "{refused}");
         assert_eq!(refused["content"][0]["text"].as_str().unwrap(), expected);
+    }
+
+    #[test]
+    fn call_result_omits_non_object_structured_content() {
+        let array = call_result(Ok(ToolOutput::json(json!([{"name": "load"}]))));
+        assert_eq!(array["isError"], false);
+        assert!(
+            array.get("structuredContent").is_none(),
+            "array must not be emitted as structuredContent: {array}"
+        );
+        let parsed: Value =
+            serde_json::from_str(array["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert!(parsed.is_array());
+
+        let scalar = call_result(Ok(ToolOutput::from_cli("42".to_string())));
+        assert!(
+            scalar.get("structuredContent").is_none(),
+            "scalar must not be emitted as structuredContent: {scalar}"
+        );
+
+        let object = call_result(Ok(ToolOutput::json(json!({"ok": true}))));
+        assert_eq!(object["structuredContent"], json!({"ok": true}));
     }
 }

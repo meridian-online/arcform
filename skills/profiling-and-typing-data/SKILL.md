@@ -7,6 +7,8 @@ metadata:
 
 # Profiling and typing data
 
+If no Protocol exists yet for this question, load `using-arcform` and `scoping-an-analysis` first so the work is sized and the plan (or `README.md` for a project) is agreed before loading data.
+
 Profile tells you what the data is before you build on it: each column's type and how confident FineType is, a JSON Schema that becomes the data's contract, and which rows break it. The stage ends with a checkpoint: the quality findings and what they mean for the user's question.
 
 The stage has five steps, and profiling is only the second. **Do not stop after profiling.** A profile reads a sample and catches no bad rows; validation reads every row.
@@ -188,6 +190,8 @@ arc table profile raw_orders
 | `profile` or `validate` over MCP cannot find a file that is in the Protocol | Those tools run from the server's working directory and take no `dir`. Pass `file` and `schema` as absolute paths (`<dir>/schemas/<table>.json`) |
 | `the schema is not valid JSON` when saving | The profile before it failed; read its error, not this one |
 | `finetype validate` or `arc table validate` exits 1 | Rows were rejected. Read the report and say what the rejects mean; `finetype validate --lenient` gives the report without the exit code (the MCP `validate` tool is lenient unless `strict` is set) |
+| A hand-written JSON Schema for `table_validate` rejects valid numeric columns | FineType's DuckDB extension checks values as text. Express numeric column rules as string regex patterns (such as `"type": "string", "pattern": "^-?[0-9]+(\\.[0-9]+)?$"`) and check numeric bounds in SQL |
+| `table_validate` over MCP times out on a table of hundreds of thousands or millions of rows | Record a filtered table covering the rows the question rests on (or export a bounded Parquet sample), validate that, and state the scope in your caveats |
 | A column's type changes when you profile again | The first sample missed part of the data. Raise `sample_size`, and trust validation over either profile |
 | The output starts with `Loading model from ...` | FineType's progress on standard error. The JSON follows it on standard output |
 | The user wants a typed DuckDB table with a reject sidecar, or a Data Package | See `references/what-finetype-teaches.md` for the route through arc |

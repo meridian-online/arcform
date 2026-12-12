@@ -65,7 +65,18 @@ Over MCP, `edit` is "add", `path` is "steps[name=<step>]" (the step named `<step
 | Step | CLI | MCP |
 | --- | --- | --- |
 | Run the Protocol and get its run log | `arc run --dir <dir>` | `protocol_run` with `dir` |
+| Run with a parameter override | `arc run --param <name>=<value> --dir <dir>` | `protocol_run` with `dir`, `params` |
 | Re-run every step, fresh or not | `arc run --force --dir <dir>` | `protocol_run` with `dir`, `force` |
+
+**Parameters for repeatable runs.** Declare parameters under `params:` in `arcform.yaml` as named objects (never a bare string such as `month: "2024-01"`). Because `arc create-protocol` writes an empty `params: {}` line, replace `params` (`protocol_edit` with `edit` set to "replace" and `path` set to "params") rather than adding a duplicate `params` key. Pass either a single-line flow mapping (`{month: {default: "2024-01"}}`) or a block value starting with a newline and indented under `params` (`\n  month:\n    default: "2024-01"`), which yields:
+
+```yaml
+params:
+  month:
+    default: "2024-01"
+```
+
+arc passes every resolved parameter to steps as the environment variable `ARC_PARAM_<NAME>` (uppercased). Read it inside SQL steps through DuckDB's `getenv('ARC_PARAM_MONTH')`, and inside shell or operator steps as `$ARC_PARAM_MONTH`.
 
 Before the first run of a fetch step, say that it reaches the network. A run skips each step whose inputs and SQL are unchanged, and each fetch inside its precondition's period. **Offer `force`; do not default to it.** It re-runs every step, and every fetch goes back to the network. Offer it when something arc cannot see has changed, such as a source updated within its 24-hour window, and say what it will re-fetch.
 
@@ -130,6 +141,8 @@ A restore keeps the state it replaces, so a wrong restore is undone by restoring
 | `sql_query` over `read_text` returns no rows | The path was relative, read from the server's working directory. Give the absolute path to the Protocol folder |
 | A replayed step's SELECT fails over MCP with `No files found that match the pattern` | `sql_query` reads relative paths from the server's working directory. Rewrite them as absolute paths under the Protocol folder |
 | `failed to parse arcform.yaml: mapping values are not allowed` after `protocol_edit` | The value has a colon and was written unquoted. Wrap it in double quotes inside the string, escaping `"` as `\"` and `\` as `\\`, or in single quotes with any `'` doubled |
+| `failed to parse arcform.yaml` after appending to `steps` | For a block sequence such as `steps`, pass a pre-indented block item starting with `- ` (never YAML flow syntax `{name: ...}`) |
+| `duplicate field params` or `expected struct Param` when declaring a parameter | `arcform.yaml` already holds `params: {}`: use `replace` on `params` (not `add`), passing either `{month: {default: "2024-01"}}` or a leading-newline indented block `\n  month:\n    default: "2024-01"` |
 | `no database for this Protocol yet` | The Protocol has not run. Run it, then look |
 | A run says `skipped (fresh)` after you changed a source | The step's inputs looked unchanged, or a fetch is inside its period. Offer `force`, saying what it re-fetches |
 | A step is `skipped`, its `skip_reason` null | It never ran: an earlier step failed. Fix that one |

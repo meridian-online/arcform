@@ -7,6 +7,8 @@ metadata:
 
 # Presenting findings
 
+If no Protocol has been scoped, profiled and built yet for this question, load `using-arcform` and `scoping-an-analysis` first rather than starting here or writing an ad-hoc script outside the Protocol.
+
 Present hands the user three things: the answer, how it was derived, and what else was found. The charts go into the Protocol as chart files Brightfield opens, the answer goes in the chat (and in `report.md` when they want a document), and the Protocol folder itself is the deliverable.
 
 Every number you present comes from a table the Protocol makes, and every chart reads one. If the answer needs a figure no table holds, go back and record the step that makes it; do not work it out in the chat.
