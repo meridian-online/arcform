@@ -46,8 +46,9 @@ const DDL_OUT_TABLE: Role = Role {
     required: false,
     of: None,
     min_items: None,
-    description: "The table or view created by `create_table` or `create_view`; empty for alter, \
-        truncate, drop and index actions.",
+    description: "The table or view created (`target`, or the step's name when `target` is \
+        omitted) by `create_table` or `create_view`, `new_name` for `alter_table` with \
+        `rename_table`, and no table for the other alter, truncate, drop and index actions.",
 };
 
 pub(super) const READ_DELIMITED_OP: Operation = Operation {
@@ -1439,7 +1440,9 @@ fn manage_ddl_parameters() -> serde_json::Value {
                 "type": "boolean",
                 "default": false,
                 "description": "Emit `IF NOT EXISTS` for `create_table`, `create_view`, \
-                    `create_index`, or `alter_table` with `add_column`.",
+                    `create_index`, or `alter_table` with `add_column`. When a create step \
+                    re-runs, later alter, truncate and drop steps on that table still re-run, \
+                    so pair `if_not_exists: true` with idempotent downstream DDL.",
             },
             "if_exists": {
                 "type": "boolean",
@@ -1982,10 +1985,25 @@ fn manage_ddl_sql(recording: &Recording) -> String {
                     if target_raw.to_lowercase() == new_name_raw.to_lowercase() {
                         format!("ALTER TABLE {target} RENAME TO {new_name};\n")
                     } else {
+                        let marker = format!("__arc_renamed:{}", recording.name);
+                        let new_name_lit = sql_literal(new_name_raw);
+                        let marker_lit = sql_literal(&marker);
+                        let err_msg = sql_literal(&format!(
+                            "table `{new_name_raw}` already exists and was not created by rename step `{}`",
+                            recording.name
+                        ));
                         format!(
                             "BEGIN TRANSACTION;\n\
+                             SELECT CASE WHEN EXISTS (\n\
+                             \x20   SELECT 1 FROM duckdb_tables()\n\
+                             \x20   WHERE database_name = current_database()\n\
+                             \x20     AND schema_name = current_schema()\n\
+                             \x20     AND lower(table_name) = lower({new_name_lit})\n\
+                             \x20     AND coalesce(comment, '') <> {marker_lit}\n\
+                             ) THEN error({err_msg}) END;\n\
                              DROP TABLE IF EXISTS {new_name};\n\
                              ALTER TABLE {target} RENAME TO {new_name};\n\
+                             COMMENT ON TABLE {new_name} IS {marker_lit};\n\
                              COMMIT;\n"
                         )
                     }

@@ -1546,6 +1546,64 @@ fn earlier_in_place_update_does_not_rerun_later_non_idempotent_alter() {
 }
 
 #[test]
+fn manage_ddl_rename_table_refuses_to_drop_untracked_existing_table() {
+    let p = Protocol::new();
+    // Seed work.duckdb with an untracked table that no SQL step produces.
+    {
+        let db = p.db();
+        db.execute_batch("CREATE TABLE archive AS SELECT 999 AS kept;")
+            .unwrap();
+    }
+    p.ok(&[
+        "operation",
+        "record",
+        "generate-rows",
+        "--name",
+        "items",
+        "--arg",
+        "mode=series",
+        "--arg",
+        "start=1",
+        "--arg",
+        "stop=2",
+    ]);
+    p.ok(&[
+        "operation",
+        "record",
+        "manage-ddl",
+        "--name",
+        "rename_items",
+        "--arg",
+        "action=alter_table",
+        "--arg",
+        "target=items",
+        "--arg",
+        "alter_action=rename_table",
+        "--arg",
+        "new_name=archive",
+    ]);
+
+    let err = p.refuse(&["run"]);
+    assert!(
+        err.contains("archive") && err.contains("not created by rename step"),
+        "expected refusal protecting untracked archive table:\n{err}"
+    );
+
+    let db = p.db();
+    let kept: i64 = db
+        .query_row("SELECT kept FROM archive", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(kept, 999, "untracked archive table must remain intact");
+    let items_count: i64 = db
+        .query_row("SELECT count(*) FROM items", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(
+        items_count, 2,
+        "source table must remain intact on rollback"
+    );
+}
+
+#[test]
 fn read_delimited_supports_unquoted_ragged_and_ignore_errors_options() {
     let p = Protocol::new();
     p.write_file("data/ragged.psv", b"a|b\n1|2|3\n");
