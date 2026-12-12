@@ -5756,12 +5756,6 @@ fn merge_tables_sql(recording: &Recording) -> String {
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or("valid_to"),
         );
-        let cols_csv = cols.join(", ");
-        let src_keys = keys
-            .iter()
-            .map(|k| format!("__arc_source.{k}"))
-            .collect::<Vec<_>>()
-            .join(", ");
         let src_cols = cols
             .iter()
             .map(|c| format!("__arc_source.{c}"))
@@ -5808,8 +5802,8 @@ fn merge_tables_sql(recording: &Recording) -> String {
              WHERE __arc_target.{vt} IS NULL\n  \
                AND {key_eq}\n  \
                AND ({distinct_cmp});\n\
-             INSERT INTO {step} ({keys_csv}, {cols_csv}, {vf}, {vt})\n\
-             SELECT {src_keys}, {src_cols}, {eff}, NULL\n\
+             INSERT INTO {step} BY NAME\n\
+             SELECT __arc_source.*, {eff} AS {vf}, NULL AS {vt}\n\
              FROM {o} AS __arc_source\n\
              WHERE {src_not_null_keys}\n  \
                AND NOT EXISTS (\n    \
@@ -5821,6 +5815,17 @@ fn merge_tables_sql(recording: &Recording) -> String {
              COMMIT;\n"
         );
     }
+
+    let update_clause = if cols.is_empty() {
+        "UPDATE BY NAME".to_string()
+    } else {
+        let sets = cols
+            .iter()
+            .map(|c| format!("{c} = __arc_source.{c}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!("UPDATE SET {sets}")
+    };
 
     if mode == "sync_flag" {
         let flag = recording.column("flag_column");
@@ -5849,64 +5854,27 @@ fn merge_tables_sql(recording: &Recording) -> String {
             "SELECT CASE WHEN EXISTS (SELECT 1 FROM {o} WHERE {flag} IS NULL OR {flag} NOT IN ({ins}, {upd}, {del})) \
              THEN error('merge-tables: unknown sync flag value') END;"
         );
-        if cols.is_empty() {
-            return format!(
-                "BEGIN TRANSACTION;\n\
-                 {flag_guard}\n\
-                 {dup_guard}\n\
-                 CREATE OR REPLACE TABLE {step} AS SELECT * FROM {t};\n\
-                 MERGE INTO {step} AS __arc_target\n\
-                 USING (SELECT * EXCLUDE ({flag}) FROM {o} WHERE {flag} = {upd}) AS __arc_source\n  \
-                   ON {key_eq}\n\
-                 WHEN MATCHED THEN UPDATE BY NAME;\n\
-                 MERGE INTO {step} AS __arc_target\n\
-                 USING (SELECT {keys_csv} FROM {o} WHERE {flag} = {del}) AS __arc_source\n  \
-                   ON {key_eq}\n\
-                 WHEN MATCHED THEN DELETE;\n\
-                 MERGE INTO {step} AS __arc_target\n\
-                 USING (SELECT * EXCLUDE ({flag}) FROM {o} WHERE {flag} = {ins} AND {not_null_keys}) AS __arc_source\n  \
-                   ON {key_eq}\n\
-                 WHEN NOT MATCHED THEN INSERT BY NAME;\n\
-                 COMMIT;\n"
-            );
-        }
-        let sets = cols
-            .iter()
-            .map(|c| format!("{c} = __arc_source.{c}"))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let cols_csv = cols.join(", ");
-        let src_vals = keys
-            .iter()
-            .chain(cols.iter())
-            .map(|c| format!("__arc_source.{c}"))
-            .collect::<Vec<_>>()
-            .join(", ");
         return format!(
             "BEGIN TRANSACTION;\n\
              {flag_guard}\n\
              {dup_guard}\n\
              CREATE OR REPLACE TABLE {step} AS SELECT * FROM {t};\n\
              MERGE INTO {step} AS __arc_target\n\
-             USING {o} AS __arc_source\n  \
+             USING (SELECT * EXCLUDE ({flag}) FROM {o} WHERE {flag} = {upd}) AS __arc_source\n  \
                ON {key_eq}\n\
-             WHEN MATCHED AND __arc_source.{flag} = {del} THEN DELETE\n\
-             WHEN MATCHED AND __arc_source.{flag} = {upd} THEN UPDATE SET {sets}\n\
-             WHEN NOT MATCHED AND __arc_source.{flag} = {ins} AND {src_not_null_keys} THEN INSERT ({keys_csv}, {cols_csv}) VALUES ({src_vals});\n\
+             WHEN MATCHED THEN {update_clause};\n\
+             MERGE INTO {step} AS __arc_target\n\
+             USING (SELECT {keys_csv} FROM {o} WHERE {flag} = {del}) AS __arc_source\n  \
+               ON {key_eq}\n\
+             WHEN MATCHED THEN DELETE;\n\
+             MERGE INTO {step} AS __arc_target\n\
+             USING (SELECT * EXCLUDE ({flag}) FROM {o} WHERE {flag} = {ins} AND {not_null_keys}) AS __arc_source\n  \
+               ON {key_eq}\n\
+             WHEN NOT MATCHED THEN INSERT BY NAME;\n\
              COMMIT;\n"
         );
     }
 
-    let update_clause = if cols.is_empty() {
-        "UPDATE BY NAME".to_string()
-    } else {
-        let sets = cols
-            .iter()
-            .map(|c| format!("{c} = __arc_source.{c}"))
-            .collect::<Vec<_>>()
-            .join(", ");
-        format!("UPDATE SET {sets}")
-    };
     let merge_body = match mode {
         "update_only" => format!(
             "MERGE INTO {step} AS __arc_target\n\
@@ -6169,14 +6137,15 @@ fn pick_survivor_parameters() -> serde_json::Value {
                         },
                         "order_by": {
                             "type": "string",
-                            "description": "Ordering expression for `latest`, `earliest`, `first` or `last` (overrides `default_order_by`); \
+                            "description": "Ordering expression for `latest`, `earliest`, `first` or `last` (required via `order_by` or `default_order_by`); \
                                 refused for other strategies.",
                             "x-kind": "expression",
                         },
                         "ignore_nulls": {
                             "type": "boolean",
                             "default": true,
-                            "description": "When `true` (default), ignores NULL values via `FILTER (WHERE <col> IS NOT NULL)` so a newer NULL does not overwrite a known value.",
+                            "description": "When `true` (default), ignores NULL values via `FILTER (WHERE <col> IS NOT NULL)` so a newer NULL does not overwrite a known value. \
+                                When `false`, `latest`/`earliest` use `arg_max_null`/`arg_min_null`; refused for `longest`/`shortest`.",
                         },
                         "separator": {
                             "type": "string",
@@ -6236,8 +6205,20 @@ fn pick_survivor_sql(recording: &Recording) -> String {
             String::new()
         };
         let expr = match strategy {
-            "latest" => format!("arg_max({col}, {}){filter}", ord.unwrap_or_default()),
-            "earliest" => format!("arg_min({col}, {}){filter}", ord.unwrap_or_default()),
+            "latest" => {
+                if ignore_nulls {
+                    format!("arg_max({col}, {}){filter}", ord.unwrap_or_default())
+                } else {
+                    format!("arg_max_null({col}, {})", ord.unwrap_or_default())
+                }
+            }
+            "earliest" => {
+                if ignore_nulls {
+                    format!("arg_min({col}, {}){filter}", ord.unwrap_or_default())
+                } else {
+                    format!("arg_min_null({col}, {})", ord.unwrap_or_default())
+                }
+            }
             "max" => format!("max({col}){filter}"),
             "min" => format!("min({col}){filter}"),
             "first" => match ord {
@@ -6309,9 +6290,20 @@ fn pick_survivor_checks(arguments: &serde_json::Map<String, serde_json::Value>) 
         let has_rule_order = rule.get("order_by").is_some();
         let has_sep = rule.get("separator").is_some();
 
-        if matches!(strategy, "latest" | "earliest") && !has_rule_order && default_order.is_none() {
+        if matches!(strategy, "latest" | "earliest" | "first" | "last")
+            && !has_rule_order
+            && default_order.is_none()
+        {
             return Err(refused(format!(
                 "`rules[{idx}]` of `{PICK_SURVIVOR}` uses `{strategy}`, which needs `order_by` or `default_order_by`"
+            )));
+        }
+        if rule["ignore_nulls"].as_bool() == Some(false)
+            && matches!(strategy, "longest" | "shortest")
+        {
+            return Err(refused(format!(
+                "`rules[{idx}].ignore_nulls` of `{PICK_SURVIVOR}` cannot be `false` for `{strategy}` \
+                 because `length(NULL)` is NULL"
             )));
         }
         if has_rule_order && !matches!(strategy, "latest" | "earliest" | "first" | "last") {
@@ -11664,10 +11656,14 @@ mod tests {
             "update_flag": "upd",
             "delete_flag": "del"
         }));
-        assert!(sync_cols.contains("WHEN MATCHED AND __arc_source.flag = 'del' THEN DELETE"));
+        assert!(sync_cols.contains("SELECT * EXCLUDE (flag) FROM incoming WHERE flag = 'upd'"));
+        assert!(sync_cols.contains("WHEN MATCHED THEN UPDATE SET v = __arc_source.v;"));
+        assert!(sync_cols.contains("SELECT id FROM incoming WHERE flag = 'del'"));
+        assert!(sync_cols.contains("WHEN MATCHED THEN DELETE;"));
         assert!(sync_cols.contains(
-            "WHEN MATCHED AND __arc_source.flag = 'upd' THEN UPDATE SET v = __arc_source.v"
+            "SELECT * EXCLUDE (flag) FROM incoming WHERE flag = 'ins' AND id IS NOT NULL"
         ));
+        assert!(sync_cols.contains("WHEN NOT MATCHED THEN INSERT BY NAME;"));
 
         let slice_part = sql_of(serde_json::json!({
             "mode": "replace_slice",
@@ -11692,7 +11688,12 @@ mod tests {
         }));
         assert!(history.contains("UPDATE \"merged\" AS __arc_target"));
         assert!(history.contains("SET valid_to = DATE '2026-03-01'"));
-        assert!(history.contains("INSERT INTO \"merged\" (id, city, valid_from, valid_to)"));
+        assert!(history.contains("INSERT INTO \"merged\" BY NAME"));
+        assert!(
+            history.contains(
+                "SELECT __arc_source.*, DATE '2026-03-01' AS valid_from, NULL AS valid_to"
+            )
+        );
 
         for (bad, expected) in [
             (serde_json::json!({}), "needs `keys`"),
@@ -11759,13 +11760,15 @@ mod tests {
             "default_order_by": "updated",
             "rules": [
                 { "column": "name", "strategy": "latest", "ignore_nulls": false },
+                { "column": "name", "strategy": "earliest", "as": "first_name_raw", "ignore_nulls": false },
                 { "column": "email", "strategy": "latest", "as": "best_email" },
                 { "column": "updated", "strategy": "max" },
                 { "column": "tag", "strategy": "concat", "separator": "; " }
             ],
             "count_column": "merged"
         }));
-        assert!(sql.contains("arg_max(name, updated) AS name"));
+        assert!(sql.contains("arg_max_null(name, updated) AS name"));
+        assert!(sql.contains("arg_min_null(name, updated) AS first_name_raw"));
         assert!(
             sql.contains("arg_max(email, updated) FILTER (WHERE email IS NOT NULL) AS best_email")
         );
@@ -11781,6 +11784,34 @@ mod tests {
                     "rules": [{ "column": "name", "strategy": "latest" }]
                 }),
                 "order_by",
+            ),
+            (
+                serde_json::json!({
+                    "group_by": ["g"],
+                    "rules": [{ "column": "name", "strategy": "first" }]
+                }),
+                "order_by",
+            ),
+            (
+                serde_json::json!({
+                    "group_by": ["g"],
+                    "rules": [{ "column": "name", "strategy": "last" }]
+                }),
+                "order_by",
+            ),
+            (
+                serde_json::json!({
+                    "group_by": ["g"],
+                    "rules": [{ "column": "name", "strategy": "longest", "ignore_nulls": false }]
+                }),
+                "ignore_nulls",
+            ),
+            (
+                serde_json::json!({
+                    "group_by": ["g"],
+                    "rules": [{ "column": "name", "strategy": "shortest", "ignore_nulls": false }]
+                }),
+                "ignore_nulls",
             ),
             (
                 serde_json::json!({

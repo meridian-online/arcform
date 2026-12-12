@@ -3616,13 +3616,13 @@ fn record_merge_tables_runs_all_six_modes_and_guards_errors() {
         (
             "dim",
             "CREATE OR REPLACE TABLE dim AS SELECT * FROM (VALUES \
-             (1, 'Leeds', DATE '2025-01-01', NULL::DATE), (2, 'York', DATE '2025-01-01', NULL), \
-             (3, NULL, DATE '2025-01-01', NULL), (5, 'Hull', DATE '2025-01-01', NULL), \
-             (2, 'Ely', DATE '2024-01-01', DATE '2025-01-01')) t(id, city, valid_from, valid_to);\n",
+             (1, 'Leeds', 'alice', DATE '2025-01-01', NULL::DATE), (2, 'York', 'bob', DATE '2025-01-01', NULL), \
+             (3, NULL, 'carol', DATE '2025-01-01', NULL), (5, 'Hull', 'eve', DATE '2025-01-01', NULL), \
+             (2, 'Ely', 'bob_old', DATE '2024-01-01', DATE '2025-01-01')) t(id, city, owner, valid_from, valid_to);\n",
         ),
         (
             "dim_inc",
-            "CREATE OR REPLACE TABLE dim_inc AS SELECT * FROM (VALUES (1, 'Bath'), (2, 'York'), (3, 'Wells'), (4, 'Rye'), (NULL, 'x')) t(id, city);\n",
+            "CREATE OR REPLACE TABLE dim_inc AS SELECT * FROM (VALUES (1, 'Bath', 'alice2'), (2, 'York', 'bob'), (3, 'Wells', 'carol2'), (4, 'Rye', 'dave'), (NULL, 'x', 'z')) t(id, city, owner);\n",
         ),
     ]);
 
@@ -3699,6 +3699,28 @@ fn record_merge_tables_runs_all_six_modes_and_guards_errors() {
             "flag_column=flag",
         ]),
         "record sync_flag",
+    );
+    ok(
+        &protocol.arc(&[
+            "operation",
+            "record",
+            "merge-tables",
+            "--on",
+            "target",
+            "--read",
+            "other=flagged",
+            "--name",
+            "m_sync_cols",
+            "--arg",
+            "mode=sync_flag",
+            "--arg",
+            "keys=id",
+            "--arg",
+            "columns=qty",
+            "--arg",
+            "flag_column=flag",
+        ]),
+        "record sync_flag columns",
     );
     ok(
         &protocol.arc(&[
@@ -3816,6 +3838,14 @@ fn record_merge_tables_runs_all_six_modes_and_guards_errors() {
             (5, "e".to_string(), 50),
         ]
     );
+    assert_eq!(
+        read_triples("m_sync_cols"),
+        vec![
+            (1, "a".to_string(), 11),
+            (3, "c".to_string(), 30),
+            (5, "e".to_string(), 50),
+        ]
+    );
     let part_ids: Vec<i32> = db
         .prepare("SELECT order_id FROM m_slice_part ORDER BY order_id")
         .unwrap()
@@ -3837,14 +3867,24 @@ fn record_merge_tables_runs_all_six_modes_and_guards_errors() {
     let hist_count: i64 = db
         .query_row("SELECT count(*) FROM m_history", [], |r| r.get(0))
         .unwrap();
-    let hist_open: i64 = db
-        .query_row(
-            "SELECT count(*) FROM m_history WHERE valid_to IS NULL",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!((hist_count, hist_open), (8, 5));
+    let hist_open: Vec<(i32, String, String)> = db
+        .prepare("SELECT id, city, owner FROM m_history WHERE valid_to IS NULL ORDER BY id")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(hist_count, 8);
+    assert_eq!(
+        hist_open,
+        vec![
+            (1, "Bath".to_string(), "alice2".to_string()),
+            (2, "York".to_string(), "bob".to_string()),
+            (3, "Wells".to_string(), "carol2".to_string()),
+            (4, "Rye".to_string(), "dave".to_string()),
+            (5, "Hull".to_string(), "eve".to_string()),
+        ]
+    );
 
     // Duplicate key in incoming fails cleanly.
     let bad_dup = protocol_with_tables(&[
@@ -3933,7 +3973,7 @@ fn record_pick_survivor_runs_per_field_rules_and_filter_nulls() {
             "--arg",
             "default_order_by=updated",
             "--arg",
-            r#"rules=[{"column":"name","strategy":"latest","as":"name_latest","ignore_nulls":false},{"column":"email","strategy":"latest","as":"email_latest_known"},{"column":"updated","strategy":"max"},{"column":"tag","strategy":"concat","separator":"|","as":"tags"}]"#,
+            r#"rules=[{"column":"name","strategy":"latest","as":"name_latest","ignore_nulls":false},{"column":"email","strategy":"latest","as":"email_latest_known"},{"column":"email","strategy":"latest","as":"email_latest_raw","ignore_nulls":false},{"column":"updated","strategy":"max"},{"column":"tag","strategy":"concat","separator":"|","as":"tags"}]"#,
             "--arg",
             "count_column=merged",
         ]),
@@ -3942,12 +3982,30 @@ fn record_pick_survivor_runs_per_field_rules_and_filter_nulls() {
     assert_step_lineage(&protocol, "survivors", &["recs"]);
     ok(&protocol.arc(&["run"]), "arc run");
 
-    type SurvivorRow = (i32, String, Option<String>, Option<String>, i64);
+    type SurvivorRow = (
+        i32,
+        String,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        i64,
+    );
     let db = duckdb::Connection::open(protocol.dir.join("shop.duckdb")).unwrap();
     let rows: Vec<SurvivorRow> = db
-        .prepare("SELECT group_id, name_latest, email_latest_known, tags, merged FROM survivors ORDER BY group_id")
+        .prepare(
+            "SELECT group_id, name_latest, email_latest_known, email_latest_raw, tags, merged FROM survivors ORDER BY group_id",
+        )
         .unwrap()
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
+        .query_map([], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+            ))
+        })
         .unwrap()
         .map(Result::unwrap)
         .collect();
@@ -3958,10 +4016,11 @@ fn record_pick_survivor_runs_per_field_rules_and_filter_nulls() {
                 1,
                 "Bob Okafor".to_string(),
                 Some("bob@example.org".to_string()),
+                None,
                 Some("beta|vip".to_string()),
                 3,
             ),
-            (4, "Carla Diaz".to_string(), None, None, 1),
+            (4, "Carla Diaz".to_string(), None, None, None, 1),
         ]
     );
 }
