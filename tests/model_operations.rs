@@ -1,6 +1,7 @@
-//! End-to-end integration tests for the SQL modelling catalogue operations
-//! in `src/record/model_ops.rs`: `find-similar`, `find-outliers`,
-//! `find-itemsets`, `evaluate-model`, `build-features`, and `walk-graph`.
+//! End-to-end integration tests for the nine SQL modelling catalogue
+//! operations in `src/record/model_ops.rs`: `find-similar`, `find-outliers`,
+//! `find-itemsets`, `evaluate-model`, `build-features`, `walk-graph`,
+//! `fit-regression`, `classify-neighbours`, and `resample-series`.
 //!
 //! Each test drives the real `arc` binary to record steps, executes them on
 //! DuckDB via `arc run`, queries the materialised tables to assert exact
@@ -40,6 +41,18 @@ steps:
     sql: models/09_edges.sql
   - name: seed_org
     sql: models/10_org.sql
+  - name: seed_dense_graph
+    sql: models/11_dense_graph.sql
+  - name: seed_reg_pts
+    sql: models/12_reg_pts.sql
+  - name: seed_knn_train
+    sql: models/13_knn_train.sql
+  - name: seed_knn_query
+    sql: models/14_knn_query.sql
+  - name: seed_ts_daily
+    sql: models/15_ts_daily.sql
+  - name: seed_ts_quarterly
+    sql: models/16_ts_quarterly.sql
 ";
 
 const QUERIES_SQL: &str = "\
@@ -166,6 +179,57 @@ SELECT * FROM (VALUES
 ) AS t(id, parent, name, amount);
 ";
 
+const DENSE_GRAPH_SQL: &str = "\
+CREATE OR REPLACE TABLE dense_graph AS
+SELECT a AS src, b AS dst
+FROM range(1, 13) r1(a), range(1, 13) r2(b)
+WHERE a < b;
+";
+
+const REG_PTS_SQL: &str = "\
+CREATE OR REPLACE TABLE reg_pts AS
+SELECT 'g1' AS grp, i::DOUBLE AS x, 3.0 * i + 2.0 AS y FROM range(1, 11) t(i)
+UNION ALL
+SELECT 'g2' AS grp, i::DOUBLE AS x, -2.0 * i + 10.0 AS y FROM range(1, 11) t(i);
+";
+
+const KNN_TRAIN_SQL: &str = "\
+CREATE OR REPLACE TABLE knn_train AS
+SELECT * FROM (VALUES
+  (1, 0.1, 0.2, 'a', 10.0),
+  (2, 0.3, 0.1, 'a', 12.0),
+  (3, 0.2, 0.4, 'a', 14.0),
+  (4, 4.0, 3.1, 'b', 40.0),
+  (5, 4.2, 3.3, 'b', 42.0),
+  (6, 3.9, 2.8, 'b', 44.0)
+) AS t(id, x1, x2, label, val);
+";
+
+const KNN_QUERY_SQL: &str = "\
+CREATE OR REPLACE TABLE knn_query AS
+SELECT * FROM (VALUES
+  (10, 0.2, 0.2),
+  (11, 4.1, 3.0),
+  (12, NULL::DOUBLE, 1.0)
+) AS t(nid, x1, x2);
+";
+
+const TS_DAILY_SQL: &str = "\
+CREATE OR REPLACE TABLE ts_daily AS
+SELECT day::DATE AS day, sales::DOUBLE AS sales
+FROM (VALUES
+  ('2026-01-01', 10.0),
+  ('2026-01-02', 20.0),
+  ('2026-01-05', 50.0)
+) AS t(day, sales);
+";
+
+const TS_QUARTERLY_SQL: &str = "\
+CREATE OR REPLACE TABLE ts_quarterly AS
+SELECT 'b' AS s, t, (100 - 3 * t + [1, -2, 3, -2][(t - 1) % 4 + 1])::DOUBLE AS y
+FROM range(1, 13) r(t);
+";
+
 struct Protocol {
     _root: tempfile::TempDir,
     dir: PathBuf,
@@ -189,6 +253,12 @@ impl Protocol {
         std::fs::write(dir.join("models/08_features.sql"), FEATURES_SQL).unwrap();
         std::fs::write(dir.join("models/09_edges.sql"), EDGES_SQL).unwrap();
         std::fs::write(dir.join("models/10_org.sql"), ORG_SQL).unwrap();
+        std::fs::write(dir.join("models/11_dense_graph.sql"), DENSE_GRAPH_SQL).unwrap();
+        std::fs::write(dir.join("models/12_reg_pts.sql"), REG_PTS_SQL).unwrap();
+        std::fs::write(dir.join("models/13_knn_train.sql"), KNN_TRAIN_SQL).unwrap();
+        std::fs::write(dir.join("models/14_knn_query.sql"), KNN_QUERY_SQL).unwrap();
+        std::fs::write(dir.join("models/15_ts_daily.sql"), TS_DAILY_SQL).unwrap();
+        std::fs::write(dir.join("models/16_ts_quarterly.sql"), TS_QUARTERLY_SQL).unwrap();
         Protocol {
             _root: root,
             dir,
@@ -779,6 +849,19 @@ fn walk_graph_runs_reachability_hierarchy_closure_rollup_and_degree() {
     );
     proto.record_op(
         "walk-graph",
+        "dense_graph",
+        &[],
+        "graph_k12",
+        &[
+            "mode=reachability",
+            "source_column=src",
+            "target_column=dst",
+            "start=1",
+            "directed=false",
+        ],
+    );
+    proto.record_op(
+        "walk-graph",
         "edges",
         &[],
         "graph_deg",
@@ -863,14 +946,262 @@ fn walk_graph_runs_reachability_hierarchy_closure_rollup_and_degree() {
         );
     }
 
+    // Undirected complete graph K_12 completes in O(V+E): 12 nodes, node 1 at depth 0, all 11 others at depth 1.
+    let k12 =
+        proto.query("SELECT count(*) AS n, count(*) FILTER (WHERE depth = 1) AS d1 FROM graph_k12");
+    assert_eq!(k12[0]["n"], 12);
+    assert_eq!(k12[0]["d1"], 11);
+
     // Verify lineage sees only the base tables (no recursive CTE ghosts).
     let reading = read_protocol(&proto.dir, &ReadOptions::default()).unwrap();
     for step_name in ["graph_reach", "graph_deg"] {
         let step = reading.steps.iter().find(|s| s.name == step_name).unwrap();
         assert_eq!(step.reads, vec!["edges"], "{step_name}");
     }
+    let k12_step = reading
+        .steps
+        .iter()
+        .find(|s| s.name == "graph_k12")
+        .unwrap();
+    assert_eq!(k12_step.reads, vec!["dense_graph"]);
     for step_name in ["org_paths", "org_closure", "org_rollup"] {
         let step = reading.steps.iter().find(|s| s.name == step_name).unwrap();
         assert_eq!(step.reads, vec!["org_nodes"], "{step_name}");
+    }
+}
+
+#[test]
+fn fit_regression_runs_summary_and_predict_grouped() {
+    let proto = Protocol::new();
+
+    proto.record_op(
+        "fit-regression",
+        "reg_pts",
+        &[],
+        "reg_summary",
+        &["target_column=y", "predictor_column=x", "group_by=grp"],
+    );
+    proto.record_op(
+        "fit-regression",
+        "reg_pts",
+        &[],
+        "reg_pred",
+        &[
+            "target_column=y",
+            "predictor_column=x",
+            "group_by=grp",
+            "output=predict",
+            "predicted_column=y_hat",
+            "residual_column=resid",
+        ],
+    );
+
+    proto.arc_ok(&["run"]);
+
+    let summary = proto.query("SELECT grp, n, round(slope, 6) AS slope, round(intercept, 6) AS intercept, round(r2, 6) AS r2, round(std_err, 6) AS se FROM reg_summary ORDER BY grp");
+    assert_eq!(summary.len(), 2);
+    assert_eq!(summary[0]["grp"], "g1");
+    assert_eq!(summary[0]["n"], 10);
+    assert_eq!(summary[0]["slope"], 3.0);
+    assert_eq!(summary[0]["intercept"], 2.0);
+    assert_eq!(summary[0]["r2"], 1.0);
+    assert_eq!(summary[0]["se"], 0.0);
+    assert_eq!(summary[1]["grp"], "g2");
+    assert_eq!(summary[1]["slope"], -2.0);
+    assert_eq!(summary[1]["intercept"], 10.0);
+
+    let pred =
+        proto.query("SELECT count(*) AS n, round(max(abs(resid)), 9) AS max_err FROM reg_pred");
+    assert_eq!(pred[0]["n"], 20);
+    assert_eq!(pred[0]["max_err"], 0.0);
+
+    let reading = read_protocol(&proto.dir, &ReadOptions::default()).unwrap();
+    for step_name in ["reg_summary", "reg_pred"] {
+        let step = reading.steps.iter().find(|s| s.name == step_name).unwrap();
+        assert_eq!(step.reads, vec!["reg_pts"], "{step_name}");
+    }
+}
+
+#[test]
+fn classify_neighbours_runs_classification_and_regression_with_null_preservation() {
+    let proto = Protocol::new();
+
+    proto.record_op(
+        "classify-neighbours",
+        "knn_query",
+        &[("train", "knn_train")],
+        "knn_cls",
+        &[
+            "features=x1,x2",
+            "label_column=label",
+            "k=3",
+            "standardise=true",
+        ],
+    );
+    proto.record_op(
+        "classify-neighbours",
+        "knn_query",
+        &[("train", "knn_train")],
+        "knn_reg",
+        &[
+            "features=x1,x2",
+            "label_column=val",
+            "k=3",
+            "task=regress",
+            "weights=uniform",
+            "prediction_column=est_val",
+        ],
+    );
+
+    proto.arc_ok(&["run"]);
+
+    let cls = proto.query("SELECT nid, predicted FROM knn_cls ORDER BY nid");
+    assert_eq!(cls.len(), 3);
+    assert_eq!(cls[0]["predicted"], "a");
+    assert_eq!(cls[1]["predicted"], "b");
+    assert!(cls[2]["predicted"].is_null());
+
+    // Mean of [10, 12, 14] = 12.0; mean of [40, 42, 44] = 42.0; NULL row -> NULL.
+    let reg = proto.query("SELECT nid, round(est_val, 4) AS est_val FROM knn_reg ORDER BY nid");
+    assert_eq!(reg[0]["est_val"], 12.0);
+    assert_eq!(reg[1]["est_val"], 42.0);
+    assert!(reg[2]["est_val"].is_null());
+
+    let reading = read_protocol(&proto.dir, &ReadOptions::default()).unwrap();
+    for step_name in ["knn_cls", "knn_reg"] {
+        let step = reading.steps.iter().find(|s| s.name == step_name).unwrap();
+        assert_eq!(step.reads, vec!["knn_query", "knn_train"], "{step_name}");
+    }
+}
+
+#[test]
+fn resample_series_runs_bucket_fill_gaps_difference_decompose_and_acf() {
+    let proto = Protocol::new();
+
+    proto.record_op(
+        "resample-series",
+        "ts_daily",
+        &[],
+        "ts_bucket_zero",
+        &[
+            "time_column=day",
+            "value_column=sales",
+            "mode=bucket",
+            "interval=1 day",
+            "aggregate=sum",
+            "fill=zero",
+        ],
+    );
+    proto.record_op(
+        "resample-series",
+        "ts_daily",
+        &[],
+        "ts_linear",
+        &[
+            "time_column=day",
+            "value_column=sales",
+            "mode=fill_gaps",
+            "interval=1 day",
+            "fill=linear",
+            "inserted_column=inserted",
+        ],
+    );
+    proto.record_op(
+        "resample-series",
+        "ts_daily",
+        &[],
+        "ts_diff",
+        &[
+            "time_column=day",
+            "value_column=sales",
+            "mode=difference",
+            "transform=diff",
+            "lag=1",
+            "into=delta",
+        ],
+    );
+    proto.record_op(
+        "resample-series",
+        "ts_quarterly",
+        &[],
+        "ts_decomp",
+        &[
+            "time_column=t",
+            "value_column=y",
+            "mode=decompose",
+            "period=4",
+            "group_by=s",
+        ],
+    );
+    proto.record_op(
+        "resample-series",
+        "ts_quarterly",
+        &[],
+        "ts_acf",
+        &[
+            "time_column=t",
+            "value_column=y",
+            "mode=autocorrelation",
+            "max_lag=4",
+            "group_by=s",
+        ],
+    );
+
+    proto.arc_ok(&["run"]);
+
+    // 5 days (Jan 1..5); missing Jan 3 and Jan 4 filled with 0.0.
+    let bkt = proto.query("SELECT count(*) AS n, sum(value) AS total FROM ts_bucket_zero");
+    assert_eq!(bkt[0]["n"], 5);
+    assert_eq!(bkt[0]["total"], 80.0);
+
+    // Linear interpolation between Jan 2 (20) and Jan 5 (50): Jan 3 = 30, Jan 4 = 40, both inserted=true.
+    let lin = proto.query("SELECT sales, inserted FROM ts_linear ORDER BY day");
+    assert_eq!(lin.len(), 5);
+    assert_eq!(lin[2]["sales"], 30.0);
+    assert_eq!(lin[2]["inserted"], true);
+    assert_eq!(lin[3]["sales"], 40.0);
+    assert_eq!(lin[3]["inserted"], true);
+
+    // Diff over [10, 20, 50] -> [NULL, 10, 30].
+    let diff = proto.query("SELECT delta FROM ts_diff ORDER BY day");
+    assert!(diff[0]["delta"].is_null());
+    assert_eq!(diff[1]["delta"], 10.0);
+    assert_eq!(diff[2]["delta"], 30.0);
+
+    // Exact linear + seasonal series: trend recovers 100 - 3*t and remainder is 0 everywhere trend is defined.
+    let dec = proto.query("SELECT count(trend) AS n_trend, round(max(abs(remainder)), 9) AS max_rem, round(sum(seasonal) FILTER (WHERE t <= 4), 9) AS seas_sum FROM ts_decomp");
+    assert_eq!(dec[0]["n_trend"], 8);
+    assert_eq!(dec[0]["max_rem"], 0.0);
+    assert_eq!(dec[0]["seas_sum"], 0.0);
+
+    // ACF: lag 0 is exactly 1.0, 5 rows (lags 0..=4).
+    let acf = proto.query("SELECT lag, round(autocorrelation, 6) AS r FROM ts_acf ORDER BY lag");
+    assert_eq!(acf.len(), 5);
+    assert_eq!(acf[0]["lag"], 0);
+    assert_eq!(acf[0]["r"], 1.0);
+
+    // Verify search finds the three Batch C ops.
+    for (query, expected) in [
+        ("Linear Regression", "fit-regression"),
+        ("k-NN", "classify-neighbours"),
+        ("time_bucket", "resample-series"),
+    ] {
+        let out = proto.arc_ok(&["operation", "search", "--json", query]);
+        let hits: Vec<Value> = serde_json::from_str(&out).unwrap();
+        assert!(
+            hits.iter().any(|h| h["long_name"] == expected),
+            "query {query:?} did not find {expected}: {hits:?}"
+        );
+    }
+
+    // Verify lineage sees only the base tables.
+    let reading = read_protocol(&proto.dir, &ReadOptions::default()).unwrap();
+    for step_name in ["ts_bucket_zero", "ts_linear", "ts_diff"] {
+        let step = reading.steps.iter().find(|s| s.name == step_name).unwrap();
+        assert_eq!(step.reads, vec!["ts_daily"], "{step_name}");
+    }
+    for step_name in ["ts_decomp", "ts_acf"] {
+        let step = reading.steps.iter().find(|s| s.name == step_name).unwrap();
+        assert_eq!(step.reads, vec!["ts_quarterly"], "{step_name}");
     }
 }

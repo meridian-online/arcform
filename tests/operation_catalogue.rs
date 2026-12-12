@@ -70,6 +70,9 @@ const FIND_ITEMSETS: &str = "find-itemsets";
 const EVALUATE_MODEL: &str = "evaluate-model";
 const BUILD_FEATURES: &str = "build-features";
 const WALK_GRAPH: &str = "walk-graph";
+const FIT_REGRESSION: &str = "fit-regression";
+const CLASSIFY_NEIGHBOURS: &str = "classify-neighbours";
+const RESAMPLE_SERIES: &str = "resample-series";
 
 /// The operators every build holds, whether or not it can run them: a transport
 /// feature gates only running `http_fetch`, `html_link_discover`, `ducklake_write`,
@@ -320,6 +323,9 @@ fn list_prints_each_operation_with_a_sentence() {
         EVALUATE_MODEL,
         BUILD_FEATURES,
         WALK_GRAPH,
+        FIT_REGRESSION,
+        CLASSIFY_NEIGHBOURS,
+        RESAMPLE_SERIES,
     ] {
         let line = line_opening_with(&text, op);
         assert!(
@@ -371,6 +377,9 @@ fn list_prints_each_operation_with_a_sentence() {
         EVALUATE_MODEL,
         BUILD_FEATURES,
         WALK_GRAPH,
+        FIT_REGRESSION,
+        CLASSIFY_NEIGHBOURS,
+        RESAMPLE_SERIES,
     ] {
         let entry = entries
             .iter()
@@ -601,6 +610,9 @@ fn describe_prints_each_operator_and_each_operation_in_its_own_keys() {
         EVALUATE_MODEL,
         BUILD_FEATURES,
         WALK_GRAPH,
+        FIT_REGRESSION,
+        CLASSIFY_NEIGHBOURS,
+        RESAMPLE_SERIES,
     ]) {
         let out = arc(&["operation", "describe", op]);
         assert_eq!(
@@ -989,7 +1001,10 @@ fn list_prints_the_operations_and_no_operator() {
             FIND_ITEMSETS,
             EVALUATE_MODEL,
             BUILD_FEATURES,
-            WALK_GRAPH
+            WALK_GRAPH,
+            FIT_REGRESSION,
+            CLASSIFY_NEIGHBOURS,
+            RESAMPLE_SERIES
         ],
         "`arc operation list` prints the operations and nothing else:\n{text}"
     );

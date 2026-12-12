@@ -1849,6 +1849,9 @@ const CATALOGUE: &[Operation] = &[
     model_ops::EVALUATE_MODEL_OP,
     model_ops::BUILD_FEATURES_OP,
     model_ops::WALK_GRAPH_OP,
+    model_ops::FIT_REGRESSION_OP,
+    model_ops::CLASSIFY_NEIGHBOURS_OP,
+    model_ops::RESAMPLE_SERIES_OP,
 ];
 
 /// The `parameters` schema of [`FILTER_ROWS`]: one required string, `where`.
@@ -9781,7 +9784,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(seen, 83, "the column arguments the catalogue holds changed");
+        assert_eq!(seen, 97, "the column arguments the catalogue holds changed");
         let new_ones = |op: &str| -> Vec<String> {
             let schema = (operation(op).unwrap().parameters)();
             schema["properties"]
@@ -9810,6 +9813,18 @@ mod tests {
         assert!(new_ones(model_ops::EVALUATE_MODEL).is_empty());
         assert_eq!(new_ones(model_ops::BUILD_FEATURES), ["into"]);
         assert!(new_ones(model_ops::WALK_GRAPH).is_empty());
+        assert_eq!(
+            new_ones(model_ops::FIT_REGRESSION),
+            ["predicted_column", "residual_column"]
+        );
+        assert_eq!(
+            new_ones(model_ops::CLASSIFY_NEIGHBOURS),
+            ["prediction_column"]
+        );
+        assert_eq!(
+            new_ones(model_ops::RESAMPLE_SERIES),
+            ["inserted_column", "into"]
+        );
         assert!(new_ones(HIDE_COLUMN).is_empty());
         assert!(new_ones(FILL_ROWS).is_empty());
         assert!(new_ones(PATCH_ROWS).is_empty());

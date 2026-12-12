@@ -1,5 +1,6 @@
 //! SQL modelling catalogue operations: `find-similar`, `find-outliers`,
-//! `find-itemsets`, `evaluate-model`, `build-features`, and `walk-graph`.
+//! `find-itemsets`, `evaluate-model`, `build-features`, `walk-graph`,
+//! `fit-regression`, `classify-neighbours`, and `resample-series`.
 //!
 //! Kept in a private submodule of `record` so `src/record.rs` stays focused on
 //! the recording pipeline and shared probes while every catalogue entry still
@@ -16,6 +17,9 @@ pub(super) const FIND_ITEMSETS: &str = "find-itemsets";
 pub(super) const EVALUATE_MODEL: &str = "evaluate-model";
 pub(super) const BUILD_FEATURES: &str = "build-features";
 pub(super) const WALK_GRAPH: &str = "walk-graph";
+pub(super) const FIT_REGRESSION: &str = "fit-regression";
+pub(super) const CLASSIFY_NEIGHBOURS: &str = "classify-neighbours";
+pub(super) const RESAMPLE_SERIES: &str = "resample-series";
 
 const SIMILARITY_METRICS: [&str; 4] = [
     "euclidean",
@@ -50,6 +54,23 @@ const GRAPH_MODES: [&str; 5] = [
     "rollup",
     "degree",
 ];
+
+const REGRESSION_OUTPUTS: [&str; 2] = ["summary", "predict"];
+
+const KNN_TASKS: [&str; 2] = ["classify", "regress"];
+const KNN_METRICS: [&str; 2] = ["euclidean", "cosine_distance"];
+const KNN_WEIGHTS: [&str; 2] = ["uniform", "distance"];
+
+const SERIES_MODES: [&str; 5] = [
+    "bucket",
+    "fill_gaps",
+    "difference",
+    "decompose",
+    "autocorrelation",
+];
+const SERIES_AGGREGATES: [&str; 7] = ["sum", "avg", "min", "max", "count", "first", "last"];
+const SERIES_FILLS: [&str; 6] = ["none", "null", "zero", "ffill", "bfill", "linear"];
+const SERIES_TRANSFORMS: [&str; 4] = ["diff", "pct_change", "cumsum", "rolling_avg"];
 
 pub(super) const FIND_SIMILAR_OP: Operation = Operation {
     long_name: FIND_SIMILAR,
@@ -258,6 +279,114 @@ pub(super) const WALK_GRAPH_OP: Operation = Operation {
     notes: None,
 };
 
+pub(super) const FIT_REGRESSION_OP: Operation = Operation {
+    long_name: FIT_REGRESSION,
+    stage: Stage::Model,
+    summary: "Fits an ordinary least-squares simple linear regression using DuckDB `regr_*` aggregates, returning fit statistics or predicted values and residuals.",
+    reads: &[
+        Role {
+            name: "table",
+            kind: "table",
+            list: false,
+            required: true,
+            of: None,
+            min_items: None,
+            description: "The table of observations to fit a regression on.",
+        },
+        Role {
+            name: "column",
+            kind: "column",
+            list: false,
+            required: false,
+            of: Some("table"),
+            min_items: None,
+            description: "The target or predictor column of `table`.",
+        },
+    ],
+    writes: &[STEP_TABLE],
+    parameters: fit_regression_parameters,
+    sql: fit_regression_sql,
+    recognised: None,
+    checks: Some(fit_regression_checks),
+    reads_checks: None,
+    notes: None,
+};
+
+pub(super) const CLASSIFY_NEIGHBOURS_OP: Operation = Operation {
+    long_name: CLASSIFY_NEIGHBOURS,
+    stage: Stage::Model,
+    summary: "Classifies or predicts each row of a table from its k nearest labelled neighbours in a training table.",
+    reads: &[
+        Role {
+            name: "table",
+            kind: "table",
+            list: false,
+            required: true,
+            of: None,
+            min_items: None,
+            description: "The table of query rows to classify or predict.",
+        },
+        Role {
+            name: "column",
+            kind: "column",
+            list: false,
+            required: false,
+            of: Some("table"),
+            min_items: None,
+            description: "A feature column of `table`, which `features` may name.",
+        },
+        Role {
+            name: "train",
+            kind: "table",
+            list: false,
+            required: true,
+            of: None,
+            min_items: None,
+            description: "The labelled training table searched for nearest neighbours.",
+        },
+    ],
+    writes: &[STEP_TABLE],
+    parameters: classify_neighbours_parameters,
+    sql: classify_neighbours_sql,
+    recognised: None,
+    checks: Some(classify_neighbours_checks),
+    reads_checks: Some(classify_neighbours_reads_checks),
+    notes: None,
+};
+
+pub(super) const RESAMPLE_SERIES_OP: Operation = Operation {
+    long_name: RESAMPLE_SERIES,
+    stage: Stage::Model,
+    summary: "Transforms a time series by bucketing into regular intervals, filling gaps, differencing or smoothing, decomposing into trend and season, or measuring autocorrelation.",
+    reads: &[
+        Role {
+            name: "table",
+            kind: "table",
+            list: false,
+            required: true,
+            of: None,
+            min_items: None,
+            description: "The time-series table to transform.",
+        },
+        Role {
+            name: "column",
+            kind: "column",
+            list: false,
+            required: false,
+            of: Some("table"),
+            min_items: None,
+            description: "The time or value column of `table`.",
+        },
+    ],
+    writes: &[STEP_TABLE],
+    parameters: resample_series_parameters,
+    sql: resample_series_sql,
+    recognised: None,
+    checks: Some(resample_series_checks),
+    reads_checks: None,
+    notes: None,
+};
+
 // ------------------------------------------------------------------ helpers
 
 /// Extract the integers of an array argument `key`, in order.
@@ -396,6 +525,34 @@ fn vector_expr_and_filter(cols: &[&str], vector: bool) -> (String, String) {
             .map(|c| format!("{} IS NOT NULL", column_ident(c)))
             .collect();
         (format!("[{}]", items.join(", ")), filters.join(" AND "))
+    }
+}
+
+/// Validate that `interval` parses as a strictly positive DuckDB `INTERVAL`
+/// on the thread's in-memory DuckDB connection.
+fn check_positive_interval(operation: &str, key: &str, interval: &str) -> Result<()> {
+    if interval.trim().is_empty() || interval.chars().any(char::is_control) {
+        return Err(refused(format!(
+            "the interval `{key}` of `{operation}` is empty, blank, or holds a control character"
+        )));
+    }
+    let valid = on_reader(|con| {
+        con.query_row(
+            "SELECT CAST(? AS INTERVAL) > INTERVAL '0 seconds'",
+            [interval],
+            |row| row.get::<_, bool>(0),
+        )
+        .ok()
+    })
+    .flatten();
+    match valid {
+        Some(true) => Ok(()),
+        Some(false) => Err(refused(format!(
+            "the interval `{key}` of `{operation}` must be positive, not `{interval}`"
+        ))),
+        None => Err(refused(format!(
+            "the interval `{key}` of `{operation}` is not a valid DuckDB interval (such as `1 day` or `15 minutes`): `{interval}`"
+        ))),
     }
 }
 
@@ -1184,7 +1341,7 @@ fn evaluate_model_parameters() -> serde_json::Value {
             },
             "positive_label": {
                 "type": "string",
-                "description": "Label identifying the positive class (compared as text). Gives binary `tp`/`fp`/`tn`/`fn`/`precision`/`recall`/`f1` in `classification` and defines positives in `roc_curve`. Refused in `confusion_matrix` and `regression`.",
+                "description": "Label identifying the positive class (compared as text). Gives binary `tp`/`fp`/`tn`/`fn`/`precision`/`recall`/`f1` in `classification` and is required in `roc_curve`. Refused in `confusion_matrix` and `regression`.",
             },
             "group_by": {
                 "type": "array",
@@ -1325,15 +1482,9 @@ fn evaluate_model_sql(recording: &Recording) -> String {
             }
         }
         "roc_curve" => {
-            let pos_expr = match positive_label {
-                Some(lbl) => format!(
-                    "CASE WHEN CAST({actual} AS VARCHAR) = {} THEN 1 ELSE 0 END",
-                    sql_string(lbl)
-                ),
-                None => format!(
-                    "CASE WHEN coalesce(TRY_CAST({actual} AS BOOLEAN), false) THEN 1 ELSE 0 END"
-                ),
-            };
+            let pos_lit = sql_string(positive_label.unwrap_or_default());
+            let pos_expr =
+                format!("CASE WHEN CAST({actual} AS VARCHAR) = {pos_lit} THEN 1 ELSE 0 END");
             format!(
                 "CREATE OR REPLACE TABLE {table} AS\n\
                  WITH __arc_scored AS MATERIALIZED (\n\
@@ -1574,6 +1725,12 @@ fn evaluate_model_checks(arguments: &serde_json::Map<String, serde_json::Value>)
         .get("task")
         .and_then(serde_json::Value::as_str)
         .unwrap_or(EVALUATE_TASKS[0]);
+
+    if task == "roc_curve" && !arguments.contains_key("positive_label") {
+        return Err(refused(format!(
+            "`{EVALUATE_MODEL}` with `task` `roc_curve` needs `positive_label` to identify the positive class"
+        )));
+    }
 
     if let Some(pos) = arguments
         .get("positive_label")
@@ -2539,19 +2696,20 @@ fn walk_graph_sql(recording: &Recording) -> String {
                    UNION\n\
                    SELECT __arc_dst AS __arc_node FROM __arc_edges WHERE __arc_dst = ({start}\n)\n\
                  ),\n\
-                      __arc_walk(__arc_node, __arc_depth, __arc_path) AS (\n\
+                      __arc_walk(__arc_node, __arc_depth, __arc_path) USING KEY (__arc_node) AS (\n\
                    SELECT __arc_node, 0, [__arc_node] FROM __arc_start\n\
-                   UNION ALL\n\
+                   UNION\n\
                    SELECT e.__arc_dst,\n\
                           w.__arc_depth + 1,\n\
                           list_append(w.__arc_path, e.__arc_dst)\n\
                    FROM __arc_walk w\n\
                    JOIN __arc_edges e ON e.__arc_src = w.__arc_node\n\
-                   WHERE w.__arc_depth < {max_depth} AND NOT list_contains(w.__arc_path, e.__arc_dst)\n\
+                   LEFT JOIN recurring.__arc_walk __arc_seen ON __arc_seen.__arc_node = e.__arc_dst\n\
+                   WHERE __arc_seen.__arc_node IS NULL AND w.__arc_depth < {max_depth}\n\
+                   QUALIFY row_number() OVER (PARTITION BY e.__arc_dst ORDER BY w.__arc_path ASC) = 1\n\
                  )\n\
                  SELECT __arc_node AS node, __arc_depth AS depth, __arc_path AS path\n\
                  FROM __arc_walk\n\
-                 QUALIFY row_number() OVER (PARTITION BY __arc_node ORDER BY __arc_depth ASC, __arc_path ASC) = 1\n\
                  ORDER BY depth ASC, node ASC;\n"
             )
         }
@@ -2669,6 +2827,1472 @@ fn walk_graph_checks(arguments: &serde_json::Map<String, serde_json::Value>) -> 
             let src = arguments["source_column"].as_str().unwrap_or_default();
             let dst = arguments["target_column"].as_str().unwrap_or_default();
             check_disjoint_columns(WALK_GRAPH, "source_column", &[src], "target_column", &[dst])?;
+        }
+        _ => {}
+    }
+
+    Ok(())
+}
+
+// ------------------------------------------------------------ fit-regression
+
+fn fit_regression_parameters() -> serde_json::Value {
+    serde_json::json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+            "target_column": {
+                "type": "string",
+                "x-kind": "column",
+                "x-of": ["table"],
+                "description": "Dependent numeric variable (`y`).",
+            },
+            "predictor_column": {
+                "type": "string",
+                "x-kind": "column",
+                "x-of": ["table"],
+                "description": "Independent numeric variable (`x`). Must differ from `target_column`.",
+            },
+            "group_by": {
+                "type": "array",
+                "items": { "type": "string", "x-kind": "column", "x-of": ["table"] },
+                "minItems": 1,
+                "description": "Optional grouping columns to fit a separate linear regression per group.",
+            },
+            "output": {
+                "type": "string",
+                "enum": REGRESSION_OUTPUTS,
+                "default": REGRESSION_OUTPUTS[0],
+                "description": "`summary` returns fit statistics (`n`, `slope`, `intercept`, `r2`, `correlation`, `avg_x`, `avg_y`, `std_err`); `predict` keeps all rows of `table` and appends `predicted_column` (and optional `residual_column`).",
+            },
+            "predicted_column": {
+                "type": "string",
+                "x-kind": "column",
+                "x-new": true,
+                "default": "predicted",
+                "description": "Name of the predicted value column appended in `predict` mode. Refused in `summary` mode.",
+            },
+            "residual_column": {
+                "type": "string",
+                "x-kind": "column",
+                "x-new": true,
+                "description": "Optional residual (`y - predicted`) column appended in `predict` mode. Refused in `summary` mode.",
+            },
+        },
+        "required": ["target_column", "predictor_column"],
+    })
+}
+
+fn fit_regression_sql(recording: &Recording) -> String {
+    let table = quote_ident(recording.name);
+    let from = from_ident(recording.on);
+    let y_col = recording.column("target_column");
+    let x_col = recording.column("predictor_column");
+    let y = format!("CAST({y_col} AS DOUBLE)");
+    let x = format!("CAST({x_col} AS DOUBLE)");
+    let group_cols = string_list(recording.arguments, "group_by");
+    let group_idents: Vec<String> = group_cols.iter().map(|c| column_ident(c)).collect();
+    let output = recording
+        .arguments
+        .get("output")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or(REGRESSION_OUTPUTS[0]);
+
+    if output == "predict" {
+        let pred_col = recording
+            .arguments
+            .get("predicted_column")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("predicted");
+        let resid_col = recording
+            .arguments
+            .get("residual_column")
+            .and_then(serde_json::Value::as_str);
+        let pred_expr = format!(
+            "__arc_fit.__arc_intercept + __arc_fit.__arc_slope * CAST(__arc_t.{x_col} AS DOUBLE)"
+        );
+        let (resid_select, resid_rename) = match resid_col {
+            Some(rc) => (
+                format!(",\n       CAST(__arc_t.{y_col} AS DOUBLE) - ({pred_expr}) AS __arc_resid"),
+                format!(
+                    "ALTER TABLE {table} RENAME COLUMN __arc_resid TO {};\n",
+                    column_ident(rc)
+                ),
+            ),
+            None => (String::new(), String::new()),
+        };
+
+        if group_idents.is_empty() {
+            format!(
+                "BEGIN TRANSACTION;\n\
+                 CREATE OR REPLACE TABLE {table} AS\n\
+                 WITH __arc_fit AS (\n\
+                   SELECT regr_slope({y}, {x}) AS __arc_slope,\n\
+                          regr_intercept({y}, {x}) AS __arc_intercept\n\
+                   FROM {from}\n\
+                 )\n\
+                 SELECT __arc_t.*,\n\
+                        {pred_expr} AS __arc_pred{resid_select}\n\
+                 FROM {from} __arc_t\n\
+                 CROSS JOIN __arc_fit;\n\
+                 ALTER TABLE {table} RENAME COLUMN __arc_pred TO {};\n\
+                 {resid_rename}\
+                 COMMIT;\n",
+                column_ident(pred_col),
+            )
+        } else {
+            let g_fit_select: String = group_idents
+                .iter()
+                .enumerate()
+                .map(|(i, c)| format!("{c} AS __arc_g{i}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let g_fit_group: String = (0..group_idents.len())
+                .map(|i| format!("__arc_g{i}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let g_join: String = group_idents
+                .iter()
+                .enumerate()
+                .map(|(i, c)| format!("__arc_t.{c} IS NOT DISTINCT FROM __arc_fit.__arc_g{i}"))
+                .collect::<Vec<_>>()
+                .join(" AND ");
+            format!(
+                "BEGIN TRANSACTION;\n\
+                 CREATE OR REPLACE TABLE {table} AS\n\
+                 WITH __arc_fit AS (\n\
+                   SELECT {g_fit_select},\n\
+                          regr_slope({y}, {x}) AS __arc_slope,\n\
+                          regr_intercept({y}, {x}) AS __arc_intercept\n\
+                   FROM {from}\n\
+                   GROUP BY {g_fit_group}\n\
+                 )\n\
+                 SELECT __arc_t.*,\n\
+                        {pred_expr} AS __arc_pred{resid_select}\n\
+                 FROM {from} __arc_t\n\
+                 LEFT JOIN __arc_fit ON {g_join};\n\
+                 ALTER TABLE {table} RENAME COLUMN __arc_pred TO {};\n\
+                 {resid_rename}\
+                 COMMIT;\n",
+                column_ident(pred_col),
+            )
+        }
+    } else {
+        let (g_select, g_tail) = if group_idents.is_empty() {
+            (String::new(), String::new())
+        } else {
+            let list = group_idents.join(", ");
+            (
+                format!("{list}, "),
+                format!("\nGROUP BY {list}\nORDER BY {list}"),
+            )
+        };
+        format!(
+            "CREATE OR REPLACE TABLE {table} AS\n\
+             SELECT {g_select}regr_count({y}, {x}) AS n,\n\
+                    regr_slope({y}, {x}) AS slope,\n\
+                    regr_intercept({y}, {x}) AS intercept,\n\
+                    regr_r2({y}, {x}) AS r2,\n\
+                    corr({y}, {x}) AS correlation,\n\
+                    regr_avgx({y}, {x}) AS avg_x,\n\
+                    regr_avgy({y}, {x}) AS avg_y,\n\
+                    sqrt(greatest(regr_syy({y}, {x}) - regr_slope({y}, {x}) * regr_sxy({y}, {x}), 0.0) / nullif(regr_count({y}, {x})::DOUBLE - 2.0, 0.0)) AS std_err\n\
+             FROM {from}{g_tail};\n"
+        )
+    }
+}
+
+fn fit_regression_checks(arguments: &serde_json::Map<String, serde_json::Value>) -> Result<()> {
+    let target = arguments
+        .get("target_column")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default();
+    let predictor = arguments
+        .get("predictor_column")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default();
+    check_disjoint_columns(
+        FIT_REGRESSION,
+        "target_column",
+        &[target],
+        "predictor_column",
+        &[predictor],
+    )?;
+
+    let output = arguments
+        .get("output")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or(REGRESSION_OUTPUTS[0]);
+    if output != "predict" {
+        for key in ["predicted_column", "residual_column"] {
+            if arguments.contains_key(key) {
+                return Err(refused(format!(
+                    "`{key}` of `{FIT_REGRESSION}` is only used when `output` is `predict`, not `{output}`"
+                )));
+            }
+        }
+    } else if let Some(resid) = arguments
+        .get("residual_column")
+        .and_then(serde_json::Value::as_str)
+    {
+        let pred = arguments
+            .get("predicted_column")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("predicted");
+        if pred.eq_ignore_ascii_case(resid) {
+            return Err(refused(format!(
+                "`predicted_column` and `residual_column` of `{FIT_REGRESSION}` cannot name the same column `{resid}`"
+            )));
+        }
+    }
+
+    let group_by = string_list(arguments, "group_by");
+    if !group_by.is_empty() {
+        check_no_duplicate_columns(FIT_REGRESSION, "group_by", &group_by)?;
+        check_disjoint_columns(
+            FIT_REGRESSION,
+            "target_column",
+            &[target],
+            "group_by",
+            &group_by,
+        )?;
+        check_disjoint_columns(
+            FIT_REGRESSION,
+            "predictor_column",
+            &[predictor],
+            "group_by",
+            &group_by,
+        )?;
+        if output == "summary" {
+            check_no_reserved_output_collision(
+                FIT_REGRESSION,
+                "group_by",
+                &group_by,
+                &[
+                    "n",
+                    "slope",
+                    "intercept",
+                    "r2",
+                    "correlation",
+                    "avg_x",
+                    "avg_y",
+                    "std_err",
+                ],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+// ------------------------------------------------------- classify-neighbours
+
+fn classify_neighbours_parameters() -> serde_json::Value {
+    serde_json::json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+            "features": {
+                "type": "array",
+                "items": { "type": "string", "x-kind": "column", "x-of": ["table"] },
+                "minItems": 1,
+                "description": "Numeric feature columns on `table` used to measure distance to training rows.",
+            },
+            "train_features": {
+                "type": "array",
+                "items": { "type": "string", "x-kind": "column", "x-of": ["train"] },
+                "minItems": 1,
+                "description": "Numeric feature columns on `train`, matching `features` in length and order. Defaults to `features`.",
+            },
+            "label_column": {
+                "type": "string",
+                "x-kind": "column",
+                "x-of": ["train"],
+                "description": "Target label column (for `classify`) or numeric target column (for `regress`) on `train`.",
+            },
+            "k": {
+                "type": "integer",
+                "minimum": 1,
+                "default": 5,
+                "description": "Number of nearest neighbours used to predict each query row.",
+            },
+            "task": {
+                "type": "string",
+                "enum": KNN_TASKS,
+                "default": KNN_TASKS[0],
+                "description": "`classify` predicts the majority (or distance-weighted) label; `regress` predicts the mean (or distance-weighted mean) numeric target.",
+            },
+            "metric": {
+                "type": "string",
+                "enum": KNN_METRICS,
+                "default": KNN_METRICS[0],
+                "description": "Distance function: `euclidean` (`list_distance`) or `cosine_distance` (`list_cosine_distance`).",
+            },
+            "weights": {
+                "type": "string",
+                "enum": KNN_WEIGHTS,
+                "default": KNN_WEIGHTS[0],
+                "description": "Neighbour weighting: `uniform` (equal votes) or `distance` (inverse-distance weighted).",
+            },
+            "standardise": {
+                "type": "boolean",
+                "default": false,
+                "description": "When `true`, z-score standardises each feature using the training table's mean and sample standard deviation before measuring distance.",
+            },
+            "prediction_column": {
+                "type": "string",
+                "x-kind": "column",
+                "x-new": true,
+                "default": "predicted",
+                "description": "Name of the predicted column appended to every row of `table`.",
+            },
+        },
+        "required": ["features", "label_column"],
+    })
+}
+
+fn classify_neighbours_sql(recording: &Recording) -> String {
+    let table = quote_ident(recording.name);
+    let from = from_ident(recording.on);
+    let train = from_ident(recording.reads.one("train"));
+    let features = string_list(recording.arguments, "features");
+    let train_features_owned = string_list(recording.arguments, "train_features");
+    let train_features: &[&str] = if train_features_owned.is_empty() {
+        &features
+    } else {
+        &train_features_owned
+    };
+    let label_col = recording.column("label_column");
+    let k = recording
+        .arguments
+        .get("k")
+        .and_then(serde_json::Value::as_i64)
+        .unwrap_or(5);
+    let task = recording
+        .arguments
+        .get("task")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or(KNN_TASKS[0]);
+    let metric = recording
+        .arguments
+        .get("metric")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or(KNN_METRICS[0]);
+    let weights = recording
+        .arguments
+        .get("weights")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or(KNN_WEIGHTS[0]);
+    let standardise = recording
+        .arguments
+        .get("standardise")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let pred_col = recording
+        .arguments
+        .get("prediction_column")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("predicted");
+
+    let dist_fn = if metric == "cosine_distance" {
+        "list_cosine_distance"
+    } else {
+        "list_distance"
+    };
+
+    let q_filter: String = features
+        .iter()
+        .map(|c| format!("{} IS NOT NULL", column_ident(c)))
+        .collect::<Vec<_>>()
+        .join(" AND ");
+    let mut t_filters: Vec<String> = train_features
+        .iter()
+        .map(|c| format!("{} IS NOT NULL", column_ident(c)))
+        .collect();
+    t_filters.push(format!("{label_col} IS NOT NULL"));
+    let t_filter = t_filters.join(" AND ");
+
+    let (scale_cte, q_vec, t_vec, q_scale_join, t_scale_join) = if standardise {
+        let mut stats = Vec::with_capacity(train_features.len() * 2);
+        let mut q_items = Vec::with_capacity(features.len());
+        let mut t_items = Vec::with_capacity(train_features.len());
+        for (i, (&qf, &tf)) in features.iter().zip(train_features.iter()).enumerate() {
+            let qi = column_ident(qf);
+            let ti = column_ident(tf);
+            stats.push(format!("avg(CAST({ti} AS DOUBLE)) AS __arc_mu_{i}"));
+            stats.push(format!(
+                "coalesce(nullif(stddev_samp(CAST({ti} AS DOUBLE)), 0.0), 1.0) AS __arc_sd_{i}"
+            ));
+            q_items.push(format!(
+                "(CAST(__arc_q_all.{qi} AS DOUBLE) - __arc_sc.__arc_mu_{i}) / __arc_sc.__arc_sd_{i}"
+            ));
+            t_items.push(format!(
+                "(CAST(__arc_t_raw.{ti} AS DOUBLE) - __arc_sc.__arc_mu_{i}) / __arc_sc.__arc_sd_{i}"
+            ));
+        }
+        (
+            format!(
+                ",\n     __arc_sc AS (\n\
+                   SELECT {}\n\
+                   FROM {train}\n\
+                   WHERE {t_filter}\n\
+                 )",
+                stats.join(",\n          "),
+            ),
+            format!("[{}]", q_items.join(", ")),
+            format!("[{}]", t_items.join(", ")),
+            "\n     CROSS JOIN __arc_sc",
+            "\n     CROSS JOIN __arc_sc",
+        )
+    } else {
+        let q_items: Vec<String> = features
+            .iter()
+            .map(|c| format!("CAST({} AS DOUBLE)", column_ident(c)))
+            .collect();
+        let t_items: Vec<String> = train_features
+            .iter()
+            .map(|c| format!("CAST({} AS DOUBLE)", column_ident(c)))
+            .collect();
+        (
+            String::new(),
+            format!("[{}]", q_items.join(", ")),
+            format!("[{}]", t_items.join(", ")),
+            "",
+            "",
+        )
+    };
+
+    let preds_cte = match (task, weights) {
+        ("regress", "distance") => "\
+              __arc_preds AS (\n\
+           SELECT __arc_rn,\n\
+                  sum(CAST(__arc_lbl AS DOUBLE) / (__arc_dist + 1e-12)) / sum(1.0 / (__arc_dist + 1e-12)) AS __arc_pred\n\
+           FROM __arc_topk\n\
+           GROUP BY __arc_rn\n\
+         )"
+        .to_string(),
+        ("regress", _) => "\
+              __arc_preds AS (\n\
+           SELECT __arc_rn,\n\
+                  avg(CAST(__arc_lbl AS DOUBLE)) AS __arc_pred\n\
+           FROM __arc_topk\n\
+           GROUP BY __arc_rn\n\
+         )"
+        .to_string(),
+        (_, "distance") => "\
+              __arc_preds AS (\n\
+           SELECT __arc_rn, __arc_lbl AS __arc_pred\n\
+           FROM __arc_topk\n\
+           GROUP BY __arc_rn, __arc_lbl\n\
+           QUALIFY row_number() OVER (\n\
+             PARTITION BY __arc_rn\n\
+             ORDER BY sum(1.0 / (__arc_dist + 1e-12)) DESC, __arc_lbl ASC\n\
+           ) = 1\n\
+         )"
+        .to_string(),
+        _ => "\
+              __arc_preds AS (\n\
+           SELECT __arc_rn, __arc_lbl AS __arc_pred\n\
+           FROM __arc_topk\n\
+           GROUP BY __arc_rn, __arc_lbl\n\
+           QUALIFY row_number() OVER (\n\
+             PARTITION BY __arc_rn\n\
+             ORDER BY count(*) DESC, sum(__arc_dist) ASC, __arc_lbl ASC\n\
+           ) = 1\n\
+         )"
+        .to_string(),
+    };
+
+    format!(
+        "BEGIN TRANSACTION;\n\
+         CREATE OR REPLACE TABLE {table} AS\n\
+         WITH __arc_q_all AS MATERIALIZED (\n\
+           SELECT *, row_number() OVER () AS __arc_rn\n\
+           FROM {from}\n\
+         ){scale_cte},\n\
+              __arc_q AS (\n\
+           SELECT __arc_q_all.__arc_rn, {q_vec} AS __arc_vec\n\
+           FROM __arc_q_all{q_scale_join}\n\
+           WHERE {q_filter}\n\
+         ),\n\
+              __arc_t AS (\n\
+           SELECT row_number() OVER () AS __arc_trn,\n\
+                  __arc_t_raw.{label_col} AS __arc_lbl,\n\
+                  {t_vec} AS __arc_vec\n\
+           FROM {train} __arc_t_raw{t_scale_join}\n\
+           WHERE {t_filter}\n\
+         ),\n\
+              __arc_dists AS (\n\
+           SELECT q.__arc_rn,\n\
+                  t.__arc_trn,\n\
+                  t.__arc_lbl,\n\
+                  {dist_fn}(q.__arc_vec, t.__arc_vec) AS __arc_dist\n\
+           FROM __arc_q q\n\
+           CROSS JOIN __arc_t t\n\
+         ),\n\
+              __arc_topk AS (\n\
+           SELECT __arc_rn, __arc_lbl, __arc_dist\n\
+           FROM __arc_dists\n\
+           WHERE __arc_dist IS NOT NULL AND NOT isnan(__arc_dist)\n\
+           QUALIFY row_number() OVER (\n\
+             PARTITION BY __arc_rn\n\
+             ORDER BY __arc_dist ASC, __arc_trn ASC\n\
+           ) <= {k}\n\
+         ),\n\
+         {preds_cte}\n\
+         SELECT __arc_q_all.* EXCLUDE (__arc_rn), __arc_preds.__arc_pred\n\
+         FROM __arc_q_all\n\
+         LEFT JOIN __arc_preds USING (__arc_rn)\n\
+         ORDER BY __arc_q_all.__arc_rn;\n\
+         ALTER TABLE {table} RENAME COLUMN __arc_pred TO {};\n\
+         COMMIT;\n",
+        column_ident(pred_col),
+    )
+}
+
+fn classify_neighbours_checks(
+    arguments: &serde_json::Map<String, serde_json::Value>,
+) -> Result<()> {
+    let features = string_list(arguments, "features");
+    check_no_duplicate_columns(CLASSIFY_NEIGHBOURS, "features", &features)?;
+    let train_features = string_list(arguments, "train_features");
+    if !train_features.is_empty() {
+        check_no_duplicate_columns(CLASSIFY_NEIGHBOURS, "train_features", &train_features)?;
+        if train_features.len() != features.len() {
+            return Err(refused(format!(
+                "`train_features` ({}) of `{CLASSIFY_NEIGHBOURS}` must have the same length as `features` ({})",
+                train_features.len(),
+                features.len()
+            )));
+        }
+    }
+    let label = arguments
+        .get("label_column")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default();
+    let effective_train_features = if train_features.is_empty() {
+        &features
+    } else {
+        &train_features
+    };
+    let train_key = if train_features.is_empty() {
+        "features"
+    } else {
+        "train_features"
+    };
+    check_disjoint_columns(
+        CLASSIFY_NEIGHBOURS,
+        train_key,
+        effective_train_features,
+        "label_column",
+        &[label],
+    )?;
+    Ok(())
+}
+
+fn classify_neighbours_reads_checks(
+    reads: &Reads,
+    _arguments: &serde_json::Map<String, serde_json::Value>,
+) -> Result<()> {
+    let table = reads.one("table");
+    let train = reads.one("train");
+    if table.eq_ignore_ascii_case(train) {
+        return Err(refused(format!(
+            "`{CLASSIFY_NEIGHBOURS}` cannot read the same table `{table}` as both `table` and `train`"
+        )));
+    }
+    Ok(())
+}
+
+// ----------------------------------------------------------- resample-series
+
+fn resample_series_parameters() -> serde_json::Value {
+    serde_json::json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+            "time_column": {
+                "type": "string",
+                "x-kind": "column",
+                "x-of": ["table"],
+                "description": "Date, timestamp, or ordered period column of the time series.",
+            },
+            "value_column": {
+                "type": "string",
+                "x-kind": "column",
+                "x-of": ["table"],
+                "description": "Numeric value column of the time series. Must differ from `time_column`.",
+            },
+            "mode": {
+                "type": "string",
+                "enum": SERIES_MODES,
+                "default": SERIES_MODES[0],
+                "description": "Time-series operation: `bucket` (aggregate into regular intervals), `fill_gaps` (insert missing periods and fill/interpolate), `difference` (diff, pct_change, cumsum, or rolling_avg), `decompose` (additive trend, seasonal, remainder), or `autocorrelation` (lagged ACF).",
+            },
+            "interval": {
+                "type": "string",
+                "description": "Positive DuckDB interval (such as `1 day`, `1 hour`, `15 minutes`), required in `bucket` and `fill_gaps` modes.",
+            },
+            "aggregate": {
+                "type": "string",
+                "enum": SERIES_AGGREGATES,
+                "default": SERIES_AGGREGATES[0],
+                "description": "Bucket aggregation function in `bucket` mode: `sum`, `avg`, `min`, `max`, `count`, `first`, or `last`.",
+            },
+            "fill": {
+                "type": "string",
+                "enum": SERIES_FILLS,
+                "description": "Missing-period fill strategy: `none` (default in `bucket`, no spine), `null` (default in `fill_gaps`), `zero`, `ffill`, `bfill`, or `linear` interpolation.",
+            },
+            "inserted_column": {
+                "type": "string",
+                "x-kind": "column",
+                "x-new": true,
+                "description": "Optional boolean column added in `fill_gaps` mode marking rows inserted for missing periods.",
+            },
+            "transform": {
+                "type": "string",
+                "enum": SERIES_TRANSFORMS,
+                "default": SERIES_TRANSFORMS[0],
+                "description": "Pointwise series transform in `difference` mode: `diff`, `pct_change`, `cumsum`, or `rolling_avg`.",
+            },
+            "lag": {
+                "type": "integer",
+                "minimum": 1,
+                "default": 1,
+                "description": "Lag offset for `diff` and `pct_change` in `difference` mode.",
+            },
+            "window": {
+                "type": "integer",
+                "minimum": 2,
+                "default": 3,
+                "description": "Rolling window width (including the current period) for `rolling_avg` in `difference` mode.",
+            },
+            "into": {
+                "type": "string",
+                "x-kind": "column",
+                "x-new": true,
+                "default": "transformed",
+                "description": "Name of the new transformed column appended in `difference` mode.",
+            },
+            "period": {
+                "type": "integer",
+                "minimum": 2,
+                "description": "Seasonal period length (at least 2), required in `decompose` mode.",
+            },
+            "max_lag": {
+                "type": "integer",
+                "minimum": 1,
+                "default": 10,
+                "description": "Maximum lag computed (0 through `max_lag`) in `autocorrelation` mode.",
+            },
+            "group_by": {
+                "type": "array",
+                "items": { "type": "string", "x-kind": "column", "x-of": ["table"] },
+                "minItems": 1,
+                "description": "Optional series identifier columns so each series is transformed independently.",
+            },
+        },
+        "required": ["time_column", "value_column"],
+    })
+}
+
+/// Emit SQL filling `__arc_val` on a regular spine table `__arc_joined`
+/// (`[__arc_g0, ...], __arc_ts, __arc_val, __arc_inserted`) according to `fill`.
+fn series_fill_sql(
+    table: &str,
+    out_time_col: &str,
+    out_val_col: &str,
+    inserted_col: Option<&str>,
+    group_idents: &[String],
+    fill: &str,
+) -> String {
+    let g_out: String = group_idents
+        .iter()
+        .enumerate()
+        .map(|(i, c)| format!("__arc_out.__arc_g{i} AS {c}, "))
+        .collect();
+    let g_part: String = if group_idents.is_empty() {
+        String::new()
+    } else {
+        let list: Vec<String> = (0..group_idents.len())
+            .map(|i| format!("__arc_g{i}"))
+            .collect();
+        format!("PARTITION BY {} ", list.join(", "))
+    };
+    let g_order: String = if group_idents.is_empty() {
+        out_time_col.to_string()
+    } else {
+        format!("{}, {out_time_col}", group_idents.join(", "))
+    };
+    let ins_sel = match inserted_col {
+        Some(ic) => format!(", __arc_out.__arc_inserted AS {}", column_ident(ic)),
+        None => String::new(),
+    };
+
+    if fill == "linear" {
+        let g_obs_sel: String = group_idents
+            .iter()
+            .enumerate()
+            .map(|(i, _)| format!("__arc_g{i}, "))
+            .collect();
+        let g_p_join: String = (0..group_idents.len())
+            .map(|i| format!("j.__arc_g{i} IS NOT DISTINCT FROM p.__arc_g{i} AND "))
+            .collect();
+        let g_n_join: String = (0..group_idents.len())
+            .map(|i| format!("j.__arc_g{i} IS NOT DISTINCT FROM n.__arc_g{i} AND "))
+            .collect();
+        let g_out_sel: String = group_idents
+            .iter()
+            .enumerate()
+            .map(|(i, _)| format!("j.__arc_g{i}, "))
+            .collect();
+        format!(
+            ",\n     __arc_obs AS MATERIALIZED (\n\
+               SELECT {g_obs_sel}__arc_ts, __arc_val\n\
+               FROM __arc_joined\n\
+               WHERE __arc_val IS NOT NULL\n\
+             ),\n\
+                  __arc_out AS (\n\
+               SELECT {g_out_sel}j.__arc_ts,\n\
+                      CASE WHEN j.__arc_val IS NOT NULL THEN j.__arc_val\n\
+                           WHEN p.__arc_ts IS NULL OR n.__arc_ts IS NULL THEN coalesce(p.__arc_val, n.__arc_val)\n\
+                           WHEN p.__arc_ts = n.__arc_ts THEN p.__arc_val\n\
+                           ELSE p.__arc_val + (n.__arc_val - p.__arc_val) * epoch(j.__arc_ts - p.__arc_ts) / epoch(n.__arc_ts - p.__arc_ts)\n\
+                      END AS __arc_filled,\n\
+                      j.__arc_inserted\n\
+               FROM __arc_joined j\n\
+               ASOF LEFT JOIN __arc_obs p ON {g_p_join}j.__arc_ts >= p.__arc_ts\n\
+               ASOF LEFT JOIN __arc_obs n ON {g_n_join}j.__arc_ts <= n.__arc_ts\n\
+             )\n\
+             SELECT {g_out}__arc_out.__arc_ts AS {out_time_col}, __arc_out.__arc_filled AS {out_val_col}{ins_sel}\n\
+             FROM __arc_out\n\
+             ORDER BY {g_order};\n"
+        )
+    } else {
+        let filled_expr = match fill {
+            "zero" => "coalesce(__arc_val, 0.0)".to_string(),
+            "ffill" => format!(
+                "last_value(__arc_val IGNORE NULLS) OVER ({g_part}ORDER BY __arc_ts ASC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)"
+            ),
+            "bfill" => format!(
+                "first_value(__arc_val IGNORE NULLS) OVER ({g_part}ORDER BY __arc_ts ASC ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING)"
+            ),
+            _ => "__arc_val".to_string(),
+        };
+        let _ = table;
+        format!(
+            ",\n     __arc_out AS (\n\
+               SELECT *, {filled_expr} AS __arc_filled\n\
+               FROM __arc_joined\n\
+             )\n\
+             SELECT {g_out}__arc_out.__arc_ts AS {out_time_col}, __arc_out.__arc_filled AS {out_val_col}{ins_sel}\n\
+             FROM __arc_out\n\
+             ORDER BY {g_order};\n"
+        )
+    }
+}
+
+fn resample_series_sql(recording: &Recording) -> String {
+    let table = quote_ident(recording.name);
+    let from = from_ident(recording.on);
+    let t_col = recording.column("time_column");
+    let v_col = recording.column("value_column");
+    let mode = recording
+        .arguments
+        .get("mode")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or(SERIES_MODES[0]);
+    let group_cols = string_list(recording.arguments, "group_by");
+    let group_idents: Vec<String> = group_cols.iter().map(|c| column_ident(c)).collect();
+
+    match mode {
+        "bucket" => {
+            let iv = sql_string(recording.text("interval"));
+            let agg = recording
+                .arguments
+                .get("aggregate")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or(SERIES_AGGREGATES[0]);
+            let fill = recording
+                .arguments
+                .get("fill")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("none");
+            let agg_expr = match agg {
+                "avg" => format!("avg(CAST({v_col} AS DOUBLE))"),
+                "min" => format!("min(CAST({v_col} AS DOUBLE))"),
+                "max" => format!("max(CAST({v_col} AS DOUBLE))"),
+                "count" => format!("count({v_col})::DOUBLE"),
+                "first" => format!("arg_min(CAST({v_col} AS DOUBLE), {t_col})"),
+                "last" => format!("arg_max(CAST({v_col} AS DOUBLE), {t_col})"),
+                _ => format!("sum(CAST({v_col} AS DOUBLE))"),
+            };
+            if fill == "none" {
+                let g_sel = if group_idents.is_empty() {
+                    String::new()
+                } else {
+                    format!("{}, ", group_idents.join(", "))
+                };
+                let g_grp = if group_idents.is_empty() {
+                    "bucket".to_string()
+                } else {
+                    format!("{}, bucket", group_idents.join(", "))
+                };
+                format!(
+                    "CREATE OR REPLACE TABLE {table} AS\n\
+                     SELECT {g_sel}time_bucket(CAST({iv} AS INTERVAL), CAST({t_col} AS TIMESTAMP)) AS bucket,\n\
+                            {agg_expr} AS value\n\
+                     FROM {from}\n\
+                     WHERE {t_col} IS NOT NULL\n\
+                     GROUP BY {g_grp}\n\
+                     ORDER BY {g_grp};\n"
+                )
+            } else {
+                let g_base: String = group_idents
+                    .iter()
+                    .enumerate()
+                    .map(|(i, c)| format!("{c} AS __arc_g{i}, "))
+                    .collect();
+                let g_aliases: String = (0..group_idents.len())
+                    .map(|i| format!("__arc_g{i}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let g_bkt_grp = if group_idents.is_empty() {
+                    "__arc_ts".to_string()
+                } else {
+                    format!("{g_aliases}, __arc_ts")
+                };
+                let (bounds_sel, bounds_grp, spine_sel, join_sel, join_on) = if group_idents
+                    .is_empty()
+                {
+                    (
+                        "min(__arc_ts) AS __arc_lo, max(__arc_ts) AS __arc_hi".to_string(),
+                        String::new(),
+                        format!(
+                            "unnest(generate_series(__arc_lo, __arc_hi, CAST({iv} AS INTERVAL))) AS __arc_ts"
+                        ),
+                        "s.__arc_ts, b.__arc_val, b.__arc_ts IS NULL AS __arc_inserted".to_string(),
+                        "s.__arc_ts = b.__arc_ts".to_string(),
+                    )
+                } else {
+                    let s_cols: String = (0..group_idents.len())
+                        .map(|i| format!("s.__arc_g{i}, "))
+                        .collect();
+                    let g_eq: String = (0..group_idents.len())
+                        .map(|i| format!("s.__arc_g{i} IS NOT DISTINCT FROM b.__arc_g{i} AND "))
+                        .collect();
+                    (
+                        format!(
+                            "{g_aliases}, min(__arc_ts) AS __arc_lo, max(__arc_ts) AS __arc_hi"
+                        ),
+                        format!("\n       GROUP BY {g_aliases}"),
+                        format!(
+                            "{g_aliases}, unnest(generate_series(__arc_lo, __arc_hi, CAST({iv} AS INTERVAL))) AS __arc_ts"
+                        ),
+                        format!(
+                            "{s_cols}s.__arc_ts, b.__arc_val, b.__arc_ts IS NULL AS __arc_inserted"
+                        ),
+                        format!("{g_eq}s.__arc_ts = b.__arc_ts"),
+                    )
+                };
+                let fill_tail =
+                    series_fill_sql(&table, "bucket", "value", None, &group_idents, fill);
+                format!(
+                    "CREATE OR REPLACE TABLE {table} AS\n\
+                     WITH __arc_bkt AS MATERIALIZED (\n\
+                       SELECT {g_base}time_bucket(CAST({iv} AS INTERVAL), CAST({t_col} AS TIMESTAMP)) AS __arc_ts,\n\
+                              {agg_expr} AS __arc_val\n\
+                       FROM {from}\n\
+                       WHERE {t_col} IS NOT NULL\n\
+                       GROUP BY {g_bkt_grp}\n\
+                     ),\n\
+                          __arc_bounds AS (\n\
+                       SELECT {bounds_sel}\n\
+                       FROM __arc_bkt{bounds_grp}\n\
+                     ),\n\
+                          __arc_spine AS (\n\
+                       SELECT {spine_sel}\n\
+                       FROM __arc_bounds\n\
+                       WHERE __arc_lo IS NOT NULL AND __arc_hi IS NOT NULL\n\
+                     ),\n\
+                          __arc_joined AS (\n\
+                       SELECT {join_sel}\n\
+                       FROM __arc_spine s\n\
+                       LEFT JOIN __arc_bkt b ON {join_on}\n\
+                     ){fill_tail}"
+                )
+            }
+        }
+        "fill_gaps" => {
+            let iv = sql_string(recording.text("interval"));
+            let fill = recording
+                .arguments
+                .get("fill")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("null");
+            let inserted_col = recording
+                .arguments
+                .get("inserted_column")
+                .and_then(serde_json::Value::as_str);
+            let g_base: String = group_idents
+                .iter()
+                .enumerate()
+                .map(|(i, c)| format!("{c} AS __arc_g{i}, "))
+                .collect();
+            let g_aliases: String = (0..group_idents.len())
+                .map(|i| format!("__arc_g{i}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let (bounds_sel, bounds_grp, spine_sel, join_sel, join_on) = if group_idents.is_empty()
+            {
+                (
+                    "min(__arc_ts) AS __arc_lo, max(__arc_ts) AS __arc_hi".to_string(),
+                    String::new(),
+                    format!(
+                        "unnest(generate_series(__arc_lo, __arc_hi, CAST({iv} AS INTERVAL))) AS __arc_ts"
+                    ),
+                    "s.__arc_ts, d.__arc_val, d.__arc_ts IS NULL AS __arc_inserted".to_string(),
+                    "s.__arc_ts = d.__arc_ts".to_string(),
+                )
+            } else {
+                let s_cols: String = (0..group_idents.len())
+                    .map(|i| format!("s.__arc_g{i}, "))
+                    .collect();
+                let g_eq: String = (0..group_idents.len())
+                    .map(|i| format!("s.__arc_g{i} IS NOT DISTINCT FROM d.__arc_g{i} AND "))
+                    .collect();
+                (
+                    format!("{g_aliases}, min(__arc_ts) AS __arc_lo, max(__arc_ts) AS __arc_hi"),
+                    format!("\n       GROUP BY {g_aliases}"),
+                    format!(
+                        "{g_aliases}, unnest(generate_series(__arc_lo, __arc_hi, CAST({iv} AS INTERVAL))) AS __arc_ts"
+                    ),
+                    format!(
+                        "{s_cols}s.__arc_ts, d.__arc_val, d.__arc_ts IS NULL AS __arc_inserted"
+                    ),
+                    format!("{g_eq}s.__arc_ts = d.__arc_ts"),
+                )
+            };
+            let fill_tail =
+                series_fill_sql(&table, &t_col, &v_col, inserted_col, &group_idents, fill);
+            format!(
+                "CREATE OR REPLACE TABLE {table} AS\n\
+                 WITH __arc_src AS MATERIALIZED (\n\
+                   SELECT {g_base}CAST({t_col} AS TIMESTAMP) AS __arc_ts,\n\
+                          CAST({v_col} AS DOUBLE) AS __arc_val\n\
+                   FROM {from}\n\
+                   WHERE {t_col} IS NOT NULL\n\
+                 ),\n\
+                      __arc_bounds AS (\n\
+                   SELECT {bounds_sel}\n\
+                   FROM __arc_src{bounds_grp}\n\
+                 ),\n\
+                      __arc_spine AS (\n\
+                   SELECT {spine_sel}\n\
+                   FROM __arc_bounds\n\
+                   WHERE __arc_lo IS NOT NULL AND __arc_hi IS NOT NULL\n\
+                 ),\n\
+                      __arc_joined AS (\n\
+                   SELECT {join_sel}\n\
+                   FROM __arc_spine s\n\
+                   LEFT JOIN __arc_src d ON {join_on}\n\
+                 ){fill_tail}"
+            )
+        }
+        "difference" => {
+            let transform = recording
+                .arguments
+                .get("transform")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or(SERIES_TRANSFORMS[0]);
+            let lag = recording
+                .arguments
+                .get("lag")
+                .and_then(serde_json::Value::as_i64)
+                .unwrap_or(1);
+            let window = recording
+                .arguments
+                .get("window")
+                .and_then(serde_json::Value::as_i64)
+                .unwrap_or(3);
+            let into = recording
+                .arguments
+                .get("into")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("transformed");
+            let val = format!("CAST({v_col} AS DOUBLE)");
+            let win_part = if group_idents.is_empty() {
+                format!("ORDER BY {t_col} ASC")
+            } else {
+                format!(
+                    "PARTITION BY {} ORDER BY {t_col} ASC",
+                    group_idents.join(", ")
+                )
+            };
+            let expr = match transform {
+                "pct_change" => format!(
+                    "({val} - lag({val}, {lag}) OVER ({win_part})) / nullif(lag({val}, {lag}) OVER ({win_part}), 0.0)"
+                ),
+                "cumsum" => format!(
+                    "sum({val}) OVER ({win_part} ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)"
+                ),
+                "rolling_avg" => format!(
+                    "avg({val}) OVER ({win_part} ROWS BETWEEN {} PRECEDING AND CURRENT ROW)",
+                    window - 1
+                ),
+                _ => format!("{val} - lag({val}, {lag}) OVER ({win_part})"),
+            };
+            let order_by = if group_idents.is_empty() {
+                format!("{t_col} ASC")
+            } else {
+                format!("{}, {t_col} ASC", group_idents.join(", "))
+            };
+            format!(
+                "BEGIN TRANSACTION;\n\
+                 CREATE OR REPLACE TABLE {table} AS\n\
+                 SELECT *,\n\
+                        {expr} AS __arc_derived\n\
+                 FROM {from}\n\
+                 ORDER BY {order_by};\n\
+                 ALTER TABLE {table} RENAME COLUMN __arc_derived TO {};\n\
+                 COMMIT;\n",
+                column_ident(into),
+            )
+        }
+        "decompose" => {
+            let period = recording
+                .arguments
+                .get("period")
+                .and_then(serde_json::Value::as_i64)
+                .unwrap_or(4);
+            let half = period / 2;
+            let g_base: String = group_idents
+                .iter()
+                .enumerate()
+                .map(|(i, c)| format!("{c} AS __arc_g{i}, "))
+                .collect();
+            let g_aliases: String = (0..group_idents.len())
+                .map(|i| format!("__arc_g{i}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let g_part = if group_idents.is_empty() {
+                String::new()
+            } else {
+                format!("PARTITION BY {g_aliases} ")
+            };
+            let g_sel_prefix = if group_idents.is_empty() {
+                String::new()
+            } else {
+                format!("{g_aliases}, ")
+            };
+            let g_join: String = (0..group_idents.len())
+                .map(|i| format!("t.__arc_g{i} IS NOT DISTINCT FROM c.__arc_g{i} AND "))
+                .collect();
+            let g_out: String = group_idents
+                .iter()
+                .enumerate()
+                .map(|(i, c)| format!("t.__arc_g{i} AS {c}, "))
+                .collect();
+            let g_order = if group_idents.is_empty() {
+                format!("{t_col} ASC")
+            } else {
+                format!("{}, {t_col} ASC", group_idents.join(", "))
+            };
+            let trend_expr = if period % 2 == 1 {
+                format!(
+                    "CASE WHEN count(__arc_y) OVER ({g_part}ORDER BY __arc_i ASC ROWS BETWEEN {half} PRECEDING AND {half} FOLLOWING) = {period}\n\
+                          THEN avg(__arc_y) OVER ({g_part}ORDER BY __arc_i ASC ROWS BETWEEN {half} PRECEDING AND {half} FOLLOWING) END"
+                )
+            } else {
+                let inner = half - 1;
+                let inner_count = period - 1;
+                format!(
+                    "CASE WHEN lag(__arc_y, {half}) OVER ({g_part}ORDER BY __arc_i ASC) IS NOT NULL\n\
+                           AND lead(__arc_y, {half}) OVER ({g_part}ORDER BY __arc_i ASC) IS NOT NULL\n\
+                           AND count(__arc_y) OVER ({g_part}ORDER BY __arc_i ASC ROWS BETWEEN {inner} PRECEDING AND {inner} FOLLOWING) = {inner_count}\n\
+                          THEN (0.5 * lag(__arc_y, {half}) OVER ({g_part}ORDER BY __arc_i ASC)\n\
+                                + sum(__arc_y) OVER ({g_part}ORDER BY __arc_i ASC ROWS BETWEEN {inner} PRECEDING AND {inner} FOLLOWING)\n\
+                                + 0.5 * lead(__arc_y, {half}) OVER ({g_part}ORDER BY __arc_i ASC)) / {period}.0 END"
+                )
+            };
+            let centred_over = if group_idents.is_empty() {
+                "OVER ()".to_string()
+            } else {
+                format!("OVER (PARTITION BY {g_aliases})")
+            };
+            format!(
+                "CREATE OR REPLACE TABLE {table} AS\n\
+                 WITH __arc_src AS MATERIALIZED (\n\
+                   SELECT {g_base}{t_col} AS __arc_t,\n\
+                          CAST({v_col} AS DOUBLE) AS __arc_y\n\
+                   FROM {from}\n\
+                   WHERE {t_col} IS NOT NULL\n\
+                 ),\n\
+                      __arc_idx AS (\n\
+                   SELECT {g_sel_prefix}__arc_t,\n\
+                          __arc_y,\n\
+                          row_number() OVER ({g_part}ORDER BY __arc_t ASC) AS __arc_i\n\
+                   FROM __arc_src\n\
+                 ),\n\
+                      __arc_trended AS (\n\
+                   SELECT {g_sel_prefix}__arc_t,\n\
+                          __arc_y,\n\
+                          (__arc_i - 1) % {period} AS __arc_phase,\n\
+                          {trend_expr} AS trend\n\
+                   FROM __arc_idx\n\
+                 ),\n\
+                      __arc_phases AS (\n\
+                   SELECT {g_sel_prefix}__arc_phase, avg(__arc_y - trend) AS __arc_raw\n\
+                   FROM __arc_trended\n\
+                   WHERE trend IS NOT NULL\n\
+                   GROUP BY {g_sel_prefix}__arc_phase\n\
+                 ),\n\
+                      __arc_centred AS (\n\
+                   SELECT {g_sel_prefix}__arc_phase,\n\
+                          __arc_raw - avg(__arc_raw) {centred_over} AS seasonal\n\
+                   FROM __arc_phases\n\
+                 )\n\
+                 SELECT {g_out}t.__arc_t AS {t_col},\n\
+                        t.__arc_y AS {v_col},\n\
+                        t.trend,\n\
+                        c.seasonal,\n\
+                        t.__arc_y - t.trend - c.seasonal AS remainder\n\
+                 FROM __arc_trended t\n\
+                 LEFT JOIN __arc_centred c ON {g_join}c.__arc_phase = t.__arc_phase\n\
+                 ORDER BY {g_order};\n"
+            )
+        }
+        _ => {
+            let max_lag = recording
+                .arguments
+                .get("max_lag")
+                .and_then(serde_json::Value::as_i64)
+                .unwrap_or(10);
+            let g_base: String = group_idents
+                .iter()
+                .enumerate()
+                .map(|(i, c)| format!("{c} AS __arc_g{i}, "))
+                .collect();
+            let g_aliases: String = (0..group_idents.len())
+                .map(|i| format!("__arc_g{i}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let g_sel_prefix = if group_idents.is_empty() {
+                String::new()
+            } else {
+                format!("{g_aliases}, ")
+            };
+            let g_part = if group_idents.is_empty() {
+                String::new()
+            } else {
+                format!("PARTITION BY {g_aliases} ")
+            };
+            let (stats_grp, ab_join, m_join, a_sel, a_grp, out_order) = if group_idents.is_empty() {
+                (
+                    String::new(),
+                    "b.__arc_i = a.__arc_i + l.lag".to_string(),
+                    "CROSS JOIN __arc_stats m".to_string(),
+                    String::new(),
+                    "l.lag, m.__arc_var".to_string(),
+                    "lag ASC".to_string(),
+                )
+            } else {
+                let ab_g: String = (0..group_idents.len())
+                    .map(|i| format!("a.__arc_g{i} IS NOT DISTINCT FROM b.__arc_g{i} AND "))
+                    .collect();
+                let am_g: String = (0..group_idents.len())
+                    .map(|i| format!("a.__arc_g{i} IS NOT DISTINCT FROM m.__arc_g{i}"))
+                    .collect::<Vec<_>>()
+                    .join(" AND ");
+                let a_out: String = group_idents
+                    .iter()
+                    .enumerate()
+                    .map(|(i, c)| format!("a.__arc_g{i} AS {c}, "))
+                    .collect();
+                let a_g: String = (0..group_idents.len())
+                    .map(|i| format!("a.__arc_g{i}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                (
+                    format!("\n       GROUP BY {g_aliases}"),
+                    format!("{ab_g}b.__arc_i = a.__arc_i + l.lag"),
+                    format!("JOIN __arc_stats m ON {am_g}"),
+                    a_out,
+                    format!("{a_g}, l.lag, m.__arc_var"),
+                    format!("{}, lag ASC", group_idents.join(", ")),
+                )
+            };
+            format!(
+                "CREATE OR REPLACE TABLE {table} AS\n\
+                 WITH __arc_src AS MATERIALIZED (\n\
+                   SELECT {g_base}row_number() OVER ({g_part}ORDER BY {t_col} ASC) AS __arc_i,\n\
+                          CAST({v_col} AS DOUBLE) AS __arc_y\n\
+                   FROM {from}\n\
+                   WHERE {t_col} IS NOT NULL AND {v_col} IS NOT NULL\n\
+                 ),\n\
+                      __arc_means AS (\n\
+                   SELECT {g_sel_prefix}avg(__arc_y) AS __arc_mu\n\
+                   FROM __arc_src{stats_grp}\n\
+                 ),\n\
+                      __arc_stats AS (\n\
+                   SELECT {g_stats_prefix}m.__arc_mu,\n\
+                          sum(power(s.__arc_y - m.__arc_mu, 2)) AS __arc_var\n\
+                   FROM __arc_src s\n\
+                   {stats_join}\n\
+                   GROUP BY {stats_var_grp}\n\
+                 )\n\
+                 SELECT {a_sel}l.lag,\n\
+                        sum((a.__arc_y - m.__arc_mu) * (b.__arc_y - m.__arc_mu)) / nullif(m.__arc_var, 0.0) AS autocorrelation\n\
+                 FROM range(0, {end_lag}) l(lag)\n\
+                 CROSS JOIN __arc_src a\n\
+                 JOIN __arc_src b ON {ab_join}\n\
+                 {m_join}\n\
+                 GROUP BY {a_grp}\n\
+                 ORDER BY {out_order};\n",
+                stats_join = if group_idents.is_empty() {
+                    "CROSS JOIN __arc_means m".to_string()
+                } else {
+                    let eq: String = (0..group_idents.len())
+                        .map(|i| format!("s.__arc_g{i} IS NOT DISTINCT FROM m.__arc_g{i}"))
+                        .collect::<Vec<_>>()
+                        .join(" AND ");
+                    format!("JOIN __arc_means m ON {eq}")
+                },
+                stats_var_grp = if group_idents.is_empty() {
+                    "m.__arc_mu".to_string()
+                } else {
+                    let s_g: String = (0..group_idents.len())
+                        .map(|i| format!("s.__arc_g{i}"))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    format!("{s_g}, m.__arc_mu")
+                },
+                g_stats_prefix = if group_idents.is_empty() {
+                    String::new()
+                } else {
+                    (0..group_idents.len())
+                        .map(|i| format!("s.__arc_g{i} AS __arc_g{i}, "))
+                        .collect::<String>()
+                },
+                end_lag = max_lag + 1,
+            )
+        }
+    }
+}
+
+fn resample_series_checks(arguments: &serde_json::Map<String, serde_json::Value>) -> Result<()> {
+    let time_col = arguments
+        .get("time_column")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default();
+    let val_col = arguments
+        .get("value_column")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default();
+    check_disjoint_columns(
+        RESAMPLE_SERIES,
+        "time_column",
+        &[time_col],
+        "value_column",
+        &[val_col],
+    )?;
+
+    let mode = arguments
+        .get("mode")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or(SERIES_MODES[0]);
+    let forbid = |keys: &[&str]| -> Result<()> {
+        for &key in keys {
+            if arguments.contains_key(key) {
+                return Err(refused(format!(
+                    "the argument `{key}` of `{RESAMPLE_SERIES}` is not used when `mode` is `{mode}`"
+                )));
+            }
+        }
+        Ok(())
+    };
+    let require = |key: &str| -> Result<()> {
+        if !arguments.contains_key(key) {
+            return Err(refused(format!(
+                "`{RESAMPLE_SERIES}` with `mode` `{mode}` needs the argument `{key}`"
+            )));
+        }
+        Ok(())
+    };
+
+    let group_by = string_list(arguments, "group_by");
+    if !group_by.is_empty() {
+        check_no_duplicate_columns(RESAMPLE_SERIES, "group_by", &group_by)?;
+        check_disjoint_columns(
+            RESAMPLE_SERIES,
+            "time_column",
+            &[time_col],
+            "group_by",
+            &group_by,
+        )?;
+        check_disjoint_columns(
+            RESAMPLE_SERIES,
+            "value_column",
+            &[val_col],
+            "group_by",
+            &group_by,
+        )?;
+    }
+
+    match mode {
+        "bucket" => {
+            require("interval")?;
+            forbid(&[
+                "inserted_column",
+                "transform",
+                "lag",
+                "window",
+                "into",
+                "period",
+                "max_lag",
+            ])?;
+            check_positive_interval(
+                RESAMPLE_SERIES,
+                "interval",
+                arguments["interval"].as_str().unwrap_or_default(),
+            )?;
+            if !group_by.is_empty() {
+                check_no_reserved_output_collision(
+                    RESAMPLE_SERIES,
+                    "group_by",
+                    &group_by,
+                    &["bucket", "value"],
+                )?;
+            }
+        }
+        "fill_gaps" => {
+            require("interval")?;
+            forbid(&[
+                "aggregate",
+                "transform",
+                "lag",
+                "window",
+                "into",
+                "period",
+                "max_lag",
+            ])?;
+            check_positive_interval(
+                RESAMPLE_SERIES,
+                "interval",
+                arguments["interval"].as_str().unwrap_or_default(),
+            )?;
+            if arguments.get("fill").and_then(serde_json::Value::as_str) == Some("none") {
+                return Err(refused(format!(
+                    "`fill` of `{RESAMPLE_SERIES}` cannot be `none` when `mode` is `fill_gaps`"
+                )));
+            }
+            if let Some(ic) = arguments
+                .get("inserted_column")
+                .and_then(serde_json::Value::as_str)
+            {
+                check_disjoint_columns(
+                    RESAMPLE_SERIES,
+                    "time_column",
+                    &[time_col],
+                    "inserted_column",
+                    &[ic],
+                )?;
+                check_disjoint_columns(
+                    RESAMPLE_SERIES,
+                    "value_column",
+                    &[val_col],
+                    "inserted_column",
+                    &[ic],
+                )?;
+                if !group_by.is_empty() {
+                    check_disjoint_columns(
+                        RESAMPLE_SERIES,
+                        "group_by",
+                        &group_by,
+                        "inserted_column",
+                        &[ic],
+                    )?;
+                }
+            }
+        }
+        "difference" => {
+            forbid(&[
+                "interval",
+                "aggregate",
+                "fill",
+                "inserted_column",
+                "period",
+                "max_lag",
+            ])?;
+            let transform = arguments
+                .get("transform")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or(SERIES_TRANSFORMS[0]);
+            if transform == "rolling_avg" && arguments.contains_key("lag") {
+                return Err(refused(format!(
+                    "`lag` of `{RESAMPLE_SERIES}` is not used when `transform` is `rolling_avg`"
+                )));
+            }
+            if transform == "cumsum" {
+                for key in ["lag", "window"] {
+                    if arguments.contains_key(key) {
+                        return Err(refused(format!(
+                            "`{key}` of `{RESAMPLE_SERIES}` is not used when `transform` is `cumsum`"
+                        )));
+                    }
+                }
+            }
+            if matches!(transform, "diff" | "pct_change") && arguments.contains_key("window") {
+                return Err(refused(format!(
+                    "`window` of `{RESAMPLE_SERIES}` is only used when `transform` is `rolling_avg`, not `{transform}`"
+                )));
+            }
+        }
+        "decompose" => {
+            require("period")?;
+            forbid(&[
+                "interval",
+                "aggregate",
+                "fill",
+                "inserted_column",
+                "transform",
+                "lag",
+                "window",
+                "into",
+                "max_lag",
+            ])?;
+            if !group_by.is_empty() {
+                check_no_reserved_output_collision(
+                    RESAMPLE_SERIES,
+                    "group_by",
+                    &group_by,
+                    &["trend", "seasonal", "remainder"],
+                )?;
+            }
+        }
+        "autocorrelation" => {
+            forbid(&[
+                "interval",
+                "aggregate",
+                "fill",
+                "inserted_column",
+                "transform",
+                "lag",
+                "window",
+                "into",
+                "period",
+            ])?;
+            if !group_by.is_empty() {
+                check_no_reserved_output_collision(
+                    RESAMPLE_SERIES,
+                    "group_by",
+                    &group_by,
+                    &["lag", "autocorrelation"],
+                )?;
+            }
         }
         _ => {}
     }
@@ -2916,7 +4540,18 @@ mod tests {
             .admit(&args(json!({
                 "actual_column": "actual",
                 "predicted_column": "score",
+                "task": "roc_curve"
+            })))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("needs `positive_label`"), "{err}");
+
+        let err = op
+            .admit(&args(json!({
+                "actual_column": "actual",
+                "predicted_column": "score",
                 "task": "roc_curve",
+                "positive_label": "1",
                 "group_by": ["fold"]
             })))
             .unwrap_err()
@@ -3083,5 +4718,185 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("cannot play both roles"), "{err}");
+    }
+
+    #[test]
+    fn fit_regression_admits_valid_and_refuses_invalid_arguments() {
+        let op = operation(FIT_REGRESSION).expect("fit-regression is held");
+        assert!(
+            op.admit(&args(json!({
+                "target_column": "y",
+                "predictor_column": "x",
+                "group_by": ["region"]
+            })))
+            .is_ok()
+        );
+        assert!(
+            op.admit(&args(json!({
+                "target_column": "y",
+                "predictor_column": "x",
+                "output": "predict",
+                "predicted_column": "y_hat",
+                "residual_column": "err"
+            })))
+            .is_ok()
+        );
+
+        let err = op
+            .admit(&args(json!({
+                "target_column": "x",
+                "predictor_column": "X"
+            })))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("cannot play both roles"), "{err}");
+
+        let err = op
+            .admit(&args(json!({
+                "target_column": "y",
+                "predictor_column": "x",
+                "output": "summary",
+                "predicted_column": "y_hat"
+            })))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("only used when `output` is `predict`"),
+            "{err}"
+        );
+
+        let err = op
+            .admit(&args(json!({
+                "target_column": "y",
+                "predictor_column": "x",
+                "group_by": ["slope"]
+            })))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("clashes with the output column"), "{err}");
+    }
+
+    #[test]
+    fn classify_neighbours_admits_valid_and_refuses_invalid_arguments() {
+        let op = operation(CLASSIFY_NEIGHBOURS).expect("classify-neighbours is held");
+        assert!(
+            op.admit(&args(json!({
+                "features": ["x1", "x2"],
+                "label_column": "label",
+                "k": 3,
+                "weights": "distance",
+                "standardise": true
+            })))
+            .is_ok()
+        );
+
+        let err = op
+            .admit(&args(json!({
+                "features": ["x1", "x2"],
+                "train_features": ["f1"],
+                "label_column": "label"
+            })))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("same length as `features`"), "{err}");
+
+        let err = op
+            .admit(&args(json!({
+                "features": ["x1", "label"],
+                "label_column": "LABEL"
+            })))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("cannot play both roles"), "{err}");
+
+        let self_reads = op
+            .admit_reads(Some("pts"), &args(json!({ "train": "pts" })))
+            .unwrap();
+        let err = (op.reads_checks.unwrap())(
+            &self_reads,
+            &args(json!({ "features": ["x1"], "label_column": "label" })),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("same table"), "{err}");
+    }
+
+    #[test]
+    fn resample_series_admits_valid_and_refuses_invalid_arguments() {
+        let op = operation(RESAMPLE_SERIES).expect("resample-series is held");
+        assert!(
+            op.admit(&args(json!({
+                "time_column": "day",
+                "value_column": "sales",
+                "mode": "bucket",
+                "interval": "1 day",
+                "fill": "zero"
+            })))
+            .is_ok()
+        );
+        assert!(
+            op.admit(&args(json!({
+                "time_column": "ts",
+                "value_column": "v",
+                "mode": "fill_gaps",
+                "interval": "1 hour",
+                "fill": "linear",
+                "inserted_column": "was_missing"
+            })))
+            .is_ok()
+        );
+        assert!(
+            op.admit(&args(json!({
+                "time_column": "t",
+                "value_column": "y",
+                "mode": "decompose",
+                "period": 4
+            })))
+            .is_ok()
+        );
+
+        let err = op
+            .admit(&args(json!({
+                "time_column": "day",
+                "value_column": "sales",
+                "mode": "bucket",
+                "interval": "-1 day"
+            })))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("must be positive"), "{err}");
+
+        let err = op
+            .admit(&args(json!({
+                "time_column": "day",
+                "value_column": "sales",
+                "mode": "bucket",
+                "interval": "not a real interval"
+            })))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("not a valid DuckDB interval"), "{err}");
+
+        let err = op
+            .admit(&args(json!({
+                "time_column": "day",
+                "value_column": "sales",
+                "mode": "fill_gaps",
+                "interval": "1 day",
+                "fill": "none"
+            })))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("cannot be `none`"), "{err}");
+
+        let err = op
+            .admit(&args(json!({
+                "time_column": "day",
+                "value_column": "sales",
+                "mode": "decompose"
+            })))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("needs the argument `period`"), "{err}");
     }
 }

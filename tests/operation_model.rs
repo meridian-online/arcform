@@ -564,6 +564,68 @@ fn cases() -> Vec<Case> {
                 "start=1",
             ],
         },
+        Case {
+            long_name: "fit-regression",
+            on: Some("orders"),
+            reads: json!({}),
+            name: "ols_fit",
+            arguments: json!({
+                "target_column": "amount",
+                "predictor_column": "id"
+            }),
+            description: None,
+            flags: &[
+                "--arg",
+                "target_column=amount",
+                "--arg",
+                "predictor_column=id",
+            ],
+        },
+        Case {
+            long_name: "classify-neighbours",
+            on: Some("orders"),
+            reads: json!({ "train": "returns" }),
+            name: "knn_pred",
+            arguments: json!({
+                "features": ["id"],
+                "label_column": "amount",
+                "k": 3
+            }),
+            description: None,
+            flags: &[
+                "--read",
+                "train=returns",
+                "--arg",
+                "features=id",
+                "--arg",
+                "label_column=amount",
+                "--arg",
+                "k=3",
+            ],
+        },
+        Case {
+            long_name: "resample-series",
+            on: Some("orders"),
+            reads: json!({}),
+            name: "acf_orders",
+            arguments: json!({
+                "time_column": "id",
+                "value_column": "amount",
+                "mode": "autocorrelation",
+                "max_lag": 4
+            }),
+            description: None,
+            flags: &[
+                "--arg",
+                "time_column=id",
+                "--arg",
+                "value_column=amount",
+                "--arg",
+                "mode=autocorrelation",
+                "--arg",
+                "max_lag=4",
+            ],
+        },
     ]
 }
 

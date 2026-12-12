@@ -4259,6 +4259,86 @@
    "long_name": "walk-graph",
    "sentence": "Walk edges or parent-child hierarchies to compute reachability, ancestor paths, transitive closure, rolled-up totals or node degree.",
    "title": "Analyse a network"
+  },
+  {
+   "aliases": [
+    {
+     "word": "Function Fitting"
+    },
+    {
+     "word": "Linear Regression"
+    },
+    {
+     "source": "KNIME",
+     "word": "Linear Regression Learner"
+    },
+    {
+     "source": "DuckDB",
+     "word": "regr_intercept"
+    },
+    {
+     "source": "DuckDB",
+     "word": "regr_r2"
+    },
+    {
+     "source": "DuckDB",
+     "word": "regr_slope"
+    }
+   ],
+   "long_name": "fit-regression",
+   "sentence": "Fit a simple linear regression for one predictor to return slope, intercept, R-squared and error metrics, or score rows with predictions and residuals.",
+   "title": "Fit a regression"
+  },
+  {
+   "aliases": [
+    {
+     "source": "KNIME",
+     "word": "K Nearest Neighbor"
+    },
+    {
+     "word": "k-NN"
+    },
+    {
+     "word": "k-nearest neighbours"
+    }
+   ],
+   "long_name": "classify-neighbours",
+   "sentence": "Classify or predict each row from its k nearest labelled neighbours in a training table.",
+   "title": "Classify by nearest neighbours"
+  },
+  {
+   "aliases": [
+    {
+     "word": "Autocorrelation / Autocovariance"
+    },
+    {
+     "word": "Classic Decomposition"
+    },
+    {
+     "word": "Differentiate"
+    },
+    {
+     "source": "Polars",
+     "word": "group_by_dynamic"
+    },
+    {
+     "word": "New Rows"
+    },
+    {
+     "source": "DuckDB",
+     "word": "time_bucket"
+    },
+    {
+     "word": "TS Filler"
+    },
+    {
+     "source": "Polars",
+     "word": "upsample"
+    }
+   ],
+   "long_name": "resample-series",
+   "sentence": "Bucket a time series into regular intervals, fill missing periods, difference or smooth values, decompose trend and season, or compute autocorrelation.",
+   "title": "Resample a time series"
   }
  ],
  "version": 1
