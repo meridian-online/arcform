@@ -273,11 +273,11 @@ fn promote_headers_runs_promote_demote_and_clean_modes() {
     let seed = "\
 CREATE OR REPLACE TABLE orders AS
 SELECT * FROM (VALUES
-  ('exported 2026-12-12', NULL, NULL),
-  ('Order ID', 'Unit Price ($)', 'Unit Price ($)'),
-  ('1', '10.5', '12.0'),
-  ('2', '20.0', '25.0')
-) AS t(column0, column1, column2);
+  ('exported 2026-12-12', NULL, NULL, NULL, NULL, NULL, NULL),
+  ('Order ID', 'Unit Price ($)', 'Unit Price', 'unit_price_2', 'a', 'a', 'a_2'),
+  ('1', '10.5', '12.0', '14.0', '16.0', '18.0', '20.0'),
+  ('2', '20.0', '25.0', '30.0', '35.0', '40.0', '45.0')
+) AS t(column0, column1, column2, column3, column4, column5, column6);
 ";
     let p = Protocol::with_seed(seed);
     p.ok(&[
@@ -326,13 +326,34 @@ SELECT * FROM (VALUES
 
     assert_eq!(
         p.columns("promoted"),
-        ["Order ID", "Unit Price ($)", "Unit Price ($)_2"]
+        [
+            "Order ID",
+            "Unit Price ($)",
+            "Unit Price",
+            "unit_price_2",
+            "a",
+            "a_2",
+            "a_2_2",
+        ]
     );
     assert_eq!(
         p.columns("cleaned"),
-        ["order_id", "unit_price", "unit_price_2"]
+        [
+            "order_id",
+            "unit_price",
+            "unit_price_2",
+            "unit_price_2_2",
+            "a",
+            "a_2",
+            "a_2_2",
+        ]
     );
-    assert_eq!(p.columns("demoted"), ["column0", "column1", "column2"]);
+    assert_eq!(
+        p.columns("demoted"),
+        [
+            "column0", "column1", "column2", "column3", "column4", "column5", "column6"
+        ]
+    );
 
     let db = p.db();
     let count: i64 = db
@@ -445,6 +466,17 @@ fn encode_column_runs_one_hot_label_target_and_collapse() {
         "--on",
         "orders",
         "--name",
+        "oh_region_nonull",
+        "--arg",
+        "column=region",
+    ]);
+    p.ok(&[
+        "operation",
+        "record",
+        "encode-column",
+        "--on",
+        "orders",
+        "--name",
         "oh_prod_explicit",
         "--arg",
         "column=product",
@@ -507,6 +539,7 @@ fn encode_column_runs_one_hot_label_target_and_collapse() {
 
     for step in [
         "oh_region",
+        "oh_region_nonull",
         "oh_prod_explicit",
         "collapsed",
         "labelled",
@@ -526,6 +559,55 @@ fn encode_column_runs_one_hot_label_target_and_collapse() {
         )
         .unwrap();
     assert_eq!(missing_flag, 1);
+
+    // Without include_null, no missing indicator column is emitted and NULL rows get all 0s.
+    assert!(
+        !p.columns("oh_region_nonull")
+            .contains(&"region_missing".to_string())
+    );
+    let nonull_flags: (i32, i32) = db
+        .query_row(
+            "SELECT region_north, region_south FROM oh_region_nonull WHERE id = 5",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(nonull_flags, (0, 0));
+
+    // A literal 'missing' value clashes with include_null=true and fails cleanly rather than merging with NULLs.
+    let clash = Protocol::with_seed(
+        "CREATE OR REPLACE TABLE orders AS SELECT * FROM (VALUES (1, 'north'), (2, 'missing'), (3, NULL)) AS t(id, region);",
+    );
+    clash.ok(&[
+        "operation",
+        "record",
+        "encode-column",
+        "--on",
+        "orders",
+        "--name",
+        "oh_clash",
+        "--arg",
+        "column=region",
+        "--arg",
+        "include_null=true",
+    ]);
+    let clash_run = clash.arc(&["run"]);
+    assert!(
+        !clash_run.status.success(),
+        "literal 'missing' must clash with include_null=true"
+    );
+    let clash_exists: i64 = clash
+        .db()
+        .query_row(
+            "SELECT count(*) FROM information_schema.tables WHERE table_name = 'oh_clash'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        clash_exists, 0,
+        "failed include_null rename must roll back cleanly"
+    );
 
     let collapsed_vals: Vec<String> = db
         .prepare("SELECT product_back FROM collapsed ORDER BY id")
@@ -607,7 +689,22 @@ fn scale_column_runs_zscore_minmax_robust_and_log_methods() {
         "--on",
         "orders",
         "--name",
-        "rob_and_log",
+        "rob_scaled",
+        "--arg",
+        "column=amount",
+        "--arg",
+        "method=robust",
+        "--arg",
+        "into=rob_amt",
+    ]);
+    p.ok(&[
+        "operation",
+        "record",
+        "scale-column",
+        "--on",
+        "orders",
+        "--name",
+        "log_scaled",
         "--arg",
         "column=amount",
         "--arg",
@@ -615,6 +712,10 @@ fn scale_column_runs_zscore_minmax_robust_and_log_methods() {
         "--arg",
         "into=log_amt",
     ]);
+
+    for step in ["z_by_region", "mm_custom", "rob_scaled", "log_scaled"] {
+        assert_eq!(p.read_op(step)["as_recorded"], true, "{step}");
+    }
 
     p.ok(&["run"]);
 
@@ -640,8 +741,20 @@ fn scale_column_runs_zscore_minmax_robust_and_log_methods() {
         .unwrap();
     assert!((mm_min - (-1.0)).abs() < 1e-9 && (mm_max - 1.0).abs() < 1e-9);
 
+    // amounts [100, 100, 200, 300, 400] -> median 200, Q1 100, Q3 300, IQR 200 -> (-0.5, 0.0, 1.0).
+    let rob_vals: Vec<f64> = db
+        .prepare("SELECT rob_amt FROM rob_scaled WHERE id IN (1, 2, 4) ORDER BY id")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert!((rob_vals[0] - (-0.5)).abs() < 1e-9);
+    assert!(rob_vals[1].abs() < 1e-9);
+    assert!((rob_vals[2] - 1.0).abs() < 1e-9);
+
     let log1: f64 = db
-        .query_row("SELECT log_amt FROM rob_and_log WHERE id = 1", [], |r| {
+        .query_row("SELECT log_amt FROM log_scaled WHERE id = 1", [], |r| {
             r.get(0)
         })
         .unwrap();
@@ -697,15 +810,20 @@ fn cluster_values_runs_fingerprint_soundex_and_levenshtein() {
     let seed = "\
 CREATE OR REPLACE TABLE orders AS
 SELECT * FROM (VALUES
-  (1, 'Alice Ng',   'Jon Smith'),
-  (2, 'Alice Ng',   'Jon Smith'),
-  (3, 'alice ng',   'Jon Smith'),
-  (4, 'Ng, Alice!', 'John Smith'),
-  (5, 'Bob Okafor', 'Jon Smyth'),
-  (6, 'Bob  Okafor','Mary Jones'),
-  (7, 'Smith',      'Mary Jonas'),
-  (8, 'Smyth',      '123'),
-  (9, NULL,         NULL)
+  (1,  'Alice Ng',     'Jon Smith'),
+  (2,  'Alice Ng',     'Jon Smith'),
+  (3,  'alice ng',     'Jon Smith'),
+  (4,  'Ng, Alice!',   'John Smith'),
+  (5,  'Bob Okafor',   'Jon Smyth'),
+  (6,  'Bob  Okafor',  'Mary Jones'),
+  (7,  'Bob Okafor -', 'Mary Jonas'),
+  (8,  '-',            '123'),
+  (9,  '?',            NULL),
+  (10, 'Москва',       NULL),
+  (11, 'Киев',         NULL),
+  (12, 'Smith',        NULL),
+  (13, 'Smyth',        NULL),
+  (14, NULL,           NULL)
 ) AS t(id, customer, fuzzy_name);
 ";
     let p = Protocol::with_seed(seed);
@@ -719,6 +837,21 @@ SELECT * FROM (VALUES
         "fp_merged",
         "--arg",
         "column=customer",
+    ]);
+    p.ok(&[
+        "operation",
+        "record",
+        "cluster-values",
+        "--on",
+        "orders",
+        "--name",
+        "fp_key",
+        "--arg",
+        "column=customer",
+        "--arg",
+        "output=key",
+        "--arg",
+        "into=fp",
     ]);
     p.ok(&[
         "operation",
@@ -744,6 +877,21 @@ SELECT * FROM (VALUES
         "--on",
         "orders",
         "--name",
+        "sdx_merged",
+        "--arg",
+        "column=customer",
+        "--arg",
+        "method=soundex",
+        "--arg",
+        "output=merge",
+    ]);
+    p.ok(&[
+        "operation",
+        "record",
+        "cluster-values",
+        "--on",
+        "orders",
+        "--name",
         "lev_merged",
         "--arg",
         "column=fuzzy_name",
@@ -755,15 +903,17 @@ SELECT * FROM (VALUES
         "into=canonical",
     ]);
 
-    for step in ["fp_merged", "sdx_key", "lev_merged"] {
+    for step in ["fp_merged", "fp_key", "sdx_key", "sdx_merged", "lev_merged"] {
         assert_eq!(p.read_op(step)["as_recorded"], true, "{step}");
     }
 
     p.ok(&["run"]);
 
     let db = p.db();
+    // Bob Okafor / Bob  Okafor / Bob Okafor - tie 1-1-1 -> lexicographically smallest
+    // "Bob  Okafor" wins; punctuation-only and non-Latin values stay untouched.
     let fp_vals: Vec<Option<String>> = db
-        .prepare("SELECT customer FROM fp_merged WHERE id IN (1, 3, 4, 9) ORDER BY id")
+        .prepare("SELECT customer FROM fp_merged WHERE id IN (1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 14) ORDER BY id")
         .unwrap()
         .query_map([], |r| r.get(0))
         .unwrap()
@@ -775,12 +925,37 @@ SELECT * FROM (VALUES
             Some("Alice Ng".into()),
             Some("Alice Ng".into()),
             Some("Alice Ng".into()),
+            Some("Bob  Okafor".into()),
+            Some("Bob  Okafor".into()),
+            Some("Bob  Okafor".into()),
+            Some("-".into()),
+            Some("?".into()),
+            Some("Москва".into()),
+            Some("Киев".into()),
+            None,
+        ]
+    );
+
+    let fp_keys: Vec<Option<String>> = db
+        .prepare("SELECT fp FROM fp_key WHERE id IN (7, 8, 10, 11, 14) ORDER BY id")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(
+        fp_keys,
+        vec![
+            Some("bob okafor".into()),
+            None,
+            Some("москва".into()),
+            Some("киев".into()),
             None,
         ]
     );
 
     let sdx: Vec<Option<String>> = db
-        .prepare("SELECT soundex_code FROM sdx_key WHERE id IN (7, 8, 9) ORDER BY id")
+        .prepare("SELECT soundex_code FROM sdx_key WHERE id IN (12, 13, 14) ORDER BY id")
         .unwrap()
         .query_map([], |r| r.get(0))
         .unwrap()
@@ -788,10 +963,27 @@ SELECT * FROM (VALUES
         .collect();
     assert_eq!(sdx, vec![Some("S530".into()), Some("S530".into()), None]);
 
+    let sdx_vals: Vec<Option<String>> = db
+        .prepare("SELECT customer FROM sdx_merged WHERE id IN (8, 12, 13, 14) ORDER BY id")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(
+        sdx_vals,
+        vec![
+            Some("-".into()),
+            Some("Smith".into()),
+            Some("Smith".into()),
+            None,
+        ]
+    );
+
     // Jon Smith (3x) absorbs John Smith (1x) and Jon Smyth (1x) via edit distance 1;
     // Mary Jones vs Mary Jonas tie 1-1 -> lexicographically smaller "Mary Jonas" wins.
     let lev: Vec<Option<String>> = db
-        .prepare("SELECT canonical FROM lev_merged WHERE id IN (4, 5, 6, 7, 8, 9) ORDER BY id")
+        .prepare("SELECT canonical FROM lev_merged WHERE id IN (4, 5, 6, 7, 8, 14) ORDER BY id")
         .unwrap()
         .query_map([], |r| r.get(0))
         .unwrap()

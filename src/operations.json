@@ -1,5 +1,5 @@
 {
- "landscape_commit": "e647009",
+ "landscape_commit": "153fd41",
  "operations": [
   {
    "aliases": [
@@ -1801,7 +1801,13 @@
      "word": "FETCH FIRST"
     },
     {
+     "word": "Filter Example Range"
+    },
+    {
      "word": "Filter from top"
+    },
+    {
+     "word": "Filter range"
     },
     {
      "source": "Polars",
@@ -1821,6 +1827,27 @@
     {
      "source": "Polars",
      "word": "limit"
+    },
+    {
+     "source": "DuckDB",
+     "word": "LIMIT and OFFSET"
+    },
+    {
+     "source": "DataFusion",
+     "word": "OFFSET"
+    },
+    {
+     "word": "Sample"
+    },
+    {
+     "word": "Set header and data start row"
+    },
+    {
+     "word": "Skip / Offset"
+    },
+    {
+     "source": "Polars",
+     "word": "slice"
     },
     {
      "source": "KNIME",
@@ -1845,6 +1872,21 @@
      "word": "Table.MinN"
     },
     {
+     "word": "Table.Range"
+    },
+    {
+     "word": "Table.RemoveFirstN"
+    },
+    {
+     "word": "Table.RemoveLastN"
+    },
+    {
+     "word": "Table.RemoveRows"
+    },
+    {
+     "word": "Table.Skip"
+    },
+    {
      "source": "Polars",
      "word": "tail"
     },
@@ -1867,8 +1909,488 @@
     }
    ],
    "long_name": "limit-rows",
-   "sentence": "Keep only the first rows, the last rows or the top few by a value.",
+   "sentence": "Keep only the first rows, the last rows, the top few by a value, or skip a number of rows.",
    "title": "Take the first or last rows"
+  },
+  {
+   "aliases": [
+    {
+     "word": "Create Samples"
+    },
+    {
+     "word": "Data sample"
+    },
+    {
+     "source": "mlpack",
+     "word": "Dataset splitting"
+    },
+    {
+     "source": "KNIME",
+     "word": "DB Row Sampler"
+    },
+    {
+     "source": "KNIME",
+     "word": "DB Table Partitioner"
+    },
+    {
+     "source": "DuckDB",
+     "word": "duckdb_table_sample"
+    },
+    {
+     "source": "KNIME",
+     "word": "Equal Size Sampling"
+    },
+    {
+     "word": "Random % Sample"
+    },
+    {
+     "source": "VisiData",
+     "word": "random-rows"
+    },
+    {
+     "source": "Apache Hop",
+     "word": "Reservoir Sampling"
+    },
+    {
+     "source": "KNIME",
+     "word": "Row Sampler"
+    },
+    {
+     "source": "DuckDB",
+     "word": "SAMPLE"
+    },
+    {
+     "word": "Sample (Reproducible %)"
+    },
+    {
+     "word": "Sample (Stratified)"
+    },
+    {
+     "source": "Apache NiFi",
+     "word": "SampleRecord"
+    },
+    {
+     "word": "Split Data"
+    },
+    {
+     "source": "KNIME",
+     "word": "Table Partitioner"
+    },
+    {
+     "word": "tReservoirSampling"
+    },
+    {
+     "word": "tSample"
+    }
+   ],
+   "long_name": "sample-rows",
+   "sentence": "Take a repeatable random or stratified sample of rows, or label rows into training and test splits.",
+   "title": "Sample rows"
+  },
+  {
+   "aliases": [
+    {
+     "source": "Apache Hop",
+     "word": "Add Sequence"
+    },
+    {
+     "source": "VisiData",
+     "word": "addcol-incr"
+    },
+    {
+     "source": "VisiData",
+     "word": "addcol-incr-step"
+    },
+    {
+     "source": "VisiData",
+     "word": "addcol-rank-sheet"
+    },
+    {
+     "source": "VisiData",
+     "word": "addcol-rownum"
+    },
+    {
+     "source": "DuckDB",
+     "word": "CREATE SEQUENCE"
+    },
+    {
+     "source": "DuckDB",
+     "word": "cume_dist"
+    },
+    {
+     "source": "Ibis",
+     "word": "CumeDist"
+    },
+    {
+     "word": "Dense Rank"
+    },
+    {
+     "source": "DuckDB",
+     "word": "dense_rank"
+    },
+    {
+     "source": "Ibis",
+     "word": "DenseRank"
+    },
+    {
+     "word": "Enumerate groups"
+    },
+    {
+     "word": "Enumerate rows"
+    },
+    {
+     "word": "Generate Batch"
+    },
+    {
+     "word": "Generate ID"
+    },
+    {
+     "word": "Generate Rank"
+    },
+    {
+     "word": "Get ID from slave server"
+    },
+    {
+     "word": "Identifier"
+    },
+    {
+     "source": "Ibis",
+     "word": "MinRank"
+    },
+    {
+     "source": "DuckDB",
+     "word": "ntile"
+    },
+    {
+     "source": "DuckDB",
+     "word": "percent_rank"
+    },
+    {
+     "source": "Ibis",
+     "word": "PercentRank"
+    },
+    {
+     "source": "DuckDB",
+     "word": "rank"
+    },
+    {
+     "source": "DuckDB",
+     "word": "rank_dense"
+    },
+    {
+     "word": "RANK_MODIFIED"
+    },
+    {
+     "word": "RANK_PERCENTILE"
+    },
+    {
+     "word": "Record ID"
+    },
+    {
+     "word": "Row Number"
+    },
+    {
+     "source": "Polars",
+     "word": "row_index"
+    },
+    {
+     "source": "DuckDB",
+     "word": "row_number"
+    },
+    {
+     "source": "Ibis",
+     "word": "RowID"
+    },
+    {
+     "source": "Ibis",
+     "word": "RowNumber"
+    },
+    {
+     "source": "VisiData",
+     "word": "setcol-incr"
+    },
+    {
+     "source": "VisiData",
+     "word": "setcol-incr-step"
+    },
+    {
+     "word": "Source Row Number"
+    },
+    {
+     "word": "sourcerownumber"
+    },
+    {
+     "word": "Surrogate key"
+    },
+    {
+     "word": "Table.AddIndexColumn"
+    },
+    {
+     "word": "Table.AddRankColumn"
+    },
+    {
+     "source": "Polars",
+     "word": "with_row_count"
+    },
+    {
+     "source": "Polars",
+     "word": "with_row_index"
+    }
+   ],
+   "long_name": "number-rows",
+   "sentence": "Add a column numbering or ranking rows in order, optionally within groups.",
+   "title": "Number or rank rows"
+  },
+  {
+   "aliases": [
+    {
+     "word": "Backward Fill"
+    },
+    {
+     "source": "Polars",
+     "word": "backward_fill"
+    },
+    {
+     "source": "OpenRefine",
+     "word": "Blank down"
+    },
+    {
+     "word": "FILL"
+    },
+    {
+     "source": "OpenRefine",
+     "word": "Fill down"
+    },
+    {
+     "word": "Forward Fill"
+    },
+    {
+     "source": "Polars",
+     "word": "forward_fill"
+    },
+    {
+     "word": "LAST_VALUE"
+    },
+    {
+     "source": "Apache Hop",
+     "word": "Repeat fields"
+    },
+    {
+     "word": "Replace Missing Values (Series)"
+    },
+    {
+     "source": "VisiData",
+     "word": "setcol-fill"
+    },
+    {
+     "word": "Table.ClearDown"
+    },
+    {
+     "word": "Table.FillDown"
+    },
+    {
+     "word": "Table.FillUp"
+    }
+   ],
+   "long_name": "fill-rows",
+   "sentence": "Fill missing values from the nearest non-null value above or below, or blank out repeated values.",
+   "title": "Fill down or up"
+  },
+  {
+   "aliases": [
+    {
+     "source": "Apache Hop",
+     "word": "Clone row"
+    },
+    {
+     "word": "Expand Array to rows"
+    },
+    {
+     "source": "Polars",
+     "word": "explode"
+    },
+    {
+     "word": "Explode / Unnest"
+    },
+    {
+     "word": "Explode Array or Map Into Rows"
+    },
+    {
+     "word": "Flatten"
+    },
+    {
+     "source": "Apache NiFi",
+     "word": "ForkRecord"
+    },
+    {
+     "word": "Generate Rows"
+    },
+    {
+     "word": "LATERAL VIEW EXPLODE"
+    },
+    {
+     "word": "Normalize"
+    },
+    {
+     "word": "Repeat rows"
+    },
+    {
+     "word": "Split delimited text into rows"
+    },
+    {
+     "word": "Split field to rows"
+    },
+    {
+     "source": "Apache Hop",
+     "word": "Split fields to rows"
+    },
+    {
+     "word": "Split into rows"
+    },
+    {
+     "word": "Split JSON array"
+    },
+    {
+     "source": "OpenRefine",
+     "word": "Split multi-valued cells"
+    },
+    {
+     "source": "Apache NiFi",
+     "word": "SplitJson"
+    },
+    {
+     "word": "Splitrows"
+    },
+    {
+     "word": "Table.ExpandListColumn"
+    },
+    {
+     "word": "Table.Repeat"
+    },
+    {
+     "source": "Ibis",
+     "word": "TableUnnest"
+    },
+    {
+     "word": "tDuplicateRow"
+    },
+    {
+     "word": "tNormalize"
+    },
+    {
+     "source": "VisiData",
+     "word": "unfurl-col"
+    },
+    {
+     "source": "KNIME",
+     "word": "Ungroup"
+    },
+    {
+     "source": "DuckDB",
+     "word": "unnest"
+    },
+    {
+     "source": "DataFusion",
+     "word": "unnest_columns"
+    },
+    {
+     "source": "DataFusion",
+     "word": "unnest_outer"
+    },
+    {
+     "source": "DuckDB",
+     "word": "Unnesting"
+    }
+   ],
+   "long_name": "expand-rows",
+   "sentence": "Expand a list column, delimited text or a per-row range into one row per element.",
+   "title": "Split a list into rows"
+  },
+  {
+   "aliases": [
+    {
+     "source": "Polars",
+     "word": "__setitem__"
+    },
+    {
+     "source": "OpenRefine",
+     "word": "Add blank rows"
+    },
+    {
+     "source": "VisiData",
+     "word": "add-row"
+    },
+    {
+     "source": "VisiData",
+     "word": "add-rows"
+    },
+    {
+     "source": "VisiData",
+     "word": "autoedit-N"
+    },
+    {
+     "source": "KNIME",
+     "word": "Cell Updater"
+    },
+    {
+     "source": "KNIME",
+     "word": "Constant Value Row Appender"
+    },
+    {
+     "source": "DuckDB",
+     "word": "DELETE"
+    },
+    {
+     "source": "VisiData",
+     "word": "delete-row"
+    },
+    {
+     "source": "OpenRefine",
+     "word": "Edit one cell at a time"
+    },
+    {
+     "word": "Edit Value"
+    },
+    {
+     "source": "VisiData",
+     "word": "edit-cell"
+    },
+    {
+     "word": "Set Data"
+    },
+    {
+     "source": "VisiData",
+     "word": "setcol-input"
+    },
+    {
+     "source": "VisiData",
+     "word": "sysedit-cell"
+    },
+    {
+     "source": "VisiData",
+     "word": "sysedit-selected"
+    },
+    {
+     "source": "KNIME",
+     "word": "Table Editor (JavaScript) (legacy)"
+    },
+    {
+     "word": "Table.InsertRows"
+    },
+    {
+     "word": "Table.ReplaceMatchingRows"
+    },
+    {
+     "word": "Table.ReplaceRows"
+    },
+    {
+     "source": "DuckDB",
+     "word": "UPDATE"
+    }
+   ],
+   "long_name": "patch-rows",
+   "sentence": "Apply a patch table joined on key columns to update cells, overwrite cells including nulls, delete rows or insert new rows.",
+   "title": "Edit cells by hand"
   },
   {
    "aliases": [
