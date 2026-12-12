@@ -600,7 +600,7 @@ fn generate_rows_supports_series_dates_repeat_and_values() {
         "column=ts",
     ]);
 
-    // 3. repeat (seeded random + expressions, plus zero rows)
+    // 3. repeat (seeded random + expressions spanning >1 DuckDB row group, plus zero rows)
     p.ok(&[
         "operation",
         "record",
@@ -610,7 +610,7 @@ fn generate_rows_supports_series_dates_repeat_and_values() {
         "--arg",
         "mode=repeat",
         "--arg",
-        "count=5",
+        "count=150000",
         "--arg",
         "seed=0.42",
         "--arg",
@@ -625,7 +625,7 @@ fn generate_rows_supports_series_dates_repeat_and_values() {
         "--arg",
         "mode=repeat",
         "--arg",
-        "count=5",
+        "count=150000",
         "--arg",
         "seed=0.42",
         "--arg",
@@ -726,7 +726,7 @@ fn generate_rows_supports_series_dates_repeat_and_values() {
             |r| r.get(0),
         )
         .unwrap();
-    assert_eq!(matching_seeded, 5);
+    assert_eq!(matching_seeded, 150_000);
 
     let zero_count: i64 = db
         .query_row("SELECT count(*) FROM repeat_zero", [], |r| r.get(0))

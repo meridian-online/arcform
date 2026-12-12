@@ -1143,6 +1143,9 @@ fn generate_rows_sql(recording: &Recording) -> String {
         "repeat" => {
             let count = arg_i64(recording.arguments, "count").expect("admitted count");
             let end_exclusive = count + 1;
+            // DuckDB's `range(...)` scan preserves deterministic order across
+            // row groups after `setseed(...)`, so seeded `random()` projections
+            // repeat identically even above one row group.
             let seed_prefix = match recording
                 .arguments
                 .get("seed")

@@ -1595,7 +1595,7 @@ fn extract_from_statement(stmt: &Statement, assets: &mut SqlAssets) {
                     assets.record_output(
                         object_name_to_string(new_name),
                         AssetKind::Table,
-                        OutputVerb::Create,
+                        OutputVerb::Change,
                     );
                 }
             }
@@ -2932,20 +2932,55 @@ mod tests {
         assert!(assets.inputs.is_empty(), "truncate reads no table");
     }
 
-    // ALTER TABLE ... RENAME TO records both the changed old name and the new table name.
+    // ALTER TABLE ... RENAME TO records both old and new table names as changed,
+    // matching DuckDB's Form::Alter framing.
     #[test]
     fn test_alter_table_rename_to_records_new_name() {
         let sql = "ALTER TABLE items RENAME TO catalogue_items;";
-        let assets = sqlparser_assets(sql).unwrap();
-        assert!(assets.changes.contains("items"), "old table is changed");
+        let sqlparser_out = sqlparser_assets(sql).unwrap();
         assert!(
-            assets.creates.contains("catalogue_items"),
-            "renamed table is created"
+            sqlparser_out.changes.contains("items"),
+            "old table is changed"
         );
         assert!(
-            assets.outputs.contains("catalogue_items"),
+            sqlparser_out.changes.contains("catalogue_items"),
+            "renamed table is recorded under changes"
+        );
+        assert!(
+            sqlparser_out.creates.is_empty(),
+            "rename matches Form::Alter OutputVerb::Change"
+        );
+        assert!(
+            sqlparser_out.outputs.contains("catalogue_items"),
             "renamed table is in outputs"
         );
+        let duckdb_stmt = duckdb_lineage::Statement {
+            text: "ALTER TABLE items RENAME TO catalogue_items".to_string(),
+            line: 1,
+            byte_range: Some((0, sql.len())),
+            form: duckdb_lineage::Form::Alter,
+            reads: Vec::new(),
+            produces: vec![
+                Relation::Table(duckdb_lineage::TableName {
+                    catalog: None,
+                    schema: None,
+                    name: "items".to_string(),
+                }),
+                Relation::Table(duckdb_lineage::TableName {
+                    catalog: None,
+                    schema: None,
+                    name: "catalogue_items".to_string(),
+                }),
+            ],
+            destroys: Vec::new(),
+            with: Vec::new(),
+            calls: Vec::new(),
+            options: Vec::new(),
+        };
+        let duckdb_out = duckdb_statement(&duckdb_stmt);
+        assert_eq!(duckdb_out.creates, sqlparser_out.creates);
+        assert_eq!(duckdb_out.changes, sqlparser_out.changes);
+        assert_eq!(duckdb_out.outputs, sqlparser_out.outputs);
     }
 
     // DROP VIEW also populates destroys.
