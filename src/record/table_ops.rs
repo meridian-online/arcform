@@ -388,9 +388,82 @@ fn pivot_table_parameters() -> serde_json::Value {
     })
 }
 
+/// Return the output column-name suffix each aggregate in `values` adds to the
+/// pivoted key: `None` for a single unaliased aggregate (column is `<key>`), or
+/// `Some(alias)` for an aliased aggregate (column is `<key>_<alias>`).
+fn pivot_value_suffixes(values: &str) -> Vec<Option<String>> {
+    let probe = format!("SELECT 1, {values}, 1 AS {SENTINEL}");
+    let Some(items) = probe_items(&probe) else {
+        return Vec::new();
+    };
+    if items.len() < 3 {
+        return Vec::new();
+    }
+    let agg_items = &items[1..items.len() - 1];
+    if agg_items.len() == 1 {
+        let alias = agg_items[0]["alias"].as_str().unwrap_or_default();
+        if alias.is_empty() {
+            return vec![None];
+        }
+        return vec![Some(alias.to_lowercase())];
+    }
+    agg_items
+        .iter()
+        .filter_map(|item| {
+            let alias = item["alias"].as_str().unwrap_or_default();
+            (!alias.is_empty()).then(|| Some(alias.to_lowercase()))
+        })
+        .collect()
+}
+
 fn pivot_table_sql(recording: &Recording) -> String {
-    let on = column_list(recording.arguments, "on");
+    let table = quote_ident(recording.name);
+    let from = from_ident(recording.on);
+    let on_raw = string_list(recording.arguments, "on");
+    let on_idents: Vec<String> = on_raw.iter().map(|c| column_ident(c)).collect();
+    let on = on_idents.join(", ");
+    let on_distinct = on_idents
+        .iter()
+        .enumerate()
+        .map(|(i, c)| format!("{c} AS __arc_on_{i}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let on_key_expr = if on_idents.len() == 1 {
+        format!("coalesce(CAST({} AS VARCHAR), 'NULL')", on_idents[0])
+    } else {
+        let parts: Vec<String> = on_idents
+            .iter()
+            .map(|c| format!("coalesce(CAST({c} AS VARCHAR), 'NULL')"))
+            .collect();
+        format!("concat_ws('_', {})", parts.join(", "))
+    };
     let values = recording.text("values");
+    let group_by_raw = string_list(recording.arguments, "group_by");
+    let mut group_clash_clauses = String::new();
+    if !group_by_raw.is_empty() {
+        let group_by_lower = group_by_raw
+            .iter()
+            .map(|c| sql_string(&c.to_lowercase()))
+            .collect::<Vec<_>>()
+            .join(", ");
+        for suffix in pivot_value_suffixes(values) {
+            match suffix {
+                None => {
+                    group_clash_clauses.push_str(&format!(
+                        "\n         WHEN lower(__arc_key) IN ({group_by_lower})\n\
+                         \x20        THEN error('pivot-table: pivot column label clashes with group_by column: ' || __arc_key)"
+                    ));
+                }
+                Some(alias) => {
+                    let s = sql_string(&format!("_{alias}"));
+                    group_clash_clauses.push_str(&format!(
+                        "\n         WHEN lower(__arc_key || {s}) IN ({group_by_lower})\n\
+                         \x20        THEN error('pivot-table: pivot column label clashes with group_by column: ' || __arc_key || {s})"
+                    ));
+                }
+            }
+        }
+    }
     let group_by = if recording.arguments.contains_key("group_by") {
         format!(
             "\nGROUP BY {}",
@@ -400,9 +473,27 @@ fn pivot_table_sql(recording: &Recording) -> String {
         String::new()
     };
     format!(
-        "CREATE OR REPLACE TABLE {} AS\nPIVOT {}\nON {on}\nUSING {values}{group_by};\n",
-        quote_ident(recording.name),
-        from_ident(recording.on),
+        "BEGIN TRANSACTION;\n\
+         CREATE OR REPLACE TABLE {table} AS\n\
+         WITH __arc_pivot_check AS MATERIALIZED (\n\
+           SELECT CASE WHEN count(*) OVER (PARTITION BY lower(__arc_key)) > 1\n\
+                       THEN error('pivot-table: duplicate pivot column label: ' || __arc_key){group_clash_clauses}\n\
+                       ELSE __arc_key\n\
+                  END AS __arc_key\n\
+           FROM (\n\
+             SELECT DISTINCT {on_distinct},\n\
+                    {on_key_expr} AS __arc_key\n\
+             FROM {from}\n\
+           )\n\
+         ),\n\
+         __arc_src AS (\n\
+           SELECT * FROM {from}\n\
+           WHERE (SELECT count(*) FROM __arc_pivot_check) >= 0\n\
+         )\n\
+         PIVOT __arc_src\n\
+         ON {on}\n\
+         USING {values}{group_by};\n\
+         COMMIT;\n"
     )
 }
 
@@ -888,7 +979,7 @@ fn window_spec(arguments: &serde_json::Map<String, serde_json::Value>) -> String
     if parts.is_empty() {
         String::new()
     } else {
-        format!("{}\n", parts.join(" "))
+        format!("{}\n", parts.join("\n"))
     }
 }
 
@@ -1770,10 +1861,15 @@ mod tests {
             "by_product",
             json!({ "on": ["product"], "values": "sum(amount)", "group_by": ["region"] }),
         );
-        assert_eq!(
-            with_group,
-            "CREATE OR REPLACE TABLE \"by_product\" AS\nPIVOT orders\nON product\nUSING sum(amount)\nGROUP BY region;\n"
+        assert!(
+            with_group
+                .starts_with("BEGIN TRANSACTION;\nCREATE OR REPLACE TABLE \"by_product\" AS\n")
         );
+        assert!(with_group.contains("PARTITION BY lower(__arc_key)"));
+        assert!(with_group.contains("WHEN lower(__arc_key) IN ('region')"));
+        assert!(with_group.contains(
+            "PIVOT __arc_src\nON product\nUSING sum(amount)\nGROUP BY region;\nCOMMIT;\n"
+        ));
 
         let without_group = model_sql(
             op,
@@ -1781,10 +1877,9 @@ mod tests {
             "pivoted",
             json!({ "on": ["select", "region name"], "values": "sum(amount) AS total, count(*) AS n" }),
         );
-        assert_eq!(
-            without_group,
-            "CREATE OR REPLACE TABLE \"pivoted\" AS\nPIVOT \"order\"\nON \"select\", \"region name\"\nUSING sum(amount) AS total, count(*) AS n;\n"
-        );
+        assert!(without_group.contains("concat_ws('_', coalesce(CAST(\"select\" AS VARCHAR), 'NULL'), coalesce(CAST(\"region name\" AS VARCHAR), 'NULL')) AS __arc_key"));
+        assert!(without_group.contains("FROM \"order\""));
+        assert!(without_group.contains("PIVOT __arc_src\nON \"select\", \"region name\"\nUSING sum(amount) AS total, count(*) AS n;\nCOMMIT;\n"));
     }
 
     #[test]
@@ -2103,7 +2198,10 @@ mod tests {
             full,
             "BEGIN TRANSACTION;\n\
              CREATE OR REPLACE TABLE \"running\" AS\n\
-             SELECT *, sum(amount) OVER (PARTITION BY product ORDER BY order_date asc, order_id asc ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW\n) AS __arc_derived\n\
+             SELECT *, sum(amount) OVER (PARTITION BY product\n\
+             ORDER BY order_date asc, order_id asc\n\
+             ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW\n\
+             ) AS __arc_derived\n\
              FROM orders;\n\
              ALTER TABLE \"running\" RENAME COLUMN __arc_derived TO running_total;\n\
              COMMIT;\n"

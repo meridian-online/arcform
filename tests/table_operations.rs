@@ -1070,4 +1070,140 @@ fn duplicate_transpose_headers_and_output_column_clashes_fail_run_cleanly() {
             "failed transpose-table must not leave output table behind: {tables:?}"
         );
     }
+
+    // 8. `pivot-table` fails cleanly on case-colliding `on` values ('Widget' and 'widget')
+    //    and on an `on` value matching an explicit `group_by` column, leaving no table behind.
+    {
+        let root = tempfile::tempdir().expect("tempdir");
+        let dir = root.path().join("dup_pivot_case");
+        let history = root.path().join("history");
+        std::fs::create_dir_all(dir.join("models")).unwrap();
+        std::fs::write(
+            dir.join("arcform.yaml"),
+            "name: dup_pivot_case\nengine: duckdb\ndb: dup_pivot_case.duckdb\nsteps:\n  - name: seed\n    sql: models/01_seed.sql\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("models/01_seed.sql"),
+            "CREATE OR REPLACE TABLE sales AS SELECT * FROM (VALUES ('North', 'Widget', 10), ('North', 'widget', 20)) AS t(region, product, amount);\n",
+        )
+        .unwrap();
+        let proto = Protocol {
+            _root: root,
+            dir,
+            history,
+        };
+        proto.record_op(
+            "pivot-table",
+            "sales",
+            "pivoted_dup",
+            &["on=product", "values=sum(amount)", "group_by=region"],
+        );
+        let out = proto.arc(&["run"]);
+        assert!(
+            !out.status.success(),
+            "pivot-table should fail on case-colliding on values"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("duplicate pivot column label"),
+            "expected duplicate pivot column label error, got:\n{stderr}"
+        );
+        let tables = proto.query(
+            "SELECT table_name FROM information_schema.tables WHERE table_name = 'pivoted_dup'",
+        );
+        assert!(
+            tables.is_empty(),
+            "failed pivot-table must not leave output table behind: {tables:?}"
+        );
+    }
+
+    {
+        let root = tempfile::tempdir().expect("tempdir");
+        let dir = root.path().join("pivot_group_clash");
+        let history = root.path().join("history");
+        std::fs::create_dir_all(dir.join("models")).unwrap();
+        std::fs::write(
+            dir.join("arcform.yaml"),
+            "name: pivot_group_clash\nengine: duckdb\ndb: pivot_group_clash.duckdb\nsteps:\n  - name: seed\n    sql: models/01_seed.sql\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("models/01_seed.sql"),
+            "CREATE OR REPLACE TABLE sales AS SELECT * FROM (VALUES ('North', 'Region', 10), ('North', 'Widget', 20)) AS t(region, product, amount);\n",
+        )
+        .unwrap();
+        let proto = Protocol {
+            _root: root,
+            dir,
+            history,
+        };
+        proto.record_op(
+            "pivot-table",
+            "sales",
+            "pivoted_clash",
+            &["on=product", "values=sum(amount)", "group_by=region"],
+        );
+        let out = proto.arc(&["run"]);
+        assert!(
+            !out.status.success(),
+            "pivot-table should fail when an on value clashes with group_by"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("clashes with group_by column"),
+            "expected group_by clash error, got:\n{stderr}"
+        );
+        let tables = proto.query(
+            "SELECT table_name FROM information_schema.tables WHERE table_name = 'pivoted_clash'",
+        );
+        assert!(
+            tables.is_empty(),
+            "failed pivot-table must not leave output table behind: {tables:?}"
+        );
+    }
+
+    // 9. `window-column` keeps `frame` active even when `order_by` ends with a `--` comment.
+    {
+        let root = tempfile::tempdir().expect("tempdir");
+        let dir = root.path().join("window_comment_frame");
+        let history = root.path().join("history");
+        std::fs::create_dir_all(dir.join("models")).unwrap();
+        std::fs::write(
+            dir.join("arcform.yaml"),
+            "name: window_comment_frame\nengine: duckdb\ndb: window_comment_frame.duckdb\nsteps:\n  - name: seed\n    sql: models/01_seed.sql\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("models/01_seed.sql"),
+            "CREATE OR REPLACE TABLE series AS SELECT * FROM (VALUES (1, 10), (2, 20), (3, 30)) AS t(seq, amount);\n",
+        )
+        .unwrap();
+        let proto = Protocol {
+            _root: root,
+            dir,
+            history,
+        };
+        proto.record_op(
+            "window-column",
+            "series",
+            "moving",
+            &[
+                "column=rolling2",
+                "expression=sum(amount)",
+                "order_by=seq asc -- ascending sequence",
+                "frame=ROWS BETWEEN 1 PRECEDING AND CURRENT ROW",
+            ],
+        );
+        proto.arc_ok(&["run"]);
+        let rows = proto.query("SELECT seq, rolling2 FROM moving ORDER BY seq");
+        assert_eq!(
+            rows,
+            vec![
+                json!({ "seq": 1, "rolling2": 10 }),
+                json!({ "seq": 2, "rolling2": 30 }),
+                json!({ "seq": 3, "rolling2": 50 }),
+            ]
+        );
+    }
 }
