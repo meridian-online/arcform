@@ -708,6 +708,41 @@ fn encode_column_runs_one_hot_label_target_and_collapse() {
         "case-colliding dynamic one_hot must roll back"
     );
 
+    // With keep_source=false and prefix="", a category spelling the dropped source column's
+    // own name is allowed because the source column is excluded from the output.
+    let drop_ok = Protocol::with_seed(
+        "CREATE OR REPLACE TABLE orders AS SELECT * FROM (VALUES (1, 'region'), (2, 'north')) AS t(id, region);",
+    );
+    drop_ok.ok(&[
+        "operation",
+        "record",
+        "encode-column",
+        "--on",
+        "orders",
+        "--name",
+        "oh_drop_ok",
+        "--arg",
+        "column=region",
+        "--arg",
+        "prefix=",
+        "--arg",
+        "keep_source=false",
+    ]);
+    drop_ok.ok(&["run"]);
+    assert!(
+        drop_ok
+            .columns("oh_drop_ok")
+            .contains(&"region".to_string()),
+        "indicator column named after dropped source column must exist"
+    );
+    let dropped_flag: i32 = drop_ok
+        .db()
+        .query_row("SELECT region FROM oh_drop_ok WHERE id = 1", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(dropped_flag, 1);
+
     let collapsed_vals: Vec<String> = db
         .prepare("SELECT product_back FROM collapsed ORDER BY id")
         .unwrap()

@@ -48,6 +48,14 @@ const FILL_NULLS: &str = "fill-nulls";
 const JOIN_TABLES: &str = "join-tables";
 const APPEND_ROWS: &str = "append-rows";
 const READ_FILE: &str = "read-file";
+const PIVOT_TABLE: &str = "pivot-table";
+const UNPIVOT_TABLE: &str = "unpivot-table";
+const TRANSPOSE_TABLE: &str = "transpose-table";
+const ROLLUP_ROWS: &str = "rollup-rows";
+const WINDOW_COLUMN: &str = "window-column";
+const NORMALISE_TABLE: &str = "normalise-table";
+const SPLIT_TABLE: &str = "split-table";
+const CORRELATE_COLUMNS: &str = "correlate-columns";
 const REORDER_COLUMNS: &str = "reorder-columns";
 const SPLIT_COLUMN: &str = "split-column";
 const PROMOTE_HEADERS: &str = "promote-headers";
@@ -284,6 +292,14 @@ fn list_prints_each_operation_with_a_sentence() {
         JOIN_TABLES,
         APPEND_ROWS,
         READ_FILE,
+        PIVOT_TABLE,
+        UNPIVOT_TABLE,
+        TRANSPOSE_TABLE,
+        ROLLUP_ROWS,
+        WINDOW_COLUMN,
+        NORMALISE_TABLE,
+        SPLIT_TABLE,
+        CORRELATE_COLUMNS,
         REORDER_COLUMNS,
         SPLIT_COLUMN,
         PROMOTE_HEADERS,
@@ -321,6 +337,14 @@ fn list_prints_each_operation_with_a_sentence() {
         JOIN_TABLES,
         APPEND_ROWS,
         READ_FILE,
+        PIVOT_TABLE,
+        UNPIVOT_TABLE,
+        TRANSPOSE_TABLE,
+        ROLLUP_ROWS,
+        WINDOW_COLUMN,
+        NORMALISE_TABLE,
+        SPLIT_TABLE,
+        CORRELATE_COLUMNS,
         REORDER_COLUMNS,
         SPLIT_COLUMN,
         PROMOTE_HEADERS,
@@ -537,6 +561,14 @@ fn describe_prints_each_operator_and_each_operation_in_its_own_keys() {
         JOIN_TABLES,
         APPEND_ROWS,
         READ_FILE,
+        PIVOT_TABLE,
+        UNPIVOT_TABLE,
+        TRANSPOSE_TABLE,
+        ROLLUP_ROWS,
+        WINDOW_COLUMN,
+        NORMALISE_TABLE,
+        SPLIT_TABLE,
+        CORRELATE_COLUMNS,
         REORDER_COLUMNS,
         SPLIT_COLUMN,
         PROMOTE_HEADERS,
@@ -912,6 +944,14 @@ fn list_prints_the_operations_and_no_operator() {
             JOIN_TABLES,
             APPEND_ROWS,
             READ_FILE,
+            PIVOT_TABLE,
+            UNPIVOT_TABLE,
+            TRANSPOSE_TABLE,
+            ROLLUP_ROWS,
+            WINDOW_COLUMN,
+            NORMALISE_TABLE,
+            SPLIT_TABLE,
+            CORRELATE_COLUMNS,
             REORDER_COLUMNS,
             SPLIT_COLUMN,
             PROMOTE_HEADERS,
