@@ -581,6 +581,40 @@ fn encode_column_runs_one_hot_label_target_and_collapse() {
 
     p.ok(&["run"]);
 
+    // Pin the exact output column lists: DuckDB PIVOT omits NULL keys, so neither step
+    // emits an extra `NULL` column and only `oh_region` adds `region_missing`.
+    assert_eq!(
+        p.columns("oh_region"),
+        [
+            "id",
+            "customer",
+            "region",
+            "product",
+            "amount",
+            "order_date",
+            "tags",
+            "raw_qty",
+            "region_north",
+            "region_south",
+            "region_missing",
+        ]
+    );
+    assert_eq!(
+        p.columns("oh_region_nonull"),
+        [
+            "id",
+            "customer",
+            "region",
+            "product",
+            "amount",
+            "order_date",
+            "tags",
+            "raw_qty",
+            "region_north",
+            "region_south",
+        ]
+    );
+
     let db = p.db();
     let missing_flag: i32 = db
         .query_row(
@@ -591,11 +625,6 @@ fn encode_column_runs_one_hot_label_target_and_collapse() {
         .unwrap();
     assert_eq!(missing_flag, 1);
 
-    // Without include_null, no missing indicator column is emitted and NULL rows get all 0s.
-    assert!(
-        !p.columns("oh_region_nonull")
-            .contains(&"region_missing".to_string())
-    );
     let nonull_flags: (i32, i32) = db
         .query_row(
             "SELECT region_north, region_south FROM oh_region_nonull WHERE id = 5",

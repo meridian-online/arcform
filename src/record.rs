@@ -6671,7 +6671,7 @@ fn read_file_parameters() -> serde_json::Value {
 
 /// Escape `text` for inclusion inside a single-quoted SQL string literal by
 /// doubling every `'`.
-fn sql_string(text: &str) -> String {
+fn sql_escape(text: &str) -> String {
     text.replace('\'', "''")
 }
 
@@ -6952,7 +6952,7 @@ fn split_column_sql(recording: &Recording) -> String {
     let mut renames = String::new();
     match mode {
         "delimiter" => {
-            let delim = sql_string(recording.text("delimiter"));
+            let delim = sql_escape(recording.text("delimiter"));
             for (i, target) in into.iter().enumerate() {
                 let idx = i + 1;
                 let tmp = format!("__arc_split_{idx}");
@@ -6966,7 +6966,7 @@ fn split_column_sql(recording: &Recording) -> String {
             }
         }
         "list" => {
-            let delim = sql_string(recording.text("delimiter"));
+            let delim = sql_escape(recording.text("delimiter"));
             if let Some(target) = into.first() {
                 projections.push(format!(
                     "string_split(CAST({source} AS VARCHAR), '{delim}') AS __arc_split_1"
@@ -7124,8 +7124,8 @@ __arc_deduped(column_index, column_name, final_name, used) AS (\
 fn promote_headers_sql(recording: &Recording) -> String {
     let table = quote_ident(recording.name);
     let from = from_ident(recording.on);
-    let from_lit = sql_string(&from);
-    let raw_lit = sql_string(recording.on);
+    let from_lit = sql_escape(&from);
+    let raw_lit = sql_escape(recording.on);
     let mode = recording
         .arguments
         .get("mode")
@@ -7410,7 +7410,7 @@ fn metadata_comment_sql(
             payload.insert(key.to_string(), value.into());
         }
     }
-    let comment = sql_string(&serde_json::Value::Object(payload).to_string());
+    let comment = sql_escape(&serde_json::Value::Object(payload).to_string());
     format!("COMMENT ON COLUMN {table}.{col} IS '{comment}';\n")
 }
 
@@ -7697,7 +7697,7 @@ fn encode_column_sql(recording: &Recording) -> String {
                 {
                     let idx = i + 1;
                     let tmp = format!("__arc_enc_{idx}");
-                    let cat_lit = sql_string(cat);
+                    let cat_lit = sql_escape(cat);
                     let out_col = column_ident(&format!("{prefix}{cat}"));
                     projs.push(format!(
                         "CASE WHEN CAST({col} AS VARCHAR) = '{cat_lit}' THEN 1 ELSE 0 END AS {tmp}"
@@ -7720,14 +7720,14 @@ fn encode_column_sql(recording: &Recording) -> String {
                     projs.join(", "),
                 )
             } else {
-                let pref_lit = sql_string(&prefix);
-                let raw_lit = sql_string(recording.on);
+                let pref_lit = sql_escape(&prefix);
+                let raw_lit = sql_escape(recording.on);
                 let kept_filter = if keep_source {
                     String::new()
                 } else {
                     format!(
                         " AND lower(c.column_name) <> lower('{}')",
-                        sql_string(raw_col)
+                        sql_escape(raw_col)
                     )
                 };
                 let guards = format!(
@@ -7795,7 +7795,7 @@ fn encode_column_sql(recording: &Recording) -> String {
                         .iter()
                         .filter_map(serde_json::Value::as_str)
                         .enumerate()
-                        .map(|(i, c)| format!("WHEN '{}' THEN {i}", sql_string(c)))
+                        .map(|(i, c)| format!("WHEN '{}' THEN {i}", sql_escape(c)))
                         .collect();
                     format!(
                         "CASE CAST({col} AS VARCHAR) {} ELSE NULL END",
@@ -7858,7 +7858,7 @@ fn encode_column_sql(recording: &Recording) -> String {
             let branches = cols
                 .iter()
                 .zip(idents.iter())
-                .map(|(raw, ident)| format!("WHEN {ident} = 1 THEN '{}'", sql_string(raw)))
+                .map(|(raw, ident)| format!("WHEN {ident} = 1 THEN '{}'", sql_escape(raw)))
                 .collect::<Vec<_>>()
                 .join(" ");
             let into = recording.column("into");
