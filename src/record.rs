@@ -70,6 +70,8 @@ use crate::error::{Error, Result};
 use crate::manifest::{MANIFEST_FILENAME, Manifest};
 use crate::words::Stage;
 
+mod table_ops;
+
 /// The one-line header every generated model file opens with. The text after
 /// the marker is the caller's provenance note — which tool wrote the file and
 /// what interaction it captured. Presence of the marker on the first line is
@@ -1832,6 +1834,14 @@ const CATALOGUE: &[Operation] = &[
         reads_checks: None,
         notes: Some(read_file_notes),
     },
+    table_ops::PIVOT_TABLE_OP,
+    table_ops::UNPIVOT_TABLE_OP,
+    table_ops::TRANSPOSE_TABLE_OP,
+    table_ops::ROLLUP_ROWS_OP,
+    table_ops::WINDOW_COLUMN_OP,
+    table_ops::NORMALISE_TABLE_OP,
+    table_ops::SPLIT_TABLE_OP,
+    table_ops::CORRELATE_COLUMNS_OP,
 ];
 
 /// The `parameters` schema of [`FILTER_ROWS`]: one required string, `where`.
@@ -9735,7 +9745,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(seen, 45, "the column arguments the catalogue holds changed");
+        assert_eq!(seen, 61, "the column arguments the catalogue holds changed");
         let new_ones = |op: &str| -> Vec<String> {
             let schema = (operation(op).unwrap().parameters)();
             schema["properties"]

@@ -3342,6 +3342,714 @@
    "long_name": "read-file",
    "sentence": "Read a delimited, Parquet or JSON file into a table, picking the reader from the file's ending.",
    "title": "Read a file"
+  },
+  {
+   "aliases": [
+    {
+     "source": "SQLMesh",
+     "word": "@PIVOT"
+    },
+    {
+     "source": "OpenRefine",
+     "word": "Columnize by key/value columns"
+    },
+    {
+     "word": "Cross Tab"
+    },
+    {
+     "source": "KNIME",
+     "word": "DB Pivot"
+    },
+    {
+     "source": "DuckDB",
+     "word": "PIVOT"
+    },
+    {
+     "word": "Pivot Rows to Columns"
+    },
+    {
+     "word": "Table.Pivot"
+    },
+    {
+     "word": "tPivotToColumnsDelimited"
+    },
+    {
+     "source": "Polars",
+     "word": "unstack"
+    }
+   ],
+   "long_name": "pivot-table",
+   "sentence": "Turn distinct values of one or more columns into new columns, aggregating a measure for each cell.",
+   "title": "Pivot a table"
+  },
+  {
+   "aliases": [
+    {
+     "word": "Arrange"
+    },
+    {
+     "word": "De-Pivot"
+    },
+    {
+     "source": "Polars",
+     "word": "melt"
+    },
+    {
+     "source": "VisiData",
+     "word": "melt-regex"
+    },
+    {
+     "word": "Pivot"
+    },
+    {
+     "word": "Pivot columns to rows"
+    },
+    {
+     "word": "Table.Unpivot"
+    },
+    {
+     "word": "Table.UnpivotOtherColumns"
+    },
+    {
+     "word": "Transpose"
+    },
+    {
+     "source": "OpenRefine",
+     "word": "Transpose cells across columns into rows"
+    },
+    {
+     "source": "DuckDB",
+     "word": "UNPIVOT"
+    },
+    {
+     "word": "Unpivot Columns To Rows"
+    },
+    {
+     "word": "Use wildcard search to pivot"
+    }
+   ],
+   "long_name": "unpivot-table",
+   "sentence": "Melt chosen columns into rows with a name column and a value column.",
+   "title": "Unpivot a table"
+  },
+  {
+   "aliases": [
+    {
+     "source": "KNIME",
+     "word": "Table Transposer"
+    },
+    {
+     "word": "Table.Transpose"
+    },
+    {
+     "source": "Polars",
+     "word": "transpose"
+    }
+   ],
+   "long_name": "transpose-table",
+   "sentence": "Swap a table's rows and columns so each row becomes a column and each column becomes a row.",
+   "title": "Transpose a table"
+  },
+  {
+   "aliases": [
+    {
+     "source": "DataFusion",
+     "word": "CUBE"
+    },
+    {
+     "source": "DataFusion",
+     "word": "grouping"
+    },
+    {
+     "source": "DuckDB",
+     "word": "GROUPING SETS"
+    },
+    {
+     "source": "DataFusion",
+     "word": "ROLLUP"
+    }
+   ],
+   "long_name": "rollup-rows",
+   "sentence": "Summarise rows with hierarchical subtotals, all grouping combinations, or custom grouping sets.",
+   "title": "Add subtotals"
+  },
+  {
+   "aliases": [
+    {
+     "source": "VisiData",
+     "word": "addcol-aggregate"
+    },
+    {
+     "source": "VisiData",
+     "word": "addcol-delta"
+    },
+    {
+     "source": "VisiData",
+     "word": "addcol-window"
+    },
+    {
+     "source": "Apache Hop",
+     "word": "Analytic Query"
+    },
+    {
+     "source": "Apache NiFi",
+     "word": "AttributeRollingWindow"
+    },
+    {
+     "source": "Apache Hop",
+     "word": "Beam timestamp"
+    },
+    {
+     "source": "Apache Hop",
+     "word": "Beam window"
+    },
+    {
+     "source": "Polars",
+     "word": "cum_count"
+    },
+    {
+     "source": "Polars",
+     "word": "cum_fold"
+    },
+    {
+     "source": "Polars",
+     "word": "cum_max"
+    },
+    {
+     "source": "Polars",
+     "word": "cum_min"
+    },
+    {
+     "source": "Polars",
+     "word": "cum_prod"
+    },
+    {
+     "source": "Polars",
+     "word": "cum_reduce"
+    },
+    {
+     "source": "Polars",
+     "word": "cum_sum"
+    },
+    {
+     "source": "Polars",
+     "word": "cum_sum_horizontal"
+    },
+    {
+     "word": "Cumulative"
+    },
+    {
+     "source": "Polars",
+     "word": "cumulative_eval"
+    },
+    {
+     "source": "Polars",
+     "word": "diff"
+    },
+    {
+     "word": "Difference From"
+    },
+    {
+     "word": "Distribute total"
+    },
+    {
+     "source": "Polars",
+     "word": "ewm_mean"
+    },
+    {
+     "source": "Polars",
+     "word": "ewm_mean_by"
+    },
+    {
+     "source": "Polars",
+     "word": "ewm_std"
+    },
+    {
+     "source": "Polars",
+     "word": "ewm_sum"
+    },
+    {
+     "source": "Polars",
+     "word": "ewm_sum_by"
+    },
+    {
+     "source": "Polars",
+     "word": "ewm_var"
+    },
+    {
+     "source": "OpenRefine",
+     "word": "facetCount"
+    },
+    {
+     "word": "First Value"
+    },
+    {
+     "source": "DuckDB",
+     "word": "first_value"
+    },
+    {
+     "word": "FIXED"
+    },
+    {
+     "word": "Fixed LOD"
+    },
+    {
+     "word": "Generate Session ID"
+    },
+    {
+     "source": "DuckDB",
+     "word": "lag"
+    },
+    {
+     "source": "KNIME",
+     "word": "Lag Column"
+    },
+    {
+     "word": "Last Value"
+    },
+    {
+     "source": "DuckDB",
+     "word": "last_value"
+    },
+    {
+     "source": "DuckDB",
+     "word": "lead"
+    },
+    {
+     "word": "LOOKUP"
+    },
+    {
+     "source": "KNIME",
+     "word": "Moving Aggregator"
+    },
+    {
+     "source": "KNIME",
+     "word": "Moving Average"
+    },
+    {
+     "word": "Moving Average Filter"
+    },
+    {
+     "word": "Moving Calculation"
+    },
+    {
+     "word": "Multi-Row Formula"
+    },
+    {
+     "word": "NEXT"
+    },
+    {
+     "source": "DuckDB",
+     "word": "nth_value"
+    },
+    {
+     "source": "Ibis",
+     "word": "NthValue"
+    },
+    {
+     "source": "Polars",
+     "word": "over"
+    },
+    {
+     "word": "PARTITION"
+    },
+    {
+     "source": "Polars",
+     "word": "pct_change"
+    },
+    {
+     "word": "Percent Difference From"
+    },
+    {
+     "word": "percent_of_total"
+    },
+    {
+     "word": "PREV"
+    },
+    {
+     "source": "Polars",
+     "word": "rolling"
+    },
+    {
+     "source": "Polars",
+     "word": "rolling_corr"
+    },
+    {
+     "source": "Polars",
+     "word": "rolling_cov"
+    },
+    {
+     "source": "Polars",
+     "word": "rolling_kurtosis"
+    },
+    {
+     "source": "Polars",
+     "word": "rolling_map"
+    },
+    {
+     "source": "Polars",
+     "word": "rolling_max"
+    },
+    {
+     "source": "Polars",
+     "word": "rolling_max_by"
+    },
+    {
+     "source": "Polars",
+     "word": "rolling_mean"
+    },
+    {
+     "source": "Polars",
+     "word": "rolling_mean_by"
+    },
+    {
+     "source": "Polars",
+     "word": "rolling_median"
+    },
+    {
+     "source": "Polars",
+     "word": "rolling_median_by"
+    },
+    {
+     "source": "Polars",
+     "word": "rolling_min"
+    },
+    {
+     "source": "Polars",
+     "word": "rolling_min_by"
+    },
+    {
+     "source": "Polars",
+     "word": "rolling_quantile"
+    },
+    {
+     "source": "Polars",
+     "word": "rolling_quantile_by"
+    },
+    {
+     "source": "Polars",
+     "word": "rolling_rank"
+    },
+    {
+     "source": "Polars",
+     "word": "rolling_rank_by"
+    },
+    {
+     "source": "Polars",
+     "word": "rolling_skew"
+    },
+    {
+     "source": "Polars",
+     "word": "rolling_std"
+    },
+    {
+     "source": "Polars",
+     "word": "rolling_std_by"
+    },
+    {
+     "source": "Polars",
+     "word": "rolling_sum"
+    },
+    {
+     "source": "Polars",
+     "word": "rolling_sum_by"
+    },
+    {
+     "source": "Polars",
+     "word": "rolling_var"
+    },
+    {
+     "source": "Polars",
+     "word": "rolling_var_by"
+    },
+    {
+     "word": "ROLLINGAVERAGE"
+    },
+    {
+     "word": "ROLLINGCOUNTA"
+    },
+    {
+     "word": "ROLLINGKTHLARGEST"
+    },
+    {
+     "word": "ROLLINGKTHLARGESTUNIQUE"
+    },
+    {
+     "word": "ROLLINGLIST"
+    },
+    {
+     "word": "ROLLINGMAX"
+    },
+    {
+     "word": "ROLLINGMAXDATE"
+    },
+    {
+     "word": "ROLLINGMIN"
+    },
+    {
+     "word": "ROLLINGMINDATE"
+    },
+    {
+     "word": "ROLLINGMODE"
+    },
+    {
+     "word": "ROLLINGMODEDATE"
+    },
+    {
+     "word": "ROLLINGSTDEV"
+    },
+    {
+     "word": "ROLLINGSTDEVSAMP"
+    },
+    {
+     "word": "ROLLINGSUM"
+    },
+    {
+     "word": "ROLLINGVAR"
+    },
+    {
+     "word": "ROLLINGVARSAMP"
+    },
+    {
+     "word": "Running Calculation"
+    },
+    {
+     "word": "Running Total"
+    },
+    {
+     "word": "RUNNING_AVG"
+    },
+    {
+     "word": "RUNNING_SUM"
+    },
+    {
+     "word": "running_total"
+    },
+    {
+     "word": "SESSION"
+    },
+    {
+     "word": "Sessionize"
+    },
+    {
+     "source": "Polars",
+     "word": "shift"
+    },
+    {
+     "word": "Shift column up/down"
+    },
+    {
+     "word": "Sliding aggregation"
+    },
+    {
+     "word": "tMemorizeRows"
+    },
+    {
+     "word": "Total/subtotals"
+    },
+    {
+     "word": "Tumbling Window"
+    },
+    {
+     "word": "tWindow"
+    },
+    {
+     "source": "DuckDB",
+     "word": "WINDOW"
+    },
+    {
+     "word": "Window Aggregate"
+    },
+    {
+     "source": "DataFusion",
+     "word": "WINDOW clause"
+    },
+    {
+     "source": "DataFusion",
+     "word": "Window Functions: Custom Window"
+    },
+    {
+     "source": "DataFusion",
+     "word": "Window Functions: Empty (OVER())"
+    },
+    {
+     "source": "DataFusion",
+     "word": "Window Functions: Partitioning and ordering"
+    },
+    {
+     "source": "Ibis",
+     "word": "WindowBoundary"
+    },
+    {
+     "source": "Ibis",
+     "word": "WindowFunction"
+    },
+    {
+     "word": "Windowing"
+    }
+   ],
+   "long_name": "window-column",
+   "sentence": "Add a new column computed across related rows, such as a running total, lag, lead, rank, or moving average.",
+   "title": "Calculate across rows"
+  },
+  {
+   "aliases": [
+    {
+     "source": "KNIME",
+     "word": "Column to Grid"
+    },
+    {
+     "word": "Make Columns"
+    },
+    {
+     "source": "Apache Hop",
+     "word": "Row Denormaliser"
+    },
+    {
+     "source": "Apache Hop",
+     "word": "Row Flattener"
+    },
+    {
+     "source": "Apache Hop",
+     "word": "Row Normaliser"
+    },
+    {
+     "source": "OpenRefine",
+     "word": "Show as records"
+    },
+    {
+     "source": "OpenRefine",
+     "word": "Transpose cells in rows into columns"
+    }
+   ],
+   "long_name": "normalise-table",
+   "sentence": "Flatten each group's values from a column into numbered columns on a single row.",
+   "title": "Gather rows into columns"
+  },
+  {
+   "aliases": [
+    {
+     "word": "Group Into Collection"
+    },
+    {
+     "source": "Polars",
+     "word": "partition_by"
+    },
+    {
+     "source": "Apache NiFi",
+     "word": "PartitionRecord"
+    },
+    {
+     "source": "Apache NiFi",
+     "word": "ScriptedPartitionRecord"
+    },
+    {
+     "source": "Apache NiFi",
+     "word": "SegmentContent"
+    },
+    {
+     "source": "Apache NiFi",
+     "word": "SplitAvro"
+    },
+    {
+     "source": "Apache NiFi",
+     "word": "SplitContent"
+    },
+    {
+     "source": "Apache NiFi",
+     "word": "SplitExcel"
+    },
+    {
+     "source": "Apache NiFi",
+     "word": "SplitPCAP"
+    },
+    {
+     "source": "Apache NiFi",
+     "word": "SplitRecord"
+    },
+    {
+     "source": "Apache NiFi",
+     "word": "SplitText"
+    },
+    {
+     "word": "Table.Partition"
+    },
+    {
+     "word": "Table.Split"
+    },
+    {
+     "word": "Table.SplitAt"
+    }
+   ],
+   "long_name": "split-table",
+   "sentence": "Divide a table into branches or chunks by a key, a row count, a number of parts, or a condition.",
+   "title": "Split a table"
+  },
+  {
+   "aliases": [
+    {
+     "word": "Association Analysis"
+    },
+    {
+     "word": "ColumnCorrelation"
+    },
+    {
+     "word": "Contingency Table"
+    },
+    {
+     "source": "DuckDB",
+     "word": "corr"
+    },
+    {
+     "word": "Correlation Matrix"
+    },
+    {
+     "source": "DuckDB",
+     "word": "covar_pop"
+    },
+    {
+     "source": "DuckDB",
+     "word": "covar_samp"
+    },
+    {
+     "word": "Covariance Matrix"
+    },
+    {
+     "source": "KNIME",
+     "word": "Cronbach Alpha"
+    },
+    {
+     "source": "KNIME",
+     "word": "Crosstab"
+    },
+    {
+     "source": "KNIME",
+     "word": "Linear Correlation"
+    },
+    {
+     "word": "Mutual Information Matrix"
+    },
+    {
+     "word": "Pearson Correlation"
+    },
+    {
+     "source": "KNIME",
+     "word": "Rank Correlation"
+    },
+    {
+     "word": "Spearman Correlation"
+    },
+    {
+     "source": "KNIME",
+     "word": "Standardized Cronbach Alpha"
+    },
+    {
+     "word": "Transition Matrix"
+    }
+   ],
+   "long_name": "correlate-columns",
+   "sentence": "Compute pairwise correlations, covariances, or a cross-tabulation across chosen columns.",
+   "title": "Measure correlation"
   }
  ],
  "version": 1
