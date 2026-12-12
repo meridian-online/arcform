@@ -375,15 +375,18 @@ impl StateBackend for DuckDbStateBackend {
         let last_success_sql_hash = if status == StepStatus::Success {
             sql_hash.to_string()
         } else {
-            conn.query_row(
+            match conn.query_row(
                 "SELECT CASE WHEN coalesce(last_success_sql_hash, '') <> '' \
                  THEN last_success_sql_hash \
                  WHEN status = 'success' THEN sql_hash ELSE '' END \
                  FROM _arcform_state WHERE step_name = ?1",
                 [step_name],
                 |row| row.get::<_, String>(0),
-            )
-            .unwrap_or_default()
+            ) {
+                Ok(hash) => hash,
+                Err(duckdb::Error::QueryReturnedNoRows) => String::new(),
+                Err(e) => return Err(Error::StateBackend(e.to_string())),
+            }
         };
         conn.execute(
             "INSERT OR REPLACE INTO _arcform_state (step_name, sql_hash, artifact_hash, pack_hash, param_hash, remote_state, input_hash, last_success_sql_hash, last_run_at, status)

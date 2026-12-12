@@ -1,10 +1,10 @@
 //! End-to-end integration tests for the four local acquisition and DDL
 //! catalogue operations:
 //!
-//!   1. `read-delimited` (`acquire.file.delimited`)
-//!   2. `list-files` (`acquire.filesystem`)
-//!   3. `generate-rows` (`acquire.generate`)
-//!   4. `manage-ddl` (`control.ddl`)
+//!   1. `read-delimited`
+//!   2. `list-files`
+//!   3. `generate-rows`
+//!   4. `manage-ddl`
 //!
 //! Each operation is recorded through the real `arc` binary, verified with
 //! `arc operation read` (`as_recorded: true`), executed against DuckDB via

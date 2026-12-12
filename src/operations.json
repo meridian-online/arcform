@@ -5042,7 +5042,7 @@
    ],
    "long_name": "list-files",
    "sentence": "List files matching a path or glob pattern with their sizes and modification timestamps.",
-   "title": "List files and folders"
+   "title": "List files in a folder"
   },
   {
    "aliases": [
