@@ -24,10 +24,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::ControlFlow;
 
 use sqlparser::ast::{
-    AlterTable, AlterView, AlterViewOperation, CopySource, CopyTarget, CreateView, Expr, FromTable,
-    FunctionArg, FunctionArgExpr, InTarget, Insert, Merge, MergeAction, MergeInsertKind,
-    MergeUpdateKind, ObjectName, Statement, TableFactor, TableFunctionArgs, TableObject,
-    TableWithJoins, Update, UpdateTableFromKind, Value, visit_expressions,
+    AlterTable, AlterTableOperation, AlterView, AlterViewOperation, CopySource, CopyTarget,
+    CreateView, Expr, FromTable, FunctionArg, FunctionArgExpr, InTarget, Insert, Merge,
+    MergeAction, MergeInsertKind, MergeUpdateKind, ObjectName, RenameTableNameKind, Statement,
+    TableFactor, TableFunctionArgs, TableObject, TableWithJoins, Update, UpdateTableFromKind,
+    Value, visit_expressions,
 };
 use sqlparser::dialect::{
     BigQueryDialect, Dialect, DuckDbDialect, GenericDialect, MySqlDialect, PostgreSqlDialect,
@@ -1577,13 +1578,27 @@ fn extract_from_statement(stmt: &Statement, assets: &mut SqlAssets) {
             }
         }
 
-        // ALTER TABLE — modifies the asset (change), does not read data from it
-        Statement::AlterTable(AlterTable { name, .. }) => {
+        // ALTER TABLE — modifies the asset (change), and RENAME TO produces the new name
+        Statement::AlterTable(AlterTable {
+            name, operations, ..
+        }) => {
             assets.record_output(
                 object_name_to_string(name),
                 AssetKind::Table,
                 OutputVerb::Change,
             );
+            for op in operations {
+                if let AlterTableOperation::RenameTable { table_name } = op {
+                    let new_name = match table_name {
+                        RenameTableNameKind::As(n) | RenameTableNameKind::To(n) => n,
+                    };
+                    assets.record_output(
+                        object_name_to_string(new_name),
+                        AssetKind::Table,
+                        OutputVerb::Create,
+                    );
+                }
+            }
         }
 
         // ALTER VIEW — modifies the view (change), new query reads from tables (inputs)
@@ -2915,6 +2930,22 @@ mod tests {
             "truncate does not destroy the table"
         );
         assert!(assets.inputs.is_empty(), "truncate reads no table");
+    }
+
+    // ALTER TABLE ... RENAME TO records both the changed old name and the new table name.
+    #[test]
+    fn test_alter_table_rename_to_records_new_name() {
+        let sql = "ALTER TABLE items RENAME TO catalogue_items;";
+        let assets = sqlparser_assets(sql).unwrap();
+        assert!(assets.changes.contains("items"), "old table is changed");
+        assert!(
+            assets.creates.contains("catalogue_items"),
+            "renamed table is created"
+        );
+        assert!(
+            assets.outputs.contains("catalogue_items"),
+            "renamed table is in outputs"
+        );
     }
 
     // DROP VIEW also populates destroys.

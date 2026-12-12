@@ -682,15 +682,23 @@ fn attach(w: &mut Words) -> Frame {
     }
 }
 
-/// `ALTER TABLE [IF EXISTS] name …` changes the table it names. An `ALTER` of anything else
-/// is not framed.
+/// `ALTER TABLE [IF EXISTS] name …` changes the table it names, and `RENAME TO new_name`
+/// also produces the new table name so downstream steps can reference it. An `ALTER` of
+/// anything else is not framed.
 fn alter(w: &mut Words) -> Option<Frame> {
     if !w.eat("table") {
         return None;
     }
     w.eat_all(&["if", "exists"]);
+    let target = w.name()?;
+    let mut produces = vec![Relation::Table(target)];
+    if w.eat_all(&["rename", "to"])
+        && let Some(new_name) = w.name()
+    {
+        produces.push(Relation::Table(new_name));
+    }
     Some(Frame {
-        produces: vec![Relation::Table(w.name()?)],
+        produces,
         ..Frame::empty(Form::Alter)
     })
 }
@@ -3069,7 +3077,7 @@ mod tests {
             alter.iter().map(shape).collect::<Vec<_>>(),
             [
                 expect(Form::Alter, &[], &["t"]),
-                expect(Form::Alter, &[], &["s.t"]),
+                expect(Form::Alter, &[], &["s.t", "u"]),
                 expect(Form::Unread("ALTER".to_string()), &[], &[]),
             ]
         );

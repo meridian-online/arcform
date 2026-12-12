@@ -1263,6 +1263,29 @@ fn manage_ddl_covers_remaining_alter_actions_unique_index_and_custom_target() {
         "--arg",
         "new_name=catalogue_items",
     ]);
+    // Downstream steps can immediately target the renamed table at record time.
+    p.ok(&[
+        "operation",
+        "record",
+        "manage-ddl",
+        "--name",
+        "empty_catalogue_items",
+        "--arg",
+        "action=truncate_table",
+        "--arg",
+        "target=catalogue_items",
+    ]);
+    p.ok(&[
+        "operation",
+        "record",
+        "filter-rows",
+        "--on",
+        "catalogue_items",
+        "--name",
+        "active_catalogue_items",
+        "--arg",
+        "where=id > 0",
+    ]);
 
     let run_out = p.arc(&["run"]);
     assert!(
@@ -1277,6 +1300,13 @@ fn manage_ddl_covers_remaining_alter_actions_unique_index_and_custom_target() {
     );
     assert_eq!(
         p.columns_with_types("catalogue_items"),
+        vec![
+            ("id".to_string(), "INTEGER".to_string()),
+            ("sku".to_string(), "VARCHAR".to_string()),
+        ]
+    );
+    assert_eq!(
+        p.columns_with_types("active_catalogue_items"),
         vec![
             ("id".to_string(), "INTEGER".to_string()),
             ("sku".to_string(), "VARCHAR".to_string()),
