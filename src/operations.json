@@ -2895,6 +2895,251 @@
   {
    "aliases": [
     {
+     "word": "Candidate Pairs (Blocking)"
+    },
+    {
+     "word": "Fuzzy Deduplicate"
+    },
+    {
+     "source": "Apache Hop",
+     "word": "Fuzzy match"
+    },
+    {
+     "word": "Record Linkage"
+    },
+    {
+     "word": "Record Match"
+    },
+    {
+     "word": "Table.FuzzyJoin"
+    },
+    {
+     "word": "Table.FuzzyNestedJoin"
+    },
+    {
+     "word": "tBlockedFuzzyJoin"
+    },
+    {
+     "word": "Text Similarity"
+    },
+    {
+     "word": "tFuzzyJoin"
+    },
+    {
+     "word": "tFuzzyMatch"
+    },
+    {
+     "word": "tFuzzyUniqRow"
+    },
+    {
+     "word": "tMatchPairing"
+    },
+    {
+     "word": "tRecordMatching"
+    }
+   ],
+   "long_name": "join-fuzzy",
+   "sentence": "Join two tables where text keys approximately match by string similarity or edit distance.",
+   "title": "Join on approximate matches"
+  },
+  {
+   "aliases": [
+    {
+     "word": "Make Group"
+    },
+    {
+     "word": "Match Grouping (Cluster IDs)"
+    },
+    {
+     "word": "Table.FuzzyGroup"
+    },
+    {
+     "word": "tMatchGroup"
+    }
+   ],
+   "long_name": "group-matches",
+   "sentence": "Turn matched record pairs into one cluster id per record by following matches transitively.",
+   "title": "Group matched records"
+  },
+  {
+   "aliases": [
+    {
+     "word": "Alter row"
+    },
+    {
+     "source": "dbt",
+     "word": "check"
+    },
+    {
+     "source": "Apache Hop",
+     "word": "Combination lookup/update"
+    },
+    {
+     "word": "datavault_hub"
+    },
+    {
+     "word": "datavault_link"
+    },
+    {
+     "word": "datavault_satellite"
+    },
+    {
+     "source": "KNIME",
+     "word": "DB Merger"
+    },
+    {
+     "source": "dbt",
+     "word": "delete+insert"
+    },
+    {
+     "source": "Apache Hop",
+     "word": "Dimension lookup/update"
+    },
+    {
+     "source": "dbt",
+     "word": "incremental"
+    },
+    {
+     "word": "Incremental refresh"
+    },
+    {
+     "source": "SQLMesh",
+     "word": "INCREMENTAL_BY_PARTITION"
+    },
+    {
+     "source": "SQLMesh",
+     "word": "INCREMENTAL_BY_TIME_RANGE"
+    },
+    {
+     "source": "SQLMesh",
+     "word": "INCREMENTAL_BY_UNIQUE_KEY"
+    },
+    {
+     "source": "DuckDB",
+     "word": "INSERT"
+    },
+    {
+     "source": "Apache Hop",
+     "word": "Insert / Update"
+    },
+    {
+     "source": "dbt",
+     "word": "insert_overwrite"
+    },
+    {
+     "source": "VisiData",
+     "word": "join-cols-merge"
+    },
+    {
+     "source": "VisiData",
+     "word": "join-selected-merge"
+    },
+    {
+     "source": "VisiData",
+     "word": "join-sheets-all-merge"
+    },
+    {
+     "source": "VisiData",
+     "word": "join-sheets-top2-merge"
+    },
+    {
+     "source": "dbt",
+     "word": "merge"
+    },
+    {
+     "word": "Merge / Upsert"
+    },
+    {
+     "source": "DuckDB",
+     "word": "MERGE INTO"
+    },
+    {
+     "word": "mergeDynamicFrame"
+    },
+    {
+     "source": "dbt",
+     "word": "microbatch"
+    },
+    {
+     "word": "SCD Type 1"
+    },
+    {
+     "word": "SCD Type 2"
+    },
+    {
+     "word": "SCD Type 3"
+    },
+    {
+     "word": "scd2_by_column"
+    },
+    {
+     "word": "scd2_by_time"
+    },
+    {
+     "source": "SQLMesh",
+     "word": "SCD_TYPE_2_BY_COLUMN"
+    },
+    {
+     "source": "SQLMesh",
+     "word": "SCD_TYPE_2_BY_TIME"
+    },
+    {
+     "source": "dbt",
+     "word": "snapshot"
+    },
+    {
+     "source": "Apache Hop",
+     "word": "Spark lake table merge"
+    },
+    {
+     "source": "Apache Hop",
+     "word": "Synchronize after merge"
+    },
+    {
+     "source": "KNIME",
+     "word": "Table Updater"
+    },
+    {
+     "word": "tIcebergMerge"
+    },
+    {
+     "word": "time_interval"
+    },
+    {
+     "source": "dbt",
+     "word": "timestamp"
+    },
+    {
+     "word": "tSQLTemplateMerge"
+    },
+    {
+     "word": "tSqoopMerge"
+    },
+    {
+     "source": "Polars",
+     "word": "update"
+    }
+   ],
+   "long_name": "merge-tables",
+   "sentence": "Merge incoming rows into a baseline table by upsert, update, insert, sync flag, slice replacement or history tracking.",
+   "title": "Merge into a table"
+  },
+  {
+   "aliases": [
+    {
+     "word": "Survivorship (Golden Record)"
+    },
+    {
+     "word": "tRuleSurvivorship"
+    }
+   ],
+   "long_name": "pick-survivor",
+   "sentence": "Collapse each group of matched records into one surviving record by per-field rules.",
+   "title": "Pick a surviving record"
+  },
+  {
+   "aliases": [
+    {
      "source": "mlpack",
      "word": "ArmaASCII"
     },

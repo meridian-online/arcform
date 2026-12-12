@@ -673,6 +673,22 @@ const COMPARE_TABLES: &str = "compare-tables";
 /// overlapping intervals, written once as [`FILTER_ROWS`] is.
 const JOIN_RANGE: &str = "join-range";
 
+/// The long name of the operation that joins two tables on approximate string
+/// similarity, written once as [`FILTER_ROWS`] is.
+const JOIN_FUZZY: &str = "join-fuzzy";
+
+/// The long name of the operation that groups matched pairs into cluster ids,
+/// written once as [`FILTER_ROWS`] is.
+const GROUP_MATCHES: &str = "group-matches";
+
+/// The long name of the operation that merges an incoming table into a target
+/// table, written once as [`FILTER_ROWS`] is.
+const MERGE_TABLES: &str = "merge-tables";
+
+/// The long name of the operation that collapses each group of matched records
+/// into one surviving record, written once as [`FILTER_ROWS`] is.
+const PICK_SURVIVOR: &str = "pick-survivor";
+
 /// The long name of the operation that makes a table from a file, a glob of
 /// files or a URL, written once as [`FILTER_ROWS`] is.
 const READ_FILE: &str = "read-file";
@@ -774,7 +790,6 @@ impl Reads {
     }
 
     /// The table in an optional single role `role`, or `None` when omitted.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn maybe_one(&self, role: &str) -> Option<&str> {
         self.list(role).first().map(String::as_str)
     }
@@ -1647,6 +1662,161 @@ const CATALOGUE: &[Operation] = &[
         recognised: None,
         checks: Some(join_range_checks),
         reads_checks: Some(join_range_reads_checks),
+        notes: None,
+    },
+    Operation {
+        long_name: JOIN_FUZZY,
+        stage: Stage::Model,
+        summary: "Joins two tables on approximate string similarity or edit distance, with optional normalisation, blocking keys and top-match selection.",
+        reads: &[
+            Role {
+                name: "table",
+                kind: "table",
+                list: false,
+                required: true,
+                of: None,
+                min_items: None,
+                description: "The table joined to `other`, whose columns keep their names.",
+            },
+            Role {
+                name: "column",
+                kind: "column",
+                list: false,
+                required: false,
+                of: Some("table"),
+                min_items: None,
+                description: "The text column of `table` matched against `other`, which `left_column` names.",
+            },
+            Role {
+                name: "other",
+                kind: "table",
+                list: false,
+                required: true,
+                of: None,
+                min_items: None,
+                description: "The table joined to `table` on approximate text similarity, whose columns come through under `prefix`.",
+            },
+        ],
+        writes: &[STEP_TABLE],
+        parameters: join_fuzzy_parameters,
+        sql: join_fuzzy_sql,
+        recognised: None,
+        checks: Some(join_fuzzy_checks),
+        reads_checks: Some(join_fuzzy_reads_checks),
+        notes: None,
+    },
+    Operation {
+        long_name: GROUP_MATCHES,
+        stage: Stage::Model,
+        summary: "Assigns one cluster id to each transitively connected group of matched record ids.",
+        reads: &[
+            Role {
+                name: "table",
+                kind: "table",
+                list: false,
+                required: true,
+                of: None,
+                min_items: None,
+                description: "The table of matched record pairs, each row linking two record ids.",
+            },
+            Role {
+                name: "column",
+                kind: "column",
+                list: false,
+                required: false,
+                of: Some("table"),
+                min_items: None,
+                description: "A record id column in `table`, which `left_column` or `right_column` names.",
+            },
+            Role {
+                name: "nodes",
+                kind: "table",
+                list: false,
+                required: false,
+                of: None,
+                min_items: None,
+                description: "An optional table of all record ids so unmatched records also receive a singleton group id.",
+            },
+        ],
+        writes: &[STEP_TABLE],
+        parameters: group_matches_parameters,
+        sql: group_matches_sql,
+        recognised: None,
+        checks: Some(group_matches_checks),
+        reads_checks: Some(group_matches_reads_checks),
+        notes: None,
+    },
+    Operation {
+        long_name: MERGE_TABLES,
+        stage: Stage::Model,
+        summary: "Creates a merged table from a target and an incoming source by upsert, update, insert, sync flag, slice replacement or history tracking.",
+        reads: &[
+            Role {
+                name: "table",
+                kind: "table",
+                list: false,
+                required: true,
+                of: None,
+                min_items: None,
+                description: "The baseline target table copied and merged into the step's output table.",
+            },
+            Role {
+                name: "column",
+                kind: "column",
+                list: false,
+                required: false,
+                of: Some("table"),
+                min_items: None,
+                description: "A column of `table`, which `keys` or `columns` may name with others.",
+            },
+            Role {
+                name: "other",
+                kind: "table",
+                list: false,
+                required: true,
+                of: None,
+                min_items: None,
+                description: "The incoming source table merged into `table`.",
+            },
+        ],
+        writes: &[STEP_TABLE],
+        parameters: merge_tables_parameters,
+        sql: merge_tables_sql,
+        recognised: None,
+        checks: Some(merge_tables_checks),
+        reads_checks: Some(merge_tables_reads_checks),
+        notes: None,
+    },
+    Operation {
+        long_name: PICK_SURVIVOR,
+        stage: Stage::Model,
+        summary: "Collapses each group of matched records into one surviving record using per-field survivorship rules.",
+        reads: &[
+            Role {
+                name: "table",
+                kind: "table",
+                list: false,
+                required: true,
+                of: None,
+                min_items: None,
+                description: "The table of grouped records collapsed into one surviving row per group.",
+            },
+            Role {
+                name: "column",
+                kind: "column",
+                list: false,
+                required: false,
+                of: Some("table"),
+                min_items: None,
+                description: "A group key or field column of `table`, which `group_by` or `rules` names.",
+            },
+        ],
+        writes: &[STEP_TABLE],
+        parameters: pick_survivor_parameters,
+        sql: pick_survivor_sql,
+        recognised: None,
+        checks: Some(pick_survivor_checks),
+        reads_checks: None,
         notes: None,
     },
     Operation {
@@ -4154,7 +4324,7 @@ fn compare_tables_parameters() -> serde_json::Value {
                 "minItems": 1,
                 "description": "Key columns present in both `table` and `other` that match rows across versions. \
                     Required for `rows` and `cells` modes; optional for `summary` mode (omitting `keys` compares full multisets via `EXCEPT ALL`). \
-                    Duplicate non-null keys in either table fail the run.",
+                    Null or duplicate keys in either table fail the run.",
             },
             "columns": {
                 "type": "array",
@@ -4230,15 +4400,19 @@ fn compare_tables_sql(recording: &Recording) -> String {
 
     let keys: Vec<String> = raw_keys.iter().map(|k| column_ident(k)).collect();
     let keys_csv = keys.join(", ");
-    let not_null_keys = keys
+    let any_null_key = keys
         .iter()
-        .map(|k| format!("{k} IS NOT NULL"))
+        .map(|k| format!("{k} IS NULL"))
         .collect::<Vec<_>>()
-        .join(" AND ");
+        .join(" OR ");
     let dup_guards = format!(
-        "SELECT CASE WHEN EXISTS (SELECT 1 FROM {t} WHERE {not_null_keys} GROUP BY {keys_csv} HAVING count(*) > 1) \
+        "SELECT CASE WHEN EXISTS (SELECT 1 FROM {t} WHERE {any_null_key}) \
+         THEN error('compare-tables: null keys in table') END;\n\
+         SELECT CASE WHEN EXISTS (SELECT 1 FROM {o} WHERE {any_null_key}) \
+         THEN error('compare-tables: null keys in other') END;\n\
+         SELECT CASE WHEN EXISTS (SELECT 1 FROM {t} GROUP BY {keys_csv} HAVING count(*) > 1) \
          THEN error('compare-tables: duplicate keys in table') END;\n\
-         SELECT CASE WHEN EXISTS (SELECT 1 FROM {o} WHERE {not_null_keys} GROUP BY {keys_csv} HAVING count(*) > 1) \
+         SELECT CASE WHEN EXISTS (SELECT 1 FROM {o} GROUP BY {keys_csv} HAVING count(*) > 1) \
          THEN error('compare-tables: duplicate keys in other') END;"
     );
 
@@ -4265,11 +4439,11 @@ fn compare_tables_sql(recording: &Recording) -> String {
              {dup_guards}\n\
              CREATE OR REPLACE TABLE {step} AS\n\
              WITH __arc_old_cells AS (\n  \
-               FROM (SELECT {keys_csv}, {cast_cols} FROM {t} WHERE {not_null_keys})\n  \
+               FROM (SELECT {keys_csv}, {cast_cols} FROM {t})\n  \
                UNPIVOT INCLUDE NULLS (__arc_val FOR __arc_col IN ({cols_csv}))\n\
              ),\n\
              __arc_new_cells AS (\n  \
-               FROM (SELECT {keys_csv}, {cast_cols} FROM {o} WHERE {not_null_keys})\n  \
+               FROM (SELECT {keys_csv}, {cast_cols} FROM {o})\n  \
                UNPIVOT INCLUDE NULLS (__arc_val FOR __arc_col IN ({cols_csv}))\n\
              )\n\
              SELECT {old_keys}, __arc_old_cells.__arc_col AS column_name,\n       \
@@ -4928,6 +5102,1248 @@ fn join_range_reads_checks(
         return Err(refused(format!(
             "`{JOIN_RANGE}` reads `{other}` as both `table` and `other`; a table is not range-joined \
              to itself"
+        )));
+    }
+    Ok(())
+}
+
+/// The string similarity and edit-distance metrics [`JOIN_FUZZY`] supports.
+const FUZZY_METRICS: [&str; 5] = [
+    "jaro_winkler",
+    "jaro",
+    "jaccard",
+    "levenshtein",
+    "damerau_levenshtein",
+];
+
+/// The join kinds [`JOIN_FUZZY`] supports.
+const FUZZY_JOIN_KINDS: [&str; 2] = ["inner", "left"];
+
+/// The `parameters` schema of [`JOIN_FUZZY`]. Closed to any other key.
+fn join_fuzzy_parameters() -> serde_json::Value {
+    serde_json::json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["left_column", "threshold"],
+        "properties": {
+            "left_column": {
+                "type": "string",
+                "description": "The text column of `table` compared approximately against `other`.",
+                "x-kind": "column",
+                "x-of": ["table"],
+            },
+            "right_column": {
+                "type": "string",
+                "description": "The text column of `other` compared against `left_column`; defaults to `left_column`.",
+                "x-kind": "column",
+                "x-of": ["other"],
+            },
+            "metric": {
+                "type": "string",
+                "enum": FUZZY_METRICS,
+                "default": FUZZY_METRICS[0],
+                "description": "Similarity or edit-distance measure: `jaro_winkler` (default), `jaro` or `jaccard` \
+                    (higher is better, threshold in `[0, 1]`), or `levenshtein` or `damerau_levenshtein` \
+                    (lower is better, non-negative integer maximum edits).",
+            },
+            "threshold": {
+                "type": "number",
+                "description": "Minimum similarity (`0` to `1`) for similarity metrics, or maximum integer edit distance (`>= 0`) \
+                    for `levenshtein` and `damerau_levenshtein`.",
+            },
+            "kind": {
+                "type": "string",
+                "enum": FUZZY_JOIN_KINDS,
+                "default": FUZZY_JOIN_KINDS[0],
+                "description": "Which rows to keep: `inner` (default) keeps only matching pairs, \
+                    and `left` keeps every row of `table` with nulls where no row of `other` matches.",
+            },
+            "normalise": {
+                "type": "boolean",
+                "default": true,
+                "description": "Whether to trim, lower-case and strip accents (`lower(strip_accents(trim(...)))`) \
+                    before scoring (`true`, default) or compare text verbatim (`false`).",
+            },
+            "block_by": {
+                "type": "array",
+                "items": { "type": "string", "x-kind": "column", "x-of": ["table", "other"] },
+                "minItems": 1,
+                "description": "Optional exact-match blocking columns present in both `table` and `other` that must be equal \
+                    before computing string similarity.",
+            },
+            "best_only": {
+                "type": "boolean",
+                "default": false,
+                "description": "When `true`, keep only the single best-scoring match per row of `table` \
+                    (still preserving unmatched rows under `left` join).",
+            },
+            "score_column": {
+                "type": "string",
+                "description": "Optional new column name recording the computed similarity score or edit distance; \
+                    a name colliding with an existing output column fails the run.",
+                "x-kind": "column",
+                "x-new": true,
+            },
+            "prefix": {
+                "type": "string",
+                "description": "What each column of `other` is renamed with, put before its name; `<other>_` by default. \
+                    A prefix that is empty or holds a `\\` or a control character is refused.",
+            }
+        },
+    })
+}
+
+/// Returns `(duckdb_function_name, is_similarity)` for a `join-fuzzy` metric.
+fn fuzzy_metric_spec(metric: &str) -> (&'static str, bool) {
+    match metric {
+        "jaro_winkler" => ("jaro_winkler_similarity", true),
+        "jaro" => ("jaro_similarity", true),
+        "jaccard" => ("jaccard", true),
+        "levenshtein" => ("levenshtein", false),
+        "damerau_levenshtein" => ("damerau_levenshtein", false),
+        _ => ("jaro_winkler_similarity", true),
+    }
+}
+
+/// Formats a numeric JSON value cleanly for SQL output.
+fn format_sql_number(v: &serde_json::Value) -> String {
+    if let Some(i) = v.as_i64() {
+        i.to_string()
+    } else if let Some(u) = v.as_u64() {
+        u.to_string()
+    } else if let Some(f) = v.as_f64() {
+        if f.fract() == 0.0 && f.abs() < 1e15 {
+            format!("{:.1}", f)
+        } else {
+            f.to_string()
+        }
+    } else {
+        v.to_string()
+    }
+}
+
+/// The SQL step of [`JOIN_FUZZY`].
+fn join_fuzzy_sql(recording: &Recording) -> String {
+    let step = quote_ident(recording.name);
+    let other = recording.reads.one("other");
+    let (t, o) = (from_ident(recording.on), from_ident(other));
+    let left_col = recording.column("left_column");
+    let right_col = column_ident(
+        recording
+            .arguments
+            .get("right_column")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_else(|| recording.text("left_column")),
+    );
+    let metric = recording
+        .arguments
+        .get("metric")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or(FUZZY_METRICS[0]);
+    let (func, is_similarity) = fuzzy_metric_spec(metric);
+    let threshold = &recording.arguments["threshold"];
+    let thresh_sql = if is_similarity {
+        format_sql_number(threshold)
+    } else {
+        let int_val = threshold
+            .as_i64()
+            .or_else(|| threshold.as_u64().and_then(|u| i64::try_from(u).ok()))
+            .or_else(|| threshold.as_f64().map(|f| f as i64))
+            .unwrap_or(0);
+        int_val.to_string()
+    };
+    let kind = recording
+        .arguments
+        .get("kind")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or(FUZZY_JOIN_KINDS[0]);
+    let join_kw = kind.to_ascii_uppercase();
+    let normalise = recording
+        .arguments
+        .get("normalise")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(true);
+    let block_by = string_list(recording.arguments, "block_by");
+    let best_only = recording
+        .arguments
+        .get("best_only")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let score_column = recording
+        .arguments
+        .get("score_column")
+        .and_then(serde_json::Value::as_str)
+        .map(column_ident);
+    let prefix = join_prefix(recording.arguments.get("prefix"), other);
+
+    let norm = |alias: &str, col: &str| {
+        if normalise {
+            format!("lower(strip_accents(trim(CAST({alias}.{col} AS VARCHAR))))")
+        } else {
+            format!("CAST({alias}.{col} AS VARCHAR)")
+        }
+    };
+    let score_expr = format!(
+        "{func}({}, {})",
+        norm("__arc_left", &left_col),
+        norm("__arc_right", &right_col)
+    );
+    let cmp_op = if is_similarity { ">=" } else { "<=" };
+
+    let mut on_terms = by_equalities(&block_by, "__arc_left", "__arc_right");
+    on_terms.push(format!(
+        "__arc_left.{left_col} IS NOT NULL AND __arc_right.{right_col} IS NOT NULL"
+    ));
+    on_terms.push(format!("{score_expr} {cmp_op} {thresh_sql}"));
+
+    let score_select = if score_column.is_some() {
+        format!(
+            ", CASE WHEN __arc_left.{left_col} IS NOT NULL AND __arc_right.{right_col} IS NOT NULL THEN {score_expr} ELSE NULL END AS __arc_score"
+        )
+    } else {
+        String::new()
+    };
+
+    let query = if best_only {
+        let dir = if is_similarity { "DESC" } else { "ASC" };
+        format!(
+            "WITH __arc_left AS (\n  \
+               SELECT *, row_number() OVER () AS __arc_lid\n  \
+               FROM {t}\n\
+             ),\n\
+             __arc_right AS (\n  \
+               SELECT *, row_number() OVER () AS __arc_rid\n  \
+               FROM {o}\n\
+             )\n\
+             SELECT __arc_left.* EXCLUDE (__arc_lid), COLUMNS(__arc_right.* EXCLUDE (__arc_rid)) AS '{prefix}\\0'{score_select}\n\
+             FROM __arc_left\n\
+             {join_kw} JOIN __arc_right\n  \
+               ON {}\n\
+             QUALIFY row_number() OVER (PARTITION BY __arc_left.__arc_lid ORDER BY {score_expr} {dir} NULLS LAST, __arc_right.__arc_rid ASC) = 1",
+            on_terms.join(" AND ")
+        )
+    } else {
+        format!(
+            "SELECT __arc_left.*, COLUMNS(__arc_right.*) AS '{prefix}\\0'{score_select}\n\
+             FROM {t} AS __arc_left\n\
+             {join_kw} JOIN {o} AS __arc_right\n  \
+               ON {}",
+            on_terms.join(" AND ")
+        )
+    };
+
+    if let Some(score_col) = score_column {
+        format!(
+            "BEGIN TRANSACTION;\n\
+             CREATE OR REPLACE TABLE {step} AS\n\
+             {query};\n\
+             ALTER TABLE {step} RENAME COLUMN __arc_score TO {score_col};\n\
+             COMMIT;\n"
+        )
+    } else {
+        format!("CREATE OR REPLACE TABLE {step} AS\n{query};\n")
+    }
+}
+
+/// Checks `join-fuzzy`'s threshold bounds for the chosen metric, `block_by`
+/// uniqueness, and `prefix`.
+fn join_fuzzy_checks(arguments: &serde_json::Map<String, serde_json::Value>) -> Result<()> {
+    let metric = arguments
+        .get("metric")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or(FUZZY_METRICS[0]);
+    let (_, is_similarity) = fuzzy_metric_spec(metric);
+    if let Some(threshold) = arguments.get("threshold") {
+        let Some(val) = threshold.as_f64() else {
+            return Err(refused(format!(
+                "the argument `threshold` of `{JOIN_FUZZY}` must be a finite number"
+            )));
+        };
+        if !val.is_finite() {
+            return Err(refused(format!(
+                "the argument `threshold` of `{JOIN_FUZZY}` must be a finite number"
+            )));
+        }
+        if is_similarity {
+            if !(0.0..=1.0).contains(&val) {
+                return Err(refused(format!(
+                    "`threshold` of `{JOIN_FUZZY}` for similarity metric `{metric}` must be \
+                     between 0 and 1, not {threshold}"
+                )));
+            }
+        } else {
+            let is_nonneg_int = threshold.as_i64().is_some_and(|n| n >= 0)
+                || threshold.as_u64().is_some()
+                || (val >= 0.0 && val.fract() == 0.0 && val <= i64::MAX as f64);
+            if !is_nonneg_int {
+                return Err(refused(format!(
+                    "`threshold` of `{JOIN_FUZZY}` for edit-distance metric `{metric}` must be a \
+                     non-negative integer, not {threshold}"
+                )));
+            }
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    for col in string_list(arguments, "block_by") {
+        if !seen.insert(col.to_lowercase()) {
+            return Err(refused(format!(
+                "the column `{col}` is in `block_by` of `{JOIN_FUZZY}` twice, in any case, as \
+                 DuckDB folds a name"
+            )));
+        }
+    }
+    if let Some(prefix) = arguments.get("prefix").and_then(serde_json::Value::as_str) {
+        validate_prefix(JOIN_FUZZY, prefix)?;
+    }
+    Ok(())
+}
+
+/// Refuses fuzzy-joining a table to itself in any case.
+fn join_fuzzy_reads_checks(
+    reads: &Reads,
+    _arguments: &serde_json::Map<String, serde_json::Value>,
+) -> Result<()> {
+    let (table, other) = (reads.one("table"), reads.one("other"));
+    if table.to_lowercase() == other.to_lowercase() {
+        return Err(refused(format!(
+            "`{JOIN_FUZZY}` reads `{other}` as both `table` and `other`; a table is not \
+             fuzzy-joined to itself"
+        )));
+    }
+    Ok(())
+}
+
+/// The `parameters` schema of [`GROUP_MATCHES`]. Closed to any other key.
+fn group_matches_parameters() -> serde_json::Value {
+    serde_json::json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["left_column", "right_column"],
+        "properties": {
+            "left_column": {
+                "type": "string",
+                "description": "First record-id column of each matched pair in `table`.",
+                "x-kind": "column",
+                "x-of": ["table"],
+            },
+            "right_column": {
+                "type": "string",
+                "description": "Second record-id column of each matched pair in `table`.",
+                "x-kind": "column",
+                "x-of": ["table"],
+            },
+            "id_column": {
+                "type": "string",
+                "default": "id",
+                "description": "Name of the record-id column in the output table; `id` by default.",
+                "x-kind": "column",
+                "x-new": true,
+            },
+            "group_column": {
+                "type": "string",
+                "default": "group_id",
+                "description": "Name of the cluster-id column in the output table (the least record id reachable from each record); `group_id` by default.",
+                "x-kind": "column",
+                "x-new": true,
+            },
+            "node_column": {
+                "type": "string",
+                "description": "Record-id column in the optional `nodes` table; required when `nodes` is read and refused otherwise.",
+                "x-kind": "column",
+                "x-of": ["nodes"],
+            }
+        },
+    })
+}
+
+/// The SQL step of [`GROUP_MATCHES`]: computes undirected connected components
+/// with `WITH RECURSIVE`, assigning each record the minimum id reachable from
+/// it.
+fn group_matches_sql(recording: &Recording) -> String {
+    let step = quote_ident(recording.name);
+    let t = from_ident(recording.on);
+    let left = recording.column("left_column");
+    let right = recording.column("right_column");
+    let id_col = column_ident(
+        recording
+            .arguments
+            .get("id_column")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("id"),
+    );
+    let group_col = column_ident(
+        recording
+            .arguments
+            .get("group_column")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("group_id"),
+    );
+    let nodes_union = match recording.reads.maybe_one("nodes") {
+        Some(nodes_tbl) => {
+            let n = from_ident(nodes_tbl);
+            let node_col = recording.column("node_column");
+            format!(
+                "\n    UNION\n    SELECT {node_col} AS __arc_id FROM {n} WHERE {node_col} IS NOT NULL"
+            )
+        }
+        None => String::new(),
+    };
+    format!(
+        "CREATE OR REPLACE TABLE {step} AS\n\
+         WITH RECURSIVE\n  \
+           __arc_edges AS (\n    \
+             SELECT {left} AS __arc_a, {right} AS __arc_b FROM {t} WHERE {left} IS NOT NULL AND {right} IS NOT NULL\n    \
+             UNION\n    \
+             SELECT {right} AS __arc_a, {left} AS __arc_b FROM {t} WHERE {left} IS NOT NULL AND {right} IS NOT NULL\n  \
+           ),\n  \
+           __arc_nodes AS (\n    \
+             SELECT __arc_a AS __arc_id FROM __arc_edges{nodes_union}\n  \
+           ),\n  \
+           __arc_reach(__arc_id, __arc_member) AS (\n    \
+             SELECT __arc_id, __arc_id FROM __arc_nodes\n    \
+             UNION\n    \
+             SELECT r.__arc_id, e.__arc_b FROM __arc_reach AS r JOIN __arc_edges AS e ON e.__arc_a = r.__arc_member\n  \
+           )\n\
+         SELECT __arc_id AS {id_col}, min(__arc_member) AS {group_col}\n\
+         FROM __arc_reach\n\
+         GROUP BY __arc_id\n\
+         ORDER BY __arc_id;\n"
+    )
+}
+
+/// Checks that `left_column` differs from `right_column` and `id_column`
+/// differs from `group_column`.
+fn group_matches_checks(arguments: &serde_json::Map<String, serde_json::Value>) -> Result<()> {
+    let text = |key| arguments.get(key).and_then(serde_json::Value::as_str);
+    if let (Some(l), Some(r)) = (text("left_column"), text("right_column"))
+        && l.to_lowercase() == r.to_lowercase()
+    {
+        return Err(refused(format!(
+            "`left_column` and `right_column` of `{GROUP_MATCHES}` must name different columns"
+        )));
+    }
+    let id_col = text("id_column").unwrap_or("id");
+    let group_col = text("group_column").unwrap_or("group_id");
+    if id_col.to_lowercase() == group_col.to_lowercase() {
+        return Err(refused(format!(
+            "`id_column` and `group_column` of `{GROUP_MATCHES}` must name different output columns"
+        )));
+    }
+    Ok(())
+}
+
+/// Requires `node_column` exactly when the optional `nodes` table role is read.
+fn group_matches_reads_checks(
+    reads: &Reads,
+    arguments: &serde_json::Map<String, serde_json::Value>,
+) -> Result<()> {
+    let has_nodes = reads.maybe_one("nodes").is_some();
+    let has_node_col = arguments.contains_key("node_column");
+    if has_nodes && !has_node_col {
+        return Err(refused(format!(
+            "`{GROUP_MATCHES}` needs `node_column` when reading the `nodes` table role"
+        )));
+    }
+    if !has_nodes && has_node_col {
+        return Err(refused(format!(
+            "`node_column` of `{GROUP_MATCHES}` requires reading the `nodes` table role"
+        )));
+    }
+    Ok(())
+}
+
+/// The merge modes [`MERGE_TABLES`] supports.
+const MERGE_MODES: [&str; 6] = [
+    "upsert",
+    "update_only",
+    "insert_new",
+    "sync_flag",
+    "replace_slice",
+    "history",
+];
+
+/// The `parameters` schema of [`MERGE_TABLES`]. Closed to any other key.
+fn merge_tables_parameters() -> serde_json::Value {
+    serde_json::json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+            "mode": {
+                "type": "string",
+                "enum": MERGE_MODES,
+                "default": MERGE_MODES[0],
+                "description": "Merge strategy: `upsert` (default, update matched keys and insert new keys), \
+                    `update_only` (update matched keys only), `insert_new` (insert new keys only), \
+                    `sync_flag` (insert, update or delete by a flag column on `other`), \
+                    `replace_slice` (delete target rows in the partitions or range covered by `other` and insert `other`), \
+                    or `history` (slowly changing dimension Type 2 closing changed open versions and inserting new ones).",
+            },
+            "keys": {
+                "type": "array",
+                "items": { "type": "string", "x-kind": "column", "x-of": ["table", "other"] },
+                "minItems": 1,
+                "description": "Key columns matching rows between `table` and `other`. Required for every mode except `replace_slice` (where it is refused). \
+                    Duplicate non-null keys in `other` fail the run.",
+            },
+            "columns": {
+                "type": "array",
+                "items": { "type": "string", "x-kind": "column", "x-of": ["table", "other"] },
+                "minItems": 1,
+                "description": "Non-key columns to update (optional in `upsert`, `update_only`, `sync_flag`; omitted updates all columns by name) \
+                    or tracked attributes whose change opens a new version (required in `history`). Refused in `insert_new` and `replace_slice`.",
+            },
+            "flag_column": {
+                "type": "string",
+                "description": "Column in `other` naming the sync action per row; required for `sync_flag` and refused otherwise.",
+                "x-kind": "column",
+                "x-of": ["other"],
+            },
+            "insert_flag": {
+                "type": "string",
+                "default": "I",
+                "description": "Flag value in `flag_column` meaning insert (`I` by default); applies only to `sync_flag`.",
+            },
+            "update_flag": {
+                "type": "string",
+                "default": "U",
+                "description": "Flag value in `flag_column` meaning update (`U` by default); applies only to `sync_flag`.",
+            },
+            "delete_flag": {
+                "type": "string",
+                "default": "D",
+                "description": "Flag value in `flag_column` meaning delete (`D` by default); applies only to `sync_flag`.",
+            },
+            "slice_by": {
+                "type": "array",
+                "items": { "type": "string", "x-kind": "column", "x-of": ["table", "other"] },
+                "minItems": 1,
+                "description": "Partition columns whose values present in `other` (including NULL) are replaced in `replace_slice` mode; \
+                    mutually exclusive with `range_column` and refused for other modes.",
+            },
+            "range_column": {
+                "type": "string",
+                "description": "Ordered column whose `[min, max]` span in `other` is replaced in `replace_slice` mode; \
+                    mutually exclusive with `slice_by` and refused for other modes.",
+                "x-kind": "column",
+                "x-of": ["table", "other"],
+            },
+            "effective_at": {
+                "type": "string",
+                "description": "SQL expression for the effective date or timestamp closing changed rows and opening new versions in `history` mode; \
+                    required for `history` and refused otherwise.",
+                "x-kind": "expression",
+            },
+            "valid_from_column": {
+                "type": "string",
+                "default": "valid_from",
+                "description": "Validity start column in `table` for `history` mode (`valid_from` by default); refused otherwise.",
+                "x-kind": "column",
+                "x-of": ["table"],
+            },
+            "valid_to_column": {
+                "type": "string",
+                "default": "valid_to",
+                "description": "Validity end column in `table` (`NULL` for current open rows) for `history` mode (`valid_to` by default); refused otherwise.",
+                "x-kind": "column",
+                "x-of": ["table"],
+            }
+        },
+    })
+}
+
+/// Escapes a string literal for SQL single-quoted contexts.
+fn sql_literal(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "''"))
+}
+
+/// The SQL step of [`MERGE_TABLES`].
+fn merge_tables_sql(recording: &Recording) -> String {
+    let step = quote_ident(recording.name);
+    let (t, o) = (
+        from_ident(recording.on),
+        from_ident(recording.reads.one("other")),
+    );
+    let mode = recording
+        .arguments
+        .get("mode")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or(MERGE_MODES[0]);
+
+    if mode == "replace_slice" {
+        let delete_sql = if let Some(range_raw) = recording
+            .arguments
+            .get("range_column")
+            .and_then(serde_json::Value::as_str)
+        {
+            let rc = column_ident(range_raw);
+            format!(
+                "DELETE FROM {step} AS __arc_target\n\
+                 WHERE __arc_target.{rc} BETWEEN (SELECT min({rc}) FROM {o}) AND (SELECT max({rc}) FROM {o});"
+            )
+        } else {
+            let slice_cols: Vec<String> = string_list(recording.arguments, "slice_by")
+                .into_iter()
+                .map(column_ident)
+                .collect();
+            let pred = slice_cols
+                .iter()
+                .map(|c| format!("__arc_source.{c} IS NOT DISTINCT FROM __arc_target.{c}"))
+                .collect::<Vec<_>>()
+                .join(" AND ");
+            format!(
+                "DELETE FROM {step} AS __arc_target\n\
+                 WHERE EXISTS (SELECT 1 FROM {o} AS __arc_source WHERE {pred});"
+            )
+        };
+        return format!(
+            "BEGIN TRANSACTION;\n\
+             CREATE OR REPLACE TABLE {step} AS SELECT * FROM {t};\n\
+             {delete_sql}\n\
+             INSERT INTO {step} BY NAME SELECT * FROM {o};\n\
+             COMMIT;\n"
+        );
+    }
+
+    let keys: Vec<String> = string_list(recording.arguments, "keys")
+        .into_iter()
+        .map(column_ident)
+        .collect();
+    let cols: Vec<String> = string_list(recording.arguments, "columns")
+        .into_iter()
+        .map(column_ident)
+        .collect();
+    let keys_csv = keys.join(", ");
+    let not_null_keys = keys
+        .iter()
+        .map(|k| format!("{k} IS NOT NULL"))
+        .collect::<Vec<_>>()
+        .join(" AND ");
+    let src_not_null_keys = keys
+        .iter()
+        .map(|k| format!("__arc_source.{k} IS NOT NULL"))
+        .collect::<Vec<_>>()
+        .join(" AND ");
+    let key_eq = keys
+        .iter()
+        .map(|k| format!("__arc_target.{k} = __arc_source.{k}"))
+        .collect::<Vec<_>>()
+        .join(" AND ");
+    let dup_guard = format!(
+        "SELECT CASE WHEN EXISTS (SELECT 1 FROM {o} WHERE {not_null_keys} GROUP BY {keys_csv} HAVING count(*) > 1) \
+         THEN error('merge-tables: duplicate keys in other') END;"
+    );
+
+    if mode == "history" {
+        let eff = recording.text("effective_at");
+        let vf = column_ident(
+            recording
+                .arguments
+                .get("valid_from_column")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("valid_from"),
+        );
+        let vt = column_ident(
+            recording
+                .arguments
+                .get("valid_to_column")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("valid_to"),
+        );
+        let cols_csv = cols.join(", ");
+        let src_keys = keys
+            .iter()
+            .map(|k| format!("__arc_source.{k}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let src_cols = cols
+            .iter()
+            .map(|c| format!("__arc_source.{c}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let distinct_cmp = if cols.len() == 1 {
+            format!(
+                "__arc_target.{} IS DISTINCT FROM __arc_source.{}",
+                cols[0], cols[0]
+            )
+        } else {
+            let lhs = cols
+                .iter()
+                .map(|c| format!("__arc_target.{c}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("({lhs}) IS DISTINCT FROM ({src_cols})")
+        };
+        let cur_key_eq = keys
+            .iter()
+            .map(|k| format!("__arc_cur.{k} = __arc_source.{k}"))
+            .collect::<Vec<_>>()
+            .join(" AND ");
+        let cur_not_distinct = if cols.len() == 1 {
+            format!(
+                "__arc_cur.{} IS NOT DISTINCT FROM __arc_source.{}",
+                cols[0], cols[0]
+            )
+        } else {
+            let lhs = cols
+                .iter()
+                .map(|c| format!("__arc_cur.{c}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("({lhs}) IS NOT DISTINCT FROM ({src_cols})")
+        };
+        return format!(
+            "BEGIN TRANSACTION;\n\
+             {dup_guard}\n\
+             CREATE OR REPLACE TABLE {step} AS SELECT * FROM {t};\n\
+             UPDATE {step} AS __arc_target\n\
+             SET {vt} = {eff}\n\
+             FROM {o} AS __arc_source\n\
+             WHERE __arc_target.{vt} IS NULL\n  \
+               AND {key_eq}\n  \
+               AND ({distinct_cmp});\n\
+             INSERT INTO {step} ({keys_csv}, {cols_csv}, {vf}, {vt})\n\
+             SELECT {src_keys}, {src_cols}, {eff}, NULL\n\
+             FROM {o} AS __arc_source\n\
+             WHERE {src_not_null_keys}\n  \
+               AND NOT EXISTS (\n    \
+                 SELECT 1 FROM {step} AS __arc_cur\n    \
+                 WHERE __arc_cur.{vt} IS NULL\n      \
+                   AND {cur_key_eq}\n      \
+                   AND ({cur_not_distinct})\n  \
+               );\n\
+             COMMIT;\n"
+        );
+    }
+
+    if mode == "sync_flag" {
+        let flag = recording.column("flag_column");
+        let ins = sql_literal(
+            recording
+                .arguments
+                .get("insert_flag")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("I"),
+        );
+        let upd = sql_literal(
+            recording
+                .arguments
+                .get("update_flag")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("U"),
+        );
+        let del = sql_literal(
+            recording
+                .arguments
+                .get("delete_flag")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("D"),
+        );
+        let flag_guard = format!(
+            "SELECT CASE WHEN EXISTS (SELECT 1 FROM {o} WHERE {flag} IS NULL OR {flag} NOT IN ({ins}, {upd}, {del})) \
+             THEN error('merge-tables: unknown sync flag value') END;"
+        );
+        if cols.is_empty() {
+            return format!(
+                "BEGIN TRANSACTION;\n\
+                 {flag_guard}\n\
+                 {dup_guard}\n\
+                 CREATE OR REPLACE TABLE {step} AS SELECT * FROM {t};\n\
+                 MERGE INTO {step} AS __arc_target\n\
+                 USING (SELECT * EXCLUDE ({flag}) FROM {o} WHERE {flag} = {upd}) AS __arc_source\n  \
+                   ON {key_eq}\n\
+                 WHEN MATCHED THEN UPDATE BY NAME;\n\
+                 MERGE INTO {step} AS __arc_target\n\
+                 USING (SELECT {keys_csv} FROM {o} WHERE {flag} = {del}) AS __arc_source\n  \
+                   ON {key_eq}\n\
+                 WHEN MATCHED THEN DELETE;\n\
+                 MERGE INTO {step} AS __arc_target\n\
+                 USING (SELECT * EXCLUDE ({flag}) FROM {o} WHERE {flag} = {ins} AND {not_null_keys}) AS __arc_source\n  \
+                   ON {key_eq}\n\
+                 WHEN NOT MATCHED THEN INSERT BY NAME;\n\
+                 COMMIT;\n"
+            );
+        }
+        let sets = cols
+            .iter()
+            .map(|c| format!("{c} = __arc_source.{c}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let cols_csv = cols.join(", ");
+        let src_vals = keys
+            .iter()
+            .chain(cols.iter())
+            .map(|c| format!("__arc_source.{c}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        return format!(
+            "BEGIN TRANSACTION;\n\
+             {flag_guard}\n\
+             {dup_guard}\n\
+             CREATE OR REPLACE TABLE {step} AS SELECT * FROM {t};\n\
+             MERGE INTO {step} AS __arc_target\n\
+             USING {o} AS __arc_source\n  \
+               ON {key_eq}\n\
+             WHEN MATCHED AND __arc_source.{flag} = {del} THEN DELETE\n\
+             WHEN MATCHED AND __arc_source.{flag} = {upd} THEN UPDATE SET {sets}\n\
+             WHEN NOT MATCHED AND __arc_source.{flag} = {ins} AND {src_not_null_keys} THEN INSERT ({keys_csv}, {cols_csv}) VALUES ({src_vals});\n\
+             COMMIT;\n"
+        );
+    }
+
+    let update_clause = if cols.is_empty() {
+        "UPDATE BY NAME".to_string()
+    } else {
+        let sets = cols
+            .iter()
+            .map(|c| format!("{c} = __arc_source.{c}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!("UPDATE SET {sets}")
+    };
+    let merge_body = match mode {
+        "update_only" => format!(
+            "MERGE INTO {step} AS __arc_target\n\
+             USING {o} AS __arc_source\n  \
+               ON {key_eq}\n\
+             WHEN MATCHED THEN {update_clause};"
+        ),
+        "insert_new" => format!(
+            "MERGE INTO {step} AS __arc_target\n\
+             USING (SELECT * FROM {o} WHERE {not_null_keys}) AS __arc_source\n  \
+               ON {key_eq}\n\
+             WHEN NOT MATCHED THEN INSERT BY NAME;"
+        ),
+        _ => format!(
+            "MERGE INTO {step} AS __arc_target\n\
+             USING (SELECT * FROM {o} WHERE {not_null_keys}) AS __arc_source\n  \
+               ON {key_eq}\n\
+             WHEN MATCHED THEN {update_clause}\n\
+             WHEN NOT MATCHED THEN INSERT BY NAME;"
+        ),
+    };
+    format!(
+        "BEGIN TRANSACTION;\n\
+         {dup_guard}\n\
+         CREATE OR REPLACE TABLE {step} AS SELECT * FROM {t};\n\
+         {merge_body}\n\
+         COMMIT;\n"
+    )
+}
+
+/// Checks `merge-tables`' mode-specific arguments, uniqueness, and flag values.
+fn merge_tables_checks(arguments: &serde_json::Map<String, serde_json::Value>) -> Result<()> {
+    let text = |key| arguments.get(key).and_then(serde_json::Value::as_str);
+    let mode = text("mode").unwrap_or(MERGE_MODES[0]);
+    let keys = string_list(arguments, "keys");
+    let cols = string_list(arguments, "columns");
+    let slice_by = string_list(arguments, "slice_by");
+
+    let sync_only = ["flag_column", "insert_flag", "update_flag", "delete_flag"];
+    let slice_only = ["slice_by", "range_column"];
+    let history_only = ["effective_at", "valid_from_column", "valid_to_column"];
+
+    if mode != "sync_flag" {
+        for key in sync_only {
+            if arguments.contains_key(key) {
+                return Err(refused(format!(
+                    "`{key}` of `{MERGE_TABLES}` applies only to `sync_flag` mode, not `{mode}`"
+                )));
+            }
+        }
+    }
+    if mode != "replace_slice" {
+        for key in slice_only {
+            if arguments.contains_key(key) {
+                return Err(refused(format!(
+                    "`{key}` of `{MERGE_TABLES}` applies only to `replace_slice` mode, not `{mode}`"
+                )));
+            }
+        }
+    }
+    if mode != "history" {
+        for key in history_only {
+            if arguments.contains_key(key) {
+                return Err(refused(format!(
+                    "`{key}` of `{MERGE_TABLES}` applies only to `history` mode, not `{mode}`"
+                )));
+            }
+        }
+    }
+
+    if mode == "replace_slice" {
+        if !keys.is_empty() {
+            return Err(refused(format!(
+                "`keys` of `{MERGE_TABLES}` does not apply to `replace_slice` mode; use `slice_by` or `range_column`"
+            )));
+        }
+        if !cols.is_empty() {
+            return Err(refused(format!(
+                "`columns` of `{MERGE_TABLES}` does not apply to `replace_slice` mode"
+            )));
+        }
+        let has_slice = !slice_by.is_empty();
+        let has_range = arguments.contains_key("range_column");
+        if has_slice == has_range {
+            return Err(refused(format!(
+                "`{MERGE_TABLES}` in `replace_slice` mode needs exactly one of `slice_by` or `range_column`"
+            )));
+        }
+        let mut seen = std::collections::HashSet::new();
+        for c in &slice_by {
+            if !seen.insert(c.to_lowercase()) {
+                return Err(refused(format!(
+                    "the column `{c}` is in `slice_by` of `{MERGE_TABLES}` twice, in any case, as DuckDB folds a name"
+                )));
+            }
+        }
+        return Ok(());
+    }
+
+    if keys.is_empty() {
+        return Err(refused(format!(
+            "`{MERGE_TABLES}` in `{mode}` mode needs `keys`, and none was given"
+        )));
+    }
+    if mode == "insert_new" && !cols.is_empty() {
+        return Err(refused(format!(
+            "`columns` of `{MERGE_TABLES}` does not apply to `insert_new` mode"
+        )));
+    }
+
+    let mut key_set = std::collections::HashSet::new();
+    for k in &keys {
+        if !key_set.insert(k.to_lowercase()) {
+            return Err(refused(format!(
+                "the key `{k}` is in `keys` of `{MERGE_TABLES}` twice, in any case, as DuckDB folds a name"
+            )));
+        }
+    }
+    let mut col_set = std::collections::HashSet::new();
+    for c in &cols {
+        let folded = c.to_lowercase();
+        if !col_set.insert(folded.clone()) {
+            return Err(refused(format!(
+                "the column `{c}` is in `columns` of `{MERGE_TABLES}` twice, in any case, as DuckDB folds a name"
+            )));
+        }
+        if key_set.contains(&folded) {
+            return Err(refused(format!(
+                "the column `{c}` of `{MERGE_TABLES}` is in both `keys` and `columns`"
+            )));
+        }
+    }
+
+    if mode == "sync_flag" {
+        let Some(flag_col) = text("flag_column") else {
+            return Err(refused(format!(
+                "`{MERGE_TABLES}` in `sync_flag` mode needs `flag_column`, and none was given"
+            )));
+        };
+        let flag_folded = flag_col.to_lowercase();
+        if key_set.contains(&flag_folded) || col_set.contains(&flag_folded) {
+            return Err(refused(format!(
+                "`flag_column` `{flag_col}` of `{MERGE_TABLES}` must not appear in `keys` or `columns`"
+            )));
+        }
+        let ins = text("insert_flag").unwrap_or("I");
+        let upd = text("update_flag").unwrap_or("U");
+        let del = text("delete_flag").unwrap_or("D");
+        for (name, val) in [
+            ("insert_flag", ins),
+            ("update_flag", upd),
+            ("delete_flag", del),
+        ] {
+            if val.is_empty() || val.chars().any(char::is_control) {
+                return Err(refused(format!(
+                    "`{name}` of `{MERGE_TABLES}` must be non-empty and hold no control characters"
+                )));
+            }
+        }
+        if ins == upd || ins == del || upd == del {
+            return Err(refused(format!(
+                "`insert_flag`, `update_flag` and `delete_flag` of `{MERGE_TABLES}` must be distinct"
+            )));
+        }
+    }
+
+    if mode == "history" {
+        if !arguments.contains_key("effective_at") {
+            return Err(refused(format!(
+                "`{MERGE_TABLES}` in `history` mode needs `effective_at`, and none was given"
+            )));
+        }
+        if cols.is_empty() {
+            return Err(refused(format!(
+                "`{MERGE_TABLES}` in `history` mode needs `columns` to track for changes, and none was given"
+            )));
+        }
+        let vf = text("valid_from_column").unwrap_or("valid_from");
+        let vt = text("valid_to_column").unwrap_or("valid_to");
+        if vf.to_lowercase() == vt.to_lowercase() {
+            return Err(refused(format!(
+                "`valid_from_column` and `valid_to_column` of `{MERGE_TABLES}` must name different columns"
+            )));
+        }
+        for (name, val) in [("valid_from_column", vf), ("valid_to_column", vt)] {
+            let folded = val.to_lowercase();
+            if key_set.contains(&folded) || col_set.contains(&folded) {
+                return Err(refused(format!(
+                    "`{name}` `{val}` of `{MERGE_TABLES}` must not appear in `keys` or `columns`"
+                )));
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Refuses merging a table into itself in any case.
+fn merge_tables_reads_checks(
+    reads: &Reads,
+    _arguments: &serde_json::Map<String, serde_json::Value>,
+) -> Result<()> {
+    let (table, other) = (reads.one("table"), reads.one("other"));
+    if table.to_lowercase() == other.to_lowercase() {
+        return Err(refused(format!(
+            "`{MERGE_TABLES}` reads `{other}` as both `table` and `other`; a table is not merged \
+             into itself"
+        )));
+    }
+    Ok(())
+}
+
+/// The per-field survivorship strategies [`PICK_SURVIVOR`] supports.
+const SURVIVOR_STRATEGIES: [&str; 12] = [
+    "latest", "earliest", "max", "min", "first", "last", "longest", "shortest", "mode", "concat",
+    "sum", "avg",
+];
+
+/// The `parameters` schema of [`PICK_SURVIVOR`]. Closed to any other key.
+fn pick_survivor_parameters() -> serde_json::Value {
+    serde_json::json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["group_by", "rules"],
+        "properties": {
+            "group_by": {
+                "type": "array",
+                "items": { "type": "string", "x-kind": "column", "x-of": ["table"] },
+                "minItems": 1,
+                "description": "Group key column(s) defining each cluster of matched records in `table`.",
+            },
+            "rules": {
+                "type": "array",
+                "minItems": 1,
+                "description": "Per-field survivorship rules collapsing each group into one value per field.",
+                "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["column", "strategy"],
+                    "properties": {
+                        "column": {
+                            "type": "string",
+                            "description": "Source column in `table` to resolve.",
+                            "x-kind": "column",
+                            "x-of": ["table"],
+                        },
+                        "strategy": {
+                            "type": "string",
+                            "enum": SURVIVOR_STRATEGIES,
+                            "description": "How the surviving value is chosen: `latest` (`arg_max`), `earliest` (`arg_min`), \
+                                `max`, `min`, `first`, `last`, `longest`, `shortest`, `mode`, `concat` (`string_agg` distinct), \
+                                `sum`, or `avg`.",
+                        },
+                        "as": {
+                            "type": "string",
+                            "description": "Optional output column name; defaults to `column`.",
+                            "x-kind": "column",
+                            "x-new": true,
+                        },
+                        "order_by": {
+                            "type": "string",
+                            "description": "Ordering expression for `latest`, `earliest`, `first` or `last` (overrides `default_order_by`); \
+                                refused for other strategies.",
+                            "x-kind": "expression",
+                        },
+                        "ignore_nulls": {
+                            "type": "boolean",
+                            "default": true,
+                            "description": "When `true` (default), ignores NULL values via `FILTER (WHERE <col> IS NOT NULL)` so a newer NULL does not overwrite a known value.",
+                        },
+                        "separator": {
+                            "type": "string",
+                            "default": ", ",
+                            "description": "Delimiter for `concat` (`, ` by default); refused for other strategies.",
+                        }
+                    }
+                }
+            },
+            "default_order_by": {
+                "type": "string",
+                "description": "Default ordering expression used by `latest`, `earliest`, `first` and `last` rules that omit their own `order_by`.",
+                "x-kind": "expression",
+            },
+            "count_column": {
+                "type": "string",
+                "description": "Optional output column name holding `count(*)`, the number of records merged into each survivor.",
+                "x-kind": "column",
+                "x-new": true,
+            }
+        },
+    })
+}
+
+/// The SQL step of [`PICK_SURVIVOR`].
+fn pick_survivor_sql(recording: &Recording) -> String {
+    let step = quote_ident(recording.name);
+    let t = from_ident(recording.on);
+    let group_by = string_list(recording.arguments, "group_by");
+    let default_order = recording
+        .arguments
+        .get("default_order_by")
+        .and_then(serde_json::Value::as_str);
+
+    let mut select_items: Vec<String> = group_by.iter().map(|c| column_ident(c)).collect();
+    let group_positions = (1..=group_by.len())
+        .map(|i| i.to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+
+    for rule in recording
+        .arguments
+        .get("rules")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let raw_col = rule["column"].as_str().unwrap_or_default();
+        let col = column_ident(raw_col);
+        let strategy = rule["strategy"].as_str().unwrap_or_default();
+        let out_col = column_ident(rule["as"].as_str().unwrap_or(raw_col));
+        let ord = rule["order_by"].as_str().or(default_order);
+        let ignore_nulls = rule["ignore_nulls"].as_bool().unwrap_or(true);
+        let filter = if ignore_nulls {
+            format!(" FILTER (WHERE {col} IS NOT NULL)")
+        } else {
+            String::new()
+        };
+        let expr = match strategy {
+            "latest" => format!("arg_max({col}, {}){filter}", ord.unwrap_or_default()),
+            "earliest" => format!("arg_min({col}, {}){filter}", ord.unwrap_or_default()),
+            "max" => format!("max({col}){filter}"),
+            "min" => format!("min({col}){filter}"),
+            "first" => match ord {
+                Some(o) => format!("first({col} ORDER BY {o}){filter}"),
+                None => format!("first({col}){filter}"),
+            },
+            "last" => match ord {
+                Some(o) => format!("last({col} ORDER BY {o}){filter}"),
+                None => format!("last({col}){filter}"),
+            },
+            "longest" => format!("arg_max({col}, length(CAST({col} AS VARCHAR))){filter}"),
+            "shortest" => format!("arg_min({col}, length(CAST({col} AS VARCHAR))){filter}"),
+            "mode" => format!("mode({col}){filter}"),
+            "concat" => {
+                let sep = sql_literal(rule["separator"].as_str().unwrap_or(", "));
+                format!(
+                    "string_agg(DISTINCT CAST({col} AS VARCHAR), {sep} ORDER BY CAST({col} AS VARCHAR)){filter}"
+                )
+            }
+            "sum" => format!("sum({col}){filter}"),
+            "avg" => format!("avg({col}){filter}"),
+            _ => format!("first({col}){filter}"),
+        };
+        select_items.push(format!("{expr} AS {out_col}"));
+    }
+
+    if let Some(count_col) = recording
+        .arguments
+        .get("count_column")
+        .and_then(serde_json::Value::as_str)
+    {
+        select_items.push(format!("count(*) AS {}", column_ident(count_col)));
+    }
+
+    format!(
+        "CREATE OR REPLACE TABLE {step} AS\n\
+         SELECT {}\n\
+         FROM {t}\n\
+         GROUP BY {group_positions};\n",
+        select_items.join(",\n       ")
+    )
+}
+
+/// Checks `pick-survivor`'s `group_by` uniqueness, per-rule strategy
+/// requirements (`order_by`, `separator`), and output column uniqueness.
+fn pick_survivor_checks(arguments: &serde_json::Map<String, serde_json::Value>) -> Result<()> {
+    let default_order = arguments
+        .get("default_order_by")
+        .and_then(serde_json::Value::as_str);
+    let mut out_names = std::collections::HashSet::new();
+    for g in string_list(arguments, "group_by") {
+        if !out_names.insert(g.to_lowercase()) {
+            return Err(refused(format!(
+                "the column `{g}` is in `group_by` of `{PICK_SURVIVOR}` twice, in any case, as \
+                 DuckDB folds a name"
+            )));
+        }
+    }
+    for (idx, rule) in arguments
+        .get("rules")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .enumerate()
+    {
+        let raw_col = rule["column"].as_str().unwrap_or_default();
+        let strategy = rule["strategy"].as_str().unwrap_or_default();
+        let out_name = rule["as"].as_str().unwrap_or(raw_col);
+        let has_rule_order = rule.get("order_by").is_some();
+        let has_sep = rule.get("separator").is_some();
+
+        if matches!(strategy, "latest" | "earliest") && !has_rule_order && default_order.is_none() {
+            return Err(refused(format!(
+                "`rules[{idx}]` of `{PICK_SURVIVOR}` uses `{strategy}`, which needs `order_by` or `default_order_by`"
+            )));
+        }
+        if has_rule_order && !matches!(strategy, "latest" | "earliest" | "first" | "last") {
+            return Err(refused(format!(
+                "`rules[{idx}].order_by` of `{PICK_SURVIVOR}` applies only to `latest`, `earliest`, `first` or `last`, not `{strategy}`"
+            )));
+        }
+        if has_sep {
+            if strategy != "concat" {
+                return Err(refused(format!(
+                    "`rules[{idx}].separator` of `{PICK_SURVIVOR}` applies only to `concat`, not `{strategy}`"
+                )));
+            }
+            if rule["separator"]
+                .as_str()
+                .is_some_and(|s| s.chars().any(char::is_control))
+            {
+                return Err(refused(format!(
+                    "`rules[{idx}].separator` of `{PICK_SURVIVOR}` must not hold control characters"
+                )));
+            }
+        }
+        if !out_names.insert(out_name.to_lowercase()) {
+            return Err(refused(format!(
+                "output column `{out_name}` of `{PICK_SURVIVOR}` (`rules[{idx}]`) collides with \
+                 another output column"
+            )));
+        }
+    }
+    if let Some(count_col) = arguments
+        .get("count_column")
+        .and_then(serde_json::Value::as_str)
+        && !out_names.insert(count_col.to_lowercase())
+    {
+        return Err(refused(format!(
+            "`count_column` `{count_col}` of `{PICK_SURVIVOR}` collides with another output column"
         )));
     }
     Ok(())
@@ -8323,7 +9739,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(seen, 25, "the column arguments the catalogue holds changed");
+        assert_eq!(seen, 45, "the column arguments the catalogue holds changed");
         let new_ones = |op: &str| -> Vec<String> {
             let schema = (operation(op).unwrap().parameters)();
             schema["properties"]
@@ -8340,11 +9756,15 @@ mod tests {
         assert_eq!(new_ones(NUMBER_ROWS), ["column"]);
         assert_eq!(new_ones(EXPAND_ROWS), ["into"]);
         assert_eq!(new_ones(COMPARE_TABLES), ["status_column"]);
+        assert_eq!(new_ones(JOIN_FUZZY), ["score_column"]);
+        assert_eq!(new_ones(GROUP_MATCHES), ["group_column", "id_column"]);
+        assert_eq!(new_ones(PICK_SURVIVOR), ["count_column"]);
         assert!(new_ones(HIDE_COLUMN).is_empty());
         assert!(new_ones(FILL_ROWS).is_empty());
         assert!(new_ones(PATCH_ROWS).is_empty());
         assert!(new_ones(SET_OPERATION).is_empty());
         assert!(new_ones(JOIN_RANGE).is_empty());
+        assert!(new_ones(MERGE_TABLES).is_empty());
     }
 
     #[test]
@@ -10041,6 +11461,355 @@ mod tests {
             ("other", vec!["ORDERS".to_string()]),
         ]);
         assert!(join_range_reads_checks(&self_reads, &serde_json::Map::new()).is_err());
+    }
+
+    #[test]
+    fn join_fuzzy_writes_sql_and_validates_inputs() {
+        let op = operation(JOIN_FUZZY).unwrap();
+        let reads = Reads(vec![
+            ("table", vec!["orders".to_string()]),
+            ("other", vec!["customers".to_string()]),
+        ]);
+        let sql_of = |args: serde_json::Value| {
+            let map = arguments(args);
+            op.admit(&map).unwrap();
+            (op.sql)(&Recording {
+                name: "matched",
+                on: "orders",
+                reads: &reads,
+                arguments: &map,
+            })
+        };
+        let plain = sql_of(serde_json::json!({
+            "left_column": "customer",
+            "threshold": 0.92
+        }));
+        assert!(plain.contains("jaro_winkler_similarity("));
+        assert!(plain.contains("lower(strip_accents(trim("));
+        assert!(plain.contains(">= 0.92"));
+        assert!(plain.contains("INNER JOIN customers AS __arc_right"));
+
+        let best_scored = sql_of(serde_json::json!({
+            "left_column": "customer",
+            "right_column": "name",
+            "metric": "levenshtein",
+            "threshold": 2,
+            "kind": "left",
+            "normalise": false,
+            "block_by": ["country"],
+            "best_only": true,
+            "score_column": "edit_dist",
+            "prefix": "c_"
+        }));
+        assert!(best_scored.contains("BEGIN TRANSACTION;"));
+        assert!(best_scored.contains("levenshtein(CAST(__arc_left.customer AS VARCHAR), CAST(__arc_right.name AS VARCHAR)) <= 2"));
+        assert!(best_scored.contains("__arc_left.country = __arc_right.country"));
+        assert!(best_scored.contains("QUALIFY row_number() OVER"));
+        assert!(
+            best_scored.contains("ALTER TABLE \"matched\" RENAME COLUMN __arc_score TO edit_dist;")
+        );
+
+        for (bad, expected) in [
+            (
+                serde_json::json!({ "left_column": "a", "threshold": 1.2 }),
+                "between 0 and 1",
+            ),
+            (
+                serde_json::json!({ "left_column": "a", "threshold": -0.1 }),
+                "between 0 and 1",
+            ),
+            (
+                serde_json::json!({ "left_column": "a", "metric": "levenshtein", "threshold": 1.5 }),
+                "non-negative integer",
+            ),
+            (
+                serde_json::json!({ "left_column": "a", "metric": "levenshtein", "threshold": -1 }),
+                "non-negative integer",
+            ),
+            (
+                serde_json::json!({ "left_column": "a", "threshold": 0.9, "block_by": ["x", "X"] }),
+                "twice",
+            ),
+            (
+                serde_json::json!({ "left_column": "a", "threshold": 0.9, "prefix": "" }),
+                "prefix",
+            ),
+        ] {
+            let err = op.admit(&arguments(bad)).unwrap_err().to_string();
+            assert!(err.contains(expected), "expected `{expected}` in {err}");
+        }
+
+        let self_reads = Reads(vec![
+            ("table", vec!["orders".to_string()]),
+            ("other", vec!["ORDERS".to_string()]),
+        ]);
+        assert!(join_fuzzy_reads_checks(&self_reads, &serde_json::Map::new()).is_err());
+    }
+
+    #[test]
+    fn group_matches_writes_recursive_sql_and_validates_reads_and_args() {
+        let op = operation(GROUP_MATCHES).unwrap();
+        let pairs_only = Reads(vec![("table", vec!["pairs".to_string()])]);
+        let args = arguments(serde_json::json!({
+            "left_column": "a",
+            "right_column": "b"
+        }));
+        op.admit(&args).unwrap();
+        group_matches_reads_checks(&pairs_only, &args).unwrap();
+        let sql = (op.sql)(&Recording {
+            name: "clusters",
+            on: "pairs",
+            reads: &pairs_only,
+            arguments: &args,
+        });
+        assert!(sql.contains("WITH RECURSIVE"));
+        assert!(sql.contains("SELECT __arc_id AS id, min(__arc_member) AS group_id"));
+        assert!(!sql.contains("FROM people"));
+
+        let with_nodes = Reads(vec![
+            ("table", vec!["pairs".to_string()]),
+            ("nodes", vec!["people".to_string()]),
+        ]);
+        let node_args = arguments(serde_json::json!({
+            "left_column": "a",
+            "right_column": "b",
+            "node_column": "person_id",
+            "id_column": "record_id",
+            "group_column": "cluster_id"
+        }));
+        op.admit(&node_args).unwrap();
+        group_matches_reads_checks(&with_nodes, &node_args).unwrap();
+        let node_sql = (op.sql)(&Recording {
+            name: "clusters",
+            on: "pairs",
+            reads: &with_nodes,
+            arguments: &node_args,
+        });
+        assert!(
+            node_sql
+                .contains("SELECT person_id AS __arc_id FROM people WHERE person_id IS NOT NULL")
+        );
+        assert!(node_sql.contains("SELECT __arc_id AS record_id, min(__arc_member) AS cluster_id"));
+
+        assert!(group_matches_reads_checks(&with_nodes, &args).is_err());
+        assert!(group_matches_reads_checks(&pairs_only, &node_args).is_err());
+        for (bad, expected) in [
+            (
+                serde_json::json!({ "left_column": "a", "right_column": "A" }),
+                "different columns",
+            ),
+            (
+                serde_json::json!({ "left_column": "a", "right_column": "b", "id_column": "g", "group_column": "G" }),
+                "different output columns",
+            ),
+        ] {
+            let err = op.admit(&arguments(bad)).unwrap_err().to_string();
+            assert!(err.contains(expected), "expected `{expected}` in {err}");
+        }
+    }
+
+    #[test]
+    fn merge_tables_writes_all_modes_and_validates_inputs() {
+        let op = operation(MERGE_TABLES).unwrap();
+        let reads = Reads(vec![
+            ("table", vec!["target".to_string()]),
+            ("other", vec!["incoming".to_string()]),
+        ]);
+        let sql_of = |args: serde_json::Value| {
+            let map = arguments(args);
+            op.admit(&map).unwrap();
+            (op.sql)(&Recording {
+                name: "merged",
+                on: "target",
+                reads: &reads,
+                arguments: &map,
+            })
+        };
+        let upsert = sql_of(serde_json::json!({ "keys": ["id"] }));
+        assert!(upsert.contains("MERGE INTO \"merged\" AS __arc_target"));
+        assert!(upsert.contains("WHEN MATCHED THEN UPDATE BY NAME"));
+        assert!(upsert.contains("WHEN NOT MATCHED THEN INSERT BY NAME"));
+
+        let update_only = sql_of(serde_json::json!({
+            "mode": "update_only",
+            "keys": ["id"],
+            "columns": ["amount"]
+        }));
+        assert!(update_only.contains("WHEN MATCHED THEN UPDATE SET amount = __arc_source.amount"));
+        assert!(!update_only.contains("WHEN NOT MATCHED"));
+
+        let insert_new = sql_of(serde_json::json!({ "mode": "insert_new", "keys": ["id"] }));
+        assert!(!insert_new.contains("WHEN MATCHED"));
+        assert!(insert_new.contains("WHEN NOT MATCHED THEN INSERT BY NAME"));
+
+        let sync_all = sql_of(serde_json::json!({
+            "mode": "sync_flag",
+            "keys": ["id"],
+            "flag_column": "op_flag"
+        }));
+        assert!(sync_all.contains("SELECT * EXCLUDE (op_flag) FROM incoming WHERE op_flag = 'U'"));
+        assert!(sync_all.contains("WHEN MATCHED THEN DELETE;"));
+
+        let sync_cols = sql_of(serde_json::json!({
+            "mode": "sync_flag",
+            "keys": ["id"],
+            "columns": ["v"],
+            "flag_column": "flag",
+            "insert_flag": "ins",
+            "update_flag": "upd",
+            "delete_flag": "del"
+        }));
+        assert!(sync_cols.contains("WHEN MATCHED AND __arc_source.flag = 'del' THEN DELETE"));
+        assert!(sync_cols.contains(
+            "WHEN MATCHED AND __arc_source.flag = 'upd' THEN UPDATE SET v = __arc_source.v"
+        ));
+
+        let slice_part = sql_of(serde_json::json!({
+            "mode": "replace_slice",
+            "slice_by": ["region"]
+        }));
+        assert!(
+            slice_part.contains("__arc_source.region IS NOT DISTINCT FROM __arc_target.region")
+        );
+        assert!(slice_part.contains("INSERT INTO \"merged\" BY NAME SELECT * FROM incoming;"));
+
+        let slice_range = sql_of(serde_json::json!({
+            "mode": "replace_slice",
+            "range_column": "order_date"
+        }));
+        assert!(slice_range.contains("BETWEEN (SELECT min(order_date) FROM incoming) AND (SELECT max(order_date) FROM incoming)"));
+
+        let history = sql_of(serde_json::json!({
+            "mode": "history",
+            "keys": ["id"],
+            "columns": ["city"],
+            "effective_at": "DATE '2026-03-01'"
+        }));
+        assert!(history.contains("UPDATE \"merged\" AS __arc_target"));
+        assert!(history.contains("SET valid_to = DATE '2026-03-01'"));
+        assert!(history.contains("INSERT INTO \"merged\" (id, city, valid_from, valid_to)"));
+
+        for (bad, expected) in [
+            (serde_json::json!({}), "needs `keys`"),
+            (
+                serde_json::json!({ "mode": "insert_new", "keys": ["id"], "columns": ["v"] }),
+                "insert_new",
+            ),
+            (
+                serde_json::json!({ "mode": "sync_flag", "keys": ["id"] }),
+                "flag_column",
+            ),
+            (
+                serde_json::json!({ "mode": "sync_flag", "keys": ["id"], "flag_column": "flag", "insert_flag": "U", "update_flag": "U" }),
+                "must be distinct",
+            ),
+            (
+                serde_json::json!({ "mode": "replace_slice" }),
+                "exactly one of `slice_by` or `range_column`",
+            ),
+            (
+                serde_json::json!({ "mode": "replace_slice", "slice_by": ["r"], "range_column": "d" }),
+                "exactly one of `slice_by` or `range_column`",
+            ),
+            (
+                serde_json::json!({ "mode": "history", "keys": ["id"], "columns": ["city"] }),
+                "effective_at",
+            ),
+            (
+                serde_json::json!({ "mode": "history", "keys": ["id"], "effective_at": "DATE '2026-03-01'" }),
+                "needs `columns`",
+            ),
+            (
+                serde_json::json!({ "mode": "history", "keys": ["id"], "columns": ["city"], "effective_at": "DATE '2026-03-01'", "valid_from_column": "vf", "valid_to_column": "VF" }),
+                "different columns",
+            ),
+        ] {
+            let err = op.admit(&arguments(bad)).unwrap_err().to_string();
+            assert!(err.contains(expected), "expected `{expected}` in {err}");
+        }
+
+        let self_reads = Reads(vec![
+            ("table", vec!["target".to_string()]),
+            ("other", vec!["TARGET".to_string()]),
+        ]);
+        assert!(merge_tables_reads_checks(&self_reads, &serde_json::Map::new()).is_err());
+    }
+
+    #[test]
+    fn pick_survivor_writes_sql_and_validates_inputs() {
+        let op = operation(PICK_SURVIVOR).unwrap();
+        let reads = Reads(vec![("table", vec!["recs".to_string()])]);
+        let sql_of = |args: serde_json::Value| {
+            let map = arguments(args);
+            op.admit(&map).unwrap();
+            (op.sql)(&Recording {
+                name: "survivors",
+                on: "recs",
+                reads: &reads,
+                arguments: &map,
+            })
+        };
+        let sql = sql_of(serde_json::json!({
+            "group_by": ["group_id"],
+            "default_order_by": "updated",
+            "rules": [
+                { "column": "name", "strategy": "latest", "ignore_nulls": false },
+                { "column": "email", "strategy": "latest", "as": "best_email" },
+                { "column": "updated", "strategy": "max" },
+                { "column": "tag", "strategy": "concat", "separator": "; " }
+            ],
+            "count_column": "merged"
+        }));
+        assert!(sql.contains("arg_max(name, updated) AS name"));
+        assert!(
+            sql.contains("arg_max(email, updated) FILTER (WHERE email IS NOT NULL) AS best_email")
+        );
+        assert!(sql.contains("max(updated) FILTER (WHERE updated IS NOT NULL) AS updated"));
+        assert!(sql.contains("string_agg(DISTINCT CAST(tag AS VARCHAR), '; ' ORDER BY CAST(tag AS VARCHAR)) FILTER (WHERE tag IS NOT NULL) AS tag"));
+        assert!(sql.contains("count(*) AS merged"));
+        assert!(sql.contains("GROUP BY 1;"));
+
+        for (bad, expected) in [
+            (
+                serde_json::json!({
+                    "group_by": ["g"],
+                    "rules": [{ "column": "name", "strategy": "latest" }]
+                }),
+                "order_by",
+            ),
+            (
+                serde_json::json!({
+                    "group_by": ["g"],
+                    "rules": [{ "column": "name", "strategy": "max", "order_by": "updated" }]
+                }),
+                "rules[0].order_by",
+            ),
+            (
+                serde_json::json!({
+                    "group_by": ["g"],
+                    "rules": [{ "column": "name", "strategy": "max", "separator": "," }]
+                }),
+                "rules[0].separator",
+            ),
+            (
+                serde_json::json!({
+                    "group_by": ["g"],
+                    "rules": [{ "column": "name", "strategy": "max", "as": "G" }]
+                }),
+                "collides",
+            ),
+            (
+                serde_json::json!({
+                    "group_by": ["g"],
+                    "rules": [{ "column": "name", "strategy": "max" }],
+                    "count_column": "NAME"
+                }),
+                "count_column",
+            ),
+        ] {
+            let err = op.admit(&arguments(bad)).unwrap_err().to_string();
+            assert!(err.contains(expected), "expected `{expected}` in {err}");
+        }
     }
 
     #[test]
