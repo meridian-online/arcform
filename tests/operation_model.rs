@@ -438,6 +438,63 @@ fn cases() -> Vec<Case> {
             description: None,
             flags: &["--arg", "path=/tmp/elsewhere.csv"],
         },
+        Case {
+            long_name: "find-similar",
+            on: Some("orders"),
+            reads: json!({ "other": "returns" }),
+            name: "nearest_returns",
+            arguments: json!({
+                "id_column": "id",
+                "columns": ["amount"],
+                "metric": "euclidean",
+                "k": 2
+            }),
+            description: None,
+            flags: &[
+                "--read",
+                "other=returns",
+                "--arg",
+                "id_column=id",
+                "--arg",
+                "columns=amount",
+                "--arg",
+                "metric=euclidean",
+                "--arg",
+                "k=2",
+            ],
+        },
+        Case {
+            long_name: "find-outliers",
+            on: Some("orders"),
+            reads: json!({}),
+            name: "flagged_orders",
+            arguments: json!({ "column": "amount", "method": "iqr", "threshold": 1.5 }),
+            description: None,
+            flags: &[
+                "--arg",
+                "column=amount",
+                "--arg",
+                "method=iqr",
+                "--arg",
+                "threshold=1.5",
+            ],
+        },
+        Case {
+            long_name: "find-itemsets",
+            on: Some("orders"),
+            reads: json!({}),
+            name: "basket_pairs",
+            arguments: json!({ "transaction_column": "id", "item_column": "amount", "min_count": 2 }),
+            description: None,
+            flags: &[
+                "--arg",
+                "transaction_column=id",
+                "--arg",
+                "item_column=amount",
+                "--arg",
+                "min_count=2",
+            ],
+        },
     ]
 }
 

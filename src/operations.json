@@ -4050,6 +4050,116 @@
    "long_name": "correlate-columns",
    "sentence": "Compute pairwise correlations, covariances, or a cross-tabulation across chosen columns.",
    "title": "Measure correlation"
+  },
+  {
+   "aliases": [
+    {
+     "source": "subtoken",
+     "word": "array_cosine_distance"
+    },
+    {
+     "source": "subtoken",
+     "word": "array_cosine_similarity"
+    },
+    {
+     "source": "subtoken",
+     "word": "array_distance"
+    },
+    {
+     "source": "subtoken",
+     "word": "array_inner_product"
+    },
+    {
+     "word": "Cross Distances"
+    },
+    {
+     "word": "Data to Similarity"
+    },
+    {
+     "source": "YDF",
+     "word": "distance"
+    },
+    {
+     "source": "mlpack",
+     "word": "Distances"
+    },
+    {
+     "word": "Find Nearest Neighbors"
+    },
+    {
+     "source": "mlpack",
+     "word": "KNN"
+    },
+    {
+     "source": "DuckDB",
+     "word": "list_cosine_similarity"
+    },
+    {
+     "source": "DuckDB",
+     "word": "list_distance"
+    },
+    {
+     "word": "Vector Similarity Search"
+    }
+   ],
+   "long_name": "find-similar",
+   "sentence": "Measure vector distance or similarity across rows and return the closest matches or pairwise scores.",
+   "title": "Find similar rows"
+  },
+  {
+   "aliases": [
+    {
+     "source": "YDF",
+     "word": "ANOMALY_DETECTION"
+    },
+    {
+     "word": "Detect Outlier (Distances)"
+    },
+    {
+     "word": "Detect Outlier (LOF)"
+    },
+    {
+     "word": "DetectAnomalies"
+    },
+    {
+     "word": "IQR"
+    },
+    {
+     "word": "Outlier detection"
+    },
+    {
+     "word": "Z-score"
+    }
+   ],
+   "long_name": "find-outliers",
+   "sentence": "Flag, keep or drop numeric outliers using interquartile range, z-score or modified z-score rules.",
+   "title": "Find outliers"
+  },
+  {
+   "aliases": [
+    {
+     "source": "KNIME",
+     "word": "Association Rule Learner"
+    },
+    {
+     "word": "Create Association Rules"
+    },
+    {
+     "word": "FP-Growth"
+    },
+    {
+     "word": "Market Basket"
+    },
+    {
+     "word": "MB Affinity"
+    },
+    {
+     "word": "MB Rules"
+    }
+   ],
+   "long_name": "find-itemsets",
+   "sentence": "Find items bought or occurring together across transactions, as pairs or association rules with support, confidence and lift.",
+   "title": "Find items that occur together"
   }
  ],
  "version": 1

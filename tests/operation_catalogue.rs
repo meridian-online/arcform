@@ -64,6 +64,9 @@ const WINDOW_COLUMN: &str = "window-column";
 const NORMALISE_TABLE: &str = "normalise-table";
 const SPLIT_TABLE: &str = "split-table";
 const CORRELATE_COLUMNS: &str = "correlate-columns";
+const FIND_SIMILAR: &str = "find-similar";
+const FIND_OUTLIERS: &str = "find-outliers";
+const FIND_ITEMSETS: &str = "find-itemsets";
 
 /// The operators every build holds, whether or not it can run them: a transport
 /// feature gates only running `http_fetch`, `html_link_discover`, `ducklake_write`,
@@ -308,6 +311,9 @@ fn list_prints_each_operation_with_a_sentence() {
         NORMALISE_TABLE,
         SPLIT_TABLE,
         CORRELATE_COLUMNS,
+        FIND_SIMILAR,
+        FIND_OUTLIERS,
+        FIND_ITEMSETS,
     ] {
         let line = line_opening_with(&text, op);
         assert!(
@@ -353,6 +359,9 @@ fn list_prints_each_operation_with_a_sentence() {
         NORMALISE_TABLE,
         SPLIT_TABLE,
         CORRELATE_COLUMNS,
+        FIND_SIMILAR,
+        FIND_OUTLIERS,
+        FIND_ITEMSETS,
     ] {
         let entry = entries
             .iter()
@@ -577,6 +586,9 @@ fn describe_prints_each_operator_and_each_operation_in_its_own_keys() {
         NORMALISE_TABLE,
         SPLIT_TABLE,
         CORRELATE_COLUMNS,
+        FIND_SIMILAR,
+        FIND_OUTLIERS,
+        FIND_ITEMSETS,
     ]) {
         let out = arc(&["operation", "describe", op]);
         assert_eq!(
@@ -959,7 +971,10 @@ fn list_prints_the_operations_and_no_operator() {
             WINDOW_COLUMN,
             NORMALISE_TABLE,
             SPLIT_TABLE,
-            CORRELATE_COLUMNS
+            CORRELATE_COLUMNS,
+            FIND_SIMILAR,
+            FIND_OUTLIERS,
+            FIND_ITEMSETS
         ],
         "`arc operation list` prints the operations and nothing else:\n{text}"
     );

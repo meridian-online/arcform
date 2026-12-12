@@ -70,6 +70,7 @@ use crate::error::{Error, Result};
 use crate::manifest::{MANIFEST_FILENAME, Manifest};
 use crate::words::Stage;
 
+mod model_ops;
 mod table_ops;
 
 /// The one-line header every generated model file opens with. The text after
@@ -1842,6 +1843,9 @@ const CATALOGUE: &[Operation] = &[
     table_ops::NORMALISE_TABLE_OP,
     table_ops::SPLIT_TABLE_OP,
     table_ops::CORRELATE_COLUMNS_OP,
+    model_ops::FIND_SIMILAR_OP,
+    model_ops::FIND_OUTLIERS_OP,
+    model_ops::FIND_ITEMSETS_OP,
 ];
 
 /// The `parameters` schema of [`FILTER_ROWS`]: one required string, `where`.
@@ -9745,7 +9749,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(seen, 61, "the column arguments the catalogue holds changed");
+        assert_eq!(seen, 71, "the column arguments the catalogue holds changed");
         let new_ones = |op: &str| -> Vec<String> {
             let schema = (operation(op).unwrap().parameters)();
             schema["properties"]
@@ -9765,6 +9769,12 @@ mod tests {
         assert_eq!(new_ones(JOIN_FUZZY), ["score_column"]);
         assert_eq!(new_ones(GROUP_MATCHES), ["group_column", "id_column"]);
         assert_eq!(new_ones(PICK_SURVIVOR), ["count_column"]);
+        assert_eq!(new_ones(model_ops::FIND_SIMILAR), ["score_column"]);
+        assert_eq!(
+            new_ones(model_ops::FIND_OUTLIERS),
+            ["flag_column", "score_column"]
+        );
+        assert!(new_ones(model_ops::FIND_ITEMSETS).is_empty());
         assert!(new_ones(HIDE_COLUMN).is_empty());
         assert!(new_ones(FILL_ROWS).is_empty());
         assert!(new_ones(PATCH_ROWS).is_empty());
