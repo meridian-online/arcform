@@ -48,7 +48,7 @@ Address a step by its name, `steps[name=<step>]`, rather than by its place, `ste
 
 ## 3. An operator
 
-Use an operator for work that is not a query over tables already in the database. arc 0.2.0 holds these; `operator_describe` with no arguments (`arc operator describe`) lists the current set.
+Use an operator for work that is not a query over tables already in the database. arc 0.3.0 holds these; `operator_describe` with no arguments (`arc operator describe`) lists the current set.
 
 | Purpose | Operators |
 | --- | --- |
