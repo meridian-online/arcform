@@ -213,7 +213,7 @@ fn read_delimited_handles_fixed_width_with_skip_crlf_and_empty_file() {
         "--arg",
         "skip=1",
         "--arg",
-        r#"fields=[{"name":"id","start":1,"width":3,"type":"INTEGER"},{"name":"customer","start":4,"width":12},{"name":"raw_tag","start":4,"width":5,"trim":false},{"name":"amount","start":16,"width":7,"type":"DECIMAL(8, 2)"}]"#,
+        r#"fields=[{"name":"id","start":1,"width":3,"type":"INTEGER"},{"name":"customer","start":4,"width":12},{"name":"raw_tag","start":4,"width":5,"trim":false},{"name":"amount","start":16,"width":7,"type":"DECIMAL(8, 2)"},{"name":"amount_untrimmed","start":16,"width":7,"type":"DECIMAL(8, 2)","trim":false},{"name":"padded_code","start":4,"width":12,"type":"VARCHAR","trim":false}]"#,
     ]);
     p.ok(&[
         "operation",
@@ -231,19 +231,54 @@ fn read_delimited_handles_fixed_width_with_skip_crlf_and_empty_file() {
 
     p.ok(&["run"]);
 
+    #[derive(Debug, PartialEq)]
+    struct FixedRow {
+        id: i32,
+        customer: String,
+        raw_tag: String,
+        amount: Option<f64>,
+        amount_untrimmed: Option<f64>,
+        padded_code: String,
+    }
     let db = p.db();
-    let rows: Vec<(i32, String, String, Option<f64>)> = db
-        .prepare("SELECT id, customer, raw_tag, amount::DOUBLE FROM fixed_orders ORDER BY id")
+    let rows: Vec<FixedRow> = db
+        .prepare(
+            "SELECT id, customer, raw_tag, amount::DOUBLE, amount_untrimmed::DOUBLE, padded_code \
+             FROM fixed_orders ORDER BY id",
+        )
         .unwrap()
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        .query_map([], |r| {
+            Ok(FixedRow {
+                id: r.get(0)?,
+                customer: r.get(1)?,
+                raw_tag: r.get(2)?,
+                amount: r.get(3)?,
+                amount_untrimmed: r.get(4)?,
+                padded_code: r.get(5)?,
+            })
+        })
         .unwrap()
         .map(Result::unwrap)
         .collect();
     assert_eq!(
         rows,
         vec![
-            (1, "Alice Ng".to_string(), "Alice".to_string(), Some(120.5)),
-            (2, "Bob Okafor".to_string(), "Bob O".to_string(), None),
+            FixedRow {
+                id: 1,
+                customer: "Alice Ng".to_string(),
+                raw_tag: "Alice".to_string(),
+                amount: Some(120.5),
+                amount_untrimmed: Some(120.5),
+                padded_code: "Alice Ng    ".to_string(),
+            },
+            FixedRow {
+                id: 2,
+                customer: "Bob Okafor".to_string(),
+                raw_tag: "Bob O".to_string(),
+                amount: None,
+                amount_untrimmed: None,
+                padded_code: "Bob Okafor  ".to_string(),
+            },
         ]
     );
     let empty_count: i64 = db
@@ -600,7 +635,7 @@ fn generate_rows_supports_series_dates_repeat_and_values() {
         "--arg",
         "mode=values",
         "--arg",
-        r#"columns=[{"name":"id","type":"INTEGER"},{"name":"name","type":"VARCHAR"},{"name":"joined","type":"DATE"},{"name":"score","type":"DECIMAL(5, 2)"}]"#,
+        r#"columns=[{"name":"id","type":"INTEGER"},{"name":"name","type":"VARCHAR"},{"name":"joined","type":"DATE"},{"name":"score","type":"DECIMAL(5, 2)"},{"name":"note"}]"#,
         "--arg",
         r#"rows=[{"id":1,"name":"Ann","joined":"2026-01-05","score":9.5},{"id":2,"name":"Bo"},{"id":3,"name":"Cy","joined":"2026-03-09","score":7.25}]"#,
     ]);
@@ -687,6 +722,7 @@ fn generate_rows_supports_series_dates_repeat_and_values() {
             ("name".to_string(), "VARCHAR".to_string()),
             ("joined".to_string(), "DATE".to_string()),
             ("score".to_string(), "DECIMAL(5,2)".to_string()),
+            ("note".to_string(), "VARCHAR".to_string()),
         ]
     );
     let (row_count, score_sum): (i64, f64) = db

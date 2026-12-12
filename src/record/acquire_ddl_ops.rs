@@ -448,14 +448,15 @@ fn read_delimited_sql(recording: &Recording) -> String {
                     .and_then(serde_json::Value::as_bool)
                     .unwrap_or(true);
                 let slice = format!("substr(__arc_line, {start}, {width})");
-                let cleaned = if trim {
-                    format!("trim({slice})")
-                } else {
-                    slice
-                };
-                match field.get("type").and_then(serde_json::Value::as_str) {
-                    Some(ty) => format!("    CAST(nullif({cleaned}, '') AS {ty}) AS {name}"),
-                    None => format!("    {cleaned} AS {name}"),
+                match (field.get("type").and_then(serde_json::Value::as_str), trim) {
+                    (Some(ty), true) => {
+                        format!("    CAST(nullif(trim({slice}), '') AS {ty}) AS {name}")
+                    }
+                    (Some(ty), false) => format!(
+                        "    CAST(CASE WHEN trim({slice}) = '' THEN NULL ELSE {slice} END AS {ty}) AS {name}"
+                    ),
+                    (None, true) => format!("    trim({slice}) AS {name}"),
+                    (None, false) => format!("    {slice} AS {name}"),
                 }
             })
             .collect();
@@ -1201,11 +1202,23 @@ fn generate_rows_sql(recording: &Recording) -> String {
                 .iter()
                 .enumerate()
                 .map(|(i, col)| {
-                    let name = quote_ident(col["name"].as_str().expect("column name"));
+                    let col_name = col["name"].as_str().expect("column name");
+                    let name = quote_ident(col_name);
                     let alias = &raw_aliases[i];
                     match col.get("type").and_then(serde_json::Value::as_str) {
                         Some(ty) => format!("    CAST({alias} AS {ty}) AS {name}"),
-                        None => format!("    {alias} AS {name}"),
+                        None => {
+                            let all_null = rows.iter().all(|row| {
+                                row.as_object()
+                                    .and_then(|obj| obj.get(col_name))
+                                    .is_none_or(serde_json::Value::is_null)
+                            });
+                            if all_null {
+                                format!("    CAST({alias} AS VARCHAR) AS {name}")
+                            } else {
+                                format!("    {alias} AS {name}")
+                            }
+                        }
                     }
                 })
                 .collect();

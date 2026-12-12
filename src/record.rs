@@ -794,9 +794,11 @@ type Reading = (
     serde_json::Map<String, serde_json::Value>,
 );
 
-/// What an operation's SQL is written from: the new step's name, which is also
-/// the name of the table the step makes; the table the operation is applied to,
-/// as given; every table it reads, by role; and the operation's arguments.
+/// What an operation's SQL is written from: the new step's name (which is also
+/// the name of the table the step makes, except for `manage-ddl` which may act
+/// on a `target` other than the step name or make no table at all); the table
+/// the operation is applied to, as given; every table it reads, by role; and
+/// the operation's arguments.
 pub(crate) struct Recording<'a> {
     name: &'a str,
     /// The table in the role `table`, as `reads` holds it, or `""` for an
@@ -946,8 +948,10 @@ const DIRECTIONS: &[Comparison] = &[
     },
 ];
 
-/// What an operation's step writes: the one table it makes, which the step's
-/// name names.
+/// What an operation's step writes for table-producing operations: the one
+/// table it makes, which the step's name names. Operations whose output is
+/// optional or targets another object (such as `manage-ddl`) declare their own
+/// write role.
 const STEP_TABLE: Role = Role {
     name: "out",
     kind: "table",
@@ -960,10 +964,12 @@ const STEP_TABLE: Role = Role {
 
 /// Every operation arc holds, in the order `arc operation list` prints them.
 ///
-/// Each of these but [`READ_FILE`] reads a table, then the column it is asked
-/// from, and a join the table it is joined to after them; the file read reads
-/// no table. The column is not required: `arc operation record` records a step
-/// from the tables and the arguments alone.
+/// The `connect`-stage readers and generators (`read-file`, `read-delimited`,
+/// `list-files`, `generate-rows`) and `manage-ddl` read no table; every other
+/// operation reads a required `table` first, then the column it is asked from,
+/// and any secondary table roles after them. The column is not required:
+/// `arc operation record` records a step from the tables and the arguments
+/// alone.
 const CATALOGUE: &[Operation] = &[
     Operation {
         long_name: FILTER_ROWS,
