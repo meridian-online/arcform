@@ -9653,6 +9653,57 @@ pub(crate) fn read_step(dir: &Path, step_name: &str) -> Result<serde_json::Value
     Ok(answer.into())
 }
 
+/// Parse the recorded `manage-ddl` arguments from a generated SQL file when
+/// line 1 carries [`GENERATED_MARKER`] and line 2 carries [`OPERATION_RECORD`].
+fn recorded_manage_ddl_args(sql: &str) -> Option<serde_json::Map<String, serde_json::Value>> {
+    if !sql_is_generated(sql) {
+        return None;
+    }
+    let line = sql.lines().nth(1)?.strip_prefix(OPERATION_RECORD)?;
+    let serde_json::Value::Object(mut record) = serde_json::from_str(line.trim()).ok()? else {
+        return None;
+    };
+    if record.get("operation").and_then(serde_json::Value::as_str)
+        != Some(acquire_ddl_ops::MANAGE_DDL)
+    {
+        return None;
+    }
+    match record.remove("arguments") {
+        Some(serde_json::Value::Object(args)) => Some(args),
+        _ => None,
+    }
+}
+
+/// Target table linked to a recorded `manage-ddl` `drop_index` step, so
+/// `AssetGraph` and `upstream_input_hash` track rebuilds of that table's
+/// earlier creators without triggering on in-place table mutators.
+pub(crate) fn manage_ddl_drop_index_target(sql: &str) -> Option<String> {
+    let args = recorded_manage_ddl_args(sql)?;
+    if args.get("action").and_then(serde_json::Value::as_str) != Some("drop_index") {
+        return None;
+    }
+    args.get("target")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string)
+}
+
+/// Quoted destination table of an unmodified recorded `manage-ddl`
+/// `rename_table` step when `new_name` differs case-insensitively from
+/// `target`. Used by the runner when re-running a previously succeeded rename
+/// step to drop its own prior output inside a transaction without touching
+/// table comments or untracked tables.
+pub(crate) fn manage_ddl_rename_destination_from_sql(step_name: &str, sql: &str) -> Option<String> {
+    let args = recorded_manage_ddl_args(sql)?;
+    let dest = acquire_ddl_ops::manage_ddl_rename_destination(&args)?;
+    let op = operation(acquire_ddl_ops::MANAGE_DDL)?;
+    let empty = serde_json::Map::new();
+    let (_, expected) = op.model(None, &empty, step_name, &args).ok()?;
+    if expected != sql {
+        return None;
+    }
+    Some(quote_ident(dest))
+}
+
 // ----------------------------------------------- recording an operator step
 
 /// What a caller asks [`record_operator`] to record. The command line and `arc

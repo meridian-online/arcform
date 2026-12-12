@@ -1979,34 +1979,9 @@ fn manage_ddl_sql(recording: &Recording) -> String {
                     format!("ALTER TABLE {target} ALTER COLUMN {col} DROP DEFAULT;\n")
                 }
                 "rename_table" => {
-                    let target_raw = arg_str(args, "target").expect("admitted target");
-                    let new_name_raw = arg_str(args, "new_name").expect("admitted new_name");
-                    let new_name = quote_ident(new_name_raw);
-                    if target_raw.to_lowercase() == new_name_raw.to_lowercase() {
-                        format!("ALTER TABLE {target} RENAME TO {new_name};\n")
-                    } else {
-                        let marker = format!("__arc_renamed:{}", recording.name);
-                        let new_name_lit = sql_literal(new_name_raw);
-                        let marker_lit = sql_literal(&marker);
-                        let err_msg = sql_literal(&format!(
-                            "table `{new_name_raw}` already exists and was not created by rename step `{}`",
-                            recording.name
-                        ));
-                        format!(
-                            "BEGIN TRANSACTION;\n\
-                             SELECT CASE WHEN EXISTS (\n\
-                             \x20   SELECT 1 FROM duckdb_tables()\n\
-                             \x20   WHERE database_name = current_database()\n\
-                             \x20     AND schema_name = current_schema()\n\
-                             \x20     AND lower(table_name) = lower({new_name_lit})\n\
-                             \x20     AND coalesce(comment, '') <> {marker_lit}\n\
-                             ) THEN error({err_msg}) END;\n\
-                             DROP TABLE IF EXISTS {new_name};\n\
-                             ALTER TABLE {target} RENAME TO {new_name};\n\
-                             COMMENT ON TABLE {new_name} IS {marker_lit};\n\
-                             COMMIT;\n"
-                        )
-                    }
+                    let new_name =
+                        quote_ident(arg_str(args, "new_name").expect("admitted new_name"));
+                    format!("ALTER TABLE {target} RENAME TO {new_name};\n")
                 }
                 "add_primary_key" => {
                     let pk_cols: Vec<String> = args["primary_key"]
@@ -2088,13 +2063,7 @@ fn manage_ddl_sql(recording: &Recording) -> String {
             } else {
                 ""
             };
-            match arg_str(args, "target") {
-                Some(target) => {
-                    let target = from_ident(target);
-                    format!("SELECT 1 FROM {target} WHERE false;\nDROP INDEX {ie}{index_name};\n")
-                }
-                None => format!("DROP INDEX {ie}{index_name};\n"),
-            }
+            format!("DROP INDEX {ie}{index_name};\n")
         }
         _ => unreachable!("admitted ddl action"),
     }

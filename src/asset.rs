@@ -36,6 +36,10 @@ pub struct StepAssets {
     pub internal: BTreeSet<String>,
     /// Asset names this step destroys (DROP operations).
     pub destroys: BTreeSet<String>,
+    /// Asset names whose earlier creators (`creates`) this step tracks without
+    /// reading row data or producing the table (such as `CREATE [UNIQUE] INDEX`
+    /// and a `manage-ddl` `drop_index` linked to a `target` table).
+    pub(crate) tracks_creates: BTreeSet<String>,
     /// For every lowercased name in `produces` or `reads`, every RAW (case-preserved,
     /// exactly as declared) spelling that lowercased to it — almost always exactly
     /// one. More than one means two declarations collapsed onto the same graph node
@@ -265,6 +269,12 @@ impl AssetGraph {
                         }
                         step_assets.internal.extend(sql_assets.internal);
                         step_assets.destroys.extend(sql_assets.destroys);
+                        step_assets.tracks_creates.extend(sql_assets.tracks_creates);
+                        if let Some(target) =
+                            crate::record::manage_ddl_drop_index_target(&sql_content)
+                        {
+                            step_assets.tracks_creates.insert(target.to_lowercase());
+                        }
                         unread_calls.extend(
                             sql_assets
                                 .unread_table_functions
@@ -521,8 +531,8 @@ impl AssetGraph {
                 continue;
             };
 
-            // Check: does this step read any asset that hasn't been produced yet?
-            for read_asset in &step_assets.reads {
+            // Check: does this step read or track any asset that hasn't been produced yet?
+            for read_asset in step_assets.reads.iter().chain(&step_assets.tracks_creates) {
                 // Skip self-references: a step that reads and writes the same
                 // table (e.g. INSERT INTO t SELECT * FROM t) is a self-contained
                 // operation, not a cross-step dependency violation.
@@ -598,13 +608,14 @@ impl AssetGraph {
                             .is_some_and(|sa| sa.produces.contains(read_asset))
                     })
                 });
-                // Or if it runs later and mutates/destroys an asset created/rebuilt by an earlier affected step.
+                // Or if it runs later and mutates, destroys, or tracks an asset created/rebuilt by an earlier affected step.
                 let mutates_earlier_affected =
                     index_of.get(step_name.as_str()).is_some_and(|&step_pos| {
                         step_assets
                             .changes
                             .iter()
                             .chain(&step_assets.destroys)
+                            .chain(&step_assets.tracks_creates)
                             .any(|mutated| {
                                 affected.iter().any(|s| {
                                     index_of.get(s.as_str()).is_some_and(|&p| p < step_pos)

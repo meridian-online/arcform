@@ -1510,7 +1510,9 @@ fn earlier_in_place_update_does_not_rerun_later_non_idempotent_alter() {
     yaml.push_str("  - name: reprice\n    sql: models/03_reprice.sql\n");
     std::fs::write(&manifest_path, yaml).unwrap();
 
-    // Non-idempotent ADD COLUMN (no `if_not_exists`): would fail if re-run when `orders` was not rebuilt.
+    // Non-idempotent ADD COLUMN (no `if_not_exists`), CREATE INDEX (no `if_not_exists`),
+    // and target-linked DROP INDEX (no `if_exists`): all three would fail if re-run when
+    // `orders` was only updated in place rather than rebuilt.
     p.ok(&[
         "operation",
         "record",
@@ -1528,16 +1530,48 @@ fn earlier_in_place_update_does_not_rerun_later_non_idempotent_alter() {
         "--arg",
         "column_type=VARCHAR",
     ]);
+    p.ok(&[
+        "operation",
+        "record",
+        "manage-ddl",
+        "--name",
+        "idx_orders",
+        "--arg",
+        "action=create_index",
+        "--arg",
+        "target=orders",
+        "--arg",
+        "index_name=idx_orders_id",
+        "--arg",
+        "index_columns=id",
+    ]);
+    p.ok(&[
+        "operation",
+        "record",
+        "manage-ddl",
+        "--name",
+        "drop_idx_orders",
+        "--arg",
+        "action=drop_index",
+        "--arg",
+        "target=orders",
+        "--arg",
+        "index_name=idx_orders_id",
+    ]);
 
     p.ok(&["run"]);
 
-    // Update the rates file: `rates` and `reprice` re-run, while `orders` and `add_flag` stay skipped.
+    // Update the rates file: `rates` and `reprice` re-run, while `orders`, `add_flag`,
+    // `idx_orders` and `drop_idx_orders` all stay skipped.
     p.write_file("data/rates.csv", b"mult\n3\n");
     let out = p.ok(&["run"]);
-    assert!(
-        out.contains("Skipped") && out.contains("add_flag"),
-        "expected add_flag to stay skipped when only an in-place UPDATE re-ran:\n{out}"
-    );
+    for skipped in ["add_flag", "idx_orders", "drop_idx_orders"] {
+        assert!(
+            out.lines()
+                .any(|l| l.contains("Skipped") && l.contains(skipped)),
+            "expected {skipped} to stay skipped when only an in-place UPDATE re-ran:\n{out}"
+        );
+    }
     let db = p.db();
     let amount: f64 = db
         .query_row("SELECT amount FROM orders WHERE id = 1", [], |r| r.get(0))
@@ -1585,7 +1619,7 @@ fn manage_ddl_rename_table_refuses_to_drop_untracked_existing_table() {
 
     let err = p.refuse(&["run"]);
     assert!(
-        err.contains("archive") && err.contains("not created by rename step"),
+        err.contains("archive") && err.contains("already exists"),
         "expected refusal protecting untracked archive table:\n{err}"
     );
 
@@ -1601,6 +1635,77 @@ fn manage_ddl_rename_table_refuses_to_drop_untracked_existing_table() {
         items_count, 2,
         "source table must remain intact on rollback"
     );
+}
+
+#[test]
+fn manage_ddl_rename_table_preserves_comments_and_reruns_with_user_comment() {
+    let p = Protocol::new();
+    p.write_file("data/items.csv", b"id,label\n1,alpha\n2,beta\n");
+    p.ok(&[
+        "operation",
+        "record",
+        "read-delimited",
+        "--name",
+        "items",
+        "--arg",
+        "path=data/items.csv",
+        "--arg",
+        "header=true",
+    ]);
+    // Set an upstream table comment on `items` before renaming.
+    p.write_file(
+        "models/02_comment_items.sql",
+        b"COMMENT ON TABLE items IS 'Source items table';\n",
+    );
+    let manifest_path = p.dir.join("arcform.yaml");
+    let mut yaml = std::fs::read_to_string(&manifest_path).unwrap();
+    yaml.push_str("  - name: comment_items\n    sql: models/02_comment_items.sql\n");
+    std::fs::write(&manifest_path, yaml).unwrap();
+
+    p.ok(&[
+        "operation",
+        "record",
+        "manage-ddl",
+        "--name",
+        "rename_items",
+        "--arg",
+        "action=alter_table",
+        "--arg",
+        "target=items",
+        "--arg",
+        "alter_action=rename_table",
+        "--arg",
+        "new_name=catalogue_items",
+    ]);
+
+    p.ok(&["run"]);
+
+    // First run preserves the upstream comment on the renamed table.
+    {
+        let db = p.db();
+        let comment: Option<String> = db
+            .query_row(
+                "SELECT comment FROM duckdb_tables() WHERE table_name = 'catalogue_items'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(comment.as_deref(), Some("Source items table"));
+        // Overwrite with a user-set comment on the renamed table.
+        db.execute_batch("COMMENT ON TABLE catalogue_items IS 'Published catalogue';")
+            .unwrap();
+    }
+
+    // Rebuild `items`: re-running `rename_items` must still succeed even though
+    // `catalogue_items` carries a user-set table comment.
+    p.write_file("data/items.csv", b"id,label\n1,alpha\n2,beta\n3,gamma\n");
+    p.ok(&["run"]);
+
+    let db = p.db();
+    let count: i64 = db
+        .query_row("SELECT count(*) FROM catalogue_items", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(count, 3);
 }
 
 #[test]

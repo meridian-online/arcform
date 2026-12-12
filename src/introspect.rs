@@ -59,6 +59,9 @@ pub struct SqlAssets {
     pub internal: BTreeSet<String>,
     /// Tables/views this SQL drops — destructive operations tracked separately.
     pub destroys: BTreeSet<String>,
+    /// Tables whose rebuilds (`creates`) this SQL tracks without reading row data
+    /// or producing the table (such as `CREATE [UNIQUE] INDEX ... ON <table>`).
+    pub tracks_creates: BTreeSet<String>,
     /// What each name in `outputs`/`inputs` actually is — set here, at the one place
     /// that already knows. A bare identifier from CREATE/FROM/JOIN is a `Table`. A
     /// path literal lifted from a file-reader argument is a `File`, or a `Pattern`
@@ -313,6 +316,7 @@ fn merge(into: &mut SqlAssets, from: SqlAssets) {
     into.inputs.extend(from.inputs);
     into.internal.extend(from.internal);
     into.destroys.extend(from.destroys);
+    into.tracks_creates.extend(from.tracks_creates);
     into.kinds.extend(from.kinds);
     into.unread_table_functions
         .extend(from.unread_table_functions);
@@ -1059,9 +1063,15 @@ fn duckdb_output_verb(statement: &duckdb_lineage::Statement, produced: &Relation
                 OutputVerb::Change
             }
         }
-        (Form::Query | Form::Pivot | Form::SetVariable | Form::Drop | Form::NoData, _) => {
-            OutputVerb::Change
-        }
+        (
+            Form::Query
+            | Form::Pivot
+            | Form::SetVariable
+            | Form::Drop
+            | Form::CreateIndex
+            | Form::NoData,
+            _,
+        ) => OutputVerb::Change,
     }
 }
 
@@ -1097,7 +1107,11 @@ fn duckdb_statement(statement: &duckdb_lineage::Statement) -> SqlAssets {
     for read in &statement.reads {
         match read {
             Relation::Table(table) => {
-                assets.record_input(table.name.to_lowercase(), AssetKind::Table)
+                if statement.form == duckdb_lineage::Form::CreateIndex {
+                    assets.tracks_creates.insert(table.name.to_lowercase());
+                } else {
+                    assets.record_input(table.name.to_lowercase(), AssetKind::Table);
+                }
             }
             Relation::File(path) => assets.record_input(path.clone(), read_path_kind(path)),
         }
@@ -1567,12 +1581,12 @@ fn extract_from_statement(stmt: &Statement, assets: &mut SqlAssets) {
             }
         }
 
-        // CREATE INDEX — makes no table asset, but reads the indexed table
+        // CREATE INDEX — makes no table asset and reads no row data, but tracks
+        // earlier creators of the indexed table so rebuilds re-run the index step
         Statement::CreateIndex(create_index) => {
-            assets.record_input(
-                object_name_to_string(&create_index.table_name),
-                AssetKind::Table,
-            );
+            assets
+                .tracks_creates
+                .insert(object_name_to_string(&create_index.table_name));
         }
 
         // DROP TABLE/VIEW — destructive operation
@@ -3029,13 +3043,38 @@ mod tests {
         assert_eq!(db_q.outputs, sp_q.outputs);
     }
 
-    // CREATE INDEX reads the indexed table and produces no table asset.
+    // CREATE INDEX tracks the indexed table's creators without recording a data read
+    // or a table output, matching across both readers.
     #[test]
-    fn test_create_index_reads_indexed_table() {
+    fn test_create_index_tracks_indexed_table_creators() {
         let sql = "CREATE UNIQUE INDEX IF NOT EXISTS ux_email ON people (email);";
-        let assets = sqlparser_assets(sql).unwrap();
-        assert!(assets.inputs.contains("people"), "index reads people");
-        assert!(assets.outputs.is_empty(), "index creates no table asset");
+        let sp = sqlparser_assets(sql).unwrap();
+        assert!(
+            sp.tracks_creates.contains("people"),
+            "index tracks people creators"
+        );
+        assert!(sp.inputs.is_empty(), "index is not a row-data read");
+        assert!(sp.outputs.is_empty(), "index creates no table asset");
+        let db_stmt = duckdb_lineage::Statement {
+            text: "CREATE UNIQUE INDEX IF NOT EXISTS ux_email ON people (email)".to_string(),
+            line: 1,
+            byte_range: Some((0, sql.len())),
+            form: duckdb_lineage::Form::CreateIndex,
+            reads: vec![Relation::Table(duckdb_lineage::TableName {
+                catalog: None,
+                schema: None,
+                name: "people".to_string(),
+            })],
+            produces: Vec::new(),
+            destroys: Vec::new(),
+            with: Vec::new(),
+            calls: Vec::new(),
+            options: Vec::new(),
+        };
+        let db = duckdb_statement(&db_stmt);
+        assert_eq!(db.tracks_creates, sp.tracks_creates);
+        assert_eq!(db.inputs, sp.inputs);
+        assert_eq!(db.outputs, sp.outputs);
     }
 
     // DROP VIEW also populates destroys.

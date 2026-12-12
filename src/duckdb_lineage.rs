@@ -128,6 +128,10 @@ pub(crate) enum Form {
     Query,
     CreateTable,
     CreateView,
+    /// `CREATE [UNIQUE] INDEX ... ON table (...)`: creates no table asset and does
+    /// not read row data, but tracks earlier creators of the indexed table so
+    /// rebuilding the table re-runs the index step while in-place mutations do not.
+    CreateIndex,
     Drop,
     /// `ALTER TABLE`: it changes the table it names and reads none.
     Alter,
@@ -632,7 +636,8 @@ fn create(w: &mut Words) -> Option<Frame> {
 }
 
 /// `CREATE [UNIQUE] INDEX [IF NOT EXISTS] [name] ON table (…)` makes no table asset,
-/// but reads the table it indexes so rebuilding the table re-runs the index step.
+/// and tracks the table it indexes under [`Form::CreateIndex`] so rebuilding the table
+/// re-runs the index step while in-place table mutations leave it skipped.
 fn create_index(w: &mut Words) -> Frame {
     w.eat_all(&["if", "not", "exists"]);
     if !w.is(0, "on") {
@@ -647,7 +652,7 @@ fn create_index(w: &mut Words) -> Frame {
     };
     Frame {
         reads,
-        ..Frame::no_data()
+        ..Frame::empty(Form::CreateIndex)
     }
 }
 
@@ -2738,10 +2743,10 @@ mod tests {
                 expect(Form::CreateView, &["b"], &["v"]),
                 expect(Form::CreateView, &["c"], &["w"]),
                 expect(Form::NoData, &[], &[]),
-                expect(Form::NoData, &["a"], &[]),
+                expect(Form::CreateIndex, &["a"], &[]),
             ],
             "CREATE TABLE and CREATE VIEW produce their name and read their query; \
-             CREATE MACRO frames as no-data and CREATE INDEX reads the indexed table"
+             CREATE MACRO frames as no-data and CREATE INDEX tracks the indexed table"
         );
     }
 
@@ -3080,8 +3085,8 @@ mod tests {
                 expect(Form::NoData, &[], &[]),
                 expect(Form::NoData, &[], &[]),
                 expect(Form::NoData, &[], &[]),
-                expect(Form::NoData, &["emp"], &[]),
-                expect(Form::NoData, &["emp"], &[]),
+                expect(Form::CreateIndex, &["emp"], &[]),
+                expect(Form::CreateIndex, &["emp"], &[]),
                 expect(Form::NoData, &[], &[]),
             ]
         );

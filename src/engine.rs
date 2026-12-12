@@ -3230,7 +3230,7 @@ impl PreparedSql {
 
     /// Write `bytes` into a fresh temporary directory under the original file's name so the
     /// Protocol's file on disk stays unchanged.
-    fn copy(original: &Path, bytes: &[u8]) -> Result<Self> {
+    pub(crate) fn copy(original: &Path, bytes: &[u8]) -> Result<Self> {
         let failed = |source: std::io::Error| Error::StepExecution {
             step: original.display().to_string(),
             source,

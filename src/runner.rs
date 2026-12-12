@@ -1225,6 +1225,18 @@ pub fn run_with_options(
                 String::new()
             };
 
+            // Whether this exact SQL step previously succeeded in `_arcform_state`,
+            // used to safely drop a previously created `manage-ddl` `rename_table`
+            // destination on re-run without touching untracked tables or table comments.
+            let rerun_owned_rename = !sql_hash.is_empty()
+                && state
+                    .get_step_state(&step.name)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|prev| {
+                        prev.status == StepStatus::Success && prev.sql_hash == sql_hash
+                    });
+
             let capture_stdout = step.output.is_some();
 
             // Resolve effective retry policy: step-level overrides defaults wholesale.
@@ -1382,6 +1394,29 @@ pub fn run_with_options(
                     // Before each attempt: a step earlier in the run, or an earlier attempt of
                     // this one, can have written over the file since a check read it.
                     check_and_prepare(&mut extensions, engine, &source).and_then(|prepared| {
+                        let prepared = if rerun_owned_rename {
+                            let sql_text =
+                                std::fs::read_to_string(prepared.path()).map_err(|e| {
+                                    Error::StepExecution {
+                                        step: source.path.display().to_string(),
+                                        source: e,
+                                    }
+                                })?;
+                            if let Some(dest) =
+                                crate::record::manage_ddl_rename_destination_from_sql(
+                                    &step.name, &sql_text,
+                                )
+                            {
+                                let wrapped = format!(
+                                    "BEGIN TRANSACTION;\nDROP TABLE IF EXISTS {dest};\n{sql_text}COMMIT;\n"
+                                );
+                                PreparedSql::copy(&source.path, wrapped.as_bytes())?
+                            } else {
+                                prepared
+                            }
+                        } else {
+                            prepared
+                        };
                         execute_prepared_sql(
                             engine,
                             &db_path,
@@ -3955,12 +3990,18 @@ fn upstream_input_hash(
             }
         }
     }
-    // Steps that change or destroy an asset created/rebuilt by an earlier step (such as
-    // ALTER TABLE, TRUNCATE or DROP) depend on that earlier creator's execution so
-    // rebuilding the table re-runs them, while an earlier in-place mutator (such as
-    // UPDATE) does not force later non-idempotent mutators to repeat.
+    // Steps that change, destroy, or track rebuilds of an asset created/rebuilt by an
+    // earlier step (such as ALTER TABLE, TRUNCATE, DROP, CREATE INDEX or a target-linked
+    // drop_index) depend on that earlier creator's execution so rebuilding the table
+    // re-runs them, while an earlier in-place mutator (such as UPDATE) does not force
+    // later non-idempotent mutators or index steps to repeat.
     if let Some(step_pos) = steps.iter().position(|s| s.name == step.name) {
-        for mutated in assets.changes.iter().chain(&assets.destroys) {
+        for mutated in assets
+            .changes
+            .iter()
+            .chain(&assets.destroys)
+            .chain(&assets.tracks_creates)
+        {
             for earlier in &steps[..step_pos] {
                 if asset_graph
                     .steps
