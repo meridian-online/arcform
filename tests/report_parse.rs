@@ -149,6 +149,17 @@ fn report_path_refuses_traversal_and_outside_symlinks() {
             report_path(&proto).unwrap(),
             Some(PathBuf::from("report.md"))
         );
+
+        // Symlink loop fails closed in both Manifest::load and report_path.
+        std::os::unix::fs::symlink("loop_b.md", proto.join("loop_a.md")).unwrap();
+        std::os::unix::fs::symlink("loop_a.md", proto.join("loop_b.md")).unwrap();
+        std::fs::write(
+            proto.join("arcform.yaml"),
+            "name: proto\nreport: loop_a.md\nsteps: []\n",
+        )
+        .unwrap();
+        assert!(Manifest::load(&proto).is_err());
+        assert!(report_path(&proto).is_err());
     }
 }
 
@@ -526,14 +537,30 @@ Unmatched stray ` backtick still parses {{ run.outcome }}.
         ("{{ table(\"t\", limit=0) }}\n", 1, "limit"),
         ("{{ table(\"t\", cols=\"\") }}\n", 1, "cols"),
         ("{{ table(\"t\", extra=1) }}\n", 1, "unknown"),
+        ("{{ table(\"../x\") }}\n", 1, "invalid table name"),
+        ("{{ table(\"a;b\") }}\n", 1, "invalid table name"),
+        (
+            "{{ table(\"t\", cols=\"a b\") }}\n",
+            1,
+            "invalid column name",
+        ),
+        (
+            "{{ table(\"t\", cols=\"a,b;c\") }}\n",
+            1,
+            "invalid column name",
+        ),
     ];
-    for (input, expected_line, _hint) in cases {
+    for (input, expected_line, hint) in cases {
         let err = parse_report(input)
             .expect_err(&format!("expected parse error for:\n{input}"))
             .to_string();
         assert!(
             err.contains(&format!("line {expected_line}")),
             "expected line {expected_line} in error for `{input}`: got `{err}`"
+        );
+        assert!(
+            err.to_lowercase().contains(&hint.to_lowercase()),
+            "expected hint `{hint}` in error for `{input}`: got `{err}`"
         );
     }
 }

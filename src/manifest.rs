@@ -915,8 +915,8 @@ fn validate_retry_policy(policy: &RetryPolicy, context: &str) -> Result<()> {
 }
 
 /// Validate and lexically normalise a manifest `report:` path so it stays a
-/// non-empty relative file path inside the Protocol directory (no `/`, `\`, `..`,
-/// empty-file `.`, or trailing `/`).
+/// non-empty relative file path inside the Protocol directory (no leading `/`, `\`,
+/// `..`, empty-file `.`, or trailing `/`).
 pub(crate) fn normalise_report_path(raw: &str) -> Result<PathBuf> {
     use std::path::Component;
 
@@ -977,10 +977,10 @@ pub(crate) fn report_resolves_inside(dir: &Path, rel: &Path) -> Result<bool> {
     let mut probe = root.join(rel);
     for _ in 0..32 {
         let Ok(meta) = std::fs::symlink_metadata(&probe) else {
-            break;
+            return Ok(true);
         };
         if !meta.file_type().is_symlink() {
-            break;
+            return Ok(true);
         }
         let dest = std::fs::read_link(&probe)?;
         probe = if dest.is_absolute() {
@@ -996,11 +996,16 @@ pub(crate) fn report_resolves_inside(dir: &Path, rel: &Path) -> Result<bool> {
             return Ok(false);
         }
     }
-    Ok(true)
+    // Fail closed if the symlink chain exceeds 32 hops (including symlink loops).
+    Ok(false)
 }
 
 impl Manifest {
     /// Load and validate `arcform.yaml` from the given directory.
+    ///
+    /// Runs [`Manifest::from_yaml_str`] and, when `report:` is set, checks on disk that
+    /// the configured path resolves inside the Protocol folder (rejecting escaping or
+    /// looping symbolic links).
     ///
     /// Errors: [`Error::ManifestNotFound`] if the file is absent, [`Error::FileRead`]
     /// if it cannot be read, [`Error::ManifestParse`] if it is not YAML in the shape of
@@ -1042,20 +1047,24 @@ impl Manifest {
 
     /// Parse and validate manifest YAML that is not (yet) on disk.
     ///
-    /// The same parse and the same checks [`Manifest::load`] performs, minus the file
-    /// read — so a caller holding candidate bytes can ask whether `arc` would accept
-    /// them before those bytes become a file. Parsing here is a gate: the returned
-    /// [`Manifest`] is a by-product, and a caller that only wants the verdict should
-    /// discard it and write the bytes it already has. Nothing here re-serialises, so
-    /// the comments, key order and formatting in those bytes survive untouched.
+    /// Runs the same parse and in-memory validation as [`Manifest::load`] — minus reading
+    /// `arcform.yaml` and checking on disk that a configured `report:` path resolves
+    /// inside the Protocol folder (this method validates `report:` lexically only) — so a
+    /// caller holding candidate bytes can ask whether `arc` would accept them before those
+    /// bytes become a file. Parsing here is a gate: the returned [`Manifest`] is a
+    /// by-product, and a caller that only wants the verdict should discard it and write
+    /// the bytes it already has. Nothing here re-serialises, so the comments, key order
+    /// and formatting in those bytes survive untouched.
     ///
-    /// Checks the manifest in isolation: names non-empty, unique and free of `:`, exactly
-    /// one of `sql`/`command`/`op`/`check`/`measure` per step, a `risk:` on each check and
-    /// none on any other step, no `produces:`/`output:`/`preconditions:` on a check or measure, `op:` steps resolvable against the operator
-    /// catalog with a `with:` block that deserialises, well-formed preconditions,
-    /// retry policies and `engine_version` constraint, and the hook restrictions. It
-    /// does not touch the filesystem — referenced SQL files, dotenv files and fetched
-    /// artifacts are the runner's preflight, not this.
+    /// Checks the manifest in isolation: names non-empty, unique and free of `:`, a
+    /// `report:` path lexically relative and inside the Protocol folder, exactly one of
+    /// `sql`/`command`/`op`/`check`/`measure` per step, a `risk:` on each check and none
+    /// on any other step, no `produces:`/`output:`/`preconditions:` on a check or measure,
+    /// `op:` steps resolvable against the operator catalog with a `with:` block that
+    /// deserialises, well-formed preconditions, retry policies and `engine_version`
+    /// constraint, and the hook restrictions. It does not touch the filesystem —
+    /// referenced SQL files, dotenv files, fetched artifacts, and `report:` symlink
+    /// targets on disk are checked on load or preflight, not here.
     pub fn from_yaml_str(yaml: &str) -> Result<Self> {
         let manifest: Manifest = serde_yaml::from_str(yaml)?;
         manifest.validate()?;

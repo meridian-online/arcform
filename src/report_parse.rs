@@ -1106,7 +1106,7 @@ fn parse_table_directive(inner: &str, line: usize) -> Result<TableDirective> {
     }
 
     let table = parse_quoted_string(args[0], line)?;
-    if table.trim().is_empty() || table.chars().any(char::is_whitespace) {
+    if !is_valid_ident(&table) {
         return Err(Error::ReportParse {
             line,
             detail: format!("invalid table name `{table}` in `table(...)`"),
@@ -1139,11 +1139,10 @@ fn parse_table_directive(inner: &str, line: usize) -> Result<TableDirective> {
                 let mut parsed_cols = Vec::new();
                 for col in raw_cols.split(',') {
                     let col = col.trim();
-                    if col.is_empty() {
+                    if !is_valid_ident(col) {
                         return Err(Error::ReportParse {
                             line,
-                            detail: "`cols` in `table(...)` cannot contain empty column names"
-                                .to_string(),
+                            detail: format!("invalid column name `{col}` in `table(...)` `cols`"),
                         });
                     }
                     parsed_cols.push(col.to_string());
