@@ -257,7 +257,9 @@ pub(crate) struct CheckQuery {
 
 /// The SQL that runs `query`: `measures` and `measure_history` stood up as temporary
 /// tables, the query's rows kept in a third, `__arc_rows`, and `answer`, a `SELECT` over
-/// that third, written to `answer.json` in `dir`.
+/// that third, written to `answer.json` in `dir`. A query on no connection, as the tests
+/// write one.
+#[cfg(test)]
 fn wrapper(dir: &Path, query: &StepQuery, answer: &str) -> String {
     wrapper_around(dir, query, "", "", answer)
 }
