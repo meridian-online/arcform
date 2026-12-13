@@ -50,16 +50,16 @@ A Protocol's `connections:` (see `docs/ARCHITECTURE.md`, "Connections to other d
 |---|---|---|---|
 | `postgres` | `postgres` | `core` | installs and loads it |
 | `mysql` | `mysql` | `core` | installs and loads it |
-| `sqlite` | `sqlite` | `core` | installs and loads it |
-| `ducklake` | `ducklake` (and `httpfs` for an `s3://` or `http(s)://` data path) | `core` | installs and loads them |
+| `sqlite` | `sqlite` (and `httpfs` when `path:` is an `s3://` or `http(s)://` URL) | `core` | installs and loads them |
+| `ducklake` | `ducklake` (and `httpfs` when the catalogue path or `options.data_path` is an `s3://` or `http(s)://` URL, or when the connection declares `credentials:`) | `core` | installs and loads them |
 | `motherduck` | `motherduck` | `core` | installs and loads it; refuses a connection with no token |
-| `duckdb` | none | | attaches the file |
+| `duckdb` | none (`httpfs` when `path:` is an `s3://` or `http(s)://` URL) | `core` | attaches the file, loading `httpfs` for a URL |
 | `bigquery` | `bigquery` | `community` | refuses: not on the list |
 | `snowflake` | `snowflake` | `community` | refuses: not on the list |
 | `athena` | `athena` | AWS's extension repository | refuses: no key pinned |
 | `redshift` | `redshift` | AWS's extension repository | refuses: no key pinned |
 
-A `community` connection extension joins the list as any other does (below), and is then pinned under `extensions:` and hashed again at the end of the run. Until then the run is refused naming it:
+A `community` connection extension joins the list as any other does (below). Once it is on the list, a pin under `extensions:` is checked as for any vetted extension, and a missing pin only warns. While it is not on the list, the run is refused naming it:
 
 ```
 connection 'wh' needs the bigquery extension from community, and bigquery is not on the vetted list as a community extension
