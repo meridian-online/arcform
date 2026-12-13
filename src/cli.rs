@@ -3294,6 +3294,9 @@ fn format_protocol_reading_summary(reading: &crate::protocol_reading::ProtocolRe
         if let Some(op) = &step.operator {
             details.push(format!("{}@{}", op.name, op.version));
         }
+        if let Some(connection) = &step.connection {
+            details.push(format!("on {connection}"));
+        }
         if !step.statements.is_empty() {
             let suffix = if step.statements.len() == 1 { "" } else { "s" };
             details.push(format!("{} statement{suffix}", step.statements.len()));
@@ -3317,6 +3320,22 @@ fn format_protocol_reading_summary(reading: &crate::protocol_reading::ProtocolRe
             let _ = writeln!(out, "  {} [{}]", step.name, kind);
         } else {
             let _ = writeln!(out, "  {} [{}]: {}", step.name, kind, details.join("; "));
+        }
+    }
+    if !reading.connections.is_empty() {
+        let _ = writeln!(out, "connections ({}):", reading.connections.len());
+        for connection in &reading.connections {
+            let access = if connection.read_only {
+                "read-only"
+            } else {
+                "read-write"
+            };
+            let _ = writeln!(
+                out,
+                "  {} ({}, {access})",
+                connection.name,
+                connection.r#type.canonical_name()
+            );
         }
     }
     if !reading.assets.is_empty() {
@@ -5164,6 +5183,7 @@ mod tests {
             steps: Vec::new(),
             assets: Vec::new(),
             warnings: Vec::new(),
+            connections: Vec::new(),
         };
         assert_eq!(
             format_protocol_reading_summary(&empty),
@@ -5195,6 +5215,7 @@ mod tests {
                     sources: Vec::new(),
                     depends_on: Declared::Absent,
                     produces: Declared::Absent,
+                    connection: None,
                 },
                 StepReading {
                     name: "load".to_string(),
@@ -5207,6 +5228,7 @@ mod tests {
                     sources: Vec::new(),
                     depends_on: Declared::Absent,
                     produces: Declared::Absent,
+                    connection: None,
                 },
                 StepReading {
                     name: "patch".to_string(),
@@ -5222,6 +5244,7 @@ mod tests {
                         "items".to_string(),
                     ]),
                     produces: Declared::Empty,
+                    connection: None,
                 },
                 StepReading {
                     name: "export".to_string(),
@@ -5238,6 +5261,7 @@ mod tests {
                     sources: Vec::new(),
                     depends_on: Declared::Absent,
                     produces: Declared::Names(vec!["orders.parquet".to_string()]),
+                    connection: None,
                 },
                 StepReading {
                     name: "note".to_string(),
@@ -5250,6 +5274,7 @@ mod tests {
                     sources: Vec::new(),
                     depends_on: Declared::Empty,
                     produces: Declared::Absent,
+                    connection: None,
                 },
                 StepReading {
                     name: "verify".to_string(),
@@ -5262,6 +5287,7 @@ mod tests {
                     sources: Vec::new(),
                     depends_on: Declared::Absent,
                     produces: Declared::Absent,
+                    connection: None,
                 },
                 StepReading {
                     name: "count".to_string(),
@@ -5274,6 +5300,7 @@ mod tests {
                     sources: Vec::new(),
                     depends_on: Declared::Absent,
                     produces: Declared::Absent,
+                    connection: None,
                 },
             ],
             assets: vec![
@@ -5291,6 +5318,7 @@ mod tests {
                 },
             ],
             warnings: vec!["step 'load': unread statement".to_string()],
+            connections: Vec::new(),
         };
         assert_eq!(
             format_protocol_reading_summary(&full),

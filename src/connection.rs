@@ -18,7 +18,7 @@ use crate::contract::is_secret_key;
 use crate::error::{Error, Result};
 use crate::manifest::{Manifest, Step, check_protocol_name};
 
-// Its items are called by the runner and the check reader in later changes.
+// Its rendering is called by the runner and the check reader in later changes.
 #[allow(dead_code)]
 mod passthrough;
 mod prelude;
@@ -33,9 +33,10 @@ pub(crate) use passthrough::{
     CheckPassthrough, PassthroughQuery, extract_passthrough_query, render_check_passthrough_expr,
     render_passthrough_sql,
 };
-// Read by the runner, the asset graph and run-record redaction in later changes.
+pub(crate) use prelude::resolved_step_connection;
+// Read by the runner and run-record redaction in later changes.
 #[allow(unused_imports)]
-pub(crate) use prelude::{ambient_secret_env_vars, resolved_step_connection};
+pub(crate) use prelude::ambient_secret_env_vars;
 
 /// The kind of database a connection reaches, which decides the DuckDB extension that
 /// runs it, the credential slots it takes and the dialect its own SQL is written in.
@@ -204,6 +205,59 @@ impl ConnectionType {
             Self::Redshift => &["region"],
         }
     }
+}
+
+/// What a table read or written through a connection is in the asset graph.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ConnectionAssetTarget {
+    /// A table on another machine: kept as `<conn>.<table>`, an `AssetKind::Remote` asset.
+    Remote,
+    /// A database file on this machine, by its path as the manifest writes it: tracked
+    /// as that file, an `AssetKind::File` asset.
+    LocalFile(String),
+}
+
+/// A Protocol's connections as SQL reading needs them: each alias, lowercased, to what a
+/// table on it is in the asset graph.
+pub(crate) type ConnectionCatalog = BTreeMap<String, ConnectionAssetTarget>;
+
+/// The catalogue of `manifest`'s connections, with the implicit [`IMPLICIT_ENGINE_ALIAS`]
+/// connection where a step resolves to it. The implicit connection is remote whatever its
+/// type: its settings come from the environment, which reading a Protocol does not see.
+pub(crate) fn connection_catalog(manifest: &Manifest) -> ConnectionCatalog {
+    let mut catalog: ConnectionCatalog = manifest
+        .connections
+        .iter()
+        .map(|(name, conn)| {
+            let target = match &conn.path {
+                Some(path) if conn.r#type.is_local_file(Some(path)) => {
+                    ConnectionAssetTarget::LocalFile(path.clone())
+                }
+                _ => ConnectionAssetTarget::Remote,
+            };
+            (name.to_ascii_lowercase(), target)
+        })
+        .collect();
+    let implicit = manifest.steps.iter().any(|step| {
+        matches!(
+            resolved_step_connection(manifest, step),
+            Some((IMPLICIT_ENGINE_ALIAS, _))
+        )
+    });
+    if implicit {
+        catalog.insert(
+            IMPLICIT_ENGINE_ALIAS.to_string(),
+            ConnectionAssetTarget::Remote,
+        );
+    }
+    catalog
+}
+
+/// Whether arc can run a Protocol whose `engine:` is `engine`: DuckDB, or an engine a
+/// connection type stands for. Any other name is only read, in its own dialect.
+pub(crate) fn engine_is_runnable(engine: &str) -> bool {
+    crate::introspect::engine_is_duckdb(engine)
+        || ConnectionType::from_engine_name(engine).is_some()
 }
 
 /// A Windows drive path (`C:\data\x.db`), whose colon is not a URL scheme.
@@ -676,5 +730,60 @@ steps:
         assert!(!ConnectionType::Postgres.is_local_file(Some("x")));
         assert!(!ConnectionType::Ducklake.is_local_file(Some("postgres:dbname=meta")));
         assert!(ConnectionType::Ducklake.is_local_file(Some("lake.ducklake")));
+    }
+
+    // The catalogue lists each connection by its alias: a file on this machine by its
+    // path as written, anything else as remote; the implicit engine connection is listed
+    // only when a step runs on it.
+    #[test]
+    fn the_connection_catalogue_names_local_files_and_remote_connections() {
+        let manifest = load(
+            "name: shop\nengine: postgres\nconnections:\n  \
+             crm:\n    type: sqlite\n    path: data/crm.sqlite\n  \
+             lake:\n    type: duckdb\n    path: https://example.com/lake.duckdb\n  \
+             local_lake:\n    type: duckdb\n    path: build/lake.duckdb\n  \
+             app_db:\n    type: postgres\nsteps:\n  - name: a\n    sql: a.sql\n",
+        )
+        .unwrap();
+        let catalog = connection_catalog(&manifest);
+        assert_eq!(
+            catalog,
+            ConnectionCatalog::from([
+                (
+                    IMPLICIT_ENGINE_ALIAS.to_string(),
+                    ConnectionAssetTarget::Remote
+                ),
+                ("app_db".to_string(), ConnectionAssetTarget::Remote),
+                (
+                    "crm".to_string(),
+                    ConnectionAssetTarget::LocalFile("data/crm.sqlite".to_string())
+                ),
+                ("lake".to_string(), ConnectionAssetTarget::Remote),
+                (
+                    "local_lake".to_string(),
+                    ConnectionAssetTarget::LocalFile("build/lake.duckdb".to_string())
+                ),
+            ])
+        );
+
+        let duckdb = load(HEAD).unwrap();
+        assert!(connection_catalog(&duckdb).is_empty());
+    }
+
+    #[test]
+    fn duckdb_and_connection_engines_are_runnable_and_others_are_not() {
+        for engine in [
+            "duckdb",
+            " DuckDB ",
+            "postgres",
+            "postgresql",
+            "sqlite3",
+            "bigquery",
+        ] {
+            assert!(engine_is_runnable(engine), "{engine}");
+        }
+        for engine in ["custom", "oracle", ""] {
+            assert!(!engine_is_runnable(engine), "{engine}");
+        }
     }
 }

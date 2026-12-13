@@ -39,6 +39,7 @@ use sqlparser::parser::Parser;
 use sqlparser::tokenizer::{Token, Tokenizer, Whitespace};
 
 use crate::asset_kind::AssetKind;
+use crate::connection::{ConnectionAssetTarget, ConnectionCatalog};
 use crate::duckdb_lineage::{self, ArgValue, Relation, TableCall};
 
 /// Assets discovered from parsing a SQL file.
@@ -78,6 +79,138 @@ pub struct SqlAssets {
     /// name: the function is listed here for `AssetGraph::build` to ask the step for a
     /// `depends_on:` and a `produces:`. Lowercased; a function called twice is listed once.
     pub unread_table_functions: BTreeSet<String>,
+    /// For each database file a local file-backed connection reads or writes, the
+    /// tables named through that connection (`local_crm.customers`), lowercased: the file
+    /// is the asset, and these keep the table-level reading for `arc protocol read`.
+    pub(crate) through_connections: BTreeMap<String, BTreeSet<String>>,
+}
+
+/// How a statement's table names are recorded: against the Protocol's connections, and
+/// whether a table keeps every part of its name.
+#[derive(Debug, Clone, Copy)]
+struct Naming<'a> {
+    /// Connections a qualified name's first part may name.
+    connections: &'a ConnectionCatalog,
+    /// Keep a table's whole name (`public.orders`), lowercased, rather than its last
+    /// part: the reading of a query sent to a connection, whose tables are all on it.
+    whole_names: bool,
+}
+
+static NO_CONNECTIONS: ConnectionCatalog = BTreeMap::new();
+
+impl<'a> Naming<'a> {
+    /// No connections, and a table named by its last part: how a step is read when its
+    /// Protocol declares no connection.
+    #[cfg(test)]
+    fn plain() -> Naming<'static> {
+        Naming {
+            connections: &NO_CONNECTIONS,
+            whole_names: false,
+        }
+    }
+
+    /// The asset a table named by `parts` (outermost first, the table last) is.
+    ///
+    /// A name whose first part is a connection's alias, matched in any case, is on that
+    /// connection: a remote table keeps its whole name, as a remote asset; a local
+    /// database file's table is that file. Any other name is a table of the Protocol's
+    /// own database, named by its last part (or its whole name, see
+    /// [`Naming::whole_names`]).
+    fn table(self, parts: &[&str]) -> TableAsset {
+        let lowered: Vec<String> = parts.iter().map(|part| part.to_lowercase()).collect();
+        if lowered.len() >= 2
+            && let Some(target) = self.connections.get(&lowered[0])
+        {
+            let qualified = lowered.join(".");
+            return match target {
+                ConnectionAssetTarget::Remote => TableAsset {
+                    name: qualified,
+                    kind: AssetKind::Remote,
+                    through: None,
+                },
+                ConnectionAssetTarget::LocalFile(path) => TableAsset {
+                    name: path.clone(),
+                    kind: AssetKind::File,
+                    through: Some(qualified),
+                },
+            };
+        }
+        let name = if self.whole_names {
+            lowered.join(".")
+        } else {
+            lowered.last().cloned().unwrap_or_default()
+        };
+        TableAsset {
+            name,
+            kind: AssetKind::Table,
+            through: None,
+        }
+    }
+
+    /// [`Naming::table`] for a name sqlparser-rs parsed.
+    fn object(self, name: &ObjectName) -> TableAsset {
+        if name.0.last().and_then(|part| part.as_ident()).is_none() {
+            return TableAsset {
+                name: String::new(),
+                kind: AssetKind::Table,
+                through: None,
+            };
+        }
+        let parts: Vec<&str> = name
+            .0
+            .iter()
+            .filter_map(|part| part.as_ident())
+            .map(|ident| ident.value.as_str())
+            .collect();
+        self.table(&parts)
+    }
+
+    /// [`Naming::table`] for a table DuckDB's reading names.
+    fn duckdb_table(self, table: &duckdb_lineage::TableName) -> TableAsset {
+        let parts: Vec<&str> = [&table.catalog, &table.schema]
+            .into_iter()
+            .flatten()
+            .chain([&table.name])
+            .map(String::as_str)
+            .collect();
+        self.table(&parts)
+    }
+
+    /// The remote connection a passthrough table function such as
+    /// `postgres_query('app_db', '...')` runs on, when one of its strings names one: by its
+    /// alias, or by the `__arc_conn_<alias>` secret `snowflake_query` takes.
+    fn passthrough_call(self, call: &FunctionCall) -> Option<&'a str> {
+        if !PASSTHROUGH_FUNCTIONS.contains(&call.function.as_str()) {
+            return None;
+        }
+        call.paths.iter().find_map(|arg| {
+            let arg = arg.to_ascii_lowercase();
+            let alias = arg.strip_prefix("__arc_conn_").unwrap_or(&arg);
+            self.connections
+                .get_key_value(alias)
+                .filter(|(_, target)| **target == ConnectionAssetTarget::Remote)
+                .map(|(alias, _)| alias.as_str())
+        })
+    }
+}
+
+/// The table functions that send a query to a connection's own engine.
+const PASSTHROUGH_FUNCTIONS: [&str; 6] = [
+    "postgres_query",
+    "mysql_query",
+    "bigquery_query",
+    "snowflake_query",
+    "redshift_query",
+    "athena_query",
+];
+
+/// A table a statement names, as the asset graph records it.
+struct TableAsset {
+    name: String,
+    kind: AssetKind,
+    /// The connection-qualified table, when `name` is the database file a local
+    /// connection reads.
+    through: Option<String>,
 }
 
 /// Whether a statement's write creates an asset or modifies an existing one.
@@ -104,6 +237,43 @@ impl SqlAssets {
     fn record_input(&mut self, name: String, kind: AssetKind) {
         self.kinds.insert(name.clone(), kind);
         self.inputs.insert(name);
+    }
+
+    fn note_through(&mut self, table: &TableAsset) {
+        if let Some(qualified) = &table.through {
+            self.through_connections
+                .entry(table.name.clone())
+                .or_default()
+                .insert(qualified.clone());
+        }
+    }
+
+    /// Record a table the statement reads.
+    fn record_table_input(&mut self, table: TableAsset) {
+        self.note_through(&table);
+        self.record_input(table.name, table.kind);
+    }
+
+    /// Record a table the statement writes. A write into a local connection's database
+    /// file changes that file, whatever the statement does to the table in it.
+    fn record_table_output(&mut self, table: TableAsset, verb: OutputVerb) {
+        self.note_through(&table);
+        let verb = if table.kind == AssetKind::File {
+            OutputVerb::Change
+        } else {
+            verb
+        };
+        self.record_output(table.name, table.kind, verb);
+    }
+
+    /// Record a table the statement drops. A drop inside a local connection's database
+    /// file changes that file.
+    fn record_table_destroyed(&mut self, table: TableAsset) {
+        if table.kind == AssetKind::File {
+            self.record_table_output(table, OutputVerb::Change);
+        } else {
+            self.destroys.insert(table.name);
+        }
     }
 }
 
@@ -320,6 +490,12 @@ fn merge(into: &mut SqlAssets, from: SqlAssets) {
     into.kinds.extend(from.kinds);
     into.unread_table_functions
         .extend(from.unread_table_functions);
+    for (file, tables) in from.through_connections {
+        into.through_connections
+            .entry(file)
+            .or_default()
+            .extend(tables);
+    }
 }
 
 /// The warning for a statement of `step`, in `file`, that no reader could read. Both
@@ -358,14 +534,108 @@ pub(crate) fn read_sql_for_engine_with(
     engine: &str,
     duckdb: Option<&std::path::Path>,
 ) -> StepSql {
+    read_sql_with_connections(sql, engine, duckdb, &NO_CONNECTIONS)
+}
+
+/// [`read_sql_for_engine_with`], reading a table whose name starts with one of
+/// `connections`' aliases as a table on that connection: a remote one keeps its whole
+/// name (`app_db.public.orders`) as an `AssetKind::Remote` asset, and a local database
+/// file's is that file, an `AssetKind::File` asset, with the table kept in
+/// [`SqlAssets::through_connections`]. A passthrough table function naming a remote
+/// connection (`postgres_query('app_db', '...')`) reads `<alias>:`, a remote asset. Any
+/// other name is read as [`read_sql_for_engine_with`] reads it.
+pub(crate) fn read_sql_with_connections(
+    sql: &str,
+    engine: &str,
+    duckdb: Option<&std::path::Path>,
+    connections: &ConnectionCatalog,
+) -> StepSql {
+    let naming = Naming {
+        connections,
+        whole_names: false,
+    };
     if !engine_is_duckdb(engine) {
-        return sqlparser_step_with_dialect(sql, dialect_for_engine(engine).as_ref(), false);
+        return sqlparser_step_with_dialect(
+            sql,
+            dialect_for_engine(engine).as_ref(),
+            false,
+            naming,
+        );
     }
     #[cfg(test)]
     if !test_reading::is_set() {
-        return sqlparser_step(sql);
+        return sqlparser_step_with_dialect(sql, &DuckDbDialect {}, true, naming);
     }
-    from_duckdb(sql, duckdb_reading(sql, duckdb), duckdb)
+    from_duckdb_named(sql, duckdb_reading(sql, duckdb), duckdb, naming)
+}
+
+/// The reading of a query a step sends to connection `alias`, by sqlparser-rs alone in
+/// `dialect` (an engine name, as [`dialect_for_engine`] takes it): DuckDB is not asked.
+///
+/// Every table the query names is on that connection, whatever its qualifiers: on a remote
+/// connection it reads `<alias>.<name as written>`, lowercased, an `AssetKind::Remote`
+/// asset; on a local database file it reads that file, an `AssetKind::File` asset, with
+/// the table kept in [`SqlAssets::through_connections`]. A query naming no table still
+/// reads the connection: `<alias>:` for a remote one, the file for a local one. What the
+/// query writes is left out: the step's result lands in the Protocol's own database as
+/// `lands_as` when given (a check or measure lands nothing). The table functions it calls
+/// run on the connection, so none is listed as unread.
+pub(crate) fn read_sql_on_connection(
+    sql: &str,
+    dialect: &str,
+    alias: &str,
+    target: &ConnectionAssetTarget,
+    lands_as: Option<&str>,
+) -> StepSql {
+    let naming = Naming {
+        connections: &NO_CONNECTIONS,
+        whole_names: true,
+    };
+    let mut step =
+        sqlparser_step_with_dialect(sql, dialect_for_engine(dialect).as_ref(), false, naming);
+    for statement in &mut step.statements {
+        let read = std::mem::take(statement);
+        let place = |name: &str| {
+            let qualified = format!("{alias}.{name}");
+            match target {
+                ConnectionAssetTarget::Remote => TableAsset {
+                    name: qualified,
+                    kind: AssetKind::Remote,
+                    through: None,
+                },
+                ConnectionAssetTarget::LocalFile(path) => TableAsset {
+                    name: path.clone(),
+                    kind: AssetKind::File,
+                    through: Some(qualified),
+                },
+            }
+        };
+        let mut reads_a_table = false;
+        for name in &read.inputs {
+            match read.kinds.get(name).copied().unwrap_or(AssetKind::Table) {
+                AssetKind::Table => {
+                    reads_a_table = true;
+                    statement.record_table_input(place(name));
+                }
+                kind => statement.record_input(name.clone(), kind),
+            }
+        }
+        if !reads_a_table {
+            match target {
+                ConnectionAssetTarget::Remote => {
+                    statement.record_input(format!("{alias}:"), AssetKind::Remote)
+                }
+                ConnectionAssetTarget::LocalFile(path) => {
+                    statement.record_input(path.clone(), AssetKind::File)
+                }
+            }
+        }
+        if let Some(table) = lands_as {
+            statement.record_output(table.to_string(), AssetKind::Table, OutputVerb::Create);
+        }
+        statement.internal = read.internal;
+    }
+    step
 }
 
 /// [`read_sql_for_engine`] for a DuckDB step, for the tests that read SQL with no manifest.
@@ -483,14 +753,26 @@ pub(crate) mod test_reading {
 /// 2.x build, leaves the step to sqlparser-rs, and arc says so once in the process; a DuckDB 2
 /// whose answer for this step could not be read leaves it to sqlparser-rs too, with the
 /// reason in [`StepSql::unreadable`], for the caller to name the step.
+#[cfg(test)]
 fn from_duckdb(
     sql: &str,
     reading: Result<duckdb_lineage::StepReading, duckdb_lineage::Refusal>,
     duckdb: Option<&std::path::Path>,
 ) -> StepSql {
+    from_duckdb_named(sql, reading, duckdb, Naming::plain())
+}
+
+/// [`from_duckdb`], naming tables by `naming`.
+fn from_duckdb_named(
+    sql: &str,
+    reading: Result<duckdb_lineage::StepReading, duckdb_lineage::Refusal>,
+    duckdb: Option<&std::path::Path>,
+    naming: Naming,
+) -> StepSql {
     use duckdb_lineage::Refusal;
+    let sqlparser_step = |sql| sqlparser_step_with_dialect(sql, &DuckDbDialect {}, true, naming);
     match reading {
-        Ok(reading) => duckdb_step(&reading),
+        Ok(reading) => duckdb_step_named(&reading, naming),
         Err(Refusal::Unreadable(reason)) => StepSql {
             unreadable: Some(reason),
             ..sqlparser_step(sql)
@@ -623,10 +905,16 @@ pub(crate) fn no_duckdb_warning(reason: &str) -> String {
 /// tree for, and one DuckDB cannot parse. What DuckDB's words made certain is kept beside
 /// sqlparser-rs's reading; a statement sqlparser-rs cannot parse either reads nothing else,
 /// and is listed in [`StepSql::unread`].
+#[cfg(test)]
 fn duckdb_step(reading: &duckdb_lineage::StepReading) -> StepSql {
+    duckdb_step_named(reading, Naming::plain())
+}
+
+/// [`duckdb_step`], naming tables by `naming`.
+fn duckdb_step_named(reading: &duckdb_lineage::StepReading, naming: Naming) -> StepSql {
     let mut step = StepSql::default();
     for (n, statement) in reading.statements.iter().enumerate() {
-        let mut assets = duckdb_statement(statement);
+        let mut assets = duckdb_statement_named(statement, naming);
         let mut read_by = ReadBy::DuckDb;
         // A statement-level `PIVOT` returns rows, so it is a query here too.
         let mut is_query = matches!(
@@ -637,7 +925,7 @@ fn duckdb_step(reading: &duckdb_lineage::StepReading) -> StepSql {
             statement.form,
             duckdb_lineage::Form::Unread(_) | duckdb_lineage::Form::NotParsed(_)
         ) {
-            match sqlparser_read(&statement.text) {
+            match sqlparser_read_with_dialect(&statement.text, &DuckDbDialect {}, naming) {
                 Ok(read) => {
                     is_query = !read.is_empty() && read.iter().all(|(_, query)| *query);
                     read.into_iter()
@@ -713,15 +1001,21 @@ fn lexical_ranges(sql: &str, count: usize, cli_batches: bool) -> Vec<Option<(usi
 
 /// sqlparser-rs's reading of a DuckDB step: in DuckDB's dialect, cut into statements where
 /// the DuckDB command line would cut it. See [`sqlparser_step_with_dialect`].
+#[cfg(test)]
 fn sqlparser_step(sql: &str) -> StepSql {
-    sqlparser_step_with_dialect(sql, &DuckDbDialect {}, true)
+    sqlparser_step_with_dialect(sql, &DuckDbDialect {}, true, Naming::plain())
 }
 
 /// sqlparser-rs's reading of a step in `dialect`. A step it cannot parse whole is cut where
 /// [`cut_byte_ranges`] cuts it and each statement is read alone, so a statement it cannot
 /// parse reads nothing and the others are still read.
-fn sqlparser_step_with_dialect(sql: &str, dialect: &dyn Dialect, cli_batches: bool) -> StepSql {
-    if let Ok(read) = sqlparser_read_with_dialect(sql, dialect) {
+fn sqlparser_step_with_dialect(
+    sql: &str,
+    dialect: &dyn Dialect,
+    cli_batches: bool,
+    naming: Naming,
+) -> StepSql {
+    if let Ok(read) = sqlparser_read_with_dialect(sql, dialect, naming) {
         let (statements, is_query): (Vec<_>, Vec<_>) = read.into_iter().unzip();
         let byte_ranges = lexical_ranges(sql, statements.len(), cli_batches);
         let fallback_ranges = if byte_ranges.iter().any(Option::is_none) {
@@ -763,7 +1057,7 @@ fn sqlparser_step_with_dialect(sql: &str, dialect: &dyn Dialect, cli_batches: bo
         match sql
             .get(start..end)
             .ok_or_else(Vec::new)
-            .and_then(|statement| sqlparser_read_with_dialect(statement, dialect))
+            .and_then(|statement| sqlparser_read_with_dialect(statement, dialect, naming))
         {
             Ok(read) => {
                 let mut assets = SqlAssets::default();
@@ -796,8 +1090,9 @@ fn sqlparser_per_statement(sql: &str) -> Result<Vec<SqlAssets>, Vec<String>> {
 }
 
 /// [`sqlparser_per_statement`], each statement with whether sqlparser-rs parsed it as a query.
+#[cfg(test)]
 fn sqlparser_read(sql: &str) -> Result<Vec<(SqlAssets, bool)>, Vec<String>> {
-    sqlparser_read_with_dialect(sql, &DuckDbDialect {})
+    sqlparser_read_with_dialect(sql, &DuckDbDialect {}, Naming::plain())
 }
 
 /// [`sqlparser_read`] in `dialect`.
@@ -810,13 +1105,14 @@ fn sqlparser_read(sql: &str) -> Result<Vec<(SqlAssets, bool)>, Vec<String>> {
 fn sqlparser_read_with_dialect(
     sql: &str,
     dialect: &dyn Dialect,
+    naming: Naming,
 ) -> Result<Vec<(SqlAssets, bool)>, Vec<String>> {
     let statements = parse_sql_with_projection_fallback(sql, dialect)?;
 
     let mut per_statement = Vec::with_capacity(statements.len());
     for stmt in &statements {
         let mut assets = SqlAssets::default();
-        extract_from_statement(stmt, &mut assets);
+        extract_from_statement(stmt, &mut assets, naming);
         // Per-statement CTE filtering: a CTE reference is step-internal, not an input.
         let internal: Vec<String> = assets.internal.iter().cloned().collect();
         for cte_name in internal {
@@ -1078,7 +1374,13 @@ fn duckdb_output_verb(statement: &duckdb_lineage::Statement, produced: &Relation
 /// One statement of DuckDB's reading, through the rules sqlparser's statements pass
 /// through. A table is named by its last part, lowercased, as [`object_name_to_string`]
 /// names one. A statement the reader could not read keeps what its words made certain.
+#[cfg(test)]
 fn duckdb_statement(statement: &duckdb_lineage::Statement) -> SqlAssets {
+    duckdb_statement_named(statement, Naming::plain())
+}
+
+/// [`duckdb_statement`], naming tables by `naming`.
+fn duckdb_statement_named(statement: &duckdb_lineage::Statement, naming: Naming) -> SqlAssets {
     let mut assets = SqlAssets::default();
     let options: Vec<(String, CopyOptionValue)> = statement
         .options
@@ -1095,9 +1397,7 @@ fn duckdb_statement(statement: &duckdb_lineage::Statement) -> SqlAssets {
             duckdb_output_verb(statement, produced)
         };
         match produced {
-            Relation::Table(table) => {
-                assets.record_output(table.name.to_lowercase(), AssetKind::Table, verb)
-            }
+            Relation::Table(table) => assets.record_table_output(naming.duckdb_table(table), verb),
             // The one file a statement produces is a `COPY … TO` target.
             Relation::File(path) => {
                 assets.record_output(path.clone(), copy_to_target_kind(path, &options), verb)
@@ -1108,9 +1408,11 @@ fn duckdb_statement(statement: &duckdb_lineage::Statement) -> SqlAssets {
         match read {
             Relation::Table(table) => {
                 if statement.form == duckdb_lineage::Form::CreateIndex {
-                    assets.tracks_creates.insert(table.name.to_lowercase());
+                    assets
+                        .tracks_creates
+                        .insert(naming.duckdb_table(table).name);
                 } else {
-                    assets.record_input(table.name.to_lowercase(), AssetKind::Table);
+                    assets.record_table_input(naming.duckdb_table(table));
                 }
             }
             Relation::File(path) => assets.record_input(path.clone(), read_path_kind(path)),
@@ -1118,7 +1420,7 @@ fn duckdb_statement(statement: &duckdb_lineage::Statement) -> SqlAssets {
     }
     for destroyed in &statement.destroys {
         if let Relation::Table(table) = destroyed {
-            assets.destroys.insert(table.name.to_lowercase());
+            assets.record_table_destroyed(naming.duckdb_table(table));
         }
     }
     // The function a `CALL` runs is never recorded as a table: `CALL dbgen(sf = 1)` and `CALL
@@ -1137,7 +1439,7 @@ fn duckdb_statement(statement: &duckdb_lineage::Statement) -> SqlAssets {
         if is_call && i == 0 {
             call.name_is_a_table = false;
         }
-        record_table_call(&call, &mut assets);
+        record_table_call(&call, &mut assets, naming);
     }
     // DuckDB's reading leaves a `WITH` name out of the reads of the statement it is in scope
     // in; it is the step's own, as sqlparser-rs's reading records it.
@@ -1218,7 +1520,7 @@ struct FunctionCall {
 }
 
 /// What a table function call reads, by the same rules whichever reader found it.
-fn record_table_call(call: &FunctionCall, assets: &mut SqlAssets) {
+fn record_table_call(call: &FunctionCall, assets: &mut SqlAssets, naming: Naming) {
     if is_file_reader(&call.function) || call.function == "glob" {
         // `read_parquet('x.parquet')` / `read_csv([...])` / `glob('data/*.csv')` etc: the
         // function reads a path — file contents, or, for `glob`, the filenames it lists —
@@ -1231,6 +1533,11 @@ fn record_table_call(call: &FunctionCall, assets: &mut SqlAssets) {
         // introspection functions (`duckdb_functions()`, `duckdb_tables()`,
         // `duckdb_secrets()`) produce rows with no backing table at all — there is
         // nothing to record as an input, and none as the fn name either.
+    } else if let Some(alias) = naming.passthrough_call(call) {
+        // `postgres_query('app_db', '...')` sends its query to a declared remote
+        // connection: what it reads is on that connection, so the call reads the
+        // connection itself, `app_db:`, and is not left unread.
+        assets.record_input(format!("{alias}:"), AssetKind::Remote);
     } else if call.names_something {
         // Any other table-valued function whose arguments hold a string or a quoted
         // identifier (an extension's `mlpack_…_train("X", "Y", …)`, `query('…')`): those
@@ -1397,41 +1704,32 @@ fn trim_code_span(sql: &str, start: usize, end: usize) -> Option<(usize, usize)>
 }
 
 /// Extract table names from a single SQL statement.
-fn extract_from_statement(stmt: &Statement, assets: &mut SqlAssets) {
+fn extract_from_statement(stmt: &Statement, assets: &mut SqlAssets, naming: Naming) {
     match stmt {
         // CREATE TABLE foo (...)
         // CREATE TABLE foo AS SELECT ...
         Statement::CreateTable(create) => {
-            let name = object_name_to_string(&create.name);
-            assets.record_output(name, AssetKind::Table, OutputVerb::Create);
+            assets.record_table_output(naming.object(&create.name), OutputVerb::Create);
 
             // If it's a CTAS, the query's FROM tables are inputs.
             if let Some(ref query) = create.query {
-                extract_inputs_from_query(query, assets);
+                extract_inputs_from_query(query, assets, naming);
             }
         }
 
         // CREATE VIEW foo AS SELECT ...
         Statement::CreateView(CreateView { name, query, .. }) => {
-            assets.record_output(
-                object_name_to_string(name),
-                AssetKind::Table,
-                OutputVerb::Create,
-            );
-            extract_inputs_from_query(query, assets);
+            assets.record_table_output(naming.object(name), OutputVerb::Create);
+            extract_inputs_from_query(query, assets, naming);
         }
 
         // INSERT INTO foo SELECT ...
         Statement::Insert(Insert { table, source, .. }) => {
             if let TableObject::TableName(name) = table {
-                assets.record_output(
-                    object_name_to_string(name),
-                    AssetKind::Table,
-                    OutputVerb::Change,
-                );
+                assets.record_table_output(naming.object(name), OutputVerb::Change);
             }
             if let Some(src) = source {
-                extract_inputs_from_query(src.as_ref(), assets);
+                extract_inputs_from_query(src.as_ref(), assets, naming);
             }
         }
 
@@ -1444,28 +1742,24 @@ fn extract_from_statement(stmt: &Statement, assets: &mut SqlAssets) {
             ..
         }) => {
             if let TableFactor::Table { name, .. } = &table.relation {
-                assets.record_output(
-                    object_name_to_string(name),
-                    AssetKind::Table,
-                    OutputVerb::Change,
-                );
+                assets.record_table_output(naming.object(name), OutputVerb::Change);
             }
             for join in &table.joins {
-                extract_inputs_from_table_factor(&join.relation, assets);
+                extract_inputs_from_table_factor(&join.relation, assets, naming);
             }
             if let Some(
                 UpdateTableFromKind::BeforeSet(tables) | UpdateTableFromKind::AfterSet(tables),
             ) = from
             {
                 for twj in tables {
-                    extract_inputs_from_table_with_joins(twj, assets);
+                    extract_inputs_from_table_with_joins(twj, assets, naming);
                 }
             }
             for assignment in assignments {
-                extract_inputs_from_expr(&assignment.value, assets);
+                extract_inputs_from_expr(&assignment.value, assets, naming);
             }
             if let Some(expr) = selection {
-                extract_inputs_from_expr(expr, assets);
+                extract_inputs_from_expr(expr, assets, naming);
             }
         }
 
@@ -1477,38 +1771,30 @@ fn extract_from_statement(stmt: &Statement, assets: &mut SqlAssets) {
             if delete.tables.is_empty() {
                 if let Some(first) = from_tables.first() {
                     if let TableFactor::Table { name, .. } = &first.relation {
-                        assets.record_output(
-                            object_name_to_string(name),
-                            AssetKind::Table,
-                            OutputVerb::Change,
-                        );
+                        assets.record_table_output(naming.object(name), OutputVerb::Change);
                     }
                     for join in &first.joins {
-                        extract_inputs_from_table_factor(&join.relation, assets);
+                        extract_inputs_from_table_factor(&join.relation, assets, naming);
                     }
                 }
                 for twj in from_tables.iter().skip(1) {
-                    extract_inputs_from_table_with_joins(twj, assets);
+                    extract_inputs_from_table_with_joins(twj, assets, naming);
                 }
             } else {
                 for name in &delete.tables {
-                    assets.record_output(
-                        object_name_to_string(name),
-                        AssetKind::Table,
-                        OutputVerb::Change,
-                    );
+                    assets.record_table_output(naming.object(name), OutputVerb::Change);
                 }
                 for twj in from_tables {
-                    extract_inputs_from_table_with_joins(twj, assets);
+                    extract_inputs_from_table_with_joins(twj, assets, naming);
                 }
             }
             if let Some(using) = &delete.using {
                 for twj in using {
-                    extract_inputs_from_table_with_joins(twj, assets);
+                    extract_inputs_from_table_with_joins(twj, assets, naming);
                 }
             }
             if let Some(expr) = &delete.selection {
-                extract_inputs_from_expr(expr, assets);
+                extract_inputs_from_expr(expr, assets, naming);
             }
         }
 
@@ -1526,11 +1812,8 @@ fn extract_from_statement(stmt: &Statement, assets: &mut SqlAssets) {
                             // existing table. The path is one file, or a pattern when it is
                             // a glob, classified as a file reader's path is.
                             assets.record_input(filename.clone(), read_path_kind(filename));
-                            assets.record_output(
-                                object_name_to_string(table_name),
-                                AssetKind::Table,
-                                OutputVerb::Change,
-                            );
+                            assets
+                                .record_table_output(naming.object(table_name), OutputVerb::Change);
                         }
                         CopyTarget::File { filename } => {
                             // COPY table TO 'file' — reading the table, producing the file.
@@ -1539,8 +1822,7 @@ fn extract_from_statement(stmt: &Statement, assets: &mut SqlAssets) {
                             // files is decided by the COPY's own options, which only
                             // DuckDB's reader reads (`copy_to_target_kind`): sqlparser-rs
                             // parses no DuckDB option list, so what it reads is one file.
-                            assets
-                                .record_input(object_name_to_string(table_name), AssetKind::Table);
+                            assets.record_table_input(naming.object(table_name));
                             assets.record_output(
                                 filename.clone(),
                                 copy_to_target_kind(filename, &[]),
@@ -1549,16 +1831,12 @@ fn extract_from_statement(stmt: &Statement, assets: &mut SqlAssets) {
                         }
                         CopyTarget::Stdout => {
                             // COPY table TO STDOUT — reading from the table
-                            assets
-                                .record_input(object_name_to_string(table_name), AssetKind::Table);
+                            assets.record_table_input(naming.object(table_name));
                         }
                         CopyTarget::Stdin => {
                             // COPY table FROM STDIN — writing to the table
-                            assets.record_output(
-                                object_name_to_string(table_name),
-                                AssetKind::Table,
-                                OutputVerb::Change,
-                            );
+                            assets
+                                .record_table_output(naming.object(table_name), OutputVerb::Change);
                         }
                         _ => {}
                     }
@@ -1569,7 +1847,7 @@ fn extract_from_statement(stmt: &Statement, assets: &mut SqlAssets) {
                     // 'file'` records above, with the target classified the same way.
                     // The parser refuses `COPY (query) FROM`, so a query source is
                     // always a `TO`.
-                    extract_inputs_from_query(query, assets);
+                    extract_inputs_from_query(query, assets, naming);
                     if let CopyTarget::File { filename } = target {
                         assets.record_output(
                             filename.clone(),
@@ -1586,24 +1864,20 @@ fn extract_from_statement(stmt: &Statement, assets: &mut SqlAssets) {
         Statement::CreateIndex(create_index) => {
             assets
                 .tracks_creates
-                .insert(object_name_to_string(&create_index.table_name));
+                .insert(naming.object(&create_index.table_name).name);
         }
 
         // DROP TABLE/VIEW — destructive operation
         Statement::Drop { names, .. } => {
             for name in names {
-                assets.destroys.insert(object_name_to_string(name));
+                assets.record_table_destroyed(naming.object(name));
             }
         }
 
         // TRUNCATE TABLE — empties rows, changing the table without dropping it
         Statement::Truncate(truncate) => {
             for target in &truncate.table_names {
-                assets.record_output(
-                    object_name_to_string(&target.name),
-                    AssetKind::Table,
-                    OutputVerb::Change,
-                );
+                assets.record_table_output(naming.object(&target.name), OutputVerb::Change);
             }
         }
 
@@ -1611,21 +1885,13 @@ fn extract_from_statement(stmt: &Statement, assets: &mut SqlAssets) {
         Statement::AlterTable(AlterTable {
             name, operations, ..
         }) => {
-            assets.record_output(
-                object_name_to_string(name),
-                AssetKind::Table,
-                OutputVerb::Change,
-            );
+            assets.record_table_output(naming.object(name), OutputVerb::Change);
             for op in operations {
                 if let AlterTableOperation::RenameTable { table_name } = op {
                     let new_name = match table_name {
                         RenameTableNameKind::As(n) | RenameTableNameKind::To(n) => n,
                     };
-                    assets.record_output(
-                        object_name_to_string(new_name),
-                        AssetKind::Table,
-                        OutputVerb::Create,
-                    );
+                    assets.record_table_output(naming.object(new_name), OutputVerb::Create);
                 }
             }
         }
@@ -1634,13 +1900,9 @@ fn extract_from_statement(stmt: &Statement, assets: &mut SqlAssets) {
         Statement::AlterView(AlterView {
             name, operation, ..
         }) => {
-            assets.record_output(
-                object_name_to_string(name),
-                AssetKind::Table,
-                OutputVerb::Change,
-            );
+            assets.record_table_output(naming.object(name), OutputVerb::Change);
             if let AlterViewOperation::As { query, .. } = operation {
-                extract_inputs_from_query(query, assets);
+                extract_inputs_from_query(query, assets, naming);
             }
         }
 
@@ -1653,23 +1915,19 @@ fn extract_from_statement(stmt: &Statement, assets: &mut SqlAssets) {
             ..
         }) => {
             if let TableFactor::Table { name, .. } = table {
-                assets.record_output(
-                    object_name_to_string(name),
-                    AssetKind::Table,
-                    OutputVerb::Change,
-                );
+                assets.record_table_output(naming.object(name), OutputVerb::Change);
             }
-            extract_inputs_from_table_factor(source, assets);
-            extract_inputs_from_expr(on, assets);
+            extract_inputs_from_table_factor(source, assets, naming);
+            extract_inputs_from_expr(on, assets, naming);
             for clause in clauses {
                 if let Some(pred) = &clause.predicate {
-                    extract_inputs_from_expr(pred, assets);
+                    extract_inputs_from_expr(pred, assets, naming);
                 }
                 match &clause.action {
                     MergeAction::Update(update) => {
                         if let MergeUpdateKind::Set(assignments) = &update.kind {
                             for assignment in assignments {
-                                extract_inputs_from_expr(&assignment.value, assets);
+                                extract_inputs_from_expr(&assignment.value, assets, naming);
                             }
                         }
                     }
@@ -1677,7 +1935,7 @@ fn extract_from_statement(stmt: &Statement, assets: &mut SqlAssets) {
                         if let MergeInsertKind::Values(values) = &insert.kind {
                             for row in &values.rows {
                                 for expr in &row.content {
-                                    extract_inputs_from_expr(expr, assets);
+                                    extract_inputs_from_expr(expr, assets, naming);
                                 }
                             }
                         }
@@ -1689,7 +1947,7 @@ fn extract_from_statement(stmt: &Statement, assets: &mut SqlAssets) {
 
         // SELECT ... FROM — standalone select, extract inputs
         Statement::Query(query) => {
-            extract_inputs_from_query(query, assets);
+            extract_inputs_from_query(query, assets, naming);
         }
 
         // All other statements — no asset extraction
@@ -1699,8 +1957,12 @@ fn extract_from_statement(stmt: &Statement, assets: &mut SqlAssets) {
 
 /// Extract input table names from a query (SELECT ... FROM ... JOIN ...).
 /// Also collects CTE names into `assets.internal`.
-fn extract_inputs_from_query(query: &sqlparser::ast::Query, assets: &mut SqlAssets) {
-    extract_inputs_from_set_expr(&query.body, assets);
+fn extract_inputs_from_query(
+    query: &sqlparser::ast::Query,
+    assets: &mut SqlAssets,
+    naming: Naming,
+) {
+    extract_inputs_from_set_expr(&query.body, assets, naming);
 
     // Handle CTEs — they define local names, and their queries read from tables.
     // CTE names are captured in `internal` (step-internal assets).
@@ -1709,40 +1971,48 @@ fn extract_inputs_from_query(query: &sqlparser::ast::Query, assets: &mut SqlAsse
             // Record the CTE name as an internal asset.
             assets.internal.insert(cte.alias.name.value.to_lowercase());
             // The CTE's body reads from tables — those are real inputs.
-            extract_inputs_from_query(&cte.query, assets);
+            extract_inputs_from_query(&cte.query, assets, naming);
         }
     }
 }
 
 /// Recursively extract input table names from a set expression.
 /// Handles SELECT, UNION/EXCEPT/INTERSECT, and nested queries.
-fn extract_inputs_from_set_expr(set_expr: &sqlparser::ast::SetExpr, assets: &mut SqlAssets) {
+fn extract_inputs_from_set_expr(
+    set_expr: &sqlparser::ast::SetExpr,
+    assets: &mut SqlAssets,
+    naming: Naming,
+) {
     match set_expr {
         sqlparser::ast::SetExpr::Select(select) => {
             for table in &select.from {
-                extract_inputs_from_table_with_joins(table, assets);
+                extract_inputs_from_table_with_joins(table, assets, naming);
             }
         }
         sqlparser::ast::SetExpr::SetOperation { left, right, .. } => {
-            extract_inputs_from_set_expr(left, assets);
-            extract_inputs_from_set_expr(right, assets);
+            extract_inputs_from_set_expr(left, assets, naming);
+            extract_inputs_from_set_expr(right, assets, naming);
         }
         sqlparser::ast::SetExpr::Query(query) => {
-            extract_inputs_from_query(query, assets);
+            extract_inputs_from_query(query, assets, naming);
         }
         // Values, Insert, Update, Table — no table references to extract.
         _ => {}
     }
 }
 
-fn extract_inputs_from_table_with_joins(twj: &TableWithJoins, assets: &mut SqlAssets) {
-    extract_inputs_from_table_factor(&twj.relation, assets);
+fn extract_inputs_from_table_with_joins(
+    twj: &TableWithJoins,
+    assets: &mut SqlAssets,
+    naming: Naming,
+) {
+    extract_inputs_from_table_factor(&twj.relation, assets, naming);
     for join in &twj.joins {
-        extract_inputs_from_table_factor(&join.relation, assets);
+        extract_inputs_from_table_factor(&join.relation, assets, naming);
     }
 }
 
-fn extract_inputs_from_expr(expr: &Expr, assets: &mut SqlAssets) {
+fn extract_inputs_from_expr(expr: &Expr, assets: &mut SqlAssets, naming: Naming) {
     let _ = visit_expressions(expr, |node| {
         match node {
             Expr::Subquery(query)
@@ -1752,7 +2022,7 @@ fn extract_inputs_from_expr(expr: &Expr, assets: &mut SqlAssets) {
             }
             | Expr::Exists {
                 subquery: query, ..
-            } => extract_inputs_from_query(query, assets),
+            } => extract_inputs_from_query(query, assets, naming),
             _ => {}
         }
         ControlFlow::<()>::Continue(())
@@ -1760,7 +2030,7 @@ fn extract_inputs_from_expr(expr: &Expr, assets: &mut SqlAssets) {
 }
 
 /// Extract a table name from a table factor (FROM clause item).
-fn extract_inputs_from_table_factor(factor: &TableFactor, assets: &mut SqlAssets) {
+fn extract_inputs_from_table_factor(factor: &TableFactor, assets: &mut SqlAssets, naming: Naming) {
     match factor {
         // A bare table reference, a single-quoted file/URL path, or a table-valued function
         // call (`args: Some`).
@@ -1770,7 +2040,7 @@ fn extract_inputs_from_table_factor(factor: &TableFactor, assets: &mut SqlAssets
                 let mut reads_a_query = false;
                 for arg in &table_args.args {
                     if let Some(query) = query_argument(arg) {
-                        extract_inputs_from_query(query, assets);
+                        extract_inputs_from_query(query, assets, naming);
                         reads_a_query = true;
                     } else if let FunctionArg::Unnamed(FunctionArgExpr::Expr(expr)) = arg {
                         path_literals(expr, &mut paths);
@@ -1783,31 +2053,31 @@ fn extract_inputs_from_table_factor(factor: &TableFactor, assets: &mut SqlAssets
                     reads_a_query,
                     name_is_a_table: true,
                 };
-                record_table_call(&call, assets);
+                record_table_call(&call, assets, naming);
             }
             None => match name.0.last().and_then(|part| part.as_ident()) {
                 // `FROM 'data.csv'` names a file DuckDB scans; `FROM "data.csv"` names a table.
                 Some(ident) if ident.quote_style == Some('\'') => {
                     assets.record_input(ident.value.clone(), read_path_kind(&ident.value));
                 }
-                _ => assets.record_input(object_name_to_string(name), AssetKind::Table),
+                _ => assets.record_table_input(naming.object(name)),
             },
         },
         TableFactor::Derived { subquery, .. } => {
-            extract_inputs_from_query(subquery, assets);
+            extract_inputs_from_query(subquery, assets, naming);
         }
         TableFactor::NestedJoin {
             table_with_joins, ..
         } => {
-            extract_inputs_from_table_with_joins(table_with_joins, assets);
+            extract_inputs_from_table_with_joins(table_with_joins, assets, naming);
         }
         // PIVOT wraps a source table — extract the inner table as an input.
         TableFactor::Pivot { table, .. } => {
-            extract_inputs_from_table_factor(table, assets);
+            extract_inputs_from_table_factor(table, assets, naming);
         }
         // UNPIVOT wraps a source table — extract the inner table as an input.
         TableFactor::Unpivot { table, .. } => {
-            extract_inputs_from_table_factor(table, assets);
+            extract_inputs_from_table_factor(table, assets, naming);
         }
         // TableFunction, MatchRecognize, etc. — skip
         _ => {}
@@ -4455,5 +4725,187 @@ LEFT JOIN customers USING (customer_id);
             assert_eq!(step.read_by, [ReadBy::Nothing], "{bad}");
             assert_eq!(step.unread.len(), 1, "{bad}");
         }
+    }
+
+    /// app_db and warehouse remote, local_crm a SQLite file.
+    fn shop_connections() -> ConnectionCatalog {
+        ConnectionCatalog::from([
+            ("app_db".to_string(), ConnectionAssetTarget::Remote),
+            ("warehouse".to_string(), ConnectionAssetTarget::Remote),
+            (
+                "local_crm".to_string(),
+                ConnectionAssetTarget::LocalFile("data/crm.sqlite".to_string()),
+            ),
+        ])
+    }
+
+    fn table(catalog: Option<&str>, schema: Option<&str>, name: &str) -> Relation {
+        Relation::Table(duckdb_lineage::TableName {
+            catalog: catalog.map(str::to_string),
+            schema: schema.map(str::to_string),
+            name: name.to_string(),
+        })
+    }
+
+    // DuckDB's reading names a three-part table by catalogue and schema and a two-part one
+    // by schema alone: a first part naming a connection, in any case, puts the table on
+    // it, and the same bare name elsewhere stays a local table.
+    #[test]
+    fn duckdbs_reading_keeps_a_connections_tables_apart_from_local_ones() {
+        let connections = shop_connections();
+        let naming = Naming {
+            connections: &connections,
+            whole_names: false,
+        };
+        let statement = duckdb_lineage::Statement {
+            text: String::new(),
+            line: 1,
+            byte_range: None,
+            form: duckdb_lineage::Form::CreateTable,
+            reads: vec![
+                table(Some("APP_DB"), Some("public"), "orders"),
+                table(Some("warehouse"), Some("raw"), "Orders"),
+                table(None, None, "orders"),
+                table(None, Some("main"), "items"),
+                table(None, Some("local_crm"), "customers"),
+            ],
+            produces: vec![table(None, Some("app_db"), "summary")],
+            destroys: vec![table(Some("warehouse"), Some("raw"), "old")],
+            with: Vec::new(),
+            calls: vec![TableCall {
+                function: "postgres_query".to_string(),
+                args: vec![duckdb_lineage::Arg {
+                    name: None,
+                    value: ArgValue::String("app_db".to_string()),
+                }],
+            }],
+            options: Vec::new(),
+        };
+        let assets = duckdb_statement_named(&statement, naming);
+        assert_eq!(
+            assets.inputs,
+            set(&[
+                "app_db.public.orders",
+                "app_db:",
+                "data/crm.sqlite",
+                "items",
+                "orders",
+                "warehouse.raw.orders",
+            ])
+        );
+        assert_eq!(assets.kinds["app_db.public.orders"], AssetKind::Remote);
+        assert_eq!(assets.kinds["warehouse.raw.orders"], AssetKind::Remote);
+        assert_eq!(assets.kinds["app_db:"], AssetKind::Remote);
+        assert_eq!(assets.kinds["orders"], AssetKind::Table);
+        assert_eq!(assets.kinds["data/crm.sqlite"], AssetKind::File);
+        assert_eq!(
+            assets.through_connections["data/crm.sqlite"],
+            set(&["local_crm.customers"])
+        );
+        assert_eq!(assets.creates, set(&["app_db.summary"]));
+        assert_eq!(assets.kinds["app_db.summary"], AssetKind::Remote);
+        assert_eq!(assets.destroys, set(&["warehouse.raw.old"]));
+        assert!(assets.unread_table_functions.is_empty());
+
+        // With no connections the same statement reads as it always has.
+        let plain = duckdb_statement(&statement);
+        assert_eq!(plain.inputs, set(&["customers", "items", "orders"]));
+        assert_eq!(plain.creates, set(&["summary"]));
+        assert_eq!(plain.unread_table_functions, set(&["postgres_query"]));
+    }
+
+    // sqlparser-rs's reading places the same names the same way, and writing into a local
+    // connection's database file changes that file.
+    #[test]
+    fn sqlparsers_reading_keeps_a_connections_tables_apart_from_local_ones() {
+        let sql = "CREATE TABLE joined AS SELECT * FROM app_db.public.orders \
+                   JOIN Warehouse.raw.orders USING (id) JOIN orders USING (id) \
+                   JOIN local_crm.customers USING (id);\n\
+                   INSERT INTO local_crm.notes SELECT * FROM main.items;\n\
+                   DROP TABLE app_db.stale;\n";
+        let step = read_sql_with_connections(sql, "duckdb", None, &shop_connections());
+        let merged = step.merged();
+        assert_eq!(
+            merged.inputs,
+            set(&[
+                "app_db.public.orders",
+                "data/crm.sqlite",
+                "items",
+                "orders",
+                "warehouse.raw.orders",
+            ])
+        );
+        assert_eq!(merged.creates, set(&["joined"]));
+        assert_eq!(merged.changes, set(&["data/crm.sqlite"]));
+        assert_eq!(merged.destroys, set(&["app_db.stale"]));
+        assert_eq!(
+            merged.through_connections["data/crm.sqlite"],
+            set(&["local_crm.customers", "local_crm.notes"])
+        );
+        // Without connections, nothing changes from today's reading.
+        assert_eq!(
+            read_sql_for_engine_with(sql, "duckdb", None),
+            read_sql_with_connections(sql, "duckdb", None, &ConnectionCatalog::new())
+        );
+        assert_eq!(
+            read_sql_for_engine_with(sql, "duckdb", None)
+                .merged()
+                .inputs,
+            set(&["customers", "items", "orders"])
+        );
+    }
+
+    // A query sent to a connection is read in its dialect, without DuckDB, and every
+    // table it names is on that connection, qualifiers kept; a `WITH` name is not a read.
+    #[test]
+    fn a_query_on_a_connection_reads_that_connections_tables() {
+        let remote = test_reading::with(
+            |_| panic!("a query on a connection is not read by DuckDB"),
+            || {
+                read_sql_on_connection(
+                    "WITH base AS (SELECT * FROM public.orders) \
+                     SELECT DISTINCT ON (k) k, v::text FROM base JOIN items USING (k)",
+                    "postgres",
+                    "app_db",
+                    &ConnectionAssetTarget::Remote,
+                    Some("Recent"),
+                )
+            },
+        );
+        let merged = remote.merged();
+        assert_eq!(
+            merged.inputs,
+            set(&["app_db.items", "app_db.public.orders"])
+        );
+        assert_eq!(merged.kinds["app_db.items"], AssetKind::Remote);
+        assert_eq!(merged.creates, set(&["Recent"]));
+        assert_eq!(merged.internal, set(&["base"]));
+
+        let none = read_sql_on_connection(
+            "SELECT 1",
+            "postgres",
+            "app_db",
+            &ConnectionAssetTarget::Remote,
+            None,
+        )
+        .merged();
+        assert_eq!(none.inputs, set(&["app_db:"]));
+        assert!(none.outputs.is_empty());
+
+        let file = ConnectionAssetTarget::LocalFile("data/crm.sqlite".to_string());
+        let local = read_sql_on_connection(
+            "SELECT * FROM customers",
+            "duckdb",
+            "local_crm",
+            &file,
+            None,
+        )
+        .merged();
+        assert_eq!(local.inputs, set(&["data/crm.sqlite"]));
+        assert_eq!(local.kinds["data/crm.sqlite"], AssetKind::File);
+        assert_eq!(
+            local.through_connections["data/crm.sqlite"],
+            set(&["local_crm.customers"])
+        );
     }
 }
