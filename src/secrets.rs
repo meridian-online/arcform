@@ -904,6 +904,7 @@ pub(crate) fn validate_step_secrets(
 /// - every step's `secrets:` (resolving SQL/check/measure references against top-level `secrets:`)
 /// - every operator step's `Operator::required_secrets`
 /// - every lifecycle hook's `secrets:`
+/// - every top-level `connections.<name>.credentials` declaration
 /// - any top-level `secrets:` declaration not referenced by a step or hook
 /// - `notify:` (`webhook` and optional `secret`)
 ///
@@ -1049,7 +1050,37 @@ where
         }
     }
 
-    // 3. Any top-level `secrets:` declaration not yet referenced by a step or hook.
+    // 3. Top-level `connections.<name>.credentials` declarations in manifest order.
+    for (conn_name, conn) in &manifest.connections {
+        let group_hint = match conn.r#type {
+            crate::connection::ConnectionType::Postgres => "postgres",
+            crate::connection::ConnectionType::Mysql => "mysql",
+            crate::connection::ConnectionType::Snowflake => "snowflake",
+            crate::connection::ConnectionType::Bigquery => "bigquery",
+            crate::connection::ConnectionType::Ducklake
+            | crate::connection::ConnectionType::Athena
+            | crate::connection::ConnectionType::Redshift => "s3_r2",
+            crate::connection::ConnectionType::Motherduck
+            | crate::connection::ConnectionType::Sqlite
+            | crate::connection::ConnectionType::Duckdb => "single",
+        };
+        for (slot, env_var) in &conn.credentials {
+            let sensitive = !matches!(slot.as_str(), "user" | "service_account_path");
+            record(
+                env_var.clone(),
+                true,
+                sensitive,
+                SecretConsumer {
+                    step_name: format!("connections.{conn_name}"),
+                    kind: "connection".to_string(),
+                    slot: slot.clone(),
+                    group_hint: Some(group_hint.to_string()),
+                },
+            );
+        }
+    }
+
+    // 4. Any top-level `secrets:` declaration not yet referenced by a step or hook.
     for (name, service) in &manifest.secrets {
         if referenced_service_secrets.contains(name) {
             continue;
@@ -1069,7 +1100,7 @@ where
         }
     }
 
-    // 4. Optional `notify:` webhook URL and signing secret.
+    // 5. Optional `notify:` webhook URL and signing secret.
     if let Some(ref notify) = manifest.notify {
         record(
             notify.webhook.clone(),
@@ -2267,5 +2298,68 @@ secrets:
             err.to_string().contains("not yet wired"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn manifest_refuses_secret_connection_name_collision_and_discovers_connection_credentials() {
+        let colliding = r#"
+name: collide_demo
+connections:
+  warehouse:
+    type: postgres
+    host: db.example.com
+    database: analytics
+    credentials:
+      user: PG_USER
+      password: PG_PASSWORD
+secrets:
+  warehouse:
+    type: bearer
+    env:
+      token: TOK
+"#;
+        let err = Manifest::from_yaml_str(colliding)
+            .expect_err("secret colliding with connection name must be refused");
+        assert!(
+            err.to_string()
+                .contains("collides with connections.warehouse"),
+            "unexpected error: {err}"
+        );
+
+        let valid = r#"
+name: conn_creds_demo
+connections:
+  warehouse:
+    type: postgres
+    host: db.example.com
+    database: analytics
+    credentials:
+      user: PG_USER
+      password: PG_PASSWORD
+steps:
+  - name: query
+    sql: models/q.sql
+"#;
+        let manifest = Manifest::from_yaml_str(valid).expect("valid manifest with connection");
+        let discovered = required_secrets(&manifest).expect("discovery succeeds");
+        let by_var: BTreeMap<&str, &DeclaredSecret> =
+            discovered.iter().map(|d| (d.env_var.as_str(), d)).collect();
+
+        assert_eq!(by_var.len(), 2);
+        assert!(by_var["PG_USER"].required);
+        assert!(!by_var["PG_USER"].sensitive);
+        assert_eq!(by_var["PG_USER"].consumers[0].kind, "connection");
+        assert_eq!(
+            by_var["PG_USER"].consumers[0].step_name,
+            "connections.warehouse"
+        );
+        assert_eq!(
+            by_var["PG_USER"].consumers[0].group_hint.as_deref(),
+            Some("postgres")
+        );
+
+        assert!(by_var["PG_PASSWORD"].required);
+        assert!(by_var["PG_PASSWORD"].sensitive);
+        assert_eq!(by_var["PG_PASSWORD"].consumers[0].slot, "password");
     }
 }

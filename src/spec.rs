@@ -216,7 +216,7 @@
 //!   `ai` maps to the community `ai` extension, refused before a run while unvetted)
 //! - [`SecretRequirement`], [`SecretConsumer`], [`DeclaredSecret`],
 //!   [`required_secrets`]: deduplicated secret discovery across top-level `secrets:`,
-//!   step and hook `secrets:`, operators, and `notify:`
+//!   step and hook `secrets:`, operators, `connections.<name>.credentials`, and `notify:`
 //! - [`RequiredSecretExtension`], [`SecretPreludeOptions`], [`SecretPrelude`],
 //!   [`build_secret_prelude`]: pure DuckDB `INSTALL`/`LOAD`/`CREATE TEMP SECRET`
 //!   prelude builder

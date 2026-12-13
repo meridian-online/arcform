@@ -1356,6 +1356,16 @@ impl Manifest {
 
         for (name, secret) in &self.secrets {
             crate::secrets::validate_service_secret(name, secret)?;
+            if let Some(conn_name) = self
+                .connections
+                .keys()
+                .find(|conn| conn.eq_ignore_ascii_case(name))
+            {
+                return Err(Error::ManifestValidation(format!(
+                    "secrets.{name}: collides with connections.{conn_name}; give each top-level \
+                     secret and connection a distinct name"
+                )));
+            }
         }
 
         if let Some(notify) = &self.notify {
