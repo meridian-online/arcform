@@ -317,7 +317,8 @@ jobs:
 
       # The read-only inspection tests in src/inspect.rs that attach a real SQLite file
       # load DuckDB's `sqlite` extension and never install it, as `arc sql query` and
-      # `arc table describe` never do; they are #[ignore]d and run in the DuckDB step below.
+      # `arc table describe` never do, and the SQLite tests in tests/connections.rs make
+      # their files with it; they are #[ignore]d and run in the DuckDB step below.
       - name: Stage the sqlite DuckDB extension
         run: |
           set -euo pipefail
@@ -351,9 +352,9 @@ jobs:
       # the token-cache test in tests/vetted_extensions.rs, `arc test`'s fixture round
       # trips in src/protocol_test/fixture.rs and its .xlsx table fixture in
       # tests/arc_test.rs (both need the excel extension), and the inspection tests in
-      # src/inspect.rs that attach a SQLite file, are #[ignore]d so the step
-      # above reports them as ignored; run them here on the v2.0.1 release command line
-      # the install step put in $HOME/duckdb. Every job runs 2.0.1, so this is
+      # src/inspect.rs and the tests in tests/connections.rs that open a SQLite file, are
+      # #[ignore]d so the step above reports them as ignored; run them here on the v2.0.1
+      # release command line the install step put in $HOME/duckdb. Every job runs 2.0.1, so this is
       # unconditional. The tests that read from captured answers ran above; with
       # ARC_DUCKDB_RECORD_BIN set, the refusal tests here read live tokens instead, and one
       # compares the captured tokens with them. The `arc run` tests in
@@ -374,6 +375,7 @@ jobs:
           cargo test --workspace --lib protocol_test -- --include-ignored
           cargo test --workspace --test arc_test -- --include-ignored a_table_fixture_in_an_xlsx_file
           cargo test --workspace --lib inspect::tests -- --include-ignored
+          cargo test --workspace --test connections -- --include-ignored --skip a_live_postgres
 
       # `uv` — and unlike the subtoken extension, it is cheap enough to belong on
       # the routine gate. `tests/uv_operator.rs` proves three of its four properties
