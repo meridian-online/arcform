@@ -372,7 +372,15 @@ impl ConnectionSession {
             prelude_sql: (!statements.is_empty()).then(|| statements.join("\n")),
             env_vars: prelude.env_vars,
             temp_files: prelude.temp_files,
-            secrets: prelude.secret_values,
+            // The prelude's own secrets, and any a connection's extension reads from the
+            // environment by itself.
+            secrets: {
+                let mut secrets = prelude.secret_values;
+                secrets.extend(connection_secrets(manifest, dotenv));
+                secrets.sort();
+                secrets.dedup();
+                secrets
+            },
         })
     }
 
@@ -2555,10 +2563,48 @@ fn send_notify(
     }
 }
 
+/// Every secret value a run's connections can put in front of DuckDB: each credential
+/// the session prelude reads, and the value of each variable a connection's extension
+/// reads a secret from by itself (`PGPASSWORD` for Postgres), from the dotenv files or
+/// else the process environment. Empty values are left out.
+fn connection_secrets(manifest: &Manifest, dotenv: &HashMap<String, String>) -> Vec<String> {
+    use crate::connection::{PreludeMode, PreludeOptions, connection_prelude};
+    if manifest.connections.is_empty() && crate::introspect::engine_is_duckdb(&manifest.engine) {
+        return Vec::new();
+    }
+    // The folder only places relative paths, which are not secrets.
+    let mut out = connection_prelude(
+        manifest,
+        Path::new(""),
+        &connection_lookup(dotenv),
+        &PreludeOptions {
+            mode: PreludeMode::BestEffort,
+            force_read_only: false,
+            include_install: false,
+            statically_linked: Default::default(),
+            installed_extensions: None,
+        },
+    )
+    .map(|prelude| prelude.secret_values)
+    .unwrap_or_default();
+    let kinds = manifest.connections.values().map(|c| c.r#type).chain(
+        crate::connection::ConnectionType::from_engine_name(&manifest.engine),
+    );
+    for kind in kinds {
+        for var in crate::connection::ambient_secret_env_vars(kind) {
+            out.extend(resolve_env_value(dotenv, var).filter(|v| !v.is_empty()));
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
 /// The values a public run log must not carry: each credential's `key_id` and
-/// `secret` (from the dotenv files or else the process environment), and every
-/// dotenv value whose name looks secret. An endpoint, region or account id is not
-/// one, and nor is an ordinary dotenv param, which the public copy redacts anyway.
+/// `secret` (from the dotenv files or else the process environment), every
+/// dotenv value whose name looks secret, and every secret a connection can use
+/// ([`connection_secrets`]). An endpoint, region or account id is not one, and nor is
+/// an ordinary dotenv param, which the public copy redacts anyway.
 #[cfg(feature = "http-fetch")]
 fn record_secrets(manifest: &Manifest, dotenv: &HashMap<String, String>) -> Vec<String> {
     let mut out: Vec<String> = dotenv
@@ -2566,6 +2612,7 @@ fn record_secrets(manifest: &Manifest, dotenv: &HashMap<String, String>) -> Vec<
         .filter(|(name, _)| contract::is_secret_key(name))
         .map(|(_, v)| v.clone())
         .collect();
+    out.extend(connection_secrets(manifest, dotenv));
     for step in &manifest.steps {
         let Some(env) = step
             .with
@@ -5090,6 +5137,73 @@ mod tests {
                 .all(|k| k.starts_with("ARC_") && !k.starts_with("ARC_T5")),
             "{env:?}"
         );
+    }
+
+    /// Every file under `dir`, read as text, with its path.
+    fn files_under(dir: &Path) -> Vec<(PathBuf, String)> {
+        let mut out = Vec::new();
+        for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                out.extend(files_under(&path));
+            } else if let Ok(bytes) = fs::read(&path) {
+                out.push((path, String::from_utf8_lossy(&bytes).into_owned()));
+            }
+        }
+        out
+    }
+
+    // A connection's secret that DuckDB prints back (a prelude statement it refuses quotes
+    // it) reaches neither the error, nor the text `arc test` reads from its error file
+    // (the error's own text), nor any record the run writes; and a published copy holding
+    // one is refused.
+    #[test]
+    fn secret_in_duckdb_stderr_is_scrubbed_everywhere() {
+        let dir = tempfile::tempdir().unwrap();
+        setup_app_db(dir.path());
+        let engine = MockEngine::new();
+        engine.set_failure(
+            1,
+            &format!(
+                "Parser Error: syntax error at or near \"BOGUS\"\nLINE 1: ...PASSWORD '{APP_DB_PASSWORD}' BOGUS);"
+            ),
+        );
+        let err = run(dir.path(), &engine, &MockStateBackend::new(), false).unwrap_err();
+        match &err {
+            Error::StepFailed { stderr, .. } => {
+                assert!(stderr.contains("PASSWORD '[redacted]' BOGUS"), "{stderr}");
+            }
+            other => panic!("expected StepFailed, got {other:?}"),
+        }
+        assert!(!err.to_string().contains(APP_DB_PASSWORD), "{err}");
+        assert!(!format!("{err:?}").contains(APP_DB_PASSWORD), "{err:?}");
+        let written = files_under(&contract::runs_dir(dir.path()));
+        assert!(
+            written
+                .iter()
+                .any(|(p, _)| p.extension().is_some_and(|e| e == "json")),
+            "no run record was written"
+        );
+        for (path, text) in &written {
+            assert!(
+                !text.contains(APP_DB_PASSWORD),
+                "{} holds the secret",
+                path.display()
+            );
+        }
+
+        #[cfg(feature = "http-fetch")]
+        {
+            let manifest = Manifest::load(dir.path()).unwrap();
+            let dotenv = load_dotenv_files(dir.path(), &manifest.dotenv);
+            let secrets = record_secrets(&manifest, &dotenv);
+            assert!(secrets.iter().any(|s| s == APP_DB_PASSWORD), "{secrets:?}");
+            let leaked = serde_json::json!({ "run": { "note": format!("x {APP_DB_PASSWORD} y") } });
+            assert!(
+                public_record(leaked.to_string().as_bytes(), dir.path(), &secrets, false).is_err(),
+                "a record holding a connection secret was published"
+            );
+        }
     }
 
     fn sql_runs(engine: &MockEngine) -> usize {

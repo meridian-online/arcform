@@ -33,10 +33,8 @@ pub(crate) use passthrough::{
     CheckPassthrough, PassthroughQuery, extract_passthrough_query, render_check_passthrough_expr,
     render_passthrough_sql,
 };
-pub(crate) use prelude::resolved_step_connection;
-// Read by the runner and run-record redaction in later changes.
-#[allow(unused_imports)]
 pub(crate) use prelude::ambient_secret_env_vars;
+pub(crate) use prelude::resolved_step_connection;
 
 /// The kind of database a connection reaches, which decides the DuckDB extension that
 /// runs it, the credential slots it takes and the dialect its own SQL is written in.
