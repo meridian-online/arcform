@@ -33,7 +33,7 @@ At the same time, `arcform` is not trying to compete with warehouse-first ELT or
 - **In-database ELT pipelines (deferred):** Running multi-statement remote-dialect DDL/DML transformations (`INSERT`, `UPDATE`, `DELETE`, `ALTER`, `DROP`, remote `CREATE TABLE`) in passthrough steps that materialise transforms inside PostgreSQL, BigQuery, Snowflake, or Redshift rather than local DuckDB. Writing tables back to databases or cloud warehouses belongs to separate publish operations and operators (for example writing Parquet to object storage for Athena/BigQuery/Snowflake, or scanner writes riding on `read_only: false` connections).
 - **Brightfield UI implementation:** Brightfield's Keychain credentials panel, saved connection profiles, live-view session wiring, and ad-hoc database browser UI are follow-on work in Brightfield that consume the `arcform::spec` prelude contract defined here.
 - **Native per-engine CLI runners or external Rust/ADBC drivers:** `arc` does not shell out to `psql`, `bq`, `snowsql`, or `mysql`, nor link `adbc_core` in this project. Databases without a DuckDB extension (such as Oracle or ClickHouse) wait for future extract operators.
-- **Admitting unvetted community extensions or bumping DuckDB's pinned version in this change:** `bigquery` and `snowflake` remain gated by `arc`'s vetted extension allowlist until their admission proofs land, and `athena`/`redshift` (which require DuckDB `>=2.0.1` for `CREATE EXTENSION REPOSITORY aws.amazon.com`) remain cleanly gated until the AWS repository keys are pinned; the pinned DuckDB release has since advanced to `2.0.1`, so the missing key is what holds them.
+- **Admitting unvetted community extensions or bumping DuckDB's pinned version in this change:** `bigquery` and `snowflake` remain gated by `arc`'s vetted extension allowlist until their admission proofs land, and `athena`/`redshift` (which require DuckDB `>=2.0.1` and a pinned repository entry for AWS) remain cleanly gated until the AWS repository keys are pinned; the pinned DuckDB release has since advanced to `2.0.1`, so the missing key is what holds them.
 
 ### Anti-Goals
 
@@ -192,7 +192,7 @@ When `!introspect::engine_is_duckdb(&manifest.engine)`:
 
 - **Core types (`postgres`, `mysql`, `sqlite`, `duckdb`, `ducklake`, `motherduck`):** runnable immediately on DuckDB `2.0.0`.
 - **Community types (`bigquery`, `snowflake`):** checked against `src/vetted_extensions.json` and `manifest.extensions:` pins through the existing `check_extension_installs` / `check_extension_pins` pipeline before step 1. Until admitted to the vetted list, `arc run` refuses before any step runs with a message naming the extension and vetted list.
-- **Vendor-signed repository types (`athena`, `redshift`):** checked against a pinned third-party repository registry (holding host/prefix and pinned SHA-256 public key fingerprints) and against the detected DuckDB CLI version (`>=2.0.1`). On a DuckDB `2.0.0` CLI, `arc run` refuses before step 1 naming the `>=2.0.1` requirement for `CREATE EXTENSION REPOSITORY aws.amazon.com`; on `2.0.1` or later it refuses saying no public key is pinned for `aws.amazon.com` yet.
+- **Vendor-signed repository types (`athena`, `redshift`):** checked against the pinned repository table (alias, prefix and full public keys; see Section 10) and against the detected DuckDB CLI version (`>=2.0.1`). On a DuckDB `2.0.0` CLI, `arc run` refuses before step 1 naming the `>=2.0.1` requirement; on `2.0.1` or later it refuses saying no public key is pinned for the AWS extension repository yet.
 
 ### 3. Session Prelude Generation and `arcform::spec` Export
 
@@ -370,7 +370,7 @@ Pass the Protocol's declared connection map (alias -> local file path or remote)
 ### 10. Extension Guard Updates (`src/engine.rs`)
 
 - Keep all existing user-SQL refusals unchanged (`INSTALL ... FROM <unvetted>`, repository settings, directory settings, parser switches).
-- Add a pinned vendor-repository table (holding repository host/prefix and pinned SHA-256 public key fingerprints) for DuckDB 2.0.1+ `CREATE EXTENSION REPOSITORY ... USING PUBLIC KEY '...'` (ready for `aws.amazon.com` and `query_farm` once keys are pinned).
+- Generalise the repository admission `src/engine.rs` already enforces for Query.Farm (an alias, a `WITH PREFIX` URL and the full `USING PUBLIC KEY` keys, registered under `SET allow_extension_repositories = 'allowed'`) into a table of pinned repositories, each entry holding an alias, a prefix, its full public keys and a minimum DuckDB version, with Query.Farm as the first entry. A repository is never registered by host name, which arc refuses because DuckDB 2.0.1 would fetch and trust that host's keys unasked. The AWS repository that publishes `athena` and `redshift` gets an entry when its keys are pinned; until then both types are refused before step 1.
 - Route `ConnectionPrelude.required_extensions` through the same pre-run `check_extension_installs` / `check_extension_pins` pipeline before step 1, and hash-verify any pinned community extensions again at run end.
 
 ## What Is Left to the Builder

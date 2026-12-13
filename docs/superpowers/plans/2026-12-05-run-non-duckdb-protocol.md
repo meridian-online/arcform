@@ -19,7 +19,7 @@
 - `arcform::spec` stays strictly pure (no execution, no database open, no disk writes, no network) and every new module, exported symbol, `impl` block, and derive must be registered in `tests/public_surface.rs`.
 - `manifest.db` always remains the Protocol's local DuckDB working database (`Manifest::db_path`, `protocol_db_path`, `arc test`); `engine: sqlite` never overloads `db:`.
 - Existing `engine: duckdb` Protocols without `connections:` behave identically, start no extra DuckDB processes, and keep `contract_version` backward-compatible on read.
-- Community connection extensions (`bigquery`, `snowflake`) remain gated by `src/vetted_extensions.json` and `manifest.extensions:` SHA-256 pins; vendor-signed repository extensions (`athena`, `redshift`) remain gated by pinned public keys and DuckDB `>=2.0.1`. No `aws.amazon.com` key is pinned in this change, so both stay refused before step 1 on every DuckDB version: on a `2.0.0` CLI the refusal names the `>=2.0.1` requirement, and on `2.0.1` or later it says arc has pinned no public key for `aws.amazon.com` yet. Build the pinned-repository table on the repository admission `src/engine.rs` already holds, not beside it.
+- Community connection extensions (`bigquery`, `snowflake`) remain gated by `src/vetted_extensions.json` and `manifest.extensions:` SHA-256 pins; vendor-signed repository extensions (`athena`, `redshift`) remain gated by pinned public keys and DuckDB `>=2.0.1`. No `aws.amazon.com` key is pinned in this change, so both stay refused before step 1 on every DuckDB version: on a `2.0.0` CLI the refusal names the `>=2.0.1` requirement, and on `2.0.1` or later it says arc has pinned no public key for the AWS extension repository yet. The pinned-repository table is the repository admission `src/engine.rs` already holds for Query.Farm, generalised, not a second path beside it.
 - Line numbers under each task's **Files** were taken before the branch caught up with `main`; treat them as hints and find the code by name.
 - Development builds require DuckDB 2.0.1 release `DUCKDB_LIB_DIR`, `DYLD_LIBRARY_PATH` (or `LD_LIBRARY_PATH`), and release `duckdb` first on `PATH`; run one `cargo` build at a time.
 
@@ -118,7 +118,7 @@ git commit -m "feat: add engine-neutral connections schema and manifest validati
 - Produces:
   - `pub enum PreludeMode { Strict, BestEffort }`
   - `pub struct PreludeOptions { pub mode: PreludeMode, pub force_read_only: bool, pub include_install: bool, pub statically_linked: BTreeSet<String>, pub installed_extensions: Option<BTreeSet<String>> }`
-  - `pub struct RequiredExtension { pub name: String, pub repository: String, pub min_duckdb: Option<String>, pub connection: String }` (`repository` is `"core"`, `"community"`, or a pinned vendor host such as `"aws.amazon.com"`, matching `contract::ExtensionEntry.repository`).
+  - `pub struct RequiredExtension { pub name: String, pub repository: String, pub min_duckdb: Option<String>, pub connection: String }` (`repository` is `"core"`, `"community"`, or a vendor repository's alias such as `"aws"`, matching `contract::ExtensionEntry.repository`).
   - `pub struct ConnectionDescriptor { pub name: String, pub r#type: ConnectionType, pub read_only: bool, pub host: Option<String>, pub port: Option<u16>, pub database: Option<String>, pub schema: Option<String>, pub path: Option<String>, pub options: BTreeMap<String, String> }`
   - `pub struct PreludeTempFile { pub env_var: String, pub contents: String }`
   - `pub struct SkippedConnection { pub name: String, pub reason: String }`
@@ -176,7 +176,7 @@ git commit -m "feat: add pure connection_prelude builder and export via arcform:
   - `pub(crate) fn extract_passthrough_query(sql: &str, step_name: &str, conn_type: ConnectionType) -> Result<PassthroughQuery>`
   - `pub(crate) fn render_passthrough_sql(conn_alias: &str, conn_type: ConnectionType, query: &PassthroughQuery, local_catalog: Option<&str>) -> String`
   - `pub(crate) fn render_check_passthrough_expr(conn_alias: &str, conn_type: ConnectionType, remote_sql: &str) -> String`
-  - `pub(crate) struct PinnedRepository { pub host: &'static str, pub prefix: &'static str, pub public_keys: &'static [&'static str], pub min_duckdb: &'static str }` and `pub(crate) const PINNED_REPOSITORIES: &[PinnedRepository]` in `src/engine.rs`.
+  - `pub(crate) struct PinnedRepository { pub alias: &'static str, pub prefix: &'static str, pub public_keys: &'static [&'static str], pub min_duckdb: &'static str }` and `pub(crate) const PINNED_REPOSITORIES: &[PinnedRepository]` in `src/engine.rs`: the existing Query.Farm admission (`QUERY_FARM_ALIAS`, `QUERY_FARM_PREFIX`, `QUERY_FARM_PUBLIC_KEYS`) turned into the table's first entry, with `public_keys` holding the full keys `USING PUBLIC KEY` takes, not fingerprints. A repository is registered by alias and prefix, never by host name, so `scan_refuses_a_repository_named_by_its_host` keeps holding and `query_farm_setup_sql()` emits what it emits today. The AWS repository has no entry yet.
   - `pub(crate) fn check_connection_extensions(required: &[RequiredExtension], engine_version: Option<&semver::Version>, manifest_extensions: &BTreeMap<String, BTreeMap<String, BTreeMap<String, String>>>, engine: &dyn Engine) -> Result<(Vec<PinnedExtension>, Vec<String>)>` in `src/engine.rs`.
 
 - [ ] **Step 1: Write failing unit tests for passthrough extraction, escaping, and extension gating**
@@ -187,7 +187,7 @@ Add tests in `src/connection.rs` and `src/engine.rs`:
 - `passthrough_ctas_preserves_comments_cte_and_vendor_sql` (**Review Focus #2**): `-- pull\nCREATE OR REPLACE TABLE analytics.recent_orders AS WITH base AS (SELECT SAFE_DIVIDE(a, b) AS r FROM raw.t) SELECT * FROM base;` in `bigquery` dialect yields `target_table == "recent_orders"` and `remote_sql == "WITH base AS (SELECT SAFE_DIVIDE(a, b) AS r FROM raw.t) SELECT * FROM base"` verbatim (sliced from original bytes, not reformatted).
 - `passthrough_refuses_mutating_dml_ddl_and_multi_statement`: `INSERT`, `UPDATE`, `DELETE`, `DROP TABLE`, `ALTER TABLE`, empty file, and two `SELECT` statements are each refused with a clear message.
 - `passthrough_renders_snowflake_and_sqlite_signatures`: `snowflake` renders `snowflake_query('<sql>', '__arc_conn_sf')`; `sqlite` renders `USE "local_crm"; CREATE OR REPLACE TABLE "<local_catalog>".main."recent_orders" AS <query>;`.
-- `connection_extension_guard_gates_community_and_vendor_repos`: `postgres`/`mysql`/`sqlite` pass on DuckDB `2.0.0`; `bigquery`/`snowflake` fail with vetted-list refusal until on `src/vetted_extensions.json`; `athena`/`redshift` fail on DuckDB `2.0.0` naming the `>=2.0.1` requirement for `aws.amazon.com`, and fail on DuckDB `2.0.1` saying no public key is pinned for `aws.amazon.com`.
+- `connection_extension_guard_gates_community_and_vendor_repos`: `postgres`/`mysql`/`sqlite` pass on DuckDB `2.0.0`; `bigquery`/`snowflake` fail with vetted-list refusal until on `src/vetted_extensions.json`; `athena`/`redshift` fail on DuckDB `2.0.0` naming the `>=2.0.1` requirement for `aws.amazon.com`, and fail on DuckDB `2.0.1` saying no public key is pinned for the AWS extension repository.
 
 - [ ] **Step 2: Run tests to verify they fail**
 
@@ -202,7 +202,7 @@ Expected: FAIL to compile.
    - For `Statement::CreateTable(ct)` with `ct.query.is_some()`, set `target_table` to the last identifier of `ct.name` and slice `ct.query`'s exact byte span from `sql` (using `Spanned::span()` -> line/column byte offset helper, falling back to token scan after `AS` if span is empty).
    - Refuse every other statement kind with a message explaining that passthrough steps hold one `SELECT` or `CREATE TABLE ... AS SELECT` query landing in local DuckDB.
 2. Implement `render_passthrough_sql` and `render_check_passthrough_expr` in `src/connection.rs`.
-3. Add `PINNED_REPOSITORIES` and `check_connection_extensions` in `src/engine.rs`, delegating community extensions to `vetted_extensions()` and `check_extension_pins`, and validating vendor-repo extensions against `PINNED_REPOSITORIES` (an entry with no pinned public key refuses) and `engine_version >= min_duckdb`.
+3. Add `PINNED_REPOSITORIES` and `check_connection_extensions` in `src/engine.rs`, delegating community extensions to `vetted_extensions()` and `check_extension_pins`, and validating vendor-repo extensions against `PINNED_REPOSITORIES` (a repository alias with no entry refuses) and `engine_version >= min_duckdb`.
 
 - [ ] **Step 4: Run tests to verify they pass**
 
@@ -464,7 +464,7 @@ Cover:
    - Table-fixtured `connection: app_db` step (and top-level `engine: postgres` Protocol) passes `arc test` with a checked-in CSV fixture, and catches a `break:` mutation with a passing control run.
 3. **Mock-`Engine` / CLI refusal coverage for all remote types:**
    - Community extension (`bigquery`, `snowflake`) refused cleanly before step 1 when not on `src/vetted_extensions.json`.
-   - Vendor-repo (`athena`, `redshift`) refused cleanly: on DuckDB `2.0.0` naming the `>=2.0.1` requirement, on `2.0.1` naming the unpinned `aws.amazon.com` key.
+   - Vendor-repo (`athena`, `redshift`) refused cleanly: on DuckDB `2.0.0` naming the `>=2.0.1` requirement, on `2.0.1` naming the unpinned AWS repository key.
    - Multi-step top-level `engine: postgres` reading an upstream local table refused with guidance to use `engine: duckdb` + `connections:`.
 4. **Optional `#[ignore]` live-Postgres smoke test** gated on `ARC_TEST_PG_DSN` env var so maintainers can verify live `postgres` `ATTACH` + `postgres_query` against a real Postgres instance on demand.
 
