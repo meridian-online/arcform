@@ -194,13 +194,20 @@ fn one_connection_each(
     out
 }
 
-/// Why `arc run` would not load a connection's extensions, if it would not: the
-/// repository and vetting check `arc run` makes ([`crate::engine::admit_connection_extensions`]),
-/// then each vetted extension's file checked against its pin under the manifest's
-/// `extensions:` for this DuckDB and platform. An extension with no pin is admitted, as
-/// `arc run` admits it with a warning, and so is one linked into DuckDB, which has no file;
-/// one whose file, or this DuckDB's version or platform, cannot be read is refused. Nothing is installed: an extension that is not
-/// installed is left to the prelude, which skips its connection.
+/// Why inspection will not load a connection's extensions, if it will not. It makes the
+/// repository and vetting check `arc run` makes
+/// ([`crate::engine::admit_connection_extensions`]), then checks each vetted extension's
+/// file against its pin under the manifest's `extensions:` for this DuckDB and platform.
+/// An extension with no pin, whose file can be found, is admitted, as `arc run` admits it
+/// with a warning, and so is one linked into DuckDB, which has no file.
+///
+/// Inspection is stricter than `arc run` here: it refuses an extension it cannot compare
+/// with a pin even when the extension has no pin, as when this DuckDB's version or
+/// platform, the list of installed extensions, or the extension's file cannot be read.
+/// `arc run` loads an unpinned extension in those cases with a warning. Inspection runs
+/// unattended inside other tools, where nobody reads a warning, so it skips the connection
+/// rather than load an extension it cannot vouch for. Nothing is installed: an extension
+/// that is not installed is left to the prelude, which skips its connection.
 fn refused_extensions(
     required: &[crate::connection::RequiredExtension],
     pins: &crate::engine::ExtensionPins,
@@ -212,8 +219,9 @@ fn refused_extensions(
             Err(Error::ExtensionRefused { refusals }) => return Some(refusals.join("; ")),
             Err(e) => return Some(e.to_string()),
         };
-    // Failing closed, as `check_extension_pins` does: an extension that cannot be told
-    // equal to its pin is not loaded.
+    // Failing closed, more strictly than `check_extension_pins` in `arc run`: an extension
+    // that cannot be compared with a pin is not loaded, even with no pin, where a run
+    // would load an unpinned one with a warning.
     let to_load: Vec<_> = vetted
         .into_iter()
         .filter(|entry| !on_hand.linked.contains(&entry.name.to_lowercase()))
@@ -228,20 +236,25 @@ fn refused_extensions(
     };
     for entry in to_load {
         let name = entry.name.to_lowercase();
-        let installed = on_hand
-            .installed
-            .as_ref()
-            .is_none_or(|installed| installed.contains(&name));
         let Some(path) = on_hand.paths.get(&name) else {
-            if installed {
-                return Some(format!(
-                    "{} is installed, and DuckDB names no file for it, so arc cannot \
-                     compare it with its pin",
-                    entry.name
-                ));
+            match &on_hand.installed {
+                None => {
+                    return Some(format!(
+                        "arc could not read which extensions DuckDB has installed, so it \
+                         cannot find {}'s file to compare with its pin",
+                        entry.name
+                    ));
+                }
+                Some(installed) if installed.contains(&name) => {
+                    return Some(format!(
+                        "{} is installed, and DuckDB names no file for it, so arc cannot \
+                         compare it with its pin",
+                        entry.name
+                    ));
+                }
+                // Not installed: the prelude skips the connection, naming that.
+                Some(_) => continue,
             }
-            // Not installed: the prelude skips the connection, naming that.
-            continue;
         };
         let pin = pins
             .get(&entry.name)
@@ -1666,8 +1679,8 @@ mod tests {
         assert!(refused.contains(&hash), "{refused}");
     }
 
-    /// Failing closed: an extension that cannot be told equal to its pin is refused; one
-    /// linked into DuckDB, with no file, is admitted.
+    /// Failing closed, more strictly than `arc run`: an extension that cannot be told equal
+    /// to its pin is refused; one linked into DuckDB, with no file, is admitted.
     #[test]
     fn a_connection_extension_that_cannot_be_checked_is_refused() {
         let required = [crate::connection::RequiredExtension {
@@ -1697,6 +1710,16 @@ mod tests {
         // Installed, and DuckDB names no file for it.
         let refused = refused_extensions(&required, &none, &installed(&["zipfs"])).unwrap();
         assert!(refused.contains("names no file for it"), "{refused}");
+
+        // DuckDB's list of installed extensions could not be read.
+        let mut unreadable = installed(&["zipfs"]);
+        unreadable.installed = None;
+        let refused = refused_extensions(&required, &none, &unreadable).unwrap();
+        assert!(
+            refused.contains("could not read which extensions DuckDB has installed"),
+            "{refused}"
+        );
+        assert!(!refused.contains("is installed"), "{refused}");
 
         // Linked in: nothing to hash, admitted even with nothing else readable.
         let mut linked = installed(&["zipfs"]);

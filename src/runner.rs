@@ -5187,7 +5187,7 @@ mod tests {
     /// `recent_orders` that reads `orders` on it.
     const APP_DB: &str = "name: t\ndotenv: [.env]\nconnections:\n  app_db:\n    type: postgres\n    \
                           host: db.internal\n    database: app\n    credentials:\n      \
-                          user: ARC_T5_PG_USER\n      password: ARC_T5_PG_PASSWORD\nsteps:\n  \
+                          user: ARC_TEST_APP_DB_USER\n      password: ARC_TEST_APP_DB_PASSWORD\nsteps:\n  \
                           - name: recent_orders\n    sql: recent_orders.sql\n    connection: app_db\n";
     const APP_DB_PASSWORD: &str = "pgs3cretvalue";
     const RECENT_ORDERS: &str =
@@ -5201,7 +5201,9 @@ mod tests {
                 ("recent_orders.sql", RECENT_ORDERS),
                 (
                     ".env",
-                    &format!("ARC_T5_PG_USER=analyst\nARC_T5_PG_PASSWORD={APP_DB_PASSWORD}\n"),
+                    &format!(
+                        "ARC_TEST_APP_DB_USER=analyst\nARC_TEST_APP_DB_PASSWORD={APP_DB_PASSWORD}\n"
+                    ),
                 ),
             ],
         );
@@ -5244,7 +5246,7 @@ mod tests {
         assert!(connection_env.is_empty(), "{connection_env:?}");
         assert!(
             env.keys()
-                .all(|k| k.starts_with("ARC_") && !k.starts_with("ARC_T5")),
+                .all(|k| k.starts_with("ARC_") && !k.starts_with("ARC_TEST_APP_DB")),
             "{env:?}"
         );
         drop(calls);
@@ -5262,7 +5264,7 @@ mod tests {
         assert_eq!(record["steps"][0]["connection"], "app_db");
         let text = record.to_string();
         assert!(
-            !text.contains(APP_DB_PASSWORD) && !text.contains("ARC_T5_PG"),
+            !text.contains(APP_DB_PASSWORD) && !text.contains("ARC_TEST_APP_DB"),
             "{text}"
         );
     }
@@ -5371,7 +5373,7 @@ mod tests {
         setup_project(
             dir.path(),
             "name: t\nconnections:\n  app_db:\n    type: postgres\n    host: db.internal\n    \
-             credentials:\n      password: ARC_T5_UNSET_PASSWORD\nsteps:\n  - name: hello\n    \
+             credentials:\n      password: ARC_TEST_APP_DB_UNSET_PASSWORD\nsteps:\n  - name: hello\n    \
              command: echo hello\n",
             &[],
         );
@@ -5388,13 +5390,13 @@ mod tests {
         let pgpassword = HashMap::from([("PGPASSWORD".to_string(), "postgres".to_string())]);
         let declares = Manifest::from_yaml_str(&APP_DB.replace("dotenv: [.env]\n", "")).unwrap();
         let mut dotenv = pgpassword.clone();
-        dotenv.insert("ARC_T5_PG_PASSWORD".into(), APP_DB_PASSWORD.into());
+        dotenv.insert("ARC_TEST_APP_DB_PASSWORD".into(), APP_DB_PASSWORD.into());
         let secrets = connection_secrets(&declares, &dotenv);
         assert!(!secrets.iter().any(|s| s == "postgres"), "{secrets:?}");
         assert!(ambient_connection_secrets(&declares, &pgpassword).is_empty());
         let user_only = Manifest::from_yaml_str(
             "name: t\nconnections:\n  app_db:\n    type: postgres\n    host: h\n    \
-             credentials:\n      user: ARC_T5_PG_USER\nsteps:\n  - name: s\n    command: x\n",
+             credentials:\n      user: ARC_TEST_APP_DB_USER\nsteps:\n  - name: s\n    command: x\n",
         )
         .unwrap();
         assert_eq!(
@@ -5416,7 +5418,7 @@ mod tests {
         std::fs::write(
             dir.path().join(".env"),
             format!(
-                "ARC_T5_PG_USER=analyst\nARC_T5_PG_PASSWORD={APP_DB_PASSWORD}\n\
+                "ARC_TEST_APP_DB_USER=analyst\nARC_TEST_APP_DB_PASSWORD={APP_DB_PASSWORD}\n\
                  PGPASSWORD=postgres\n"
             ),
         )
@@ -5731,11 +5733,11 @@ mod tests {
         setup_project(
             dir.path(),
             "name: t\ndotenv: [.env]\nconnections:\n  app_db:\n    type: postgres\n    \
-             host: db.internal\n    credentials:\n      user: ARC_T5_PG_USER\n      \
-             password: ARC_T5_UNSET_PASSWORD\nsteps:\n  - name: s\n    sql: s.sql\n",
+             host: db.internal\n    credentials:\n      user: ARC_TEST_APP_DB_USER\n      \
+             password: ARC_TEST_APP_DB_UNSET_PASSWORD\nsteps:\n  - name: s\n    sql: s.sql\n",
             &[
                 ("s.sql", "CREATE TABLE a AS SELECT 1 AS n;"),
-                (".env", "ARC_T5_PG_USER=analyst\n"),
+                (".env", "ARC_TEST_APP_DB_USER=analyst\n"),
             ],
         );
         let engine = MockEngine::new();

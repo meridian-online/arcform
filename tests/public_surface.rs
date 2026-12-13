@@ -637,10 +637,12 @@ const FROZEN_DERIVES: [(&str, &str, &[&str]); 87] = [
             "Deserialize",
         ],
     ),
+    // `PreludeTempFile` and `ConnectionPrelude` implement `Debug` by hand, so it never
+    // prints a credential they carry.
     (
         "connection/prelude.rs",
         "PreludeTempFile",
-        &["Debug", "Clone", "PartialEq", "Eq"],
+        &["Clone", "PartialEq", "Eq"],
     ),
     (
         "connection/prelude.rs",
@@ -650,7 +652,7 @@ const FROZEN_DERIVES: [(&str, &str, &[&str]); 87] = [
     (
         "connection/prelude.rs",
         "ConnectionPrelude",
-        &["Debug", "Clone", "PartialEq", "Eq"],
+        &["Clone", "PartialEq", "Eq"],
     ),
     // The edit values are plain data — comparable and cloneable so a caller can
     // build, inspect and log a proposed edit. Deliberately NOT serde types: an

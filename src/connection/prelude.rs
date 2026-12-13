@@ -90,7 +90,8 @@ pub struct ConnectionDescriptor {
 }
 
 /// A file a caller writes before running the prelude, and the variable bound to its path.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Its `Debug` output names the variable and never shows the contents.
+#[derive(Clone, PartialEq, Eq)]
 pub struct PreludeTempFile {
     /// Env var to bind to the written temp file path (for example
     /// `GOOGLE_APPLICATION_CREDENTIALS`).
@@ -109,8 +110,10 @@ pub struct SkippedConnection {
 
 /// What a DuckDB process runs first to reach a Protocol's connections, and what its
 /// caller must set up around it. DuckDB keeps no `ATTACH` past the process that made it,
-/// so every process that reads an attached catalogue runs this first.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// so every process that reads an attached catalogue runs this first. Its `Debug` output
+/// keeps names and counts and leaves out the statements, values and file contents, which
+/// can carry credentials.
+#[derive(Clone, PartialEq, Eq)]
 pub struct ConnectionPrelude {
     /// Extension repository + `INSTALL` statements (empty when `include_install == false`
     /// or all required extensions are statically linked).
@@ -139,6 +142,43 @@ pub struct ConnectionPrelude {
 /// Why a `duckdb` or `ducklake` connection naming a MotherDuck database is not attached.
 const MOTHERDUCK_ELSEWHERE: &str = "the path names a MotherDuck database; declare it as its \
      own connection with type: motherduck, which checks for a token before attaching";
+
+impl std::fmt::Debug for PreludeTempFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PreludeTempFile")
+            .field("env_var", &self.env_var)
+            .field(
+                "contents",
+                &format_args!("<{} bytes redacted>", self.contents.len()),
+            )
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for ConnectionPrelude {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let count = |n: usize| format!("<{n} redacted>");
+        f.debug_struct("ConnectionPrelude")
+            .field(
+                "install_statements",
+                &format_args!("{}", count(self.install_statements.len())),
+            )
+            .field(
+                "attach_statements",
+                &format_args!("{}", count(self.attach_statements.len())),
+            )
+            .field("env_vars", &self.env_vars.keys().collect::<Vec<_>>())
+            .field("temp_files", &self.temp_files)
+            .field("required_extensions", &self.required_extensions)
+            .field(
+                "secret_values",
+                &format_args!("{}", count(self.secret_values.len())),
+            )
+            .field("descriptors", &self.descriptors)
+            .field("skipped", &self.skipped)
+            .finish()
+    }
+}
 
 /// A DuckDB extension the prelude's SQL depends on.
 #[derive(Clone, Copy)]
@@ -1675,6 +1715,28 @@ steps:
                 .to_string();
             assert!(err.contains("type: motherduck"), "{kind} {path}: {err}");
         }
+    }
+
+    #[test]
+    fn debug_output_never_shows_a_secret() {
+        let yaml = with_connection(
+            "  md:\n    type: motherduck\n    database: sales\n  bq:\n    type: bigquery\n    \
+             database: proj\n    credentials:\n      service_account_json: BQ_JSON\n",
+        );
+        let p = prelude(
+            &yaml,
+            &[
+                ("MOTHERDUCK_TOKEN", "mdtok-s3cr3t"),
+                ("BQ_JSON", "{\"private_key\": \"bq-s3cr3t\"}"),
+            ],
+            &strict(),
+        )
+        .expect("builds");
+        assert!(!p.temp_files.is_empty() && !p.secret_values.is_empty());
+        let shown = format!("{p:?}");
+        assert!(!shown.contains("s3cr3t"), "{shown}");
+        assert!(shown.contains("MOTHERDUCK_TOKEN"), "keeps names: {shown}");
+        assert!(shown.contains("GOOGLE_APPLICATION_CREDENTIALS"), "{shown}");
     }
 
     #[test]
