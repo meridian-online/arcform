@@ -664,7 +664,7 @@ fn attach(
             if !creds.is_empty() {
                 // An unscoped S3 secret would answer every S3 read in the process, so
                 // two lakes' keys could cross. The scope is what ties it to this lake.
-                let Some(scope) = data_path.as_deref().filter(|p| p.contains("://")) else {
+                let Some(scope) = data_path.as_deref().filter(|p| p.starts_with("s3://")) else {
                     return Err(
                         "credentials: on a ducklake connection need options.data_path set to \
                          the lake's remote data location (s3://...), which scopes the keys \
@@ -698,7 +698,8 @@ fn attach(
             });
             let Some(token) = token else {
                 return Err(
-                    "no MotherDuck token is set; name the variable holding one under                      credentials.token, or set MOTHERDUCK_TOKEN"
+                    "no MotherDuck token is set; name the variable holding one under \
+                    credentials.token, or set MOTHERDUCK_TOKEN"
                         .into(),
                 );
             };
@@ -802,7 +803,13 @@ fn attach(
     // An implicit connection authenticates from the environment, and dotenv: values
     // reach the DuckDB process only through env_vars.
     if implicit {
-        let secret_vars = ambient_secret_env_vars(kind);
+        // Implicit Snowflake reads its one chosen sign-in into its secret; the others stay
+        // out of the process.
+        let secret_vars = if kind == ConnectionType::Snowflake {
+            &[]
+        } else {
+            ambient_secret_env_vars(kind)
+        };
         for var in ambient_setting_env_vars(kind).iter().chain(secret_vars) {
             if let Some(value) = env.get(*var) {
                 env_vars.push((var.to_string(), value.clone()));
@@ -1584,6 +1591,10 @@ steps:
             err.contains("'md'") && err.contains("MOTHERDUCK_TOKEN"),
             "{err}"
         );
+        assert!(
+            err.contains("holding one under credentials.token"),
+            "one space before credentials.token: {err}"
+        );
         let p = prelude(&yaml, &[], &best_effort()).expect("skips");
         assert!(reason(&p).contains("token"), "{:?}", p.skipped);
         assert!(p.attach_statements.is_empty());
@@ -1654,6 +1665,14 @@ connections:
     credentials:
       key_id: B_KEY
       secret: B_SECRET
+  lake_c:
+    type: ducklake
+    path: c.ducklake
+    options:
+      data_path: file:///x/
+    credentials:
+      key_id: C_KEY
+      secret: C_SECRET
 steps:
   - name: a
     sql: a.sql
@@ -1663,6 +1682,8 @@ steps:
             ("A_SECRET", "sa"),
             ("B_KEY", "kb"),
             ("B_SECRET", "sb"),
+            ("C_KEY", "kc"),
+            ("C_SECRET", "sc"),
         ];
         let err = prelude(yaml, &vars, &strict())
             .expect_err("an unscoped S3 secret")
@@ -1673,7 +1694,7 @@ steps:
         );
         let p = prelude(yaml, &vars, &best_effort()).expect("skips both");
         let skipped: Vec<_> = p.skipped.iter().map(|s| s.name.as_str()).collect();
-        assert_eq!(skipped, ["lake_a", "lake_b"]);
+        assert_eq!(skipped, ["lake_a", "lake_b", "lake_c"]);
         assert!(p.attach_statements.is_empty() && p.secret_values.is_empty());
     }
 
@@ -1918,6 +1939,17 @@ steps:
         assert!(!secret(&all).contains("'pw'") && !secret(&all).contains("'tok'"));
         assert!(secret(&all[..3]).contains("TOKEN 'tok'"));
         assert!(secret(&all[..2]).contains("PASSWORD 'pw'"));
+        // No sign-in reaches the process environment; the chosen one is still a secret.
+        let p = prelude(&engine_yaml("snowflake"), &all, &strict()).expect("builds");
+        for var in [
+            "SNOWFLAKE_PASSWORD",
+            "SNOWFLAKE_PRIVATE_KEY",
+            "SNOWFLAKE_TOKEN",
+        ] {
+            assert!(!p.env_vars.contains_key(var), "{var} in {:?}", p.env_vars);
+        }
+        assert!(p.secret_values.contains(&"key".to_string()));
+        assert!(!p.secret_values.iter().any(|v| v == "pw" || v == "tok"));
     }
 
     #[test]
