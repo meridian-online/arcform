@@ -357,7 +357,7 @@ impl ServiceSecretType {
             extension_name: "azure",
             extension_repo: "core",
             allowed_slots: AZURE_SLOTS,
-            allowed_options: &["account_name", "chain", "endpoint_suffix", "http_proxy"],
+            allowed_options: &["account_name", "endpoint_suffix", "http_proxy"],
             allowed_providers: &["config", "service_principal", "access_token"],
             allows_region: false,
             allows_endpoint: true,
@@ -786,6 +786,15 @@ pub(crate) fn validate_service_secret(name: &str, secret: &ServiceSecret) -> Res
                         "{ctx}.provider '{provider}' does not match the declared azure env: auth mode (expected '{expected}')"
                     )));
                 }
+            }
+            if !has_key
+                && (secret.endpoint.is_some()
+                    || secret.env.contains_key("endpoint")
+                    || secret.options.contains_key("endpoint_suffix"))
+            {
+                return Err(Error::ManifestValidation(format!(
+                    "{ctx}: endpoint and options.endpoint_suffix are only supported for azure account_key authentication"
+                )));
             }
         }
         ServiceSecretType::Http => {
@@ -1481,9 +1490,6 @@ fn build_single_secret_sql(
                 if let Some(acct) = account_name {
                     clauses.push(format!("ACCOUNT_NAME {}", quote_sql_string(acct)?));
                 }
-            }
-            if let Some(chain) = secret.options.get("chain") {
-                clauses.push(format!("CHAIN {}", quote_sql_string(chain)?));
             }
             if let Some(proxy) = secret.options.get("http_proxy") {
                 clauses.push(format!("HTTP_PROXY {}", quote_sql_string(proxy)?));
@@ -2355,6 +2361,24 @@ secrets:
         assert!(
             err.to_string()
                 .contains("does not match the declared azure env: auth mode"),
+            "unexpected error: {err}"
+        );
+
+        // Azure `endpoint` / `options.endpoint_suffix` are refused outside `account_key` mode.
+        let bad_azure_endpoint = r#"
+name: bad_azure_endpoint
+secrets:
+  az:
+    type: azure
+    endpoint: https://custom.blob.core.usgovcloudapi.net
+    env:
+      bearer_token: AZ_TOKEN
+"#;
+        let err = Manifest::from_yaml_str(bad_azure_endpoint)
+            .expect_err("azure endpoint outside account_key mode refused");
+        assert!(
+            err.to_string()
+                .contains("only supported for azure account_key authentication"),
             "unexpected error: {err}"
         );
 

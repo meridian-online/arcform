@@ -38,6 +38,7 @@ src/
   finetype_cli.rs # Runs the `finetype` command and holds its version floor, `MIN_VERSION`; shared by the CLI verbs and the MCP tools
   error.rs        # Error types
   extension_meta.rs # Pure read-only vetted DuckDB extension metadata and Query.Farm pinned key fingerprints (re-exported on `arcform::spec`)
+  secrets.rs      # Manifest `secrets:` schema and validation, deduplicated `required_secrets` discovery, and pure DuckDB `CREATE TEMP SECRET` prelude builder (re-exported on `arcform::spec`)
   lake/           # Publishing into a DuckLake on object storage (feature `http-fetch`, but for `meta.rs`); the `ducklake_write` step is `operator/ducklake_write.rs`
     store.rs      #   The object-store seam: local folder, signed S3, public https; conditional puts
     commit.rs     #   One upserted snapshot of a Protocol's tables, with their `meta` rows
