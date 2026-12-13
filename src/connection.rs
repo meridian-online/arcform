@@ -215,7 +215,7 @@ fn holds_inline_secret(value: &str) -> bool {
         return true;
     }
     value
-        .split([' ', '\t', '&', ';', '?'])
+        .split(|c: char| c.is_whitespace() || c.is_control() || matches!(c, '&' | ';' | '?'))
         .filter_map(|pair| pair.split_once('='))
         .any(|(key, _)| is_secret_key(key))
 }
@@ -564,6 +564,7 @@ steps:
             ("path", "postgres://u:p4ss@h/db"),
             ("path", "https://user@host/file.duckdb"),
             ("path", "dbname=meta host=h password=p4ss"),
+            ("path", "dbname=meta\\npassword=p4ss"),
             ("host", "user:p4ss@h"),
             ("database", "app?password=p4ss"),
             ("schema", "public&api_key=p4ss"),
