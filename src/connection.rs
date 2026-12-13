@@ -188,6 +188,25 @@ fn is_env_var_name(name: &str) -> bool {
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
+/// Whether a free-text field carries a secret inline: login details before the host
+/// (`//user:pw@host`, or `user:pw@host` as a host), or a `key=value` pair, in a query
+/// string or a connection string, whose key looks like a secret. Narrow on purpose:
+/// plain URLs, `md:name`, file paths and host names pass.
+fn holds_inline_secret(value: &str) -> bool {
+    if let Some((_, rest)) = value.split_once("://") {
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        if authority.contains('@') {
+            return true;
+        }
+    } else if !value.contains(['/', '\\']) && value.contains('@') {
+        return true;
+    }
+    value
+        .split([' ', '\t', '&', ';', '?'])
+        .filter_map(|pair| pair.split_once('='))
+        .any(|(key, _)| is_secret_key(key))
+}
+
 fn refuse(message: String) -> Error {
     Error::ManifestValidation(message)
 }
@@ -227,8 +246,8 @@ fn validate_step_connection(manifest: &Manifest, step: &Step, label: &str) -> Re
     if step.op.is_some() || step.command.is_some() {
         let kind = if step.op.is_some() { "op" } else { "command" };
         return Err(refuse(format!(
-            "{label}: connection: is for a sql, check or measure step, not a {kind} step; \
-             remove it"
+            "{label}: connection: is for a sql, check or measure step; \
+             remove it from this {kind} step"
         )));
     }
     if !manifest.connections.contains_key(name) {
@@ -256,6 +275,29 @@ fn validate_connection(manifest: &Manifest, name: &str, conn: &Connection) -> Re
     }
 
     let kind = conn.r#type;
+    // A file-backed connection takes no credentials at all: say that once, before the
+    // slot check would name a slot it never had.
+    if matches!(kind, ConnectionType::Sqlite | ConnectionType::Duckdb)
+        && !conn.credentials.is_empty()
+    {
+        return Err(refuse(format!(
+            "{at}: a {} connection reads a file and takes no credentials; remove it",
+            kind.canonical_name()
+        )));
+    }
+    for (field, value) in [
+        ("host", &conn.host),
+        ("database", &conn.database),
+        ("schema", &conn.schema),
+        ("path", &conn.path),
+    ] {
+        if value.as_deref().is_some_and(holds_inline_secret) {
+            return Err(refuse(format!(
+                "{at}.{field}: the value carries a password, token or login; keep it out of \
+                 the manifest and name an environment variable under credentials: instead"
+            )));
+        }
+    }
     for (slot, var) in &conn.credentials {
         if !kind.credential_slots().contains(&slot.as_str()) {
             let allowed = if kind.credential_slots().is_empty() {
@@ -304,11 +346,7 @@ fn validate_connection(manifest: &Manifest, name: &str, conn: &Connection) -> Re
                     "{at}: a {type_name} connection needs path: the database file"
                 )));
             }
-            for (set, field) in [
-                (conn.host.is_some(), "host"),
-                (conn.port.is_some(), "port"),
-                (!conn.credentials.is_empty(), "credentials"),
-            ] {
+            for (set, field) in [(conn.host.is_some(), "host"), (conn.port.is_some(), "port")] {
                 if set {
                     return Err(refuse(format!(
                         "{at}: a {type_name} connection reads a file and takes no {field}; \
@@ -459,7 +497,7 @@ steps:
         assert!(err.contains("'nope' is not declared"), "{err}");
 
         let err = refused(&step("    connection: app_db\n    op: fetch\n"));
-        assert!(err.contains("connection:"), "{err}");
+        assert!(err.contains("this op step"), "{err}");
         let err = refused(&step("    connection: app_db\n    command: echo hi\n"));
         assert!(err.contains("command step"), "{err}");
 
@@ -489,17 +527,70 @@ steps:
                 "  c:\n    type: {kind}\n    path: x.db\n    host: h\n"
             ));
             assert!(refused(&host).contains("no host"), "{kind}");
+            let port = with_connection(&format!(
+                "  c:\n    type: {kind}\n    path: x.db\n    port: 5432\n"
+            ));
+            assert!(refused(&port).contains("no port"), "{kind}");
             let creds = with_connection(&format!(
                 "  c:\n    type: {kind}\n    path: x.db\n    credentials:\n      user: U\n"
             ));
             let err = refused(&creds);
             assert!(
-                err.contains("credentials"),
-                "{kind}: a slot is refused: {err}"
+                err.contains("reads a file and takes no credentials"),
+                "{kind}: {err}"
             );
         }
         let ok = with_connection("  c:\n    type: duckdb\n    path: data/x.duckdb\n");
         load(&ok).expect("a duckdb connection with a path loads");
+    }
+
+    #[test]
+    fn inline_secrets_in_free_text_fields_are_refused() {
+        let cases = [
+            ("path", "md:db?motherduck_token=abc123"),
+            ("path", "postgres://u:p4ss@h/db"),
+            ("path", "https://user@host/file.duckdb"),
+            ("path", "dbname=meta host=h password=p4ss"),
+            ("host", "user:p4ss@h"),
+            ("database", "app?password=p4ss"),
+            ("schema", "public&api_key=p4ss"),
+        ];
+        for (field, value) in cases {
+            let yaml = with_connection(&format!(
+                "  c:\n    type: postgres\n    {field}: \"{value}\"\n"
+            ));
+            let err = refused(&yaml);
+            assert!(
+                err.contains(&format!("connections.c.{field}")),
+                "{value}: {err}"
+            );
+            assert!(err.contains("credentials:"), "{value}: {err}");
+            assert!(
+                !err.contains("p4ss") && !err.contains("abc123"),
+                "echoed: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn ordinary_values_in_free_text_fields_pass() {
+        for (field, value) in [
+            ("path", "s3://bucket/lake"),
+            ("path", "https://host/file.duckdb"),
+            ("path", "md:my_db"),
+            ("path", "data/crm.sqlite"),
+            ("path", "C:\\\\data\\\\crm.sqlite"),
+            ("path", "data/year=2024/x.parquet"),
+            ("host", "db.internal"),
+            ("host", "10.0.0.5"),
+            ("database", "app"),
+            ("schema", "public"),
+        ] {
+            let yaml = with_connection(&format!(
+                "  c:\n    type: postgres\n    {field}: \"{value}\"\n"
+            ));
+            load(&yaml).unwrap_or_else(|e| panic!("{field}={value} should pass: {e}"));
+        }
     }
 
     #[test]
