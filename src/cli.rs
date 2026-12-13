@@ -347,12 +347,13 @@ pub enum Commands {
     /// schema, chart, dashboard or README file), `chart_check` (find charts and
     /// dashboards that name a table, column or chart the Protocol does not make),
     /// `chart_move_panels` (move the files of an old `panels/` folder to
-    /// `dashboards/`), `report_write` (write the report of a
-    /// run), `table_describe` (what a table in a Protocol's database holds,
-    /// read-only), `table_profile` (a table's column types, or a JSON Schema, from
-    /// FineType), `table_validate` (check a table against a schema file with
-    /// FineType's DuckDB extension) and `sql_query` (run read-only SELECTs against a
-    /// Protocol's database).
+    /// `dashboards/`), `report_write` (validate and write a Protocol's bound
+    /// Markdown report), `report_check` (validate a Protocol's bound Markdown
+    /// report against its run, database and charts), `table_describe` (what a table
+    /// in a Protocol's database holds, read-only), `table_profile` (a table's column
+    /// types, or a JSON Schema, from FineType), `table_validate` (check a table
+    /// against a schema file with FineType's DuckDB extension) and `sql_query` (run
+    /// read-only SELECTs against a Protocol's database).
     #[cfg(feature = "mcp")]
     Mcp,
 
@@ -372,7 +373,7 @@ pub enum Commands {
         cmd: ChartCmd,
     },
 
-    /// Write the report of the protocol's newest run.
+    /// Write or check the protocol's bound Markdown report.
     Report {
         #[command(subcommand)]
         cmd: ReportCmd,
@@ -674,24 +675,46 @@ pub enum ProtocolCmd {
 /// The `arc report` verbs.
 #[derive(Subcommand)]
 pub enum ReportCmd {
-    /// Write report.md beside the protocol: the prose on standard input (the
-    /// answer, its caveats and the next steps), then what arc knows from the run
-    /// contract: how the answer was derived, the charts, and the run. Replaces a
-    /// report already there, keeping both in its history. A protocol that has not
-    /// run is refused, with nothing written.
+    /// Write the protocol's bound Markdown report (`report.md`, or the path in
+    /// `arcform.yaml`'s `report:` field) from `--file`, `--prose`, or standard
+    /// input. Validates syntax, value bindings, table directives, chart embeds,
+    /// and guards against the latest green run and database before writing;
+    /// refuses errors with nothing written and keeps replaced versions in local
+    /// history. Failing `severity: warn` guards write the report and surface a
+    /// warning.
     Write {
-        /// The run whose contract to use; the newest run when left out.
-        #[arg(long)]
-        run: Option<String>,
-
         /// Protocol directory (where arcform.yaml lives).
         #[arg(long, default_value = ".")]
         dir: PathBuf,
 
-        /// Only a run on this target, as `arc run --target` names one: the newest run on
-        /// it, and a run id of another target's run is refused. Default: ARC_TARGET when
-        /// set, else a run on any target. The charts are checked against the database of
-        /// the target the reported run ran on.
+        /// Read the Markdown report from this file instead of standard input.
+        #[arg(long, value_name = "PATH", conflicts_with = "prose")]
+        file: Option<PathBuf>,
+
+        /// Inline Markdown report text instead of reading standard input.
+        #[arg(
+            long,
+            value_name = "TEXT",
+            conflicts_with = "file",
+            allow_hyphen_values = true
+        )]
+        prose: Option<String>,
+
+        /// Validate against this target's database and newest run, as `arc run --target`
+        /// names one. Default: ARC_TARGET when set, else the newest run.
+        #[arg(long, value_name = "NAME")]
+        target: Option<String>,
+    },
+    /// Validate the protocol's bound Markdown report (`report.md`, or the path in
+    /// `arcform.yaml`'s `report:` field) against its run, database, and charts.
+    /// Exits 0 when valid with no failed guards, or non-zero otherwise.
+    Check {
+        /// Protocol directory (where arcform.yaml lives).
+        #[arg(long, default_value = ".")]
+        dir: PathBuf,
+
+        /// Validate against this target's database and newest run, as `arc run --target`
+        /// names one. Default: ARC_TARGET when set, else the newest run.
         #[arg(long, value_name = "NAME")]
         target: Option<String>,
     },
@@ -3325,27 +3348,98 @@ fn format_protocol_reading_summary(reading: &crate::protocol_reading::ProtocolRe
     out
 }
 
-/// Execute an `arc report` verb: the prose is read from `input` whole, and a
-/// refusal is the error with nothing written.
+/// Execute an `arc report` verb: `write` reads bound Markdown from `--file`,
+/// `--prose`, or `input` whole, validates it, and writes it with nothing
+/// appended; `check` validates the configured report on disk.
 fn dispatch_report(
     cmd: ReportCmd,
     input: &mut impl std::io::Read,
     out: &mut impl Write,
 ) -> Result<()> {
     match cmd {
-        ReportCmd::Write { run, dir, target } => {
+        ReportCmd::Write {
+            dir,
+            file,
+            prose,
+            target,
+        } => {
             let target = crate::manifest::chosen_target(target);
-            let mut prose = String::new();
-            input.read_to_string(&mut prose)?;
-            let path = crate::report::write_report(
-                &dir,
-                &prose,
-                run.as_deref(),
-                target.as_deref(),
-                &open_history()?,
-            )?;
-            writeln!(out, "wrote {} in {}", path.display(), dir.display())?;
+            let markdown = if let Some(path) = file {
+                fs::read_to_string(&path).map_err(|e| Error::FileRead { path, source: e })?
+            } else if let Some(text) = prose {
+                text
+            } else {
+                let mut buf = String::new();
+                input.read_to_string(&mut buf)?;
+                buf
+            };
+            let written =
+                crate::report::write_report(&dir, &markdown, target.as_deref(), &open_history()?)?;
+            writeln!(out, "wrote {} in {}", written.path.display(), dir.display())?;
+            for warning in &written.warnings {
+                writeln!(out, "warning: {warning}")?;
+            }
             Ok(())
+        }
+        ReportCmd::Check { dir, target } => {
+            let target = crate::manifest::chosen_target(target);
+            let result = crate::report_resolve::check_report_for_target(&dir, target.as_deref())?;
+            let noun = |n: usize, one: &str, many: &str| {
+                if n == 1 {
+                    format!("{n} {one}")
+                } else {
+                    format!("{n} {many}")
+                }
+            };
+            writeln!(
+                out,
+                "checked {}, {}, {}",
+                noun(result.bindings_checked, "binding", "bindings"),
+                noun(result.charts_checked, "chart", "charts"),
+                noun(result.guards_checked, "guard", "guards"),
+            )?;
+            for diag in &result.diagnostics {
+                let label = match diag.severity {
+                    crate::report_resolve::DiagnosticSeverity::Error => "error",
+                    crate::report_resolve::DiagnosticSeverity::Warning => "warning",
+                };
+                writeln!(out, "{label}: {}", crate::report::format_diagnostic(diag))?;
+            }
+            if !result.has_errors() {
+                return Ok(());
+            }
+            let error_count = result
+                .diagnostics
+                .iter()
+                .filter(|d| d.severity == crate::report_resolve::DiagnosticSeverity::Error)
+                .count();
+            let guard_names: Vec<&str> = result
+                .failed_guards
+                .iter()
+                .filter_map(|g| match g {
+                    crate::report_resolve::GuardStatus::Passed => None,
+                    crate::report_resolve::GuardStatus::Failed { name, .. }
+                    | crate::report_resolve::GuardStatus::NotRun { name } => Some(name.as_str()),
+                })
+                .collect();
+            if !guard_names.is_empty() {
+                writeln!(out, "failed guards: {}", guard_names.join(", "))?;
+            }
+            let mut parts = Vec::new();
+            if error_count > 0 {
+                parts.push(noun(error_count, "error", "errors"));
+            }
+            if !guard_names.is_empty() {
+                parts.push(format!(
+                    "{} ({})",
+                    noun(guard_names.len(), "failed guard", "failed guards"),
+                    guard_names.join(", ")
+                ));
+            }
+            Err(Error::Io(std::io::Error::other(format!(
+                "report check failed: {}",
+                parts.join(" and ")
+            ))))
         }
     }
 }
@@ -5216,5 +5310,77 @@ assets (2):
 warning: step 'load': unread statement
 "
         );
+    }
+
+    #[test]
+    fn test_report_subcommands_parse_and_reject_removed_run_flag() {
+        let cli = Cli::try_parse_from(["arc", "report", "write"]).unwrap();
+        match cli.command {
+            Commands::Report {
+                cmd:
+                    ReportCmd::Write {
+                        dir,
+                        file,
+                        prose,
+                        target,
+                    },
+            } => {
+                assert_eq!(dir, PathBuf::from("."));
+                assert_eq!(file, None);
+                assert_eq!(prose, None);
+                assert_eq!(target, None);
+            }
+            _ => panic!("expected Report/Write"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "arc", "report", "write", "--dir", "p", "--file", "draft.md", "--target", "prod",
+        ])
+        .unwrap();
+        match cli.command {
+            Commands::Report {
+                cmd:
+                    ReportCmd::Write {
+                        dir,
+                        file,
+                        prose,
+                        target,
+                    },
+            } => {
+                assert_eq!(dir, PathBuf::from("p"));
+                assert_eq!(file, Some(PathBuf::from("draft.md")));
+                assert_eq!(prose, None);
+                assert_eq!(target.as_deref(), Some("prod"));
+            }
+            _ => panic!("expected Report/Write"),
+        }
+
+        assert!(
+            Cli::try_parse_from([
+                "arc",
+                "report",
+                "write",
+                "--prose",
+                "---\ntitle: Brief\n---\nBody\n"
+            ])
+            .is_ok()
+        );
+        assert!(
+            Cli::try_parse_from(["arc", "report", "write", "--file", "a.md", "--prose", "b"])
+                .is_err()
+        );
+        assert!(Cli::try_parse_from(["arc", "report", "write", "--run", "r1"]).is_err());
+
+        let cli = Cli::try_parse_from(["arc", "report", "check", "--dir", "p", "--target", "prod"])
+            .unwrap();
+        match cli.command {
+            Commands::Report {
+                cmd: ReportCmd::Check { dir, target },
+            } => {
+                assert_eq!(dir, PathBuf::from("p"));
+                assert_eq!(target.as_deref(), Some("prod"));
+            }
+            _ => panic!("expected Report/Check"),
+        }
     }
 }

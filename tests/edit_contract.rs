@@ -771,6 +771,7 @@ fn create_spec_serialises_directly_and_the_result_runs() {
         check_samples: true,
         notify: None,
         targets: Default::default(),
+        report: None,
         selected_target: None,
     };
     manifest.steps.push(Step {

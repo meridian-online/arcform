@@ -270,6 +270,12 @@ pub struct Manifest {
     #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
     pub targets: IndexMap<String, TargetConfig>,
 
+    /// Path to the Protocol's bound Markdown report, relative to the manifest directory.
+    /// When unset, [`crate::spec::report_path`] looks for `report.md` in that directory.
+    /// Left out of a manifest serialised from this struct when unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report: Option<String>,
+
     /// The target `Manifest::select_target` applied, if any. Never read from or written
     /// to `arcform.yaml`.
     #[serde(skip)]
@@ -908,8 +914,98 @@ fn validate_retry_policy(policy: &RetryPolicy, context: &str) -> Result<()> {
     Ok(())
 }
 
+/// Validate and lexically normalise a manifest `report:` path so it stays a
+/// non-empty relative file path inside the Protocol directory (no leading `/`, `\`,
+/// `..`, empty-file `.`, or trailing `/`).
+pub(crate) fn normalise_report_path(raw: &str) -> Result<PathBuf> {
+    use std::path::Component;
+
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(Error::ManifestValidation(
+            "report: path cannot be empty".to_string(),
+        ));
+    }
+    if raw != trimmed {
+        return Err(Error::ManifestValidation(format!(
+            "report: '{raw}' cannot have leading or trailing whitespace"
+        )));
+    }
+    if raw.ends_with('/') || raw.ends_with('\\') {
+        return Err(Error::ManifestValidation(format!(
+            "report: '{raw}' must name a file, not a directory"
+        )));
+    }
+    if raw.contains('\\') || raw.contains('\0') {
+        return Err(Error::ManifestValidation(format!(
+            "report: '{raw}' is not a valid relative file path"
+        )));
+    }
+    let mut out = PathBuf::new();
+    for component in Path::new(raw).components() {
+        match component {
+            Component::Normal(part) => out.push(part),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                return Err(Error::ManifestValidation(format!(
+                    "report: '{raw}' has a '..' component: a report stays inside the Protocol's folder"
+                )));
+            }
+            Component::RootDir | Component::Prefix(_) => {
+                return Err(Error::ManifestValidation(format!(
+                    "report: '{raw}' is absolute: a report is a path relative to the Protocol's folder"
+                )));
+            }
+        }
+    }
+    if out.as_os_str().is_empty() {
+        return Err(Error::ManifestValidation(format!(
+            "report: '{raw}' does not name a file inside the Protocol's folder"
+        )));
+    }
+    Ok(out)
+}
+
+/// Whether `rel` (already lexically normalised inside `dir`) stays inside `dir` on disk,
+/// catching both escaping ancestor/target symlinks and dangling symlinks pointing outside.
+pub(crate) fn report_resolves_inside(dir: &Path, rel: &Path) -> Result<bool> {
+    let target = dir.join(rel);
+    if !crate::protocol_files::resolves_inside(dir, &target)? {
+        return Ok(false);
+    }
+    let root = std::fs::canonicalize(dir)?;
+    let mut probe = root.join(rel);
+    for _ in 0..32 {
+        let Ok(meta) = std::fs::symlink_metadata(&probe) else {
+            return Ok(true);
+        };
+        if !meta.file_type().is_symlink() {
+            return Ok(true);
+        }
+        let dest = std::fs::read_link(&probe)?;
+        probe = if dest.is_absolute() {
+            dest
+        } else {
+            let parent_canon = probe
+                .parent()
+                .map(canonical_beyond_existing)
+                .unwrap_or_else(|| root.clone());
+            parent_canon.join(dest)
+        };
+        if !canonical_beyond_existing(&probe).starts_with(&root) {
+            return Ok(false);
+        }
+    }
+    // Fail closed if the symlink chain exceeds 32 hops (including symlink loops).
+    Ok(false)
+}
+
 impl Manifest {
     /// Load and validate `arcform.yaml` from the given directory.
+    ///
+    /// Runs [`Manifest::from_yaml_str`] and, when `report:` is set, checks on disk that
+    /// the configured path resolves inside the Protocol folder (rejecting escaping or
+    /// looping symbolic links).
     ///
     /// Errors: [`Error::ManifestNotFound`] if the file is absent, [`Error::FileRead`]
     /// if it cannot be read, [`Error::ManifestParse`] if it is not YAML in the shape of
@@ -924,7 +1020,16 @@ impl Manifest {
             path: path.clone(),
             source: e,
         })?;
-        Self::from_yaml_str(&contents)
+        let manifest = Self::from_yaml_str(&contents)?;
+        if let Some(ref report) = manifest.report {
+            let rel = normalise_report_path(report)?;
+            if !report_resolves_inside(dir, &rel)? {
+                return Err(Error::ManifestValidation(format!(
+                    "report: '{report}' resolves outside the Protocol's folder"
+                )));
+            }
+        }
+        Ok(manifest)
     }
 
     /// [`Manifest::load`], pointed at `target` by [`Manifest::select_target`] when one is
@@ -942,20 +1047,24 @@ impl Manifest {
 
     /// Parse and validate manifest YAML that is not (yet) on disk.
     ///
-    /// The same parse and the same checks [`Manifest::load`] performs, minus the file
-    /// read — so a caller holding candidate bytes can ask whether `arc` would accept
-    /// them before those bytes become a file. Parsing here is a gate: the returned
-    /// [`Manifest`] is a by-product, and a caller that only wants the verdict should
-    /// discard it and write the bytes it already has. Nothing here re-serialises, so
-    /// the comments, key order and formatting in those bytes survive untouched.
+    /// Runs the same parse and in-memory validation as [`Manifest::load`] — minus reading
+    /// `arcform.yaml` and checking on disk that a configured `report:` path resolves
+    /// inside the Protocol folder (this method validates `report:` lexically only) — so a
+    /// caller holding candidate bytes can ask whether `arc` would accept them before those
+    /// bytes become a file. Parsing here is a gate: the returned [`Manifest`] is a
+    /// by-product, and a caller that only wants the verdict should discard it and write
+    /// the bytes it already has. Nothing here re-serialises, so the comments, key order
+    /// and formatting in those bytes survive untouched.
     ///
-    /// Checks the manifest in isolation: names non-empty, unique and free of `:`, exactly
-    /// one of `sql`/`command`/`op`/`check`/`measure` per step, a `risk:` on each check and
-    /// none on any other step, no `produces:`/`output:`/`preconditions:` on a check or measure, `op:` steps resolvable against the operator
-    /// catalog with a `with:` block that deserialises, well-formed preconditions,
-    /// retry policies and `engine_version` constraint, and the hook restrictions. It
-    /// does not touch the filesystem — referenced SQL files, dotenv files and fetched
-    /// artifacts are the runner's preflight, not this.
+    /// Checks the manifest in isolation: names non-empty, unique and free of `:`, a
+    /// `report:` path lexically relative and inside the Protocol folder, exactly one of
+    /// `sql`/`command`/`op`/`check`/`measure` per step, a `risk:` on each check and none
+    /// on any other step, no `produces:`/`output:`/`preconditions:` on a check or measure,
+    /// `op:` steps resolvable against the operator catalog with a `with:` block that
+    /// deserialises, well-formed preconditions, retry policies and `engine_version`
+    /// constraint, and the hook restrictions. It does not touch the filesystem —
+    /// referenced SQL files, dotenv files, fetched artifacts, and `report:` symlink
+    /// targets on disk are checked on load or preflight, not here.
     pub fn from_yaml_str(yaml: &str) -> Result<Self> {
         let manifest: Manifest = serde_yaml::from_str(yaml)?;
         manifest.validate()?;
@@ -1095,6 +1204,10 @@ impl Manifest {
     /// Validate manifest constraints.
     fn validate(&self) -> Result<()> {
         check_protocol_name(&self.name)?;
+
+        if let Some(ref report) = self.report {
+            normalise_report_path(report)?;
+        }
 
         for (name, target) in &self.targets {
             if !is_target_name(name) {
@@ -1603,6 +1716,7 @@ impl Manifest {
             check_samples: true,
             notify: None,
             targets: Default::default(),
+            report: None,
             selected_target: None,
         }
     }
@@ -1802,6 +1916,7 @@ mod tests {
             check_samples: true,
             notify: None,
             targets: Default::default(),
+            report: None,
             selected_target: None,
         }
     }

@@ -141,7 +141,8 @@
 //!   held to the database a run on no target, or on a target, uses
 //! - [`run_tables`], [`RunTables`] — the tables a run made, with their content hashes,
 //!   from the run's contract (sources it only read are not included)
-//! - [`report_run`] — the run `report.md` names
+//! - [`report_run`] — the run id a legacy snapshot report names (`None` for bound
+//!   reports, which resolve live against the latest run via [`resolve_report`])
 //! - [`read_versions`] — the lines of the log, in file order
 //!
 //! Reading a Protocol without running it (the `protocol_reading` module's docs
@@ -155,6 +156,32 @@
 //! - [`operator_roles`], [`OperatorRoles`], [`OperatorRole`]: what each
 //!   described operator reads, writes, and fetches from by `with:` role,
 //!   including operators gated behind optional runtime features
+//!
+//! Parsing a Protocol-bound Markdown report (the `report_parse` module's docs
+//! carry the detail; reads the manifest/filesystem only in [`report_path`]):
+//!
+//! - [`DEFAULT_REPORT_FILENAME`], [`report_path`]: discover the report path
+//!   configured by `report:` or defaulting to `report.md`, confined inside the
+//!   Protocol folder
+//! - [`parse_report`], [`ParsedReport`], [`ReportFrontmatter`], [`ReportNode`],
+//!   [`ValueBinding`], [`ValueRef`], [`LookupLiteral`], [`RunField`],
+//!   [`ValueFormat`], [`TableDirective`], [`ChartEmbed`]: parse frontmatter, value
+//!   bindings, table directives, chart embeds, and nested narrative guards
+//! - [`report_dependencies`], [`ReportDependencies`]: collect referenced tables,
+//!   measures, checks, and charts across a parsed report
+//!
+//! Validating and resolving a Protocol-bound Markdown report (the `report_resolve`
+//! module's docs carry the detail; opens DuckDB read-only or reads `.results/` Parquet
+//! without executing SQL from the report or Protocol):
+//!
+//! - [`RunSummary`], [`SummaryStep`], [`SummaryAsset`], [`SummaryCheck`],
+//!   [`run_summary`]: host-path-free run provenance and metrics/checks summary
+//! - [`TableSource`], [`GuardStatus`], [`ResolvedTable`], [`ResolvedChart`],
+//!   [`ResolvedBlock`], [`ResolvedReport`], [`resolve_report`]: resolve values,
+//!   inline tables, charts, and narrative guards against a green run
+//! - [`DiagnosticSeverity`], [`ReportDiagnostic`], [`ReportCheckResult`],
+//!   [`check_report`], [`check_report_markdown`]: validate report syntax,
+//!   bindings, charts, and guards with line-numbered diagnostics
 //!
 //! Exported error types:
 //!
@@ -255,8 +282,11 @@
 //! }
 //! let newest = run_tables(dir, None)?;
 //! println!("{} made {} tables", newest.run_id, newest.tables.len());
-//! // The report is current when it names the newest run.
-//! println!("{}", report_run(dir)?.as_deref() == Some(newest.run_id.as_str()));
+//! // Bound reports written by `arc report write` resolve live against the latest run
+//! // via `resolve_report` and return `None` here; legacy snapshot reports carry `- Run: `<id>``.
+//! if let Some(legacy_run) = report_run(dir)? {
+//!     println!("legacy report run: {legacy_run}");
+//! }
 //! # Ok(())
 //! # }
 //! ```
@@ -312,4 +342,14 @@ pub use crate::protocol_reading::{
 pub use crate::record::{
     GENERATED_MARKER, OperationModel, OperationRequest, RecordedStep, amend_step_sql,
     operation_model, record_step, sql_is_generated,
+};
+pub use crate::report_parse::{
+    ChartEmbed, DEFAULT_REPORT_FILENAME, LookupLiteral, ParsedReport, ReportDependencies,
+    ReportFrontmatter, ReportNode, RunField, TableDirective, ValueBinding, ValueFormat, ValueRef,
+    parse_report, report_dependencies, report_path,
+};
+pub use crate::report_resolve::{
+    DiagnosticSeverity, GuardStatus, ReportCheckResult, ReportDiagnostic, ResolvedBlock,
+    ResolvedChart, ResolvedReport, ResolvedTable, RunSummary, SummaryAsset, SummaryCheck,
+    SummaryStep, TableSource, check_report, check_report_markdown, resolve_report, run_summary,
 };

@@ -25,6 +25,26 @@ pub enum Error {
     #[error("invalid manifest: {0}")]
     ManifestValidation(String),
 
+    /// A bound report could not be parsed.
+    #[error("report parse error at line {line}: {detail}")]
+    ReportParse { line: usize, detail: String },
+
+    /// The latest Protocol run did not succeed, so a bound report cannot resolve.
+    #[error("report: latest run did not succeed (outcome: {outcome}){detail}")]
+    ReportRunNotGreen { outcome: String, detail: String },
+
+    /// A manifest or SQL step file changed after the latest run started.
+    #[error("report: '{file}' was modified after the latest run ({detail})")]
+    ReportStale { file: String, detail: String },
+
+    /// One or more bound report references could not be resolved.
+    #[error(
+        "report: could not resolve {}:\n{}",
+        if errors.len() == 1 { "binding" } else { "bindings" },
+        indented(errors)
+    )]
+    ReportResolve { errors: Vec<String> },
+
     /// A Protocol's `tests.yaml` is missing, unreadable or refused. `reason` is the
     /// whole message and starts with `tests.yaml`.
     #[error("{reason}")]
@@ -630,6 +650,34 @@ impl Error {
             Error::ManifestValidation(msg) => {
                 Diagnostic::new("invalid manifest").with_cause(msg.clone())
             }
+            Error::ReportParse { line, detail } => {
+                Diagnostic::new(format!("report parse error at line {line}"))
+                    .with_cause(detail.clone())
+            }
+            Error::ReportRunNotGreen { outcome, detail } => {
+                let mut diag = Diagnostic::new(format!(
+                    "report: latest run did not succeed (outcome: {outcome})"
+                ));
+                let trimmed = detail.trim_start_matches(": ").trim();
+                if !trimmed.is_empty() {
+                    diag = diag.with_cause(trimmed);
+                }
+                diag.with_hint("Run the Protocol cleanly (`arc run`) before rendering its report.")
+            }
+            Error::ReportStale { file, detail } => Diagnostic::new(format!(
+                "report: '{file}' was modified after the latest run"
+            ))
+            .with_cause(detail.clone())
+            .with_hint("Re-run the Protocol (`arc run`) so the report reads fresh tables."),
+            Error::ReportResolve { errors } => Diagnostic::new(format!(
+                "report: could not resolve {}",
+                if errors.len() == 1 {
+                    "binding"
+                } else {
+                    "bindings"
+                }
+            ))
+            .with_causes(errors.iter().cloned()),
             Error::EditTarget { path, detail } => {
                 Diagnostic::new(format!("edit: {path}")).with_cause(detail.clone())
             }
@@ -1603,6 +1651,123 @@ mod diagnostic_tests {
         assert!(
             !rendered.contains("defaults:"),
             "Manifest Defaults has no timeout_sec field: {rendered}"
+        );
+    }
+
+    #[test]
+    fn report_errors_format_display_and_diagnostics() {
+        let parse = Error::ReportParse {
+            line: 7,
+            detail: "unclosed '{{'".into(),
+        };
+        assert_eq!(
+            parse.to_string(),
+            "report parse error at line 7: unclosed '{{'"
+        );
+        let rendered_parse = render(&parse);
+        assert!(
+            rendered_parse.contains("error: report parse error at line 7\n"),
+            "{rendered_parse}"
+        );
+        assert!(
+            rendered_parse.contains("  cause: unclosed '{{'\n"),
+            "{rendered_parse}"
+        );
+
+        let not_green = Error::ReportRunNotGreen {
+            outcome: "error".into(),
+            detail: ": step 'load' failed".into(),
+        };
+        assert_eq!(
+            not_green.to_string(),
+            "report: latest run did not succeed (outcome: error): step 'load' failed"
+        );
+        let rendered_not_green = render(&not_green);
+        assert!(
+            rendered_not_green
+                .contains("error: report: latest run did not succeed (outcome: error)\n"),
+            "{rendered_not_green}"
+        );
+        assert!(
+            rendered_not_green.contains("  cause: step 'load' failed\n"),
+            "{rendered_not_green}"
+        );
+        assert!(
+            rendered_not_green.contains("\nhint: Run the Protocol cleanly (`arc run`)"),
+            "{rendered_not_green}"
+        );
+
+        let not_green_bare = Error::ReportRunNotGreen {
+            outcome: "partial".into(),
+            detail: String::new(),
+        };
+        let rendered_bare = render(&not_green_bare);
+        assert!(
+            rendered_bare
+                .contains("error: report: latest run did not succeed (outcome: partial)\n"),
+            "{rendered_bare}"
+        );
+        assert!(!rendered_bare.contains("  cause:"), "{rendered_bare}");
+
+        let stale = Error::ReportStale {
+            file: "models/summary.sql".into(),
+            detail: "modified after run".into(),
+        };
+        assert_eq!(
+            stale.to_string(),
+            "report: 'models/summary.sql' was modified after the latest run (modified after run)"
+        );
+        let rendered_stale = render(&stale);
+        assert!(
+            rendered_stale.contains(
+                "error: report: 'models/summary.sql' was modified after the latest run\n"
+            ),
+            "{rendered_stale}"
+        );
+        assert!(
+            rendered_stale.contains("  cause: modified after run\n"),
+            "{rendered_stale}"
+        );
+        assert!(
+            rendered_stale.contains("\nhint: Re-run the Protocol (`arc run`)"),
+            "{rendered_stale}"
+        );
+
+        let single = Error::ReportResolve {
+            errors: vec!["line 3: missing table 't'".into()],
+        };
+        assert_eq!(
+            single.to_string(),
+            "report: could not resolve binding:\n  line 3: missing table 't'"
+        );
+        let rendered_single = render(&single);
+        assert!(
+            rendered_single.contains("error: report: could not resolve binding\n"),
+            "{rendered_single}"
+        );
+        assert!(
+            rendered_single.contains("  cause: line 3: missing table 't'\n"),
+            "{rendered_single}"
+        );
+
+        let plural = Error::ReportResolve {
+            errors: vec![
+                "line 3: missing table 't'".into(),
+                "line 5: missing column 'c'".into(),
+            ],
+        };
+        assert_eq!(
+            plural.to_string(),
+            "report: could not resolve bindings:\n  line 3: missing table 't'\n  line 5: missing column 'c'"
+        );
+        let rendered_plural = render(&plural);
+        assert!(
+            rendered_plural.contains("error: report: could not resolve bindings\n"),
+            "{rendered_plural}"
+        );
+        assert!(
+            rendered_plural.contains("  cause: line 5: missing column 'c'\n"),
+            "{rendered_plural}"
         );
     }
 }

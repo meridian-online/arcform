@@ -638,6 +638,7 @@ fn a_spec_grown_by_recording_runs_under_the_bare_binary() {
         check_samples: true,
         notify: None,
         targets: Default::default(),
+        report: None,
         selected_target: None,
     };
     manifest.steps.push(Step {

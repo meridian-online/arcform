@@ -76,6 +76,8 @@ mod record;
 mod registry;
 mod remote_freshness;
 mod report;
+mod report_parse;
+mod report_resolve;
 mod runner;
 mod scratch_duckdb;
 mod shell;

@@ -1,6 +1,6 @@
 ---
 name: presenting-findings
-description: "Use once a run is clean and every table holds the rows you expect, to hand the user the answer: whenever they want a chart, a summary, a write-up or a report of an analysis done in a Protocol. Writes each chart as a Mosaic spec holding one plot, in a YAML file under charts/ in the Protocol folder, reading a table the Protocol makes, in a chart kind Brightfield draws, and acts on any warning the chart check returns. States the answer, the quality caveats from profiling and the next steps; guides the user to open the Protocol folder in Brightfield to see the charts and how the answer was derived; writes report.md when they want a document. Do not use it to draw a chart with another tool, or to present a number no table in the Protocol holds."
+description: "Use once a run is clean and every table holds the rows you expect, to hand the user the answer: whenever they want a chart, a summary, a write-up or a report of an analysis done in a Protocol. Writes each chart as a Mosaic spec holding one plot, in a YAML file under charts/ in the Protocol folder, reading a table the Protocol makes, in a chart kind Brightfield draws, and acts on any warning the chart check returns. States the answer, the quality caveats from profiling and the next steps; guides the user to open the Protocol folder in Brightfield to see the charts and how the answer was derived; writes a bound report (report.md) with live bindings, charts and narrative guards when they want a document, and checks it with report_check. Do not use it to draw a chart with another tool, or to present a number no measure or table in the Protocol holds."
 metadata:
   arc_version: "0.3.0"
 ---
@@ -9,9 +9,9 @@ metadata:
 
 If no Protocol has been scoped, profiled and built yet for this question, load `using-arcform` and `scoping-an-analysis` first rather than starting here or writing an ad-hoc script outside the Protocol.
 
-Present hands the user three things: the answer, how it was derived, and what else was found. The charts go into the Protocol as chart files Brightfield opens, the answer goes in the chat (and in `report.md` when they want a document), and the Protocol folder itself is the deliverable.
+Present hands the user three things: the answer, how it was derived, and what else was found. The charts go into the Protocol as chart files Brightfield opens, the answer goes in the chat (and in `report.md`, or the path `report:` in `arcform.yaml` names, when they want a document), and the Protocol folder itself is the deliverable.
 
-Every number you present comes from a table the Protocol makes, and every chart reads one. If the answer needs a figure no table holds, go back and record the step that makes it; do not work it out in the chat.
+Every number you present comes from a `measure:` step or table the Protocol makes, and every chart reads a table it makes. If the answer needs a figure no step holds, go back and record the step that makes it; do not work it out in the chat.
 
 Load `references/charts.md` before writing a chart: the chart kinds Brightfield draws, one example of each, and where Brightfield departs from Mosaic. Load `references/report.md` when the user wants a report.
 
@@ -32,7 +32,7 @@ arc draws no chart. You write each one as a Mosaic spec holding one plot, and ar
 - **One question per chart.** Chart the aggregated table the answer reads, not the raw one: then the number on the chart is the number in the table, and the report can show where it came from.
 - **Choose the kind from `references/charts.md`**: a distribution, two measures, a map, counts over time, a grid of two categories, or ranked bars. Brightfield builds and tests those six.
 - **Eight series at most in colour.** Brightfield's palette has eight colours and repeats them past eight. When a chart would have more, highlight the one to three series the answer is about and draw the rest in grey, fold the tail into `Other` in a step, or split the series across charts: `references/charts.md`, "Past eight series", says which and how.
-- **Give every chart a `title`** saying what it shows. The report lists each chart under it.
+- **Give every chart a `title`** saying what it shows. When a bound report embeds a chart with empty alt text (`![](charts/<name>.yaml)`), it falls back to `title` as the caption.
 - **Name the file for what it shows** (`charts/spend_by_category.yaml`), in lowercase with underscores. A dashboard names a chart by this name, without `.yaml`.
 
 ## 2. Act on every warning
@@ -92,22 +92,74 @@ For someone who will not open Brightfield, offer the report.
 
 | Step | CLI | MCP |
 | --- | --- | --- |
-| Write `report.md` from your prose and the newest run | `arc report write --dir <dir> < prose.md` | `report_write` with `prose`, `dir` |
-| Write it from an earlier run | `arc report write --run <run-id> --dir <dir> < prose.md` | `report_write` with `prose`, `run`, `dir` |
+| Validate and write the bound report (`report.md`, or `report:` in `arcform.yaml`) | `arc report write --dir <dir> < report.md` (or `--file <path>`, `--prose "<text>"`, `--target <name>`) | `report_write` with `prose`, `dir`, `target` |
+| Validate the saved report against the latest run, database and charts | `arc report check --dir <dir>` (optional `--target <name>`) | `report_check` with `dir`, `target` |
 
-The prose is the answer, its caveats and the next steps, with no `##` headings of your own. arc adds three sections after it: how the answer was derived (each step, its description, status and row counts), the charts (each chart's and dashboard's title and anything `chart_check` finds), and the run. `references/report.md` says what to put in the prose. A project ends with a report whether or not the user asks.
+Write the report as Protocol-bound Markdown. `report_write` (`arc report write`) validates your Markdown against the Protocol's latest green run, database, charts and checks, writes it verbatim to `report.md` (or the relative path set under `report:` in `arcform.yaml`), and keeps replaced versions in local history. It appends no static sections (`## How this was derived`, `## Charts` and `## Run` are not added).
 
-Here the fixture gains the same aggregate step and runs, and the report is written from that run:
+Bind every number, date and ranked name to the Protocol rather than hard-coding figures in prose, place charts inline beside the prose, and wrap claims that depend on data-quality rules in narrative guards:
+
+- **Optional YAML frontmatter:** `title`, `subtitle` and `provenance` (defaults to `true`).
+- **Live value bindings (`{{ ... }}`):** `{{ measures.<step>.<col> }}` for `measure:` steps; `{{ tables.<table>.<col> }}` (1-row materialised table), `{{ tables.<table>[0].<col> }}` / `[-1]` (first/last row) and `{{ tables.<table>[key="val"].<col> }}` (unique keyed lookup) for materialised tables; `{{ run.id }}`, `{{ run.finished_date }}`, `{{ run.finished_at }}` and `{{ run.outcome }}`. Add format pipes (`| ,.2f`, `| +.1f`, `| +.1%`, `| +.1pp`, `| int`, `| date`, `| iso`, `| year`) and `| default("...")` whenever SQL `NULL` or an unset value is possible.
+- **Inline tables:** `{{ table("name", cols="col_a,col_b", limit=50) }}` as its own standalone paragraph.
+- **Inline chart embeds:** `![Caption](charts/<name>.yaml)` (also `dashboards/` or legacy `panels/`). Omitting alt text (`![](charts/<name>.yaml)`) falls back to the chart YAML's `title:`.
+- **Narrative guards:** wrap qualitative claims or caveats in paired `<!-- guard: <check> -->` ... `<!-- /guard -->` comments backed by `severity: warn` `check:` steps in `arcform.yaml`.
+
+Errors in syntax, bindings, charts, stale edits or unrun Protocols are refused with nothing written; failing `severity: warn` guards still save the file with a warning. After editing `report.md`, updating charts or re-running the Protocol, verify the report with `report_check` (`arc report check`), which exits non-zero (and returns `ok: false` over MCP) on any error or failed/unrun guard. Load `references/report.md` for the full binding syntax, format modifiers and prose structure. A project ends with a report whether or not the user asks.
+
+Here the fixture gains an aggregate table, a `measure:` step, a `severity: warn` `check:` step and a chart, runs, writes a bound report, and checks it:
 
 ```sh arc-example
-arc sql record "SELECT category, sum(amount) AS total FROM sales GROUP BY category" --name spend_by_category --description "Total spend in each category"
+arc sql record "SELECT category, sum(amount) AS total FROM sales GROUP BY category ORDER BY total DESC" --name spend_by_category --description "Total spend in each category, highest first"
+mkdir -p measures checks
+cat <<'SQL' > measures/headline.sql
+SELECT sum(amount) AS total_spend FROM sales;
+SQL
+cat <<'SQL' > checks/no_negative_amounts.sql
+SELECT order_date, amount FROM sales WHERE amount < 0;
+SQL
+arc edit-protocol append steps '  - name: headline
+    description: Total spend across all sales rows
+    measure: measures/headline.sql'
+arc edit-protocol append steps '  - name: no_negative_amounts
+    description: Confirm no negative sales amounts exist
+    check: checks/no_negative_amounts.sql
+    risk: negative amounts distort category totals
+    severity: warn'
 arc run
-printf 'Dining had the highest total spend (spend_by_category), but all five categories are within 5%% of each other.\n\nThe amounts were not validated, so treat them as provisional.\n' | arc report write
-cat report.md
+arc protocol write-file charts/spend_by_category.yaml <<'YAML'
+title: Spend by category
+plot:
+  - mark: barX
+    data: { from: spend_by_category }
+    x: total
+    y: category
+    sort: { y: -x }
+yLabel: category
+marginLeft: 90
+YAML
+arc report write <<'MD'
+---
+title: Sales spend by category
+---
+
+# Summary
+
+{{ tables.spend_by_category[0].category }} had the highest spend at {{ tables.spend_by_category[0].total | ,.2f }} out of {{ measures.headline.total_spend | ,.2f }} total on {{ run.finished_date }}.
+
+<!-- guard: no_negative_amounts -->
+All recorded sales amounts are non-negative.
+<!-- /guard -->
+
+{{ table("spend_by_category", cols="category,total", limit=5) }}
+
+![Spend by category](charts/spend_by_category.yaml)
+MD
+arc report check
 ```
 
 ```text expect
-## How this was derived
+checked 5 bindings, 1 chart, 1 guard
 ```
 
 The PDF, with the charts drawn in it, comes from Brightfield's export. That release of Brightfield is planned and has not shipped, so there is no command to give yet: offer `report.md` now, and say the PDF will come from Brightfield's export once that release is out.
@@ -140,7 +192,13 @@ End by telling the user the Protocol folder can be committed to git or shared as
 | A bar chart of dates comes out as the ten busiest days | It is ranked bars. Use `counts-over-time` from `references/charts.md`: no `sort`, no `limit` |
 | Brightfield notes on a chart that its colours repeat | The chart colours more than eight series. Highlight the ones the answer is about and grey the rest, fold the tail into `Other`, or split it: "Past eight series" in `references/charts.md` |
 | `has not run yet: run the Protocol first` from `report_write` | Run the Protocol, then write the report |
-| `the report has no prose` | Write the answer, its caveats and the next steps, and pass them as the prose |
-| The report's Charts section shows a `Check:` line | A chart or dashboard names something the Protocol does not make. Fix it and write the report again |
+| `the report is empty; write a Markdown report with the findings` | Write the bound report with the answer, caveats, next steps and bindings, and pass it as `prose` (or on stdin / `--file`) |
+| `report could not be written` with a missing table, column, measure or chart error | Fix the binding, chart file or Protocol step, re-run if needed, and write the report again |
+| `report: '<file>' was modified after the latest run` | `arcform.yaml` or a SQL step changed after the last run. Re-run (`arc run` / `protocol_run`), then write or check the report again |
+| `resolved to SQL NULL and has no \| default("...") fallback` | Add `\| default("...")` to the binding, or handle nulls in the Protocol SQL step |
+| `single-row lookup ... requires exactly 1 row` or `matched 0 rows (expected exactly 1)` | Use `tables.<table>[0].<col>` or `[-1]` on an ordered table, a unique `[key="val"]` filter, or aggregate to one row |
+| `table '<t>' is a view, not a materialized table` | Materialise the view as a table (`CREATE OR REPLACE TABLE ...`) to bind it in a report |
+| `guard targets '<check>', which has severity: error` | A `severity: error` check stops the run before rendering; use `severity: warn` on checks backing report guards |
+| `arc report check` fails on a guard (`failed guards: <name>`) | Read the flagged check with `run_checks` (`arc runs show --checks`); fix the data or narrative so the claim matches the data |
 | The user asks for a PDF | Brightfield's headless export is not released yet. Give them `report.md` and the Protocol folder; do not draw the charts with another tool |
 | You are about to compute a figure for the answer with `sql_query` | Record the step that makes it, run, and read it from the table |

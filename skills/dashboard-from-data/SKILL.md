@@ -102,7 +102,7 @@ Two things are always within reach, though not necessarily on the first screen:
 
 A claim that rests on a weak column says so in its own words, in the focal plot's title or the claim you state.
 
-A concat dashboard's top-level `title` is not drawn. Keep the claim there for Mosaic and the report (arc's `report_write` and Brightfield's PDF), and put it as the focal plot's `title` too; for CC BY data, append the credit line to that plot title, since only a drawn title reaches an exported picture.
+A concat dashboard's top-level `title` is not drawn. Keep the claim there for Mosaic and as the fallback caption when a report embeds it with empty alt text (`![](dashboards/<name>.yaml)` in `report_write` and Brightfield's PDF), and put it as the focal plot's `title` too; for CC BY data, append the credit line to that plot title, since only a drawn title reaches an exported picture.
 
 ## 7. Check what was made
 
