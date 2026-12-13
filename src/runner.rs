@@ -43,14 +43,17 @@ pub(crate) fn load_dotenv_files(dir: &Path, dotenv_paths: &[String]) -> HashMap<
 }
 
 /// A credential or setting a run reads by name: the `dotenv:` files' value when set and
-/// not empty, else the process environment's. The one lookup a connection, a publish
+/// not blank, else the process environment's when not blank. A blank (empty or
+/// whitespace-only) value is unset wherever it comes from, so a CI secret expanded from
+/// nothing is reported missing rather than used. The one lookup a connection, a publish
 /// credential and a run log's secrets share.
 pub(crate) fn resolve_env_value(dotenv: &HashMap<String, String>, var: &str) -> Option<String> {
+    let present = |v: &String| !v.trim().is_empty();
     dotenv
         .get(var)
         .cloned()
-        .filter(|v| !v.is_empty())
-        .or_else(|| std::env::var(var).ok())
+        .filter(present)
+        .or_else(|| std::env::var(var).ok().filter(present))
 }
 
 /// Every name the `dotenv:` files or the process environment set, each with the value

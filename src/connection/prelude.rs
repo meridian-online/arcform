@@ -354,6 +354,16 @@ pub fn connection_prelude(
         skipped: Vec::new(),
     };
 
+    // A blank value is an unset one: an empty `MOTHERDUCK_TOKEN` (a CI secret that was
+    // never set, expanded) must be refused as missing, not handed to DuckDB, which would
+    // fall back to a browser login. Every credential and setting below reads this view.
+    let env: HashMap<String, String> = env
+        .iter()
+        .filter(|(_, value)| !value.trim().is_empty())
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .collect();
+    let env = &env;
+
     let implicit = implicit_engine_connection(manifest, env);
     let declared = manifest
         .connections
@@ -1811,6 +1821,54 @@ steps:
             "{targets:?}"
         );
         assert!(targets.iter().all(|t| *t == targets[0]), "{targets:?}");
+    }
+
+    #[test]
+    fn a_blank_value_counts_as_unset() {
+        // A blank MotherDuck token, however it is named, is refused, never attached.
+        let md = with_connection("  md:\n    type: motherduck\n    database: sales\n");
+        let declared = with_connection(
+            "  md:\n    type: motherduck\n    database: sales\n    credentials:\n      \
+             token: MD_TOKEN\n",
+        );
+        for (yaml, var) in [
+            (&md, "MOTHERDUCK_TOKEN"),
+            (&md, "motherduck_token"),
+            (&declared, "MD_TOKEN"),
+        ] {
+            for blank in ["", "   ", "\t\n"] {
+                let err = prelude(yaml, &[(var, blank)], &strict())
+                    .expect_err("a blank token is missing")
+                    .to_string();
+                assert!(err.contains("'md'"), "{var}={blank:?}: {err}");
+                if var == "MD_TOKEN" {
+                    assert!(err.contains("credentials.token names MD_TOKEN"), "{err}");
+                } else {
+                    assert!(err.contains("MOTHERDUCK_TOKEN"), "{err}");
+                }
+                let p = prelude(yaml, &[(var, blank)], &best_effort()).expect("skips");
+                assert_eq!(p.skipped.len(), 1, "{var}={blank:?}");
+                assert!(p.attach_statements.is_empty() && p.env_vars.is_empty());
+            }
+        }
+
+        // A blank implicit setting is not set: ARC_SQLITE_PATH, and AWS_REGION falls
+        // through to AWS_DEFAULT_REGION.
+        let p = prelude(
+            &engine_yaml("sqlite"),
+            &[("ARC_SQLITE_PATH", " ")],
+            &best_effort(),
+        )
+        .expect("skips");
+        assert!(reason(&p).contains("ARC_SQLITE_PATH"), "{:?}", p.skipped);
+        let p = prelude(
+            &engine_yaml("athena"),
+            &[("AWS_REGION", ""), ("AWS_DEFAULT_REGION", "eu-west-1")],
+            &best_effort(),
+        )
+        .expect("builds");
+        assert!(p.skipped.is_empty(), "{:?}", p.skipped);
+        assert_eq!(p.descriptors[0].options["region"], "eu-west-1");
     }
 
     #[test]
