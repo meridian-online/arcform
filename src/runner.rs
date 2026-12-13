@@ -385,6 +385,17 @@ impl ConnectionSession {
     }
 }
 
+/// The name DuckDB gives the catalogue of the database file at `db_path`: the file's name up
+/// to its first `.`, as DuckDB's own `ExtractBaseName` cuts it. A step on a connection DuckDB
+/// itself runs `USE`s that connection, then this one again.
+fn duckdb_catalog_name(db_path: &Path) -> String {
+    let name = db_path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    name.split('.').next().unwrap_or_default().to_string()
+}
+
 /// Run `prepared` on `engine`, keeping `source.path` as the path named in any timeout or
 /// execution error when `prepared` is a temporary copy.
 #[allow(clippy::too_many_arguments)]
@@ -1053,6 +1064,7 @@ pub fn run_with_options(
     // once; and every `command:` step and hook reads it from `ARC_DB_PATH`, so one that
     // runs the DuckDB CLI by hand opens the database the SQL steps ran on.
     let db_path = manifest.db_path(dir)?;
+    let local_catalog = duckdb_catalog_name(&db_path);
     if manifest.db.is_none() {
         println!("{} {}", stdout_style.dimmed("database:"), db_path.display());
     }
@@ -1536,6 +1548,39 @@ pub fn run_with_options(
                     // Before each attempt: a step earlier in the run, or an earlier attempt of
                     // this one, can have written over the file since a check read it.
                     check_and_prepare(&mut extensions, engine, &source).and_then(|prepared| {
+                        // A step on a connection runs its one query there, through the
+                        // connection's extension, and lands the result in a local table.
+                        if let Some((alias, kind)) =
+                            crate::connection::resolved_step_connection(&manifest, step)
+                        {
+                            let sql_text =
+                                std::fs::read_to_string(prepared.path()).map_err(|e| {
+                                    Error::FileRead {
+                                        path: source.path.clone(),
+                                        source: e,
+                                    }
+                                })?;
+                            let query = crate::connection::extract_passthrough_query(
+                                &sql_text, &step.name, kind,
+                            )?;
+                            let wrapped = crate::connection::render_passthrough_sql(
+                                alias,
+                                kind,
+                                &query,
+                                Some(&local_catalog),
+                            )?;
+                            let prepared = PreparedSql::copy(&source.path, wrapped.as_bytes())?;
+                            return execute_prepared_sql(
+                                engine,
+                                &db_path,
+                                &source,
+                                &prepared,
+                                &env_map,
+                                step_timeout,
+                                &mut extensions,
+                                session.extra(),
+                            );
+                        }
                         let prepared = if rerun_owned_rename {
                             let sql_text =
                                 std::fs::read_to_string(prepared.path()).map_err(|e| {
@@ -4856,6 +4901,72 @@ mod tests {
             assert!(vars.is_empty() && files.is_empty());
             assert!(env.keys().all(|k| k.starts_with("ARC_")), "{env:?}");
         }
+    }
+
+    /// A Protocol with a Postgres connection `app_db`, its credentials in `.env`, and a step
+    /// `recent_orders` that reads `orders` on it.
+    const APP_DB: &str = "name: t\ndotenv: [.env]\nconnections:\n  app_db:\n    type: postgres\n    \
+                          host: db.internal\n    database: app\n    credentials:\n      \
+                          user: ARC_T5_PG_USER\n      password: ARC_T5_PG_PASSWORD\nsteps:\n  \
+                          - name: recent_orders\n    sql: recent_orders.sql\n    connection: app_db\n";
+    const APP_DB_PASSWORD: &str = "pgs3cretvalue";
+    const RECENT_ORDERS: &str =
+        "-- the last week\nSELECT * FROM orders WHERE placed_at > now() - interval '7 days';\n";
+
+    fn setup_app_db(dir: &Path) {
+        setup_project(
+            dir,
+            APP_DB,
+            &[
+                ("recent_orders.sql", RECENT_ORDERS),
+                (
+                    ".env",
+                    &format!("ARC_T5_PG_USER=analyst\nARC_T5_PG_PASSWORD={APP_DB_PASSWORD}\n"),
+                ),
+            ],
+        );
+    }
+
+    // A step on a connection runs its query there and lands it locally, in a process that
+    // runs the session prelude first. The password reaches DuckDB only inside the prelude's
+    // secret, never through the environment.
+    #[test]
+    fn passthrough_step_runs_wrapped_sql_with_prelude_and_records_contract() {
+        let dir = tempfile::tempdir().unwrap();
+        setup_app_db(dir.path());
+        let engine = MockEngine::new();
+        run(dir.path(), &engine, &MockStateBackend::new(), false).unwrap();
+        let calls = engine.calls.borrow();
+        let Some(MockCall::Sql {
+            sql_content,
+            prelude: Some(prelude),
+            connection_env,
+            env,
+            ..
+        }) = calls.iter().find(|c| matches!(c, MockCall::Sql { .. }))
+        else {
+            panic!("no SQL step with a prelude ran: {calls:?}");
+        };
+        assert!(
+            prelude.contains("CREATE TEMP SECRET __arc_conn_app_db (TYPE postgres"),
+            "{prelude}"
+        );
+        assert!(prelude.contains(APP_DB_PASSWORD), "{prelude}");
+        assert!(
+            prelude.contains("ATTACH '' AS \"app_db\" (TYPE postgres, SECRET __arc_conn_app_db"),
+            "{prelude}"
+        );
+        assert_eq!(
+            sql_content,
+            "CREATE OR REPLACE TABLE \"recent_orders\" AS SELECT * FROM postgres_query('app_db', \
+             'SELECT * FROM orders WHERE placed_at > now() - interval ''7 days''');"
+        );
+        assert!(connection_env.is_empty(), "{connection_env:?}");
+        assert!(
+            env.keys()
+                .all(|k| k.starts_with("ARC_") && !k.starts_with("ARC_T5")),
+            "{env:?}"
+        );
     }
 
     // A declared connection whose credential is unset refuses the run before its first
