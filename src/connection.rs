@@ -1,0 +1,555 @@
+//! Named connections to databases other than the Protocol's own: the schema a
+//! manifest's `connections:` block is read into, and the rules that block must meet.
+//!
+//! A connection holds no secret. Its non-secret settings sit in the manifest; each
+//! credential slot names the environment variable that holds the value, which a run
+//! reads from `dotenv:` and the process environment. This module is pure: it opens no
+//! database, reads no environment and writes nothing.
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+use crate::contract::is_secret_key;
+use crate::error::{Error, Result};
+use crate::manifest::{Manifest, Step, check_protocol_name};
+
+/// The kind of database a connection reaches, which decides the DuckDB extension that
+/// runs it, the credential slots it takes and the dialect its own SQL is written in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ConnectionType {
+    Postgres,
+    Mysql,
+    Sqlite,
+    Duckdb,
+    Ducklake,
+    Motherduck,
+    Bigquery,
+    Snowflake,
+    Athena,
+    Redshift,
+}
+
+/// One entry of `connections:`. It holds no secret: `credentials:` maps each logical
+/// slot to the name of an environment variable, and a field that would hold a secret
+/// is refused as unknown.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Connection {
+    /// The kind of database. Written as `type:`.
+    #[serde(rename = "type")]
+    pub r#type: ConnectionType,
+    /// The server's host name, where the type has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    /// The server's port, where the type has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+    /// The database (or project, or catalogue) to attach.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub database: Option<String>,
+    /// The schema to attach, where the type filters by one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema: Option<String>,
+    /// The file or location: the database file of a `sqlite`, `duckdb` or `ducklake`
+    /// connection (relative to the Protocol's folder, or absolute), or a MotherDuck
+    /// target.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// Whether the connection is attached read-only. Unset means read-only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_only: Option<bool>,
+    /// Non-secret settings for the type's DuckDB extension, from a short allowlist per type.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub options: BTreeMap<String, String>,
+    /// Credential slot to the name of the environment variable holding its value.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub credentials: BTreeMap<String, String>,
+}
+
+/// Names DuckDB uses for its own catalogues, which a connection cannot take.
+const RESERVED_NAMES: [&str; 4] = ["memory", "temp", "system", "main"];
+
+impl ConnectionType {
+    /// The type an `engine:` name stands for, in any case, or `None` for a name that is
+    /// no connection type. `postgresql` is `postgres` and `sqlite3` is `sqlite`.
+    pub fn from_engine_name(name: &str) -> Option<Self> {
+        Some(match name.trim().to_ascii_lowercase().as_str() {
+            "postgres" | "postgresql" => Self::Postgres,
+            "mysql" => Self::Mysql,
+            "sqlite" | "sqlite3" => Self::Sqlite,
+            "duckdb" => Self::Duckdb,
+            "ducklake" => Self::Ducklake,
+            "motherduck" => Self::Motherduck,
+            "bigquery" => Self::Bigquery,
+            "snowflake" => Self::Snowflake,
+            "athena" => Self::Athena,
+            "redshift" => Self::Redshift,
+            _ => return None,
+        })
+    }
+
+    /// The name the type is written as in `type:`.
+    pub fn canonical_name(self) -> &'static str {
+        match self {
+            Self::Postgres => "postgres",
+            Self::Mysql => "mysql",
+            Self::Sqlite => "sqlite",
+            Self::Duckdb => "duckdb",
+            Self::Ducklake => "ducklake",
+            Self::Motherduck => "motherduck",
+            Self::Bigquery => "bigquery",
+            Self::Snowflake => "snowflake",
+            Self::Athena => "athena",
+            Self::Redshift => "redshift",
+        }
+    }
+
+    /// The SQL dialect a query sent to this type's own engine is read in. DuckDB-backed
+    /// types read as DuckDB; a type with no parser dialect of its own reads as `generic`.
+    pub fn dialect_name(self) -> &'static str {
+        match self {
+            Self::Postgres => "postgres",
+            Self::Mysql => "mysql",
+            Self::Sqlite => "sqlite",
+            Self::Duckdb | Self::Ducklake | Self::Motherduck => "duckdb",
+            Self::Bigquery => "bigquery",
+            Self::Snowflake => "snowflake",
+            Self::Redshift => "redshift",
+            Self::Athena => "generic",
+        }
+    }
+
+    /// Whether a connection of this type with `path` reads a file on this machine, which
+    /// the asset graph then tracks as a file. A `sqlite` connection always does; a
+    /// `duckdb` or `ducklake` one does when its path names no URL or other scheme.
+    pub fn is_local_file(&self, path: Option<&str>) -> bool {
+        match self {
+            Self::Sqlite => true,
+            Self::Duckdb | Self::Ducklake => path.is_some_and(|p| {
+                let p = p.trim();
+                !p.is_empty() && (is_windows_path(p) || !p.contains(':'))
+            }),
+            _ => false,
+        }
+    }
+
+    /// The credential slots a connection of this type may name.
+    pub(crate) fn credential_slots(self) -> &'static [&'static str] {
+        match self {
+            Self::Postgres => &["user", "password", "oauth_token"],
+            Self::Mysql => &["user", "password"],
+            Self::Sqlite | Self::Duckdb => &[],
+            Self::Ducklake | Self::Athena | Self::Redshift => {
+                &["key_id", "secret", "session_token"]
+            }
+            Self::Motherduck => &["token"],
+            Self::Bigquery => &["service_account_path", "service_account_json"],
+            Self::Snowflake => &[
+                "user",
+                "password",
+                "private_key",
+                "private_key_password",
+                "token",
+            ],
+        }
+    }
+
+    /// The non-secret `options:` keys a connection of this type may set. Short on
+    /// purpose: a key joins only once the type's DuckDB extension is known to take it
+    /// as a plain setting.
+    pub(crate) fn option_keys(self) -> &'static [&'static str] {
+        match self {
+            Self::Postgres => &["sslmode", "connect_timeout"],
+            Self::Mysql => &["ssl_mode", "ssl_ca"],
+            Self::Sqlite | Self::Duckdb | Self::Motherduck => &[],
+            Self::Ducklake => &["data_path"],
+            Self::Bigquery => &["billing_project"],
+            Self::Snowflake => &["warehouse", "role"],
+            Self::Athena => &["workgroup", "region"],
+            Self::Redshift => &["region"],
+        }
+    }
+}
+
+/// A Windows drive path (`C:\data\x.db`), whose colon is not a URL scheme.
+fn is_windows_path(p: &str) -> bool {
+    let b = p.as_bytes();
+    b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/')
+}
+
+/// Whether `name` is a valid environment variable name, `[A-Za-z_][A-Za-z0-9_]*`.
+fn is_env_var_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn refuse(message: String) -> Error {
+    Error::ManifestValidation(message)
+}
+
+/// Check the manifest's `connections:` block and every step's `connection:`.
+pub(crate) fn validate_connections(manifest: &Manifest) -> Result<()> {
+    for (name, conn) in &manifest.connections {
+        validate_connection(manifest, name, conn)?;
+    }
+
+    for step in &manifest.steps {
+        validate_step_connection(manifest, step, &format!("step '{}'", step.name))?;
+    }
+    let hooks = [
+        ("hooks.on_init", &manifest.hooks.on_init),
+        ("hooks.on_success", &manifest.hooks.on_success),
+        ("hooks.on_failure", &manifest.hooks.on_failure),
+        ("hooks.on_exit", &manifest.hooks.on_exit),
+    ];
+    for (label, hook) in hooks {
+        if let Some(hook) = hook
+            && hook.connection.is_some()
+        {
+            return Err(refuse(format!(
+                "{label}: a lifecycle hook cannot take connection:; a hook runs on the \
+                 Protocol's own database, so remove it"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_step_connection(manifest: &Manifest, step: &Step, label: &str) -> Result<()> {
+    let Some(name) = step.connection.as_deref() else {
+        return Ok(());
+    };
+    if step.op.is_some() || step.command.is_some() {
+        let kind = if step.op.is_some() { "op" } else { "command" };
+        return Err(refuse(format!(
+            "{label}: connection: is for a sql, check or measure step, not a {kind} step; \
+             remove it"
+        )));
+    }
+    if !manifest.connections.contains_key(name) {
+        return Err(refuse(format!(
+            "{label}: connection '{name}' is not declared under connections:; declare it \
+             there or name one that is"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_connection(manifest: &Manifest, name: &str, conn: &Connection) -> Result<()> {
+    let at = format!("connections.{name}");
+    if check_protocol_name(name).is_err() {
+        return Err(refuse(format!(
+            "{at}: a connection's name must match [a-z][a-z0-9_]*: a lowercase letter, then \
+             lowercase letters, digits or underscores"
+        )));
+    }
+    if RESERVED_NAMES.contains(&name) || name == manifest.name {
+        return Err(refuse(format!(
+            "{at}: '{name}' is a name DuckDB or this Protocol already uses for a database; \
+             choose another name for the connection"
+        )));
+    }
+
+    let kind = conn.r#type;
+    for (slot, var) in &conn.credentials {
+        if !kind.credential_slots().contains(&slot.as_str()) {
+            let allowed = if kind.credential_slots().is_empty() {
+                "it takes none".to_string()
+            } else {
+                format!("it takes {}", kind.credential_slots().join(", "))
+            };
+            return Err(refuse(format!(
+                "{at}.credentials.{slot}: a {} connection has no '{slot}' slot; {allowed}",
+                kind.canonical_name()
+            )));
+        }
+        if !is_env_var_name(var) {
+            return Err(refuse(format!(
+                "{at}.credentials.{slot}: the value must be the name of an environment \
+                 variable (letters, digits and underscores), never the secret itself"
+            )));
+        }
+    }
+    for key in conn.options.keys() {
+        if is_secret_key(key) {
+            return Err(refuse(format!(
+                "{at}.options.{key}: an option that looks like a secret cannot sit in the \
+                 manifest; name an environment variable under credentials: instead"
+            )));
+        }
+        if !kind.option_keys().contains(&key.as_str()) {
+            let allowed = if kind.option_keys().is_empty() {
+                "it takes none".to_string()
+            } else {
+                format!("it takes {}", kind.option_keys().join(", "))
+            };
+            return Err(refuse(format!(
+                "{at}.options.{key}: a {} connection has no '{key}' option; {allowed}",
+                kind.canonical_name()
+            )));
+        }
+    }
+
+    let blank = |value: &Option<String>| value.as_deref().is_none_or(|v| v.trim().is_empty());
+    match kind {
+        ConnectionType::Sqlite | ConnectionType::Duckdb => {
+            let type_name = kind.canonical_name();
+            if blank(&conn.path) {
+                return Err(refuse(format!(
+                    "{at}: a {type_name} connection needs path: the database file"
+                )));
+            }
+            for (set, field) in [
+                (conn.host.is_some(), "host"),
+                (conn.port.is_some(), "port"),
+                (!conn.credentials.is_empty(), "credentials"),
+            ] {
+                if set {
+                    return Err(refuse(format!(
+                        "{at}: a {type_name} connection reads a file and takes no {field}; \
+                         remove it"
+                    )));
+                }
+            }
+        }
+        ConnectionType::Motherduck => {
+            if blank(&conn.database) && blank(&conn.path) {
+                return Err(refuse(format!(
+                    "{at}: a motherduck connection needs database: or path: to say which \
+                     database to attach"
+                )));
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const HEAD: &str = "name: shop\nsteps:\n  - name: a\n    sql: a.sql\n";
+
+    fn load(yaml: &str) -> Result<Manifest> {
+        Manifest::from_yaml_str(yaml)
+    }
+
+    fn refused(yaml: &str) -> String {
+        load(yaml)
+            .expect_err("manifest should be refused")
+            .to_string()
+    }
+
+    fn with_connection(block: &str) -> String {
+        format!("name: shop\nconnections:\n{block}steps:\n  - name: a\n    sql: a.sql\n")
+    }
+
+    #[test]
+    fn valid_postgres_and_sqlite_connections_load() {
+        let yaml = "name: shop
+connections:
+  app_db:
+    type: postgres
+    host: db.internal
+    port: 5432
+    database: app
+    options:
+      sslmode: require
+    credentials:
+      user: PG_USER
+      password: PG_PASSWORD
+  local_crm:
+    type: sqlite
+    path: data/crm.sqlite
+steps:
+  - name: recent_orders
+    connection: app_db
+    sql: models/recent_orders.sql
+";
+        let manifest = load(yaml).expect("loads");
+        assert_eq!(manifest.connections.len(), 2);
+        let keys: Vec<_> = manifest.connections.keys().map(String::as_str).collect();
+        assert_eq!(keys, ["app_db", "local_crm"], "declaration order is kept");
+        let app = &manifest.connections["app_db"];
+        assert_eq!(app.r#type, ConnectionType::Postgres);
+        assert_eq!(app.port, Some(5432));
+        assert_eq!(app.credentials["password"], "PG_PASSWORD");
+        assert_eq!(manifest.steps[0].connection.as_deref(), Some("app_db"));
+    }
+
+    #[test]
+    fn inline_secret_field_on_connection_is_refused() {
+        let yaml = with_connection("  app_db:\n    type: postgres\n    password: hunter2\n");
+        let err = refused(&yaml);
+        assert!(err.contains("password"), "names the field: {err}");
+        assert!(!err.contains("hunter2"), "never echoes the value: {err}");
+    }
+
+    #[test]
+    fn inline_secret_value_in_credentials_is_refused() {
+        let yaml = with_connection(
+            "  app_db:\n    type: postgres\n    credentials:\n      password: \"postgres://u:p@h/db\"\n",
+        );
+        let err = refused(&yaml);
+        assert!(
+            err.contains("connections.app_db.credentials.password"),
+            "{err}"
+        );
+        assert!(err.contains("environment variable"), "{err}");
+        assert!(!err.contains("u:p@h"), "never echoes the value: {err}");
+    }
+
+    #[test]
+    fn secret_looking_key_in_options_is_refused() {
+        let yaml =
+            with_connection("  app_db:\n    type: postgres\n    options:\n      api_token: raw\n");
+        let err = refused(&yaml);
+        assert!(
+            err.contains("connections.app_db.options.api_token"),
+            "{err}"
+        );
+        assert!(err.contains("secret"), "{err}");
+    }
+
+    #[test]
+    fn reserved_or_invalid_connection_names_are_refused() {
+        for bad in [
+            "memory", "temp", "system", "main", "Upper", "bad-name", "shop",
+        ] {
+            let yaml =
+                with_connection(&format!("  {bad}:\n    type: sqlite\n    path: x.sqlite\n"));
+            let err = refused(&yaml);
+            assert!(
+                err.contains(&format!("connections.{bad}")),
+                "{bad} should be refused naming the connection: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn unknown_credential_slot_and_unknown_option_are_refused() {
+        let slot =
+            with_connection("  app_db:\n    type: postgres\n    credentials:\n      token: X\n");
+        let err = refused(&slot);
+        assert!(err.contains("credentials.token"), "{err}");
+        assert!(
+            err.contains("user, password, oauth_token"),
+            "lists the slots: {err}"
+        );
+
+        let option =
+            with_connection("  app_db:\n    type: postgres\n    options:\n      bogus: \"1\"\n");
+        let err = refused(&option);
+        assert!(err.contains("options.bogus"), "{err}");
+        assert!(err.contains("sslmode"), "lists the options: {err}");
+    }
+
+    #[test]
+    fn step_connection_rules_enforced() {
+        let conns = "connections:\n  app_db:\n    type: postgres\n";
+        let step = |body: &str| format!("name: shop\n{conns}steps:\n  - name: s\n{body}");
+
+        let err = refused(&step("    connection: nope\n    sql: a.sql\n"));
+        assert!(err.contains("'nope' is not declared"), "{err}");
+
+        let err = refused(&step("    connection: app_db\n    op: fetch\n"));
+        assert!(err.contains("connection:"), "{err}");
+        let err = refused(&step("    connection: app_db\n    command: echo hi\n"));
+        assert!(err.contains("command step"), "{err}");
+
+        let hook = format!(
+            "name: shop\n{conns}hooks:\n  on_init:\n    name: h\n    sql: h.sql\n    connection: app_db\n"
+        );
+        let err = refused(&hook);
+        assert!(err.contains("hooks.on_init"), "{err}");
+
+        for body in [
+            "    connection: app_db\n    sql: a.sql\n",
+            "    connection: app_db\n    check: c.sql\n    risk: totals drift\n",
+            "    connection: app_db\n    measure: m.sql\n",
+        ] {
+            load(&step(body)).unwrap_or_else(|e| panic!("{body} should load: {e}"));
+        }
+    }
+
+    #[test]
+    fn sqlite_and_duckdb_require_path_and_forbid_host_or_credentials() {
+        for kind in ["sqlite", "duckdb"] {
+            let missing = with_connection(&format!("  c:\n    type: {kind}\n"));
+            assert!(refused(&missing).contains("needs path"), "{kind}");
+            let blank = with_connection(&format!("  c:\n    type: {kind}\n    path: \" \"\n"));
+            assert!(refused(&blank).contains("needs path"), "{kind}");
+            let host = with_connection(&format!(
+                "  c:\n    type: {kind}\n    path: x.db\n    host: h\n"
+            ));
+            assert!(refused(&host).contains("no host"), "{kind}");
+            let creds = with_connection(&format!(
+                "  c:\n    type: {kind}\n    path: x.db\n    credentials:\n      user: U\n"
+            ));
+            let err = refused(&creds);
+            assert!(
+                err.contains("credentials"),
+                "{kind}: a slot is refused: {err}"
+            );
+        }
+        let ok = with_connection("  c:\n    type: duckdb\n    path: data/x.duckdb\n");
+        load(&ok).expect("a duckdb connection with a path loads");
+    }
+
+    #[test]
+    fn motherduck_needs_database_or_path() {
+        let err = refused(&with_connection("  md:\n    type: motherduck\n"));
+        assert!(err.contains("database: or path:"), "{err}");
+        for field in ["database: sales", "path: md:sales"] {
+            load(&with_connection(&format!(
+                "  md:\n    type: motherduck\n    {field}\n"
+            )))
+            .unwrap_or_else(|e| panic!("{field}: {e}"));
+        }
+    }
+
+    #[test]
+    fn a_manifest_without_connections_is_unchanged() {
+        let manifest = load(HEAD).expect("loads");
+        assert!(manifest.connections.is_empty());
+        let out = serde_yaml::to_string(&manifest).expect("serialises");
+        assert!(!out.contains("connection"), "nothing is written: {out}");
+    }
+
+    #[test]
+    fn engine_names_map_to_types_and_back() {
+        assert_eq!(
+            ConnectionType::from_engine_name("PostgreSQL"),
+            Some(ConnectionType::Postgres)
+        );
+        assert_eq!(
+            ConnectionType::from_engine_name("sqlite3"),
+            Some(ConnectionType::Sqlite)
+        );
+        assert_eq!(ConnectionType::from_engine_name("oracle"), None);
+        assert_eq!(ConnectionType::Postgres.canonical_name(), "postgres");
+        assert_eq!(ConnectionType::Motherduck.dialect_name(), "duckdb");
+        assert_eq!(ConnectionType::Athena.dialect_name(), "generic");
+    }
+
+    #[test]
+    fn local_file_connections_are_told_from_remote_ones() {
+        let t = ConnectionType::Sqlite;
+        assert!(t.is_local_file(Some("data/crm.sqlite")));
+        let d = ConnectionType::Duckdb;
+        assert!(d.is_local_file(Some("data/x.duckdb")));
+        assert!(d.is_local_file(Some("/abs/x.duckdb")));
+        assert!(!d.is_local_file(Some("s3://bucket/x.duckdb")));
+        assert!(!d.is_local_file(Some("https://host/x.duckdb")));
+        assert!(!d.is_local_file(None));
+        assert!(!ConnectionType::Postgres.is_local_file(Some("x")));
+        assert!(!ConnectionType::Ducklake.is_local_file(Some("postgres:dbname=meta")));
+        assert!(ConnectionType::Ducklake.is_local_file(Some("lake.ducklake")));
+    }
+}

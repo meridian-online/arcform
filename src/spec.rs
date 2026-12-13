@@ -67,6 +67,8 @@
 //! - [`Notify`], [`NotifyOn`]: the end-of-run webhook block and the outcomes it sends on
 //! - [`AssetOverride`] — an entry in the top-level `assets:` block
 //! - [`PackPin`] — an entry in the top-level `packs:` block
+//! - [`Connection`], [`ConnectionType`]: an entry in the top-level `connections:` block and the
+//!   kind of database it reaches
 //! - [`Precondition`], [`ModifiedAfterConfig`], [`FreshConfig`], [`ToolConfig`] — step
 //!   freshness checks
 //!
@@ -316,6 +318,7 @@ pub use crate::author::{
 pub use crate::chart_check::{
     ChartFinding, CheckedCharts, check_chart, check_charts, check_charts_for_target,
 };
+pub use crate::connection::{Connection, ConnectionType};
 pub use crate::edit::{
     Landing, PathPart, SpecEdit, ValidatedSpec, apply_edits, apply_yaml_edits, create_spec,
     edit_spec,

@@ -696,6 +696,7 @@ mod tests {
             measure: None,
             risk: None,
             severity: None,
+            connection: None,
         }
     }
 
@@ -723,6 +724,7 @@ mod tests {
             measure: None,
             risk: None,
             severity: None,
+            connection: None,
         }
     }
 
@@ -745,6 +747,7 @@ mod tests {
             measure: None,
             risk: None,
             severity: None,
+            connection: None,
         }
     }
 
@@ -767,6 +770,7 @@ mod tests {
             measure: None,
             risk: None,
             severity: None,
+            connection: None,
         }
     }
 
@@ -817,6 +821,7 @@ mod tests {
             targets: Default::default(),
             report: None,
             selected_target: None,
+            connections: Default::default(),
         };
 
         AssetGraph::build(&manifest, dir)

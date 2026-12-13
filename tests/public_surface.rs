@@ -49,7 +49,7 @@ use std::path::{Path, PathBuf};
 
 /// Every type, constant and function `arcform::spec` re-exports, and the module that
 /// owns it. An `impl` on any of these names may only appear in its owning file.
-const EXPORTED: [(&str, &str); 113] = [
+const EXPORTED: [(&str, &str); 115] = [
     ("Manifest", "manifest.rs"),
     ("Step", "manifest.rs"),
     ("Severity", "manifest.rs"),
@@ -68,6 +68,9 @@ const EXPORTED: [(&str, &str); 113] = [
     ("AssetOverride", "manifest.rs"),
     ("PackPin", "manifest.rs"),
     ("MANIFEST_FILENAME", "manifest.rs"),
+    // Named connections to databases other than the Protocol's own.
+    ("Connection", "connection.rs"),
+    ("ConnectionType", "connection.rs"),
     ("Precondition", "precondition.rs"),
     ("ModifiedAfterConfig", "precondition.rs"),
     ("FreshConfig", "precondition.rs"),
@@ -201,7 +204,7 @@ const WORDS_EXPORTED: [(&str, &str); 7] = [
 
 /// Every module file in the crate. Frozen so a new one cannot be added without
 /// passing under the checks below.
-const MODULE_FILES: [&str; 89] = [
+const MODULE_FILES: [&str; 90] = [
     "asset.rs",
     "asset_kind.rs",
     // Who made a version, and the configuration file that names the explorer.
@@ -211,6 +214,9 @@ const MODULE_FILES: [&str; 89] = [
     // Reads a check or measure step's file as one query. Private to the crate.
     "check.rs",
     "cli.rs",
+    // The `connections:` schema and its validation: named databases a Protocol reads
+    // from, holding the names of credential variables and never their values.
+    "connection.rs",
     "contract.rs",
     // Reads a DuckDB SQL step from DuckDB 2.0's own parse of it. Private to the crate.
     "duckdb_lineage.rs",
@@ -367,7 +373,7 @@ const MODULE_FILES: [&str; 89] = [
 /// `src/spec.rs`: editing an existing spec goes through the write path, which splices
 /// original bytes and never re-serialises. This freeze keeps any change to that
 /// arrangement a deliberate, version-visible act instead of a silent drift.
-const FROZEN_DERIVES: [(&str, &str, &[&str]); 78] = [
+const FROZEN_DERIVES: [(&str, &str, &[&str]); 80] = [
     (
         "words.rs",
         "Alias",
@@ -561,6 +567,31 @@ const FROZEN_DERIVES: [(&str, &str, &[&str]); 78] = [
         "precondition.rs",
         "Precondition",
         &["Debug", "Clone", "Serialize", "Deserialize"],
+    ),
+    (
+        "connection.rs",
+        "ConnectionType",
+        &[
+            "Debug",
+            "Clone",
+            "Copy",
+            "PartialEq",
+            "Eq",
+            "Serialize",
+            "Deserialize",
+        ],
+    ),
+    (
+        "connection.rs",
+        "Connection",
+        &[
+            "Debug",
+            "Clone",
+            "PartialEq",
+            "Eq",
+            "Serialize",
+            "Deserialize",
+        ],
     ),
     // The edit values are plain data — comparable and cloneable so a caller can
     // build, inspect and log a proposed edit. Deliberately NOT serde types: an
@@ -1588,6 +1619,24 @@ fn exported_modules_declare_only_contracted_items() {
     );
 
     assert_eq!(
+        pub_items(&src("connection.rs")),
+        frozen(&[
+            // Re-exported types.
+            "ConnectionType",
+            "Connection",
+            // `ConnectionType`'s reading of an `engine:` name and its three answers:
+            // the name it is written as, the dialect its SQL is read in, and whether a
+            // path it is given is a file on this machine. Validation is `pub(crate)`.
+            "from_engine_name",
+            "canonical_name",
+            "dialect_name",
+            "is_local_file",
+        ]),
+        "a `pub` item in `connection.rs` is public API once its types are re-exported; \
+         use `pub(crate)` unless you mean to promise it"
+    );
+
+    assert_eq!(
         pub_items(&src("precondition.rs")),
         frozen(&[
             "Precondition",
@@ -1849,6 +1898,7 @@ fn exported_modules_declare_only_contracted_items() {
 fn the_schema_types_derive_exactly_what_is_recorded() {
     for owner in [
         "manifest.rs",
+        "connection.rs",
         "precondition.rs",
         "edit.rs",
         "record.rs",
