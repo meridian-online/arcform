@@ -376,6 +376,13 @@ pub enum Error {
     #[error("missing required parameter '{name}' (no default, not in dotenv or CLI)")]
     MissingParam { name: String },
 
+    /// A connection under `connections:`, or the one a top-level `engine:` stands for,
+    /// cannot be attached: a declared credential is unset, its extension is not
+    /// installed, or a setting it needs is missing. Names the connection and the
+    /// environment variable or extension at fault; never carries a secret value.
+    #[error("connection '{connection}' cannot be attached: {reason}")]
+    ConnectionUnavailable { connection: String, reason: String },
+
     /// An operator asked `OpContext::pack` for a local asset pack that was not resolved
     /// into the step's execution context.
     #[error("local asset pack '{pack_id}' is not available in this run context")]
@@ -955,6 +962,10 @@ impl Error {
                         "Pass `--param {name}=<value>` on the command line or add `{name}` to your dotenv file."
                     ))
             }
+            Error::ConnectionUnavailable { connection, reason } => {
+                Diagnostic::new(format!("connection '{connection}' cannot be attached"))
+                    .with_cause(reason.clone())
+            }
             Error::LocalAssetNotResolved { pack_id } => Diagnostic::new(format!(
                 "local asset pack '{pack_id}' is not available in this run context"
             )),
@@ -1369,6 +1380,10 @@ mod exit_code_tests {
                 path: PathBuf::from("missing.sql"),
             },
             Error::MissingParam { name: "p".into() },
+            Error::ConnectionUnavailable {
+                connection: "app_db".into(),
+                reason: "credentials.password names PG_PASSWORD, which is unset".into(),
+            },
             Error::EngineNotFound {
                 engine: "duckdb".into(),
             },

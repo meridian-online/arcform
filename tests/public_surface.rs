@@ -49,7 +49,7 @@ use std::path::{Path, PathBuf};
 
 /// Every type, constant and function `arcform::spec` re-exports, and the module that
 /// owns it. An `impl` on any of these names may only appear in its owning file.
-const EXPORTED: [(&str, &str); 115] = [
+const EXPORTED: [(&str, &str); 124] = [
     ("Manifest", "manifest.rs"),
     ("Step", "manifest.rs"),
     ("Severity", "manifest.rs"),
@@ -71,6 +71,16 @@ const EXPORTED: [(&str, &str); 115] = [
     // Named connections to databases other than the Protocol's own.
     ("Connection", "connection.rs"),
     ("ConnectionType", "connection.rs"),
+    // The pure session prelude that attaches those connections in a DuckDB process.
+    ("connection_prelude", "connection.rs"),
+    ("PreludeMode", "connection.rs"),
+    ("PreludeOptions", "connection.rs"),
+    ("ConnectionPrelude", "connection.rs"),
+    ("PreludeTempFile", "connection.rs"),
+    ("RequiredExtension", "connection.rs"),
+    ("SkippedConnection", "connection.rs"),
+    ("ConnectionDescriptor", "connection.rs"),
+    ("IMPLICIT_ENGINE_ALIAS", "connection.rs"),
     ("Precondition", "precondition.rs"),
     ("ModifiedAfterConfig", "precondition.rs"),
     ("FreshConfig", "precondition.rs"),
@@ -373,7 +383,7 @@ const MODULE_FILES: [&str; 90] = [
 /// `src/spec.rs`: editing an existing spec goes through the write path, which splices
 /// original bytes and never re-serialises. This freeze keeps any change to that
 /// arrangement a deliberate, version-visible act instead of a silent drift.
-const FROZEN_DERIVES: [(&str, &str, &[&str]); 80] = [
+const FROZEN_DERIVES: [(&str, &str, &[&str]); 87] = [
     (
         "words.rs",
         "Alias",
@@ -592,6 +602,50 @@ const FROZEN_DERIVES: [(&str, &str, &[&str]); 80] = [
             "Serialize",
             "Deserialize",
         ],
+    ),
+    // The prelude's values are plain data a caller builds, inspects and runs. Only the
+    // descriptor is serde: it is what a run records of a connection.
+    (
+        "connection.rs",
+        "PreludeMode",
+        &["Debug", "Clone", "Copy", "PartialEq", "Eq"],
+    ),
+    (
+        "connection.rs",
+        "PreludeOptions",
+        &["Debug", "Clone", "PartialEq", "Eq"],
+    ),
+    (
+        "connection.rs",
+        "RequiredExtension",
+        &["Debug", "Clone", "PartialEq", "Eq"],
+    ),
+    (
+        "connection.rs",
+        "ConnectionDescriptor",
+        &[
+            "Debug",
+            "Clone",
+            "PartialEq",
+            "Eq",
+            "Serialize",
+            "Deserialize",
+        ],
+    ),
+    (
+        "connection.rs",
+        "PreludeTempFile",
+        &["Debug", "Clone", "PartialEq", "Eq"],
+    ),
+    (
+        "connection.rs",
+        "SkippedConnection",
+        &["Debug", "Clone", "PartialEq", "Eq"],
+    ),
+    (
+        "connection.rs",
+        "ConnectionPrelude",
+        &["Debug", "Clone", "PartialEq", "Eq"],
     ),
     // The edit values are plain data — comparable and cloneable so a caller can
     // build, inspect and log a proposed edit. Deliberately NOT serde types: an
@@ -1631,6 +1685,16 @@ fn exported_modules_declare_only_contracted_items() {
             "canonical_name",
             "dialect_name",
             "is_local_file",
+            // The session prelude: its builder, its options and what it returns.
+            "connection_prelude",
+            "PreludeMode",
+            "PreludeOptions",
+            "ConnectionPrelude",
+            "PreludeTempFile",
+            "RequiredExtension",
+            "SkippedConnection",
+            "ConnectionDescriptor",
+            "IMPLICIT_ENGINE_ALIAS",
         ]),
         "a `pub` item in `connection.rs` is public API once its types are re-exported; \
          use `pub(crate)` unless you mean to promise it"
