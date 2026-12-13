@@ -691,9 +691,14 @@ pub struct Step {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub connection: Option<String>,
 
-    /// DuckDB extensions required by this SQL step or SQL hook (plain lowercase names, e.g.
-    /// `fts`, `webbed`, `textplot`). Valid only on SQL steps and SQL hooks; refused on
-    /// `command:` and `op:` steps. Omitted when serialised if empty.
+    /// DuckDB extensions declared for this SQL step or SQL hook (plain lowercase names, e.g.
+    /// `fts`, `webbed`, `textplot`). Valid only on SQL steps (`sql:`, `check:`, `measure:`)
+    /// and SQL hooks; refused on `command:` and `op:` steps. Omitted when serialised if empty.
+    ///
+    /// Manifest loading validates shape, identifier syntax (`[a-z][a-z0-9_]*`), and per-step
+    /// uniqueness offline without querying DuckDB or the vetted extension list; callers that
+    /// install or load declared extensions must check each name against
+    /// [`crate::spec::vetted_extensions`] and their DuckDB engine catalog.
     #[serde(
         default,
         deserialize_with = "null_as_empty",
@@ -942,6 +947,11 @@ fn validate_step_extensions(context: &str, is_sql: bool, extensions: &[String]) 
 /// Every DuckDB extension declared on a Protocol's steps and hooks, deduplicated in
 /// first-seen order (steps in manifest order, then `on_init`, `on_success`, `on_failure`,
 /// `on_exit`).
+///
+/// This helper returns raw manifest declarations only; manifest validation does not check
+/// names against the vetted extension list or DuckDB's core extensions, so callers must
+/// verify each name against [`crate::spec::vetted_extensions`] and their DuckDB catalog
+/// before installing or loading it.
 pub fn protocol_declared_extensions(manifest: &Manifest) -> Vec<String> {
     let mut out = Vec::new();
     let mut seen = std::collections::HashSet::new();
