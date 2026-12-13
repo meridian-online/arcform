@@ -789,3 +789,182 @@ fn a_write_whose_dotdot_stays_inside_the_protocol_runs() {
     assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
     assert!(has_passed(&stdout, "the codes load"), "{stdout}");
 }
+
+/// A `duckdb` in `dir` that appends each call's arguments to `dir/calls.log`, with a line
+/// for every argument that is a file holding `ATTACH` (a step's SQL with a connection
+/// prelude in front of it), then runs the real one. Returns the program and the log.
+#[cfg(unix)]
+fn logging_duckdb(dir: &Path) -> (PathBuf, PathBuf) {
+    use std::os::unix::fs::PermissionsExt;
+    let real = std::env::var_os("PATH")
+        .and_then(|p| {
+            std::env::split_paths(&p)
+                .map(|d| d.join("duckdb"))
+                .find(|c| c.is_file())
+        })
+        .expect("these tests run a real DuckDB, and found no `duckdb` on PATH");
+    let log = dir.join("calls.log");
+    let program = dir.join("logging-duckdb");
+    std::fs::write(
+        &program,
+        format!(
+            "#!/bin/sh\necho \"call: $*\" >> '{log}'\n\
+             for a in \"$@\"; do\n  if [ -f \"$a\" ] && grep -q ATTACH \"$a\"; then echo \"ATTACH in $a\" >> '{log}'; fi\n\
+             done\nexec '{real}' \"$@\"\n",
+            log = log.display(),
+            real = real.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    (program, log)
+}
+
+/// What the logging DuckDB was asked, or nothing when it never ran.
+#[cfg(unix)]
+fn calls(log: &Path) -> String {
+    std::fs::read_to_string(log).unwrap_or_default()
+}
+
+/// The orders a remote step's table fixture holds: two orders, totalling 5.
+const RECENT_ORDERS: &str = "id,amount\n1,10\n2,-5\n";
+
+// A step whose query runs on the Protocol's engine database, with no fixture, fails its
+// test before the copy's `arc run` starts: nothing connects to the database's address and
+// no DuckDB attaches it.
+#[cfg(unix)]
+#[test]
+fn an_unfixtured_remote_step_fails_its_test_and_reaches_nothing() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let port = listener.local_addr().unwrap().port().to_string();
+    let p = Protocol::new("- name: no fixture\n  risk: the test reaches the database\n");
+    p.write(
+        "arcform.yaml",
+        "name: orders\nengine: postgres\nsteps:\n  - name: recent_orders\n    sql: recent.sql\n",
+    );
+    p.write("recent.sql", "SELECT id, amount FROM public.orders\n");
+    let tools = tempfile::tempdir().unwrap();
+    let (duckdb, log) = logging_duckdb(tools.path());
+    let (code, stdout, stderr) = p.arc_test_env(
+        &[],
+        &[
+            ("ARC_DUCKDB_BIN", duckdb.to_str().unwrap()),
+            ("PGHOST", "127.0.0.1"),
+            ("PGPORT", &port),
+        ],
+    );
+    assert_eq!(code, Some(1), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(
+        has_failed_block(
+            &stdout,
+            "no fixture",
+            "  risk: the test reaches the database\n  step 'recent_orders' runs its query on the \
+             engine: postgres database, which a test cannot reach; give the step a table \
+             fixture under fixtures:"
+        ),
+        "{stdout}"
+    );
+    assert!(
+        listener.accept().is_err(),
+        "the test connected to the database"
+    );
+    assert!(!calls(&log).contains("ATTACH"), "{}", calls(&log));
+    assert!(copies_in(p.root.path()).is_empty(), "a copy was made");
+}
+
+// A table fixture stands in for a step on a remote connection: the copy loads it into the
+// step's table, takes the connection out, and the rest of the Protocol runs on it. A break
+// on the fixture still has to be what makes the run fail.
+#[cfg(unix)]
+#[test]
+fn a_table_fixture_stands_in_for_a_remote_step() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let tests = "- name: the summary counts the fixture\n  risk: the summary miscounts orders\n  \
+                 fixtures:\n    recent_orders: testdata/recent.csv\n  checks:\n    \
+                 - SELECT * FROM summary WHERE n <> 2 OR total <> 5\n\
+                 - name: a lost amount column is refused\n  risk: amounts load as nothing\n  \
+                 fixtures:\n    recent_orders: testdata/recent.csv\n  break:\n    \
+                 recent_orders: ALTER TABLE fixture RENAME COLUMN amount TO amt\n  expect:\n    \
+                 fails_with: amount\n";
+    let p = Protocol::new(tests);
+    p.write(
+        "arcform.yaml",
+        &format!(
+            "name: orders\nconnections:\n  app_db:\n    type: postgres\n    host: 127.0.0.1\n    \
+             port: {port}\nsteps:\n  - name: recent_orders\n    sql: recent.sql\n    \
+             connection: app_db\n  - name: summary\n    sql: summary.sql\n"
+        ),
+    );
+    p.write(
+        "recent.sql",
+        "SELECT id, amount FROM public.orders WHERE placed > now() - interval '7 days'\n",
+    );
+    p.write(
+        "summary.sql",
+        "CREATE OR REPLACE TABLE summary AS SELECT count(*) AS n, sum(amount) AS total FROM recent_orders;\n",
+    );
+    p.write("testdata/recent.csv", RECENT_ORDERS);
+    let tools = tempfile::tempdir().unwrap();
+    let (duckdb, log) = logging_duckdb(tools.path());
+    let (code, stdout, stderr) =
+        p.arc_test_env(&[], &[("ARC_DUCKDB_BIN", duckdb.to_str().unwrap())]);
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(
+        has_passed(&stdout, "the summary counts the fixture"),
+        "{stdout}"
+    );
+    assert!(
+        has_passed(&stdout, "a lost amount column is refused"),
+        "{stdout}"
+    );
+    assert!(
+        listener.accept().is_err(),
+        "the test connected to the database"
+    );
+    let calls = calls(&log);
+    assert!(calls.contains("call: "), "the logging DuckDB never ran");
+    assert!(!calls.contains("ATTACH"), "{calls}");
+}
+
+// Under a top-level `engine: postgres`, once its one step has a table fixture the copy
+// runs on DuckDB alone, checks included.
+#[cfg(unix)]
+#[test]
+fn a_table_fixture_stands_in_for_a_step_on_the_engine() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let port = listener.local_addr().unwrap().port().to_string();
+    let tests = "- name: orders have ids\n  risk: an order loads with no id\n  fixtures:\n    \
+                 recent_orders: testdata/recent.csv\n";
+    let p = Protocol::new(tests);
+    p.write(
+        "arcform.yaml",
+        "name: orders\nengine: postgres\nsteps:\n  - name: recent_orders\n    sql: recent.sql\n  \
+         - name: ids\n    check: ids.sql\n    risk: an order has no id\n",
+    );
+    p.write("recent.sql", "SELECT id, amount FROM public.orders\n");
+    p.write("ids.sql", "SELECT * FROM recent_orders WHERE id IS NULL;\n");
+    p.write("testdata/recent.csv", RECENT_ORDERS);
+    let tools = tempfile::tempdir().unwrap();
+    let (duckdb, log) = logging_duckdb(tools.path());
+    let (code, stdout, stderr) = p.arc_test_env(
+        &[],
+        &[
+            ("ARC_DUCKDB_BIN", duckdb.to_str().unwrap()),
+            ("PGHOST", "127.0.0.1"),
+            ("PGPORT", &port),
+        ],
+    );
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(has_passed(&stdout, "orders have ids"), "{stdout}");
+    assert!(
+        listener.accept().is_err(),
+        "the test connected to the database"
+    );
+    let calls = calls(&log);
+    assert!(calls.contains("call: "), "the logging DuckDB never ran");
+    assert!(!calls.contains("ATTACH"), "{calls}");
+}
