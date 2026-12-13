@@ -1653,4 +1653,121 @@ mod diagnostic_tests {
             "Manifest Defaults has no timeout_sec field: {rendered}"
         );
     }
+
+    #[test]
+    fn report_errors_format_display_and_diagnostics() {
+        let parse = Error::ReportParse {
+            line: 7,
+            detail: "unclosed '{{'".into(),
+        };
+        assert_eq!(
+            parse.to_string(),
+            "report parse error at line 7: unclosed '{{'"
+        );
+        let rendered_parse = render(&parse);
+        assert!(
+            rendered_parse.contains("error: report parse error at line 7\n"),
+            "{rendered_parse}"
+        );
+        assert!(
+            rendered_parse.contains("  cause: unclosed '{{'\n"),
+            "{rendered_parse}"
+        );
+
+        let not_green = Error::ReportRunNotGreen {
+            outcome: "error".into(),
+            detail: ": step 'load' failed".into(),
+        };
+        assert_eq!(
+            not_green.to_string(),
+            "report: latest run did not succeed (outcome: error): step 'load' failed"
+        );
+        let rendered_not_green = render(&not_green);
+        assert!(
+            rendered_not_green
+                .contains("error: report: latest run did not succeed (outcome: error)\n"),
+            "{rendered_not_green}"
+        );
+        assert!(
+            rendered_not_green.contains("  cause: step 'load' failed\n"),
+            "{rendered_not_green}"
+        );
+        assert!(
+            rendered_not_green.contains("\nhint: Run the Protocol cleanly (`arc run`)"),
+            "{rendered_not_green}"
+        );
+
+        let not_green_bare = Error::ReportRunNotGreen {
+            outcome: "partial".into(),
+            detail: String::new(),
+        };
+        let rendered_bare = render(&not_green_bare);
+        assert!(
+            rendered_bare
+                .contains("error: report: latest run did not succeed (outcome: partial)\n"),
+            "{rendered_bare}"
+        );
+        assert!(!rendered_bare.contains("  cause:"), "{rendered_bare}");
+
+        let stale = Error::ReportStale {
+            file: "models/summary.sql".into(),
+            detail: "modified after run".into(),
+        };
+        assert_eq!(
+            stale.to_string(),
+            "report: 'models/summary.sql' was modified after the latest run (modified after run)"
+        );
+        let rendered_stale = render(&stale);
+        assert!(
+            rendered_stale.contains(
+                "error: report: 'models/summary.sql' was modified after the latest run\n"
+            ),
+            "{rendered_stale}"
+        );
+        assert!(
+            rendered_stale.contains("  cause: modified after run\n"),
+            "{rendered_stale}"
+        );
+        assert!(
+            rendered_stale.contains("\nhint: Re-run the Protocol (`arc run`)"),
+            "{rendered_stale}"
+        );
+
+        let single = Error::ReportResolve {
+            errors: vec!["line 3: missing table 't'".into()],
+        };
+        assert_eq!(
+            single.to_string(),
+            "report: could not resolve binding:\n  line 3: missing table 't'"
+        );
+        let rendered_single = render(&single);
+        assert!(
+            rendered_single.contains("error: report: could not resolve binding\n"),
+            "{rendered_single}"
+        );
+        assert!(
+            rendered_single.contains("  cause: line 3: missing table 't'\n"),
+            "{rendered_single}"
+        );
+
+        let plural = Error::ReportResolve {
+            errors: vec![
+                "line 3: missing table 't'".into(),
+                "line 5: missing column 'c'".into(),
+            ],
+        };
+        assert_eq!(
+            plural.to_string(),
+            "report: could not resolve bindings:\n  line 3: missing table 't'\n  line 5: missing column 'c'"
+        );
+        let rendered_plural = render(&plural);
+        assert!(
+            rendered_plural.contains("error: report: could not resolve bindings\n"),
+            "{rendered_plural}"
+        );
+        assert!(
+            rendered_plural.contains("  cause: line 5: missing column 'c'\n"),
+            "{rendered_plural}"
+        );
+    }
 }
