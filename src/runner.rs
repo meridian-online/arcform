@@ -244,7 +244,8 @@ fn run_step_query<T>(
     source: &ProtocolSql,
     dir: &Path,
     engine: &dyn Engine,
-    engine_name: &str,
+    manifest: &Manifest,
+    local_catalog: &str,
     extensions: &mut ExtensionRecheck,
     db_path: &Path,
     env: &HashMap<String, String>,
@@ -252,10 +253,10 @@ fn run_step_query<T>(
     measures: &IndexMap<String, Option<f64>>,
     history: &[check::HistoryRow],
     extra: SqlExecutionExtra<'_>,
-    run: impl FnOnce(&check::StepQuery, &mut check::QueryContext) -> Result<T>,
+    run: impl FnOnce(&check::CheckQuery, &mut check::QueryContext) -> Result<T>,
 ) -> Result<T> {
     check_again(extensions, engine, source)?;
-    let query = check::check_query(dir, step, engine_name)?;
+    let query = check::check_query(dir, manifest, step, local_catalog)?;
     let mut ctx = check::QueryContext {
         engine,
         db_path,
@@ -1485,7 +1486,8 @@ pub fn run_with_options(
                         &source,
                         dir,
                         engine,
-                        &manifest.engine,
+                        &manifest,
+                        &local_catalog,
                         &mut extensions,
                         &db_path,
                         &env_map,
@@ -1526,7 +1528,8 @@ pub fn run_with_options(
                         &source,
                         dir,
                         engine,
-                        &manifest.engine,
+                        &manifest,
+                        &local_catalog,
                         &mut extensions,
                         &db_path,
                         &env_map,

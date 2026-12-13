@@ -244,10 +244,34 @@ fn sql_path(path: &Path) -> String {
     format!("'{}'", path.display().to_string().replace('\'', "''"))
 }
 
+/// A check or measure step's query as it runs: the query, and for one on a connection the
+/// SQL run just before and just after the statement that keeps its rows.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct CheckQuery {
+    pub(crate) query: StepQuery,
+    /// Empty, or `USE "<connection>";` for a connection DuckDB runs itself.
+    pub(crate) before: String,
+    /// Empty, or `USE "<the Protocol's database>";` to give the session its default back.
+    pub(crate) after: String,
+}
+
 /// The SQL that runs `query`: `measures` and `measure_history` stood up as temporary
 /// tables, the query's rows kept in a third, `__arc_rows`, and `answer`, a `SELECT` over
 /// that third, written to `answer.json` in `dir`.
 fn wrapper(dir: &Path, query: &StepQuery, answer: &str) -> String {
+    wrapper_around(dir, query, "", "", answer)
+}
+
+/// [`wrapper`], with `before` run just before the statement that keeps the query's rows and
+/// `after` just after it. A failing query stops the process there, so nothing else runs in
+/// a session `after` has not restored.
+fn wrapper_around(
+    dir: &Path,
+    query: &StepQuery,
+    before: &str,
+    after: &str,
+    answer: &str,
+) -> String {
     let measures = sql_path(&dir.join("measures.json"));
     let history = sql_path(&dir.join("history.json"));
     let answer_file = sql_path(&dir.join("answer.json"));
@@ -262,10 +286,21 @@ fn wrapper(dir: &Path, query: &StepQuery, answer: &str) -> String {
          CREATE TEMP TABLE measure_history AS\n  \
          SELECT * FROM read_json({history},\n    \
          columns = {{run_id: 'VARCHAR', run_at: 'TIMESTAMP', name: 'VARCHAR', value: 'DOUBLE'}});\n\
-         CREATE TEMP TABLE __arc_rows AS {lines_before}{sql}\n\
+         {before}CREATE TEMP TABLE __arc_rows AS {lines_before}{sql}\n\
          ;\n\
-         COPY ({answer}) TO {answer_file} (FORMAT json);\n"
+         {after}COPY ({answer}) TO {answer_file} (FORMAT json);\n",
+        before = line(before),
+        after = line(after),
     )
+}
+
+/// `sql` on a line of its own, or nothing when it is empty.
+fn line(sql: &str) -> String {
+    if sql.is_empty() {
+        String::new()
+    } else {
+        format!("{sql}\n")
+    }
 }
 
 /// A check's answer: the count, the column names and the first rows, each cell as text.
@@ -350,7 +385,7 @@ fn step_failed(step: &Step, why: impl Into<String>) -> Error {
 /// back the text of `answer.json`.
 fn run_wrapped(
     step: &Step,
-    query: &StepQuery,
+    query: &CheckQuery,
     ctx: &mut QueryContext,
     answer: &str,
 ) -> Result<String> {
@@ -382,7 +417,10 @@ fn run_wrapped(
         "history.json",
         serde_json::to_string(ctx.history).map_err(|e| failed(std::io::Error::other(e)))?,
     )?;
-    write("wrapper.sql", wrapper(dir, query, answer))?;
+    write(
+        "wrapper.sql",
+        wrapper_around(dir, &query.query, &query.before, &query.after, answer),
+    )?;
     let mut answer = None;
     let result = ctx
         .engine
@@ -411,7 +449,7 @@ fn run_wrapped(
 /// query that did not run; a query that returned rows is a section with `success` false.
 pub(crate) fn run_check(
     step: &Step,
-    query: &StepQuery,
+    query: &CheckQuery,
     ctx: &mut QueryContext,
 ) -> Result<CheckSection> {
     let text = run_wrapped(step, query, ctx, &check_answer())?;
@@ -438,7 +476,7 @@ pub(crate) fn run_check(
 /// query returns exactly one row whose every column is a number with a name free of `.`.
 pub(crate) fn run_measure(
     step: &Step,
-    query: &StepQuery,
+    query: &CheckQuery,
     ctx: &mut QueryContext,
 ) -> Result<IndexMap<String, Option<f64>>> {
     let text = run_wrapped(step, query, ctx, MEASURE_ANSWER)?;
@@ -636,7 +674,7 @@ pub(crate) fn refuse_check_shapes_with_sql(
             check_sql_shape(step, file, read)?;
         } else if dir.join(file).exists() {
             // A file that is not there is the run's own refusal, as for any SQL step.
-            check_query(dir, step, &manifest.engine)?;
+            read_check_query(dir, manifest, step)?;
         }
     }
     Ok(())
@@ -668,18 +706,62 @@ fn check_sql_shape(
 }
 
 /// The one query of a check or measure step's file, as written, without its trailing `;`,
-/// and how many lines of the file come before it. The file is read as a step of a Protocol
-/// whose `engine:` is `engine`.
-pub(crate) fn check_query(dir: &Path, step: &Step, engine: &str) -> Result<StepQuery> {
+/// and how many lines of the file come before it. The file is read as the step runs
+/// ([`crate::asset::read_step_sql`]): DuckDB SQL on a Protocol arc runs, unless the step
+/// names a `connection:`, whose own dialect it is then read in.
+pub(crate) fn read_check_query(dir: &Path, manifest: &Manifest, step: &Step) -> Result<StepQuery> {
     let file = step.sql_file().unwrap_or_default();
     let path = dir.join(file);
     let text = std::fs::read_to_string(&path).map_err(|source| Error::FileRead {
         path: path.clone(),
         source,
     })?;
-    let read = crate::introspect::read_sql_for_engine(&text, engine);
+    let read = crate::asset::read_step_sql(
+        manifest,
+        step,
+        &text,
+        None,
+        &crate::connection::connection_catalog(manifest),
+    )?;
     let (start, end) = check_sql_shape(step, file, &read)?;
     Ok(query_at(&text, start, end))
+}
+
+/// [`read_check_query`], as the step runs: a query on a connection is sent there, through
+/// the connection's extension, and its rows kept locally. `local_catalog` is the Protocol's
+/// own database, which a connection DuckDB runs itself hands the session back to.
+pub(crate) fn check_query(
+    dir: &Path,
+    manifest: &Manifest,
+    step: &Step,
+    local_catalog: &str,
+) -> Result<CheckQuery> {
+    let query = read_check_query(dir, manifest, step)?;
+    let Some((alias, kind)) = step
+        .connection
+        .as_ref()
+        .and_then(|_| crate::connection::resolved_step_connection(manifest, step))
+    else {
+        return Ok(CheckQuery {
+            query,
+            before: String::new(),
+            after: String::new(),
+        });
+    };
+    let through = crate::connection::render_check_passthrough_expr(
+        alias,
+        kind,
+        &query.sql,
+        Some(local_catalog),
+    )?;
+    Ok(CheckQuery {
+        query: StepQuery {
+            sql: format!("SELECT * FROM {}", through.expr),
+            lines_before: 0,
+        },
+        before: through.before,
+        after: through.after,
+    })
 }
 
 /// The query in `text` between `start` and `end`, trimmed, and the lines before it.
@@ -738,20 +820,57 @@ pub(crate) fn refuse_publish_before_error_check(
 mod tests {
     use super::*;
 
-    // A check of another engine's Protocol is read in that engine's dialect, as written:
-    // DuckDB is not asked, and a line its command line would drop stays in the query.
+    // A check of a Protocol whose engine arc cannot run is read in that engine's dialect, as
+    // written: DuckDB is not asked, and a line its command line would drop stays in the query.
     #[test]
     fn a_non_duckdb_protocols_check_is_read_in_its_dialect_without_duckdb() {
         let dir = tempfile::tempdir().unwrap();
         let sql = "-- none missing\nSELECT DISTINCT ON (k) k, data\n#>> '{a}' AS a FROM events;\n";
         std::fs::write(dir.path().join("c.sql"), sql).unwrap();
         let manifest = crate::manifest::Manifest::from_yaml_str(
-            "name: t\nengine: postgres\nsteps:\n  - name: c\n    check: c.sql\n    risk: rows go missing\n",
+            "name: t\nengine: custom\nsteps:\n  - name: c\n    check: c.sql\n    risk: rows go missing\n",
         )
         .unwrap();
         let query = crate::introspect::test_reading::with(
             |_| panic!("a step of another engine must not be read by DuckDB"),
-            || check_query(dir.path(), &manifest.steps[0], &manifest.engine),
+            || check_query(dir.path(), &manifest, &manifest.steps[0], "local"),
+        )
+        .unwrap();
+        assert_eq!(
+            query.query.sql,
+            "SELECT DISTINCT ON (k) k, data\n#>> '{a}' AS a FROM events"
+        );
+        assert_eq!(query.query.lines_before, 1);
+        assert_eq!((query.before.as_str(), query.after.as_str()), ("", ""));
+
+        std::fs::write(dir.path().join("c.sql"), "SELECT 1; SELECT 2;").unwrap();
+        let err = check_query(dir.path(), &manifest, &manifest.steps[0], "local").unwrap_err();
+        assert!(err.to_string().contains("holds 2 statements"), "{err}");
+    }
+
+    /// A Postgres Protocol with the connection `app_db` and a check `c` reading `c.sql`,
+    /// on `app_db` when `on_connection`.
+    fn postgres_check(on_connection: bool) -> Manifest {
+        Manifest::from_yaml_str(&format!(
+            "name: t\nengine: postgres\nconnections:\n  app_db:\n    type: postgres\n    \
+             host: db.internal\nsteps:\n  - name: c\n    check: c.sql\n    risk: rows go missing\n{}",
+            if on_connection { "    connection: app_db\n" } else { "" }
+        ))
+        .unwrap()
+    }
+
+    // A check on a runnable Protocol's connection is read in that connection's dialect, as
+    // the check of an unrunnable Postgres Protocol was: the same query, cut the same way,
+    // with DuckDB not asked.
+    #[test]
+    fn a_check_on_a_postgres_connection_is_read_in_postgres_as_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let sql = "-- none missing\nSELECT DISTINCT ON (k) k, data\n#>> '{a}' AS a FROM events;\n";
+        std::fs::write(dir.path().join("c.sql"), sql).unwrap();
+        let manifest = postgres_check(true);
+        let query = crate::introspect::test_reading::with(
+            |_| panic!("a query on a connection must not be read by DuckDB"),
+            || read_check_query(dir.path(), &manifest, &manifest.steps[0]),
         )
         .unwrap();
         assert_eq!(
@@ -759,10 +878,99 @@ mod tests {
             "SELECT DISTINCT ON (k) k, data\n#>> '{a}' AS a FROM events"
         );
         assert_eq!(query.lines_before, 1);
+    }
 
-        std::fs::write(dir.path().join("c.sql"), "SELECT 1; SELECT 2;").unwrap();
-        let err = check_query(dir.path(), &manifest.steps[0], "postgres").unwrap_err();
-        assert!(err.to_string().contains("holds 2 statements"), "{err}");
+    // A check runs on the Protocol's own DuckDB database unless it names a connection,
+    // whatever the engine: read as DuckDB SQL and kept as written by default, and on a
+    // connection read in its dialect and sent there, its rows kept in `__arc_rows`.
+    #[test]
+    fn check_step_runs_duckdb_by_default_and_passthrough_when_connection_set() {
+        let dir = tempfile::tempdir().unwrap();
+        // A DuckDB struct literal, kept as written.
+        std::fs::write(
+            dir.path().join("c.sql"),
+            "SELECT {'n': n} AS s FROM t WHERE n < 0;\n",
+        )
+        .unwrap();
+        let local = check_query(
+            dir.path(),
+            &postgres_check(false),
+            &postgres_check(false).steps[0],
+            "local",
+        )
+        .unwrap();
+        assert_eq!(local.query.sql, "SELECT {'n': n} AS s FROM t WHERE n < 0");
+        assert_eq!((local.before.as_str(), local.after.as_str()), ("", ""));
+        // DuckDB is what reads it.
+        let manifest = postgres_check(false);
+        let asked = std::panic::catch_unwind(|| {
+            crate::introspect::test_reading::with(
+                |_| panic!("DuckDB was asked"),
+                || check_query(dir.path(), &manifest, &manifest.steps[0], "local"),
+            )
+        });
+        assert!(
+            asked.is_err(),
+            "a check with no connection is read by DuckDB"
+        );
+
+        std::fs::write(
+            dir.path().join("c.sql"),
+            "SELECT id FROM orders WHERE total < 0;\n",
+        )
+        .unwrap();
+        let manifest = postgres_check(true);
+        let remote = check_query(dir.path(), &manifest, &manifest.steps[0], "local").unwrap();
+        assert_eq!(
+            remote.query.sql,
+            "SELECT * FROM postgres_query('app_db', 'SELECT id FROM orders WHERE total < 0')"
+        );
+        let sql = wrapper_around(
+            Path::new("/tmp/a"),
+            &remote.query,
+            &remote.before,
+            &remote.after,
+            "SELECT 1",
+        );
+        assert!(
+            sql.contains(
+                "CREATE TEMP TABLE __arc_rows AS SELECT * FROM postgres_query('app_db', \
+                 'SELECT id FROM orders WHERE total < 0')\n;\nCOPY"
+            ),
+            "{sql}"
+        );
+    }
+
+    // A check on a connection DuckDB runs itself selects with that connection as the
+    // session's default, and gives the session back its own database before the answer.
+    #[test]
+    fn a_check_on_a_sqlite_connection_runs_between_use_statements() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("c.sql"),
+            "SELECT * FROM customers WHERE id < 0",
+        )
+        .unwrap();
+        let manifest = Manifest::from_yaml_str(
+            "name: t\nconnections:\n  crm:\n    type: sqlite\n    path: crm.sqlite\nsteps:\n  \
+             - name: c\n    check: c.sql\n    risk: rows go missing\n    connection: crm\n",
+        )
+        .unwrap();
+        let q = check_query(dir.path(), &manifest, &manifest.steps[0], "my db").unwrap();
+        let sql = wrapper_around(
+            Path::new("/tmp/a"),
+            &q.query,
+            &q.before,
+            &q.after,
+            "SELECT 1",
+        );
+        assert!(
+            sql.contains(
+                "USE \"crm\";\nCREATE TEMP TABLE __arc_rows AS SELECT * FROM (SELECT * FROM \
+                 customers WHERE id < 0)\n;\nUSE \"my db\";\nCOPY"
+            ),
+            "{sql}"
+        );
     }
 
     #[test]
