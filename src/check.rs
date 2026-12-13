@@ -219,6 +219,8 @@ pub(crate) struct QueryContext<'a> {
     pub(crate) measures: &'a IndexMap<String, Option<f64>>,
     /// Earlier runs' measures, as `measure_history` holds them.
     pub(crate) history: &'a [HistoryRow],
+    /// The connection prelude the query's DuckDB process runs first, and what it needs.
+    pub(crate) extra: crate::engine::SqlExecutionExtra<'a>,
 }
 
 /// A check or measure step's one query, as written, and how many lines of its file come
@@ -390,6 +392,7 @@ fn run_wrapped(
             ctx.env,
             ctx.timeout,
             &mut answer,
+            ctx.extra,
         )
         .map_err(|e| match e {
             // The engine names the file it ran, which is arc's wrapper, not the check.

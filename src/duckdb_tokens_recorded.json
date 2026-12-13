@@ -144,6 +144,7 @@
 "CREATE TABLE IF NOT EXISTS db.s.r2 (a INT);":[[0,"CREATE"],[7,"TABLE"],[13,"IF"],[16,"NOT"],[20,"EXISTS"],[27,"db"],[29,"."],[30,"s"],[31,"."],[32,"r2"],[35,"("],[36,"a"],[38,"INT"],[41,")"],[42,";"]],
 "CREATE TABLE IF NOT EXISTS query (a INT);":[[0,"CREATE"],[7,"TABLE"],[13,"IF"],[16,"NOT"],[20,"EXISTS"],[27,"query"],[33,"("],[34,"a"],[36,"INT"],[39,")"],[40,";"]],
 "CREATE TABLE Out AS SELECT * FROM \"MyTable\" JOIN Other USING (k);":[[0,"CREATE"],[7,"TABLE"],[13,"Out"],[17,"AS"],[20,"SELECT"],[27,"*"],[29,"FROM"],[34,"\"MyTable\""],[44,"JOIN"],[49,"Other"],[55,"USING"],[61,"("],[62,"k"],[63,")"],[64,";"]],
+"CREATE TABLE a AS SELECT 1 AS n;":[[0,"CREATE"],[7,"TABLE"],[13,"a"],[15,"AS"],[18,"SELECT"],[25,"1"],[27,"AS"],[30,"n"],[31,";"]],
 "CREATE TABLE after_t AS SELECT * FROM req_t;":[[0,"CREATE"],[7,"TABLE"],[13,"after_t"],[21,"AS"],[24,"SELECT"],[31,"*"],[33,"FROM"],[38,"req_t"],[43,";"]],
 "CREATE TABLE b AS SELECT * FROM read_xlsx('build/budget.xlsx');":[[0,"CREATE"],[7,"TABLE"],[13,"b"],[15,"AS"],[18,"SELECT"],[25,"*"],[27,"FROM"],[32,"read_xlsx"],[41,"("],[42,"'build/budget.xlsx'"],[61,")"],[62,";"]],
 "CREATE TABLE c AS SELECT * FROM read_csv('x.csv', sep := ',');":[[0,"CREATE"],[7,"TABLE"],[13,"c"],[15,"AS"],[18,"SELECT"],[25,"*"],[27,"FROM"],[32,"read_csv"],[40,"("],[41,"'x.csv'"],[48,","],[50,"sep"],[54,":="],[57,"','"],[60,")"],[61,";"]],

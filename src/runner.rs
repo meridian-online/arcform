@@ -10,8 +10,8 @@ use crate::check;
 use crate::contract;
 use crate::engine::{
     ALLOW_UNTESTED_ENGINE_ENV, Engine, ExtensionRecheck, OLDEST_ENGINE, PreparedSql, ProtocolSql,
-    SUPPORTED_ENGINE_RANGE, StepOutput, check_extension_installs, check_extension_pins,
-    protocol_sql, recheck_extension_pins,
+    SUPPORTED_ENGINE_RANGE, SqlExecutionExtra, StepOutput, check_extension_installs,
+    check_extension_pins, protocol_sql, recheck_extension_pins,
 };
 use crate::error::{Error, Result};
 pub use crate::local_assets::run_plan::AssetRunOptions;
@@ -162,6 +162,7 @@ fn random_unit() -> f64 {
 /// Hooks use the Engine's execute paths (SQL or command) with the given env vars. A SQL
 /// hook's file is checked again just before it runs, as a SQL step's is.
 /// Returns Ok on success, Err on failure.
+#[allow(clippy::too_many_arguments)]
 fn execute_hook(
     slot: &str,
     hook: &crate::manifest::Step,
@@ -170,10 +171,13 @@ fn execute_hook(
     db_path: &Path,
     dir: &Path,
     env: &HashMap<String, String>,
+    extra: SqlExecutionExtra<'_>,
 ) -> Result<()> {
     if let Some(source) = ProtocolSql::hook(slot, hook, dir) {
         let prepared = check_and_prepare(extensions, engine, &source)?;
-        execute_prepared_sql(engine, db_path, &source, &prepared, env, None, extensions)?;
+        execute_prepared_sql(
+            engine, db_path, &source, &prepared, env, None, extensions, extra,
+        )?;
     } else if let Some(ref command) = hook.command {
         engine.execute_command(command, env, false, None)?;
     }
@@ -221,6 +225,7 @@ fn run_step_query<T>(
     timeout: Option<Duration>,
     measures: &IndexMap<String, Option<f64>>,
     history: &[check::HistoryRow],
+    extra: SqlExecutionExtra<'_>,
     run: impl FnOnce(&check::StepQuery, &mut check::QueryContext) -> Result<T>,
 ) -> Result<T> {
     check_again(extensions, engine, source)?;
@@ -234,8 +239,9 @@ fn run_step_query<T>(
         loaded: extensions.loaded_mut(),
         measures,
         history,
+        extra,
     };
-    run(&query, &mut ctx)
+    run(&query, &mut ctx).map_err(|e| crate::engine::scrub_error(e, extra.secrets_to_scrub))
 }
 
 /// Check a SQL step's or hook's file again just before it runs, and print each warning the
@@ -266,8 +272,32 @@ fn check_and_prepare(
     Ok(prepared)
 }
 
+/// What every DuckDB process a run starts on the Protocol's database needs to reach its
+/// connections: the session prelude, the variables and files it reads, and the secret
+/// values scrubbed from anything DuckDB prints. Empty for a Protocol with no connection,
+/// whose processes then run exactly as they did before connections.
+#[derive(Default)]
+struct ConnectionSession {
+    prelude_sql: Option<String>,
+    env_vars: std::collections::BTreeMap<String, String>,
+    temp_files: Vec<crate::connection::PreludeTempFile>,
+    secrets: Vec<String>,
+}
+
+impl ConnectionSession {
+    fn extra(&self) -> SqlExecutionExtra<'_> {
+        SqlExecutionExtra {
+            prelude_sql: self.prelude_sql.as_deref(),
+            env_vars: &self.env_vars,
+            temp_files: &self.temp_files,
+            secrets_to_scrub: &self.secrets,
+        }
+    }
+}
+
 /// Run `prepared` on `engine`, keeping `source.path` as the path named in any timeout or
 /// execution error when `prepared` is a temporary copy.
+#[allow(clippy::too_many_arguments)]
 fn execute_prepared_sql(
     engine: &dyn Engine,
     db_path: &Path,
@@ -276,11 +306,13 @@ fn execute_prepared_sql(
     env: &HashMap<String, String>,
     timeout: Option<Duration>,
     extensions: &mut ExtensionRecheck,
+    extra: SqlExecutionExtra<'_>,
 ) -> Result<StepOutput> {
     let mut answer = None;
     let result = engine
-        .execute_sql(db_path, prepared.path(), env, timeout, &mut answer)
+        .execute_sql(db_path, prepared.path(), env, timeout, &mut answer, extra)
         .map_err(|e| {
+            let e = crate::engine::scrub_error(e, extra.secrets_to_scrub);
             if !prepared.is_copy() {
                 return e;
             }
@@ -914,6 +946,7 @@ pub fn run_with_options(
     let dotenv_vars = load_dotenv_files(dir, &manifest.dotenv);
     let resolved_params = resolve_params(&manifest.params, &dotenv_vars, cli_params)?;
     let mut env_map = resolved_params.clone();
+    let session = ConnectionSession::default();
 
     // Where the run's database is, resolved before anything is initialised. With no `db:`
     // it is in arc's data folder rather than beside the manifest, so the run says where
@@ -1078,6 +1111,7 @@ pub fn run_with_options(
             &db_path,
             dir,
             &env_map,
+            session.extra(),
         ) {
             print_hook_result(
                 stdout_style,
@@ -1346,6 +1380,7 @@ pub fn run_with_options(
                         step_timeout,
                         &run_measures,
                         &run_history,
+                        session.extra(),
                         |query, ctx| check::run_check(step, query, ctx),
                     )
                     .and_then(|section| {
@@ -1386,6 +1421,7 @@ pub fn run_with_options(
                         step_timeout,
                         &run_measures,
                         &run_history,
+                        session.extra(),
                         |query, ctx| check::run_measure(step, query, ctx),
                     )
                     .map(|values| {
@@ -1431,6 +1467,7 @@ pub fn run_with_options(
                             &env_map,
                             step_timeout,
                             &mut extensions,
+                            session.extra(),
                         )
                     })
                 } else if let Some(ref op_ref) = step.op {
@@ -1875,6 +1912,7 @@ pub fn run_with_options(
                     &db_path,
                     dir,
                     &env_map,
+                    session.extra(),
                 ) {
                     print_hook_result(
                         stdout_style,
@@ -1948,6 +1986,7 @@ pub fn run_with_options(
                     &db_path,
                     dir,
                     &failure_env,
+                    session.extra(),
                 ) {
                     print_hook_result(
                         stdout_style,
@@ -2128,6 +2167,7 @@ pub fn run_with_options(
             &db_path,
             dir,
             &exit_env,
+            session.extra(),
         ) {
             print_hook_result(
                 stdout_style,
@@ -4680,6 +4720,47 @@ mod tests {
         let engine = MockEngine::new();
         run(dir.path(), &engine, &MockStateBackend::new(), false).unwrap();
         assert_eq!(*engine.probed.borrow(), 0);
+    }
+
+    // A DuckDB Protocol with no `connections:` runs as it did before connections: no
+    // prelude, no variable, no file and the step's own SQL, byte for byte, for a SQL step
+    // and a hook. (Checks and measures take the same `ConnectionSession`.)
+    #[test]
+    fn a_protocol_with_no_connection_gets_no_prelude_anywhere() {
+        let dir = tempfile::tempdir().unwrap();
+        let step_sql = "-- keep me\nCREATE TABLE a AS SELECT 1 AS n;\n";
+        setup_project(
+            dir.path(),
+            "name: t\n\
+             hooks:\n  on_exit:\n    name: bye\n    sql: bye.sql\n\
+             steps:\n\
+             \x20 - name: s\n    sql: s.sql\n",
+            &[("s.sql", step_sql), ("bye.sql", "SELECT 1;")],
+        );
+        let engine = MockEngine::new();
+        run(dir.path(), &engine, &MockStateBackend::new(), false).unwrap();
+        let calls = engine.calls.borrow();
+        let sql: Vec<_> = calls
+            .iter()
+            .filter_map(|c| match c {
+                MockCall::Sql {
+                    sql_content,
+                    prelude,
+                    connection_env,
+                    temp_file_vars,
+                    env,
+                    ..
+                } => Some((sql_content, prelude, connection_env, temp_file_vars, env)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sql.len(), 2, "{calls:?}");
+        assert_eq!(sql[0].0, step_sql);
+        for (_, prelude, vars, files, env) in sql {
+            assert_eq!(prelude, &None);
+            assert!(vars.is_empty() && files.is_empty());
+            assert!(env.keys().all(|k| k.starts_with("ARC_")), "{env:?}");
+        }
     }
 
     // A command line arc's shell cannot parse is refused before the first step, wherever

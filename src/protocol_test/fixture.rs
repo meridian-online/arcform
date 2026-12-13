@@ -155,7 +155,14 @@ fn rewrite(
     let db = work.join("break.duckdb");
     let _ = std::fs::remove_file(&db);
     let _ = std::fs::remove_file(work.join("break.duckdb.wal"));
-    let ran = engine.execute_sql(&db, prepared.path(), &HashMap::new(), None, &mut None);
+    let ran = engine.execute_sql(
+        &db,
+        prepared.path(),
+        &HashMap::new(),
+        None,
+        &mut None,
+        crate::engine::SqlExecutionExtra::none(),
+    );
     if let Err(error) = ran {
         let _ = std::fs::remove_file(&temp);
         return Err(format!(

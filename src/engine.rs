@@ -193,7 +193,8 @@ pub trait Engine {
     /// `timeout` is the maximum duration before the step is killed.
     /// When the step passes and its DuckDB process answers which extensions it loaded, sets
     /// `loaded` to `Some(extensions)` (even when empty); a step that fails, times out, or
-    /// gives no answer leaves `loaded` as `None`.
+    /// gives no answer leaves `loaded` as `None`. `extra` carries the connection prelude
+    /// the process runs first, and what it needs; [`SqlExecutionExtra::none`] adds nothing.
     fn execute_sql(
         &self,
         db_path: &Path,
@@ -201,6 +202,7 @@ pub trait Engine {
         env: &HashMap<String, String>,
         timeout: Option<Duration>,
         loaded: &mut Option<Vec<(String, ReportedExtension)>>,
+        extra: SqlExecutionExtra<'_>,
     ) -> Result<StepOutput>;
 
     /// Execute a raw shell command.
@@ -543,6 +545,136 @@ impl Drop for AnswerDir {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
     }
+}
+
+/// What a SQL step's DuckDB process needs beyond its own file to reach the Protocol's
+/// connections: the session prelude it runs first, the variables and files the prelude
+/// reads, and the secret values nothing it prints may carry. [`SqlExecutionExtra::none`]
+/// for a Protocol with no connection, which runs exactly as it did before connections.
+#[derive(Clone, Copy)]
+pub(crate) struct SqlExecutionExtra<'a> {
+    /// The prelude's statements, run in the same process before the step's own.
+    pub prelude_sql: Option<&'a str>,
+    /// Variables the prelude reads, set on the DuckDB process and on nothing else.
+    pub env_vars: &'a BTreeMap<String, String>,
+    /// Files written at mode 0600 in the process's temporary directory, each path bound to
+    /// its variable, and removed when the process exits.
+    pub temp_files: &'a [crate::connection::PreludeTempFile],
+    /// Values replaced by `[redacted]` in anything the process prints that arc keeps.
+    pub secrets_to_scrub: &'a [String],
+}
+
+impl SqlExecutionExtra<'static> {
+    /// No prelude, no variables, no files and nothing to scrub.
+    pub(crate) fn none() -> Self {
+        static NO_VARS: BTreeMap<String, String> = BTreeMap::new();
+        SqlExecutionExtra {
+            prelude_sql: None,
+            env_vars: &NO_VARS,
+            temp_files: &[],
+            secrets_to_scrub: &[],
+        }
+    }
+}
+
+/// A value shorter than this is too likely to match by chance (`true`, `1`), so it is
+/// neither scrubbed from text nor refused in a published record.
+pub(crate) const MIN_SECRET_LEN: usize = 8;
+
+/// What stands in for a secret value scrubbed from text arc keeps or prints.
+pub(crate) const SCRUBBED: &str = "[redacted]";
+
+/// `text` with every value in `secrets` at least [`MIN_SECRET_LEN`] long replaced by
+/// [`SCRUBBED`], the longest first so a secret holding a shorter one goes whole.
+pub(crate) fn scrub_secrets(text: &str, secrets: &[String]) -> String {
+    let mut values: Vec<&str> = secrets
+        .iter()
+        .map(String::as_str)
+        .filter(|v| v.len() >= MIN_SECRET_LEN)
+        .collect();
+    if values.is_empty() {
+        return text.to_string();
+    }
+    values.sort_by_key(|v| std::cmp::Reverse(v.len()));
+    let mut out = text.to_string();
+    for value in values {
+        if out.contains(value) {
+            out = out.replace(value, SCRUBBED);
+        }
+    }
+    out
+}
+
+/// `error` with what DuckDB printed scrubbed of `secrets`, as [`scrub_secrets`] does, so
+/// neither the terminal, the run log nor `arc test`'s error file is handed one.
+pub(crate) fn scrub_error(error: Error, secrets: &[String]) -> Error {
+    match error {
+        Error::StepFailed { step, code, stderr } => Error::StepFailed {
+            step,
+            code,
+            stderr: scrub_secrets(&stderr, secrets),
+        },
+        other => other,
+    }
+}
+
+/// Write `contents` to `path` readable by its owner only, failing if anything is there.
+fn write_private(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut file = options.open(path)?;
+    std::io::Write::write_all(&mut file, contents)
+}
+
+/// The file a step's process runs when it has a prelude: the prelude, with what its
+/// statements print sent to a file of `answer`'s and not to the step's output, then the
+/// step's own SQL. One file, so a failing prelude statement stops the process before the
+/// step, and the step's statements keep their own line numbers (DuckDB counts a
+/// statement's lines from its start). Written at mode 0600, since the prelude holds
+/// secrets; `answer` removes it when the process is done.
+fn write_prelude_step(
+    answer: &AnswerDir,
+    prelude: &str,
+    step_sql: &[u8],
+) -> std::io::Result<PathBuf> {
+    let printed = answer.path().join("prelude.out");
+    let mut text = Vec::new();
+    // A path holding a quote cannot be named to `.output`; the prelude's results (a
+    // `Success` row per secret) then reach the step's output, which holds no secret.
+    let redirect = printed.to_str().filter(|p| !p.contains('\''));
+    if let Some(path) = redirect {
+        text.extend_from_slice(format!(".output '{path}'\n").as_bytes());
+    }
+    text.extend_from_slice(prelude.as_bytes());
+    if !prelude.ends_with('\n') {
+        text.push(b'\n');
+    }
+    if redirect.is_some() {
+        text.extend_from_slice(b".output\n");
+    }
+    text.extend_from_slice(step_sql);
+    let path = answer.path().join("step.sql");
+    write_private(&path, &text)?;
+    Ok(path)
+}
+
+/// Read a child's standard error as [`stream_stderr`] does, but when `secrets` holds a
+/// value worth scrubbing, hold it until the process closes it and print it scrubbed: a
+/// prelude statement DuckDB refuses to parse is quoted back with its secret.
+fn stream_stderr_scrubbed(child: &mut std::process::Child, secrets: &[String]) -> String {
+    if !secrets.iter().any(|v| v.len() >= MIN_SECRET_LEN) {
+        return stream_stderr(child);
+    }
+    let Some(mut stderr) = child.stderr.take() else {
+        return String::new();
+    };
+    let mut captured = Vec::new();
+    let _ = stderr.read_to_end(&mut captured);
+    let text = scrub_secrets(&String::from_utf8_lossy(&captured), secrets);
+    let _ = std::io::Write::write_all(&mut std::io::stderr(), text.as_bytes());
+    text
 }
 
 /// How long a timed-out process has to stop after it is asked before it is killed.
@@ -919,14 +1051,54 @@ impl Engine for DuckDbEngine {
         env: &HashMap<String, String>,
         timeout: Option<Duration>,
         loaded: &mut Option<Vec<(String, ReportedExtension)>>,
+        extra: SqlExecutionExtra<'_>,
     ) -> Result<StepOutput> {
         let step_name = sql_path.display().to_string();
-        // Removed when this returns, whichever way it returns.
+        // Removed when this returns, whichever way it returns, with the prelude and every
+        // temporary file written into it.
         let answer = AnswerDir::new();
         let question = answer
             .as_ref()
             .and_then(|answer| loaded_question(&answer.file()))
             .unwrap_or_default();
+        let unwritable = |e: std::io::Error| Error::StepExecution {
+            step: step_name.clone(),
+            source: std::io::Error::new(
+                e.kind(),
+                format!("arc could not write the connection prelude to a temporary directory: {e}"),
+            ),
+        };
+        let mut connection_env: Vec<(String, std::ffi::OsString)> = extra
+            .env_vars
+            .iter()
+            .map(|(k, v)| (k.clone(), v.into()))
+            .collect();
+        let mut run_path = sql_path.to_path_buf();
+        if extra.prelude_sql.is_some() || !extra.temp_files.is_empty() {
+            let Some(answer) = answer.as_ref() else {
+                return Err(unwritable(std::io::Error::other(
+                    "no temporary directory could be made",
+                )));
+            };
+            #[cfg(unix)]
+            std::fs::set_permissions(
+                answer.path(),
+                std::os::unix::fs::PermissionsExt::from_mode(0o700),
+            )
+            .map_err(unwritable)?;
+            for (i, file) in extra.temp_files.iter().enumerate() {
+                let path = answer.path().join(format!("connection-{i}"));
+                write_private(&path, file.contents.as_bytes()).map_err(unwritable)?;
+                connection_env.push((file.env_var.clone(), path.into_os_string()));
+            }
+            if let Some(prelude) = extra.prelude_sql {
+                let step_sql = std::fs::read(sql_path).map_err(|e| Error::FileRead {
+                    path: sql_path.to_path_buf(),
+                    source: e,
+                })?;
+                run_path = write_prelude_step(answer, prelude, &step_sql).map_err(unwritable)?;
+            }
+        }
         // Run before the step's file, so the step's own `extra_http_headers` still wins, and
         // only for a file that can reach the network: setting the header loads httpfs, which
         // a step reading only local data would otherwise load, and record, for nothing. A
@@ -936,7 +1108,7 @@ impl Engine for DuckDbEngine {
             .ok()
             .flatten()
             .filter(|_| {
-                std::fs::read_to_string(sql_path)
+                std::fs::read_to_string(&run_path)
                     .is_ok_and(|sql| crate::user_agent::sql_may_reach_network(&sql))
             })
             .map(|caller| vec!["-cmd".to_string(), crate::user_agent::duckdb_sql(&caller)])
@@ -946,12 +1118,15 @@ impl Engine for DuckDbEngine {
             .arg(db_path)
             .args(caller)
             .arg("-f")
-            .arg(sql_path)
+            .arg(&run_path)
             .args(question)
             // Every name arc adds here starts `ARC_` (a parameter is `ARC_PARAM_<NAME>`), so
             // nothing a Protocol declares sets `PATH` or `DUCKDB_AGENT_MODE` for the step: it
             // runs the DuckDB arc asked for the version and the file's tokens.
             .envs(env)
+            // What the connection prelude reads (a token, a credentials file's path), set on
+            // this process only.
+            .envs(connection_env)
             .stdout(Stdio::inherit())
             .stderr(Stdio::piped())
             .spawn()
@@ -960,7 +1135,7 @@ impl Engine for DuckDbEngine {
                 source: e,
             })?;
 
-        let stderr = stream_stderr(&mut child);
+        let stderr = stream_stderr_scrubbed(&mut child, extra.secrets_to_scrub);
         let status = wait_with_timeout(&mut child, timeout, &step_name)?;
 
         if !status.success() {
@@ -3864,6 +4039,12 @@ pub mod mock {
             db_path: String,
             sql_content: String,
             env: HashMap<String, String>,
+            /// The connection prelude the process would run first.
+            prelude: Option<String>,
+            /// The variables the prelude adds to the process.
+            connection_env: BTreeMap<String, String>,
+            /// The variables bound to the prelude's temporary files.
+            temp_file_vars: Vec<String>,
         },
         Command {
             command: String,
@@ -3978,6 +4159,7 @@ pub mod mock {
             env: &HashMap<String, String>,
             timeout: Option<Duration>,
             loaded: &mut Option<Vec<(String, ReportedExtension)>>,
+            extra: SqlExecutionExtra<'_>,
         ) -> Result<StepOutput> {
             let sql_content = fs::read_to_string(sql_path).map_err(|e| Error::FileRead {
                 path: sql_path.to_path_buf(),
@@ -3988,6 +4170,9 @@ pub mod mock {
                 db_path: db_path.display().to_string(),
                 sql_content,
                 env: env.clone(),
+                prelude: extra.prelude_sql.map(str::to_string),
+                connection_env: extra.env_vars.clone(),
+                temp_file_vars: extra.temp_files.iter().map(|f| f.env_var.clone()).collect(),
             });
 
             // Simulate timeout if configured and a timeout was provided.
@@ -4161,6 +4346,66 @@ pub mod mock {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scrubbing_replaces_the_longest_secret_first_and_leaves_short_values() {
+        let secrets = vec![
+            "sup3rs3cret".to_string(),
+            "sup3rs3cretvalue".to_string(),
+            String::new(),
+            "short".to_string(),
+        ];
+        assert_eq!(
+            scrub_secrets(
+                "PASSWORD 'sup3rs3cretvalue' and sup3rs3cret, short",
+                &secrets
+            ),
+            "PASSWORD '[redacted]' and [redacted], short"
+        );
+        assert_eq!(scrub_secrets("nothing here", &[]), "nothing here");
+        match scrub_error(
+            Error::StepFailed {
+                step: "s".into(),
+                code: 1,
+                stderr: "Parser Error: near 'sup3rs3cretvalue'".into(),
+            },
+            &secrets,
+        ) {
+            Error::StepFailed { stderr, .. } => {
+                assert_eq!(stderr, "Parser Error: near '[redacted]'")
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_prelude_and_the_step_go_in_one_private_file_with_the_preludes_output_set_aside() {
+        let answer = AnswerDir::new().unwrap();
+        let path = write_prelude_step(
+            &answer,
+            "CREATE TEMP SECRET s (TYPE postgres, PASSWORD 'p');\nATTACH 'x' AS \"x\";",
+            b"SELECT 1;\n",
+        )
+        .unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let printed = answer.path().join("prelude.out");
+        assert_eq!(
+            text,
+            format!(
+                ".output '{}'\nCREATE TEMP SECRET s (TYPE postgres, PASSWORD 'p');\nATTACH 'x' AS \"x\";\n.output\nSELECT 1;\n",
+                printed.display()
+            )
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        let dir = answer.path().to_path_buf();
+        drop(answer);
+        assert!(!dir.exists(), "the prelude goes with its directory");
+    }
 
     #[test]
     fn a_failed_command_keeps_its_stderr_and_a_passing_one_returns_promptly() {
@@ -5991,6 +6236,184 @@ mod extension_tests {
         assert_eq!(commands.len(), 6, "{commands:?}");
         // A path a dot command cannot be given in quotes is not asked about.
         assert_eq!(loaded_question(Path::new("/tmp/it's/loaded")), None);
+    }
+
+    // ---- a connection prelude on the DuckDB command line ----
+
+    /// Run `sql` through [`DuckDbEngine`] on `db` with `prelude` first, as a step would.
+    #[allow(clippy::too_many_arguments)]
+    fn run_with_prelude(
+        dir: &Path,
+        db: &Path,
+        sql: &str,
+        prelude: Option<&str>,
+        vars: &BTreeMap<String, String>,
+        temp_files: &[crate::connection::PreludeTempFile],
+        secrets: &[String],
+        loaded: &mut Option<Vec<(String, ReportedExtension)>>,
+    ) -> Result<StepOutput> {
+        let file = dir.join("step.sql");
+        std::fs::write(&file, sql).unwrap();
+        DuckDbEngine.execute_sql(
+            db,
+            &file,
+            &HashMap::new(),
+            None,
+            loaded,
+            SqlExecutionExtra {
+                prelude_sql: prelude,
+                env_vars: vars,
+                temp_files,
+                secrets_to_scrub: secrets,
+            },
+        )
+    }
+
+    #[test]
+    #[ignore = "starts the duckdb on PATH; ci.yml's build job runs it"]
+    fn a_prelude_runs_before_the_step_and_a_failing_one_stops_it_with_its_secret_scrubbed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let crm = dir.join("crm.duckdb");
+        let db = dir.join("local.duckdb");
+        let none = BTreeMap::new();
+        let secrets = vec!["sup3rs3cretvalue".to_string()];
+        run_with_prelude(
+            dir,
+            &crm,
+            "CREATE TABLE customers AS SELECT 1 AS id UNION ALL SELECT 2;",
+            None,
+            &none,
+            &[],
+            &[],
+            &mut None,
+        )
+        .unwrap();
+        let attach = format!("ATTACH '{}' AS \"crm\" (READ_ONLY);", crm.display());
+
+        // The step reads the attached catalogue, and the loaded extensions are still asked.
+        let mut loaded = None;
+        run_with_prelude(
+            dir,
+            &db,
+            "CREATE TABLE local_c AS SELECT * FROM crm.customers;",
+            Some(&attach),
+            &none,
+            &[],
+            &secrets,
+            &mut loaded,
+        )
+        .unwrap();
+        assert!(loaded.is_some(), "the step still answers what it loaded");
+
+        // A prelude statement DuckDB cannot parse is quoted back with its secret: the run
+        // stops before the step, and the secret is scrubbed from what arc keeps.
+        let bad = format!(
+            "CREATE TEMP SECRET __arc_conn_x (TYPE postgres, PASSWORD 'sup3rs3cretvalue' BOGUS);\n{attach}"
+        );
+        match run_with_prelude(
+            dir,
+            &db,
+            "CREATE TABLE never AS SELECT 1;",
+            Some(&bad),
+            &none,
+            &[],
+            &secrets,
+            &mut None,
+        ) {
+            Err(Error::StepFailed { stderr, .. }) => {
+                assert!(!stderr.contains("sup3rs3cretvalue"), "{stderr}");
+                assert!(stderr.contains("[redacted]"), "{stderr}");
+            }
+            other => panic!("expected StepFailed, got {:?}", other.map(|_| ())),
+        }
+        // A failing ATTACH stops it too.
+        let missing = format!(
+            "ATTACH '{}' AS \"gone\" (READ_ONLY);",
+            dir.join("missing.duckdb").display()
+        );
+        assert!(matches!(
+            run_with_prelude(
+                dir,
+                &db,
+                "CREATE TABLE never AS SELECT 1;",
+                Some(&missing),
+                &none,
+                &[],
+                &secrets,
+                &mut None,
+            ),
+            Err(Error::StepFailed { .. })
+        ));
+        // Neither failing prelude let the step run.
+        assert!(matches!(
+            run_with_prelude(
+                dir,
+                &db,
+                "SELECT * FROM never;",
+                None,
+                &none,
+                &[],
+                &[],
+                &mut None
+            ),
+            Err(Error::StepFailed { .. })
+        ));
+    }
+
+    #[test]
+    #[ignore = "starts the duckdb on PATH; ci.yml's build job runs it"]
+    fn a_failing_step_after_a_prelude_names_its_own_line_and_the_files_are_removed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let db = dir.join("local.duckdb");
+        let out = dir.join("seen.csv");
+        let mut vars = BTreeMap::new();
+        vars.insert(
+            "ARC_PRELUDE_TEST_VAR".to_string(),
+            "from-the-prelude".to_string(),
+        );
+        let files = vec![crate::connection::PreludeTempFile {
+            env_var: "ARC_PRELUDE_TEST_FILE".into(),
+            contents: "{}".into(),
+        }];
+        run_with_prelude(
+            dir,
+            &db,
+            &format!(
+                "COPY (SELECT getenv('ARC_PRELUDE_TEST_VAR') AS v, getenv('ARC_PRELUDE_TEST_FILE') AS f) TO '{}' (HEADER false);",
+                out.display()
+            ),
+            Some("SELECT 1;"),
+            &vars,
+            &files,
+            &[],
+            &mut None,
+        )
+        .unwrap();
+        let seen = std::fs::read_to_string(&out).unwrap();
+        let (value, file) = seen.trim().split_once(',').unwrap();
+        assert_eq!(value, "from-the-prelude");
+        assert!(
+            !Path::new(file).exists(),
+            "{file} is removed when the step exits"
+        );
+
+        match run_with_prelude(
+            dir,
+            &db,
+            "SELECT 1;\nSELECT *\nFROM nonexistent_tbl;\n",
+            Some("SELECT 1;\nSELECT 2;\nSELECT 3;"),
+            &vars,
+            &files,
+            &[],
+            &mut None,
+        ) {
+            Err(Error::StepFailed { stderr, .. }) => {
+                assert!(stderr.contains("LINE 2:"), "{stderr}")
+            }
+            other => panic!("expected StepFailed, got {:?}", other.map(|_| ())),
+        }
     }
 
     // ---- read from DuckDB 2.0's own tokens ----
