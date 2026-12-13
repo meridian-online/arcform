@@ -750,10 +750,14 @@ pub(crate) fn check_query(
             after: String::new(),
         });
     };
+    // Cut as a step's query on a connection is: its own tokens alone, so a trailing `--`
+    // comment does not reach the extension, which wraps the query in SQL of its own.
+    let remote =
+        crate::connection::extract_passthrough_query(&query.sql, &step.name, kind)?.remote_sql;
     let through = crate::connection::render_check_passthrough_expr(
         alias,
         kind,
-        &query.sql,
+        &remote,
         Some(local_catalog),
     )?;
     Ok(CheckQuery {
@@ -882,6 +886,26 @@ mod tests {
         assert_eq!(query.lines_before, 1);
     }
 
+    // A check sent to a Postgres connection leaves a trailing `--` comment behind, as a
+    // step's query does: the extension wraps the query, and the comment would swallow
+    // what follows it.
+    #[test]
+    fn a_check_on_a_postgres_connection_sends_no_trailing_comment() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("c.sql"),
+            "SELECT * FROM events\nWHERE k IS NULL  -- none expected",
+        )
+        .unwrap();
+        let manifest = postgres_check(true);
+        let q = check_query(dir.path(), &manifest, &manifest.steps[0], "t").unwrap();
+        assert_eq!(
+            q.query.sql,
+            "SELECT * FROM postgres_query('app_db', 'SELECT * FROM events\nWHERE k IS NULL')"
+        );
+        assert!(!q.query.sql.contains("--"), "{}", q.query.sql);
+    }
+
     // A check runs on the Protocol's own DuckDB database unless it names a connection,
     // whatever the engine: read as DuckDB SQL and kept as written by default, and on a
     // connection read in its dialect and sent there, its rows kept in `__arc_rows`.
@@ -976,7 +1000,8 @@ mod tests {
     }
 
     // A check whose query ends in a `--` comment, with no `;`, still closes its
-    // parenthesis: the `)` goes on a line of its own, out of the comment's reach.
+    // parenthesis: the comment is left behind, as a step's is, and the `)` goes on a line
+    // of its own besides.
     #[test]
     fn a_check_on_a_sqlite_connection_ending_in_a_comment_keeps_its_parenthesis() {
         let dir = tempfile::tempdir().unwrap();
@@ -998,12 +1023,11 @@ mod tests {
             &q.after,
             "SELECT 1",
         );
-        let comment_line = sql
-            .lines()
-            .find(|l| l.contains("-- none expected"))
-            .unwrap_or_else(|| panic!("the comment is gone: {sql}"));
-        assert!(!comment_line.contains(')'), "{sql}");
-        assert!(sql.contains("-- none expected\n)\n;\nUSE \"t\";"), "{sql}");
+        assert!(!sql.contains("-- none expected"), "{sql}");
+        assert!(
+            sql.contains("(SELECT * FROM customers\nWHERE id < 0\n)\n;\nUSE \"t\";"),
+            "{sql}"
+        );
     }
 
     #[test]

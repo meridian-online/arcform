@@ -335,10 +335,11 @@ impl ConnectionSession {
             return Ok(Self::default());
         }
         let statically_linked = extensions.statically_linked(engine).clone();
+        let lookup = connection_lookup(dotenv);
         let prelude = connection_prelude(
             manifest,
             dir,
-            &connection_lookup(dotenv),
+            &lookup,
             &PreludeOptions {
                 mode: PreludeMode::Strict,
                 force_read_only: false,
@@ -363,6 +364,27 @@ impl ConnectionSession {
             .chain(&prelude.attach_statements)
             .map(String::as_str)
             .collect();
+        // What the connection `engine:` implies takes from the environment as it is
+        // (`PGPASSWORD` and its kin), arc did not write: like every ambient credential it is
+        // scrubbed only from the longer floor, at which a chance match is unlikely, unless a
+        // connection also declares that value under `credentials:`.
+        let declared: std::collections::HashSet<&String> = manifest
+            .connections
+            .values()
+            .flat_map(|c| c.credentials.values())
+            .filter_map(|var| lookup.get(var))
+            .collect();
+        let implicit_ambient: std::collections::HashSet<&String> =
+            crate::connection::ConnectionType::from_engine_name(&manifest.engine)
+                .into_iter()
+                .flat_map(crate::connection::ambient_secret_env_vars)
+                .filter_map(|var| prelude.env_vars.get(*var))
+                .filter(|v| !declared.contains(v))
+                .collect();
+        let mut prelude_secrets = prelude.secret_values.clone();
+        prelude_secrets.retain(|v| {
+            v.len() >= crate::engine::MIN_HEURISTIC_SECRET_LEN || !implicit_ambient.contains(v)
+        });
         Ok(ConnectionSession {
             prelude_sql: (!statements.is_empty()).then(|| statements.join("\n")),
             env_vars: prelude.env_vars,
@@ -372,7 +394,7 @@ impl ConnectionSession {
             // whose name looks secret, they are scrubbed only from the longer floor at
             // which a chance match is unlikely.
             secrets: {
-                let mut secrets = prelude.secret_values;
+                let mut secrets = prelude_secrets;
                 secrets.extend(
                     ambient_connection_secrets(manifest, dotenv)
                         .into_iter()
@@ -400,7 +422,7 @@ impl ConnectionSession {
 /// (`.local.duckdb` is `local`, `data.v2.duckdb` is `data`), with `_db` added to a name
 /// DuckDB reserves (`main`, `temp` and `system`, in any case: `main.duckdb` is `main_db`).
 /// A step on a connection DuckDB itself runs `USE`s that connection, then this one again.
-fn duckdb_catalog_name(db_path: &Path) -> String {
+pub(crate) fn duckdb_catalog_name(db_path: &Path) -> String {
     let name = db_path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -5409,6 +5431,35 @@ mod tests {
             });
             public_record(record.to_string().as_bytes(), dir.path(), &secrets, false).unwrap();
         }
+    }
+
+    // The connection `engine: postgres` implies takes PGPASSWORD from the environment as it
+    // is; a short value there is not scrubbed from DuckDB's messages, so `password` stays
+    // whole when PGPASSWORD is `pass`.
+    #[test]
+    fn a_short_ambient_password_on_the_engine_connection_leaves_duckdbs_text_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        setup_project(
+            dir.path(),
+            "name: t\nengine: postgres\ndotenv: [.env]\nsteps:\n  - name: s\n    sql: s.sql\n",
+            &[("s.sql", "SELECT 1 AS n;\n"), (".env", "PGPASSWORD=pass\n")],
+        );
+        let message = "IO Error: password authentication failed for user \"analyst\"";
+        let engine = MockEngine::new();
+        engine.set_failure(1, message);
+        match run(dir.path(), &engine, &MockStateBackend::new(), false).unwrap_err() {
+            Error::StepFailed { stderr, .. } => assert_eq!(stderr, message),
+            other => panic!("expected StepFailed, got {other:?}"),
+        }
+        let calls = engine.calls.borrow();
+        assert!(
+            calls.iter().any(|c| matches!(
+                c,
+                MockCall::Sql { connection_env, .. }
+                    if connection_env.get("PGPASSWORD").is_some_and(|v| v == "pass")
+            )),
+            "the engine connection did not get PGPASSWORD: {calls:?}"
+        );
     }
 
     // A connection's file under the home directory refuses the published copy with a

@@ -691,9 +691,13 @@ fn write_prelude_step(
     Ok(path)
 }
 
-/// Read a child's standard error as [`stream_stderr`] does, but when `secrets` holds a
-/// value worth scrubbing, hold it until the process closes it and print it scrubbed: a
-/// prelude statement DuckDB refuses to parse is quoted back with its secret.
+/// Read a child's standard error as [`stream_stderr`] does, scrubbed of `secrets`: a
+/// prelude statement DuckDB refuses to parse is quoted back with its secret. When `secrets`
+/// holds a form worth scrubbing ([`secret_forms`]), each complete line is scrubbed and
+/// printed as soon as it arrives, and a trailing partial line is scrubbed and printed when
+/// the process closes its stderr. A credential spanning several lines is matched line by
+/// line, since [`secret_forms`] holds each of its lines. The returned text is the scrubbed
+/// output.
 fn stream_stderr_scrubbed(child: &mut std::process::Child, secrets: &[String]) -> String {
     let forms = secret_forms(secrets);
     if forms.is_empty() {
@@ -6361,6 +6365,42 @@ mod extension_tests {
     }
 
     // ---- a connection prelude on the DuckDB command line ----
+
+    // The catalogue arc names the Protocol's own database by is the one the DuckDB on PATH
+    // attaches the file as: read back with `current_database()` for names DuckDB cuts or
+    // reserves.
+    #[test]
+    #[ignore = "starts the duckdb on PATH; ci.yml's build job runs it"]
+    fn the_local_catalogue_name_is_the_one_duckdb_attaches_the_file_as() {
+        let tmp = tempfile::tempdir().unwrap();
+        for file in [
+            "main.duckdb",
+            "MAIN.duckdb",
+            ".local.duckdb",
+            "data.v2.duckdb",
+            "temp.duckdb",
+            "System.db",
+        ] {
+            let db = tmp.path().join(file);
+            let out = duckdb_program()
+                .unwrap()
+                .command()
+                .arg(&db)
+                .args(["-noheader", "-list", "-c", "SELECT current_database();"])
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{file}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert_eq!(
+                String::from_utf8_lossy(&out.stdout).trim(),
+                crate::runner::duckdb_catalog_name(&db),
+                "{file}"
+            );
+        }
+    }
 
     /// Run `sql` through [`DuckDbEngine`] on `db` with `prelude` first, as a step would.
     #[allow(clippy::too_many_arguments)]

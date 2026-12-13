@@ -430,6 +430,7 @@
 "SELECT 1\n\nUNION ALL FROM query(getvariable('q'))":[[0,"SELECT"],[7,"1"],[10,"UNION"],[16,"ALL"],[20,"FROM"],[25,"query"],[30,"("],[31,"getvariable"],[42,"("],[43,"'q'"],[46,")"],[47,")"]],
 "SELECT 1 AS `;\n.print`; INSTALL h3x FROM community;":[[0,"SELECT"],[7,"1"],[9,"AS"],[12,"`;\n.print`"],[22,";"],[24,"INSTALL"],[32,"h3x"],[36,"FROM"],[41,"community"],[50,";"]],
 "SELECT 1 AS `x;\n# `; INSTALL h3x FROM community;":[[0,"SELECT"],[7,"1"],[9,"AS"],[12,"`x;\n# `"],[19,";"],[21,"INSTALL"],[29,"h3x"],[33,"FROM"],[38,"community"],[47,";"]],
+"SELECT 1 AS n;":[[0,"SELECT"],[7,"1"],[9,"AS"],[12,"n"],[13,";"]],
 "SELECT 1;":[[0,"SELECT"],[7,"1"],[8,";"]],
 "SELECT 1;\r":[[0,"SELECT"],[7,"1"],[8,";"]],
 "SELECT 2 /* ; */;":[[0,"SELECT"],[7,"2"],[9,"/* ; */"],[16,";"]],
