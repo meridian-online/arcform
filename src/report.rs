@@ -27,6 +27,7 @@ pub(crate) const RUN_LINE_PREFIX: &str = "- Run: ";
 
 /// Summary of a bound report written by [`write_report`].
 #[derive(Debug)]
+#[cfg_attr(not(feature = "mcp"), allow(dead_code))]
 pub(crate) struct WrittenReport {
     /// The report's path relative to the Protocol's folder.
     pub(crate) path: PathBuf,

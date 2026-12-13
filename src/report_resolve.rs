@@ -280,14 +280,22 @@ pub(crate) fn run_summary_from_contract(
 fn collect_host_prefixes(extra_roots: &[String]) -> Vec<String> {
     let mut prefixes = Vec::new();
     let mut push_prefix = |raw: &str| {
+        let raw_path = Path::new(raw);
         let trimmed = raw.trim_end_matches(['/', '\\']);
-        if !trimmed.is_empty() && trimmed != "/" {
+        if !trimmed.is_empty()
+            && raw_path.is_absolute()
+            && raw_path.parent().is_some()
+            && Path::new(trimmed).parent().is_some()
+        {
             prefixes.push(trimmed.to_string());
         }
         if let Ok(canon) = fs::canonicalize(raw) {
             let s = canon.to_string_lossy();
             let ctrimmed = s.trim_end_matches(['/', '\\']);
-            if !ctrimmed.is_empty() && ctrimmed != "/" {
+            if !ctrimmed.is_empty()
+                && canon.parent().is_some()
+                && Path::new(ctrimmed).parent().is_some()
+            {
                 prefixes.push(ctrimmed.to_string());
             }
         }
@@ -2368,7 +2376,12 @@ fn days_to_civil(days: i64) -> (i64, u32, u32) {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_date_parts, parse_rfc3339_utc};
+    use super::{
+        collect_host_prefixes, parse_date_parts, parse_rfc3339_utc, run_summary_from_contract,
+    };
+    use crate::contract::Contract;
+    use crate::manifest::Manifest;
+    use std::path::Path;
 
     #[test]
     fn date_and_timestamp_parsers_reject_non_ascii_without_panicking() {
@@ -2381,6 +2394,151 @@ mod tests {
         ] {
             assert_eq!(parse_rfc3339_utc(bad), None, "input: {bad}");
             assert_eq!(parse_date_parts(bad), None, "input: {bad}");
+        }
+    }
+
+    #[test]
+    fn relative_dir_does_not_scrub_dots_or_step_names_but_still_scrubs_host_paths() {
+        let prefixes = collect_host_prefixes(&[".".into(), "sales".into()]);
+        assert!(
+            !prefixes.iter().any(|p| p == "." || p == "sales"),
+            "relative paths must never be added verbatim to prefixes: {prefixes:?}"
+        );
+
+        let tmp = tempfile::tempdir().unwrap();
+        let abs_proto = tmp.path().join("sales");
+        std::fs::create_dir_all(&abs_proto).unwrap();
+        let raw_csv = abs_proto.join("raw.csv");
+        let bad_csv = abs_proto.join("bad.csv");
+        let out_csv = abs_proto.join("out.csv");
+
+        let manifest = Manifest::from_yaml_str(
+            "\
+name: sales_proto
+db: data.duckdb
+steps:
+  - name: build_sales
+    sql: models/sales.sql
+  - name: warn_sales
+    check: checks/sales.sql
+    risk: sales rows failed
+    severity: warn
+",
+        )
+        .unwrap();
+
+        let contract_json = serde_json::json!({
+            "contract_version": "b5/1",
+            "run": {
+                "run_id": "2026-12-12T000000Z-test",
+                "attempt_id": "2026-12-12T000000Z-test",
+                "protocol": {
+                    "name": "sales_proto",
+                    "manifest_sha256": null,
+                    "dir": abs_proto.display().to_string()
+                },
+                "engine": {
+                    "arc": "0.3.0",
+                    "duckdb": null,
+                    "duckdb_cli": null,
+                    "platform": null,
+                    "extensions": null
+                },
+                "params": [],
+                "started_at": null,
+                "finished_at": null,
+                "outcome": "success"
+            },
+            "assets": [
+                {
+                    "id": "table:sales",
+                    "kind": "table",
+                    "name": "sales",
+                    "path": null,
+                    "bytes": null,
+                    "row_count": 3,
+                    "content_hash": null,
+                    "produced_by": "build_sales",
+                    "consumed_by": []
+                },
+                {
+                    "id": "file:out.csv",
+                    "kind": "file",
+                    "name": out_csv.display().to_string(),
+                    "path": "out.csv",
+                    "bytes": 10,
+                    "row_count": null,
+                    "content_hash": null,
+                    "produced_by": "build_sales",
+                    "consumed_by": []
+                }
+            ],
+            "steps": [
+                {
+                    "name": "build_sales",
+                    "kind": "sql",
+                    "op_ref": null,
+                    "resolved_with": null,
+                    "sql": null,
+                    "status": { "state": "success", "skip_reason": null },
+                    "attempts": 1,
+                    "duration_sec": 0.1,
+                    "retry": null,
+                    "timeout_sec": null,
+                    "io": { "stdout_path": null, "stderr_path": null },
+                    "ingress_meta": null,
+                    "report": null,
+                    "narrative": {
+                        "label": null,
+                        "stage": null,
+                        "doc": format!("Build sales table. Read {}.", raw_csv.display())
+                    }
+                },
+                {
+                    "name": "warn_sales",
+                    "kind": "check",
+                    "op_ref": null,
+                    "resolved_with": null,
+                    "sql": null,
+                    "status": { "state": "success", "skip_reason": null },
+                    "attempts": 1,
+                    "duration_sec": 0.1,
+                    "retry": null,
+                    "timeout_sec": null,
+                    "io": { "stdout_path": null, "stderr_path": null },
+                    "ingress_meta": null,
+                    "report": null,
+                    "narrative": { "label": null, "stage": null, "doc": null },
+                    "check": {
+                        "name": "warn_sales",
+                        "risk": format!("sales rows failed. Inspect {}.", bad_csv.display()),
+                        "severity": "warn",
+                        "success": false,
+                        "rows_returned": 1,
+                        "sample": [],
+                        "sample_columns": []
+                    }
+                }
+            ]
+        });
+        let contract: Contract = serde_json::from_value(contract_json).unwrap();
+
+        for rel_dir in [Path::new("."), Path::new("sales")] {
+            let summary = run_summary_from_contract(&contract, &manifest, rel_dir);
+            assert_eq!(
+                summary.steps[0].description.as_deref(),
+                Some("Build sales table. Read <redacted>/raw.csv."),
+                "rel_dir={}",
+                rel_dir.display()
+            );
+            assert_eq!(
+                summary.checks["warn_sales"].risk,
+                "sales rows failed. Inspect <redacted>/bad.csv.",
+                "rel_dir={}",
+                rel_dir.display()
+            );
+            assert_eq!(summary.assets[0].name, "sales");
+            assert_eq!(summary.assets[1].name, "<redacted>/out.csv");
         }
     }
 }

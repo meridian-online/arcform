@@ -1433,3 +1433,80 @@ steps:
     assert_eq!(msgs[1].0, Some(2));
     assert!(msgs[1].1.starts_with("line 2: "), "{:?}", msgs[1]);
 }
+
+#[test]
+fn check_report_cli_with_relative_dir_preserves_dots_and_table_names_while_scrubbing_paths() {
+    let tmp = tempfile::tempdir().unwrap();
+    let proto = tmp.path().join("sales");
+    std::fs::create_dir_all(&proto).unwrap();
+    let canon_proto = std::fs::canonicalize(&proto).unwrap();
+
+    let secret_path = canon_proto.join("secret.csv");
+    let manifest = format!(
+        "\
+name: sales
+db: data.duckdb
+steps:
+  - name: build
+    sql: models/build.sql
+    description: \"Build sales table. Check {}.\"
+  - name: warn_sales
+    check: checks/warn_sales.sql
+    risk: \"sales rows failed. Check {}.\"
+    severity: warn
+",
+        secret_path.display(),
+        secret_path.display()
+    );
+    write_files(
+        &proto,
+        &manifest,
+        &[
+            (
+                "models/build.sql",
+                "CREATE OR REPLACE TABLE sales AS SELECT 1 AS n;\n",
+            ),
+            (
+                "checks/warn_sales.sql",
+                "SELECT n FROM sales WHERE n > 0;\n",
+            ),
+            (
+                "report.md",
+                "\
+<!-- guard: warn_sales -->
+Count is {{ tables.sales.n }}.
+<!-- /guard -->
+",
+            ),
+        ],
+    );
+    common::arc_run(&proto);
+
+    let db_dir = tmp.path().join("db");
+    for (cwd, arg_dir) in [(proto.as_path(), "."), (tmp.path(), "sales")] {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_arc"))
+            .current_dir(cwd)
+            .env("ARCFORM_DB_DIR", &db_dir)
+            .env_remove("ARC_TARGET")
+            .args(["report", "check", "--dir", arg_dir])
+            .output()
+            .expect("spawn arc report check");
+        assert!(
+            !out.status.success(),
+            "failing warn guard should make report check fail"
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains("sales rows failed. Check <redacted>/secret.csv."),
+            "relative --dir {arg_dir} must preserve dots and 'sales' while scrubbing host path:\n{stdout}"
+        );
+        assert!(
+            !stdout.contains(&canon_proto.to_string_lossy().to_string()),
+            "relative --dir {arg_dir} leaked canonical host path:\n{stdout}"
+        );
+        assert!(
+            !stdout.contains(&proto.to_string_lossy().to_string()),
+            "relative --dir {arg_dir} leaked host path:\n{stdout}"
+        );
+    }
+}
