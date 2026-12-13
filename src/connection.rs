@@ -310,6 +310,28 @@ fn refuse(message: String) -> Error {
     Error::ManifestValidation(message)
 }
 
+/// Whether a path names a MotherDuck database (`md:` or `motherduck:`, in any case).
+pub(crate) fn names_motherduck(path: &str) -> bool {
+    let path = path.trim();
+    ["md:", "motherduck:"].iter().any(|prefix| {
+        path.get(..prefix.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+    })
+}
+
+/// Refuse a MotherDuck database reached through another connection type: DuckDB would
+/// attach it without the token check a `motherduck` connection makes, and with no token
+/// it opens a browser login, which a pipeline run must never do.
+fn refuse_motherduck_target(at: &str, field: &str, value: Option<&str>) -> Result<()> {
+    if value.is_some_and(names_motherduck) {
+        return Err(refuse(format!(
+            "{at}.{field}: the value names a MotherDuck database; declare it as its own \
+             connection with type: motherduck, which checks for a token before attaching"
+        )));
+    }
+    Ok(())
+}
+
 /// Check the manifest's `connections:` block and every step's `connection:`.
 pub(crate) fn validate_connections(manifest: &Manifest) -> Result<()> {
     for (name, conn) in &manifest.connections {
@@ -453,6 +475,25 @@ fn validate_connection(manifest: &Manifest, name: &str, conn: &Connection) -> Re
                     )));
                 }
             }
+            // A SQLite path is always a file in the Protocol's folder, so only a duckdb
+            // path can reach MotherDuck.
+            if kind == ConnectionType::Duckdb {
+                refuse_motherduck_target(&at, "path", conn.path.as_deref())?;
+            }
+        }
+        ConnectionType::Ducklake => {
+            let catalogue = conn.path.as_deref().map(|p| {
+                let p = p.trim();
+                p.get(..9)
+                    .filter(|head| head.eq_ignore_ascii_case("ducklake:"))
+                    .map_or(p, |_| &p[9..])
+            });
+            refuse_motherduck_target(&at, "path", catalogue)?;
+            refuse_motherduck_target(
+                &at,
+                "options.data_path",
+                conn.options.get("data_path").map(String::as_str),
+            )?;
         }
         ConnectionType::Motherduck => {
             if blank(&conn.database) && blank(&conn.path) {
@@ -690,6 +731,50 @@ steps:
                 "  c:\n    type: postgres\n    {field}: \"{value}\"\n"
             ));
             load(&yaml).unwrap_or_else(|e| panic!("{field}={value} should pass: {e}"));
+        }
+    }
+
+    #[test]
+    fn a_motherduck_database_behind_another_connection_type_is_refused() {
+        let cases = [
+            ("duckdb", "path: md:sales", "path"),
+            ("duckdb", "path: \"  MD:sales\"", "path"),
+            ("duckdb", "path: motherduck:sales", "path"),
+            ("duckdb", "path: MotherDuck:sales", "path"),
+            ("ducklake", "path: md:lake_meta", "path"),
+            ("ducklake", "path: ducklake:md:lake_meta", "path"),
+            ("ducklake", "path: DuckLake:MD:lake_meta", "path"),
+            (
+                "ducklake",
+                "path: meta.ducklake\n    options:\n      data_path: md:files",
+                "options.data_path",
+            ),
+        ];
+        for (kind, field, named) in cases {
+            let yaml = with_connection(&format!("  c:\n    type: {kind}\n    {field}\n"));
+            let err = refused(&yaml);
+            assert!(
+                err.contains(&format!("connections.c.{named}")),
+                "{kind} {field}: {err}"
+            );
+            assert!(err.contains("type: motherduck"), "{kind} {field}: {err}");
+        }
+    }
+
+    #[test]
+    fn local_and_remote_paths_that_are_not_motherduck_still_load() {
+        for (kind, field) in [
+            ("duckdb", "path: data/md_sales.duckdb"),
+            ("duckdb", "path: s3://bucket/md:x.duckdb"),
+            ("ducklake", "path: ducklake:meta.ducklake"),
+            (
+                "ducklake",
+                "path: meta.ducklake\n    options:\n      data_path: s3://lake/files",
+            ),
+            ("sqlite", "path: md:crm.sqlite"),
+        ] {
+            let yaml = with_connection(&format!("  c:\n    type: {kind}\n    {field}\n"));
+            load(&yaml).unwrap_or_else(|e| panic!("{kind} {field} should load: {e}"));
         }
     }
 

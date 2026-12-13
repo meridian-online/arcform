@@ -11,7 +11,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use super::{Connection, ConnectionType, is_windows_path};
+use super::{Connection, ConnectionType, is_windows_path, names_motherduck};
 use crate::error::{Error, Result};
 use crate::manifest::{Manifest, Step};
 
@@ -135,6 +135,10 @@ pub struct ConnectionPrelude {
     /// Connections skipped in `BestEffort` mode, with human-readable reasons.
     pub skipped: Vec<SkippedConnection>,
 }
+
+/// Why a `duckdb` or `ducklake` connection naming a MotherDuck database is not attached.
+const MOTHERDUCK_ELSEWHERE: &str = "the path names a MotherDuck database; declare it as its \
+     own connection with type: motherduck, which checks for a token before attaching";
 
 /// A DuckDB extension the prelude's SQL depends on.
 #[derive(Clone, Copy)]
@@ -661,6 +665,11 @@ fn attach(
             let Some(path) = conn.path.as_deref() else {
                 return Err(format!("a {type_name} connection needs path:"));
             };
+            // Validation refuses this; a hand-built connection must not slip past the
+            // token check a motherduck connection makes.
+            if kind == ConnectionType::Duckdb && names_motherduck(path) {
+                return Err(MOTHERDUCK_ELSEWHERE.into());
+            }
             attach_target = local_path(protocol_dir, path, kind.is_local_file(Some(path)));
             if is_http_or_s3(path) {
                 needs.push(HTTPFS);
@@ -676,6 +685,9 @@ fn attach(
                 );
             };
             let path = path.strip_prefix("ducklake:").unwrap_or(path);
+            if names_motherduck(path) || option("data_path").is_some_and(names_motherduck) {
+                return Err(MOTHERDUCK_ELSEWHERE.into());
+            }
             let local = kind.is_local_file(Some(path));
             attach_target = format!("ducklake:{}", local_path(protocol_dir, path, local));
             let data_path = option("data_path").map(|p| {
@@ -1642,6 +1654,27 @@ steps:
         let p = prelude(&yaml, &[], &best_effort()).expect("skips");
         assert!(reason(&p).contains("token"), "{:?}", p.skipped);
         assert!(p.attach_statements.is_empty());
+    }
+
+    #[test]
+    fn a_hand_built_duckdb_or_ducklake_connection_to_motherduck_is_never_attached() {
+        for (kind, path, data_path) in [
+            ("duckdb", "md:sales", None),
+            ("ducklake", "ducklake:md:meta", None),
+            ("ducklake", "meta.ducklake", Some("md:files")),
+        ] {
+            let yaml = with_connection(&format!("  c:\n    type: {kind}\n    path: x.db\n"));
+            let mut manifest = load(&yaml).expect("manifest loads");
+            let conn = manifest.connections.get_mut("c").expect("declared");
+            conn.path = Some(path.into());
+            if let Some(data_path) = data_path {
+                conn.options.insert("data_path".into(), data_path.into());
+            }
+            let err = connection_prelude(&manifest, Path::new(PROTOCOL_DIR), &env(&[]), &strict())
+                .expect_err("refused")
+                .to_string();
+            assert!(err.contains("type: motherduck"), "{kind} {path}: {err}");
+        }
     }
 
     #[test]
