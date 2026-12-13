@@ -1048,6 +1048,8 @@ pub fn run_with_options(
     let dotenv_vars = load_dotenv_files(dir, &manifest.dotenv);
     let resolved_params = resolve_params(&manifest.params, &dotenv_vars, cli_params)?;
     let mut env_map = resolved_params.clone();
+    // Each connection's non-secret settings, for the steps' config hashes.
+    let descriptors = connection_descriptors(&manifest, dir);
     // The connections' session prelude, checked before anything is initialised, so a run
     // that could not reach one leaves no run behind.
     asset_graph.validate_passthrough_refs(&manifest)?;
@@ -1370,7 +1372,13 @@ pub fn run_with_options(
                     path: sql_path.clone(),
                     source: e,
                 })?;
-                state::content_hash(&content)
+                sql_config_hash(
+                    &manifest,
+                    step,
+                    &content,
+                    asset_graph.steps.get(&step.name),
+                    &descriptors,
+                )
             } else if step.op.is_some() {
                 op_config_hash(step)
             } else if step.command.is_some() {
@@ -2925,6 +2933,9 @@ fn compute_staleness(
         });
     }
 
+    // What each connection a step reaches is, for its config hash.
+    let descriptors = connection_descriptors(manifest, dir);
+
     // Phase 1: Check each step's own staleness, and note why a fresh step is skippable.
     // Reasons are provisional until downstream propagation settles (Phase 3).
     let mut reasons: HashMap<String, SkipReason> = HashMap::new();
@@ -2963,8 +2974,16 @@ fn compute_staleness(
         // step used to reach NONE of these — it returned above on its preconditions alone
         // — so a precondition-gated one skipped while the artifact it produced was
         // rewritten underneath it and while its own command line was edited.
-        let mut hash_check =
-            is_hash_stale(step, dir, state, asset_graph, all_produced, env.is_some())?;
+        let mut hash_check = is_hash_stale(
+            manifest,
+            &descriptors,
+            step,
+            dir,
+            state,
+            asset_graph,
+            all_produced,
+            env.is_some(),
+        )?;
         let mut param_undecided = false;
         // Config and outputs hold: a pack or referenced parameter may still have moved.
         if hash_check != HashCheck::Stale
@@ -3492,6 +3511,98 @@ fn command_config_hash(step: &crate::manifest::Step) -> String {
     state::content_hash(step.command.as_deref().unwrap_or_default().as_bytes())
 }
 
+/// Each connection's non-secret settings, as a run records them: from the manifest, and
+/// for the connection a top-level `engine:` implies, from the `dotenv:` files and the
+/// process environment. Builds the prelude only to read its descriptors: nothing is
+/// refused, attached or started.
+fn connection_descriptors(
+    manifest: &Manifest,
+    dir: &Path,
+) -> Vec<crate::connection::ConnectionDescriptor> {
+    use crate::connection::{PreludeMode, PreludeOptions, connection_prelude};
+    if manifest.connections.is_empty() && crate::introspect::engine_is_duckdb(&manifest.engine) {
+        return Vec::new();
+    }
+    let dotenv = load_dotenv_files(dir, &manifest.dotenv);
+    connection_prelude(
+        manifest,
+        dir,
+        &connection_lookup(&dotenv),
+        &PreludeOptions {
+            mode: PreludeMode::BestEffort,
+            force_read_only: false,
+            include_install: false,
+            statically_linked: Default::default(),
+            installed_extensions: None,
+        },
+    )
+    .map(|prelude| prelude.descriptors)
+    .unwrap_or_default()
+}
+
+/// The connections `step` reaches: the one its query runs on, and each whose tables or
+/// database file its SQL names, in `descriptors` order.
+fn step_connections<'a>(
+    manifest: &Manifest,
+    step: &crate::manifest::Step,
+    assets: Option<&StepAssets>,
+    descriptors: &'a [crate::connection::ConnectionDescriptor],
+) -> Vec<&'a crate::connection::ConnectionDescriptor> {
+    use crate::connection::ConnectionAssetTarget;
+    let mut names = std::collections::BTreeSet::new();
+    if let Some((alias, _)) = crate::connection::resolved_step_connection(manifest, step) {
+        names.insert(alias.to_ascii_lowercase());
+    }
+    if let Some(assets) = assets {
+        for (alias, target) in crate::connection::connection_catalog(manifest) {
+            let named = assets.reads.iter().chain(&assets.produces).any(|name| {
+                name.strip_prefix(alias.as_str())
+                    .is_some_and(|rest| rest.starts_with('.') || rest.starts_with(':'))
+                    || matches!(&target, ConnectionAssetTarget::LocalFile(path)
+                        if path.to_lowercase() == *name)
+            });
+            if named {
+                names.insert(alias);
+            }
+        }
+    }
+    descriptors
+        .iter()
+        .filter(|d| names.contains(&d.name.to_ascii_lowercase()))
+        .collect()
+}
+
+/// Staleness hash for a `sql:` step: its file's bytes, and for a step that reaches a
+/// connection, that connection's non-secret settings too, so pointing a connection at
+/// another host or database re-runs the steps that use it. A step that reaches none hashes
+/// its bytes alone, as every step did before connections, so its recorded hash still holds.
+fn sql_config_hash(
+    manifest: &Manifest,
+    step: &crate::manifest::Step,
+    content: &[u8],
+    assets: Option<&StepAssets>,
+    descriptors: &[crate::connection::ConnectionDescriptor],
+) -> String {
+    let used = step_connections(manifest, step, assets, descriptors);
+    if used.is_empty() {
+        return state::content_hash(content);
+    }
+    let mut bytes = content.to_vec();
+    bytes.extend_from_slice(b"\n\x1fconnections\n");
+    bytes.extend_from_slice(&serde_json::to_vec(&used).unwrap_or_default());
+    state::content_hash(&bytes)
+}
+
+/// Whether `step` reads or writes a table on a connection to another database. arc can
+/// ask such a database nothing about whether its data changed, so the step never skips.
+fn reaches_remote_connection(step_assets: Option<&StepAssets>) -> bool {
+    step_assets.is_some_and(|assets| {
+        assets.reads.iter().chain(&assets.produces).any(|name| {
+            assets.declared_kind.get(name) == Some(&AssetKind::Remote) && !name.contains("://")
+        })
+    })
+}
+
 /// Staleness hash for an `op:` step: the operator reference plus its serialized `with:`
 /// config. An op step re-runs when either changes and skips when neither does — the same
 /// cache-correctness a SQL step gets from its file hash, stored in the same state column.
@@ -3559,7 +3670,10 @@ enum HashCheck {
 /// same outputs" — never "do the outputs still hold." An asset-centric engine has to
 /// ask the second question too, from the assets themselves, or a corrupted artifact
 /// with an unchanged SQL/op config looks identical to a genuinely fresh one.
+#[allow(clippy::too_many_arguments)]
 fn is_hash_stale(
+    manifest: &Manifest,
+    descriptors: &[crate::connection::ConnectionDescriptor],
     step: &crate::manifest::Step,
     dir: &Path,
     state: &dyn StateBackend,
@@ -3603,7 +3717,13 @@ fn is_hash_stale(
                         path: sql_path.clone(),
                         source: e,
                     })?;
-                    state::content_hash(&content) != prior_state.sql_hash
+                    sql_config_hash(
+                        manifest,
+                        step,
+                        &content,
+                        asset_graph.steps.get(&step.name),
+                        descriptors,
+                    ) != prior_state.sql_hash
                 } else {
                     true // File missing — will error during execution.
                 }
@@ -3611,7 +3731,7 @@ fn is_hash_stale(
                 false // Neither sql:, op: nor command: — validation rejects this.
             };
 
-            if config_stale {
+            if config_stale || reaches_remote_connection(asset_graph.steps.get(&step.name)) {
                 return Ok(HashCheck::Stale);
             }
 
@@ -4970,6 +5090,93 @@ mod tests {
                 .all(|k| k.starts_with("ARC_") && !k.starts_with("ARC_T5")),
             "{env:?}"
         );
+    }
+
+    fn sql_runs(engine: &MockEngine) -> usize {
+        engine
+            .calls
+            .borrow()
+            .iter()
+            .filter(|c| matches!(c, MockCall::Sql { .. }))
+            .count()
+    }
+
+    // A step reading a table on another database never skips: arc cannot ask that database
+    // whether its data changed. Pointing a connection somewhere else changes the hash of
+    // each step that reaches it, and a step that reaches none keeps its file's own hash.
+    #[test]
+    fn remote_connection_step_is_always_stale_and_descriptor_change_invalidates() {
+        let dir = tempfile::tempdir().unwrap();
+        setup_app_db(dir.path());
+        let engine = MockEngine::new();
+        let state = MockStateBackend::new();
+        run(dir.path(), &engine, &state, false).unwrap();
+        run(dir.path(), &engine, &state, false).unwrap();
+        assert_eq!(sql_runs(&engine), 2, "the step on app_db skipped");
+
+        let manifest = |sslmode: &str| {
+            format!(
+                "name: t\nconnections:\n  local_crm:\n    type: postgres\n    host: crm.internal\n    \
+                 options:\n      sslmode: {sslmode}\nsteps:\n  - name: s\n    sql: s.sql\n  \
+                 - name: plain\n    sql: plain.sql\n"
+            )
+        };
+        let dir = tempfile::tempdir().unwrap();
+        setup_project(
+            dir.path(),
+            &manifest("require"),
+            &[
+                (
+                    "s.sql",
+                    "CREATE TABLE crm_customers AS SELECT * FROM local_crm.public.customers;",
+                ),
+                ("plain.sql", "CREATE TABLE a AS SELECT 1 AS n;"),
+            ],
+        );
+        let state = MockStateBackend::new();
+        run(dir.path(), &MockEngine::new(), &state, false).unwrap();
+        let hash = |name: &str| state.get_step_state(name).unwrap().unwrap().sql_hash;
+        let before = hash("s");
+        assert_eq!(
+            hash("plain"),
+            state::content_hash(b"CREATE TABLE a AS SELECT 1 AS n;"),
+            "a step on no connection keeps its file's own hash"
+        );
+        assert_ne!(
+            before,
+            state::content_hash(
+                b"CREATE TABLE crm_customers AS SELECT * FROM local_crm.public.customers;"
+            )
+        );
+        fs::write(dir.path().join("arcform.yaml"), manifest("disable")).unwrap();
+        let engine = MockEngine::new();
+        run(dir.path(), &engine, &state, false).unwrap();
+        assert_ne!(hash("s"), before, "the connection's options moved");
+        assert_eq!(sql_runs(&engine), 1, "only the step on local_crm ran again");
+    }
+
+    // A step reading a database file through a connection is answerable for that file's
+    // bytes: it skips while they hold, and runs again once they change.
+    #[test]
+    fn a_step_on_a_local_database_file_reruns_when_the_file_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        setup_project(
+            dir.path(),
+            "name: t\nconnections:\n  crm:\n    type: sqlite\n    path: crm.sqlite\nsteps:\n  \
+             - name: customers_copy\n    sql: copy.sql\n    connection: crm\n",
+            &[
+                ("copy.sql", "SELECT * FROM customers;"),
+                ("crm.sqlite", "one"),
+            ],
+        );
+        let engine = MockEngine::new();
+        let state = MockStateBackend::new();
+        run(dir.path(), &engine, &state, false).unwrap();
+        run(dir.path(), &engine, &state, false).unwrap();
+        assert_eq!(sql_runs(&engine), 1, "unchanged, the step skips");
+        fs::write(dir.path().join("crm.sqlite"), "two").unwrap();
+        run(dir.path(), &engine, &state, false).unwrap();
+        assert_eq!(sql_runs(&engine), 2, "the file changed, so the step ran");
     }
 
     // A declared connection whose credential is unset refuses the run before its first
