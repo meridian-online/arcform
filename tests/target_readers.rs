@@ -4,8 +4,8 @@
 //!   1. **database** — `arc sql query`, `arc table describe` and `arc chart check` read
 //!      the database a run on the chosen target uses, and refuse a target the manifest
 //!      does not declare;
-//!   2. **run logs** — `arc runs show` and `arc report write` take the newest run on the
-//!      chosen target, and refuse a run id of another target's run.
+//!   2. **run logs** — `arc runs show`, `arc report write` and `arc report check` take the newest run on the
+//!      chosen target, and `arc runs show` refuses a run id of another target's run.
 
 use std::io::Write;
 use std::path::Path;
@@ -212,9 +212,9 @@ fn the_run_log_readers_take_the_newest_run_on_the_chosen_target() {
         text(&out.stderr)
     );
 
-    // `arc report write` reports the newest run on the target, and checks the charts
-    // against the database of the target the reported run was on: here a chart reads a
-    // column only prod's `t` has.
+    // `arc report write` and `arc report check` validate against the newest run on the
+    // chosen target and its database: here `charts/c.yaml` reads a column only prod's `t`
+    // has, and the untargeted run is newer than prod's.
     duckdb::Connection::open(p.join("run.duckdb"))
         .unwrap()
         .execute_batch("CREATE TABLE t AS SELECT 'none' AS label")
@@ -229,23 +229,59 @@ fn the_run_log_readers_take_the_newest_run_on_the_chosen_target() {
         "plot:\n  - mark: barY\n    data: { from: t }\n    x: label\n    y: prod_only\n",
     )
     .unwrap();
-    let report = |args: &[&str]| {
+
+    let bound_md = "The answer.\n\n![Chart](charts/c.yaml)\n";
+    let report = |args: &[&str], env_target: Option<&str>| {
         let mut all = vec!["report", "write"];
         all.extend_from_slice(args);
-        let out = arc(p, &all, None, "The answer.\n");
-        assert!(out.status.success(), "{}", text(&out.stderr));
-        std::fs::read_to_string(p.join("report.md")).unwrap()
+        arc(p, &all, env_target, bound_md)
     };
-    for args in [&["--target", "prod"][..], &["--run", &prod][..]] {
-        let written = report(args);
-        assert!(written.contains(&prod), "{args:?}: {written}");
-        assert!(!written.contains(&untargeted), "{args:?}: {written}");
-        assert!(!written.contains("- Check:"), "{args:?}: {written}");
+    for (args, env_target) in [(&["--target", "prod"][..], None), (&[][..], Some("prod"))] {
+        let out = report(args, env_target);
+        assert!(
+            out.status.success(),
+            "{args:?} {env_target:?}: {}",
+            text(&out.stderr)
+        );
+        assert_eq!(
+            std::fs::read_to_string(p.join("report.md")).unwrap(),
+            bound_md
+        );
+
+        let mut check_args = vec!["report", "check"];
+        check_args.extend_from_slice(args);
+        let checked = arc(p, &check_args, env_target, "");
+        assert!(
+            checked.status.success(),
+            "report check {args:?} {env_target:?}: {}{}",
+            text(&checked.stdout),
+            text(&checked.stderr)
+        );
     }
-    let written = report(&[]);
-    assert!(written.contains(&untargeted), "{written}");
+
+    let untargeted_write = report(&[], None);
     assert!(
-        written.contains("- Check:") && written.contains("prod_only"),
-        "the untargeted run's t has no prod_only: {written}"
+        !untargeted_write.status.success(),
+        "the untargeted run's t has no prod_only"
+    );
+    assert!(
+        text(&untargeted_write.stderr).contains("prod_only"),
+        "{}",
+        text(&untargeted_write.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(p.join("report.md")).unwrap(),
+        bound_md
+    );
+
+    let untargeted_check = arc(p, &["report", "check"], None, "");
+    assert!(
+        !untargeted_check.status.success(),
+        "untargeted report check must fail when prod_only is missing"
+    );
+    assert!(
+        text(&untargeted_check.stdout).contains("prod_only"),
+        "{}",
+        text(&untargeted_check.stdout)
     );
 }

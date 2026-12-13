@@ -120,15 +120,14 @@ fn run_tables_reads_the_newest_run() {
 
 #[test]
 fn report_run_names_the_reports_run() {
-    let (_root, dir, history) = ran_protocol();
+    let (_root, dir, _history) = ran_protocol();
     assert_eq!(report_run(&dir).unwrap(), None);
-    arc(
-        &dir,
-        &history,
-        &["report", "write"],
-        Some("Spend is even.\n"),
-    );
     let run_id = run_tables(&dir, None).unwrap().run_id;
+    std::fs::write(
+        dir.join("report.md"),
+        format!("Spend is even.\n\n## Run\n\n- Run: `{run_id}`\n"),
+    )
+    .unwrap();
     assert_eq!(report_run(&dir).unwrap(), Some(run_id));
 }
 

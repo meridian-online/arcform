@@ -87,8 +87,10 @@ const INSTRUCTIONS: &str = "Use arc whenever the user asks a question about tabu
     table against a schema file with FineType's DuckDB extension, and chart_check reports a \
     chart or dashboard that names a table, column or chart the Protocol does not make; \
     chart_move_panels moves an older Protocol's panels/ files to dashboards/, which \
-    Brightfield draws only after v0.1.9. Present: report_write writes \
-    report.md from your prose and the newest run's contract.\n\n\
+    Brightfield draws only after v0.1.9. Present: report_write validates and writes the \
+    Protocol's bound Markdown report (`report.md`, or the manifest's `report:` path) with live \
+    value bindings, table directives, chart embeds and narrative guards, and report_check \
+    validates that report against the latest run, database and charts.\n\n\
     Recording runs nothing and a run runs: it can write tables and files and reach the \
     network. history_list shows the recorded states of the spec, or of one file beside it, and \
     history_restore rolls it back to one, so a change can be undone. protocol_edit, \
@@ -473,6 +475,7 @@ mod tests {
             "protocol_read",
             "sql_recognise",
             "chart_check",
+            "report_check",
             "table_describe",
             "table_profile",
             "table_validate",
@@ -535,6 +538,10 @@ mod tests {
                 "{name}"
             );
         }
+        assert_eq!(
+            tool(&list, "report_check")["annotations"]["destructiveHint"],
+            false
+        );
         assert_eq!(
             tool(&list, "history_list")["annotations"]["readOnlyHint"],
             true
@@ -620,6 +627,7 @@ mod tests {
             "protocol_read",
             "protocol_write_file",
             "report_write",
+            "report_check",
             "table_describe",
             "table_profile",
             "table_validate",
@@ -633,7 +641,7 @@ mod tests {
                 "missing tool `{expected}` in {names:?}"
             );
         }
-        assert_eq!(names.len(), 30, "unexpected tool set: {names:?}");
+        assert_eq!(names.len(), 31, "unexpected tool set: {names:?}");
         // Every tool advertises an object input schema.
         for tool in listed["tools"].as_array().unwrap() {
             assert!(tool["description"].is_string());
@@ -720,6 +728,8 @@ mod tests {
             "sql_record",
             "sql_rewrite",
             "run_checks",
+            "report_write",
+            "report_check",
         ] {
             assert!(instructions.contains(tool), "instructions omit `{tool}`");
         }
