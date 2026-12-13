@@ -47,6 +47,9 @@ const ERROR_FILE: &str = ".arc-test/error.txt";
 /// The folder in the copy that holds the test's inline checks as files.
 const CHECKS_DIR: &str = ".arc-test/checks";
 
+/// The folder in the copy that holds the SQL of each step a table fixture stands in for.
+const STEPS_DIR: &str = ".arc-test/steps";
+
 /// The database a copy runs with when the manifest names none, so a test leaves nothing
 /// in arc's data folder.
 const TEST_DB: &str = "build/arc-test.duckdb";
@@ -349,6 +352,13 @@ fn copy_tree(from: &Path, to: &Path, relative: &Path, skip: &[PathBuf]) -> std::
 /// check steps carrying its risk, and give it a database of its own unless it names one
 /// inside its folder: a `db:` that is absent, null, absolute or reaching above the folder
 /// would be a database outside the copy, the user's own or one in arc's data folder.
+///
+/// A step a table fixture stands in for keeps its place, with its `sql:` swapped for
+/// `.arc-test/steps/<step>.sql`, which loads the placed fixture into its table, and its
+/// `connection:` taken out. The remote connections `plan` names are taken out of
+/// `connections:` (the key goes when none is left), and `engine:` becomes `duckdb` when
+/// `plan` says so. A manifest with neither table fixtures nor connections is written as
+/// it was before either existed.
 fn rewrite_manifest(
     copy: &Path,
     test: &ProtocolTest,
@@ -387,6 +397,29 @@ fn rewrite_manifest(
         let name = step.get("name").and_then(Value::as_str);
         !name.is_some_and(|name| plan.removed_steps.iter().any(|r| r == name))
     });
+    for placement in &plan.placements {
+        let Some(target) = &placement.table_target else {
+            continue;
+        };
+        let file = format!("{STEPS_DIR}/{}.sql", placement.step_name);
+        if !inside_copy(copy, Path::new(&file)) {
+            return Err(write_outside(
+                &format!("the test's load of step '{}'", placement.step_name),
+                &file,
+            ));
+        }
+        std::fs::create_dir_all(copy.join(STEPS_DIR)).map_err(|e| cannot(e.to_string()))?;
+        std::fs::write(copy.join(&file), table_fixture_sql(target, &placement.dest))
+            .map_err(|e| cannot(e.to_string()))?;
+        let Some(step) = steps.iter_mut().find_map(|step| {
+            step.as_mapping_mut()
+                .filter(|m| m.get("name").and_then(Value::as_str) == Some(&placement.step_name))
+        }) else {
+            return Err(cannot(format!("it has no step '{}'", placement.step_name)));
+        };
+        step.insert("sql".into(), file.into());
+        step.remove("connection");
+    }
     if !test.checks.is_empty() {
         std::fs::create_dir_all(copy.join(CHECKS_DIR)).map_err(|e| cannot(e.to_string()))?;
     }
@@ -401,8 +434,42 @@ fn rewrite_manifest(
         step.insert("severity".into(), "error".into());
         steps.push(Value::Mapping(step));
     }
+    if !plan.removed_connections.is_empty() {
+        let emptied = match map.get_mut("connections").and_then(Value::as_mapping_mut) {
+            Some(connections) => {
+                for name in &plan.removed_connections {
+                    connections.remove(name.as_str());
+                }
+                connections.is_empty()
+            }
+            None => false,
+        };
+        if emptied {
+            map.remove("connections");
+        }
+    }
+    if plan.engine_to_duckdb {
+        map.insert("engine".into(), "duckdb".into());
+    }
     let text = serde_yaml::to_string(&doc).map_err(|e| cannot(e.to_string()))?;
     std::fs::write(&path, text).map_err(|e| cannot(e.to_string()))
+}
+
+/// The SQL that loads the placed table fixture `dest` (relative to the copy) into the
+/// table `target`: DuckDB reads the file by its extension, and an `.xlsx` through
+/// `read_xlsx`. The table and the path are quoted, so neither can end the statement.
+fn table_fixture_sql(target: &str, dest: &str) -> String {
+    let table = format!("\"{}\"", target.replace('"', "\"\""));
+    let file = format!("'{}'", dest.replace('\'', "''"));
+    let is_xlsx = Path::new(dest)
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("xlsx"));
+    let from = if is_xlsx {
+        format!("read_xlsx({file})")
+    } else {
+        file
+    };
+    format!("CREATE OR REPLACE TABLE {table} AS SELECT * FROM {from};\n")
 }
 
 /// Run `arc run --force` on `copy` from this executable, one `--param` per test parameter,
@@ -536,6 +603,7 @@ fn failed_test_check(copy: &Path) -> Option<(usize, CheckSection)> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::plan::Placement;
     use super::*;
 
     #[test]
@@ -632,6 +700,8 @@ LINE 1: SELECT error('x')\n         ^\n";
             removed_steps: Vec::new(),
             placements: Vec::new(),
             writes: Vec::new(),
+            removed_connections: Vec::new(),
+            engine_to_duckdb: false,
         };
         let test = ProtocolTest {
             name: "n".into(),
@@ -684,6 +754,8 @@ LINE 1: SELECT error('x')\n         ^\n";
             removed_steps: Vec::new(),
             placements: Vec::new(),
             writes: Vec::new(),
+            removed_connections: Vec::new(),
+            engine_to_duckdb: false,
         };
         let test = ProtocolTest {
             name: "n".into(),
@@ -722,6 +794,8 @@ LINE 1: SELECT error('x')\n         ^\n";
             removed_steps: vec!["fetch".into()],
             placements: Vec::new(),
             writes: Vec::new(),
+            removed_connections: Vec::new(),
+            engine_to_duckdb: false,
         };
         rewrite_manifest(dir.path(), &test, &plan).unwrap();
         let manifest = Manifest::load(dir.path()).unwrap();
@@ -735,6 +809,169 @@ LINE 1: SELECT error('x')\n         ^\n";
         assert_eq!(
             std::fs::read_to_string(dir.path().join(".arc-test/checks/check-1.sql")).unwrap(),
             "SELECT 1"
+        );
+    }
+    fn plain_test(checks: Vec<String>) -> ProtocolTest {
+        ProtocolTest {
+            name: "n".into(),
+            risk: "a wrong table".into(),
+            fixtures: Default::default(),
+            breaks: Default::default(),
+            expect: None,
+            checks,
+            params: Default::default(),
+            measure_history: None,
+        }
+    }
+
+    // A Protocol with no connections is written exactly as `arc test` wrote it before
+    // connections existed: the text below is that rewrite's output, kept byte for byte.
+    #[test]
+    fn a_manifest_without_connections_is_rewritten_as_before() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(MANIFEST_FILENAME),
+            "# a comment\nname: t\nengine: duckdb\ndb: data.duckdb\nparams:\n  year: 2024\n\
+             notify:\n  webhook: https://example.com/hook\ntargets:\n  prod:\n    db: prod.duckdb\n\
+             hooks:\n  on_init:\n    name: setup\n    sql: hooks/init.sql\nsteps:\n  \
+             - name: fetch\n    command: \"true\"\n    produces: [build/raw/a.csv]\n  \
+             - name: load\n    sql: models/load.sql\n    depends_on: [build/raw/a.csv]\n  \
+             - name: tidy\n    command: 'echo \"it''s done\"'\n",
+        )
+        .unwrap();
+        let plan = TestPlan {
+            removed_steps: vec!["fetch".into()],
+            placements: Vec::new(),
+            writes: Vec::new(),
+            removed_connections: Vec::new(),
+            engine_to_duckdb: false,
+        };
+        rewrite_manifest(dir.path(), &plain_test(vec!["SELECT 1".into()]), &plan).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join(MANIFEST_FILENAME)).unwrap(),
+            "name: t\nengine: duckdb\ndb: data.duckdb\nparams:\n  year: 2024\nsteps:\n\
+             - name: load\n  sql: models/load.sql\n  depends_on:\n  - build/raw/a.csv\n\
+             - name: tidy\n  command: echo \"it's done\"\n\
+             - name: arc-test-check-1\n  check: .arc-test/checks/check-1.sql\n  \
+             risk: a wrong table\n  severity: error\nhooks:\n  on_init:\n    name: setup\n    \
+             sql: hooks/init.sql\n"
+        );
+        assert!(!dir.path().join(STEPS_DIR).exists());
+    }
+
+    #[test]
+    fn table_fixture_replaces_single_table_remote_step() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(MANIFEST_FILENAME),
+            "name: t\nengine: postgres\nconnections:\n  app_db:\n    type: postgres\n    \
+             host: 127.0.0.1\n  crm:\n    type: sqlite\n    path: data/crm.sqlite\nsteps:\n  \
+             - name: recent_orders\n    sql: recent.sql\n    connection: app_db\n    \
+             description: the last week of orders\n  \
+             - name: people\n    sql: people.sql\n    connection: crm\n",
+        )
+        .unwrap();
+        let plan = TestPlan {
+            removed_steps: Vec::new(),
+            placements: vec![Placement {
+                key: "recent_orders".into(),
+                fixture: "testdata/recent.csv".into(),
+                dest: ".arc-test/fixtures/recent_orders.csv".into(),
+                statements: None,
+                step_name: "recent_orders".into(),
+                table_target: Some("recent_orders".into()),
+            }],
+            writes: Vec::new(),
+            removed_connections: vec!["app_db".into()],
+            engine_to_duckdb: true,
+        };
+        rewrite_manifest(dir.path(), &plain_test(Vec::new()), &plan).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join(".arc-test/steps/recent_orders.sql")).unwrap(),
+            "CREATE OR REPLACE TABLE \"recent_orders\" AS SELECT * FROM \
+             '.arc-test/fixtures/recent_orders.csv';\n"
+        );
+        let manifest = Manifest::load(dir.path()).unwrap();
+        assert_eq!(manifest.engine, "duckdb");
+        let connections: Vec<&str> = manifest.connections.keys().map(String::as_str).collect();
+        assert_eq!(connections, ["crm"]);
+        let recent = &manifest.steps[0];
+        assert_eq!(recent.name, "recent_orders");
+        assert_eq!(
+            recent.sql.as_deref(),
+            Some(".arc-test/steps/recent_orders.sql")
+        );
+        assert_eq!(recent.connection, None);
+        assert_eq!(
+            recent.description.as_deref(),
+            Some("the last week of orders")
+        );
+        let people = &manifest.steps[1];
+        assert_eq!(people.sql.as_deref(), Some("people.sql"));
+        assert_eq!(people.connection.as_deref(), Some("crm"));
+
+        // With its last connection taken out, the copy has no connections: key at all.
+        std::fs::write(
+            dir.path().join(MANIFEST_FILENAME),
+            "name: t\nconnections:\n  app_db:\n    type: postgres\nsteps:\n  \
+             - name: recent_orders\n    sql: recent.sql\n    connection: app_db\n",
+        )
+        .unwrap();
+        let plan = TestPlan {
+            engine_to_duckdb: false,
+            ..plan
+        };
+        rewrite_manifest(dir.path(), &plain_test(Vec::new()), &plan).unwrap();
+        let text = std::fs::read_to_string(dir.path().join(MANIFEST_FILENAME)).unwrap();
+        assert!(!text.contains("connections"), "{text}");
+        assert!(!text.contains("engine"), "{text}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_table_fixtures_load_is_not_written_through_a_link_out_of_the_copy() {
+        let outside = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(outside.path(), dir.path().join(".arc-test")).unwrap();
+        std::fs::write(
+            dir.path().join(MANIFEST_FILENAME),
+            "name: t\nsteps:\n  - name: recent_orders\n    sql: recent.sql\n",
+        )
+        .unwrap();
+        let plan = TestPlan {
+            removed_steps: Vec::new(),
+            placements: vec![Placement {
+                key: "recent_orders".into(),
+                fixture: "testdata/recent.csv".into(),
+                dest: ".arc-test/fixtures/recent_orders.csv".into(),
+                statements: None,
+                step_name: "recent_orders".into(),
+                table_target: Some("recent_orders".into()),
+            }],
+            writes: Vec::new(),
+            removed_connections: Vec::new(),
+            engine_to_duckdb: false,
+        };
+        let err = rewrite_manifest(dir.path(), &plain_test(Vec::new()), &plan).unwrap_err();
+        assert_eq!(
+            err,
+            "the test's load of step 'recent_orders' writes .arc-test/steps/recent_orders.sql, \
+             outside the Protocol's folder, which a test must not change"
+        );
+        assert!(std::fs::read_dir(outside.path()).unwrap().next().is_none());
+    }
+
+    #[test]
+    fn a_table_fixtures_load_quotes_its_table_and_path() {
+        assert_eq!(
+            table_fixture_sql("we\"ird", ".arc-test/fixtures/it's.json"),
+            "CREATE OR REPLACE TABLE \"we\"\"ird\" AS SELECT * FROM \
+             '.arc-test/fixtures/it''s.json';\n"
+        );
+        assert_eq!(
+            table_fixture_sql("t", ".arc-test/fixtures/t.xlsx"),
+            "CREATE OR REPLACE TABLE \"t\" AS SELECT * FROM \
+             read_xlsx('.arc-test/fixtures/t.xlsx');\n"
         );
     }
 }

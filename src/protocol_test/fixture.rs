@@ -485,6 +485,8 @@ mod tests {
             fixture: format!("testdata/{fixture}"),
             dest: dest.to_string(),
             statements: statements.map(str::to_string),
+            step_name: "fetch".to_string(),
+            table_target: None,
         }
     }
 

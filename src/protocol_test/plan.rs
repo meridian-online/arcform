@@ -8,6 +8,11 @@ use indexmap::IndexMap;
 
 use crate::asset::{AssetGraph, StepAssets};
 use crate::asset_kind::{AssetKind, is_remote};
+use crate::connection::{
+    ConnectionAssetTarget, ConnectionCatalog, IMPLICIT_ENGINE_ALIAS, connection_catalog,
+    engine_is_runnable, resolved_step_connection,
+};
+use crate::introspect::{StepSql, engine_is_duckdb};
 use crate::manifest::{Manifest, Step};
 use crate::operator::Operator;
 use crate::record::leaves_the_folder;
@@ -23,10 +28,17 @@ pub(crate) struct TestPlan {
     /// Fixture files to copy into place, in `fixtures:` order.
     pub placements: Vec<Placement>,
     /// Every path a kept step, a `sql:` hook or a break writes, relative to the Protocol's
-    /// folder, with who writes it (`step 'x'`, `hook 'on_init'`, `the break of x`). Each
-    /// is inside the folder as written; the run checks it again in the copy, where a
-    /// copied link could still lead out.
+    /// folder, with who writes it (`step 'x'`, `hook 'on_init'`, `the break of x`,
+    /// `connection 'x'`). Each is inside the folder as written; the run checks it again
+    /// in the copy, where a copied link could still lead out.
     pub writes: Vec<Write>,
+    /// The remote connections taken out of the copy's `connections:`, in manifest order.
+    /// arc attaches every connection a Protocol declares in every DuckDB process it starts,
+    /// so a remote one left in the copy would be reached even by a step that never names it.
+    pub removed_connections: Vec<String>,
+    /// Whether the copy's top-level `engine:` becomes `duckdb`: the engine is another
+    /// database's, and every step whose query ran on it has a table fixture.
+    pub engine_to_duckdb: bool,
 }
 
 /// One path a test's run writes, and who writes it.
@@ -57,11 +69,32 @@ pub(crate) struct Placement {
     pub key: String,
     /// The checked-in file, relative to the Protocol's folder.
     pub fixture: String,
-    /// The output it stands in for, relative to the Protocol's folder, spelt as the
-    /// manifest declares it so the file lands where the step reading it looks.
+    /// Where it lands, relative to the Protocol's folder. For a file it stands in for, the
+    /// output as the manifest declares it, so the file lands where the step reading it
+    /// looks; for a table, `.arc-test/fixtures/<step>.<ext>`.
     pub dest: String,
     /// The `break:` statements to run on it once placed, if any.
     pub statements: Option<String>,
+    /// The step it stands in for.
+    pub step_name: String,
+    /// For a fixture standing in for a step that reads a remote connection and makes one
+    /// table, that table, spelt as the step makes it: the copy's step loads the placed
+    /// file into it instead. `None` for a fixture standing in for a file.
+    pub table_target: Option<String>,
+}
+
+/// The folder in the copy that a table fixture lands in.
+const TABLE_FIXTURES_DIR: &str = ".arc-test/fixtures";
+
+/// The file types a table fixture may be, by extension in lower case.
+const TABLE_FIXTURE_TYPES: [&str; 7] = ["csv", "tsv", "parquet", "json", "jsonl", "ndjson", "xlsx"];
+
+/// What a fixture keying a step stands in for.
+enum StandsIn {
+    /// The files the step writes.
+    Files,
+    /// The one table, lowercased, a step reading a remote connection makes.
+    Table(String),
 }
 
 /// Work out what `test` replaces and removes in the Protocol whose manifest and graph
@@ -75,6 +108,16 @@ pub(crate) struct Placement {
 /// it cannot have one either. What is left must not reach the network: a fetch step
 /// with no fixture, or a SQL step reading or writing a URL, refuses the test.
 ///
+/// The one table fixture: a `sql:` step that reads a remote connection (its query runs
+/// on one, or its DuckDB SQL names a table on one), writes nothing there, and makes
+/// exactly one table and nothing else may be keyed by its name or that table's. Its
+/// fixture lands at `.arc-test/fixtures/<step>.<ext>`, and the copy's step loads it into
+/// the table in place of the query. Any other step, check, measure, hook or break that
+/// reads or writes a remote connection refuses the test, naming it and the connection,
+/// as does a local database file connection outside the folder. The remote connections
+/// are taken out of the copy, and a non-DuckDB `engine:` becomes `duckdb` there once
+/// every step that ran on it has a table fixture.
+///
 /// Nothing a fixture or a step arc runs writes may land outside the folder: a fixture
 /// whose output path, or a path a kept `sql:`, `check:`, `measure:` or `op:` step, a
 /// `sql:` hook or a break writes, that is absolute or climbs above the folder refuses
@@ -82,8 +125,10 @@ pub(crate) struct Placement {
 ///
 /// `dir` is the Protocol's folder; every path in the plan is relative to it. Hooks are
 /// not in the graph, so a `sql:` hook's file is read from it and refused the same way
-/// when it reads or writes a URL; any other hook runs as written. A test's `break:`
-/// statements are read and refused the same way.
+/// when it reads or writes a URL or a remote connection; any other hook runs as written.
+/// A test's `break:` statements are read and refused the same way. On a Protocol arc
+/// runs, both are read as the DuckDB SQL they are; on one whose engine arc only reads, in
+/// that engine's dialect.
 pub(crate) fn plan_test(
     manifest: &Manifest,
     graph: &AssetGraph,
@@ -108,8 +153,10 @@ pub(crate) fn plan_test(
             .cloned()
             .collect()
     };
-    // A fixture cannot stand in for a publishing step, nor for one that makes a table.
-    let refuse_unfixturable = |key: &str, step: &Step| -> std::result::Result<(), String> {
+    let catalog = connection_catalog(manifest);
+    // A fixture cannot stand in for a publishing step, nor for one that makes a table,
+    // unless that step reads a remote connection and makes only that one table.
+    let refuse_unfixturable = |key: &str, step: &Step| -> std::result::Result<StandsIn, String> {
         if operator(step).is_some_and(|op| op.publishes()) {
             return Err(format!(
                 "fixture '{key}': step '{}' publishes, and a publishing step never runs in a \
@@ -118,6 +165,35 @@ pub(crate) fn plan_test(
             ));
         }
         let a = assets(step);
+        if let Some(written) = a
+            .produces
+            .iter()
+            .find(|p| is_on_connection(p, a.declared_kind.get(*p).copied()))
+        {
+            return Err(format!(
+                "fixture '{key}': step '{}' writes {} on {}, and a fixture cannot stand in for \
+                 a step that writes to a connection",
+                step.name,
+                declared(step, written),
+                describe_connection(manifest, connection_of(written))
+            ));
+        }
+        if let Some(conn) = reads_a_remote_connection(manifest, &catalog, step, a) {
+            let kinds: Vec<Option<&AssetKind>> =
+                a.produces.iter().map(|p| a.declared_kind.get(p)).collect();
+            return match (a.produces.iter().next(), kinds.as_slice()) {
+                (Some(table), [Some(AssetKind::Table)]) if step.sql.is_some() => {
+                    Ok(StandsIn::Table(table.clone()))
+                }
+                _ => Err(format!(
+                    "fixture '{key}': step '{}' reads {}, and a fixture stands in for such a \
+                     step only when it is a sql: step that makes exactly one table and \
+                     writes nothing else",
+                    step.name,
+                    describe_connection(manifest, &conn)
+                )),
+            };
+        }
         if let Some(table) = a
             .produces
             .iter()
@@ -130,30 +206,36 @@ pub(crate) fn plan_test(
                 declared(step, table)
             ));
         }
-        Ok(())
+        Ok(StandsIn::Files)
     };
 
     // Each fixtured step, with the lowercased outputs its fixtures stand in for.
     let mut keyed: IndexMap<&str, BTreeSet<String>> = IndexMap::new();
     let mut placements = Vec::new();
     for (key, fixture) in &test.fixtures {
-        let (step, output) = if let Some(step) = manifest.steps.iter().find(|s| s.name == *key) {
-            refuse_unfixturable(key, step)?;
-            match file_outputs(step).as_slice() {
-                [one] => (step, one.clone()),
-                [] => {
-                    return Err(format!(
-                        "fixture '{key}': step '{key}' writes no file for a fixture to stand in for"
-                    ));
-                }
-                many => {
-                    let list: Vec<String> = many.iter().map(|p| declared(step, p)).collect();
-                    return Err(format!(
-                        "fixture '{key}': step '{key}' writes {} files ({}); key a fixture by \
-                         each output path instead",
-                        many.len(),
-                        list.join(", ")
-                    ));
+        let (step, output, table) = if let Some(step) =
+            manifest.steps.iter().find(|s| s.name == *key)
+        {
+            if let StandsIn::Table(table) = refuse_unfixturable(key, step)? {
+                (step, table, true)
+            } else {
+                match file_outputs(step).as_slice() {
+                    [one] => (step, one.clone(), false),
+                    [] => {
+                        return Err(format!(
+                            "fixture '{key}': step '{key}' writes no file for a fixture to stand \
+                             in for"
+                        ));
+                    }
+                    many => {
+                        let list: Vec<String> = many.iter().map(|p| declared(step, p)).collect();
+                        return Err(format!(
+                            "fixture '{key}': step '{key}' writes {} files ({}); key a fixture \
+                             by each output path instead",
+                            many.len(),
+                            list.join(", ")
+                        ));
+                    }
                 }
             }
         } else {
@@ -167,23 +249,36 @@ pub(crate) fn plan_test(
                     "fixture '{key}' is neither a step nor a file a step writes"
                 ));
             };
-            refuse_unfixturable(key, step)?;
-            if assets(step).declared_kind.get(&lowered) != Some(&AssetKind::File) {
-                return Err(format!(
-                    "fixture '{key}': step '{}' does not write it as a single file, which is \
-                     what a fixture stands in for",
-                    step.name
-                ));
+            match refuse_unfixturable(key, step)? {
+                // Such a step makes one table, the one this key found it by.
+                StandsIn::Table(_) => (step, lowered, true),
+                StandsIn::Files => {
+                    if assets(step).declared_kind.get(&lowered) != Some(&AssetKind::File) {
+                        return Err(format!(
+                            "fixture '{key}': step '{}' does not write it as a single file, \
+                             which is what a fixture stands in for",
+                            step.name
+                        ));
+                    }
+                    (step, lowered, false)
+                }
             }
-            (step, lowered)
         };
-        let dest = declared(step, &output);
+        let declared_output = declared(step, &output);
+        let (dest, table_target) = if table {
+            (
+                table_fixture_dest(key, &step.name, fixture)?,
+                Some(declared_output.clone()),
+            )
+        } else {
+            (declared_output.clone(), None)
+        };
         if leaves_the_folder(&dest) {
             return Err(fixture_outside(key, &dest));
         }
         if !keyed.entry(&step.name).or_default().insert(output) {
             return Err(format!(
-                "fixture '{key}': {dest} of step '{}' already has a fixture",
+                "fixture '{key}': {declared_output} of step '{}' already has a fixture",
                 step.name
             ));
         }
@@ -192,11 +287,23 @@ pub(crate) fn plan_test(
             fixture: fixture.clone(),
             dest,
             statements: test.breaks.get(key).cloned(),
+            step_name: step.name.clone(),
+            table_target,
         });
     }
+    // The steps a table fixture stands in for: kept, with their query swapped for a load
+    // of the fixture, so they are not removed and their outputs are not files.
+    let tabled: BTreeSet<&str> = placements
+        .iter()
+        .filter(|p| p.table_target.is_some())
+        .map(|p| p.step_name.as_str())
+        .collect();
 
     // A fixtured step does not run, so every file it writes has to come from a fixture.
     for step in &manifest.steps {
+        if tabled.contains(step.name.as_str()) {
+            continue;
+        }
         let Some(outputs) = keyed.get(step.name.as_str()) else {
             continue;
         };
@@ -219,6 +326,9 @@ pub(crate) fn plan_test(
     let mut writes = Vec::new();
     for step in &manifest.steps {
         let op = operator(step);
+        if tabled.contains(step.name.as_str()) {
+            continue;
+        }
         if keyed.contains_key(step.name.as_str()) || op.is_some_and(|op| op.publishes()) {
             removed_steps.push(step.name.clone());
             continue;
@@ -231,15 +341,32 @@ pub(crate) fn plan_test(
                 op.name()
             ));
         }
-        // A step DuckDB runs reads and writes what its SQL names; a URL there is the
-        // network.
+        // A step whose query runs on a remote connection reaches that database.
         let who = format!("step '{}'", step.name);
+        let instead = if step.is_check() || step.is_measure() {
+            "a fixture cannot stand in for a check or a measure"
+        } else {
+            "give the step a table fixture under fixtures:"
+        };
+        if let Some((alias, _)) = resolved_step_connection(manifest, step)
+            && is_remote_connection(&catalog, alias)
+        {
+            return Err(format!(
+                "{who} runs its query on {}, which a test cannot reach; {instead}",
+                describe_connection(manifest, alias)
+            ));
+        }
+        // A step DuckDB runs reads and writes what its SQL names; a URL or a table on a
+        // remote connection there is the network.
         if step.sql.is_some() || step.is_check() || step.is_measure() {
             let a = assets(step);
+            let kind = |name: &String| a.declared_kind.get(name).copied();
             refuse_remote(
+                manifest,
                 &who,
-                a.reads.iter().map(|r| declared(step, r)),
-                a.produces.iter().map(|p| declared(step, p)),
+                instead,
+                a.reads.iter().map(|r| (declared(step, r), kind(r))),
+                a.produces.iter().map(|p| (declared(step, p), kind(p))),
             )?;
         }
         // A path a step arc runs writes must stay in the copy. A `command:` step's writes
@@ -280,13 +407,14 @@ pub(crate) fn plan_test(
         let Ok(sql) = std::fs::read_to_string(dir.join(path)) else {
             continue;
         };
-        let read = crate::introspect::read_sql_for_engine(&sql, &manifest.engine);
-        let assets = read.merged();
+        let assets = read_unfixturable_sql(manifest, &catalog, &sql).merged();
         let who = format!("hook '{slot}'");
         refuse_remote(
+            manifest,
             &who,
-            assets.inputs.into_iter(),
-            assets.outputs.iter().cloned(),
+            "a test cannot give a hook a fixture",
+            with_kinds(&assets, assets.inputs.iter()),
+            with_kinds(&assets, assets.outputs.iter()),
         )?;
         for path in assets
             .outputs
@@ -299,13 +427,14 @@ pub(crate) fn plan_test(
 
     // A break is SQL the engine runs too, so it is read and refused the same way.
     for (key, statements) in &test.breaks {
-        let read = crate::introspect::read_sql_for_engine(statements, &manifest.engine);
-        let assets = read.merged();
+        let assets = read_unfixturable_sql(manifest, &catalog, statements).merged();
         let who = format!("the break of {key}");
         refuse_remote(
+            manifest,
             &who,
-            assets.inputs.into_iter(),
-            assets.outputs.iter().cloned(),
+            "a break runs on its fixture alone",
+            with_kinds(&assets, assets.inputs.iter()),
+            with_kinds(&assets, assets.outputs.iter()),
         )?;
         for path in assets
             .outputs
@@ -316,28 +445,190 @@ pub(crate) fn plan_test(
         }
     }
 
+    // Every connection is attached in every DuckDB process a run starts. A database file
+    // outside the folder is not the test's to open, and one written to must stay in the copy.
+    let mut removed_connections = Vec::new();
+    for (name, conn) in &manifest.connections {
+        match catalog.get(&name.to_ascii_lowercase()) {
+            Some(ConnectionAssetTarget::LocalFile(path)) => {
+                if leaves_the_folder(path) {
+                    return Err(format!(
+                        "connection '{name}' opens {path}, outside the Protocol's folder, which \
+                         a test must not reach; keep its database file inside the folder"
+                    ));
+                }
+                if conn.read_only == Some(false) {
+                    keep_inside(&mut writes, &format!("connection '{name}'"), path.clone())?;
+                }
+            }
+            // Nothing kept reads a remote connection, or the test was refused above.
+            _ => removed_connections.push(name.clone()),
+        }
+    }
+
+    // The engine's own database is reached by a `sql:` step with no `connection:`; once
+    // each such step loads a fixture instead, the copy runs on DuckDB alone.
+    let through_engine: Vec<&Step> = manifest
+        .steps
+        .iter()
+        .filter(|step| {
+            step.connection.is_none() && resolved_step_connection(manifest, step).is_some()
+        })
+        .collect();
+    let engine_to_duckdb = !engine_is_duckdb(&manifest.engine)
+        && !through_engine.is_empty()
+        && through_engine
+            .iter()
+            .all(|step| tabled.contains(step.name.as_str()));
+
     Ok(TestPlan {
         removed_steps,
         placements,
         writes,
+        removed_connections,
+        engine_to_duckdb,
     })
 }
 
-/// Refuse the first URL in what `who` (`step 'x'`, `hook 'on_init'` or `the break of x`) reads, then in
-/// what it writes.
-fn refuse_remote(
-    who: &str,
-    mut reads: impl Iterator<Item = String>,
-    mut writes: impl Iterator<Item = String>,
-) -> std::result::Result<(), String> {
-    if let Some(url) = reads.find(|r| is_remote(r)) {
+/// Read a hook's or a break's SQL, which no fixture can stand in for. On a Protocol arc
+/// runs it is DuckDB SQL, read with the Protocol's connections; on one whose engine arc
+/// only reads, it is read in that engine's dialect, as before.
+fn read_unfixturable_sql(manifest: &Manifest, catalog: &ConnectionCatalog, sql: &str) -> StepSql {
+    if engine_is_runnable(&manifest.engine) {
+        crate::introspect::read_sql_with_connections(sql, "duckdb", None, catalog)
+    } else {
+        crate::introspect::read_sql_for_engine(sql, &manifest.engine)
+    }
+}
+
+/// Each name of `names` with the kind `assets` gives it.
+fn with_kinds<'a>(
+    assets: &'a crate::introspect::SqlAssets,
+    names: impl Iterator<Item = &'a String> + 'a,
+) -> impl Iterator<Item = (String, Option<AssetKind>)> + 'a {
+    names.map(|name| (name.clone(), assets.kinds.get(name).copied()))
+}
+
+/// Whether `alias` names a connection on another machine.
+fn is_remote_connection(catalog: &ConnectionCatalog, alias: &str) -> bool {
+    !matches!(
+        catalog.get(&alias.to_ascii_lowercase()),
+        Some(ConnectionAssetTarget::LocalFile(_))
+    )
+}
+
+/// A remote connection `step` reads: the one its query runs on, or the first a table it
+/// reads is on. `None` when it reads none.
+fn reads_a_remote_connection(
+    manifest: &Manifest,
+    catalog: &ConnectionCatalog,
+    step: &Step,
+    assets: &StepAssets,
+) -> Option<String> {
+    if let Some((alias, _)) = resolved_step_connection(manifest, step)
+        && is_remote_connection(catalog, alias)
+    {
+        return Some(alias.to_string());
+    }
+    assets
+        .reads
+        .iter()
+        .find(|r| is_on_connection(r, assets.declared_kind.get(*r).copied()))
+        .map(|r| connection_of(r).to_string())
+}
+
+/// Whether an asset of this kind named `name` is a table on a remote connection: remote,
+/// and not a URL.
+fn is_on_connection(name: &str, kind: Option<AssetKind>) -> bool {
+    kind == Some(AssetKind::Remote) && !is_remote(name)
+}
+
+/// The connection a remote connection asset is on: its name up to the first `.`
+/// (`app_db.public.orders`) or `:` (`app_db:`), as connection names hold neither.
+fn connection_of(name: &str) -> &str {
+    name.split(['.', ':']).next().unwrap_or(name)
+}
+
+/// `connection 'app_db'`, or for the implicit connection of a non-DuckDB `engine:`, which
+/// the manifest does not name, `the engine: postgres database`.
+fn describe_connection(manifest: &Manifest, alias: &str) -> String {
+    if alias.eq_ignore_ascii_case(IMPLICIT_ENGINE_ALIAS) {
+        format!("the engine: {} database", manifest.engine.trim())
+    } else {
+        format!("connection '{alias}'")
+    }
+}
+
+/// Where a table fixture for `step` lands: `.arc-test/fixtures/<step>.<ext>`, the
+/// extension the fixture's own in lower case. Refused when the file is not a type a table
+/// can be loaded from, or the step's name cannot be a file name.
+fn table_fixture_dest(key: &str, step: &str, fixture: &str) -> std::result::Result<String, String> {
+    let extension = Path::new(fixture)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .filter(|e| TABLE_FIXTURE_TYPES.contains(&e.as_str()))
+        .ok_or_else(|| {
+            format!(
+                "fixture '{key}': {fixture} is not a file a table can be loaded from; a table \
+                 fixture is a .{} file",
+                TABLE_FIXTURE_TYPES.join(", .")
+            )
+        })?;
+    if !is_file_name(step) {
         return Err(format!(
-            "{who} reads {url}, which a test cannot reach; read it through a fetch step and \
-             give that a fixture"
+            "fixture '{key}': the step name '{step}' cannot name a file in the test's copy; \
+             rename the step"
         ));
     }
-    if let Some(url) = writes.find(|w| is_remote(w)) {
-        return Err(format!("{who} writes {url}, which a test must not reach"));
+    Ok(format!("{TABLE_FIXTURES_DIR}/{step}.{extension}"))
+}
+
+/// Whether `name` can be one file name in a folder: not empty, not `.` or `..`, and
+/// holding no path separator, NUL or other control character.
+pub(crate) fn is_file_name(name: &str) -> bool {
+    !(name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains(['/', '\\'])
+        || name.chars().any(char::is_control))
+}
+
+/// Refuse the first URL or table on a remote connection in what `who` (`step 'x'`,
+/// `hook 'on_init'` or `the break of x`) reads, then in what it writes. `instead` says what
+/// to do about a table on a connection.
+fn refuse_remote(
+    manifest: &Manifest,
+    who: &str,
+    instead: &str,
+    reads: impl Iterator<Item = (String, Option<AssetKind>)>,
+    writes: impl Iterator<Item = (String, Option<AssetKind>)>,
+) -> std::result::Result<(), String> {
+    let on = |name: &str| describe_connection(manifest, connection_of(name));
+    for (name, kind) in reads {
+        if is_remote(&name) {
+            return Err(format!(
+                "{who} reads {name}, which a test cannot reach; read it through a fetch step \
+                 and give that a fixture"
+            ));
+        }
+        if is_on_connection(&name, kind) {
+            return Err(format!(
+                "{who} reads {name} on {}, which a test cannot reach; {instead}",
+                on(&name)
+            ));
+        }
+    }
+    for (name, kind) in writes {
+        if is_remote(&name) {
+            return Err(format!("{who} writes {name}, which a test must not reach"));
+        }
+        if is_on_connection(&name, kind) {
+            return Err(format!(
+                "{who} writes {name} on {}, which a test must not reach",
+                on(&name)
+            ));
+        }
     }
     Ok(())
 }
@@ -417,12 +708,20 @@ mod tests {
         }
     }
 
-    fn placement(key: &str, fixture: &str, dest: &str, statements: Option<&str>) -> Placement {
+    fn placement(
+        step: &str,
+        key: &str,
+        fixture: &str,
+        dest: &str,
+        statements: Option<&str>,
+    ) -> Placement {
         Placement {
             key: key.into(),
             fixture: fixture.into(),
             dest: dest.into(),
             statements: statements.map(str::to_string),
+            step_name: step.into(),
+            table_target: None,
         }
     }
 
@@ -453,6 +752,7 @@ mod tests {
             plan.placements,
             [placement(
                 "fetch",
+                "fetch",
                 "testdata/a.csv",
                 "build/raw/a.csv",
                 None
@@ -470,6 +770,7 @@ mod tests {
         assert_eq!(
             plan.placements,
             [placement(
+                "fetch",
                 "build/raw/data.csv",
                 "testdata/a.csv",
                 "build/raw/Data.csv",
@@ -546,8 +847,8 @@ mod tests {
         }
     }
 
-    // A hook and a break of another engine's Protocol are read in that engine's dialect, and
-    // DuckDB is not asked.
+    // A hook and a break of a Protocol whose engine arc only reads are read in that engine's
+    // dialect, and DuckDB is not asked.
     #[test]
     fn a_non_duckdb_protocols_hook_and_break_are_read_without_duckdb() {
         use crate::introspect::test_reading;
@@ -563,7 +864,7 @@ mod tests {
         )
         .unwrap();
         let manifest = Manifest::from_yaml_str(&format!(
-            "name: t\nengine: postgres\nhooks:\n  on_init:\n    name: setup\n    sql: hook.sql\nsteps:\n{MAKES_TABLE}"
+            "name: t\nengine: custom\nhooks:\n  on_init:\n    name: setup\n    sql: hook.sql\nsteps:\n{MAKES_TABLE}"
         ))
         .unwrap();
         let test = test_with(&[], &[("t", "DELETE FROM t WHERE k::text ~ '^1';")]);
@@ -680,8 +981,8 @@ mod tests {
         assert_eq!(
             plan.placements,
             [
-                placement("build/raw/a.csv", "x.csv", "build/raw/a.csv", None),
-                placement("build/raw/b.csv", "y.csv", "build/raw/b.csv", None)
+                placement("split", "build/raw/a.csv", "x.csv", "build/raw/a.csv", None),
+                placement("split", "build/raw/b.csv", "y.csv", "build/raw/b.csv", None)
             ]
         );
     }
@@ -744,10 +1045,397 @@ mod tests {
             plan.placements,
             [placement(
                 "fetch",
+                "fetch",
                 "testdata/a.csv",
                 "build/raw/a.csv",
                 Some("DELETE FROM fixture WHERE row = 1")
             )]
         );
+    }
+    // A hook and a break of a Protocol arc runs on another engine are DuckDB SQL: they run
+    // on the Protocol's own DuckDB database, so DuckDB is asked how to read them.
+    #[test]
+    fn a_runnable_non_duckdb_protocols_hook_and_break_are_read_as_duckdb() {
+        use crate::duckdb_lineage::Refusal;
+        use crate::introspect::test_reading;
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("hook.sql"),
+            "CREATE TABLE h AS SELECT 1 AS k;\n",
+        )
+        .unwrap();
+        let manifest = Manifest::from_yaml_str(
+            "name: t\nengine: postgres\nhooks:\n  on_init:\n    name: setup\n    sql: hook.sql\nsteps:\n  - name: s\n    command: \"true\"\n",
+        )
+        .unwrap();
+        let test = test_with(&[], &[("s", "DELETE FROM fixture WHERE row = 1;")]);
+        let asked = Rc::new(RefCell::new(Vec::<String>::new()));
+        let seen = Rc::clone(&asked);
+        let planned = test_reading::with(
+            move |sql| {
+                seen.borrow_mut().push(sql.to_string());
+                Err(Refusal::NotStarted {
+                    program: "duckdb".into(),
+                    reason: "not in this test".into(),
+                })
+            },
+            || {
+                let graph = AssetGraph::build(&manifest, dir.path());
+                plan_test(&manifest, &graph, dir.path(), &test)
+            },
+        );
+        assert!(planned.is_ok(), "{:?}", planned.err());
+        let asked = asked.borrow();
+        assert!(
+            asked.iter().any(|sql| sql.contains("CREATE TABLE h")),
+            "the hook was not read as DuckDB SQL: {asked:?}"
+        );
+        assert!(
+            asked.iter().any(|sql| sql.contains("DELETE FROM fixture")),
+            "the break was not read as DuckDB SQL: {asked:?}"
+        );
+    }
+
+    const APP_DB: &str =
+        "connections:\n  app_db:\n    type: postgres\n    host: 127.0.0.1\n    port: 9\n";
+    const RECENT: &str = "  - name: recent_orders\n    sql: recent.sql\n    connection: app_db\n";
+    const RECENT_SQL: &str = "SELECT id, amount FROM public.orders WHERE amount > 0";
+
+    /// Plan `test` against `manifest` (a whole `arcform.yaml`), with `files` beside it.
+    fn plan_manifest(
+        manifest: &str,
+        files: &[(&str, &str)],
+        test: &ProtocolTest,
+    ) -> std::result::Result<TestPlan, String> {
+        let dir = tempfile::tempdir().unwrap();
+        for (path, text) in files {
+            let full = dir.path().join(path);
+            std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+            std::fs::write(full, text).unwrap();
+        }
+        let manifest = Manifest::from_yaml_str(manifest).unwrap();
+        let graph = AssetGraph::build(&manifest, dir.path());
+        plan_test(&manifest, &graph, dir.path(), test)
+    }
+
+    fn table_placement(step: &str, key: &str, fixture: &str, dest: &str, table: &str) -> Placement {
+        Placement {
+            table_target: Some(table.into()),
+            ..placement(step, key, fixture, dest, None)
+        }
+    }
+
+    #[test]
+    fn unfixtured_remote_connection_step_refuses_test() {
+        let yaml = format!("name: t\n{APP_DB}steps:\n{RECENT}");
+        let err =
+            plan_manifest(&yaml, &[("recent.sql", RECENT_SQL)], &test_with(&[], &[])).unwrap_err();
+        assert_eq!(
+            err,
+            "step 'recent_orders' runs its query on connection 'app_db', which a test cannot \
+             reach; give the step a table fixture under fixtures:"
+        );
+
+        // The implicit connection of a top-level engine: is named by that engine.
+        let yaml =
+            "name: t\nengine: postgres\nsteps:\n  - name: recent_orders\n    sql: recent.sql\n";
+        let err =
+            plan_manifest(yaml, &[("recent.sql", RECENT_SQL)], &test_with(&[], &[])).unwrap_err();
+        assert_eq!(
+            err,
+            "step 'recent_orders' runs its query on the engine: postgres database, which a test \
+             cannot reach; give the step a table fixture under fixtures:"
+        );
+    }
+
+    #[test]
+    fn a_duckdb_step_reading_a_remote_connection_without_a_fixture_refuses_test() {
+        let yaml = format!("name: t\n{APP_DB}steps:\n  - name: copy\n    sql: copy.sql\n");
+        let sql = "CREATE TABLE local_orders AS SELECT * FROM app_db.public.orders;\n";
+        let err = plan_manifest(&yaml, &[("copy.sql", sql)], &test_with(&[], &[])).unwrap_err();
+        assert_eq!(
+            err,
+            "step 'copy' reads app_db.public.orders on connection 'app_db', which a test cannot \
+             reach; give the step a table fixture under fixtures:"
+        );
+        // It makes one table from the connection, so a table fixture stands in for it.
+        let plan = plan_manifest(
+            &yaml,
+            &[("copy.sql", sql)],
+            &test_with(&[("copy", "testdata/orders.csv")], &[]),
+        )
+        .unwrap();
+        assert_eq!(
+            plan.placements,
+            [table_placement(
+                "copy",
+                "copy",
+                "testdata/orders.csv",
+                ".arc-test/fixtures/copy.csv",
+                "local_orders"
+            )]
+        );
+    }
+
+    #[test]
+    fn a_duckdb_step_writing_a_remote_connection_refuses_test() {
+        let yaml = format!(
+            "name: t\n{}steps:\n  - name: push\n    sql: push.sql\n",
+            APP_DB.replace("port: 9\n", "port: 9\n    read_only: false\n")
+        );
+        let sql = "INSERT INTO app_db.public.orders SELECT 1 AS id;\n";
+        let err = plan_manifest(&yaml, &[("push.sql", sql)], &test_with(&[], &[])).unwrap_err();
+        assert_eq!(
+            err,
+            "step 'push' writes app_db.public.orders on connection 'app_db', which a test must \
+             not reach"
+        );
+        // A fixture cannot stand in for a step that writes to the connection.
+        let err = plan_manifest(
+            &yaml,
+            &[("push.sql", sql)],
+            &test_with(&[("push", "x.csv")], &[]),
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            "fixture 'push': step 'push' writes app_db.public.orders on connection 'app_db', and \
+             a fixture cannot stand in for a step that writes to a connection"
+        );
+    }
+
+    #[test]
+    fn a_check_or_measure_on_a_remote_connection_refuses_test() {
+        for kind in ["check: q.sql\n    risk: r", "measure: q.sql"] {
+            let yaml = format!(
+                "name: t\n{APP_DB}steps:\n  - name: q\n    {kind}\n    connection: app_db\n"
+            );
+            let files = [("q.sql", "SELECT id FROM orders WHERE amount < 0")];
+            let err = plan_manifest(&yaml, &files, &test_with(&[], &[])).unwrap_err();
+            assert_eq!(
+                err,
+                "step 'q' runs its query on connection 'app_db', which a test cannot reach; a \
+                 fixture cannot stand in for a check or a measure",
+                "{kind}"
+            );
+        }
+        // A check in DuckDB SQL naming a table on the connection is refused the same way.
+        let yaml = format!("name: t\n{APP_DB}steps:\n  - name: q\n    check: q.sql\n    risk: r\n");
+        let files = [("q.sql", "SELECT id FROM app_db.orders WHERE amount < 0")];
+        let err = plan_manifest(&yaml, &files, &test_with(&[], &[])).unwrap_err();
+        assert_eq!(
+            err,
+            "step 'q' reads app_db.orders on connection 'app_db', which a test cannot reach; a \
+             fixture cannot stand in for a check or a measure"
+        );
+    }
+
+    #[test]
+    fn remote_connection_hook_always_refuses_test() {
+        let yaml = format!(
+            "name: t\n{APP_DB}hooks:\n  on_init:\n    name: setup\n    sql: hook.sql\nsteps:\n{RECENT}"
+        );
+        let files = [
+            (
+                "hook.sql",
+                "CREATE TABLE seen AS SELECT count(*) AS n FROM app_db.orders;\n",
+            ),
+            ("recent.sql", RECENT_SQL),
+        ];
+        // Even with every step on the connection fixtured, the hook still reaches it.
+        let test = test_with(&[("recent_orders", "testdata/recent.csv")], &[]);
+        let err = plan_manifest(&yaml, &files, &test).unwrap_err();
+        assert_eq!(
+            err,
+            "hook 'on_init' reads app_db.orders on connection 'app_db', which a test cannot \
+             reach; a test cannot give a hook a fixture"
+        );
+    }
+
+    #[test]
+    fn local_sqlite_connection_outside_folder_refuses_test() {
+        let step = "steps:\n  - name: s\n    command: \"true\"\n";
+        for path in ["../outside.sqlite", "/var/outside.sqlite"] {
+            let yaml = format!(
+                "name: t\nconnections:\n  ext:\n    type: sqlite\n    path: {path}\n{step}"
+            );
+            let err = plan_manifest(&yaml, &[], &test_with(&[], &[])).unwrap_err();
+            assert_eq!(
+                err,
+                format!(
+                    "connection 'ext' opens {path}, outside the Protocol's folder, which a test \
+                     must not reach; keep its database file inside the folder"
+                )
+            );
+        }
+        let yaml = format!(
+            "name: t\nconnections:\n  ext:\n    type: sqlite\n    path: data/crm.sqlite\n{step}"
+        );
+        let plan = plan_manifest(&yaml, &[], &test_with(&[], &[])).unwrap();
+        assert!(plan.removed_connections.is_empty());
+        assert!(plan.writes.is_empty());
+        // One written to is a path the run checks again in the copy.
+        let yaml = yaml.replace(
+            "path: data/crm.sqlite\n",
+            "path: data/crm.sqlite\n    read_only: false\n",
+        );
+        let plan = plan_manifest(&yaml, &[], &test_with(&[], &[])).unwrap();
+        assert_eq!(
+            plan.writes,
+            [Write {
+                who: "connection 'ext'".into(),
+                path: "data/crm.sqlite".into()
+            }]
+        );
+    }
+
+    #[test]
+    fn table_fixture_replaces_single_table_remote_step() {
+        let files = [("recent.sql", RECENT_SQL)];
+        let yaml = format!("name: t\n{APP_DB}steps:\n{RECENT}");
+        let plan = plan_manifest(
+            &yaml,
+            &files,
+            &test_with(&[("recent_orders", "testdata/Recent.CSV")], &[]),
+        )
+        .unwrap();
+        assert_eq!(plan.removed_steps, Vec::<String>::new());
+        assert_eq!(
+            plan.placements,
+            [table_placement(
+                "recent_orders",
+                "recent_orders",
+                "testdata/Recent.CSV",
+                ".arc-test/fixtures/recent_orders.csv",
+                "recent_orders"
+            )]
+        );
+        assert_eq!(plan.removed_connections, ["app_db"]);
+        assert!(!plan.engine_to_duckdb);
+
+        // Keyed by the table it makes, spelt as the step writes it, under engine: postgres.
+        let yaml = "name: t\nengine: postgres\nsteps:\n  - name: recent\n    sql: recent.sql\n";
+        let files = [(
+            "recent.sql",
+            "-- the last week\nCREATE OR REPLACE TABLE analytics.Recent_Orders AS SELECT id FROM orders;\n",
+        )];
+        let plan = plan_manifest(
+            yaml,
+            &files,
+            &test_with(&[("recent_orders", "testdata/recent.parquet")], &[]),
+        )
+        .unwrap();
+        assert_eq!(
+            plan.placements,
+            [table_placement(
+                "recent",
+                "recent_orders",
+                "testdata/recent.parquet",
+                ".arc-test/fixtures/recent.parquet",
+                "Recent_Orders"
+            )]
+        );
+        assert!(plan.engine_to_duckdb);
+        assert!(plan.removed_connections.is_empty());
+    }
+
+    #[test]
+    fn the_engine_stays_while_a_step_runs_on_its_local_database() {
+        // engine: sqlite with its file declared runs a kept step on that file, so the copy
+        // keeps the engine.
+        let yaml = "name: t\nengine: sqlite\nconnections:\n  sqlite:\n    type: sqlite\n    path: data/crm.sqlite\nsteps:\n  - name: people\n    sql: people.sql\n";
+        let plan = plan_manifest(
+            yaml,
+            &[("people.sql", "SELECT name FROM people")],
+            &test_with(&[], &[]),
+        )
+        .unwrap();
+        assert!(!plan.engine_to_duckdb);
+        assert!(plan.removed_connections.is_empty());
+    }
+
+    #[test]
+    fn a_table_fixture_must_be_a_file_a_table_loads_from() {
+        let yaml = format!("name: t\n{APP_DB}steps:\n{RECENT}");
+        let err = plan_manifest(
+            &yaml,
+            &[("recent.sql", RECENT_SQL)],
+            &test_with(&[("recent_orders", "testdata/recent.txt")], &[]),
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            "fixture 'recent_orders': testdata/recent.txt is not a file a table can be loaded \
+             from; a table fixture is a .csv, .tsv, .parquet, .json, .jsonl, .ndjson, .xlsx file"
+        );
+    }
+
+    #[test]
+    fn a_step_name_that_cannot_be_a_file_name_cannot_take_a_table_fixture() {
+        let mut tried = Vec::new();
+        for name in ["a/b", "..", ".", "a\\b"] {
+            let yaml = format!(
+                "name: t\n{APP_DB}steps:\n  - name: '{name}'\n    sql: recent.sql\n    connection: app_db\n"
+            );
+            // A name the manifest itself refuses never reaches a test.
+            let Ok(manifest) = Manifest::from_yaml_str(&yaml) else {
+                continue;
+            };
+            tried.push(name);
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join("recent.sql"), RECENT_SQL).unwrap();
+            let graph = AssetGraph::build(&manifest, dir.path());
+            let test = test_with(&[(name, "x.csv")], &[]);
+            let err = plan_test(&manifest, &graph, dir.path(), &test).unwrap_err();
+            assert_eq!(
+                err,
+                format!(
+                    "fixture '{name}': the step name '{name}' cannot name a file in the test's \
+                     copy; rename the step"
+                )
+            );
+        }
+        assert!(!tried.is_empty(), "the manifest refused every name");
+        for name in ["", ".", "..", "a/b", "a\\b", "a\0b", "a\nb"] {
+            assert!(!is_file_name(name), "{name:?}");
+        }
+        assert!(is_file_name("recent_orders"));
+        assert!(is_file_name("it's"));
+    }
+
+    #[test]
+    fn a_remote_step_making_more_than_one_table_cannot_take_a_fixture() {
+        let yaml = format!("name: t\n{APP_DB}steps:\n  - name: copy\n    sql: copy.sql\n");
+        let sql = "CREATE TABLE a AS SELECT * FROM app_db.orders;\nCREATE TABLE b AS SELECT * FROM app_db.customers;\n";
+        let err = plan_manifest(
+            &yaml,
+            &[("copy.sql", sql)],
+            &test_with(&[("copy", "x.csv")], &[]),
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            "fixture 'copy': step 'copy' reads connection 'app_db', and a fixture stands in for \
+             such a step only when it is a sql: step that makes exactly one table and writes \
+             nothing else"
+        );
+    }
+
+    #[test]
+    fn table_fixture_refused_for_local_duckdb_table_step() {
+        let yaml = "name: t\nsteps:\n  - name: make\n    sql: make.sql\n";
+        let files = [("make.sql", "CREATE TABLE t AS SELECT * FROM local_orders;")];
+        for key in ["make", "t"] {
+            let err = plan_manifest(yaml, &files, &test_with(&[(key, "x.csv")], &[])).unwrap_err();
+            assert_eq!(
+                err,
+                format!(
+                    "fixture '{key}': step 'make' makes the table t, and a fixture stands in for \
+                     a file; give the fixture to the step that writes the file it reads"
+                )
+            );
+        }
     }
 }
