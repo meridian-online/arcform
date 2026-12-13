@@ -198,7 +198,8 @@ fn one_connection_each(
 /// repository and vetting check `arc run` makes ([`crate::engine::admit_connection_extensions`]),
 /// then each vetted extension's file checked against its pin under the manifest's
 /// `extensions:` for this DuckDB and platform. An extension with no pin is admitted, as
-/// `arc run` admits it with a warning. Nothing is installed: an extension that is not
+/// `arc run` admits it with a warning, and so is one linked into DuckDB, which has no file;
+/// one whose file, or this DuckDB's version or platform, cannot be read is refused. Nothing is installed: an extension that is not
 /// installed is left to the prelude, which skips its connection.
 fn refused_extensions(
     required: &[crate::connection::RequiredExtension],
@@ -211,15 +212,42 @@ fn refused_extensions(
             Err(Error::ExtensionRefused { refusals }) => return Some(refusals.join("; ")),
             Err(e) => return Some(e.to_string()),
         };
+    // Failing closed, as `check_extension_pins` does: an extension that cannot be told
+    // equal to its pin is not loaded.
+    let to_load: Vec<_> = vetted
+        .into_iter()
+        .filter(|entry| !on_hand.linked.contains(&entry.name.to_lowercase()))
+        .collect();
+    let first = to_load.first()?;
     let (Some(version), Some(platform)) = (&on_hand.version, &on_hand.platform) else {
-        return None;
+        return Some(format!(
+            "{} needs checking against its pin, and arc could not read this DuckDB's \
+             version and platform to choose one",
+            first.name
+        ));
     };
-    for entry in vetted {
+    for entry in to_load {
+        let name = entry.name.to_lowercase();
+        let installed = on_hand
+            .installed
+            .as_ref()
+            .is_none_or(|installed| installed.contains(&name));
+        let Some(path) = on_hand.paths.get(&name) else {
+            if installed {
+                return Some(format!(
+                    "{} is installed, and DuckDB names no file for it, so arc cannot \
+                     compare it with its pin",
+                    entry.name
+                ));
+            }
+            // Not installed: the prelude skips the connection, naming that.
+            continue;
+        };
         let pin = pins
             .get(&entry.name)
             .and_then(|by_version| by_version.get(&format!("v{version}")))
             .and_then(|by_platform| by_platform.get(platform));
-        let (Some(pin), Some(path)) = (pin, on_hand.paths.get(&entry.name.to_lowercase())) else {
+        let Some(pin) = pin else {
             continue;
         };
         let at = format!("{} on DuckDB v{version}, {platform}", entry.name);
@@ -881,10 +909,11 @@ pub(crate) fn failed_statements(answer: &Value) -> Vec<u64> {
 }
 
 /// The prefixes of the functions a connection's extension adds, each of which may send
-/// SQL to the connection's database or reach it outside the read-only catalogue
-/// (`postgres_query`, `postgres_execute`, `mysql_query`, `sqlite_scan`, `sqlite_attach`,
-/// `bigquery_query`, `bigquery_execute`, `snowflake_query` and their kin).
-const CONNECTION_FUNCTION_PREFIXES: [&str; 7] = [
+/// SQL to the connection's database, reach it outside the read-only catalogue, or write
+/// to it (`postgres_query`, `postgres_execute`, `mysql_query`, `sqlite_scan`,
+/// `sqlite_attach`, `bigquery_execute`, `snowflake_query`, `ducklake_expire_snapshots`,
+/// `ducklake_cleanup_old_files`, and their kin).
+const CONNECTION_FUNCTION_PREFIXES: [&str; 9] = [
     "postgres_",
     "mysql_",
     "sqlite_",
@@ -892,18 +921,34 @@ const CONNECTION_FUNCTION_PREFIXES: [&str; 7] = [
     "snowflake_",
     "athena_",
     "redshift_",
+    "ducklake_",
+    "md_",
 ];
 
+/// Words in a function's name that mark one which may run SQL or a plan handed to it
+/// as an argument, which the gate cannot read into, beyond [`crate::engine::RUNS_SQL`]:
+/// DuckDB 2.0.1's `query_table` and `json_serialize_plan` (which binds, so plans the
+/// remote query) among them, and any later one named alike. Failing
+/// closed: a harmless function so named (`current_query`) is refused too.
+const RUNS_SQL_WORDS: [&str; 5] = ["execute", "query", "serializ", "substrait", "prepare"];
+
+/// The functions named like [`RUNS_SQL_WORDS`] that only parse SQL text into a tree or
+/// back, and run nothing.
+const PARSES_ONLY: [&str; 2] = ["json_serialize_sql", "json_deserialize_sql"];
+
 /// Whether a call of `function` may send SQL to a connection's database: any function a
-/// connection's extension adds ([`CONNECTION_FUNCTION_PREFIXES`]), any `*_execute`, and
-/// DuckDB's own `query`, whose SQL is a string the gate cannot read into.
+/// connection's extension adds ([`CONNECTION_FUNCTION_PREFIXES`]), each function the
+/// extension guard knows runs SQL held in its argument ([`crate::engine::RUNS_SQL`]), and
+/// any whose name says it may run SQL or a plan given to it ([`RUNS_SQL_WORDS`]), save
+/// the parse-only ones ([`PARSES_ONLY`]).
 fn sends_sql_to_a_connection(function: &str) -> bool {
     let function = function.to_ascii_lowercase();
-    function == "query"
-        || function.ends_with("_execute")
+    crate::engine::RUNS_SQL.contains(&function.as_str())
         || CONNECTION_FUNCTION_PREFIXES
             .iter()
             .any(|prefix| function.starts_with(prefix))
+        || (RUNS_SQL_WORDS.iter().any(|word| function.contains(word))
+            && !PARSES_ONLY.contains(&function.as_str()))
 }
 
 /// The first function or table function called anywhere in a statement's serialised
@@ -1621,6 +1666,49 @@ mod tests {
         assert!(refused.contains(&hash), "{refused}");
     }
 
+    /// Failing closed: an extension that cannot be told equal to its pin is refused; one
+    /// linked into DuckDB, with no file, is admitted.
+    #[test]
+    fn a_connection_extension_that_cannot_be_checked_is_refused() {
+        let required = [crate::connection::RequiredExtension {
+            name: "zipfs".into(),
+            repository: "community".into(),
+            min_duckdb: None,
+            connection: "c".into(),
+        }];
+        let none = crate::engine::ExtensionPins::new();
+
+        let mut no_platform = installed(&["zipfs"]);
+        no_platform.paths.insert(
+            "zipfs".into(),
+            PathBuf::from("/nowhere/zipfs.duckdb_extension"),
+        );
+        no_platform.platform = None;
+        let refused = refused_extensions(&required, &none, &no_platform).unwrap();
+        assert!(
+            refused.contains("could not read this DuckDB's version and platform"),
+            "{refused}"
+        );
+
+        let mut no_version = installed(&["zipfs"]);
+        no_version.version = None;
+        assert!(refused_extensions(&required, &none, &no_version).is_some());
+
+        // Installed, and DuckDB names no file for it.
+        let refused = refused_extensions(&required, &none, &installed(&["zipfs"])).unwrap();
+        assert!(refused.contains("names no file for it"), "{refused}");
+
+        // Linked in: nothing to hash, admitted even with nothing else readable.
+        let mut linked = installed(&["zipfs"]);
+        linked.linked.insert("zipfs".into());
+        linked.version = None;
+        linked.platform = None;
+        assert_eq!(refused_extensions(&required, &none, &linked), None);
+
+        // Not installed: left to the prelude, which skips the connection by that.
+        assert_eq!(refused_extensions(&required, &none, &installed(&[])), None);
+    }
+
     /// An unreachable Postgres host does not hold the command: each declared Postgres
     /// connection is given a short connect timeout unless it sets its own.
     #[test]
@@ -1726,6 +1814,32 @@ mod tests {
             ),
             ("SELECT * FROM query('SELECT * FROM t')", "query"),
             (
+                "SELECT * FROM json_execute_serialized_sql(json_serialize_sql('SELECT * FROM query(''SELECT 42 AS x'')'))",
+                "json_execute_serialized_sql",
+            ),
+            (
+                "SELECT * FROM json_execute_serialized_sql(json_serialize_sql('SELECT * FROM postgres_execute(''app_db'', ''DELETE FROM t'')'))",
+                "json_execute_serialized_sql",
+            ),
+            (
+                "SELECT json_serialize_plan('SELECT 1')",
+                "json_serialize_plan",
+            ),
+            ("SELECT * FROM query_table('t')", "query_table"),
+            (
+                "SELECT * FROM from_substrait('\\x00'::BLOB)",
+                "from_substrait",
+            ),
+            (
+                "SELECT * FROM ducklake_expire_snapshots('lake')",
+                "ducklake_expire_snapshots",
+            ),
+            (
+                "SELECT * FROM ducklake_cleanup_old_files('lake')",
+                "ducklake_cleanup_old_files",
+            ),
+            ("SELECT * FROM md_run_query('x')", "md_run_query"),
+            (
                 "SELECT upper(x) FROM (SELECT any_execute('a') AS x)",
                 "any_execute",
             ),
@@ -1743,6 +1857,15 @@ mod tests {
         }
         let read = query(dir.path(), "SELECT count(*) FROM crm.main.orders", 10, None).unwrap();
         assert_eq!(read["results"][0]["rows"], json!([[3]]));
+        // Parse-only functions stay admitted, and so does a name merely starting `md`.
+        let parsed = query(
+            dir.path(),
+            "SELECT json_serialize_sql('SELECT 1') IS NOT NULL, md5('a') IS NOT NULL",
+            10,
+            None,
+        )
+        .unwrap();
+        assert_eq!(parsed["results"][0]["rows"], json!([[true, true]]));
     }
 
     /// The passthrough refusal is for a Protocol whose connections are attached: one with
@@ -1752,6 +1875,14 @@ mod tests {
         let dir = protocol("steps: []\n", "CREATE TABLE t AS SELECT 1 AS a;");
         let answer = query(dir.path(), "SELECT * FROM query('SELECT 2 AS b')", 10, None).unwrap();
         assert_eq!(answer["results"][0]["rows"], json!([[2]]));
+        let answer = query(
+            dir.path(),
+            "SELECT * FROM json_execute_serialized_sql(json_serialize_sql('SELECT 3 AS c'))",
+            10,
+            None,
+        )
+        .unwrap();
+        assert_eq!(answer["results"][0]["rows"], json!([[3]]));
     }
 
     /// A local base table is found and described with nothing attached; a view, which may

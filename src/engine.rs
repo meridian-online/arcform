@@ -1813,7 +1813,7 @@ const PARSER_SWITCHES: [&str; 2] = ["allow_parser_override_extension", "current_
 /// takes a single `SELECT` alone (`src/function/table/query_function.cpp:90-93`,
 /// `extension/json/json_functions/json_serialize_sql.cpp:170-203`), and no function a
 /// `SELECT` calls sets a setting, so what they run cannot be an `INSTALL` or a parser switch.
-const RUNS_SQL: [&str; 2] = ["query", "json_execute_serialized_sql"];
+pub(crate) const RUNS_SQL: [&str; 2] = ["query", "json_execute_serialized_sql"];
 
 /// The words after which a name is one a statement declares or writes to, and a column list
 /// can follow it: `CREATE TABLE query (a INT)` makes a table called `query`. DuckDB takes no
