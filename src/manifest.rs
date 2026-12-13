@@ -208,8 +208,8 @@ pub struct Manifest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub db: Option<String>,
 
-    /// Named service credentials that `arc` materialises as DuckDB `CREATE TEMP SECRET`
-    /// statements for SQL, check, and measure steps that opt into them. Holds only logical
+    /// Named service credential declarations for DuckDB `CREATE TEMP SECRET` prelude
+    /// generation (`arcform::spec::build_secret_prelude`). Holds only logical
     /// environment-variable names and non-secret metadata, never secret values. Insertion
     /// order is preserved for deterministic prelude generation.
     #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
@@ -714,9 +714,10 @@ pub struct Step {
     )]
     pub extensions: Vec<String>,
 
-    /// Secrets this step opts into: top-level `secrets:` keys for `sql:`/`check:`/`measure:`
+    /// Secrets declared for this step: top-level `secrets:` keys for `sql:`/`check:`/`measure:`
     /// steps, or logical environment-variable names for `command:` and `op: uv@1` steps.
-    /// Refused on other `op:` steps (which declare secrets in `with:`).
+    /// Refused on other `op:` steps (which declare secrets in `with:`). Validated at load and
+    /// discovered by `arcform::spec::required_secrets`.
     #[serde(
         default,
         skip_serializing_if = "Vec::is_empty",

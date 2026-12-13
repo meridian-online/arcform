@@ -212,10 +212,11 @@
 //! OS keychain or filesystem I/O):
 //!
 //! - [`ServiceSecret`], [`ServiceSecretType`]: top-level `secrets:` service
-//!   credential declarations in `arcform.yaml` (names and non-secret metadata only)
+//!   credential declarations in `arcform.yaml` (names and non-secret metadata only;
+//!   `ai` maps to the community `ai` extension, refused before a run while unvetted)
 //! - [`SecretRequirement`], [`SecretConsumer`], [`DeclaredSecret`],
-//!   [`SecretSourceKind`], [`required_secrets`]: deduplicated secret discovery
-//!   across top-level `secrets:`, step and hook `secrets:`, operators, and `notify:`
+//!   [`required_secrets`]: deduplicated secret discovery across top-level `secrets:`,
+//!   step and hook `secrets:`, operators, and `notify:`
 //! - [`RequiredSecretExtension`], [`SecretPreludeOptions`], [`SecretPrelude`],
 //!   [`build_secret_prelude`]: pure DuckDB `INSTALL`/`LOAD`/`CREATE TEMP SECRET`
 //!   prelude builder
@@ -401,6 +402,5 @@ pub use crate::report_resolve::{
 };
 pub use crate::secrets::{
     DeclaredSecret, RequiredSecretExtension, SecretConsumer, SecretPrelude, SecretPreludeOptions,
-    SecretRequirement, SecretSourceKind, ServiceSecret, ServiceSecretType, build_secret_prelude,
-    required_secrets,
+    SecretRequirement, ServiceSecret, ServiceSecretType, build_secret_prelude, required_secrets,
 };

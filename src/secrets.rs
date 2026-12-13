@@ -15,11 +15,18 @@ use crate::contract::is_secret_key;
 use crate::error::{Error, Result};
 use crate::manifest::{Manifest, Step};
 
-/// Supported top-level `secrets:` service types that materialise as DuckDB
-/// `CREATE TEMP SECRET` statements when a SQL, check, or measure step opts into them.
+/// Supported top-level `secrets:` service types for DuckDB `CREATE TEMP SECRET`
+/// prelude generation.
+///
+/// Core-backed types (`s3`, `r2`, `gcs`, `http`, `huggingface`, `bearer` -> `httpfs`;
+/// `azure` -> `azure`) use DuckDB core extensions. [`ServiceSecretType::Ai`] maps to
+/// the community `ai` extension, which is checked against `src/vetted_extensions.json`
+/// before a run and refused while unvetted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ServiceSecretType {
+    /// DuckDB community `ai` extension (`TYPE duckdb_ai`). Subject to the vetted-extension
+    /// guard before a run (refused while `ai` is not on the vetted list).
     Ai,
     S3,
     R2,
@@ -46,7 +53,7 @@ pub struct ServiceSecret {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope: Option<String>,
     /// Non-secret provider qualifier (for example `openai` or `anthropic` for `ai`,
-    /// or `config` / `credential_chain` where DuckDB supports it).
+    /// or `config` / `service_principal` / `access_token` where supported).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider: Option<String>,
     /// Non-secret region for `s3`, `r2`, or `gcs`.
@@ -112,20 +119,6 @@ pub struct DeclaredSecret {
     pub sensitive: bool,
     /// Every manifest consumer referencing this variable, in first-seen order.
     pub consumers: Vec<SecretConsumer>,
-}
-
-/// Where a resolved secret value came from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SecretSourceKind {
-    /// Process environment (`std::env`).
-    ProcessEnv,
-    /// Explicit JSON object piped to `--secrets-stdin`.
-    SecretsStdin,
-    /// Explicit `--secrets-file <path>` (JSON or dotenv, `0600`/`0400` on Unix).
-    SecretsFile,
-    /// Manifest `dotenv:` file.
-    Dotenv,
 }
 
 /// One DuckDB extension required by one or more top-level `secrets:` declarations.
@@ -335,7 +328,7 @@ impl ServiceSecretType {
             extension_repo: "core",
             allowed_slots: S3_SLOTS,
             allowed_options: &["url_style", "use_ssl", "url_compatibility_mode"],
-            allowed_providers: &["config", "credential_chain"],
+            allowed_providers: &["config"],
             allows_region: true,
             allows_endpoint: true,
             allows_account_id: false,
@@ -345,7 +338,7 @@ impl ServiceSecretType {
             extension_repo: "core",
             allowed_slots: R2_SLOTS,
             allowed_options: &["url_style", "use_ssl", "url_compatibility_mode"],
-            allowed_providers: &["config", "credential_chain"],
+            allowed_providers: &["config"],
             allows_region: true,
             allows_endpoint: true,
             allows_account_id: true,
@@ -355,7 +348,7 @@ impl ServiceSecretType {
             extension_repo: "core",
             allowed_slots: GCS_SLOTS,
             allowed_options: &["url_style", "use_ssl"],
-            allowed_providers: &["config", "credential_chain"],
+            allowed_providers: &["config"],
             allows_region: true,
             allows_endpoint: true,
             allows_account_id: false,
@@ -365,13 +358,7 @@ impl ServiceSecretType {
             extension_repo: "core",
             allowed_slots: AZURE_SLOTS,
             allowed_options: &["account_name", "chain", "endpoint_suffix", "http_proxy"],
-            allowed_providers: &[
-                "config",
-                "credential_chain",
-                "managed_identity",
-                "service_principal",
-                "access_token",
-            ],
+            allowed_providers: &["config", "service_principal", "access_token"],
             allows_region: false,
             allows_endpoint: true,
             allows_account_id: false,
@@ -779,6 +766,20 @@ pub(crate) fn validate_service_secret(name: &str, secret: &ServiceSecret) -> Res
                     "{ctx}.env: secret type 'azure' cannot mix multiple authentication modes"
                 )));
             }
+            if let Some(ref provider) = secret.provider {
+                let expected = if has_conn || has_key {
+                    "config"
+                } else if has_bearer {
+                    "access_token"
+                } else {
+                    "service_principal"
+                };
+                if provider != expected {
+                    return Err(Error::ManifestValidation(format!(
+                        "{ctx}.provider '{provider}' does not match the declared azure env: auth mode (expected '{expected}')"
+                    )));
+                }
+            }
         }
         ServiceSecretType::Http => {
             let has_bearer = secret.env.contains_key("bearer_token");
@@ -1099,20 +1100,70 @@ where
     Ok(found.into_values().collect())
 }
 
-/// All DuckDB extensions required by the top-level `secrets:` declarations in `manifest`,
-/// deduplicated in declaration order.
+/// DuckDB extensions required by top-level `secrets:` entries referenced by at least one
+/// SQL, check, or measure step or SQL hook in `manifest`, deduplicated in first-seen order.
+///
+/// Unreferenced top-level `secrets:` declarations are skipped so an unused declaration does
+/// not trigger extension checks or refusals for a run that never loads it.
 pub(crate) fn manifest_secret_extensions(manifest: &Manifest) -> Vec<RequiredSecretExtension> {
     let mut extensions: Vec<RequiredSecretExtension> = Vec::new();
-    for (name, secret) in &manifest.secrets {
-        let desc = secret.r#type.descriptor();
-        record_required_extension(
-            &mut extensions,
-            desc.extension_name,
-            desc.extension_repo,
-            name,
-        );
+    let hooks = [
+        manifest.hooks.on_init.as_ref(),
+        manifest.hooks.on_success.as_ref(),
+        manifest.hooks.on_failure.as_ref(),
+        manifest.hooks.on_exit.as_ref(),
+    ];
+    let sql_steps = manifest
+        .steps
+        .iter()
+        .chain(hooks.into_iter().flatten())
+        .filter(|step| step.sql_file().is_some());
+    for step in sql_steps {
+        for name in &step.secrets {
+            let Some(secret) = manifest.secrets.get(name) else {
+                continue;
+            };
+            let desc = secret.r#type.descriptor();
+            record_required_extension(
+                &mut extensions,
+                desc.extension_name,
+                desc.extension_repo,
+                name,
+            );
+        }
     }
     extensions
+}
+
+/// Fail closed before step 1 when a manifest declares step-level or hook-level `secrets:`
+/// that runtime execution does not yet inject, so a secret-bearing step never runs
+/// silently unauthenticated.
+pub(crate) fn refuse_unwired_step_secrets(manifest: &Manifest) -> Result<()> {
+    for step in &manifest.steps {
+        if !step.secrets.is_empty() {
+            return Err(Error::ManifestValidation(format!(
+                "step '{}': runtime secret injection and DuckDB secret prelude execution are \
+                 not yet wired in this build",
+                step.name
+            )));
+        }
+    }
+    for (label, hook_opt) in [
+        ("hooks.on_init", &manifest.hooks.on_init),
+        ("hooks.on_success", &manifest.hooks.on_success),
+        ("hooks.on_failure", &manifest.hooks.on_failure),
+        ("hooks.on_exit", &manifest.hooks.on_exit),
+    ] {
+        if let Some(hook) = hook_opt
+            && !hook.secrets.is_empty()
+        {
+            return Err(Error::ManifestValidation(format!(
+                "{label}: runtime secret injection and DuckDB secret prelude execution are \
+                 not yet wired in this build"
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn record_required_extension(
@@ -2139,5 +2190,82 @@ steps:
         assert!(by_var["OP_ENC_KEY"].sensitive);
         assert!(by_var["HOOK_SECRET"].required);
         assert!(by_var["HOOK_SECRET"].sensitive);
+    }
+
+    #[test]
+    fn manifest_secret_extensions_checks_only_referenced_sql_secrets_and_refuses_credential_chain()
+    {
+        let yaml = r#"
+name: ext_scope_demo
+secrets:
+  unused_ai:
+    type: ai
+    provider: openai
+    env:
+      api_key: OPENAI_API_KEY
+  active_lake:
+    type: s3
+    env:
+      key_id: LAKE_KEY
+      secret: LAKE_SECRET
+steps:
+  - name: query
+    sql: models/q.sql
+    secrets: [active_lake]
+"#;
+        let manifest = Manifest::from_yaml_str(yaml).expect("valid manifest");
+        // Only referenced `active_lake` (httpfs) is returned; unreferenced `unused_ai` is ignored.
+        assert_eq!(
+            manifest_secret_extensions(&manifest),
+            vec![RequiredSecretExtension {
+                name: "httpfs".to_string(),
+                repository: "core".to_string(),
+                secrets: vec!["active_lake".to_string()],
+            }]
+        );
+
+        // `provider: credential_chain` on s3 is refused (requires DuckDB `aws` extension and
+        // contradicts mandatory explicit `env.key_id`/`env.secret`).
+        let bad_chain = r#"
+name: bad_s3_provider
+secrets:
+  lake:
+    type: s3
+    provider: credential_chain
+    env:
+      key_id: LAKE_KEY
+      secret: LAKE_SECRET
+"#;
+        let err = Manifest::from_yaml_str(bad_chain).expect_err("credential_chain on s3 refused");
+        assert!(
+            err.to_string()
+                .contains("provider 'credential_chain' is not supported"),
+            "unexpected error: {err}"
+        );
+
+        // Mismatched provider on azure is refused.
+        let bad_azure = r#"
+name: bad_azure_provider
+secrets:
+  az:
+    type: azure
+    provider: service_principal
+    env:
+      connection_string: AZ_CONN
+"#;
+        let err =
+            Manifest::from_yaml_str(bad_azure).expect_err("mismatched azure provider refused");
+        assert!(
+            err.to_string()
+                .contains("does not match the declared azure env: auth mode"),
+            "unexpected error: {err}"
+        );
+
+        // Fail-closed guard refuses running a manifest with step-level secrets until wired.
+        let err = refuse_unwired_step_secrets(&manifest).expect_err("unwired step secrets refused");
+        assert!(
+            err.to_string().contains("not yet wired"),
+            "unexpected error: {err}"
+        );
     }
 }

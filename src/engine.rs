@@ -3254,7 +3254,9 @@ pub(crate) fn check_extension_installs_with_secrets(
     for ext in secret_extensions {
         match ext.repository.as_str() {
             "core" => {
-                add_new(&mut recorded, [ext.name.clone()]);
+                // Core secret extensions (`httpfs`, `azure`) are permitted without a vetted-list
+                // entry. Do not pre-record them in `recorded`: the run log records extensions
+                // that steps actually install or report loaded.
             }
             "community" => match vetted.iter().find(|entry| entry.name == ext.name) {
                 Some(entry) if entry.source == ExtensionSource::Community => {
@@ -8242,7 +8244,8 @@ mod extension_tests {
             other => panic!("expected ExtensionRefused, got {other:?}"),
         }
 
-        // Core extensions (`httpfs`, `azure`) are admitted and recorded, not treated as community pins.
+        // Core extensions (`httpfs`, `azure`) are admitted without requiring a community pin
+        // and without pre-recording extensions that no SQL step has installed or loaded yet.
         let core = vec![
             RequiredSecretExtension {
                 name: "httpfs".to_string(),
@@ -8259,7 +8262,7 @@ mod extension_tests {
             check_extension_installs_with_secrets(&[], &core, Some(&v("2.0.1")), &engine)
                 .expect("core secret extensions are allowed");
         assert!(installs.installed.is_empty());
-        assert_eq!(installs.recorded, vec!["httpfs", "azure"]);
+        assert!(installs.recorded.is_empty());
 
         // A vetted community extension flows into `installed` so `check_extension_pins` verifies it.
         let vetted_comm = vec![RequiredSecretExtension {

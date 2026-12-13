@@ -1099,6 +1099,9 @@ pub fn run_with_options(
             info.version.as_ref(),
         );
     }
+    // Fail closed before step 1 when a manifest declares step/hook secrets that runtime
+    // execution does not yet inject, so a secret-bearing step never runs unauthenticated.
+    crate::secrets::refuse_unwired_step_secrets(&manifest)?;
     let stdout_style = terminal::Style::stdout();
     if manifest.steps.is_empty() {
         println!("{}", stdout_style.dimmed("No steps defined."));
@@ -14380,6 +14383,77 @@ steps:
                 .engine
                 .extensions_unreported
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn run_log_skips_unused_secret_extensions_and_refuses_unwired_or_unvetted_step_secrets() {
+        // 1. An unused top-level s3 secret does not inject `httpfs` into the run record's extensions.
+        let unused = tempfile::tempdir().unwrap();
+        setup_project(
+            unused.path(),
+            "name: unused_secret\ndb: u.duckdb\nsecrets:\n  lake:\n    type: s3\n    env:\n      key_id: LAKE_KEY\n      secret: LAKE_SECRET\nsteps:\n  - name: ok\n    sql: models/ok.sql\n",
+            &[("models/ok.sql", "SELECT 1;\n")],
+        );
+        let engine = MockEngine::new();
+        let state = MockStateBackend::new();
+        run(unused.path(), &engine, &state, false).expect("unused secret runs cleanly");
+        assert!(
+            only_contract(unused.path())
+                .run
+                .engine
+                .extensions
+                .unwrap_or_default()
+                .is_empty(),
+            "unused top-level s3 secret must not record httpfs in run.engine.extensions"
+        );
+
+        // 2. A step declaring `secrets:` fails closed before step 1 rather than running unauthenticated.
+        let unwired = tempfile::tempdir().unwrap();
+        setup_project(
+            unwired.path(),
+            "name: unwired_secret\ndb: w.duckdb\nsecrets:\n  lake:\n    type: s3\n    env:\n      key_id: LAKE_KEY\n      secret: LAKE_SECRET\nsteps:\n  - name: q\n    sql: models/q.sql\n    secrets: [lake]\n",
+            &[("models/q.sql", "SELECT 1;\n")],
+        );
+        let engine = MockEngine::new();
+        let state = MockStateBackend::new();
+        let err = run(unwired.path(), &engine, &state, false)
+            .expect_err("unwired step secrets must fail closed before step 1");
+        assert!(
+            err.to_string().contains("not yet wired"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            !engine
+                .calls
+                .borrow()
+                .iter()
+                .any(|c| matches!(c, MockCall::Sql { .. } | MockCall::Command { .. })),
+            "no step may execute when step secrets are refused"
+        );
+
+        // 3. A SQL step referencing an unvetted community `ai` secret is refused by the extension guard.
+        let unvetted = tempfile::tempdir().unwrap();
+        setup_project(
+            unvetted.path(),
+            "name: unvetted_ai\ndb: a.duckdb\nsecrets:\n  openai:\n    type: ai\n    provider: openai\n    env:\n      api_key: OPENAI_API_KEY\nsteps:\n  - name: q\n    sql: models/q.sql\n    secrets: [openai]\n",
+            &[("models/q.sql", "SELECT 1;\n")],
+        );
+        let engine = MockEngine::new();
+        let state = MockStateBackend::new();
+        let err = run(unvetted.path(), &engine, &state, false)
+            .expect_err("unvetted community ai secret must be refused");
+        assert!(
+            matches!(err, Error::ExtensionRefused { .. }),
+            "expected ExtensionRefused, got {err:?}"
+        );
+        assert!(
+            !engine
+                .calls
+                .borrow()
+                .iter()
+                .any(|c| matches!(c, MockCall::Sql { .. } | MockCall::Command { .. })),
+            "no step may execute when extension guard refuses"
         );
     }
 }
