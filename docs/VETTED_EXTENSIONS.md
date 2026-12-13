@@ -38,6 +38,49 @@ INSTALL textplot FROM query_farm;
 LOAD textplot FROM query_farm;
 ```
 
+### Pinned repositories
+
+arc admits an extension repository other than DuckDB's own (`core`) and the community registry only through its table of pinned repositories, `PINNED_REPOSITORIES` in `src/engine.rs`. Each entry holds the repository's alias, its `WITH PREFIX` URL, every one of its full public keys and the oldest DuckDB release that installs from it, and arc registers it only under that alias with those keys, as above for Query.Farm, which is the table's one entry today. A repository is never registered by host name, which DuckDB 2.0.1 answers by fetching and trusting whatever keys that host serves.
+
+## Extensions a connection needs
+
+A Protocol's `connections:` (see `docs/ARCHITECTURE.md`, "Connections to other databases") attach through DuckDB extensions, and each extension a connection needs goes through the same checks as an `INSTALL` in a step's SQL, before any step runs:
+
+| connection type | extension | from | what `arc run` does today |
+|---|---|---|---|
+| `postgres` | `postgres` | `core` | installs and loads it |
+| `mysql` | `mysql` | `core` | installs and loads it |
+| `sqlite` | `sqlite` | `core` | installs and loads it |
+| `ducklake` | `ducklake` (and `httpfs` for an `s3://` or `http(s)://` data path) | `core` | installs and loads them |
+| `motherduck` | `motherduck` | `core` | installs and loads it; refuses a connection with no token |
+| `duckdb` | none | | attaches the file |
+| `bigquery` | `bigquery` | `community` | refuses: not on the list |
+| `snowflake` | `snowflake` | `community` | refuses: not on the list |
+| `athena` | `athena` | AWS's extension repository | refuses: no key pinned |
+| `redshift` | `redshift` | AWS's extension repository | refuses: no key pinned |
+
+A `community` connection extension joins the list as any other does (below), and is then pinned under `extensions:` and hashed again at the end of the run. Until then the run is refused naming it:
+
+```
+connection 'wh' needs the bigquery extension from community, and bigquery is not on the vetted list as a community extension
+```
+
+`athena` and `redshift` come from AWS's own signed repository, which needs DuckDB 2.0.1 or later and an entry in the pinned repository table. arc has pinned no key for it yet, so a connection of either type is refused on every DuckDB version. On DuckDB 2.0.0 the refusal names the version:
+
+```
+connection 'wh' needs the athena extension from the AWS extension repository, which needs DuckDB >=2.0.1, and this engine is DuckDB 2.0.0
+```
+
+and on 2.0.1 or later, the key:
+
+```
+connection 'wh' needs the athena extension, and arc has pinned no public key for the AWS extension repository yet, so it cannot install from it
+```
+
+The repository joins the table, and the two types become runnable, once its keys are pinned in full and an extension from it has been run on data as the list's entries were.
+
+The session prelude's `INSTALL` is skipped for an extension the DuckDB command line has linked in, and is not listed under `skipped_installs`, which records only statements in the Protocol's own files. What the prelude loads is listed under `extensions` in the run log like any other loaded extension. `arc sql query` and `arc table describe` install nothing: they load a connection's extension only when it is already installed and `arc run` would admit it, and otherwise leave that connection unattached with the reason.
+
 ## What `arc run` refuses
 
 - `INSTALL <name> FROM community` or `LOAD <name> FROM community`, when `<name>` is not on the list with source `community`.

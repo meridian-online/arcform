@@ -17,7 +17,7 @@ Catalogue path beyond M1: M2 (3–5 pipelines + settled entry convention) → M3
 
 1. **Asset-centric, not step-centric.** Nodes are data outputs; edges are data dependencies. The engine understands what data flows where, not just what commands run when.
 2. **Local-first.** Single binary, no cloud dependencies, no ops overhead.
-3. **Structurally transparent.** SQL steps are not black boxes — arc reads what each statement loads, depends on and exports from DuckDB's own parse of it (sqlparser-rs for a Protocol on another engine).
+3. **Structurally transparent.** SQL steps are not black boxes — arc reads what each statement loads, depends on and exports from DuckDB's own parse of it (sqlparser-rs for a query sent to another database through a connection).
 4. **Composable by design.** YAML manifests, discrete reusable steps, clear input/output contracts.
 
 ## Decisions
@@ -28,7 +28,7 @@ Design decisions and their rationale live in the project's private planning repo
 
 The build track is maintained in the project's private planning repo. In plain terms:
 
-- **Shipped:** scaffolding, step execution, manifest validation, engine preflight, SQL passthrough, shell commands, progress feedback, assets, SQL introspection, run state, local-remote parity, step preconditions, execution resilience, parameterisation, lifecycle hooks.
+- **Shipped:** scaffolding, step execution, manifest validation, engine preflight, SQL passthrough, shell commands, progress feedback, assets, SQL introspection, run state, local-remote parity, step preconditions, execution resilience, parameterisation, lifecycle hooks, connections to other databases.
 - **Sprint focus:** the `brewtrend` reference pipeline (M1) on the Data Package standard (M0).
 - **Resequenced:** the registry — scaffolding merged; the distribution phase (M3+) is deferred behind content.
 - **Planned:** multi-engine dialects, lineage visualisation, parallel execution, typed executors, scheduling, secrets.
