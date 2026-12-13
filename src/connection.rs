@@ -30,7 +30,7 @@ pub use prelude::{
 // Read by the runner and the check reader in later changes.
 #[allow(unused_imports)]
 pub(crate) use passthrough::{
-    PassthroughQuery, extract_passthrough_query, render_check_passthrough_expr,
+    CheckPassthrough, PassthroughQuery, extract_passthrough_query, render_check_passthrough_expr,
     render_passthrough_sql,
 };
 // Read by the runner, the asset graph and run-record redaction in later changes.
@@ -141,6 +141,16 @@ impl ConnectionType {
             Self::Snowflake => "snowflake",
             Self::Redshift => "redshift",
             Self::Athena => "generic",
+        }
+    }
+
+    /// The SQL dialect a passthrough step on this type is read in: DuckDB's for the types
+    /// DuckDB runs the query of itself (`sqlite`, `duckdb`, `ducklake`, `motherduck`),
+    /// which have no `*_query` function, and [`Self::dialect_name`] for the rest.
+    pub(crate) fn passthrough_dialect(self) -> &'static str {
+        match self {
+            Self::Sqlite | Self::Duckdb | Self::Ducklake | Self::Motherduck => "duckdb",
+            _ => self.dialect_name(),
         }
     }
 

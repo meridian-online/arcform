@@ -3694,17 +3694,28 @@ pub(crate) fn check_connection_extensions(
             "core" => continue,
             "community" => ExtensionSource::Community.alias(),
             alias => {
-                let needs = |min: &str| {
-                    semver::Version::parse(min)
-                        .ok()
-                        .filter(|min| engine_version.is_none_or(|found| found < min))
-                };
-                let too_old = ext
+                let floors: Vec<&str> = ext
                     .min_duckdb
                     .iter()
                     .map(String::as_str)
                     .chain(pinned_repository(alias).map(|repo| repo.min_duckdb))
-                    .filter_map(needs)
+                    .collect();
+                // A floor arc cannot read is not dropped: it refuses.
+                if let Some(bad) = floors
+                    .iter()
+                    .find(|min| semver::Version::parse(min).is_err())
+                {
+                    refusals.push(format!(
+                        "{at} from the {} extension repository, which needs DuckDB >={bad}, \
+                         and arc cannot read that version",
+                        repository_label(alias)
+                    ));
+                    continue;
+                }
+                let too_old = floors
+                    .iter()
+                    .filter_map(|min| semver::Version::parse(min).ok())
+                    .filter(|min| engine_version.is_none_or(|found| found < min))
                     .max();
                 if let Some(min) = too_old {
                     let found = engine_version.map_or_else(
@@ -7096,6 +7107,17 @@ mod extension_tests {
                 );
             }
         }
+
+        // A version floor arc cannot read refuses rather than being dropped.
+        let refused = guard_refusals(
+            &[required("athena", "aws", Some("two point one"))],
+            Some(&v("9.0.0")),
+        );
+        assert!(
+            refused[0].contains(">=two point one") && refused[0].contains("cannot read"),
+            "{}",
+            refused[0]
+        );
 
         // Any repository with no entry in the pinned table is refused.
         let refused = guard_refusals(&[required("x", "nightly", None)], Some(&v("2.0.1")));
