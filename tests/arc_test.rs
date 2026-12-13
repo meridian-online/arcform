@@ -365,6 +365,24 @@ fn a_protocol_of_another_engine_with_only_an_inline_check_is_refused_before_any_
     assert!(!stdout.contains("a check fails"), "{stdout}");
 }
 
+// A step on a connection whose SQL is not one query arc can send there is refused by
+// name, once and before any test, as `arc run` refuses it.
+#[test]
+fn a_passthrough_step_holding_a_write_is_refused_before_any_test() {
+    let p = Protocol::new(&test_yaml("the codes load", ""));
+    p.write(
+        "arcform.yaml",
+        "name: codes\nconnections:\n  app_db:\n    type: postgres\n\
+         steps:\n  - name: wipe\n    sql: wipe.sql\n    connection: app_db\n",
+    );
+    p.write("wipe.sql", "DELETE FROM orders;\n");
+    let (code, stdout, stderr) = p.arc_test();
+    assert_ne!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(stderr.contains("step 'wipe':"), "{stderr}");
+    assert!(!stdout.contains("the codes load"), "{stdout}");
+    assert!(copies_in(p.root.path()).is_empty(), "a copy was made");
+}
+
 #[test]
 fn a_run_refused_before_any_step_still_reports() {
     let p = Protocol::with(

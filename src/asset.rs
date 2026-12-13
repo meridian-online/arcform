@@ -12,8 +12,8 @@ use std::path::Path;
 
 use crate::asset_kind::{AssetKind, default_kind_for_declared_name};
 use crate::connection::{
-    ConnectionAssetTarget, ConnectionCatalog, connection_catalog, engine_is_runnable,
-    extract_passthrough_query, resolved_step_connection,
+    ConnectionAssetTarget, ConnectionCatalog, IMPLICIT_ENGINE_ALIAS, connection_catalog,
+    engine_is_runnable, extract_passthrough_query, resolved_step_connection,
 };
 use crate::error::{Error, Result};
 use crate::introspect;
@@ -134,10 +134,6 @@ impl StepAssets {
 pub(crate) struct BuiltAssetGraph {
     pub(crate) graph: AssetGraph,
     pub(crate) sql_steps: BTreeMap<String, introspect::StepSql>,
-    /// Each step on a connection whose SQL is not one query arc can send there, with why,
-    /// in manifest order. Such a step is graphed as reading and producing nothing from
-    /// its SQL, and a caller refuses the Protocol.
-    pub(crate) passthrough_refusals: Vec<String>,
 }
 
 /// Read one step's SQL file, `sql`, the way the step runs.
@@ -205,6 +201,10 @@ pub struct AssetGraph {
     /// Each SQL step a DuckDB 2 answered for with an answer arc could not read, which
     /// sqlparser-rs read instead: `arc run` refuses it, and any other command warns.
     pub unreadable: Vec<UnreadableStep>,
+    /// Each step on a connection whose SQL is not one query arc can send there, with why
+    /// (naming the step), in manifest order. Such a step is graphed as reading and
+    /// producing nothing from its SQL, so every command that runs it refuses it first.
+    pub passthrough_refusals: Vec<String>,
 }
 
 /// A SQL step DuckDB's answer could not be read for.
@@ -269,9 +269,9 @@ impl AssetGraph {
             step_order: manifest.steps.iter().map(|s| s.name.clone()).collect(),
             warnings: Vec::new(),
             unreadable: Vec::new(),
+            passthrough_refusals: Vec::new(),
         };
         let mut sql_steps = BTreeMap::new();
-        let mut passthrough_refusals = Vec::new();
         let connections = connection_catalog(manifest);
 
         // Each (step, table function) pair where a SQL step calls a function with
@@ -297,7 +297,7 @@ impl AssetGraph {
                             {
                                 Ok(step_sql) => step_sql,
                                 Err(refused) => {
-                                    passthrough_refusals.push(refused.to_string());
+                                    graph.passthrough_refusals.push(refused.to_string());
                                     break 'read;
                                 }
                             };
@@ -491,18 +491,15 @@ impl AssetGraph {
             }
         }
 
-        BuiltAssetGraph {
-            graph,
-            sql_steps,
-            passthrough_refusals,
-        }
+        BuiltAssetGraph { graph, sql_steps }
     }
 
-    /// Refuse a step whose query runs on a connection but names a table an earlier step
-    /// makes in the Protocol's own DuckDB database. The query runs on the connection,
-    /// where that table does not exist; extract-then-transform belongs in DuckDB SQL
-    /// steps reading the connection under `connections:`. Table names are matched in any
-    /// case, as DuckDB resolves them.
+    /// Refuse a step whose query runs on a connection and names, unqualified, a table an
+    /// earlier step lands in the Protocol's own DuckDB database. The query runs on the
+    /// connection and cannot see local tables, so the name is ambiguous: it may mean the
+    /// connection's own table of that name, or the local one by mistake. A qualified name
+    /// (`public.orders`) is not refused. Table names are matched in any case, as DuckDB
+    /// resolves them.
     // Called by the runner and `arc test` in a later change.
     #[allow(dead_code)]
     pub(crate) fn validate_passthrough_refs(&self, manifest: &Manifest) -> Result<()> {
@@ -519,13 +516,26 @@ impl AssetGraph {
                         .map(|producer| (table, *producer))
                 })
             {
+                // No connection can be declared as the implicit alias, so its advice names
+                // the connection the engine would be declared as.
+                let read_as = match resolved_step_connection(manifest, step) {
+                    Some((IMPLICIT_ENGINE_ALIAS, kind)) => format!(
+                        "with the connection declared under connections: (for example \
+                         connections.{name}), which reads its tables as {name}.<table>",
+                        name = kind.canonical_name()
+                    ),
+                    _ => format!(
+                        "with the connection under connections:, which reads its tables as \
+                         {alias}.<table>"
+                    ),
+                };
                 return Err(Error::ManifestValidation(format!(
-                    "step '{}' runs its query on connection '{alias}', and reads '{table}', \
-                     which step '{producer}' makes in the Protocol's own DuckDB database; the \
-                     query runs on the connection, where that table does not exist. To extract \
-                     from a connection and then transform the result, use engine: duckdb with \
-                     the connection under connections:, and read it from DuckDB SQL steps as \
-                     {alias}.<table>",
+                    "step '{}' runs its query on connection '{alias}' and names the table \
+                     '{table}', which step '{producer}' lands in the Protocol's own DuckDB \
+                     database; a step on a connection runs there and cannot see local tables. \
+                     If you mean the connection's own table, qualify it (for example \
+                     public.{table}) or rename the landing step; if you mean the local table, \
+                     read it from a DuckDB SQL step under engine: duckdb {read_as}",
                     step.name
                 )));
             }
@@ -1040,7 +1050,7 @@ mod tests {
             },
         );
         let graph = &built.graph;
-        assert_eq!(built.passthrough_refusals, Vec::<String>::new());
+        assert_eq!(built.graph.passthrough_refusals, Vec::<String>::new());
         assert_eq!(graph.steps["latest"].produces, names(&["latest"]));
         assert_eq!(graph.steps["latest"].reads, names(&["_engine.raw_events"]));
         assert_eq!(
@@ -1673,6 +1683,7 @@ mod tests {
             step_order: vec![],
             warnings: vec![],
             unreadable: vec![],
+            passthrough_refusals: vec![],
         };
         let step = |produces: &[&str], reads: &[&str]| StepAssets {
             produces: set(produces),
@@ -2262,7 +2273,7 @@ mod tests {
                 )
             },
         );
-        assert_eq!(built.passthrough_refusals, Vec::<String>::new());
+        assert_eq!(built.graph.passthrough_refusals, Vec::<String>::new());
         let graph = &built.graph;
         let recent = &graph.steps["recent_orders"];
         assert_eq!(recent.produces, names(&["recent_orders"]));
@@ -2299,15 +2310,17 @@ mod tests {
             "name: shop\n{TWO_REMOTES}steps:\n  \
              - name: wipe\n    sql: wipe.sql\n    connection: app_db\n"
         );
-        let (_dir, _, built) = built_graph(&yaml, &[("wipe.sql", "DELETE FROM orders;\n")]);
-        assert_eq!(built.passthrough_refusals.len(), 1);
-        assert!(
-            built.passthrough_refusals[0].starts_with("step 'wipe':"),
-            "{:?}",
-            built.passthrough_refusals
-        );
-        assert!(built.graph.steps["wipe"].produces.is_empty());
+        let (dir, manifest, built) = built_graph(&yaml, &[("wipe.sql", "DELETE FROM orders;\n")]);
         assert!(!built.sql_steps.contains_key("wipe"));
+        // Every command builds the graph through `build`, and the refusal travels with it.
+        let graph = AssetGraph::build(&manifest, dir.path());
+        assert_eq!(graph.passthrough_refusals.len(), 1);
+        assert!(
+            graph.passthrough_refusals[0].starts_with("step 'wipe':"),
+            "{:?}",
+            graph.passthrough_refusals
+        );
+        assert!(graph.steps["wipe"].produces.is_empty());
     }
 
     // Under a top-level non-DuckDB engine, a later step reading a table an earlier step
@@ -2331,13 +2344,48 @@ mod tests {
             .to_string();
         assert_eq!(
             refused,
-            "invalid manifest: step 'totals' runs its query on connection '_engine', and \
-             reads 'raw_orders', which step 'raw_orders' makes in the Protocol's own DuckDB \
-             database; the query runs on the connection, where that table does not exist. To \
-             extract from a connection and then transform the result, use engine: duckdb \
-             with the connection under connections:, and read it from DuckDB SQL steps as \
-             _engine.<table>"
+            "invalid manifest: step 'totals' runs its query on connection '_engine' and \
+             names the table 'raw_orders', which step 'raw_orders' lands in the Protocol's \
+             own DuckDB database; a step on a connection runs there and cannot see local \
+             tables. If you mean the connection's own table, qualify it (for example \
+             public.raw_orders) or rename the landing step; if you mean the local table, \
+             read it from a DuckDB SQL step under engine: duckdb with the connection \
+             declared under connections: (for example connections.postgres), which reads \
+             its tables as postgres.<table>"
         );
+    }
+
+    // On a declared connection the advice names that connection; a schema-qualified name
+    // is the connection's own table and passes where the bare name is refused.
+    #[test]
+    fn a_bare_name_is_refused_on_a_declared_connection_and_a_qualified_one_passes() {
+        let yaml = format!(
+            "name: shop\n{TWO_REMOTES}steps:\n  \
+             - name: orders\n    sql: orders.sql\n    connection: app_db\n  \
+             - name: totals\n    sql: totals.sql\n    connection: app_db\n"
+        );
+        let guard = |totals: &str| {
+            let (_dir, manifest, built) = built_graph(
+                &yaml,
+                &[
+                    ("orders.sql", "SELECT * FROM orders;\n"),
+                    ("totals.sql", totals),
+                ],
+            );
+            built.graph.validate_passthrough_refs(&manifest)
+        };
+        let refused = guard("SELECT count(*) FROM orders;\n")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            refused.ends_with(
+                "with the connection under connections:, which reads its tables as \
+                 app_db.<table>"
+            ),
+            "{refused}"
+        );
+        assert!(refused.contains("step 'totals'") && refused.contains("step 'orders'"));
+        guard("SELECT count(*) FROM public.orders;\n").unwrap();
     }
 
     // Independent extracts pass the guard, and so does a DuckDB step reading what a step

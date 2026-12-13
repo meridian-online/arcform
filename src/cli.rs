@@ -5171,6 +5171,54 @@ mod tests {
         }
     }
 
+    // A step on a connection says so, and the Protocol's connections are listed by name,
+    // type and access.
+    #[test]
+    fn protocol_reading_summary_names_connections() {
+        use crate::connection::{ConnectionDescriptor, ConnectionType};
+        use crate::protocol_reading::{Declared, ProtocolReading, StepKind, StepReading};
+
+        let descriptor = |name: &str, r#type, read_only| ConnectionDescriptor {
+            name: name.to_string(),
+            r#type,
+            read_only,
+            host: None,
+            port: None,
+            database: None,
+            schema: None,
+            path: None,
+            options: Default::default(),
+        };
+        let reading = ProtocolReading {
+            name: "shop".to_string(),
+            steps: vec![StepReading {
+                name: "recent".to_string(),
+                kind: StepKind::Sql,
+                operator: None,
+                statements: Vec::new(),
+                reads: vec!["app_db.orders".to_string()],
+                creates: vec!["recent".to_string()],
+                changes: Vec::new(),
+                sources: Vec::new(),
+                depends_on: Declared::Absent,
+                produces: Declared::Absent,
+                connection: Some("app_db".to_string()),
+            }],
+            assets: Vec::new(),
+            warnings: Vec::new(),
+            connections: vec![
+                descriptor("app_db", ConnectionType::Postgres, true),
+                descriptor("crm", ConnectionType::Sqlite, false),
+            ],
+        };
+        assert_eq!(
+            format_protocol_reading_summary(&reading),
+            "protocol: shop\nsteps (1):\n  \
+             recent [sql]: on app_db; reads app_db.orders; creates recent\n\
+             connections (2):\n  app_db (postgres, read-only)\n  crm (sqlite, read-write)\n"
+        );
+    }
+
     #[test]
     fn write_protocol_reading_summary_renders_all_step_kinds_assets_and_warnings() {
         use crate::protocol_reading::{

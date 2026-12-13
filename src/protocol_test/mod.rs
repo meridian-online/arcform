@@ -50,6 +50,11 @@ pub(crate) fn run_tests(
             .any(|t| !t.breaks.is_empty() || !t.checks.is_empty()),
     )?;
     let graph = AssetGraph::build(&manifest, dir);
+    // A step on a connection whose SQL is not one query arc can send there is refused by
+    // name, once and before any test, as `arc run` refuses it.
+    if !graph.passthrough_refusals.is_empty() {
+        return Err(Error::SqlReader(graph.passthrough_refusals.join("\n")));
+    }
     let mut results = Vec::with_capacity(tests.len());
     for test in &tests {
         let result = run::run_test(dir, &manifest, &graph, test, &DuckDbEngine);

@@ -249,8 +249,8 @@ pub fn read_protocol(dir: &Path, options: &ReadOptions) -> Result<ProtocolReadin
         let refusals: Vec<String> = graph.unreadable.iter().map(|u| u.refusal()).collect();
         return Err(Error::SqlReader(refusals.join("\n")));
     }
-    if !built.passthrough_refusals.is_empty() {
-        return Err(Error::SqlReader(built.passthrough_refusals.join("\n")));
+    if !graph.passthrough_refusals.is_empty() {
+        return Err(Error::SqlReader(graph.passthrough_refusals.join("\n")));
     }
     crate::check::refuse_check_shapes_with_sql(&manifest, dir, &graph, Some(&built.sql_steps))?;
     crate::check::refuse_publish_before_error_check(&manifest, &graph)?;

@@ -900,6 +900,13 @@ pub fn run_with_options(
         let refusals: Vec<String> = asset_graph.unreadable.iter().map(|u| u.refusal()).collect();
         return Err(Error::SqlReader(refusals.join("\n")));
     }
+    // A step on a connection whose SQL is not one query arc can send there is refused by
+    // name: the graph holds it as touching nothing, and running it would write remotely.
+    if !asset_graph.passthrough_refusals.is_empty() {
+        return Err(Error::SqlReader(
+            asset_graph.passthrough_refusals.join("\n"),
+        ));
+    }
     crate::check::refuse_check_shapes(&manifest, dir, &asset_graph)?;
     crate::check::refuse_publish_before_error_check(&manifest, &asset_graph)?;
 
@@ -4954,6 +4961,39 @@ mod tests {
         );
         assert!(!*state.init_called.borrow(), "the state backend was set up");
         assert!(state.runs.borrow().is_empty(), "a run was started");
+    }
+
+    // A step on a connection whose SQL is not one query arc can send there is refused by
+    // name before any step runs, as an unreadable step is: the graph holds it as touching
+    // nothing, and running it would write to the remote database.
+    #[test]
+    fn a_passthrough_step_holding_a_write_refuses_the_run() {
+        let dir = tempfile::tempdir().unwrap();
+        setup_project(
+            dir.path(),
+            "name: test\nconnections:\n  app_db:\n    type: postgres\n\
+             steps:\n  - name: wipe\n    sql: wipe.sql\n    connection: app_db\n",
+            // Text whose DuckDB tokens are recorded, for the pre-run token check.
+            &[("wipe.sql", "DELETE FROM t;")],
+        );
+        let engine = MockEngine::new();
+        let state = MockStateBackend::new();
+        let err = run(dir.path(), &engine, &state, false).expect_err("the run is refused");
+        let message = err.to_string();
+        assert!(
+            matches!(err, Error::SqlReader(_)) && message.starts_with("step 'wipe':"),
+            "{message}"
+        );
+        assert!(
+            !engine
+                .calls
+                .borrow()
+                .iter()
+                .any(|call| matches!(call, crate::engine::mock::MockCall::Sql { .. })),
+            "no step ran: {:?}",
+            engine.calls.borrow()
+        );
+        assert!(!*state.init_called.borrow(), "the state backend was set up");
     }
 
     // Steps execute in declared order against shared database.

@@ -121,19 +121,7 @@ impl<'a> Naming<'a> {
         if lowered.len() >= 2
             && let Some(target) = self.connections.get(&lowered[0])
         {
-            let qualified = lowered.join(".");
-            return match target {
-                ConnectionAssetTarget::Remote => TableAsset {
-                    name: qualified,
-                    kind: AssetKind::Remote,
-                    through: None,
-                },
-                ConnectionAssetTarget::LocalFile(path) => TableAsset {
-                    name: path.clone(),
-                    kind: AssetKind::File,
-                    through: Some(qualified),
-                },
-            };
+            return TableAsset::on_connection(target, lowered.join("."));
         }
         let name = if self.whole_names {
             lowered.join(".")
@@ -176,33 +164,29 @@ impl<'a> Naming<'a> {
         self.table(&parts)
     }
 
-    /// The remote connection a passthrough table function such as
-    /// `postgres_query('app_db', '...')` runs on, when one of its strings names one: by its
-    /// alias, or by the `__arc_conn_<alias>` secret `snowflake_query` takes.
+    /// The remote connection a passthrough table function runs on, when the argument
+    /// that names it does: the first, the connection's alias, for `postgres_query('app_db',
+    /// '...')` and its kin; the second, the `__arc_conn_<alias>` secret, for
+    /// `snowflake_query('...', '__arc_conn_wh')`. A string anywhere else is not read.
     fn passthrough_call(self, call: &FunctionCall) -> Option<&'a str> {
-        if !PASSTHROUGH_FUNCTIONS.contains(&call.function.as_str()) {
-            return None;
-        }
-        call.paths.iter().find_map(|arg| {
-            let arg = arg.to_ascii_lowercase();
-            let alias = arg.strip_prefix("__arc_conn_").unwrap_or(&arg);
-            self.connections
-                .get_key_value(alias)
-                .filter(|(_, target)| **target == ConnectionAssetTarget::Remote)
-                .map(|(alias, _)| alias.as_str())
-        })
+        let (position, prefix) = match call.function.as_str() {
+            "postgres_query" | "mysql_query" | "bigquery_query" | "redshift_query"
+            | "athena_query" => (0, ""),
+            "snowflake_query" => (1, "__arc_conn_"),
+            _ => return None,
+        };
+        let arg = call
+            .positional
+            .get(position)?
+            .as_deref()?
+            .to_ascii_lowercase();
+        let alias = arg.strip_prefix(prefix)?;
+        self.connections
+            .get_key_value(alias)
+            .filter(|(_, target)| **target == ConnectionAssetTarget::Remote)
+            .map(|(alias, _)| alias.as_str())
     }
 }
-
-/// The table functions that send a query to a connection's own engine.
-const PASSTHROUGH_FUNCTIONS: [&str; 6] = [
-    "postgres_query",
-    "mysql_query",
-    "bigquery_query",
-    "snowflake_query",
-    "redshift_query",
-    "athena_query",
-];
 
 /// A table a statement names, as the asset graph records it.
 struct TableAsset {
@@ -211,6 +195,26 @@ struct TableAsset {
     /// The connection-qualified table, when `name` is the database file a local
     /// connection reads.
     through: Option<String>,
+}
+
+impl TableAsset {
+    /// The table `qualified` (`<alias>.<name>`, lowercased) on a connection that is
+    /// `target`: itself, a remote asset, on a remote connection; the database file, with
+    /// the table kept beside it, on a local one.
+    fn on_connection(target: &ConnectionAssetTarget, qualified: String) -> Self {
+        match target {
+            ConnectionAssetTarget::Remote => TableAsset {
+                name: qualified,
+                kind: AssetKind::Remote,
+                through: None,
+            },
+            ConnectionAssetTarget::LocalFile(path) => TableAsset {
+                name: path.clone(),
+                kind: AssetKind::File,
+                through: Some(qualified),
+            },
+        }
+    }
 }
 
 /// Whether a statement's write creates an asset or modifies an existing one.
@@ -595,28 +599,19 @@ pub(crate) fn read_sql_on_connection(
         sqlparser_step_with_dialect(sql, dialect_for_engine(dialect).as_ref(), false, naming);
     for statement in &mut step.statements {
         let read = std::mem::take(statement);
-        let place = |name: &str| {
-            let qualified = format!("{alias}.{name}");
-            match target {
-                ConnectionAssetTarget::Remote => TableAsset {
-                    name: qualified,
-                    kind: AssetKind::Remote,
-                    through: None,
-                },
-                ConnectionAssetTarget::LocalFile(path) => TableAsset {
-                    name: path.clone(),
-                    kind: AssetKind::File,
-                    through: Some(qualified),
-                },
-            }
-        };
         let mut reads_a_table = false;
         for name in &read.inputs {
             match read.kinds.get(name).copied().unwrap_or(AssetKind::Table) {
                 AssetKind::Table => {
                     reads_a_table = true;
-                    statement.record_table_input(place(name));
+                    statement.record_table_input(TableAsset::on_connection(
+                        target,
+                        format!("{alias}.{name}"),
+                    ));
                 }
+                // A path a remote engine reads is its own, not a file on this machine: the
+                // step's reads of the connection already mark it remote.
+                _ if *target == ConnectionAssetTarget::Remote => {}
                 kind => statement.record_input(name.clone(), kind),
             }
         }
@@ -1489,6 +1484,15 @@ fn duckdb_call(call: &TableCall) -> FunctionCall {
     FunctionCall {
         function: call.function.to_lowercase(),
         paths: unnamed_paths,
+        positional: call
+            .args
+            .iter()
+            .filter(|arg| arg.name.is_none())
+            .map(|arg| match &arg.value {
+                ArgValue::String(text) => Some(text.clone()),
+                _ => None,
+            })
+            .collect(),
         names_something: call.args.iter().any(|arg| names_something(&arg.value)),
         reads_a_query: call
             .args
@@ -1505,6 +1509,8 @@ struct FunctionCall {
     /// The strings among its unnamed arguments, and in the lists among them: the paths a
     /// file reader reads.
     paths: Vec<String>,
+    /// Each unnamed argument in order: its text when it is one string, else `None`.
+    positional: Vec<Option<String>>,
     /// Whether any argument, named or not, holds a string or a quoted identifier at any
     /// depth — the two forms in which a DuckDB call names a table, a file or a query
     /// (`"X"`, `'x.parquet'`, `'SELECT …'`). A call with neither (`recent()`,
@@ -2046,9 +2052,24 @@ fn extract_inputs_from_table_factor(factor: &TableFactor, assets: &mut SqlAssets
                         path_literals(expr, &mut paths);
                     }
                 }
+                let positional = table_args
+                    .args
+                    .iter()
+                    .filter_map(|arg| match arg {
+                        FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Value(v))) => {
+                            Some(match &v.value {
+                                Value::SingleQuotedString(text) => Some(text.clone()),
+                                _ => None,
+                            })
+                        }
+                        FunctionArg::Unnamed(_) => Some(None),
+                        _ => None,
+                    })
+                    .collect();
                 let call = FunctionCall {
                     function: object_name_to_string(name),
                     paths,
+                    positional,
                     names_something: args_name_something(table_args),
                     reads_a_query,
                     name_is_a_table: true,
@@ -4907,5 +4928,85 @@ LEFT JOIN customers USING (customer_id);
             local.through_connections["data/crm.sqlite"],
             set(&["local_crm.customers"])
         );
+    }
+
+    // A passthrough function's connection is named by its position: the first argument,
+    // or `snowflake_query`'s second in its `__arc_conn_<alias>` form. An alias anywhere
+    // else, the query text included, is not the connection.
+    #[test]
+    fn a_passthrough_call_names_its_connection_by_position() {
+        let mut connections = shop_connections();
+        connections.insert("wh".to_string(), ConnectionAssetTarget::Remote);
+        let read =
+            |sql: &str| read_sql_with_connections(sql, "duckdb", None, &connections).merged();
+        let named = read("SELECT * FROM postgres_query('app_db', 'SELECT 1')");
+        assert_eq!(named.inputs, set(&["app_db:"]));
+        let snowflake = read("SELECT * FROM snowflake_query('SELECT 1', '__arc_conn_wh')");
+        assert_eq!(snowflake.inputs, set(&["wh:"]));
+
+        for sql in [
+            "SELECT * FROM postgres_query('elsewhere', 'app_db')",
+            "SELECT * FROM postgres_query('__arc_conn_app_db', 'SELECT 1')",
+            "SELECT * FROM snowflake_query('wh', 'SELECT 1')",
+            "SELECT * FROM snowflake_query('SELECT 1', 'wh')",
+            "SELECT * FROM snowflake_query('__arc_conn_wh', 'SELECT 1')",
+        ] {
+            let other = read(sql);
+            assert!(other.inputs.is_empty(), "{sql}: {:?}", other.inputs);
+            assert_eq!(other.unread_table_functions.len(), 1, "{sql}");
+        }
+
+        // DuckDB's reading takes the same positions.
+        let naming = Naming {
+            connections: &connections,
+            whole_names: false,
+        };
+        let call = |function: &str, args: &[&str]| duckdb_lineage::Statement {
+            text: String::new(),
+            line: 1,
+            byte_range: None,
+            form: duckdb_lineage::Form::Query,
+            reads: Vec::new(),
+            produces: Vec::new(),
+            destroys: Vec::new(),
+            with: Vec::new(),
+            calls: vec![TableCall {
+                function: function.to_string(),
+                args: args
+                    .iter()
+                    .map(|text| duckdb_lineage::Arg {
+                        name: None,
+                        value: ArgValue::String(text.to_string()),
+                    })
+                    .collect(),
+            }],
+            options: Vec::new(),
+        };
+        let inputs = |statement| duckdb_statement_named(&statement, naming).inputs;
+        assert_eq!(
+            inputs(call("snowflake_query", &["SELECT 1", "__arc_conn_wh"])),
+            set(&["wh:"])
+        );
+        assert!(inputs(call("postgres_query", &["elsewhere", "app_db"])).is_empty());
+    }
+
+    // A path a query on a remote connection reads is the remote engine's, not a file here;
+    // on a local database file's connection DuckDB reads it, so it stays a file read.
+    #[test]
+    fn a_path_in_a_remote_query_is_not_a_local_read() {
+        let sql = "SELECT * FROM read_csv('x.csv')";
+        let remote = read_sql_on_connection(
+            sql,
+            "postgres",
+            "app_db",
+            &ConnectionAssetTarget::Remote,
+            None,
+        )
+        .merged();
+        assert_eq!(remote.inputs, set(&["app_db:"]));
+        let file = ConnectionAssetTarget::LocalFile("data/crm.sqlite".to_string());
+        let local = read_sql_on_connection(sql, "duckdb", "local_crm", &file, None).merged();
+        assert_eq!(local.inputs, set(&["data/crm.sqlite", "x.csv"]));
+        assert_eq!(local.kinds["x.csv"], AssetKind::File);
     }
 }
