@@ -63,7 +63,9 @@
 //! path can instead name the item, [`PathPart::Named`] (`steps[name=load]`),
 //! and each edit resolves it to an index against the text that edit is
 //! applied to, so the name and the edit read the same bytes. A name no item
-//! has, or that two items share, is refused. This does not lock the file: a
+//! has, or that two items share, is refused. [`SpecEdit::Move`] moves an
+//! item by name to just before or after another named item, the destination
+//! [`SpecEdit::Reorder`]'s index cannot pin. This does not lock the file: a
 //! write by another process between arc's read and arc's rename is still
 //! replaced by arc's, as with every edit here.
 //!
@@ -127,6 +129,17 @@ impl From<usize> for PathPart {
     fn from(index: usize) -> Self {
         PathPart::Index(index)
     }
+}
+
+/// Where [`SpecEdit::Move`] puts the item it moves: next to the item of the
+/// sequence whose `name` key holds this string, which keeps its place whatever
+/// else moves.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Landing {
+    /// Just before the named item.
+    Before(String),
+    /// Just after the named item.
+    After(String),
 }
 
 /// A proposed change to a spec — a value, inspectable and refusable before it
@@ -206,6 +219,20 @@ pub enum SpecEdit {
         to: usize,
     },
 
+    /// Move the item of the block sequence at `path` whose `name` key holds
+    /// `name` so it lands just before or just after the item named in `to`.
+    /// Both names resolve against the text the edit is applied to, so a step
+    /// another writer added or moved since the caller read the file cannot
+    /// turn the move onto a different step or land it in a different place,
+    /// as [`SpecEdit::Reorder`]'s indices can. The item's flush comment header
+    /// moves with it. Refused when either name is held by no item or by more
+    /// than one, and when the two names are the same.
+    Move {
+        path: Vec<PathPart>,
+        name: String,
+        to: Landing,
+    },
+
     /// Move the entries `keys` of the block mapping at `path` (the document's
     /// root when `path` is empty) under a new key `under`, as the one mapping
     /// of a new block sequence: `plot:` and `width:` at the root become
@@ -233,6 +260,20 @@ pub enum SpecEdit {
     /// does not already hold. A second item would be lost, so `Delete` it
     /// first.
     Lift { path: Vec<PathPart>, key: String },
+
+    /// Insert or update `packs.<pack_id>` with `rev` and `sha256`, creating the
+    /// top-level `packs:` mapping if absent and preserving unrelated YAML lines
+    /// and comments verbatim.
+    SetPackPin {
+        pack_id: String,
+        rev: String,
+        sha256: String,
+    },
+
+    /// Remove `packs.<pack_id>` from top-level `packs:`, removing `packs:` itself
+    /// when it was the last pinned pack, and preserving unrelated YAML lines and
+    /// comments verbatim. Refused when `packs.<pack_id>` is absent.
+    RemovePackPin { pack_id: String },
 }
 
 /// The result of applying edits: candidate bytes that have already passed the
@@ -492,7 +533,7 @@ pub(crate) enum MergeRule {
 /// The rule: git merges the Protocol's log by keeping both sides' lines. Anchored, so
 /// it names the log beside the file it sits in and no other log below it.
 fn merge_rule_line() -> String {
-    format!("/{} merge=union\n", crate::history::LOG_FILENAME)
+    format!("/{} merge=union\n", crate::history::VERSIONS_FILENAME)
 }
 
 /// A fresh attributes file: the rule, under a comment that names no file, so the rule
@@ -509,7 +550,7 @@ fn merge_rule_file_text() -> String {
 /// `union` or to anything else: an author who named another driver for the log made
 /// that choice, and a later line of ours would override it.
 fn sets_the_logs_merge(attributes: &[u8]) -> bool {
-    let log = crate::history::LOG_FILENAME;
+    let log = crate::history::VERSIONS_FILENAME;
     String::from_utf8_lossy(attributes).lines().any(|line| {
         let mut words = line.split_ascii_whitespace();
         let names_the_log = words.next().is_some_and(|pattern| {
@@ -602,100 +643,7 @@ fn splice_edits(original: &str, edits: &[SpecEdit]) -> Result<String> {
 /// Apply a single edit to `text`, returning the new text or the refusal.
 fn apply_one(text: &str, edit: &SpecEdit) -> Result<String> {
     match edit {
-        SpecEdit::Replace { path, value } => {
-            let doc = parse(text)?;
-            let (mut start, mut end) = value_span(text, &doc, path)?;
-            let value_start = start;
-            // The colon before the value, when only spaces and line breaks
-            // separate them: the key's line is the line it is on.
-            let before = text[..start].trim_end_matches([' ', '\n']);
-            let colon = before.ends_with(':').then_some(before.len());
-            // An old value over several lines may have a span that runs past its
-            // last line, over blank lines and comment lines after it. Those
-            // belong to what follows, so they stay byte for byte, whatever the
-            // new value's form. A line is after the value when it is blank or a
-            // comment indented no further than the key; a `#` line indented
-            // further is the value's own (text, in a block scalar). The key is
-            // measured from its own column, so the first key of a sequence item
-            // (`  - params:`) counts from `params`, not from the dash. With no
-            // key (a sequence item), a comment indented no further than the
-            // item's dash is after it. An old value on one line is replaced
-            // exactly as before.
-            if text[start..end].contains('\n') {
-                let key = match path.last() {
-                    Some(PathPart::Key(_)) => doc
-                        .query_key_only(&route_of(path))
-                        .ok()
-                        .map(|key| key.location.byte_span.0),
-                    _ => None,
-                };
-                let limit = match key {
-                    Some(at) => (at - line_start(text, at)) as isize,
-                    // A sequence item: measured from the dash that introduces
-                    // it, since a block scalar item may indent its text less
-                    // than its `|`. Its text is always deeper than the dash.
-                    None => {
-                        let item = text[..value_start].trim_end_matches([' ', '\n']);
-                        match item.strip_suffix('-') {
-                            Some(dash) => (dash.len() - line_start(text, dash.len())) as isize,
-                            None => (value_start - line_start(text, value_start)) as isize - 1,
-                        }
-                    }
-                };
-                let mut content_end = if text.as_bytes()[end - 1] == b'\n' {
-                    end - 1
-                } else {
-                    end
-                };
-                loop {
-                    let last = line_start(text, content_end);
-                    let indent = indent_of(text, last);
-                    let line = &text[last + indent..content_end];
-                    let blank = line.trim_end_matches('\r').is_empty();
-                    let comment = line.starts_with('#') && indent as isize <= limit;
-                    if last > start && (blank || comment) {
-                        content_end = last - 1;
-                    } else {
-                        break;
-                    }
-                }
-                // The line break ending the old value's last line stays, unless
-                // the new value brings its own.
-                end = if value.ends_with('\n') && content_end < end {
-                    content_end + 1
-                } else {
-                    content_end
-                };
-            }
-            if value.starts_with('\n') {
-                // A block value starts on the next line: the spaces (and, for an
-                // old block value, the line break) between the colon and the old
-                // value go with it, so no line ends in a space.
-                if let Some(at) = colon {
-                    start = at;
-                } else {
-                    // The key's line carries a comment, so the old value starts
-                    // on a later line: when only spaces precede it there, the
-                    // line break before that line goes too, or a line of
-                    // spaces is left under the key.
-                    let line = line_start(text, start);
-                    if line > 0 && text[line..start].bytes().all(|b| b == b' ') {
-                        start = line - 1;
-                    }
-                }
-                // A comment after an old value on the key's own line
-                // (`steps: []  # none yet`) stays on that line, ahead of the
-                // block, rather than ending up after the block's last line. Only
-                // text on the old value's own line counts.
-                let same_line = end > 0 && text.as_bytes()[end - 1] != b'\n';
-                let comment = text[end..line_end(text, end)].trim_end_matches('\n');
-                if same_line && comment.trim_start_matches(' ').starts_with('#') {
-                    let replacement = format!("{comment}{value}");
-                    return Ok(splice(text, start, end + comment.len(), &replacement));
-                }
-            }
-            Ok(splice(text, start, end, value))
-        }
+        SpecEdit::Replace { path, value } => replace_value(text, path, value),
         SpecEdit::RewriteFragment { path, from, to } => {
             let doc = parse(text)?;
             let (start, end) = value_span(text, &doc, path)?;
@@ -717,8 +665,183 @@ fn apply_one(text: &str, edit: &SpecEdit) -> Result<String> {
         SpecEdit::Append { path, item } => append_item(text, path, item),
         SpecEdit::Delete { path } => delete_element(text, path),
         SpecEdit::Reorder { path, from, to } => reorder_items(text, path, *from, *to),
+        SpecEdit::Move { path, name, to } => move_named(text, path, name, to),
         SpecEdit::Nest { path, keys, under } => nest_entries(text, path, keys, under),
         SpecEdit::Lift { path, key } => lift_entry(text, path, key),
+        SpecEdit::SetPackPin {
+            pack_id,
+            rev,
+            sha256,
+        } => set_pack_pin(text, pack_id, rev, sha256),
+        SpecEdit::RemovePackPin { pack_id } => remove_pack_pin(text, pack_id),
+    }
+}
+
+/// Replace the value at `path` with `value`. Every byte the edit does not
+/// target is kept, whether the file's lines end in `\n` or `\r\n`: a block
+/// value is one that starts with a line break of either kind.
+fn replace_value(text: &str, path: &[PathPart], value: &str) -> Result<String> {
+    let doc = parse(text)?;
+    let (mut start, mut end) = value_span(text, &doc, path)?;
+    let value_start = start;
+    let block_value = value.starts_with('\n') || value.starts_with("\r\n");
+    // The colon before the value, when only spaces and line breaks separate
+    // them: the key's line is the line it is on.
+    let before = text[..start].trim_end_matches([' ', '\r', '\n']);
+    let colon = before.ends_with(':').then_some(before.len());
+    // A block scalar's header comment (`note: |  # header`) is on the key's
+    // line, inside the old value's span: it is kept, not replaced.
+    let mut header_comment = None;
+    // An old value over several lines may have a span that runs past its last
+    // line, over blank lines and comment lines after it. Those belong to what
+    // follows, so they stay byte for byte, whatever the new value's form. A
+    // line is after the value when it is blank or a comment indented no
+    // further than the key; a `#` line indented further is the value's own
+    // (text, in a block scalar). The key is measured from its own column, so
+    // the first key of a sequence item (`  - params:`) counts from `params`,
+    // not from the dash. With no key (a sequence item), a comment indented no
+    // further than the item's dash is after it. An old value on one line is
+    // replaced exactly as before.
+    if text[start..end].contains('\n') {
+        header_comment = block_scalar_header_comment(text, start);
+        let key = match path.last() {
+            Some(PathPart::Key(_)) => doc
+                .query_key_only(&route_of(path))
+                .ok()
+                .map(|key| key.location.byte_span.0),
+            _ => None,
+        };
+        let limit = match key {
+            Some(at) => (at - line_start(text, at)) as isize,
+            // A sequence item: measured from the dash that introduces it,
+            // since a block scalar item may indent its text less than its
+            // `|`. Its text is always deeper than the dash.
+            None => {
+                let item = text[..value_start].trim_end_matches([' ', '\r', '\n']);
+                match item.strip_suffix('-') {
+                    Some(dash) => (dash.len() - line_start(text, dash.len())) as isize,
+                    None => (value_start - line_start(text, value_start)) as isize - 1,
+                }
+            }
+        };
+        // `content_end` is where the old value's last line's text ends: the
+        // start of the line break after it, `\r` and all.
+        let mut content_end = if text.as_bytes()[end - 1] == b'\n' {
+            break_before(text, end)
+        } else {
+            end
+        };
+        loop {
+            let last = line_start(text, content_end);
+            let indent = indent_of(text, last);
+            let line = &text[last + indent..content_end];
+            let blank = line.is_empty();
+            let comment = line.starts_with('#') && indent as isize <= limit;
+            if last > start && (blank || comment) {
+                content_end = break_before(text, last);
+            } else {
+                break;
+            }
+        }
+        // The line break ending the old value's last line stays, unless the
+        // new value brings its own.
+        end = if value.ends_with('\n') && content_end < end {
+            line_end(text, content_end)
+        } else {
+            content_end
+        };
+    }
+    if block_value {
+        // A block value starts on the next line: the spaces (and, for an old
+        // block value, the line break) between the colon and the old value go
+        // with it, so no line ends in a space.
+        if let Some(at) = colon {
+            start = at;
+        } else {
+            // The key's line carries a comment, so the old value starts on a
+            // later line: when only spaces precede it there, the line break
+            // before that line goes too, or a line of spaces is left under the
+            // key.
+            let line = line_start(text, start);
+            if line > 0 && text[line..start].bytes().all(|b| b == b' ') {
+                start = break_before(text, line);
+            }
+        }
+        // A comment after an old value on the key's own line (`steps: []  #
+        // none yet`) stays on that line, ahead of the block, rather than
+        // ending up after the block's last line. Only text on the old value's
+        // own line counts.
+        let same_line = end > 0 && text.as_bytes()[end - 1] != b'\n';
+        let comment = text[end..line_end(text, end)].trim_end_matches(['\r', '\n']);
+        if same_line && comment.trim_start_matches(' ').starts_with('#') {
+            let replacement = format!("{comment}{value}");
+            return Ok(splice(text, start, end + comment.len(), &replacement));
+        }
+    }
+    let Some(comment) = header_comment else {
+        return Ok(splice(text, start, end, value));
+    };
+    // The old block scalar's header comment stays on the key's line, ahead of
+    // a block value. Otherwise it goes at the end of the new value's first
+    // line (a new block scalar's header line, a one-line value) or, failing
+    // that, its last line: whichever leaves it a comment, not text inside the
+    // new value, which the document's loaded value shows. With neither, the
+    // edit is refused rather than dropping the comment.
+    if block_value {
+        return Ok(splice(text, start, end, &format!("{comment}{value}")));
+    }
+    let uncommented = splice(text, start, end, value);
+    let Ok(wanted) = serde_yaml::from_str::<serde_yaml::Value>(&uncommented) else {
+        // The edit breaks the document whatever happens to the comment; the
+        // caller's check refuses it.
+        return Ok(uncommented);
+    };
+    let first_line = value.find(['\r', '\n']).unwrap_or(value.len());
+    let last_line = value.trim_end_matches(['\r', '\n']).len();
+    for at in [first_line, last_line] {
+        let replacement = format!("{}{comment}{}", &value[..at], &value[at..]);
+        let commented = splice(text, start, end, &replacement);
+        if serde_yaml::from_str::<serde_yaml::Value>(&commented).is_ok_and(|got| got == wanted) {
+            return Ok(commented);
+        }
+    }
+    Err(target_err(
+        path,
+        format!(
+            "the old block scalar's header comment {:?} has no place in the new value \
+             where it stays a comment",
+            comment.trim_start()
+        ),
+    ))
+}
+
+/// The comment on a block scalar's header line (`|  # header`), with the
+/// spaces before it, when the value starting at `at` is a block scalar whose
+/// header carries one.
+fn block_scalar_header_comment(text: &str, at: usize) -> Option<&str> {
+    let header = text[at..line_end(text, at)].trim_end_matches(['\r', '\n']);
+    if !header.starts_with(['|', '>']) {
+        return None;
+    }
+    // A block scalar's header holds only its indicators before any comment.
+    let indicators = header
+        .bytes()
+        .take_while(|b| matches!(b, b'|' | b'>' | b'+' | b'-' | b'1'..=b'9'))
+        .count();
+    let rest = &header[indicators..];
+    rest.trim_start_matches([' ', '\t'])
+        .starts_with('#')
+        .then_some(rest)
+}
+
+/// The start of the line break that ends just before `at`, a line start: the
+/// `\r` of a `\r\n`, or the `\n` alone.
+fn break_before(text: &str, at: usize) -> usize {
+    let lf = at - 1;
+    if lf > 0 && text.as_bytes()[lf - 1] == b'\r' {
+        lf - 1
+    } else {
+        lf
     }
 }
 
@@ -794,8 +917,10 @@ fn with_names_resolved(text: &str, edit: &SpecEdit) -> Result<SpecEdit> {
         | SpecEdit::Append { path, .. }
         | SpecEdit::Delete { path }
         | SpecEdit::Reorder { path, .. }
+        | SpecEdit::Move { path, .. }
         | SpecEdit::Nest { path, .. }
         | SpecEdit::Lift { path, .. } => path,
+        SpecEdit::SetPackPin { .. } | SpecEdit::RemovePackPin { .. } => return Ok(edit),
     };
     if path.iter().any(|part| matches!(part, PathPart::Named(_))) {
         *path = names_resolved(text, path)?;
@@ -1120,6 +1245,58 @@ fn block_adds(keys: &[&str], from: usize, value: &str) -> Vec<SpecEdit> {
         .collect()
 }
 
+/// `SetPackPin`: insert or update `packs.<pack_id>` with `rev` and `sha256`,
+/// preserving unrelated YAML lines and comments verbatim.
+fn set_pack_pin(text: &str, pack_id: &str, rev: &str, sha256: &str) -> Result<String> {
+    if !crate::manifest::is_valid_pack_id(pack_id) {
+        return Err(Error::EditTarget {
+            path: format!("packs.{pack_id}"),
+            detail: crate::manifest::PACK_ID_RULE.to_string(),
+        });
+    }
+    let quoted_rev = serde_json::to_string(rev).map_err(|e| Error::EditTarget {
+        path: format!("packs.{pack_id}.rev"),
+        detail: format!("failed to quote rev: {e}"),
+    })?;
+    let quoted_sha = serde_json::to_string(sha256).map_err(|e| Error::EditTarget {
+        path: format!("packs.{pack_id}.sha256"),
+        detail: format!("failed to quote sha256: {e}"),
+    })?;
+
+    let mut out = text.to_string();
+    for edit in scalar_edits(&out, &["packs", pack_id, "rev"], &quoted_rev) {
+        out = apply_one(&out, &edit)?;
+    }
+    for edit in scalar_edits(&out, &["packs", pack_id, "sha256"], &quoted_sha) {
+        out = apply_one(&out, &edit)?;
+    }
+    Ok(out)
+}
+
+/// `RemovePackPin`: remove `packs.<pack_id>`, and remove top-level `packs:` itself
+/// when it was the last pinned pack.
+fn remove_pack_pin(text: &str, pack_id: &str) -> Result<String> {
+    let pin_path = vec![PathPart::Key("packs".into()), PathPart::Key(pack_id.into())];
+    let doc = parse(text)?;
+    if !doc.query_exists(&route_of(&pin_path)) {
+        return Err(target_err(&pin_path, "pack pin not found"));
+    }
+    let parsed: serde_yaml::Value = serde_yaml::from_str(text).map_err(|e| Error::EditTarget {
+        path: "(document)".to_string(),
+        detail: format!("the spec no longer parses as YAML: {e}"),
+    })?;
+    let pack_count = parsed
+        .get("packs")
+        .and_then(|v| v.as_mapping())
+        .map(|m| m.len())
+        .ok_or_else(|| target_err(&[PathPart::Key("packs".into())], "packs is not a mapping"))?;
+    if pack_count <= 1 {
+        delete_element(text, &[PathPart::Key("packs".into())])
+    } else {
+        delete_element(text, &pin_path)
+    }
+}
+
 /// `Append`: insert `item` after the last item of the sequence at `path`.
 fn append_item(text: &str, path: &[PathPart], item: &str) -> Result<String> {
     let doc = parse(text)?;
@@ -1235,6 +1412,40 @@ fn reorder_items(text: &str, path: &[PathPart], from: usize, to: usize) -> Resul
         block.insert(0, '\n');
     }
     Ok(splice(&removed, target, target, &block))
+}
+
+/// `Move`: the item named `name` in the block sequence at `path` moved next
+/// to the item `to` names, both looked up in `text`.
+fn move_named(text: &str, path: &[PathPart], name: &str, to: &Landing) -> Result<String> {
+    let (anchor, after) = match to {
+        Landing::Before(anchor) => (anchor, false),
+        Landing::After(anchor) => (anchor, true),
+    };
+    let display = || {
+        let side = if after { "after" } else { "before" };
+        format!("{}[name={name}] {side} [name={anchor}]", path_display(path))
+    };
+    if name == anchor {
+        return Err(Error::EditTarget {
+            path: display(),
+            detail: "an item cannot be moved next to itself".to_string(),
+        });
+    }
+    let index_of = |wanted: &str| -> Result<usize> {
+        let mut named = path.to_vec();
+        named.push(PathPart::Named(wanted.to_string()));
+        match names_resolved(text, &named)?.last() {
+            Some(PathPart::Index(index)) => Ok(*index),
+            _ => unreachable!("a resolved name is an index"),
+        }
+    };
+    let from = index_of(name)?;
+    let anchor = index_of(anchor)?;
+    // `Reorder` removes the item, then inserts it at `to`: once the item is
+    // out, an anchor that stood after it stands one place earlier.
+    let anchor = if anchor > from { anchor - 1 } else { anchor };
+    let to = if after { anchor + 1 } else { anchor };
+    reorder_items(text, path, from, to)
 }
 
 /// `Nest`: move the entries `keys` of the block mapping at `path` under `under`,
@@ -2076,6 +2287,126 @@ steps:
         assert!(header < item, "the header moved with its owning item");
     }
 
+    /// `SPEC` with a third step, `third`, after `second`.
+    fn three_steps() -> String {
+        format!("{SPEC}\n  - name: third\n    command: \"true\"\n")
+    }
+
+    fn step_names(text: &str) -> Vec<String> {
+        Manifest::from_yaml_str(text)
+            .unwrap()
+            .steps
+            .into_iter()
+            .map(|step| step.name)
+            .collect()
+    }
+
+    fn moved(text: &str, name: &str, to: Landing) -> Result<String> {
+        let edit = SpecEdit::Move {
+            path: p(&["steps"]),
+            name: name.to_string(),
+            to,
+        };
+        apply_edits(text, &[edit]).map(|out| out.text().to_string())
+    }
+
+    // A step moved by name lands next to the step named as its place, in
+    // either direction, and the same lines come out re-arranged.
+    #[test]
+    fn move_puts_the_named_step_before_or_after_another() {
+        let text = three_steps();
+        let cases = [
+            (
+                "third",
+                Landing::Before("first".into()),
+                ["third", "first", "second"],
+            ),
+            (
+                "third",
+                Landing::After("first".into()),
+                ["first", "third", "second"],
+            ),
+            (
+                "first",
+                Landing::After("third".into()),
+                ["second", "third", "first"],
+            ),
+            (
+                "first",
+                Landing::Before("third".into()),
+                ["second", "first", "third"],
+            ),
+            (
+                "first",
+                Landing::Before("second".into()),
+                ["first", "second", "third"],
+            ),
+            (
+                "second",
+                Landing::After("first".into()),
+                ["first", "second", "third"],
+            ),
+        ];
+        for (name, to, expected) in cases {
+            let out = moved(&text, name, to.clone()).unwrap();
+            assert_eq!(step_names(&out), expected, "{name} {to:?}");
+            let mut before: Vec<&str> = text.lines().collect();
+            let mut after: Vec<&str> = out.lines().collect();
+            before.sort_unstable();
+            after.sort_unstable();
+            assert_eq!(before, after, "a move only moves lines: {name} {to:?}");
+        }
+
+        // The flush header travels with its step.
+        let out = moved(&text, "first", Landing::After("third".into())).unwrap();
+        let header = out.find("This header is flush").unwrap();
+        let item = out.find("- name: first").unwrap();
+        assert!(
+            header < item && !out[header..item].contains("- name:"),
+            "{out}"
+        );
+    }
+
+    // The names are looked up in the text the move is applied to: a step put
+    // in front of both by another writer changes neither which step moves nor
+    // where it lands, where the indices read earlier would now pick others.
+    #[test]
+    fn move_finds_both_steps_after_another_writer_shifts_them() {
+        let shifted = three_steps().replacen(
+            "steps:\n",
+            "steps:\n  - name: zeroth\n    command: \"true\"\n\n",
+            1,
+        );
+        let out = moved(&shifted, "third", Landing::Before("second".into())).unwrap();
+        assert_eq!(step_names(&out), ["zeroth", "first", "third", "second"]);
+    }
+
+    // A name held by no step or two steps, and a step placed next to itself,
+    // are refused with the file's text left as it was.
+    #[test]
+    fn move_refuses_a_name_that_picks_out_no_single_step() {
+        let text = three_steps();
+        let twice = text.replacen("name: third", "name: first", 1);
+        for (text, name, to, says) in [
+            (&text, "nope", Landing::Before("first".into()), "no item"),
+            (&text, "first", Landing::After("nope".into()), "no item"),
+            (&twice, "second", Landing::Before("first".into()), "2 items"),
+            (
+                &text,
+                "first",
+                Landing::After("first".into()),
+                "next to itself",
+            ),
+        ] {
+            match moved(text, name, to.clone()) {
+                Err(Error::EditTarget { detail, .. }) => {
+                    assert!(detail.contains(says), "{name} {to:?}: {detail}")
+                }
+                other => panic!("{name} {to:?}: expected a refusal, got {other:?}"),
+            }
+        }
+    }
+
     #[test]
     fn a_result_that_does_not_load_is_refused_with_the_loader_reason() {
         let edit = SpecEdit::Replace {
@@ -2354,7 +2685,7 @@ steps:
 
     #[test]
     fn the_merge_rule_is_anchored_and_is_the_one_line_that_names_the_log() {
-        let log = crate::history::LOG_FILENAME;
+        let log = crate::history::VERSIONS_FILENAME;
         assert_eq!(merge_rule_line(), format!("/{log} merge=union\n"));
 
         let text = merge_rule_file_text();
@@ -2422,7 +2753,7 @@ steps:
 
     #[test]
     fn a_line_that_already_sets_the_logs_merge_is_left_alone() {
-        let log = crate::history::LOG_FILENAME;
+        let log = crate::history::VERSIONS_FILENAME;
         // Our own line, the same line unanchored, one with more attributes, one that
         // names another driver, and one that turns merging off: each is the author's.
         for theirs in [
@@ -2447,7 +2778,7 @@ steps:
 
     #[test]
     fn a_line_that_does_not_set_the_logs_merge_is_not_taken_for_one() {
-        let log = crate::history::LOG_FILENAME;
+        let log = crate::history::VERSIONS_FILENAME;
         for theirs in [
             // A comment, a longer name, another file's merge, the log's other attributes,
             // and a directory pattern that names more than the log.

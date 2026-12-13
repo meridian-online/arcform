@@ -37,6 +37,29 @@ use crate::manifest::{Manifest, Param, Step};
 /// record reads with neither.
 pub const CONTRACT_VERSION: &str = "b5/1";
 
+/// The commit this `arc` was built from, as `run.engine.arc_git` records it: the full commit
+/// and whether the source compiled differed from it, or `None` when the build could not tell.
+/// `build.rs` always sets the variable, the commit with `-dirty` appended when the source
+/// differed, and empty when the commit is unknown.
+pub(crate) fn build_commit() -> Option<GitInfo> {
+    parse_build_commit(env!("ARCFORM_BUILD_COMMIT"))
+}
+
+/// `ARCFORM_BUILD_COMMIT` as `build.rs` writes it: empty, a commit, or a commit and `-dirty`.
+fn parse_build_commit(raw: &str) -> Option<GitInfo> {
+    if raw.is_empty() {
+        return None;
+    }
+    let (commit, dirty) = match raw.strip_suffix("-dirty") {
+        Some(commit) => (commit, true),
+        None => (raw, false),
+    };
+    Some(GitInfo {
+        commit: commit.to_string(),
+        dirty,
+    })
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Contract shape
 // ─────────────────────────────────────────────────────────────────────────────
@@ -91,6 +114,9 @@ pub struct RunInfo {
     pub protocol: ProtocolInfo,
     pub engine: EngineInfo,
     pub params: Vec<ParamEntry>,
+    /// The target the run was pointed at with `--target`; absent for a run on none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
     pub started_at: Option<String>,
     pub finished_at: Option<String>,
     /// `"success"`, `"error"`, or `"partial"`.
@@ -99,6 +125,26 @@ pub struct RunInfo {
     /// with every count zero.
     #[serde(default)]
     pub checks: ChecksSummary,
+    /// Whether the `notify:` webhook was delivered, when the run sent one. Written to the
+    /// record on disk after the webhook, so the published copy, uploaded before it, never
+    /// carries it. Added under `b5/1`; absent when no webhook was due.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notify: Option<NotifyDelivery>,
+}
+
+/// How the end-of-run webhook went. Never names the URL.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NotifyDelivery {
+    /// True when the receiver answered 2xx.
+    pub delivered: bool,
+    /// The requests sent: 0 when none could be (no URL set, a secret arc cannot use).
+    pub attempts: u32,
+    /// The last answer's HTTP status; absent when no answer came.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<u16>,
+    /// Why it was not delivered; absent when it was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 /// How many of a run's checks passed, warned and failed. A check that failed to run counts
@@ -168,6 +214,21 @@ pub struct ProtocolInfo {
     /// a record written before it reads with the list empty.
     #[serde(default)]
     pub possible_copies: Vec<PossibleCopy>,
+    /// The git commit the Protocol's directory is checked out at, and whether it had
+    /// uncommitted changes, when the directory is inside a git checkout; absent otherwise.
+    /// Unlike `manifest_sha256` it covers the SQL files and scripts beside `arcform.yaml`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git: Option<GitInfo>,
+}
+
+/// The checkout a Protocol ran from, or the one `arc` was built from: the full commit id and
+/// whether its working tree differed from that commit. For a Protocol, changes under `build/`,
+/// where a run writes its own output, do not count; for `arc`, only the paths compiled into it
+/// count (`BUILT_FROM` in `build.rs`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GitInfo {
+    pub commit: String,
+    pub dirty: bool,
 }
 
 /// A file beside the Protocol's file whose name says it may be a copy a synced drive set
@@ -191,6 +252,11 @@ pub struct PossibleCopy {
 pub struct EngineInfo {
     /// `arc` binary version.
     pub arc: String,
+    /// The commit the `arc` binary was built from and whether its source differed from it,
+    /// in the shape `run.protocol.git` takes; absent when the build could not tell (see
+    /// `build_commit` in `build.rs`), and in a record written before this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arc_git: Option<GitInfo>,
     /// The version of the DuckDB library `arc` is linked with (`SELECT version()`), if
     /// reachable. The SQL steps run on the DuckDB CLI, which `duckdb_cli` names.
     pub duckdb: Option<String>,
@@ -212,6 +278,24 @@ pub struct EngineInfo {
     /// skipped; a record written before this field reads with the list empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skipped_installs: Vec<SkippedInstall>,
+    /// Each SQL step or SQL hook that ran and gave no answer when asked which extensions its
+    /// process loaded, in the order it ran. Omitted when every SQL step and hook that ran
+    /// answered; a record written before this field reads with the list empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extensions_unreported: Vec<UnreportedExtensions>,
+}
+
+/// A SQL step or SQL hook whose DuckDB process ran and gave no answer when asked which
+/// extensions it loaded (for instance because it failed, turned external access or the local
+/// filesystem off, left `.safe_mode` on, or arc could not ask it).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnreportedExtensions {
+    /// Where the SQL sits: `step '<name>'` or `hook <slot> '<name>'`.
+    pub place: String,
+    /// The step's name, or `null` for a lifecycle hook.
+    pub step: Option<String>,
+    /// The SQL file as the manifest names it.
+    pub file: String,
 }
 
 /// An `INSTALL` statement arc skipped before running a SQL step or hook because the DuckDB
@@ -255,7 +339,8 @@ pub struct ExtensionEntry {
 pub struct ParamEntry {
     pub key: String,
     pub value: String,
-    /// `"cli"`, `"env"` (dotenv), or `"default"`.
+    /// `"cli"`, `"target"` (the selected target's `params:`), `"env"` (dotenv), or
+    /// `"default"`.
     pub source: String,
 }
 
@@ -273,8 +358,8 @@ pub struct AssetEntry {
     /// dir); `null` for relational (`table`/`source`) assets, whose `name` is the
     /// relation.
     pub path: Option<String>,
-    /// Measured byte size: on-disk length for `file` assets, DuckDB `estimated_size` for
-    /// relational assets. `null` when the artifact can't be measured (missing/unqueryable).
+    /// Measured byte size: on-disk length for `file` assets, the storage blocks a table
+    /// occupies times the block size for relational assets. `null` when the artifact can't be measured (missing/unqueryable).
     pub bytes: Option<u64>,
     /// Live measure: row count for table/source assets, if queryable.
     pub row_count: Option<i64>,
@@ -343,6 +428,10 @@ pub struct StepEntry {
     /// each table a step produced. Added under `b5/1`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub measure: Option<MeasureSection>,
+    /// The local asset packs the step ran with. Added under `b5/1`; absent when it used
+    /// none, so a reader that does not know the field reads the record as before.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub packs: Vec<PackUsage>,
 }
 
 /// A resolved `op:` reference.
@@ -421,6 +510,8 @@ pub struct Narrative {
 /// stream-write failure never fails the run.
 pub struct RunStream {
     file: Option<std::fs::File>,
+    /// The run's target, named on the `run_complete` line when there is one.
+    target: Option<String>,
 }
 
 impl RunStream {
@@ -432,7 +523,13 @@ impl RunStream {
             .append(true)
             .open(path)
             .ok();
-        RunStream { file }
+        RunStream { file, target: None }
+    }
+
+    /// Name `target` on the stream's `run_complete` line.
+    pub fn with_target(mut self, target: Option<String>) -> Self {
+        self.target = target;
+        self
     }
 
     /// Record that `step` finished in `state` (`"success"`/`"failed"`/`"skipped"`).
@@ -446,11 +543,15 @@ impl RunStream {
 
     /// Record the terminal run outcome.
     pub fn complete(&mut self, outcome: &str) {
-        self.write_line(&serde_json::json!({
+        let mut line = serde_json::json!({
             "event": "run_complete",
             "outcome": outcome,
             "ts": now_iso(),
-        }));
+        });
+        if let Some(target) = &self.target {
+            line["target"] = serde_json::json!(target);
+        }
+        self.write_line(&line);
     }
 
     fn write_line(&mut self, value: &serde_json::Value) {
@@ -480,14 +581,75 @@ pub(crate) fn newest_contract(runs: &Path) -> Option<PathBuf> {
         .max()
 }
 
+/// The newest contract under `runs` whose run target satisfies `predicate`, or `None` when no
+/// matching run exists. A record newer than the match that cannot be read is refused, as the
+/// newest record is without a target: it may be the matching newest run.
+fn newest_contract_matching(
+    runs: &Path,
+    predicate: impl Fn(Option<&str>) -> bool,
+) -> crate::error::Result<Option<PathBuf>> {
+    #[derive(Deserialize)]
+    struct Head {
+        run: HeadRun,
+    }
+    #[derive(Deserialize)]
+    struct HeadRun {
+        #[serde(default)]
+        target: Option<String>,
+    }
+    let Ok(entries) = std::fs::read_dir(runs) else {
+        return Ok(None);
+    };
+    let mut paths: Vec<PathBuf> = entries
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.is_file() && p.extension().is_some_and(|e| e == "json"))
+        .collect();
+    paths.sort_unstable_by(|a, b| b.cmp(a));
+    for path in paths {
+        let json = std::fs::read_to_string(&path).map_err(|e| crate::error::Error::FileRead {
+            path: path.clone(),
+            source: e,
+        })?;
+        let head: Head = serde_json::from_str(&json).map_err(|e| {
+            crate::record::refused(format!(
+                "the run contract {} is unreadable: {e}",
+                path.display()
+            ))
+        })?;
+        if predicate(head.run.target.as_deref()) {
+            return Ok(Some(path));
+        }
+    }
+    Ok(None)
+}
+
+fn read_contract_file(path: &Path) -> crate::error::Result<Contract> {
+    let json = std::fs::read_to_string(path).map_err(|e| crate::error::Error::FileRead {
+        path: path.to_path_buf(),
+        source: e,
+    })?;
+    serde_json::from_str(&json).map_err(|e| {
+        crate::record::refused(format!(
+            "the run contract {} is unreadable: {e}",
+            path.display()
+        ))
+    })
+}
+
 /// The contract of the run `run_id` names, or of the newest run, in the Protocol
-/// folder `dir`. Refused when the run has no contract, when the Protocol has not run,
-/// or when the contract cannot be read.
-pub(crate) fn load_contract(dir: &Path, run_id: Option<&str>) -> crate::error::Result<Contract> {
+/// folder `dir`. With `target`, only a run on that target: the newest such run, and a
+/// `run_id` whose run was on another target, or on none, is refused. Without one, a run on
+/// any target. Refused too when the run has no contract, when the Protocol has not run (on
+/// `target`, when given), or when the contract cannot be read.
+pub(crate) fn load_contract(
+    dir: &Path,
+    run_id: Option<&str>,
+    target: Option<&str>,
+) -> crate::error::Result<Contract> {
     let refuse = crate::record::refused;
     let runs = runs_dir(dir);
-    let path = match run_id {
-        Some(id) => {
+    let path = match (run_id, target) {
+        (Some(id), _) => {
             let named = Path::new(id).components().count() == 1
                 && !id.contains(['/', '\\'])
                 && id != "."
@@ -501,23 +663,71 @@ pub(crate) fn load_contract(dir: &Path, run_id: Option<&str>) -> crate::error::R
             }
             path
         }
-        None => newest_contract(&runs).ok_or_else(|| {
+        (None, None) => newest_contract(&runs).ok_or_else(|| {
             refuse(format!(
                 "{} has not run yet: run the Protocol first (arc run, or protocol_run)",
                 dir.display()
             ))
         })?,
+        (None, Some(name)) => {
+            newest_contract_matching(&runs, |t| t == Some(name))?.ok_or_else(|| {
+                refuse(format!(
+                    "{} has not run on target {name} yet: run it there first (arc run --target \
+                     {name}, or protocol_run with ARC_TARGET={name})",
+                    dir.display()
+                ))
+            })?
+        }
     };
-    let json = std::fs::read_to_string(&path).map_err(|e| crate::error::Error::FileRead {
-        path: path.clone(),
-        source: e,
-    })?;
-    serde_json::from_str(&json).map_err(|e| {
-        refuse(format!(
-            "the run contract {} is unreadable: {e}",
-            path.display()
-        ))
-    })
+    let contract = read_contract_file(&path)?;
+    if let Some(name) = target
+        && contract.run.target.as_deref() != Some(name)
+    {
+        let ran_on = match &contract.run.target {
+            Some(other) => format!("on target {other}"),
+            None => "on no target".to_string(),
+        };
+        return Err(refuse(format!(
+            "run {} ran {ran_on}, not on target {name}; leave the run out for the newest run \
+             on {name}",
+            contract.run.run_id
+        )));
+    }
+    Ok(contract)
+}
+
+/// The newest contract in `dir` matching `target` strictly: when `target` is `Some(name)`,
+/// the newest run on `name`; when `target` is `None`, the newest run on no target
+/// (`run.target.is_none()`), never a targeted run.
+pub(crate) fn load_contract_exact_target(
+    dir: &Path,
+    target: Option<&str>,
+) -> crate::error::Result<Contract> {
+    match target {
+        Some(name) => load_contract(dir, None, Some(name)),
+        None => {
+            let runs = runs_dir(dir);
+            let path = newest_contract_matching(&runs, |t| t.is_none())?.ok_or_else(|| {
+                crate::record::refused(format!(
+                    "{} has not run without a target yet: run the Protocol first (arc run, or \
+                     protocol_run)",
+                    dir.display()
+                ))
+            })?;
+            read_contract_file(&path)
+        }
+    }
+}
+
+/// One local asset pack a step ran with (`steps[i].packs`): the revision and digest it
+/// loaded, and whether it was pinned or followed the rolling install.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PackUsage {
+    pub pack_id: String,
+    pub revision: String,
+    pub pack_sha256: String,
+    /// `"pinned"` or `"rolling"`.
+    pub policy: String,
 }
 
 /// How a single step fared, captured by the run loop for the contract.
@@ -542,16 +752,19 @@ pub struct StepOutcome {
     pub check: Option<CheckSection>,
     /// What the step measured; `None` when it measured nothing.
     pub measure: Option<MeasureSection>,
+    /// The local asset packs the step ran with; empty when it used none or did not run.
+    pub packs: Vec<PackUsage>,
 }
 
 /// What a run records of the DuckDB its SQL steps ran on: [`EngineInfo`]'s `duckdb_cli`,
-/// `platform`, `extensions` and `skipped_installs`.
+/// `platform`, `extensions`, `skipped_installs` and `extensions_unreported`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct StepsEngine {
     pub duckdb_cli: Option<String>,
     pub platform: Option<String>,
     pub extensions: Vec<ExtensionEntry>,
     pub skipped_installs: Vec<SkippedInstall>,
+    pub extensions_unreported: Vec<UnreportedExtensions>,
 }
 
 /// What the run records of the DuckDB its SQL steps ran on, from `report`, its answer when
@@ -568,7 +781,15 @@ pub fn steps_engine(
 ) -> StepsEngine {
     let built_in = Path::new(crate::engine::BUILT_IN);
     let installed = names.iter().map(|name| {
-        let reported = report.extensions.get(name).cloned().unwrap_or_default();
+        let mut reported = report.extensions.get(name).cloned().unwrap_or_default();
+        // Custom-repository extensions (such as Query.Farm's) are not listed by
+        // `duckdb_extensions()` in the post-run query without LOAD, so take `extension_version`
+        // from the step process that loaded the extension when the post-run query has none.
+        if reported.version.is_none()
+            && let Some((_, from_loaded)) = loaded.iter().find(|(n, _)| n == name)
+        {
+            reported.version = from_loaded.version.clone();
+        }
         (name, reported)
     });
     let loaded_only = loaded
@@ -593,6 +814,7 @@ pub fn steps_engine(
         platform: report.platform,
         extensions,
         skipped_installs: skipped_installs.to_vec(),
+        extensions_unreported: loaded.unreported().to_vec(),
     }
 }
 
@@ -614,6 +836,9 @@ pub struct ContractInputs<'a> {
     pub steps_engine: Option<StepsEngine>,
     /// The files beside the Protocol's file the run named as possible copies and did not read.
     pub possible_copies: Vec<PossibleCopy>,
+    /// The checkout the Protocol ran from, read by [`git_info`] before the run began, so what
+    /// the run itself writes cannot make the tree look dirty.
+    pub git: Option<GitInfo>,
     /// The declared outputs as the run left them, from [`record_outputs`]; empty for a run
     /// that failed.
     pub outputs: Vec<OutputEntry>,
@@ -625,7 +850,7 @@ pub struct ContractInputs<'a> {
 /// engine version and measure per-table row counts.
 pub fn build_contract(inp: ContractInputs) -> Contract {
     // One connection for both the engine version and every row-count measure.
-    let conn = duckdb::Connection::open(inp.db_path).ok();
+    let conn = crate::scratch_duckdb::open(inp.db_path).ok();
     let duckdb_version = conn.as_ref().and_then(|c| {
         c.query_row("SELECT version()", [], |r| r.get::<_, String>(0))
             .ok()
@@ -649,33 +874,40 @@ pub fn build_contract(inp: ContractInputs) -> Contract {
                 manifest_sha256: manifest_sha256(inp.dir),
                 dir: inp.dir.display().to_string(),
                 possible_copies: inp.possible_copies,
+                git: inp.git,
             },
             engine: {
-                let (duckdb_cli, platform, extensions, skipped_installs) = match inp.steps_engine {
-                    Some(e) => (
-                        e.duckdb_cli,
-                        e.platform,
-                        Some(e.extensions),
-                        e.skipped_installs,
-                    ),
-                    None => (None, None, None, Vec::new()),
-                };
+                let (duckdb_cli, platform, extensions, skipped_installs, extensions_unreported) =
+                    match inp.steps_engine {
+                        Some(e) => (
+                            e.duckdb_cli,
+                            e.platform,
+                            Some(e.extensions),
+                            e.skipped_installs,
+                            e.extensions_unreported,
+                        ),
+                        None => (None, None, None, Vec::new(), Vec::new()),
+                    };
                 EngineInfo {
                     arc: env!("CARGO_PKG_VERSION").to_string(),
+                    arc_git: build_commit(),
                     duckdb: duckdb_version,
                     duckdb_cli,
                     platform,
                     extensions,
                     skipped_installs,
+                    extensions_unreported,
                 }
             },
             params: inp.params,
+            target: inp.manifest.selected_target.clone(),
             started_at: Some(inp.started_at.to_string()),
             finished_at: Some(inp.finished_at.to_string()),
             outcome: inp.outcome.to_string(),
             checks: ChecksSummary::count(
                 inp.step_outcomes.values().filter_map(|o| o.check.as_ref()),
             ),
+            notify: None,
         },
         assets,
         steps,
@@ -826,7 +1058,7 @@ pub fn contracts_by_age(runs_dir: &Path) -> Vec<PathBuf> {
     found.into_iter().map(|(_, path)| path).collect()
 }
 
-/// The newest run record in `runs_dir` that reads as a contract and names the DuckDB it ran
+/// The newest run log in `runs_dir` that reads as a contract and names the DuckDB it ran
 /// on (`run.engine.duckdb_cli`). A record that is unreadable, such as a truncated file, or
 /// names no engine, is skipped rather than an error, so a comparison is made against the
 /// newest record that can answer it. `None` when there is none.
@@ -849,7 +1081,7 @@ pub fn write_contract(runs_dir: &Path, run_id: &str, contract: &Contract) -> std
 ///
 /// Each asset is measured net-new at run end: `file` assets are stat'd + hashed on disk
 /// (reusing the `.arcmeta` sha256 when a fetch left one), relational assets get their
-/// DuckDB `estimated_size` + row count + a deterministic row hash. `dir` resolves the
+/// storage bytes + row count + a deterministic row hash. `dir` resolves the
 /// relative file paths lineage lifted from the SQL (see [`crate::introspect`]).
 fn build_assets(
     manifest: &Manifest,
@@ -1016,29 +1248,53 @@ fn walk_file_sizes(dir: &Path) -> Option<u64> {
     Some(total)
 }
 
-/// Engine-side measure for a relational asset: DuckDB `estimated_size` bytes + a
+/// SQL for a table's bytes as DuckDB stores them: the distinct storage blocks the table's
+/// columns occupy (`block_id` and `additional_block_ids` from `pragma_storage_info`, each
+/// `>= 0`; a constant segment has no block) times the database's `block_size`. Coarse, since
+/// two tables sharing a block both count it, but stable and DuckDB's own account.
+/// `duckdb_tables().estimated_size` is not used: it is a row estimate, not bytes.
+/// `ident` is the table's name already quoted as an identifier; `pragma_storage_info`
+/// refuses a view, so the query fails for one.
+pub(crate) fn table_bytes_sql(ident: &str) -> String {
+    let literal = ident.replace('\'', "''");
+    format!(
+        "(SELECT count(DISTINCT b) FROM (\n    \
+         SELECT block_id AS b FROM pragma_storage_info('{literal}')\n    \
+         UNION ALL SELECT unnest(additional_block_ids) FROM pragma_storage_info('{literal}')\n  \
+         ) WHERE b >= 0)\n  \
+         * (SELECT block_size FROM pragma_database_size() WHERE database_name = current_database())"
+    )
+}
+
+/// `name` quoted as a SQL identifier, so a table called `order` reads as a table.
+pub(crate) fn quote_ident(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
+}
+
+/// Engine-side measure for a relational asset: its storage bytes ([`table_bytes_sql`]) + a
 /// deterministic content hash. The hash is `sha256` over the relation's rows rendered as
 /// text and **ordered**, so it is independent of physical row order and shares the sha256-hex
 /// representation used for files. Best-effort: a non-identifier name or any query failure
-/// (missing/unqueryable relation) degrades to `None`, exactly like [`table_row_count`].
+/// (missing/unqueryable relation, or a view, which has no storage) degrades to `None`, exactly
+/// like [`table_row_count`].
 fn measure_table(conn: &duckdb::Connection, name: &str) -> (Option<u64>, Option<String>) {
     if !is_simple_ident(name) {
         return (None, None);
     }
+    let ident = quote_ident(name);
     let bytes = conn
-        .query_row(
-            "SELECT estimated_size FROM duckdb_tables() WHERE table_name = ?",
-            [name],
-            |r| r.get::<_, i64>(0),
-        )
+        .query_row(&format!("SELECT {}", table_bytes_sql(&ident)), [], |r| {
+            r.get::<_, Option<i64>>(0)
+        })
         .ok()
+        .flatten()
         .filter(|n| *n >= 0)
         .map(|n| n as u64);
     // `CAST(<rel> AS VARCHAR)` renders each row as a struct literal; string_agg with an
     // ORDER BY makes the digest order-independent. sha256() returns lowercase hex.
     let hash_sql = format!(
         "SELECT sha256(coalesce(string_agg(r, '\n' ORDER BY r), '')) \
-         FROM (SELECT CAST({name} AS VARCHAR) AS r FROM {name})"
+         FROM (SELECT CAST({ident} AS VARCHAR) AS r FROM {ident})"
     );
     let content_hash = conn
         .query_row(&hash_sql, [], |r| r.get::<_, String>(0))
@@ -1140,6 +1396,7 @@ fn build_step(
         report: None,
         check: None,
         measure: None,
+        packs: Vec::new(),
     });
 
     // Effective retry policy: a step override wins, else the manifest default.
@@ -1180,6 +1437,7 @@ fn build_step(
         narrative: Narrative::default(),
         check: outcome.check,
         measure: outcome.measure,
+        packs: outcome.packs,
     }
 }
 
@@ -1199,6 +1457,8 @@ pub fn param_entries(
     for (name, param) in manifest_params {
         let (value, source) = if let Some(v) = cli.get(name.as_str()) {
             (v.to_string(), "cli")
+        } else if let Some(v) = &param.target_value {
+            (v.clone(), "target")
         } else if let Some(v) = dotenv_vars.get(name) {
             (v.clone(), "env")
         } else if let Some(default) = &param.default {
@@ -1267,7 +1527,7 @@ pub fn render_dag(contract: &Contract) -> String {
 
 const REDACTED: &str = "***REDACTED***";
 
-/// What the published copy of a run record writes in place of a dotenv parameter's value.
+/// What the published copy of a run log writes in place of a dotenv parameter's value.
 pub(crate) const PUBLISHED_REDACTED: &str = "[redacted]";
 
 /// Whether `value` is one of the markers a record writes in place of a parameter's value:
@@ -1328,7 +1588,7 @@ fn table_row_count(conn: &duckdb::Connection, name: &str) -> Option<i64> {
     if !is_simple_ident(name) {
         return None;
     }
-    let sql = format!("SELECT count(*) FROM {name}");
+    let sql = format!("SELECT count(*) FROM {}", quote_ident(name));
     conn.query_row(&sql, [], |r| r.get::<_, i64>(0)).ok()
 }
 
@@ -1337,6 +1597,27 @@ fn manifest_sha256(dir: &Path) -> Option<String> {
     std::fs::read(dir.join("arcform.yaml"))
         .ok()
         .map(|bytes| crate::state::content_hash(&bytes))
+}
+
+/// The commit `dir` is checked out at and whether its tree is dirty, or `None` when `dir` is not
+/// in a git checkout, git is missing, or the checkout has no commit yet.
+pub(crate) fn git_info(dir: &Path) -> Option<GitInfo> {
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .output()
+            .ok()?;
+        out.status
+            .success()
+            .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+    };
+    let commit = git(&["rev-parse", "--verify", "HEAD"])?;
+    // A tree whose state cannot be read is not shown as clean.
+    let dirty = git(&["status", "--porcelain", "--", ".", ":(exclude)build"])
+        .is_none_or(|status| !status.is_empty());
+    Some(GitInfo { commit, dirty })
 }
 
 /// Current UTC time as an ISO-8601 second-resolution string (`YYYY-MM-DDTHH:MM:SSZ`).
@@ -1372,6 +1653,73 @@ fn days_to_date(days: u64) -> (u64, u64, u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_table_asset_measures_its_storage_bytes_not_its_row_estimate() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("m.duckdb");
+        {
+            let conn = duckdb::Connection::open(&db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE big AS SELECT n, n * 2 AS m FROM range(1000000) r(n);\
+                 CREATE TABLE \"order\" AS SELECT * FROM range(2) r(n);\
+                 CREATE VIEW v AS SELECT 1 AS n; CHECKPOINT;",
+            )
+            .unwrap();
+        }
+        let conn = duckdb::Connection::open(&db).unwrap();
+        let block_size: i64 = conn
+            .query_row(
+                "SELECT block_size FROM pragma_database_size() \
+                 WHERE database_name = current_database()",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        // Block 0 is a block like any other: the first table written takes it.
+        let first_block: i64 = conn
+            .query_row(
+                "SELECT min(block_id) FROM pragma_storage_info('big') WHERE block_id >= 0",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(first_block, 0);
+        let positive_blocks: i64 = conn
+            .query_row(
+                "SELECT count(DISTINCT b) FROM (SELECT block_id AS b FROM pragma_storage_info('big') \
+                 UNION ALL SELECT unnest(additional_block_ids) FROM pragma_storage_info('big')) \
+                 WHERE b > 0",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let (bytes, _) = measure_table(&conn, "big");
+        let bytes = bytes.expect("a table is measured");
+        assert_eq!(bytes, ((positive_blocks + 1) * block_size) as u64);
+        // DuckDB's `estimated_size` for this table is 1000000, its row count.
+        assert_ne!(bytes, 1_000_000);
+        assert!(bytes > 0 && bytes % block_size as u64 == 0, "{bytes}");
+        // The run log and the step's built-in measure give one figure.
+        let measured = crate::check::measure_tables(&db, &["big".to_string()]);
+        assert_eq!(measured["table:big.bytes"], Some(bytes as f64));
+        let (bytes, hash) = measure_table(&conn, "order");
+        assert!(bytes.is_some_and(|b| b > 0));
+        assert!(hash.is_some(), "a keyword-named table is hashed");
+        assert_eq!(table_row_count(&conn, "order"), Some(2));
+        // Quoting the name leaves the content hash as it was for an ordinary name.
+        let bare: String = conn
+            .query_row(
+                "SELECT sha256(coalesce(string_agg(r, '\n' ORDER BY r), '')) \
+                 FROM (SELECT CAST(big AS VARCHAR) AS r FROM big)",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(measure_table(&conn, "big").1, Some(bare));
+        assert_eq!(measure_table(&conn, "v").0, None, "a view has no storage");
+        assert_eq!(measure_table(&conn, "gone").0, None);
+    }
 
     #[test]
     fn newest_contract_with_engine_skips_a_truncated_record_and_one_without_duckdb_cli() {
@@ -1460,6 +1808,60 @@ steps:
         // for a file because it happens to have no extension or because nothing
         // stats the filesystem to check.
         assert_eq!(by_name["build/out"].kind, "directory");
+    }
+
+    /// `steps[i].packs` is additive under `b5/1`: written only for a step that ran with a
+    /// pack, absent otherwise, and read back as empty from a record written without it.
+    #[test]
+    fn step_packs_are_recorded_under_b5_1_and_omitted_when_empty() {
+        assert_eq!(CONTRACT_VERSION, "b5/1");
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = Manifest::from_yaml_str(
+            "name: test\nsteps:\n  - name: export\n    op: parquet_export\n    with:\n      \
+             input: customers\n      dest: build/out.parquet\n",
+        )
+        .unwrap();
+        let graph = AssetGraph::build(&manifest, dir.path());
+        let usage = PackUsage {
+            pack_id: "addr".into(),
+            revision: "2026-01".into(),
+            pack_sha256: "a".repeat(64),
+            policy: "rolling".into(),
+        };
+        let outcome = |packs: Vec<PackUsage>| StepOutcome {
+            state: "success".into(),
+            attempts: 1,
+            skip_reason: None,
+            start_sec: Some(0.0),
+            duration_sec: Some(0.1),
+            report: None,
+            check: None,
+            measure: None,
+            packs,
+        };
+
+        let with = HashMap::from([("export".to_string(), outcome(vec![usage.clone()]))]);
+        let entry = build_step(&manifest.steps[0], dir.path(), &graph, &manifest, &with);
+        let json = serde_json::to_value(&entry).unwrap();
+        assert_eq!(
+            json["packs"],
+            serde_json::json!([{
+                "pack_id": "addr",
+                "revision": "2026-01",
+                "pack_sha256": "a".repeat(64),
+                "policy": "rolling",
+            }])
+        );
+
+        let without = HashMap::from([("export".to_string(), outcome(Vec::new()))]);
+        let entry = build_step(&manifest.steps[0], dir.path(), &graph, &manifest, &without);
+        let mut json = serde_json::to_value(&entry).unwrap();
+        assert!(json.get("packs").is_none(), "{json}");
+
+        // A record written before the field reads back with no packs.
+        json.as_object_mut().unwrap().remove("packs");
+        let read: StepEntry = serde_json::from_value(json).unwrap();
+        assert!(read.packs.is_empty());
     }
 
     /// The contract of a one-step manifest whose SQL file holds `sql`, read with DuckDB's
@@ -1656,18 +2058,21 @@ steps:
             "date".to_string(),
             Param {
                 default: Some("2026-01-01".to_string()),
+                target_value: None,
             },
         );
         params.insert(
             "mode".to_string(),
             Param {
                 default: Some("local".to_string()),
+                target_value: None,
             },
         );
         params.insert(
             "api_token".to_string(),
             Param {
                 default: Some("sekret".to_string()),
+                target_value: None,
             },
         );
 
@@ -1688,7 +2093,7 @@ steps:
         assert_eq!(by_key["api_token"].value, REDACTED);
     }
 
-    /// A run record as `arc run` wrote it before the record named the DuckDB the SQL steps ran
+    /// A run log as `arc run` wrote it before the record named the DuckDB the SQL steps ran
     /// on: written by the commit before that change, on a fake engine, with the Protocol's
     /// directory replaced.
     const RECORD_BEFORE_STEPS_ENGINE: &str = r#"{
@@ -1788,7 +2193,53 @@ steps:
         assert_eq!(engine.platform, None);
         assert_eq!(engine.extensions, None);
         assert!(engine.skipped_installs.is_empty());
+        assert!(engine.extensions_unreported.is_empty());
         assert_eq!(contract.run.protocol.possible_copies, Vec::new());
+        assert_eq!(contract.run.protocol.git, None);
+    }
+
+    fn run_git(dir: &Path, args: &[&str]) {
+        let ok = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+            .args(args)
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok, "git {args:?} failed");
+    }
+
+    #[test]
+    fn git_info_names_the_commit_and_whether_the_tree_is_dirty() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let p = dir.path();
+        assert_eq!(
+            git_info(p),
+            None,
+            "outside a checkout there is nothing to record"
+        );
+        run_git(p, &["init", "-q"]);
+        assert_eq!(
+            git_info(p),
+            None,
+            "a checkout with no commit has no commit to name"
+        );
+        std::fs::write(p.join("arcform.yaml"), "name: t\n").unwrap();
+        run_git(p, &["add", "."]);
+        run_git(p, &["commit", "-q", "-m", "one"]);
+        let clean = git_info(p).unwrap();
+        assert_eq!(clean.commit.len(), 40);
+        assert!(!clean.dirty);
+        // The run's own output does not make the tree dirty.
+        std::fs::create_dir_all(p.join("build")).unwrap();
+        std::fs::write(p.join("build/out"), "x").unwrap();
+        assert!(!git_info(p).unwrap().dirty);
+        // A SQL file beside the manifest does.
+        std::fs::write(p.join("step.sql"), "select 1").unwrap();
+        let dirty = git_info(p).unwrap();
+        assert_eq!(dirty.commit, clean.commit);
+        assert!(dirty.dirty);
     }
 
     #[test]
@@ -1848,6 +2299,63 @@ steps:
         assert!(contract.steps.iter().all(|s| s.measure.is_none()));
     }
 
+    // With a target, the newest run on it is loaded, and a run id of a run on another
+    // target, or on none, is refused; without one, the newest run of any target.
+    #[test]
+    fn a_target_picks_the_newest_run_on_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let runs = runs_dir(dir.path());
+        std::fs::create_dir_all(&runs).unwrap();
+        let mut record: serde_json::Value =
+            serde_json::from_str(RECORD_BEFORE_STEPS_ENGINE).unwrap();
+        for (id, target) in [
+            ("20261001-000001-aaaaaaaa", Some("prod")),
+            ("20261001-000002-bbbbbbbb", Some("prod")),
+            ("20261001-000003-cccccccc", None),
+            ("20261001-000004-dddddddd", Some("staging")),
+        ] {
+            record["run"]["run_id"] = id.into();
+            record["run"]["target"] = target.into();
+            std::fs::write(runs.join(format!("{id}.json")), record.to_string()).unwrap();
+        }
+        let id = |run: Option<&str>, target: Option<&str>| {
+            load_contract(dir.path(), run, target).map(|c| c.run.run_id)
+        };
+        assert_eq!(id(None, None).unwrap(), "20261001-000004-dddddddd");
+        assert_eq!(id(None, Some("prod")).unwrap(), "20261001-000002-bbbbbbbb");
+        assert_eq!(
+            id(None, Some("staging")).unwrap(),
+            "20261001-000004-dddddddd"
+        );
+        assert_eq!(
+            id(Some("20261001-000001-aaaaaaaa"), Some("prod")).unwrap(),
+            "20261001-000001-aaaaaaaa"
+        );
+        let err = id(Some("20261001-000003-cccccccc"), Some("prod"))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("ran on no target, not on target prod"),
+            "{err}"
+        );
+        let err = id(Some("20261001-000004-dddddddd"), Some("prod"))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("ran on target staging, not on target prod"),
+            "{err}"
+        );
+        let err = id(None, Some("qa")).unwrap_err().to_string();
+        assert!(err.contains("has not run on target qa"), "{err}");
+        // A newest record that cannot be read is refused with a target as without one: it
+        // may be the target's newest run, so an older one is not shown in its place.
+        std::fs::write(runs.join("20261001-000005-eeeeeeee.json"), "{").unwrap();
+        for target in [None, Some("prod")] {
+            let err = id(None, target).unwrap_err().to_string();
+            assert!(err.contains("unreadable"), "{target:?}: {err}");
+        }
+    }
+
     #[test]
     fn old_record_reads() {
         let dir = tempfile::tempdir().unwrap();
@@ -1856,7 +2364,8 @@ steps:
         let id = "20261001-225417-11c7d1ec";
         assert!(!RECORD_BEFORE_STEPS_ENGINE.contains("\"outputs\""));
         std::fs::write(runs.join(format!("{id}.json")), RECORD_BEFORE_STEPS_ENGINE).unwrap();
-        let contract = load_contract(dir.path(), Some(id)).expect("a record without outputs loads");
+        let contract =
+            load_contract(dir.path(), Some(id), None).expect("a record without outputs loads");
         assert_eq!(contract.outputs, Vec::new());
     }
 
@@ -1916,6 +2425,7 @@ steps:
                     entry("spatial", None, None, None),
                 ],
                 skipped_installs: Vec::new(),
+                extensions_unreported: Vec::new(),
             }
         );
 
@@ -1932,6 +2442,7 @@ steps:
                 platform: None,
                 extensions: vec![entry("mlpack", None, None, None)],
                 skipped_installs: Vec::new(),
+                extensions_unreported: Vec::new(),
             }
         );
     }
@@ -2002,6 +2513,118 @@ steps:
                 entry("json", Some("core"), Some("v1.5.5"), Some(&json_hash)),
                 entry("excel", Some("core"), Some("v1.5.5"), None),
             ]
+        );
+    }
+
+    #[test]
+    fn steps_engine_carries_unreported_steps_and_omits_them_when_empty() {
+        use crate::engine::{EngineReport, LoadedExtensions};
+        let mut loaded = LoadedExtensions::default();
+        let entry = UnreportedExtensions {
+            place: "step 's'".into(),
+            step: Some("s".into()),
+            file: "models/s.sql".into(),
+        };
+        loaded.add_unreported(entry.clone());
+        let se = steps_engine(EngineReport::default(), &[], &loaded, &[]);
+        assert_eq!(se.extensions_unreported, vec![entry.clone()]);
+
+        let engine_with = EngineInfo {
+            arc: "0.2.0".into(),
+            arc_git: None,
+            duckdb: None,
+            duckdb_cli: None,
+            platform: None,
+            extensions: Some(Vec::new()),
+            skipped_installs: Vec::new(),
+            extensions_unreported: vec![entry],
+        };
+        let v = serde_json::to_value(&engine_with).unwrap();
+        assert_eq!(
+            v["extensions_unreported"],
+            serde_json::json!([{ "place": "step 's'", "step": "s", "file": "models/s.sql" }])
+        );
+
+        let engine_without = EngineInfo {
+            arc: "0.2.0".into(),
+            arc_git: None,
+            duckdb: None,
+            duckdb_cli: None,
+            platform: None,
+            extensions: Some(Vec::new()),
+            skipped_installs: Vec::new(),
+            extensions_unreported: Vec::new(),
+        };
+        let v_empty = serde_json::to_value(&engine_without).unwrap();
+        // `build.rs`'s value is empty when the commit is unknown, and carries `-dirty` when
+        // the source differed from it.
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        assert_eq!(parse_build_commit(""), None);
+        assert_eq!(
+            parse_build_commit(sha),
+            Some(GitInfo {
+                commit: sha.into(),
+                dirty: false
+            })
+        );
+        assert_eq!(
+            parse_build_commit(&format!("{sha}-dirty")),
+            Some(GitInfo {
+                commit: sha.into(),
+                dirty: true
+            })
+        );
+        assert!(v_empty.get("extensions_unreported").is_none());
+        // An unknown build commit is left out, and a record written before the field existed
+        // reads with it `None`.
+        assert!(v_empty.get("arc_git").is_none());
+        let old: EngineInfo = serde_json::from_value(serde_json::json!({
+            "arc": "0.2.0", "duckdb": null, "duckdb_cli": null, "platform": null, "extensions": null
+        }))
+        .unwrap();
+        assert_eq!(old.arc_git, None);
+    }
+
+    #[test]
+    fn steps_engine_fills_missing_version_from_loaded_for_query_farm_extension() {
+        use crate::engine::{EngineReport, LoadedExtensions, ReportedExtension};
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("textplot.duckdb_extension");
+        std::fs::write(&file, b"textplot binary").unwrap();
+        let hash = crate::fetch_cache::hash_file(&file).unwrap();
+
+        let mut report = EngineReport {
+            version: Some("v2.0.0".into()),
+            platform: Some("osx_arm64".into()),
+            extensions: HashMap::new(),
+        };
+        report.extensions.insert(
+            "textplot".into(),
+            ReportedExtension {
+                path: Some(file),
+                repository: Some("query_farm".into()),
+                version: None,
+            },
+        );
+        let mut loaded = LoadedExtensions::default();
+        loaded.add(vec![(
+            "textplot".into(),
+            ReportedExtension {
+                path: None,
+                repository: None,
+                version: Some("32f0ce80ee".into()),
+            },
+        )]);
+
+        let se = steps_engine(report, &["textplot".into()], &loaded, &[]);
+        assert_eq!(
+            se.extensions,
+            vec![ExtensionEntry {
+                name: "textplot".into(),
+                repository: Some("query_farm".into()),
+                version: Some("32f0ce80ee".into()),
+                sha256: Some(hash),
+            }]
         );
     }
 }

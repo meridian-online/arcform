@@ -2,4 +2,4 @@ name: slow
 db: slow.duckdb
 steps:
   - name: wait
-    command: sleep 7 && echo "slow - done"
+    command: echo "slow - started" && sleep 7 && echo "slow - done"

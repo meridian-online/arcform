@@ -1,6 +1,6 @@
 [package]
 name = "arcform"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 description = "Local-first data pipeline engine for analytical workflows"
 license = "MIT"
@@ -23,6 +23,7 @@ include = [
     "/build.rs",
     "/skills/**",
     "/operators/dlt/rest_fetch.py",
+    "/operators/frictionless_validate/frictionless_validate.py",
     "/operators/splink/splink.py",
     "/operators/text_embed/text_embed.py",
     "/operators/umap_project/umap_project.py",
@@ -65,9 +66,9 @@ owo-colors = "4"
 sqlparser = { version = "0.64", features = ["visitor"] }
 # Pinned exact: arc loads DuckDB extensions (finetype among them) into this library
 # in-process, and an extension loads only into the DuckDB version it was built for.
-# 1.20000.0 is DuckDB v2.0.0. Bump in lockstep with `DUCKDB_VERSION` in
+# 1.20001.0 is DuckDB v2.0.1. Bump in lockstep with `DUCKDB_VERSION` in
 # .github/workflows/ci.yml and the versions in src/vetted_extensions.json.
-duckdb = "=1.20000.0"
+duckdb = "=1.20001.0"
 semver = "1"
 sha2 = "0.10"
 humantime = "2"
@@ -83,14 +84,19 @@ humantime = "2"
 # src/operator.rs.
 ureq = { version = "2", default-features = false, features = ["tls"], optional = true }
 # `http_fetch` follows redirects itself (ureq discards every hop's headers but the
-# last), so it needs ureq's own `Url::join` to resolve a relative `Location`.
-# ureq depends on this crate unconditionally, so the gated dep adds nothing to the
-# graph that `http-fetch` does not already pull in.
-url = { version = "2", optional = true }
+# last), so it needs ureq's own `Url::join` to resolve a relative `Location`, and
+# `ducklake_write` checks its `public_base` with it when a manifest loads. That check
+# holds in every build, since a build without `http-fetch` still validates a manifest
+# naming the operator, so the crate is not gated: it is pure Rust, and ureq depends
+# on it anyway.
+url = "2"
 # lake publish: SigV4 presigning for the S3-compatible object store (R2) behind
 # `src/lake/store.rs`. Sans-IO: requests are sent with ureq. Gated with it.
 rusty-s3 = { version = "0.11", default-features = false, features = ["rustcrypto"], optional = true }
 tar = "0.4"
+# The `notify:` webhook's Standard Webhooks signature, `v1,<base64>`, and its secret,
+# `whsec_<base64>`. Already in the graph through ureq and rusty-s3.
+base64 = "0.22"
 flate2 = "1"
 dirs = "5"
 # html_link_discover href-plucking + archive_extract member selection.
@@ -111,13 +117,27 @@ opendal = { version = "0.58", features = ["services-http", "services-s3", "block
 # ReqwestTransport. reqwest 0.13 is version-matched to OpenDAL's transport.
 opendal-http-transport-reqwest = { version = "0.58", optional = true }
 reqwest = { version = "0.13", default-features = false, optional = true }
-tokio = { version = "1", features = ["rt-multi-thread", "net", "time"], optional = true }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "signal"], optional = true }
 # The spec write path's span source: format-preserving YAML feature extraction on
 # tree-sitter node byte-spans (`src/edit.rs` splices raw bytes at those spans and
 # never re-serialises, which is how a hand-authored spec survives a machine edit).
 # Pinned exact: 1.28.0 pulls a transitive dep whose MSRV (1.97) is above the CI
 # toolchain pin — bump both together, deliberately.
 yamlpath = "=1.27.0"
+# The shell every `command:` runs on (src/shell.rs): brush, a bash-compatible shell in
+# Rust, so a line behaves the same wherever arc runs. Pinned exact, all three together:
+# a new brush can read or run a line differently, so moving it is a deliberate change
+# with its own CHANGELOG entry. `BRUSH_VERSION` in src/shell.rs names the same release.
+# The parser is always built, for the check before a run; the shell itself, and the
+# tokio runtime it runs on, only with `cli`, which owns `arc shell`.
+brush-parser = "=0.5.0"
+brush-core = { version = "=0.6.0", optional = true }
+brush-builtins = { version = "=0.3.0", optional = true }
+
+# A step's timeout asks its process to stop (SIGTERM) before killing it, so `arc shell`
+# can stop every program its line started rather than leave them running.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [features]
 default = ["cli"]
@@ -128,7 +148,7 @@ default = ["cli"]
 # crate that only wants the spec loader. Pulls in `http-fetch`: the engine only ever
 # runs a pipeline via the CLI, so the ingress operators ride with it and the shipped
 # binary is always whole.
-cli = ["dep:clap", "http-fetch"]
+cli = ["dep:clap", "http-fetch", "dep:brush-core", "dep:brush-builtins", "dep:tokio"]
 # The ureq-backed HTTP ingress path — the `http_fetch` + `html_link_discover`
 # operators and the `fresh` precondition's HEAD probe — and the lake publish step,
 # `ducklake_write`, whose object store sends its requests with ureq. Enabled via `cli` (never
@@ -136,9 +156,11 @@ cli = ["dep:clap", "http-fetch"]
 # `default-features = false` library consumer builds without ureq and its
 # rustls/ring TLS stack. Kept a *named* feature distinct from `cli` so a future
 # engine-as-library consumer could opt the fetch path back in without the clap
-# argv parser.
-http-fetch = ["dep:ureq", "dep:url", "dep:rusty-s3"]
-# The OpenDAL-backed opendal_fetch operator (multi-backend ingress; securelake s3://).
+# argv parser. A build without it still holds these operators in its catalogue, so it
+# validates and describes a manifest naming them; only running one needs the feature.
+http-fetch = ["dep:ureq", "dep:rusty-s3"]
+# Running the OpenDAL-backed opendal_fetch operator (multi-backend ingress; securelake
+# s3://). Without it the operator is still validated and described, as above.
 opendal = ["dep:opendal", "dep:opendal-http-transport-reqwest", "dep:reqwest", "dep:tokio"]
 # The `arc mcp` entry point: a Model Context Protocol server over stdio that
 # federates the `finetype` CLI as tools and adds arc's own (the set is in src/mcp).
@@ -148,20 +170,20 @@ opendal = ["dep:opendal", "dep:opendal-http-transport-reqwest", "dep:reqwest", "
 # it speaks JSON-RPC 2.0 over stdio with the `serde_json` already in the graph.
 mcp = ["cli"]
 # Compile DuckDB into the binary instead of linking the system libduckdb, with the
-# parquet and json extensions: arc reads parquet in-process, and the plain `bundled`
-# build leaves both out. ICU, the third extension the official library carries, is
-# not compiled in: the crate builds it only through its CMake backend
-# (`bundled-cmake`), which works from a duckdb-rs git checkout and not from the
-# crates.io package (whose sources carry core_functions, json and parquet alone), so
-# `cargo install` could not build it. A query that needs ICU, such as `AT TIME ZONE`,
-# loads `icu` from DuckDB's extension directory when `INSTALL icu` has put it there;
-# where it has not, DuckDB's error names `INSTALL icu`.
+# parquet, json and ICU extensions the official library carries: arc reads parquet
+# in-process, and the plain `bundled` build leaves all three out. ICU gives time-zone
+# functions such as `AT TIME ZONE` without an `INSTALL icu`.
 # Release binaries are built with `--features mcp,bundled-duckdb`. Off by default: a
 # cold build compiles DuckDB's C++ and takes tens of minutes, so everyday development
 # links the system library through `DUCKDB_LIB_DIR`.
-bundled-duckdb = ["duckdb/bundled", "duckdb/parquet", "duckdb/json"]
+bundled-duckdb = ["duckdb/bundled", "duckdb/parquet", "duckdb/json", "duckdb/bundled-icu"]
 
 [dev-dependencies]
+# The webhook test verifies arc's signature with the Standard Webhooks library a receiver
+# would use, rather than with arc's own signing code.
+standardwebhooks = "1"
+# The header map that library verifies against.
+http = "1"
 tempfile = "3"
 filetime = "0.2"
 # Already a dependency; named here so `tests/uv_operator.rs` can compute the digest a

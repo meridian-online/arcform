@@ -3,7 +3,7 @@
 
 use std::collections::BTreeSet;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::error::{Error, Result};
@@ -11,6 +11,18 @@ use crate::error::{Error, Result};
 /// The reserved schema holding the lake's descriptor tables. A table may not be
 /// published into it.
 pub const META_SCHEMA: &str = "meta";
+
+/// What a difference between a table's stored descriptor and its new one does.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum OnDescriptorChange {
+    /// Report every change and publish.
+    #[default]
+    Report,
+    /// Report every change, and refuse the publish, writing nothing, when a field's
+    /// `x-finetype-label` moved without the new field being nominated.
+    Fail,
+}
 
 /// One table's descriptor, ready to be written to `meta.descriptors` and `meta.fields`.
 #[derive(Debug, Clone, PartialEq)]
@@ -49,6 +61,9 @@ pub(super) fn failed(msg: impl std::fmt::Display) -> Error {
 const CONFIDENCE_KEY: &str = "x-finetype-confidence";
 const LABEL_KEY: &str = "x-finetype-label";
 const NOMINATED_KEY: &str = "x-finetype-nominated";
+/// The constraint keys a field's curated sidecar set, as `datapackage_describe` marks
+/// them.
+const CURATED_KEY: &str = "x-curated-constraints";
 
 /// One value that differs between a table's stored descriptor and the one being
 /// published: at `pointer`, a JSON Pointer into the new descriptor (into the stored
@@ -260,6 +275,64 @@ pub fn unnominated_label_moves(stored: &Value, new: &Value) -> Vec<LabelMove> {
         .collect()
 }
 
+/// A constraint a person set on a field, by the stored descriptor's marks, that the new
+/// descriptor no longer carries.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CuratedDrop {
+    pub field: String,
+    pub key: String,
+    pub old: Value,
+    pub new: Option<Value>,
+}
+
+/// The constraints the stored descriptor marks as set by a person (`x-curated-constraints`)
+/// that the new descriptor no longer marks: the sidecar entry that held the constraint
+/// is gone, and finetype's value, or none, stands in its place. That holds even when
+/// finetype's value is the same today: passing it would store a descriptor with no mark,
+/// and the next re-inference could then move the value with nothing to stop it. A key
+/// the new field marks again, with any value, was moved in the sidecar on purpose; a
+/// field the new descriptor drops is a schema change, which the publish's own column
+/// check reads.
+pub fn dropped_curated_constraints(stored: &Value, new: &Value) -> Vec<CuratedDrop> {
+    let marked = |f: &serde_json::Map<String, Value>| -> Vec<String> {
+        f.get(CURATED_KEY)
+            .and_then(Value::as_array)
+            .map(|keys| {
+                keys.iter()
+                    .filter_map(Value::as_str)
+                    .map(String::from)
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let constraint = |f: &serde_json::Map<String, Value>, key: &str| {
+        f.get("constraints").and_then(|c| c.get(key)).cloned()
+    };
+    let after = fields_by_name(new);
+    let mut out = Vec::new();
+    for (name, old_field) in fields_by_name(stored) {
+        let Some((_, new_field)) = after.iter().find(|(n, _)| *n == name) else {
+            continue;
+        };
+        let remarked = marked(new_field);
+        for key in marked(old_field) {
+            let Some(old) = constraint(old_field, &key) else {
+                continue;
+            };
+            let now = constraint(new_field, &key);
+            if !remarked.contains(&key) {
+                out.push(CuratedDrop {
+                    field: name.to_string(),
+                    key,
+                    old,
+                    new: now,
+                });
+            }
+        }
+    }
+    out
+}
+
 /// Reads `datapackage`'s single resource into the rows `meta` holds for `table_name`,
 /// checking its field names against the Parquet file's `parquet_columns`.
 pub fn table_descriptor(
@@ -391,6 +464,57 @@ pub fn table_descriptor(
 mod tests {
     use super::*;
     use serde_json::{Value, json};
+
+    fn one_field(field: Value) -> Value {
+        json!({"resources": [{"schema": {"fields": [field]}}]})
+    }
+
+    #[test]
+    fn a_curated_constraint_is_dropped_only_when_its_value_moves_unmarked() {
+        let stored = one_field(json!({
+            "name": "c",
+            "constraints": {"pattern": "[A-Z]+", "maxLength": 3},
+            "x-curated-constraints": ["pattern"]
+        }));
+        let drops = |new: Value| dropped_curated_constraints(&stored, &one_field(new));
+        // Replaced by an unmarked value, and dropped outright.
+        assert_eq!(
+            drops(json!({"name": "c", "constraints": {"pattern": ".*"}})),
+            [CuratedDrop {
+                field: "c".into(),
+                key: "pattern".into(),
+                old: json!("[A-Z]+"),
+                new: Some(json!(".*")),
+            }]
+        );
+        assert_eq!(drops(json!({"name": "c"}))[0].new, None);
+        // Same value, no longer marked: the protection would lapse, so it is a drop.
+        assert_eq!(
+            drops(json!({"name": "c", "constraints": {"pattern": "[A-Z]+"}})),
+            [CuratedDrop {
+                field: "c".into(),
+                key: "pattern".into(),
+                old: json!("[A-Z]+"),
+                new: Some(json!("[A-Z]+")),
+            }]
+        );
+        // An unmarked constraint (maxLength) moving is not a drop.
+        assert_eq!(
+            drops(
+                json!({"name": "c", "constraints": {"pattern": "[A-Z]+", "maxLength": 9}, "x-curated-constraints": ["pattern"]})
+            ),
+            []
+        );
+        // Marked again: moved in the sidecar on purpose.
+        assert_eq!(
+            drops(
+                json!({"name": "c", "constraints": {"pattern": ".*"}, "x-curated-constraints": ["pattern"]})
+            ),
+            []
+        );
+        // The field is gone: a schema change, not this rule's.
+        assert_eq!(drops(json!({"name": "other"})), []);
+    }
 
     fn sample() -> Value {
         serde_json::from_str(include_str!(

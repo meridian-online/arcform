@@ -1,6 +1,6 @@
 # Skills
 
-These are agent skills: short Markdown guides that teach an AI agent the analyst workflow through arc. Each folder holds a `SKILL.md` (and, where it helps, a `references/` folder) that an agent loads when the task calls for it, such as loading a file, profiling a table or writing up a result.
+These are agent skills: short Markdown guides that teach an AI agent how an explorer works through arc. Each folder holds a `SKILL.md` (and, where it helps, a `references/` folder) that an agent loads when the task calls for it, such as loading a file, profiling a table or writing up a result.
 
 A skill shows each step both as an `arc` command and as the matching `arc mcp` tool, so an agent can follow it whichever way it reaches arc.
 

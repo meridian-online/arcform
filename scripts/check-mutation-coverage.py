@@ -1613,8 +1613,9 @@ def features_for(root: Path, changed: dict[str, set[int]]) -> tuple[list[str], l
     Two sources.  `src/mcp/` is a whole module gated at its declaration in
     `lib.rs`, where nothing inside the module says so.  Everything else is found
     by reading the `cfg` attribute of the item each changed line sits in — which
-    is how `catalog_names`, a lone `#[cfg(feature = "mcp")]` function in the
-    middle of an otherwise unconditional file, gets its feature turned on.
+    is how `NOMINATIONS_MIN_VERSION` in `src/finetype_cli.rs`, a lone
+    `#[cfg(feature = "mcp")]` item in an otherwise unconditional file, gets its
+    feature turned on.
 
     Returns the cargo arguments and any feature names the crate does not declare,
     which are reported rather than passed (cargo errors on an unknown feature).

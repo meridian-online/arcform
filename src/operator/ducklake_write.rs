@@ -16,32 +16,48 @@
 //! `ARC_PUBLISH=required`) makes a missing credential fail the step instead.
 //!
 //! A live publish also queues the run's record for upload to `<runs><run_id>.json`
-//! (`runs` defaults to `runs/`) once the run ends (see [`crate::lake::queue_run_record_upload`]); the snapshot's
+//! (`runs` defaults to `runs/`) once the run ends (see [`crate::lake::queue_run_log_upload`]); the snapshot's
 //! commit metadata names that address.
 //!
 //! No credential value ever reaches a report, a log line or an error: values are
 //! only spliced into the DuckDB secret statement, whose own errors are not passed on,
 //! and the object-store client, whose errors name only keys.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(feature = "http-fetch")]
+use std::path::PathBuf;
+#[cfg(feature = "http-fetch")]
 use std::sync::Arc;
 
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
+#[cfg(feature = "http-fetch")]
+use serde::Serialize;
+#[cfg(feature = "http-fetch")]
 use serde_json::json;
 use serde_yaml::Value;
+#[cfg(feature = "http-fetch")]
 use sha2::{Digest, Sha256};
 
-use super::{OpAssets, OpContext, Operator, sql_string_literal};
+#[cfg(feature = "http-fetch")]
+use super::sql_string_literal;
+use super::{OpAssets, OpContext, Operator};
 use crate::asset_kind::AssetKind;
 use crate::engine::StepOutput;
 use crate::error::{Error, Result};
-use crate::lake::commit::{CommitOutcome, OnDescriptorChange, TableChange, TableInput};
+#[cfg(feature = "http-fetch")]
+use crate::lake::commit::{CommitOutcome, TableChange, TableInput};
+#[cfg(feature = "http-fetch")]
 use crate::lake::manifest::{ManifestEntry, update_manifest};
-use crate::lake::meta::{META_SCHEMA, table_descriptor};
+#[cfg(feature = "http-fetch")]
+use crate::lake::meta::table_descriptor;
+use crate::lake::meta::{META_SCHEMA, OnDescriptorChange};
+#[cfg(feature = "http-fetch")]
 use crate::lake::publish::{
     ExtraFile, Lake, Published, UploadedObject, Watch, publish, publish_with_landing,
 };
+#[cfg(feature = "http-fetch")]
 use crate::lake::store::{DirStore, ObjectStore, S3Store};
+#[cfg(feature = "http-fetch")]
 use crate::runner::{PUBLISH_ENV, RUN_ID_ENV};
 
 pub(super) struct DucklakeWrite;
@@ -68,7 +84,7 @@ pub(super) struct DucklakeWriteConfig {
     files: Vec<FileConfig>,
     #[serde(default)]
     manifest: Option<String>,
-    /// The key prefix, ending in `/`, the run record is uploaded under.
+    /// The key prefix, ending in `/`, the run log is uploaded under.
     #[serde(default = "default_runs")]
     runs: String,
     credential: CredentialConfig,
@@ -299,7 +315,7 @@ impl DucklakeWriteConfig {
     }
 
     /// DuckLake's orphan cleanup deletes what it does not know under the data path,
-    /// so the catalogue, manifest, run records and pinned copies stay out of it.
+    /// so the catalogue, manifest, run logs and pinned copies stay out of it.
     fn check_out_of_the_data_path(&self) -> Result<()> {
         let data = self.data_prefix();
         let mut owned: Vec<(&str, String)> = vec![
@@ -323,7 +339,7 @@ impl DucklakeWriteConfig {
 
     /// A readable copy or a `files.to` key must not land on the lake's own objects:
     /// the catalogue, the manifest, the data path, the pinned catalogue prefix or the
-    /// run records. Equal, under a prefix, or a prefix of one all collide.
+    /// run logs. Equal, under a prefix, or a prefix of one all collide.
     fn check_keys_apart(&self) -> Result<()> {
         // (field, value, is a prefix)
         let mut owned: Vec<(&str, String, bool)> = vec![
@@ -371,8 +387,31 @@ impl DucklakeWriteConfig {
         Ok(())
     }
 
-    /// The key the run record is uploaded to.
-    fn record_key(&self, run_id: &str) -> String {
+    /// Each table's file and the key its readable copy is uploaded to, for the
+    /// tables that name one.
+    #[cfg(any(feature = "http-fetch", test))]
+    fn readable_copies(&self, dir: &Path) -> Vec<(std::path::PathBuf, String)> {
+        self.tables
+            .iter()
+            .filter_map(|t| {
+                t.readable_copy
+                    .as_ref()
+                    .map(|key| (dir.join(&t.from), key.clone()))
+            })
+            .collect()
+    }
+
+    /// Each extra file and the key it is uploaded to.
+    #[cfg(any(feature = "http-fetch", test))]
+    fn extra_files(&self, dir: &Path) -> Vec<(std::path::PathBuf, String)> {
+        self.files
+            .iter()
+            .map(|f| (dir.join(&f.from), f.to.clone()))
+            .collect()
+    }
+
+    /// The key the run log is uploaded to.
+    fn log_key(&self, run_id: &str) -> String {
         format!("{}{run_id}.json", self.runs)
     }
 
@@ -388,6 +427,7 @@ impl DucklakeWriteConfig {
     /// The live lake, in the credential's bucket. The write path's scheme is the
     /// credential's type, since DuckDB applies a secret only within its scope: an
     /// `r2` secret covers `r2://` and an `s3` secret `s3://`.
+    #[cfg(feature = "http-fetch")]
     fn live_lake(&self, credential: &Resolved) -> Lake {
         let data_prefix = self.data_prefix();
         Lake {
@@ -402,6 +442,55 @@ impl DucklakeWriteConfig {
             pinned_prefix: Some(pinned_prefix(&self.catalog)),
         }
     }
+}
+
+impl TableConfig {
+    /// The columns rows are matched on: `key`, or when it is left out the
+    /// descriptor's `primaryKey`, as the schema says.
+    #[cfg(any(feature = "http-fetch", test))]
+    fn match_key(&self, primary_key: &[String]) -> Vec<String> {
+        self.key.clone().unwrap_or_else(|| primary_key.to_vec())
+    }
+}
+
+/// What a step from `with` acts on for each key: the files it uploads and their
+/// keys, the manifest it keeps, each table's match key and manifest keys, and the
+/// credential's values, with `lookup` standing in for the environment and
+/// `primary_key` for each descriptor's. For the test that holds a key left out to
+/// taking no value.
+#[cfg(test)]
+pub(super) fn plan(
+    with: &Value,
+    dir: &Path,
+    primary_key: &[String],
+    lookup: impl Fn(&str) -> Option<String>,
+) -> Result<serde_json::Value> {
+    let cfg = DucklakeWriteConfig::parse(with)?;
+    let credential = cfg
+        .credential
+        .resolve(lookup)
+        .map_err(|missing| invalid(format!("unset: {}", missing.join(", "))))?;
+    Ok(serde_json::json!({
+        // By file, so a copy left out of one table leaves the others where they were.
+        "readable_copies": cfg
+            .readable_copies(dir)
+            .into_iter()
+            .map(|(from, key)| (from.display().to_string(), serde_json::json!(key)))
+            .collect::<serde_json::Map<_, _>>(),
+        "files": cfg.extra_files(dir),
+        "manifest": cfg.manifest,
+        "tables": cfg.tables.iter().map(|t| serde_json::json!({
+            "key": t.match_key(primary_key),
+            "manifest_extra": t.manifest_extra,
+        })).collect::<Vec<_>>(),
+        "credential": {
+            "bucket": credential.bucket,
+            "key_id": credential.key_id,
+            "secret": credential.secret,
+            "location": credential.location,
+            "region": credential.region,
+        },
+    }))
 }
 
 /// `catalog/open.ducklake` → `catalog/open-`.
@@ -483,6 +572,7 @@ impl CredentialConfig {
     }
 }
 
+#[cfg(feature = "http-fetch")]
 impl Resolved {
     fn store(&self) -> Result<S3Store> {
         match self.kind {
@@ -531,6 +621,7 @@ impl Resolved {
 }
 
 /// One table, read and checked, ready to commit.
+#[cfg(feature = "http-fetch")]
 struct Prepared {
     input: TableInput,
     /// The input's row count.
@@ -538,6 +629,7 @@ struct Prepared {
 }
 
 /// A Parquet file's column names and row count.
+#[cfg(feature = "http-fetch")]
 fn parquet_shape(path: &Path) -> Result<(Vec<String>, u64)> {
     let context = |what: &str| {
         let what = format!("{what} {}", path.display());
@@ -562,6 +654,7 @@ fn parquet_shape(path: &Path) -> Result<(Vec<String>, u64)> {
     Ok((columns, u64::try_from(rows).unwrap_or(0)))
 }
 
+#[cfg(feature = "http-fetch")]
 fn prepare(dir: &Path, t: &TableConfig) -> Result<Prepared> {
     let parquet = dir.join(&t.from);
     if !parquet.is_file() {
@@ -583,7 +676,7 @@ fn prepare(dir: &Path, t: &TableConfig) -> Result<Prepared> {
         })?;
     let (columns, rows) = parquet_shape(&parquet)?;
     let descriptor = table_descriptor(&t.table, &descriptor, &columns)?;
-    let key = t.key.clone().unwrap_or_else(|| descriptor.key.clone());
+    let key = t.match_key(&descriptor.key);
     Ok(Prepared {
         input: TableInput {
             table: t.table.clone(),
@@ -598,8 +691,10 @@ fn prepare(dir: &Path, t: &TableConfig) -> Result<Prepared> {
 }
 
 /// A private working folder for one publish, removed when dropped.
+#[cfg(feature = "http-fetch")]
 struct Work(PathBuf);
 
+#[cfg(feature = "http-fetch")]
 impl Work {
     fn new() -> Result<Self> {
         let nanos = std::time::SystemTime::now()
@@ -614,14 +709,16 @@ impl Work {
     }
 }
 
+#[cfg(feature = "http-fetch")]
 impl Drop for Work {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
     }
 }
 
-/// What the step reports, in the run record.
+/// What the step reports, in the run log.
 #[derive(Serialize)]
+#[cfg(feature = "http-fetch")]
 struct Report {
     /// `live` or `local`.
     target: &'static str,
@@ -643,7 +740,7 @@ struct Report {
     pinned_catalog: Option<String>,
     /// Live only: where the run's record is uploaded when the run ends.
     #[serde(skip_serializing_if = "Option::is_none")]
-    run_record: Option<String>,
+    run_log: Option<String>,
     /// Live only, with `manifest:` set: whether the manifest was rewritten.
     #[serde(skip_serializing_if = "Option::is_none")]
     manifest_written: Option<bool>,
@@ -652,6 +749,7 @@ struct Report {
     missing_credential: Option<Vec<String>>,
 }
 
+#[cfg(feature = "http-fetch")]
 impl Report {
     fn new(target: &'static str, lake: &Lake, published: Published) -> Self {
         Report {
@@ -670,7 +768,7 @@ impl Report {
                 .map(|f| format!("{}{f}", lake.data_prefix))
                 .collect(),
             pinned_catalog: published.pinned_catalog,
-            run_record: None,
+            run_log: None,
             manifest_written: None,
             missing_credential: None,
         }
@@ -678,52 +776,77 @@ impl Report {
 }
 
 /// Everything one publish needs, whichever lake it goes to.
+#[cfg(feature = "http-fetch")]
 struct Job<'a> {
     cfg: &'a DucklakeWriteConfig,
     dir: &'a Path,
     prepared: Vec<Prepared>,
     run_id: Option<String>,
+    /// The target the run was pointed at (`ARC_TARGET`), named in the commit's metadata.
+    target: Option<String>,
 }
 
+#[cfg(feature = "http-fetch")]
 impl Job<'_> {
     fn inputs(&self) -> Vec<TableInput> {
         self.prepared.iter().map(|p| p.input.clone()).collect()
     }
 
     fn readable(&self) -> Vec<(PathBuf, String)> {
-        self.cfg
-            .tables
-            .iter()
-            .zip(&self.prepared)
-            .filter_map(|(t, p)| {
-                t.readable_copy
-                    .as_ref()
-                    .map(|key| (p.input.parquet.clone(), key.clone()))
-            })
-            .collect()
+        self.cfg.readable_copies(self.dir)
     }
 
     fn extra(&self) -> Vec<ExtraFile> {
         self.cfg
-            .files
-            .iter()
-            .map(|f| ExtraFile {
-                from: self.dir.join(&f.from),
-                to: f.to.clone(),
-            })
+            .extra_files(self.dir)
+            .into_iter()
+            .map(|(from, to)| ExtraFile { from, to })
             .collect()
     }
 
-    fn commit_info(&self, run_record: Option<String>) -> serde_json::Value {
-        json!({
+    /// The snapshot's commit info: the run, its log, each table with its row
+    /// count, and each readable copy this publish means to serve, by address with its
+    /// length and sha256. The copies land with the snapshot, so a publish that fails
+    /// after its snapshot lands, and leaves no report in its record, still says what
+    /// it uploaded (see [`crate::lake::descriptor`]).
+    fn commit_info(&self, run_log: Option<String>) -> Result<serde_json::Value> {
+        // A local publish serves nothing at `public_base`, so it names no copy there.
+        let readable = if run_log.is_some() {
+            self.readable()
+        } else {
+            Vec::new()
+        };
+        let copies = readable
+            .into_iter()
+            .map(|(file, key)| {
+                let (bytes, sha256) = file_digest(&file)?;
+                Ok(json!({
+                    "url": format!("{}{key}", self.cfg.public_base),
+                    "bytes": bytes,
+                    "sha256": sha256,
+                }))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let mut info = json!({
             "op": NAME,
             "run_id": self.run_id,
-            "run_record": run_record,
+            "run_log": run_log,
             "tables": self.prepared.iter().map(|p| json!({
-                "table": p.input.table,
+                // As `meta.descriptors` names it: a table given without a schema is `main`'s.
+                "table": if p.input.table.contains('.') {
+                    p.input.table.clone()
+                } else {
+                    format!("main.{}", p.input.table)
+                },
                 "rows": p.rows,
             })).collect::<Vec<_>>(),
-        })
+            "copies": copies,
+        });
+        // Only a run on a target names one, so a run on none commits what it did before.
+        if let Some(target) = &self.target {
+            info["target"] = json!(target);
+        }
+        Ok(info)
     }
 
     fn publish(
@@ -732,7 +855,7 @@ impl Job<'_> {
         lake: &Lake,
         secret_sql: Option<&str>,
         work: &Path,
-        run_record: Option<String>,
+        run_log: Option<String>,
     ) -> Result<Published> {
         publish(
             store,
@@ -742,7 +865,7 @@ impl Job<'_> {
             &self.inputs(),
             &self.readable(),
             &self.extra(),
-            &self.commit_info(run_record),
+            &self.commit_info(run_log)?,
             MAX_ATTEMPTS,
         )
     }
@@ -791,7 +914,7 @@ impl Job<'_> {
         self.publish_live(store, &lake, Some(&credential.secret_sql()))
     }
 
-    /// Publish into `lake` in `store`, then keep the manifest. The run record is
+    /// Publish into `lake` in `store`, then keep the manifest. The run log is
     /// queued as soon as the catalogue holds the snapshot, since the snapshot names
     /// it: a failure after that still leaves the record owed.
     fn publish_live(
@@ -806,17 +929,19 @@ impl Job<'_> {
                  the run its record is uploaded for"
             ))
         })?;
-        let record_key = self.cfg.record_key(&run_id);
-        let record_url = format!("{}{record_key}", self.cfg.public_base);
+        let log_key = self.cfg.log_key(&run_id);
+        let record_url = format!("{}{log_key}", self.cfg.public_base);
+        let queued_url = record_url.clone();
         let work = Work::new()?;
         let mut queued = false;
         let mut on_landed = |outcome: &CommitOutcome| {
             // An unchanged publish committed nothing, so no snapshot names a record;
             // a manifest entry written below can still name it.
             if outcome.committed {
-                crate::lake::queue_run_record_upload(
+                crate::lake::queue_run_log_upload(
                     Arc::clone(&store),
-                    record_key.clone(),
+                    log_key.clone(),
+                    queued_url.clone(),
                     outcome.snapshot_id,
                 );
                 queued = true;
@@ -830,7 +955,7 @@ impl Job<'_> {
             &self.inputs(),
             &self.readable(),
             &self.extra(),
-            &self.commit_info(Some(record_url)),
+            &self.commit_info(Some(record_url))?,
             MAX_ATTEMPTS,
             &mut on_landed,
         )?;
@@ -841,18 +966,19 @@ impl Job<'_> {
             None => None,
         };
         // A manifest write that changed the manifest may have entered this run's
-        // record as an entry's `run.record`, so the record is owed even though no
+        // record as an entry's `run.log`, so the record is owed even though no
         // snapshot names it.
         if !queued && manifest_written == Some(true) {
-            crate::lake::queue_run_record_upload(
+            crate::lake::queue_run_log_upload(
                 Arc::clone(&store),
-                record_key.clone(),
+                log_key.clone(),
+                queued_url.clone(),
                 published.outcome.snapshot_id,
             );
             queued = true;
         }
         let mut report = Report::new("live", lake, published);
-        report.run_record = queued.then_some(record_key);
+        report.run_log = queued.then_some(log_key);
         report.manifest_written = manifest_written;
         Ok(report)
     }
@@ -873,10 +999,10 @@ impl Job<'_> {
         let time = snapshot_time(&work.join("catalog.ducklake"), snapshot)?;
         let run = json!({
             "id": self.run_id,
-            "record": format!(
+            "log": format!(
                 "{}{}",
                 self.cfg.public_base,
-                self.cfg.record_key(self.run_id.as_deref().unwrap_or_default())
+                self.cfg.log_key(self.run_id.as_deref().unwrap_or_default())
             ),
         });
         let mut entries: Vec<(String, ManifestEntry)> = Vec::new();
@@ -929,6 +1055,7 @@ impl Job<'_> {
 }
 
 /// A file's size and SHA-256.
+#[cfg(feature = "http-fetch")]
 fn file_digest(path: &Path) -> Result<(u64, String)> {
     let mut file =
         std::fs::File::open(path).map_err(|e| failed(format!("read {}: {e}", path.display())))?;
@@ -940,6 +1067,7 @@ fn file_digest(path: &Path) -> Result<(u64, String)> {
 
 /// The commit time of `snapshot`, RFC 3339, read from the catalogue file as a plain
 /// DuckDB database (DuckLake keeps its snapshots in `ducklake_snapshot`).
+#[cfg(feature = "http-fetch")]
 fn snapshot_time(catalog_file: &Path, snapshot: i64) -> Result<String> {
     let context = |e: duckdb::Error| failed(format!("read the snapshot's commit time: {e}"));
     let conn = crate::scratch_duckdb::open_in_memory().map_err(context)?;
@@ -998,6 +1126,17 @@ impl Operator for DucklakeWrite {
         Ok(assets)
     }
 
+    #[cfg(not(feature = "http-fetch"))]
+    fn missing_feature(&self) -> Option<&'static str> {
+        Some("http-fetch")
+    }
+
+    #[cfg(not(feature = "http-fetch"))]
+    fn run(&self, _with: &Value, _ctx: &OpContext) -> Result<StepOutput> {
+        Err(super::transport_missing(NAME, NAME, "http-fetch"))
+    }
+
+    #[cfg(feature = "http-fetch")]
     fn run(&self, with: &Value, ctx: &OpContext) -> Result<StepOutput> {
         let cfg = DucklakeWriteConfig::parse(with)?;
         // The asset graph reads a directory's kind from its trailing `/`, as it does
@@ -1011,7 +1150,7 @@ impl Operator for DucklakeWrite {
             }
             if !f.from.ends_with('/') && ctx.dir.join(&f.from).is_dir() {
                 return Err(failed(format!(
-                    "`files.from: {0}` is a directory; write it `{0}/` so the run records \
+                    "`files.from: {0}` is a directory; write it `{0}/` so the run logs \
                      it as one",
                     f.from
                 )));
@@ -1049,6 +1188,7 @@ impl Operator for DucklakeWrite {
             dir: ctx.dir,
             prepared,
             run_id: ctx.env.get(RUN_ID_ENV).cloned(),
+            target: ctx.env.get(crate::manifest::TARGET_ENV).cloned(),
         };
         let report = match credential {
             Ok(credential) => job.live(&credential)?,
@@ -1084,7 +1224,7 @@ impl Operator for DucklakeWrite {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "http-fetch"))]
 mod tests {
     use super::*;
     use std::collections::HashMap;
@@ -1206,10 +1346,10 @@ credential:
     fn runs_defaults_to_the_runs_prefix_and_refuses_an_unsafe_one() {
         let cfg = DucklakeWriteConfig::parse(&with(BASE)).unwrap();
         assert_eq!(cfg.runs, "runs/");
-        assert_eq!(cfg.record_key("run-1"), "runs/run-1.json");
+        assert_eq!(cfg.log_key("run-1"), "runs/run-1.json");
         let with_runs = |runs: &str| format!("{BASE}runs: {runs}\n");
         let ok = DucklakeWriteConfig::parse(&with(&with_runs("lake-test/runs/"))).unwrap();
-        assert_eq!(ok.record_key("run-1"), "lake-test/runs/run-1.json");
+        assert_eq!(ok.log_key("run-1"), "lake-test/runs/run-1.json");
         for bad in [
             "/runs/",
             "../runs/",
@@ -1222,7 +1362,7 @@ credential:
         }
     }
 
-    /// A lake under a prefix keeps its run records there: the record is queued
+    /// A lake under a prefix keeps its run logs there: the record is queued
     /// under the configured prefix and the snapshot names that address.
     #[test]
     fn a_configured_runs_prefix_holds_the_record_and_the_snapshot_names_it() {
@@ -1242,6 +1382,7 @@ credential:
             dir: p,
             prepared: vec![prepare(p, &cfg.tables[0]).unwrap()],
             run_id: Some("run-3".into()),
+            target: Some("prod".into()),
         };
         let root = p.join("store");
         std::fs::create_dir_all(&root).unwrap();
@@ -1254,11 +1395,8 @@ credential:
             pinned_prefix: Some(pinned_prefix(&cfg.catalog)),
         };
         let report = job.publish_live(Arc::clone(&store), &lake, None).unwrap();
-        assert_eq!(
-            report.run_record.as_deref(),
-            Some("lake-test/runs/run-3.json")
-        );
-        let queued = crate::lake::take_run_record_uploads();
+        assert_eq!(report.run_log.as_deref(), Some("lake-test/runs/run-3.json"));
+        let queued = crate::lake::take_run_log_uploads();
         assert_eq!(queued.len(), 1);
         assert_eq!(queued[0].key, "lake-test/runs/run-3.json");
         let conn = crate::scratch_duckdb::open_in_memory().unwrap();
@@ -1279,9 +1417,20 @@ credential:
             .unwrap();
         let info: serde_json::Value = serde_json::from_str(&info).unwrap();
         assert_eq!(
-            info["run_record"],
+            info["run_log"],
             "https://lake.example/lake-test/runs/run-3.json"
         );
+        // The readable copy the publish meant to serve, as the report uploaded it.
+        let upload = &serde_json::to_value(&report).unwrap()["uploaded"][0];
+        assert_eq!(
+            info["copies"],
+            json!([{
+                "url": format!("https://lake.example/{}", upload["key"].as_str().unwrap()),
+                "bytes": upload["bytes"],
+                "sha256": upload["sha256"],
+            }])
+        );
+        assert_eq!(info["target"], "prod", "the commit names the run's target");
     }
 
     #[test]
@@ -1523,7 +1672,7 @@ credential:
     /// failure after that (here, the readable copy's upload) still leaves the record
     /// queued: the run fails, and its record is uploaded beside the snapshot.
     #[test]
-    fn a_failure_after_the_catalogue_lands_still_queues_the_run_record() {
+    fn a_failure_after_the_catalogue_lands_still_queues_the_run_log() {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path();
         write_codes(p);
@@ -1537,6 +1686,7 @@ credential:
             dir: p,
             prepared: vec![prepare(p, &cfg.tables[0]).unwrap()],
             run_id: Some("run-9".into()),
+            target: None,
         };
         let root = p.join("store");
         std::fs::create_dir_all(&root).unwrap();
@@ -1560,7 +1710,7 @@ credential:
             store.get(&cfg.catalog).unwrap().is_some(),
             "the catalogue landed"
         );
-        let queued = crate::lake::take_run_record_uploads();
+        let queued = crate::lake::take_run_log_uploads();
         assert_eq!(queued.len(), 1);
         assert_eq!(queued[0].key, "runs/run-9.json");
         assert_eq!(queued[0].snapshot_id, 1);
@@ -1590,6 +1740,7 @@ credential:
             dir: p,
             prepared,
             run_id: Some("run-1".into()),
+            target: None,
         };
         let root = p.join("store");
         std::fs::create_dir_all(&root).unwrap();
@@ -1624,10 +1775,7 @@ credential:
         assert_eq!(entry["rows"], 3);
         assert_eq!(entry["searchRows"], 3);
         assert_eq!(entry["run"]["id"], "run-1");
-        assert_eq!(
-            entry["run"]["record"],
-            "https://lake.example/runs/run-1.json"
-        );
+        assert_eq!(entry["run"]["log"], "https://lake.example/runs/run-1.json");
         let (bytes, sha256) = file_digest(&p.join("data/codes.parquet")).unwrap();
         assert_eq!(entry["bytes"], bytes);
         assert_eq!(entry["sha256"], sha256);
@@ -1668,8 +1816,14 @@ credential:
             json!({
                 "op": "ducklake_write",
                 "run_id": "run-1",
-                "run_record": "https://lake.example/runs/run-1.json",
+                "run_log": "https://lake.example/runs/run-1.json",
                 "tables": [{ "table": "demo.codes", "rows": 3 }],
+                // The readable copy it meant to serve, as the manifest entry states it.
+                "copies": [{
+                    "url": "https://lake.example/demo/codes.parquet",
+                    "bytes": entry["bytes"],
+                    "sha256": entry["sha256"],
+                }],
             })
         );
 
@@ -1681,6 +1835,7 @@ credential:
             dir: p,
             prepared: vec![prepare(p, &cfg.tables[0]).unwrap()],
             run_id: Some("run-2".into()),
+            target: None,
         };
         let counting = Counting::new(&root);
         let work = Work::new().unwrap();
@@ -1763,6 +1918,7 @@ credential:
                 dir: p,
                 prepared: cfg.tables.iter().map(|t| prepare(p, t).unwrap()).collect(),
                 run_id: Some(run.into()),
+                target: None,
             };
             let store = Arc::new(Counting::new(&root));
             let report = job
@@ -1774,10 +1930,10 @@ credential:
         }
     }
 
-    /// Only a publish that committed a snapshot owes a run record: an unchanged
+    /// Only a publish that committed a snapshot owes a run log: an unchanged
     /// re-run queues nothing, since no snapshot or manifest entry would name it.
     #[test]
-    fn an_unchanged_live_publish_queues_no_run_record() {
+    fn an_unchanged_live_publish_queues_no_run_log() {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path();
         write_codes(p);
@@ -1802,12 +1958,13 @@ credential:
                 dir: p,
                 prepared: cfg.tables.iter().map(|t| prepare(p, t).unwrap()).collect(),
                 run_id: Some(run.into()),
+                target: None,
             };
             let report = job.publish_live(Arc::clone(&store), &lake, None).unwrap();
             assert_eq!(report.committed, committed, "{run}");
-            let queued = crate::lake::take_run_record_uploads();
+            let queued = crate::lake::take_run_log_uploads();
             assert_eq!(queued.len(), usize::from(committed), "{run}");
-            assert_eq!(report.run_record.is_some(), committed, "{run}");
+            assert_eq!(report.run_log.is_some(), committed, "{run}");
         }
     }
 
@@ -1844,15 +2001,16 @@ credential:
                 dir: p,
                 prepared: c.tables.iter().map(|t| prepare(p, t).unwrap()).collect(),
                 run_id: Some(run.into()),
+                target: None,
             };
             let report = job.publish_live(Arc::clone(&store), &lake, None).unwrap();
-            let queued = crate::lake::take_run_record_uploads();
+            let queued = crate::lake::take_run_log_uploads();
             if run == "run-2" {
                 assert!(!report.committed);
                 assert_eq!(report.manifest_written, Some(true));
                 assert_eq!(queued.len(), 1);
                 assert_eq!(queued[0].key, "runs/run-2.json");
-                assert!(report.run_record.is_some());
+                assert!(report.run_log.is_some());
                 let manifest = std::fs::read_to_string(root.join("manifest.json")).unwrap();
                 assert!(manifest.contains("runs/run-2.json"), "{manifest}");
             }
@@ -1900,6 +2058,7 @@ credential:
                 dir: p,
                 prepared: vec![prepare(p, &cfg.tables[0]).unwrap()],
                 run_id: Some(run.into()),
+                target: None,
             };
             job.publish_live(Arc::clone(&store), &lake, None).unwrap()
         };
@@ -1934,6 +2093,7 @@ credential:
             dotenv: crate::operator::no_dotenv(),
             timeout: None,
             cache: None,
+            packs: HashMap::new(),
         };
         let out = DucklakeWrite.run(&with(&yaml), &ctx).unwrap();
         let report = out.report.unwrap();
@@ -1946,6 +2106,25 @@ credential:
             .filter(|n| n.ends_with(".ducklake"))
             .collect();
         assert_eq!(names, ["test.ducklake"]);
+        // It serves nothing at `public_base`, so its snapshot names no copy there.
+        let conn = crate::scratch_duckdb::open_in_memory().unwrap();
+        conn.execute_batch(&format!(
+            "LOAD ducklake; ATTACH {} AS l (READ_ONLY);",
+            sql_string_literal(&format!(
+                "ducklake:{}",
+                p.join("build/lake/test.ducklake").display()
+            ))
+        ))
+        .unwrap();
+        let info: String = conn
+            .query_row(
+                "SELECT commit_extra_info FROM ducklake_snapshots('l') ORDER BY snapshot_id DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let info: serde_json::Value = serde_json::from_str(&info).unwrap();
+        assert_eq!(info["copies"], json!([]), "{info}");
     }
 
     /// A directory's kind is read from its trailing `/`, as every asset name's is, so
@@ -1967,6 +2146,7 @@ credential:
             dotenv: crate::operator::no_dotenv(),
             timeout: None,
             cache: None,
+            packs: HashMap::new(),
         };
         let e = DucklakeWrite
             .run(&with(&yaml), &ctx)
@@ -1990,6 +2170,7 @@ credential:
             dotenv: crate::operator::no_dotenv(),
             timeout: None,
             cache: None,
+            packs: HashMap::new(),
         };
         let e = DucklakeWrite
             .run(&with(BASE), &ctx)
@@ -2016,6 +2197,7 @@ credential:
             dotenv: &dotenv,
             timeout: None,
             cache: None,
+            packs: HashMap::new(),
         };
         let e = DucklakeWrite
             .run(&with(BASE), &ctx)

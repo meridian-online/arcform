@@ -1622,7 +1622,7 @@ mod tests {
             bytes: bytes.len() as u64,
             sha256: sha256_hex(bytes),
             published: "2026-11-13T00:00:00Z".to_string(),
-            run: json!({"id": "r", "record": "runs/r.json"}),
+            run: json!({"id": "r", "log": "runs/r.json"}),
             extra: serde_json::Map::new(),
         }
     }

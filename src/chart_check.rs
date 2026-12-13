@@ -329,8 +329,8 @@ enum Catalogue {
 }
 
 impl Catalogue {
-    fn load(dir: &Path) -> Result<Self> {
-        let manifest = crate::manifest::Manifest::load(dir)?;
+    fn load(dir: &Path, target: Option<&str>) -> Result<Self> {
+        let manifest = crate::manifest::Manifest::load_on_target(dir, target)?;
         if !manifest.db_path(dir)?.is_file() {
             let graph = crate::asset::AssetGraph::build(&manifest, dir);
             let produced = graph
@@ -340,7 +340,7 @@ impl Catalogue {
                 .collect();
             return Ok(Self::Produced(produced));
         }
-        let (conn, _) = crate::inspect::open_read_only(dir)?;
+        let (conn, _) = crate::inspect::open_read_only(dir, target)?;
         let db = |e: duckdb::Error| Error::Io(std::io::Error::other(format!("database: {e}")));
         let mut stmt = conn
             .prepare(
@@ -424,9 +424,13 @@ fn push_once(into: &mut Vec<ChartFinding>, finding: ChartFinding) {
     }
 }
 
+/// Whether `value` is a colour rather than a column name: a hex colour, a CSS
+/// colour function, a CSS custom property read with `var(--…)` (as a theme's
+/// `var(--plot-background)`), or a named colour.
 fn is_colour(value: &str) -> bool {
     let lowered = value.to_lowercase();
     lowered.starts_with('#')
+        || lowered.starts_with("var(--")
         || [
             "rgb(", "rgba(", "hsl(", "hsla(", "hwb(", "lab(", "lch(", "oklab(", "oklch(", "color(",
         ]
@@ -625,7 +629,16 @@ fn check_file(dir: &Path, rel: &Path, catalogue: &Catalogue) -> Result<Vec<Chart
 /// the Protocol in `dir` does not make. A file under `charts/` is checked as a
 /// chart, and any other as a dashboard.
 pub fn check_chart(dir: &Path, file: &Path) -> Result<Vec<ChartFinding>> {
-    let catalogue = Catalogue::load(dir)?;
+    check_chart_for_target(dir, file, None)
+}
+
+/// [`check_chart`] against the database a run on `target` uses.
+pub(crate) fn check_chart_for_target(
+    dir: &Path,
+    file: &Path,
+    target: Option<&str>,
+) -> Result<Vec<ChartFinding>> {
+    let catalogue = Catalogue::load(dir, target)?;
     // A path given under `dir` is read relative to it, so its folder decides its kind.
     let rel = file.strip_prefix(dir).unwrap_or(file);
     check_file(dir, rel, &catalogue)
@@ -656,8 +669,16 @@ pub(crate) fn yaml_files(dir: &Path, folder: &str) -> Result<Vec<PathBuf>> {
 /// in name order. Also whether the tables were read from the Protocol's
 /// database (true) or taken from what its steps produce because it has none
 /// yet (false). With none of those files nothing is loaded and the answer is
-/// false.
+/// false. The database is the one a run on no target uses: [`check_charts_for_target`]
+/// reads a target's.
 pub fn check_charts(dir: &Path) -> Result<CheckedCharts> {
+    check_charts_for_target(dir, None)
+}
+
+/// [`check_charts`] against the database a run on `target` uses, as `arc run --target`
+/// names one from the manifest's `targets:`, or a run on no target when it is `None`.
+/// A target the manifest does not declare is refused.
+pub fn check_charts_for_target(dir: &Path, target: Option<&str>) -> Result<CheckedCharts> {
     let mut files = Vec::new();
     for folder in [CHARTS_DIR, DASHBOARDS_DIR, PANELS_DIR] {
         files.extend(yaml_files(dir, folder)?);
@@ -665,7 +686,7 @@ pub fn check_charts(dir: &Path) -> Result<CheckedCharts> {
     if files.is_empty() {
         return Ok((false, Vec::new()));
     }
-    let catalogue = Catalogue::load(dir)?;
+    let catalogue = Catalogue::load(dir, target)?;
     let from_database = matches!(catalogue, Catalogue::Database(_));
     let checked = files
         .into_iter()

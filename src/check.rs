@@ -12,9 +12,9 @@ use serde::{Deserialize, Serialize};
 use crate::asset::AssetGraph;
 use crate::asset_kind::AssetKind;
 use crate::contract::{self, CheckSection, Contract, ParamEntry};
-use crate::engine::{AnswerDir, Engine, LoadedExtensions};
+use crate::engine::{AnswerDir, Engine, LoadedExtensions, ProtocolSql};
 use crate::error::{Error, Result};
-use crate::manifest::{Manifest, MeasureHistory, Step};
+use crate::manifest::{HistoryWindow, Manifest, MeasureHistory, Step};
 
 /// How many of a failing check's rows the record keeps.
 const SAMPLE_ROWS: usize = 20;
@@ -31,7 +31,7 @@ pub(crate) struct HistoryRow {
     pub(crate) value: Option<f64>,
 }
 
-/// Seconds since the Unix epoch for an ISO timestamp as a run record holds it
+/// Seconds since the Unix epoch for an ISO timestamp as a run log holds it
 /// (`2026-10-01T22:54:17Z`); `None` for any other shape.
 fn iso_to_epoch_secs(text: &str) -> Option<i64> {
     let b = text.as_bytes();
@@ -51,7 +51,7 @@ fn iso_to_epoch_secs(text: &str) -> Option<i64> {
     if !(1..=12).contains(&m) || !(1..=31).contains(&d) || hh > 23 || mm > 59 || ss > 60 {
         return None;
     }
-    // Howard Hinnant's days-from-civil, the inverse of the one the run record's clock uses.
+    // Howard Hinnant's days-from-civil, the inverse of the one the run log's clock uses.
     let y = if m <= 2 { y - 1 } else { y };
     let era = y.div_euclid(400);
     let yoe = y - era * 400;
@@ -64,12 +64,16 @@ fn iso_to_epoch_secs(text: &str) -> Option<i64> {
 /// Whether two runs resolved the same parameters: the same keys, each with the same value,
 /// in any order and whatever supplied them. A value redacted on either side (a secret-looking
 /// key, or a dotenv value in a record restored from the published copy) matches any value,
-/// since the record no longer says what it was.
-fn same_params(a: &[ParamEntry], b: &[ParamEntry]) -> bool {
+/// since the record no longer says what it was. A key in `ignore` is left out on both sides,
+/// so runs that differ only in it, or in whether they had it at all, match.
+fn same_params(a: &[ParamEntry], b: &[ParamEntry], ignore: &[String]) -> bool {
     let redacted = contract::is_redaction_marker;
     let sorted = |p: &[ParamEntry]| {
-        let mut v: Vec<(String, String)> =
-            p.iter().map(|e| (e.key.clone(), e.value.clone())).collect();
+        let mut v: Vec<(String, String)> = p
+            .iter()
+            .filter(|e| !ignore.contains(&e.key))
+            .map(|e| (e.key.clone(), e.value.clone()))
+            .collect();
         v.sort();
         v
     };
@@ -82,15 +86,30 @@ fn same_params(a: &[ParamEntry], b: &[ParamEntry]) -> bool {
 
 /// Earlier runs' measures, for `measure_history`: every record in `runs_dir` that reads as
 /// a contract, is not `current_run_id`, succeeded, has a `started_at` and ran with
-/// `current_params`. Each step's `measure` section becomes rows stamped with the run's
+/// `current_params` (apart from the parameters `history.ignore_params` names) on no target.
+/// Each step's `measure` section becomes rows stamped with the run's
 /// `started_at`. `Runs(n)` keeps the `n` newest runs that measured anything, `Since(d)` those
 /// started at or after `now - d`. Oldest run first, steps in record order. A record that is
 /// unreadable or written before measures existed contributes nothing and is not an error.
+#[cfg(test)]
 pub(crate) fn load_history(
     runs_dir: &Path,
     current_run_id: &str,
     current_params: &[ParamEntry],
-    window: &MeasureHistory,
+    history: &MeasureHistory,
+    now: std::time::SystemTime,
+) -> Vec<HistoryRow> {
+    load_target_history(runs_dir, current_run_id, current_params, None, history, now)
+}
+
+/// [`load_history`] for a run on `current_target`: only runs on the same target count, so
+/// a staging run's measures never become a production check's history.
+pub(crate) fn load_target_history(
+    runs_dir: &Path,
+    current_run_id: &str,
+    current_params: &[ParamEntry],
+    current_target: Option<&str>,
+    history: &MeasureHistory,
     now: std::time::SystemTime,
 ) -> Vec<HistoryRow> {
     let mut runs: Vec<(String, String, Vec<HistoryRow>)> = Vec::new();
@@ -107,7 +126,8 @@ pub(crate) fn load_history(
         };
         if run.run_id == current_run_id
             || run.outcome != "success"
-            || !same_params(&run.params, current_params)
+            || run.target.as_deref() != current_target
+            || !same_params(&run.params, current_params, &history.ignore_params)
         {
             continue;
         }
@@ -128,12 +148,12 @@ pub(crate) fn load_history(
         }
     }
     runs.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
-    match window {
-        MeasureHistory::Runs(n) => {
-            let drop = runs.len().saturating_sub(*n as usize);
+    match history.window {
+        HistoryWindow::Runs(n) => {
+            let drop = runs.len().saturating_sub(n as usize);
             runs.drain(..drop);
         }
-        MeasureHistory::Since(span) => {
+        HistoryWindow::Since(span) => {
             let now = now
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| d.as_secs() as i64);
@@ -145,7 +165,7 @@ pub(crate) fn load_history(
 }
 
 /// The variable `arc test` sets to a CSV of earlier runs' measures. When it is set, a run
-/// reads `measure_history` from that file in place of its run records. It is `arc test`'s
+/// reads `measure_history` from that file in place of its run logs. It is `arc test`'s
 /// own, so a test can show a comparison check failing without earlier runs.
 pub(crate) const MEASURE_HISTORY_ENV: &str = "ARC_TEST_MEASURE_HISTORY";
 
@@ -164,7 +184,7 @@ pub(crate) fn history_from_csv(path: &Path) -> Result<Vec<HistoryRow>> {
         path: path.to_path_buf(),
         reason,
     };
-    let conn = duckdb::Connection::open_in_memory().map_err(|e| refuse(e.to_string()))?;
+    let conn = crate::scratch_duckdb::open_in_memory().map_err(|e| refuse(e.to_string()))?;
     let literal = path.to_string_lossy().replace('\'', "''");
     let sql = format!(
         "SELECT run_id, run_at, name, value FROM read_csv('{literal}', columns = \
@@ -193,6 +213,7 @@ pub(crate) struct QueryContext<'a> {
     pub(crate) db_path: &'a Path,
     pub(crate) env: &'a HashMap<String, String>,
     pub(crate) timeout: Option<Duration>,
+    pub(crate) source: &'a ProtocolSql,
     pub(crate) loaded: &'a mut LoadedExtensions,
     /// This run's measures so far, one per name, as `measures` holds them.
     pub(crate) measures: &'a IndexMap<String, Option<f64>>,
@@ -360,13 +381,15 @@ fn run_wrapped(
         serde_json::to_string(ctx.history).map_err(|e| failed(std::io::Error::other(e)))?,
     )?;
     write("wrapper.sql", wrapper(dir, query, answer))?;
-    ctx.engine
+    let mut answer = None;
+    let result = ctx
+        .engine
         .execute_sql(
             ctx.db_path,
             &dir.join("wrapper.sql"),
             ctx.env,
             ctx.timeout,
-            ctx.loaded,
+            &mut answer,
         )
         .map_err(|e| match e {
             // The engine names the file it ran, which is arc's wrapper, not the check.
@@ -375,7 +398,9 @@ fn run_wrapped(
             },
             Error::StepExecution { source, .. } => failed(source),
             other => other,
-        })?;
+        });
+    ctx.loaded.record_result(ctx.source, &result, answer);
+    result?;
     std::fs::read_to_string(dir.join("answer.json")).map_err(failed)
 }
 
@@ -481,25 +506,19 @@ pub(crate) fn measure_tables(db_path: &Path, tables: &[String]) -> IndexMap<Stri
     else {
         return values;
     };
-    let Ok(conn) = duckdb::Connection::open_with_flags(db_path, config) else {
+    let Ok(conn) = crate::scratch_duckdb::open_with_flags(db_path, config) else {
         return values;
     };
     for table in tables {
         if !crate::contract::is_simple_ident(table) {
             continue;
         }
-        // The blocks the table's columns are stored in, counted once each, times the
-        // database's block size: DuckDB's own account of the table's bytes. A constant
-        // segment has no block (`-1`). `pragma_storage_info` refuses a view. The name is
-        // quoted, so a table called `order` or `group` is read as a table, not a keyword.
-        let ident = format!("\"{}\"", table.replace('"', "\"\""));
+        // `pragma_storage_info` refuses a view, so a view is left out. The name is quoted,
+        // so a table called `order` or `group` is read as a table, not a keyword.
+        let ident = crate::contract::quote_ident(table);
         let sql = format!(
-            "SELECT (SELECT count(*) FROM {ident}),\n  \
-             (SELECT count(DISTINCT b) FROM (\n    \
-             SELECT block_id AS b FROM pragma_storage_info('{ident}')\n    \
-             UNION ALL SELECT unnest(additional_block_ids) FROM pragma_storage_info('{ident}')\n  \
-             ) WHERE b >= 0)\n  \
-             * (SELECT block_size FROM pragma_database_size() WHERE database_name = current_database())"
+            "SELECT (SELECT count(*) FROM {ident}),\n  {}",
+            crate::contract::table_bytes_sql(&ident)
         );
         let Ok((rows, bytes)) = conn.query_row(&sql, [], |r| {
             Ok((r.get::<_, Option<i64>>(0)?, r.get::<_, Option<i64>>(1)?))
@@ -781,7 +800,7 @@ mod tests {
         assert!(said.contains(MEASURE_HISTORY_ENV), "{said}");
     }
 
-    /// A run record for the history tests: `measures` are `(name, value)` in one step.
+    /// A run log for the history tests: `measures` are `(name, value)` in one step.
     fn record(
         run_id: &str,
         started_at: Option<&str>,
@@ -820,6 +839,20 @@ mod tests {
         }]
     }
 
+    fn runs(n: u32) -> MeasureHistory {
+        MeasureHistory {
+            window: HistoryWindow::Runs(n),
+            ignore_params: Vec::new(),
+        }
+    }
+
+    fn since(span: Duration) -> MeasureHistory {
+        MeasureHistory {
+            window: HistoryWindow::Since(span),
+            ignore_params: Vec::new(),
+        }
+    }
+
     fn at(secs: u64) -> std::time::SystemTime {
         std::time::UNIX_EPOCH + Duration::from_secs(secs)
     }
@@ -834,6 +867,53 @@ mod tests {
 
     fn ids(rows: &[HistoryRow]) -> Vec<&str> {
         rows.iter().map(|r| r.run_id.as_str()).collect()
+    }
+
+    /// [`record`], run on `target`.
+    fn targeted(run_id: &str, started_at: &str, target: &str) -> String {
+        let mut value: serde_json::Value = serde_json::from_str(&record(
+            run_id,
+            Some(started_at),
+            "success",
+            "2018",
+            &[("m.a", 1.0)],
+        ))
+        .unwrap();
+        value["run"]["target"] = serde_json::json!(target);
+        value.to_string()
+    }
+
+    // A run on a target reads only that target's runs as its history, and a run on no
+    // target only the runs on none, so staging never feeds a production check.
+    #[test]
+    fn history_keeps_to_the_runs_target() {
+        let dir = write_runs(&[
+            (
+                "a.json",
+                targeted("staging-run", "2026-10-01T00:00:00Z", "staging"),
+            ),
+            (
+                "b.json",
+                targeted("prod-run", "2026-10-02T00:00:00Z", "prod"),
+            ),
+            (
+                "c.json",
+                record(
+                    "plain-run",
+                    Some("2026-10-03T00:00:00Z"),
+                    "success",
+                    "2018",
+                    &[("m.a", 1.0)],
+                ),
+            ),
+        ]);
+        let window = runs(30);
+        let for_target = |target| {
+            load_target_history(dir.path(), "now", &release("2018"), target, &window, at(0))
+        };
+        assert_eq!(ids(&for_target(Some("prod"))), ["prod-run"]);
+        assert_eq!(ids(&for_target(Some("staging"))), ["staging-run"]);
+        assert_eq!(ids(&for_target(None)), ["plain-run"]);
     }
 
     #[test]
@@ -871,13 +951,7 @@ mod tests {
                 ),
             ),
         ]);
-        let rows = load_history(
-            dir.path(),
-            "now",
-            &release("2018"),
-            &MeasureHistory::Runs(2),
-            at(0),
-        );
+        let rows = load_history(dir.path(), "now", &release("2018"), &runs(2), at(0));
         assert_eq!(ids(&rows), ["b", "c", "c"]);
         assert_eq!(rows[1].name, "m.a");
         assert_eq!(rows[2].name, "m.b");
@@ -921,11 +995,11 @@ mod tests {
         ]);
         // 2026-10-10T12:00:00Z, with a window of two days: the cut is 2026-10-08T12:00:00Z.
         let now = iso_to_epoch_secs("2026-10-10T12:00:00Z").unwrap() as u64;
-        let window = MeasureHistory::Since(Duration::from_secs(2 * 86_400));
+        let window = since(Duration::from_secs(2 * 86_400));
         let rows = load_history(dir.path(), "now", &release("2018"), &window, at(now));
         assert_eq!(ids(&rows), ["b", "c"]);
         // A start exactly at the cut stays in.
-        let exact = MeasureHistory::Since(Duration::from_secs(86_400 + 12 * 3_600));
+        let exact = since(Duration::from_secs(86_400 + 12 * 3_600));
         let rows = load_history(dir.path(), "now", &release("2018"), &exact, at(now));
         assert_eq!(ids(&rows), ["b", "c"]);
     }
@@ -954,13 +1028,7 @@ mod tests {
                 ),
             ),
         ]);
-        let rows = load_history(
-            dir.path(),
-            "now",
-            &release("2018"),
-            &MeasureHistory::Runs(30),
-            at(0),
-        );
+        let rows = load_history(dir.path(), "now", &release("2018"), &runs(30), at(0));
         assert_eq!(ids(&rows), ["a"]);
     }
 
@@ -979,7 +1047,7 @@ mod tests {
     fn same_params_ignores_the_order_params_are_declared_in() {
         let a = params(&[("release", "2018"), ("region", "eu")]);
         let b = params(&[("region", "eu"), ("release", "2018")]);
-        assert!(same_params(&a, &b));
+        assert!(same_params(&a, &b, &[]));
     }
 
     /// A record restored from the published copy holds `[redacted]` for a dotenv value, and
@@ -987,23 +1055,112 @@ mod tests {
     #[test]
     fn same_params_matches_a_redacted_value_to_any_value() {
         let current = params(&[("release", "2018")]);
-        assert!(same_params(&params(&[("release", "[redacted]")]), &current));
-        assert!(same_params(&current, &params(&[("release", "[redacted]")])));
+        assert!(same_params(
+            &params(&[("release", "[redacted]")]),
+            &current,
+            &[]
+        ));
+        assert!(same_params(
+            &current,
+            &params(&[("release", "[redacted]")]),
+            &[]
+        ));
         assert!(same_params(
             &params(&[("release", "***REDACTED***")]),
-            &current
+            &current,
+            &[]
         ));
     }
 
     #[test]
     fn same_params_still_tells_plain_values_and_keys_apart() {
         let current = params(&[("release", "2018")]);
-        assert!(!same_params(&params(&[("release", "2010")]), &current));
-        assert!(!same_params(&params(&[("year", "2018")]), &current));
+        assert!(!same_params(&params(&[("release", "2010")]), &current, &[]));
+        assert!(!same_params(&params(&[("year", "2018")]), &current, &[]));
         assert!(!same_params(
             &params(&[("release", "2018"), ("region", "eu")]),
-            &current
+            &current,
+            &[]
         ));
+    }
+
+    #[test]
+    fn same_params_leaves_out_the_keys_it_is_told_to_ignore() {
+        let ignore = ["as_of".to_string()];
+        let current = params(&[("as_of", "2026-12-10"), ("release", "2018")]);
+        // A new value of an ignored key, or no such key at all, still matches.
+        assert!(same_params(
+            &params(&[("as_of", "2026-12-09"), ("release", "2018")]),
+            &current,
+            &ignore
+        ));
+        assert!(same_params(
+            &params(&[("release", "2018")]),
+            &current,
+            &ignore
+        ));
+        // A key not ignored keeps runs apart as before.
+        assert!(!same_params(
+            &params(&[("as_of", "2026-12-09"), ("release", "2010")]),
+            &current,
+            &ignore
+        ));
+        assert!(!same_params(
+            &params(&[("as_of", "2026-12-09"), ("release", "2018")]),
+            &current,
+            &[]
+        ));
+    }
+
+    /// [`record`] with `params` in place of its one `release`.
+    fn with_params(run_id: &str, started_at: &str, pairs: &[(&str, &str)]) -> String {
+        let mut value: serde_json::Value = serde_json::from_str(&record(
+            run_id,
+            Some(started_at),
+            "success",
+            "unused",
+            &[("m.a", 1.0)],
+        ))
+        .unwrap();
+        value["run"]["params"] = serde_json::json!(
+            pairs
+                .iter()
+                .map(|(k, v)| serde_json::json!({"key": k, "value": v, "source": "cli"}))
+                .collect::<Vec<_>>()
+        );
+        value.to_string()
+    }
+
+    // A Protocol taking a new `as_of` on every run reads the earlier runs under any `as_of`
+    // once it ignores it, and still only those of its own `release`.
+    #[test]
+    fn history_reads_runs_under_another_value_of_an_ignored_param() {
+        let dir = write_runs(&[
+            (
+                "a.json",
+                with_params(
+                    "a",
+                    "2026-12-08T00:00:00Z",
+                    &[("as_of", "2026-12-08"), ("release", "2018")],
+                ),
+            ),
+            (
+                "b.json",
+                with_params(
+                    "b",
+                    "2026-12-09T00:00:00Z",
+                    &[("as_of", "2026-12-09"), ("release", "2010")],
+                ),
+            ),
+        ]);
+        let current = params(&[("as_of", "2026-12-10"), ("release", "2018")]);
+        assert!(load_history(dir.path(), "now", &current, &runs(30), at(0)).is_empty());
+        let ignoring = MeasureHistory {
+            window: HistoryWindow::Runs(30),
+            ignore_params: vec!["as_of".into()],
+        };
+        let rows = load_history(dir.path(), "now", &current, &ignoring, at(0));
+        assert_eq!(ids(&rows), ["a"]);
     }
 
     #[test]
@@ -1024,13 +1181,7 @@ mod tests {
                 record("b", Some("2026-10-02T00:00:00Z"), "success", "2018", &[]),
             ),
         ]);
-        let rows = load_history(
-            dir.path(),
-            "now",
-            &release("2018"),
-            &MeasureHistory::Runs(1),
-            at(0),
-        );
+        let rows = load_history(dir.path(), "now", &release("2018"), &runs(1), at(0));
         assert_eq!(ids(&rows), ["a"]);
     }
 
@@ -1062,13 +1213,7 @@ mod tests {
                 with_source("c", "2026-10-03T00:00:00Z", "2010", "cli"),
             ),
         ]);
-        let rows = load_history(
-            dir.path(),
-            "now",
-            &release("2018"),
-            &MeasureHistory::Runs(30),
-            at(0),
-        );
+        let rows = load_history(dir.path(), "now", &release("2018"), &runs(30), at(0));
         assert_eq!(ids(&rows), ["a", "b"]);
     }
 
@@ -1122,22 +1267,10 @@ mod tests {
                 ),
             ),
         ]);
-        let rows = load_history(
-            dir.path(),
-            "now",
-            &release("2018"),
-            &MeasureHistory::Runs(30),
-            at(0),
-        );
+        let rows = load_history(dir.path(), "now", &release("2018"), &runs(30), at(0));
         assert_eq!(ids(&rows), ["good"]);
         // A folder that is not there is an empty history.
-        let none = load_history(
-            &dir.path().join("nope"),
-            "now",
-            &[],
-            &MeasureHistory::Runs(30),
-            at(0),
-        );
+        let none = load_history(&dir.path().join("nope"), "now", &[], &runs(30), at(0));
         assert!(none.is_empty());
     }
 

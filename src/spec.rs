@@ -59,9 +59,14 @@
 //! - [`Step`] — one pipeline step
 //! - [`Param`] — a declared runtime parameter
 //! - [`Defaults`] — manifest-level step defaults
-//! - [`RetryPolicy`] — retry/backoff configuration
+//! - [`RetryPolicy`] — retry/backoff configuration, with [`RetryOn`] and [`RetryClass`]
+//!   naming the failures `retry.on` retries
+//! - [`TargetConfig`], [`PublishMode`]: an entry in the top-level `targets:` block and whether its
+//!   runs must publish
 //! - [`Hooks`] — the lifecycle hook block
+//! - [`Notify`], [`NotifyOn`]: the end-of-run webhook block and the outcomes it sends on
 //! - [`AssetOverride`] — an entry in the top-level `assets:` block
+//! - [`PackPin`] — an entry in the top-level `packs:` block
 //! - [`Precondition`], [`ModifiedAfterConfig`], [`FreshConfig`], [`ToolConfig`] — step
 //!   freshness checks
 //!
@@ -75,6 +80,7 @@
 //! The write path (see the discussion above):
 //!
 //! - [`SpecEdit`], [`PathPart`] — an edit as an inspectable value, and its address
+//! - [`Landing`]: where [`SpecEdit::Move`] puts a step: before or after a named one
 //! - [`apply_edits`] — apply + validate in memory; returns a [`ValidatedSpec`]
 //! - [`ValidatedSpec`] — gated candidate bytes; [`ValidatedSpec::write_to`] is atomic
 //! - [`edit_spec`] — the one-shot apply → validate → atomic-write against a directory
@@ -108,26 +114,36 @@
 //! - [`HistoryWay`] — the way arc was reached when an entry was written:
 //!   `terminal`, `mcp`, or a caller's own word; a handle carries one through
 //!   [`LocalHistory::reached_by`] and every entry it records names it
+//! - [`HistoryAuthor`] — who made a version, named on its line in the folder's log
+//!   beside the way: a handle carries one through [`LocalHistory::authored_by`], and
+//!   [`HistoryAuthor::resolve`] finds it from `--author`, [`AUTHOR_ENV`], an `arc mcp`
+//!   client's name, the explorer's name in arc's configuration, then the account's.
+//!   [`configured_author`] and [`set_configured_author`] read and set that name, in
+//!   the file [`config_path`] gives ([`CONFIG_ENV`] moves it), so an app and the
+//!   command line record one person under one name; [`AUTHOR_MAX_CHARS`] bounds it
 //! - [`edit_spec_with_history`] — [`edit_spec`] on the checkpointed road: the
 //!   replaced bytes are snapshotted first, and no checkpoint means no write
 //! - [`record_step_with_history`] — [`record_step`], same discipline
 //! - [`HISTORY_MAX_ENTRIES`], [`HISTORY_MERGE_WINDOW`] — the retention policy,
 //!   as constants a surface can print beside the entries it governs
-//! - [`LOG_FILENAME`] — the log in a protocol's folder that names each version
+//! - [`VERSIONS_FILENAME`] — the log in a protocol's folder that names each version
 //!   the store records of a file there, one line each, with no contents
-//! - [`LogLine`] — one such line as a value, and [`HISTORY_WAY_ENV`], the variable
+//! - [`VersionLine`] — one such line as a value, and [`HISTORY_WAY_ENV`], the variable
 //!   that names the way the `arc` command line records under when a caller runs it
 //!
 //! Reading a Protocol written by someone else (the `protocol_read` module's docs
 //! carry the detail; each call reads the filesystem and writes nothing):
 //!
-//! - [`protocol_db_path`] — where the Protocol's database is, by arc's own rule
-//! - [`check_charts`], [`check_chart`], [`ChartFinding`], [`CheckedCharts`] — what a
-//!   chart or dashboard names that the Protocol does not make
+//! - [`protocol_db_path`] — where the Protocol's database is, by arc's own rule, and
+//!   [`protocol_db_path_for_target`] — where a target's is
+//! - [`check_charts`], [`check_charts_for_target`], [`check_chart`], [`ChartFinding`],
+//!   [`CheckedCharts`] — what a chart or dashboard names that the Protocol does not make,
+//!   held to the database a run on no target, or on a target, uses
 //! - [`run_tables`], [`RunTables`] — the tables a run made, with their content hashes,
 //!   from the run's contract (sources it only read are not included)
-//! - [`report_run`] — the run `report.md` names
-//! - [`read_log`] — the lines of the log, in file order
+//! - [`report_run`] — the run id a legacy snapshot report names (`None` for bound
+//!   reports, which resolve live against the latest run via [`resolve_report`])
+//! - [`read_versions`] — the lines of the log, in file order
 //!
 //! Reading a Protocol without running it (the `protocol_reading` module's docs
 //! carry the detail; reads the folder and writes nothing):
@@ -137,6 +153,35 @@
 //! - [`ProtocolReading`], [`StepReading`], [`StepKind`], [`OperatorRef`],
 //!   [`StatementReading`], [`Declared`], [`AssetReading`]: the read step and
 //!   asset shapes
+//! - [`operator_roles`], [`OperatorRoles`], [`OperatorRole`]: what each
+//!   described operator reads, writes, and fetches from by `with:` role,
+//!   including operators gated behind optional runtime features
+//!
+//! Parsing a Protocol-bound Markdown report (the `report_parse` module's docs
+//! carry the detail; reads the manifest/filesystem only in [`report_path`]):
+//!
+//! - [`DEFAULT_REPORT_FILENAME`], [`report_path`]: discover the report path
+//!   configured by `report:` or defaulting to `report.md`, confined inside the
+//!   Protocol folder
+//! - [`parse_report`], [`ParsedReport`], [`ReportFrontmatter`], [`ReportNode`],
+//!   [`ValueBinding`], [`ValueRef`], [`LookupLiteral`], [`RunField`],
+//!   [`ValueFormat`], [`TableDirective`], [`ChartEmbed`]: parse frontmatter, value
+//!   bindings, table directives, chart embeds, and nested narrative guards
+//! - [`report_dependencies`], [`ReportDependencies`]: collect referenced tables,
+//!   measures, checks, and charts across a parsed report
+//!
+//! Validating and resolving a Protocol-bound Markdown report (the `report_resolve`
+//! module's docs carry the detail; opens DuckDB read-only or reads `.results/` Parquet
+//! without executing SQL from the report or Protocol):
+//!
+//! - [`RunSummary`], [`SummaryStep`], [`SummaryAsset`], [`SummaryCheck`],
+//!   [`run_summary`]: host-path-free run provenance and metrics/checks summary
+//! - [`TableSource`], [`GuardStatus`], [`ResolvedTable`], [`ResolvedChart`],
+//!   [`ResolvedBlock`], [`ResolvedReport`], [`resolve_report`]: resolve values,
+//!   inline tables, charts, and narrative guards against a green run
+//! - [`DiagnosticSeverity`], [`ReportDiagnostic`], [`ReportCheckResult`],
+//!   [`check_report`], [`check_report_markdown`]: validate report syntax,
+//!   bindings, charts, and guards with line-numbered diagnostics
 //!
 //! Exported error types:
 //!
@@ -167,7 +212,7 @@
 //!
 //! ```toml
 //! [dependencies]
-//! arcform = { version = "=0.2.0", default-features = false }
+//! arcform = { version = "=0.3.0", default-features = false }
 //! ```
 //!
 //! # Stability
@@ -237,8 +282,11 @@
 //! }
 //! let newest = run_tables(dir, None)?;
 //! println!("{} made {} tables", newest.run_id, newest.tables.len());
-//! // The report is current when it names the newest run.
-//! println!("{}", report_run(dir)?.as_deref() == Some(newest.run_id.as_str()));
+//! // Bound reports written by `arc report write` resolve live against the latest run
+//! // via `resolve_report` and return `None` here; legacy snapshot reports carry `- Run: `<id>``.
+//! if let Some(legacy_run) = report_run(dir)? {
+//!     println!("legacy report run: {legacy_run}");
+//! }
 //! # Ok(())
 //! # }
 //! ```
@@ -261,27 +309,47 @@
 //! # }
 //! ```
 
-pub use crate::chart_check::{ChartFinding, CheckedCharts, check_chart, check_charts};
+pub use crate::author::{
+    AUTHOR_ENV, AUTHOR_MAX_CHARS, CONFIG_ENV, HistoryAuthor, config_path, configured_author,
+    set_configured_author,
+};
+pub use crate::chart_check::{
+    ChartFinding, CheckedCharts, check_chart, check_charts, check_charts_for_target,
+};
 pub use crate::edit::{
-    PathPart, SpecEdit, ValidatedSpec, apply_edits, apply_yaml_edits, create_spec, edit_spec,
+    Landing, PathPart, SpecEdit, ValidatedSpec, apply_edits, apply_yaml_edits, create_spec,
+    edit_spec,
 };
 pub use crate::error::{Error, Result};
 pub use crate::history::{
     HISTORY_MAX_ENTRIES, HISTORY_MERGE_WINDOW, HISTORY_WAY_ENV, HistoryEntry, HistoryKind,
-    HistoryWay, LOG_FILENAME, LocalHistory, LogLine, edit_spec_with_history,
+    HistoryWay, LocalHistory, VERSIONS_FILENAME, VersionLine, edit_spec_with_history,
     record_step_with_history,
 };
 pub use crate::manifest::{
-    AssetOverride, Defaults, Hooks, MANIFEST_FILENAME, Manifest, MeasureHistory, Param,
-    RetryPolicy, Severity, Step,
+    AssetOverride, Defaults, HistoryWindow, Hooks, MANIFEST_FILENAME, Manifest, MeasureHistory,
+    Notify, NotifyOn, PackPin, Param, PublishMode, RetryClass, RetryOn, RetryPolicy, Severity,
+    Step, TargetConfig,
 };
 pub use crate::precondition::{FreshConfig, ModifiedAfterConfig, Precondition, ToolConfig};
-pub use crate::protocol_read::{RunTables, protocol_db_path, read_log, report_run, run_tables};
+pub use crate::protocol_read::{
+    RunTables, protocol_db_path, protocol_db_path_for_target, read_versions, report_run, run_tables,
+};
 pub use crate::protocol_reading::{
-    AssetReading, Declared, OperatorRef, ProtocolReading, ReadOptions, StatementReading, StepKind,
-    StepReading, read_protocol,
+    AssetReading, Declared, OperatorRef, OperatorRole, OperatorRoles, ProtocolReading, ReadOptions,
+    StatementReading, StepKind, StepReading, operator_roles, read_protocol,
 };
 pub use crate::record::{
     GENERATED_MARKER, OperationModel, OperationRequest, RecordedStep, amend_step_sql,
     operation_model, record_step, sql_is_generated,
+};
+pub use crate::report_parse::{
+    ChartEmbed, DEFAULT_REPORT_FILENAME, LookupLiteral, ParsedReport, ReportDependencies,
+    ReportFrontmatter, ReportNode, RunField, TableDirective, ValueBinding, ValueFormat, ValueRef,
+    parse_report, report_dependencies, report_path,
+};
+pub use crate::report_resolve::{
+    DiagnosticSeverity, GuardStatus, ReportCheckResult, ReportDiagnostic, ResolvedBlock,
+    ResolvedChart, ResolvedReport, ResolvedTable, RunSummary, SummaryAsset, SummaryCheck,
+    SummaryStep, TableSource, check_report, check_report_markdown, resolve_report, run_summary,
 };

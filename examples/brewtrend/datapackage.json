@@ -2,7 +2,7 @@
   "$schema": "https://datapackage.org/profiles/2.0/datapackage.json",
   "name": "brewtrend",
   "title": "Homebrew install trends",
-  "description": "Trending Homebrew packages ranked by recent install volume and 30-day-vs-90-day momentum. Produced by the brewtrend arcform pipeline from formulae.brew.sh analytics.",
+  "description": "Trending Homebrew packages ranked by recent install volume and momentum, the last 30 days against the 60 before them. Produced by the brewtrend arcform pipeline from formulae.brew.sh analytics.",
   "version": "0.1.0",
   "licenses": [
     { "name": "CC-BY-4.0", "title": "Creative Commons Attribution 4.0" }
@@ -24,7 +24,7 @@
           { "name": "category", "type": "string", "description": "Package kind: 'cask' or 'formula'.", "constraints": { "enum": ["cask", "formula"] } },
           { "name": "name", "type": "string", "description": "Package token / formula name." },
           { "name": "installs_30d", "type": "integer", "description": "Installs in the trailing 30 days." },
-          { "name": "trend_index", "type": "number", "description": "Momentum: mean daily installs over the prior 60 days relative to the last 30 days. 0 below the trend threshold." },
+          { "name": "trend_index", "type": "number", "description": "Momentum: mean daily installs over the last 30 days divided by mean daily installs over the 60 days before them; above 1 is rising, below 1 falling. 0 when either period has fewer installs than the trend threshold." },
           { "name": "description", "type": "string", "description": "Upstream package description." },
           { "name": "homepage", "type": "string", "format": "uri", "description": "Package homepage URL." }
         ],

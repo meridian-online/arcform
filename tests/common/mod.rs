@@ -6,8 +6,8 @@
 use std::path::Path;
 use std::process::Command;
 
-/// Drop ANSI styling so a step line can be read as text. `arc` colours
-/// unconditionally, including when its stdout is a pipe.
+/// Drop ANSI styling so captured terminal output (including colour-forced runs or child
+/// commands) can be read as plain text.
 pub fn strip_ansi(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut chars = s.chars();
@@ -28,18 +28,36 @@ pub fn strip_ansi(s: &str) -> String {
 /// What one `arc run` did to `step`: `"ran"`, or the skip reason it reported.
 pub fn step_outcome(stdout: &str, step: &str) -> String {
     let plain = strip_ansi(stdout);
-    let line = plain
+    let found = plain
         .lines()
-        .find(|l| l.starts_with('[') && l.contains(&format!("] {step} ")))
-        .unwrap_or_else(|| panic!("no step line for '{step}' in:\n{plain}"))
-        .to_string();
-    match line.split_once("[skip: ") {
-        Some((_, rest)) => format!("skip: {}", rest.trim_end_matches(']')),
-        None => "ran".to_string(),
+        .find_map(|l| {
+            let trimmed = l.trim_start();
+            let (verb, rest) = trimmed.split_once(' ')?;
+            if !matches!(
+                verb,
+                "Ran" | "Checked" | "Measured" | "Warned" | "Failed" | "Skipped"
+            ) {
+                return None;
+            }
+            let tail = rest.strip_prefix(step)?;
+            if tail.is_empty() || tail.starts_with(' ') {
+                Some((verb, tail.trim()))
+            } else {
+                None
+            }
+        })
+        .unwrap_or_else(|| panic!("no step line for '{step}' in:\n{plain}"));
+    match found {
+        ("Skipped", tail) => match tail.strip_prefix('(').and_then(|s| s.strip_suffix(')')) {
+            Some(reason) => format!("skip: {reason}"),
+            None => "skip".to_string(),
+        },
+        _ => "ran".to_string(),
     }
 }
 
 /// One `arc run`, returning (exit code, stdout, stderr).
+#[allow(dead_code)]
 pub fn arc_run_raw(project: &Path) -> (Option<i32>, String, String) {
     let out = Command::new(env!("CARGO_BIN_EXE_arc"))
         .current_dir(project)
@@ -55,6 +73,7 @@ pub fn arc_run_raw(project: &Path) -> (Option<i32>, String, String) {
 }
 
 /// One `arc run` that has to succeed.
+#[allow(dead_code)]
 pub fn arc_run(project: &Path) -> String {
     let (code, stdout, stderr) = arc_run_raw(project);
     assert_eq!(
@@ -124,13 +143,27 @@ pub fn finetype_bin() -> String {
 /// arc's minimum finetype version, read from `MIN_VERSION` in `src/finetype_cli.rs`.
 #[allow(dead_code)]
 pub fn finetype_floor() -> semver::Version {
+    finetype_floor_named("MIN_VERSION")
+}
+
+/// The finetype release a call passing `--nominations` needs: `NOMINATIONS_MIN_VERSION`
+/// in `src/finetype_cli.rs`.
+#[allow(dead_code)]
+pub fn finetype_nominations_floor() -> semver::Version {
+    finetype_floor_named("NOMINATIONS_MIN_VERSION")
+}
+
+/// The `(u64, u64, u64)` constant `name` in `src/finetype_cli.rs`, as a version.
+fn finetype_floor_named(name: &str) -> semver::Version {
     let src =
         std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/finetype_cli.rs"))
             .unwrap();
-    let c = regex::Regex::new(r"MIN_VERSION: \(u64, u64, u64\) = \((\d+), (\d+), (\d+)\)")
-        .unwrap()
-        .captures(&src)
-        .expect("MIN_VERSION in src/finetype_cli.rs");
+    let c = regex::Regex::new(&format!(
+        r"const {name}: \(u64, u64, u64\) = \((\d+), (\d+), (\d+)\)"
+    ))
+    .unwrap()
+    .captures(&src)
+    .unwrap_or_else(|| panic!("{name} in src/finetype_cli.rs"));
     semver::Version::new(
         c[1].parse().unwrap(),
         c[2].parse().unwrap(),
@@ -141,6 +174,12 @@ pub fn finetype_floor() -> semver::Version {
 /// Why the finetype arc would run cannot be used, or None if it is at the floor.
 #[allow(dead_code)]
 pub fn finetype_unavailable() -> Option<String> {
+    finetype_unavailable_below(finetype_floor())
+}
+
+/// Why the finetype arc would run cannot be used, or None if it is at `floor`.
+#[allow(dead_code)]
+pub fn finetype_unavailable_below(floor: semver::Version) -> Option<String> {
     let bin = finetype_bin();
     let out = match Command::new(&bin).arg("--version").output() {
         Ok(o) => o,
@@ -163,13 +202,10 @@ pub fn finetype_unavailable() -> Option<String> {
             text.trim()
         ));
     };
-    let floor = finetype_floor();
     if found >= floor {
         None
     } else {
-        Some(format!(
-            "`{bin}` is {found}, older than arc's floor {floor}"
-        ))
+        Some(format!("`{bin}` is {found}, older than the floor {floor}"))
     }
 }
 
@@ -181,7 +217,14 @@ pub fn finetype_unavailable() -> Option<String> {
 /// by skipping.
 #[allow(dead_code)]
 pub fn finetype_cli_present() -> bool {
-    let Some(why) = finetype_unavailable() else {
+    finetype_cli_present_at(finetype_floor())
+}
+
+/// Whether the finetype arc would run is at `floor`, as [`finetype_cli_present`] is
+/// for arc's own floor.
+#[allow(dead_code)]
+pub fn finetype_cli_present_at(floor: semver::Version) -> bool {
+    let Some(why) = finetype_unavailable_below(floor) else {
         return true;
     };
     assert!(

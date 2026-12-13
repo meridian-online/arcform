@@ -284,7 +284,7 @@ output, and it is a file you already have.
 `uv run` per step, given one Parquet and told to fit and project it — nothing about a
 previous fit survives to the next call. So appending rows and running the step again
 means a full `fit_transform` over everything, old rows and new, and every point can
-move. An analyst who appends rows and reruns cannot tell, from the map alone, whether
+move. An explorer who appends rows and reruns cannot tell, from the map alone, whether
 the picture changed because the data did or because the layout was refit around it.
 
 **With `--fit`, it does have a memory**, and everything below is why. The measurement
@@ -321,10 +321,10 @@ change in `umap_project`; nothing in this operator changed.
 
 Two measures, because either alone misleads: raw+normalised displacement of a row's
 (x, y) between fits (UMAP's frame is arbitrary up to rotation/scale between
-independent fits, and that arbitrariness is itself part of what an analyst sees as
+independent fits, and that arbitrariness is itself part of what an explorer sees as
 "the map turned", so it is deliberately not aligned away), and the fraction of a
 row's 20 nearest *other* existing rows shared between the two fits — which isolates
-whether the refit rearranged the analyst's existing reading, as opposed to new rows
+whether the refit rearranged the explorer's existing reading, as opposed to new rows
 simply now being nearby, which is expected. This is CHURN: both sides of the
 comparison are the same 3,000 base rows, so its ceiling is 1.00 and the no-new-rows
 control below proves that ceiling is reached. It is a different quantity from the
@@ -457,16 +457,16 @@ away: it is 3 to 4 points below this corpus's own ceiling for the new rows, meas
 against the 256-d truth rather than against the churn number, which is a different
 quantity. The case for it is the asymmetry between what it protects and what it
 risks: the base rows — which is most of the corpus at every fraction measured here,
-and the ones an analyst has already built a reading around — are held EXACTLY, by
+and the ones an explorer has already built a reading around — are held EXACTLY, by
 construction and confirmed by measurement (§3 above), with zero drift. The rows
-placed a few points under the ceiling are exactly the rows the analyst has no prior
+placed a few points under the ceiling are exactly the rows the explorer has no prior
 reading of yet, because they are new. A full refit corrupts everyone's reading to
 place new rows barely better than `.transform()` does; pinning corrupts nothing and
 places the new rows almost as well. That asymmetry, not a claim that either technique
 is free, is the argument.
 
-**Where the asymmetry stops being obvious.** The argument assumes an analyst reading
-the BASE rows, whose positions are exactly held — not an analyst appending rows
+**Where the asymmetry stops being obvious.** The argument assumes an explorer reading
+the BASE rows, whose positions are exactly held — not an explorer appending rows
 specifically to see where the NEW ones land, who gets a placement a few points off a
 full refit's own, with nothing in the interface to say so; that discrimination is
 part of what pinning would still need to design, not something this measurement
@@ -601,7 +601,7 @@ only on a run that had none to read, and that run records its hash afterwards.
 than a new one.** `neighbors:`, `min_dist:` and `metric:` are part of what a fit IS, so
 editing one marks the step stale, the run finds a fit built under the old value, and it
 stops naming both values. Asking for a new layout under new knobs means deleting the
-fit — an analyst's decision, and not one a re-run gets to make on their behalf by moving
+fit — an explorer's decision, and not one a re-run gets to make on their behalf by moving
 every point.
 
 **Telling a refit from an append.** Every output row carries `projection_fit_id`, the
@@ -618,7 +618,7 @@ layout was used, not that the coordinates are guaranteed identical — this oper
 dependency resolve is not pinned (see "Does byte-identity survive a dependency upgrade?"
 above), so two machines, or the same machine after a resolve moves, can share a fit_id
 and still emit different coordinates. A downstream renderer (`brightfield`) that wants to
-warn an analyst a map has changed reads this column.
+warn an explorer a map has changed reads this column.
 
 ## Standalone
 

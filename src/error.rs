@@ -25,6 +25,26 @@ pub enum Error {
     #[error("invalid manifest: {0}")]
     ManifestValidation(String),
 
+    /// A bound report could not be parsed.
+    #[error("report parse error at line {line}: {detail}")]
+    ReportParse { line: usize, detail: String },
+
+    /// The latest Protocol run did not succeed, so a bound report cannot resolve.
+    #[error("report: latest run did not succeed (outcome: {outcome}){detail}")]
+    ReportRunNotGreen { outcome: String, detail: String },
+
+    /// A manifest or SQL step file changed after the latest run started.
+    #[error("report: '{file}' was modified after the latest run ({detail})")]
+    ReportStale { file: String, detail: String },
+
+    /// One or more bound report references could not be resolved.
+    #[error(
+        "report: could not resolve {}:\n{}",
+        if errors.len() == 1 { "binding" } else { "bindings" },
+        indented(errors)
+    )]
+    ReportResolve { errors: Vec<String> },
+
     /// A Protocol's `tests.yaml` is missing, unreadable or refused. `reason` is the
     /// whole message and starts with `tests.yaml`.
     #[error("{reason}")]
@@ -102,6 +122,15 @@ pub enum Error {
     #[error("history: {way:?} cannot name the way arc was reached: {detail}")]
     HistoryWay { way: String, detail: String },
 
+    // A name that cannot be a version's author: empty, too long, or holding a
+    // control character.
+    #[error("history: {author:?} cannot name a version's author: {detail}")]
+    HistoryAuthor { author: String, detail: String },
+
+    // arc's configuration file could not be read or written as settings.
+    #[error("config: {}: {detail}", path.display())]
+    Config { path: PathBuf, detail: String },
+
     #[error("engine '{engine}' not found on PATH or not executable")]
     EngineNotFound { engine: String },
 
@@ -121,6 +150,13 @@ pub enum Error {
         path: PathBuf,
         reason: String,
     },
+
+    // The name a program running arc gave for its requests cannot go in a header.
+    #[error(
+        "{var} cannot name the program running arc in a User-Agent: {reason}; \
+         set it to a product token such as `MyApp/1.0`, or unset it"
+    )]
+    UserAgentInvalid { var: &'static str, reason: String },
 
     #[error(
         "engine DuckDB {found} is outside the versions arc is tested on ({range}); \
@@ -151,7 +187,7 @@ pub enum Error {
     // line per statement found, so a Protocol with three is put right in one pass.
     #[error(
         "this Protocol's SQL installs a DuckDB extension arc has not vetted, so no step was run:\n{}\n\
-         A step or hook may install a community extension on the vetted list, FROM community. \
+         A step or hook may install a vetted extension from its listed repository (FROM community, or FROM query_farm with pinned public keys). \
          The list, and what this check does not read, are at {}",
         indented(refusals),
         crate::engine::VETTED_EXTENSIONS_DOC
@@ -178,7 +214,7 @@ pub enum Error {
     // for a hook.
     #[error(
         "{place} was refused and did not run: its SQL file, read again just before it ran, installs a DuckDB extension arc has not vetted:\n{}\n\
-         A step or hook may install a community extension on the vetted list, FROM community. \
+         A step or hook may install a vetted extension from its listed repository (FROM community, or FROM query_farm with pinned public keys). \
          The list, and what this check does not read, are at {}",
         indented(refusals),
         crate::engine::VETTED_EXTENSIONS_DOC
@@ -236,7 +272,7 @@ pub enum Error {
     // `arc upgrade` was asked to pin an extension that is not on the vetted list. Refused
     // before DuckDB is asked anything.
     #[error(
-        "arc upgrade pins a community extension on the vetted list, and {name} is not on it, so arcform.yaml was not changed. The list is at {}",
+        "arc upgrade pins an extension on the vetted list, and {name} is not on it, so arcform.yaml was not changed. The list is at {}",
         crate::engine::VETTED_EXTENSIONS_DOC
     )]
     ExtensionNotVetted { name: String },
@@ -260,6 +296,17 @@ pub enum Error {
     // DuckDB, asked by arc itself rather than by a step, did not answer.
     #[error("DuckDB could not {what}: {reason}")]
     EngineQuery { what: String, reason: String },
+
+    // A `command:` line, or a tool precondition's `version:`, that arc's shell cannot
+    // parse. Found before the first step runs; each entry names the line's place in
+    // arcform.yaml and the parser's reason.
+    #[error(
+        "arc's shell cannot parse {} in arcform.yaml, so nothing ran:\n{}\n\
+         `arc shell -c '<line>'` runs a line on the same shell",
+        if refusals.len() == 1 { "a command line" } else { "these command lines" },
+        indented(refusals)
+    )]
+    CommandNotParsed { refusals: Vec<String> },
 
     // DuckDB's answer for a SQL step could not be read, so `arc run` cannot take what the
     // step reads and produces from DuckDB's parse. The message names each such step and why.
@@ -329,11 +376,100 @@ pub enum Error {
     #[error("missing required parameter '{name}' (no default, not in dotenv or CLI)")]
     MissingParam { name: String },
 
+    /// An operator asked `OpContext::pack` for a local asset pack that was not resolved
+    /// into the step's execution context.
+    #[error("local asset pack '{pack_id}' is not available in this run context")]
+    LocalAssetNotResolved { pack_id: String },
+
     #[error(
-        "could not upload the run record to `{key}`: {reason}; the lake's snapshot \
+        "local assets: no store root (set ARCFORM_ASSETS_DIR to a writable directory, \
+         or ensure a home directory exists)"
+    )]
+    LocalAssetRootMissing,
+
+    #[error("local assets: invalid pack id '{pack_id}': {reason}")]
+    LocalAssetInvalidId { pack_id: String, reason: String },
+
+    #[error(
+        "local assets: unknown pack '{pack_id}' (run `arc assets list` to see available packs)"
+    )]
+    LocalAssetUnknownPack { pack_id: String },
+
+    #[error(
+        "local assets: pack '{pack_id}' has no revision '{rev}' in this arc catalogue \
+         (upgrade arc or Brightfield to a release that includes it)"
+    )]
+    LocalAssetUnknownRevision { pack_id: String, rev: String },
+
+    #[error(
+        "local assets: pack '{pack_id}' is not installed (run `arc assets pull {pack_id}` first)"
+    )]
+    LocalAssetNotInstalled { pack_id: String },
+
+    #[error(
+        "local assets: insufficient disk space for '{pack_id}' \
+         (needs {needed_bytes} bytes, {available_bytes} bytes available)"
+    )]
+    LocalAssetInsufficientSpace {
+        pack_id: String,
+        needed_bytes: u64,
+        available_bytes: u64,
+    },
+
+    #[error("local assets: failed to download '{pack_id}': {detail}")]
+    LocalAssetDownload { pack_id: String, detail: String },
+
+    #[error(
+        "local assets: SHA-256 mismatch for '{pack_id}' ({target}): \
+         expected {expected}, got {actual}"
+    )]
+    LocalAssetDigestMismatch {
+        pack_id: String,
+        target: String,
+        expected: String,
+        actual: String,
+    },
+
+    #[error("local assets: failed to extract '{pack_id}': {detail}")]
+    LocalAssetExtract { pack_id: String, detail: String },
+
+    #[error(
+        "local assets: pack '{pack_id}' is missing or corrupted ({detail}); \
+         run `arc assets pull --force {pack_id}` to re-download"
+    )]
+    LocalAssetCorrupt { pack_id: String, detail: String },
+
+    #[error(
+        "local assets: this run may not download packs, and it needs {pack_ids}, which \
+         {is_are} not installed; run {pull} first, or run without --offline, \
+         --no-download-assets and ARCFORM_OFFLINE"
+    )]
+    LocalAssetDownloadRefused {
+        pack_ids: String,
+        is_are: &'static str,
+        pull: String,
+    },
+
+    #[error("local assets: {var} is '{value}', which is not a whole number of bytes")]
+    LocalAssetThresholdInvalid { var: &'static str, value: String },
+
+    #[error(
+        "local assets: the download of pack '{pack_id}' was declined; run \
+         `arc assets pull {pull}` or pass --download-assets to install it"
+    )]
+    LocalAssetDownloadDeclined { pack_id: String, pull: String },
+
+    #[error("local assets: store I/O at {path}: {source}")]
+    LocalAssetStoreIo {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+
+    #[error(
+        "could not upload the run log to `{key}`: {reason}; the lake's snapshot \
          {snapshot_id} or the manifest names that record"
     )]
-    RunRecordUpload {
+    RunLogUpload {
         key: String,
         snapshot_id: i64,
         reason: String,
@@ -393,6 +529,43 @@ pub enum Error {
     #[error("{failed} of {total} tests failed")]
     TestsFailed { failed: usize, total: usize },
 
+    /// `arc run --fail-on-warn` finished a run whose checks warned. The run itself
+    /// succeeded, and its record says so; the warnings were listed as it ended.
+    #[error(
+        "{warned} {} warned, and --fail-on-warn makes a warning fail the run",
+        if *warned == 1 { "check" } else { "checks" }
+    )]
+    ChecksWarned { warned: u32 },
+
+    /// A tree check (`arc protocol check` or `arc protocol readme`) ran and found a
+    /// manifest refusal or README disagreement. Exits 1.
+    #[error("{0}")]
+    ProtocolCheckFailed(String),
+
+    /// A tree check (`arc protocol check` or `arc protocol readme`) could not complete
+    /// because the walk was refused or an input could not be checked. Exits 2.
+    #[error("{0}")]
+    ProtocolCheckFault(String),
+
+    /// `arc object` read a published object and found it is not what was declared or
+    /// published: a finding about the object. Exits 1.
+    #[error("{0}")]
+    ObjectCheckFailed(String),
+
+    /// `arc object` could not make its check: an address unreachable or redirected, a
+    /// download cut short, a descriptor or lake that cannot be read. Exits 2.
+    #[error("{0}")]
+    ObjectCheckFault(String),
+
+    /// `arc lake check` found the lake contradicting itself: drift. Exits 1.
+    #[error("{0}")]
+    LakeCheckDrift(String),
+
+    /// `arc lake check` or `arc lake row-counts` could not run: no catalogue, no git
+    /// history, a README with no catalogue table. Exits 2.
+    #[error("{0}")]
+    LakeCheckFault(String),
+
     #[error("{0}")]
     Io(#[from] std::io::Error),
 }
@@ -423,6 +596,7 @@ impl Error {
         match self {
             Error::StepFailed { .. }
             | Error::CheckFailed { .. }
+            | Error::ChecksWarned { .. }
             | Error::OutputMissing { .. }
             | Error::StepExecution { .. }
             | Error::Precondition { .. }
@@ -433,7 +607,11 @@ impl Error {
             | Error::ExtensionRefusedBeforeItRan { .. }
             | Error::ExtensionPinRefusedBeforeItRan { .. }
             | Error::SqlNotRead { .. }
-            | Error::NoTokenizer { .. } => 2,
+            | Error::NoTokenizer { .. }
+            | Error::CommandNotParsed { .. }
+            | Error::ProtocolCheckFault(_)
+            | Error::ObjectCheckFault(_)
+            | Error::LakeCheckFault(_) => 2,
             _ => 1,
         }
     }
@@ -447,6 +625,505 @@ impl Error {
                 | Error::SqlNotRead { .. }
         )
     }
+
+    /// Break this error into a terminal diagnostic: a concise headline, an indented chain
+    /// of underlying causes, and an actionable hint wherever `arc` knows the fix.
+    ///
+    /// Kept separate from [`std::fmt::Display`] so library callers, `arc mcp`, and
+    /// `arc test`'s `ERROR_FILE_ENV` channel keep their single-string contract while CLI
+    /// users see structured `error:` / `cause:` / `hint:` output on stderr.
+    pub(crate) fn diagnostic(&self) -> crate::terminal::Diagnostic {
+        use crate::terminal::Diagnostic;
+
+        match self {
+            Error::ManifestNotFound => Diagnostic::new("arcform.yaml not found in current directory")
+                .with_hint(
+                    "Run `arc init <name>` to scaffold a new protocol, or change into a protocol directory.",
+                ),
+            Error::FileRead { path, source } => {
+                Diagnostic::new(format!("failed to read {}", path.display()))
+                    .with_causes(std_error_chain(source))
+            }
+            Error::ManifestParse(err) => {
+                Diagnostic::new("failed to parse arcform.yaml").with_causes(std_error_chain(err))
+            }
+            Error::ManifestValidation(msg) => {
+                Diagnostic::new("invalid manifest").with_cause(msg.clone())
+            }
+            Error::ReportParse { line, detail } => {
+                Diagnostic::new(format!("report parse error at line {line}"))
+                    .with_cause(detail.clone())
+            }
+            Error::ReportRunNotGreen { outcome, detail } => {
+                let mut diag = Diagnostic::new(format!(
+                    "report: latest run did not succeed (outcome: {outcome})"
+                ));
+                let trimmed = detail.trim_start_matches(": ").trim();
+                if !trimmed.is_empty() {
+                    diag = diag.with_cause(trimmed);
+                }
+                diag.with_hint("Run the Protocol cleanly (`arc run`) before rendering its report.")
+            }
+            Error::ReportStale { file, detail } => Diagnostic::new(format!(
+                "report: '{file}' was modified after the latest run"
+            ))
+            .with_cause(detail.clone())
+            .with_hint("Re-run the Protocol (`arc run`) so the report reads fresh tables."),
+            Error::ReportResolve { errors } => Diagnostic::new(format!(
+                "report: could not resolve {}",
+                if errors.len() == 1 {
+                    "binding"
+                } else {
+                    "bindings"
+                }
+            ))
+            .with_causes(errors.iter().cloned()),
+            Error::EditTarget { path, detail } => {
+                Diagnostic::new(format!("edit: {path}")).with_cause(detail.clone())
+            }
+            Error::SpecExists(path) => {
+                Diagnostic::new(format!("a spec already exists at {}", path.display()))
+                    .with_hint("Edit it with `arc edit-protocol` rather than re-creating it.")
+            }
+            Error::GeneratedSqlExists(path) => {
+                Diagnostic::new(format!("a sql file already exists at {}", path.display()))
+                    .with_cause("a recorded step never overwrites an existing model")
+            }
+            Error::HandAuthoredSql { step, path } => Diagnostic::new(format!(
+                "step '{step}': {} is hand-authored and will not be rewritten",
+                path.display()
+            ))
+            .with_cause("the file has no generated marker")
+            .with_hint("Record a new step downstream of it instead."),
+            Error::SqlFileNotFound { step, path } => {
+                Diagnostic::new(format!("step '{step}': sql file not found"))
+                    .with_cause(path.display().to_string())
+                    .with_hint(format!(
+                        "Check the `sql:` path for step '{step}' in arcform.yaml."
+                    ))
+            }
+            Error::HistoryRootMissing => Diagnostic::new("history: no store root").with_hint(
+                "Set ARCFORM_HISTORY_DIR to a writable directory, or ensure a home directory exists.",
+            ),
+            Error::DbRootMissing => {
+                Diagnostic::new("database: no data folder for a Protocol that names no `db:`")
+                    .with_hint(
+                        "Set ARCFORM_DB_DIR to a writable directory, ensure a home directory exists, or set `db:` in arcform.yaml.",
+                    )
+            }
+            Error::DbNameNotAFileName { name } => Diagnostic::new(format!(
+                "database: name '{name}' is not a plain file name"
+            ))
+            .with_cause("arc cannot keep its database in the data folder")
+            .with_hint("Give the Protocol a name with no '/', or set `db:` in arcform.yaml."),
+            Error::DbFolderWrite { path, source } => Diagnostic::new(format!(
+                "database: could not write {} in arc's data folder",
+                path.display()
+            ))
+            .with_causes(std_error_chain(source)),
+            Error::HistoryEntryNotFound { id } => {
+                Diagnostic::new(format!("history: no entry '{id}' for this spec"))
+                    .with_hint("Run `arc history list` to see available entries.")
+            }
+            Error::HistoryWay { way, detail } => Diagnostic::new(format!(
+                "history: {way:?} cannot name the way arc was reached"
+            ))
+            .with_cause(detail.clone()),
+            Error::HistoryAuthor { author, detail } => Diagnostic::new(format!(
+                "history: {author:?} cannot name a version's author"
+            ))
+            .with_cause(detail.clone()),
+            Error::Config { path, detail } => {
+                Diagnostic::new(format!("config: could not use {}", path.display()))
+                    .with_cause(detail.clone())
+                    .with_hint(format!(
+                        "Fix the file, or set {} to another one.",
+                        crate::author::CONFIG_ENV
+                    ))
+            }
+            Error::EngineNotFound { engine } => {
+                let hint = if engine == "duckdb" {
+                    crate::engine::release_install_fix()
+                } else {
+                    format!("Ensure '{engine}' is installed and executable on PATH.")
+                };
+                Diagnostic::new(format!(
+                    "engine '{engine}' not found on PATH or not executable"
+                ))
+                .with_hint(hint)
+            }
+            Error::VersionMismatch { required, found } => Diagnostic::new(format!(
+                "engine version mismatch: requires {required}, found {found}"
+            ))
+            .with_hint(format!("Install a DuckDB release matching {required}.")),
+            Error::EngineBinInvalid { var, path, reason } => Diagnostic::new(format!(
+                "{var} names '{}', which is not a usable DuckDB executable",
+                path.display()
+            ))
+            .with_cause(reason.clone())
+            .with_hint(format!(
+                "Point {var} at a DuckDB executable, or unset it to use `duckdb` on PATH."
+            )),
+            Error::UserAgentInvalid { var, reason } => Diagnostic::new(format!(
+                "{var} cannot name the program running arc in a User-Agent"
+            ))
+            .with_cause(reason.clone())
+            .with_hint(format!(
+                "Set {var} to a product token such as `MyApp/1.0`, or unset it."
+            )),
+            Error::UntestedEngine {
+                found,
+                range,
+                override_var,
+            } => Diagnostic::new(format!(
+                "engine DuckDB {found} is outside the versions arc is tested on ({range})"
+            ))
+            .with_hint(format!(
+                "Use a DuckDB in {range}, or set {override_var}=1 to run on {found} at your own risk."
+            )),
+            Error::EngineTooOld {
+                found,
+                oldest,
+                range,
+            } => Diagnostic::new(format!(
+                "engine DuckDB {found} is older than {oldest}, the oldest DuckDB arc accepts ({range})"
+            ))
+            .with_cause(
+                "arc links DuckDB 2.0, and a database it creates cannot be opened by DuckDB 1.x",
+            )
+            .with_hint(format!(
+                "Use DuckDB {oldest} or later, or install arc 0.2.1 (`cargo install arcform --version 0.2.1`) for DuckDB 1.5."
+            )),
+            Error::ExtensionRefused { refusals } => Diagnostic::new(
+                "this Protocol's SQL installs a DuckDB extension arc has not vetted, so no step was run",
+            )
+            .with_causes(refusals.iter().cloned())
+            .with_hint(format!(
+                "A step or hook may install a vetted extension from its listed repository (FROM community, or FROM query_farm with pinned public keys). The list, and what this check does not read, are at {}",
+                crate::engine::VETTED_EXTENSIONS_DOC
+            )),
+            Error::ExtensionPinRefused { refusals } => Diagnostic::new(
+                "arc could not confirm that each extension this Protocol installs is the build its arcform.yaml pins, so no step or hook was run",
+            )
+            .with_causes(refusals.iter().cloned())
+            .with_hint(format!(
+                "A pin sits under the extensions: key of arcform.yaml (or run `arc upgrade <name>`). See {}",
+                crate::engine::VETTED_EXTENSIONS_DOC
+            )),
+            Error::ExtensionRefusedBeforeItRan {
+                place, refusals, ..
+            } => Diagnostic::new(format!(
+                "{place} was refused and did not run: its SQL file, read again just before it ran, installs a DuckDB extension arc has not vetted"
+            ))
+            .with_causes(refusals.iter().cloned())
+            .with_hint(format!(
+                "A step or hook may install a vetted extension from its listed repository (FROM community, or FROM query_farm with pinned public keys). The list, and what this check does not read, are at {}",
+                crate::engine::VETTED_EXTENSIONS_DOC
+            )),
+            Error::ExtensionPinRefusedBeforeItRan {
+                place, refusals, ..
+            } => Diagnostic::new(format!(
+                "{place} was refused and did not run: arc could not confirm that each extension its SQL file installs is the build its arcform.yaml pins"
+            ))
+            .with_causes(refusals.iter().cloned())
+            .with_hint(format!(
+                "A pin sits under the extensions: key of arcform.yaml. See {}",
+                crate::engine::VETTED_EXTENSIONS_DOC
+            )),
+            Error::SqlNotRead {
+                place,
+                file,
+                reason,
+                ..
+            } => Diagnostic::new(format!("{place} ({file}) was refused and did not run"))
+                .with_cause(format!(
+                    "arc could not read the tokens of its SQL from DuckDB: {reason}"
+                ))
+                .with_hint(format!(
+                    "arc reads each SQL file's tokens from the DuckDB that runs it, to check what the file installs, and runs no file it could not read. See {}",
+                    crate::engine::VETTED_EXTENSIONS_DOC
+                )),
+            Error::NoTokenizer { which, error } => {
+                Diagnostic::new("DuckDB cannot tokenize SQL. No step was run.")
+                    .with_cause(crate::engine::no_tokenizer_cause(which, error))
+                    .with_hint(crate::engine::release_install_fix())
+            }
+            Error::ExtensionNotVetted { name } => Diagnostic::new(format!(
+                "arc upgrade pins an extension on the vetted list, and {name} is not on it, so arcform.yaml was not changed"
+            ))
+            .with_hint(format!(
+                "The vetted list is at {}",
+                crate::engine::VETTED_EXTENSIONS_DOC
+            )),
+            Error::ExtensionUpgradeFailed { name, reason } => Diagnostic::new(format!(
+                "arc could not pin {name}, so arcform.yaml was not changed"
+            ))
+            .with_cause(reason.clone()),
+            Error::ExtensionChanged { changes } => Diagnostic::new(
+                "an extension this Protocol installs changed during the run, so the run failed",
+            )
+            .with_causes(changes.iter().cloned())
+            .with_hint(format!(
+                "A step that runs FORCE INSTALL, UPDATE EXTENSIONS or a command can replace an installed extension, and steps after it may have loaded the file. See {}",
+                crate::engine::VETTED_EXTENSIONS_DOC
+            )),
+            Error::EngineQuery { what, reason } => {
+                Diagnostic::new(format!("DuckDB could not {what}")).with_cause(reason.clone())
+            }
+            Error::CommandNotParsed { refusals } => Diagnostic::new(format!(
+                "arc's shell cannot parse {} in arcform.yaml, so nothing ran",
+                if refusals.len() == 1 {
+                    "a command line"
+                } else {
+                    "these command lines"
+                }
+            ))
+            .with_causes(refusals.iter().cloned())
+            .with_hint("Run `arc shell -c '<line>'` to test a line on the same shell."),
+            Error::OutputMissing { path, why } => {
+                Diagnostic::new(format!("declared output '{path}' cannot be recorded"))
+                    .with_cause(why.clone())
+            }
+            Error::StepFailed { step, code, stderr } => {
+                let mut diag = Diagnostic::new(format!("step '{step}' failed (exit code {code})"));
+                let trimmed = stderr.trim();
+                if !trimmed.is_empty() {
+                    diag = diag.with_cause(trimmed);
+                }
+                if trimmed.contains("INSTALL icu") {
+                    diag = diag.with_hint(
+                        "Install DuckDB's `icu` extension (`INSTALL icu;`) before running this query.",
+                    );
+                }
+                diag
+            }
+            Error::CheckFailed { step, check } => {
+                let noun = if check.rows_returned == 1 {
+                    "row"
+                } else {
+                    "rows"
+                };
+                let mut diag = Diagnostic::new(format!(
+                    "check '{step}' failed ({} {noun} returned)",
+                    check.rows_returned
+                ))
+                .with_cause(format!("risk: {}", check.risk));
+                if let Some(err) = &check.error {
+                    diag = diag.with_cause(err.clone());
+                }
+                diag.with_hint("Run `arc runs show --checks` to inspect the flagged rows.")
+            }
+            Error::ChecksWarned { warned } => Diagnostic::new(format!(
+                "{warned} {} warned, and --fail-on-warn makes a warning fail the run",
+                if *warned == 1 { "check" } else { "checks" }
+            ))
+            .with_hint(
+                "Run `arc runs show --checks` to inspect the warnings, or omit `--fail-on-warn` to allow warning checks.",
+            ),
+            Error::StepExecution { step, source } => {
+                Diagnostic::new(format!("step '{step}' failed")).with_causes(std_error_chain(source))
+            }
+            Error::ProjectExists(path) => {
+                Diagnostic::new(format!("project directory already exists: {}", path.display()))
+                    .with_hint("Choose a different project name or remove the existing directory.")
+            }
+            Error::DependencyOrder {
+                reader,
+                asset,
+                producer,
+            } => Diagnostic::new("dependency order violation")
+                .with_cause(format!(
+                    "step '{reader}' reads asset '{asset}' but '{asset}' is produced by step '{producer}' which runs after it"
+                ))
+                .with_hint(format!(
+                    "Move step '{producer}' before step '{reader}' in arcform.yaml."
+                )),
+            Error::Precondition {
+                step,
+                command,
+                detail,
+            } => Diagnostic::new(format!("precondition error for step '{step}'"))
+                .with_cause(format!("command '{command}' failed to execute: {detail}")),
+            Error::ToolPrecondition { step, tool, detail } => {
+                Diagnostic::new(format!("precondition error for step '{step}'"))
+                    .with_cause(format!("tool {tool} could not be identified: {detail}"))
+            }
+            Error::MissingParam { name } => {
+                Diagnostic::new(format!("missing required parameter '{name}'"))
+                    .with_cause("no default in arcform.yaml, and not set in dotenv or CLI")
+                    .with_hint(format!(
+                        "Pass `--param {name}=<value>` on the command line or add `{name}` to your dotenv file."
+                    ))
+            }
+            Error::LocalAssetNotResolved { pack_id } => Diagnostic::new(format!(
+                "local asset pack '{pack_id}' is not available in this run context"
+            )),
+            Error::LocalAssetRootMissing => Diagnostic::new("local assets: no store root")
+                .with_hint(
+                    "Set ARCFORM_ASSETS_DIR to a writable directory, or ensure a home directory exists.",
+                ),
+            Error::LocalAssetInvalidId { pack_id, reason } => {
+                Diagnostic::new(format!("local assets: invalid pack id '{pack_id}'"))
+                    .with_cause(reason.clone())
+            }
+            Error::LocalAssetUnknownPack { pack_id } => {
+                Diagnostic::new(format!("local assets: unknown pack '{pack_id}'"))
+                    .with_hint("Run `arc assets list` to see available packs.")
+            }
+            Error::LocalAssetUnknownRevision { pack_id, rev } => Diagnostic::new(format!(
+                "local assets: pack '{pack_id}' has no revision '{rev}' in this arc catalogue"
+            ))
+            .with_hint("Upgrade arc or Brightfield to a release that includes this revision."),
+            Error::LocalAssetNotInstalled { pack_id } => {
+                Diagnostic::new(format!("local assets: pack '{pack_id}' is not installed"))
+                    .with_hint(format!("Run `arc assets pull {pack_id}` first."))
+            }
+            Error::LocalAssetInsufficientSpace {
+                pack_id,
+                needed_bytes,
+                available_bytes,
+            } => Diagnostic::new(format!(
+                "local assets: insufficient disk space for '{pack_id}'"
+            ))
+            .with_cause(format!(
+                "needs {} ({needed_bytes} bytes), {} ({available_bytes} bytes) available",
+                crate::terminal::format_bytes(*needed_bytes),
+                crate::terminal::format_bytes(*available_bytes)
+            )),
+            Error::LocalAssetDownload { pack_id, detail } => {
+                Diagnostic::new(format!("local assets: failed to download '{pack_id}'"))
+                    .with_cause(detail.clone())
+            }
+            Error::LocalAssetDigestMismatch {
+                pack_id,
+                target,
+                expected,
+                actual,
+            } => Diagnostic::new(format!(
+                "local assets: SHA-256 mismatch for '{pack_id}' ({target})"
+            ))
+            .with_cause(format!("expected {expected}, got {actual}"))
+            .with_hint(format!(
+                "Run `arc assets pull --force {pack_id}` to re-download."
+            )),
+            Error::LocalAssetExtract { pack_id, detail } => {
+                Diagnostic::new(format!("local assets: failed to extract '{pack_id}'"))
+                    .with_cause(detail.clone())
+            }
+            Error::LocalAssetCorrupt { pack_id, detail } => {
+                Diagnostic::new(format!("local assets: pack '{pack_id}' is missing or corrupted"))
+                    .with_cause(detail.clone())
+                    .with_hint(format!(
+                        "Run `arc assets pull --force {pack_id}` to re-download."
+                    ))
+            }
+            Error::LocalAssetDownloadRefused {
+                pack_ids,
+                is_are,
+                pull,
+            } => Diagnostic::new("local assets: this run may not download packs")
+                .with_cause(format!("needs {pack_ids}, which {is_are} not installed"))
+                .with_hint(format!(
+                    "Run {pull} first, or run without --offline, --no-download-assets and ARCFORM_OFFLINE."
+                )),
+            Error::LocalAssetThresholdInvalid { var, value } => Diagnostic::new(format!(
+                "local assets: {var} is '{value}', which is not a whole number of bytes"
+            ))
+            .with_hint(format!("Set {var} to a whole number of bytes or unset it.")),
+            Error::LocalAssetDownloadDeclined { pack_id, pull } => Diagnostic::new(format!(
+                "local assets: the download of pack '{pack_id}' was declined"
+            ))
+            .with_hint(format!(
+                "Run `arc assets pull {pull}` or pass --download-assets to install it."
+            )),
+            Error::LocalAssetStoreIo { path, source } => Diagnostic::new(format!(
+                "local assets: store I/O at {}",
+                path.display()
+            ))
+            .with_causes(std_error_chain(source)),
+            Error::RunLogUpload {
+                key,
+                snapshot_id,
+                reason,
+            } => Diagnostic::new(format!("could not upload the run log to `{key}`"))
+                .with_cause(reason.clone())
+                .with_cause(format!(
+                    "the lake's snapshot {snapshot_id} or the manifest names that record"
+                )),
+            Error::StepTimeout { step } => Diagnostic::new(format!("step '{step}' timed out"))
+                .with_hint(format!(
+                    "Raise `timeout_sec` on step '{step}', or the top-level `timeout_sec` if the pipeline limit cut it short, in arcform.yaml."
+                )),
+            Error::PipelineTimeout { step, elapsed_sec } => Diagnostic::new(format!(
+                "pipeline timeout after {elapsed_sec:.1}s — step '{step}' was running"
+            ))
+            .with_hint("Raise top-level `timeout_sec` in arcform.yaml."),
+            Error::StateBackend(detail) => {
+                Diagnostic::new("state backend error").with_cause(detail.clone())
+            }
+            Error::RegistryIndexFetch { url, detail } => {
+                Diagnostic::new(format!("registry: failed to fetch index from {url}"))
+                    .with_cause(detail.clone())
+            }
+            Error::RegistryIndexParse { detail } => {
+                Diagnostic::new("registry: failed to parse index").with_cause(detail.clone())
+            }
+            Error::RegistryUnknownEntry { query } => {
+                Diagnostic::new(format!("registry: unknown entry '{query}'"))
+                    .with_hint("Run `arc registry list` to see available entries.")
+            }
+            Error::RegistryAmbiguousQuery { query } => {
+                Diagnostic::new(format!("registry: malformed query '{query}'"))
+                    .with_hint("Expected `<name>` or `<owner>/<name>`.")
+            }
+            Error::RegistryTransport { detail } => {
+                Diagnostic::new("registry: transport error").with_cause(detail.clone())
+            }
+            Error::RegistryCacheIo { path, source } => {
+                Diagnostic::new(format!("registry: cache I/O at {}", path.display()))
+                    .with_causes(std_error_chain(source))
+            }
+            Error::RegistryCacheRootMissing => Diagnostic::new("registry: cache root unavailable")
+                .with_hint("Set ARCFORM_REGISTRY_CACHE to a writable directory."),
+            Error::RegistryUnimplemented { feature } => {
+                Diagnostic::new(format!("registry: '{feature}' is not implemented in v1"))
+            }
+            Error::MeasureHistoryFile { var, path, reason } => Diagnostic::new(format!(
+                "the measure history {} (from {var}) cannot be read",
+                path.display()
+            ))
+            .with_cause(reason.clone()),
+            Error::Io(err) => {
+                let mut diag = Diagnostic::new(err.to_string());
+                if let Some(src) = std::error::Error::source(err) {
+                    diag = diag.with_causes(std_error_chain(src));
+                }
+                diag
+            }
+            Error::TestFile { .. }
+            | Error::SqlReader(_)
+            | Error::TestsFailed { .. }
+            | Error::ProtocolCheckFailed(_)
+            | Error::ProtocolCheckFault(_)
+            | Error::ObjectCheckFailed(_)
+            | Error::ObjectCheckFault(_)
+            | Error::LakeCheckDrift(_)
+            | Error::LakeCheckFault(_) => {
+                let mut diag = Diagnostic::new(self.to_string());
+                if let Some(src) = std::error::Error::source(self) {
+                    diag = diag.with_causes(std_error_chain(src));
+                }
+                diag
+            }
+        }
+    }
+}
+
+/// Collect `err` and its transitive [`std::error::Error::source`] messages in chain order.
+fn std_error_chain(err: &dyn std::error::Error) -> Vec<String> {
+    std::iter::successors(Some(err), |e| e.source())
+        .map(|e| e.to_string())
+        .collect()
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -628,6 +1305,51 @@ mod format_tests {
         assert_single_line_registry(&e);
         assert!(e.to_string().contains("--latest rolling resolution"));
     }
+
+    #[test]
+    fn local_asset_errors_are_single_line_prefixed_and_name_remedies() {
+        let root_missing = Error::LocalAssetRootMissing;
+        let s = root_missing.to_string();
+        assert!(!s.contains('\n'), "{s:?}");
+        assert!(s.starts_with("local assets:"), "{s:?}");
+        assert!(s.contains("ARCFORM_ASSETS_DIR"), "{s:?}");
+        assert_eq!(root_missing.exit_code(), 1);
+
+        let corrupt = Error::LocalAssetCorrupt {
+            pack_id: "libpostal".into(),
+            detail: "truncated".into(),
+        };
+        let cs = corrupt.to_string();
+        assert!(!cs.contains('\n'), "{cs:?}");
+        assert!(cs.starts_with("local assets:"), "{cs:?}");
+        assert!(cs.contains("arc assets pull --force libpostal"), "{cs:?}");
+        assert_eq!(corrupt.exit_code(), 1);
+
+        let unknown = Error::LocalAssetUnknownPack {
+            pack_id: "ghost".into(),
+        };
+        let us = unknown.to_string();
+        assert!(!us.contains('\n'), "{us:?}");
+        assert!(us.starts_with("local assets:"), "{us:?}");
+        assert!(us.contains("arc assets list"), "{us:?}");
+
+        let unknown_rev = Error::LocalAssetUnknownRevision {
+            pack_id: "libpostal".into(),
+            rev: "2099-01".into(),
+        };
+        let rs = unknown_rev.to_string();
+        assert!(!rs.contains('\n'), "{rs:?}");
+        assert!(rs.starts_with("local assets:"), "{rs:?}");
+        assert!(rs.contains("upgrade"), "{rs:?}");
+
+        let not_inst = Error::LocalAssetNotInstalled {
+            pack_id: "libpostal".into(),
+        };
+        let ns = not_inst.to_string();
+        assert!(!ns.contains('\n'), "{ns:?}");
+        assert!(ns.starts_with("local assets:"), "{ns:?}");
+        assert!(ns.contains("arc assets pull libpostal"), "{ns:?}");
+    }
 }
 
 #[cfg(test)]
@@ -654,6 +1376,10 @@ mod exit_code_tests {
                 var: "ARC_DUCKDB_BIN",
                 path: PathBuf::from("/nope/duckdb"),
                 reason: "no such file".into(),
+            },
+            Error::UserAgentInvalid {
+                var: "ARC_USER_AGENT",
+                reason: "it holds a line break".into(),
             },
             Error::UntestedEngine {
                 found: "3.0.0".into(),
@@ -735,6 +1461,16 @@ mod exit_code_tests {
     }
 
     #[test]
+    fn warnings_under_fail_on_warn_exit_2_as_a_failed_check_does() {
+        let e = Error::ChecksWarned { warned: 1 };
+        assert_eq!(e.exit_code(), 2);
+        assert_eq!(
+            e.to_string(),
+            "1 check warned, and --fail-on-warn makes a warning fail the run"
+        );
+    }
+
+    #[test]
     fn failed_tests_exit_1_and_say_how_many() {
         let e = Error::TestsFailed {
             failed: 2,
@@ -751,6 +1487,287 @@ mod exit_code_tests {
         assert_ne!(
             Error::ManifestNotFound.exit_code(),
             Error::StepTimeout { step: "s".into() }.exit_code()
+        );
+    }
+}
+
+#[cfg(test)]
+mod diagnostic_tests {
+    use super::*;
+    use crate::terminal::{Style, write_diagnostic};
+    use owo_colors::AnsiColors;
+
+    fn render(err: &Error) -> String {
+        let mut out = Vec::new();
+        write_diagnostic(
+            &mut out,
+            Style::plain(),
+            "error",
+            AnsiColors::Red,
+            &err.diagnostic(),
+        )
+        .unwrap();
+        String::from_utf8(out).unwrap()
+    }
+
+    #[test]
+    fn manifest_not_found_offers_init_hint() {
+        let rendered = render(&Error::ManifestNotFound);
+        assert!(
+            rendered.starts_with("error: arcform.yaml not found"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("\nhint: Run `arc init <name>`"),
+            "{rendered}"
+        );
+    }
+
+    #[test]
+    fn step_failed_indents_multiline_stderr_as_cause() {
+        let err = Error::StepFailed {
+            step: "transform".into(),
+            code: 1,
+            stderr: "Binder Error: bad col\nLINE 2: SELECT nope;".into(),
+        };
+        let rendered = render(&err);
+        assert_eq!(
+            rendered,
+            "error: step 'transform' failed (exit code 1)\n\
+             \x20\x20cause: Binder Error: bad col\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20\x20LINE 2: SELECT nope;\n"
+        );
+    }
+
+    #[test]
+    fn missing_param_and_dependency_order_provide_cause_and_hint() {
+        let missing = render(&Error::MissingParam {
+            name: "release".into(),
+        });
+        assert!(
+            missing.contains("error: missing required parameter 'release'"),
+            "{missing}"
+        );
+        assert!(missing.contains("  cause: "), "{missing}");
+        assert!(
+            missing.contains("\nhint: Pass `--param release=<value>`"),
+            "{missing}"
+        );
+
+        let dep = render(&Error::DependencyOrder {
+            reader: "a".into(),
+            asset: "t".into(),
+            producer: "b".into(),
+        });
+        assert!(dep.contains("error: dependency order violation"), "{dep}");
+        assert!(dep.contains("  cause: step 'a' reads asset 't'"), "{dep}");
+        assert!(
+            dep.contains("\nhint: Move step 'b' before step 'a'"),
+            "{dep}"
+        );
+    }
+
+    #[test]
+    fn extension_refused_lists_each_refusal_as_a_cause_with_doc_hint() {
+        let err = Error::ExtensionRefused {
+            refusals: vec![
+                "step 'a': INSTALL foo".into(),
+                "step 'b': INSTALL bar".into(),
+            ],
+        };
+        let rendered = render(&err);
+        assert!(
+            rendered.contains("  cause: step 'a': INSTALL foo\n"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("  cause: step 'b': INSTALL bar\n"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("\nhint: "), "{rendered}");
+    }
+
+    #[test]
+    fn local_asset_and_registry_errors_preserve_remedies_as_hints() {
+        let pack = render(&Error::LocalAssetNotInstalled {
+            pack_id: "addr".into(),
+        });
+        assert!(
+            pack.contains("error: local assets: pack 'addr' is not installed"),
+            "{pack}"
+        );
+        assert!(
+            pack.contains("\nhint: Run `arc assets pull addr` first."),
+            "{pack}"
+        );
+
+        let reg = render(&Error::RegistryUnknownEntry {
+            query: "ghost".into(),
+        });
+        assert!(
+            reg.contains("error: registry: unknown entry 'ghost'"),
+            "{reg}"
+        );
+        assert!(reg.contains("\nhint: Run `arc registry list`"), "{reg}");
+    }
+
+    #[test]
+    fn io_error_does_not_duplicate_itself_as_cause() {
+        let rendered = render(&Error::Io(std::io::Error::other("plain message")));
+        assert_eq!(rendered, "error: plain message\n");
+    }
+
+    #[test]
+    fn file_read_diagnostic_includes_underlying_io_cause() {
+        let err = Error::FileRead {
+            path: std::path::PathBuf::from("models/missing.sql"),
+            source: std::io::Error::new(std::io::ErrorKind::PermissionDenied, "permission denied"),
+        };
+        let rendered = render(&err);
+        assert!(
+            rendered.contains("error: failed to read models/missing.sql\n"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("  cause: permission denied\n"),
+            "{rendered}"
+        );
+    }
+
+    #[test]
+    fn step_timeout_hint_names_step_and_pipeline_timeout_sec() {
+        let rendered = render(&Error::StepTimeout {
+            step: "slow".into(),
+        });
+        assert!(
+            rendered.contains("error: step 'slow' timed out\n"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("`timeout_sec` on step 'slow'"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("top-level `timeout_sec`"), "{rendered}");
+        assert!(
+            !rendered.contains("defaults:"),
+            "Manifest Defaults has no timeout_sec field: {rendered}"
+        );
+    }
+
+    #[test]
+    fn report_errors_format_display_and_diagnostics() {
+        let parse = Error::ReportParse {
+            line: 7,
+            detail: "unclosed '{{'".into(),
+        };
+        assert_eq!(
+            parse.to_string(),
+            "report parse error at line 7: unclosed '{{'"
+        );
+        let rendered_parse = render(&parse);
+        assert!(
+            rendered_parse.contains("error: report parse error at line 7\n"),
+            "{rendered_parse}"
+        );
+        assert!(
+            rendered_parse.contains("  cause: unclosed '{{'\n"),
+            "{rendered_parse}"
+        );
+
+        let not_green = Error::ReportRunNotGreen {
+            outcome: "error".into(),
+            detail: ": step 'load' failed".into(),
+        };
+        assert_eq!(
+            not_green.to_string(),
+            "report: latest run did not succeed (outcome: error): step 'load' failed"
+        );
+        let rendered_not_green = render(&not_green);
+        assert!(
+            rendered_not_green
+                .contains("error: report: latest run did not succeed (outcome: error)\n"),
+            "{rendered_not_green}"
+        );
+        assert!(
+            rendered_not_green.contains("  cause: step 'load' failed\n"),
+            "{rendered_not_green}"
+        );
+        assert!(
+            rendered_not_green.contains("\nhint: Run the Protocol cleanly (`arc run`)"),
+            "{rendered_not_green}"
+        );
+
+        let not_green_bare = Error::ReportRunNotGreen {
+            outcome: "partial".into(),
+            detail: String::new(),
+        };
+        let rendered_bare = render(&not_green_bare);
+        assert!(
+            rendered_bare
+                .contains("error: report: latest run did not succeed (outcome: partial)\n"),
+            "{rendered_bare}"
+        );
+        assert!(!rendered_bare.contains("  cause:"), "{rendered_bare}");
+
+        let stale = Error::ReportStale {
+            file: "models/summary.sql".into(),
+            detail: "modified after run".into(),
+        };
+        assert_eq!(
+            stale.to_string(),
+            "report: 'models/summary.sql' was modified after the latest run (modified after run)"
+        );
+        let rendered_stale = render(&stale);
+        assert!(
+            rendered_stale.contains(
+                "error: report: 'models/summary.sql' was modified after the latest run\n"
+            ),
+            "{rendered_stale}"
+        );
+        assert!(
+            rendered_stale.contains("  cause: modified after run\n"),
+            "{rendered_stale}"
+        );
+        assert!(
+            rendered_stale.contains("\nhint: Re-run the Protocol (`arc run`)"),
+            "{rendered_stale}"
+        );
+
+        let single = Error::ReportResolve {
+            errors: vec!["line 3: missing table 't'".into()],
+        };
+        assert_eq!(
+            single.to_string(),
+            "report: could not resolve binding:\n  line 3: missing table 't'"
+        );
+        let rendered_single = render(&single);
+        assert!(
+            rendered_single.contains("error: report: could not resolve binding\n"),
+            "{rendered_single}"
+        );
+        assert!(
+            rendered_single.contains("  cause: line 3: missing table 't'\n"),
+            "{rendered_single}"
+        );
+
+        let plural = Error::ReportResolve {
+            errors: vec![
+                "line 3: missing table 't'".into(),
+                "line 5: missing column 'c'".into(),
+            ],
+        };
+        assert_eq!(
+            plural.to_string(),
+            "report: could not resolve bindings:\n  line 3: missing table 't'\n  line 5: missing column 'c'"
+        );
+        let rendered_plural = render(&plural);
+        assert!(
+            rendered_plural.contains("error: report: could not resolve bindings\n"),
+            "{rendered_plural}"
+        );
+        assert!(
+            rendered_plural.contains("  cause: line 5: missing column 'c'\n"),
+            "{rendered_plural}"
         );
     }
 }

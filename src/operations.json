@@ -1,5 +1,5 @@
 {
- "landscape_commit": "e647009",
+ "landscape_commit": "153fd41",
  "operations": [
   {
    "aliases": [
@@ -1801,7 +1801,13 @@
      "word": "FETCH FIRST"
     },
     {
+     "word": "Filter Example Range"
+    },
+    {
      "word": "Filter from top"
+    },
+    {
+     "word": "Filter range"
     },
     {
      "source": "Polars",
@@ -1821,6 +1827,27 @@
     {
      "source": "Polars",
      "word": "limit"
+    },
+    {
+     "source": "DuckDB",
+     "word": "LIMIT and OFFSET"
+    },
+    {
+     "source": "DataFusion",
+     "word": "OFFSET"
+    },
+    {
+     "word": "Sample"
+    },
+    {
+     "word": "Set header and data start row"
+    },
+    {
+     "word": "Skip / Offset"
+    },
+    {
+     "source": "Polars",
+     "word": "slice"
     },
     {
      "source": "KNIME",
@@ -1845,6 +1872,21 @@
      "word": "Table.MinN"
     },
     {
+     "word": "Table.Range"
+    },
+    {
+     "word": "Table.RemoveFirstN"
+    },
+    {
+     "word": "Table.RemoveLastN"
+    },
+    {
+     "word": "Table.RemoveRows"
+    },
+    {
+     "word": "Table.Skip"
+    },
+    {
      "source": "Polars",
      "word": "tail"
     },
@@ -1867,8 +1909,488 @@
     }
    ],
    "long_name": "limit-rows",
-   "sentence": "Keep only the first rows, the last rows or the top few by a value.",
+   "sentence": "Keep only the first rows, the last rows, the top few by a value, or skip a number of rows.",
    "title": "Take the first or last rows"
+  },
+  {
+   "aliases": [
+    {
+     "word": "Create Samples"
+    },
+    {
+     "word": "Data sample"
+    },
+    {
+     "source": "mlpack",
+     "word": "Dataset splitting"
+    },
+    {
+     "source": "KNIME",
+     "word": "DB Row Sampler"
+    },
+    {
+     "source": "KNIME",
+     "word": "DB Table Partitioner"
+    },
+    {
+     "source": "DuckDB",
+     "word": "duckdb_table_sample"
+    },
+    {
+     "source": "KNIME",
+     "word": "Equal Size Sampling"
+    },
+    {
+     "word": "Random % Sample"
+    },
+    {
+     "source": "VisiData",
+     "word": "random-rows"
+    },
+    {
+     "source": "Apache Hop",
+     "word": "Reservoir Sampling"
+    },
+    {
+     "source": "KNIME",
+     "word": "Row Sampler"
+    },
+    {
+     "source": "DuckDB",
+     "word": "SAMPLE"
+    },
+    {
+     "word": "Sample (Reproducible %)"
+    },
+    {
+     "word": "Sample (Stratified)"
+    },
+    {
+     "source": "Apache NiFi",
+     "word": "SampleRecord"
+    },
+    {
+     "word": "Split Data"
+    },
+    {
+     "source": "KNIME",
+     "word": "Table Partitioner"
+    },
+    {
+     "word": "tReservoirSampling"
+    },
+    {
+     "word": "tSample"
+    }
+   ],
+   "long_name": "sample-rows",
+   "sentence": "Take a repeatable random or stratified sample of rows, or label rows into training and test splits.",
+   "title": "Sample rows"
+  },
+  {
+   "aliases": [
+    {
+     "source": "Apache Hop",
+     "word": "Add Sequence"
+    },
+    {
+     "source": "VisiData",
+     "word": "addcol-incr"
+    },
+    {
+     "source": "VisiData",
+     "word": "addcol-incr-step"
+    },
+    {
+     "source": "VisiData",
+     "word": "addcol-rank-sheet"
+    },
+    {
+     "source": "VisiData",
+     "word": "addcol-rownum"
+    },
+    {
+     "source": "DuckDB",
+     "word": "CREATE SEQUENCE"
+    },
+    {
+     "source": "DuckDB",
+     "word": "cume_dist"
+    },
+    {
+     "source": "Ibis",
+     "word": "CumeDist"
+    },
+    {
+     "word": "Dense Rank"
+    },
+    {
+     "source": "DuckDB",
+     "word": "dense_rank"
+    },
+    {
+     "source": "Ibis",
+     "word": "DenseRank"
+    },
+    {
+     "word": "Enumerate groups"
+    },
+    {
+     "word": "Enumerate rows"
+    },
+    {
+     "word": "Generate Batch"
+    },
+    {
+     "word": "Generate ID"
+    },
+    {
+     "word": "Generate Rank"
+    },
+    {
+     "word": "Get ID from slave server"
+    },
+    {
+     "word": "Identifier"
+    },
+    {
+     "source": "Ibis",
+     "word": "MinRank"
+    },
+    {
+     "source": "DuckDB",
+     "word": "ntile"
+    },
+    {
+     "source": "DuckDB",
+     "word": "percent_rank"
+    },
+    {
+     "source": "Ibis",
+     "word": "PercentRank"
+    },
+    {
+     "source": "DuckDB",
+     "word": "rank"
+    },
+    {
+     "source": "DuckDB",
+     "word": "rank_dense"
+    },
+    {
+     "word": "RANK_MODIFIED"
+    },
+    {
+     "word": "RANK_PERCENTILE"
+    },
+    {
+     "word": "Record ID"
+    },
+    {
+     "word": "Row Number"
+    },
+    {
+     "source": "Polars",
+     "word": "row_index"
+    },
+    {
+     "source": "DuckDB",
+     "word": "row_number"
+    },
+    {
+     "source": "Ibis",
+     "word": "RowID"
+    },
+    {
+     "source": "Ibis",
+     "word": "RowNumber"
+    },
+    {
+     "source": "VisiData",
+     "word": "setcol-incr"
+    },
+    {
+     "source": "VisiData",
+     "word": "setcol-incr-step"
+    },
+    {
+     "word": "Source Row Number"
+    },
+    {
+     "word": "sourcerownumber"
+    },
+    {
+     "word": "Surrogate key"
+    },
+    {
+     "word": "Table.AddIndexColumn"
+    },
+    {
+     "word": "Table.AddRankColumn"
+    },
+    {
+     "source": "Polars",
+     "word": "with_row_count"
+    },
+    {
+     "source": "Polars",
+     "word": "with_row_index"
+    }
+   ],
+   "long_name": "number-rows",
+   "sentence": "Add a column numbering or ranking rows in order, optionally within groups.",
+   "title": "Number or rank rows"
+  },
+  {
+   "aliases": [
+    {
+     "word": "Backward Fill"
+    },
+    {
+     "source": "Polars",
+     "word": "backward_fill"
+    },
+    {
+     "source": "OpenRefine",
+     "word": "Blank down"
+    },
+    {
+     "word": "FILL"
+    },
+    {
+     "source": "OpenRefine",
+     "word": "Fill down"
+    },
+    {
+     "word": "Forward Fill"
+    },
+    {
+     "source": "Polars",
+     "word": "forward_fill"
+    },
+    {
+     "word": "LAST_VALUE"
+    },
+    {
+     "source": "Apache Hop",
+     "word": "Repeat fields"
+    },
+    {
+     "word": "Replace Missing Values (Series)"
+    },
+    {
+     "source": "VisiData",
+     "word": "setcol-fill"
+    },
+    {
+     "word": "Table.ClearDown"
+    },
+    {
+     "word": "Table.FillDown"
+    },
+    {
+     "word": "Table.FillUp"
+    }
+   ],
+   "long_name": "fill-rows",
+   "sentence": "Fill missing values from the nearest non-null value above or below, or blank out repeated values.",
+   "title": "Fill down or up"
+  },
+  {
+   "aliases": [
+    {
+     "source": "Apache Hop",
+     "word": "Clone row"
+    },
+    {
+     "word": "Expand Array to rows"
+    },
+    {
+     "source": "Polars",
+     "word": "explode"
+    },
+    {
+     "word": "Explode / Unnest"
+    },
+    {
+     "word": "Explode Array or Map Into Rows"
+    },
+    {
+     "word": "Flatten"
+    },
+    {
+     "source": "Apache NiFi",
+     "word": "ForkRecord"
+    },
+    {
+     "word": "Generate Rows"
+    },
+    {
+     "word": "LATERAL VIEW EXPLODE"
+    },
+    {
+     "word": "Normalize"
+    },
+    {
+     "word": "Repeat rows"
+    },
+    {
+     "word": "Split delimited text into rows"
+    },
+    {
+     "word": "Split field to rows"
+    },
+    {
+     "source": "Apache Hop",
+     "word": "Split fields to rows"
+    },
+    {
+     "word": "Split into rows"
+    },
+    {
+     "word": "Split JSON array"
+    },
+    {
+     "source": "OpenRefine",
+     "word": "Split multi-valued cells"
+    },
+    {
+     "source": "Apache NiFi",
+     "word": "SplitJson"
+    },
+    {
+     "word": "Splitrows"
+    },
+    {
+     "word": "Table.ExpandListColumn"
+    },
+    {
+     "word": "Table.Repeat"
+    },
+    {
+     "source": "Ibis",
+     "word": "TableUnnest"
+    },
+    {
+     "word": "tDuplicateRow"
+    },
+    {
+     "word": "tNormalize"
+    },
+    {
+     "source": "VisiData",
+     "word": "unfurl-col"
+    },
+    {
+     "source": "KNIME",
+     "word": "Ungroup"
+    },
+    {
+     "source": "DuckDB",
+     "word": "unnest"
+    },
+    {
+     "source": "DataFusion",
+     "word": "unnest_columns"
+    },
+    {
+     "source": "DataFusion",
+     "word": "unnest_outer"
+    },
+    {
+     "source": "DuckDB",
+     "word": "Unnesting"
+    }
+   ],
+   "long_name": "expand-rows",
+   "sentence": "Expand a list column, delimited text or a per-row range into one row per element.",
+   "title": "Split a list into rows"
+  },
+  {
+   "aliases": [
+    {
+     "source": "Polars",
+     "word": "__setitem__"
+    },
+    {
+     "source": "OpenRefine",
+     "word": "Add blank rows"
+    },
+    {
+     "source": "VisiData",
+     "word": "add-row"
+    },
+    {
+     "source": "VisiData",
+     "word": "add-rows"
+    },
+    {
+     "source": "VisiData",
+     "word": "autoedit-N"
+    },
+    {
+     "source": "KNIME",
+     "word": "Cell Updater"
+    },
+    {
+     "source": "KNIME",
+     "word": "Constant Value Row Appender"
+    },
+    {
+     "source": "DuckDB",
+     "word": "DELETE"
+    },
+    {
+     "source": "VisiData",
+     "word": "delete-row"
+    },
+    {
+     "source": "OpenRefine",
+     "word": "Edit one cell at a time"
+    },
+    {
+     "word": "Edit Value"
+    },
+    {
+     "source": "VisiData",
+     "word": "edit-cell"
+    },
+    {
+     "word": "Set Data"
+    },
+    {
+     "source": "VisiData",
+     "word": "setcol-input"
+    },
+    {
+     "source": "VisiData",
+     "word": "sysedit-cell"
+    },
+    {
+     "source": "VisiData",
+     "word": "sysedit-selected"
+    },
+    {
+     "source": "KNIME",
+     "word": "Table Editor (JavaScript) (legacy)"
+    },
+    {
+     "word": "Table.InsertRows"
+    },
+    {
+     "word": "Table.ReplaceMatchingRows"
+    },
+    {
+     "word": "Table.ReplaceRows"
+    },
+    {
+     "source": "DuckDB",
+     "word": "UPDATE"
+    }
+   ],
+   "long_name": "patch-rows",
+   "sentence": "Apply a patch table joined on key columns to update cells, overwrite cells including nulls, delete rows or insert new rows.",
+   "title": "Edit cells by hand"
   },
   {
    "aliases": [
@@ -2224,6 +2746,400 @@
   {
    "aliases": [
     {
+     "source": "Polars",
+     "word": "hstack"
+    },
+    {
+     "word": "Merge Attributes"
+    },
+    {
+     "source": "DuckDB",
+     "word": "POSITIONAL JOIN"
+    },
+    {
+     "source": "Polars",
+     "word": "with_context"
+    }
+   ],
+   "long_name": "join-positional",
+   "sentence": "Put two tables side by side, matching rows by their position.",
+   "title": "Put tables side by side"
+  },
+  {
+   "aliases": [
+    {
+     "source": "Ibis",
+     "word": "Difference"
+    },
+    {
+     "source": "DataFusion",
+     "word": "EXCEPT"
+    },
+    {
+     "word": "Except / Minus"
+    },
+    {
+     "source": "DataFusion",
+     "word": "except_distinct"
+    },
+    {
+     "source": "DataFusion",
+     "word": "INTERSECT"
+    },
+    {
+     "source": "DataFusion",
+     "word": "intersect_distinct"
+    },
+    {
+     "source": "Ibis",
+     "word": "Intersection"
+    },
+    {
+     "source": "DuckDB",
+     "word": "Set Operations"
+    },
+    {
+     "source": "DataFusion",
+     "word": "Set Operations (UNION [ALL], INTERSECT [ALL], EXCEPT[ALL])"
+    },
+    {
+     "source": "KNIME",
+     "word": "Set Operator"
+    }
+   ],
+   "long_name": "set-operation",
+   "sentence": "Keep rows found in both tables or rows present in the first table and absent from the second.",
+   "title": "Intersect or subtract tables"
+  },
+  {
+   "aliases": [
+    {
+     "word": "Compare tables"
+    },
+    {
+     "word": "data-diff"
+    },
+    {
+     "word": "DatasetMatch"
+    },
+    {
+     "word": "Diff Detect"
+    },
+    {
+     "word": "DuckLake Data Diff"
+    },
+    {
+     "source": "Polars",
+     "word": "equals"
+    },
+    {
+     "source": "Apache Hop",
+     "word": "Merge rows (diff)"
+    },
+    {
+     "word": "Reconcile (Source vs Target)"
+    },
+    {
+     "source": "VisiData",
+     "word": "setdiff-sheet"
+    },
+    {
+     "source": "Apache Hop",
+     "word": "Table Compare"
+    },
+    {
+     "source": "KNIME",
+     "word": "Table Difference Finder"
+    },
+    {
+     "source": "SQLMesh",
+     "word": "table_diff"
+    }
+   ],
+   "long_name": "compare-tables",
+   "sentence": "Compare two tables to report added, removed and changed rows, differing cells or summary counts.",
+   "title": "Compare two tables"
+  },
+  {
+   "aliases": [
+    {
+     "source": "DataFusion",
+     "word": "ASOF JOIN"
+    },
+    {
+     "word": "Calculate Overlaps"
+    },
+    {
+     "word": "Interval merge"
+    },
+    {
+     "source": "Polars",
+     "word": "join_asof"
+    },
+    {
+     "source": "Polars",
+     "word": "join_where"
+    },
+    {
+     "source": "KNIME",
+     "word": "Subset Matcher"
+    },
+    {
+     "word": "tIntervalMatch"
+    }
+   ],
+   "long_name": "join-range",
+   "sentence": "Join two tables to the nearest earlier, later or closest row, or where values fall in a range or intervals overlap.",
+   "title": "Join on a range or nearest time"
+  },
+  {
+   "aliases": [
+    {
+     "word": "Candidate Pairs (Blocking)"
+    },
+    {
+     "word": "Fuzzy Deduplicate"
+    },
+    {
+     "source": "Apache Hop",
+     "word": "Fuzzy match"
+    },
+    {
+     "word": "Record Linkage"
+    },
+    {
+     "word": "Record Match"
+    },
+    {
+     "word": "Table.FuzzyJoin"
+    },
+    {
+     "word": "Table.FuzzyNestedJoin"
+    },
+    {
+     "word": "tBlockedFuzzyJoin"
+    },
+    {
+     "word": "Text Similarity"
+    },
+    {
+     "word": "tFuzzyJoin"
+    },
+    {
+     "word": "tFuzzyMatch"
+    },
+    {
+     "word": "tFuzzyUniqRow"
+    },
+    {
+     "word": "tMatchPairing"
+    },
+    {
+     "word": "tRecordMatching"
+    }
+   ],
+   "long_name": "join-fuzzy",
+   "sentence": "Join two tables where text keys approximately match by string similarity or edit distance.",
+   "title": "Join on approximate matches"
+  },
+  {
+   "aliases": [
+    {
+     "word": "Make Group"
+    },
+    {
+     "word": "Match Grouping (Cluster IDs)"
+    },
+    {
+     "word": "Table.FuzzyGroup"
+    },
+    {
+     "word": "tMatchGroup"
+    }
+   ],
+   "long_name": "group-matches",
+   "sentence": "Turn matched record pairs into one cluster id per record by following matches transitively.",
+   "title": "Group matched records"
+  },
+  {
+   "aliases": [
+    {
+     "word": "Alter row"
+    },
+    {
+     "source": "dbt",
+     "word": "check"
+    },
+    {
+     "source": "Apache Hop",
+     "word": "Combination lookup/update"
+    },
+    {
+     "word": "datavault_hub"
+    },
+    {
+     "word": "datavault_link"
+    },
+    {
+     "word": "datavault_satellite"
+    },
+    {
+     "source": "KNIME",
+     "word": "DB Merger"
+    },
+    {
+     "source": "dbt",
+     "word": "delete+insert"
+    },
+    {
+     "source": "Apache Hop",
+     "word": "Dimension lookup/update"
+    },
+    {
+     "source": "dbt",
+     "word": "incremental"
+    },
+    {
+     "word": "Incremental refresh"
+    },
+    {
+     "source": "SQLMesh",
+     "word": "INCREMENTAL_BY_PARTITION"
+    },
+    {
+     "source": "SQLMesh",
+     "word": "INCREMENTAL_BY_TIME_RANGE"
+    },
+    {
+     "source": "SQLMesh",
+     "word": "INCREMENTAL_BY_UNIQUE_KEY"
+    },
+    {
+     "source": "DuckDB",
+     "word": "INSERT"
+    },
+    {
+     "source": "Apache Hop",
+     "word": "Insert / Update"
+    },
+    {
+     "source": "dbt",
+     "word": "insert_overwrite"
+    },
+    {
+     "source": "VisiData",
+     "word": "join-cols-merge"
+    },
+    {
+     "source": "VisiData",
+     "word": "join-selected-merge"
+    },
+    {
+     "source": "VisiData",
+     "word": "join-sheets-all-merge"
+    },
+    {
+     "source": "VisiData",
+     "word": "join-sheets-top2-merge"
+    },
+    {
+     "source": "dbt",
+     "word": "merge"
+    },
+    {
+     "word": "Merge / Upsert"
+    },
+    {
+     "source": "DuckDB",
+     "word": "MERGE INTO"
+    },
+    {
+     "word": "mergeDynamicFrame"
+    },
+    {
+     "source": "dbt",
+     "word": "microbatch"
+    },
+    {
+     "word": "SCD Type 1"
+    },
+    {
+     "word": "SCD Type 2"
+    },
+    {
+     "word": "SCD Type 3"
+    },
+    {
+     "word": "scd2_by_column"
+    },
+    {
+     "word": "scd2_by_time"
+    },
+    {
+     "source": "SQLMesh",
+     "word": "SCD_TYPE_2_BY_COLUMN"
+    },
+    {
+     "source": "SQLMesh",
+     "word": "SCD_TYPE_2_BY_TIME"
+    },
+    {
+     "source": "dbt",
+     "word": "snapshot"
+    },
+    {
+     "source": "Apache Hop",
+     "word": "Spark lake table merge"
+    },
+    {
+     "source": "Apache Hop",
+     "word": "Synchronize after merge"
+    },
+    {
+     "source": "KNIME",
+     "word": "Table Updater"
+    },
+    {
+     "word": "tIcebergMerge"
+    },
+    {
+     "word": "time_interval"
+    },
+    {
+     "source": "dbt",
+     "word": "timestamp"
+    },
+    {
+     "word": "tSQLTemplateMerge"
+    },
+    {
+     "word": "tSqoopMerge"
+    },
+    {
+     "source": "Polars",
+     "word": "update"
+    }
+   ],
+   "long_name": "merge-tables",
+   "sentence": "Merge incoming rows into a baseline table by upsert, update, insert, sync flag, slice replacement or history tracking.",
+   "title": "Merge into a table"
+  },
+  {
+   "aliases": [
+    {
+     "word": "Survivorship (Golden Record)"
+    },
+    {
+     "word": "tRuleSurvivorship"
+    }
+   ],
+   "long_name": "pick-survivor",
+   "sentence": "Collapse each group of matched records into one surviving record by per-field rules.",
+   "title": "Pick a surviving record"
+  },
+  {
+   "aliases": [
+    {
      "source": "mlpack",
      "word": "ArmaASCII"
     },
@@ -2426,6 +3342,1803 @@
    "long_name": "read-file",
    "sentence": "Read a delimited, Parquet or JSON file into a table, picking the reader from the file's ending.",
    "title": "Read a file"
+  },
+  {
+   "aliases": [
+    {
+     "source": "SQLMesh",
+     "word": "@PIVOT"
+    },
+    {
+     "source": "OpenRefine",
+     "word": "Columnize by key/value columns"
+    },
+    {
+     "word": "Cross Tab"
+    },
+    {
+     "source": "KNIME",
+     "word": "DB Pivot"
+    },
+    {
+     "source": "DuckDB",
+     "word": "PIVOT"
+    },
+    {
+     "word": "Pivot Rows to Columns"
+    },
+    {
+     "word": "Table.Pivot"
+    },
+    {
+     "word": "tPivotToColumnsDelimited"
+    },
+    {
+     "source": "Polars",
+     "word": "unstack"
+    }
+   ],
+   "long_name": "pivot-table",
+   "sentence": "Turn distinct values of one or more columns into new columns, aggregating a measure for each cell.",
+   "title": "Pivot a table"
+  },
+  {
+   "aliases": [
+    {
+     "word": "Arrange"
+    },
+    {
+     "word": "De-Pivot"
+    },
+    {
+     "source": "Polars",
+     "word": "melt"
+    },
+    {
+     "source": "VisiData",
+     "word": "melt-regex"
+    },
+    {
+     "word": "Pivot"
+    },
+    {
+     "word": "Pivot columns to rows"
+    },
+    {
+     "word": "Table.Unpivot"
+    },
+    {
+     "word": "Table.UnpivotOtherColumns"
+    },
+    {
+     "word": "Transpose"
+    },
+    {
+     "source": "OpenRefine",
+     "word": "Transpose cells across columns into rows"
+    },
+    {
+     "source": "DuckDB",
+     "word": "UNPIVOT"
+    },
+    {
+     "word": "Unpivot Columns To Rows"
+    },
+    {
+     "word": "Use wildcard search to pivot"
+    }
+   ],
+   "long_name": "unpivot-table",
+   "sentence": "Melt chosen columns into rows with a name column and a value column.",
+   "title": "Unpivot a table"
+  },
+  {
+   "aliases": [
+    {
+     "source": "KNIME",
+     "word": "Table Transposer"
+    },
+    {
+     "word": "Table.Transpose"
+    },
+    {
+     "source": "Polars",
+     "word": "transpose"
+    }
+   ],
+   "long_name": "transpose-table",
+   "sentence": "Swap a table's rows and columns so each row becomes a column and each column becomes a row.",
+   "title": "Transpose a table"
+  },
+  {
+   "aliases": [
+    {
+     "source": "DataFusion",
+     "word": "CUBE"
+    },
+    {
+     "source": "DataFusion",
+     "word": "grouping"
+    },
+    {
+     "source": "DuckDB",
+     "word": "GROUPING SETS"
+    },
+    {
+     "source": "DataFusion",
+     "word": "ROLLUP"
+    }
+   ],
+   "long_name": "rollup-rows",
+   "sentence": "Summarise rows with hierarchical subtotals, all grouping combinations, or custom grouping sets.",
+   "title": "Add subtotals"
+  },
+  {
+   "aliases": [
+    {
+     "source": "VisiData",
+     "word": "addcol-aggregate"
+    },
+    {
+     "source": "VisiData",
+     "word": "addcol-delta"
+    },
+    {
+     "source": "VisiData",
+     "word": "addcol-window"
+    },
+    {
+     "source": "Apache Hop",
+     "word": "Analytic Query"
+    },
+    {
+     "source": "Apache NiFi",
+     "word": "AttributeRollingWindow"
+    },
+    {
+     "source": "Apache Hop",
+     "word": "Beam timestamp"
+    },
+    {
+     "source": "Apache Hop",
+     "word": "Beam window"
+    },
+    {
+     "source": "Polars",
+     "word": "cum_count"
+    },
+    {
+     "source": "Polars",
+     "word": "cum_fold"
+    },
+    {
+     "source": "Polars",
+     "word": "cum_max"
+    },
+    {
+     "source": "Polars",
+     "word": "cum_min"
+    },
+    {
+     "source": "Polars",
+     "word": "cum_prod"
+    },
+    {
+     "source": "Polars",
+     "word": "cum_reduce"
+    },
+    {
+     "source": "Polars",
+     "word": "cum_sum"
+    },
+    {
+     "source": "Polars",
+     "word": "cum_sum_horizontal"
+    },
+    {
+     "word": "Cumulative"
+    },
+    {
+     "source": "Polars",
+     "word": "cumulative_eval"
+    },
+    {
+     "source": "Polars",
+     "word": "diff"
+    },
+    {
+     "word": "Difference From"
+    },
+    {
+     "word": "Distribute total"
+    },
+    {
+     "source": "Polars",
+     "word": "ewm_mean"
+    },
+    {
+     "source": "Polars",
+     "word": "ewm_mean_by"
+    },
+    {
+     "source": "Polars",
+     "word": "ewm_std"
+    },
+    {
+     "source": "Polars",
+     "word": "ewm_sum"
+    },
+    {
+     "source": "Polars",
+     "word": "ewm_sum_by"
+    },
+    {
+     "source": "Polars",
+     "word": "ewm_var"
+    },
+    {
+     "source": "OpenRefine",
+     "word": "facetCount"
+    },
+    {
+     "word": "First Value"
+    },
+    {
+     "source": "DuckDB",
+     "word": "first_value"
+    },
+    {
+     "word": "FIXED"
+    },
+    {
+     "word": "Fixed LOD"
+    },
+    {
+     "word": "Generate Session ID"
+    },
+    {
+     "source": "DuckDB",
+     "word": "lag"
+    },
+    {
+     "source": "KNIME",
+     "word": "Lag Column"
+    },
+    {
+     "word": "Last Value"
+    },
+    {
+     "source": "DuckDB",
+     "word": "last_value"
+    },
+    {
+     "source": "DuckDB",
+     "word": "lead"
+    },
+    {
+     "word": "LOOKUP"
+    },
+    {
+     "source": "KNIME",
+     "word": "Moving Aggregator"
+    },
+    {
+     "source": "KNIME",
+     "word": "Moving Average"
+    },
+    {
+     "word": "Moving Average Filter"
+    },
+    {
+     "word": "Moving Calculation"
+    },
+    {
+     "word": "Multi-Row Formula"
+    },
+    {
+     "word": "NEXT"
+    },
+    {
+     "source": "DuckDB",
+     "word": "nth_value"
+    },
+    {
+     "source": "Ibis",
+     "word": "NthValue"
+    },
+    {
+     "source": "Polars",
+     "word": "over"
+    },
+    {
+     "word": "PARTITION"
+    },
+    {
+     "source": "Polars",
+     "word": "pct_change"
+    },
+    {
+     "word": "Percent Difference From"
+    },
+    {
+     "word": "percent_of_total"
+    },
+    {
+     "word": "PREV"
+    },
+    {
+     "source": "Polars",
+     "word": "rolling"
+    },
+    {
+     "source": "Polars",
+     "word": "rolling_corr"
+    },
+    {
+     "source": "Polars",
+     "word": "rolling_cov"
+    },
+    {
+     "source": "Polars",
+     "word": "rolling_kurtosis"
+    },
+    {
+     "source": "Polars",
+     "word": "rolling_map"
+    },
+    {
+     "source": "Polars",
+     "word": "rolling_max"
+    },
+    {
+     "source": "Polars",
+     "word": "rolling_max_by"
+    },
+    {
+     "source": "Polars",
+     "word": "rolling_mean"
+    },
+    {
+     "source": "Polars",
+     "word": "rolling_mean_by"
+    },
+    {
+     "source": "Polars",
+     "word": "rolling_median"
+    },
+    {
+     "source": "Polars",
+     "word": "rolling_median_by"
+    },
+    {
+     "source": "Polars",
+     "word": "rolling_min"
+    },
+    {
+     "source": "Polars",
+     "word": "rolling_min_by"
+    },
+    {
+     "source": "Polars",
+     "word": "rolling_quantile"
+    },
+    {
+     "source": "Polars",
+     "word": "rolling_quantile_by"
+    },
+    {
+     "source": "Polars",
+     "word": "rolling_rank"
+    },
+    {
+     "source": "Polars",
+     "word": "rolling_rank_by"
+    },
+    {
+     "source": "Polars",
+     "word": "rolling_skew"
+    },
+    {
+     "source": "Polars",
+     "word": "rolling_std"
+    },
+    {
+     "source": "Polars",
+     "word": "rolling_std_by"
+    },
+    {
+     "source": "Polars",
+     "word": "rolling_sum"
+    },
+    {
+     "source": "Polars",
+     "word": "rolling_sum_by"
+    },
+    {
+     "source": "Polars",
+     "word": "rolling_var"
+    },
+    {
+     "source": "Polars",
+     "word": "rolling_var_by"
+    },
+    {
+     "word": "ROLLINGAVERAGE"
+    },
+    {
+     "word": "ROLLINGCOUNTA"
+    },
+    {
+     "word": "ROLLINGKTHLARGEST"
+    },
+    {
+     "word": "ROLLINGKTHLARGESTUNIQUE"
+    },
+    {
+     "word": "ROLLINGLIST"
+    },
+    {
+     "word": "ROLLINGMAX"
+    },
+    {
+     "word": "ROLLINGMAXDATE"
+    },
+    {
+     "word": "ROLLINGMIN"
+    },
+    {
+     "word": "ROLLINGMINDATE"
+    },
+    {
+     "word": "ROLLINGMODE"
+    },
+    {
+     "word": "ROLLINGMODEDATE"
+    },
+    {
+     "word": "ROLLINGSTDEV"
+    },
+    {
+     "word": "ROLLINGSTDEVSAMP"
+    },
+    {
+     "word": "ROLLINGSUM"
+    },
+    {
+     "word": "ROLLINGVAR"
+    },
+    {
+     "word": "ROLLINGVARSAMP"
+    },
+    {
+     "word": "Running Calculation"
+    },
+    {
+     "word": "Running Total"
+    },
+    {
+     "word": "RUNNING_AVG"
+    },
+    {
+     "word": "RUNNING_SUM"
+    },
+    {
+     "word": "running_total"
+    },
+    {
+     "word": "SESSION"
+    },
+    {
+     "word": "Sessionize"
+    },
+    {
+     "source": "Polars",
+     "word": "shift"
+    },
+    {
+     "word": "Shift column up/down"
+    },
+    {
+     "word": "Sliding aggregation"
+    },
+    {
+     "word": "tMemorizeRows"
+    },
+    {
+     "word": "Total/subtotals"
+    },
+    {
+     "word": "Tumbling Window"
+    },
+    {
+     "word": "tWindow"
+    },
+    {
+     "source": "DuckDB",
+     "word": "WINDOW"
+    },
+    {
+     "word": "Window Aggregate"
+    },
+    {
+     "source": "DataFusion",
+     "word": "WINDOW clause"
+    },
+    {
+     "source": "DataFusion",
+     "word": "Window Functions: Custom Window"
+    },
+    {
+     "source": "DataFusion",
+     "word": "Window Functions: Empty (OVER())"
+    },
+    {
+     "source": "DataFusion",
+     "word": "Window Functions: Partitioning and ordering"
+    },
+    {
+     "source": "Ibis",
+     "word": "WindowBoundary"
+    },
+    {
+     "source": "Ibis",
+     "word": "WindowFunction"
+    },
+    {
+     "word": "Windowing"
+    }
+   ],
+   "long_name": "window-column",
+   "sentence": "Add a new column computed across related rows, such as a running total, lag, lead, rank, or moving average.",
+   "title": "Calculate across rows"
+  },
+  {
+   "aliases": [
+    {
+     "source": "KNIME",
+     "word": "Column to Grid"
+    },
+    {
+     "word": "Make Columns"
+    },
+    {
+     "source": "Apache Hop",
+     "word": "Row Denormaliser"
+    },
+    {
+     "source": "Apache Hop",
+     "word": "Row Flattener"
+    },
+    {
+     "source": "Apache Hop",
+     "word": "Row Normaliser"
+    },
+    {
+     "source": "OpenRefine",
+     "word": "Show as records"
+    },
+    {
+     "source": "OpenRefine",
+     "word": "Transpose cells in rows into columns"
+    }
+   ],
+   "long_name": "normalise-table",
+   "sentence": "Flatten each group's values from a column into numbered columns on a single row.",
+   "title": "Gather rows into columns"
+  },
+  {
+   "aliases": [
+    {
+     "word": "Group Into Collection"
+    },
+    {
+     "source": "Polars",
+     "word": "partition_by"
+    },
+    {
+     "source": "Apache NiFi",
+     "word": "PartitionRecord"
+    },
+    {
+     "source": "Apache NiFi",
+     "word": "ScriptedPartitionRecord"
+    },
+    {
+     "source": "Apache NiFi",
+     "word": "SegmentContent"
+    },
+    {
+     "source": "Apache NiFi",
+     "word": "SplitAvro"
+    },
+    {
+     "source": "Apache NiFi",
+     "word": "SplitContent"
+    },
+    {
+     "source": "Apache NiFi",
+     "word": "SplitExcel"
+    },
+    {
+     "source": "Apache NiFi",
+     "word": "SplitPCAP"
+    },
+    {
+     "source": "Apache NiFi",
+     "word": "SplitRecord"
+    },
+    {
+     "source": "Apache NiFi",
+     "word": "SplitText"
+    },
+    {
+     "word": "Table.Partition"
+    },
+    {
+     "word": "Table.Split"
+    },
+    {
+     "word": "Table.SplitAt"
+    }
+   ],
+   "long_name": "split-table",
+   "sentence": "Divide a table into branches or chunks by a key, a row count, a number of parts, or a condition.",
+   "title": "Split a table"
+  },
+  {
+   "aliases": [
+    {
+     "word": "Association Analysis"
+    },
+    {
+     "word": "ColumnCorrelation"
+    },
+    {
+     "word": "Contingency Table"
+    },
+    {
+     "source": "DuckDB",
+     "word": "corr"
+    },
+    {
+     "word": "Correlation Matrix"
+    },
+    {
+     "source": "DuckDB",
+     "word": "covar_pop"
+    },
+    {
+     "source": "DuckDB",
+     "word": "covar_samp"
+    },
+    {
+     "word": "Covariance Matrix"
+    },
+    {
+     "source": "KNIME",
+     "word": "Cronbach Alpha"
+    },
+    {
+     "source": "KNIME",
+     "word": "Crosstab"
+    },
+    {
+     "source": "KNIME",
+     "word": "Linear Correlation"
+    },
+    {
+     "word": "Mutual Information Matrix"
+    },
+    {
+     "word": "Pearson Correlation"
+    },
+    {
+     "source": "KNIME",
+     "word": "Rank Correlation"
+    },
+    {
+     "word": "Spearman Correlation"
+    },
+    {
+     "source": "KNIME",
+     "word": "Standardized Cronbach Alpha"
+    },
+    {
+     "word": "Transition Matrix"
+    }
+   ],
+   "long_name": "correlate-columns",
+   "sentence": "Compute pairwise correlations, covariances, or a cross-tabulation across chosen columns.",
+   "title": "Measure correlation"
+  },
+  {
+   "aliases": [
+    {
+     "source": "KNIME",
+     "word": "Column Resorter"
+    },
+    {
+     "word": "Keep columns"
+    },
+    {
+     "word": "Move"
+    },
+    {
+     "source": "OpenRefine",
+     "word": "Move column left"
+    },
+    {
+     "source": "OpenRefine",
+     "word": "Move column right"
+    },
+    {
+     "source": "OpenRefine",
+     "word": "Move column to beginning"
+    },
+    {
+     "source": "OpenRefine",
+     "word": "Move column to end"
+    },
+    {
+     "word": "Move columns"
+    },
+    {
+     "word": "Reorder Attributes"
+    },
+    {
+     "word": "Reorder Columns"
+    },
+    {
+     "word": "Reorder fields"
+    },
+    {
+     "source": "DuckDB",
+     "word": "SELECT"
+    },
+    {
+     "word": "Select columns"
+    },
+    {
+     "source": "VisiData",
+     "word": "slide-left"
+    },
+    {
+     "source": "VisiData",
+     "word": "slide-left-n"
+    },
+    {
+     "source": "VisiData",
+     "word": "slide-leftmost"
+    },
+    {
+     "source": "VisiData",
+     "word": "slide-right"
+    },
+    {
+     "source": "VisiData",
+     "word": "slide-right-n"
+    },
+    {
+     "source": "VisiData",
+     "word": "slide-rightmost"
+    },
+    {
+     "word": "Table.ReorderColumns"
+    }
+   ],
+   "long_name": "reorder-columns",
+   "sentence": "Put chosen columns first in the order you name, keeping or dropping the rest.",
+   "title": "Reorder columns"
+  },
+  {
+   "aliases": [
+    {
+     "source": "VisiData",
+     "word": "addcol-split"
+    },
+    {
+     "word": "Array To Columns"
+    },
+    {
+     "word": "Automatic Split"
+    },
+    {
+     "source": "KNIME",
+     "word": "Cell Splitter"
+    },
+    {
+     "source": "KNIME",
+     "word": "Cell Splitter By Position"
+    },
+    {
+     "word": "Custom Split"
+    },
+    {
+     "source": "KNIME",
+     "word": "Expand Bit Vector"
+    },
+    {
+     "source": "KNIME",
+     "word": "Expand Byte Vector"
+    },
+    {
+     "word": "Extract between positions"
+    },
+    {
+     "word": "Extract first"
+    },
+    {
+     "word": "Extract last"
+    },
+    {
+     "source": "KNIME",
+     "word": "Nominal Probability Distribution Splitter"
+    },
+    {
+     "word": "Split"
+    },
+    {
+     "word": "Split at interval"
+    },
+    {
+     "word": "Split at positions"
+    },
+    {
+     "word": "Split between delimiters"
+    },
+    {
+     "word": "Split between positions"
+    },
+    {
+     "source": "KNIME",
+     "word": "Split Collection Column"
+    },
+    {
+     "word": "Split delimited text into columns"
+    },
+    {
+     "source": "Apache Hop",
+     "word": "Split Fields"
+    },
+    {
+     "word": "Split fixed width text"
+    },
+    {
+     "source": "OpenRefine",
+     "word": "Split into several columns"
+    },
+    {
+     "word": "Split on text or pattern"
+    },
+    {
+     "word": "Split String"
+    },
+    {
+     "word": "Split Values"
+    },
+    {
+     "word": "Split with multiple delimiters"
+    },
+    {
+     "source": "VisiData",
+     "word": "split-col"
+    },
+    {
+     "source": "Apache Hop",
+     "word": "String cut"
+    },
+    {
+     "source": "OpenRefine",
+     "word": "String parsing and splitting"
+    },
+    {
+     "word": "Strings cut"
+    },
+    {
+     "source": "Ibis",
+     "word": "StringSplit"
+    },
+    {
+     "word": "Table.SplitColumn"
+    },
+    {
+     "word": "Text To Columns"
+    },
+    {
+     "word": "tExtractDelimitedFields"
+    },
+    {
+     "word": "tExtractPositionalFields"
+    }
+   ],
+   "long_name": "split-column",
+   "sentence": "Split one column into several columns by delimiter or character position, or into a list column.",
+   "title": "Split a column"
+  },
+  {
+   "aliases": [
+    {
+     "word": "Clean headers"
+    },
+    {
+     "source": "VisiData",
+     "word": "clean-names"
+    },
+    {
+     "word": "Table.DemoteHeaders"
+    },
+    {
+     "word": "Table.PromoteHeaders"
+    },
+    {
+     "word": "Use First Row as Headers"
+    }
+   ],
+   "long_name": "promote-headers",
+   "sentence": "Promote a data row to column headers, demote headers into a row, or clean column names.",
+   "title": "Promote a row to headers"
+  },
+  {
+   "aliases": [
+    {
+     "word": "Add"
+    },
+    {
+     "word": "Annotate stream"
+    },
+    {
+     "source": "KNIME",
+     "word": "Color Designer (Apply)"
+    },
+    {
+     "source": "KNIME",
+     "word": "Color Gradient Designer"
+    },
+    {
+     "source": "KNIME",
+     "word": "Color Palette Designer"
+    },
+    {
+     "source": "DuckDB",
+     "word": "COMMENT ON COLUMN"
+    },
+    {
+     "source": "KNIME",
+     "word": "Domain Calculator"
+    },
+    {
+     "source": "KNIME",
+     "word": "Edit Nominal Domain"
+    },
+    {
+     "source": "KNIME",
+     "word": "Edit Nominal Domain (Dictionary)"
+    },
+    {
+     "source": "KNIME",
+     "word": "Edit Numeric Domain"
+    },
+    {
+     "source": "YDF",
+     "word": "Feature / Column"
+    },
+    {
+     "word": "Feature Types"
+    },
+    {
+     "source": "VisiData",
+     "word": "key-col"
+    },
+    {
+     "source": "VisiData",
+     "word": "key-col-off"
+    },
+    {
+     "source": "VisiData",
+     "word": "key-col-on"
+    },
+    {
+     "source": "VisiData",
+     "word": "key-off-selected"
+    },
+    {
+     "source": "VisiData",
+     "word": "key-selected"
+    },
+    {
+     "source": "KNIME",
+     "word": "Number Format Manager"
+    },
+    {
+     "word": "Remap Binominals"
+    },
+    {
+     "word": "Remove Unused Values"
+    },
+    {
+     "source": "YDF",
+     "word": "Semantic"
+    },
+    {
+     "word": "Set a column's role"
+    },
+    {
+     "word": "Set column metadata"
+    },
+    {
+     "word": "Set Meta Data"
+    },
+    {
+     "word": "Set Positive Value"
+    },
+    {
+     "word": "Set Role"
+    },
+    {
+     "source": "KNIME",
+     "word": "Shape Appender"
+    },
+    {
+     "source": "KNIME",
+     "word": "Shape Manager"
+    },
+    {
+     "word": "Shared dimension"
+    },
+    {
+     "source": "KNIME",
+     "word": "Size Appender"
+    },
+    {
+     "source": "KNIME",
+     "word": "Size Manager"
+    },
+    {
+     "source": "KNIME",
+     "word": "String Format Manager"
+    },
+    {
+     "word": "Table.AddKey"
+    },
+    {
+     "word": "Table.ReplaceKeys"
+    },
+    {
+     "word": "Table.ReplacePartitionKey"
+    }
+   ],
+   "long_name": "set-column-metadata",
+   "sentence": "Attach an analytical role, description, display format or unit to a column without changing its values.",
+   "title": "Set column metadata or role"
+  },
+  {
+   "aliases": [
+    {
+     "source": "KNIME",
+     "word": "Category to Number"
+    },
+    {
+     "source": "KNIME",
+     "word": "Category to Number (Apply)"
+    },
+    {
+     "word": "Convert values to columns"
+    },
+    {
+     "source": "KNIME",
+     "word": "Create Bit Vector"
+    },
+    {
+     "source": "KNIME",
+     "word": "Create Byte Vector"
+    },
+    {
+     "word": "Label encode"
+    },
+    {
+     "source": "KNIME",
+     "word": "Many to One"
+    },
+    {
+     "source": "KNIME",
+     "word": "Many to One (PMML)"
+    },
+    {
+     "source": "mlpack",
+     "word": "mlpack_preprocess_one_hot_encoding"
+    },
+    {
+     "word": "Nominal to Binominal"
+    },
+    {
+     "word": "Nominal to Numerical"
+    },
+    {
+     "source": "mlpack",
+     "word": "Normalizing labels"
+    },
+    {
+     "source": "KNIME",
+     "word": "Number to Category (Apply)"
+    },
+    {
+     "word": "One hot encode"
+    },
+    {
+     "source": "KNIME",
+     "word": "One to Many"
+    },
+    {
+     "source": "KNIME",
+     "word": "One to Many (PMML)"
+    },
+    {
+     "word": "One-hot encode"
+    },
+    {
+     "word": "One-Hot Encoding"
+    },
+    {
+     "word": "Target Encoding"
+    },
+    {
+     "word": "tModelEncoder"
+    },
+    {
+     "source": "Polars",
+     "word": "to_dummies"
+    },
+    {
+     "word": "Transformation"
+    },
+    {
+     "word": "Valuestocols"
+    },
+    {
+     "word": "Weight of Evidence"
+    }
+   ],
+   "long_name": "encode-column",
+   "sentence": "Turn categorical values into 0 or 1 indicators, integer codes or target means, or collapse indicators back into one column.",
+   "title": "Encode categories as numbers"
+  },
+  {
+   "aliases": [
+    {
+     "word": "De-Normalize"
+    },
+    {
+     "source": "KNIME",
+     "word": "Denormalizer"
+    },
+    {
+     "source": "KNIME",
+     "word": "Denormalizer (PMML)"
+    },
+    {
+     "word": "Generate Power"
+    },
+    {
+     "word": "Logarithm"
+    },
+    {
+     "word": "Min-max scale"
+    },
+    {
+     "source": "mlpack",
+     "word": "mlpack_preprocess_scale"
+    },
+    {
+     "word": "Normalize"
+    },
+    {
+     "word": "Normalize (Series)"
+    },
+    {
+     "source": "KNIME",
+     "word": "Normalizer"
+    },
+    {
+     "source": "KNIME",
+     "word": "Normalizer (Apply)"
+    },
+    {
+     "source": "KNIME",
+     "word": "Normalizer (PMML)"
+    },
+    {
+     "source": "KNIME",
+     "word": "Normalizer Apply (PMML)"
+    },
+    {
+     "word": "Scale by Weights"
+    },
+    {
+     "word": "Scale to mean"
+    },
+    {
+     "word": "Scale to min max"
+    },
+    {
+     "word": "Z-Score"
+    }
+   ],
+   "long_name": "scale-column",
+   "sentence": "Rescale a numeric column by z-score, min-max range, robust IQR or logarithm, across the table or within groups.",
+   "title": "Rescale a number column"
+  },
+  {
+   "aliases": [
+    {
+     "word": "Apply schema"
+    },
+    {
+     "source": "Apache NiFi",
+     "word": "ConvertRecord"
+    },
+    {
+     "source": "OpenRefine",
+     "word": "Edit Wikidata schema"
+    },
+    {
+     "word": "Map schema"
+    },
+    {
+     "word": "Schema Fit"
+    },
+    {
+     "word": "Superset"
+    }
+   ],
+   "long_name": "map-schema",
+   "sentence": "Map, rename, cast and fill columns so a table fits a target schema.",
+   "title": "Fit columns to a layout"
+  },
+  {
+   "aliases": [
+    {
+     "source": "OpenRefine",
+     "word": "Beider-Morse"
+    },
+    {
+     "source": "OpenRefine",
+     "word": "Cluster and edit"
+    },
+    {
+     "source": "OpenRefine",
+     "word": "Cologne Phonetic"
+    },
+    {
+     "word": "Common Characters"
+    },
+    {
+     "source": "OpenRefine",
+     "word": "Custom clustering methods"
+    },
+    {
+     "source": "OpenRefine",
+     "word": "Daitch-Mokotoff"
+    },
+    {
+     "source": "OpenRefine",
+     "word": "Fingerprint"
+    },
+    {
+     "word": "Generate Phonetic Encodings"
+    },
+    {
+     "word": "Group Values"
+    },
+    {
+     "source": "OpenRefine",
+     "word": "Levenshtein"
+    },
+    {
+     "source": "OpenRefine",
+     "word": "Metaphone3"
+    },
+    {
+     "source": "OpenRefine",
+     "word": "N-gram Fingerprint"
+    },
+    {
+     "source": "OpenRefine",
+     "word": "PPM"
+    },
+    {
+     "word": "Precision Match"
+    },
+    {
+     "word": "Pronunciation"
+    },
+    {
+     "word": "Pronunciation + Spelling"
+    },
+    {
+     "word": "Soundex"
+    },
+    {
+     "word": "Spelling"
+    },
+    {
+     "word": "Standardize column"
+    },
+    {
+     "word": "Table.AddFuzzyClusterColumn"
+    },
+    {
+     "word": "tGenKey"
+    }
+   ],
+   "long_name": "cluster-values",
+   "sentence": "Group near-duplicate text values by fingerprint, Soundex or edit distance and merge each cluster or add a matching key column.",
+   "title": "Merge near-duplicate values"
+  },
+  {
+   "aliases": [
+    {
+     "source": "subtoken",
+     "word": "array_cosine_distance"
+    },
+    {
+     "source": "subtoken",
+     "word": "array_cosine_similarity"
+    },
+    {
+     "source": "subtoken",
+     "word": "array_distance"
+    },
+    {
+     "source": "subtoken",
+     "word": "array_inner_product"
+    },
+    {
+     "word": "Cross Distances"
+    },
+    {
+     "word": "Data to Similarity"
+    },
+    {
+     "source": "YDF",
+     "word": "distance"
+    },
+    {
+     "source": "mlpack",
+     "word": "Distances"
+    },
+    {
+     "word": "Find Nearest Neighbors"
+    },
+    {
+     "source": "mlpack",
+     "word": "KNN"
+    },
+    {
+     "source": "DuckDB",
+     "word": "list_cosine_similarity"
+    },
+    {
+     "source": "DuckDB",
+     "word": "list_distance"
+    },
+    {
+     "word": "Vector Similarity Search"
+    }
+   ],
+   "long_name": "find-similar",
+   "sentence": "Measure vector distance or similarity across rows and return the closest matches or pairwise scores.",
+   "title": "Find similar rows"
+  },
+  {
+   "aliases": [
+    {
+     "source": "YDF",
+     "word": "ANOMALY_DETECTION"
+    },
+    {
+     "word": "Detect Outlier (Distances)"
+    },
+    {
+     "word": "Detect Outlier (LOF)"
+    },
+    {
+     "word": "DetectAnomalies"
+    },
+    {
+     "word": "IQR"
+    },
+    {
+     "word": "Outlier detection"
+    },
+    {
+     "word": "Z-score"
+    }
+   ],
+   "long_name": "find-outliers",
+   "sentence": "Flag, keep or drop numeric outliers using interquartile range, z-score or modified z-score rules.",
+   "title": "Find outliers"
+  },
+  {
+   "aliases": [
+    {
+     "source": "KNIME",
+     "word": "Association Rule Learner"
+    },
+    {
+     "word": "Create Association Rules"
+    },
+    {
+     "word": "FP-Growth"
+    },
+    {
+     "word": "Market Basket"
+    },
+    {
+     "word": "MB Affinity"
+    },
+    {
+     "word": "MB Rules"
+    }
+   ],
+   "long_name": "find-itemsets",
+   "sentence": "Find items bought or occurring together across transactions, as pairs or association rules with support, confidence and lift.",
+   "title": "Find items that occur together"
+  },
+  {
+   "aliases": [
+    {
+     "word": "Confusion Matrix"
+    },
+    {
+     "source": "mlpack",
+     "word": "Cross-validation"
+    },
+    {
+     "source": "KNIME",
+     "word": "Entropy Scorer"
+    },
+    {
+     "source": "YDF",
+     "word": "Evaluation"
+    },
+    {
+     "word": "Lift Chart"
+    },
+    {
+     "word": "Model Comparison"
+    },
+    {
+     "source": "KNIME",
+     "word": "Numeric Scorer"
+    },
+    {
+     "source": "mlpack",
+     "word": "Performance measures"
+    },
+    {
+     "word": "ROC Curve"
+    },
+    {
+     "source": "KNIME",
+     "word": "Scorer"
+    }
+   ],
+   "long_name": "evaluate-model",
+   "sentence": "Compare actual outcomes against predictions to compute classification metrics, a confusion matrix, regression errors or a ROC and lift curve.",
+   "title": "Evaluate a model"
+  },
+  {
+   "aliases": [
+    {
+     "word": "Build Features"
+    },
+    {
+     "word": "Feature Scaling"
+    },
+    {
+     "word": "Generate Weight (Stratification)"
+    },
+    {
+     "word": "One-Hot Encode"
+    },
+    {
+     "source": "mlpack",
+     "word": "Signal processing"
+    },
+    {
+     "word": "Weight rows"
+    }
+   ],
+   "long_name": "build-features",
+   "sentence": "Derive model feature columns or class-balanced training weights by scaling, encoding, lagging, rolling or binning columns.",
+   "title": "Build features for a model"
+  },
+  {
+   "aliases": [
+    {
+     "source": "Apache Hop",
+     "word": "Closure"
+    },
+    {
+     "word": "Closure Generator"
+    },
+    {
+     "word": "Hierarchy path"
+    },
+    {
+     "word": "Network Analysis"
+    },
+    {
+     "word": "Roll up"
+    },
+    {
+     "word": "Transition Graph"
+    },
+    {
+     "source": "SQL",
+     "word": "WITH RECURSIVE"
+    }
+   ],
+   "long_name": "walk-graph",
+   "sentence": "Walk edges or parent-child hierarchies to compute reachability, ancestor paths, transitive closure, rolled-up totals or node degree.",
+   "title": "Analyse a network"
+  },
+  {
+   "aliases": [
+    {
+     "word": "Function Fitting"
+    },
+    {
+     "word": "Linear Regression"
+    },
+    {
+     "source": "KNIME",
+     "word": "Linear Regression Learner"
+    },
+    {
+     "source": "DuckDB",
+     "word": "regr_intercept"
+    },
+    {
+     "source": "DuckDB",
+     "word": "regr_r2"
+    },
+    {
+     "source": "DuckDB",
+     "word": "regr_slope"
+    }
+   ],
+   "long_name": "fit-regression",
+   "sentence": "Fit a simple linear regression for one predictor to return slope, intercept, R-squared and error metrics, or score rows with predictions and residuals.",
+   "title": "Fit a regression"
+  },
+  {
+   "aliases": [
+    {
+     "source": "KNIME",
+     "word": "K Nearest Neighbor"
+    },
+    {
+     "word": "k-NN"
+    },
+    {
+     "word": "k-nearest neighbours"
+    }
+   ],
+   "long_name": "classify-neighbours",
+   "sentence": "Classify or predict each row from its k nearest labelled neighbours in a training table.",
+   "title": "Classify by nearest neighbours"
+  },
+  {
+   "aliases": [
+    {
+     "word": "Autocorrelation / Autocovariance"
+    },
+    {
+     "word": "Classic Decomposition"
+    },
+    {
+     "word": "Differentiate"
+    },
+    {
+     "source": "Polars",
+     "word": "group_by_dynamic"
+    },
+    {
+     "word": "New Rows"
+    },
+    {
+     "source": "DuckDB",
+     "word": "time_bucket"
+    },
+    {
+     "word": "TS Filler"
+    },
+    {
+     "source": "Polars",
+     "word": "upsample"
+    }
+   ],
+   "long_name": "resample-series",
+   "sentence": "Bucket a time series into regular intervals, fill missing periods, difference or smooth values, decompose trend and season, or compute autocorrelation.",
+   "title": "Resample a time series"
+  },
+  {
+   "aliases": [
+    {
+     "source": "DataFusion",
+     "word": "CSV"
+    },
+    {
+     "source": "Apache Hop",
+     "word": "CSV file input"
+    },
+    {
+     "source": "KNIME",
+     "word": "CSV Reader"
+    },
+    {
+     "word": "Delimited text format (source)"
+    },
+    {
+     "word": "Fixed-width"
+    },
+    {
+     "source": "KNIME",
+     "word": "Fixed Width File Reader"
+    },
+    {
+     "word": "Import delimited text file"
+    },
+    {
+     "word": "Import fixed width text"
+    },
+    {
+     "source": "DuckDB",
+     "word": "read_csv"
+    },
+    {
+     "source": "DuckDB",
+     "word": "read_csv_auto"
+    },
+    {
+     "source": "dbt",
+     "word": "seed"
+    },
+    {
+     "source": "Apache Hop",
+     "word": "Text File Input"
+    },
+    {
+     "word": "TSV"
+    }
+   ],
+   "long_name": "read-delimited",
+   "sentence": "Read a CSV, TSV, custom-delimited or fixed-width text file into a table with explicit delimiter, header, skip, type and slice options.",
+   "title": "Read a CSV or delimited file"
+  },
+  {
+   "aliases": [
+    {
+     "word": "Directory"
+    },
+    {
+     "word": "File List"
+    },
+    {
+     "word": "Get Metadata"
+    },
+    {
+     "source": "DuckDB",
+     "word": "glob"
+    },
+    {
+     "word": "List of files"
+    },
+    {
+     "source": "DuckDB",
+     "word": "read_blob"
+    }
+   ],
+   "long_name": "list-files",
+   "sentence": "List files matching a path or glob pattern with their sizes and modification timestamps.",
+   "title": "List files in a folder"
+  },
+  {
+   "aliases": [
+    {
+     "word": "Calendar"
+    },
+    {
+     "source": "Apache Hop",
+     "word": "Data Grid"
+    },
+    {
+     "source": "dbt",
+     "word": "date_spine"
+    },
+    {
+     "source": "DuckDB",
+     "word": "generate_series"
+    },
+    {
+     "word": "Inline Rows"
+    },
+    {
+     "source": "DuckDB",
+     "word": "range"
+    },
+    {
+     "source": "DuckDB",
+     "word": "repeat_row"
+    },
+    {
+     "word": "Sequence"
+    },
+    {
+     "word": "Synthetic Input"
+    },
+    {
+     "word": "Text Input"
+    },
+    {
+     "source": "SQL",
+     "word": "VALUES"
+    }
+   ],
+   "long_name": "generate-rows",
+   "sentence": "Generate a synthetic table of integer sequences, date or timestamp spines, repeated rows or inline typed values.",
+   "title": "Generate rows"
+  },
+  {
+   "aliases": [
+    {
+     "source": "SQL",
+     "word": "ALTER TABLE"
+    },
+    {
+     "source": "SQL",
+     "word": "CREATE INDEX"
+    },
+    {
+     "source": "SQL",
+     "word": "CREATE TABLE"
+    },
+    {
+     "source": "SQL",
+     "word": "CREATE VIEW"
+    },
+    {
+     "source": "Apache Hop",
+     "word": "DDL Generator"
+    },
+    {
+     "source": "SQL",
+     "word": "DROP INDEX"
+    },
+    {
+     "source": "SQL",
+     "word": "DROP TABLE"
+    },
+    {
+     "source": "SQL",
+     "word": "DROP VIEW"
+    },
+    {
+     "word": "tCreateTable"
+    },
+    {
+     "source": "SQL",
+     "word": "TRUNCATE TABLE"
+    },
+    {
+     "source": "Apache Hop",
+     "word": "Truncate tables"
+    }
+   ],
+   "long_name": "manage-ddl",
+   "sentence": "Create, alter, truncate, drop or index a table or view using DuckDB DDL statements.",
+   "title": "Create or change tables"
   }
  ],
  "version": 1

@@ -364,7 +364,7 @@ pub fn init_from_descriptor_at(name: &str, descriptor_path: &Path, base: &Path) 
     }
     println!("  datapackage.json   (companion descriptor, not executed)");
     println!(
-        "  {}   (names arc's run records; each database copied in is kept out of git)",
+        "  {}   (names arc's run logs; each database copied in is kept out of git)",
         crate::edit::IGNORE_FILENAME
     );
     println!(

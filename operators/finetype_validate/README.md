@@ -12,7 +12,7 @@ Checks a Parquet file against a JSON Schema contract with FineType, failing the 
 
 ### What it wraps
 
-- [FineType](https://github.com/meridian-online/finetype): Its DuckDB extension's `ft_validate` checks every column against the contract, inside arc's own DuckDB.
+- [FineType](https://github.com/meridian-online/finetype): Its DuckDB extension's `finetype_validate` checks every column against the contract, inside arc's own DuckDB.
 - [DuckDB](https://duckdb.org): Runs the extension in-process, so no `finetype` or `duckdb` command is needed.
 
 ### Reads
@@ -26,7 +26,7 @@ Checks a Parquet file against a JSON Schema contract with FineType, failing the 
 
 | Key | Type | Required | Default | Description |
 |---|---|---|---|---|
-| `extension` | string | no | none | Optional per-step override for the FineType DuckDB extension path (else FINETYPE_DUCKDB_EXT). |
+| `extension` | string | no | none | Optional path to a FineType DuckDB extension file, resolved relative to the protocol directory when relative (otherwise uses FINETYPE_DUCKDB_EXT or installs DuckDB's community finetype extension). |
 
 ### Example step
 

@@ -29,6 +29,8 @@
 //!   record` takes, so the same request writes the same bytes from either.
 //! - `protocol_edit` makes one edit to a Protocol's spec, through the same write
 //!   path `arc edit-protocol` takes, and returns the edited step list.
+//! - `run_checks` reads a run's checks, samples and measures from its record, the JSON
+//!   `arc runs show --json` prints, both from `notify::checks_json`.
 //! - `history_list` and `history_restore` list the recorded states of a Protocol's
 //!   spec, or of one file beside it, and roll it back to one, as `arc history list
 //!   --json` and `arc history restore` do.
@@ -303,6 +305,9 @@ fn protocol_run_schema() -> Value {
 // operator_describe
 // ─────────────────────────────────────────────────────────────────────────────
 
+/// The operators arc holds, or one's `with:` schema: `arc operator describe`'s
+/// answer, from the same two functions, with a hint for an agent added to the
+/// listing.
 fn operator_describe(args: &Value) -> ToolResult {
     match args.get("operator").and_then(Value::as_str) {
         None => {
@@ -349,7 +354,8 @@ fn operator_describe_schema() -> Value {
 fn step_describe(args: &Value) -> ToolResult {
     let dir = dir_arg(args)?;
     let step = required_string(args, "step")?;
-    crate::step_describe::step_describe(&dir, step)
+    let target = target_arg(args)?;
+    crate::step_describe::step_describe(&dir, step, target.as_deref())
         .map(ToolOutput::json)
         .map_err(|e| e.to_string())
 }
@@ -365,6 +371,10 @@ fn step_describe_schema() -> Value {
             "dir": {
                 "type": "string",
                 "description": "Protocol directory (where arcform.yaml lives). Defaults to the server's working directory."
+            },
+            "target": {
+                "type": "string",
+                "description": "Describe the step as a run on this target sees it (its parameter values, dotenv files and run state), a target arcform.yaml's `targets:` declares. Defaults to ARC_TARGET in the server's environment when set, else no target."
             }
         },
         "required": ["step"]
@@ -521,7 +531,27 @@ fn operation_record(args: &Value) -> ToolResult {
 /// root, reached by [`HistoryWay::MCP`](crate::history::HistoryWay::MCP). A tool
 /// that writes a version opens the store here, so every version `arc mcp`
 /// writes names `mcp` and none can name another.
+/// The handle names the author [`HistoryAuthor::resolve`] finds: an `--author` given
+/// to `arc mcp` or `$ARCFORM_AUTHOR` first, then the name the client gave for itself
+/// in the `initialize` handshake, then the explorer's configured name and the
+/// account's.
+///
+/// [`HistoryAuthor::resolve`]: crate::author::HistoryAuthor::resolve
 fn open_history() -> Result<crate::history::LocalHistory, String> {
+    let history = open_history_to_read()?;
+    let client = super::client_name();
+    let author =
+        crate::author::HistoryAuthor::resolve(crate::cli::declared_author(), client.as_deref())
+            .map_err(|e| e.to_string())?;
+    Ok(match author {
+        Some(author) => history.authored_by(author),
+        None => history,
+    })
+}
+
+/// The store as [`open_history`] opens it, naming no author: for a tool that writes
+/// no version, so an author setting arc cannot use stops no listing.
+fn open_history_to_read() -> Result<crate::history::LocalHistory, String> {
     crate::history::LocalHistory::open_default()
         .map(|history| history.reached_by(crate::history::HistoryWay::MCP))
         .map_err(|e| e.to_string())
@@ -534,6 +564,15 @@ fn required_string<'a>(args: &'a Value, key: &str) -> std::result::Result<&'a st
         None | Some(Value::Null) => Err(format!("`{key}` is required")),
         Some(other) => Err(format!("`{key}` must be a string, not {other}")),
     }
+}
+
+/// The target a tool's `target` argument names, else `ARC_TARGET` in the server's
+/// environment when set and not empty, as `arc run` chooses one and `protocol_run`'s
+/// child `arc run` reads it.
+fn target_arg(args: &Value) -> std::result::Result<Option<String>, String> {
+    Ok(crate::manifest::chosen_target(
+        optional_string(args, "target")?.map(String::from),
+    ))
 }
 
 /// The string `key` of a tool's arguments, `None` when absent or null, refused by
@@ -629,18 +668,22 @@ fn edit_string(args: &Value, key: &str) -> std::result::Result<String, String> {
     required_string(args, key).map(str::to_string)
 }
 
-/// The index `key` of an edit's arguments, refused by name when absent or not a
-/// non-negative whole number.
-fn edit_index(args: &Value, key: &str) -> std::result::Result<usize, String> {
+/// A reorder's `key` (`from` or `to`) as `arc edit-protocol reorder` takes
+/// it: a non-negative whole number is an index, and a string is a name
+/// (`name=load`, `before=load`, `after=load`), checked by the command's own
+/// parsing. Refused by name when absent or anything else.
+fn reorder_place(args: &Value, key: &str) -> std::result::Result<String, String> {
+    let refused = |other: &dyn std::fmt::Display| {
+        format!(
+            "`{key}` must be a non-negative whole number or a string such as \
+             `name=load`, `before=load` or `after=load`, not {other}"
+        )
+    };
     match args.get(key) {
-        Some(Value::Number(n)) => n
-            .as_u64()
-            .and_then(|n| usize::try_from(n).ok())
-            .ok_or_else(|| format!("`{key}` must be a non-negative whole number, not {n}")),
+        Some(Value::Number(n)) => n.as_u64().map(|n| n.to_string()).ok_or_else(|| refused(n)),
+        Some(Value::String(place)) if place.contains('=') => Ok(place.clone()),
         None | Some(Value::Null) => Err(format!("`{key}` is required")),
-        Some(other) => Err(format!(
-            "`{key}` must be a non-negative whole number, not {other}"
-        )),
+        Some(other) => Err(refused(other)),
     }
 }
 
@@ -676,8 +719,8 @@ fn protocol_edit(args: &Value) -> ToolResult {
         "delete" => EditOp::Delete { path },
         "reorder" => EditOp::Reorder {
             path,
-            from: edit_index(args, "from")?,
-            to: edit_index(args, "to")?,
+            from: reorder_place(args, "from")?,
+            to: reorder_place(args, "to")?,
         },
         other => {
             return Err(format!(
@@ -698,9 +741,9 @@ fn protocol_edit_schema() -> Value {
         "properties": {
             "edit": { "type": "string", "enum": ["replace", "rewrite", "add", "append", "delete", "reorder"], "description": "Which edit to make." },
             "path": { "type": "string", "description": "Where in arcform.yaml: dot-separated mapping keys with zero-based [N] sequence indices, such as `steps[2].command` or `params.port.default`, or [name=<name>] for the sequence item whose `name` key is <name>, such as `steps[name=load].command`, which stays on that step when another writer adds or moves steps; `.` alone is the manifest root (only `add` takes it)." },
-            "value": { "type": "string", "description": "replace and add: the new value, spliced verbatim; a multi-line value arrives already indented for where it lands." },
-            "from": { "description": "rewrite: the text to change, which must occur exactly once in the value at `path`. reorder: the index the item is at (a whole number)." },
-            "to": { "description": "rewrite: the text that replaces it. reorder: the index the item should end up at (a whole number)." },
+            "value": { "type": "string", "description": "replace and add: the new YAML value, spliced verbatim; a string holding YAML syntax (`: `, `#`, a leading indicator, or surrounding spaces) must carry YAML quotes inside the string, and a multi-line value arrives already indented for where it lands." },
+            "from": { "description": "rewrite: the text to change, which must occur exactly once in the value at `path`. reorder: the item to move, by its index (a whole number) or as `name=<name>` for the item whose `name` key is <name>." },
+            "to": { "description": "rewrite: the text that replaces it. reorder: where it goes; with an index `from`, the index it should end up at (a whole number); with a named `from`, `before=<name>` or `after=<name>`, next to the item of that name, which stays right when another writer adds or moves steps." },
             "key": { "type": "string", "description": "add: the key to add to the mapping at `path`." },
             "item": { "type": "string", "description": "append: the item to append to the sequence at `path`; for a block sequence it carries its own pre-indented `- ` line(s)." },
             "dir": { "type": "string", "description": "Protocol directory (where arcform.yaml lives). Defaults to the current directory." }
@@ -724,10 +767,32 @@ fn optional_file(args: &Value) -> std::result::Result<Option<PathBuf>, String> {
 fn history_list(args: &Value) -> ToolResult {
     let dir = dir_arg(args)?;
     let file = optional_file(args)?;
-    let history = open_history()?;
+    let history = open_history_to_read()?;
     crate::cli::history_entries_json(&dir, file.as_deref(), &history)
         .map(ToolOutput::json)
         .map_err(|e| e.to_string())
+}
+
+/// A run's checks and measures, as `arc runs show --json` prints them: the newest run's,
+/// or the one `run` names.
+fn run_checks(args: &Value) -> ToolResult {
+    let dir = dir_arg(args)?;
+    let run = args.get("run").and_then(Value::as_str);
+    let target = target_arg(args)?;
+    let contract =
+        crate::contract::load_contract(&dir, run, target.as_deref()).map_err(|e| e.to_string())?;
+    Ok(ToolOutput::json(crate::notify::checks_json(&contract)))
+}
+
+fn run_checks_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "run": { "type": "string", "description": "The run's id, as protocol_run's contract gives it in run.run_id. Defaults to the newest run." },
+            "dir": { "type": "string", "description": "Protocol directory (where arcform.yaml lives). Defaults to the current directory." },
+            "target": { "type": "string", "description": "Only a run on this target, a target arcform.yaml's `targets:` declares: the newest run on it, and a `run` of another target's run is refused. Defaults to ARC_TARGET in the server's environment when set, else a run on any target." }
+        }
+    })
 }
 
 fn history_list_schema() -> Value {
@@ -889,6 +954,50 @@ fn sql_record_schema() -> Value {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
+// sql_rewrite
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// Rewrite an existing SQL step's model in place from new SQL.
+///
+/// The request is handed to the rewrite path `arc sql rewrite` takes, so the two
+/// write the same bytes. `dir` defaults to `.`. The result names the step, the
+/// model, under `operation` the long name of the operation the SQL was written
+/// as, `null` when the model is now the analyst's own SQL, with the table under
+/// `on`, and `changed`, false when the file already held it. A refusal is an
+/// error result naming what was wrong, with the Protocol's directory untouched.
+fn sql_rewrite(args: &Value) -> ToolResult {
+    let dir = PathBuf::from(optional_string(args, "dir")?.unwrap_or("."));
+    let sql = required_string(args, "sql")?;
+    let step = required_string(args, "step")?;
+    let history = open_history()?;
+    let rewritten =
+        crate::record::rewrite_sql(&dir, step, sql, &history).map_err(|e| e.to_string())?;
+    let (operation, on) = match rewritten.operation {
+        Some((operation, on)) => (json!(operation), json!(on)),
+        None => (Value::Null, Value::Null),
+    };
+    Ok(ToolOutput::json(json!({
+        "step": step,
+        "model": rewritten.model.display().to_string(),
+        "operation": operation,
+        "on": on,
+        "changed": rewritten.changed,
+    })))
+}
+
+fn sql_rewrite_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "sql": { "type": "string", "description": "The new SQL: one statement or a script of several, as typed. It may be the model's current text, edited; arc reads off its own header and `CREATE OR REPLACE TABLE` line." },
+            "step": { "type": "string", "description": "The name of the SQL step whose model is rewritten." },
+            "dir": { "type": "string", "description": "Protocol directory (where arcform.yaml lives). Defaults to the current directory." }
+        },
+        "required": ["sql", "step"]
+    })
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
 // protocol_create
 // ─────────────────────────────────────────────────────────────────────────────
 
@@ -1001,32 +1110,105 @@ fn protocol_write_file_schema() -> Value {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// report_write
+// report_write and report_check
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Write the report of a Protocol's run, as `arc report write` does: both call
-/// `write_report`. `dir` defaults to `.`. The result names the report's `path`.
+fn guard_status_json(status: &crate::report_resolve::GuardStatus) -> Value {
+    use crate::report_resolve::GuardStatus;
+    match status {
+        GuardStatus::Passed => json!({ "status": "passed" }),
+        GuardStatus::Failed {
+            name,
+            risk,
+            rows_returned,
+        } => json!({
+            "status": "failed",
+            "name": name,
+            "risk": risk,
+            "rows_returned": rows_returned,
+        }),
+        GuardStatus::NotRun { name } => json!({
+            "status": "not_run",
+            "name": name,
+        }),
+    }
+}
+
+fn diagnostic_json(diag: &crate::report_resolve::ReportDiagnostic) -> Value {
+    use crate::report_resolve::DiagnosticSeverity;
+    json!({
+        "line": diag.line,
+        "severity": match diag.severity {
+            DiagnosticSeverity::Error => "error",
+            DiagnosticSeverity::Warning => "warning",
+        },
+        "message": crate::report::format_diagnostic(diag),
+    })
+}
+
+/// Validate and write the Protocol's bound Markdown report, as `arc report write`
+/// does: both call `write_report`. `dir` defaults to `.`.
 fn report_write(args: &Value) -> ToolResult {
     let dir = dir_arg(args)?;
     let prose = required_string(args, "prose")?;
-    let run = optional_string(args, "run")?;
+    let target = target_arg(args)?;
     let history = open_history()?;
-    let path =
-        crate::report::write_report(&dir, prose, run, &history).map_err(|e| e.to_string())?;
-    Ok(ToolOutput::json(
-        json!({ "path": path.display().to_string() }),
-    ))
+    let written = crate::report::write_report(&dir, prose, target.as_deref(), &history)
+        .map_err(|e| e.to_string())?;
+    let failed_guards: Vec<Value> = written
+        .failed_guards
+        .iter()
+        .map(guard_status_json)
+        .collect();
+    Ok(ToolOutput::json(json!({
+        "path": written.path.display().to_string(),
+        "bindings_checked": written.bindings_checked,
+        "charts_checked": written.charts_checked,
+        "guards_checked": written.guards_checked,
+        "warnings": written.warnings,
+        "failed_guards": failed_guards,
+    })))
 }
 
 fn report_write_schema() -> Value {
     json!({
         "type": "object",
         "properties": {
-            "prose": { "type": "string", "description": "Your part of the report: the answer, its caveats and the next steps. arc adds the sections it knows from the run." },
-            "run": { "type": "string", "description": "The run whose contract to use. Defaults to the newest run." },
-            "dir": { "type": "string", "description": "Protocol directory (where arcform.yaml lives). Defaults to the current directory." }
+            "prose": { "type": "string", "description": "The bound Markdown report to write verbatim to `report.md` (or the path in `arcform.yaml`'s `report:` field). May include YAML frontmatter, `{{ measures.<step>.<col> }}` / `{{ tables.<table>... }}` / `{{ run.<field> }}` value bindings, `{{ table(...) }}` directives, `![alt](charts/<name>.yaml)` chart embeds, and `<!-- guard: <check> --> ... <!-- /guard -->` narrative guards; no static sections are appended." },
+            "dir": { "type": "string", "description": "Protocol directory (where arcform.yaml lives). Defaults to the current directory." },
+            "target": { "type": "string", "description": "Validate against this target's database and newest run, a target arcform.yaml's `targets:` declares. Defaults to ARC_TARGET in the server's environment when set, else the newest run." }
         },
         "required": ["prose"]
+    })
+}
+
+/// Validate the Protocol's bound Markdown report on disk, as `arc report check`
+/// does. Diagnostics and failed guards are returned as structured fields
+/// (`ok: false`), not an error.
+fn report_check(args: &Value) -> ToolResult {
+    let dir = dir_arg(args)?;
+    let target = target_arg(args)?;
+    let result = crate::report_resolve::check_report_for_target(&dir, target.as_deref())
+        .map_err(|e| e.to_string())?;
+    let diagnostics: Vec<Value> = result.diagnostics.iter().map(diagnostic_json).collect();
+    let failed_guards: Vec<Value> = result.failed_guards.iter().map(guard_status_json).collect();
+    Ok(ToolOutput::json(json!({
+        "ok": !result.has_errors(),
+        "bindings_checked": result.bindings_checked,
+        "charts_checked": result.charts_checked,
+        "guards_checked": result.guards_checked,
+        "diagnostics": diagnostics,
+        "failed_guards": failed_guards,
+    })))
+}
+
+fn report_check_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "dir": { "type": "string", "description": "The Protocol's directory. Defaults to the server's working directory." },
+            "target": { "type": "string", "description": "Validate against this target's database and newest run, a target arcform.yaml's `targets:` declares. Defaults to ARC_TARGET in the server's environment when set, else the newest run." }
+        }
     })
 }
 
@@ -1043,7 +1225,8 @@ fn table_describe(args: &Value) -> ToolResult {
         Some(Value::String(dir)) => PathBuf::from(dir),
         Some(other) => return Err(format!("`dir` must be a string, not {other}")),
     };
-    crate::inspect::describe_table(&dir, table)
+    let target = target_arg(args)?;
+    crate::inspect::describe_table(&dir, table, target.as_deref())
         .map(ToolOutput::json)
         .map_err(|e| e.to_string())
 }
@@ -1053,7 +1236,8 @@ fn table_describe_schema() -> Value {
         "type": "object",
         "properties": {
             "table": { "type": "string", "description": "The table or view to describe: a bare name, or schema.table." },
-            "dir": { "type": "string", "description": "The Protocol's directory. Defaults to the server's working directory." }
+            "dir": { "type": "string", "description": "The Protocol's directory. Defaults to the server's working directory." },
+            "target": { "type": "string", "description": "Read the database a run on this target uses, a target arcform.yaml's `targets:` declares, as `arc run --target` does. Defaults to ARC_TARGET in the server's environment when set, else the database a run on no target uses." }
         },
         "required": ["table"]
     })
@@ -1069,7 +1253,8 @@ fn table_describe_schema() -> Value {
 /// `to_move`, with the place `chart_move_panels` would move it to.
 fn chart_check(args: &Value) -> ToolResult {
     let dir = dir_arg(args)?;
-    let checked = crate::chart_check::check_charts(&dir)
+    let target = target_arg(args)?;
+    let checked = crate::chart_check::check_charts_for_target(&dir, target.as_deref())
         .map_err(|e| e.to_string())?
         .1;
     let files: Vec<Value> = checked
@@ -1112,11 +1297,21 @@ fn chart_move_panels(args: &Value) -> ToolResult {
     Ok(ToolOutput::json(json!({ "moved": moved })))
 }
 
-fn chart_check_schema() -> Value {
+fn chart_move_panels_schema() -> Value {
     json!({
         "type": "object",
         "properties": {
             "dir": { "type": "string", "description": "The Protocol's directory. Defaults to the server's working directory." }
+        }
+    })
+}
+
+fn chart_check_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "dir": { "type": "string", "description": "The Protocol's directory. Defaults to the server's working directory." },
+            "target": { "type": "string", "description": "Read the database a run on this target uses, a target arcform.yaml's `targets:` declares, as `arc run --target` does. Defaults to ARC_TARGET in the server's environment when set, else the database a run on no target uses." }
         }
     })
 }
@@ -1157,7 +1352,8 @@ fn table_profile(args: &Value) -> ToolResult {
                 .ok_or_else(|| format!("`sample_size` must be a whole number, not {value}"))?,
         ),
     };
-    crate::inspect::profile_table(&dir, table, format, sample_size)
+    let target = target_arg(args)?;
+    crate::inspect::profile_table(&dir, table, format, sample_size, target.as_deref())
         .map(ToolOutput::json)
         .map_err(|e| e.to_string())
 }
@@ -1169,7 +1365,8 @@ fn table_profile_schema() -> Value {
             "table": { "type": "string", "description": "The table or view to profile: a bare name, or schema.table." },
             "format": { "type": "string", "enum": ["json", "json-schema"], "default": "json", "description": "json gives each column's type; json-schema gives a JSON Schema the rows pass, which protocol_write_file can save as schemas/<name>.json." },
             "sample_size": { "type": "integer", "minimum": 1, "description": "The most rows to copy and profile. Defaults to FineType's 100." },
-            "dir": { "type": "string", "description": "The Protocol's directory. Defaults to the server's working directory." }
+            "dir": { "type": "string", "description": "The Protocol's directory. Defaults to the server's working directory." },
+            "target": { "type": "string", "description": "Read the database a run on this target uses, a target arcform.yaml's `targets:` declares, as `arc run --target` does. Defaults to ARC_TARGET in the server's environment when set, else the database a run on no target uses." }
         },
         "required": ["table"]
     })
@@ -1182,7 +1379,8 @@ fn table_validate(args: &Value) -> ToolResult {
     let table = required_string(args, "table")?;
     let schema = required_string(args, "schema")?;
     let dir = dir_arg(args)?;
-    crate::inspect::validate_table(&dir, table, std::path::Path::new(schema))
+    let target = target_arg(args)?;
+    crate::inspect::validate_table(&dir, table, std::path::Path::new(schema), target.as_deref())
         .map(ToolOutput::json)
         .map_err(|e| e.to_string())
 }
@@ -1193,7 +1391,8 @@ fn table_validate_schema() -> Value {
         "properties": {
             "table": { "type": "string", "description": "The table or view to validate: a bare name, or schema.table." },
             "schema": { "type": "string", "description": "The JSON Schema file, relative to the Protocol's directory and inside it (e.g. schemas/orders.json)." },
-            "dir": { "type": "string", "description": "The Protocol's directory. Defaults to the server's working directory." }
+            "dir": { "type": "string", "description": "The Protocol's directory. Defaults to the server's working directory." },
+            "target": { "type": "string", "description": "Read the database a run on this target uses, a target arcform.yaml's `targets:` declares, as `arc run --target` does. Defaults to ARC_TARGET in the server's environment when set, else the database a run on no target uses." }
         },
         "required": ["table", "schema"]
     })
@@ -1220,7 +1419,8 @@ fn sql_query(args: &Value) -> ToolResult {
             .and_then(|n| usize::try_from(n).ok())
             .ok_or_else(|| format!("`limit` must be a whole number, not {value}"))?,
     };
-    crate::inspect::query(&dir, sql, limit)
+    let target = target_arg(args)?;
+    crate::inspect::query(&dir, sql, limit, target.as_deref())
         .map(ToolOutput::json)
         .map_err(|e| e.to_string())
 }
@@ -1231,7 +1431,8 @@ fn sql_query_schema() -> Value {
         "properties": {
             "sql": { "type": "string", "description": "One or more SELECT statements, separated by `;`." },
             "dir": { "type": "string", "description": "The Protocol's directory. Defaults to the server's working directory." },
-            "limit": { "type": "integer", "minimum": 0, "maximum": 100000, "description": "The most rows returned for each statement. Defaults to 100; at most 100000." }
+            "limit": { "type": "integer", "minimum": 0, "maximum": 100000, "description": "The most rows returned for each statement. Defaults to 100; at most 100000." },
+            "target": { "type": "string", "description": "Read the database a run on this target uses, a target arcform.yaml's `targets:` declares, as `arc run --target` does. Defaults to ARC_TARGET in the server's environment when set, else the database a run on no target uses." }
         },
         "required": ["sql"]
     })
@@ -1298,10 +1499,17 @@ pub(super) fn tools() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "protocol_edit",
-            description: "Make one edit to a Protocol's arcform.yaml, as `arc edit-protocol` does: replace a value, rewrite one fragment of it, add a key, append a sequence item, delete an element or reorder a sequence, addressed by a path such as `steps[2].command`, or `steps[name=load].command` for the step named `load` wherever it stands, looked up in the file as it is edited. The edit is applied to the file's bytes, so every byte it does not target survives (comments, key order, quoting), and is checked by the loader before anything is written; one that does not apply or does not load is refused with the file untouched. The state replaced is kept in history. Returns the edited Protocol's steps. Runs nothing.",
+            description: "Make one edit to a Protocol's arcform.yaml, as `arc edit-protocol` does: replace a value, rewrite one fragment of it, add a key, append a sequence item, delete an element or reorder a sequence (moving a step by name to before or after another named step, or by index), addressed by a path such as `steps[2].command`, or `steps[name=load].command` for the step named `load` wherever it stands, looked up in the file as it is edited. The edit is applied to the file's bytes, so every byte it does not target survives (comments, key order, quoting), and is checked by the loader before anything is written; one that does not apply or does not load is refused with the file untouched. The state replaced is kept in history. Returns the edited Protocol's steps. Runs nothing.",
             input_schema: protocol_edit_schema,
             handler: protocol_edit,
             annotations: Annotations::EDITS,
+        },
+        ToolDef {
+            name: "run_checks",
+            description: "Read how a run's checks fared, from its run log: `outcome`, `status` (passed, warned or failed), `checks_summary`, every check with its `risk`, `severity`, `success`, `rows_returned`, `sample` rows and `sample_columns` (and `error` when its query did not run), every measure under the step that took it, and `notify`, how the webhook went. The newest run's unless `run` names one. Read a failed or warned check's risk and sample to see what is wrong in the data or the Protocol. Changes nothing.",
+            input_schema: run_checks_schema,
+            handler: run_checks,
+            annotations: Annotations::READ_ONLY,
         },
         ToolDef {
             name: "history_list",
@@ -1332,6 +1540,13 @@ pub(super) fn tools() -> Vec<ToolDef> {
             annotations: Annotations::WRITES,
         },
         ToolDef {
+            name: "sql_rewrite",
+            description: "Rewrite an existing SQL step's model in place from new SQL; the step keeps its name, its place in arcform.yaml and its file. A statement sql_recognise reads as an operation is written as that operation's generated model, header and operation record included. Any other statement, an edit past what the step's operation covers among them, makes the file the explorer's own SQL with no `-- generated:` line (a SELECT behind `CREATE OR REPLACE TABLE \"<step>\" AS`); a script of several statements is written as typed. DuckDB parses the SQL first; the text the file held is kept in history. Runs nothing.",
+            input_schema: sql_rewrite_schema,
+            handler: sql_rewrite,
+            annotations: Annotations::EDITS,
+        },
+        ToolDef {
             name: "protocol_create",
             description: "Make a new Protocol in a directory, as `arc create-protocol` does: writes arcform.yaml with no steps, and the .gitignore and .gitattributes beside it. Refuses a directory that already holds an arcform.yaml and leaves it as it was. Runs nothing.",
             input_schema: protocol_create_schema,
@@ -1354,10 +1569,17 @@ pub(super) fn tools() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "report_write",
-            description: "Write report.md beside a Protocol, as `arc report write` does: your `prose` (the answer, its caveats and the next steps) first, then three sections arc writes from the run's contract. \"How this was derived\" lists each step in order with its description, status and the tables it made with their row counts; \"Charts\" lists each chart and dashboard with its title and anything chart_check would say of it; \"Run\" gives the run id, when it finished, its outcome and each asset's content hash. Uses the newest run unless `run` names one; arc's sections follow your prose, so leave your own headings out of it. The chart findings are checked against the Protocol's current database, not the run's (or, before it has one, against the tables its steps make), and a database that cannot be opened is noted in the section instead of stopping the report. Replaces a report already there, and the state it replaces is kept in its history. A Protocol that has not run, or a `run` with no contract, is refused with nothing written: run the Protocol first with protocol_run. Runs nothing.",
+            description: "Validate and write the Protocol's bound Markdown report (report.md, or the path in arcform.yaml's `report:` field), as `arc report write` does: writes your `prose` verbatim with no static sections appended. Validates YAML frontmatter, `{{ measures.<step>.<col> }}`, `{{ tables.<table>... }}`, `{{ run.<field> }}`, `{{ table(...) }}`, `![alt](charts/<name>.yaml)` chart embeds, and `<!-- guard: <check> -->` narrative guards against the latest green run and database before writing. Refuses syntax, stale-edit, missing-run, chart or binding errors with nothing written; a failing `severity: warn` guard writes the report and reports the guard warning in `warnings` and `failed_guards`. Replaces an existing report and keeps what it replaces in local history. Runs nothing.",
             input_schema: report_write_schema,
             handler: report_write,
             annotations: Annotations::EDITS,
+        },
+        ToolDef {
+            name: "report_check",
+            description: "Validate the Protocol's bound Markdown report (report.md, or the path in arcform.yaml's `report:` field) against its latest run, database and charts, as `arc report check` does. Checks syntax, value bindings, table directives, chart embeds, stale edits and narrative guards without writing any file or running any step. Returns `ok`, checked counts, line-numbered `diagnostics` and `failed_guards`.",
+            input_schema: report_check_schema,
+            handler: report_check,
+            annotations: Annotations::READ_ONLY,
         },
         ToolDef {
             name: "chart_check",
@@ -1369,7 +1591,7 @@ pub(super) fn tools() -> Vec<ToolDef> {
         ToolDef {
             name: "chart_move_panels",
             description: "Move each file under panels/ of a Protocol written before charts/ and dashboards/ to dashboards/ under the same name, as `arc chart move-panels` does, so panels/ is left for the Panel. Brightfield draws dashboards/ from its first release after v0.1.9; v0.1.9 and earlier draw only panels/, so move only for a user with a newer Brightfield. Each moved file is recorded in its history, and panels/ is removed once empty. Refused with nothing moved when a name is already taken in dashboards/. Returns `moved`, each move's `from` and `to`. Runs nothing.",
-            input_schema: chart_check_schema,
+            input_schema: chart_move_panels_schema,
             handler: chart_move_panels,
             annotations: Annotations::EDITS,
         },
@@ -1389,7 +1611,7 @@ pub(super) fn tools() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "table_validate",
-            description: "Validate a table or view in a Protocol's database against a JSON Schema file of the Protocol, in DuckDB with FineType's extension (the FINETYPE_DUCKDB_EXT environment variable names it; without it the call is refused). Returns `valid` and, for each column, `total`, `rejects` and a `sample_message`; rejected rows give `valid` false, not an error. A schema outside the Protocol's folder is refused. Opens the database read-only.",
+            description: "Validate a table or view in a Protocol's database against a JSON Schema file of the Protocol, in DuckDB with FineType's extension (loaded from FINETYPE_DUCKDB_EXT when set, else DuckDB's community finetype extension on first use). Returns `valid` and, for each column, `total`, `rejects` and a `sample_message`; rejected rows give `valid` false, not an error. A schema outside the Protocol's folder is refused. Opens the database read-only.",
             input_schema: table_validate_schema,
             handler: table_validate,
             annotations: Annotations::READS_OPEN,
@@ -1407,6 +1629,64 @@ pub(super) fn tools() -> Vec<ToolDef> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // The tools that read a Protocol's database or run logs take `target`, and read the
+    // database a run on it uses; a target that is not a string is refused by name.
+    #[test]
+    fn the_reading_tools_take_a_target() {
+        for schema in [
+            table_describe_schema(),
+            table_profile_schema(),
+            table_validate_schema(),
+            sql_query_schema(),
+            chart_check_schema(),
+            step_describe_schema(),
+            run_checks_schema(),
+            report_write_schema(),
+            report_check_schema(),
+        ] {
+            assert_eq!(schema["properties"]["target"]["type"], "string", "{schema}");
+        }
+        assert!(
+            chart_move_panels_schema()["properties"]
+                .get("target")
+                .is_none(),
+            "moving panels reads no database"
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("arcform.yaml"),
+            "name: p\ndb: run.duckdb\ntargets:\n  prod:\n    db: prod.duckdb\nsteps: []\n",
+        )
+        .unwrap();
+        duckdb::Connection::open(dir.path().join("run.duckdb"))
+            .unwrap()
+            .execute_batch("CREATE TABLE t AS SELECT 'none' AS label")
+            .unwrap();
+        duckdb::Connection::open(dir.path().join("prod.duckdb"))
+            .unwrap()
+            .execute_batch("CREATE TABLE t AS SELECT 'prod' AS label")
+            .unwrap();
+        let d = dir.path().display().to_string();
+        let label = |target: Value| {
+            let answer =
+                sql_query(&json!({ "sql": "SELECT label FROM t", "dir": d, "target": target }))
+                    .unwrap()
+                    .structured
+                    .unwrap();
+            answer["results"][0]["rows"][0][0].clone()
+        };
+        assert_eq!(label(json!("prod")), json!("prod"));
+        let described =
+            table_describe(&json!({ "table": "t", "dir": d, "target": "prod" })).unwrap();
+        assert_eq!(described.structured.unwrap()["row_count"], 1);
+
+        let err = sql_query(&json!({ "sql": "SELECT 1", "dir": d, "target": 7 })).unwrap_err();
+        assert!(err.contains("`target` must be a string"), "{err}");
+        let err = sql_query(&json!({ "sql": "SELECT 1", "dir": d, "target": "qa" })).unwrap_err();
+        assert!(err.contains("'qa' is not declared"), "{err}");
+    }
 
     #[test]
     fn operator_describe_lists_the_catalog() {
@@ -1695,5 +1975,21 @@ mod tests {
             strip_ansi("\u{1b}[2m[hook]\u{1b}[0m \u{1b}[1;31msetup\u{1b}[0m ...\nplain"),
             "[hook] setup ...\nplain"
         );
+    }
+
+    #[test]
+    fn report_tools_refuse_missing_or_non_string_arguments() {
+        let err = report_write(&json!({})).unwrap_err();
+        assert!(err.contains("`prose` is required"), "{err}");
+        let err = report_write(&json!({ "prose": 7 })).unwrap_err();
+        assert!(err.contains("`prose` must be a string, not 7"), "{err}");
+        let err = report_write(&json!({ "prose": "hi", "dir": 7 })).unwrap_err();
+        assert!(err.contains("`dir` must be a string, not 7"), "{err}");
+        let err = report_write(&json!({ "prose": "hi", "target": 7 })).unwrap_err();
+        assert!(err.contains("`target` must be a string, not 7"), "{err}");
+        let err = report_check(&json!({ "dir": 7 })).unwrap_err();
+        assert!(err.contains("`dir` must be a string, not 7"), "{err}");
+        let err = report_check(&json!({ "target": 7 })).unwrap_err();
+        assert!(err.contains("`target` must be a string, not 7"), "{err}");
     }
 }

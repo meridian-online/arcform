@@ -1,8 +1,8 @@
 ---
 name: building-and-checking-a-protocol
-description: "Use once the data is profiled and its quality findings are reported (and, past a quick look, agreed), to turn it into the tables that answer the question, and again whenever a run looks wrong. Records each step into the Protocol (raw, then cleaned and conformed, then aggregated, one purpose and one description per step), choosing the step kind in order: an operation arc holds, then SQL, then an operator for fetching, matching, embedding or export, and a shell command last. Runs the Protocol, reads the run record rather than the exit status (the run's outcome, each step's status, each table's row count), traces an empty or wrong table upstream to the step that caused it, and undoes edits through history. Do not use it to compute an answer outside the Protocol, or to fix a table by hand."
+description: "Use once the data is profiled and its quality findings are reported (and, past a quick look, agreed), to turn it into the tables that answer the question, and again whenever a run looks wrong. Records each step into the Protocol (raw, then cleaned and conformed, then aggregated, one purpose and one description per step), choosing the step kind in order: an operation arc holds, then SQL, then an operator for fetching, matching, embedding or export, and a shell command last. Runs the Protocol, reads the run log rather than the exit status (the run's outcome, each step's status, each table's row count), traces an empty or wrong table upstream to the step that caused it, and undoes edits through history. Do not use it to compute an answer outside the Protocol, or to fix a table by hand."
 metadata:
-  arc_version: "0.2.0"
+  arc_version: "0.3.0"
 ---
 
 # Building and checking a Protocol
@@ -13,7 +13,7 @@ Recording runs nothing. A run replaces the tables its steps make, and the files 
 
 Load `references/step-kinds.md` when you choose how to record a step. Load `references/tracing-a-wrong-table.md` when a table is empty, smaller than it should be, or holds the wrong numbers.
 
-**The worked Protocol** is `examples/brewtrend` in the arcform repository (github.com/meridian-online/arcform): six `http_fetch` steps with 24-hour preconditions, a raw load, a transform, a ranking with its Parquet export, and one shell command last, to print the top 20. Read it for the shape. Its SQL files were written by hand and each makes several tables; record yours one table per step.
+**The worked Protocol** is `examples/brewtrend` in the arcform repository (github.com/meridian-online/arcform): six `http_fetch` steps with 24-hour preconditions, a raw load, a transform, and a ranking with its Parquet export, with no shell command. Read it for the shape. Its SQL files were written by hand and each makes several tables; record yours one table per step.
 
 ## 1. Discover first
 
@@ -24,8 +24,8 @@ Before recording anything, know what the Protocol already makes and what arc can
 | Read the spec and its models | Read `arcform.yaml` and `models/` in the Protocol folder | `sql_query` with `sql`, `dir`: `SELECT content FROM read_text('<dir>/arcform.yaml')`, with the absolute path. Before the first run there is no database to query: the replies of the record tools you called are the spec |
 | List the operations arc holds | `arc operation list --json` | `operation_describe` (no arguments) |
 | Find an operation by another tool's word for it, such as `keep only` | `arc operation search --json "<words>"` | `operation_search` with `text` |
-| List the operators | None: the CLI has no listing; `arc operation describe <operator>` describes one | `operator_describe` with no arguments |
-| One operator's `with:` | `arc operation describe <operator>` | `operator_describe` with `operator` |
+| List the operators | `arc operator describe` | `operator_describe` with no arguments |
+| One operator's `with:` | `arc operator describe <operator>` | `operator_describe` with `operator` |
 | One operator step's values as set, in force and bounded by its input | `arc step describe <step> --dir <dir>` | `step_describe` with `step`, `dir` |
 | Each input table: rows, types, nulls | `arc table describe <table> --dir <dir>` | `table_describe` with `table`, `dir` |
 
@@ -47,7 +47,7 @@ Take the first that fits; `references/step-kinds.md` has the forms and the reaso
 
 1. **An operation arc holds**, when `sql_recognise` names one for your statement (`arc sql recognise "<statement>"`).
 2. **A SQL step** for any other statement: `sql_record` (`arc sql record`).
-3. **An operator** for fetching, entity resolution, embedding, projection, export or publishing: `operator_record` (`arc operator record`), with its `with:` from `operator_describe`.
+3. **An operator** for fetching, entity resolution, embedding, projection, export or publishing: `operator_record` (`arc operator record`), with its `with:` from `operator_describe` (`arc operator describe <operator>`).
 4. **A shell command**, last, only when none of these can do it.
 
 ## 4. Describe every step
@@ -64,20 +64,31 @@ Over MCP, `edit` is "add", `path` is "steps[name=<step>]" (the step named `<step
 
 | Step | CLI | MCP |
 | --- | --- | --- |
-| Run the Protocol and get its run record | `arc run` (in the Protocol folder) | `protocol_run` with `dir` |
-| Re-run every step, fresh or not | `arc run --force` | `protocol_run` with `dir`, `force` |
+| Run the Protocol and get its run log | `arc run --dir <dir>` | `protocol_run` with `dir` |
+| Run with a parameter override | `arc run --param <name>=<value> --dir <dir>` | `protocol_run` with `dir`, `params` |
+| Re-run every step, fresh or not | `arc run --force --dir <dir>` | `protocol_run` with `dir`, `force` |
+
+**Parameters for repeatable runs.** Declare parameters under `params:` in `arcform.yaml` as named objects (never a bare string such as `month: "2024-01"`). Because `arc create-protocol` writes an empty `params: {}` line, replace `params` (`protocol_edit` with `edit` set to "replace" and `path` set to "params") rather than adding a duplicate `params` key. Pass either a single-line flow mapping (`{month: {default: "2024-01"}}`) or a block value starting with a newline and indented under `params` (`\n  month:\n    default: "2024-01"`), which yields:
+
+```yaml
+params:
+  month:
+    default: "2024-01"
+```
+
+arc passes every resolved parameter to steps as the environment variable `ARC_PARAM_<NAME>` (uppercased). Read it inside SQL steps through DuckDB's `getenv('ARC_PARAM_MONTH')`, and inside shell or operator steps as `$ARC_PARAM_MONTH`.
 
 Before the first run of a fetch step, say that it reaches the network. A run skips each step whose inputs and SQL are unchanged, and each fetch inside its precondition's period. **Offer `force`; do not default to it.** It re-runs every step, and every fetch goes back to the network. Offer it when something arc cannot see has changed, such as a source updated within its 24-hour window, and say what it will re-fetch.
 
 ## 6. Read the result, not the exit status
 
-A run that exits 0 can still have made an empty table: a filter no row meets is a successful step. Read the run record in this order, every time.
+A run that exits 0 can still have made an empty table: a filter no row meets is a successful step. Read the run log in this order, every time.
 
-1. **`run.outcome`**: `success`, `partial` (some steps ran, then one failed) or `error`. Anything but `success` means a step failed; fix it first. From a shell, `arc run` prints the failing step's error and exits non-zero. Over MCP the run record carries no error text: take the failing step's model text from its `sql` entry in the record and run the SELECT after its `CREATE OR REPLACE TABLE` line with `sql_query`, which returns DuckDB's error in its place. Rewrite every relative file path in that SELECT (`read_csv('sales.csv')`) as an absolute path under the Protocol folder first: `sql_query` reads files from the server's working directory, not the Protocol's. For a failing operator or command step there is no MCP route to its error; ask the user to run `arc run` in the Protocol folder and paste what it prints.
+1. **`run.outcome`**: `success`, `partial` (some steps ran, then one failed) or `error`. Anything but `success` means a step failed; fix it first. From a shell, `arc run` prints the failing step's error and exits non-zero. Over MCP the run log carries no error text: take the failing step's model text from its `sql` entry in the record and run the SELECT after its `CREATE OR REPLACE TABLE` line with `sql_query`, which returns DuckDB's error in its place. Rewrite every relative file path in that SELECT (`read_csv('sales.csv')`) as an absolute path under the Protocol folder first: `sql_query` reads files from the server's working directory, not the Protocol's. For a failing operator or command step there is no MCP route to its error; ask the user to run `arc run` in the Protocol folder and paste what it prints.
 2. **Each step's `status.state`**: `success`, `failed` or `skipped`. A skip with a `skip_reason` (`hash_clean`, `precondition_modified_after`) was fresh. A skip with a null `skip_reason` never ran, because an earlier step failed.
 3. **Each asset's `row_count`**: every table should hold about the rows you expect. Zero, or far fewer than its input, is a finding: trace it with `references/tracing-a-wrong-table.md` before you go on.
 
-`protocol_run` returns the run record. From a shell, `arc run` prints each step's state and an asset graph with each table's rows (`large_sales [table, 0 rows]`); the full record is `build/.arcform/runs/<run-id>.json`, and `arc table describe` gives one table's `row_count`.
+`protocol_run` returns the run log. From a shell, `arc run` prints each step's state and an asset graph with each table's rows (`large_sales [table, 0 rows]`); the full record is `build/.arcform/runs/<run-id>.json`, and `arc table describe` gives one table's `row_count`.
 
 Here every step succeeds and the run exits 0, but the filter step's table is empty:
 
@@ -90,7 +101,7 @@ arc table describe large_sales
 "row_count": 0
 ```
 
-**Write a rule the data must keep as a check, not as a SQL step that calls `error()`.** Put the query that returns the rows breaking the rule in its own file, and add it to `arcform.yaml` as a `check:` step with a `risk:` line saying what would go wrong in the published data without it. No rows means it passes. The run record then shows the check by name, with how many rows broke the rule and a sample of them; a `sql:` step calling `error()` is just another failed step. A check stops the run by default; `severity: warn` lets the run carry on and report it. Keep `error()` for a load model that must stop the moment a source file looks wrong.
+**Write a rule the data must keep as a check, not as a SQL step that calls `error()`.** Put the query that returns the rows breaking the rule in its own file, and add it to `arcform.yaml` as a `check:` step with a `risk:` line saying what would go wrong in the published data without it. No rows means it passes. The run log then shows the check by name, with how many rows broke the rule and a sample of them; a `sql:` step calling `error()` is just another failed step. A check stops the run by default; `severity: warn` lets the run carry on and report it. Keep `error()` for a load model that must stop the moment a source file looks wrong.
 
 ```yaml
 - name: unique_orders
@@ -126,10 +137,12 @@ A restore keeps the state it replaces, so a wrong restore is undone by restoring
 | The run exits 0 and you are about to present | Read `run.outcome`, each step's `status.state` and each asset's `row_count` first |
 | A table has 0 rows | Trace it upstream with `references/tracing-a-wrong-table.md`; do not present from it |
 | `invalid manifest: duplicate step name` | A step of that name exists. To change it, delete it (`protocol_edit` with `edit` set to "delete", or `arc edit-protocol --dir <dir> delete 'steps[name=<step>]'`) and record it again |
-| `dependency order violation: step '<a>' reads asset '<b>' but ... runs after it` | Steps are recorded at the end. Move the reader after the step that makes its table: `arc edit-protocol --dir <dir> reorder steps <from> <to>` (`protocol_edit` with `edit` set to "reorder") |
+| `dependency order violation: step '<a>' reads asset '<b>' but ... runs after it` | Steps are recorded at the end. Move the reader after the step that makes its table: `arc edit-protocol --dir <dir> reorder steps name=<a> after=<maker>` (`protocol_edit` with `edit` set to "reorder") |
 | `sql_query` over `read_text` returns no rows | The path was relative, read from the server's working directory. Give the absolute path to the Protocol folder |
 | A replayed step's SELECT fails over MCP with `No files found that match the pattern` | `sql_query` reads relative paths from the server's working directory. Rewrite them as absolute paths under the Protocol folder |
 | `failed to parse arcform.yaml: mapping values are not allowed` after `protocol_edit` | The value has a colon and was written unquoted. Wrap it in double quotes inside the string, escaping `"` as `\"` and `\` as `\\`, or in single quotes with any `'` doubled |
+| `failed to parse arcform.yaml` after appending to `steps` | For a block sequence such as `steps`, pass a pre-indented block item starting with `- ` (never YAML flow syntax `{name: ...}`) |
+| `duplicate field params` or `expected struct Param` when declaring a parameter | `arcform.yaml` already holds `params: {}`: use `replace` on `params` (not `add`), passing either `{month: {default: "2024-01"}}` or a leading-newline indented block `\n  month:\n    default: "2024-01"` |
 | `no database for this Protocol yet` | The Protocol has not run. Run it, then look |
 | A run says `skipped (fresh)` after you changed a source | The step's inputs looked unchanged, or a fetch is inside its period. Offer `force`, saying what it re-fetches |
 | A step is `skipped`, its `skip_reason` null | It never ran: an earlier step failed. Fix that one |

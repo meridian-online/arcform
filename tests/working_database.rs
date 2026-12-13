@@ -4,7 +4,7 @@
 //! A Protocol whose `arcform.yaml` names no `db:` keeps its database in arc's data
 //! folder — `$ARCFORM_DB_DIR`, else `~/.arcform/db` — under a key made from the Protocol
 //! directory's canonical path, so the directory holds what the author wrote, what the
-//! steps produce and arc's run records, and a copy of it runs where it lands. Every test
+//! steps produce and arc's run logs, and a copy of it runs where it lands. Every test
 //! here points `ARCFORM_DB_DIR` at a directory of its own, so none writes into the
 //! developer's `~/.arcform`, and computes the database's path from that definition rather
 //! than reading it back from arc.

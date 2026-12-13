@@ -12,7 +12,7 @@
 use serde_json::{Value, json};
 
 use super::{Annotations, ToolDef, ToolOutput, ToolResult};
-use crate::finetype_cli::{ensure_min_version, finetype_bin, run_cli};
+use crate::finetype_cli::{ensure_min_version, ensure_nominations_version, finetype_bin, run_cli};
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Small argument readers
@@ -77,7 +77,12 @@ fn profile(args: &Value) -> ToolResult {
 }
 
 fn profile_with(bin: &str, args: &Value) -> ToolResult {
-    ensure_min_version(bin)?;
+    let nominations = opt_str(args, "nominations");
+    if nominations.is_some() {
+        ensure_nominations_version(bin)?;
+    } else {
+        ensure_min_version(bin)?;
+    }
     let file = opt_str(args, "file")
         .or_else(|| opt_str(args, "path"))
         .ok_or_else(|| "profile requires `file` (path to a CSV/JSON file)".to_string())?;
@@ -99,6 +104,10 @@ fn profile_with(bin: &str, args: &Value) -> ToolResult {
     }
     if opt_bool(args, "stats").unwrap_or(false) {
         cli.push("--stats".to_string());
+    }
+    if let Some(nominations) = nominations {
+        cli.push("--nominations".to_string());
+        cli.push(nominations.to_string());
     }
     let stdout = run_cli(bin, &cli, None)?;
     Ok(ToolOutput::from_cli(stdout))
@@ -219,7 +228,8 @@ fn profile_schema() -> Value {
         "type": "object",
         "properties": {
             "file": { "type": "string", "description": "Path to a CSV/JSON file to profile." },
-            "format": { "type": "string", "enum": ["json", "json-schema"], "default": "json", "description": "Output shape." },
+            "format": { "type": "string", "enum": ["json", "json-schema", "datapackage"], "default": "json", "description": "Output shape: per-column types (json), a table-level JSON Schema (json-schema), or a Frictionless Data Package descriptor (datapackage)." },
+            "nominations": { "type": "string", "description": "Path to a nominations file (conventionally `nominations.finetype.json`) declaring what columns are, taken as given instead of inferred. Needs finetype 0.6.60 or newer; the call is refused before profiling when the installed one is older." },
             "sample_size": { "type": "integer", "minimum": 1, "description": "Max values sampled per column." },
             "delimiter": { "type": "string", "description": "CSV delimiter (auto-detected when omitted)." },
             "stats": { "type": "boolean", "description": "Attach observed-data constraints to json-schema output." }
@@ -279,7 +289,7 @@ pub(super) fn tools() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "profile",
-            description: "Profile every column of a CSV/JSON file — semantic types, or a table-level JSON Schema (federates `finetype profile`).",
+            description: "Profile every column of a CSV/JSON file — semantic types, a table-level JSON Schema, or a Frictionless Data Package — optionally with declared column types (federates `finetype profile`).",
             input_schema: profile_schema,
             handler: profile,
             annotations: Annotations::READ_ONLY,
@@ -481,6 +491,51 @@ mod tests {
         assert!(
             err.contains("older than the minimum"),
             "gate message: {err}"
+        );
+    }
+
+    /// `nominations` holds the call to the release that added `--nominations`: 0.6.59
+    /// clears the general floor but is refused, naming the flag, before profiling;
+    /// 0.6.60 passes and gets the flag with the datapackage format.
+    #[cfg(unix)]
+    #[test]
+    fn profile_nominations_gate_on_the_release_that_added_the_flag() {
+        let args = json!({
+            "file": "contacts.csv",
+            "format": "datapackage",
+            "nominations": "nominations.finetype.json",
+        });
+
+        let old_dir = tempfile::tempdir().unwrap();
+        let old_bin = fake_finetype(old_dir.path(), "0.6.59");
+        let err = profile_with(old_bin.to_str().unwrap(), &args)
+            .expect_err("0.6.59 predates --nominations");
+        assert!(
+            err.contains("0.6.60") && err.contains("0.6.59") && err.contains("nominations"),
+            "refusal names both versions and the argument: {err}"
+        );
+        // Without nominations the same binary is above the general floor and runs.
+        profile_with(
+            old_bin.to_str().unwrap(),
+            &json!({ "file": "contacts.csv", "format": "datapackage" }),
+        )
+        .expect("0.6.59 profiles without nominations");
+
+        // A binary below both floors is refused for the nominations reason.
+        let older_dir = tempfile::tempdir().unwrap();
+        let older_bin = fake_finetype(older_dir.path(), "0.6.52");
+        let err = profile_with(older_bin.to_str().unwrap(), &args).unwrap_err();
+        assert!(err.contains("`nominations` needs"), "{err}");
+
+        let new_dir = tempfile::tempdir().unwrap();
+        let new_bin = fake_finetype(new_dir.path(), "0.6.60");
+        let out =
+            profile_with(new_bin.to_str().unwrap(), &args).expect("0.6.60 takes --nominations");
+        assert!(
+            out.text
+                .contains("--output datapackage --nominations nominations.finetype.json"),
+            "flags forwarded: {}",
+            out.text
         );
     }
 

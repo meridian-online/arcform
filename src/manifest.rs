@@ -19,6 +19,11 @@ pub struct Param {
     /// Default value. If None, the parameter is required (must be provided via CLI or dotenv).
     #[serde(default)]
     pub default: Option<String>,
+    /// The value the selected target's `params:` gives it, set when a run selects a
+    /// target (`Manifest::select_target`); never read from or written to `arcform.yaml` here.
+    /// It ranks below `--param` and above the dotenv files and the default.
+    #[serde(skip)]
+    pub target_value: Option<String>,
 }
 
 /// Retry policy for a step — retry on failure with exponential backoff.
@@ -31,6 +36,122 @@ pub struct RetryPolicy {
     /// Defaults to 1.0.
     #[serde(default = "default_backoff")]
     pub backoff_sec: f64,
+
+    /// The longest a single backoff may be, in seconds, after jitter. Unset: no cap.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_backoff_sec: Option<f64>,
+
+    /// How far each backoff may move at random either way, as a fraction of it between 0
+    /// and 1: `0.2` waits between 80% and 120% of the computed backoff, so Protocols that
+    /// failed on one source together do not retry it together. Defaults to 0, no jitter.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub jitter: f64,
+
+    /// The failures worth another attempt. Empty (the default): every failure a step can
+    /// retry, as before `on:` existed. Otherwise an attempt that fails is retried only when
+    /// the failure matches one entry, and the step fails at once when it matches none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub on: Vec<RetryOn>,
+}
+
+fn is_zero(value: &f64) -> bool {
+    *value == 0.0
+}
+
+/// One entry of `retry.on`: an exit code, or a kind of failure by name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum RetryOn {
+    /// The exit code a command step, or an operator's process, ended with.
+    ExitCode(i32),
+    /// A kind of failure by name.
+    Class(RetryClass),
+}
+
+/// The kinds of failure `retry.on` names. `timeout` is a step that ran out of time; the
+/// others are DuckDB's error type, the first `<Type> Error:` header on a line of the
+/// failure's message, at the line's start or after the `<context>: ` prefixes an operator
+/// adds (see `duckdb_error_is`). A SQL step's failure always carries one, and an
+/// operator's carries one when DuckDB raised the error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RetryClass {
+    Timeout,
+    Io,
+    Http,
+    Network,
+    Connection,
+    Transaction,
+    OutOfMemory,
+    Interrupt,
+}
+
+impl RetryClass {
+    /// The error type DuckDB prints for this class, as in `<type> Error: ...`; `None` for
+    /// `timeout`, which arc decides itself.
+    pub(crate) fn duckdb_error_type(self) -> Option<&'static str> {
+        match self {
+            RetryClass::Timeout => None,
+            RetryClass::Io => Some("IO"),
+            RetryClass::Http => Some("HTTP"),
+            RetryClass::Network => Some("Network"),
+            RetryClass::Connection => Some("Connection"),
+            RetryClass::Transaction => Some("TransactionContext"),
+            RetryClass::OutOfMemory => Some("Out of Memory"),
+            RetryClass::Interrupt => Some("INTERRUPT"),
+        }
+    }
+}
+
+/// Whether DuckDB's message `message` names `error_type` as its error type. On each line,
+/// the first DuckDB error header (`<Type> Error:`) decides: one at the line's start, or
+/// after the `<context>: ` prefixes an operator puts before DuckDB's message
+/// (`ducklake_write: attach the catalog: IO Error: ...`). A header after a quote, or after
+/// another header, is part of that error's text (`Binder Error: column "IO Error:"`).
+pub(crate) fn duckdb_error_is(message: &str, error_type: &str) -> bool {
+    message
+        .lines()
+        .any(|line| first_duckdb_error_type(line.trim_start()) == Some(error_type))
+}
+
+/// The type of the first DuckDB error header on `line`, as [`duckdb_error_is`] reads it.
+fn first_duckdb_error_type(line: &str) -> Option<&str> {
+    let mut rest = line;
+    loop {
+        if let Some((head, _)) = rest.split_once(" Error:")
+            && !head.is_empty()
+            && head.chars().all(|c| c.is_ascii_alphabetic() || c == ' ')
+        {
+            return Some(head);
+        }
+        // `Error: IO Error: ...` and `<context>: ...`: look past the prefix, never past an
+        // opening quote, where a header would be text inside the message. An apostrophe
+        // inside a word (`the catalogue's snapshots`) is not a quote.
+        let (prefix, after) = rest.split_once(": ")?;
+        if prefix.contains('"') || prefix.starts_with('\'') || prefix.contains(" '") {
+            return None;
+        }
+        rest = after;
+    }
+}
+
+impl RetryPolicy {
+    /// Whether a failed attempt is worth another under this policy: `exit_code` is the
+    /// failure's exit code and `message` its text, or `None` and `""` for a timeout.
+    pub(crate) fn retries(&self, exit_code: Option<i32>, message: &str) -> bool {
+        if self.on.is_empty() {
+            return true;
+        }
+        self.on.iter().any(|entry| match (entry, exit_code) {
+            (RetryOn::ExitCode(code), Some(failed)) => *code == failed,
+            (RetryOn::ExitCode(_), None) => false,
+            (RetryOn::Class(RetryClass::Timeout), code) => code.is_none(),
+            (RetryOn::Class(_), None) => false,
+            (RetryOn::Class(class), Some(_)) => class
+                .duckdb_error_type()
+                .is_some_and(|error_type| duckdb_error_is(message, error_type)),
+        })
+    }
 }
 
 fn default_backoff() -> f64 {
@@ -68,6 +189,13 @@ pub struct Manifest {
     /// `arc run` never writes this key.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub extensions: BTreeMap<String, BTreeMap<String, BTreeMap<String, String>>>,
+
+    /// Pinned local asset pack revisions required by operator steps: pack ID to
+    /// revision identifier and canonical `pack_sha256` (64 lower-case hex digits).
+    /// Required for `pinned`-policy packs; optional for `rolling`-policy packs. Left
+    /// out of a manifest serialised from this struct when empty.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub packs: BTreeMap<String, PackPin>,
 
     /// Path to the database file, relative to the manifest directory. When unset the
     /// database is `<name>.duckdb` in arc's data folder, `$ARCFORM_DB_DIR` or
@@ -115,7 +243,7 @@ pub struct Manifest {
     /// the manifest directory. Load refuses an absolute path, a `..` or `.` component, a
     /// duplicate and a path inside `build/.arcform/`. After the last step of a run that
     /// would otherwise succeed, `arc run` fails the run when one is missing, and records
-    /// each one's files with their sizes and SHA-256 in the run record, which is what the
+    /// each one's files with their sizes and SHA-256 in the run log, which is what the
     /// runner image uploads. Left out of a manifest serialised from this struct when empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub outputs: Vec<String>,
@@ -128,6 +256,185 @@ pub struct Manifest {
     /// Whether a failing check records a sample of the rows it returned (default true).
     #[serde(default = "default_true", skip_serializing_if = "is_true")]
     pub check_samples: bool,
+
+    /// A webhook arc posts to when a run ends: the environment variables holding its URL
+    /// and its signing secret, and which outcomes it is sent for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notify: Option<Notify>,
+
+    /// Named environments a run can be pointed at with `arc run --target <name>` (or
+    /// `ARC_TARGET`), such as `dev`, `staging` and `prod`: each names its own dotenv files,
+    /// parameter values, database and whether publishing is required. A run given no
+    /// target runs on the top-level settings, as a manifest without `targets:` does. Left
+    /// out of a manifest serialised from this struct when empty.
+    #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
+    pub targets: IndexMap<String, TargetConfig>,
+
+    /// Path to the Protocol's bound Markdown report, relative to the manifest directory.
+    /// When unset, [`crate::spec::report_path`] looks for `report.md` in that directory.
+    /// Left out of a manifest serialised from this struct when unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report: Option<String>,
+
+    /// The target `Manifest::select_target` applied, if any. Never read from or written
+    /// to `arcform.yaml`.
+    #[serde(skip)]
+    pub selected_target: Option<String>,
+}
+
+/// One entry of `targets:`: dotenv files, values for declared parameters, a database
+/// path and a publish mode. It holds no secret: a secret stays in a variable a
+/// `credential:` or `notify:` names, or in a dotenv file the target lists.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TargetConfig {
+    /// Dotenv files for runs on this target, in place of the top-level `dotenv:` list.
+    /// Unset: the top-level list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dotenv: Option<Vec<String>>,
+    /// Values for declared parameters. Each ranks below `--param` and above the dotenv
+    /// files and the parameter's default, so the value that picks, say, a publish
+    /// destination is read in the manifest and reviewed with it.
+    #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
+    pub params: IndexMap<String, String>,
+    /// The working database for runs on this target, relative to the manifest directory.
+    /// Unset: the top-level `db:` when there is one, else `<name>.<target>.duckdb` in arc's
+    /// data folder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub db: Option<String>,
+    /// `required` makes every run on this target publish live, as `arc run --publish`
+    /// does; `optional` (the default) leaves it to the flag.
+    #[serde(default, skip_serializing_if = "PublishMode::is_optional")]
+    pub publish: PublishMode,
+}
+
+/// Whether a target's runs must publish live.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PublishMode {
+    /// As the run's `--publish` says.
+    #[default]
+    Optional,
+    /// Always, as under `--publish`.
+    Required,
+}
+
+impl PublishMode {
+    fn is_optional(&self) -> bool {
+        *self == PublishMode::Optional
+    }
+}
+
+/// The variable `arc run` reads a target's name from when `--target` is not given, and
+/// that every step and hook of a run on a target reads it from.
+pub(crate) const TARGET_ENV: &str = "ARC_TARGET";
+
+/// The target a command was given: `flag`, else `ARC_TARGET` when set and not empty, else
+/// none. `arc run` and every reader of a Protocol's database or run logs choose one so.
+pub(crate) fn chosen_target(flag: Option<String>) -> Option<String> {
+    flag.or_else(|| std::env::var(TARGET_ENV).ok().filter(|v| !v.is_empty()))
+}
+
+/// Whether `name` can name a target: a lower-case letter, then lower-case letters,
+/// digits, `-` and `_`. It becomes part of a database's file name, so nothing else.
+fn is_target_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars.next().is_some_and(|c| c.is_ascii_lowercase())
+        && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
+}
+
+/// `path` with every symbolic link in the part of it that exists resolved, and the rest
+/// appended with `.` dropped and `..` applied, so two spellings of one file, one of them
+/// through a link, compare equal before the file exists.
+fn canonical_beyond_existing(path: &Path) -> PathBuf {
+    for existing in path.ancestors() {
+        let Ok(mut out) = existing.canonicalize() else {
+            continue;
+        };
+        let Ok(rest) = path.strip_prefix(existing) else {
+            continue;
+        };
+        for part in rest.components() {
+            match part {
+                std::path::Component::CurDir => {}
+                std::path::Component::ParentDir => {
+                    out.pop();
+                }
+                other => out.push(other.as_os_str()),
+            }
+        }
+        return out;
+    }
+    path.to_path_buf()
+}
+
+/// `notify:`: where and when `arc run` posts its end-of-run webhook. `webhook` and `secret`
+/// name environment variables (read from the process or the manifest's dotenv files), never
+/// the values themselves, since the URL is a credential.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Notify {
+    /// The variable holding the webhook's URL.
+    pub webhook: String,
+    /// The variable holding the Standard Webhooks signing secret; unsigned when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret: Option<String>,
+    /// The run statuses the webhook is sent for; `[warn, fail]` by default.
+    #[serde(default = "default_notify_on")]
+    pub on: Vec<NotifyOn>,
+}
+
+/// A run's status as `notify.on` and `ARC_CHECKS_STATUS` name it: `pass` for a run that
+/// succeeded with no warnings, `warn` for one that succeeded with a warning, `fail` for one
+/// that did not succeed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum NotifyOn {
+    Pass,
+    Warn,
+    Fail,
+}
+
+fn default_notify_on() -> Vec<NotifyOn> {
+    vec![NotifyOn::Warn, NotifyOn::Fail]
+}
+
+/// Whether `name` can be an environment variable's name: a letter or `_`, then letters,
+/// digits and `_`.
+fn is_env_var_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+impl Notify {
+    /// Refuse a `webhook` or `secret` that is not a variable's name. The refusal never
+    /// repeats the value, which may be the URL or secret itself written inline.
+    fn validate(&self) -> Result<()> {
+        for (field, value) in [
+            ("webhook", Some(&self.webhook)),
+            ("secret", self.secret.as_ref()),
+        ] {
+            let Some(value) = value else { continue };
+            if !is_env_var_name(value) {
+                return Err(Error::ManifestValidation(format!(
+                    "notify.{field} must name the environment variable that holds it, such as \
+                     ARC_NOTIFY_{}, not the value itself: the value is a credential and stays \
+                     out of arcform.yaml",
+                    if field == "webhook" { "URL" } else { "SECRET" }
+                )));
+            }
+        }
+        if self.on.is_empty() {
+            return Err(Error::ManifestValidation(
+                "notify.on is empty: list pass, warn or fail, or leave it out for [warn, fail]"
+                    .to_string(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 fn default_true() -> bool {
@@ -138,9 +445,21 @@ fn is_true(value: &bool) -> bool {
     *value
 }
 
+/// What `measure_history` reads: how far back (`window`), and which parameters do not keep
+/// runs apart (`ignore_params`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct MeasureHistory {
+    /// The runs to read: the newest N, or those within a span of now.
+    pub window: HistoryWindow,
+    /// Declared parameters whose values an earlier run need not share with this one to be
+    /// read, such as an `as_of` that takes a new value on every run. Every other parameter
+    /// still has to match.
+    pub ignore_params: Vec<String>,
+}
+
 /// The window `measure_history` reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MeasureHistory {
+pub enum HistoryWindow {
     /// The most recent N runs; N is at least 1.
     Runs(u32),
     /// The runs within this long of now.
@@ -153,9 +472,9 @@ impl MeasureHistory {
     }
 }
 
-impl Default for MeasureHistory {
+impl Default for HistoryWindow {
     fn default() -> Self {
-        MeasureHistory::Runs(30)
+        HistoryWindow::Runs(30)
     }
 }
 
@@ -164,6 +483,8 @@ impl Default for MeasureHistory {
 struct MeasureHistoryRaw {
     runs: Option<u32>,
     since: Option<String>,
+    #[serde(default)]
+    ignore_params: Vec<String>,
 }
 
 fn invalid<E: serde::de::Error>(message: impl std::fmt::Display) -> E {
@@ -173,35 +494,53 @@ fn invalid<E: serde::de::Error>(message: impl std::fmt::Display) -> E {
 impl<'de> Deserialize<'de> for MeasureHistory {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
         let raw = MeasureHistoryRaw::deserialize(d)?;
-        match (raw.runs, raw.since) {
-            (Some(0), None) => Err(invalid::<D::Error>(
-                "measure_history.runs must be at least 1: say how many runs to read",
-            )),
-            (Some(n), None) => Ok(MeasureHistory::Runs(n)),
+        let window = match (raw.runs, raw.since) {
+            (Some(0), _) => {
+                return Err(invalid::<D::Error>(
+                    "measure_history.runs must be at least 1: say how many runs to read",
+                ));
+            }
+            (Some(_), Some(_)) => {
+                return Err(invalid::<D::Error>(
+                    "measure_history takes runs: or since:, not both",
+                ));
+            }
+            (Some(n), None) => HistoryWindow::Runs(n),
             (None, Some(since)) => match humantime::parse_duration(&since) {
-                Ok(d) if d.is_zero() => Err(invalid::<D::Error>(
-                    "measure_history.since must be longer than zero: write one such as 90d or 12h",
-                )),
-                Ok(d) => Ok(MeasureHistory::Since(d)),
-                Err(e) => Err(invalid::<D::Error>(format!(
-                    "measure_history.since '{since}' is not a duration ({e}): write one such as 90d or 12h"
-                ))),
+                Ok(d) if d.is_zero() => {
+                    return Err(invalid::<D::Error>(
+                        "measure_history.since must be longer than zero: write one such as 90d or 12h",
+                    ));
+                }
+                Ok(d) => HistoryWindow::Since(d),
+                Err(e) => {
+                    return Err(invalid::<D::Error>(format!(
+                        "measure_history.since '{since}' is not a duration ({e}): write one such as 90d or 12h"
+                    )));
+                }
             },
-            (Some(_), Some(_)) => Err(invalid::<D::Error>(
-                "measure_history takes runs: or since:, not both",
-            )),
-            (None, None) => Err(invalid::<D::Error>("measure_history needs runs: or since:")),
-        }
+            // `ignore_params:` alone keeps the default window.
+            (None, None) if !raw.ignore_params.is_empty() => HistoryWindow::default(),
+            (None, None) => {
+                return Err(invalid::<D::Error>(
+                    "measure_history needs runs:, since: or ignore_params:",
+                ));
+            }
+        };
+        Ok(MeasureHistory {
+            window,
+            ignore_params: raw.ignore_params,
+        })
     }
 }
 
 impl Serialize for MeasureHistory {
     fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
         use serde::ser::SerializeMap;
-        let mut map = s.serialize_map(Some(1))?;
-        match self {
-            MeasureHistory::Runs(n) => map.serialize_entry("runs", n)?,
-            MeasureHistory::Since(d) => {
+        let mut map = s.serialize_map(None)?;
+        match &self.window {
+            HistoryWindow::Runs(n) => map.serialize_entry("runs", n)?,
+            HistoryWindow::Since(d) => {
                 // Whole days or hours as a manifest author writes them (`90d`, `12h`);
                 // anything finer in humantime's own words, which read back the same.
                 let secs = d.as_secs();
@@ -214,6 +553,9 @@ impl Serialize for MeasureHistory {
                 };
                 map.serialize_entry("since", &text)?
             }
+        }
+        if !self.ignore_params.is_empty() {
+            map.serialize_entry("ignore_params", &self.ignore_params)?;
         }
         map.end()
     }
@@ -326,7 +668,7 @@ pub struct Step {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub measure: Option<String>,
 
-    /// What goes wrong for the analyst if a check fails, in one line. Required on a
+    /// What goes wrong for the explorer if a check fails, in one line. Required on a
     /// check, refused elsewhere.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub risk: Option<String>,
@@ -368,6 +710,17 @@ pub struct AssetOverride {
     /// Asset names this asset depends on.
     #[serde(default, deserialize_with = "null_as_empty")]
     pub depends_on: Vec<String>,
+}
+
+/// A pinned local asset pack revision in the top-level `packs:` map.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PackPin {
+    /// Revision identifier (for example `"2026-01"`).
+    pub rev: String,
+
+    /// Expected canonical `pack_sha256` digest as 64 lower-case hex digits.
+    pub sha256: String,
 }
 
 impl Step {
@@ -476,8 +829,76 @@ fn validate_outputs(outputs: &[String]) -> Result<()> {
     Ok(())
 }
 
+/// Lexically normalise a manifest-declared file or directory path so equivalent
+/// spellings (`build/x.parquet`, `./build/x.parquet`, `build//x.parquet`,
+/// `build/sub/../x.parquet`, `build/dir/`) compare equal without touching the filesystem.
+fn normalize_declared_path(raw: &str) -> String {
+    use std::path::Component;
+
+    let trimmed = raw.trim();
+    let mut rooted = false;
+    let mut parts: Vec<String> = Vec::new();
+    for component in Path::new(trimmed).components() {
+        match component {
+            Component::CurDir => {}
+            Component::RootDir => rooted = true,
+            Component::Prefix(prefix) => {
+                parts.push(prefix.as_os_str().to_string_lossy().into_owned())
+            }
+            Component::ParentDir => {
+                if parts.last().is_some_and(|p| p != "..") {
+                    parts.pop();
+                } else if !rooted {
+                    parts.push("..".to_string());
+                }
+            }
+            Component::Normal(part) => parts.push(part.to_string_lossy().into_owned()),
+        }
+    }
+    let joined = parts.join("/");
+    if rooted {
+        format!("/{joined}")
+    } else if joined.is_empty() {
+        ".".to_string()
+    } else {
+        joined
+    }
+}
+
+/// Whether a `produces:` entry on a `sql:` step is a bare table name (no path
+/// separator and no `.`) rather than a file or directory path.
+///
+/// `Manifest::validate` does not open SQL files, so it cannot tell from SQL
+/// introspection whether a bare `sql:` `produces:` name is a DuckDB table
+/// (such as `produces: [edgar_out]`, which `AssetGraph` classifies as `Table`)
+/// or a separator-free file name. Two SQL steps writing to the same table
+/// (`CREATE` then `INSERT`) are valid, so bare names on `sql:` steps are left
+/// to the asset graph; paths carrying a separator or `.` (such as
+/// `build/x.parquet` or `datapackage.json`) are always checked as files.
+fn is_bare_sql_table_name(step: &Step, raw: &str) -> bool {
+    step.sql.is_some() && !raw.contains(['/', '\\', '.'])
+}
+
 /// Validate a retry policy's fields.
 fn validate_retry_policy(policy: &RetryPolicy, context: &str) -> Result<()> {
+    if let Some(max) = policy.max_backoff_sec
+        && !(max >= 0.0 && max.is_finite())
+    {
+        return Err(Error::ManifestValidation(format!(
+            "{context}: retry max_backoff_sec must be a number >= 0, got {max}"
+        )));
+    }
+    if !(0.0..=1.0).contains(&policy.jitter) {
+        return Err(Error::ManifestValidation(format!(
+            "{context}: retry jitter must be between 0 and 1, got {}",
+            policy.jitter
+        )));
+    }
+    if policy.on.contains(&RetryOn::ExitCode(0)) {
+        return Err(Error::ManifestValidation(format!(
+            "{context}: retry on: 0 can never match, since exit code 0 is success"
+        )));
+    }
     if policy.max_attempts < 1 {
         return Err(Error::ManifestValidation(format!(
             "{}: retry max_attempts must be >= 1, got {}",
@@ -493,8 +914,98 @@ fn validate_retry_policy(policy: &RetryPolicy, context: &str) -> Result<()> {
     Ok(())
 }
 
+/// Validate and lexically normalise a manifest `report:` path so it stays a
+/// non-empty relative file path inside the Protocol directory (no leading `/`, `\`,
+/// `..`, empty-file `.`, or trailing `/`).
+pub(crate) fn normalise_report_path(raw: &str) -> Result<PathBuf> {
+    use std::path::Component;
+
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(Error::ManifestValidation(
+            "report: path cannot be empty".to_string(),
+        ));
+    }
+    if raw != trimmed {
+        return Err(Error::ManifestValidation(format!(
+            "report: '{raw}' cannot have leading or trailing whitespace"
+        )));
+    }
+    if raw.ends_with('/') || raw.ends_with('\\') {
+        return Err(Error::ManifestValidation(format!(
+            "report: '{raw}' must name a file, not a directory"
+        )));
+    }
+    if raw.contains('\\') || raw.contains('\0') {
+        return Err(Error::ManifestValidation(format!(
+            "report: '{raw}' is not a valid relative file path"
+        )));
+    }
+    let mut out = PathBuf::new();
+    for component in Path::new(raw).components() {
+        match component {
+            Component::Normal(part) => out.push(part),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                return Err(Error::ManifestValidation(format!(
+                    "report: '{raw}' has a '..' component: a report stays inside the Protocol's folder"
+                )));
+            }
+            Component::RootDir | Component::Prefix(_) => {
+                return Err(Error::ManifestValidation(format!(
+                    "report: '{raw}' is absolute: a report is a path relative to the Protocol's folder"
+                )));
+            }
+        }
+    }
+    if out.as_os_str().is_empty() {
+        return Err(Error::ManifestValidation(format!(
+            "report: '{raw}' does not name a file inside the Protocol's folder"
+        )));
+    }
+    Ok(out)
+}
+
+/// Whether `rel` (already lexically normalised inside `dir`) stays inside `dir` on disk,
+/// catching both escaping ancestor/target symlinks and dangling symlinks pointing outside.
+pub(crate) fn report_resolves_inside(dir: &Path, rel: &Path) -> Result<bool> {
+    let target = dir.join(rel);
+    if !crate::protocol_files::resolves_inside(dir, &target)? {
+        return Ok(false);
+    }
+    let root = std::fs::canonicalize(dir)?;
+    let mut probe = root.join(rel);
+    for _ in 0..32 {
+        let Ok(meta) = std::fs::symlink_metadata(&probe) else {
+            return Ok(true);
+        };
+        if !meta.file_type().is_symlink() {
+            return Ok(true);
+        }
+        let dest = std::fs::read_link(&probe)?;
+        probe = if dest.is_absolute() {
+            dest
+        } else {
+            let parent_canon = probe
+                .parent()
+                .map(canonical_beyond_existing)
+                .unwrap_or_else(|| root.clone());
+            parent_canon.join(dest)
+        };
+        if !canonical_beyond_existing(&probe).starts_with(&root) {
+            return Ok(false);
+        }
+    }
+    // Fail closed if the symlink chain exceeds 32 hops (including symlink loops).
+    Ok(false)
+}
+
 impl Manifest {
     /// Load and validate `arcform.yaml` from the given directory.
+    ///
+    /// Runs [`Manifest::from_yaml_str`] and, when `report:` is set, checks on disk that
+    /// the configured path resolves inside the Protocol folder (rejecting escaping or
+    /// looping symbolic links).
     ///
     /// Errors: [`Error::ManifestNotFound`] if the file is absent, [`Error::FileRead`]
     /// if it cannot be read, [`Error::ManifestParse`] if it is not YAML in the shape of
@@ -509,25 +1020,51 @@ impl Manifest {
             path: path.clone(),
             source: e,
         })?;
-        Self::from_yaml_str(&contents)
+        let manifest = Self::from_yaml_str(&contents)?;
+        if let Some(ref report) = manifest.report {
+            let rel = normalise_report_path(report)?;
+            if !report_resolves_inside(dir, &rel)? {
+                return Err(Error::ManifestValidation(format!(
+                    "report: '{report}' resolves outside the Protocol's folder"
+                )));
+            }
+        }
+        Ok(manifest)
+    }
+
+    /// [`Manifest::load`], pointed at `target` by [`Manifest::select_target`] when one is
+    /// given: the manifest a reader of the target's database or run state works from.
+    /// With no target it is the loaded manifest as it stands, so a reader of the database
+    /// a run on no target uses is not refused for targets that would share a database,
+    /// which only a run needs to refuse.
+    pub(crate) fn load_on_target(dir: &Path, target: Option<&str>) -> Result<Self> {
+        let mut manifest = Self::load(dir)?;
+        if target.is_some() {
+            manifest.select_target(dir, target)?;
+        }
+        Ok(manifest)
     }
 
     /// Parse and validate manifest YAML that is not (yet) on disk.
     ///
-    /// The same parse and the same checks [`Manifest::load`] performs, minus the file
-    /// read — so a caller holding candidate bytes can ask whether `arc` would accept
-    /// them before those bytes become a file. Parsing here is a gate: the returned
-    /// [`Manifest`] is a by-product, and a caller that only wants the verdict should
-    /// discard it and write the bytes it already has. Nothing here re-serialises, so
-    /// the comments, key order and formatting in those bytes survive untouched.
+    /// Runs the same parse and in-memory validation as [`Manifest::load`] — minus reading
+    /// `arcform.yaml` and checking on disk that a configured `report:` path resolves
+    /// inside the Protocol folder (this method validates `report:` lexically only) — so a
+    /// caller holding candidate bytes can ask whether `arc` would accept them before those
+    /// bytes become a file. Parsing here is a gate: the returned [`Manifest`] is a
+    /// by-product, and a caller that only wants the verdict should discard it and write
+    /// the bytes it already has. Nothing here re-serialises, so the comments, key order
+    /// and formatting in those bytes survive untouched.
     ///
-    /// Checks the manifest in isolation: names non-empty, unique and free of `:`, exactly
-    /// one of `sql`/`command`/`op`/`check`/`measure` per step, a `risk:` on each check and
-    /// none on any other step, no `produces:`/`output:`/`preconditions:` on a check or measure, `op:` steps resolvable against the operator
-    /// catalog with a `with:` block that deserialises, well-formed preconditions,
-    /// retry policies and `engine_version` constraint, and the hook restrictions. It
-    /// does not touch the filesystem — referenced SQL files, dotenv files and fetched
-    /// artifacts are the runner's preflight, not this.
+    /// Checks the manifest in isolation: names non-empty, unique and free of `:`, a
+    /// `report:` path lexically relative and inside the Protocol folder, exactly one of
+    /// `sql`/`command`/`op`/`check`/`measure` per step, a `risk:` on each check and none
+    /// on any other step, no `produces:`/`output:`/`preconditions:` on a check or measure,
+    /// `op:` steps resolvable against the operator catalog with a `with:` block that
+    /// deserialises, well-formed preconditions, retry policies and `engine_version`
+    /// constraint, and the hook restrictions. It does not touch the filesystem —
+    /// referenced SQL files, dotenv files, fetched artifacts, and `report:` symlink
+    /// targets on disk are checked on load or preflight, not here.
     pub fn from_yaml_str(yaml: &str) -> Result<Self> {
         let manifest: Manifest = serde_yaml::from_str(yaml)?;
         manifest.validate()?;
@@ -540,15 +1077,173 @@ impl Manifest {
     /// Refused when the directory cannot be canonicalised or the data folder cannot be
     /// resolved. It reads the filesystem and writes nothing.
     pub fn db_path(&self, manifest_dir: &Path) -> Result<PathBuf> {
-        match &self.db {
-            Some(db) => Ok(manifest_dir.join(db)),
-            None => crate::working_db::locate(&self.name, manifest_dir).map(|db| db.path),
+        Self::db_path_for(
+            &self.name,
+            self.db.as_deref(),
+            self.selected_target.as_deref(),
+            manifest_dir,
+        )
+    }
+
+    /// Where a run's database is given its `db:` and target: `db:` relative to the
+    /// manifest directory when set, else `<name>.duckdb` (or `<name>.<target>.duckdb` on a
+    /// target) in arc's data folder.
+    fn db_path_for(
+        name: &str,
+        db: Option<&str>,
+        target: Option<&str>,
+        manifest_dir: &Path,
+    ) -> Result<PathBuf> {
+        match (db, target) {
+            (Some(db), _) => Ok(manifest_dir.join(db)),
+            (None, target) => {
+                crate::working_db::locate(&Self::data_folder_name(name, target), manifest_dir)
+                    .map(|db| db.path)
+            }
         }
+    }
+
+    /// The name a database in arc's data folder takes for the Protocol `name` on
+    /// `target`: `<name>`, or `<name>.<target>` on a target.
+    fn data_folder_name(name: &str, target: Option<&str>) -> String {
+        match target {
+            Some(target) => format!("{name}.{target}"),
+            None => name.to_string(),
+        }
+    }
+
+    /// The name this manifest's database takes in arc's data folder when no `db:` applies,
+    /// for the selected target: the one rule [`Manifest::db_path`] and the state backend
+    /// both locate by.
+    pub(crate) fn working_db_name(&self) -> String {
+        Self::data_folder_name(&self.name, self.selected_target.as_deref())
+    }
+
+    /// The database a run on each target would use, and the one a run on no target would,
+    /// labelled `(no target)`, in declared order.
+    fn target_databases(&self, manifest_dir: &Path) -> Result<Vec<(String, PathBuf)>> {
+        let mut out = vec![(
+            "(no target)".to_string(),
+            Self::db_path_for(&self.name, self.db.as_deref(), None, manifest_dir)?,
+        )];
+        for (name, target) in &self.targets {
+            let db = target.db.as_deref().or(self.db.as_deref());
+            out.push((
+                name.clone(),
+                Self::db_path_for(&self.name, db, Some(name), manifest_dir)?,
+            ));
+        }
+        Ok(out)
+    }
+
+    /// Point this manifest at the target named `target`, or at none: the run then reads
+    /// the target's dotenv files, its parameter values and its database, and
+    /// [`Manifest::publish_required`] says whether it must publish. A manifest that
+    /// declares targets has its targets' databases checked first, whichever is chosen:
+    /// two targets, or a target and a run on no target, that would share one database
+    /// file are refused, after each path's existing part is canonicalised so a symbolic
+    /// link cannot hide a match. Refused too: a target the manifest does not declare.
+    pub(crate) fn select_target(
+        &mut self,
+        manifest_dir: &Path,
+        target: Option<&str>,
+    ) -> Result<()> {
+        if !self.targets.is_empty() {
+            let databases = self.target_databases(manifest_dir)?;
+            let mut seen: Vec<(&str, PathBuf)> = Vec::new();
+            for (name, path) in &databases {
+                let canonical = canonical_beyond_existing(path);
+                if let Some((other, _)) = seen.iter().find(|(_, p)| *p == canonical) {
+                    return Err(Error::ManifestValidation(format!(
+                        "targets: {other} and {name} would share the database {}; give \
+                         each target its own db:",
+                        path.display()
+                    )));
+                }
+                seen.push((name, canonical));
+            }
+        }
+        let Some(name) = target else {
+            self.selected_target = None;
+            return Ok(());
+        };
+        let Some(chosen) = self.targets.get(name).cloned() else {
+            let known: Vec<&str> = self.targets.keys().map(String::as_str).collect();
+            return Err(Error::ManifestValidation(if known.is_empty() {
+                format!("target '{name}' was asked for, and arcform.yaml declares no targets:")
+            } else {
+                format!(
+                    "target '{name}' is not declared; arcform.yaml declares {}",
+                    known.join(", ")
+                )
+            }));
+        };
+        if let Some(dotenv) = chosen.dotenv {
+            self.dotenv = dotenv;
+        }
+        if chosen.db.is_some() {
+            self.db = chosen.db;
+        }
+        for (key, value) in chosen.params {
+            if let Some(param) = self.params.get_mut(&key) {
+                param.target_value = Some(value);
+            }
+        }
+        self.selected_target = Some(name.to_string());
+        Ok(())
+    }
+
+    /// Whether the selected target requires every run on it to publish live.
+    pub(crate) fn publish_required(&self) -> bool {
+        self.selected_target
+            .as_ref()
+            .and_then(|name| self.targets.get(name))
+            .is_some_and(|target| target.publish == PublishMode::Required)
     }
 
     /// Validate manifest constraints.
     fn validate(&self) -> Result<()> {
         check_protocol_name(&self.name)?;
+
+        if let Some(ref report) = self.report {
+            normalise_report_path(report)?;
+        }
+
+        for (name, target) in &self.targets {
+            if !is_target_name(name) {
+                return Err(Error::ManifestValidation(format!(
+                    "targets.{name}: a target's name is a lower-case letter, then lower-case \
+                     letters, digits, '-' and '_'"
+                )));
+            }
+            for key in target.params.keys() {
+                if !self.params.contains_key(key) {
+                    return Err(Error::ManifestValidation(format!(
+                        "targets.{name}.params.{key}: '{key}' is not a declared parameter; \
+                         declare it under params: first"
+                    )));
+                }
+            }
+            if target.db.as_deref().is_some_and(|db| db.trim().is_empty()) {
+                return Err(Error::ManifestValidation(format!(
+                    "targets.{name}.db cannot be empty"
+                )));
+            }
+        }
+
+        // A misspelt name would ignore nothing, and the history would stay empty unseen.
+        for key in &self.measure_history.ignore_params {
+            if !self.params.contains_key(key) {
+                return Err(Error::ManifestValidation(format!(
+                    "measure_history.ignore_params: '{key}' is not a declared parameter; \
+                     declare it under params: first"
+                )));
+            }
+        }
+
+        if let Some(notify) = &self.notify {
+            notify.validate()?;
+        }
 
         // Validate defaults.retry if present.
         if let Some(ref defaults) = self.defaults
@@ -584,7 +1279,34 @@ impl Manifest {
             }
         }
 
+        // Validate top-level `packs:` pin syntax (pack id, non-empty rev, 64-hex sha256).
+        for (pack_id, pin) in &self.packs {
+            if !is_valid_pack_id(pack_id) {
+                return Err(Error::ManifestValidation(format!(
+                    "packs.{pack_id}: {PACK_ID_RULE}"
+                )));
+            }
+            if pin.rev.trim().is_empty() {
+                return Err(Error::ManifestValidation(format!(
+                    "packs.{pack_id}.rev cannot be empty"
+                )));
+            }
+            if !crate::local_assets::catalogue::is_valid_sha256_hex(&pin.sha256) {
+                return Err(Error::ManifestValidation(format!(
+                    "packs.{pack_id}.sha256 is '{}', which is not a SHA-256: \
+                     a pin is 64 lower-case hex digits",
+                    pin.sha256
+                )));
+            }
+        }
+
+        // The pack catalogue a run resolves against: the built-in one, or the local file
+        // `$ARCFORM_ASSETS_CATALOGUE` names. Read once, and only for a step needing a pack.
+        let mut pack_catalogue: Option<crate::local_assets::catalogue::PackCatalogue> = None;
+
         let mut seen_names = std::collections::HashSet::new();
+        // Normalised written path -> steps that declare they write it, in manifest order.
+        let mut declared_writers: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for (i, step) in self.steps.iter().enumerate() {
             // Check for empty step names.
             if step.name.trim().is_empty() {
@@ -659,7 +1381,7 @@ impl Manifest {
                 match step.risk.as_deref() {
                     None => {
                         return Err(Error::ManifestValidation(format!(
-                            "step '{}': a check needs risk: one line on what goes wrong for the analyst if it fails",
+                            "step '{}': a check needs risk: one line on what goes wrong for the explorer if it fails",
                             step.name
                         )));
                     }
@@ -685,12 +1407,60 @@ impl Manifest {
                 }
             }
 
+            let mut step_written_files = std::collections::BTreeSet::new();
+            for raw in &step.produces {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() || is_bare_sql_table_name(step, trimmed) {
+                    continue;
+                }
+                let kind = crate::asset_kind::default_kind_for_declared_name(trimmed);
+                if matches!(
+                    kind,
+                    crate::asset_kind::AssetKind::File | crate::asset_kind::AssetKind::Directory
+                ) {
+                    step_written_files.insert(normalize_declared_path(trimmed));
+                }
+            }
+
             // Validate op steps at load: the operator must exist, its version must be
             // satisfied, and its `with:` config must deserialize (fail fast, not at run).
             if let Some(ref op_ref) = step.op {
-                crate::operator::assets_for(op_ref, step.with.as_ref()).map_err(|e| {
-                    Error::ManifestValidation(format!("step '{}': {}", step.name, e))
-                })?;
+                let op_assets =
+                    crate::operator::assets_for(op_ref, step.with.as_ref()).map_err(|e| {
+                        Error::ManifestValidation(format!("step '{}': {}", step.name, e))
+                    })?;
+                for raw in &op_assets.produces {
+                    let kind =
+                        op_assets.kinds.get(raw).copied().unwrap_or_else(|| {
+                            crate::asset_kind::default_kind_for_declared_name(raw)
+                        });
+                    if matches!(
+                        kind,
+                        crate::asset_kind::AssetKind::File
+                            | crate::asset_kind::AssetKind::Directory
+                    ) {
+                        step_written_files.insert(normalize_declared_path(raw));
+                    }
+                }
+                let reqs = crate::operator::required_packs_for(op_ref, step.with.as_ref())
+                    .map_err(|e| {
+                        Error::ManifestValidation(format!("step '{}': {}", step.name, e))
+                    })?;
+                if !reqs.is_empty() {
+                    if pack_catalogue.is_none() {
+                        pack_catalogue =
+                            Some(crate::local_assets::catalogue::PackCatalogue::from_env()?);
+                    }
+                    let catalogue = pack_catalogue.as_ref().expect("loaded above");
+                    self.validate_step_packs(&step.name, &reqs, catalogue)?;
+                }
+            }
+
+            for path in step_written_files {
+                declared_writers
+                    .entry(path)
+                    .or_default()
+                    .push(step.name.clone());
             }
 
             // SQL steps cannot declare an output field.
@@ -705,6 +1475,54 @@ impl Manifest {
             if let Some(ref retry) = step.retry {
                 validate_retry_policy(retry, &format!("step '{}'", step.name))?;
             }
+        }
+
+        // Top-level `assets:` overrides can also declare which step produces a path.
+        // Skip overrides naming a step absent from `self.steps` so an unknown step
+        // stays an asset-graph warning rather than a misleading two-writer refusal.
+        let mut sorted_assets: Vec<(&String, &AssetOverride)> = self.assets.iter().collect();
+        sorted_assets.sort_by_key(|(name, _)| *name);
+        for (raw, override_entry) in sorted_assets {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || !seen_names.contains(&override_entry.produced_by) {
+                continue;
+            }
+            let kind = crate::asset_kind::default_kind_for_declared_name(trimmed);
+            if matches!(
+                kind,
+                crate::asset_kind::AssetKind::File | crate::asset_kind::AssetKind::Directory
+            ) {
+                let writers = declared_writers
+                    .entry(normalize_declared_path(trimmed))
+                    .or_default();
+                if !writers.contains(&override_entry.produced_by) {
+                    writers.push(override_entry.produced_by.clone());
+                }
+            }
+        }
+
+        let shared_writers: Vec<(&str, &[String])> = declared_writers
+            .iter()
+            .filter(|(_, writers)| writers.len() > 1)
+            .map(|(path, writers)| (path.as_str(), writers.as_slice()))
+            .collect();
+        if !shared_writers.is_empty() {
+            if let [(path, writers)] = shared_writers.as_slice() {
+                return Err(Error::ManifestValidation(format!(
+                    "file '{path}' is declared as written by more than one step ({}): \
+                     give each written file one writer so the earlier step does not go stale on every run",
+                    writers.join(", ")
+                )));
+            }
+            let lines: Vec<String> = shared_writers
+                .iter()
+                .map(|(path, writers)| format!("  '{path}' ({})", writers.join(", ")))
+                .collect();
+            return Err(Error::ManifestValidation(format!(
+                "files declared as written by more than one step (give each written file one writer \
+                 so the earlier step does not go stale on every run):\n{}",
+                lines.join("\n")
+            )));
         }
 
         validate_outputs(&self.outputs)?;
@@ -819,6 +1637,62 @@ impl Manifest {
         Ok(())
     }
 
+    /// Cross-check a step's required local asset packs against `self.packs` and `catalogue`.
+    ///
+    /// - A `PackPolicy::Pinned` pack must have a matching entry in `self.packs`; omitting it
+    ///   fails with the exact `packs:` block for the latest compiled-in revision.
+    /// - A `PackPolicy::Rolling` pack needs no `packs:` entry, and accepts an optional pin.
+    /// - When a pin names a revision present in `catalogue`, its `sha256` must match that
+    ///   revision's `pack_sha256`. An unknown revision is allowed through manifest load so
+    ///   preflight can classify it under `unknown_pins` and instruct an upgrade.
+    pub(crate) fn validate_step_packs(
+        &self,
+        step_name: &str,
+        reqs: &[crate::operator::PackRequirement],
+        catalogue: &crate::local_assets::catalogue::PackCatalogue,
+    ) -> Result<()> {
+        use crate::local_assets::catalogue::PackPolicy;
+
+        for req in reqs {
+            let Some(def) = catalogue.get(&req.pack_id) else {
+                return Err(Error::ManifestValidation(format!(
+                    "step '{step_name}': operator requires unknown local asset pack '{}'",
+                    req.pack_id
+                )));
+            };
+
+            match self.packs.get(&req.pack_id) {
+                None if def.policy == PackPolicy::Pinned => {
+                    let hint = match def.latest_revision() {
+                        Some(latest) => format!(
+                            " Add:\npacks:\n  {}:\n    rev: \"{}\"\n    sha256: \"{}\"",
+                            def.id, latest.rev, latest.pack_sha256
+                        ),
+                        None => String::new(),
+                    };
+                    return Err(Error::ManifestValidation(format!(
+                        "step '{step_name}': operator requires pinned pack '{}' ({}), \
+                         which is not pinned under top-level `packs:`.{hint}",
+                        def.id, req.reason
+                    )));
+                }
+                None => {}
+                Some(pin) => {
+                    if let Some(known) = def.find_revision(&pin.rev)
+                        && known.pack_sha256 != pin.sha256
+                    {
+                        return Err(Error::ManifestValidation(format!(
+                            "packs.{}.sha256 is '{}', which does not match revision '{}' \
+                             in the built-in pack catalogue (expected '{}')",
+                            def.id, pin.sha256, pin.rev, known.pack_sha256
+                        )));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Generate a default manifest for a new project. It names no database: `db` is
     /// unset, so the manifest is written without the key and its database is
     /// `<name>.duckdb` in arc's data folder; a caller with a path sets `db` after.
@@ -828,6 +1702,7 @@ impl Manifest {
             engine: "duckdb".to_string(),
             engine_version: Some(">=1.0".to_string()),
             extensions: BTreeMap::new(),
+            packs: BTreeMap::new(),
             db: None,
             params: IndexMap::new(),
             dotenv: Vec::new(),
@@ -839,6 +1714,10 @@ impl Manifest {
             outputs: Vec::new(),
             measure_history: Default::default(),
             check_samples: true,
+            notify: None,
+            targets: Default::default(),
+            report: None,
+            selected_target: None,
         }
     }
 
@@ -858,9 +1737,9 @@ impl Manifest {
     /// Refuse to run a Protocol that holds SQL and whose `engine:` is not DuckDB. arc runs
     /// every SQL step, hook, check and measure on DuckDB, and reads another engine's SQL in
     /// that engine's dialect: run on DuckDB, such SQL would do what arc did not read, so the
-    /// refusals of a remote read and the rule that a step reading one is never fresh could
-    /// both miss it. `also_sql` is whether there is SQL to run beyond the manifest's own, as
-    /// a test's breaks and inline checks are.
+    /// refusals of a remote read and the remote asset freshness checks could both miss it.
+    /// `also_sql` is whether there is SQL to run beyond the manifest's own, as a test's
+    /// breaks and inline checks are.
     pub(crate) fn refuse_engine_arc_cannot_run(&self, also_sql: bool) -> Result<()> {
         if crate::introspect::engine_is_duckdb(&self.engine) || !(self.has_sql_steps() || also_sql)
         {
@@ -872,6 +1751,22 @@ impl Manifest {
             self.engine.trim()
         )))
     }
+}
+
+/// Shared refusal wording for an invalid pack slug, used by both manifest validation
+/// and `SpecEdit::SetPackPin`.
+pub(crate) const PACK_ID_RULE: &str = "pack id must start with an ASCII letter or digit, \
+     contain only ASCII letters, digits, '-', '_' or '.', and contain no '..'";
+
+/// Whether `id` is a valid pack slug: starts with an ASCII letter or digit, holds only
+/// ASCII letters, digits, `-`, `_`, or `.`, and contains no `..` (never path separators,
+/// traversal segments, whitespace, or YAML syntax).
+pub(crate) fn is_valid_pack_id(id: &str) -> bool {
+    let mut bytes = id.bytes();
+    let starts_ok = bytes.next().is_some_and(|b| b.is_ascii_alphanumeric());
+    starts_ok
+        && !id.contains("..")
+        && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 
 /// Refuse a Protocol name outside `[a-z][a-z0-9_]*`.
@@ -1007,6 +1902,7 @@ mod tests {
             engine: "duckdb".to_string(),
             engine_version: None,
             extensions: BTreeMap::new(),
+            packs: BTreeMap::new(),
             db: None,
             params: IndexMap::new(),
             dotenv: Vec::new(),
@@ -1018,6 +1914,10 @@ mod tests {
             outputs: Vec::new(),
             measure_history: Default::default(),
             check_samples: true,
+            notify: None,
+            targets: Default::default(),
+            report: None,
+            selected_target: None,
         }
     }
 
@@ -1574,27 +2474,57 @@ assets:
     #[test]
     fn measure_history_defaults_to_30_runs_and_reads_runs_or_since() {
         let load = |extra: &str| Manifest::from_yaml_str(&format!("name: p\n{extra}"));
-        assert_eq!(load("").unwrap().measure_history, MeasureHistory::Runs(30));
+        let window = |extra: &str| load(extra).unwrap().measure_history.window;
+        assert_eq!(window(""), HistoryWindow::Runs(30));
+        assert!(load("").unwrap().measure_history.ignore_params.is_empty());
         assert_eq!(
-            load("measure_history: { runs: 5 }\n")
-                .unwrap()
-                .measure_history,
-            MeasureHistory::Runs(5)
+            window("measure_history: { runs: 5 }\n"),
+            HistoryWindow::Runs(5)
         );
         assert_eq!(
-            load("measure_history: { since: 90d }\n")
-                .unwrap()
-                .measure_history,
-            MeasureHistory::Since(std::time::Duration::from_secs(90 * 86_400))
+            window("measure_history: { since: 90d }\n"),
+            HistoryWindow::Since(std::time::Duration::from_secs(90 * 86_400))
         );
         for bad in [
             "measure_history: { runs: 0 }\n",
             "measure_history: { since: soon }\n",
             "measure_history: { since: 0s }\n",
             "measure_history: { runs: 5, since: 90d }\n",
+            "measure_history: {}\n",
         ] {
             assert!(load(bad).is_err(), "{bad} should be refused");
         }
+    }
+
+    // `ignore_params:` names declared parameters, alone (keeping the default window) or
+    // beside a window; a name no `params:` declares is refused, since it would ignore nothing.
+    #[test]
+    fn measure_history_ignore_params_names_declared_parameters() {
+        let load = |extra: &str| {
+            Manifest::from_yaml_str(&format!(
+                "name: p\nparams:\n  as_of: {{}}\n  release: {{}}\n{extra}"
+            ))
+        };
+        let alone = load("measure_history: { ignore_params: [as_of] }\n")
+            .unwrap()
+            .measure_history;
+        assert_eq!(alone.window, HistoryWindow::Runs(30));
+        assert_eq!(alone.ignore_params, ["as_of"]);
+        let beside = load("measure_history: { since: 90d, ignore_params: [as_of, release] }\n")
+            .unwrap()
+            .measure_history;
+        assert_eq!(
+            beside.window,
+            HistoryWindow::Since(std::time::Duration::from_secs(90 * 86_400))
+        );
+        assert_eq!(beside.ignore_params, ["as_of", "release"]);
+        let err = load("measure_history: { ignore_params: [asof] }\n")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("measure_history.ignore_params: 'asof' is not a declared parameter"),
+            "{err}"
+        );
     }
 
     /// A manifest written back keeps the window as its author wrote it.
@@ -1605,6 +2535,10 @@ assets:
             ("measure_history: { since: 12h }\n", "since: 12h"),
             ("measure_history: { since: 90m }\n", "since: 1h 30m"),
             ("measure_history: { runs: 5 }\n", "runs: 5"),
+            (
+                "params:\n  as_of: {}\nmeasure_history: { runs: 5, ignore_params: [as_of] }\n",
+                "ignore_params:\n  - as_of",
+            ),
         ] {
             let m = Manifest::from_yaml_str(&format!("name: p\n{written}")).unwrap();
             let yaml = serde_yaml::to_string(&m).unwrap();
@@ -1612,6 +2546,55 @@ assets:
             let again = Manifest::from_yaml_str(&yaml).unwrap();
             assert_eq!(again.measure_history, m.measure_history, "{yaml}");
         }
+    }
+
+    #[test]
+    fn notify_names_its_variables_and_sends_on_warn_and_fail_by_default() {
+        let m = Manifest::from_yaml_str("name: p\nnotify:\n  webhook: ARC_NOTIFY_URL\n").unwrap();
+        assert_eq!(
+            m.notify,
+            Some(Notify {
+                webhook: "ARC_NOTIFY_URL".into(),
+                secret: None,
+                on: vec![NotifyOn::Warn, NotifyOn::Fail],
+            })
+        );
+        let m = Manifest::from_yaml_str(
+            "name: p\nnotify:\n  webhook: HOOK\n  secret: SIGN\n  on: [pass, fail]\n",
+        )
+        .unwrap();
+        let notify = m.notify.unwrap();
+        assert_eq!(notify.secret.as_deref(), Some("SIGN"));
+        assert_eq!(notify.on, vec![NotifyOn::Pass, NotifyOn::Fail]);
+    }
+
+    #[test]
+    fn notify_refuses_a_value_in_place_of_a_variable_without_repeating_it() {
+        for (yaml, field) in [
+            ("webhook: https://hooks.example/abc", "webhook"),
+            ("webhook: HOOK\n  secret: whsec_c2VjcmV0+/=", "secret"),
+        ] {
+            let err = Manifest::from_yaml_str(&format!("name: p\nnotify:\n  {yaml}\n"))
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(&format!("notify.{field} must name")), "{err}");
+            assert!(
+                !err.contains("hooks.example") && !err.contains("whsec_"),
+                "{err}"
+            );
+        }
+    }
+
+    #[test]
+    fn notify_refuses_an_empty_on_and_an_unknown_status() {
+        let err = Manifest::from_yaml_str("name: p\nnotify:\n  webhook: H\n  on: []\n")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("notify.on is empty"), "{err}");
+        assert!(
+            Manifest::from_yaml_str("name: p\nnotify:\n  webhook: H\n  on: [always]\n").is_err()
+        );
+        assert!(Manifest::from_yaml_str("name: p\nnotify:\n  webhook: H\n  url: x\n").is_err());
     }
 
     #[test]
@@ -1647,5 +2630,911 @@ steps:
         let m = Manifest::from_yaml_str(yaml).unwrap();
         assert!(m.steps[0].depends_on.is_empty());
         assert!(m.steps[0].produces.is_empty());
+    }
+
+    const TARGETED: &str = "name: p\ndb: run.duckdb\nparams:\n  prefix:\n    default: local/\n  day: {}\ndotenv: [.env]\ntargets:\n  staging:\n    db: staging.duckdb\n    params:\n      prefix: staging/\n  prod:\n    db: prod.duckdb\n    dotenv: [.env.prod]\n    params:\n      prefix: \"\"\n    publish: required\n";
+
+    // A target replaces the dotenv list and the database when it names them, gives its
+    // parameters a value, and says whether its runs must publish.
+    #[test]
+    fn selecting_a_target_applies_its_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut m = Manifest::from_yaml_str(TARGETED).unwrap();
+        m.select_target(dir.path(), Some("prod")).unwrap();
+        assert_eq!(m.selected_target.as_deref(), Some("prod"));
+        assert_eq!(m.dotenv, vec![".env.prod".to_string()]);
+        assert_eq!(
+            m.db_path(dir.path()).unwrap(),
+            dir.path().join("prod.duckdb")
+        );
+        assert_eq!(m.params["prefix"].target_value.as_deref(), Some(""));
+        assert_eq!(m.params["day"].target_value, None);
+        assert!(m.publish_required());
+
+        let mut m = Manifest::from_yaml_str(TARGETED).unwrap();
+        m.select_target(dir.path(), Some("staging")).unwrap();
+        assert_eq!(
+            m.dotenv,
+            vec![".env".to_string()],
+            "no dotenv: keeps the top-level list"
+        );
+        assert!(!m.publish_required());
+
+        let mut m = Manifest::from_yaml_str(TARGETED).unwrap();
+        m.select_target(dir.path(), None).unwrap();
+        assert_eq!(m.selected_target, None);
+        assert_eq!(
+            m.db_path(dir.path()).unwrap(),
+            dir.path().join("run.duckdb")
+        );
+        assert!(!m.publish_required());
+    }
+
+    // A reader on no target loads a manifest whose target shares the top-level database;
+    // a reader on that target is refused, as a run on it is.
+    #[test]
+    fn loading_on_no_target_skips_the_shared_database_check() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(MANIFEST_FILENAME),
+            "name: p\ndb: run.duckdb\ntargets:\n  prod: {}\nsteps: []\n",
+        )
+        .unwrap();
+        let m = Manifest::load_on_target(dir.path(), None).unwrap();
+        assert_eq!(
+            m.db_path(dir.path()).unwrap(),
+            dir.path().join("run.duckdb")
+        );
+        let err = Manifest::load_on_target(dir.path(), Some("prod"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("would share the database"), "{err}");
+    }
+
+    // A target the manifest does not declare is refused, naming the ones it does.
+    #[test]
+    fn an_undeclared_target_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut m = Manifest::from_yaml_str(TARGETED).unwrap();
+        let err = m
+            .select_target(dir.path(), Some("qa"))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("'qa' is not declared") && err.contains("staging, prod"),
+            "{err}"
+        );
+        let mut m = Manifest::from_yaml_str("name: p\ndb: a.duckdb\n").unwrap();
+        let err = m
+            .select_target(dir.path(), Some("prod"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("declares no targets"), "{err}");
+    }
+
+    // Load refuses a target name that cannot be part of a file name, a parameter no
+    // `params:` declares, an empty db and an unknown key.
+    #[test]
+    fn target_shapes_are_checked_at_load() {
+        for (yaml, expect) in [
+            ("name: p\ntargets:\n  Prod: {}\n", "lower-case letter"),
+            ("name: p\ntargets:\n  ../x: {}\n", "lower-case letter"),
+            (
+                "name: p\ntargets:\n  prod:\n    params:\n      nope: x\n",
+                "not a declared parameter",
+            ),
+            (
+                "name: p\ntargets:\n  prod:\n    db: \"\"\n",
+                "cannot be empty",
+            ),
+        ] {
+            let err = Manifest::from_yaml_str(yaml).unwrap_err().to_string();
+            assert!(err.contains(expect), "{yaml}: {err}");
+        }
+        assert!(
+            Manifest::from_yaml_str("name: p\ntargets:\n  prod:\n    schedule: daily\n").is_err()
+        );
+        assert!(
+            Manifest::from_yaml_str("name: p\ntargets:\n  prod:\n    publish: always\n").is_err()
+        );
+    }
+
+    // Two targets, or a target and a run on none, that resolve to one database file are
+    // refused, whichever target is chosen, also when one path reaches it through a link.
+    #[test]
+    fn targets_never_share_a_database() {
+        let dir = tempfile::tempdir().unwrap();
+        // A top-level db: and a target that names none share it.
+        let mut m =
+            Manifest::from_yaml_str("name: p\ndb: run.duckdb\ntargets:\n  prod: {}\n").unwrap();
+        let err = m.select_target(dir.path(), None).unwrap_err().to_string();
+        assert!(err.contains("(no target) and prod would share"), "{err}");
+        // Two targets naming one file by two spellings.
+        let mut m = Manifest::from_yaml_str(
+            "name: p\ndb: run.duckdb\ntargets:\n  a:\n    db: x.duckdb\n  b:\n    db: ./sub/../x.duckdb\n",
+        )
+        .unwrap();
+        let err = m
+            .select_target(dir.path(), Some("a"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("a and b would share"), "{err}");
+        // Through a symbolic link to the directory.
+        #[cfg(unix)]
+        {
+            std::fs::create_dir(dir.path().join("real")).unwrap();
+            std::os::unix::fs::symlink(dir.path().join("real"), dir.path().join("link")).unwrap();
+            let mut m = Manifest::from_yaml_str(
+                "name: p\ndb: run.duckdb\ntargets:\n  a:\n    db: real/x.duckdb\n  b:\n    db: link/x.duckdb\n",
+            )
+            .unwrap();
+            let err = m.select_target(dir.path(), None).unwrap_err().to_string();
+            assert!(err.contains("a and b would share"), "{err}");
+        }
+    }
+
+    // With no db: anywhere, each target gets `<name>.<target>.duckdb` in arc's data
+    // folder, apart from the untargeted `<name>.duckdb`. Locating writes nothing.
+    #[test]
+    fn a_target_without_db_gets_its_own_file_in_the_data_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut m = Manifest::from_yaml_str("name: p\ntargets:\n  prod: {}\n").unwrap();
+        let untargeted = m.db_path(dir.path()).unwrap();
+        m.select_target(dir.path(), Some("prod")).unwrap();
+        let prod = m.db_path(dir.path()).unwrap();
+        assert!(untargeted.ends_with("p.duckdb"), "{}", untargeted.display());
+        assert!(prod.ends_with("p.prod.duckdb"), "{}", prod.display());
+        assert_eq!(untargeted.parent(), prod.parent());
+    }
+
+    // `retry.on` reads exit codes and named kinds of failure, and refuses exit code 0 and
+    // out-of-range jitter and caps.
+    #[test]
+    fn retry_on_parses_and_is_checked() {
+        let m = Manifest::from_yaml_str(
+            "name: p\ndefaults:\n  retry:\n    max_attempts: 3\n    max_backoff_sec: 30\n    jitter: 0.2\n    on: [75, io, timeout]\n",
+        )
+        .unwrap();
+        let retry = m.defaults.unwrap().retry.unwrap();
+        assert_eq!(retry.max_backoff_sec, Some(30.0));
+        assert_eq!(retry.jitter, 0.2);
+        assert_eq!(
+            retry.on,
+            vec![
+                RetryOn::ExitCode(75),
+                RetryOn::Class(RetryClass::Io),
+                RetryOn::Class(RetryClass::Timeout)
+            ]
+        );
+        for (bad, expect) in [
+            ("on: [0]", "exit code 0 is success"),
+            ("jitter: 1.5", "between 0 and 1"),
+            ("max_backoff_sec: -1", ">= 0"),
+        ] {
+            let yaml = format!("name: p\ndefaults:\n  retry:\n    max_attempts: 2\n    {bad}\n");
+            let err = Manifest::from_yaml_str(&yaml).unwrap_err().to_string();
+            assert!(err.contains(expect), "{bad}: {err}");
+        }
+        assert!(
+            Manifest::from_yaml_str(
+                "name: p\ndefaults:\n  retry:\n    max_attempts: 2\n    on: [sometimes]\n"
+            )
+            .is_err()
+        );
+    }
+
+    // Without `on:` every retryable failure is retried; with it, only a matching exit
+    // code, a timeout when `timeout` is named, or DuckDB's error type for a named kind.
+    #[test]
+    fn retry_on_decides_which_failures_retry() {
+        let policy = |on: Vec<RetryOn>| RetryPolicy {
+            max_attempts: 3,
+            backoff_sec: 0.0,
+            max_backoff_sec: None,
+            jitter: 0.0,
+            on,
+        };
+        let any = policy(vec![]);
+        assert!(any.retries(Some(1), "Binder Error: no column"));
+        assert!(any.retries(None, ""));
+
+        let codes = policy(vec![RetryOn::ExitCode(75)]);
+        assert!(codes.retries(Some(75), ""));
+        assert!(!codes.retries(Some(1), ""));
+        assert!(!codes.retries(None, ""), "a timeout is not an exit code");
+
+        let io = policy(vec![
+            RetryOn::Class(RetryClass::Io),
+            RetryOn::Class(RetryClass::OutOfMemory),
+        ]);
+        assert!(io.retries(
+            Some(1),
+            "IO Error: Could not connect to server\n\nLINE 1: select"
+        ));
+        assert!(io.retries(Some(1), "Error: IO Error: No files found"));
+        assert!(io.retries(Some(1), "Out of Memory Error: failed to allocate"));
+        assert!(!io.retries(
+            Some(1),
+            "Binder Error: Referenced column \"IO Error:\" not found"
+        ));
+        // An operator puts its context before DuckDB's message on the same line.
+        assert!(io.retries(
+            Some(1),
+            "ducklake_write: attach the catalog: IO Error: Could not connect"
+        ));
+        assert!(!io.retries(
+            Some(1),
+            "parquet_export: Binder Error: no column \"x\": IO Error: never"
+        ));
+        assert!(!io.retries(Some(1), "fetch failed: 'quoted: IO Error: text'"));
+        assert!(!io.retries(Some(1), "fetch failed: got 'quoted: IO Error: text'"));
+        for possessive in [
+            "ducklake_write: read the catalogue's snapshots: IO Error: Could not connect",
+            "ducklake_write: read the descriptors' changes: IO Error: Could not connect",
+        ] {
+            assert!(io.retries(Some(1), possessive), "{possessive}");
+        }
+        assert!(!io.retries(Some(1), "the step failed"));
+        assert!(!io.retries(None, ""));
+
+        let timeout = policy(vec![RetryOn::Class(RetryClass::Timeout)]);
+        assert!(timeout.retries(None, ""));
+        assert!(!timeout.retries(Some(1), "IO Error: x"));
+    }
+}
+
+#[cfg(test)]
+mod packs {
+    use super::*;
+    use crate::edit::{SpecEdit, apply_edits};
+    use crate::engine::StepOutput;
+    use crate::local_assets::catalogue::{
+        PackCatalogue, PackDef, PackFileSpec, PackPolicy, PackRevision, PackSource,
+        compute_pack_sha256,
+    };
+    use crate::operator::{OpAssets, OpContext, Operator, PackRequirement};
+
+    struct TestPinnedOp;
+    impl Operator for TestPinnedOp {
+        fn name(&self) -> &'static str {
+            "test_pinned_op"
+        }
+        fn version(&self) -> semver::Version {
+            semver::Version::new(1, 0, 0)
+        }
+        fn assets(&self, _with: &serde_yaml::Value) -> Result<OpAssets> {
+            Ok(OpAssets::default())
+        }
+        fn run(&self, _with: &serde_yaml::Value, _ctx: &OpContext) -> Result<StepOutput> {
+            unreachable!("not run in validation tests")
+        }
+        fn required_packs(&self, _with: &serde_yaml::Value) -> Result<Vec<PackRequirement>> {
+            Ok(vec![PackRequirement {
+                pack_id: "clip-vit-b32".to_string(),
+                reason: "text embedding weights".to_string(),
+            }])
+        }
+    }
+
+    struct TestRollingOp;
+    impl Operator for TestRollingOp {
+        fn name(&self) -> &'static str {
+            "test_rolling_op"
+        }
+        fn version(&self) -> semver::Version {
+            semver::Version::new(1, 0, 0)
+        }
+        fn assets(&self, _with: &serde_yaml::Value) -> Result<OpAssets> {
+            Ok(OpAssets::default())
+        }
+        fn run(&self, _with: &serde_yaml::Value, _ctx: &OpContext) -> Result<StepOutput> {
+            unreachable!("not run in validation tests")
+        }
+        fn required_packs(&self, _with: &serde_yaml::Value) -> Result<Vec<PackRequirement>> {
+            Ok(vec![PackRequirement {
+                pack_id: "libpostal".to_string(),
+                reason: "international address parsing data".to_string(),
+            }])
+        }
+    }
+
+    fn sample_catalogue() -> (PackCatalogue, String, String) {
+        let clip_file_hash = "a".repeat(64);
+        let clip_pack_sha =
+            compute_pack_sha256(&[("model.onnx".to_string(), clip_file_hash.clone())]);
+        let libpostal_file_hash = "b".repeat(64);
+        let libpostal_pack_sha = compute_pack_sha256(&[(
+            "address_parser.dat".to_string(),
+            libpostal_file_hash.clone(),
+        )]);
+
+        let catalogue = PackCatalogue::from_defs(vec![
+            PackDef {
+                id: "clip-vit-b32".to_string(),
+                name: "CLIP ViT-B/32".to_string(),
+                description: "Text and image embeddings".to_string(),
+                operators: vec!["test_pinned_op".to_string()],
+                policy: PackPolicy::Pinned,
+                revisions: vec![PackRevision {
+                    rev: "2026-01".to_string(),
+                    released_at: "2026-01-15".to_string(),
+                    source: PackSource::Files(vec![PackFileSpec {
+                        rel_path: "model.onnx".to_string(),
+                        url: "https://example.invalid/clip.onnx".to_string(),
+                        sha256: clip_file_hash,
+                        download_bytes: 150_000_000,
+                    }]),
+                    pack_sha256: clip_pack_sha.clone(),
+                    licence: "MIT".to_string(),
+                    attribution_url: "https://example.invalid/clip".to_string(),
+                }],
+            },
+            PackDef {
+                id: "libpostal".to_string(),
+                name: "International addresses (libpostal)".to_string(),
+                description: "Address parsing data".to_string(),
+                operators: vec!["test_rolling_op".to_string()],
+                policy: PackPolicy::Rolling,
+                revisions: vec![PackRevision {
+                    rev: "2026-03".to_string(),
+                    released_at: "2026-03-01".to_string(),
+                    source: PackSource::Files(vec![PackFileSpec {
+                        rel_path: "address_parser.dat".to_string(),
+                        url: "https://example.invalid/libpostal.dat".to_string(),
+                        sha256: libpostal_file_hash,
+                        download_bytes: 1_800_000_000,
+                    }]),
+                    pack_sha256: libpostal_pack_sha.clone(),
+                    licence: "MIT".to_string(),
+                    attribution_url: "https://example.invalid/libpostal".to_string(),
+                }],
+            },
+        ]);
+        (catalogue, clip_pack_sha, libpostal_pack_sha)
+    }
+
+    #[test]
+    fn manifest_parses_packs_and_rejects_non_hex_sha256() {
+        let valid_sha = "a".repeat(64);
+        let yaml = format!(
+            "name: p\npacks:\n  clip-vit-b32:\n    rev: \"2026-01\"\n    sha256: \"{valid_sha}\"\n"
+        );
+        let m = Manifest::from_yaml_str(&yaml).expect("valid packs map must parse");
+        assert_eq!(
+            m.packs.get("clip-vit-b32"),
+            Some(&PackPin {
+                rev: "2026-01".to_string(),
+                sha256: valid_sha,
+            })
+        );
+
+        for bad_sha in ["not-hex", &"A".repeat(64), &"a".repeat(63), &"g".repeat(64)] {
+            let bad_yaml = format!(
+                "name: p\npacks:\n  clip-vit-b32:\n    rev: \"2026-01\"\n    sha256: \"{bad_sha}\"\n"
+            );
+            let err = Manifest::from_yaml_str(&bad_yaml)
+                .expect_err("invalid sha256 must fail")
+                .to_string();
+            assert!(
+                err.contains("packs.clip-vit-b32.sha256"),
+                "error must name packs.clip-vit-b32.sha256, got: {err}"
+            );
+        }
+
+        let empty_rev = format!(
+            "name: p\npacks:\n  clip-vit-b32:\n    rev: \"   \"\n    sha256: \"{}\"\n",
+            "a".repeat(64)
+        );
+        let err = Manifest::from_yaml_str(&empty_rev)
+            .expect_err("blank rev must fail")
+            .to_string();
+        assert!(
+            err.contains("packs.clip-vit-b32.rev"),
+            "error must name packs.clip-vit-b32.rev, got: {err}"
+        );
+
+        let dotdot_id = format!(
+            "name: p\npacks:\n  clip..v2:\n    rev: \"2026-01\"\n    sha256: \"{}\"\n",
+            "a".repeat(64)
+        );
+        let err = Manifest::from_yaml_str(&dotdot_id)
+            .expect_err("pack id containing '..' must fail")
+            .to_string();
+        assert!(
+            err.contains("packs.clip..v2") && err.contains("no '..'"),
+            "error must explain the '..' rule, got: {err}"
+        );
+
+        let no_packs = Manifest::from_yaml_str("name: p\n").unwrap();
+        assert!(no_packs.packs.is_empty());
+        let serialised = serde_yaml::to_string(&no_packs).unwrap();
+        assert!(
+            !serialised.contains("packs:"),
+            "empty packs map must be omitted when serialising: {serialised}"
+        );
+    }
+
+    #[test]
+    fn manifest_validation_rejects_omitted_pin_for_pinned_policy_pack() {
+        let (catalogue, clip_sha, libpostal_sha) = sample_catalogue();
+        let pinned_op = TestPinnedOp;
+        let rolling_op = TestRollingOp;
+
+        let mut pinned_manifest = Manifest::new_project("p");
+        let mut step = Step::new("embed");
+        step.op = Some("test_pinned_op@1".to_string());
+        pinned_manifest.steps.push(step);
+
+        // Omitting packs: for a Pinned-policy pack must fail naming pack_id and the exact YAML block.
+        let reqs = pinned_op.required_packs(&serde_yaml::Value::Null).unwrap();
+        let err = pinned_manifest
+            .validate_step_packs("embed", &reqs, &catalogue)
+            .expect_err("omitted pin for pinned-policy pack must fail")
+            .to_string();
+        assert!(err.contains("clip-vit-b32"), "{err}");
+        let expected_block =
+            format!("packs:\n  clip-vit-b32:\n    rev: \"2026-01\"\n    sha256: \"{clip_sha}\"");
+        assert!(
+            err.contains(&expected_block),
+            "error must include exact packs block:\nexpected:\n{expected_block}\ngot:\n{err}"
+        );
+
+        // Adding the matching pin passes.
+        pinned_manifest.packs.insert(
+            "clip-vit-b32".to_string(),
+            PackPin {
+                rev: "2026-01".to_string(),
+                sha256: clip_sha,
+            },
+        );
+        pinned_manifest
+            .validate_step_packs("embed", &reqs, &catalogue)
+            .expect("matching pin must pass");
+
+        // Mismatched sha256 for a known revision fails naming packs.clip-vit-b32.sha256.
+        pinned_manifest.packs.insert(
+            "clip-vit-b32".to_string(),
+            PackPin {
+                rev: "2026-01".to_string(),
+                sha256: "f".repeat(64),
+            },
+        );
+        let mismatch_err = pinned_manifest
+            .validate_step_packs("embed", &reqs, &catalogue)
+            .expect_err("mismatched digest for known rev must fail")
+            .to_string();
+        assert!(
+            mismatch_err.contains("packs.clip-vit-b32.sha256"),
+            "{mismatch_err}"
+        );
+
+        // Unknown revision passes manifest load so preflight can classify it in unknown_pins.
+        pinned_manifest.packs.insert(
+            "clip-vit-b32".to_string(),
+            PackPin {
+                rev: "2027-01".to_string(),
+                sha256: "e".repeat(64),
+            },
+        );
+        pinned_manifest
+            .validate_step_packs("embed", &reqs, &catalogue)
+            .expect("unknown rev must defer to preflight");
+
+        // Rolling-policy pack passes without any packs: entry.
+        let mut rolling_manifest = Manifest::new_project("p");
+        let mut rstep = Step::new("parse_addr");
+        rstep.op = Some("test_rolling_op@1".to_string());
+        rolling_manifest.steps.push(rstep);
+        let rreqs = rolling_op.required_packs(&serde_yaml::Value::Null).unwrap();
+        rolling_manifest
+            .validate_step_packs("parse_addr", &rreqs, &catalogue)
+            .expect("rolling pack passes without pin");
+
+        // Rolling-policy pack also accepts an optional explicit pin.
+        rolling_manifest.packs.insert(
+            "libpostal".to_string(),
+            PackPin {
+                rev: "2026-03".to_string(),
+                sha256: libpostal_sha,
+            },
+        );
+        rolling_manifest
+            .validate_step_packs("parse_addr", &rreqs, &catalogue)
+            .expect("rolling pack accepts optional explicit pin");
+    }
+
+    #[test]
+    fn edit_protocol_sets_and_removes_pack_pin_preserving_comments() {
+        let sha1 = "a".repeat(64);
+        let sha2 = "b".repeat(64);
+        let sha3 = "c".repeat(64);
+
+        let original = "\
+# Protocol header comment
+name: demo
+engine: duckdb  # keep inline comment
+
+steps:
+  # Keep step comment
+  - name: build
+    command: echo ok
+";
+
+        // Insert into manifest with no `packs:` key.
+        let inserted = apply_edits(
+            original,
+            &[SpecEdit::SetPackPin {
+                pack_id: "clip-vit-b32".to_string(),
+                rev: "2026-01".to_string(),
+                sha256: sha1.clone(),
+            }],
+        )
+        .expect("insert pack pin");
+        assert!(
+            inserted.text().starts_with(original),
+            "existing lines and comments must survive byte-for-byte:\n{}",
+            inserted.text()
+        );
+        assert_eq!(
+            inserted.manifest().packs.get("clip-vit-b32"),
+            Some(&PackPin {
+                rev: "2026-01".to_string(),
+                sha256: sha1,
+            })
+        );
+
+        // Add a second pack pin.
+        let two_packs = apply_edits(
+            inserted.text(),
+            &[SpecEdit::SetPackPin {
+                pack_id: "libpostal".to_string(),
+                rev: "2026-03".to_string(),
+                sha256: sha2.clone(),
+            }],
+        )
+        .expect("insert second pack pin");
+        assert_eq!(two_packs.manifest().packs.len(), 2);
+
+        // Update the first pack pin in place.
+        let updated = apply_edits(
+            two_packs.text(),
+            &[SpecEdit::SetPackPin {
+                pack_id: "clip-vit-b32".to_string(),
+                rev: "2026-02".to_string(),
+                sha256: sha3.clone(),
+            }],
+        )
+        .expect("update pack pin");
+        assert!(updated.text().contains("# Protocol header comment"));
+        assert!(
+            updated
+                .text()
+                .contains("engine: duckdb  # keep inline comment")
+        );
+        assert!(updated.text().contains("# Keep step comment"));
+        assert_eq!(
+            updated.manifest().packs.get("clip-vit-b32"),
+            Some(&PackPin {
+                rev: "2026-02".to_string(),
+                sha256: sha3,
+            })
+        );
+        assert_eq!(
+            updated.manifest().packs.get("libpostal"),
+            Some(&PackPin {
+                rev: "2026-03".to_string(),
+                sha256: sha2,
+            })
+        );
+
+        // Remove one of the two packs — `packs:` and the other pack remain.
+        let one_left = apply_edits(
+            updated.text(),
+            &[SpecEdit::RemovePackPin {
+                pack_id: "clip-vit-b32".to_string(),
+            }],
+        )
+        .expect("remove one pack pin");
+        assert_eq!(one_left.manifest().packs.len(), 1);
+        assert!(one_left.manifest().packs.contains_key("libpostal"));
+
+        // Remove the last pack — `packs:` itself is removed cleanly.
+        let empty = apply_edits(
+            one_left.text(),
+            &[SpecEdit::RemovePackPin {
+                pack_id: "libpostal".to_string(),
+            }],
+        )
+        .expect("remove last pack pin");
+        assert!(empty.manifest().packs.is_empty());
+        assert!(
+            !empty.text().contains("packs:"),
+            "removing the last pin should drop the empty packs: mapping:\n{}",
+            empty.text()
+        );
+        assert_eq!(empty.text(), original);
+
+        // Removing an absent pack pin fails cleanly with EditTarget.
+        assert!(matches!(
+            apply_edits(
+                original,
+                &[SpecEdit::RemovePackPin {
+                    pack_id: "missing".to_string(),
+                }]
+            ),
+            Err(Error::EditTarget { .. })
+        ));
+
+        // Setting an invalid sha256 is refused by the manifest gate.
+        let bad = apply_edits(
+            original,
+            &[SpecEdit::SetPackPin {
+                pack_id: "clip-vit-b32".to_string(),
+                rev: "2026-01".to_string(),
+                sha256: "not-hex".to_string(),
+            }],
+        )
+        .expect_err("invalid sha256 must fail manifest gate")
+        .to_string();
+        assert!(bad.contains("packs.clip-vit-b32.sha256"), "{bad}");
+
+        // Updating an existing pack pin preserves inline comments on rev/sha256.
+        let with_inline = format!(
+            "name: demo\npacks:\n  # pinned clip\n  clip-vit-b32:\n    rev: \"2026-01\"  # initial\n    sha256: \"{}\"\n",
+            "1".repeat(64)
+        );
+        let updated_inline = apply_edits(
+            &with_inline,
+            &[SpecEdit::SetPackPin {
+                pack_id: "clip-vit-b32".to_string(),
+                rev: "2026-02".to_string(),
+                sha256: "2".repeat(64),
+            }],
+        )
+        .expect("update with inline comment");
+        assert!(updated_inline.text().contains("# pinned clip"));
+        assert!(
+            updated_inline
+                .text()
+                .contains("rev: \"2026-02\"  # initial"),
+            "{}",
+            updated_inline.text()
+        );
+    }
+
+    #[test]
+    fn normalize_declared_path_collapses_equivalent_spellings() {
+        assert_eq!(
+            normalize_declared_path("build/x.parquet"),
+            "build/x.parquet"
+        );
+        assert_eq!(
+            normalize_declared_path("  ./build//sub/../x.parquet  "),
+            "build/x.parquet"
+        );
+        assert_eq!(normalize_declared_path("build/parts/"), "build/parts");
+        assert_eq!(
+            normalize_declared_path("../shared/x.parquet"),
+            "../shared/x.parquet"
+        );
+        assert_eq!(
+            normalize_declared_path("../../shared/a/../x.parquet"),
+            "../../shared/x.parquet"
+        );
+        assert_eq!(normalize_declared_path("/abs/../top/a.csv"), "/top/a.csv");
+        assert_eq!(normalize_declared_path("/../a.csv"), "/a.csv");
+        assert_eq!(normalize_declared_path("."), ".");
+        assert_eq!(normalize_declared_path("./"), ".");
+    }
+
+    #[test]
+    fn refuses_one_file_declared_by_two_steps() {
+        let sha = "a".repeat(64);
+        let yaml = format!(
+            "\
+name: demo
+steps:
+  - name: export
+    op: parquet_export@1
+    with:
+      input: t
+      dest: build/x.parquet
+  - name: stamp
+    op: uv@1
+    with:
+      script: stamp.py
+      sha256: \"{sha}\"
+      reads: [build/x.parquet]
+      produces: [build/x.parquet]
+"
+        );
+        let err = Manifest::from_yaml_str(&yaml)
+            .expect_err("two steps writing the same file must be refused")
+            .to_string();
+        assert!(err.contains("build/x.parquet"), "{err}");
+        assert!(err.contains("export, stamp"), "{err}");
+    }
+
+    #[test]
+    fn refuses_normalised_path_collision_and_three_writers() {
+        let yaml = "\
+name: demo
+steps:
+  - name: describe
+    op: datapackage_describe@1
+    with:
+      parquet: build/x.parquet
+      overrides: overrides.json
+      out: datapackage.json
+  - name: derive
+    command: echo a
+    produces: [./datapackage.json]
+  - name: stamp
+    command: echo b
+    produces: [sub/../datapackage.json]
+";
+        let err = Manifest::from_yaml_str(yaml)
+            .expect_err("three writers must be refused")
+            .to_string();
+        assert!(err.contains("datapackage.json"), "{err}");
+        assert!(err.contains("describe, derive, stamp"), "{err}");
+    }
+
+    #[test]
+    fn refuses_multiple_shared_files_naming_every_one() {
+        let yaml = "\
+name: demo
+steps:
+  - name: export_data
+    op: parquet_export@1
+    with:
+      input: t
+      dest: build/data.parquet
+  - name: describe
+    op: datapackage_describe@1
+    with:
+      parquet: build/data.parquet
+      overrides: overrides.json
+      out: build/datapackage.json
+  - name: stamp
+    command: echo stamp
+    produces: [build/data.parquet, build/datapackage.json]
+";
+        let err = Manifest::from_yaml_str(yaml)
+            .expect_err("multiple shared files must all be named")
+            .to_string();
+        assert!(
+            err.contains("'build/data.parquet' (export_data, stamp)"),
+            "{err}"
+        );
+        assert!(
+            err.contains("'build/datapackage.json' (describe, stamp)"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn refuses_shared_directory_and_assets_override_collision() {
+        let dir_collision = "\
+name: demo
+steps:
+  - name: extract
+    op: archive_extract@1
+    with:
+      archive: build/a.zip
+      pattern: \".*\\\\.csv$\"
+      dest: build/out
+  - name: tidy
+    command: echo ok
+    produces: [build/out/]
+";
+        let err = Manifest::from_yaml_str(dir_collision)
+            .expect_err("shared directory must be refused")
+            .to_string();
+        assert!(err.contains("build/out"), "{err}");
+        assert!(err.contains("extract, tidy"), "{err}");
+
+        let assets_collision = "\
+name: demo
+steps:
+  - name: first
+    command: echo a
+    produces: [build/a.csv]
+  - name: second
+    command: echo b
+assets:
+  build/a.csv:
+    produced_by: second
+";
+        let err = Manifest::from_yaml_str(assets_collision)
+            .expect_err("assets override naming a second writer must be refused")
+            .to_string();
+        assert!(err.contains("build/a.csv"), "{err}");
+        assert!(err.contains("first, second"), "{err}");
+    }
+
+    #[test]
+    fn allows_one_writer_per_file_comments_same_step_patterns_and_distinct_members() {
+        let yaml = "\
+name: demo
+steps:
+  - name: export
+    op: parquet_export@1
+    with:
+      input: t
+      dest: build/x.parquet
+    produces: [build/x.parquet, \" \", \"build/*.tmp\", \"https://example.invalid/out.csv\"]
+  # - name: ghost
+  #   produces: [build/x.parquet]
+  - name: extract_a
+    op: archive_extract@1
+    with:
+      archive: build/a.zip
+      members: [A.tsv]
+      dest: build/ncen
+  - name: extract_b
+    op: archive_extract@1
+    with:
+      archive: build/b.zip
+      members: [B.tsv]
+      dest: build/ncen
+  - name: other
+    command: echo ok
+    produces: [\"build/*.tmp\", \"https://example.invalid/out.csv\"]
+assets:
+  build/x.parquet:
+    produced_by: export
+  \" \":
+    produced_by: other
+  \"build/*.tmp\":
+    produced_by: other
+";
+        Manifest::from_yaml_str(yaml).expect("valid single-writer manifest must load");
+    }
+
+    #[test]
+    fn allows_bare_table_names_in_sql_produces_but_refuses_sql_file_collisions() {
+        let two_sql_same_table = "\
+name: demo
+steps:
+  - name: create_events
+    sql: models/create.sql
+    produces: [events]
+  - name: append_events
+    sql: models/append.sql
+    produces: [events]
+";
+        Manifest::from_yaml_str(two_sql_same_table)
+            .expect("bare table names in SQL produces: are left to the asset graph");
+
+        let two_sql_same_file = "\
+name: demo
+steps:
+  - name: first
+    sql: models/first.sql
+    produces: [datapackage.json]
+  - name: second
+    sql: models/second.sql
+    produces: [datapackage.json]
+";
+        let err = Manifest::from_yaml_str(two_sql_same_file)
+            .expect_err("SQL steps declaring the same file path must be refused")
+            .to_string();
+        assert!(err.contains("datapackage.json"), "{err}");
+        assert!(err.contains("first, second"), "{err}");
+
+        let unknown_override_producer = "\
+name: demo
+steps:
+  - name: first
+    command: echo a
+    produces: [build/a.csv]
+assets:
+  build/a.csv:
+    produced_by: ghost
+";
+        Manifest::from_yaml_str(unknown_override_producer).expect(
+            "override referencing a nonexistent step must not masquerade as a second writer",
+        );
     }
 }

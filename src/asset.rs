@@ -36,6 +36,10 @@ pub struct StepAssets {
     pub internal: BTreeSet<String>,
     /// Asset names this step destroys (DROP operations).
     pub destroys: BTreeSet<String>,
+    /// Asset names whose earlier creators (`creates`) this step tracks without
+    /// reading row data or producing the table (such as `CREATE [UNIQUE] INDEX`
+    /// and a `manage-ddl` `drop_index` linked to a `target` table).
+    pub(crate) tracks_creates: BTreeSet<String>,
     /// For every lowercased name in `produces` or `reads`, every RAW (case-preserved,
     /// exactly as declared) spelling that lowercased to it — almost always exactly
     /// one. More than one means two declarations collapsed onto the same graph node
@@ -129,6 +133,9 @@ pub(crate) struct BuiltAssetGraph {
 pub struct AssetGraph {
     /// Per-step asset information, keyed by step name.
     pub steps: BTreeMap<String, StepAssets>,
+    /// Declared order of steps in the manifest, used to propagate staleness
+    /// from producers to later steps that change or destroy the same table.
+    pub(crate) step_order: Vec<String>,
     /// Warnings generated during graph construction (e.g. parse failures).
     pub warnings: Vec<String>,
     /// Each SQL step a DuckDB 2 answered for with an answer arc could not read, which
@@ -180,6 +187,7 @@ impl AssetGraph {
     ) -> BuiltAssetGraph {
         let mut graph = AssetGraph {
             steps: BTreeMap::new(),
+            step_order: manifest.steps.iter().map(|s| s.name.clone()).collect(),
             warnings: Vec::new(),
             unreadable: Vec::new(),
         };
@@ -261,6 +269,12 @@ impl AssetGraph {
                         }
                         step_assets.internal.extend(sql_assets.internal);
                         step_assets.destroys.extend(sql_assets.destroys);
+                        step_assets.tracks_creates.extend(sql_assets.tracks_creates);
+                        if let Some(target) =
+                            crate::record::manage_ddl_drop_index_target(&sql_content)
+                        {
+                            step_assets.tracks_creates.insert(target.to_lowercase());
+                        }
                         unread_calls.extend(
                             sql_assets
                                 .unread_table_functions
@@ -517,8 +531,8 @@ impl AssetGraph {
                 continue;
             };
 
-            // Check: does this step read any asset that hasn't been produced yet?
-            for read_asset in &step_assets.reads {
+            // Check: does this step read or track any asset that hasn't been produced yet?
+            for read_asset in step_assets.reads.iter().chain(&step_assets.tracks_creates) {
                 // Skip self-references: a step that reads and writes the same
                 // table (e.g. INSERT INTO t SELECT * FROM t) is a self-contained
                 // operation, not a cross-step dependency violation.
@@ -564,11 +578,21 @@ impl AssetGraph {
 
     /// Compute the transitive set of downstream steps affected when the
     /// given steps are stale. A step is downstream if it reads an asset
-    /// produced by a stale step (directly or transitively).
+    /// produced by an affected step (directly or transitively), or if it
+    /// appears later in `step_order` and changes, destroys, or tracks
+    /// (`tracks_creates`) an asset that an earlier affected step creates or
+    /// rebuilds (`creates`). In-place mutators (`changes` only) do not
+    /// propagate through that second rule to later mutators or index steps.
     ///
     /// Returns step names in arbitrary order (callers should not rely on ordering).
     pub fn downstream_steps(&self, stale_steps: &[String]) -> Vec<String> {
         let mut affected: std::collections::HashSet<String> = stale_steps.iter().cloned().collect();
+        let index_of: HashMap<&str, usize> = self
+            .step_order
+            .iter()
+            .enumerate()
+            .map(|(i, name)| (name.as_str(), i))
+            .collect();
         let mut changed = true;
 
         // Iterate until no new steps are added (fixed-point).
@@ -579,17 +603,34 @@ impl AssetGraph {
                     continue;
                 }
                 // Check if this step reads any asset produced by an affected step.
-                for read_asset in &step_assets.reads {
-                    let produced_by_affected = affected.iter().any(|s| {
+                let reads_affected = step_assets.reads.iter().any(|read_asset| {
+                    affected.iter().any(|s| {
                         self.steps
                             .get(s)
                             .is_some_and(|sa| sa.produces.contains(read_asset))
+                    })
+                });
+                // Or if it runs later and mutates, destroys, or tracks an asset created/rebuilt by an earlier affected step.
+                let mutates_earlier_affected =
+                    index_of.get(step_name.as_str()).is_some_and(|&step_pos| {
+                        step_assets
+                            .changes
+                            .iter()
+                            .chain(&step_assets.destroys)
+                            .chain(&step_assets.tracks_creates)
+                            .any(|mutated| {
+                                affected.iter().any(|s| {
+                                    index_of.get(s.as_str()).is_some_and(|&p| p < step_pos)
+                                        && self
+                                            .steps
+                                            .get(s)
+                                            .is_some_and(|sa| sa.creates.contains(mutated))
+                                })
+                            })
                     });
-                    if produced_by_affected {
-                        affected.insert(step_name.clone());
-                        changed = true;
-                        break;
-                    }
+                if reads_affected || mutates_earlier_affected {
+                    affected.insert(step_name.clone());
+                    changed = true;
                 }
             }
         }
@@ -760,6 +801,7 @@ mod tests {
             engine: engine.to_string(),
             engine_version: None,
             extensions: Default::default(),
+            packs: Default::default(),
             db: None,
             params: indexmap::IndexMap::new(),
             dotenv: Vec::new(),
@@ -771,6 +813,10 @@ mod tests {
             outputs: Vec::new(),
             measure_history: Default::default(),
             check_samples: true,
+            notify: None,
+            targets: Default::default(),
+            report: None,
+            selected_target: None,
         };
 
         AssetGraph::build(&manifest, dir)
@@ -1240,7 +1286,7 @@ mod tests {
         graph.validate_order(&step_order).unwrap();
     }
 
-    // The graph's own tests read with sqlparser-rs; these read DuckDB v2.0.0's parse, from
+    // The graph's own tests read with sqlparser-rs; these read DuckDB v2.0.1's parse, from
     // its recorded answers, as `arc run` reads a step by default.
     #[test]
     fn the_default_graph_reads_duckdbs_parse() {
@@ -1435,6 +1481,7 @@ mod tests {
             |names: &[&str]| -> BTreeSet<String> { names.iter().map(|n| n.to_string()).collect() };
         let empty = || AssetGraph {
             steps: BTreeMap::new(),
+            step_order: vec![],
             warnings: vec![],
             unreadable: vec![],
         };
@@ -1594,10 +1641,10 @@ mod tests {
     // real shipping manifest through the case-collision gate before this one, which
     // is exactly why the gate could refuse one (the real edgar_gleif manifest — see
     // `validate_no_case_collisions`'s doc for the eight-collision shape it used to
-    // trip) and nothing here would have gone red. Byte-identical copies of all four
-    // manifests `open-analytics` ships, vendored under `tests/fixtures/
-    // open_analytics/` (both repos are public) so this is self-contained on CI, which
-    // checks out only this repo. A future manifest edit — or a future narrowing of
+    // trip) and nothing here would have gone red. Vendored copies of four manifests
+    // from `open-analytics` live under `tests/fixtures/open_analytics/` (see `SOURCE.md`
+    // for the sync commit and documented adjustments) so this is self-contained on CI,
+    // which checks out only this repo. A future manifest edit — or a future narrowing of
     // this gate — that starts refusing a shape one of these four actually uses
     // reddens here.
     #[test]
@@ -1725,7 +1772,7 @@ mod tests {
             (
                 "gleif/arcform.yaml",
                 include_str!("../tests/fixtures/open_analytics/gleif/arcform.yaml"),
-                "bbc1c8b708fdb016a5977541697a8449271157f72d43eb6d902433bc91eb551c",
+                "a359d7583d9389a3d396d599c1a6534fe04dddbbd0087e9e69dee312969c382c",
             ),
             (
                 "gleif/models/load.sql",
@@ -1760,7 +1807,7 @@ mod tests {
             (
                 "edgar/arcform.yaml",
                 include_str!("../tests/fixtures/open_analytics/edgar/arcform.yaml"),
-                "5f936ebf6e9456d12920140b3cbe5f884e7e397472b3de9064ae78040126668a",
+                "d9c22a2d1ac9aec3b5694c67e4fde0a4af313acd5acdfffb4be270047f7ba7f6",
             ),
             (
                 "edgar/models/load.sql",
@@ -1775,7 +1822,7 @@ mod tests {
             (
                 "edgar_gleif/arcform.yaml",
                 include_str!("../tests/fixtures/open_analytics/edgar_gleif/arcform.yaml"),
-                "25578a545062c1223ebeaa7225f0ea5989fb0c560a2e46ab8f93c7c5a6618168",
+                "8e7a77ec747a148913fbb4db635dd92e6054a65d6ab4e766f65b1112652f3a81",
             ),
             (
                 "edgar_gleif/models/sec_entities.sql",
@@ -1792,19 +1839,19 @@ mod tests {
             (
                 "edgar_gleif/models/tier.sql",
                 include_str!("../tests/fixtures/open_analytics/edgar_gleif/models/tier.sql"),
-                "c10d1da31bd836412fd2414bf36b9a15ce1712453a98faa02f79af84529c5ee0",
+                "b4f9aedafa4a2d624b329e60569a05f42a76e10f6b6c272ba71d366df09786dd",
             ),
             (
                 "edgar_gleif/models/splink_inputs.sql",
                 include_str!(
                     "../tests/fixtures/open_analytics/edgar_gleif/models/splink_inputs.sql"
                 ),
-                "35243550e1ec90c0cdb8561a8cc7cc5545197897696fb061aadb0ff218a56ce0",
+                "c07d4b99879c70da37e842ae1333c0c47e5636ac8a50b83c37e56a7ee600eb83",
             ),
             (
                 "edgar_gleif/models/resolved.sql",
                 include_str!("../tests/fixtures/open_analytics/edgar_gleif/models/resolved.sql"),
-                "0bf81534918aef0a38b3d6cc8347e9928b18739ccf10b0ef8b0d5bb651e21313",
+                "21b2c3a3bca4da44707727280b5188b0d86d7afcc3932c8bdb51952a0e03f9f1",
             ),
             (
                 "edgar_gleif/models/edgar_gleif_model.json",

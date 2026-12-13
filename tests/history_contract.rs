@@ -24,8 +24,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use arcform::spec::{
-    Error, HISTORY_MAX_ENTRIES, HISTORY_MERGE_WINDOW, HistoryKind, HistoryWay, LOG_FILENAME,
-    LocalHistory, MANIFEST_FILENAME, RecordedStep, SpecEdit, edit_spec_with_history,
+    Error, HISTORY_MAX_ENTRIES, HISTORY_MERGE_WINDOW, HistoryKind, HistoryWay, LocalHistory,
+    MANIFEST_FILENAME, RecordedStep, SpecEdit, VERSIONS_FILENAME, edit_spec_with_history,
     record_step_with_history,
 };
 
@@ -80,10 +80,10 @@ fn a_save_records_outside_the_protocol_and_the_protocol_is_untouched() {
     // The protocol directory is what it was and the log beside the spec: no
     // snapshot for a diff or for `git status`, one line naming the version.
     let mut after = before.clone();
-    after.push(LOG_FILENAME.to_string());
+    after.push(VERSIONS_FILENAME.to_string());
     after.sort();
     assert_eq!(files_under(&dir), after);
-    let log = fs::read_to_string(dir.join(LOG_FILENAME)).unwrap();
+    let log = fs::read_to_string(dir.join(VERSIONS_FILENAME)).unwrap();
     assert_eq!(log.lines().count(), 1, "{log}");
     assert!(
         !log.contains("command"),
@@ -383,7 +383,7 @@ fn a_spec_rolls_back_with_no_git_and_the_rollback_is_itself_reversible() {
     // Still no repository anywhere: nothing was promoted to git, and the
     // protocol holds its spec and the log naming its versions.
     assert!(!tmp.path().join(".git").exists());
-    assert_eq!(files_under(&dir), [LOG_FILENAME, MANIFEST_FILENAME]);
+    assert_eq!(files_under(&dir), [MANIFEST_FILENAME, VERSIONS_FILENAME]);
 }
 
 #[test]
@@ -754,7 +754,7 @@ fn a_way_that_cannot_be_stored_is_refused_before_anything_is_written() {
     history.record_save(&dir, SPEC).unwrap();
     let entries_before = history.entries(&dir).unwrap();
     let store_before = files_under(history.root());
-    let log_before = fs::read(dir.join(LOG_FILENAME)).unwrap();
+    let log_before = fs::read(dir.join(VERSIONS_FILENAME)).unwrap();
     let too_long = "a".repeat(33);
 
     let refused: [(&str, &str); 11] = [
@@ -795,14 +795,14 @@ fn a_way_that_cannot_be_stored_is_refused_before_anything_is_written() {
         assert_eq!(history.entries(&dir).unwrap(), entries_before, "{word:?}");
         assert_eq!(files_under(history.root()), store_before, "{word:?}");
         assert_eq!(
-            fs::read(dir.join(LOG_FILENAME)).unwrap(),
+            fs::read(dir.join(VERSIONS_FILENAME)).unwrap(),
             log_before,
             "{word:?} wrote a line to the log"
         );
     }
     assert_eq!(
         files_under(&tmp.path().join("protocol")),
-        [LOG_FILENAME, MANIFEST_FILENAME]
+        [MANIFEST_FILENAME, VERSIONS_FILENAME]
     );
 }
 

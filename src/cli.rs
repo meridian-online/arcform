@@ -3,7 +3,6 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use clap::{Parser, Subcommand, ValueEnum};
-use owo_colors::OwoColorize;
 
 use crate::edit::{
     ATTRIBUTES_FILENAME, IGNORE_FILENAME, IgnoreList, MergeRule, write_ignore_list,
@@ -14,8 +13,9 @@ use crate::error::{Error, Result};
 use crate::manifest::Manifest;
 use crate::registry::transport::GitTarballTransport;
 use crate::registry::{RunOptions, cache_root};
-use crate::spec::{HistoryKind, HistoryWay, LocalHistory, PathPart, SpecEdit};
+use crate::spec::{HistoryKind, HistoryWay, Landing, LocalHistory, PathPart, SpecEdit};
 use crate::state::DuckDbStateBackend;
+use crate::terminal::{self, VerbTone};
 
 /// Default index URL — points to the (future) meridian-online/registry repo.
 /// Override via `$ARCFORM_REGISTRY_INDEX` for testing or contributor mirrors.
@@ -25,12 +25,49 @@ const DEFAULT_INDEX_URL: &str =
 const INDEX_URL_ENV: &str = "ARCFORM_REGISTRY_INDEX";
 const VERBOSE_ENV: &str = "ARCFORM_VERBOSE";
 
+/// Colour output policy for `--color`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
+pub enum ColorArg {
+    /// Emit colour only when writing to a terminal and NO_COLOR is unset.
+    #[default]
+    Auto,
+    /// Always emit ANSI colour codes.
+    Always,
+    /// Never emit ANSI colour codes.
+    Never,
+}
+
+impl From<ColorArg> for crate::terminal::ColorChoice {
+    fn from(arg: ColorArg) -> Self {
+        match arg {
+            ColorArg::Auto => Self::Auto,
+            ColorArg::Always => Self::Always,
+            ColorArg::Never => Self::Never,
+        }
+    }
+}
+
 #[derive(Parser)]
-#[command(name = "arc", version, about = "Local-first data pipeline engine")]
+#[command(
+    name = "arc",
+    version = env!("ARCFORM_VERSION_LINE"),
+    about = "Local-first data pipeline engine"
+)]
 pub struct Cli {
     /// Verbose output (firehose). Also enabled via $ARCFORM_VERBOSE.
     #[arg(long, global = true)]
     pub verbose: bool,
+
+    /// Control coloured terminal output: auto, always, or never.
+    #[arg(long, value_enum, default_value_t = ColorArg::Auto, global = true)]
+    pub color: ColorArg,
+
+    /// Who is making the change: the name each version this command writes
+    /// carries in the Protocol's version log, beside the way arc was reached.
+    /// An agent declares its own name here. Also read from $ARCFORM_AUTHOR;
+    /// without either, the name in arc's configuration, else the account's.
+    #[arg(long, global = true, value_name = "NAME")]
+    pub author: Option<String>,
 
     #[command(subcommand)]
     pub command: Commands,
@@ -81,6 +118,11 @@ pub enum Commands {
     /// untouched. Every byte the edit does not target is preserved verbatim:
     /// comments, key order, blank lines and quote style all survive, and no
     /// verb reformats the document as a side effect.
+    ///
+    /// Every VALUE (`replace` and `add`) is spliced verbatim as YAML, so a
+    /// string containing YAML syntax (such as `: `, `#`, a leading `-`, or
+    /// surrounding spaces) must carry YAML quotes inside the shell argument
+    /// (for example `'"Sorted: biggest first"'` or `"'Sorted: biggest first'"`).
     EditProtocol {
         /// Protocol directory (where arcform.yaml lives).
         #[arg(long, default_value = ".")]
@@ -100,7 +142,7 @@ pub enum Commands {
     /// about to replace. The snapshots go into `$ARCFORM_HISTORY_DIR`
     /// (default `~/.arcform/history`) — outside the protocol directory,
     /// invisible to `git status`, keyed to the protocol's path — and each
-    /// version gets one line, with no contents, in `arcform-log.txt` in the
+    /// version gets one line, with no contents, in `protocol-versions.jsonl` in the
     /// protocol's folder, which goes with the folder and which `git add`
     /// stages. A folder renamed, moved or copied on this machine finds its
     /// snapshots again through that log. Each file keeps a history
@@ -114,8 +156,28 @@ pub enum Commands {
         cmd: HistoryCmd,
     },
 
+    /// Read the record of a run: what it did, how its checks fared, what it measured.
+    Runs {
+        #[command(subcommand)]
+        cmd: RunsCmd,
+    },
+
+    /// Run one command line on the shell arc runs every `command:` on: brush, a
+    /// bash-compatible shell built into arc at a pinned version. No profile or rc file is
+    /// read. Exits with the line's own status. Use it to try a step's command as `arc run`
+    /// will run it.
+    Shell {
+        /// The command line to run.
+        #[arg(short = 'c', value_name = "LINE")]
+        command: String,
+    },
+
     /// Run the pipeline defined in arcform.yaml.
     Run {
+        /// Protocol directory (where arcform.yaml lives).
+        #[arg(long, default_value = ".")]
+        dir: PathBuf,
+
         /// Force re-execution of all steps, ignoring staleness.
         #[arg(long)]
         force: bool,
@@ -128,6 +190,47 @@ pub enum Commands {
         /// Require the publish steps to publish live; fail if a write credential is missing
         #[arg(long)]
         publish: bool,
+
+        /// Run on a target that arcform.yaml's `targets:` declares, such as `dev` or `prod`:
+        /// its dotenv files, parameter values and database, and `--publish` when it
+        /// requires publishing. Default: ARC_TARGET when set, else no target.
+        #[arg(long, value_name = "NAME")]
+        target: Option<String>,
+
+        /// Exit 2, as a failed run does, when a check warned. Without it a run whose checks
+        /// only warned exits 0; either way its record says it succeeded.
+        #[arg(long)]
+        fail_on_warn: bool,
+
+        /// Report the local asset packs the steps that would run need, without running a
+        /// step or downloading anything: installed, to download without asking (below
+        /// the auto-download threshold), to confirm (at or above it), or pinned at a
+        /// revision this arc does not know.
+        #[arg(long)]
+        preflight_assets: bool,
+
+        /// With --preflight-assets, print the report as JSON.
+        #[arg(long, requires = "preflight_assets")]
+        json: bool,
+
+        /// Download missing packs at or above the auto-download threshold (100 MB, or
+        /// ARCFORM_AUTO_DOWNLOAD_MAX_BYTES) without asking.
+        #[arg(long, conflicts_with_all = ["no_download_assets", "offline"])]
+        download_assets: bool,
+
+        /// Download no pack: a run that needs a missing pack fails, naming it.
+        #[arg(long)]
+        no_download_assets: bool,
+
+        /// Touch no network for packs; the same as --no-download-assets (or
+        /// ARCFORM_OFFLINE=1).
+        #[arg(long)]
+        offline: bool,
+
+        /// Re-hash every byte of each pack the run loads before any step runs, rather
+        /// than checking each file's presence and length.
+        #[arg(long)]
+        verify_assets: bool,
     },
 
     /// Run the Protocol's tests in tests.yaml against their fixture files, in a temporary copy
@@ -177,6 +280,20 @@ pub enum Commands {
         cmd: LakeCmd,
     },
 
+    /// Read a published object from its URL, as a reader holding only that URL does:
+    /// check its bytes and hash, name the Run that made it, print its descriptor.
+    ///
+    /// Each verb exits 0 when the object is what was declared, 1 when it is not (an
+    /// object no longer served among them), and 2 when the check could not be made (an
+    /// address unreachable or redirected, a download cut short, a descriptor or lake
+    /// that cannot be read). No credential is sent. The object is requested first by
+    /// arc itself, which follows no redirect and reports where one points; the
+    /// catalogue and run logs are then read as `arc lake descriptor` reads them.
+    Object {
+        #[command(subcommand)]
+        cmd: ObjectCmd,
+    },
+
     /// List the SQL operations arc holds, describe what one takes, and record
     /// one as a step of a protocol.
     Operation {
@@ -184,8 +301,9 @@ pub enum Commands {
         cmd: OperationCmd,
     },
 
-    /// Record an operator step (a fetch, an entity resolution, an embedding, an
-    /// export) with its `with:` checked against the operator's schema.
+    /// List the operators arc holds and print one's `with:` schema, and record an
+    /// operator step (a fetch, an entity resolution, an embedding, an export) with
+    /// its `with:` checked against that schema.
     Operator {
         #[command(subcommand)]
         cmd: OperatorCmd,
@@ -198,9 +316,10 @@ pub enum Commands {
         cmd: StepCmd,
     },
 
-    /// Read SQL as arc reads it, record a statement as a step, and query a
-    /// protocol's database read-only: whether a statement is an operation arc
-    /// holds, the step that records it, and what a SELECT returns.
+    /// Read SQL as arc reads it, record a statement as a step, rewrite a SQL
+    /// step's model in place, and query a protocol's database read-only: whether
+    /// a statement is an operation arc holds, the step that records it, and what
+    /// a SELECT returns.
     Sql {
         #[command(subcommand)]
         cmd: SqlCmd,
@@ -219,6 +338,7 @@ pub enum Commands {
     /// `operator_record` (record an operator step, its `with:` checked against the
     /// operator's schema), `sql_recognise` (what arc reads a SQL statement as),
     /// `sql_record` (record a SQL statement as a step of a Protocol),
+    /// `sql_rewrite` (rewrite an existing SQL step's model in place),
     /// `protocol_create` (make a new Protocol, as `arc create-protocol` does),
     /// `protocol_read` (read a Protocol without running it),
     /// `protocol_edit` (one edit to a Protocol's spec, as `arc edit-protocol` does),
@@ -227,17 +347,19 @@ pub enum Commands {
     /// schema, chart, dashboard or README file), `chart_check` (find charts and
     /// dashboards that name a table, column or chart the Protocol does not make),
     /// `chart_move_panels` (move the files of an old `panels/` folder to
-    /// `dashboards/`), `report_write` (write the report of a
-    /// run), `table_describe` (what a table in a Protocol's database holds,
-    /// read-only), `table_profile` (a table's column types, or a JSON Schema, from
-    /// FineType), `table_validate` (check a table against a schema file with
-    /// FineType's DuckDB extension) and `sql_query` (run read-only SELECTs against a
-    /// Protocol's database).
+    /// `dashboards/`), `report_write` (validate and write a Protocol's bound
+    /// Markdown report), `report_check` (validate a Protocol's bound Markdown
+    /// report against its run, database and charts), `table_describe` (what a table
+    /// in a Protocol's database holds, read-only), `table_profile` (a table's column
+    /// types, or a JSON Schema, from FineType), `table_validate` (check a table
+    /// against a schema file with FineType's DuckDB extension) and `sql_query` (run
+    /// read-only SELECTs against a Protocol's database).
     #[cfg(feature = "mcp")]
     Mcp,
 
-    /// Read a protocol without running it, or write one of its files: table
-    /// schemas, charts, dashboards and README.
+    /// Read a protocol without running it, load and check a tree of manifests,
+    /// check or rewrite each README's step block, or write one of its files:
+    /// table schemas, charts, dashboards and README.
     Protocol {
         #[command(subcommand)]
         cmd: ProtocolCmd,
@@ -251,7 +373,7 @@ pub enum Commands {
         cmd: ChartCmd,
     },
 
-    /// Write the report of the protocol's newest run.
+    /// Write or check the protocol's bound Markdown report.
     Report {
         #[command(subcommand)]
         cmd: ReportCmd,
@@ -263,11 +385,182 @@ pub enum Commands {
         cmd: TableCmd,
     },
 
-    /// The analyst skills this arc carries: list them, or install them into an
+    /// The agent skills this arc carries: list them, or install them into an
     /// agent's skills folder at this arc's version.
     Skills {
         #[command(subcommand)]
         cmd: SkillsCmd,
+    },
+
+    /// Manage machine-level local downloaded assets: operator packs, cached remote
+    /// datasets, and runtime artefacts.
+    Assets {
+        #[command(subcommand)]
+        cmd: AssetsCmd,
+    },
+}
+
+/// Disposable storage categories accepted by `arc assets clear --category`.
+#[derive(Clone, Copy, Debug, ValueEnum)]
+pub enum ClearCategoryArg {
+    /// Shared HTTP fetch cache ($ARCFORM_FETCH_CACHE / ~/.arcform/fetch-cache).
+    #[value(name = "cached-datasets")]
+    CachedDatasets,
+    /// Protocol working databases ($ARCFORM_DB_DIR / ~/.arcform/db).
+    #[value(name = "working-dbs")]
+    WorkingDbs,
+}
+
+/// The `arc object` verbs.
+#[derive(Subcommand)]
+pub enum ObjectCmd {
+    /// Download the object at URL and hold its length and SHA-256 to a descriptor.
+    ///
+    /// With `--descriptor`, the resource of that `datapackage.json` (a file or a URL)
+    /// whose `path` is URL declares them as `bytes` and `hash` (`sha256:<hex>`). With
+    /// `--catalog`, the lake's own record does: the run log of the publish that served
+    /// the copy, as `arc lake descriptor` reads it. That command reads only the
+    /// served copy's length; this one hashes every byte, so a copy rewritten to other
+    /// bytes of the same length is caught.
+    Verify {
+        /// The published object's address.
+        url: String,
+
+        /// The Data Package descriptor to hold the object to: a file or an http(s) URL.
+        #[arg(
+            long,
+            value_name = "FILE_OR_URL",
+            conflicts_with = "catalog",
+            required_unless_present = "catalog"
+        )]
+        descriptor: Option<String>,
+
+        /// The lake whose publish of the object to hold it to: a catalogue file or an
+        /// http(s) URL.
+        #[arg(
+            long,
+            value_name = "FILE_OR_URL",
+            required_unless_present = "descriptor"
+        )]
+        catalog: Option<String>,
+    },
+    /// Download the object at URL and name the Run that made it, from the lake.
+    ///
+    /// Finds the table whose stored descriptor's resource `path` is URL, the snapshot
+    /// whose run uploaded its readable copy, and that run's published run log, then
+    /// prints the run with its Protocol, the manifest's SHA-256, the engine, the
+    /// target, its times and its outcome. Refused when no table's copy is at URL, when
+    /// the bytes served are not the bytes that run uploaded, or when its run log is
+    /// not served.
+    Trace {
+        /// The published object's address.
+        url: String,
+
+        /// The lake's catalogue: a file or an http(s) URL.
+        #[arg(long, value_name = "FILE_OR_URL")]
+        catalog: String,
+    },
+    /// Print the Data Package descriptor stamped in a Parquet's footer under
+    /// `datapackage.json`, reading only the footer.
+    ///
+    /// Refused when the footer has no such entry, has more than one, or holds one
+    /// that is not a JSON object.
+    Descriptor {
+        /// The published object's address, or a Parquet file.
+        url: String,
+    },
+}
+
+/// The `arc assets` verbs.
+#[derive(Subcommand)]
+pub enum AssetsCmd {
+    /// List operator packs, cached datasets, runtime artefacts, and free disk space.
+    List {
+        /// Optional Protocol directory to check pack pin status against (read-only).
+        #[arg(long, value_name = "DIR")]
+        protocol: Option<PathBuf>,
+
+        /// Print the storage summary as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Download, SHA-256 verify, and install a local asset pack.
+    Pull {
+        /// Pack slug, optionally with an explicit revision (`<pack-id>` or `<pack-id>@<rev>`).
+        #[arg(value_name = "PACK[@REV]")]
+        pack: String,
+
+        /// Re-download and replace an existing installed revision even if present.
+        #[arg(long)]
+        force: bool,
+
+        /// Stream progress events as newline-delimited JSON (NDJSON).
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Update one installed pack, or all installed packs with a newer catalogue revision.
+    Update {
+        /// Pack slug to update (omit when using --all).
+        #[arg(
+            value_name = "PACK_ID",
+            conflicts_with = "all",
+            required_unless_present = "all"
+        )]
+        pack_id: Option<String>,
+
+        /// Update every installed pack that has a newer revision in this arc catalogue.
+        #[arg(long)]
+        all: bool,
+
+        /// Stream progress events as newline-delimited JSON (NDJSON).
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Remove one installed revision (`<pack-id>@<rev>`) or all revisions (`<pack-id>`).
+    Remove {
+        /// Pack slug, optionally with a revision or SHA-256 (`<pack-id>` or `<pack-id>@<rev>`).
+        #[arg(value_name = "PACK[@REV]")]
+        pack: String,
+
+        /// Print the removal summary as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Inspect one pack's installed revisions, paths, digests, licence, and upstream URLs.
+    Inspect {
+        /// Pack slug to inspect.
+        #[arg(value_name = "PACK_ID")]
+        pack_id: String,
+
+        /// Print the inspection report as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Clear a disposable cache category without touching installed operator packs.
+    Clear {
+        /// Storage category to clear (`cached-datasets` or `working-dbs`).
+        #[arg(long, value_enum)]
+        category: ClearCategoryArg,
+
+        /// Print the reclaimed-bytes summary as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Re-hash installed pack payloads against their verified `pack.json` manifests.
+    Verify {
+        /// Optional pack slug to verify (verifies all installed packs when omitted).
+        #[arg(value_name = "PACK_ID")]
+        pack_id: Option<String>,
+
+        /// Print per-revision verification results as JSON.
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -310,6 +603,56 @@ pub enum ProtocolCmd {
         #[arg(long)]
         json: bool,
     },
+    /// Load and validate one protocol's arcform.yaml or every manifest under one
+    /// or more directories, reporting each refusal with arc's own error message.
+    ///
+    /// Runs no step, opens no database, reads no SQL file and writes nothing.
+    /// Each directory given must exist and hold at least one `arcform.yaml`; a
+    /// directory holding `arcform.yaml` itself is checked as one protocol without
+    /// descending into its subdirectories. Exits 0 when every manifest loads and
+    /// every floor is met, 1 when at least one manifest is refused, or 2 when the
+    /// walk itself is refused.
+    Check {
+        /// Protocol directories or trees to load (defaults to the current directory).
+        #[arg(value_name = "DIR")]
+        dirs: Vec<PathBuf>,
+
+        /// Refuse the walk when fewer than N manifests are found in total.
+        #[arg(long, value_name = "N")]
+        min: Option<usize>,
+
+        /// Require at least N manifests under a specific directory (repeatable,
+        /// format `DIR=N`, for example `--floor datasets=15 --floor examples=11`).
+        /// Every `--floor` directory is walked even when not listed positionally.
+        #[arg(long = "floor", value_name = "DIR=N")]
+        floors: Vec<String>,
+    },
+    /// Check or write the generated step-list block in a protocol's README.md, or
+    /// in every protocol under one or more directories.
+    ///
+    /// Reads each `arcform.yaml` through arc's loader, renders the step-list block
+    /// (the shell-step summary sentence and the table of steps in declared order,
+    /// with a SHA-256 fingerprint for any `command:` step), and compares it byte
+    /// for byte with the block between `<!-- protocol-steps:... -->` and
+    /// `<!-- /protocol-steps -->` in the `README.md` beside it. With `--write`,
+    /// regenerates each block in place (appending `## The step list` when no
+    /// markers exist yet); ambiguous marker layouts are refused in both modes.
+    ///
+    /// Exits 0 when every README matches (or was rewritten), 1 when a README
+    /// disagrees with its manifest, or 2 when the walk or an input is refused.
+    Readme {
+        /// Protocol directories or trees to check (defaults to the current directory).
+        #[arg(value_name = "DIR")]
+        dirs: Vec<PathBuf>,
+
+        /// Regenerate each README's step block in place instead of checking it.
+        #[arg(long)]
+        write: bool,
+
+        /// Refuse the walk when fewer than N manifests are found in total.
+        #[arg(long, value_name = "N")]
+        min: Option<usize>,
+    },
     /// Write a file of the protocol from standard input: `schemas/<name>.json`
     /// (JSON), `charts/<name>.yaml` (a chart: YAML with one `plot` at its top
     /// level), `dashboards/<name>.yaml` (a dashboard: YAML holding a `plot` or
@@ -332,19 +675,48 @@ pub enum ProtocolCmd {
 /// The `arc report` verbs.
 #[derive(Subcommand)]
 pub enum ReportCmd {
-    /// Write report.md beside the protocol: the prose on standard input (the
-    /// answer, its caveats and the next steps), then what arc knows from the run
-    /// contract: how the answer was derived, the charts, and the run. Replaces a
-    /// report already there, keeping both in its history. A protocol that has not
-    /// run is refused, with nothing written.
+    /// Write the protocol's bound Markdown report (`report.md`, or the path in
+    /// `arcform.yaml`'s `report:` field) from `--file`, `--prose`, or standard
+    /// input. Validates syntax, value bindings, table directives, chart embeds,
+    /// and guards against the latest green run and database before writing;
+    /// refuses errors with nothing written and keeps replaced versions in local
+    /// history. Failing `severity: warn` guards write the report and surface a
+    /// warning.
     Write {
-        /// The run whose contract to use; the newest run when left out.
-        #[arg(long)]
-        run: Option<String>,
-
         /// Protocol directory (where arcform.yaml lives).
         #[arg(long, default_value = ".")]
         dir: PathBuf,
+
+        /// Read the Markdown report from this file instead of standard input.
+        #[arg(long, value_name = "PATH", conflicts_with = "prose")]
+        file: Option<PathBuf>,
+
+        /// Inline Markdown report text instead of reading standard input.
+        #[arg(
+            long,
+            value_name = "TEXT",
+            conflicts_with = "file",
+            allow_hyphen_values = true
+        )]
+        prose: Option<String>,
+
+        /// Validate against this target's database and newest run, as `arc run --target`
+        /// names one. Default: ARC_TARGET when set, else the newest run.
+        #[arg(long, value_name = "NAME")]
+        target: Option<String>,
+    },
+    /// Validate the protocol's bound Markdown report (`report.md`, or the path in
+    /// `arcform.yaml`'s `report:` field) against its run, database, and charts.
+    /// Exits 0 when valid with no failed guards, or non-zero otherwise.
+    Check {
+        /// Protocol directory (where arcform.yaml lives).
+        #[arg(long, default_value = ".")]
+        dir: PathBuf,
+
+        /// Validate against this target's database and newest run, as `arc run --target`
+        /// names one. Default: ARC_TARGET when set, else the newest run.
+        #[arg(long, value_name = "NAME")]
+        target: Option<String>,
     },
 }
 
@@ -365,6 +737,12 @@ pub enum ChartCmd {
         /// Directory the protocol lives in.
         #[arg(long, default_value = ".")]
         dir: PathBuf,
+
+        /// Read the database a run on this target uses, as `arc run --target` names one
+        /// from arcform.yaml's `targets:`. Default: ARC_TARGET when set, else the
+        /// database a run on no target uses.
+        #[arg(long, value_name = "NAME")]
+        target: Option<String>,
     },
     /// Move each file under panels/, from a protocol written before charts/ and
     /// dashboards/, to dashboards/ under the same name, recording each in its
@@ -389,6 +767,12 @@ pub enum TableCmd {
         /// Directory the protocol lives in.
         #[arg(long, default_value = ".")]
         dir: PathBuf,
+
+        /// Read the database a run on this target uses, as `arc run --target` names one
+        /// from arcform.yaml's `targets:`. Default: ARC_TARGET when set, else the
+        /// database a run on no target uses.
+        #[arg(long, value_name = "NAME")]
+        target: Option<String>,
     },
 
     /// Profile a table or view in the protocol's database with FineType: the type of
@@ -412,12 +796,19 @@ pub enum TableCmd {
         /// Directory the protocol lives in.
         #[arg(long, default_value = ".")]
         dir: PathBuf,
+
+        /// Read the database a run on this target uses, as `arc run --target` names one
+        /// from arcform.yaml's `targets:`. Default: ARC_TARGET when set, else the
+        /// database a run on no target uses.
+        #[arg(long, value_name = "NAME")]
+        target: Option<String>,
     },
 
     /// Validate a table or view in the protocol's database against a JSON Schema
-    /// file inside the protocol, in DuckDB with FineType's extension (set
-    /// FINETYPE_DUCKDB_EXT to it). Prints `valid` and each column's rejects as JSON,
-    /// and exits 1 when any row is rejected.
+    /// file inside the protocol, in DuckDB with FineType's extension (loaded from
+    /// FINETYPE_DUCKDB_EXT when set, else DuckDB's community finetype extension).
+    /// Prints `valid` and each column's rejects as JSON, and exits 1 when any row
+    /// is rejected.
     Validate {
         /// The table or view to validate.
         table: String,
@@ -429,6 +820,12 @@ pub enum TableCmd {
         /// Directory the protocol lives in.
         #[arg(long, default_value = ".")]
         dir: PathBuf,
+
+        /// Read the database a run on this target uses, as `arc run --target` names one
+        /// from arcform.yaml's `targets:`. Default: ARC_TARGET when set, else the
+        /// database a run on no target uses.
+        #[arg(long, value_name = "NAME")]
+        target: Option<String>,
     },
 }
 
@@ -505,6 +902,31 @@ pub enum SqlCmd {
         #[arg(long, default_value = ".")]
         dir: PathBuf,
     },
+    /// Rewrite the model of an existing SQL step in place from new SQL: the step
+    /// keeps its name, its place in arcform.yaml and its file. A statement `arc
+    /// sql recognise` reads as an operation is written as that operation's
+    /// generated model, header and operation record included. Any other
+    /// statement, an edit past what the step's operation covers among them, makes
+    /// the file your own SQL with no `-- generated:` line: a `SELECT`
+    /// behind `CREATE OR REPLACE TABLE "<step>" AS`, anything else as typed. A
+    /// script of several statements is written as typed. The SQL may be the
+    /// model's current text, edited: arc's header and its `CREATE OR REPLACE
+    /// TABLE` line are read off first. DuckDB parses the SQL before anything is
+    /// written; the file is replaced atomically and the text it held is kept in
+    /// its history. Runs nothing; `arc run` runs the step.
+    Rewrite {
+        /// The new SQL: one statement or a script of several, as typed.
+        #[arg(allow_hyphen_values = true)]
+        sql: String,
+
+        /// The name of the SQL step whose model is rewritten.
+        #[arg(long)]
+        step: String,
+
+        /// Protocol directory (where arcform.yaml lives).
+        #[arg(long, default_value = ".")]
+        dir: PathBuf,
+    },
     /// Run read-only SELECT statements against the protocol's database and print
     /// what they return, as JSON: for each statement its columns and types, and up
     /// to `--limit` rows, each an array of values in column order, with `capped`
@@ -526,6 +948,12 @@ pub enum SqlCmd {
         /// The most rows printed for each statement, at most 100000.
         #[arg(long, default_value_t = 100)]
         limit: usize,
+
+        /// Read the database a run on this target uses, as `arc run --target` names one
+        /// from arcform.yaml's `targets:`. Default: ARC_TARGET when set, else the
+        /// database a run on no target uses.
+        #[arg(long, value_name = "NAME")]
+        target: Option<String>,
     },
 }
 
@@ -548,7 +976,7 @@ pub enum OperationCmd {
     },
     /// Print the operations a text finds, best first, each with how it matched:
     /// its title, its long name, another tool's word for it, or its sentence.
-    /// Finds an operation by the words an analyst or another tool uses; record it
+    /// Finds an operation by the words an explorer or another tool uses; record it
     /// by the long name this prints.
     Search {
         /// The text to search for, such as `keep only` or `fill_null`.
@@ -628,13 +1056,27 @@ pub enum StepCmd {
         /// Protocol directory (where arcform.yaml lives).
         #[arg(long, default_value = ".")]
         dir: PathBuf,
+
+        /// Describe the step as a run on this target would see it: the target's
+        /// parameter values, dotenv files and run state, as `arc run --target` names one
+        /// from arcform.yaml's `targets:`. Default: ARC_TARGET when set, else no target.
+        #[arg(long, value_name = "NAME")]
+        target: Option<String>,
     },
 }
 
-/// The operator verbs. Operator names come from `arc operation describe` with an
-/// operator's name, or the `operator_describe` tool with no arguments.
+/// The operator verbs. Operator names come from `arc operator describe` with no
+/// operator.
 #[derive(Subcommand)]
 pub enum OperatorCmd {
+    /// Print, as JSON, the operators arc holds, or with an operator's name, the
+    /// JSON Schema of the `with:` block its step takes. `arc mcp`'s
+    /// `operator_describe` answers the same.
+    Describe {
+        /// The operator's name, as a step's `op:` names it (for example
+        /// `http_fetch`). Omit to list every operator.
+        operator: Option<String>,
+    },
     /// Record an operator as a new step at the end of a protocol: a step in
     /// arcform.yaml with the operator's name as `op:` and `--with` as its `with:`.
     /// The `with:` is checked against the operator's schema first, and a block
@@ -706,6 +1148,102 @@ pub enum LakeCmd {
         #[arg(long = "credential-env", value_name = "SPEC", requires = "upload")]
         credential_env: Option<String>,
     },
+    /// Write a table's full Data Package descriptor, or every table's, from a lake.
+    ///
+    /// The lake's `meta.descriptors` holds each table's descriptor without the
+    /// package's `created` and its resource's `bytes` and `hash`, which change on
+    /// every republish. This fills them from the table's publication: `created` from
+    /// the newest catalogue snapshot that published the readable copy, `hash` from
+    /// that publish's run log, or from its snapshot's commit info when the publish
+    /// failed after the snapshot landed, and `bytes` from the readable copy itself. It writes the
+    /// descriptor a reader downloads, as JSON with sorted keys. With `--all` it writes
+    /// one JSON object mapping each table to its descriptor. The catalogue may be a
+    /// file or an http(s) URL; nothing needs a credential.
+    Descriptor {
+        /// The table, as `schema.table`.
+        #[arg(required_unless_present = "all", conflicts_with = "all")]
+        table: Option<String>,
+
+        /// Every table the lake stores a descriptor for.
+        #[arg(long)]
+        all: bool,
+
+        /// The catalogue: a file, or an http(s) URL.
+        #[arg(long)]
+        catalog: String,
+
+        /// Write to this file instead of standard output.
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Hold a published lake to itself, as a reader holding its addresses reads it.
+    ///
+    /// Downloads every table's readable copy once, past any cache in front of the lake,
+    /// and holds it to what the lake says of it: its length and SHA-256 against its
+    /// publish (verify); the descriptor in its footer against the one the lake stores,
+    /// apart from `bytes`, `hash` and `created` (footer); its rows against that
+    /// descriptor's fields, types, constraints and keys (data); the DuckDB that wrote
+    /// its footer against the one its publishing run wrote with, from that run's log
+    /// (engine); and, with `--readme`, each README catalogue row's row count against
+    /// the copy it links (row_counts).
+    ///
+    /// Each finding is sorted. Drift is the lake contradicting itself, or a check that
+    /// could not be made, and fails the check. A finding against a repository file (a
+    /// README row, or a Protocol's `engine_version` when a run log names no pin) is
+    /// awaiting publish when that file changed in git after the table was published,
+    /// or the table is not published yet, and main disagrees otherwise; neither fails.
+    /// Dating needs a full git checkout.
+    ///
+    /// Exits 0 with no drift, 1 with drift, 2 when the check cannot run.
+    Check {
+        /// The catalogue: a file, or an http(s) URL.
+        #[arg(long)]
+        catalog: String,
+
+        /// A folder of Protocols that publish into the lake (repeatable): each table
+        /// their `ducklake_write` steps publish is tied to its Protocol.
+        #[arg(long = "protocols", value_name = "DIR")]
+        protocols: Vec<PathBuf>,
+
+        /// A README whose tables with a `rows` column state each table's size.
+        #[arg(long)]
+        readme: Option<PathBuf>,
+
+        /// Write every finding, sorted, as JSON.
+        #[arg(long)]
+        json: Option<PathBuf>,
+
+        /// Write the drift as Markdown, an alert's body.
+        #[arg(long)]
+        alert: Option<PathBuf>,
+
+        /// Write the other findings as Markdown, a report's body.
+        #[arg(long)]
+        report: Option<PathBuf>,
+    },
+    /// Hold a README catalogue's row counts to the lake's readable copies, and with
+    /// `--write` rewrite each stale figure from the counted rows.
+    ///
+    /// A figure is read at the precision it is written to: `10,415` must be the count
+    /// exactly, and `3.38M` the count rounded half-up to two decimal places of a
+    /// million. A stale figure is rewritten in the form it was written in, and every
+    /// other byte of the README is kept. A row linking a copy the lake does not serve,
+    /// such as a table not published yet, is reported and left as it is. Exits 1 when
+    /// a figure cannot be read, or is stale and `--write` was not given; 2 when the
+    /// README or the lake, or a table's copy, cannot be read.
+    RowCounts {
+        /// The catalogue: a file, or an http(s) URL.
+        #[arg(long)]
+        catalog: String,
+
+        /// The README to read, and with `--write` to rewrite.
+        #[arg(long)]
+        readme: PathBuf,
+
+        /// Rewrite each stale figure in place.
+        #[arg(long)]
+        write: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -763,9 +1301,15 @@ pub enum RegistryCmd {
 #[derive(Subcommand)]
 pub enum EditOp {
     /// Replace the value at PATH with VALUE. For `key: value` pairs the key,
-    /// separator and any trailing same-line comment are untouched.
+    /// separator and any trailing same-line comment are untouched. VALUE is
+    /// spliced verbatim as YAML, so a string containing YAML syntax (such as
+    /// `: `, `#`, a leading `-`, or surrounding spaces) must carry YAML quotes
+    /// inside the shell argument (for example `'"Sorted: biggest first"'` or
+    /// `"'Sorted: biggest first'"`).
     Replace {
         path: String,
+        /// The YAML value to splice verbatim; YAML-quote strings containing
+        /// `: `, `#`, a leading indicator, or surrounding spaces.
         #[arg(allow_hyphen_values = true)]
         value: String,
     },
@@ -780,9 +1324,16 @@ pub enum EditOp {
         to: String,
     },
     /// Add `KEY: VALUE` to the mapping at PATH (`.` for the manifest root).
+    /// VALUE is spliced verbatim as YAML, so a string containing YAML syntax
+    /// (such as `: `, `#`, a leading `-`, or surrounding spaces) must carry
+    /// YAML quotes inside the shell argument (for example `'"Sorted: biggest first"'`
+    /// or `"'Sorted: biggest first'"`).
     Add {
         path: String,
         key: String,
+        /// The YAML value to splice after `KEY: `, verbatim; YAML-quote
+        /// strings containing `: `, `#`, a leading indicator, or surrounding
+        /// spaces.
         #[arg(allow_hyphen_values = true)]
         value: String,
     },
@@ -798,12 +1349,59 @@ pub enum EditOp {
     /// so a step moved or added by another writer since the file was read
     /// cannot turn the delete onto a different step.
     Delete { path: String },
-    /// Move the item at index FROM of the block sequence at PATH so it ends
-    /// up at index TO.
+    /// Move an item of the block sequence at PATH: by index, the item at
+    /// FROM so it ends up at index TO (`reorder steps 3 0`); or by name, the
+    /// item named in FROM to just before or just after the one named in TO
+    /// (`reorder steps name=load before=clean`, or `after=clean`). Names are
+    /// looked up as the file is edited, so a step another writer added or
+    /// moved since the file was read cannot turn the move onto a different
+    /// step or land it somewhere else, as indices can.
     Reorder {
         path: String,
-        from: usize,
-        to: usize,
+        /// The item to move: its index, or `name=<name>`.
+        from: String,
+        /// Where it goes: an index (with an index FROM), or `before=<name>`
+        /// or `after=<name>` (with a named FROM).
+        to: String,
+    },
+    /// Insert or update a pack revision pin under top-level `packs:`.
+    SetPackPin {
+        pack_id: String,
+        rev: String,
+        sha256: String,
+    },
+    /// Remove a pack revision pin from top-level `packs:` (dropping `packs:` if it was the last entry).
+    RemovePackPin { pack_id: String },
+}
+
+/// The run-record verbs.
+#[derive(Subcommand)]
+pub enum RunsCmd {
+    /// Print a run's outcome, its check counts and how its webhook went; with `--checks`,
+    /// every check with its risk and sample rows, and every measure.
+    Show {
+        /// The run's id, as its record under build/.arcform/runs/ is named; the newest run
+        /// when left out.
+        run: Option<String>,
+
+        /// Protocol directory (where arcform.yaml lives).
+        #[arg(long, default_value = ".")]
+        dir: PathBuf,
+
+        /// Print every check with its risk and sample rows, and every measure.
+        #[arg(long)]
+        checks: bool,
+
+        /// Print the run's checks and measures as JSON, as the run_checks MCP tool returns
+        /// them, and nothing else.
+        #[arg(long)]
+        json: bool,
+
+        /// Only a run on this target, as `arc run --target` names one: the newest run on
+        /// it, and a run id of another target's run is refused. Default: ARC_TARGET when
+        /// set, else a run on any target.
+        #[arg(long, value_name = "NAME")]
+        target: Option<String>,
     },
 }
 
@@ -1009,12 +1607,65 @@ fn spec_edit_of(op: EditOp) -> Result<SpecEdit> {
         EditOp::Delete { path } => SpecEdit::Delete {
             path: parse_path(&path)?,
         },
-        EditOp::Reorder { path, from, to } => SpecEdit::Reorder {
-            path: parse_path(&path)?,
-            from,
-            to,
+        EditOp::Reorder { path, from, to } => reorder_edit(parse_path(&path)?, &path, &from, &to)?,
+        EditOp::SetPackPin {
+            pack_id,
+            rev,
+            sha256,
+        } => SpecEdit::SetPackPin {
+            pack_id,
+            rev,
+            sha256,
         },
+        EditOp::RemovePackPin { pack_id } => SpecEdit::RemovePackPin { pack_id },
     })
+}
+
+/// `reorder`'s FROM and TO as an edit: two indices make a
+/// [`SpecEdit::Reorder`], `name=<name>` with `before=<name>` or `after=<name>`
+/// a [`SpecEdit::Move`]. A name with an index is refused: an index destination
+/// shifts when another writer moves a step, which naming the step to move was
+/// meant to rule out, and an index to move cannot be pinned by a name.
+fn reorder_edit(path: Vec<PathPart>, raw: &str, from: &str, to: &str) -> Result<SpecEdit> {
+    let refused = |detail: String| Error::EditTarget {
+        path: raw.to_string(),
+        detail,
+    };
+    let named = |value: &str, prefix: &str| -> Result<Option<String>> {
+        match value.strip_prefix(prefix) {
+            Some("") => Err(refused(format!("`{prefix}` names no item"))),
+            Some(name) => Ok(Some(name.to_string())),
+            None => Ok(None),
+        }
+    };
+    if let Some(name) = named(from, "name=")? {
+        let landing = if let Some(anchor) = named(to, "before=")? {
+            Landing::Before(anchor)
+        } else if let Some(anchor) = named(to, "after=")? {
+            Landing::After(anchor)
+        } else {
+            return Err(refused(format!(
+                "a step moved by name lands `before=<name>` or `after=<name>`, not {to:?}"
+            )));
+        };
+        return Ok(SpecEdit::Move {
+            path,
+            name,
+            to: landing,
+        });
+    }
+    let from = from.parse().map_err(|_| {
+        refused(format!(
+            "the item to move {from:?} is not an index or `name=<name>`"
+        ))
+    })?;
+    let to = to.parse().map_err(|_| {
+        refused(format!(
+            "an item moved by index goes to an index, not {to:?}; name the item to move \
+             (`name=<name>`) to place it `before=<name>` or `after=<name>`"
+        ))
+    })?;
+    Ok(SpecEdit::Reorder { path, from, to })
 }
 
 /// `steps[2].command` → the write path's address parts; `.` alone is the
@@ -1204,8 +1855,9 @@ pub fn history_show(
 
 /// Execute `arc history restore`: roll the spec, or given `file` that one
 /// file, back to a recorded state. The library checkpoints the state being
-/// replaced first — a restore is a machine write like any other — and
-/// recovery is byte-faithful rather than gated, so the one thing left to
+/// replaced first — a restore is a machine write like any other — and the
+/// command says so only when there was a file to replace; restoring onto a
+/// missing file says the file was created instead. Recovery is byte-faithful rather than gated, so the one thing left to
 /// check is whether a restored spec still loads; when it does not, that is
 /// said out loud instead of silently handing back a spec `arc run` will
 /// refuse. A file that is not the spec is not a spec, and is not asked to
@@ -1218,9 +1870,14 @@ pub fn history_restore(
     out: &mut impl Write,
 ) -> Result<()> {
     let restored = history_restore_files(dir, file, id, history)?;
+    let what_happened = if restored.replaced {
+        "the replaced state was checkpointed first"
+    } else {
+        "the file did not exist, so it was created and nothing was checkpointed"
+    };
     writeln!(
         out,
-        "restored {} to {id} — the replaced state was checkpointed first",
+        "restored {} to {id} — {what_happened}",
         restored.target.display()
     )?;
     if let Some(e) = restored.load_fault {
@@ -1229,10 +1886,12 @@ pub fn history_restore(
     Ok(())
 }
 
-/// What [`history_restore_files`] wrote: the file, and for a spec that no
-/// longer loads, why.
+/// What [`history_restore_files`] wrote: the file, whether it replaced a file
+/// already there (whose text the library checkpointed first), and for a spec
+/// that no longer loads, why.
 pub(crate) struct Restored {
     pub target: PathBuf,
+    pub replaced: bool,
     pub load_fault: Option<Error>,
 }
 
@@ -1244,15 +1903,19 @@ pub(crate) fn history_restore_files(
     id: &str,
     history: &LocalHistory,
 ) -> Result<Restored> {
-    let (target, text) = match file {
-        None => (
-            dir.join(crate::spec::MANIFEST_FILENAME),
-            history.restore(dir, id)?,
-        ),
+    // The library checkpoints the target only when it exists: a restore onto
+    // a missing file (an unsaved entry makes that ordinary) replaces nothing.
+    let (target, replaced, text) = match file {
+        None => {
+            let path = dir.join(crate::spec::MANIFEST_FILENAME);
+            let replaced = path.exists();
+            (path, replaced, history.restore(dir, id)?)
+        }
         Some(file) => {
             let path = history_file(dir, file)?;
+            let replaced = path.exists();
             let text = history.restore_for_file(&path, id)?;
-            (path, text)
+            (path, replaced, text)
         }
     };
     let is_spec = target.file_name() == Some(crate::spec::MANIFEST_FILENAME.as_ref());
@@ -1261,7 +1924,11 @@ pub(crate) fn history_restore_files(
     } else {
         None
     };
-    Ok(Restored { target, load_fault })
+    Ok(Restored {
+        target,
+        replaced,
+        load_fault,
+    })
 }
 
 fn kind_word(kind: HistoryKind) -> &'static str {
@@ -1309,14 +1976,136 @@ pub fn init_at(name: &str, base: &std::path::Path) -> Result<()> {
     Ok(())
 }
 
+/// Write `arc run --preflight-assets`'s report: JSON, or a line per pack.
+fn print_preflight(
+    report: &crate::local_assets::run_plan::PreflightReport,
+    json: bool,
+    out: &mut impl Write,
+) -> Result<()> {
+    use crate::local_assets::format_bytes;
+    if json {
+        serde_json::to_writer_pretty(&mut *out, report)
+            .map_err(|e| Error::Io(std::io::Error::other(e)))?;
+        writeln!(out)?;
+        return Ok(());
+    }
+    let groups = [
+        ("installed", &report.satisfied),
+        ("downloads without asking", &report.auto_download),
+        ("needs confirmation to download", &report.confirm_required),
+        ("corrupt", &report.corrupt),
+    ];
+    let mut any = false;
+    for (label, packs) in groups {
+        for pack in packs {
+            any = true;
+            let repair = if label == "corrupt" {
+                format!(" (run `arc assets pull --force {}`)", pack.pull)
+            } else {
+                String::new()
+            };
+            writeln!(
+                out,
+                "{} (rev {}, {}): {label}{repair}",
+                pack.pack_id,
+                pack.rev,
+                format_bytes(pack.download_bytes)
+            )?;
+        }
+    }
+    for pin in &report.unknown_pins {
+        any = true;
+        writeln!(
+            out,
+            "{} (rev {}): pinned at a revision this arc does not know; upgrade arc",
+            pin.pack_id, pin.rev
+        )?;
+    }
+    if !any {
+        writeln!(out, "The steps that would run need no local asset pack.")?;
+    }
+    writeln!(
+        out,
+        "asset store: {} ({} free; auto-download up to {})",
+        report.assets_root.display(),
+        format_bytes(report.free_bytes),
+        format_bytes(report.threshold_bytes)
+    )?;
+    Ok(())
+}
+
 /// Execute the `arc run` command.
-pub fn run_pipeline(force: bool, publish: bool, raw_params: &[String]) -> Result<()> {
+pub fn run_pipeline(
+    dir: &Path,
+    force: bool,
+    publish: bool,
+    fail_on_warn: bool,
+    raw_params: &[String],
+    assets: crate::runner::AssetRunOptions,
+    target: Option<&str>,
+) -> Result<()> {
     let cli_params = crate::runner::parse_params(raw_params)?;
-    let cwd = std::env::current_dir()?;
-    let manifest = Manifest::load(&cwd)?;
+    enter_protocol_dir(dir)?;
+    let dir = std::env::current_dir()?;
+    let dir = dir.as_path();
+    let mut manifest = Manifest::load(dir)?;
+    manifest.select_target(dir, target)?;
     let engine = DuckDbEngine;
-    let state = DuckDbStateBackend::for_protocol(&manifest, &cwd)?;
-    crate::runner::run_with_publish(&cwd, &engine, &state, force, &cli_params, publish)
+    let state = DuckDbStateBackend::for_protocol(&manifest, dir)?;
+    crate::runner::run_with_options(
+        dir,
+        &engine,
+        &state,
+        force,
+        &cli_params,
+        publish,
+        fail_on_warn,
+        assets,
+        target,
+    )
+}
+
+/// Make `dir` the working directory, as `arc run` always ran in the Protocol folder: SQL
+/// steps, `command:` steps, hooks and checks read and write paths relative to it, and a step's
+/// environment and the paths a run records name the folder in full (callers read it back with
+/// `current_dir`). A path-valued environment variable arc reads that is relative is made absolute
+/// first, so it keeps meaning the folder `arc` was started in.
+fn enter_protocol_dir(dir: &Path) -> Result<()> {
+    let abs = std::path::absolute(dir)?;
+    for var in [
+        "ARCFORM_DB_DIR",
+        "ARCFORM_HISTORY_DIR",
+        "ARCFORM_ASSETS_DIR",
+        "ARCFORM_ASSETS_CATALOGUE",
+        "ARCFORM_FETCH_CACHE",
+        "FINETYPE_DUCKDB_EXT",
+        "ARC_DUCKDB_BIN",
+    ] {
+        if let Some(value) = std::env::var_os(var)
+            && let Some(absolute) = absolute_env_path(var, &value)?
+        {
+            // SAFETY: this runs at the start of `arc run`, before any thread is started.
+            unsafe { std::env::set_var(var, absolute) };
+        }
+    }
+    std::env::set_current_dir(&abs).map_err(|e| {
+        std::io::Error::new(e.kind(), format!("cannot enter {}: {e}", abs.display()))
+    })?;
+    Ok(())
+}
+
+/// What the path-valued variable `var` should be set to so it keeps meaning the folder `arc`
+/// was started in, or `None` when it is to stay as it is: already absolute, empty or blank, or
+/// the fetch cache's `off` switch, none of which is a relative path.
+fn absolute_env_path(var: &str, value: &std::ffi::OsStr) -> Result<Option<PathBuf>> {
+    let text = value.to_string_lossy();
+    let not_a_path = text.trim().is_empty()
+        || (var == "ARCFORM_FETCH_CACHE" && text.eq_ignore_ascii_case("off"));
+    let path = Path::new(value);
+    if not_a_path || !path.is_relative() {
+        return Ok(None);
+    }
+    Ok(Some(std::path::absolute(path)?))
 }
 
 /// Execute `arc test`: run every test (or the one `name`), writing each result to `out` as it
@@ -1327,11 +2116,13 @@ fn test_protocol(
     junit: Option<&Path>,
     out: &mut impl Write,
 ) -> Result<()> {
-    use crate::protocol_test::{Outcome, junit as junit_xml, print_result, run_tests};
+    use crate::protocol_test::{Outcome, junit as junit_xml, print_result_styled, run_tests};
+    let style = terminal::Style::stdout();
+    let start = std::time::Instant::now();
     let mut written = Ok(());
     let (protocol, results) = run_tests(dir, name, |result| {
         if written.is_ok() {
-            written = print_result(out, result).and_then(|()| out.flush());
+            written = print_result_styled(out, style, result).and_then(|()| out.flush());
         }
     })?;
     written?;
@@ -1340,7 +2131,20 @@ fn test_protocol(
         .filter(|r| r.outcome != Outcome::Passed)
         .count();
     let passed = results.len() - failed;
-    writeln!(out, "{passed} passed, {failed} failed")?;
+    let total = results.len();
+    let count_text = format!("{total} {}", if total == 1 { "test" } else { "tests" });
+    let extra = format!("{passed} passed, {failed} failed");
+    writeln!(
+        out,
+        "{}",
+        terminal::format_summary_line(
+            style,
+            "Finished",
+            &count_text,
+            Some(&extra),
+            start.elapsed()
+        )
+    )?;
     if let Some(path) = junit {
         std::fs::write(path, junit_xml(&protocol, &results)).map_err(|e| {
             std::io::Error::new(
@@ -1369,6 +2173,7 @@ pub fn upgrade_extension(
     engine: &dyn Engine,
     history: &LocalHistory,
 ) -> Result<()> {
+    let start = std::time::Instant::now();
     let manifest = Manifest::load(dir)?;
     let entry = crate::engine::vetted_extensions()
         .iter()
@@ -1393,13 +2198,14 @@ pub fn upgrade_extension(
     )?;
     let vetted_on = crate::engine::unvetted_version_warning(entry, Some(&found));
     for warning in warnings.iter().chain(vetted_on.iter()) {
-        eprintln!("{} {}", "warning:".yellow(), warning);
+        terminal::eprintln_warning(warning);
     }
     let platform = engine
         .extension_platform()
         .map_err(|e| failed(e.to_string()))?;
+    let served_by = entry.source.description();
     let path = engine
-        .force_install_community_extension(name)
+        .force_install_vetted_extension(name, entry.source)
         .map_err(|e| failed(e.to_string()))?
         .ok_or_else(|| {
             failed(format!(
@@ -1421,10 +2227,22 @@ pub fn upgrade_extension(
         .get(name)
         .and_then(|versions| versions.get(&version))
         .and_then(|platforms| platforms.get(&platform));
+    let style = terminal::Style::stdout();
     if old == Some(&hash) {
-        println!(
-            "{at}: pinned {hash} already, the build the community registry serves; {} is unchanged",
+        let detail = format!(
+            "pinned {hash} already, the build {served_by} serves; {} is unchanged",
             spec.display()
+        );
+        println!(
+            "{}",
+            terminal::format_verb_line(
+                style,
+                VerbTone::Skipped,
+                "Kept",
+                &at,
+                Some(&detail),
+                Some(start.elapsed()),
+            )
         );
         return Ok(());
     }
@@ -1434,16 +2252,27 @@ pub fn upgrade_extension(
     })?;
     let edits = crate::edit::scalar_edits(&text, &["extensions", name, &version, &platform], &hash);
     crate::spec::edit_spec_with_history(dir, &edits, history)?;
-    match old {
-        Some(old) => println!(
-            "{at}: replaced the pin {old} with {hash}, the build the community registry serves, in {}",
+    let detail = match old {
+        Some(old) => format!(
+            "replaced the pin {old} with {hash}, the build {served_by} serves, in {}",
             spec.display()
         ),
-        None => println!(
-            "{at}: pinned {hash}, the build the community registry serves, in {}",
+        None => format!(
+            "pinned {hash}, the build {served_by} serves, in {}",
             spec.display()
         ),
-    }
+    };
+    println!(
+        "{}",
+        terminal::format_verb_line(
+            style,
+            VerbTone::Done,
+            "Pinned",
+            &at,
+            Some(&detail),
+            Some(start.elapsed()),
+        )
+    );
     Ok(())
 }
 
@@ -1453,7 +2282,25 @@ pub fn upgrade_extension(
 /// verb writes — `create-protocol`'s first save, `edit-protocol`'s and
 /// `upgrade`'s checkpoint and save, a recording's two, and the checkpoint a
 /// restore takes — carries the way from here, so none can name another.
+///
+/// The handle names the author [`HistoryAuthor::resolve`] finds, starting from the
+/// `--author` this process was given. A verb that only reads opens the store with
+/// [`open_history_to_read`], so an author setting arc cannot use stops no listing.
+///
+/// [`HistoryAuthor::resolve`]: crate::author::HistoryAuthor::resolve
 fn open_history() -> Result<LocalHistory> {
+    let history = open_history_to_read()?;
+    Ok(
+        match crate::author::HistoryAuthor::resolve(declared_author(), None)? {
+            Some(author) => history.authored_by(author),
+            None => history,
+        },
+    )
+}
+
+/// The store as [`open_history`] opens it, naming no author: for a verb that
+/// writes no version.
+fn open_history_to_read() -> Result<LocalHistory> {
     let way = match std::env::var(crate::history::HISTORY_WAY_ENV) {
         Ok(word) if !word.is_empty() => HistoryWay::new(&word).map_err(|e| match e {
             Error::HistoryWay { way, detail } => Error::HistoryWay {
@@ -1467,10 +2314,20 @@ fn open_history() -> Result<LocalHistory> {
     Ok(LocalHistory::open_default()?.reached_by(way))
 }
 
+/// The `--author` this process was given, set once as [`dispatch`] starts.
+static DECLARED_AUTHOR: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+
+/// The name `--author` declared for this process, if it declared one.
+pub(crate) fn declared_author() -> Option<&'static str> {
+    DECLARED_AUTHOR.get().and_then(Option::as_deref)
+}
+
 /// Dispatch CLI commands.
 pub fn dispatch(cli: Cli) -> Result<()> {
     let verbose = cli.verbose || std::env::var_os(VERBOSE_ENV).is_some();
+    let _ = DECLARED_AUTHOR.set(cli.author.clone());
     match cli.command {
+        Commands::Shell { command } => std::process::exit(crate::shell::run(&command)),
         Commands::Init {
             name,
             from_descriptor,
@@ -1487,10 +2344,46 @@ pub fn dispatch(cli: Cli) -> Result<()> {
         Commands::EditProtocol { dir, op } => edit_protocol(&dir, op, &open_history()?),
         Commands::History { cmd } => dispatch_history(cmd),
         Commands::Run {
+            dir,
             force,
             params,
             publish,
-        } => run_pipeline(force, publish, &params),
+            target,
+            fail_on_warn,
+            preflight_assets,
+            json,
+            download_assets,
+            no_download_assets,
+            offline,
+            verify_assets,
+        } => {
+            if preflight_assets {
+                let cli_params = crate::runner::parse_params(&params)?;
+                let target = crate::manifest::chosen_target(target);
+                enter_protocol_dir(&dir)?;
+                let dir = std::env::current_dir()?;
+                let report =
+                    crate::runner::preflight_assets(&dir, force, &cli_params, target.as_deref())?;
+                print_preflight(&report, json, &mut std::io::stdout())
+            } else {
+                let assets = crate::runner::AssetRunOptions {
+                    download_assets,
+                    no_download: no_download_assets || offline,
+                    verify_assets,
+                };
+                let target = crate::manifest::chosen_target(target);
+                run_pipeline(
+                    &dir,
+                    force,
+                    publish,
+                    fail_on_warn,
+                    &params,
+                    assets,
+                    target.as_deref(),
+                )
+            }
+        }
+        Commands::Runs { cmd } => dispatch_runs(cmd, &mut std::io::stdout()),
         Commands::Test { name, dir, junit } => test_protocol(
             &dir,
             name.as_deref(),
@@ -1502,6 +2395,7 @@ pub fn dispatch(cli: Cli) -> Result<()> {
         }
         Commands::Registry { cmd } => dispatch_registry(cmd, verbose),
         Commands::Lake { cmd } => dispatch_lake(cmd, &mut std::io::stdout()),
+        Commands::Object { cmd } => dispatch_object(cmd, &mut std::io::stdout()),
         Commands::Operation { cmd } => dispatch_operation(cmd, &mut std::io::stdout()),
         Commands::Operator { cmd } => dispatch_operator(cmd, &mut std::io::stdout()),
         Commands::Step { cmd } => dispatch_step(cmd, &mut std::io::stdout()),
@@ -1517,6 +2411,31 @@ pub fn dispatch(cli: Cli) -> Result<()> {
         }
         Commands::Table { cmd } => dispatch_table(cmd, &mut std::io::stdout()),
         Commands::Skills { cmd } => dispatch_skills(cmd, &mut std::io::stdout()),
+        Commands::Assets { cmd } => dispatch_assets(cmd, &mut std::io::stdout()),
+    }
+}
+
+/// Execute an `arc runs` verb.
+fn dispatch_runs(cmd: RunsCmd, out: &mut impl Write) -> Result<()> {
+    match cmd {
+        RunsCmd::Show {
+            run,
+            dir,
+            checks,
+            json,
+            target,
+        } => {
+            let target = crate::manifest::chosen_target(target);
+            let contract = crate::contract::load_contract(&dir, run.as_deref(), target.as_deref())?;
+            if json {
+                let text = serde_json::to_string_pretty(&crate::notify::checks_json(&contract))
+                    .map_err(std::io::Error::other)?;
+                writeln!(out, "{text}")?;
+            } else {
+                crate::notify::write_run(out, &contract, checks)?;
+            }
+            Ok(())
+        }
     }
 }
 
@@ -1564,6 +2483,550 @@ fn dispatch_lake(cmd: LakeCmd, out: &mut impl Write) -> Result<()> {
             }
             Ok(())
         }
+        LakeCmd::Descriptor {
+            table,
+            all: _,
+            catalog,
+            out: file,
+        } => {
+            use crate::lake::descriptor;
+            let found = descriptor::descriptors(&catalog, table.as_deref())?;
+            let value = match table {
+                Some(t) => found[&t].clone(),
+                None => serde_json::Value::Object(found.into_iter().collect()),
+            };
+            let text = descriptor::encode(&value);
+            match file {
+                Some(path) => std::fs::write(&path, text)?,
+                None => out.write_all(text.as_bytes())?,
+            }
+            Ok(())
+        }
+        LakeCmd::Check {
+            catalog,
+            protocols,
+            readme,
+            json,
+            alert,
+            report,
+        } => crate::lake::check::run(
+            &crate::lake::check::Options {
+                catalog,
+                protocols,
+                readme,
+                json,
+                alert,
+                report,
+                // On GitHub Actions the summary is also the job's own summary page.
+                step_summary: std::env::var_os("GITHUB_STEP_SUMMARY")
+                    .filter(|p| !p.is_empty())
+                    .map(PathBuf::from),
+            },
+            out,
+        ),
+        LakeCmd::RowCounts {
+            catalog,
+            readme,
+            write,
+        } => crate::lake::check::row_counts_command(&catalog, &readme, write, out),
+    }
+}
+
+/// Execute an `arc object` verb.
+fn dispatch_object(cmd: ObjectCmd, out: &mut impl Write) -> Result<()> {
+    use crate::object::{self, Declared};
+    match cmd {
+        ObjectCmd::Verify {
+            url,
+            descriptor,
+            catalog,
+        } => {
+            let from = match (&descriptor, &catalog) {
+                (Some(d), _) => Declared::Descriptor(d),
+                (None, Some(c)) => Declared::Catalog(c),
+                (None, None) => unreachable!("clap requires one of --descriptor and --catalog"),
+            };
+            object::verify(&url, &from, out)
+        }
+        ObjectCmd::Trace { url, catalog } => object::trace(&url, &catalog, out),
+        ObjectCmd::Descriptor { url } => object::descriptor(&url, out),
+    }
+}
+
+/// Execute an `arc assets` verb.
+fn dispatch_assets(cmd: AssetsCmd, out: &mut impl Write) -> Result<()> {
+    use crate::local_assets::{
+        AssetStore, ClearCategory, DownloadEvent, InstalledVia, PackCatalogue, PackPolicy,
+        clear_category, error_code, format_bytes, inspect_pack, inspect_storage,
+        packs_with_updates, parse_pack_spec, pull_pack, remove_pack, verify_packs,
+    };
+
+    let emit_ndjson_event = |out: &mut dyn Write, event: &DownloadEvent| {
+        if let Ok(line) = serde_json::to_string(event) {
+            let _ = writeln!(out, "{line}");
+            let _ = out.flush();
+        }
+    };
+
+    let style = terminal::Style::stdout();
+    let mut pack_started: Option<std::time::Instant> = None;
+    let mut emit_human_event = |out: &mut dyn Write, event: &DownloadEvent| match event {
+        DownloadEvent::PackStart {
+            pack_id,
+            rev,
+            download_bytes,
+            ..
+        } => {
+            pack_started = Some(std::time::Instant::now());
+            let detail = style.dimmed(format!("({rev}, {})", format_bytes(*download_bytes)));
+            let _ = writeln!(
+                out,
+                "{}",
+                terminal::format_verb_line(
+                    style,
+                    VerbTone::Running,
+                    "Downloading",
+                    pack_id,
+                    Some(&detail),
+                    None,
+                )
+            );
+            let _ = out.flush();
+        }
+        DownloadEvent::PackComplete {
+            pack_id,
+            rev,
+            installed_bytes,
+            path,
+            ..
+        } => {
+            let elapsed = pack_started.take().map(|s| s.elapsed());
+            let detail = format!(
+                "{} {}",
+                style.dimmed(format!("({rev}, {})", format_bytes(*installed_bytes))),
+                style.dimmed(format!("at {}", path.display()))
+            );
+            let _ = writeln!(
+                out,
+                "{}",
+                terminal::format_verb_line(
+                    style,
+                    VerbTone::Done,
+                    "Installed",
+                    pack_id,
+                    Some(&detail),
+                    elapsed,
+                )
+            );
+            let _ = out.flush();
+        }
+        DownloadEvent::PackProgress { .. }
+        | DownloadEvent::PackVerifying { .. }
+        | DownloadEvent::PackExtracting { .. }
+        | DownloadEvent::PackError { .. } => {}
+    };
+
+    let emit_lookup_error = |out: &mut dyn Write, pack_id: &str, err: &Error, json: bool| {
+        if json {
+            let ev = DownloadEvent::PackError {
+                pack_id: pack_id.to_string(),
+                code: error_code(err).to_string(),
+                message: err.to_string(),
+            };
+            emit_ndjson_event(out, &ev);
+        }
+    };
+
+    match cmd {
+        AssetsCmd::List { protocol, json } => {
+            let store = AssetStore::from_env()?;
+            let _ = store.cleanup_stale_staging();
+            let catalogue = PackCatalogue::from_env()?;
+            let summary = inspect_storage(&store, &catalogue, protocol.as_deref())?;
+            if json {
+                let text = serde_json::to_string_pretty(&summary).map_err(std::io::Error::other)?;
+                writeln!(out, "{text}")?;
+            } else {
+                writeln!(
+                    out,
+                    "Downloaded assets ({} on disk, {} free at {})",
+                    format_bytes(summary.total_bytes),
+                    format_bytes(summary.free_bytes),
+                    summary.assets_root.display()
+                )?;
+                writeln!(out, "\nOperator packs:")?;
+                if summary.operator_packs.is_empty() {
+                    writeln!(out, "  (none)")?;
+                } else {
+                    for pack in &summary.operator_packs {
+                        let size = if pack.total_installed_bytes > 0 {
+                            format_bytes(pack.total_installed_bytes)
+                        } else {
+                            format!("{} download", format_bytes(pack.download_bytes))
+                        };
+                        let rev_part = match (&pack.active_rev, &pack.latest_rev) {
+                            (Some(active), Some(latest)) if active != latest => {
+                                format!("rev {active} -> {latest}")
+                            }
+                            (Some(active), _) => format!("rev {active}"),
+                            (None, Some(latest)) => format!("latest {latest}"),
+                            (None, None) => String::new(),
+                        };
+                        writeln!(
+                            out,
+                            "  {} ({})  {}  {}  {}",
+                            pack.name,
+                            pack.id,
+                            pack.status.label(),
+                            rev_part,
+                            size
+                        )?;
+                    }
+                }
+                writeln!(
+                    out,
+                    "\nCached datasets: {} files ({})",
+                    summary.cached_datasets.file_count,
+                    format_bytes(summary.cached_datasets.bytes)
+                )?;
+                writeln!(
+                    out,
+                    "\nRuntime artefacts: {}",
+                    format_bytes(summary.runtime_artefacts.bytes)
+                )?;
+                for item in &summary.runtime_artefacts.items {
+                    let note = item
+                        .note
+                        .as_deref()
+                        .map(|n| format!(" ({n})"))
+                        .unwrap_or_default();
+                    writeln!(
+                        out,
+                        "  {:<28} {}{}",
+                        item.name,
+                        format_bytes(item.bytes),
+                        note
+                    )?;
+                }
+            }
+            Ok(())
+        }
+
+        AssetsCmd::Pull { pack, force, json } => {
+            let store = AssetStore::from_env()?;
+            let catalogue = PackCatalogue::from_env()?;
+            let (pack_id, opt_rev) = match parse_pack_spec(&pack) {
+                Ok(parsed) => parsed,
+                Err(err) => {
+                    emit_lookup_error(out, &pack, &err, json);
+                    return Err(err);
+                }
+            };
+            let Some(def) = catalogue.get(pack_id) else {
+                let err = Error::LocalAssetUnknownPack {
+                    pack_id: pack_id.to_string(),
+                };
+                emit_lookup_error(out, pack_id, &err, json);
+                return Err(err);
+            };
+            let rev = match opt_rev {
+                Some(r) => match def.find_revision(r) {
+                    Some(found) => found,
+                    None => {
+                        let err = Error::LocalAssetUnknownRevision {
+                            pack_id: pack_id.to_string(),
+                            rev: r.to_string(),
+                        };
+                        emit_lookup_error(out, pack_id, &err, json);
+                        return Err(err);
+                    }
+                },
+                None => match def.latest_revision() {
+                    Some(latest) => latest,
+                    None => {
+                        let err = Error::LocalAssetUnknownRevision {
+                            pack_id: pack_id.to_string(),
+                            rev: "latest".to_string(),
+                        };
+                        emit_lookup_error(out, pack_id, &err, json);
+                        return Err(err);
+                    }
+                },
+            };
+            let via = if opt_rev.is_some() || def.policy == PackPolicy::Pinned {
+                InstalledVia::Pinned
+            } else {
+                InstalledVia::Rolling
+            };
+
+            let mut on_event = |ev: DownloadEvent| {
+                if json {
+                    emit_ndjson_event(out, &ev);
+                } else {
+                    emit_human_event(out, &ev);
+                }
+            };
+            pull_pack(&store, def, rev, via, force, &mut on_event)?;
+            Ok(())
+        }
+
+        AssetsCmd::Update { pack_id, all, json } => {
+            let store = AssetStore::from_env()?;
+            let _ = store.cleanup_stale_staging();
+            let catalogue = PackCatalogue::from_env()?;
+            let index = store.load_index()?;
+
+            let targets: Vec<(
+                &crate::local_assets::PackDef,
+                &crate::local_assets::PackRevision,
+            )> = if all {
+                packs_with_updates(&store, &catalogue, &index)
+            } else {
+                let id = pack_id.as_deref().unwrap_or("");
+                let Some(def) = catalogue.get(id) else {
+                    let err = Error::LocalAssetUnknownPack {
+                        pack_id: id.to_string(),
+                    };
+                    emit_lookup_error(out, id, &err, json);
+                    return Err(err);
+                };
+                let Some(latest) = def.latest_revision() else {
+                    let err = Error::LocalAssetUnknownRevision {
+                        pack_id: id.to_string(),
+                        rev: "latest".to_string(),
+                    };
+                    emit_lookup_error(out, id, &err, json);
+                    return Err(err);
+                };
+                if index.packs.get(id).is_none_or(|e| e.revisions.is_empty()) {
+                    let err = Error::LocalAssetNotInstalled {
+                        pack_id: id.to_string(),
+                    };
+                    emit_lookup_error(out, id, &err, json);
+                    return Err(err);
+                }
+                vec![(def, latest)]
+            };
+
+            if targets.is_empty() && !json {
+                writeln!(out, "All installed packs are up to date.")?;
+                return Ok(());
+            }
+
+            let mut on_event = |ev: DownloadEvent| {
+                if json {
+                    emit_ndjson_event(out, &ev);
+                } else {
+                    emit_human_event(out, &ev);
+                }
+            };
+            let mut first_err: Option<Error> = None;
+            for (def, latest) in targets {
+                let via = match def.policy {
+                    PackPolicy::Rolling => InstalledVia::Rolling,
+                    PackPolicy::Pinned => InstalledVia::Pinned,
+                };
+                if let Err(err) = pull_pack(&store, def, latest, via, false, &mut on_event)
+                    && first_err.is_none()
+                {
+                    first_err = Some(err);
+                }
+            }
+            if let Some(err) = first_err {
+                return Err(err);
+            }
+            Ok(())
+        }
+
+        AssetsCmd::Remove { pack, json } => {
+            let start = std::time::Instant::now();
+            let store = AssetStore::from_env()?;
+            let _ = store.cleanup_stale_staging();
+            let (pack_id, rev) = parse_pack_spec(&pack)?;
+            let report = remove_pack(&store, pack_id, rev)?;
+            if json {
+                let text = serde_json::to_string_pretty(&report).map_err(std::io::Error::other)?;
+                writeln!(out, "{text}")?;
+            } else if report.removed_revisions.is_empty() {
+                writeln!(
+                    out,
+                    "{}",
+                    style.dimmed(format!("Nothing installed to remove for {pack}."))
+                )?;
+            } else {
+                let detail = style.dimmed(format!(
+                    "({}, reclaimed {})",
+                    report.removed_revisions.join(", "),
+                    format_bytes(report.reclaimed_bytes)
+                ));
+                writeln!(
+                    out,
+                    "{}",
+                    terminal::format_verb_line(
+                        style,
+                        VerbTone::Done,
+                        "Removed",
+                        &report.pack_id,
+                        Some(&detail),
+                        Some(start.elapsed()),
+                    )
+                )?;
+            }
+            Ok(())
+        }
+
+        AssetsCmd::Inspect { pack_id, json } => {
+            let store = AssetStore::from_env()?;
+            let _ = store.cleanup_stale_staging();
+            let catalogue = PackCatalogue::from_env()?;
+            let report = inspect_pack(&store, &catalogue, &pack_id)?;
+            if json {
+                let text = serde_json::to_string_pretty(&report).map_err(std::io::Error::other)?;
+                writeln!(out, "{text}")?;
+            } else {
+                writeln!(out, "{} ({})", report.name, report.id)?;
+                if !report.description.is_empty() {
+                    writeln!(out, "  {}", report.description)?;
+                }
+                writeln!(
+                    out,
+                    "  Status: {}  Policy: {}",
+                    report.status.label(),
+                    report.policy.as_str()
+                )?;
+                if !report.operators.is_empty() {
+                    writeln!(out, "  Operators: {}", report.operators.join(", "))?;
+                }
+                if !report.licence.is_empty() {
+                    writeln!(out, "  Licence: {}", report.licence)?;
+                }
+                writeln!(
+                    out,
+                    "  Installed revisions ({}, {}):",
+                    report.installed_revisions.len(),
+                    format_bytes(report.total_installed_bytes)
+                )?;
+                for inst in &report.installed_revisions {
+                    let health = if inst.healthy { "ok" } else { "corrupt" };
+                    writeln!(
+                        out,
+                        "    {}  {}  {} files  {}  {}",
+                        inst.rev,
+                        format_bytes(inst.installed_bytes),
+                        inst.file_count,
+                        health,
+                        inst.path.display()
+                    )?;
+                }
+            }
+            Ok(())
+        }
+
+        AssetsCmd::Clear { category, json } => {
+            let start = std::time::Instant::now();
+            let cat = match category {
+                ClearCategoryArg::CachedDatasets => ClearCategory::CachedDatasets,
+                ClearCategoryArg::WorkingDbs => ClearCategory::WorkingDbs,
+            };
+            let report = clear_category(cat)?;
+            if json {
+                let text = serde_json::to_string_pretty(&report).map_err(std::io::Error::other)?;
+                writeln!(out, "{text}")?;
+            } else {
+                let detail = style.dimmed(format!(
+                    "({} reclaimed)",
+                    format_bytes(report.reclaimed_bytes)
+                ));
+                writeln!(
+                    out,
+                    "{}",
+                    terminal::format_verb_line(
+                        style,
+                        VerbTone::Done,
+                        "Cleared",
+                        &report.category,
+                        Some(&detail),
+                        Some(start.elapsed()),
+                    )
+                )?;
+            }
+            Ok(())
+        }
+
+        AssetsCmd::Verify { pack_id, json } => {
+            let start = std::time::Instant::now();
+            let store = AssetStore::from_env()?;
+            let _ = store.cleanup_stale_staging();
+            let report = verify_packs(&store, pack_id.as_deref())?;
+            if json {
+                let text = serde_json::to_string_pretty(&report).map_err(std::io::Error::other)?;
+                writeln!(out, "{text}")?;
+            } else if report.results.is_empty() {
+                writeln!(out, "{}", style.dimmed("No installed packs to verify."))?;
+            } else {
+                for r in &report.results {
+                    if r.ok {
+                        let detail = style.dimmed(format!("({})", r.rev));
+                        writeln!(
+                            out,
+                            "{}",
+                            terminal::format_verb_line(
+                                style,
+                                VerbTone::Done,
+                                "Verified",
+                                &r.pack_id,
+                                Some(&detail),
+                                None,
+                            )
+                        )?;
+                    } else {
+                        let detail = format!(
+                            "{}: {}",
+                            style.dimmed(format!("({})", r.rev)),
+                            r.error.as_deref().unwrap_or("verification failed")
+                        );
+                        writeln!(
+                            out,
+                            "{}",
+                            terminal::format_verb_line(
+                                style,
+                                VerbTone::Fail,
+                                "Failed",
+                                &r.pack_id,
+                                Some(&detail),
+                                None,
+                            )
+                        )?;
+                    }
+                }
+                let n = report.results.len();
+                let count_text = format!("{n} {}", if n == 1 { "pack" } else { "packs" });
+                let extra = (report.failed > 0).then(|| format!("{} failed", report.failed));
+                writeln!(
+                    out,
+                    "{}",
+                    terminal::format_summary_line(
+                        style,
+                        "Verified",
+                        &count_text,
+                        extra.as_deref(),
+                        start.elapsed(),
+                    )
+                )?;
+            }
+            if !report.ok {
+                let first = report.results.iter().find(|r| !r.ok);
+                return Err(Error::LocalAssetCorrupt {
+                    pack_id: first
+                        .map(|r| r.pack_id.clone())
+                        .unwrap_or_else(|| "unknown".to_string()),
+                    detail: first.and_then(|r| r.error.clone()).unwrap_or_else(|| {
+                        format!("{} pack(s) failed verification", report.failed)
+                    }),
+                });
+            }
+            Ok(())
+        }
     }
 }
 
@@ -1602,25 +3065,48 @@ fn dispatch_skills(cmd: SkillsCmd, out: &mut impl Write) -> Result<()> {
                     skills_dir: dir,
                 });
             }
+            let style = terminal::Style::stdout();
+            let start = std::time::Instant::now();
             let outcome = crate::skills::install(&targets);
             for i in &outcome.installed {
-                match &i.replaced {
-                    Some(v) => writeln!(
-                        out,
-                        "{:<12} {}  (replaced arc {v})",
-                        i.agent,
-                        i.path.display()
-                    )?,
-                    None => writeln!(out, "{:<12} {}", i.agent, i.path.display())?,
-                }
+                let detail = match &i.replaced {
+                    Some(v) => format!(
+                        "{} {}",
+                        i.path.display(),
+                        style.dimmed(format!("(replaced arc {v})"))
+                    ),
+                    None => i.path.display().to_string(),
+                };
+                writeln!(
+                    out,
+                    "{}",
+                    terminal::format_verb_line(
+                        style,
+                        VerbTone::Done,
+                        "Installed",
+                        &format!("{:<12}", i.agent),
+                        Some(&detail),
+                        None,
+                    )
+                )?;
             }
             let n = outcome.installed.len();
             if n > 0 {
-                writeln!(
-                    out,
-                    "Installed {n} skill folder{} at arc {}.",
+                let count_text = format!(
+                    "{n} skill folder{} at arc {}",
                     if n == 1 { "" } else { "s" },
                     env!("CARGO_PKG_VERSION")
+                );
+                writeln!(
+                    out,
+                    "{}",
+                    terminal::format_summary_line(
+                        style,
+                        "Installed",
+                        &count_text,
+                        None,
+                        start.elapsed(),
+                    )
                 )?;
             }
             if outcome.refused.is_empty() && outcome.failed.is_empty() {
@@ -1669,10 +3155,13 @@ fn dispatch_skills(cmd: SkillsCmd, out: &mut impl Write) -> Result<()> {
 /// old `panels/` folder; `move-panels` prints each move.
 fn dispatch_chart(cmd: ChartCmd, out: &mut impl Write) -> Result<()> {
     match cmd {
-        ChartCmd::Check { dir } => {
+        ChartCmd::Check { dir, target } => {
+            let target = crate::manifest::chosen_target(target);
             let mut found = 0;
             let mut old = Vec::new();
-            for (file, findings) in crate::chart_check::check_charts(&dir)?.1 {
+            for (file, findings) in
+                crate::chart_check::check_charts_for_target(&dir, target.as_deref())?.1
+            {
                 for finding in &findings {
                     writeln!(out, "{}: {finding}", file.display())?;
                 }
@@ -1721,6 +3210,20 @@ fn dispatch_protocol(
 ) -> Result<()> {
     match cmd {
         ProtocolCmd::Read { dir, json } => protocol_read(&dir, json, out),
+        ProtocolCmd::Check { dirs, min, floors } => crate::protocol_tree::run_protocol_check(
+            &dirs,
+            &floors,
+            min,
+            out,
+            &mut std::io::stderr(),
+        ),
+        ProtocolCmd::Readme { dirs, write, min } => crate::protocol_tree::run_protocol_readme(
+            &dirs,
+            write,
+            min,
+            out,
+            &mut std::io::stderr(),
+        ),
         ProtocolCmd::WriteFile { path, dir } => {
             let mut content = String::new();
             input.read_to_string(&mut content)?;
@@ -1845,20 +3348,98 @@ fn format_protocol_reading_summary(reading: &crate::protocol_reading::ProtocolRe
     out
 }
 
-/// Execute an `arc report` verb: the prose is read from `input` whole, and a
-/// refusal is the error with nothing written.
+/// Execute an `arc report` verb: `write` reads bound Markdown from `--file`,
+/// `--prose`, or `input` whole, validates it, and writes it with nothing
+/// appended; `check` validates the configured report on disk.
 fn dispatch_report(
     cmd: ReportCmd,
     input: &mut impl std::io::Read,
     out: &mut impl Write,
 ) -> Result<()> {
     match cmd {
-        ReportCmd::Write { run, dir } => {
-            let mut prose = String::new();
-            input.read_to_string(&mut prose)?;
-            let path = crate::report::write_report(&dir, &prose, run.as_deref(), &open_history()?)?;
-            writeln!(out, "wrote {} in {}", path.display(), dir.display())?;
+        ReportCmd::Write {
+            dir,
+            file,
+            prose,
+            target,
+        } => {
+            let target = crate::manifest::chosen_target(target);
+            let markdown = if let Some(path) = file {
+                fs::read_to_string(&path).map_err(|e| Error::FileRead { path, source: e })?
+            } else if let Some(text) = prose {
+                text
+            } else {
+                let mut buf = String::new();
+                input.read_to_string(&mut buf)?;
+                buf
+            };
+            let written =
+                crate::report::write_report(&dir, &markdown, target.as_deref(), &open_history()?)?;
+            writeln!(out, "wrote {} in {}", written.path.display(), dir.display())?;
+            for warning in &written.warnings {
+                writeln!(out, "warning: {warning}")?;
+            }
             Ok(())
+        }
+        ReportCmd::Check { dir, target } => {
+            let target = crate::manifest::chosen_target(target);
+            let result = crate::report_resolve::check_report_for_target(&dir, target.as_deref())?;
+            let noun = |n: usize, one: &str, many: &str| {
+                if n == 1 {
+                    format!("{n} {one}")
+                } else {
+                    format!("{n} {many}")
+                }
+            };
+            writeln!(
+                out,
+                "checked {}, {}, {}",
+                noun(result.bindings_checked, "binding", "bindings"),
+                noun(result.charts_checked, "chart", "charts"),
+                noun(result.guards_checked, "guard", "guards"),
+            )?;
+            for diag in &result.diagnostics {
+                let label = match diag.severity {
+                    crate::report_resolve::DiagnosticSeverity::Error => "error",
+                    crate::report_resolve::DiagnosticSeverity::Warning => "warning",
+                };
+                writeln!(out, "{label}: {}", crate::report::format_diagnostic(diag))?;
+            }
+            if !result.has_errors() {
+                return Ok(());
+            }
+            let error_count = result
+                .diagnostics
+                .iter()
+                .filter(|d| d.severity == crate::report_resolve::DiagnosticSeverity::Error)
+                .count();
+            let guard_names: Vec<&str> = result
+                .failed_guards
+                .iter()
+                .filter_map(|g| match g {
+                    crate::report_resolve::GuardStatus::Passed => None,
+                    crate::report_resolve::GuardStatus::Failed { name, .. }
+                    | crate::report_resolve::GuardStatus::NotRun { name } => Some(name.as_str()),
+                })
+                .collect();
+            if !guard_names.is_empty() {
+                writeln!(out, "failed guards: {}", guard_names.join(", "))?;
+            }
+            let mut parts = Vec::new();
+            if error_count > 0 {
+                parts.push(noun(error_count, "error", "errors"));
+            }
+            if !guard_names.is_empty() {
+                parts.push(format!(
+                    "{} ({})",
+                    noun(guard_names.len(), "failed guard", "failed guards"),
+                    guard_names.join(", ")
+                ));
+            }
+            Err(Error::Io(std::io::Error::other(format!(
+                "report check failed: {}",
+                parts.join(" and ")
+            ))))
         }
     }
 }
@@ -1867,8 +3448,9 @@ fn dispatch_report(
 /// the error, not a silent success.
 fn dispatch_table(cmd: TableCmd, out: &mut impl Write) -> Result<()> {
     match cmd {
-        TableCmd::Describe { table, dir } => {
-            let described = crate::inspect::describe_table(&dir, &table)?;
+        TableCmd::Describe { table, dir, target } => {
+            let target = crate::manifest::chosen_target(target);
+            let described = crate::inspect::describe_table(&dir, &table, target.as_deref())?;
             writeln!(out, "{described:#}")?;
             Ok(())
         }
@@ -1877,13 +3459,27 @@ fn dispatch_table(cmd: TableCmd, out: &mut impl Write) -> Result<()> {
             format,
             sample_size,
             dir,
+            target,
         } => {
-            let profile = crate::inspect::profile_table(&dir, &table, format.into(), sample_size)?;
+            let target = crate::manifest::chosen_target(target);
+            let profile = crate::inspect::profile_table(
+                &dir,
+                &table,
+                format.into(),
+                sample_size,
+                target.as_deref(),
+            )?;
             writeln!(out, "{profile:#}")?;
             Ok(())
         }
-        TableCmd::Validate { table, schema, dir } => {
-            let report = crate::inspect::validate_table(&dir, &table, &schema)?;
+        TableCmd::Validate {
+            table,
+            schema,
+            dir,
+            target,
+        } => {
+            let target = crate::manifest::chosen_target(target);
+            let report = crate::inspect::validate_table(&dir, &table, &schema, target.as_deref())?;
             writeln!(out, "{report:#}")?;
             if report["valid"] == true {
                 Ok(())
@@ -1945,8 +3541,9 @@ fn dispatch_operation(cmd: OperationCmd, out: &mut impl Write) -> Result<()> {
 /// when it is refused.
 fn dispatch_step(cmd: StepCmd, out: &mut impl Write) -> Result<()> {
     match cmd {
-        StepCmd::Describe { step, dir } => {
-            let answer = crate::step_describe::step_describe(&dir, &step)?;
+        StepCmd::Describe { step, dir, target } => {
+            let target = crate::manifest::chosen_target(target);
+            let answer = crate::step_describe::step_describe(&dir, &step, target.as_deref())?;
             writeln!(out, "{answer:#}")?;
             Ok(())
         }
@@ -1958,6 +3555,7 @@ fn dispatch_step(cmd: StepCmd, out: &mut impl Write) -> Result<()> {
 /// to `out`.
 fn dispatch_operator(cmd: OperatorCmd, out: &mut impl Write) -> Result<()> {
     match cmd {
+        OperatorCmd::Describe { operator } => operator_describe(operator.as_deref(), out),
         OperatorCmd::Record {
             operator,
             name,
@@ -1978,6 +3576,22 @@ fn dispatch_operator(cmd: OperatorCmd, out: &mut impl Write) -> Result<()> {
             operator_record(&dir, &request, &history, out)
         }
     }
+}
+
+/// Execute `arc operator describe`: with no operator, the names of the operators
+/// this build holds as `{"operators": [...]}`; with one, its `with:` JSON Schema.
+/// A name the build does not hold is refused with nothing written to `out`.
+fn operator_describe(operator: Option<&str>, out: &mut impl Write) -> Result<()> {
+    let answer = match operator {
+        None => serde_json::json!({ "operators": crate::operator::catalog_names() }),
+        Some(name) => crate::operator::with_schema(name).ok_or_else(|| {
+            Error::Io(std::io::Error::other(format!(
+                "no operator called `{name}` — `arc operator describe` with no operator prints the operators arc holds"
+            )))
+        })?,
+    };
+    writeln!(out, "{answer:#}")?;
+    Ok(())
 }
 
 /// Execute `arc operator record`: hand the request to the record path, which
@@ -2026,8 +3640,18 @@ fn dispatch_sql(cmd: SqlCmd, out: &mut impl Write) -> Result<()> {
             };
             sql_record(&dir, &request, &history, out)
         }
-        SqlCmd::Query { sql, dir, limit } => {
-            let answer = crate::inspect::query(&dir, &sql, limit)?;
+        SqlCmd::Rewrite { sql, step, dir } => {
+            let history = open_history()?;
+            sql_rewrite(&dir, &step, &sql, &history, out)
+        }
+        SqlCmd::Query {
+            sql,
+            dir,
+            limit,
+            target,
+        } => {
+            let target = crate::manifest::chosen_target(target);
+            let answer = crate::inspect::query(&dir, &sql, limit, target.as_deref())?;
             writeln!(out, "{answer:#}")?;
             let failed = crate::inspect::failed_statements(&answer);
             if failed.is_empty() {
@@ -2065,6 +3689,39 @@ fn sql_record(
         recorded.model.display(),
         dir.join(crate::spec::MANIFEST_FILENAME).display()
     )?;
+    Ok(())
+}
+
+/// Execute `arc sql rewrite`: hand the SQL to the rewrite path, which writes the
+/// step's model in place. The line says what the model now is, so a person who
+/// edited a generated step past its operation sees that it is now their own SQL.
+/// A refusal is the error, with nothing written to the protocol or to `out`.
+fn sql_rewrite(
+    dir: &Path,
+    step: &str,
+    sql: &str,
+    history: &LocalHistory,
+    out: &mut impl Write,
+) -> Result<()> {
+    let rewritten = crate::record::rewrite_sql(dir, step, sql, history)?;
+    let kind = match &rewritten.operation {
+        Some((operation, Some(on))) => format!("{operation} on {on}"),
+        Some((operation, None)) => (*operation).to_string(),
+        None => "a SQL step of your own".to_string(),
+    };
+    if rewritten.changed {
+        writeln!(
+            out,
+            "rewrote step {step} in {} as {kind} — `arc run` runs it",
+            dir.join(&rewritten.model).display()
+        )?;
+    } else {
+        writeln!(
+            out,
+            "step {step} in {} already holds this SQL, as {kind}; nothing written",
+            dir.join(&rewritten.model).display()
+        )?;
+    }
     Ok(())
 }
 
@@ -2187,7 +3844,11 @@ fn operation_arguments(args: &[String]) -> Result<serde_json::Map<String, serde_
 }
 
 fn dispatch_history(cmd: HistoryCmd) -> Result<()> {
-    let history = open_history()?;
+    // Only a restore writes a version, so only a restore needs an author.
+    let history = match cmd {
+        HistoryCmd::Restore { .. } => open_history()?,
+        HistoryCmd::List { .. } | HistoryCmd::Show { .. } => open_history_to_read()?,
+    };
     let mut stdout = std::io::stdout();
     match cmd {
         HistoryCmd::List {
@@ -2258,7 +3919,15 @@ fn dispatch_registry(cmd: RegistryCmd, verbose: bool) -> Result<()> {
             };
             let mut stdout = std::io::stdout();
             let mut stderr = std::io::stderr();
-            crate::registry::handle_fetch(&opts, &name, version, latest, &mut stdout, &mut stderr)
+            crate::registry::handle_fetch(
+                &opts,
+                &name,
+                version,
+                latest,
+                &mut stdout,
+                &mut stderr,
+                terminal::Style::stdout(),
+            )
         }
         RegistryCmd::Run {
             name,
@@ -2283,6 +3952,26 @@ fn dispatch_registry(cmd: RegistryCmd, verbose: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_relative_path_variable_is_made_absolute_and_nothing_else_is() {
+        use std::ffi::OsStr;
+        let abs = |var, v: &str| absolute_env_path(var, OsStr::new(v)).unwrap();
+        let cwd = std::env::current_dir().unwrap();
+        assert_eq!(abs("ARCFORM_DB_DIR", "dbs"), Some(cwd.join("dbs")));
+        assert_eq!(
+            abs("ARC_DUCKDB_BIN", "bin/duckdb"),
+            Some(cwd.join("bin/duckdb"))
+        );
+        assert_eq!(abs("ARCFORM_DB_DIR", "/var/dbs"), None);
+        assert_eq!(abs("ARCFORM_DB_DIR", ""), None);
+        assert_eq!(abs("ARCFORM_DB_DIR", "  "), None);
+        // `off` is the fetch cache's switch, in any case; for any other variable it is a path.
+        assert_eq!(abs("ARCFORM_FETCH_CACHE", "off"), None);
+        assert_eq!(abs("ARCFORM_FETCH_CACHE", "OFF"), None);
+        assert_eq!(abs("ARCFORM_FETCH_CACHE", "cache"), Some(cwd.join("cache")));
+        assert_eq!(abs("ARCFORM_DB_DIR", "off"), Some(cwd.join("off")));
+    }
 
     // `arc init` creates arcform.yaml, models/, sources/ and a .gitignore.
     #[test]
@@ -2664,14 +4353,75 @@ mod tests {
         assert_eq!(
             spec_edit_of(EditOp::Reorder {
                 path: "steps".into(),
-                from: 1,
-                to: 0
+                from: "1".into(),
+                to: "0".into()
             })
             .unwrap(),
             SpecEdit::Reorder {
                 path: vec!["steps".into()],
                 from: 1,
                 to: 0
+            }
+        );
+        for (to, landing) in [
+            ("before=clean", Landing::Before("clean".into())),
+            ("after=clean", Landing::After("clean".into())),
+        ] {
+            assert_eq!(
+                spec_edit_of(EditOp::Reorder {
+                    path: "steps".into(),
+                    from: "name=load".into(),
+                    to: to.into()
+                })
+                .unwrap(),
+                SpecEdit::Move {
+                    path: vec!["steps".into()],
+                    name: "load".into(),
+                    to: landing
+                }
+            );
+        }
+        // A name with an index, either way round, and an empty name are
+        // refused before any file is read.
+        for (from, to) in [
+            ("name=load", "0"),
+            ("1", "before=clean"),
+            ("name=", "before=clean"),
+            ("name=load", "after="),
+            ("load", "0"),
+        ] {
+            assert!(
+                matches!(
+                    spec_edit_of(EditOp::Reorder {
+                        path: "steps".into(),
+                        from: from.into(),
+                        to: to.into()
+                    }),
+                    Err(Error::EditTarget { .. })
+                ),
+                "{from} {to}"
+            );
+        }
+        assert_eq!(
+            spec_edit_of(EditOp::SetPackPin {
+                pack_id: "clip-vit-b32".into(),
+                rev: "2026-01".into(),
+                sha256: "a".repeat(64),
+            })
+            .unwrap(),
+            SpecEdit::SetPackPin {
+                pack_id: "clip-vit-b32".into(),
+                rev: "2026-01".into(),
+                sha256: "a".repeat(64),
+            }
+        );
+        assert_eq!(
+            spec_edit_of(EditOp::RemovePackPin {
+                pack_id: "clip-vit-b32".into(),
+            })
+            .unwrap(),
+            SpecEdit::RemovePackPin {
+                pack_id: "clip-vit-b32".into(),
             }
         );
     }
@@ -2873,11 +4623,11 @@ mod tests {
     // entries, show hands back exact bytes, restore rolls back and reports.
     /// A writer that refuses the line `arc history list` writes about the log,
     /// and takes every other.
-    struct RefusesTheLogLine(Vec<u8>);
+    struct RefusesTheVersionLine(Vec<u8>);
 
-    impl std::io::Write for RefusesTheLogLine {
+    impl std::io::Write for RefusesTheVersionLine {
         fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            if buf.starts_with(b"log: ") {
+            if buf.starts_with(b"versions: ") {
                 return Err(std::io::Error::other("the log line is refused"));
             }
             self.0.extend_from_slice(buf);
@@ -2898,7 +4648,7 @@ mod tests {
         let dir = base.path().join("notes");
         create_protocol(&dir, None, None, None, &history).unwrap();
 
-        let mut out = RefusesTheLogLine(Vec::new());
+        let mut out = RefusesTheVersionLine(Vec::new());
         let refused = history_list(&dir, None, &history, &mut out);
         let written = String::from_utf8(out.0).unwrap();
         assert!(written.contains("policy: "), "{written}");
@@ -3197,6 +4947,60 @@ mod tests {
     }
 
     #[test]
+    fn operator_describe_lists_every_operator_the_build_holds() {
+        let mut out = Vec::new();
+        dispatch_operator(OperatorCmd::Describe { operator: None }, &mut out)
+            .expect("listing succeeds");
+        let listed: serde_json::Value = serde_json::from_slice(&out).expect("JSON");
+        assert_eq!(
+            listed,
+            serde_json::json!({ "operators": crate::operator::catalog_names() })
+        );
+        assert!(
+            listed["operators"]
+                .as_array()
+                .is_some_and(|ops| ops.iter().any(|op| op == "http_fetch")),
+            "{listed}"
+        );
+    }
+
+    #[test]
+    fn operator_describe_prints_an_operators_with_schema() {
+        let mut out = Vec::new();
+        dispatch_operator(
+            OperatorCmd::Describe {
+                operator: Some("http_fetch".to_string()),
+            },
+            &mut out,
+        )
+        .expect("describe succeeds");
+        let schema: serde_json::Value = serde_json::from_slice(&out).expect("JSON");
+        assert_eq!(
+            Some(schema.clone()),
+            crate::operator::with_schema("http_fetch")
+        );
+        assert_eq!(schema["type"], "object", "{schema}");
+    }
+
+    #[test]
+    fn operator_describe_refuses_an_unknown_operator_writing_nothing() {
+        let mut out = Vec::new();
+        let err = dispatch_operator(
+            OperatorCmd::Describe {
+                operator: Some("no_such_operator".to_string()),
+            },
+            &mut out,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("no operator called `no_such_operator`"),
+            "{err}"
+        );
+        assert!(out.is_empty());
+    }
+
+    #[test]
     fn sql_recognise_reports_a_failed_write() {
         let cmd = SqlCmd::Recognise {
             sql: "SELECT * FROM orders WHERE amount > 100".to_string(),
@@ -3218,6 +5022,7 @@ mod tests {
             sql: "SELECT 1".to_string(),
             dir: dir.path().to_path_buf(),
             limit: 100,
+            target: None,
         };
         let err = dispatch_sql(cmd, &mut FailingWriter).unwrap_err();
         assert!(err.to_string().contains("stdout is closed"), "{err}");
@@ -3238,6 +5043,7 @@ mod tests {
         let cmd = TableCmd::Describe {
             table: "t".to_string(),
             dir: dir.path().to_path_buf(),
+            target: None,
         };
         let err = dispatch_table(cmd, &mut FailingWriter).unwrap_err();
         assert!(err.to_string().contains("stdout is closed"), "{err}");
@@ -3386,6 +5192,7 @@ mod tests {
                     reads: Vec::new(),
                     creates: Vec::new(),
                     changes: Vec::new(),
+                    sources: Vec::new(),
                     depends_on: Declared::Absent,
                     produces: Declared::Absent,
                 },
@@ -3397,6 +5204,7 @@ mod tests {
                     reads: vec!["raw_orders".to_string()],
                     creates: vec!["orders".to_string()],
                     changes: Vec::new(),
+                    sources: Vec::new(),
                     depends_on: Declared::Absent,
                     produces: Declared::Absent,
                 },
@@ -3408,6 +5216,7 @@ mod tests {
                     reads: Vec::new(),
                     creates: Vec::new(),
                     changes: vec!["orders".to_string()],
+                    sources: Vec::new(),
                     depends_on: Declared::Names(vec![
                         "raw_orders".to_string(),
                         "items".to_string(),
@@ -3426,6 +5235,7 @@ mod tests {
                     reads: vec!["orders".to_string()],
                     creates: vec!["orders.parquet".to_string()],
                     changes: Vec::new(),
+                    sources: Vec::new(),
                     depends_on: Declared::Absent,
                     produces: Declared::Names(vec!["orders.parquet".to_string()]),
                 },
@@ -3437,6 +5247,7 @@ mod tests {
                     reads: Vec::new(),
                     creates: Vec::new(),
                     changes: Vec::new(),
+                    sources: Vec::new(),
                     depends_on: Declared::Empty,
                     produces: Declared::Absent,
                 },
@@ -3448,6 +5259,7 @@ mod tests {
                     reads: vec!["orders".to_string()],
                     creates: Vec::new(),
                     changes: Vec::new(),
+                    sources: Vec::new(),
                     depends_on: Declared::Absent,
                     produces: Declared::Absent,
                 },
@@ -3459,6 +5271,7 @@ mod tests {
                     reads: vec!["orders".to_string()],
                     creates: Vec::new(),
                     changes: Vec::new(),
+                    sources: Vec::new(),
                     depends_on: Declared::Absent,
                     produces: Declared::Absent,
                 },
@@ -3497,5 +5310,77 @@ assets (2):
 warning: step 'load': unread statement
 "
         );
+    }
+
+    #[test]
+    fn test_report_subcommands_parse_and_reject_removed_run_flag() {
+        let cli = Cli::try_parse_from(["arc", "report", "write"]).unwrap();
+        match cli.command {
+            Commands::Report {
+                cmd:
+                    ReportCmd::Write {
+                        dir,
+                        file,
+                        prose,
+                        target,
+                    },
+            } => {
+                assert_eq!(dir, PathBuf::from("."));
+                assert_eq!(file, None);
+                assert_eq!(prose, None);
+                assert_eq!(target, None);
+            }
+            _ => panic!("expected Report/Write"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "arc", "report", "write", "--dir", "p", "--file", "draft.md", "--target", "prod",
+        ])
+        .unwrap();
+        match cli.command {
+            Commands::Report {
+                cmd:
+                    ReportCmd::Write {
+                        dir,
+                        file,
+                        prose,
+                        target,
+                    },
+            } => {
+                assert_eq!(dir, PathBuf::from("p"));
+                assert_eq!(file, Some(PathBuf::from("draft.md")));
+                assert_eq!(prose, None);
+                assert_eq!(target.as_deref(), Some("prod"));
+            }
+            _ => panic!("expected Report/Write"),
+        }
+
+        assert!(
+            Cli::try_parse_from([
+                "arc",
+                "report",
+                "write",
+                "--prose",
+                "---\ntitle: Brief\n---\nBody\n"
+            ])
+            .is_ok()
+        );
+        assert!(
+            Cli::try_parse_from(["arc", "report", "write", "--file", "a.md", "--prose", "b"])
+                .is_err()
+        );
+        assert!(Cli::try_parse_from(["arc", "report", "write", "--run", "r1"]).is_err());
+
+        let cli = Cli::try_parse_from(["arc", "report", "check", "--dir", "p", "--target", "prod"])
+            .unwrap();
+        match cli.command {
+            Commands::Report {
+                cmd: ReportCmd::Check { dir, target },
+            } => {
+                assert_eq!(dir, PathBuf::from("p"));
+                assert_eq!(target.as_deref(), Some("prod"));
+            }
+            _ => panic!("expected Report/Check"),
+        }
     }
 }

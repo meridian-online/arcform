@@ -53,10 +53,14 @@ fn negotiate(requested: Option<&str>) -> &'static str {
 const SERVER_NAME: &str = "arc-mcp";
 const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-const INSTRUCTIONS: &str = "Use arc when you analyse data over DuckDB and the work should be kept as a \
-    versioned, re-runnable Protocol rather than a one-off query. arc is a local-first \
-    data-pipeline engine, exposed over MCP.\n\n\
-    The analyst workflow has five stages. Scope: agree the question, the data and the size of \
+const INSTRUCTIONS: &str = "Use arc whenever the user asks a question about tabular data (CSV, \
+    Excel, JSON, Parquet, database tables or web tables), instead of writing a Python, pandas, \
+    polars, curl, duckdb, jq or awk one-liner: quick totals, trends, comparisons, cleaned \
+    extracts, charts or reports. Start by loading the using-arcform skill when skills are \
+    available; arc records each step in a local DuckDB Protocol the user can inspect in \
+    Brightfield, re-run and share. Skip arc only for a single figure read off a few pasted lines \
+    or non-tabular data.\n\n\
+    The workflow has five stages. Scope: agree the question, the data and the size of \
     the work (scoping-an-analysis). Profile: type the columns and report data-quality findings \
     (profiling-and-typing-data). Build: record each step into the Protocol \
     (building-and-checking-a-protocol). Check: run it and test the tables it makes \
@@ -75,18 +79,22 @@ const INSTRUCTIONS: &str = "Use arc when you analyse data over DuckDB and the wo
     beside its operator's description and data bounds, and protocol_read reads a Protocol's \
     steps, statements and asset graph without running anything. Record: protocol_create makes a \
     Protocol, then sql_record, operation_record and operator_record add a step each, an \
-    operator's `with:` checked against its schema; protocol_edit changes one thing in the spec, \
+    operator's `with:` checked against its schema; sql_rewrite rewrites a SQL step's model in \
+    place; protocol_edit changes one thing in the spec, \
     and protocol_write_file writes a table schema, a chart, a dashboard or the README. Run: protocol_run \
-    runs the Protocol and returns its Protocol+Run contract. Check: table_validate tests a \
+    runs the Protocol and returns its Protocol+Run contract, and run_checks reads a run's \
+    checks, their risks and sample rows, and its measures, so a failed check can be traced. Check: table_validate tests a \
     table against a schema file with FineType's DuckDB extension, and chart_check reports a \
     chart or dashboard that names a table, column or chart the Protocol does not make; \
     chart_move_panels moves an older Protocol's panels/ files to dashboards/, which \
-    Brightfield draws only after v0.1.9. Present: report_write writes \
-    report.md from your prose and the newest run's contract.\n\n\
+    Brightfield draws only after v0.1.9. Present: report_write validates and writes the \
+    Protocol's bound Markdown report (`report.md`, or the manifest's `report:` path) with live \
+    value bindings, table directives, chart embeds and narrative guards, and report_check \
+    validates that report against the latest run, database and charts.\n\n\
     Recording runs nothing and a run runs: it can write tables and files and reach the \
     network. history_list shows the recorded states of the spec, or of one file beside it, and \
     history_restore rolls it back to one, so a change can be undone. protocol_edit, \
-    protocol_write_file and report_write replace content, but what they replace stays in \
+    sql_rewrite, protocol_write_file and report_write replace content, but what they replace stays in \
     history. table_describe, sql_query, table_profile and table_validate never write the \
     database, though the SQL they run may read files and URLs it names. The FineType tools \
     (infer, profile, taxonomy, validate, generate) work on files and change nothing.";
@@ -96,7 +104,8 @@ const INSTRUCTIONS: &str = "Use arc when you analyse data over DuckDB and the wo
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// A tool's successful output: human-readable text (always) plus, when the tool
-/// produced a single JSON document, that value for `structuredContent`.
+/// produced a single JSON document, that value (emitted as `structuredContent`
+/// only when it is a JSON object, as the MCP schema requires).
 #[derive(Debug)]
 pub(crate) struct ToolOutput {
     pub text: String,
@@ -228,9 +237,29 @@ fn dispatch(method: &str, params: &Value) -> std::result::Result<Value, (i64, St
     }
 }
 
+/// The name the client gave for itself in the `initialize` handshake, its
+/// `clientInfo.name`, kept for the life of the server: one `arc mcp` process
+/// serves one client.
+static CLIENT_NAME: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// The name the client of this server gave for itself, once it has said hello.
+pub(crate) fn client_name() -> Option<String> {
+    CLIENT_NAME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
 /// The `initialize` handshake result. Negotiates the client's requested `protocolVersion`:
 /// when this server supports it, else offers the newest it does.
 fn initialize_result(params: &Value) -> Value {
+    if let Some(name) = params
+        .get("clientInfo")
+        .and_then(|info| info.get("name"))
+        .and_then(Value::as_str)
+    {
+        *CLIENT_NAME.lock().unwrap_or_else(|e| e.into_inner()) = Some(name.to_string());
+    }
     let protocol_version = negotiate(params.get("protocolVersion").and_then(Value::as_str));
     json!({
         "protocolVersion": protocol_version,
@@ -282,6 +311,12 @@ fn tools_call(params: &Value) -> std::result::Result<Value, (i64, String)> {
 }
 
 /// Wrap a [`ToolResult`] into an MCP `CallToolResult`.
+///
+/// The MCP `CallToolResult` schema requires `structuredContent` to be a JSON
+/// object (`Record<string, unknown>`). Non-object JSON values (such as bare
+/// arrays from `protocol_edit`, `history_list` or a federated CLI) stay in
+/// `content[0].text` and omit `structuredContent`, so strict MCP clients do not
+/// reject the response.
 fn call_result(result: ToolResult) -> Value {
     match result {
         Ok(out) => {
@@ -289,7 +324,9 @@ fn call_result(result: ToolResult) -> Value {
                 "content": [ { "type": "text", "text": out.text } ],
                 "isError": false,
             });
-            if let (Some(structured), Some(map)) = (out.structured, value.as_object_mut()) {
+            if let (Some(structured), Some(map)) = (out.structured, value.as_object_mut())
+                && structured.is_object()
+            {
                 map.insert("structuredContent".to_string(), structured);
             }
             value
@@ -438,6 +475,7 @@ mod tests {
             "protocol_read",
             "sql_recognise",
             "chart_check",
+            "report_check",
             "table_describe",
             "table_profile",
             "table_validate",
@@ -489,6 +527,7 @@ mod tests {
         for name in [
             "protocol_run",
             "protocol_edit",
+            "sql_rewrite",
             "history_restore",
             "protocol_write_file",
             "report_write",
@@ -499,6 +538,10 @@ mod tests {
                 "{name}"
             );
         }
+        assert_eq!(
+            tool(&list, "report_check")["annotations"]["destructiveHint"],
+            false
+        );
         assert_eq!(
             tool(&list, "history_list")["annotations"]["readOnlyHint"],
             true
@@ -521,7 +564,7 @@ mod tests {
     fn instructions_outline_the_workflow() {
         let outline = INSTRUCTIONS
             .split("\n\n")
-            .find(|p| p.starts_with("The analyst workflow"))
+            .find(|p| p.starts_with("The workflow has five"))
             .expect("INSTRUCTIONS has an outline paragraph");
         let mut at = 0;
         for label in ["Scope:", "Profile:", "Build:", "Check:", "Present:"] {
@@ -579,23 +622,26 @@ mod tests {
             "history_list",
             "history_restore",
             "sql_record",
+            "sql_rewrite",
             "protocol_create",
             "protocol_read",
             "protocol_write_file",
             "report_write",
+            "report_check",
             "table_describe",
             "table_profile",
             "table_validate",
             "sql_query",
             "chart_check",
             "chart_move_panels",
+            "run_checks",
         ] {
             assert!(
                 names.contains(&expected),
                 "missing tool `{expected}` in {names:?}"
             );
         }
-        assert_eq!(names.len(), 28, "unexpected tool set: {names:?}");
+        assert_eq!(names.len(), 31, "unexpected tool set: {names:?}");
         // Every tool advertises an object input schema.
         for tool in listed["tools"].as_array().unwrap() {
             assert!(tool["description"].is_string());
@@ -680,6 +726,10 @@ mod tests {
             "operation_read",
             "protocol_read",
             "sql_record",
+            "sql_rewrite",
+            "run_checks",
+            "report_write",
+            "report_check",
         ] {
             assert!(instructions.contains(tool), "instructions omit `{tool}`");
         }
@@ -769,5 +819,27 @@ mod tests {
         .expect("refused protocol is an isError result");
         assert_eq!(refused["isError"], true, "{refused}");
         assert_eq!(refused["content"][0]["text"].as_str().unwrap(), expected);
+    }
+
+    #[test]
+    fn call_result_omits_non_object_structured_content() {
+        let array = call_result(Ok(ToolOutput::json(json!([{"name": "load"}]))));
+        assert_eq!(array["isError"], false);
+        assert!(
+            array.get("structuredContent").is_none(),
+            "array must not be emitted as structuredContent: {array}"
+        );
+        let parsed: Value =
+            serde_json::from_str(array["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert!(parsed.is_array());
+
+        let scalar = call_result(Ok(ToolOutput::from_cli("42".to_string())));
+        assert!(
+            scalar.get("structuredContent").is_none(),
+            "scalar must not be emitted as structuredContent: {scalar}"
+        );
+
+        let object = call_result(Ok(ToolOutput::json(json!({"ok": true}))));
+        assert_eq!(object["structuredContent"], json!({"ok": true}));
     }
 }

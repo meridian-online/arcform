@@ -1,5 +1,6 @@
 -- transform_icd10cm.sql — normalise ICD-10-CM into code/title/level/parent/as_of
--- and export a well-sized Parquet under ./dist. Reads icd10cm_raw (from load.sql).
+-- as the table icd10cm, which export_icd10cm writes to dist/icd10cm.parquet.
+-- Reads icd10cm_raw (from load.sql).
 SET VARIABLE as_of = CAST(getenv('ARC_PARAM_AS_OF') AS DATE);
 
 -- Level from code length: 3-char category = 1 ... 7-char code = 5. Precompute the
@@ -22,7 +23,7 @@ SELECT DISTINCT code FROM icd10cm_norm;
 -- parent = the longest strict prefix that is itself a code. This guarantees
 -- referential integrity even for 7-char extension codes whose immediate 6-char
 -- prefix does not exist (e.g. S020XXA -> S020). 3-char categories are roots (NULL).
-COPY (
+CREATE OR REPLACE TABLE icd10cm AS
     SELECT
         b.code,
         b.title,
@@ -33,6 +34,4 @@ COPY (
     LEFT JOIN icd10cm_codeset p6 ON p6.code = b.pre6
     LEFT JOIN icd10cm_codeset p5 ON p5.code = b.pre5
     LEFT JOIN icd10cm_codeset p4 ON p4.code = b.pre4
-    LEFT JOIN icd10cm_codeset p3 ON p3.code = b.pre3
-    ORDER BY b.code
-) TO 'dist/icd10cm.parquet' (FORMAT parquet, COMPRESSION zstd, ROW_GROUP_SIZE 122880);
+    LEFT JOIN icd10cm_codeset p3 ON p3.code = b.pre3;

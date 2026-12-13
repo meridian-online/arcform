@@ -1,5 +1,6 @@
--- transform_naics.sql — normalise NAICS into code/title/level/parent/as_of and
--- export a well-sized Parquet under ./dist. Reads naics_raw (from load.sql).
+-- transform_naics.sql — normalise NAICS into code/title/level/parent/as_of as
+-- the table naics, which export_naics writes to dist/naics.parquet. Reads
+-- naics_raw (from load.sql).
 --
 -- `as_of` is the snapshot date (arcform param, default 2025-01-01), injected into
 -- the child process as ARC_PARAM_AS_OF and read here via getenv().
@@ -20,7 +21,7 @@ FROM naics_raw;
 -- which may be a range (e.g. 311 -> 31-33), so match either the 2-digit prefix or
 -- the covering range. Deeper codes hang off their (length-1) prefix, which always
 -- exists in the structure — giving referential integrity by construction.
-COPY (
+CREATE OR REPLACE TABLE naics AS
     SELECT
         n.code,
         n.title,
@@ -40,6 +41,4 @@ COPY (
             ELSE substr(n.code, 1, length(n.code) - 1)
         END AS parent,
         getvariable('as_of') AS as_of
-    FROM naics_norm n
-    ORDER BY n.code
-) TO 'dist/naics.parquet' (FORMAT parquet, COMPRESSION zstd, ROW_GROUP_SIZE 122880);
+    FROM naics_norm n;

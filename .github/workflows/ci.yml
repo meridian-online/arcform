@@ -15,7 +15,7 @@ env:
   # crate without the `bundled-duckdb` feature provides the C library and its headers.
   # The `bundled` job below builds DuckDB into the binary instead, as release binaries
   # are built. One version throughout: this pin, the exact `duckdb` crate version in
-  # Cargo.toml (1.20000.0 is v2.0.0), the pin in text-embed-parity.yml, install.sh's
+  # Cargo.toml (1.20001.0 is v2.0.1), the pin in text-embed-parity.yml, install.sh's
   # recommendation and the versions in src/vetted_extensions.json move together,
   # because arc loads extensions into the linked library in-process and an extension
   # loads only into the version it was built for. scripts/check_duckdb_version.py,
@@ -23,7 +23,7 @@ env:
   # version Cargo.lock links. Development builds do not enable libduckdb-sys's
   # `bundled` feature, so the install step below writes the *_DIR / LD_LIBRARY_PATH
   # env vars that libduckdb-sys and the test runtime read.
-  DUCKDB_VERSION: v2.0.0
+  DUCKDB_VERSION: v2.0.1
   # The finetype CLI release the build job installs, and the SHA-256 of its
   # x86_64-unknown-linux-gnu archive (the `.sha256` asset beside it on the release).
   # A new finetype release reaches CI only when these move, so a flag it drops fails
@@ -31,6 +31,18 @@ env:
   # floor in src/finetype_cli.rs.
   FINETYPE_VERSION: v0.6.62
   FINETYPE_SHA256: a9acb535d29372c337b018d8112cabc1649fcfbeba827a11d86a95aeb5e69507
+  # The finetype DuckDB extension the build, bundled and mutation-coverage jobs
+  # stage, and the SHA-256 of its x86_64-unknown-linux-gnu asset on that finetype
+  # release. Pinned for the same reason as the CLI: the community registry serves
+  # only its newest build for a DuckDB version, so staging from it let a finetype
+  # build fail pull requests and main though nothing in arcform changed. The
+  # release workflow runs the same tests against what the community registry
+  # serves today, where a mismatch can reach a reader. The asset must load into
+  # DUCKDB_VERSION; the staging step loads it to check. Kept apart from
+  # FINETYPE_VERSION because finetype's newest release builds its extension for a
+  # later DuckDB.
+  FINETYPE_EXT_VERSION: v0.6.69
+  FINETYPE_EXT_SHA256: 1c5f998f532e334a1111aa00205fe32fd1ce788354a96b09685077aa345f418a
 
 jobs:
   # Formatting is build-free, so it reports in seconds and never waits on the
@@ -77,6 +89,11 @@ jobs:
       # standard library alone.
       - name: dlt tests
         run: python3 operators/dlt/test_rest_fetch.py
+      # frictionless_validate.py imports frictionless inside `main()`, so its pointer
+      # resolution, field attribution, rejections checks and version-mismatch handling
+      # are tested here with the standard library alone.
+      - name: frictionless_validate tests
+        run: python3 operators/frictionless_validate/test_frictionless_validate.py
       # The checkers' own regression test runs FIRST, for the same reason the mutation
       # gate's self-test does: a checker is green over working prose and green over
       # broken prose, and the two runs look identical. Both defects it drives were
@@ -123,6 +140,23 @@ jobs:
       - name: The DuckDB version check detects each pin that disagrees
         run: python3 -I scripts/check_duckdb_version_selftest.py
 
+  # Wiring a review should never have to catch, read from the source without a build:
+  # every #[ignore]d test is selected by some `cargo test ... --include-ignored` in
+  # these workflows (or its reason starts `not run by CI:`), every file the crate
+  # embeds outside test code is in Cargo.toml's `include` list (the `package` job
+  # finds the same fault by building the packaged crate, much later), and
+  # .roborev.toml's review guidelines still carry REVIEW.md, which they replace.
+  # The self-test plants each defect and requires the check to refuse it.
+  wiring:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Ignored tests run in CI, embedded files are packaged, review guidelines carry REVIEW.md
+        run: python3 -I scripts/check_wiring.py
+      - name: The wiring check detects each defect it exists for
+        run: python3 -I scripts/check_wiring_selftest.py
+
   # scripts/install.sh is what `curl … | bash` runs on a stranger's machine, and
   # release.yml sends it to the install site on every tag, so it is checked here
   # first. The self-test needs no network: target resolution for each `uname` pair,
@@ -157,7 +191,17 @@ jobs:
           shellcheck runner/entrypoint.sh runner/tests/run.sh
           shellcheck -s sh runner/tests/stub/make-forge.sh
       - name: Build the image
-        run: docker build --platform linux/arm64 -f runner/Dockerfile -t arc-runner .
+        run: >-
+          docker build --platform linux/arm64 -f runner/Dockerfile
+          --build-arg ARCFORM_SOURCE_COMMIT="${GITHUB_SHA}" -t arc-runner .
+      - name: The image's arc names the commit it was built from
+        run: |
+          got="$(docker run --rm --entrypoint arc arc-runner --version)"
+          echo "$got"
+          case "$got" in
+            *"(${GITHUB_SHA:0:12})") ;;
+            *) echo "::error::arc --version printed '$got', not the commit ${GITHUB_SHA:0:12}"; exit 1 ;;
+          esac
       - name: The image's size
         run: docker image inspect arc-runner --format '{{.Size}} bytes uncompressed'
       - name: Acceptance tests
@@ -200,27 +244,31 @@ jobs:
           } >> "$GITHUB_ENV"
           echo "$HOME/duckdb" >> "$GITHUB_PATH"
 
-      # Stage the PUBLISHED finetype DuckDB extension. Without it the
-      # `finetype_validate` tests — the ones that drive a real refusal and read the
-      # message it hands the operator — return early and report as `ok`, which is
-      # indistinguishable from having run. This is one `INSTALL ... FROM community`
-      # of a ~14 MB artifact, not a second repo's build, so it belongs on the routine
-      # gate rather than in a scheduled workflow the way `subtoken` does.
+      # Stage finetype's DuckDB extension at FINETYPE_EXT_VERSION. Without it the
+      # `finetype_validate` tests, the ones that drive a real refusal and read the
+      # message it hands the operator, return early and report as `ok`, which is
+      # indistinguishable from having run. This is one ~14 MB release asset, not a
+      # second repo's build, so it belongs on the routine gate rather than in a
+      # scheduled workflow the way `subtoken` does.
       #
-      # `test -f` makes a registry that served nothing a red step here rather than a
-      # silent skip three steps later, and `ARCFORM_REQUIRE_FINETYPE_EXT` makes the
-      # tests themselves refuse to skip: delete this step and they PANIC instead of
-      # quietly going back to reporting `ok` without executing.
+      # The checksum makes a moved or missing asset a red step here, the LOAD makes
+      # one built for another DuckDB a red step rather than a test failure, and
+      # `ARCFORM_REQUIRE_FINETYPE_EXT` makes the tests themselves refuse to skip:
+      # delete this step and they PANIC instead of quietly reporting `ok`.
       #
-      # The artifact is whatever the community registry currently publishes for
-      # `DUCKDB_VERSION` — deliberately, because that is the build a deployment
-      # stages. `DUCKDB_VERSION` is the pin that fixes which one is asked for.
+      # The three tests that read the community build from DuckDB's own cache
+      # (`FINETYPE_DUCKDB_EXT` unset) are #[ignore]d and run in release.yml's
+      # `finetype-community` job, against what the community registry serves today.
       - name: Stage the finetype DuckDB extension
         run: |
           set -euo pipefail
-          "$HOME/duckdb/duckdb" -c "INSTALL finetype FROM community;"
-          ext="$HOME/.duckdb/extensions/${DUCKDB_VERSION}/linux_amd64/finetype.duckdb_extension"
-          test -f "$ext"
+          archive="finetype-${FINETYPE_EXT_VERSION}-x86_64-unknown-linux-gnu.duckdb_extension"
+          ext="$HOME/finetype-ext/finetype.duckdb_extension"
+          mkdir -p "$HOME/finetype-ext"
+          curl -fsSL -o "$ext" \
+            "https://github.com/meridian-online/finetype/releases/download/${FINETYPE_EXT_VERSION}/$archive"
+          echo "${FINETYPE_EXT_SHA256}  $ext" | sha256sum -c -
+          "$HOME/duckdb/duckdb" -unsigned -c "LOAD '$ext';"
           {
             echo "FINETYPE_DUCKDB_EXT=$ext"
             echo "ARCFORM_REQUIRE_FINETYPE_EXT=1"
@@ -293,8 +341,8 @@ jobs:
       # tests/reader_parity.rs, which holds that DuckDB's parse reads every SQL file in the repo,
       # the token-cache test in tests/vetted_extensions.rs, and `arc test`'s fixture round
       # trips in src/protocol_test/fixture.rs are #[ignore]d so the step
-      # above reports them as ignored; run them here on the v2.0.0 release command line
-      # the install step put in $HOME/duckdb. Every job runs 2.0.0, so this is
+      # above reports them as ignored; run them here on the v2.0.1 release command line
+      # the install step put in $HOME/duckdb. Every job runs 2.0.1, so this is
       # unconditional. The tests that read from captured answers ran above; with
       # ARC_DUCKDB_RECORD_BIN set, the refusal tests here read live tokens instead, and one
       # compares the captured tokens with them. The `arc run` tests in
@@ -364,6 +412,14 @@ jobs:
       - name: splink through arc
         run: cargo test --workspace --test splink -- --include-ignored
 
+      # `frictionless_validate@1` end to end: real Frictionless validation under `uv`
+      # (both standalone and driven through `arc run`).
+      - name: frictionless_validate end to end
+        run: uv run operators/frictionless_validate/test_frictionless_validate_e2e.py
+
+      - name: frictionless_validate through arc
+        run: cargo test --workspace --test frictionless_validate -- --include-ignored
+
       # tests/text_embed.rs and tests/text_embed_parity.rs carry #[ignore]d tests that
       # need a built subtoken extension, which this runner does not stage — and,
       # for the projection half, the several hundred megabytes `uv` resolves for
@@ -397,6 +453,25 @@ jobs:
       # recompiles one module rather than resolving a second dependency graph.
       - name: test (mcp feature)
         run: cargo test --workspace --features mcp
+
+      # `opendal` is off by default, so run the OpenDAL S3 remote freshness tests and
+      # the opendal_fetch operator tests here (the opendal dependency graph is already
+      # built by the clippy step above).
+      - name: test (opendal remote freshness)
+        run: |
+          cargo test --workspace --features opendal --lib remote_freshness
+          cargo test --workspace --features opendal --lib operator::tests::opendal_fetch
+          cargo test --workspace --features opendal --test remote_reads
+
+      # A library user links arc with `default-features = false` and no transport, and
+      # still reads Protocols naming the fetch and lake operators: they are in the
+      # catalogue in every build, and only running them needs a feature. Every other
+      # test here runs with the transports on, so run the operator tests, and a
+      # Protocol read through the published surface, once with them off.
+      - name: test (no default features)
+        run: |
+          cargo test --no-default-features --lib operator::
+          cargo test --no-default-features --test transport_free_reading
 
   # What crates.io would receive, checked on every pull request so a packaging fault
   # shows before a tag. arcform is published as `arcform`, and every dependency of it
@@ -495,31 +570,28 @@ jobs:
           "$HOME/duckdb/duckdb" --version
           echo "$HOME/duckdb" >> "$GITHUB_PATH"
 
-      # As in the build job: the finetype tests load this extension into the linked
-      # library in-process, which here is the bundled one, so they prove the bundled
-      # DuckDB is the version the extension was built for. ARCFORM_REQUIRE_FINETYPE_EXT
-      # makes them panic rather than skip if the staging goes missing.
+      # As in the build job: the finetype tests load the pinned extension into the
+      # linked library in-process, which here is the bundled one, so they prove the
+      # bundled DuckDB loads the extension. ARCFORM_REQUIRE_FINETYPE_EXT makes them
+      # panic rather than skip if the staging goes missing.
       - name: Stage the finetype, ducklake and httpfs DuckDB extensions
         run: |
           set -euo pipefail
-          "$HOME/duckdb/duckdb" -c "INSTALL finetype FROM community; INSTALL ducklake; INSTALL httpfs;"
+          archive="finetype-${FINETYPE_EXT_VERSION}-x86_64-unknown-linux-gnu.duckdb_extension"
+          ext="$HOME/finetype-ext/finetype.duckdb_extension"
+          mkdir -p "$HOME/finetype-ext"
+          curl -fsSL -o "$ext" \
+            "https://github.com/meridian-online/finetype/releases/download/${FINETYPE_EXT_VERSION}/$archive"
+          echo "${FINETYPE_EXT_SHA256}  $ext" | sha256sum -c -
+          "$HOME/duckdb/duckdb" -unsigned -c "LOAD '$ext';"
+          "$HOME/duckdb/duckdb" -c "INSTALL ducklake; INSTALL httpfs;"
           dir="$HOME/.duckdb/extensions/${DUCKDB_VERSION}/linux_amd64"
-          test -f "$dir/finetype.duckdb_extension"
           test -f "$dir/ducklake.duckdb_extension"
           test -f "$dir/httpfs.duckdb_extension"
           {
-            echo "FINETYPE_DUCKDB_EXT=$dir/finetype.duckdb_extension"
+            echo "FINETYPE_DUCKDB_EXT=$ext"
             echo "ARCFORM_REQUIRE_FINETYPE_EXT=1"
           } >> "$GITHUB_ENV"
-
-      # Stopgap for duckdb/duckdb-rs#917: libduckdb-sys vendors DuckDB with a development
-      # version ("v2.0.0-dev..."), so the bundled DuckDB would look its extensions up under
-      # a commit hash and refuse the release ones. `cc` reads CXXFLAGS, splits it on
-      # whitespace and passes each piece to the compiler without a shell, so the quotes
-      # stay and the macro is a C string. Remove this step when duckdb-rs ships the fix.
-      - name: Define DuckDB's version for the bundled build
-        shell: bash
-        run: echo "CXXFLAGS=${CXXFLAGS:-} -DDUCKDB_VERSION=\"${DUCKDB_VERSION}\"" >> "$GITHUB_ENV"
 
       # --locked, as release.yml builds: a version bump whose Cargo.lock was not
       # updated fails here, on the pull request, rather than on every leg of the tag.
@@ -567,11 +639,6 @@ jobs:
           chmod +x "$HOME/duckdb/duckdb"
           "$HOME/duckdb/duckdb" --version
           echo "$HOME/duckdb" >> "$GITHUB_PATH"
-
-      # As in the `bundled` job: the stopgap for duckdb/duckdb-rs#917.
-      - name: Define DuckDB's version for the bundled build
-        shell: bash
-        run: echo "CXXFLAGS=${CXXFLAGS:-} -DDUCKDB_VERSION=\"${DUCKDB_VERSION}\"" >> "$GITHUB_ENV"
 
       # The binary release.yml builds for this target, and a SQL step run through it.
       - name: the release binary links and runs a SQL step
@@ -676,9 +743,13 @@ jobs:
       - name: Stage the finetype DuckDB extension
         run: |
           set -euo pipefail
-          "$HOME/duckdb/duckdb" -c "INSTALL finetype FROM community;"
-          ext="$HOME/.duckdb/extensions/${DUCKDB_VERSION}/linux_amd64/finetype.duckdb_extension"
-          test -f "$ext"
+          archive="finetype-${FINETYPE_EXT_VERSION}-x86_64-unknown-linux-gnu.duckdb_extension"
+          ext="$HOME/finetype-ext/finetype.duckdb_extension"
+          mkdir -p "$HOME/finetype-ext"
+          curl -fsSL -o "$ext" \
+            "https://github.com/meridian-online/finetype/releases/download/${FINETYPE_EXT_VERSION}/$archive"
+          echo "${FINETYPE_EXT_SHA256}  $ext" | sha256sum -c -
+          "$HOME/duckdb/duckdb" -unsigned -c "LOAD '$ext';"
           {
             echo "FINETYPE_DUCKDB_EXT=$ext"
             echo "ARCFORM_REQUIRE_FINETYPE_EXT=1"

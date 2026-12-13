@@ -163,6 +163,14 @@ fn colours_are_not_columns_but_typos_are() {
         "none.yaml",
         &panel("trips", "    x: name\n    fill: none\n    stroke: none\n"),
     );
+    put_chart(
+        dir.path(),
+        "variables.yaml",
+        &panel(
+            "trips",
+            "    x: name\n    fill: var(--plot-accent)\n    stroke: var(--plot-background)\n",
+        ),
+    );
     let out = arc(dir.path(), &["chart", "check"], None);
     assert!(out.status.success(), "{out:?}");
     put_chart(

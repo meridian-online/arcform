@@ -49,16 +49,24 @@ use std::path::{Path, PathBuf};
 
 /// Every type, constant and function `arcform::spec` re-exports, and the module that
 /// owns it. An `impl` on any of these names may only appear in its owning file.
-const EXPORTED: [(&str, &str); 60] = [
+const EXPORTED: [(&str, &str); 113] = [
     ("Manifest", "manifest.rs"),
     ("Step", "manifest.rs"),
     ("Severity", "manifest.rs"),
     ("MeasureHistory", "manifest.rs"),
+    ("HistoryWindow", "manifest.rs"),
     ("Param", "manifest.rs"),
     ("Defaults", "manifest.rs"),
     ("RetryPolicy", "manifest.rs"),
+    ("RetryOn", "manifest.rs"),
+    ("RetryClass", "manifest.rs"),
+    ("TargetConfig", "manifest.rs"),
+    ("PublishMode", "manifest.rs"),
     ("Hooks", "manifest.rs"),
+    ("Notify", "manifest.rs"),
+    ("NotifyOn", "manifest.rs"),
     ("AssetOverride", "manifest.rs"),
+    ("PackPin", "manifest.rs"),
     ("MANIFEST_FILENAME", "manifest.rs"),
     ("Precondition", "precondition.rs"),
     ("ModifiedAfterConfig", "precondition.rs"),
@@ -66,6 +74,7 @@ const EXPORTED: [(&str, &str); 60] = [
     ("ToolConfig", "precondition.rs"),
     // The write path: an edit as a value, its application, and the gated result.
     ("PathPart", "edit.rs"),
+    ("Landing", "edit.rs"),
     ("SpecEdit", "edit.rs"),
     ("ValidatedSpec", "edit.rs"),
     ("apply_edits", "edit.rs"),
@@ -96,10 +105,20 @@ const EXPORTED: [(&str, &str); 60] = [
     ("HISTORY_MERGE_WINDOW", "history.rs"),
     // The log a protocol's folder holds, one line per version: its name, so
     // a caller that reads the log does not spell it a second time.
-    ("LOG_FILENAME", "history.rs"),
-    ("LogLine", "history.rs"),
+    ("VERSIONS_FILENAME", "history.rs"),
+    ("VersionLine", "history.rs"),
     // The variable that names the way the command line records under.
     ("HISTORY_WAY_ENV", "history.rs"),
+    // Who made a version, named on its line beside the way, and the explorer's
+    // name in arc's configuration, which an app reads and sets so a person is
+    // one author in the app and the terminal.
+    ("HistoryAuthor", "author.rs"),
+    ("AUTHOR_ENV", "author.rs"),
+    ("AUTHOR_MAX_CHARS", "author.rs"),
+    ("CONFIG_ENV", "author.rs"),
+    ("config_path", "author.rs"),
+    ("configured_author", "author.rs"),
+    ("set_configured_author", "author.rs"),
     ("edit_spec_with_history", "history.rs"),
     ("record_step_with_history", "history.rs"),
     // Reading a Protocol an agent wrote, with arc's own rules: the chart check,
@@ -109,11 +128,13 @@ const EXPORTED: [(&str, &str); 60] = [
     ("CheckedCharts", "chart_check.rs"),
     ("check_chart", "chart_check.rs"),
     ("check_charts", "chart_check.rs"),
+    ("check_charts_for_target", "chart_check.rs"),
     ("RunTables", "protocol_read.rs"),
     ("protocol_db_path", "protocol_read.rs"),
+    ("protocol_db_path_for_target", "protocol_read.rs"),
     ("run_tables", "protocol_read.rs"),
     ("report_run", "protocol_read.rs"),
-    ("read_log", "protocol_read.rs"),
+    ("read_versions", "protocol_read.rs"),
     // Reading a Protocol without running it: steps, statements, declarations, and assets.
     ("ReadOptions", "protocol_reading.rs"),
     ("read_protocol", "protocol_reading.rs"),
@@ -121,9 +142,46 @@ const EXPORTED: [(&str, &str); 60] = [
     ("StepReading", "protocol_reading.rs"),
     ("StepKind", "protocol_reading.rs"),
     ("OperatorRef", "protocol_reading.rs"),
+    ("OperatorRole", "protocol_reading.rs"),
+    ("OperatorRoles", "protocol_reading.rs"),
+    ("operator_roles", "protocol_reading.rs"),
     ("StatementReading", "protocol_reading.rs"),
     ("Declared", "protocol_reading.rs"),
     ("AssetReading", "protocol_reading.rs"),
+    // Parsing a Protocol-bound Markdown report and extracting its dependencies.
+    ("DEFAULT_REPORT_FILENAME", "report_parse.rs"),
+    ("report_path", "report_parse.rs"),
+    ("ReportFrontmatter", "report_parse.rs"),
+    ("ValueRef", "report_parse.rs"),
+    ("LookupLiteral", "report_parse.rs"),
+    ("RunField", "report_parse.rs"),
+    ("ValueFormat", "report_parse.rs"),
+    ("ValueBinding", "report_parse.rs"),
+    ("TableDirective", "report_parse.rs"),
+    ("ChartEmbed", "report_parse.rs"),
+    ("ReportNode", "report_parse.rs"),
+    ("ParsedReport", "report_parse.rs"),
+    ("ReportDependencies", "report_parse.rs"),
+    ("parse_report", "report_parse.rs"),
+    ("report_dependencies", "report_parse.rs"),
+    // Validating and resolving a Protocol-bound Markdown report.
+    ("SummaryStep", "report_resolve.rs"),
+    ("SummaryAsset", "report_resolve.rs"),
+    ("SummaryCheck", "report_resolve.rs"),
+    ("RunSummary", "report_resolve.rs"),
+    ("run_summary", "report_resolve.rs"),
+    ("TableSource", "report_resolve.rs"),
+    ("GuardStatus", "report_resolve.rs"),
+    ("ResolvedTable", "report_resolve.rs"),
+    ("ResolvedChart", "report_resolve.rs"),
+    ("ResolvedBlock", "report_resolve.rs"),
+    ("ResolvedReport", "report_resolve.rs"),
+    ("DiagnosticSeverity", "report_resolve.rs"),
+    ("ReportDiagnostic", "report_resolve.rs"),
+    ("ReportCheckResult", "report_resolve.rs"),
+    ("check_report", "report_resolve.rs"),
+    ("check_report_markdown", "report_resolve.rs"),
+    ("resolve_report", "report_resolve.rs"),
     ("Error", "error.rs"),
     ("Result", "error.rs"),
 ];
@@ -143,9 +201,11 @@ const WORDS_EXPORTED: [(&str, &str); 7] = [
 
 /// Every module file in the crate. Frozen so a new one cannot be added without
 /// passing under the checks below.
-const MODULE_FILES: [&str; 63] = [
+const MODULE_FILES: [&str; 89] = [
     "asset.rs",
     "asset_kind.rs",
+    // Who made a version, and the configuration file that names the explorer.
+    "author.rs",
     "bridge.rs",
     "chart_check.rs",
     // Reads a check or measure step's file as one query. Private to the crate.
@@ -170,15 +230,30 @@ const MODULE_FILES: [&str; 63] = [
     "ingress_meta.rs",
     "inspect.rs",
     "introspect.rs",
+    "lake/check.rs",
     "lake/commit.rs",
+    "lake/descriptor.rs",
     "lake/manifest.rs",
     "lake/meta.rs",
     "lake/mod.rs",
     "lake/publish.rs",
     "lake/rebase.rs",
+    "lake/row_counts.rs",
     "lake/store.rs",
     "lake/test_server.rs",
     "lib.rs",
+    // Machine-level local downloaded assets: compiled-in pack catalogue, atomic store,
+    // verified downloader, safe extraction, and integrity checks. Private to the crate
+    // and kept free of `clap`.
+    "local_assets/catalogue.rs",
+    "local_assets/download.rs",
+    "local_assets/inspect.rs",
+    "local_assets/mod.rs",
+    // The packs a run needs: staleness, preflight, the download policy. Private to the
+    // crate.
+    "local_assets/run_plan.rs",
+    "local_assets/store.rs",
+    "local_assets/verify.rs",
     "main.rs",
     "manifest.rs",
     // The `arc mcp` server (behind the `mcp` feature): a stdio JSON-RPC MCP
@@ -187,16 +262,31 @@ const MODULE_FILES: [&str; 63] = [
     "mcp/finetype.rs",
     "mcp/hero.rs",
     "mcp/mod.rs",
+    // The end-of-run summary, `arc runs show`, and the signed webhook. Private to the
+    // crate: it exports nothing.
+    "notify.rs",
+    // `arc object`: a published object read from its URL and checked. Private to the
+    // crate: it exports nothing.
+    "object.rs",
     "operator.rs",
     // Works out a parameter's `x-at-most` bound on the data a step reads, for the run's
     // refusal and for a description. Private to the crate: it exports nothing.
     "operator/bound.rs",
+    // Holds a describe step's descriptor to the Parquet it describes, as SQL. Private to
+    // the crate: it exports nothing.
+    "operator/descriptor_check.rs",
     // `ducklake_publish`, split out of `operator.rs` because it is a module's worth of
     // code on its own. Private to the crate like every operator: it exports nothing.
     "operator/ducklake_publish.rs",
     // `ducklake_write`, the lake publish step over `lake/`, in a file of its own for the
     // same reason. Private to the crate: it exports nothing.
     "operator/ducklake_write.rs",
+    // `lake_descriptor`, the step form of `arc lake descriptor` over `lake/descriptor.rs`.
+    // Private to the crate: it exports nothing.
+    "operator/lake_descriptor.rs",
+    // `pack_probe`, a test-only operator that requires the packs its `with:` names.
+    // Compiled into debug builds only; it exports nothing.
+    "operator/pack_probe.rs",
     // The generated Reference section of each operator's README, and the test that
     // holds the READMEs to it. Compiled only for tests; it exports nothing.
     "operator/reference.rs",
@@ -214,19 +304,33 @@ const MODULE_FILES: [&str; 63] = [
     "protocol_test/report.rs",
     "protocol_test/run.rs",
     "protocol_test/spec.rs",
+    "protocol_tree.rs",
     "record.rs",
+    "record/acquire_ddl_ops.rs",
+    "record/model_ops.rs",
+    "record/table_ops.rs",
     "registry/cache.rs",
     "registry/index.rs",
     "registry/mod.rs",
     "registry/resolve.rs",
     "registry/run.rs",
     "registry/transport.rs",
+    // Remote asset freshness checks (conditional HTTP HEAD and OpenDAL S3 stat). Private
+    // to the crate.
+    "remote_freshness.rs",
     // The report `arc report write` writes beside a Protocol. Private to the crate.
     "report.rs",
+    // Parser and dependency extraction for Protocol-bound Markdown reports.
+    "report_parse.rs",
+    // Validator, offline RunSummary, and resolver for Protocol-bound Markdown reports.
+    "report_resolve.rs",
     "runner.rs",
     // The in-memory DuckDB the DuckLake code opens, with scan read-ahead off.
     // Private to the crate.
     "scratch_duckdb.rs",
+    // The shell every `command:` runs on (brush, pinned) and `arc shell`. Private to
+    // the crate.
+    "shell.rs",
     // `arc skills`: the agent skills embedded by `build.rs`, listed and installed.
     // Private to the crate.
     "skills.rs",
@@ -235,6 +339,12 @@ const MODULE_FILES: [&str; 63] = [
     // What a step an operator makes is given: `arc step describe`. Private to the
     // crate, and compiled only with the CLI.
     "step_describe.rs",
+    // Stream-aware terminal output formatting, colour gating, and structured diagnostics.
+    // Private to the crate.
+    "terminal.rs",
+    // The name of the program running arc, from `ARC_USER_AGENT`, put first in the
+    // User-Agent of arc's requests. Private to the crate.
+    "user_agent.rs",
     // What each operation is called: its title, its sentence and the words other
     // tools use for it, from Meridian's operation catalogue, and its stage. Published, and its
     // items frozen in `the_words_module_declares_only_contracted_items`.
@@ -257,7 +367,7 @@ const MODULE_FILES: [&str; 63] = [
 /// `src/spec.rs`: editing an existing spec goes through the write path, which splices
 /// original bytes and never re-serialises. This freeze keeps any change to that
 /// arrangement a deliberate, version-visible act instead of a silent drift.
-const FROZEN_DERIVES: [(&str, &str, &[&str]); 42] = [
+const FROZEN_DERIVES: [(&str, &str, &[&str]); 78] = [
     (
         "words.rs",
         "Alias",
@@ -293,6 +403,32 @@ const FROZEN_DERIVES: [(&str, &str, &[&str]); 42] = [
     ),
     (
         "manifest.rs",
+        "RetryOn",
+        &[
+            "Debug",
+            "Clone",
+            "Copy",
+            "PartialEq",
+            "Eq",
+            "Serialize",
+            "Deserialize",
+        ],
+    ),
+    (
+        "manifest.rs",
+        "RetryClass",
+        &[
+            "Debug",
+            "Clone",
+            "Copy",
+            "PartialEq",
+            "Eq",
+            "Serialize",
+            "Deserialize",
+        ],
+    ),
+    (
+        "manifest.rs",
         "Defaults",
         &["Debug", "Clone", "Serialize", "Deserialize"],
     ),
@@ -303,7 +439,64 @@ const FROZEN_DERIVES: [(&str, &str, &[&str]); 42] = [
     ),
     (
         "manifest.rs",
+        "TargetConfig",
+        &[
+            "Debug",
+            "Clone",
+            "Default",
+            "PartialEq",
+            "Eq",
+            "Serialize",
+            "Deserialize",
+        ],
+    ),
+    (
+        "manifest.rs",
+        "PublishMode",
+        &[
+            "Debug",
+            "Clone",
+            "Copy",
+            "Default",
+            "PartialEq",
+            "Eq",
+            "Serialize",
+            "Deserialize",
+        ],
+    ),
+    (
+        "manifest.rs",
+        "Notify",
+        &[
+            "Debug",
+            "Clone",
+            "PartialEq",
+            "Eq",
+            "Serialize",
+            "Deserialize",
+        ],
+    ),
+    (
+        "manifest.rs",
+        "NotifyOn",
+        &[
+            "Debug",
+            "Clone",
+            "Copy",
+            "PartialEq",
+            "Eq",
+            "Serialize",
+            "Deserialize",
+        ],
+    ),
+    (
+        "manifest.rs",
         "MeasureHistory",
+        &["Debug", "Clone", "PartialEq", "Eq", "Default"],
+    ),
+    (
+        "manifest.rs",
+        "HistoryWindow",
         &["Debug", "Clone", "Copy", "PartialEq", "Eq"],
     ),
     (
@@ -333,6 +526,18 @@ const FROZEN_DERIVES: [(&str, &str, &[&str]); 42] = [
         "manifest.rs",
         "AssetOverride",
         &["Debug", "Clone", "Serialize", "Deserialize"],
+    ),
+    (
+        "manifest.rs",
+        "PackPin",
+        &[
+            "Debug",
+            "Clone",
+            "PartialEq",
+            "Eq",
+            "Serialize",
+            "Deserialize",
+        ],
     ),
     (
         "precondition.rs",
@@ -366,6 +571,7 @@ const FROZEN_DERIVES: [(&str, &str, &[&str]); 42] = [
         "PathPart",
         &["Debug", "Clone", "PartialEq", "Eq"],
     ),
+    ("edit.rs", "Landing", &["Debug", "Clone", "PartialEq", "Eq"]),
     (
         "edit.rs",
         "SpecEdit",
@@ -402,6 +608,12 @@ const FROZEN_DERIVES: [(&str, &str, &[&str]); 42] = [
         "HistoryWay",
         &["Debug", "Clone", "PartialEq", "Eq"],
     ),
+    // An author is a value a caller passes and compares, like the way.
+    (
+        "author.rs",
+        "HistoryAuthor",
+        &["Debug", "Clone", "PartialEq", "Eq"],
+    ),
     (
         "history.rs",
         "HistoryEntry",
@@ -410,7 +622,7 @@ const FROZEN_DERIVES: [(&str, &str, &[&str]); 42] = [
     ("history.rs", "LocalHistory", &["Debug", "Clone"]),
     (
         "history.rs",
-        "LogLine",
+        "VersionLine",
         &["Debug", "Clone", "PartialEq", "Eq"],
     ),
     (
@@ -450,6 +662,16 @@ const FROZEN_DERIVES: [(&str, &str, &[&str]); 42] = [
     ),
     (
         "protocol_reading.rs",
+        "OperatorRole",
+        &["Debug", "Clone", "PartialEq", "Eq", "Serialize"],
+    ),
+    (
+        "protocol_reading.rs",
+        "OperatorRoles",
+        &["Debug", "Clone", "PartialEq", "Eq", "Serialize"],
+    ),
+    (
+        "protocol_reading.rs",
         "StatementReading",
         &["Debug", "Clone", "PartialEq", "Eq", "Serialize"],
     ),
@@ -462,6 +684,126 @@ const FROZEN_DERIVES: [(&str, &str, &[&str]); 42] = [
         "protocol_reading.rs",
         "AssetReading",
         &["Debug", "Clone", "PartialEq", "Eq", "Serialize"],
+    ),
+    (
+        "report_parse.rs",
+        "ReportFrontmatter",
+        &["Debug", "Clone", "PartialEq", "Eq"],
+    ),
+    (
+        "report_parse.rs",
+        "ValueRef",
+        &["Debug", "Clone", "PartialEq", "Eq"],
+    ),
+    (
+        "report_parse.rs",
+        "LookupLiteral",
+        &["Debug", "Clone", "PartialEq", "Eq"],
+    ),
+    (
+        "report_parse.rs",
+        "RunField",
+        &["Debug", "Clone", "Copy", "PartialEq", "Eq"],
+    ),
+    (
+        "report_parse.rs",
+        "ValueFormat",
+        &["Debug", "Clone", "Copy", "PartialEq", "Eq"],
+    ),
+    (
+        "report_parse.rs",
+        "ValueBinding",
+        &["Debug", "Clone", "PartialEq", "Eq"],
+    ),
+    (
+        "report_parse.rs",
+        "TableDirective",
+        &["Debug", "Clone", "PartialEq", "Eq"],
+    ),
+    (
+        "report_parse.rs",
+        "ChartEmbed",
+        &["Debug", "Clone", "PartialEq", "Eq"],
+    ),
+    (
+        "report_parse.rs",
+        "ReportNode",
+        &["Debug", "Clone", "PartialEq", "Eq"],
+    ),
+    (
+        "report_parse.rs",
+        "ParsedReport",
+        &["Debug", "Clone", "PartialEq", "Eq"],
+    ),
+    (
+        "report_parse.rs",
+        "ReportDependencies",
+        &["Debug", "Clone", "PartialEq", "Eq", "Default"],
+    ),
+    (
+        "report_resolve.rs",
+        "SummaryStep",
+        &["Debug", "Clone", "PartialEq", "Serialize", "Deserialize"],
+    ),
+    (
+        "report_resolve.rs",
+        "SummaryAsset",
+        &["Debug", "Clone", "PartialEq", "Serialize", "Deserialize"],
+    ),
+    (
+        "report_resolve.rs",
+        "SummaryCheck",
+        &["Debug", "Clone", "PartialEq", "Serialize", "Deserialize"],
+    ),
+    (
+        "report_resolve.rs",
+        "RunSummary",
+        &["Debug", "Clone", "PartialEq", "Serialize", "Deserialize"],
+    ),
+    (
+        "report_resolve.rs",
+        "TableSource",
+        &["Debug", "Clone", "PartialEq"],
+    ),
+    (
+        "report_resolve.rs",
+        "GuardStatus",
+        &["Debug", "Clone", "PartialEq", "Eq"],
+    ),
+    (
+        "report_resolve.rs",
+        "ResolvedTable",
+        &["Debug", "Clone", "PartialEq", "Eq"],
+    ),
+    (
+        "report_resolve.rs",
+        "ResolvedChart",
+        &["Debug", "Clone", "PartialEq", "Eq"],
+    ),
+    (
+        "report_resolve.rs",
+        "ResolvedBlock",
+        &["Debug", "Clone", "PartialEq", "Eq"],
+    ),
+    (
+        "report_resolve.rs",
+        "ResolvedReport",
+        &["Debug", "Clone", "PartialEq"],
+    ),
+    (
+        "report_resolve.rs",
+        "DiagnosticSeverity",
+        &["Debug", "Clone", "Copy", "PartialEq", "Eq"],
+    ),
+    (
+        "report_resolve.rs",
+        "ReportDiagnostic",
+        &["Debug", "Clone", "PartialEq", "Eq"],
+    ),
+    (
+        "report_resolve.rs",
+        "ReportCheckResult",
+        &["Debug", "Clone", "PartialEq", "Eq"],
     ),
     ("error.rs", "Error", &["Debug", "thiserror::Error"]),
 ];
@@ -1045,11 +1387,15 @@ fn cargo_toml_gates_the_binary_entry_point() {
         "`cli` must be a default feature or `cargo build` stops producing the binary"
     );
     assert!(
-        manifest.contains("\ncli = [\"dep:clap\", \"http-fetch\"]"),
+        manifest.contains(
+            "\ncli = [\"dep:clap\", \"http-fetch\", \"dep:brush-core\", \
+             \"dep:brush-builtins\", \"dep:tokio\"]"
+        ),
         "the `cli` feature must be declared and own `clap`; it also pulls in \
-         `http-fetch` so the CLI-driven engine always ships the ingress operators. With \
-         the feature off, neither the argv parser nor ureq is in a library consumer's \
-         dependency graph"
+         `http-fetch` so the CLI-driven engine always ships the ingress operators, and \
+         the shell `arc shell` runs a command line on. With the feature off, neither \
+         the argv parser, nor ureq, nor the shell and its runtime is in a library \
+         consumer's dependency graph"
     );
     assert!(
         manifest.contains("clap = { version = \"4\", features = [\"derive\"], optional = true }"),
@@ -1060,12 +1406,10 @@ fn cargo_toml_gates_the_binary_entry_point() {
     // ureq and, as its sole runtime consumer, the whole rustls/ring TLS stack. See
     // src/operator.rs (http_fetch) for the reachability rationale.
     assert!(
-        manifest.contains("\nhttp-fetch = [\"dep:ureq\", \"dep:url\", \"dep:rusty-s3\"]"),
+        manifest.contains("\nhttp-fetch = [\"dep:ureq\", \"dep:rusty-s3\"]"),
         "`http-fetch` must be declared and own `ureq`, so turning it off (which \
          `default-features = false` does) drops the HTTP client and its TLS stack. \
-         It also owns `url`, which `http_fetch` uses to resolve a relative redirect \
-         `Location` while following redirects itself, and `rusty-s3`, the request signer \
-         the lake publish object store uses"
+         It also owns `rusty-s3`, the request signer the lake publish object store uses"
     );
     assert!(
         manifest.contains(
@@ -1073,9 +1417,12 @@ fn cargo_toml_gates_the_binary_entry_point() {
         ),
         "`ureq` must be optional, or turning `http-fetch` off still builds it"
     );
+    // `url` parses `ducklake_write`'s `public_base` when a manifest loads, which every
+    // build does: it is pure Rust and carries no TLS, so it is not gated.
     assert!(
-        manifest.contains("url = { version = \"2\", optional = true }"),
-        "`url` must be optional, or turning `http-fetch` off still builds it"
+        manifest.contains("\nurl = \"2\"\n"),
+        "`url` must be a plain dependency: a build without `http-fetch` still validates \
+         `ducklake_write`'s `public_base` with it"
     );
     // The names a consumer types: the crate is published, and imported, as
     // `arcform`; the command it installs stays `arc`.
@@ -1213,11 +1560,19 @@ fn exported_modules_declare_only_contracted_items() {
             "Step",
             "Severity",
             "MeasureHistory",
+            "HistoryWindow",
             "Param",
             "Defaults",
             "RetryPolicy",
+            "RetryOn",
+            "RetryClass",
+            "TargetConfig",
+            "PublishMode",
             "Hooks",
             "AssetOverride",
+            "PackPin",
+            "Notify",
+            "NotifyOn",
             "MANIFEST_FILENAME",
             // Re-exported entry points. Everything else on these types —
             // `new_project`, `has_sql_steps`, `Step::new`, `Step::is_sql` —
@@ -1257,6 +1612,7 @@ fn exported_modules_declare_only_contracted_items() {
         frozen(&[
             // Re-exported types.
             "PathPart",
+            "Landing",
             "SpecEdit",
             "ValidatedSpec",
             // Re-exported entry points.
@@ -1285,8 +1641,8 @@ fn exported_modules_declare_only_contracted_items() {
             "HistoryWay",
             "HISTORY_MAX_ENTRIES",
             "HISTORY_MERGE_WINDOW",
-            "LOG_FILENAME",
-            "LogLine",
+            "VERSIONS_FILENAME",
+            "VersionLine",
             "HISTORY_WAY_ENV",
             // The way: arc's two words, the one constructor a caller's own
             // word passes through — which refuses what cannot be stored, and
@@ -1313,6 +1669,8 @@ fn exported_modules_declare_only_contracted_items() {
             // the store, so every recording call keeps its signature and a
             // checkpoint and the save after it cannot name different ways.
             "reached_by",
+            // The author travels on the handle as the way does.
+            "authored_by",
             "root",
             "record_save",
             // A save with the merge off: kind `Save`, an entry of its own
@@ -1342,6 +1700,27 @@ fn exported_modules_declare_only_contracted_items() {
     );
 
     assert_eq!(
+        pub_items(&src("author.rs")),
+        frozen(&[
+            // Re-exported type, constants and entry points.
+            "HistoryAuthor",
+            "AUTHOR_ENV",
+            "AUTHOR_MAX_CHARS",
+            "CONFIG_ENV",
+            "config_path",
+            "configured_author",
+            "set_configured_author",
+            // The one constructor, which refuses what cannot be kept; the name to
+            // print; and the order the process's author is found in.
+            "new",
+            "as_str",
+            "resolve",
+        ]),
+        "a `pub` item in `author.rs` is public API once its types are re-exported; \
+         use `pub(crate)` unless you mean to promise it"
+    );
+
+    assert_eq!(
         pub_items(&src("chart_check.rs")),
         frozen(&[
             // Re-exported types and entry points.
@@ -1349,6 +1728,7 @@ fn exported_modules_declare_only_contracted_items() {
             "CheckedCharts",
             "check_chart",
             "check_charts",
+            "check_charts_for_target",
         ]),
         "a `pub` item in `chart_check.rs` is public API once its types are re-exported; \
          use `pub(crate)` unless you mean to promise it"
@@ -1360,9 +1740,10 @@ fn exported_modules_declare_only_contracted_items() {
             // Re-exported type and entry points.
             "RunTables",
             "protocol_db_path",
+            "protocol_db_path_for_target",
             "run_tables",
             "report_run",
-            "read_log",
+            "read_versions",
         ]),
         "a `pub` item in `protocol_read.rs` is public API once its types are re-exported; \
          use `pub(crate)` unless you mean to promise it"
@@ -1377,6 +1758,9 @@ fn exported_modules_declare_only_contracted_items() {
             "StepReading",
             "StepKind",
             "OperatorRef",
+            "OperatorRole",
+            "OperatorRoles",
+            "operator_roles",
             "StatementReading",
             "Declared",
             "AssetReading",
@@ -1406,6 +1790,55 @@ fn exported_modules_declare_only_contracted_items() {
         "a `pub` item in `record.rs` is public API once its type is re-exported; \
          use `pub(crate)` unless you mean to promise it"
     );
+
+    assert_eq!(
+        pub_items(&src("report_parse.rs")),
+        frozen(&[
+            "DEFAULT_REPORT_FILENAME",
+            "report_path",
+            "ReportFrontmatter",
+            "ValueRef",
+            "LookupLiteral",
+            "RunField",
+            "ValueFormat",
+            "ValueBinding",
+            "TableDirective",
+            "ChartEmbed",
+            "ReportNode",
+            "ParsedReport",
+            "ReportDependencies",
+            "parse_report",
+            "report_dependencies",
+        ]),
+        "a `pub` item in `report_parse.rs` is public API once its types are re-exported; \
+         use `pub(crate)` unless you mean to promise it"
+    );
+
+    assert_eq!(
+        pub_items(&src("report_resolve.rs")),
+        frozen(&[
+            "SummaryStep",
+            "SummaryAsset",
+            "SummaryCheck",
+            "RunSummary",
+            "run_summary",
+            "TableSource",
+            "GuardStatus",
+            "ResolvedTable",
+            "ResolvedChart",
+            "ResolvedBlock",
+            "ResolvedReport",
+            "DiagnosticSeverity",
+            "ReportDiagnostic",
+            "ReportCheckResult",
+            "has_errors",
+            "check_report",
+            "check_report_markdown",
+            "resolve_report",
+        ]),
+        "a `pub` item in `report_resolve.rs` is public API once its types are re-exported; \
+         use `pub(crate)` unless you mean to promise it"
+    );
 }
 
 /// A derive on an exported type is part of the surface. Freeze the lists so neither
@@ -1423,6 +1856,8 @@ fn the_schema_types_derive_exactly_what_is_recorded() {
         "chart_check.rs",
         "protocol_read.rs",
         "protocol_reading.rs",
+        "report_parse.rs",
+        "report_resolve.rs",
         "error.rs",
         "words.rs",
     ] {

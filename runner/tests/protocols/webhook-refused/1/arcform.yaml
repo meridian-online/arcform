@@ -1,0 +1,12 @@
+name: webhook_refused
+db: webhook_refused.duckdb
+dotenv: [.env]
+steps:
+  - name: load
+    sql: models/codes.sql
+  - name: odd
+    check: checks/odd.sql
+    risk: an odd code breaks the pairing downstream
+    severity: warn
+notify:
+  webhook: ARC_NOTIFY_URL

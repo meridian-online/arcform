@@ -255,7 +255,7 @@ fn an_unvetted_community_install_is_refused_before_a_step_runs() {
     }
     assert!(
         !protocol.project().join("build").exists(),
-        "a refused Protocol leaves no run record"
+        "a refused Protocol leaves no run log"
     );
 }
 
@@ -366,6 +366,32 @@ fn the_extension_directory_setting_is_refused_as_a_repository_setting_is() {
         "{}",
         run.stderr
     );
+}
+
+#[test]
+fn a_repository_named_by_its_host_is_refused_before_a_step_runs() {
+    for (sql, named) in [
+        (
+            "CREATE EXTENSION REPOSITORY example.com;",
+            "creates the extension repository example.com",
+        ),
+        (
+            "INSTALL zipfs FROM core.example.com;",
+            "installs zipfs from the repository core.example.com",
+        ),
+        (
+            "SET allow_extension_repositories = 'hosts';",
+            "names the setting allow_extension_repositories, which decides which extension repositories DuckDB adds and trusts",
+        ),
+    ] {
+        let run = Protocol::steps(&[("s", sql)]).run(VETTED_ON);
+        run.assert_refused(sql);
+        assert!(
+            run.stderr.contains(named),
+            "[{sql}] should name {named:?}:\n{}",
+            run.stderr
+        );
+    }
 }
 
 #[test]
@@ -521,7 +547,7 @@ fn a_vetted_extension_on_a_version_its_entry_does_not_name_warns_once_and_runs()
         ("a", "INSTALL zipfs FROM community;\n"),
         ("b", "FORCE INSTALL zipfs FROM community; LOAD zipfs;\n"),
     ])
-    .run("2.0.1");
+    .run("2.0.2");
     // The warning about the version the entry names; the one about a missing pin is
     // another's.
     let warnings: Vec<&str> = run
@@ -530,7 +556,7 @@ fn a_vetted_extension_on_a_version_its_entry_does_not_name_warns_once_and_runs()
         .filter(|l| l.contains("warning:") && l.contains("zipfs") && !l.contains("no pin"))
         .collect();
     assert_eq!(warnings.len(), 1, "one warning:\n{}", run.stderr);
-    for needle in ["zipfs", "v2.0.1", "v2.0.0"] {
+    for needle in ["zipfs", "v2.0.2", "v2.0.0"] {
         assert!(
             warnings[0].contains(needle),
             "the warning should name {needle:?}: {}",
@@ -541,13 +567,20 @@ fn a_vetted_extension_on_a_version_its_entry_does_not_name_warns_once_and_runs()
     assert_eq!(run.started(), vec!["a.sql", "b.sql"]);
 }
 
-/// What `arc run` printed for this Protocol on e2a6e99, the commit this check was added
-/// to, byte for byte: recorded by running that commit's binary on the same fake engine.
-const BEFORE_STDOUT: &str = "\u{1b}[2m[hook]\u{1b}[0m \u{1b}[1msetup\u{1b}[0m ...\n\
-[1/3] \u{1b}[1mload\u{1b}[0m ...\n\
-[2/3] \u{1b}[1mtransform\u{1b}[0m ...\n\
-[3/3] \u{1b}[1mannounce\u{1b}[0m ...\n\
+/// Replace elapsed times (` in 12ms`, ` in 1.23s`, ` in 0.04ms`, ` in 1m 05s`) at the end
+/// of lines with ` in …` so pinned stdout comparisons stay deterministic across runs.
+fn mask_elapsed(text: &str) -> String {
+    let re = regex::Regex::new(r" in (\d+m \d{2}s|\d+\.\d{2}s|\d+ms|0\.\d{2}ms)(\r?\n|$)").unwrap();
+    re.replace_all(text, " in …$2").into_owned()
+}
+
+/// What `arc run` prints for this Protocol on piped stdout (zero ANSI escapes, elapsed times
+/// masked).
+const BEFORE_STDOUT: &str = "        Ran setup (on_init hook) in …\n\
+\x20       Ran load -> a in …\n\
+\x20       Ran transform -> b in …\n\
 hi\n\
+\x20       Ran announce in …\n\
 \n\
 Asset graph (2 nodes):\n\
 \x20\x20a [table]\n\
@@ -556,7 +589,9 @@ Asset graph (2 nodes):\n\
 \x20\x20b [table]\n\
 \x20\x20\x20\x20\x20\x20produced by  transform\n\
 \n\
-\u{1b}[32m✓\u{1b}[39m 3/3 steps succeeded.\n\
+Finished 3 steps in …\n\
+\x20+ table a\n\
+\x20+ table b\n\
 ";
 
 #[test]
@@ -575,12 +610,12 @@ fn a_protocol_with_no_install_prints_what_it_printed_before() {
             ("models/setup.sql".into(), "SELECT 1;\n"),
         ],
     );
-    let run = protocol.run("2.0.1");
+    let run = protocol.run("2.0.2");
     assert_eq!(run.code, Some(0), "{}", run.stderr);
     assert_eq!(run.stderr, "", "nothing on stderr");
-    assert_eq!(run.stdout, BEFORE_STDOUT);
+    assert_eq!(mask_elapsed(&run.stdout), BEFORE_STDOUT);
     // The calls the engine received on 68a1fa2, recorded by running that commit's binary on
-    // the same fake engine: no call arc makes for a pin. Then the question for the run record,
+    // the same fake engine: no call arc makes for a pin. Then the question for the run log,
     // after the last step, which arc asks since the record names the DuckDB the steps ran on.
     // On macOS the temporary directory is a symlink into `/private`, and arc names the
     // path it resolved, so mask the resolved root before the one the test created.
@@ -795,12 +830,10 @@ fn a_shape_inside_a_comment_or_a_string_draws_no_warning() {
     }
 }
 
-/// What `arc run` printed on stderr for [`a_refused_protocol_prints_what_it_printed_before`]'s
-/// Protocol on 90c8260, byte for byte: recorded by running that commit's binary on the same
-/// fake engine.
-const REFUSED_BEFORE_STDERR: &str = "error: this Protocol's SQL installs a DuckDB extension arc has not vetted, so no step was run:\n  \
-step 's' (models/s.sql, line 2) installs anofox_forecast from the community registry, and anofox_forecast is not on the vetted list\n\
-A step or hook may install a community extension on the vetted list, FROM community. The list, and what this check does not read, are at https://github.com/meridian-online/arcform/blob/main/docs/VETTED_EXTENSIONS.md\n";
+/// What `arc run` prints on piped stderr for [`a_refused_protocol_prints_what_it_printed_before`].
+const REFUSED_BEFORE_STDERR: &str = "error: this Protocol's SQL installs a DuckDB extension arc has not vetted, so no step was run\n  \
+cause: step 's' (models/s.sql, line 2) installs anofox_forecast from the community registry, and anofox_forecast is not on the vetted list\n\n\
+hint: A step or hook may install a vetted extension from its listed repository (FROM community, or FROM query_farm with pinned public keys). The list, and what this check does not read, are at https://github.com/meridian-online/arcform/blob/main/docs/VETTED_EXTENSIONS.md\n";
 
 #[test]
 fn a_refused_protocol_prints_what_it_printed_before() {
@@ -814,14 +847,12 @@ fn a_refused_protocol_prints_what_it_printed_before() {
     assert_eq!(run.stderr, REFUSED_BEFORE_STDERR);
 }
 
-/// What `arc run` printed for [`a_protocol_with_none_of_the_shapes_prints_what_it_printed_before`]'s
-/// Protocol on 90c8260, byte for byte: recorded by running that commit's binary on the same
-/// fake engine. The first warning is lineage's, on `query('SELECT 42')`, whose arguments arc
-/// does not read for what the step reads and writes.
-const NO_SHAPE_BEFORE_STDOUT: &str = "\u{1b}[2m[hook]\u{1b}[0m \u{1b}[1msetup\u{1b}[0m ...\n\
-[1/3] \u{1b}[1mload\u{1b}[0m ...\n\
-[2/3] \u{1b}[1mask\u{1b}[0m ...\n\
-[3/3] \u{1b}[1mexport\u{1b}[0m ...\n\
+/// What `arc run` prints for [`a_protocol_with_none_of_the_shapes_prints_what_it_printed_before`]'s
+/// Protocol on piped output (zero ANSI escapes, elapsed times masked).
+const NO_SHAPE_BEFORE_STDOUT: &str = "        Ran setup (on_init hook) in …\n\
+\x20       Ran load -> a in …\n\
+\x20       Ran ask -> b in …\n\
+\x20       Ran export in …\n\
 \n\
 Asset graph (3 nodes):\n\
 \x20\x20a [table]\n\
@@ -832,10 +863,12 @@ Asset graph (3 nodes):\n\
 \x20\x20out.csv [file]\n\
 \x20\x20\x20\x20\x20\x20produced by  export\n\
 \n\
-\u{1b}[32m✓\u{1b}[39m 3/3 steps succeeded.\n\
+Finished 3 steps in …\n\
+\x20+ table a\n\
+\x20+ table b\n\
 ";
-const NO_SHAPE_BEFORE_STDERR: &str = "\u{1b}[33mwarning:\u{1b}[39m step 'ask' calls the table function 'query', whose arguments arc does not read, so what the step reads and writes is unknown — `depends_on:` and `produces:` declare what the step reads and writes\n\
-\u{1b}[33mwarning:\u{1b}[39m step 'export' succeeded but does not appear to have produced: out.csv — arc will keep re-running this step until its own work (or the manifest's produces:) matches\n";
+const NO_SHAPE_BEFORE_STDERR: &str = "warning: step 'ask' calls the table function 'query', whose arguments arc does not read, so what the step reads and writes is unknown — `depends_on:` and `produces:` declare what the step reads and writes\n\
+warning: step 'export' succeeded but does not appear to have produced: out.csv — arc will keep re-running this step until its own work (or the manifest's produces:) matches\n";
 
 #[test]
 fn a_protocol_with_none_of_the_shapes_prints_what_it_printed_before() {
@@ -856,7 +889,7 @@ fn a_protocol_with_none_of_the_shapes_prints_what_it_printed_before() {
     );
     let run = protocol.run(VETTED_ON);
     assert_eq!(run.code, Some(0), "{}", run.stderr);
-    assert_eq!(run.stdout, NO_SHAPE_BEFORE_STDOUT);
+    assert_eq!(mask_elapsed(&run.stdout), NO_SHAPE_BEFORE_STDOUT);
     assert_eq!(run.stderr, NO_SHAPE_BEFORE_STDERR);
 }
 
@@ -960,7 +993,7 @@ impl Pinned {
     }
 
     /// The files under `build/.arcform/runs/`.
-    fn run_records(&self) -> BTreeSet<String> {
+    fn run_logs(&self) -> BTreeSet<String> {
         fs::read_dir(self.protocol.project().join("build/.arcform/runs"))
             .map(|entries| {
                 entries
@@ -1058,7 +1091,7 @@ impl Outcome {
     }
 
     /// The engine calls with the SQL arc sent in place of each `-c` call's text: `platform`,
-    /// `install zipfs`, or `force install and load zipfs`. The question for the run record
+    /// `install zipfs`, or `force install and load zipfs`. The question for the run log
     /// that [`is_report`] names is left out: it comes after the last step and hook, and
     /// installs nothing.
     fn calls(&self) -> Vec<String> {
@@ -1089,8 +1122,8 @@ fn a_pinned_extension_equal_to_its_pin_runs_and_changes_nothing() {
     let manifest = pinned.manifest();
     let file = fs::read(pinned.installed()).unwrap();
     for (label, ran) in [
-        ("first run", "1/1 steps succeeded"),
-        ("fresh run", "1 skipped (fresh)"),
+        ("first run", "Finished 1 step in "),
+        ("fresh run", "Finished 0 steps (1 skipped) in "),
     ] {
         let run = pinned.run(Registry::Serves, &[]);
         assert_eq!(run.code, Some(0), "[{label}] {}", run.stderr);
@@ -1165,7 +1198,7 @@ fn a_changed_installed_file_refuses_a_fresh_run_and_a_forced_one_before_on_init(
     assert_eq!(first.started(), vec!["s.sql"]);
     let marker = pinned.protocol.project().join("init_ran");
     fs::remove_file(&marker).expect("the first run ran on_init");
-    let records = pinned.run_records();
+    let records = pinned.run_logs();
     assert!(!records.is_empty(), "the first run left a record");
     let manifest = pinned.manifest();
 
@@ -1187,11 +1220,7 @@ fn a_changed_installed_file_refuses_a_fresh_run_and_a_forced_one_before_on_init(
         }
         assert!(!marker.exists(), "{args:?}: on_init did not run");
         assert!(run.started().is_empty(), "{args:?}: no step ran");
-        assert_eq!(
-            pinned.run_records(),
-            records,
-            "{args:?}: no run record added"
-        );
+        assert_eq!(pinned.run_logs(), records, "{args:?}: no run log added");
         assert_eq!(
             pinned.manifest(),
             manifest,
@@ -1240,7 +1269,7 @@ fn an_extension_with_no_pin_for_this_engine_warns_once_and_runs() {
         ("no extensions: key", String::new()),
         (
             "another version alone",
-            pin_yaml("v2.0.1", PLATFORM, OTHER_PIN),
+            pin_yaml("v2.0.2", PLATFORM, OTHER_PIN),
         ),
         (
             "another platform alone",
@@ -1311,7 +1340,7 @@ fn a_step_that_replaces_a_pinned_file_fails_the_run_when_it_ends() {
     let run = pinned.run(Registry::Serves, &[]);
     assert_eq!(run.code, Some(2), "{}\n{}", run.stdout, run.stderr);
     assert!(
-        run.stdout.contains("[2/2]"),
+        run.stdout.contains("        Ran replace in "),
         "both steps ran:\n{}",
         run.stdout
     );
@@ -1323,7 +1352,7 @@ fn a_step_that_replaces_a_pinned_file_fails_the_run_when_it_ends() {
             run.stderr
         );
     }
-    let records = pinned.run_records();
+    let records = pinned.run_logs();
     let contract = records
         .iter()
         .find(|name| name.ends_with(".json"))
@@ -1567,10 +1596,10 @@ fn steps_and_sql_hooks(steps: &[(&str, &str)]) -> Protocol {
 /// warning for a statement no reader can read in the words both readers now give it.
 const NO_REWRITE_BEFORE_STDERR: [&str; 3] = [
     "",
-    "\u{1b}[33mwarning:\u{1b}[39m zipfs is vetted on DuckDB v2.0.0, and this engine is DuckDB v2.0.1; running it anyway (https://github.com/meridian-online/arcform/blob/main/docs/VETTED_EXTENSIONS.md)\n\
-\u{1b}[33mwarning:\u{1b}[39m zipfs has no pin under the extensions: key of arcform.yaml (for DuckDB v2.0.1), so arc runs whichever build DuckDB installs; `arc upgrade zipfs` pins the build the community registry serves (https://github.com/meridian-online/arcform/blob/main/docs/VETTED_EXTENSIONS.md)\n",
-    "\u{1b}[33mwarning:\u{1b}[39m step 'b' (models/b.sql) can run or write SQL that is not in its file: IMPORT DATABASE on line 1. arc does not read the SQL a step builds or writes while it runs, for an extension that SQL installs; running it anyway (https://github.com/meridian-online/arcform/blob/main/docs/VETTED_EXTENSIONS.md)\n\
-\u{1b}[33mwarning:\u{1b}[39m could not read statement 1 of b (models/b.sql:1) — treating it as reading nothing\n",
+    "warning: zipfs is vetted on DuckDB v2.0.0, v2.0.1, and this engine is DuckDB v2.0.2; running it anyway (https://github.com/meridian-online/arcform/blob/main/docs/VETTED_EXTENSIONS.md)\n\
+warning: zipfs has no pin under the extensions: key of arcform.yaml (for DuckDB v2.0.2), so arc runs whichever build DuckDB installs; `arc upgrade zipfs` pins the build the community registry serves (https://github.com/meridian-online/arcform/blob/main/docs/VETTED_EXTENSIONS.md)\n",
+    "warning: step 'b' (models/b.sql) can run or write SQL that is not in its file: IMPORT DATABASE on line 1. arc does not read the SQL a step builds or writes while it runs, for an extension that SQL installs; running it anyway (https://github.com/meridian-online/arcform/blob/main/docs/VETTED_EXTENSIONS.md)\n\
+warning: could not read statement 1 of b (models/b.sql:1) — treating it as reading nothing\n",
 ];
 
 /// The calls the engine received for the pinned Protocol in
@@ -1604,7 +1633,7 @@ fn a_protocol_whose_steps_rewrite_no_sql_file_prints_what_it_printed_before() {
                 ("a", "INSTALL zipfs FROM community;\n"),
                 ("b", "FORCE INSTALL zipfs FROM community; LOAD zipfs;\n"),
             ]),
-            "2.0.1",
+            "2.0.2",
         ),
         (
             "IMPORT DATABASE",
@@ -2007,7 +2036,7 @@ fn a_retry_is_refused_when_the_attempt_before_it_wrote_over_its_file() {
     let run = protocol.run_on_duckdb();
     assert_eq!(run.code, Some(2), "{}", run.stderr);
     for needle in [
-        "[retry 2/2",
+        "Retrying s (attempt 2/2",
         "step 's' was refused and did not run",
         "models/s.sql, line 1",
         "anofox_forecast",
@@ -2064,7 +2093,7 @@ fn every_setting_duckdb_lists_that_moves_where_it_keeps_extensions_is_refused() 
             "-list",
             "-c",
             "SELECT name FROM duckdb_settings() \
-             WHERE name LIKE '%extension_director%' OR name = 'home_directory' ORDER BY name;",
+             WHERE name LIKE '%extension_%director%' OR name = 'home_directory' ORDER BY name;",
         ])
         .env("HOME", home.path())
         .output()
@@ -2262,9 +2291,36 @@ fn arc_upgrade_replaces_one_pin_and_keeps_every_other_byte() {
 
 #[test]
 fn arc_upgrade_pins_the_served_build_and_not_a_changed_file() {
+    let assert_elapsed_at_least_ms = |stdout: &str, min_ms: f64, label: &str| {
+        let elapsed = stdout
+            .trim()
+            .rsplit_once(" in ")
+            .map(|(_, d)| d)
+            .unwrap_or_else(|| panic!("expected ` in <elapsed>` suffix on {label}:\n{stdout}"));
+        if let Some(ms) = elapsed.strip_suffix("ms") {
+            let val: f64 = ms
+                .parse()
+                .unwrap_or_else(|_| panic!("unparseable ms duration {elapsed:?} on {label}"));
+            assert!(
+                val >= min_ms,
+                "expected elapsed >= {min_ms}ms on {label}, got {elapsed:?}:\n{stdout}"
+            );
+        } else {
+            assert!(
+                elapsed.ends_with('s'),
+                "expected duration ending in ms or s on {label}, got {elapsed:?}:\n{stdout}"
+            );
+        }
+    };
+
     let pinned = Pinned::new(ONE_STEP, "");
-    let up = pinned.upgrade(Registry::Serves, "zipfs");
+    let timed_fake = format!(
+        "sleep 0.01\n{}",
+        pinned.fake_engine(Registry::Serves, "2.0.0")
+    );
+    let up = pinned.protocol.arc_on(&timed_fake, &["upgrade", "zipfs"]);
     assert_eq!(up.code, Some(0), "{}", up.stderr);
+    assert_elapsed_at_least_ms(&up.stdout, 10.0, "Pinned line");
     let pinned_manifest = pinned.manifest();
 
     let mut bytes = fs::read(pinned.installed()).unwrap();
@@ -2275,7 +2331,7 @@ fn arc_upgrade_pins_the_served_build_and_not_a_changed_file() {
     assert_eq!(refused.code, Some(1), "{}", refused.stderr);
     assert!(refused.stderr.contains(&changed), "{}", refused.stderr);
 
-    let up = pinned.upgrade(Registry::Serves, "zipfs");
+    let up = pinned.protocol.arc_on(&timed_fake, &["upgrade", "zipfs"]);
     assert_eq!(up.code, Some(0), "{}", up.stderr);
     let pin = served_pin();
     assert_eq!(
@@ -2288,6 +2344,7 @@ fn arc_upgrade_pins_the_served_build_and_not_a_changed_file() {
         "the pin held the served build's hash, so arc upgrade says so and replaces nothing:\n{}",
         up.stdout
     );
+    assert_elapsed_at_least_ms(&up.stdout, 10.0, "Kept line");
     let manifest = String::from_utf8(pinned.manifest()).unwrap();
     assert!(
         manifest.contains(&format!("{PLATFORM}: {pin}\n")) && !manifest.contains(&changed),
@@ -2394,7 +2451,7 @@ fn arc_upgrade_checks_the_engine_version_as_arc_run_does() {
     // On a version inside arc's range that the entry does not name, it prints the warning
     // arc run prints, and pins the build for that version.
     let pinned = Pinned::new(ONE_STEP, "");
-    let up = pinned.arc_on_version(Registry::Serves, "2.0.1", &["upgrade", "zipfs"]);
+    let up = pinned.arc_on_version(Registry::Serves, "2.0.2", &["upgrade", "zipfs"]);
     assert_eq!(up.code, Some(0), "{}", up.stderr);
     let warnings: Vec<&str> = up
         .stderr
@@ -2403,8 +2460,8 @@ fn arc_upgrade_checks_the_engine_version_as_arc_run_does() {
         .collect();
     assert_eq!(warnings.len(), 1, "one warning:\n{}", up.stderr);
     for needle in [
-        "zipfs is vetted on DuckDB v2.0.0",
-        "this engine is DuckDB v2.0.1",
+        "zipfs is vetted on DuckDB v2.0.0, v2.0.1",
+        "this engine is DuckDB v2.0.2",
     ] {
         assert!(
             warnings[0].contains(needle),
@@ -2415,7 +2472,7 @@ fn arc_upgrade_checks_the_engine_version_as_arc_run_does() {
     let manifest = String::from_utf8(pinned.manifest()).unwrap();
     assert!(
         manifest.ends_with(&format!(
-            "extensions:\n  zipfs:\n    v2.0.1:\n      {PLATFORM}: {}\n",
+            "extensions:\n  zipfs:\n    v2.0.2:\n      {PLATFORM}: {}\n",
             served_pin()
         )),
         "{manifest}"
@@ -2476,8 +2533,8 @@ fn repo_file(path: &str) -> String {
     fs::read_to_string(&full).unwrap_or_else(|e| panic!("{}: {e}", full.display()))
 }
 
-/// `(name, licence, repository, DuckDB version, what was run)`, one per extension.
-type Entry = (String, String, String, String, String);
+/// `(name, source, licence, repository, DuckDB version, what was run)`, one per extension.
+type Entry = (String, String, String, String, String, String);
 
 /// The rows of the table under `## The list` on the page.
 fn page_entries() -> Vec<Entry> {
@@ -2496,13 +2553,14 @@ fn page_entries() -> Vec<Entry> {
                 .split(" | ")
                 .map(|c| c.trim().trim_matches('`').to_string())
                 .collect();
-            assert_eq!(cells.len(), 5, "a row of five cells: {l}");
+            assert_eq!(cells.len(), 6, "a row of six cells: {l}");
             (
                 cells[0].clone(),
                 cells[1].clone(),
                 cells[2].clone(),
                 cells[3].clone(),
                 cells[4].clone(),
+                cells[5].clone(),
             )
         })
         .collect()
@@ -2526,6 +2584,7 @@ fn held_entries() -> Vec<Entry> {
                 .collect();
             (
                 text(e, "name"),
+                text(e, "source"),
                 text(e, "licence"),
                 text(e, "repository"),
                 versions.join(", "),
@@ -2539,8 +2598,8 @@ fn held_entries() -> Vec<Entry> {
 fn the_page_and_the_list_arc_holds_are_the_same_list() {
     let page = page_entries();
     let held = held_entries();
-    assert_eq!(page.len(), 7, "seven rows on the page: {page:?}");
-    assert_eq!(held.len(), 7, "seven entries arc holds: {held:?}");
+    assert_eq!(page.len(), 12, "twelve rows on the page: {page:?}");
+    assert_eq!(held.len(), 12, "twelve entries arc holds: {held:?}");
     let page: BTreeSet<Entry> = page.into_iter().collect();
     let held: BTreeSet<Entry> = held.into_iter().collect();
     assert_eq!(
@@ -2555,12 +2614,30 @@ fn the_page_and_the_list_arc_holds_are_the_same_list() {
     );
 }
 
+const QUERY_FARM_KEY_1: &str = "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAwDrhV7fERQExCTYqwcpyAGEVUeWZFGuC0x4+oZquZvd0u0Y+1jNedBSAk3j8zAiwDLpab3qpB8+XHXA4Xe/MJSOop97G1u5zlwUHz3N1upkl7mRbLF9fwzc+aPTprpnI9EoQAdHXrMWRFEGeStTR/GFsc2E2uwN47KkQuU8ZVQIFrQfo8XZjam/PW4lWFkBDCeEfmBOXmx58u9/xzOMHQElJua3gbyfXqm+BDQmQ6tmo+CU0B+l19Yt9aJx5rlDT7h4ymBdx6bczEx8dOfLswI+g9G+igjdCNmNimfvajJF39soN6s+t8Q7Ai/zV7In2F0hiP+JY9yZ76DmW79mKRwIDAQAB";
+const QUERY_FARM_KEY_2: &str = "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAmWRL7Nbf52fA+tthCdnEvkg3tZ3rbiGYbPp76W+sf+ys+hlIEaHKzs9Hu7l+OlDcmFQdtooFEmX836BV4cedEOQ0Y/8TuXOaGuDkpJiBfErQUn2M61kjDXw4nBXZqKeJwWK3remBUsSWdrgj3Dx654yQTzz/FthThtQWhAQ/izmkqPu4YgA58R9G0IFR7/n6UAWaIBmnvjH55fw43jOOUQtN/JsiI4Gs8pT6xUU0TzBnXB2+0AeR9jYZpnw6yFcrT+9RuDHMLAjcSXfCI+ftvCYZnZDqL9c719o58vBp6WsE/FKhxaZVjjxno1bdtEJYlKOLEtTmr3bfh5/QXrVfiQIDAQAB";
+
+fn query_farm_repo_sql() -> String {
+    format!(
+        "SET allow_extension_repositories = 'allowed';\n\
+         CREATE OR REPLACE EXTENSION REPOSITORY query_farm \
+         WITH PREFIX 'https://duckdb-extensions.query.farm' \
+         USING PUBLIC KEY '{QUERY_FARM_KEY_1}', '{QUERY_FARM_KEY_2}';\n"
+    )
+}
+
 #[test]
 fn every_extension_on_the_page_is_one_arc_lets_a_step_install() {
-    let sql: String = page_entries()
-        .iter()
-        .map(|(name, ..)| format!("INSTALL {name} FROM community;\n"))
-        .collect();
+    let mut sql = query_farm_repo_sql();
+    for (name, source, ..) in page_entries() {
+        if source == "query_farm" {
+            sql.push_str(&format!(
+                "INSTALL {name} FROM query_farm;\nLOAD {name} FROM query_farm;\n"
+            ));
+        } else {
+            sql.push_str(&format!("INSTALL {name} FROM community;\n"));
+        }
+    }
     Protocol::steps(&[("s", &sql)])
         .run(VETTED_ON)
         .assert_not_refused("every page row", &["s.sql"]);
@@ -2584,7 +2661,7 @@ fn every_licence_on_the_list_is_permissive() {
     let held = held_entries();
     let entries: Vec<(&str, &str)> = held
         .iter()
-        .map(|(name, licence, ..)| (name.as_str(), licence.as_str()))
+        .map(|(name, _, licence, ..)| (name.as_str(), licence.as_str()))
         .collect();
     assert_eq!(licence_refusals(&entries), Vec::<String>::new());
 }
@@ -3099,17 +3176,17 @@ fn names_duckdb_2_reads_its_own_way_are_refused_as_it_reads_them() {
     }
 }
 
-// ---- what the run record names of the DuckDB the steps ran on ----
+// ---- what the run log names of the DuckDB the steps ran on ----
 
 /// Whether `call` is the question `arc run` asks the DuckDB the steps ran on once the last step
-/// and hook have run, for the run record: its version, its platform and the extensions the
+/// and hook have run, for the run log: its version, its platform and the extensions the
 /// SQL installs.
 fn is_report(call: &str) -> bool {
     call.starts_with("-noheader -list -c ") && call.contains("version()")
 }
 
 impl Protocol {
-    /// The run record the one run of this Protocol wrote.
+    /// The run log the one run of this Protocol wrote.
     fn record(&self) -> serde_json::Value {
         let runs = self.project().join("build/.arcform/runs");
         let json = fs::read_dir(&runs)
@@ -3318,7 +3395,7 @@ fn the_record_names_each_extension_the_sql_installs_as_the_real_duckdb_reports_i
     );
 }
 
-/// A fake engine reporting DuckDB v2.0.2 that answers the question for the run record.
+/// A fake engine reporting DuckDB v2.0.2 that answers the question for the run log.
 const REPORTS_V202: &str = "case \"$1\" in\n\
 --version) echo 'v2.0.2 (fake) 0000000000' ;;\n\
 -noheader) case \"$4\" in *'version()'*) printf 'arc-answer:version\\tv2.0.2\\narc-answer:platform\\tfake_amd64\\n' ;; esac ;;\n\
@@ -3385,35 +3462,35 @@ fn installs_two(fails: bool) -> Protocol {
 }
 
 /// What `arc run` did for each Protocol [`installs_two`] makes, on be7226a, the commit before
-/// the run record named the DuckDB the steps ran on, byte for byte: the exit code, stdout,
+/// the run log named the DuckDB the steps ran on, byte for byte: the exit code, stdout,
 /// stderr and the record's outcome, recorded by running that commit's binary on the same fake
 /// engine.
 const RECORD_BEFORE: [(i32, &str, &str, &str); 2] = [
     (
         0,
-        "[1/1] \u{1b}[1ms\u{1b}[0m ...\n\
+        "        Ran s -> t in …\n\
 \n\
 Asset graph (1 node):\n\
 \x20\x20t [table]\n\
 \x20\x20\x20\x20\x20\x20produced by  s\n\
 \n\
-\u{1b}[32m✓\u{1b}[39m 1/1 steps succeeded.\n",
-        "\u{1b}[33mwarning:\u{1b}[39m zipfs has no pin under the extensions: key of arcform.yaml (for DuckDB v2.0.0), so arc runs whichever build DuckDB installs; `arc upgrade zipfs` pins the build the community registry serves (https://github.com/meridian-online/arcform/blob/main/docs/VETTED_EXTENSIONS.md)\n",
+Finished 1 step in …\n\
+\x20+ table t\n",
+        "warning: zipfs has no pin under the extensions: key of arcform.yaml (for DuckDB v2.0.0), so arc runs whichever build DuckDB installs; `arc upgrade zipfs` pins the build the community registry serves (https://github.com/meridian-online/arcform/blob/main/docs/VETTED_EXTENSIONS.md)\n",
         "success",
     ),
     (
         2,
-        "[1/2] \u{1b}[1ms\u{1b}[0m ...\n\
-[2/2] \u{1b}[1mf\u{1b}[0m ...\n\
+        "        Ran s -> t in …\n\
+\x20    Failed f in …\n\
 \n\
 Asset graph (1 node):\n\
 \x20\x20t [table]\n\
 \x20\x20\x20\x20\x20\x20produced by  s\n",
-        "\u{1b}[33mwarning:\u{1b}[39m zipfs has no pin under the extensions: key of arcform.yaml (for DuckDB v2.0.0), so arc runs whichever build DuckDB installs; `arc upgrade zipfs` pins the build the community registry serves (https://github.com/meridian-online/arcform/blob/main/docs/VETTED_EXTENSIONS.md)\n\
+        "warning: zipfs has no pin under the extensions: key of arcform.yaml (for DuckDB v2.0.0), so arc runs whichever build DuckDB installs; `arc upgrade zipfs` pins the build the community registry serves (https://github.com/meridian-online/arcform/blob/main/docs/VETTED_EXTENSIONS.md)\n\
 Binder Error: f fails\n\
-error: step 'f' failed (exit code 1):\n\
-Binder Error: f fails\n\
-\n",
+error: step 'f' failed (exit code 1)\n\
+\x20\x20cause: Binder Error: f fails\n",
         "partial",
     ),
 ];
@@ -3478,7 +3555,7 @@ fn recording_what_duckdb_does_not_give_changes_nothing_about_the_run() {
                 &[],
             );
             assert_eq!(run.code, Some(code), "[{label}] {}", run.stderr);
-            assert_eq!(run.stdout, stdout, "[{label}]");
+            assert_eq!(mask_elapsed(&run.stdout), stdout, "[{label}]");
             assert_eq!(run.stderr, stderr, "[{label}]");
             assert!(
                 run.engine_calls.iter().any(|call| is_report(call)),
@@ -3673,7 +3750,7 @@ impl LoadedHome {
 }
 
 impl Protocol {
-    /// Each file under the Protocol's directory but the run records under `build/`, with what
+    /// Each file under the Protocol's directory but the run logs under `build/`, with what
     /// it holds; a database by its name alone, since what it holds differs run to run.
     fn files(&self) -> Vec<(String, String)> {
         fn walk(dir: &Path, root: &Path, files: &mut Vec<(String, String)>) {
@@ -3800,11 +3877,20 @@ fn the_record_names_each_extension_duckdb_loaded_in_a_sql_step_or_hook() {
                     let protocol = step_or_hook(sql, hook);
                     let run = home.run(&protocol, engine == "before");
                     assert_eq!(run.code, Some(0), "[{label} / {engine}] {}", run.stderr);
+                    let record = protocol.record();
                     assert_eq!(
-                        &protocol.record()["run"]["engine"]["extensions"],
-                        expected,
+                        &record["run"]["engine"]["extensions"], expected,
                         "[{label} / {engine}]"
                     );
+                    if engine == "now" {
+                        assert!(
+                            record["run"]["engine"]
+                                .get("extensions_unreported")
+                                .is_none(),
+                            "[{label} / {engine}] every passing step answered: {}",
+                            record["run"]["engine"]
+                        );
+                    }
                 });
             }
         }
@@ -3880,7 +3966,11 @@ fn a_sql_step_or_hook_prints_and_exits_as_it_did_before_arc_asked_what_it_loaded
                         ran_before.stderr
                     );
                     assert_eq!(ran.code, ran_before.code, "[{label}] {}", ran.stderr);
-                    assert_eq!(ran.stdout, ran_before.stdout, "[{label}]");
+                    assert_eq!(
+                        mask_elapsed(&ran.stdout),
+                        mask_elapsed(&ran_before.stdout),
+                        "[{label}]"
+                    );
                     assert_eq!(ran.stderr, ran_before.stderr, "[{label}]");
                     assert_eq!(now.files(), before.files(), "[{label}]");
                 });
@@ -3963,7 +4053,11 @@ fn a_step_that_gives_no_answer_or_fails_is_recorded_as_it_was_before() {
                     ran_before.stderr
                 );
                 assert_eq!(ran.code, ran_before.code, "[{label}] {}", ran.stderr);
-                assert_eq!(ran.stdout, ran_before.stdout, "[{label}]");
+                assert_eq!(
+                    mask_elapsed(&ran.stdout),
+                    mask_elapsed(&ran_before.stdout),
+                    "[{label}]"
+                );
                 match refusal {
                     None => assert_eq!(ran.stderr, ran_before.stderr, "[{label}]"),
                     Some(refusal) => assert_eq!(
@@ -3990,9 +4084,110 @@ fn a_step_that_gives_no_answer_or_fails_is_recorded_as_it_was_before() {
                         "[{label}]"
                     );
                 }
+                // Step `i` answered (even though it loaded nothing beyond what it installed),
+                // while step `s` gave no answer and is named in `extensions_unreported`.
+                assert_eq!(
+                    now.record()["run"]["engine"]["extensions_unreported"],
+                    serde_json::json!([{
+                        "place": "step 's'",
+                        "step": "s",
+                        "file": "models/s.sql",
+                    }]),
+                    "[{label}]"
+                );
             });
         }
     });
+}
+
+/// On the real DuckDB, a step that loads nothing and answers can be told apart in the run
+/// record from one that gave no answer (external access off, even with `.echo on`, or in a
+/// hook): both leave `run.engine.extensions` empty, while `extensions_unreported` is absent
+/// when every step answered and names each step or hook that gave no answer.
+#[test]
+fn a_step_that_loads_nothing_is_told_apart_in_the_record_from_one_that_gave_no_answer() {
+    let home = LoadedHome::new();
+
+    // Passing step that loads nothing extra: answers, so extensions_unreported is absent.
+    let quiet = step_or_hook("SELECT 1 AS one;\n", false);
+    let ran_quiet = home.run(&quiet, false);
+    assert_eq!(ran_quiet.code, Some(0), "{}", ran_quiet.stderr);
+    let quiet_engine = &quiet.record()["run"]["engine"];
+    assert_eq!(quiet_engine["extensions"], serde_json::json!([]));
+    assert!(
+        quiet_engine.get("extensions_unreported").is_none(),
+        "answered step must not be marked unreported: {quiet_engine}"
+    );
+
+    // Passing step that turns external access off with `.echo on` still cannot forge the
+    // completion sentinel and is named in `extensions_unreported`.
+    let echo_off = step_or_hook(
+        ".echo on\nSET enable_external_access = false;\nSELECT 1;\n",
+        false,
+    );
+    let ran_echo = home.run(&echo_off, false);
+    assert_eq!(ran_echo.code, Some(0), "{}", ran_echo.stderr);
+    let echo_engine = &echo_off.record()["run"]["engine"];
+    assert_eq!(echo_engine["extensions"], serde_json::json!([]));
+    assert_eq!(
+        echo_engine["extensions_unreported"],
+        serde_json::json!([{
+            "place": "step 's'",
+            "step": "s",
+            "file": "models/s.sql",
+        }])
+    );
+
+    // A SQL hook that gives no answer is named in `extensions_unreported` with `step: null`.
+    let hook_off = step_or_hook("SET enable_external_access = false;\n", true);
+    let ran_hook = home.run(&hook_off, false);
+    assert_eq!(ran_hook.code, Some(0), "{}", ran_hook.stderr);
+    let hook_engine = &hook_off.record()["run"]["engine"];
+    assert_eq!(hook_engine["extensions"], serde_json::json!([]));
+    assert_eq!(
+        hook_engine["extensions_unreported"],
+        serde_json::json!([{
+            "place": "hook on_exit 'bye'",
+            "step": null,
+            "file": "models/bye.sql",
+        }])
+    );
+}
+
+/// As `docs/VETTED_EXTENSIONS.md` documents, a SQL step that switches databases with `.open`
+/// reports only the extensions loaded in the database it ends on: an extension loaded before
+/// `.open` is omitted while one loaded after `.open` is recorded, and the step still answers
+/// for the database it ends on so it is not listed in `extensions_unreported`.
+#[test]
+fn a_step_that_runs_dot_open_reports_only_the_database_it_ends_on() {
+    let home = LoadedHome::new();
+    let httpfs = home.httpfs();
+
+    let before_open = step_or_hook(
+        "LOAD httpfs;\n.open other.duckdb\nSELECT 1 AS one;\n",
+        false,
+    );
+    let ran_before = home.run(&before_open, false);
+    assert_eq!(ran_before.code, Some(0), "{}", ran_before.stderr);
+    let engine_before = &before_open.record()["run"]["engine"];
+    assert_eq!(engine_before["extensions"], serde_json::json!([]));
+    assert!(
+        engine_before.get("extensions_unreported").is_none(),
+        "step answered for the ending database: {engine_before}"
+    );
+
+    let after_open = step_or_hook(
+        ".open other.duckdb\nLOAD httpfs;\nSELECT 1 AS one;\n",
+        false,
+    );
+    let ran_after = home.run(&after_open, false);
+    assert_eq!(ran_after.code, Some(0), "{}", ran_after.stderr);
+    let engine_after = &after_open.record()["run"]["engine"];
+    assert_eq!(engine_after["extensions"], serde_json::json!([httpfs]));
+    assert!(
+        engine_after.get("extensions_unreported").is_none(),
+        "step answered for the ending database: {engine_after}"
+    );
 }
 
 // ---- skipping INSTALL for statically linked extensions ----
@@ -4037,7 +4232,7 @@ fn a_real_duckdb_skips_install_of_a_statically_linked_extension_and_records_it()
         .unwrap();
     assert!(ok);
 
-    // The run record records the skipped statement under run.engine.skipped_installs.
+    // The run log records the skipped statement under run.engine.skipped_installs.
     let record = protocol.record();
     assert_eq!(
         record["run"]["engine"]["skipped_installs"],
@@ -4053,7 +4248,7 @@ fn a_real_duckdb_skips_install_of_a_statically_linked_extension_and_records_it()
     );
 
     // For a non-statically-linked extension (`httpfs`), nothing is skipped and skipped_installs
-    // is omitted from the run record.
+    // is omitted from the run log.
     let loaded_home = LoadedHome::new();
     let httpfs_protocol = Protocol::with(
         "name: repo\ndb: repo.duckdb\nsteps:\n  - name: s\n    sql: models/s.sql\n",
@@ -4300,7 +4495,7 @@ exec '{duckdb}' "$@"
     );
 
     // 5. On the release DuckDB (where spatial is NOT statically linked), INSTALL spatial runs
-    //    unskipped and `skipped_installs` is absent from the run record.
+    //    unskipped and `skipped_installs` is absent from the run log.
     if has_spatial {
         let release_protocol = Protocol::with(
             "name: release\ndb: release.duckdb\nsteps:\n  - name: geo\n    sql: models/geo.sql\n",
@@ -4324,4 +4519,363 @@ exec '{duckdb}' "$@"
             .unwrap();
         assert_eq!(wkt, "POINT (1 2)");
     }
+}
+
+// ---- Query.Farm repository ----
+
+#[test]
+fn query_farm_repository_and_load_from_guard_admits_the_five_and_refuses_the_rest() {
+    let repo_setup = query_farm_repo_sql();
+
+    // All five vetted Query.Farm extensions are admitted with pinned keys and LOAD FROM.
+    for name in [
+        "json_schema",
+        "minijinja",
+        "rapidfuzz",
+        "stochastic",
+        "textplot",
+    ] {
+        let sql =
+            format!("{repo_setup}INSTALL {name} FROM query_farm;\nLOAD {name} FROM query_farm;\n");
+        Protocol::steps(&[("s", &sql)])
+            .run(VETTED_ON)
+            .assert_not_refused(name, &["s.sql"]);
+    }
+
+    // Swapped key order, USING PUBLIC KEYS, LOAD FROM alone, and `SELECT load x FROM t` are admitted.
+    let swapped = format!(
+        "SET allow_extension_repositories = 'allowed';\n\
+         CREATE EXTENSION REPOSITORY IF NOT EXISTS query_farm \
+         WITH PREFIX 'https://duckdb-extensions.query.farm' \
+         USING PUBLIC KEYS '{QUERY_FARM_KEY_2}', '{QUERY_FARM_KEY_1}';\n\
+         LOAD textplot FROM query_farm;\n\
+         SELECT load x FROM my_table;\n"
+    );
+    Protocol::steps(&[("s", &swapped)])
+        .run(VETTED_ON)
+        .assert_not_refused("swapped keys and select load alias", &["s.sql"]);
+
+    // Refused cases: shellfs, http_client, cross-source mismatches, bad repo statements,
+    // and extension_repository_directory.
+    for (label, sql, needle) in [
+        (
+            "install shellfs from query_farm",
+            format!("{repo_setup}INSTALL shellfs FROM query_farm;\n"),
+            "shellfs is not on the vetted list",
+        ),
+        (
+            "load shellfs from query_farm",
+            "LOAD shellfs FROM query_farm;\n".to_string(),
+            "shellfs is not on the vetted list",
+        ),
+        (
+            "install http_client from query_farm",
+            format!("{repo_setup}INSTALL http_client FROM query_farm;\n"),
+            "http_client is not on the vetted list",
+        ),
+        (
+            "load http_client from query_farm",
+            "LOAD http_client FROM query_farm;\n".to_string(),
+            "http_client is not on the vetted list",
+        ),
+        (
+            "install rapidfuzz from community",
+            "INSTALL rapidfuzz FROM community;\n".to_string(),
+            "rapidfuzz is vetted from query_farm, not community",
+        ),
+        (
+            "load rapidfuzz from community",
+            "LOAD rapidfuzz FROM community;\n".to_string(),
+            "rapidfuzz is vetted from query_farm, not community",
+        ),
+        (
+            "install zipfs from query_farm",
+            format!("{repo_setup}INSTALL zipfs FROM query_farm;\n"),
+            "zipfs is vetted from community, not query_farm",
+        ),
+        (
+            "load zipfs from query_farm",
+            "LOAD zipfs FROM query_farm;\n".to_string(),
+            "zipfs is vetted from community, not query_farm",
+        ),
+        (
+            "load from unknown repository",
+            "LOAD textplot FROM other_repo;\n".to_string(),
+            "loads textplot from the repository other_repo",
+        ),
+        (
+            "load from address",
+            "LOAD textplot FROM 'https://example.org';\n".to_string(),
+            "loads textplot from the address 'https://example.org'",
+        ),
+        (
+            "create repo without USING PUBLIC KEY",
+            "SET allow_extension_repositories = 'allowed';\n\
+             CREATE OR REPLACE EXTENSION REPOSITORY query_farm \
+             WITH PREFIX 'https://duckdb-extensions.query.farm';\n"
+                .to_string(),
+            "without pinning both Query.Farm public keys with USING PUBLIC KEY",
+        ),
+        (
+            "create repo with only one key",
+            format!(
+                "SET allow_extension_repositories = 'allowed';\n\
+                 CREATE OR REPLACE EXTENSION REPOSITORY query_farm \
+                 WITH PREFIX 'https://duckdb-extensions.query.farm' \
+                 USING PUBLIC KEY '{QUERY_FARM_KEY_1}';\n"
+            ),
+            "without pinning both Query.Farm public keys",
+        ),
+        (
+            "create repo with an extra foreign key",
+            format!(
+                "SET allow_extension_repositories = 'allowed';\n\
+                 CREATE OR REPLACE EXTENSION REPOSITORY query_farm \
+                 WITH PREFIX 'https://duckdb-extensions.query.farm' \
+                 USING PUBLIC KEY '{QUERY_FARM_KEY_1}', '{QUERY_FARM_KEY_2}', 'AAAA';\n"
+            ),
+            "without pinning both Query.Farm public keys",
+        ),
+        (
+            "create repo with wrong prefix",
+            format!(
+                "SET allow_extension_repositories = 'allowed';\n\
+                 CREATE OR REPLACE EXTENSION REPOSITORY query_farm \
+                 WITH PREFIX 'https://evil.example' \
+                 USING PUBLIC KEY '{QUERY_FARM_KEY_1}', '{QUERY_FARM_KEY_2}';\n"
+            ),
+            "with prefix 'https://evil.example'",
+        ),
+        (
+            "create another repository",
+            format!(
+                "SET allow_extension_repositories = 'allowed';\n\
+                 CREATE EXTENSION REPOSITORY other \
+                 WITH PREFIX 'https://duckdb-extensions.query.farm' \
+                 USING PUBLIC KEY '{QUERY_FARM_KEY_1}', '{QUERY_FARM_KEY_2}';\n"
+            ),
+            "only query_farm is vetted",
+        ),
+        (
+            "extension_repository_directory setting",
+            "SET extension_repository_directory = '/tmp/repos';\n".to_string(),
+            "names the setting extension_repository_directory",
+        ),
+    ] {
+        let run = Protocol::steps(&[("s", &sql)]).run(VETTED_ON);
+        run.assert_refused(label);
+        assert!(
+            run.stderr.contains(needle),
+            "[{label}] expected {needle:?} in:\n{}",
+            run.stderr
+        );
+    }
+}
+
+#[test]
+fn real_duckdb_pins_verifies_and_records_query_farm_extensions() {
+    let duckdb = real_duckdb();
+    let home = tempfile::tempdir().unwrap();
+    let ask = |sql: &str| {
+        let out = Command::new(&duckdb)
+            .env("DUCKDB_AGENT_MODE", "0")
+            .env("HOME", home.path())
+            .args(["-init", "/dev/null", "-noheader", "-list", "-c", sql])
+            .output()
+            .expect("real duckdb");
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    let version = ask("SELECT version();");
+    let platform = ask("SELECT platform FROM pragma_platform();");
+
+    // Stage both a stale main-directory community stub AND the real `repositories/query_farm/`
+    // file so this proves DuckDB's main-directory `duckdb_extensions()` row never shadows the
+    // Query.Farm file in the pin check or run log.
+    let stale_community = home.path().join(format!(
+        ".duckdb/extensions/{version}/{platform}/textplot.duckdb_extension"
+    ));
+    fs::create_dir_all(stale_community.parent().unwrap()).unwrap();
+    fs::write(&stale_community, b"stale-community-stub-must-be-ignored").unwrap();
+
+    let ext_path = home.path().join(format!(
+        ".duckdb/extensions/{version}/{platform}/repositories/query_farm/textplot.duckdb_extension"
+    ));
+    fs::create_dir_all(ext_path.parent().unwrap()).unwrap();
+    fs::write(&ext_path, b"pinned-query-farm-textplot-v1").unwrap();
+    let pin = sha256(&ext_path);
+
+    let sql = format!(
+        "{}INSTALL textplot FROM query_farm;\nCREATE TABLE out AS SELECT 1 AS ok;\n",
+        query_farm_repo_sql()
+    );
+    let yaml = format!(
+        "name: qf\ndb: qf.duckdb\nextensions:\n  textplot:\n    {version}:\n      {platform}: {pin}\nsteps:\n  - name: s\n    sql: models/s.sql\n"
+    );
+    let protocol = Protocol::with(&yaml, &[("models/s.sql".into(), &sql)]);
+    let run_arc = |protocol: &Protocol| {
+        Command::new(env!("CARGO_BIN_EXE_arc"))
+            .current_dir(protocol.project())
+            .arg("run")
+            .env("ARC_DUCKDB_BIN", &duckdb)
+            .env("HOME", home.path())
+            .env("ARCFORM_HISTORY_DIR", protocol.root.path().join("history"))
+            .env("ARCFORM_DB_DIR", protocol.root.path().join("db"))
+            .env_remove("ARC_ALLOW_UNTESTED_ENGINE")
+            .output()
+            .expect("spawn arc run")
+    };
+
+    // 1. Matching pin succeeds, writes repo.json with both pinned keys, and records hash + repo.
+    let out = run_arc(&protocol);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "matching pin failed:\n{stderr}");
+    assert!(!stderr.contains("no pin"), "should be pinned:\n{stderr}");
+
+    let repo_json_path = home
+        .path()
+        .join(".duckdb/extension_repositories/query_farm.duckdb_extension.repo.json");
+    let repo_json = fs::read_to_string(&repo_json_path).expect("repo json written");
+    assert!(repo_json.contains(QUERY_FARM_KEY_1), "{repo_json}");
+    assert!(repo_json.contains(QUERY_FARM_KEY_2), "{repo_json}");
+
+    let record = protocol.record();
+    assert_eq!(
+        record["run"]["engine"]["extensions"],
+        serde_json::json!([{
+            "name": "textplot",
+            "repository": "query_farm",
+            "version": null,
+            "sha256": pin,
+        }])
+    );
+
+    // 2. A one-byte change on disk is refused before any step runs.
+    fs::write(&ext_path, b"tampered-query-farm-textplot").unwrap();
+    let tampered = sha256(&ext_path);
+    let protocol2 = Protocol::with(&yaml, &[("models/s.sql".into(), &sql)]);
+    let out2 = run_arc(&protocol2);
+    let stderr2 = String::from_utf8_lossy(&out2.stderr);
+    assert_eq!(
+        out2.status.code(),
+        Some(1),
+        "tampered file must refuse:\n{stderr2}"
+    );
+    for needle in ["textplot", &pin, &tampered, "arc upgrade textplot"] {
+        assert!(
+            stderr2.contains(needle),
+            "refusal should name {needle:?}:\n{stderr2}"
+        );
+    }
+
+    // 3. Replacing the file mid-run (after pre-run check passes) fails the run at exit 2.
+    fs::write(&ext_path, b"pinned-query-farm-textplot-v1").unwrap();
+    let mid_yaml = format!(
+        "name: qf_mid\ndb: qf_mid.duckdb\nextensions:\n  textplot:\n    {version}:\n      {platform}: {pin}\nsteps:\n  - name: s\n    sql: models/s.sql\n  - name: tamper\n    command: \"printf 'replaced-mid-run' > '{}'\"\n",
+        ext_path.display()
+    );
+    let protocol3 = Protocol::with(&mid_yaml, &[("models/s.sql".into(), &sql)]);
+    let out3 = run_arc(&protocol3);
+    let stderr3 = String::from_utf8_lossy(&out3.stderr);
+    assert_eq!(
+        out3.status.code(),
+        Some(2),
+        "mid-run tamper must fail with exit 2:\n{stderr3}"
+    );
+    assert!(
+        stderr3.contains("changed during the run") && stderr3.contains("textplot"),
+        "{stderr3}"
+    );
+}
+
+#[test]
+fn arc_upgrade_pins_a_query_farm_extension_with_pinned_keys_and_refuses_shellfs_and_http_client() {
+    let pinned = Pinned::new(ONE_STEP, "");
+    let before = pinned.manifest();
+
+    // shellfs and http_client stay refused before touching DuckDB.
+    for refused in ["shellfs", "http_client"] {
+        let up = pinned.upgrade(Registry::Serves, refused);
+        assert_eq!(up.code, Some(1), "[{refused}] {}", up.stderr);
+        assert!(up.stderr.contains(refused), "{}", up.stderr);
+        assert!(up.engine_calls.is_empty(), "[{refused}] DuckDB not asked");
+        assert_eq!(pinned.manifest(), before);
+    }
+
+    // Fake engine verifying arc passes pinned keys and FORCE INSTALL / LOAD FROM query_farm,
+    // and staging the binary under repositories/query_farm/textplot.duckdb_extension.
+    let ext_root = pinned.protocol.root.path().join("qf_ext");
+    let ext_file = ext_root
+        .join("v2.0.0")
+        .join(PLATFORM)
+        .join("repositories/query_farm/textplot.duckdb_extension");
+    fs::create_dir_all(ext_file.parent().unwrap()).unwrap();
+    let seen_sql = pinned.protocol.root.path().join("upgrade_sql.log");
+    let fake = format!(
+        "case \"$1\" in\n\
+         --version) echo 'v2.0.0 (fake) 0000000000' ;;\n\
+         -noheader)\n\
+           sql=\"$4\"\n\
+           printf '%s\\n' \"$sql\" >> '{seen}'\n\
+           case \"$sql\" in\n\
+             *pragma_platform*) echo 'arc-answer:{PLATFORM}' ;;\n\
+           esac\n\
+           case \"$sql\" in\n\
+             *\"FORCE INSTALL textplot FROM query_farm; LOAD textplot FROM query_farm;\"*)\n\
+               printf 'query-farm-served-textplot' > '{file}'\n\
+               echo 'arc-answer:version\tv2.0.0'\n\
+               echo 'arc-answer:platform\t{PLATFORM}'\n\
+               echo 'arc-answer:ext_dir\t{root}'\n\
+               ;;\n\
+           esac\n\
+           ;;\n\
+         esac\n",
+        seen = seen_sql.display(),
+        file = ext_file.display(),
+        root = ext_root.display(),
+    );
+
+    let up = pinned.protocol.arc_on(&fake, &["upgrade", "textplot"]);
+    assert_eq!(up.code, Some(0), "{}", up.stderr);
+    let expected_pin = sha256(&ext_file);
+    assert!(
+        up.stdout.contains("Query.Farm's repository") && up.stdout.contains(&expected_pin),
+        "{}",
+        up.stdout
+    );
+    let sql_sent = fs::read_to_string(&seen_sql).unwrap();
+    for needle in [
+        "SET allow_extension_repositories = 'allowed';",
+        "CREATE OR REPLACE EXTENSION REPOSITORY query_farm WITH PREFIX 'https://duckdb-extensions.query.farm' USING PUBLIC KEY",
+        QUERY_FARM_KEY_1,
+        QUERY_FARM_KEY_2,
+        "FORCE INSTALL textplot FROM query_farm; LOAD textplot FROM query_farm;",
+    ] {
+        assert!(
+            sql_sent.contains(needle),
+            "arc upgrade must send {needle:?}, got:\n{sql_sent}"
+        );
+    }
+    let manifest_after = String::from_utf8(pinned.manifest()).unwrap();
+    assert!(
+        manifest_after.ends_with(&format!(
+            "extensions:\n  textplot:\n    v2.0.0:\n      {PLATFORM}: {expected_pin}\n"
+        )),
+        "{manifest_after}"
+    );
+
+    // Second run keeps the pin unchanged.
+    let up2 = pinned.protocol.arc_on(&fake, &["upgrade", "textplot"]);
+    assert_eq!(up2.code, Some(0), "{}", up2.stderr);
+    assert!(
+        up2.stdout.contains("pinned")
+            && up2.stdout.contains("already")
+            && up2.stdout.contains("Query.Farm's repository"),
+        "{}",
+        up2.stdout
+    );
 }

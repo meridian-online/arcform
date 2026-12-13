@@ -35,7 +35,7 @@
   "x-meridian-license-gate": {
     "policy": "green-list",
     "default": "red",
-    "description": "scripts/license_gate.sh clears a source only if its x-spdx-license AND x-redistribution are both on the green-list below. Anything else is RED and blocks the run.",
+    "description": "The licence_gate check (models/licence_gate.sql) clears a source only if its x-spdx-license AND x-redistribution are both on the green-list below. Anything else is RED and blocks the run.",
     "green": {
       "spdx": ["CC0-1.0", "LicenseRef-USGov-PublicDomain", "CC-PDDC", "Unlicense"],
       "redistribution": ["allow"]

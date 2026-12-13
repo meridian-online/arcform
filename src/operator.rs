@@ -28,9 +28,12 @@ use crate::engine::StepOutput;
 use crate::error::{Error, Result};
 
 pub(crate) mod bound;
+pub(crate) mod descriptor_check;
 mod ducklake_publish;
-#[cfg(feature = "http-fetch")]
 mod ducklake_write;
+mod lake_descriptor;
+#[cfg(debug_assertions)]
+mod pack_probe;
 // Only its test reads it: the generated README sections are checked, not built.
 #[cfg(test)]
 mod reference;
@@ -75,6 +78,26 @@ impl OpAssets {
     }
 }
 
+/// A local asset pack required by an operator step at run time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PackRequirement {
+    /// Stable pack slug matching an entry in [`crate::local_assets::PackCatalogue`].
+    pub pack_id: String,
+    /// Short plain-language explanation of why the step needs this pack.
+    pub reason: String,
+}
+
+/// A verified local asset pack resolved into [`OpContext`] before an operator runs.
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ResolvedPack {
+    pub pack_id: String,
+    pub revision: String,
+    pub pack_sha256: String,
+    pub policy: crate::local_assets::PackPolicy,
+    pub data_dir: PathBuf,
+}
+
 /// Execution context handed to an operator's [`Operator::run`].
 pub struct OpContext<'a> {
     /// Manifest directory — resolve relative paths (`dest`, `out`) against this.
@@ -95,6 +118,22 @@ pub struct OpContext<'a> {
     /// Protocols want it; `None` is a run with no cache, which every other operator
     /// is anyway.
     pub cache: Option<&'a crate::fetch_cache::FetchCache>,
+    /// Resolved local asset packs available to this step, keyed by pack id.
+    #[allow(dead_code)]
+    pub packs: HashMap<String, ResolvedPack>,
+}
+
+impl<'a> OpContext<'a> {
+    /// Look up a resolved local asset pack by id. Fails cleanly if the pack was not
+    /// resolved into the step's execution context.
+    #[allow(dead_code)]
+    pub fn pack(&self, pack_id: &str) -> Result<&ResolvedPack> {
+        self.packs
+            .get(pack_id)
+            .ok_or_else(|| Error::LocalAssetNotResolved {
+                pack_id: pack_id.to_string(),
+            })
+    }
 }
 
 /// An empty `dotenv:` map, for a context built outside a run.
@@ -140,33 +179,51 @@ pub trait Operator: Sync {
     fn ingress(&self) -> bool {
         false
     }
+
+    /// The cargo feature this build leaves out that the operator needs to run, or
+    /// `None` when this build can run it. An operator is in the [`catalog`] in every
+    /// build, so its step validates and is described either way; only `run` needs
+    /// the feature, and a run refuses such a step before any step runs (see
+    /// [`refuse_unrunnable`]).
+    fn missing_feature(&self) -> Option<&'static str> {
+        None
+    }
+
+    /// Local asset packs this step requires at run time. Returns an empty list for
+    /// operators that need no downloaded pack; revision pins come from top-level `packs:`.
+    fn required_packs(&self, _with: &Value) -> Result<Vec<PackRequirement>> {
+        Ok(Vec::new())
+    }
 }
 
 static PARQUET_EXPORT: ParquetExport = ParquetExport;
-#[cfg(feature = "http-fetch")]
 static HTTP_FETCH: HttpFetch = HttpFetch;
-#[cfg(feature = "http-fetch")]
 static HTML_LINK_DISCOVER: HtmlLinkDiscover = HtmlLinkDiscover;
 static ARCHIVE_EXTRACT: ArchiveExtract = ArchiveExtract;
 static DATAPACKAGE_DESCRIBE: DatapackageDescribe = DatapackageDescribe;
 static FINETYPE_VALIDATE: FinetypeValidate = FinetypeValidate;
+static FRICTIONLESS_VALIDATE: FrictionlessValidate = FrictionlessValidate;
 static SPLINK: Splink = Splink;
 static DLT: Dlt = Dlt;
 static UMAP_PROJECT: UmapProject = UmapProject;
 static TEXT_EMBED: TextEmbed = TextEmbed;
 static UV: Uv = Uv;
 static DUCKLAKE_PUBLISH: ducklake_publish::DucklakePublish = ducklake_publish::DucklakePublish;
-#[cfg(feature = "http-fetch")]
 static DUCKLAKE_WRITE: ducklake_write::DucklakeWrite = ducklake_write::DucklakeWrite;
-#[cfg(feature = "opendal")]
+static LAKE_DESCRIPTOR: lake_descriptor::LakeDescriptor = lake_descriptor::LakeDescriptor;
 static OPENDAL_FETCH: OpendalFetch = OpendalFetch;
 
-/// The built-in operator catalog. Some entries are feature-gated: the ureq-backed
-/// ops (`http_fetch`, `html_link_discover`, and `ducklake_write`, whose object store
-/// sends its requests with ureq) appear only under `http-fetch`
-/// (enabled via `cli`; a `default-features = false` library consumer builds without
-/// them and without ureq — see Cargo.toml), and `opendal_fetch` only under `opendal`
-/// (off by default to keep the single binary lean).
+/// The built-in operator catalog: every operator, in every build.
+///
+/// A transport feature gates only an operator's `run`, never its name, version,
+/// `with:` config or the assets it declares, so a build without the transport still
+/// validates and describes a manifest that names the operator. The ureq-backed ops
+/// (`http_fetch`, `html_link_discover`, and the lake's `ducklake_write` and
+/// `lake_descriptor`) run only under `http-fetch` (enabled via `cli`; a
+/// `default-features = false` library consumer builds without ureq, see Cargo.toml),
+/// and `opendal_fetch` runs only under `opendal` (off by default to keep the single
+/// binary lean). Run without its feature, each fails naming the feature it needs:
+/// see [`transport_missing`].
 fn catalog() -> Vec<&'static dyn Operator> {
     #[allow(unused_mut)]
     let mut ops: Vec<&'static dyn Operator> = vec![
@@ -174,22 +231,59 @@ fn catalog() -> Vec<&'static dyn Operator> {
         &ARCHIVE_EXTRACT,
         &DATAPACKAGE_DESCRIBE,
         &FINETYPE_VALIDATE,
+        &FRICTIONLESS_VALIDATE,
         &SPLINK,
         &DLT,
         &UMAP_PROJECT,
         &TEXT_EMBED,
         &UV,
         &DUCKLAKE_PUBLISH,
+        &HTTP_FETCH,
+        &HTML_LINK_DISCOVER,
+        &DUCKLAKE_WRITE,
+        &LAKE_DESCRIPTOR,
+        &OPENDAL_FETCH,
     ];
-    #[cfg(feature = "http-fetch")]
-    ops.extend([
-        &HTTP_FETCH as &'static dyn Operator,
-        &HTML_LINK_DISCOVER as &'static dyn Operator,
-        &DUCKLAKE_WRITE as &'static dyn Operator,
-    ]);
-    #[cfg(feature = "opendal")]
-    ops.push(&OPENDAL_FETCH);
+    // A test-only operator that requires the packs its `with:` names, so the run's pack
+    // handling can be tested end to end before a shipped operator needs a pack. Present
+    // only in a debug build, and only when the tests ask for it.
+    #[cfg(debug_assertions)]
+    if pack_probe::enabled() {
+        ops.push(&pack_probe::PACK_PROBE);
+    }
     ops
+}
+
+/// The error for an operator step this build cannot run, because it leaves out
+/// the transport feature the operator runs on: the operator is in the catalog, so
+/// its step validates and is described, but nothing in this build can carry its
+/// requests. `step` is the step's name, or the operator's where the step's is not
+/// known.
+pub(crate) fn transport_missing(step: &str, op: &str, feature: &str) -> Error {
+    Error::StepExecution {
+        step: step.to_string(),
+        source: std::io::Error::other(format!(
+            "operator '{op}' needs arc built with the `{feature}` feature, which this build \
+             leaves out: the step validates here, but only such a build can run it"
+        )),
+    }
+}
+
+/// Refuse a manifest naming an operator this build cannot run, before any step
+/// runs, so a run never stops part-way at a step it could never have run. A build
+/// without the feature once refused such a manifest at load as naming an unknown
+/// operator; it now loads, validates and is described, and only running it is
+/// refused.
+pub(crate) fn refuse_unrunnable(manifest: &crate::manifest::Manifest) -> Result<()> {
+    for step in &manifest.steps {
+        let Some(op) = step.op.as_deref().and_then(|op| resolve(op).ok()) else {
+            continue;
+        };
+        if let Some(feature) = op.missing_feature() {
+            return Err(transport_missing(&step.name, op.name(), feature));
+        }
+    }
+    Ok(())
 }
 
 /// Resolve an `op:` reference (`name` or `name@<semver-req>`) from the catalog,
@@ -234,12 +328,21 @@ pub fn assets_for(op_ref: &str, with: Option<&Value>) -> Result<OpAssets> {
     resolve(op_ref)?.assets(with.unwrap_or(&Value::Null))
 }
 
+/// Resolve an operator step and return the local asset packs it requires.
+pub(crate) fn required_packs_for(
+    op_ref: &str,
+    with: Option<&Value>,
+) -> Result<Vec<PackRequirement>> {
+    resolve(op_ref)?.required_packs(with.unwrap_or(&Value::Null))
+}
+
 /// Every operator in the built-in [`catalog`], by name, in catalog order.
 ///
-/// `opendal_fetch` appears only when the `opendal` feature is on (it is only in the
-/// catalog then). Used by the `arc mcp` `operator_describe` tool to enumerate the
-/// operators an authoring UI can pick from, and by the tests that walk every one.
-#[cfg(any(feature = "mcp", test))]
+/// Every build lists every operator, including one it cannot run for want of a
+/// transport feature (see [`Operator::missing_feature`]). `arc operator describe`
+/// and `arc mcp`'s `operator_describe` list the operators from it, and the tests
+/// walk every one.
+#[cfg(any(feature = "cli", test))]
 pub(crate) fn catalog_names() -> Vec<&'static str> {
     catalog().into_iter().map(|o| o.name()).collect()
 }
@@ -256,9 +359,8 @@ pub(crate) fn catalog_names() -> Vec<&'static str> {
 /// without one). [`description`] reads it too, for each role's `required` and
 /// `min_items` and for the `parameters` left once the roles are taken out.
 ///
-/// It answers for a name whatever the build holds: `opendal_fetch` has a schema in a
-/// build without `opendal`. Whether the build holds an operator is [`catalog`]'s
-/// answer.
+/// It answers alike in every build: `opendal_fetch` has a schema in a build without
+/// `opendal`, as it is in that build's catalog.
 pub(crate) fn with_schema(op_name: &str) -> Option<serde_json::Value> {
     use serde_json::json;
 
@@ -291,7 +393,11 @@ pub(crate) fn with_schema(op_name: &str) -> Option<serde_json::Value> {
                     "type": "object",
                     "additionalProperties": { "type": "string" },
                     "description": "Key-value metadata stamped into the Parquet footer. Keys and values are strings, written as UTF-8 bytes; read them back with decode(key)/decode(value) over parquet_kv_metadata(), since Parquet stores them untyped and DuckDB returns BLOB. Entries are emitted in sorted key order. Declaring any metadata changes the file's bytes and so its hash; declaring none leaves the output unchanged."
-                }
+                },
+                "descriptor": { "type": "string", "description": "A Data Package descriptor (datapackage.json) to write into the footer under the key `datapackage.json`, so the file describes itself. The footer copy leaves out the package's `created` and each resource's `bytes` and `hash`, which a file cannot state about itself without changing them, so unchanged input gives the same bytes on every run." },
+                "descriptor_out": { "type": "string", "description": "Where to write the finished descriptor: `descriptor` with the chosen resource's `bytes` and `hash` measured off the written file, and `created` carried over when the file is unchanged. Needs `descriptor`, and must name a different file from it." },
+                "resource": { "type": "string", "description": "The resource `descriptor_out` measures, by name. Needed only when the descriptor declares more than one." },
+                "carry_created_from": { "type": "string", "description": "The finished descriptor of the copy published before, read for its `created`: when its resource's `hash` equals the written file's, the finished descriptor keeps that `created`. It must declare both, as `lake_descriptor` writes for a lake table; one stripped of them carries nothing. Omitted, the step reads `descriptor_out` as the last run left it. Absent on disk, the descriptor's own `created` stands." }
             }),
             &["input", "dest"],
         ),
@@ -330,7 +436,8 @@ pub(crate) fn with_schema(op_name: &str) -> Option<serde_json::Value> {
                     "description": "Explicit member names to extract (exact match). Supply this or `pattern`."
                 },
                 "pattern": { "type": "string", "description": "Regex tested (unanchored) against each member name; matches are extracted. Supply this or `members`." },
-                "dest": { "type": "string", "description": "Destination directory, relative to the protocol dir." }
+                "dest": { "type": "string", "description": "Destination directory, relative to the protocol dir." },
+                "dates": { "type": "string", "description": "Optional JSON file path, relative to the protocol dir, recording each extracted member's zip-recorded date (local YYYY-MM-DD with no time zone) as `{\"member\", \"date\"}` rows." }
             }),
             &["archive", "dest"],
         ),
@@ -340,7 +447,20 @@ pub(crate) fn with_schema(op_name: &str) -> Option<serde_json::Value> {
                 "overrides": { "type": "string", "description": "Curated descriptor sidecar (JSON) overlaid onto FineType's base." },
                 "out": { "type": "string", "description": "datapackage.json to write." },
                 "expect_finetype_version": { "type": "string", "description": "Pin the run to one exact finetype release. Refuses, naming both versions, unless the resolved `finetype` on PATH reports exactly this version." },
-                "nominations": { "type": "string", "description": "Declared column types (conventionally `nominations.finetype.json`) passed to `finetype profile --nominations`. Needs a finetype that carries the flag; the step refuses before profiling when the one on PATH is older." }
+                "nominations": { "type": "string", "description": "Declared column types (conventionally `nominations.finetype.json`) passed to `finetype profile --nominations`. Needs a finetype that carries the flag; the step refuses before profiling when the one on PATH is older." },
+                "references": {
+                    "type": "array",
+                    "description": "The Parquet file holding each resource a foreign key in the descriptor references, other than the described one. The step reads each to check the key's values exist there, and refuses a foreign key whose resource is not listed here.",
+                    "items": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                            "resource": { "type": "string", "description": "The resource name a foreign key's `reference.resource` gives." },
+                            "parquet": { "type": "string", "description": "The Parquet file holding that resource, relative to the protocol directory." }
+                        },
+                        "required": ["resource", "parquet"]
+                    }
+                }
             }),
             &["parquet", "overrides", "out"],
         ),
@@ -348,9 +468,16 @@ pub(crate) fn with_schema(op_name: &str) -> Option<serde_json::Value> {
             json!({
                 "parquet": { "type": "string", "description": "Built Parquet to check." },
                 "schema": { "type": "string", "description": "Self-derived JSON-Schema contract to check against." },
-                "extension": { "type": "string", "description": "Optional per-step override for the FineType DuckDB extension path (else FINETYPE_DUCKDB_EXT)." }
+                "extension": { "type": "string", "description": "Optional path to a FineType DuckDB extension file, resolved relative to the protocol directory when relative (otherwise uses FINETYPE_DUCKDB_EXT or installs DuckDB's community finetype extension)." }
             }),
             &["parquet", "schema"],
+        ),
+        "frictionless_validate" => object(
+            json!({
+                "descriptor": { "type": "string", "description": "Data Package descriptor (JSON) to validate, relative to the protocol directory." },
+                "rejections": { "type": "string", "description": "Optional JSON file listing expected Frictionless rejections pinned to `frictionless_version`, relative to the protocol directory." }
+            }),
+            &["descriptor"],
         ),
         "splink" => {
             let mut schema = object(
@@ -452,6 +579,15 @@ pub(crate) fn with_schema(op_name: &str) -> Option<serde_json::Value> {
             }),
             &["file", "catalog", "table"],
         ),
+        "lake_descriptor" => object(
+            json!({
+                "catalog": { "type": "string", "description": "The lake's DuckLake catalogue: an http(s) address, or a file relative to the protocol directory, with or without `ducklake:`. Attached read-only, so no credential is needed." },
+                "table": { "type": "string", "pattern": "^[^.]+\\.[^.]+$", "description": "The table whose finished descriptor `out` takes, as `schema.table`. A table the lake does not hold is a first publish: the step writes nothing to `out`, removing a copy an earlier run left, so `parquet_export`'s `carry_created_from` carries nothing and the descriptor's own `created` stands." },
+                "out": { "type": "string", "description": "Where `table`'s finished descriptor is written, relative to the protocol directory. Needs `table`." },
+                "all": { "type": "string", "description": "Where every table the lake holds is written, relative to the protocol directory, as one JSON object mapping each table name to its finished descriptor." }
+            }),
+            &["catalog"],
+        ),
         "ducklake_write" => object(
             json!({
                 "public_base": { "type": "string", "pattern": "^https?://[^/?#]+/([^?#]*/)?$", "description": "The bucket's public base address, ending in `/`, e.g. `https://openlake.meridian.online/`. Readers resolve the catalogue and its data under it. Must be https; plain http is admitted only for 127.0.0.1 and localhost, for tests." },
@@ -472,7 +608,7 @@ pub(crate) fn with_schema(op_name: &str) -> Option<serde_json::Value> {
                             "descriptor": { "type": "string", "description": "The table's Frictionless descriptor, one resource, relative to the protocol directory. Written into the lake's meta.descriptors and meta.fields in the same snapshot; its fields must name exactly the file's columns." },
                             "readable_copy": { "type": "string", "description": "The key the file itself is uploaded to, byte for byte, for readers who download rather than attach, e.g. `bls/soc_2018.parquet`. Uploaded only once the catalogue holds the snapshot." },
                             "on_schema_change": { "type": "string", "enum": ["fail", "replace"], "default": "fail", "description": "What a change to the table's columns, other than a column added at the end, does: fail the step naming the difference, or drop and recreate the table in the same snapshot." },
-                            "on_descriptor_change": { "type": "string", "enum": ["report", "fail"], "default": "report", "description": "What a difference between the table's descriptor and the one the lake holds does, ignoring the package's created, the resource's bytes and hash and each field's x-finetype-confidence. report: print each changed value by JSON Pointer, old and new, and list them in the step's report under the table's descriptor_changes. fail: report them too, but refuse the publish, writing nothing, when a field's x-finetype-label changed and the new field is not marked \"x-finetype-nominated\": true. A table the lake does not hold yet reports nothing." },
+                            "on_descriptor_change": { "type": "string", "enum": ["report", "fail"], "default": "report", "description": "What a difference between the table's descriptor and the one the lake holds does, ignoring the package's created, the resource's bytes and hash and each field's x-finetype-confidence. report: print each changed value by JSON Pointer, old and new, and list them in the step's report under the table's descriptor_changes. fail: report them too, but refuse the publish, writing nothing, when a field's x-finetype-label changed and the new field is not marked \"x-finetype-nominated\": true, or when a constraint the held descriptor's field lists under x-curated-constraints (a value a person set in the overrides, as datapackage_describe marks it) is not listed by the new field, whatever its value; publish once with report to remove one on purpose. A table the lake does not hold yet reports nothing." },
                             "manifest_extra": { "type": "object", "additionalProperties": { "description": "Any JSON value." }, "description": "Further keys for the table's entry in the compatible manifest. They never replace a key the step writes itself." }
                         },
                         "required": ["table", "from", "descriptor"]
@@ -491,7 +627,7 @@ pub(crate) fn with_schema(op_name: &str) -> Option<serde_json::Value> {
                         "required": ["from", "to"]
                     }
                 },
-                "runs": { "type": "string", "default": "runs/", "pattern": "^[^/:][^:]*/$", "description": "The key prefix, ending in `/`, the run record is uploaded under as `<runs><run_id>.json`; the snapshot's commit metadata names it under `public_base`. Relative, without `..`. A lake under a prefix keeps its records there, e.g. `lake-test/runs/`." },
+                "runs": { "type": "string", "default": "runs/", "pattern": "^[^/:][^:]*/$", "description": "The key prefix, ending in `/`, the run log is uploaded under as `<runs><run_id>.json`; the snapshot's commit metadata names it under `public_base`. Relative, without `..`. A lake under a prefix keeps its records there, e.g. `lake-test/runs/`." },
                 "manifest": { "type": "string", "description": "Optional. The key of a compatible `manifest.json` kept current for readers of today's manifest: each table with a `readable_copy` gets an entry, and the top-level `catalog.url` names the pinned catalogue. Written after the catalogue, and only by a live publish." },
                 "credential": {
                     "type": "object",
@@ -727,6 +863,10 @@ struct Described {
     example: &'static str,
     reads: &'static [RoleKey],
     writes: &'static [RoleKey],
+    /// `with:` keys (or dotted paths such as `source.client.base_url`) that name
+    /// remote web origins (URLs) the operator fetches from. Empty for operators
+    /// that do not fetch from a remote address.
+    sources: &'static [&'static str],
 }
 
 /// A role whose value names an asset of `kind`, the way the operator's `assets()`
@@ -775,16 +915,36 @@ const DESCRIBED: &[Described] = &[
     dest: build/brewery_trend.parquet
     order_by: year, state
 "#,
-        reads: &[role(
-            "input",
-            "table",
-            "The table or view in the pipeline's database to export.",
-        )],
-        writes: &[role(
-            "dest",
-            "file",
-            "The Parquet file written, relative to the protocol directory.",
-        )],
+        reads: &[
+            role(
+                "input",
+                "table",
+                "The table or view in the pipeline's database to export.",
+            ),
+            role(
+                "descriptor",
+                "file",
+                "The Data Package descriptor written into the file's footer.",
+            ),
+            role(
+                "carry_created_from",
+                "file",
+                "A descriptor of the copy published before, whose `created` is kept when the file is unchanged.",
+            ),
+        ],
+        writes: &[
+            role(
+                "dest",
+                "file",
+                "The Parquet file written, relative to the protocol directory.",
+            ),
+            role(
+                "descriptor_out",
+                "file",
+                "The finished descriptor, with the file's measured `bytes` and `hash`.",
+            ),
+        ],
+        sources: &[],
     },
     Described {
         name: "http_fetch",
@@ -807,6 +967,7 @@ const DESCRIBED: &[Described] = &[
             "file",
             "The file the download is written to, relative to the protocol directory.",
         )],
+        sources: &["url"],
     },
     Described {
         name: "opendal_fetch",
@@ -829,6 +990,7 @@ const DESCRIBED: &[Described] = &[
             "file",
             "The file the object is written to, relative to the protocol directory.",
         )],
+        sources: &["from"],
     },
     Described {
         name: "html_link_discover",
@@ -860,6 +1022,7 @@ const DESCRIBED: &[Described] = &[
             "file",
             "The file the matching addresses are written to, one per line.",
         )],
+        sources: &["url"],
     },
     Described {
         name: "archive_extract",
@@ -882,11 +1045,19 @@ const DESCRIBED: &[Described] = &[
             "file",
             "The zip archive to extract, relative to the protocol directory.",
         )],
-        writes: &[role(
-            "dest",
-            "directory",
-            "The directory the members are extracted into, recorded as each file under it when `members` names them.",
-        )],
+        writes: &[
+            role(
+                "dest",
+                "directory",
+                "The directory the members are extracted into, recorded as each file under it when `members` names them.",
+            ),
+            role(
+                "dates",
+                "file",
+                "Optional JSON file recording each extracted member's zip-recorded date (local `YYYY-MM-DD`, no time zone) as `{\"member\", \"date\"}` rows for a `sql:` step to read.",
+            ),
+        ],
+        sources: &[],
     },
     Described {
         name: "datapackage_describe",
@@ -920,12 +1091,18 @@ const DESCRIBED: &[Described] = &[
                 "file",
                 "The declared column types FineType takes as given instead of inferring them.",
             ),
+            role(
+                "references.parquet",
+                "file",
+                "The Parquet file holding a resource the descriptor's foreign keys reference.",
+            ),
         ],
         writes: &[role(
             "out",
             "file",
             "The Data Package descriptor written, in JSON.",
         )],
+        sources: &[],
     },
     Described {
         name: "finetype_validate",
@@ -935,7 +1112,7 @@ const DESCRIBED: &[Described] = &[
                 id: "finetype",
                 name: "FineType",
                 url: "https://github.com/meridian-online/finetype",
-                use_: "Its DuckDB extension's `ft_validate` checks every column against the contract, inside arc's own DuckDB.",
+                use_: "Its DuckDB extension's `finetype_validate` checks every column against the contract, inside arc's own DuckDB.",
             },
             Wraps {
                 id: "duckdb",
@@ -959,6 +1136,36 @@ const DESCRIBED: &[Described] = &[
             ),
         ],
         writes: &[],
+        sources: &[],
+    },
+    Described {
+        name: "frictionless_validate",
+        summary: "Checks a Data Package descriptor with the Frictionless reference implementation, failing the step on any unaccounted refusal or mismatched rejections list.",
+        wraps: &[Wraps {
+            id: "frictionless",
+            name: "Frictionless",
+            url: "https://framework.frictionlessdata.io/",
+            use_: "Loads the descriptor through the Frictionless reference implementation in Python, pinning expected rejections to the installed Frictionless version.",
+        }],
+        example: r#"- name: validate_descriptor
+  op: frictionless_validate@1
+  with:
+    descriptor: datapackage.json
+"#,
+        reads: &[
+            role(
+                "descriptor",
+                "file",
+                "The Data Package descriptor JSON file to validate, relative to the protocol directory.",
+            ),
+            role(
+                "rejections",
+                "file",
+                "Optional JSON file listing expected Frictionless rejections pinned to `frictionless_version`.",
+            ),
+        ],
+        writes: &[],
+        sources: &[],
     },
     Described {
         name: "splink",
@@ -1006,6 +1213,7 @@ const DESCRIBED: &[Described] = &[
             "file",
             "The Parquet file Splink's predictions are written to.",
         )],
+        sources: &[],
     },
     Described {
         name: "dlt",
@@ -1044,6 +1252,7 @@ const DESCRIBED: &[Described] = &[
             "file",
             "The JSON Lines file the records are written to, relative to the protocol directory, replaced only by a fetch that succeeds in full.",
         )],
+        sources: &["source.client.base_url"],
     },
     Described {
         name: "umap_project",
@@ -1100,6 +1309,7 @@ const DESCRIBED: &[Described] = &[
                 "The fit this run keeps, so a later run places appended rows into the same layout.",
             ),
         ],
+        sources: &[],
     },
     Described {
         name: "text_embed",
@@ -1149,6 +1359,7 @@ const DESCRIBED: &[Described] = &[
             "file",
             "The Parquet file written, every input column plus the vector column.",
         )],
+        sources: &[],
     },
     Described {
         name: "uv",
@@ -1178,6 +1389,7 @@ const DESCRIBED: &[Described] = &[
             "any",
             "What the script writes, each name's kind read from how it is written.",
         )],
+        sources: &[],
     },
     Described {
         name: "ducklake_publish",
@@ -1209,10 +1421,11 @@ const DESCRIBED: &[Described] = &[
             "The built Parquet file to publish, of which a byte-for-byte copy is registered.",
         )],
         writes: &[],
+        sources: &[],
     },
     Described {
         name: "ducklake_write",
-        summary: "Publishes tables into a DuckLake catalogue on object storage, as one snapshot, upserting each on its key, and uploads the run record under `runs`, or publishes into a local lake when the write credential is not set.",
+        summary: "Publishes tables into a DuckLake catalogue on object storage, as one snapshot, upserting each on its key, and uploads the run log under `runs`, or publishes into a local lake when the write credential is not set.",
         wraps: &[
             Wraps {
                 id: "ducklake",
@@ -1271,6 +1484,39 @@ const DESCRIBED: &[Described] = &[
             ),
         ],
         writes: &[],
+        sources: &[],
+    },
+    Described {
+        name: "lake_descriptor",
+        summary: "Writes a table's finished Data Package descriptor, or every table's, from a DuckLake catalogue, treating a table the lake does not hold as a first publish.",
+        wraps: &[Wraps {
+            id: "ducklake",
+            name: "DuckLake",
+            url: "https://ducklake.select",
+            use_: "Attaches the catalogue read-only, over https or from a file, to read each table's stored descriptor from its `meta.descriptors` and each publish from its snapshots.",
+        }],
+        example: r#"- name: lake_descriptors
+  op: lake_descriptor@1
+  with:
+    catalog: https://openlake.meridian.online/catalog/open.ducklake
+    table: census.fips
+    out: build/lake/fips.datapackage.json
+    all: build/lake/descriptors.json
+"#,
+        reads: &[],
+        writes: &[
+            role(
+                "out",
+                "file",
+                "The finished descriptor of `table`, with `created` from the snapshot that published its readable copy, `hash` from that publish's run log (or its snapshot's commit info, for a publish that failed after the snapshot landed) and `bytes` from the copy itself, left unwritten when the lake does not hold the table.",
+            ),
+            role(
+                "all",
+                "file",
+                "Every table's finished descriptor, as one object keyed by table name.",
+            ),
+        ],
+        sources: &["catalog"],
     },
 ];
 
@@ -1281,8 +1527,8 @@ fn described(op_name: &str) -> Option<&'static Described> {
 }
 
 /// The description `arc operation describe` prints for the operator called
-/// `op_name`, in the shape it prints for an operation, or `None` when this build's
-/// catalog does not hold it.
+/// `op_name`, in the shape it prints for an operation, or `None` when the catalog
+/// does not hold it. A build describes an operator it cannot run as well.
 ///
 /// Its roles are the `with:` keys [`described`] names; `parameters` is the operator's
 /// [`with_schema`] with those keys taken out of `properties` and `required` and
@@ -1367,6 +1613,105 @@ fn resolved_role(key: &RoleKey, schema: &serde_json::Value) -> crate::record::Ro
         min_items,
         description: key.description,
     }
+}
+
+/// The bare operator name from an `op:` reference (`name` or `name@<constraint>`).
+fn bare_name(op_ref: &str) -> &str {
+    op_ref
+        .split_once('@')
+        .map_or(op_ref.trim(), |(name, _)| name.trim())
+}
+
+/// Resolved roles and web source keys for a described operator.
+pub(crate) struct ResolvedOperatorRoles {
+    pub(crate) name: &'static str,
+    pub(crate) reads: Vec<crate::record::Role>,
+    pub(crate) writes: Vec<crate::record::Role>,
+    pub(crate) sources: &'static [&'static str],
+}
+
+/// Resolved roles and web source keys for any operator [`DESCRIBED`] holds,
+/// whether or not this build can run it.
+pub(crate) fn roles_in_any_build(op_ref: &str) -> Option<ResolvedOperatorRoles> {
+    let name = bare_name(op_ref);
+    let (described, schema) = described(name).zip(with_schema(name))?;
+    let reads = described
+        .reads
+        .iter()
+        .map(|k| resolved_role(k, &schema))
+        .collect();
+    let writes = described
+        .writes
+        .iter()
+        .map(|k| resolved_role(k, &schema))
+        .collect();
+    Some(ResolvedOperatorRoles {
+        name: described.name,
+        reads,
+        writes,
+        sources: described.sources,
+    })
+}
+
+/// Collect every string value reached by walking the dotted `path` through YAML
+/// mappings and sequences.
+fn yaml_strings_at(value: &Value, path: &[&str], out: &mut Vec<String>) {
+    match (path.first(), value) {
+        (None, Value::String(s)) => out.push(s.clone()),
+        (None, Value::Sequence(items)) => {
+            for item in items {
+                if let Value::String(s) = item {
+                    out.push(s.clone());
+                }
+            }
+        }
+        (Some(part), Value::Mapping(map)) => {
+            if let Some(next) = map.get(Value::String((*part).to_string())) {
+                yaml_strings_at(next, &path[1..], out);
+            }
+        }
+        (Some(_), Value::Sequence(items)) => {
+            for item in items {
+                yaml_strings_at(item, path, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Remote web origins (URLs) declared in an operator step's `with:` block at
+/// the keys [`DESCRIBED`] marks as `sources`, sorted and deduplicated.
+///
+/// Only values matching [`crate::asset_kind::is_remote`] are returned, so a key
+/// that accepts either a URL or a local path (such as `lake_descriptor`'s
+/// `catalog`) reports only remote origins.
+pub(crate) fn remote_sources_for(op_ref: &str, with: Option<&Value>) -> Vec<String> {
+    let Some(described) = described(bare_name(op_ref)) else {
+        return Vec::new();
+    };
+    let Some(with) = with else {
+        return Vec::new();
+    };
+    let mut found = std::collections::BTreeSet::new();
+    for key in described.sources {
+        let parts: Vec<&str> = key.split('.').collect();
+        let mut values = Vec::new();
+        yaml_strings_at(with, &parts, &mut values);
+        for value in values {
+            // `lake_descriptor` accepts an optional `ducklake:` prefix on its
+            // addresses (matching `lake_descriptor::resolve`), so strip it before
+            // deciding whether the address is remote.
+            let candidate = if described.name == "lake_descriptor" {
+                value.strip_prefix("ducklake:").unwrap_or(value.as_str())
+            } else {
+                value.as_str()
+            };
+            if crate::asset_kind::is_remote(candidate) {
+                found.insert(candidate.to_string());
+            }
+        }
+    }
+    found.into_iter().collect()
 }
 
 #[cfg(test)]
@@ -1635,23 +1980,21 @@ mod with_schema_tests {
     fn configuration_fields_of(op: &str) -> BTreeMap<String, BTreeSet<String>> {
         match op {
             "parquet_export" => configuration_fields::<ParquetExportConfig>(),
-            #[cfg(feature = "http-fetch")]
             "http_fetch" => configuration_fields::<HttpFetchConfig>(),
-            #[cfg(feature = "opendal")]
             "opendal_fetch" => configuration_fields::<OpendalFetchConfig>(),
-            #[cfg(feature = "http-fetch")]
             "html_link_discover" => configuration_fields::<HtmlLinkDiscoverConfig>(),
             "archive_extract" => configuration_fields::<ArchiveExtractConfig>(),
             "datapackage_describe" => configuration_fields::<DatapackageDescribeConfig>(),
             "finetype_validate" => configuration_fields::<FinetypeValidateConfig>(),
+            "frictionless_validate" => configuration_fields::<FrictionlessValidateConfig>(),
             "splink" => configuration_fields::<SplinkConfig>(),
             "dlt" => configuration_fields::<DltConfig>(),
             "umap_project" => configuration_fields::<UmapProjectConfig>(),
             "text_embed" => configuration_fields::<TextEmbedConfig>(),
             "uv" => configuration_fields::<UvConfig>(),
             "ducklake_publish" => configuration_fields::<ducklake_publish::DucklakePublishConfig>(),
-            #[cfg(feature = "http-fetch")]
             "ducklake_write" => configuration_fields::<ducklake_write::DucklakeWriteConfig>(),
+            "lake_descriptor" => configuration_fields::<lake_descriptor::LakeDescriptorConfig>(),
             other => panic!(
                 "operator `{other}` is in the catalogue, but configuration_fields_of does \
                  not name its configuration struct — add it there"
@@ -1883,6 +2226,7 @@ mod with_schema_tests {
                     "a".repeat(64),
                     format!("probe_{key}==1.0"),
                     "https://probe.example/".to_string(),
+                    format!("probe.{key}"),
                 ];
                 let Some(pattern) = prop["pattern"].as_str() else {
                     return json!(candidates[0]);
@@ -2183,6 +2527,61 @@ mod with_schema_tests {
             description("does_not_exist").is_none(),
             "a name no operator has is described"
         );
+    }
+
+    #[test]
+    fn every_ingress_operator_names_its_web_source_and_resolves_a_url_from_its_example() {
+        for op in catalog() {
+            if op.ingress() {
+                let d = described(op.name()).expect("ingress operator is described");
+                assert!(
+                    !d.sources.is_empty(),
+                    "ingress operator `{}` must declare its web source key(s)",
+                    op.name()
+                );
+            }
+        }
+        for d in DESCRIBED {
+            if d.sources.is_empty() {
+                continue;
+            }
+            let steps: Vec<serde_yaml::Value> = serde_yaml::from_str(d.example)
+                .unwrap_or_else(|e| panic!("{}: example did not parse: {e}", d.name));
+            let with = steps[0].get("with");
+            let found = remote_sources_for(d.name, with);
+            assert!(
+                !found.is_empty(),
+                "{}: `sources` {:?} resolved no remote URL on its example",
+                d.name,
+                d.sources
+            );
+        }
+    }
+
+    #[test]
+    fn roles_in_any_build_describes_feature_gated_opendal_fetch_and_uv() {
+        let opendal =
+            roles_in_any_build("opendal_fetch@1").expect("opendal_fetch is described in any build");
+        assert_eq!(opendal.name, "opendal_fetch");
+        assert!(opendal.reads.is_empty());
+        assert_eq!(opendal.writes.len(), 1);
+        assert_eq!(opendal.writes[0].name, "to");
+        assert_eq!(opendal.writes[0].kind, "file");
+        assert_eq!(opendal.sources, &["from"]);
+
+        let uv = roles_in_any_build("uv@1").expect("uv is described in any build");
+        assert_eq!(uv.name, "uv");
+        assert_eq!(uv.reads.len(), 1);
+        assert_eq!(uv.reads[0].name, "reads");
+        assert_eq!(uv.reads[0].kind, "any");
+        assert!(uv.reads[0].list);
+        assert_eq!(uv.writes.len(), 1);
+        assert_eq!(uv.writes[0].name, "produces");
+        assert_eq!(uv.writes[0].kind, "any");
+        assert!(uv.writes[0].list);
+        assert!(uv.sources.is_empty());
+
+        assert!(roles_in_any_build("not_an_operator@1").is_none());
     }
 
     /// `parameters` is the `with:` schema with the role keys taken out of
@@ -2537,7 +2936,13 @@ mod with_schema_tests {
     }
 
     /// The operators that run a frozen Python script.
-    const SCRIPT_OPERATORS: [&str; 4] = ["splink", "dlt", "umap_project", "text_embed"];
+    const SCRIPT_OPERATORS: [&str; 5] = [
+        "frictionless_validate",
+        "splink",
+        "dlt",
+        "umap_project",
+        "text_embed",
+    ];
 
     /// Options a frozen script declares that no `with:` key reaches, each with the
     /// reason arc never passes it. Every run through arc takes the script's default for
@@ -2548,6 +2953,9 @@ mod with_schema_tests {
     /// function `run` calls, without spawning `uv`.
     fn script_invocation(op: &str, with: &Value, dir: &Path) -> Result<Vec<String>> {
         match op {
+            "frictionless_validate" => {
+                frictionless_validate_invocation(&FrictionlessValidateConfig::parse(with)?, dir)
+            }
             "splink" => {
                 let cfg = SplinkConfig::parse(with)?;
                 cfg.validate()?;
@@ -2587,6 +2995,8 @@ mod with_schema_tests {
         action: Option<String>,
         /// The text of its `default=`, as written.
         default: Option<String>,
+        /// Its `dest=`, when it names one.
+        dest: Option<String>,
     }
 
     /// Every `add_argument(...)` call in a Python source, found past comments and
@@ -2689,6 +3099,7 @@ mod with_schema_tests {
             type_name: None,
             action: None,
             default: None,
+            dest: None,
         };
         for argument in arguments {
             let keyword = argument.find('=').filter(|&at| {
@@ -2708,6 +3119,7 @@ mod with_schema_tests {
                         "type" => option.type_name = Some(value.to_string()),
                         "action" => option.action = string_literal(value),
                         "default" => option.default = Some(value.to_string()),
+                        "dest" => option.dest = string_literal(value),
                         _ => {}
                     }
                 }
@@ -3008,6 +3420,639 @@ mod with_schema_tests {
         }
     }
 
+    /// The attribute an option's parsed value is held under: its `dest=`, or else its
+    /// first long flag less the leading `--`, with each `-` turned to `_`.
+    fn option_dest(option: &ScriptOption) -> Option<String> {
+        option.dest.clone().or_else(|| {
+            option
+                .flags
+                .iter()
+                .find_map(|flag| flag.strip_prefix("--"))
+                .map(|flag| flag.replace('-', "_"))
+        })
+    }
+
+    /// `source` with each comment and string literal blanked to spaces, its newlines
+    /// kept, so an offset into it is the same offset into `source`.
+    fn code_only(source: &str) -> String {
+        let s = source.as_bytes();
+        let mut out = s.to_vec();
+        let mut i = 0;
+        while i < s.len() {
+            let end = match s[i] {
+                b'#' => skip_comment(s, i),
+                b'"' | b'\'' => skip_string(s, i),
+                _ => {
+                    i += 1;
+                    continue;
+                }
+            };
+            for byte in &mut out[i..end] {
+                if *byte != b'\n' {
+                    *byte = b' ';
+                }
+            }
+            i = end;
+        }
+        String::from_utf8(out).expect("blanking whole literals and comments keeps UTF-8")
+    }
+
+    fn is_ident(byte: u8) -> bool {
+        byte.is_ascii_alphanumeric() || byte == b'_'
+    }
+
+    /// Where the word `word` starts in `text`, each time it stands alone.
+    fn word_at(text: &str, word: &str) -> Vec<usize> {
+        let s = text.as_bytes();
+        text.match_indices(word)
+            .map(|(at, _)| at)
+            .filter(|&at| {
+                (at == 0 || !is_ident(s[at - 1]))
+                    && s.get(at + word.len()).is_none_or(|&b| !is_ident(b))
+            })
+            .collect()
+    }
+
+    /// The end of the operand that starts at `from` in `code`, before `limit`: the
+    /// first `,`, `:` or closing bracket outside the brackets it opens, or a following
+    /// `if`, `else`, `and` or `or`. Line breaks inside a logical line are spaces.
+    fn operand_end(code: &str, from: usize, limit: usize) -> usize {
+        let s = code.as_bytes();
+        let mut depth = 0;
+        let mut i = from;
+        while i < limit {
+            match s[i] {
+                b'(' | b'[' | b'{' => depth += 1,
+                b')' | b']' | b'}' if depth == 0 => return i,
+                b')' | b']' | b'}' => depth -= 1,
+                b',' | b':' if depth == 0 => return i,
+                b if depth == 0 && is_ident(b) && (i == 0 || !is_ident(s[i - 1])) => {
+                    let len = s[i..].iter().take_while(|&&b| is_ident(b)).count();
+                    if ["if", "else", "and", "or"].contains(&&code[i..i + len]) {
+                        return i;
+                    }
+                    i += len;
+                    continue;
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        limit
+    }
+
+    /// Each logical line of `code` as a span: one ends at a line break outside
+    /// brackets that no `\` continues.
+    fn logical_lines(code: &str) -> Vec<(usize, usize)> {
+        let s = code.as_bytes();
+        let (mut lines, mut start, mut depth) = (Vec::new(), 0, 0i32);
+        for (i, &b) in s.iter().enumerate() {
+            match b {
+                b'(' | b'[' | b'{' => depth += 1,
+                b')' | b']' | b'}' => depth = (depth - 1).max(0),
+                b'\n' if depth == 0 && (i == 0 || s[i - 1] != b'\\') => {
+                    lines.push((start, i));
+                    start = i + 1;
+                }
+                _ => {}
+            }
+        }
+        lines.push((start, s.len()));
+        lines
+    }
+
+    /// The offset of the first `:` in `text` outside brackets.
+    fn top_level_colon(text: &str) -> Option<usize> {
+        let mut depth = 0;
+        for (i, b) in text.bytes().enumerate() {
+            match b {
+                b'(' | b'[' | b'{' => depth += 1,
+                b')' | b']' | b'}' => depth -= 1,
+                b':' if depth == 0 => return Some(i),
+                _ => {}
+            }
+        }
+        None
+    }
+
+    /// The names a script binds to the namespace `parse_args` returns: each name
+    /// assigned from a call of a function whose name ends in `parse_args`, so a helper
+    /// such as `_parse_args(argv)` that returns the namespace counts.
+    fn parsed_namespaces(code: &str) -> Vec<String> {
+        let assignment = regex::Regex::new(
+            r"(?m)^[ \t]*([A-Za-z_][A-Za-z0-9_]*)[ \t]*(?::[^=\n]*)?=[ \t]*[A-Za-z0-9_.]*parse_args[ \t]*\(",
+        )
+        .expect("the pattern compiles");
+        let mut names: Vec<String> = assignment
+            .captures_iter(code)
+            .map(|c| c[1].to_string())
+            .collect();
+        names.sort();
+        names.dedup();
+        names
+    }
+
+    /// One place a script's body reads an option's parsed value.
+    #[derive(Debug, PartialEq)]
+    enum ParsedRead {
+        /// The value as parsed.
+        AsParsed,
+        /// `ns.dest or <fallback>`: the fallback, whenever the parsed value is falsy.
+        Or(String),
+        /// `<present> if ns.dest else <absent>` (`when_falsy`), or
+        /// `<present> if ns.dest is not None else <absent>`: `absent` when the parsed
+        /// value is falsy, or `None`.
+        Conditional { absent: String, when_falsy: bool },
+        /// A read whose value when the option is absent this check cannot work out,
+        /// with the line that makes it.
+        Unread(String),
+    }
+
+    /// Each place `source`'s body reads the parsed value held as `dest`, past comments
+    /// and strings, and through a name the value is bound to (`delay =
+    /// args.page_delay_seconds`) within that name's block. A fallback is any read that
+    /// takes a value of its own where the parsed one is absent or falsy: `or`, a
+    /// conditional expression, or an `if` that branches on it, with an `else`, or on
+    /// the value being absent. Those this check cannot place are faults: an `if` that
+    /// branches on it, an assignment to it or its name, the namespace read by name
+    /// (`getattr`, `setattr`, `vars`) or handed whole to other code, and a
+    /// `set_defaults` call. A read in any other form is a read of the value as parsed.
+    fn parsed_reads(source: &str, dest: &str) -> Vec<ParsedRead> {
+        let code = code_only(source);
+        let lines = logical_lines(&code);
+        let shown = |at: usize| {
+            let (start, end) = lines[lines.partition_point(|&(_, end)| end < at)];
+            source[start..end]
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let mut reads = Vec::new();
+        let namespaces = parsed_namespaces(&code);
+        if namespaces.is_empty() {
+            reads.push(ParsedRead::Unread(
+                "the script binds no name to what parse_args returns".to_string(),
+            ));
+        }
+        if let Some(&at) = word_at(&code, "set_defaults").first() {
+            reads.push(ParsedRead::Unread(shown(at)));
+        }
+        // Reads are found across the whole script: a binding may sit in an `if` or `try`
+        // block, or at module level under a `main()` that reads it.
+        let by_name_call = regex::Regex::new(r"\b(?:getattr|setattr|delattr|vars)\s*\($")
+            .expect("the pattern compiles");
+        for ns in &namespaces {
+            let by_name = regex::Regex::new(&format!(
+                r"\b(?:getattr|setattr|delattr|vars)\s*\(\s*{}\b",
+                regex::escape(ns)
+            ))
+            .expect("the pattern compiles");
+            if let Some(found) = by_name.find(&code) {
+                reads.push(ParsedRead::Unread(shown(found.start())));
+            }
+            // The namespace handed whole to other code, which may read any value. A
+            // binding of it, a keyword argument, a `*args` parameter and a parameter
+            // of a `def` that shares its name are not.
+            for at in word_at(&code, ns) {
+                let before = code[..at].trim_end();
+                let after = code[at + ns.len()..].trim_start();
+                let k = lines.partition_point(|&(_, end)| end < at);
+                let statement = code[lines[k].0..lines[k].1].trim_start();
+                let assigned = after.starts_with('=') && !after.starts_with("==");
+                let binding = assigned && code[lines[k].0..at].trim().is_empty();
+                let keyword = assigned && (before.ends_with('(') || before.ends_with(','));
+                let parameter = before.ends_with('*')
+                    || ((statement.starts_with("def ") || statement.starts_with("async def "))
+                        && at < lines[k].0 + code[lines[k].0..lines[k].1].rfind(')').unwrap_or(0));
+                if !before.ends_with('.')
+                    && !after.starts_with('.')
+                    && !binding
+                    && !keyword
+                    && !parameter
+                    && !by_name_call.is_match(before)
+                {
+                    reads.push(ParsedRead::Unread(shown(at)));
+                }
+            }
+            let read = regex::Regex::new(&format!(
+                r"\b{}[ \t]*\.[ \t]*{}\b",
+                regex::escape(ns),
+                regex::escape(dest)
+            ))
+            .expect("the pattern compiles");
+            let found = read
+                .find_iter(&code)
+                .map(|m| (m.start(), m.end()))
+                .collect();
+            let read_text = format!("{ns}.{dest}");
+            reads_at(&code, source, &lines, &read_text, found, 0, &mut reads);
+        }
+        reads
+    }
+
+    /// `text` less a trailing `#` comment, read past string literals.
+    fn without_comment(text: &str) -> &str {
+        let s = text.as_bytes();
+        let mut i = 0;
+        while i < s.len() && s[i] != b'#' {
+            i = if s[i] == b'"' || s[i] == b'\'' {
+                skip_string(s, i)
+            } else {
+                i + 1
+            };
+        }
+        text[..i.min(s.len())].trim_end()
+    }
+
+    /// Whether `between`, the code from the end of a read to a following `if`, keeps
+    /// the read inside that conditional's first branch: it never leaves for a bracket
+    /// the `if` is outside of, and has no `,` or `:` at the `if`'s own level.
+    fn in_first_branch(between: &str) -> bool {
+        let mut depth = 0i32;
+        let mut lowest = 0;
+        let mut separated_at = Vec::new();
+        for b in between.bytes() {
+            match b {
+                b'(' | b'[' | b'{' => depth += 1,
+                b')' | b']' | b'}' => {
+                    depth -= 1;
+                    lowest = lowest.min(depth);
+                }
+                b',' | b':' => separated_at.push(depth),
+                _ => {}
+            }
+        }
+        depth == lowest && !separated_at.contains(&depth)
+    }
+
+    /// The logical line of the `def` whose body holds line `k`, if any.
+    fn enclosing_def(code: &str, lines: &[(usize, usize)], k: usize) -> Option<usize> {
+        let mut level = indent(code, lines[k]);
+        for j in (0..k).rev() {
+            let text = code[lines[j].0..lines[j].1].trim_start();
+            if text.is_empty() || indent(code, lines[j]) >= level {
+                continue;
+            }
+            if text.starts_with("def ") || text.starts_with("async def ") {
+                return Some(j);
+            }
+            level = indent(code, lines[j]);
+        }
+        None
+    }
+
+    /// The indent of the logical line `line`.
+    fn indent(code: &str, line: (usize, usize)) -> usize {
+        code[line.0..line.1]
+            .bytes()
+            .take_while(|b| *b == b' ' || *b == b'\t')
+            .count()
+    }
+
+    /// Each read in `found`, spans of `code` reading `read_text`, classified into
+    /// `reads`; a read that binds the value to a name is followed through that name.
+    fn reads_at(
+        code: &str,
+        source: &str,
+        lines: &[(usize, usize)],
+        read_text: &str,
+        found: Vec<(usize, usize)>,
+        depth: usize,
+        reads: &mut Vec<ParsedRead>,
+    ) {
+        let squashed = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let assigns = regex::Regex::new(r"^(?:[-+*/%|&^@]|//|\*\*|<<|>>)?=(?:[^=]|$)")
+            .expect("the pattern compiles");
+        let alias = regex::Regex::new(&format!(
+            r"^([A-Za-z_][A-Za-z0-9_]*) ?(?::[^=]*)?= ?{}$",
+            regex::escape(read_text)
+        ))
+        .expect("the pattern compiles");
+        for (start, end) in found {
+            let k = lines.partition_point(|&(_, line_end)| line_end < start);
+            let (ls, le) = lines[k];
+            let line = &code[ls..le];
+            let shown = squashed(&source[ls..le]);
+            let after = code[end..le].trim_start_matches(|c: char| c.is_whitespace() || c == '\\');
+            let after_at = le - after.len();
+            if assigns.is_match(after) {
+                let before = code[ls..start].trim_end();
+                // A keyword argument named as the bound name is no read of it.
+                if !(depth > 0 && (before.ends_with('(') || before.ends_with(','))) {
+                    reads.push(ParsedRead::Unread(shown));
+                }
+                continue;
+            }
+            if word_at(after, "or").first() == Some(&0) {
+                let from = after_at + 2;
+                let to = operand_end(code, from, le);
+                reads.push(ParsedRead::Or(squashed(without_comment(&source[from..to]))));
+                continue;
+            }
+            // The value bound to a name: follow the name through the function it is
+            // bound in, or the rest of the module when it is bound at module level.
+            if let Some(name) = alias.captures(&squashed(line)).map(|c| c[1].to_string()) {
+                if depth >= 3 {
+                    reads.push(ParsedRead::Unread(shown));
+                    continue;
+                }
+                let scope_end = enclosing_def(code, lines, k).map_or(code.len(), |def| {
+                    let block = indent(code, lines[def]);
+                    lines[def + 1..]
+                        .iter()
+                        .find(|&&l| !code[l.0..l.1].trim().is_empty() && indent(code, l) <= block)
+                        .map_or(code.len(), |l| l.0)
+                });
+                let named = word_at(&code[le..scope_end], &name)
+                    .into_iter()
+                    .map(|at| le + at)
+                    .filter(|&at| !code[..at].ends_with('.'))
+                    .map(|at| (at, at + name.len()))
+                    .collect();
+                reads_at(code, source, lines, &name, named, depth + 1, reads);
+                continue;
+            }
+            let statement = line.trim_start();
+            let head = ["if ", "elif ", "while "]
+                .iter()
+                .find(|head| statement.starts_with(*head));
+            let mut expression_from = ls;
+            if let Some(head) = head {
+                let test_from = le - statement.len() + head.len();
+                let colon = top_level_colon(&code[test_from..le]).map(|c| test_from + c);
+                if colon.is_none_or(|colon| start < colon) {
+                    let mut test = squashed(&code[test_from..colon.unwrap_or(le)]);
+                    while test.starts_with('(') && test.ends_with(')') {
+                        test = test[1..test.len() - 1].trim().to_string();
+                    }
+                    let absent = [format!("{read_text} is None"), format!("not {read_text}")];
+                    let present = [read_text.to_string(), format!("{read_text} is not None")];
+                    let block = indent(code, (ls, le));
+                    let has_else = lines[k + 1..]
+                        .iter()
+                        .find(|&&l| !code[l.0..l.1].trim().is_empty() && indent(code, l) <= block)
+                        .is_some_and(|&l| {
+                            indent(code, l) == block && {
+                                let next = code[l.0..l.1].trim_start();
+                                word_at(next, "else").first() == Some(&0)
+                                    || word_at(next, "elif").first() == Some(&0)
+                            }
+                        });
+                    // A presence test whose body assigns from the value, after a default
+                    // was set before it, is an if/else in another spelling.
+                    let body_assigns = {
+                        let from_value = regex::Regex::new(&format!(
+                            r"^[A-Za-z_][A-Za-z0-9_.]* ?(?::[^=]*)?= ?[^=].*\b{}\b",
+                            regex::escape(read_text)
+                        ))
+                        .expect("the pattern compiles");
+                        let one_line = colon.map(|c| &code[c + 1..le]);
+                        let body = lines[k + 1..]
+                            .iter()
+                            .take_while(|&&l| {
+                                code[l.0..l.1].trim().is_empty() || indent(code, l) > block
+                            })
+                            .map(|&l| &code[l.0..l.1]);
+                        one_line
+                            .into_iter()
+                            .chain(body)
+                            .any(|text| from_value.is_match(&squashed(text)))
+                    };
+                    if absent.contains(&test)
+                        || (present.contains(&test) && (has_else || body_assigns))
+                    {
+                        reads.push(ParsedRead::Unread(shown));
+                    } else {
+                        reads.push(ParsedRead::AsParsed);
+                    }
+                    continue;
+                }
+                expression_from = colon.map_or(le, |c| c + 1);
+            }
+            let guards = |test: &str| {
+                let test = squashed(test);
+                if test == read_text {
+                    Some(true)
+                } else if test == format!("{read_text} is not None") {
+                    Some(false)
+                } else {
+                    None
+                }
+            };
+            // A read in a conditional's test: its `else` is the value taken when absent.
+            let if_before = word_at(&code[expression_from..start], "if").last().copied();
+            let else_after = word_at(&code[end..le], "else").first().copied();
+            if let (Some(if_at), Some(else_at)) = (if_before, else_after) {
+                let from = end + else_at + 4;
+                let to = operand_end(code, from, le);
+                let absent = squashed(without_comment(&source[from..to]));
+                match guards(&code[expression_from + if_at + 2..end + else_at]) {
+                    Some(when_falsy) => reads.push(ParsedRead::Conditional { absent, when_falsy }),
+                    None => reads.push(ParsedRead::Unread(shown)),
+                }
+                continue;
+            }
+            // A read in a conditional's first branch, guarded by a test of the value: the
+            // read in the test stands for it.
+            let if_after = word_at(&code[end..le], "if").first().map(|at| end + at);
+            if let Some(if_at) = if_after {
+                let else_at = word_at(&code[if_at..le], "else")
+                    .first()
+                    .map(|at| if_at + at);
+                if in_first_branch(&code[end..if_at])
+                    && else_at.is_some_and(|else_at| guards(&code[if_at + 2..else_at]).is_some())
+                {
+                    continue;
+                }
+            }
+            reads.push(ParsedRead::AsParsed);
+        }
+    }
+
+    /// Whether Python reads `value` as false.
+    fn python_falsy(value: &Json) -> bool {
+        match value {
+            Json::Null => true,
+            Json::Bool(b) => !b,
+            Json::Number(n) => n.as_f64() == Some(0.0),
+            Json::String(s) => s.is_empty(),
+            Json::Array(items) => items.is_empty(),
+            Json::Object(fields) => fields.is_empty(),
+        }
+    }
+
+    /// The value `read` takes where the option's parsed value is `parsed`, and how;
+    /// `Err` says why it cannot be worked out.
+    fn value_read(
+        read: &ParsedRead,
+        parsed: &Json,
+        source: &str,
+    ) -> std::result::Result<Option<(Json, String)>, String> {
+        let fallback = |text: &str, how: String| {
+            python_value(text, source, 0)
+                .map(|value| Some((value, how)))
+                .map_err(|e| format!("its fallback {text} cannot be read: {e}"))
+        };
+        match read {
+            ParsedRead::AsParsed => Ok(None),
+            ParsedRead::Or(text) if python_falsy(parsed) => {
+                fallback(text, format!("the script's `or {text}`"))
+            }
+            ParsedRead::Conditional { absent, when_falsy }
+                if (*when_falsy && python_falsy(parsed)) || parsed.is_null() =>
+            {
+                fallback(absent, format!("the script's `else {absent}`"))
+            }
+            ParsedRead::Or(_) | ParsedRead::Conditional { .. } => Ok(None),
+            ParsedRead::Unread(line) => Err(format!(
+                "the script reads it in `{line}`, which takes a value this check cannot work out"
+            )),
+        }
+    }
+
+    /// A fallback a script's body takes for an absent value is read as the value the
+    /// step takes, and a read whose value cannot be worked out is named.
+    #[test]
+    fn parsed_reads_find_each_fallback_a_script_body_takes() {
+        let source = r#"
+SAMPLE = 5
+def _parse_args(argv):
+    p = argparse.ArgumentParser()
+    p.add_argument("--sample", type=int, default=0)
+    return p.parse_args(argv)
+
+def main(argv=None):
+    a = _parse_args(argv)
+    # a.sample or 9 in a comment is no read
+    print("a.sample or 9 in a string is no read")
+    run(a.sample or 5)  # a trailing comment
+    run(a.sample or SAMPLE, a.other or 7)
+    fit = Path(a.sample) if a.sample else None
+    fit = Path(a.sample) if a.sample is not None else 3
+    fit = 1 if a.sample > 2 else 2
+    if a.sample is None:
+        a.sample = 5
+    if a.sample:
+        pass
+    if (not a.sample): n = 5
+    if a.sample is not None:
+        n = a.sample
+    else:
+        n = 5
+    wrapped = (
+        a.sample
+        or 6
+    )
+    held = (
+        Path(a.sample)
+        if a.sample
+        else 4
+    )
+    size = a.sample
+    run(size, size=1)
+    if size > 3:
+        pass
+    total = size or 8
+    named = a.sample or "a#b"  # a comment
+    named = a.sample if a.sample else r"c"
+    run(a.sample, Path(a.sample) if a.sample is not None else 9)
+    getattr(a, "sample", 5)
+    helper(a)
+    m = 5
+    if a.sample:
+        m = a.sample
+    try:
+        kept = a.sample
+    finally:
+        pass
+    total = kept or 11
+
+def later(*a, **kwargs):
+    return a
+
+if __name__ == "__main__":
+    if sys.argv:
+        a = _parse_args(None)
+    else:
+        a = _parse_args([])
+    run(a.sample or 12)
+"#;
+        assert_eq!(
+            parsed_reads(source, "sample"),
+            [
+                ParsedRead::Unread(r#"getattr(a, "sample", 5)"#.to_string()),
+                ParsedRead::Unread("helper(a)".to_string()),
+                // Another function's parameter that shares the name fails closed.
+                ParsedRead::Unread("return a".to_string()),
+                ParsedRead::Or("5".to_string()),
+                ParsedRead::Or("SAMPLE".to_string()),
+                ParsedRead::Conditional {
+                    absent: "None".to_string(),
+                    when_falsy: true
+                },
+                ParsedRead::Conditional {
+                    absent: "3".to_string(),
+                    when_falsy: false
+                },
+                ParsedRead::Unread("fit = 1 if a.sample > 2 else 2".to_string()),
+                ParsedRead::Unread("if a.sample is None:".to_string()),
+                ParsedRead::Unread("a.sample = 5".to_string()),
+                ParsedRead::AsParsed,
+                ParsedRead::Unread("if (not a.sample): n = 5".to_string()),
+                ParsedRead::Unread("if a.sample is not None:".to_string()),
+                // `n`, bound to the value, is set again in the `else`.
+                ParsedRead::Unread("n = 5".to_string()),
+                ParsedRead::Or("6".to_string()),
+                ParsedRead::Conditional {
+                    absent: "4".to_string(),
+                    when_falsy: true
+                },
+                ParsedRead::AsParsed,
+                ParsedRead::AsParsed,
+                ParsedRead::Or("8".to_string()),
+                ParsedRead::Or(r#""a#b""#.to_string()),
+                ParsedRead::Conditional {
+                    absent: r#"r"c""#.to_string(),
+                    when_falsy: true
+                },
+                ParsedRead::AsParsed,
+                ParsedRead::Conditional {
+                    absent: "9".to_string(),
+                    when_falsy: false
+                },
+                ParsedRead::Unread("if a.sample:".to_string()),
+                ParsedRead::Or("11".to_string()),
+                ParsedRead::Or("12".to_string()),
+            ]
+        );
+        // A step that leaves `sample` out parses 0, which `a.sample or 5` turns to 5.
+        let taken = |read: &ParsedRead, parsed: Json| {
+            value_read(read, &parsed, source).map(|v| v.map(|(value, _)| value))
+        };
+        assert_eq!(
+            taken(&ParsedRead::Or("5".into()), json!(0)),
+            Ok(Some(json!(5)))
+        );
+        assert_eq!(
+            taken(&ParsedRead::Or("SAMPLE".into()), json!(0)),
+            Ok(Some(json!(5)))
+        );
+        assert_eq!(taken(&ParsedRead::Or("5".into()), json!(2)), Ok(None));
+        let none_on_falsy = ParsedRead::Conditional {
+            absent: "None".into(),
+            when_falsy: true,
+        };
+        assert_eq!(taken(&none_on_falsy, json!("")), Ok(Some(Json::Null)));
+        let three_on_none = ParsedRead::Conditional {
+            absent: "3".into(),
+            when_falsy: false,
+        };
+        assert_eq!(taken(&three_on_none, json!(0)), Ok(None));
+        assert_eq!(taken(&three_on_none, Json::Null), Ok(Some(json!(3))));
+        assert!(taken(&ParsedRead::Or("compute()".into()), json!(0)).is_err());
+        assert!(taken(&ParsedRead::Unread("a.sample = 5".into()), json!(0)).is_err());
+    }
+
     /// `add_argument` calls are read past comments and strings: a call that is only
     /// mentioned is not an option.
     #[test]
@@ -3208,14 +4253,18 @@ ap.add_argument("--nowhere", default=NOWHERE)
 
     /// Each value a frozen-script operator's step takes when its key is left out is the
     /// `default` its schema states for the key, and a key whose step takes none states
-    /// none. What the step takes is read where it is decided: the value the argv passes
-    /// for the key's option when the key is left out, or else the script's own default
-    /// for that option, read from the script the argv names and through a module-level
-    /// name when the `default=` gives one. Every optional key is left out at once, from
-    /// a manifest of the required keys. A required key is always set, so a `default`
-    /// stated for one is a fault as well. A key inside an object of named keys
-    /// (`expect_total.tolerance`) has its default read with that object set to its own
-    /// required keys, since the default is the one a step setting the object takes.
+    /// none. Each optional key is left out in turn, from a manifest of every other key,
+    /// and again with every optional key left out at once, from a manifest of the
+    /// required keys. What the step takes is read where it is decided: the value the argv
+    /// passes for the key's option, or else the script's own default for that option,
+    /// read through a module-level name when the `default=` gives one; and then each
+    /// place the script's body reads the parsed value, where a fallback such as
+    /// `a.sample or 5` or `x if a.fit else None` takes a value of its own. A read whose
+    /// value this check cannot work out (an `if` that branches on the value being
+    /// absent, an assignment to it, a read of the namespace by name) is a fault. A
+    /// required key is always set, so a `default` stated for one is a fault as well. A
+    /// key inside an object of named keys (`expect_total.tolerance`) is left out with
+    /// the object kept, since its default is the one a step setting the object takes.
     #[test]
     fn every_default_a_frozen_script_takes_is_the_default_its_schema_states() {
         let mut faults = Vec::new();
@@ -3247,25 +4296,25 @@ ap.add_argument("--nowhere", default=NOWHERE)
                 })
                 .collect::<serde_json::Map<_, _>>()
                 .into();
-            let (every_key, left_out) =
-                match (script_call(op, &full), script_call(op, &required_only)) {
-                    (Ok(every_key), Ok(left_out)) => (every_key, left_out),
-                    (Err(e), _) => {
-                        faults.push(format!("{op}, from a manifest of every schema key: {e}"));
-                        continue;
-                    }
-                    (_, Err(e)) => {
-                        faults.push(format!("{op}, from a manifest of the required keys: {e}"));
-                        continue;
-                    }
-                };
+            let every_key = match script_call(op, &full) {
+                Ok(every_key) => every_key,
+                Err(e) => {
+                    faults.push(format!("{op}, from a manifest of every schema key: {e}"));
+                    continue;
+                }
+            };
+            let covering = manifests_covering_every_key(&schema);
             let mut key_of = options_keys_reach(&schema, &full, &every_key).0;
-            for other in manifests_covering_every_key(&schema).iter().skip(1) {
+            for other in covering.iter().skip(1) {
                 if let Ok(call) = script_call(op, other) {
                     key_of.extend(options_keys_reach(&schema, other, &call).0);
                 }
             }
-            let declared = script_options(&left_out.source);
+            if let Err(e) = script_call(op, &required_only) {
+                faults.push(format!("{op}, from a manifest of the required keys: {e}"));
+            }
+            let source = &every_key.source;
+            let declared = script_options(source);
             for script_key in script_keys(&schema) {
                 let (key, prop) = (&script_key.name, script_key.schema);
                 let stated = prop.get("default");
@@ -3284,16 +4333,55 @@ ap.add_argument("--nowhere", default=NOWHERE)
                     ));
                     continue;
                 };
-                let script_option = declared.iter().find(|o| o.flags.contains(option));
-                let (taken, from) = match (left_out.passed.get(option), script_option) {
-                    (Some(values), _) => (
-                        argv_value(script_option, values),
-                        format!("arc passing {option} {values:?}"),
-                    ),
-                    (None, Some(script_option)) => {
-                        match script_default(script_option, &left_out.source) {
-                            Ok(taken) => (
-                                taken,
+                let Some(script_option) = declared.iter().find(|o| o.flags.contains(option)) else {
+                    faults.push(format!(
+                        "{op}: the script does not declare {option}, which `{key}` reaches"
+                    ));
+                    continue;
+                };
+                let Some(dest) = option_dest(script_option) else {
+                    faults.push(format!(
+                        "{op}: {option} names no attribute its value is held as"
+                    ));
+                    continue;
+                };
+                let reads = parsed_reads(source, &dest);
+                let (path, leaf) = key.rsplit_once('.').unwrap_or(("", key.as_str()));
+                let Some(with_key) = covering.iter().find(|m| value_at_key(m, key).is_some())
+                else {
+                    faults.push(format!("{op}: no manifest this check builds sets `{key}`"));
+                    continue;
+                };
+                let left_out = [
+                    ("every other key", without_key_at(with_key, path, leaf)),
+                    ("the required keys", required_only.clone()),
+                ];
+                for (manifest, with) in left_out {
+                    let call = match script_call(op, &with) {
+                        Ok(call) => call,
+                        // Leaving a key with no default out may leave a step arc refuses,
+                        // as an optional key that needs another does.
+                        Err(_) if stated.is_none() && manifest == "every other key" => continue,
+                        // A refused manifest of the required keys is a fault of its own,
+                        // reported once above.
+                        Err(_) if manifest == "the required keys" => continue,
+                        Err(e) => {
+                            faults.push(format!(
+                                "{op}: the schema states {} as `{key}`'s default, and a step \
+                                 from a manifest of {manifest} that leaves it out is refused: {e}",
+                                stated.unwrap()
+                            ));
+                            continue;
+                        }
+                    };
+                    let (parsed, from) = match call.passed.get(option) {
+                        Some(values) => (
+                            argv_value(Some(script_option), values),
+                            format!("arc passing {option} {values:?}"),
+                        ),
+                        None => match script_default(script_option, &call.source) {
+                            Ok(parsed) => (
+                                parsed,
                                 match &script_option.default {
                                     Some(text) => format!("the script's {option} default={text}"),
                                     None => {
@@ -3303,33 +4391,50 @@ ap.add_argument("--nowhere", default=NOWHERE)
                             ),
                             Err(e) => {
                                 faults.push(format!(
-                                "{op}: the default of `{key}`'s option {option} cannot be read: {e}"
-                            ));
+                                    "{op}: the default of `{key}`'s option {option} cannot be read: {e}"
+                                ));
                                 continue;
                             }
+                        },
+                    };
+                    // The values the step takes: the parsed one wherever the body reads it
+                    // as parsed (or reads it nowhere), and each fallback's where one is
+                    // taken.
+                    let mut taken = Vec::new();
+                    if reads.is_empty() {
+                        taken.push((parsed.clone(), from.clone()));
+                    }
+                    for read in &reads {
+                        match value_read(read, &parsed, &call.source) {
+                            Ok(Some((value, how))) => taken.push((value, format!("{from}, then {how}"))),
+                            Ok(None) => taken.push((parsed.clone(), from.clone())),
+                            Err(e) => faults.push(format!(
+                                "{op}: a step that leaves `{key}` out parses {parsed}, from {from}; {e}"
+                            )),
                         }
                     }
-                    (None, None) => {
-                        faults.push(format!(
-                            "{op}: the script does not declare {option}, which `{key}` reaches"
-                        ));
-                        continue;
+                    taken.dedup();
+                    for (taken, from) in taken {
+                        match stated {
+                            None if taken.is_null() => {}
+                            None => faults.push(format!(
+                                "{op}: a step from a manifest of {manifest} that leaves `{key}` \
+                                 out takes {taken}, from {from}, and the schema states no \
+                                 default for `{key}`"
+                            )),
+                            Some(stated) if *stated == taken => {}
+                            Some(stated) => faults.push(format!(
+                                "{op}: the schema states {stated} as `{key}`'s default, and a \
+                                 step from a manifest of {manifest} that leaves `{key}` out \
+                                 takes {taken}, from {from}"
+                            )),
+                        }
                     }
-                };
-                match stated {
-                    None if taken.is_null() => {}
-                    None => faults.push(format!(
-                        "{op}: a step that leaves `{key}` out takes {taken}, from {from}, and \
-                         the schema states no default for `{key}`"
-                    )),
-                    Some(stated) if *stated == taken => {}
-                    Some(stated) => faults.push(format!(
-                        "{op}: the schema states {stated} as `{key}`'s default, and a step that \
-                         leaves `{key}` out takes {taken}, from {from}"
-                    )),
                 }
             }
         }
+        faults.sort();
+        faults.dedup();
         fail_on(
             &faults,
             "a value a frozen script takes when its key is left out differs from the default \
@@ -3350,23 +4455,21 @@ ap.add_argument("--nowhere", default=NOWHERE)
         }
         match op {
             "parquet_export" => read_as::<ParquetExportConfig>(with),
-            #[cfg(feature = "http-fetch")]
             "http_fetch" => read_as::<HttpFetchConfig>(with),
-            #[cfg(feature = "opendal")]
             "opendal_fetch" => read_as::<OpendalFetchConfig>(with),
-            #[cfg(feature = "http-fetch")]
             "html_link_discover" => read_as::<HtmlLinkDiscoverConfig>(with),
             "archive_extract" => read_as::<ArchiveExtractConfig>(with),
             "datapackage_describe" => read_as::<DatapackageDescribeConfig>(with),
             "finetype_validate" => read_as::<FinetypeValidateConfig>(with),
+            "frictionless_validate" => read_as::<FrictionlessValidateConfig>(with),
             "splink" => read_as::<SplinkConfig>(with),
             "dlt" => read_as::<DltConfig>(with),
             "umap_project" => read_as::<UmapProjectConfig>(with),
             "text_embed" => read_as::<TextEmbedConfig>(with),
             "uv" => read_as::<UvConfig>(with),
             "ducklake_publish" => read_as::<ducklake_publish::DucklakePublishConfig>(with),
-            #[cfg(feature = "http-fetch")]
             "ducklake_write" => read_as::<ducklake_write::DucklakeWriteConfig>(with),
+            "lake_descriptor" => read_as::<lake_descriptor::LakeDescriptorConfig>(with),
             other => panic!(
                 "operator `{other}` is in the catalogue, but configured does not name its \
                  configuration struct — add it there"
@@ -3464,6 +4567,427 @@ ap.add_argument("--nowhere", default=NOWHERE)
             &faults,
             "a value a configuration takes when its key is left out differs from the default its \
              schema states",
+        );
+    }
+
+    /// What a step from `with` acts on for each of its keys, built by the functions
+    /// its `run` builds it with: the SQL it runs, the argv it spawns, the headers it
+    /// sends, and the paths it reads and writes. `Err` when the operator refuses
+    /// the manifest. Environment variables read as `value_of_<name>`, a descriptor's
+    /// primary key as `primary_key`, and no `FINETYPE_DUCKDB_EXT` is set.
+    fn plan_of(op: &str, with: &Json, dir: &Path) -> std::result::Result<Json, String> {
+        let mut with = with.clone();
+        if op == "uv" {
+            // The argv is built only once the script's bytes match the pin.
+            let script = dir.join(with["script"].as_str().expect("uv names its script"));
+            std::fs::write(&script, b"print('probe')\n").expect("write the probe script");
+            with["sha256"] = json!(crate::state::content_hash(b"print('probe')\n"));
+        }
+        let with: Value = serde_yaml::to_value(&with).expect("a JSON value converts to YAML");
+        let refused = |e: Error| e.to_string();
+        let lookup = |var: &str| Some(format!("value_of_{var}"));
+        Ok(match op {
+            "parquet_export" => {
+                let cfg = ParquetExportConfig::parse(&with).map_err(refused)?;
+                let files = cfg.descriptor_files(dir);
+                json!({
+                    "sql": parquet_export_sql(&cfg, &cfg.metadata, &dir.join(&cfg.dest)),
+                    "descriptor": files.descriptor,
+                    "out": files.out,
+                    "resource": files.resource,
+                    "previous": files.previous,
+                })
+            }
+            "http_fetch" => {
+                let cfg = HttpFetchConfig::parse(&with).map_err(refused)?;
+                json!({
+                    "headers": request_headers(&cfg.headers, true),
+                    "headers_after_a_redirect": request_headers(&cfg.headers, false),
+                    "pin": cfg.pinned_digest().map_err(refused)?,
+                })
+            }
+            "opendal_fetch" => {
+                let cfg = OpendalFetchConfig::parse(&with).map_err(refused)?;
+                json!({ "headers": cfg.request_headers() })
+            }
+            "html_link_discover" => {
+                let cfg = HtmlLinkDiscoverConfig::parse(&with).map_err(refused)?;
+                cfg.compiled_pattern().map_err(refused)?;
+                json!({ "headers": request_headers(&cfg.headers, true) })
+            }
+            "archive_extract" => {
+                let plan = ArchiveExtractConfig::parse(&with)
+                    .and_then(|cfg| cfg.extraction(dir))
+                    .map_err(refused)?;
+                json!({
+                    "archive": plan.archive,
+                    "dest": plan.dest,
+                    "members": plan.members,
+                    "pattern": plan.pattern.map(|p| p.as_str().to_string()),
+                    "dates": plan.dates,
+                })
+            }
+            "datapackage_describe" => {
+                let inputs = DatapackageDescribeConfig::parse(&with)
+                    .map_err(refused)?
+                    .finetype_inputs(dir);
+                json!({
+                    "nominations": inputs.nominations,
+                    "expect_version": inputs.expect_version,
+                    "references": inputs.references,
+                })
+            }
+            "finetype_validate" => {
+                let cfg = FinetypeValidateConfig::parse(&with).map_err(refused)?;
+                match resolve_finetype_ext_from(cfg.extension.as_deref(), Some(dir), None)
+                    .map_err(|(_, e)| e)?
+                {
+                    FinetypeExtension::File(path) => json!({ "extension": path }),
+                    FinetypeExtension::Community => json!({ "extension": "community" }),
+                }
+            }
+            "uv" => {
+                let cfg = UvConfig::parse(&with).map_err(refused)?;
+                json!({ "argv": uv_invocation(&cfg, dir).map_err(refused)? })
+            }
+            "ducklake_publish" => ducklake_publish::plan(&with, dir, lookup).map_err(refused)?,
+            "ducklake_write" => {
+                ducklake_write::plan(&with, dir, &["primary_key".to_string()], lookup)
+                    .map_err(refused)?
+            }
+            "lake_descriptor" => lake_descriptor::plan(&with, dir).map_err(refused)?,
+            other => panic!(
+                "operator `{other}` is in the catalogue, but plan_of does not build its plan \
+                 — add it there"
+            ),
+        })
+    }
+
+    /// Keys with no stated default whose step, left without them, takes a value the
+    /// schema describes in words: one read from another key, a file or the
+    /// environment, which no `default` could state. Each is listed with that reason.
+    const DESCRIBED_FALLBACKS: &[(&str, &str, &str)] = &[
+        (
+            "parquet_export",
+            "carry_created_from",
+            "omitted, the step reads `descriptor_out` as the last run left it",
+        ),
+        (
+            "finetype_validate",
+            "extension",
+            "omitted, FINETYPE_DUCKDB_EXT, else DuckDB's community finetype extension",
+        ),
+        (
+            "ducklake_write",
+            "tables.0.key",
+            "omitted, the descriptor's primaryKey",
+        ),
+    ];
+
+    /// Keys with no stated default that a step from the probe manifest sets and its
+    /// plan does not show, each with the reason.
+    const NOT_IN_THE_PLAN: &[(&str, &str, &str)] = &[(
+        "ducklake_write",
+        "credential.env.account_id",
+        "read only for a credential of type r2, and the probe's type is s3",
+    )];
+
+    /// A value `prop` admits that is easy to find in a plan: the probe, with an
+    /// integer moved well away from the small numbers a statement carries anyway.
+    fn marked(key: &str, prop: &Json) -> Json {
+        match prop["type"].as_str() {
+            Some("integer") if prop.get("enum").is_none() => {
+                json!(prop["minimum"].as_i64().unwrap_or(0) + 7919)
+            }
+            _ => probe(key, prop),
+        }
+    }
+
+    /// Each string, number and object key in `value`: the text a plan carries
+    /// where the value lands.
+    fn markers(value: &Json, out: &mut Vec<String>) {
+        match value {
+            Json::String(s) if !s.is_empty() => out.push(s.clone()),
+            Json::Number(n) => out.push(n.to_string()),
+            Json::Array(items) => items.iter().for_each(|v| markers(v, out)),
+            Json::Object(map) => {
+                for (k, v) in map {
+                    out.push(k.clone());
+                    markers(v, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// A plan as one line of text per place in it, by JSON pointer. A null, an empty
+    /// list and an empty object hold no value, so give no line; a list of plain
+    /// values (an argv, a key's columns) is one line, its items apart.
+    fn flattened(plan: &Json) -> BTreeMap<String, String> {
+        fn scalar(v: &Json) -> Option<String> {
+            match v {
+                Json::String(s) => Some(s.clone()),
+                Json::Number(n) => Some(n.to_string()),
+                Json::Bool(b) => Some(b.to_string()),
+                _ => None,
+            }
+        }
+        fn walk(at: String, v: &Json, out: &mut BTreeMap<String, String>) {
+            match v {
+                Json::Null => {}
+                Json::Array(items) if items.is_empty() => {}
+                Json::Object(map) if map.is_empty() => {}
+                Json::Array(items) if items.iter().all(|i| scalar(i).is_some()) => {
+                    let texts: Vec<String> = items.iter().filter_map(scalar).collect();
+                    out.insert(at, texts.join(" \u{1f} "));
+                }
+                Json::Array(items) => {
+                    for (i, item) in items.iter().enumerate() {
+                        walk(format!("{at}/{i}"), item, out);
+                    }
+                }
+                Json::Object(map) => {
+                    for (k, item) in map {
+                        walk(format!("{at}/{k}"), item, out);
+                    }
+                }
+                other => {
+                    out.insert(at, scalar(other).expect("a plain value"));
+                }
+            }
+        }
+        let mut out = BTreeMap::new();
+        walk(String::new(), plan, &mut out);
+        out
+    }
+
+    /// Whether `left` is `set` with only text deleted, each run of it deleted
+    /// carrying one of `markers`: the clause, flag or entry the value brought, and
+    /// nothing put in its place. Read by words and single marks.
+    fn only_the_value_removed(set: &str, left: &str, markers: &[String]) -> bool {
+        let words = regex::Regex::new(r"[A-Za-z0-9_]+|\S").expect("the word pattern compiles");
+        let marked: Vec<(usize, usize)> = markers
+            .iter()
+            .flat_map(|m| {
+                set.match_indices(m.as_str())
+                    .map(|(at, s)| (at, at + s.len()))
+            })
+            .collect();
+        let set: Vec<(&str, bool)> = words
+            .find_iter(set)
+            .map(|w| {
+                let hit = marked.iter().any(|&(a, b)| w.start() < b && a < w.end());
+                (w.as_str(), hit)
+            })
+            .collect();
+        let left: Vec<&str> = words.find_iter(left).map(|w| w.as_str()).collect();
+        // reach[i][j][run]: the first i words of `set` read against the first j of
+        // `left`, with no deleted run open (0), one open that carries no marker yet
+        // (1), or one open that does (2).
+        let (n, m) = (set.len(), left.len());
+        let mut reach = vec![vec![[false; 3]; m + 1]; n + 1];
+        reach[0][0][0] = true;
+        for i in 0..=n {
+            for j in 0..=m {
+                for run in 0..3 {
+                    if !reach[i][j][run] {
+                        continue;
+                    }
+                    if i < n {
+                        let next = if run == 2 || set[i].1 { 2 } else { 1 };
+                        reach[i + 1][j][next] = true;
+                        if j < m && run != 1 && set[i].0 == left[j] {
+                            reach[i + 1][j + 1][0] = true;
+                        }
+                    }
+                }
+            }
+        }
+        reach[n][m][0] || reach[n][m][2]
+    }
+
+    /// The plans of a manifest with `key` and one without it, and the other keys
+    /// left out of the one without it only. `full` sets every key, and a step may
+    /// refuse it without `key` alone, since another key needs it (`descriptor_out`
+    /// needs `descriptor`). The fewest other optional keys are left out of both
+    /// manifests that let the step take each, and none is returned; when the key is
+    /// admitted only with another that needs it (`table` and `out`), the manifest
+    /// with it is `full` and those left out of the other are returned. `None` when
+    /// the step refuses every manifest without the key.
+    fn left_out_pair(
+        op: &str,
+        full: &Json,
+        path: &str,
+        key: &str,
+        others: &[&String],
+        dir: &Path,
+    ) -> Option<(Json, Json, Vec<String>)> {
+        let without = |manifest: &Json, keys: &[&String]| {
+            keys.iter()
+                .fold(manifest.clone(), |m, k| without_key_at(&m, path, k))
+        };
+        let mut subsets: Vec<Vec<&String>> = (0u32..1 << others.len())
+            .map(|bits| {
+                (0..others.len())
+                    .filter(|i| bits & (1 << i) != 0)
+                    .map(|i| others[i])
+                    .collect()
+            })
+            .collect();
+        subsets.sort_by_key(Vec::len);
+        let mut left_only = None;
+        for dropped in subsets {
+            let base = without(full, &dropped);
+            let Ok(left) = plan_of(op, &without_key_at(&base, path, key), dir) else {
+                continue;
+            };
+            if let Ok(set) = plan_of(op, &base, dir) {
+                return Some((set, left, Vec::new()));
+            }
+            if left_only.is_none() {
+                left_only = Some((left, dropped.iter().map(|k| k.to_string()).collect()));
+            }
+        }
+        let (left, dropped) = left_only?;
+        let set = plan_of(op, full, dir).expect("the manifest setting the key is admitted");
+        Some((set, left, dropped))
+    }
+
+    /// A key with no stated default takes no value when it is left out: wherever
+    /// the value a manifest sets lands in the step's plan (the SQL, argv, request or
+    /// paths its `run` builds), a manifest that leaves the key out has nothing
+    /// there. A fallback such as `row_group_size.unwrap_or(100_000)` puts a value
+    /// where the set one stood. The configuration test above cannot see it, since
+    /// the configuration reads the key as unset either way. A key whose fallback
+    /// the schema describes in words is listed in [`DESCRIBED_FALLBACKS`]. A
+    /// frozen-script operator's values are its script's, held by the tests above.
+    #[test]
+    fn a_key_with_no_stated_default_left_out_puts_nothing_in_the_plan() {
+        let dir = tempfile::tempdir().expect("a scratch directory");
+        let dir = dir.path();
+        // `extension` names a file the step refuses unless it is there.
+        std::fs::write(dir.join("probe_extension"), b"").expect("write the probe extension");
+        let mut faults = Vec::new();
+        let mut used = BTreeSet::new();
+        for op in catalog_names() {
+            if SCRIPT_OPERATORS.contains(&op) {
+                continue;
+            }
+            let schema = with_schema(op).expect("every catalogue operator has a schema");
+            let full = probe("", &schema);
+            if let Err(e) = plan_of(op, &full, dir) {
+                faults.push(format!("{op}: the probe manifest is refused: {e}"));
+                continue;
+            }
+            for (path, object) in schema_objects(&schema) {
+                let object_required = required(object);
+                for (key, prop) in properties(object) {
+                    if object_required.contains(key) || prop.get("default").is_some() {
+                        continue;
+                    }
+                    let name = joined(&path, key);
+                    let value = marked(key, prop);
+                    let set_full = with_key_at(&full, &path, key, value.clone());
+                    if let Err(e) = plan_of(op, &set_full, dir) {
+                        faults.push(format!(
+                            "{op}: a manifest setting `{name}` to {value} is refused: {e}"
+                        ));
+                        continue;
+                    }
+                    let others: Vec<&String> = properties(object)
+                        .into_iter()
+                        .filter(|(k, _)| *k != key && !object_required.contains(*k))
+                        .map(|(k, _)| k)
+                        .collect();
+                    // A manifest the step refuses without the key takes no value: the
+                    // key is skipped only when no admitted manifest leaves it out.
+                    let Some((set, left, dropped)) =
+                        left_out_pair(op, &set_full, &path, key, &others, dir)
+                    else {
+                        continue;
+                    };
+                    let (set, left) = (flattened(&set), flattened(&left));
+                    // Where the key's own value lands; and, for what a manifest
+                    // without it may lose, that value and those of the keys left out
+                    // with it.
+                    let mut own = Vec::new();
+                    markers(&value, &mut own);
+                    let mut marks = own.clone();
+                    for other in &dropped {
+                        let at = joined(&path, other);
+                        let pointer = format!("/{}", at.replace('.', "/"));
+                        markers(
+                            &full.pointer(&pointer).cloned().unwrap_or(Json::Null),
+                            &mut marks,
+                        );
+                    }
+                    let carries = |text: &str| marks.iter().any(|m| text.contains(m.as_str()));
+                    let holds_own = |text: &str| own.iter().any(|m| text.contains(m.as_str()));
+
+                    let lands: Vec<&String> = set
+                        .iter()
+                        .filter(|(at, text)| holds_own(text) && left.get(*at) != Some(*text))
+                        .map(|(at, _)| at)
+                        .collect();
+                    let mut taken = Vec::new();
+                    for (at, text) in &left {
+                        match set.get(at) {
+                            None => taken.push(format!("{at} holds {text:?}")),
+                            Some(s) if s == text => {}
+                            Some(s) if carries(s) && only_the_value_removed(s, text, &marks) => {}
+                            Some(s) => taken.push(format!(
+                                "{at} holds {text:?} where the set value gives {s:?}"
+                            )),
+                        }
+                    }
+
+                    let listed = |list: &[(&str, &str, &str)]| {
+                        list.iter().any(|(o, k, _)| *o == op && *k == name)
+                    };
+                    if listed(DESCRIBED_FALLBACKS) {
+                        used.insert((op, name.clone()));
+                        if taken.is_empty() {
+                            faults.push(format!(
+                                "{op}: `{name}` is listed as taking a described fallback, and a \
+                                 step that leaves it out takes nothing — take it off the list"
+                            ));
+                        }
+                    } else if !taken.is_empty() {
+                        faults.push(format!(
+                            "{op}: a step that leaves `{name}` out takes a value, and the schema \
+                             states no default for it: {}",
+                            taken.join("; ")
+                        ));
+                    }
+                    if listed(NOT_IN_THE_PLAN) {
+                        used.insert((op, name.clone()));
+                        if !lands.is_empty() {
+                            faults.push(format!(
+                                "{op}: `{name}` is listed as not in the plan, and its value lands \
+                                 at {lands:?} — take it off the list"
+                            ));
+                        }
+                    } else if lands.is_empty() {
+                        faults.push(format!(
+                            "{op}: a step that sets `{name}` to {value} shows it nowhere in its \
+                             plan, so the plan cannot show it left out — build the plan from \
+                             what `run` acts on, or list it in NOT_IN_THE_PLAN with the reason"
+                        ));
+                    }
+                }
+            }
+        }
+        for (op, name, _) in DESCRIBED_FALLBACKS.iter().chain(NOT_IN_THE_PLAN) {
+            if !used.contains(&(*op, name.to_string())) {
+                faults.push(format!(
+                    "{op}: `{name}` is listed, and is no optional key without a stated default \
+                     there — take it off the list"
+                ));
+            }
+        }
+        fail_on(
+            &faults,
+            "a step that leaves out a key with no stated default takes a value for it",
         );
     }
 }
@@ -3812,18 +5336,306 @@ struct ParquetExportConfig {
     /// the output bytes between runs. See [`parquet_export_sql`].
     #[serde(default)]
     metadata: BTreeMap<String, String>,
+    /// A Data Package descriptor to write into the footer under
+    /// [`DESCRIPTOR_KEY`], in its [`embedded_descriptor`] form, so the file
+    /// describes itself from its own address.
+    #[serde(default)]
+    descriptor: Option<String>,
+    /// Where the finished descriptor goes: `descriptor` with the chosen
+    /// resource's `bytes` and `hash` measured off the written file, and `created`
+    /// carried over when the file is the one published before.
+    #[serde(default)]
+    descriptor_out: Option<String>,
+    /// The resource `descriptor_out` measures, by name; needed only when the
+    /// descriptor declares more than one.
+    #[serde(default)]
+    resource: Option<String>,
+    /// A descriptor of the copy published before, read for its `created`.
+    /// Omitted: `descriptor_out` as the last run left it.
+    #[serde(default)]
+    carry_created_from: Option<String>,
 }
+
+/// The footer key a self-describing Parquet carries its descriptor under: the
+/// filename the Data Package standard gives it, so a reader looking for it
+/// needs nothing else to know.
+pub(crate) const DESCRIPTOR_KEY: &str = "datapackage.json";
 
 fn default_zstd() -> String {
     "zstd".to_string()
 }
 
+/// The files the descriptor half of an export reads and writes, resolved against
+/// the Protocol's directory: what `run` acts on for those keys.
+struct DescriptorFiles {
+    /// The descriptor written into the footer.
+    descriptor: Option<PathBuf>,
+    /// Where the finished descriptor goes.
+    out: Option<PathBuf>,
+    /// The resource `out` measures, by name.
+    resource: Option<String>,
+    /// The finished descriptor of the copy published before, read for its
+    /// `created`, with the key that names it.
+    previous: Option<(&'static str, PathBuf)>,
+}
+
 impl ParquetExportConfig {
-    fn parse(with: &Value) -> Result<Self> {
-        serde_yaml::from_value(with.clone()).map_err(|e| {
-            Error::ManifestValidation(format!("parquet_export: invalid `with:` config: {}", e))
-        })
+    /// The descriptor files this export reads and writes. With `descriptor_out`
+    /// set and `carry_created_from` left out, the previous copy is `descriptor_out`
+    /// as the last run left it, as the schema says.
+    fn descriptor_files(&self, dir: &Path) -> DescriptorFiles {
+        DescriptorFiles {
+            descriptor: self.descriptor.as_ref().map(|p| dir.join(p)),
+            out: self.descriptor_out.as_ref().map(|p| dir.join(p)),
+            resource: self.resource.clone(),
+            previous: self
+                .descriptor_out
+                .as_ref()
+                .map(|out| match &self.carry_created_from {
+                    Some(from) => ("carry_created_from", dir.join(from)),
+                    None => ("descriptor_out", dir.join(out)),
+                }),
+        }
     }
+
+    fn parse(with: &Value) -> Result<Self> {
+        let cfg: Self = serde_yaml::from_value(with.clone()).map_err(|e| {
+            Error::ManifestValidation(format!("parquet_export: invalid `with:` config: {}", e))
+        })?;
+        cfg.check_descriptor_keys()?;
+        Ok(cfg)
+    }
+
+    /// The descriptor keys hang together: each of the others needs the one it
+    /// serves, no key names a file another key writes, and `metadata` leaves the
+    /// descriptor's footer key to `descriptor`.
+    fn check_descriptor_keys(&self) -> Result<()> {
+        let invalid =
+            |msg: String| Err(Error::ManifestValidation(format!("parquet_export: {msg}")));
+        if self.descriptor.is_none() {
+            for (key, set) in [
+                ("descriptor_out", self.descriptor_out.is_some()),
+                ("resource", self.resource.is_some()),
+                ("carry_created_from", self.carry_created_from.is_some()),
+            ] {
+                if set {
+                    return invalid(format!(
+                        "`{key}` needs `descriptor`, the descriptor it finishes"
+                    ));
+                }
+            }
+        }
+        if self.descriptor_out.is_none() {
+            for (key, set) in [
+                ("resource", self.resource.is_some()),
+                ("carry_created_from", self.carry_created_from.is_some()),
+            ] {
+                if set {
+                    return invalid(format!(
+                        "`{key}` needs `descriptor_out`, the finished descriptor it goes into"
+                    ));
+                }
+            }
+        }
+        if let Some(out) = &self.descriptor_out {
+            if Some(out) == self.descriptor.as_ref() {
+                return invalid(format!(
+                    "`descriptor_out` names `descriptor`'s own file ({out}); a step that \
+                     writes what it reads rewrites its own input, so name another file"
+                ));
+            }
+            if out == &self.dest {
+                return invalid(format!("`descriptor_out` and `dest` both name {out}"));
+            }
+        }
+        if self.descriptor.is_some() && self.metadata.contains_key(DESCRIPTOR_KEY) {
+            return invalid(format!(
+                "`metadata` declares `{DESCRIPTOR_KEY}`, the key `descriptor` writes; \
+                 drop one of them"
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// A JSON value that keeps each object's keys in the order they were read.
+///
+/// arc's `serde_json` sorts object keys, so a descriptor round-tripped through
+/// `serde_json::Value` would come back reordered: `name` and `title` after
+/// `resources`, and the finished descriptor no longer diffing line by line against
+/// the one describe wrote. This keeps the author's order, and so the footer's
+/// bytes, without changing how the rest of arc writes JSON.
+#[derive(Deserialize, serde::Serialize, Clone, Debug, PartialEq)]
+#[serde(untagged)]
+enum OrderedJson {
+    Object(Descriptor),
+    Array(Vec<OrderedJson>),
+    Scalar(serde_json::Value),
+}
+
+/// A descriptor document: a JSON object, its keys in their written order.
+type Descriptor = indexmap::IndexMap<String, OrderedJson>;
+
+impl OrderedJson {
+    fn as_str(&self) -> Option<&str> {
+        match self {
+            OrderedJson::Scalar(value) => value.as_str(),
+            _ => None,
+        }
+    }
+}
+
+/// The objects of a descriptor's `resources` list; empty when it has none.
+fn resources(descriptor: &Descriptor) -> Vec<&Descriptor> {
+    match descriptor.get("resources") {
+        Some(OrderedJson::Array(list)) => list
+            .iter()
+            .filter_map(|r| match r {
+                OrderedJson::Object(o) => Some(o),
+                _ => None,
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn resource_mut(descriptor: &mut Descriptor, index: usize) -> Option<&mut Descriptor> {
+    match descriptor.get_mut("resources") {
+        Some(OrderedJson::Array(list)) => match list.get_mut(index) {
+            Some(OrderedJson::Object(o)) => Some(o),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn resource_name(resource: &Descriptor) -> Option<&str> {
+    resource.get("name").and_then(OrderedJson::as_str)
+}
+
+/// The descriptor as it travels inside the file it describes: the package less
+/// its `created`, and each resource less its `bytes` and `hash`.
+///
+/// A file cannot state its own size or digest, because stating them changes
+/// them, and `created` is the wall-clock time the descriptor was written, which
+/// would make a rerun over unchanged data a different file. All three stay in the
+/// finished descriptor beside the file. The lake's stored descriptor drops the
+/// same three ([`crate::lake::meta`]).
+fn embedded_descriptor(descriptor: &Descriptor) -> Descriptor {
+    let mut copy = descriptor.clone();
+    copy.shift_remove("created");
+    if let Some(OrderedJson::Array(list)) = copy.get_mut("resources") {
+        for resource in list.iter_mut() {
+            if let OrderedJson::Object(o) = resource {
+                o.shift_remove("bytes");
+                o.shift_remove("hash");
+            }
+        }
+    }
+    copy
+}
+
+/// A descriptor as text: two-space indent, non-ASCII written as itself, and a
+/// trailing newline, the layout `datapackage_describe` writes, so a copy read back
+/// out of a footer diffs against the file beside it line by line.
+fn descriptor_text(descriptor: &Descriptor) -> String {
+    let mut text =
+        serde_json::to_string_pretty(descriptor).expect("a JSON value always serialises");
+    text.push('\n');
+    text
+}
+
+/// A descriptor file: a JSON object declaring at least one resource, each an object.
+fn read_descriptor(path: &Path, key: &str) -> Result<Descriptor> {
+    let failed = |msg: String| Error::StepFailed {
+        step: String::new(),
+        code: 1,
+        stderr: format!("parquet_export: `{key}` {}: {msg}", path.display()),
+    };
+    let text = std::fs::read_to_string(path).map_err(|e| failed(e.to_string()))?;
+    let document: OrderedJson =
+        serde_json::from_str(&text).map_err(|e| failed(format!("not JSON: {e}")))?;
+    let OrderedJson::Object(document) = document else {
+        return Err(failed("is not a JSON object".into()));
+    };
+    match document.get("resources") {
+        Some(OrderedJson::Array(list))
+            if !list.is_empty() && list.iter().all(|r| matches!(r, OrderedJson::Object(_))) =>
+        {
+            Ok(document)
+        }
+        _ => Err(failed(
+            "must declare `resources`, a non-empty list of objects".into(),
+        )),
+    }
+}
+
+/// Which resource of `descriptor` is the written file: the one named `name`, or
+/// the only one when no name is given.
+fn chosen_resource(
+    descriptor: &Descriptor,
+    name: Option<&str>,
+) -> std::result::Result<usize, String> {
+    let resources = resources(descriptor);
+    match name {
+        Some(name) => resources
+            .iter()
+            .position(|r| resource_name(r) == Some(name))
+            .ok_or_else(|| format!("declares no resource named `{name}`")),
+        None if resources.len() == 1 => Ok(0),
+        None => {
+            let names: Vec<&str> = resources
+                .iter()
+                .map(|r| resource_name(r).unwrap_or("?"))
+                .collect();
+            Err(format!(
+                "declares {} resources ({}); name the one `dest` is with `resource`",
+                resources.len(),
+                names.join(", ")
+            ))
+        }
+    }
+}
+
+/// The `created` a descriptor of an earlier copy vouches for: its own, when its
+/// resource (by `name`, or its only one) declares `hash`. `None` when it declares
+/// neither, or when the hashes differ, in which case the fresh `created` is the
+/// truthful one.
+fn carried_created(previous: &Descriptor, name: Option<&str>, hash: &str) -> Option<String> {
+    let resources = resources(previous);
+    let resource = match name {
+        Some(name) => *resources.iter().find(|r| resource_name(r) == Some(name))?,
+        None if resources.len() == 1 => resources[0],
+        None => return None,
+    };
+    if resource.get("hash").and_then(OrderedJson::as_str) != Some(hash) {
+        return None;
+    }
+    previous
+        .get("created")
+        .and_then(OrderedJson::as_str)
+        .filter(|created| !created.is_empty())
+        .map(str::to_string)
+}
+
+/// `(size, "sha256:<hex>")` of a whole file, the form a Data Package resource
+/// declares its `bytes` and `hash` in.
+fn measure_file(path: &Path) -> std::io::Result<(u64, String)> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)?;
+    let mut digest = Sha256::new();
+    let mut buffer = vec![0u8; 1 << 20];
+    let mut size = 0u64;
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        digest.update(&buffer[..read]);
+        size += read as u64;
+    }
+    Ok((size, format!("sha256:{:x}", digest.finalize())))
 }
 
 /// A DuckDB single-quoted string literal: wrap in `'` and double any interior `'`.
@@ -3835,7 +5647,9 @@ pub(crate) fn sql_string_literal(s: &str) -> String {
     format!("'{}'", s.replace('\'', "''"))
 }
 
-/// Build the `COPY … TO … (…)` statement a `parquet_export` step executes.
+/// Build the `COPY … TO … (…)` statement a `parquet_export` step executes, with
+/// `metadata` as the footer's key-value map: the step's `metadata`, plus its
+/// descriptor under [`DESCRIPTOR_KEY`] when it embeds one.
 ///
 /// Split out of [`Operator::run`] so the statement — and above all its option list,
 /// which is where the output bytes are decided — is testable without a DuckDB
@@ -3849,7 +5663,11 @@ pub(crate) fn sql_string_literal(s: &str) -> String {
 /// does, because the entries are emitted in sorted key order. An empty map takes the
 /// no-metadata path for the same reason it must: DuckDB rejects `KV_METADATA {}` as a
 /// syntax error.
-fn parquet_export_sql(cfg: &ParquetExportConfig, dest: &Path) -> String {
+fn parquet_export_sql(
+    cfg: &ParquetExportConfig,
+    metadata: &BTreeMap<String, String>,
+    dest: &Path,
+) -> String {
     let order = cfg
         .order_by
         .as_deref()
@@ -3859,9 +5677,8 @@ fn parquet_export_sql(cfg: &ParquetExportConfig, dest: &Path) -> String {
     if let Some(rg) = cfg.row_group_size {
         opts.push_str(&format!(", ROW_GROUP_SIZE {}", rg));
     }
-    if !cfg.metadata.is_empty() {
-        let entries: Vec<String> = cfg
-            .metadata
+    if !metadata.is_empty() {
+        let entries: Vec<String> = metadata
             .iter()
             .map(|(k, v)| format!("{}: {}", sql_string_literal(k), sql_string_literal(v)))
             .collect();
@@ -3882,14 +5699,23 @@ impl Operator for ParquetExport {
     }
 
     fn version(&self) -> semver::Version {
-        semver::Version::new(1, 0, 0)
+        semver::Version::new(1, 1, 0)
     }
 
     fn assets(&self, with: &Value) -> Result<OpAssets> {
         let cfg = ParquetExportConfig::parse(with)?;
         let mut assets = OpAssets::default();
         assets.record_reads(cfg.input.clone(), crate::asset_kind::AssetKind::Table);
+        if let Some(descriptor) = &cfg.descriptor {
+            assets.record_reads(descriptor.clone(), crate::asset_kind::AssetKind::File);
+        }
+        if let Some(previous) = &cfg.carry_created_from {
+            assets.record_reads(previous.clone(), crate::asset_kind::AssetKind::File);
+        }
         assets.record_produces(cfg.dest.clone(), crate::asset_kind::AssetKind::File);
+        if let Some(out) = &cfg.descriptor_out {
+            assets.record_produces(out.clone(), crate::asset_kind::AssetKind::File);
+        }
         Ok(assets)
     }
 
@@ -3899,10 +5725,41 @@ impl Operator for ParquetExport {
         if let Some(parent) = dest.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
+        let failed = |msg: String| Error::StepFailed {
+            step: String::new(),
+            code: 1,
+            stderr: format!("parquet_export: {msg}"),
+        };
 
-        let sql = parquet_export_sql(&cfg, &dest);
+        let files = cfg.descriptor_files(ctx.dir);
+        let descriptor = match &files.descriptor {
+            Some(path) => Some(read_descriptor(path, "descriptor")?),
+            None => None,
+        };
+        let resource = match (&descriptor, &files.out) {
+            (Some(descriptor), Some(_)) => Some(
+                chosen_resource(descriptor, files.resource.as_deref())
+                    .map_err(|e| failed(format!("`descriptor` {e}")))?,
+            ),
+            _ => None,
+        };
+        // Read before the export, since by default it is the finished descriptor
+        // this step is about to replace.
+        let previous = match &files.previous {
+            Some((key, path)) if path.exists() => Some(read_descriptor(path, key)?),
+            _ => None,
+        };
 
-        let conn = duckdb::Connection::open(ctx.db_path).map_err(|e| Error::StepFailed {
+        let mut metadata = cfg.metadata.clone();
+        if let Some(descriptor) = &descriptor {
+            metadata.insert(
+                DESCRIPTOR_KEY.to_string(),
+                descriptor_text(&embedded_descriptor(descriptor)),
+            );
+        }
+        let sql = parquet_export_sql(&cfg, &metadata, &dest);
+
+        let conn = crate::scratch_duckdb::open(ctx.db_path).map_err(|e| Error::StepFailed {
             step: String::new(),
             code: 1,
             stderr: format!("parquet_export: open db {}: {}", ctx.db_path.display(), e),
@@ -3913,8 +5770,37 @@ impl Operator for ParquetExport {
             stderr: format!("parquet_export: {}", e),
         })?;
 
+        let mut said = String::new();
+        if let (Some(mut finished), Some(out), Some(index)) =
+            (descriptor, &cfg.descriptor_out, resource)
+        {
+            let (size, hash) = measure_file(&dest)
+                .map_err(|e| failed(format!("measure {}: {e}", dest.display())))?;
+            let name = resources(&finished)[index]
+                .get("name")
+                .and_then(OrderedJson::as_str)
+                .map(str::to_string);
+            if let Some(created) = previous
+                .as_ref()
+                .and_then(|previous| carried_created(previous, name.as_deref(), &hash))
+            {
+                said = format!("{} is unchanged; {out} keeps created {created}\n", cfg.dest);
+                finished.insert("created".into(), OrderedJson::Scalar(created.into()));
+            }
+            let entry = resource_mut(&mut finished, index)
+                .expect("read_descriptor admits only object resources");
+            entry.insert("bytes".into(), OrderedJson::Scalar(size.into()));
+            entry.insert("hash".into(), OrderedJson::Scalar(hash.into()));
+            let out_path = files.out.as_ref().expect("`descriptor_out` is set");
+            if let Some(parent) = out_path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            crate::edit::write_atomic(out_path, descriptor_text(&finished).as_bytes())
+                .map_err(|e| failed(format!("write `descriptor_out` {out}: {e}")))?;
+        }
+
         Ok(StepOutput {
-            stderr: String::new(),
+            stderr: said,
             stdout: None,
             report: None,
         })
@@ -3957,10 +5843,8 @@ impl Operator for ParquetExport {
 // which is a separate, larger surface — out of scope here.)
 // ─────────────────────────────────────────────────────────────────────────────
 
-#[cfg(feature = "http-fetch")]
 struct HttpFetch;
 
-#[cfg(feature = "http-fetch")]
 #[derive(Deserialize)]
 #[cfg_attr(test, derive(Debug))]
 #[serde(deny_unknown_fields)]
@@ -3979,7 +5863,6 @@ struct HttpFetchConfig {
     sha256: Option<String>,
 }
 
-#[cfg(feature = "http-fetch")]
 impl HttpFetchConfig {
     fn parse(with: &Value) -> Result<Self> {
         serde_yaml::from_value(with.clone()).map_err(|e| {
@@ -4012,6 +5895,25 @@ impl HttpFetchConfig {
             .keys()
             .any(|k| k.eq_ignore_ascii_case("authorization") || k.eq_ignore_ascii_case("cookie"))
     }
+}
+
+/// The headers a request from `http_fetch` or `html_link_discover` carries, in the
+/// order they are set: arc's User-Agent first, then the Protocol's `headers`, so a
+/// `User-Agent` key there wins. With `credentials` false, `Authorization` and
+/// `Cookie` are left out, as a request following a redirect must leave them.
+#[cfg(any(feature = "http-fetch", test))]
+fn request_headers(headers: &BTreeMap<String, String>, credentials: bool) -> Vec<(String, String)> {
+    let user_agent = crate::user_agent::naming_caller(crate::ingress_meta::DEFAULT_UA);
+    let mut out = vec![("User-Agent".to_string(), user_agent)];
+    for (k, v) in headers {
+        let credential =
+            k.eq_ignore_ascii_case("authorization") || k.eq_ignore_ascii_case("cookie");
+        if credential && !credentials {
+            continue;
+        }
+        out.push((k.clone(), v.clone()));
+    }
+    out
 }
 
 /// Header carrying the validator of the content a redirect points at, as opposed to
@@ -4103,21 +6005,13 @@ fn now_unix() -> Option<u64> {
         .map(|d| d.as_secs())
 }
 
-/// A record pairing **this step's** addressing — its `url`, its request headers — with
-/// `entry`'s content identity, which is the half that was verified against bytes.
+/// A record pairing **this step's** addressing (its `url` and request headers) with
+/// `entry`'s content identity, which is the half the shared cache verified against bytes.
 ///
-/// It is what crosses the boundary in each direction, and the direction is why the
-/// split matters.
-///
-/// Reading, it is the sidecar this Protocol writes for bytes the shared cache
-/// supplied, and the equality is the whole of local≡cached parity: the record a cached
-/// run leaves behind is the record the transfer would have left, field for field, down
-/// to `fetched_unix`, which is a clock and differs between any two runs.
-///
-/// Writing, `entry` is a `<out>.arcmeta` — plain YAML inside a Protocol directory,
-/// which anything that can write a file can author, and `url` is as authored as
-/// `sha256` is. Re-addressing it here is what stops a Protocol seeding the shared store
-/// for a URL its step never named.
+/// It is the sidecar this Protocol writes for bytes the shared cache supplied, and the
+/// equality is the whole of local≡cached parity: the record a cached run leaves behind is
+/// the record the transfer would have left, field for field, down to `fetched_unix`,
+/// which is a clock and differs between any two runs.
 #[cfg(feature = "http-fetch")]
 fn adopt(
     cfg: &HttpFetchConfig,
@@ -4174,45 +6068,62 @@ fn serve_from_cache(
     })?;
     let _ = crate::ingress_meta::write(out, meta);
     {
-        use owo_colors::OwoColorize;
+        let style = crate::terminal::Style::stderr();
         eprintln!(
             "{} {} from the shared fetch cache — no transfer",
-            "cached:".dimmed(),
+            style.dimmed("cached:"),
             cfg.out
         );
     }
     Ok(unchanged())
 }
 
-/// The remote is unchanged. Either the Protocol already holds the bytes, in which
-/// case the shared cache is seeded from them the first time so the *next* Protocol
-/// naming this URL transfers nothing — or the cache holds them and the Protocol does
-/// not, in which case they are copied in.
+/// Non-retryable refusal when the bytes a fetch would land, keep or materialise
+/// do not match the Protocol's `sha256:` pin.
+#[cfg(feature = "http-fetch")]
+fn pin_mismatch(url: &str, got: &str, want: &str) -> Error {
+    Error::StepExecution {
+        step: "http_fetch".to_string(),
+        source: std::io::Error::other(format!(
+            "{url} served bytes hashing to {got}, but the Protocol pinned {want}"
+        )),
+    }
+}
+
+/// The remote is unchanged. Either the Protocol already holds the bytes (so `shared` is
+/// `None` and its artifact and sidecar stay as they are; the shared cache is seeded only
+/// from a transfer the run made, never from files already in a Protocol directory), or
+/// the cache holds them and the Protocol does not, in which case they are copied in.
 ///
-/// A `304` with neither is a remote answering "unchanged" about bytes nobody has:
-/// nothing was downloaded, so nothing changes here either.
+/// When `pin` is set, the kept or cached bytes must match the pin; otherwise the fetch
+/// fails naming both digests without writing `out`. For an unpinned fetch, a `304` with
+/// neither is a remote answering "unchanged" about bytes nobody has: nothing was
+/// downloaded, so nothing changes here either. A pinned fetch cannot succeed with no
+/// bytes at all.
 #[cfg(feature = "http-fetch")]
 fn keep_or_materialise(
     cfg: &HttpFetchConfig,
     out: &Path,
+    pin: Option<&str>,
     prior: Option<&crate::ingress_meta::FetchMeta>,
     shared: Option<&crate::ingress_meta::FetchMeta>,
     cache: Option<&crate::fetch_cache::FetchCache>,
 ) -> Result<StepOutput> {
-    if let Some(p) = prior {
-        if let Some(c) = cache
-            && !c.holds(&cfg.url)
-        {
-            // The store files a locator under the record's own `url`, and `p` is this
-            // Protocol's `<out>.arcmeta`. `adopt` re-addresses it to the URL the step
-            // named, so what a Protocol can seed is bounded by what it fetched — and
-            // the guard above then asks about the URL the write targets, so an entry
-            // that is already there is not refiled on every run. `store` hashes what it
-            // is given and refuses bytes that do not match the key, so a Protocol whose
-            // copy has rotted cannot seed the cache with it.
-            let _ = c.store(&adopt(cfg, p), out);
+    if let Some(want) = pin {
+        if let Some(held) = prior.or(shared) {
+            let got = held.sha256.trim().to_ascii_lowercase();
+            if !got.eq_ignore_ascii_case(want) {
+                return Err(pin_mismatch(&cfg.url, &got, want));
+            }
+        } else {
+            return Err(Error::StepExecution {
+                step: "http_fetch".to_string(),
+                source: std::io::Error::other(format!(
+                    "{} answered 304 Not Modified with no local or cached bytes to satisfy pin {want}",
+                    cfg.url
+                )),
+            });
         }
-        return Ok(unchanged());
     }
     match (cache, shared) {
         (Some(c), Some(entry)) => serve_from_cache(c, cfg, &adopt(cfg, entry), out),
@@ -4220,7 +6131,6 @@ fn keep_or_materialise(
     }
 }
 
-#[cfg(feature = "http-fetch")]
 impl Operator for HttpFetch {
     fn name(&self) -> &'static str {
         "http_fetch"
@@ -4246,12 +6156,23 @@ impl Operator for HttpFetch {
         Ok(assets)
     }
 
+    #[cfg(not(feature = "http-fetch"))]
+    fn missing_feature(&self) -> Option<&'static str> {
+        Some("http-fetch")
+    }
+
+    #[cfg(not(feature = "http-fetch"))]
+    fn run(&self, _with: &Value, _ctx: &OpContext) -> Result<StepOutput> {
+        Err(transport_missing("http_fetch", "http_fetch", "http-fetch"))
+    }
+
+    #[cfg(feature = "http-fetch")]
     fn run(&self, with: &Value, ctx: &OpContext) -> Result<StepOutput> {
         use std::io::{Read, Write};
 
         use sha2::{Digest, Sha256};
 
-        use crate::ingress_meta::{self, DEFAULT_UA, FetchMeta};
+        use crate::ingress_meta::{self, FetchMeta};
 
         let cfg = HttpFetchConfig::parse(with)?;
         let pin = cfg.pinned_digest()?;
@@ -4266,6 +6187,9 @@ impl Operator for HttpFetch {
         let cache = ctx.cache.filter(|_| !cfg.is_credentialed());
 
         let prior = ingress_meta::read(&out).filter(|_| out.exists());
+        let on_disk_hash = pin
+            .as_ref()
+            .and_then(|_| crate::fetch_cache::hash_file(&out).ok());
 
         // ── Pinned ───────────────────────────────────────────────────────────────
         // A pinned digest names the bytes, and bytes that are already named have
@@ -4273,14 +6197,7 @@ impl Operator for HttpFetch {
         // not already say it wanted. This is the ONLY route that skips the origin, and
         // it is the reason the default route can afford not to.
         if let Some(ref want) = pin {
-            if out.exists()
-                && crate::fetch_cache::hash_file(&out).is_ok_and(|on_disk| on_disk == *want)
-            {
-                if let Some(c) = cache
-                    && !c.holds(&cfg.url)
-                {
-                    let _ = c.store(&pinned_meta(&cfg, want, prior.as_ref()), &out);
-                }
+            if on_disk_hash.as_deref() == Some(want.as_str()) {
                 return Ok(unchanged());
             }
             if let Some(c) = cache {
@@ -4305,6 +6222,21 @@ impl Operator for HttpFetch {
         // entry for the same URL, verified on the way out of the store. Either way the
         // request below carries a validator, so an unchanged remote answers `304` and
         // the payload is not transferred a second time.
+        //
+        // When a pin is set and the bytes on disk no longer hash to the sidecar's
+        // `sha256`, the sidecar's validators do not describe the file on disk. Dropping
+        // `prior` avoids sending validators for bytes we no longer hold, so the origin
+        // can re-send the pinned bytes (or fail the pin check if it serves other bytes)
+        // instead of answering `304` forever.
+        let prior = if pin.is_some() {
+            prior.filter(|p| {
+                on_disk_hash
+                    .as_deref()
+                    .is_some_and(|h| h.eq_ignore_ascii_case(p.sha256.trim()))
+            })
+        } else {
+            prior
+        };
         let shared = match (&prior, cache) {
             (None, Some(c)) => c.lookup(&cfg.url),
             _ => None,
@@ -4322,18 +6254,12 @@ impl Operator for HttpFetch {
         let mut identity = RemoteIdentity::default();
 
         let resp = loop {
-            // Default UA first, then Protocol overrides (a `User-Agent` key wins).
-            let mut req = agent.get(&url).set("User-Agent", DEFAULT_UA);
-            for (k, v) in &cfg.headers {
-                // ureq drops `Authorization` and `Cookie` when it follows a redirect;
-                // following by hand has to drop them too, or a Protocol's credential
-                // reaches whichever host the origin points at.
-                if hop > 0
-                    && (k.eq_ignore_ascii_case("authorization") || k.eq_ignore_ascii_case("cookie"))
-                {
-                    continue;
-                }
-                req = req.set(k, v);
+            // ureq drops `Authorization` and `Cookie` when it follows a redirect;
+            // following by hand has to drop them too, or a Protocol's credential
+            // reaches whichever host the origin points at.
+            let mut req = agent.get(&url);
+            for (k, v) in request_headers(&cfg.headers, hop == 0) {
+                req = req.set(&k, &v);
             }
             // The freshness contract: where this artifact has been fetched before —
             // by this Protocol, or by any Protocol, into the shared cache — replay the
@@ -4358,12 +6284,26 @@ impl Operator for HttpFetch {
                 // hence downstream staleness — is stable; a Protocol with no copy of
                 // its own takes the confirmed bytes from the shared cache.
                 Err(ureq::Error::Status(304, _)) => {
-                    return keep_or_materialise(&cfg, &out, prior.as_ref(), shared.as_ref(), cache);
+                    return keep_or_materialise(
+                        &cfg,
+                        &out,
+                        pin.as_deref(),
+                        prior.as_ref(),
+                        shared.as_ref(),
+                        cache,
+                    );
                 }
                 Err(e) => return Err(fetch_failed(format!("http_fetch: GET {}: {}", cfg.url, e))),
             };
             if resp.status() == 304 {
-                return keep_or_materialise(&cfg, &out, prior.as_ref(), shared.as_ref(), cache);
+                return keep_or_materialise(
+                    &cfg,
+                    &out,
+                    pin.as_deref(),
+                    prior.as_ref(),
+                    shared.as_ref(),
+                    cache,
+                );
             }
 
             if hop == 0 {
@@ -4386,12 +6326,20 @@ impl Operator for HttpFetch {
                     && let Some(p) = known
                     && p.sha256 == declared
                 {
+                    let step_out = keep_or_materialise(
+                        &cfg,
+                        &out,
+                        pin.as_deref(),
+                        prior.as_ref(),
+                        shared.as_ref(),
+                        cache,
+                    )?;
                     if prior.is_some() && p.content_sha256.as_deref() != Some(declared) {
                         let mut refreshed = p.clone();
                         refreshed.content_sha256 = Some(declared.to_string());
                         let _ = ingress_meta::write(&out, &refreshed);
                     }
-                    return keep_or_materialise(&cfg, &out, prior.as_ref(), shared.as_ref(), cache);
+                    return Ok(step_out);
                 }
             }
 
@@ -4456,13 +6404,7 @@ impl Operator for HttpFetch {
             && !digest.eq_ignore_ascii_case(want)
         {
             let _ = std::fs::remove_file(&tmp);
-            return Err(Error::StepExecution {
-                step: "http_fetch".to_string(),
-                source: std::io::Error::other(format!(
-                    "{} served bytes hashing to {digest}, but the Protocol pinned {want}",
-                    cfg.url
-                )),
-            });
+            return Err(pin_mismatch(&cfg.url, &digest, want));
         }
 
         std::fs::rename(&tmp, &out)
@@ -4514,12 +6456,13 @@ impl Operator for HttpFetch {
 // (Cargo.toml) so the default binary stays lean.
 // ─────────────────────────────────────────────────────────────────────────────
 
-#[cfg(feature = "opendal")]
 struct OpendalFetch;
 
-#[cfg(feature = "opendal")]
+// Without `opendal` only `to` is read, for the asset it declares; the rest is still
+// deserialized, so a manifest is validated alike in every build.
 #[derive(Deserialize)]
 #[cfg_attr(test, derive(Debug))]
+#[cfg_attr(not(feature = "opendal"), allow(dead_code))]
 #[serde(deny_unknown_fields)]
 struct OpendalFetchConfig {
     /// Scheme-dispatched source: `https://host/key`, `s3://bucket/key`, …
@@ -4531,16 +6474,24 @@ struct OpendalFetchConfig {
     headers: BTreeMap<String, String>,
 }
 
-#[cfg(feature = "opendal")]
 impl OpendalFetchConfig {
     fn parse(with: &Value) -> Result<Self> {
         serde_yaml::from_value(with.clone()).map_err(|e| {
             Error::ManifestValidation(format!("opendal_fetch: invalid `with:` config: {}", e))
         })
     }
+
+    /// The headers the http(s) backend's client sends with every request: the
+    /// Protocol's `headers`, and nothing of its own.
+    #[cfg(any(feature = "opendal", test))]
+    fn request_headers(&self) -> Vec<(String, String)> {
+        self.headers
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect()
+    }
 }
 
-#[cfg(feature = "opendal")]
 impl Operator for OpendalFetch {
     fn name(&self) -> &'static str {
         "opendal_fetch"
@@ -4561,6 +6512,21 @@ impl Operator for OpendalFetch {
         Ok(assets)
     }
 
+    #[cfg(not(feature = "opendal"))]
+    fn missing_feature(&self) -> Option<&'static str> {
+        Some("opendal")
+    }
+
+    #[cfg(not(feature = "opendal"))]
+    fn run(&self, _with: &Value, _ctx: &OpContext) -> Result<StepOutput> {
+        Err(transport_missing(
+            "opendal_fetch",
+            "opendal_fetch",
+            "opendal",
+        ))
+    }
+
+    #[cfg(feature = "opendal")]
     fn run(&self, with: &Value, ctx: &OpContext) -> Result<StepOutput> {
         use opendal::layers::RetryLayer;
         use opendal::{Operator as DalOperator, services};
@@ -4594,7 +6560,7 @@ impl Operator for OpendalFetch {
                 if !cfg.headers.is_empty() {
                     use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
                     let mut hm = HeaderMap::new();
-                    for (k, v) in &cfg.headers {
+                    for (k, v) in &cfg.request_headers() {
                         let name = HeaderName::from_bytes(k.as_bytes()).map_err(|e| {
                             Error::ManifestValidation(format!(
                                 "opendal_fetch: bad header name '{}': {}",
@@ -4908,6 +6874,21 @@ const MERGE_STRUCTURAL: &[&str] = &["resource", "fields", "primaryKey", "foreign
 /// leaving a reader to infer from this guard that the whole class is closed.
 const NOMINATED_KEY: &str = "x-finetype-nominated";
 
+/// The per-field key describe writes on a field whose `constraints` came from the curated
+/// sidecar: the constraint keys the sidecar set on it, sorted. A later publish reads it
+/// from the descriptor the lake holds, so a constraint a person set cannot be dropped
+/// from the next descriptor without the publish noticing, whether or not the sidecar
+/// that set it, or its history, is still to hand. Like [`NOMINATED_KEY`], it is the
+/// step's to write and never the sidecar's.
+const CURATED_KEY: &str = "x-curated-constraints";
+
+/// The per-field key finetype writes when it widens or omits a type's canonical
+/// `pattern` to fit observed values (`{"canonical": ..., "outcome": "widened"|"omitted"}`).
+/// When `descriptor.overrides.json` replaces a field's `constraints`, finetype's pattern
+/// decision no longer describes the field, so describe drops this key; a sidecar may not
+/// set it either.
+const PATTERN_FIT_KEY: &str = "x-finetype-pattern-fit";
+
 /// The per-field keys that state a typing verdict: the type itself, the taxonomy
 /// label behind it and the engine's confidence in it. On a nominated field these are
 /// the nomination's to set; on any field the sidecar setting one is pre-empting
@@ -4961,7 +6942,14 @@ fn merge_datapackage(
         .ok_or_else(|| {
             fetch_failed("datapackage_describe: finetype's output has no resources[0]".to_string())
         })?;
-    if let Some(res_overrides) = overrides_obj.get("resource").and_then(|v| v.as_object()) {
+    if let Some(res_overrides) = overrides_obj.get("resource") {
+        let res_overrides = res_overrides.as_object().ok_or_else(|| {
+            fetch_failed(
+                "datapackage_describe: descriptor.overrides.json's `resource` must be a JSON \
+                 object; nothing in it was applied"
+                    .to_string(),
+            )
+        })?;
         for (key, value) in res_overrides {
             resource_obj.insert(key.clone(), value.clone());
         }
@@ -4978,8 +6966,8 @@ fn merge_datapackage(
 
     // The columns the built Parquet actually has, per finetype — computed BEFORE
     // the per-field override loop below mutates field contents (it never touches
-    // `name`), so this set stays valid for both the stale-override warning and the
-    // relational drift check after it.
+    // `name`), so this set stays valid for both `check_field_entries`, which refuses
+    // an entry naming no column, and the relational drift check after it.
     let present: std::collections::BTreeSet<String> = fields
         .iter()
         .filter_map(|f| f.get("name").and_then(|n| n.as_str()).map(str::to_string))
@@ -5005,21 +6993,25 @@ fn merge_datapackage(
 
     // 3) Per-field overrides, matched by column name (adds `description`, or
     //    corrects a `x-finetype-label`, etc.). A sidecar field that does not exist
-    //    in the Parquet is a stale override — warn so it gets cleaned up.
-    if let Some(field_overrides) = overrides_obj.get("fields").and_then(|v| v.as_object()) {
+    //    in the Parquet is a stale or renamed entry, which `check_field_entries` refuses.
+    if let Some(field_overrides) = overrides_obj.get("fields") {
+        let field_overrides = field_overrides.as_object().ok_or_else(|| {
+            fetch_failed(
+                "datapackage_describe: descriptor.overrides.json's `fields` must be a JSON \
+                 object keyed by column name; nothing in it was applied"
+                    .to_string(),
+            )
+        })?;
+        // Every entry must land: an entry that names no column, or is not an object,
+        // is one the step would not apply, and a constraint a person set there would
+        // silently be finetype's again. Refused before anything else, so it is named
+        // even when the sidecar has other problems.
+        check_field_entries(field_overrides, &present)?;
         // Before any copying: a sidecar may curate around finetype's typing, never
         // over it. Refuses on a forged or contradicted nomination; warns on a claim
         // that merely pre-empts one.
         for line in check_field_claims(field_overrides, &nominated)? {
             eprintln!("{line}");
-        }
-        for name in field_overrides.keys() {
-            if !present.contains(name) {
-                eprintln!(
-                    "datapackage_describe: WARNING field override '{name}' is not in the \
-                     Parquet (stale sidecar entry?)"
-                );
-            }
         }
         for field in fields.iter_mut() {
             let name = field
@@ -5034,8 +7026,24 @@ fn merge_datapackage(
                 for (key, value) in field_over {
                     field_obj.insert(key.clone(), value.clone());
                 }
+                // Shallow-replacing `constraints` replaces finetype's pattern (or omission)
+                // wholesale, so finetype's pattern-fit record no longer describes this field.
+                if field_over.contains_key("constraints") {
+                    field_obj.remove(PATTERN_FIT_KEY);
+                }
+                // Mark the constraint keys the sidecar set, so a publish can hold the
+                // next descriptor to them from the lake's copy alone.
+                let curated: Vec<serde_json::Value> = field_over
+                    .get("constraints")
+                    .and_then(|c| c.as_object())
+                    .map(|c| c.keys().cloned().map(serde_json::Value::String).collect())
+                    .unwrap_or_default();
+                if !curated.is_empty() {
+                    field_obj.insert(CURATED_KEY.to_string(), serde_json::Value::Array(curated));
+                }
             }
         }
+        check_fields_applied(fields, field_overrides)?;
     }
 
     // 4) Relational metadata. These are hand-curated and cannot be inferred, but
@@ -5048,6 +7056,86 @@ fn merge_datapackage(
     check_relations(schema, &present)?;
 
     Ok(base)
+}
+
+/// Refuse a curated `fields` block the merge would not apply: one naming a column the
+/// Parquet does not have (a column renamed past its entry, or a stale one), one that is
+/// not a JSON object, one that writes [`CURATED_KEY`], which only this step writes, or
+/// one that writes [`PATTERN_FIT_KEY`], which finetype writes from its own pattern fit
+/// and this step drops when the sidecar replaces constraints.
+fn check_field_entries(
+    field_overrides: &serde_json::Map<String, serde_json::Value>,
+    present: &std::collections::BTreeSet<String>,
+) -> Result<()> {
+    let mut found = Vec::new();
+    for (name, block) in field_overrides {
+        if !present.contains(name) {
+            found.push(format!(
+                "'{name}' names no column of the Parquet (renamed, or a stale entry?)"
+            ));
+        } else if !block.is_object() {
+            found.push(format!("'{name}' is not a JSON object"));
+        } else {
+            if block.get(CURATED_KEY).is_some() {
+                found.push(format!(
+                    "'{name}' sets '{CURATED_KEY}', which describe writes itself from the \
+                     constraints the entry sets"
+                ));
+            }
+            if block.get(PATTERN_FIT_KEY).is_some() {
+                found.push(format!(
+                    "'{name}' sets '{PATTERN_FIT_KEY}', which finetype writes from its own \
+                     pattern fit and describe drops when the sidecar replaces constraints"
+                ));
+            }
+        }
+    }
+    if found.is_empty() {
+        return Ok(());
+    }
+    let cols = present.iter().cloned().collect::<Vec<_>>().join(", ");
+    Err(fetch_failed(format!(
+        "datapackage_describe: descriptor.overrides.json has field entries the step would \
+         not apply; a constraint set in one would silently be finetype's again. Rename or \
+         remove each entry.\n  {}\n  columns: {cols}",
+        found.join("\n  ")
+    )))
+}
+
+/// After the merge, every key of every curated field entry holds the value the entry
+/// gave it. The merge above writes each one, so this refuses only a merge whose output
+/// lacks a value an entry set, such as one broken by a later change to the merge. (A
+/// column listed twice gets the entry on both; `descriptor_check` refuses the repeat.)
+/// It is the check that
+/// the sidecar's entries were all applied, stated on the output rather than trusted
+/// from the code that produced it.
+fn check_fields_applied(
+    fields: &[serde_json::Value],
+    field_overrides: &serde_json::Map<String, serde_json::Value>,
+) -> Result<()> {
+    let mut dropped = Vec::new();
+    for (name, block) in field_overrides {
+        let Some(block) = block.as_object() else {
+            continue;
+        };
+        let matching: Vec<&serde_json::Value> = fields
+            .iter()
+            .filter(|f| f.get("name").and_then(|n| n.as_str()) == Some(name.as_str()))
+            .collect();
+        for (key, value) in block {
+            if matching.is_empty() || matching.iter().any(|f| f.get(key) != Some(value)) {
+                dropped.push(format!("'{name}' → '{key}'"));
+            }
+        }
+    }
+    if dropped.is_empty() {
+        return Ok(());
+    }
+    Err(fetch_failed(format!(
+        "datapackage_describe: the merge did not apply these descriptor.overrides.json \
+         entries, so the descriptor would not say what the sidecar says: {}",
+        dropped.join(", ")
+    )))
 }
 
 /// Decide, for every field block in the curated sidecar, whether it is curating
@@ -5248,6 +7336,21 @@ struct DatapackageDescribeConfig {
     /// `MIN_FINETYPE_NOMINATIONS_VERSION`.
     #[serde(default)]
     nominations: Option<String>,
+    /// The Parquet holding each resource a foreign key references, other than the
+    /// described one. Each is a `reads` asset, resolved against ctx.dir.
+    #[serde(default)]
+    references: Vec<DescribeReference>,
+}
+
+/// One referenced resource a describe step reads to hold a foreign key to.
+#[derive(Deserialize)]
+#[cfg_attr(test, derive(Debug))]
+#[serde(deny_unknown_fields)]
+struct DescribeReference {
+    /// The name a foreign key's `reference.resource` gives.
+    resource: String,
+    /// The Parquet holding it.
+    parquet: String,
 }
 
 impl DatapackageDescribeConfig {
@@ -5259,6 +7362,29 @@ impl DatapackageDescribeConfig {
             ))
         })
     }
+    /// What the optional keys give the run, resolved against the Protocol's
+    /// directory.
+    fn finetype_inputs(&self, dir: &Path) -> DescribeInputs {
+        DescribeInputs {
+            nominations: self.nominations.as_deref().map(|n| dir.join(n)),
+            expect_version: self.expect_finetype_version.clone(),
+            references: self
+                .references
+                .iter()
+                .map(|r| (r.resource.clone(), dir.join(&r.parquet)))
+                .collect(),
+        }
+    }
+}
+
+/// The inputs a describe step takes from its optional keys.
+struct DescribeInputs {
+    /// The declared column types passed to `finetype profile --nominations`.
+    nominations: Option<PathBuf>,
+    /// The one finetype release the run is pinned to.
+    expect_version: Option<String>,
+    /// Each referenced resource's name and the Parquet holding it.
+    references: Vec<(String, PathBuf)>,
 }
 
 impl Operator for DatapackageDescribe {
@@ -5267,7 +7393,7 @@ impl Operator for DatapackageDescribe {
     }
 
     fn version(&self) -> semver::Version {
-        semver::Version::new(1, 1, 0)
+        semver::Version::new(1, 2, 0)
     }
 
     fn assets(&self, with: &Value) -> Result<OpAssets> {
@@ -5282,6 +7408,9 @@ impl Operator for DatapackageDescribe {
         if let Some(nominations) = &cfg.nominations {
             assets.record_reads(nominations.clone(), crate::asset_kind::AssetKind::File);
         }
+        for r in &cfg.references {
+            assets.record_reads(r.parquet.clone(), crate::asset_kind::AssetKind::File);
+        }
         assets.record_produces(cfg.out.clone(), crate::asset_kind::AssetKind::File);
         Ok(assets)
     }
@@ -5291,13 +7420,14 @@ impl Operator for DatapackageDescribe {
         let parquet = ctx.dir.join(&cfg.parquet);
         let overrides_path = ctx.dir.join(&cfg.overrides);
         let out = ctx.dir.join(&cfg.out);
-        let nominations = cfg.nominations.as_deref().map(|n| ctx.dir.join(n));
+        let inputs = cfg.finetype_inputs(ctx.dir);
+        let nominations = inputs.nominations;
         if let Some(parent) = out.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
 
         let version = require_finetype(MIN_FINETYPE_VERSION, nominations.is_some(), ctx)?;
-        if let Some(expect) = cfg.expect_finetype_version.as_deref() {
+        if let Some(expect) = inputs.expect_version.as_deref() {
             require_exact_finetype_version(&version, expect)?;
         }
 
@@ -5319,6 +7449,18 @@ impl Operator for DatapackageDescribe {
         })?;
 
         let mut descriptor = merge_datapackage(base, &overrides)?;
+        // Hold what the descriptor now claims to the rows it describes, before writing
+        // it: a constraint, key or foreign key the data breaks stops the run here.
+        let references = inputs.references.into_iter().collect();
+        if let Err(found) = descriptor_check::hold(&descriptor, &parquet, &references) {
+            return Err(fetch_failed(format!(
+                "datapackage_describe: the descriptor does not hold over the data in {}; \
+                 nothing was written. Fix the data, or the descriptor.overrides.json entry \
+                 that claims more than it keeps.\n  {}",
+                parquet.display(),
+                found.join("\n  ")
+            )));
+        }
         // Stamped AFTER the merge, so a sidecar override cannot supply (or clobber)
         // the identity of the engine that actually ran — this field is machine-derived
         // like the rest of finetype's half of the descriptor, not hand-curated, and it
@@ -5363,18 +7505,19 @@ impl Operator for DatapackageDescribe {
 // terminal Parquet against a self-derived JSON-Schema contract.
 //
 // IN-ENGINE (no subprocess). The gate opens a throwaway in-memory DuckDB, LOADs the
-// finetype DuckDB extension, and runs its `ft_validate(table, schema) → TABLE` macro —
-// the model-free (jsonschema-based, no model dir) validator. `ft_validate` melts every
+// finetype DuckDB extension, and runs its `finetype_validate(table, schema) → TABLE` macro —
+// the model-free (jsonschema-based, no model dir) validator. `finetype_validate` melts every
 // column to VARCHAR and checks each against its `$.properties.<col>` subschema,
 // returning a per-column report {column_name, total, rejects, sample_message}. Any
 // rejecting row → the run fails closed, and the offending columns are logged first.
 // Running the extension in-process (vs shelling a `finetype` CLI) means the gate needs
-// no `finetype`/`duckdb` on PATH — only the built extension artifact, located via the
-// `FINETYPE_DUCKDB_EXT` env var (the deployment sets the per-platform build) or a
-// per-step `extension:` override.
+// no `finetype`/`duckdb` on PATH: it resolves the extension from a per-step
+// `extension:` override (joined to the Protocol folder when relative), else the
+// `FINETYPE_DUCKDB_EXT` env var, else DuckDB's vetted community `finetype` extension
+// (loaded from DuckDB's local extension cache, or installed on first use).
 //
 // The contract per dataset is derived from that dataset's OWN produced Parquet, relaxed
-// to the string-surviving keywords `ft_validate` enforces once columns are melted to
+// to the string-surviving keywords `finetype_validate` enforces once columns are melted to
 // VARCHAR — `enum` (closed categorical domains), `pattern`, `minLength`/`maxLength`,
 // `const`, `type: string`. Because it is derived from the data, every current row
 // validates: the gate is a PASS-THROUGH today and a TRIPWIRE for future Runs (a value
@@ -5402,11 +7545,11 @@ struct FinetypeValidateConfig {
     /// Self-derived JSON-Schema contract to check against (a `reads` asset). Resolved
     /// against ctx.dir.
     schema: String,
-    /// OPTIONAL per-step override for the finetype DuckDB extension path. Normally the
-    /// path comes from the `FINETYPE_DUCKDB_EXT` env var (the deployment sets the
-    /// per-platform build); this field lets a single Protocol pin a specific artifact.
+    /// OPTIONAL per-step override for the finetype DuckDB extension path. A relative
+    /// path resolves against `ctx.dir` (the Protocol folder). When omitted, arc checks
+    /// `FINETYPE_DUCKDB_EXT`, then falls back to DuckDB's community `finetype` extension.
     /// NOT a data asset — deliberately excluded from `assets()`, so manifests that omit
-    /// it (all of them) don't churn and lineage is unchanged.
+    /// it don't churn and lineage is unchanged.
     #[serde(default)]
     extension: Option<String>,
 }
@@ -5444,9 +7587,30 @@ impl Operator for FinetypeValidate {
         let parquet = ctx.dir.join(&cfg.parquet);
         let schema = ctx.dir.join(&cfg.schema);
 
-        // Locate the finetype DuckDB extension (per-step override, else env var).
-        // A missing/unset artifact is a deterministic misconfiguration → non-retryable.
-        let ext = finetype_ext_path(cfg.extension.as_deref())?;
+        // The contract must exist before anything runs against it: `finetype_validate` given
+        // a path with nothing at it reports no columns, which reads as zero rejects, so
+        // a deleted or never-written contract would pass the gate. A missing file is a
+        // deterministic misconfiguration → non-retryable, like a missing extension.
+        if !schema.is_file() {
+            return Err(Error::StepExecution {
+                step: "finetype_validate".to_string(),
+                source: std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!(
+                        "finetype_validate: no schema file at {} (resolved relative to \
+                         Protocol folder {}); write the contract there or fix `schema:` \
+                         in the step",
+                        schema.display(),
+                        ctx.dir.display()
+                    ),
+                ),
+            });
+        }
+
+        // Locate the finetype DuckDB extension (per-step override relative to ctx.dir,
+        // else FINETYPE_DUCKDB_EXT, else DuckDB's community extension). A missing
+        // explicit file path is a deterministic misconfiguration → non-retryable.
+        let ext = finetype_ext_path(cfg.extension.as_deref(), ctx.dir)?;
 
         let conn = open_finetype_connection(&ext).map_err(gate_failed)?;
         // View the terminal Parquet — read-only, so the published bytes are untouched.
@@ -5496,7 +7660,7 @@ impl Operator for FinetypeValidate {
                     Ok(sample) => detail.push_str(&format!("\n{}", sample.render())),
                     // A sampling query that fails must not turn an actionable drift
                     // refusal into a confusing one: the column, the counts and
-                    // ft_validate's own message above are already reported, so say
+                    // finetype_validate's own message above are already reported, so say
                     // what could not be sampled and keep going.
                     Err(e) => detail.push_str(&format!(
                         "\n      offending values unavailable for {col}: {e}"
@@ -5529,7 +7693,7 @@ const DRIFT_SAMPLE_LIMIT: usize = 5;
 /// can hold a whole document; the point is to recognise the value, not to transport it.
 const DRIFT_VALUE_WIDTH: usize = 120;
 
-/// How wide `ft_validate`'s own sample message may print. It quotes the offending value
+/// How wide `finetype_validate`'s own sample message may print. It quotes the offending value
 /// back inside a sentence, so it is exactly as unbounded as the cell is — bounding the
 /// sampled values and not this one would leave the whole document in the refusal after
 /// all. Wider than [`DRIFT_VALUE_WIDTH`] because the value arrives wrapped in prose.
@@ -5550,10 +7714,10 @@ struct DriftSample {
 impl DriftSample {
     fn render(&self) -> String {
         if self.values.is_empty() {
-            // ft_validate counted rejects for this column but the per-cell re-query
+            // finetype_validate counted rejects for this column but the per-cell re-query
             // found none — a real disagreement, worth saying rather than printing an
             // empty list that reads like "no values".
-            return "      offending values: none re-derived (ft_validate and the \
+            return "      offending values: none re-derived (finetype_validate and the \
                     per-cell check disagree)"
                 .to_string();
         }
@@ -5588,8 +7752,8 @@ fn elide(s: &str, width: usize) -> String {
 
 /// Re-derive the actual offending values for one drifted column.
 ///
-/// `ft_validate` reports per-column counts and ONE sample message; it does not report
-/// which values failed. `ft_validate_text` — the per-cell engine that same macro calls
+/// `finetype_validate` reports per-column counts and ONE sample message; it does not report
+/// which values failed. `finetype_validate_text` — the per-cell engine that same macro calls
 /// under the hood — does, so this runs it over the column against the column's own
 /// `$.properties.<col>` subschema and groups the rejects. `LIMIT` bounds what is
 /// returned; the unbounded `count(*)` beside it is what makes "cut at 5 of 37" sayable.
@@ -5612,7 +7776,7 @@ fn sample_offending_values(
            SELECT json_extract((SELECT content FROM read_text('{schema}')), '{path}')::VARCHAR\
          ), bad AS (\
            SELECT \"{ident}\"::VARCHAR AS v, \
-                  ft_validate_text(\"{ident}\"::VARCHAR, (SELECT j FROM sub)) AS r FROM _ftv\
+                  finetype_validate_text(\"{ident}\"::VARCHAR, (SELECT j FROM sub)) AS r FROM _ftv\
          ), d AS (\
            SELECT v, r['constraint'] AS clause, count(*)::BIGINT AS n \
            FROM bad WHERE NOT r['valid'] GROUP BY v, r['constraint']\
@@ -5651,62 +7815,144 @@ fn sample_offending_values(
     })
 }
 
-/// Resolve the finetype DuckDB extension path for the in-engine gate: a per-step
-/// `extension:` override wins, else the `FINETYPE_DUCKDB_EXT` env var. A missing/unset
-/// path is a deterministic misconfiguration → NON-retryable [`Error::StepExecution`]
-/// (a bad binary must never burn a 4 h job's retries — parity with the old missing
-/// `finetype` CLI case).
-fn finetype_ext_path(config_ext: Option<&str>) -> Result<PathBuf> {
-    resolve_finetype_ext(config_ext).map_err(|(kind, message)| Error::StepExecution {
-        step: "finetype_validate".to_string(),
-        source: std::io::Error::new(kind, message),
+/// Where the finetype DuckDB extension comes from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum FinetypeExtension {
+    /// An explicit extension file from `extension:` (joined to the Protocol folder
+    /// when relative) or from `FINETYPE_DUCKDB_EXT`.
+    File(PathBuf),
+    /// No explicit file path was given: load `finetype` from DuckDB's local extension
+    /// cache, or install it from DuckDB's vetted community repository on first use.
+    Community,
+}
+
+/// Resolve the finetype DuckDB extension source for the in-engine gate: a per-step
+/// `extension:` override (relative paths joined to `protocol_dir`), else the
+/// `FINETYPE_DUCKDB_EXT` env var, else DuckDB's community `finetype` extension. A
+/// missing explicit path is a deterministic misconfiguration → NON-retryable
+/// [`Error::StepExecution`] (a bad path must never burn a 4 h job's retries — parity
+/// with the old missing `finetype` CLI case).
+fn finetype_ext_path(config_ext: Option<&str>, protocol_dir: &Path) -> Result<FinetypeExtension> {
+    resolve_finetype_ext(config_ext, Some(protocol_dir)).map_err(|(kind, message)| {
+        Error::StepExecution {
+            step: "finetype_validate".to_string(),
+            source: std::io::Error::new(kind, message),
+        }
     })
 }
 
-/// The path of the finetype DuckDB extension: `config_ext` if given, else
-/// `FINETYPE_DUCKDB_EXT`. A path unset, or with nothing at it, comes back as the
-/// kind of error and the message that names it.
+/// Where to load the finetype DuckDB extension from: `config_ext` if given (joined to
+/// `protocol_dir` when relative), else `FINETYPE_DUCKDB_EXT`, else DuckDB's community
+/// `finetype` extension. An explicit path with nothing at it fails closed with the
+/// error kind and an actionable message naming the missing path (and the Protocol
+/// folder when resolved relative to it).
 pub(crate) fn resolve_finetype_ext(
     config_ext: Option<&str>,
-) -> std::result::Result<PathBuf, (std::io::ErrorKind, String)> {
-    let raw = match config_ext {
-        Some(p) if !p.trim().is_empty() => p.to_string(),
-        _ => std::env::var("FINETYPE_DUCKDB_EXT").map_err(|_| {
-            (
-                std::io::ErrorKind::NotFound,
-                "finetype DuckDB extension not configured: set FINETYPE_DUCKDB_EXT to the built \
-                 finetype.duckdb_extension (per-platform), or pass `extension:` in the step"
-                    .to_string(),
-            )
-        })?,
-    };
-    let path = PathBuf::from(raw);
-    if !path.exists() {
-        return Err((
-            std::io::ErrorKind::NotFound,
-            format!("finetype DuckDB extension not found at {}", path.display()),
-        ));
-    }
-    Ok(path)
+    protocol_dir: Option<&Path>,
+) -> std::result::Result<FinetypeExtension, (std::io::ErrorKind, String)> {
+    let env_ext = std::env::var("FINETYPE_DUCKDB_EXT").ok();
+    resolve_finetype_ext_from(config_ext, protocol_dir, env_ext.as_deref())
 }
 
-/// A throwaway in-memory DuckDB with the finetype extension at `ext` loaded.
-/// Unsigned extensions are allowed: that is an open-time flag, since a runtime
-/// `SET allow_unsigned_extensions` is rejected.
+fn resolve_finetype_ext_from(
+    config_ext: Option<&str>,
+    protocol_dir: Option<&Path>,
+    env_ext: Option<&str>,
+) -> std::result::Result<FinetypeExtension, (std::io::ErrorKind, String)> {
+    if let Some(raw) = config_ext.filter(|p| !p.trim().is_empty()) {
+        let raw_path = Path::new(raw);
+        let (path, relative_to) = match (raw_path.is_relative(), protocol_dir) {
+            (true, Some(dir)) => (dir.join(raw_path), Some(dir)),
+            _ => (raw_path.to_path_buf(), None),
+        };
+        if !path.exists() {
+            let msg = match relative_to {
+                Some(dir) => format!(
+                    "finetype DuckDB extension not found at {} (resolved relative to Protocol \
+                     folder {}); place the extension there, set FINETYPE_DUCKDB_EXT, or remove \
+                     `extension:` to use DuckDB's community finetype extension",
+                    path.display(),
+                    dir.display()
+                ),
+                None => format!(
+                    "finetype DuckDB extension not found at {}; check `extension:` in the step, \
+                     set FINETYPE_DUCKDB_EXT, or remove `extension:` to use DuckDB's community \
+                     finetype extension",
+                    path.display()
+                ),
+            };
+            return Err((std::io::ErrorKind::NotFound, msg));
+        }
+        return Ok(FinetypeExtension::File(path));
+    }
+
+    if let Some(raw) = env_ext.filter(|p| !p.trim().is_empty()) {
+        let path = PathBuf::from(raw);
+        if !path.exists() {
+            return Err((
+                std::io::ErrorKind::NotFound,
+                format!(
+                    "finetype DuckDB extension not found at {} (from FINETYPE_DUCKDB_EXT); \
+                     check FINETYPE_DUCKDB_EXT, or unset it to use DuckDB's community finetype \
+                     extension",
+                    path.display()
+                ),
+            ));
+        }
+        return Ok(FinetypeExtension::File(path));
+    }
+
+    Ok(FinetypeExtension::Community)
+}
+
+/// A throwaway in-memory DuckDB with the finetype extension loaded.
+///
+/// For an explicit file path, unsigned extensions are allowed at open time (a runtime
+/// `SET allow_unsigned_extensions` is rejected) so locally built extensions load. For
+/// the community extension, DuckDB first tries `LOAD finetype;` from its local cache
+/// (working offline and accepting an already-cached build regardless of its install
+/// origin) and falls back to `INSTALL finetype FROM community; LOAD finetype;` on
+/// first use.
 pub(crate) fn open_finetype_connection(
-    ext: &Path,
+    ext: &FinetypeExtension,
 ) -> std::result::Result<duckdb::Connection, String> {
+    let FinetypeExtension::File(ext) = ext else {
+        return open_finetype_community();
+    };
     let config = duckdb::Config::default()
         .allow_unsigned_extensions()
         .map_err(|e| format!("configure duckdb: {e}"))?;
-    let conn = duckdb::Connection::open_in_memory_with_flags(config)
+    let conn = crate::scratch_duckdb::open_in_memory_with_flags(config)
         .map_err(|e| format!("open in-memory duckdb: {e}"))?;
     conn.execute_batch(&format!("LOAD '{}';", sql_lit(&ext.display().to_string())))
         .map_err(|e| format!("LOAD finetype extension {}: {e}", ext.display()))?;
     Ok(conn)
 }
 
-/// One column of `ft_validate`'s report.
+fn open_finetype_community() -> std::result::Result<duckdb::Connection, String> {
+    let conn = crate::scratch_duckdb::open_in_memory()
+        .map_err(|e| format!("open in-memory duckdb: {e}"))?;
+    load_finetype_community(&conn).map(|()| conn)
+}
+
+fn load_finetype_community(conn: &duckdb::Connection) -> std::result::Result<(), String> {
+    let Err(load_err) = conn.execute_batch("LOAD finetype;") else {
+        return Ok(());
+    };
+    conn.execute_batch("INSTALL finetype FROM community; LOAD finetype;")
+        .map_err(|install_err| {
+            format!(
+                "could not install or load the finetype DuckDB extension from the \
+                 community repository (LOAD failed: {load_err}; INSTALL/LOAD failed: \
+                 {install_err}). Check your network connection, run \
+                 `duckdb -c \"INSTALL finetype FROM community\"`, or set \
+                 FINETYPE_DUCKDB_EXT (or `extension:` in a finetype_validate step) \
+                 to a local finetype.duckdb_extension file"
+            )
+        })
+}
+
+/// One column of `finetype_validate`'s report.
 pub(crate) struct FtColumnReport {
     pub(crate) column: String,
     pub(crate) total: i64,
@@ -5714,7 +7960,7 @@ pub(crate) struct FtColumnReport {
     pub(crate) message: String,
 }
 
-/// Run the model-free `ft_validate` macro over the table or view `view` against the
+/// Run the model-free `finetype_validate` macro over the table or view `view` against the
 /// schema file at `schema`, and read its per-column report, the most rejecting first.
 /// The macro takes `schema` as a file path when it does not start with `{`;
 /// `coalesce` guards the nested-column skip rows, which carry NULL total and rejects.
@@ -5725,14 +7971,14 @@ pub(crate) fn ft_validate_report(
 ) -> std::result::Result<Vec<FtColumnReport>, String> {
     let report_sql = format!(
         "SELECT column_name, coalesce(total, 0)::BIGINT, coalesce(rejects, 0)::BIGINT, \
-         coalesce(sample_message, '') FROM ft_validate('{}', '{}') \
+         coalesce(sample_message, '') FROM finetype_validate('{}', '{}') \
          ORDER BY coalesce(rejects, 0) DESC, column_name",
         sql_lit(view),
         sql_lit(&schema.display().to_string())
     );
     let mut stmt = conn
         .prepare(&report_sql)
-        .map_err(|e| format!("prepare ft_validate: {e}"))?;
+        .map_err(|e| format!("prepare finetype_validate: {e}"))?;
     let rows = stmt
         .query_map([], |row| {
             Ok(FtColumnReport {
@@ -5742,8 +7988,8 @@ pub(crate) fn ft_validate_report(
                 message: row.get(3)?,
             })
         })
-        .map_err(|e| format!("run ft_validate: {e}"))?;
-    rows.map(|row| row.map_err(|e| format!("read ft_validate report: {e}")))
+        .map_err(|e| format!("run finetype_validate: {e}"))?;
+    rows.map(|row| row.map_err(|e| format!("read finetype_validate report: {e}")))
         .collect()
 }
 
@@ -5759,7 +8005,7 @@ fn gate_failed(msg: String) -> Error {
 }
 
 /// Escape single quotes for a SQL string literal — used when interpolating filesystem
-/// paths into `LOAD`/`read_parquet`/`ft_validate`.
+/// paths into `LOAD`/`read_parquet`/`finetype_validate`.
 fn sql_lit(s: &str) -> String {
     s.replace('\'', "''")
 }
@@ -5786,10 +8032,8 @@ fn sql_lit(s: &str) -> String {
 // note beside `http_fetch` above. The pure URL helpers below (`url_origin`,
 // `absolutise`, `discover_links`, …) are ungated — they carry no ureq and their
 // unit tests run in every build.
-#[cfg(feature = "http-fetch")]
 struct HtmlLinkDiscover;
 
-#[cfg(feature = "http-fetch")]
 #[derive(Deserialize)]
 #[cfg_attr(test, derive(Debug))]
 #[serde(deny_unknown_fields)]
@@ -5805,7 +8049,6 @@ struct HtmlLinkDiscoverConfig {
     headers: BTreeMap<String, String>,
 }
 
-#[cfg(feature = "http-fetch")]
 impl HtmlLinkDiscoverConfig {
     fn parse(with: &Value) -> Result<Self> {
         serde_yaml::from_value(with.clone()).map_err(|e| {
@@ -5928,7 +8171,6 @@ fn discover_links(
     out
 }
 
-#[cfg(feature = "http-fetch")]
 impl Operator for HtmlLinkDiscover {
     fn name(&self) -> &'static str {
         "html_link_discover"
@@ -5951,9 +8193,22 @@ impl Operator for HtmlLinkDiscover {
         Ok(assets)
     }
 
-    fn run(&self, with: &Value, ctx: &OpContext) -> Result<StepOutput> {
-        use crate::ingress_meta::DEFAULT_UA;
+    #[cfg(not(feature = "http-fetch"))]
+    fn missing_feature(&self) -> Option<&'static str> {
+        Some("http-fetch")
+    }
 
+    #[cfg(not(feature = "http-fetch"))]
+    fn run(&self, _with: &Value, _ctx: &OpContext) -> Result<StepOutput> {
+        Err(transport_missing(
+            "html_link_discover",
+            "html_link_discover",
+            "http-fetch",
+        ))
+    }
+
+    #[cfg(feature = "http-fetch")]
+    fn run(&self, with: &Value, ctx: &OpContext) -> Result<StepOutput> {
         let cfg = HtmlLinkDiscoverConfig::parse(with)?;
         let pattern = cfg.compiled_pattern()?;
         let out = ctx.dir.join(&cfg.out);
@@ -5961,10 +8216,9 @@ impl Operator for HtmlLinkDiscover {
             let _ = std::fs::create_dir_all(parent);
         }
 
-        // Default UA first, then Protocol overrides (a `User-Agent` key wins).
-        let mut req = ureq::get(&cfg.url).set("User-Agent", DEFAULT_UA);
-        for (k, v) in &cfg.headers {
-            req = req.set(k, v);
+        let mut req = ureq::get(&cfg.url);
+        for (k, v) in request_headers(&cfg.headers, true) {
+            req = req.set(&k, &v);
         }
         let resp = req
             .call()
@@ -6046,6 +8300,10 @@ struct ArchiveExtractConfig {
     /// Destination directory, relative to the manifest dir. Members are written under
     /// it preserving their real-case relative path.
     dest: String,
+    /// Optional JSON file path, relative to the manifest dir, recording each extracted
+    /// member's zip-recorded date as `[{"member": "<name>", "date": "YYYY-MM-DD"}]`.
+    #[serde(default)]
+    dates: Option<String>,
 }
 
 impl ArchiveExtractConfig {
@@ -6056,6 +8314,13 @@ impl ArchiveExtractConfig {
         if cfg.members.is_empty() && cfg.pattern.is_none() {
             return Err(Error::ManifestValidation(
                 "archive_extract: specify at least one of `members` or `pattern`".to_string(),
+            ));
+        }
+        if let Some(dates) = &cfg.dates
+            && (dates.trim().is_empty() || dates.ends_with('/') || dates.ends_with('\\'))
+        {
+            return Err(Error::ManifestValidation(
+                "archive_extract: `dates` must be a non-empty file path".to_string(),
             ));
         }
         Ok(cfg)
@@ -6073,6 +8338,26 @@ impl ArchiveExtractConfig {
             }),
         }
     }
+    /// What `run` extracts, from where to where, resolved against the Protocol's
+    /// directory.
+    fn extraction(&self, dir: &Path) -> Result<Extraction> {
+        Ok(Extraction {
+            archive: dir.join(&self.archive),
+            dest: dir.join(&self.dest),
+            members: self.members.clone(),
+            pattern: self.compiled_pattern()?,
+            dates: self.dates.as_deref().map(|d| dir.join(d)),
+        })
+    }
+}
+
+/// The arguments an `archive_extract` step hands [`extract_members`].
+struct Extraction {
+    archive: PathBuf,
+    dest: PathBuf,
+    members: Vec<String>,
+    pattern: Option<regex::Regex>,
+    dates: Option<PathBuf>,
 }
 
 /// Whether a zip member is selected: an exact name in `members`, or a `pattern` hit.
@@ -6105,21 +8390,223 @@ fn safe_relative(name: &str) -> Option<PathBuf> {
     Some(rel)
 }
 
+/// One row written into the `dates` JSON file: the zip member's name and the local
+/// date (`YYYY-MM-DD`, no time zone) its central-directory entry records.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+struct ExtractedMemberDate {
+    member: String,
+    date: String,
+}
+
+/// IEEE 802.3 CRC-32, used to verify Info-ZIP Unicode Path (`0x7075`) extra fields
+/// when scanning central directory entries directly.
+fn ieee_crc32(bytes: &[u8]) -> u32 {
+    let mut crc = 0xffff_ffffu32;
+    for &b in bytes {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+/// Decode a CP437 byte sequence (used by zip central directory entries when the UTF-8
+/// flag bit 11 is unset and no Unicode Path extra field applies).
+fn decode_cp437(bytes: &[u8]) -> String {
+    #[rustfmt::skip]
+    const UPPER: [char; 128] = [
+        'Ç', 'ü', 'é', 'â', 'ä', 'à', 'å', 'ç', 'ê', 'ë', 'è', 'ï', 'î', 'ì', 'Ä', 'Å',
+        'É', 'æ', 'Æ', 'ô', 'ö', 'ò', 'û', 'ù', 'ÿ', 'Ö', 'Ü', '¢', '£', '¥', '₧', 'ƒ',
+        'á', 'í', 'ó', 'ú', 'ñ', 'Ñ', 'ª', 'º', '¿', '⌐', '¬', '½', '¼', '¡', '«', '»',
+        '░', '▒', '▓', '│', '┤', '╡', '╢', '╖', '╕', '╣', '║', '╗', '╝', '╜', '╛', '┐',
+        '└', '┴', '┬', '├', '─', '┼', '╞', '╟', '╚', '╔', '╩', '╦', '╠', '═', '╬', '╧',
+        '╨', '╤', '╥', '╙', '╘', '╒', '╓', '╫', '╪', '┘', '┌', '█', '▄', '▌', '▐', '▀',
+        'α', 'ß', 'Γ', 'π', 'Σ', 'σ', 'µ', 'τ', 'Φ', 'Θ', 'Ω', 'δ', '∞', 'φ', 'ε', '∩',
+        '≡', '±', '≥', '≤', '⌠', '⌡', '÷', '≈', '°', '∙', '·', '√', 'ⁿ', '²', '■', '\u{00a0}',
+    ];
+    bytes
+        .iter()
+        .map(|&b| {
+            if b < 0x80 {
+                b as char
+            } else {
+                UPPER[(b - 0x80) as usize]
+            }
+        })
+        .collect()
+}
+
+/// Look up an Info-ZIP Unicode Path extra field (`0x7075`) matching `name_raw`'s CRC-32.
+fn unicode_path_from_extra(extra: &[u8], name_raw: &[u8]) -> Option<String> {
+    let mut pos = 0;
+    while pos + 4 <= extra.len() {
+        let id = u16::from_le_bytes([extra[pos], extra[pos + 1]]);
+        let len = u16::from_le_bytes([extra[pos + 2], extra[pos + 3]]) as usize;
+        pos += 4;
+        if pos + len > extra.len() {
+            break;
+        }
+        let data = &extra[pos..pos + len];
+        pos += len;
+        if id == 0x7075 && data.len() >= 5 && data[0] == 1 {
+            let expected_crc = u32::from_le_bytes([data[1], data[2], data[3], data[4]]);
+            if expected_crc == ieee_crc32(name_raw)
+                && let Ok(s) = std::str::from_utf8(&data[5..])
+            {
+                return Some(s.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Walk the zip's central directory from `cd_start` and return every non-directory
+/// entry's name in archive order, preserving duplicates.
+///
+/// `zip::ZipArchive` indexes entries into a map keyed by name, silently collapsing
+/// duplicate central-directory entries to the last one. Scanning the central directory
+/// records directly lets `archive_extract` detect and refuse a selected member that
+/// appears more than once before extracting or writing anything.
+fn read_central_directory_file_names<R: std::io::Read + std::io::Seek>(
+    reader: &mut R,
+    cd_start: u64,
+) -> Result<Vec<String>> {
+    use std::io::SeekFrom;
+    const CD_MAGIC: [u8; 4] = [0x50, 0x4b, 0x01, 0x02];
+
+    reader
+        .seek(SeekFrom::Start(cd_start))
+        .map_err(|e| fetch_failed(format!("archive_extract: seek central directory: {}", e)))?;
+
+    let mut names = Vec::new();
+    let mut sig = [0u8; 4];
+    loop {
+        if let Err(e) = reader.read_exact(&mut sig) {
+            if e.kind() == std::io::ErrorKind::UnexpectedEof {
+                break;
+            }
+            return Err(fetch_failed(format!(
+                "archive_extract: read central directory: {}",
+                e
+            )));
+        }
+        if sig != CD_MAGIC {
+            break;
+        }
+        let mut rest = [0u8; 42];
+        reader
+            .read_exact(&mut rest)
+            .map_err(|e| fetch_failed(format!("archive_extract: read central header: {}", e)))?;
+        // Offsets relative to the 46-byte header, shifted by 4 bytes for `sig`.
+        let flags = u16::from_le_bytes([rest[4], rest[5]]);
+        let name_len = u16::from_le_bytes([rest[24], rest[25]]) as usize;
+        let extra_len = u16::from_le_bytes([rest[26], rest[27]]) as usize;
+        let comment_len = u16::from_le_bytes([rest[28], rest[29]]) as usize;
+
+        let mut name_raw = vec![0u8; name_len];
+        reader.read_exact(&mut name_raw).map_err(|e| {
+            fetch_failed(format!("archive_extract: read central header name: {}", e))
+        })?;
+        let mut extra_raw = vec![0u8; extra_len];
+        reader.read_exact(&mut extra_raw).map_err(|e| {
+            fetch_failed(format!("archive_extract: read central header extra: {}", e))
+        })?;
+        if comment_len > 0 {
+            reader
+                .seek(SeekFrom::Current(comment_len as i64))
+                .map_err(|e| {
+                    fetch_failed(format!(
+                        "archive_extract: skip central header comment: {}",
+                        e
+                    ))
+                })?;
+        }
+
+        let name = unicode_path_from_extra(&extra_raw, &name_raw).unwrap_or_else(|| {
+            if flags & (1 << 11) != 0 {
+                String::from_utf8_lossy(&name_raw).into_owned()
+            } else {
+                decode_cp437(&name_raw)
+            }
+        });
+        if name.ends_with('/') || name.ends_with('\\') {
+            continue;
+        }
+        names.push(name);
+    }
+    Ok(names)
+}
+
 /// Extract the selected members of a zip `reader` into `dest`: case-preserving on
-/// disk, zip-slip guarded, atomic per-file write. Returns the written paths. Factored
-/// out of `run` so the extraction is unit-testable against an in-memory zip.
+/// disk, zip-slip guarded, atomic per-file write. When `dates_out` is set, also writes
+/// each extracted member's zip-recorded local date (`YYYY-MM-DD`, no time zone) as a
+/// JSON array of `{"member", "date"}` objects sorted by `member`.
+///
+/// Validates all selected members before creating or writing any output: every explicit
+/// entry in `members` must appear in the archive exactly once, no selected member may
+/// appear more than once, and when `dates_out` is set every selected member must carry
+/// a valid date in the archive. Returns the written member paths. Factored out of `run`
+/// so extraction is unit-testable against an in-memory zip.
 fn extract_members<R: std::io::Read + std::io::Seek>(
     reader: R,
     dest: &Path,
     members: &[String],
     pattern: Option<&regex::Regex>,
+    dates_out: Option<&Path>,
 ) -> Result<Vec<PathBuf>> {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    // First validate the zip and read every central-directory file name (preserving
+    // duplicates, which `zip::ZipArchive` collapses into an IndexMap).
+    let archive = zip::ZipArchive::new(reader)
+        .map_err(|e| fetch_failed(format!("archive_extract: open zip: {}", e)))?;
+    let cd_start = archive.central_directory_start();
+    let mut reader = archive.into_inner();
+    let cd_names = read_central_directory_file_names(&mut reader, cd_start)?;
+
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    for name in &cd_names {
+        if member_selected(name, members, pattern) {
+            *counts.entry(name.clone()).or_insert(0) += 1;
+        }
+    }
+    for m in members {
+        let count = counts.get(m).copied().unwrap_or(0);
+        if count != 1 {
+            return Err(fetch_failed(format!(
+                "archive_extract: archive holds {} members named '{}'; expected 1",
+                count, m
+            )));
+        }
+    }
+    for (name, count) in &counts {
+        if *count > 1 {
+            return Err(fetch_failed(format!(
+                "archive_extract: archive holds {} members named '{}'; expected 1",
+                count, name
+            )));
+        }
+    }
+
+    // Re-open the archive (every selected name is now known to be unique) and
+    // pre-validate paths and recorded dates before touching the filesystem.
     let mut archive = zip::ZipArchive::new(reader)
         .map_err(|e| fetch_failed(format!("archive_extract: open zip: {}", e)))?;
-    let mut written = Vec::new();
+
+    struct PlannedMember {
+        index: usize,
+        name: String,
+        rel: PathBuf,
+        date: Option<String>,
+    }
+
+    let mut plan: Vec<PlannedMember> = Vec::new();
+    let mut seen_rel: BTreeSet<PathBuf> = BTreeSet::new();
     for i in 0..archive.len() {
-        let mut entry = archive
-            .by_index(i)
+        let entry = archive
+            .by_index_raw(i)
             .map_err(|e| fetch_failed(format!("archive_extract: read entry {}: {}", i, e)))?;
         if entry.is_dir() {
             continue;
@@ -6134,8 +8621,58 @@ fn extract_members<R: std::io::Read + std::io::Seek>(
                 name
             ))
         })?;
-        let target = dest.join(&rel);
-        if let Some(parent) = target.parent() {
+        if !seen_rel.insert(rel.clone()) {
+            return Err(fetch_failed(format!(
+                "archive_extract: multiple selected members resolve to '{}'",
+                rel.display()
+            )));
+        }
+        if let Some(dp) = dates_out
+            && dest.join(&rel) == dp
+        {
+            return Err(fetch_failed(format!(
+                "archive_extract: dates path '{}' collides with extracted member '{}'",
+                dp.display(),
+                name
+            )));
+        }
+        let date = if dates_out.is_some() {
+            let dt = entry.last_modified().ok_or_else(|| {
+                fetch_failed(format!(
+                    "archive_extract: member '{}' carries no valid date in the archive",
+                    name
+                ))
+            })?;
+            Some(format!(
+                "{:04}-{:02}-{:02}",
+                dt.year(),
+                dt.month(),
+                dt.day()
+            ))
+        } else {
+            None
+        };
+        plan.push(PlannedMember {
+            index: i,
+            name,
+            rel,
+            date,
+        });
+    }
+
+    std::fs::create_dir_all(dest)
+        .map_err(|e| fetch_failed(format!("archive_extract: mkdir {}: {}", dest.display(), e)))?;
+
+    let mut written = Vec::with_capacity(plan.len());
+    let mut recorded_dates = Vec::with_capacity(plan.len());
+    for item in plan {
+        let mut entry = archive.by_index(item.index).map_err(|e| {
+            fetch_failed(format!("archive_extract: read entry {}: {}", item.index, e))
+        })?;
+        let target = dest.join(&item.rel);
+        if let Some(parent) = target.parent()
+            && !parent.as_os_str().is_empty()
+        {
             std::fs::create_dir_all(parent).map_err(|e| {
                 fetch_failed(format!(
                     "archive_extract: mkdir {}: {}",
@@ -6151,8 +8688,9 @@ fn extract_members<R: std::io::Read + std::io::Seek>(
         let mut f = std::fs::File::create(&tmp).map_err(|e| {
             fetch_failed(format!("archive_extract: create {}: {}", tmp.display(), e))
         })?;
-        std::io::copy(&mut entry, &mut f)
-            .map_err(|e| fetch_failed(format!("archive_extract: extract '{}': {}", name, e)))?;
+        std::io::copy(&mut entry, &mut f).map_err(|e| {
+            fetch_failed(format!("archive_extract: extract '{}': {}", item.name, e))
+        })?;
         let _ = f.sync_all();
         drop(f);
         std::fs::rename(&tmp, &target).map_err(|e| {
@@ -6163,7 +8701,50 @@ fn extract_members<R: std::io::Read + std::io::Seek>(
             ))
         })?;
         written.push(target);
+        if let Some(date) = item.date {
+            recorded_dates.push(ExtractedMemberDate {
+                member: item.name,
+                date,
+            });
+        }
     }
+
+    if let Some(dates_path) = dates_out {
+        recorded_dates.sort_by(|a, b| a.member.cmp(&b.member));
+        let mut payload = serde_json::to_string_pretty(&recorded_dates)
+            .map_err(|e| fetch_failed(format!("archive_extract: serialize dates: {}", e)))?;
+        payload.push('\n');
+        if let Some(parent) = dates_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                fetch_failed(format!(
+                    "archive_extract: mkdir {}: {}",
+                    parent.display(),
+                    e
+                ))
+            })?;
+        }
+        let mut tmp_os = dates_path.as_os_str().to_os_string();
+        tmp_os.push(".part");
+        let tmp = PathBuf::from(tmp_os);
+        let mut f = std::fs::File::create(&tmp).map_err(|e| {
+            fetch_failed(format!("archive_extract: create {}: {}", tmp.display(), e))
+        })?;
+        std::io::Write::write_all(&mut f, payload.as_bytes()).map_err(|e| {
+            fetch_failed(format!("archive_extract: write {}: {}", tmp.display(), e))
+        })?;
+        let _ = f.sync_all();
+        drop(f);
+        std::fs::rename(&tmp, dates_path).map_err(|e| {
+            fetch_failed(format!(
+                "archive_extract: rename {}: {}",
+                dates_path.display(),
+                e
+            ))
+        })?;
+    }
+
     Ok(written)
 }
 
@@ -6205,25 +8786,29 @@ impl Operator for ArchiveExtract {
                 );
             }
         }
+        if let Some(dates) = &cfg.dates {
+            assets.record_produces(dates.clone(), crate::asset_kind::AssetKind::File);
+        }
         Ok(assets)
     }
 
     fn run(&self, with: &Value, ctx: &OpContext) -> Result<StepOutput> {
         let cfg = ArchiveExtractConfig::parse(with)?;
-        let pattern = cfg.compiled_pattern()?;
-        let archive_path = ctx.dir.join(&cfg.archive);
-        let dest = ctx.dir.join(&cfg.dest);
-        std::fs::create_dir_all(&dest).map_err(|e| {
-            fetch_failed(format!("archive_extract: mkdir {}: {}", dest.display(), e))
-        })?;
-        let file = std::fs::File::open(&archive_path).map_err(|e| {
+        let plan = cfg.extraction(ctx.dir)?;
+        let file = std::fs::File::open(&plan.archive).map_err(|e| {
             fetch_failed(format!(
                 "archive_extract: open {}: {}",
-                archive_path.display(),
+                plan.archive.display(),
                 e
             ))
         })?;
-        extract_members(file, &dest, &cfg.members, pattern.as_ref())?;
+        extract_members(
+            file,
+            &plan.dest,
+            &plan.members,
+            plan.pattern.as_ref(),
+            plan.dates.as_deref(),
+        )?;
         Ok(StepOutput {
             stderr: String::new(),
             stdout: None,
@@ -6600,6 +9185,122 @@ fn dlt_invocation(cfg: &DltConfig, dir: &Path) -> Result<Vec<String>> {
     if let Some(d) = cfg.page_delay_seconds {
         extra.push("--page-delay-seconds".to_string());
         extra.push(d.to_string());
+    }
+    Ok(uv_run_args(&script.to_string_lossy(), &extra))
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// frictionless_validate (gate) — puts a Data Package descriptor through the
+// Frictionless reference implementation in Python, rather than arc's own
+// reading of it.
+//
+// THE TIER: DuckDB extension first, then Rust, and a managed Python environment
+// (`uv`) only when the tiers above cannot carry the work. Frictionless's
+// reference implementation is a Python library; reimplementing its validation
+// in Rust or DuckDB would validate against arc's reading rather than the
+// standard's own implementation.
+//
+// The script is named `frictionless_validate.py` (never `frictionless.py`,
+// which would shadow `import frictionless` because `uv run --script` puts the
+// script's directory first on `sys.path`). It runs with `OutputMode::Capture`
+// so its refusal notes and version-mismatch errors land in `StepFailed.stderr`
+// on failure and accounted refusals are printed once the step succeeds.
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// The validation script, pinned into the binary. `@1` == these exact bytes.
+const FRICTIONLESS_VALIDATE_PY: &str =
+    include_str!("../operators/frictionless_validate/frictionless_validate.py");
+
+/// The script cache directory `materialize_frozen_script` builds for this
+/// operator. Test-only, for the same reason [`UMAP_PROJECT_CACHE_DIR`] is.
+#[cfg(test)]
+const FRICTIONLESS_VALIDATE_CACHE_DIR: &str = "arcform-op-frictionless_validate-1.0.0";
+
+struct FrictionlessValidate;
+
+#[derive(Deserialize)]
+#[cfg_attr(test, derive(Debug))]
+#[serde(deny_unknown_fields)]
+struct FrictionlessValidateConfig {
+    /// Data Package descriptor JSON file to validate (a `reads` asset).
+    descriptor: String,
+    /// Optional JSON file listing version-pinned expected rejections (a `reads`
+    /// asset when set).
+    #[serde(default)]
+    rejections: Option<String>,
+}
+
+impl FrictionlessValidateConfig {
+    fn parse(with: &Value) -> Result<Self> {
+        let cfg: Self = serde_yaml::from_value(with.clone()).map_err(|e| {
+            Error::ManifestValidation(format!(
+                "frictionless_validate: invalid `with:` config: {}",
+                e
+            ))
+        })?;
+        if cfg.descriptor.trim().is_empty() {
+            return Err(Error::ManifestValidation(
+                "frictionless_validate: `descriptor` must be a non-empty path".to_string(),
+            ));
+        }
+        if let Some(rejections) = &cfg.rejections
+            && rejections.trim().is_empty()
+        {
+            return Err(Error::ManifestValidation(
+                "frictionless_validate: `rejections` must be a non-empty path when set".to_string(),
+            ));
+        }
+        Ok(cfg)
+    }
+}
+
+impl Operator for FrictionlessValidate {
+    fn name(&self) -> &'static str {
+        "frictionless_validate"
+    }
+
+    fn version(&self) -> semver::Version {
+        semver::Version::new(1, 0, 0)
+    }
+
+    fn assets(&self, with: &Value) -> Result<OpAssets> {
+        let cfg = FrictionlessValidateConfig::parse(with)?;
+        let mut assets = OpAssets::default();
+        assets.record_reads(cfg.descriptor.clone(), crate::asset_kind::AssetKind::File);
+        if let Some(rejections) = &cfg.rejections {
+            assets.record_reads(rejections.clone(), crate::asset_kind::AssetKind::File);
+        }
+        Ok(assets)
+    }
+
+    fn run(&self, with: &Value, ctx: &OpContext) -> Result<StepOutput> {
+        let cfg = FrictionlessValidateConfig::parse(with)?;
+        let args = frictionless_validate_invocation(&cfg, ctx.dir)?;
+        run_process(
+            "uv",
+            &args,
+            ctx,
+            OutputMode::Capture,
+            "frictionless_validate",
+        )
+    }
+}
+
+/// The full argv `run` hands `uv`: materialise the frozen script and pass
+/// `--descriptor` plus `--rejections` when configured.
+fn frictionless_validate_invocation(
+    cfg: &FrictionlessValidateConfig,
+    dir: &Path,
+) -> Result<Vec<String>> {
+    let script =
+        materialize_frozen_script("frictionless_validate", "1.0.0", FRICTIONLESS_VALIDATE_PY)?;
+    let mut extra = vec![
+        "--descriptor".to_string(),
+        dir.join(&cfg.descriptor).display().to_string(),
+    ];
+    if let Some(rejections) = &cfg.rejections {
+        extra.push("--rejections".to_string());
+        extra.push(dir.join(rejections).display().to_string());
     }
     Ok(uv_run_args(&script.to_string_lossy(), &extra))
 }
@@ -7748,7 +10449,35 @@ mod tests {
             dotenv: no_dotenv(),
             timeout: None,
             cache: None,
+            packs: HashMap::new(),
         }
+    }
+
+    #[test]
+    fn default_operator_requires_no_packs_and_op_context_resolves_packs() {
+        let reqs = required_packs_for("parquet_export@1", None).unwrap();
+        assert!(reqs.is_empty());
+
+        let dir = Path::new(".");
+        let env = HashMap::new();
+        let mut ctx = test_ctx(dir, &env);
+        let missing = ctx
+            .pack("clip-vit-b32")
+            .expect_err("absent pack must fail")
+            .to_string();
+        assert!(missing.contains("clip-vit-b32"), "{missing}");
+        assert!(missing.contains("not available"), "{missing}");
+
+        let resolved = ResolvedPack {
+            pack_id: "clip-vit-b32".to_string(),
+            revision: "2026-01".to_string(),
+            pack_sha256: "a".repeat(64),
+            policy: crate::local_assets::PackPolicy::Pinned,
+            data_dir: PathBuf::from("/tmp/packs/clip-vit-b32/data"),
+        };
+        ctx.packs
+            .insert("clip-vit-b32".to_string(), resolved.clone());
+        assert_eq!(ctx.pack("clip-vit-b32").unwrap(), &resolved);
     }
 
     #[test]
@@ -7874,6 +10603,14 @@ mod tests {
         serde_json::Value::Object(obj)
     }
 
+    /// A base with two plain columns, `id` and `name`.
+    fn describe_base() -> serde_json::Value {
+        base_descriptor(vec![
+            field("id", serde_json::json!({"type": "string"})),
+            field("name", serde_json::json!({"type": "string"})),
+        ])
+    }
+
     fn base_descriptor(fields: Vec<serde_json::Value>) -> serde_json::Value {
         serde_json::json!({
             "name": "widgets",
@@ -7942,6 +10679,184 @@ mod tests {
         let err = merge_datapackage(base, &overrides)
             .expect_err("a foreignKey naming an absent column must be refused");
         assert!(err.to_string().contains("ghost_column"));
+    }
+
+    #[test]
+    fn merge_datapackage_refuses_an_entry_naming_no_column() {
+        let base = describe_base();
+        let overrides =
+            serde_json::json!({"fields": {"renamed": {"constraints": {"maxLength": 4}}}});
+        let err = merge_datapackage(base, &overrides).unwrap_err().to_string();
+        assert!(
+            err.contains("'renamed' names no column of the Parquet"),
+            "{err}"
+        );
+        // The same entry under the column's real name applies.
+        let overrides = serde_json::json!({"fields": {"id": {"constraints": {"maxLength": 4}}}});
+        assert!(merge_datapackage(describe_base(), &overrides).is_ok());
+    }
+
+    #[test]
+    fn merge_datapackage_refuses_entries_it_could_not_apply() {
+        for (overrides, want) in [
+            (
+                serde_json::json!({"fields": {"id": "a description"}}),
+                "'id' is not a JSON object",
+            ),
+            (
+                serde_json::json!({"fields": [{"name": "id"}]}),
+                "`fields` must be a JSON object",
+            ),
+            (
+                serde_json::json!({"resource": "x.parquet"}),
+                "`resource` must be a JSON object",
+            ),
+            (
+                serde_json::json!({"fields": {"id": {"x-curated-constraints": ["maxLength"]}}}),
+                "sets 'x-curated-constraints'",
+            ),
+            (
+                serde_json::json!({"fields": {"id": {"x-finetype-pattern-fit": {"outcome": "widened", "canonical": "^[0-9]+$"}}}}),
+                "sets 'x-finetype-pattern-fit'",
+            ),
+        ] {
+            let err = merge_datapackage(describe_base(), &overrides)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(want), "{overrides}: {err}");
+        }
+        // A field setting both machine-managed marks reports both in one error, even when
+        // it also sets constraints.
+        let both = serde_json::json!({"fields": {"id": {
+            "constraints": {"pattern": "^[0-9]+$"},
+            "x-curated-constraints": ["pattern"],
+            "x-finetype-pattern-fit": {"outcome": "widened", "canonical": "^[0-9]+$"}
+        }}});
+        let err = merge_datapackage(describe_base(), &both)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("sets 'x-curated-constraints'"), "{err}");
+        assert!(err.contains("sets 'x-finetype-pattern-fit'"), "{err}");
+    }
+
+    #[test]
+    fn merge_datapackage_drops_pattern_fit_when_constraints_are_overridden() {
+        let widened_fit = serde_json::json!({
+            "canonical": "^\\d{4}\\.?\\d{2}(\\.?\\d{2}){0,2}$",
+            "outcome": "widened"
+        });
+        let omitted_fit = serde_json::json!({
+            "canonical": "^[0-9]{5}$",
+            "outcome": "omitted"
+        });
+        let base = base_descriptor(vec![
+            field(
+                "code",
+                serde_json::json!({
+                    "type": "string",
+                    "constraints": {"pattern": "^\\d{4}$|^[0-9]{2}$"},
+                    "x-finetype-pattern-fit": widened_fit,
+                }),
+            ),
+            field(
+                "naics",
+                serde_json::json!({
+                    "type": "string",
+                    "constraints": {"pattern": "^[0-9]{6}$|^[0-9]{4}XX$"},
+                    "x-finetype-pattern-fit": widened_fit,
+                }),
+            ),
+            field(
+                "sitc",
+                serde_json::json!({
+                    "type": "string",
+                    "x-finetype-pattern-fit": omitted_fit,
+                }),
+            ),
+            field(
+                "unit",
+                serde_json::json!({
+                    "type": "string",
+                    "x-finetype-pattern-fit": omitted_fit,
+                }),
+            ),
+            field(
+                "code_display",
+                serde_json::json!({
+                    "type": "string",
+                    "constraints": {"pattern": "^\\d{4}$|^[0-9]{2}$"},
+                    "x-finetype-pattern-fit": widened_fit,
+                }),
+            ),
+            field(
+                "untouched",
+                serde_json::json!({
+                    "type": "string",
+                    "x-finetype-pattern-fit": omitted_fit,
+                }),
+            ),
+        ]);
+        let overrides = serde_json::json!({"fields": {
+            // Curated pattern replaces finetype's widened pattern.
+            "code": {"constraints": {"minLength": 2, "maxLength": 10, "pattern": "^[0-9]{2,10}$"}},
+            // Curated bounds without pattern replace finetype's constraints wholesale.
+            "naics": {"constraints": {"minLength": 6, "maxLength": 6}},
+            // Curated pattern replaces finetype's omitted pattern.
+            "sitc": {"constraints": {"pattern": "^[0-9]{3}[0-9X]{2}$"}},
+            // Empty curated constraints replace finetype's constraints wholesale.
+            "unit": {"constraints": {}},
+            // Prose-only override leaves finetype's constraints and pattern-fit intact.
+            "code_display": {"description": "code as printed"},
+        }});
+
+        let merged = merge_datapackage(base, &overrides).unwrap();
+        let fields = merged["resources"][0]["schema"]["fields"]
+            .as_array()
+            .unwrap();
+        let by = |name: &str| fields.iter().find(|f| f["name"] == name).unwrap();
+
+        for name in ["code", "naics", "sitc", "unit"] {
+            assert_eq!(
+                by(name).get("x-finetype-pattern-fit"),
+                None,
+                "{name}: x-finetype-pattern-fit must be dropped when overrides replace constraints"
+            );
+        }
+        assert_eq!(by("code")["constraints"]["pattern"], "^[0-9]{2,10}$");
+        assert_eq!(
+            by("code")["x-curated-constraints"],
+            serde_json::json!(["maxLength", "minLength", "pattern"])
+        );
+        assert_eq!(by("code_display")["x-finetype-pattern-fit"], widened_fit);
+        assert_eq!(by("untouched")["x-finetype-pattern-fit"], omitted_fit);
+    }
+
+    #[test]
+    fn merge_datapackage_marks_the_constraint_keys_the_sidecar_set() {
+        let overrides = serde_json::json!({"fields": {
+            "id": {"constraints": {"pattern": "[0-9]+", "maxLength": 4}},
+            "name": {"description": "prose only"}
+        }});
+        let merged = merge_datapackage(describe_base(), &overrides).unwrap();
+        let fields = &merged["resources"][0]["schema"]["fields"];
+        assert_eq!(
+            fields[0]["x-curated-constraints"],
+            serde_json::json!(["maxLength", "pattern"])
+        );
+        assert_eq!(fields[1].get("x-curated-constraints"), None);
+    }
+
+    #[test]
+    fn merge_datapackage_refuses_a_merge_that_dropped_an_entry() {
+        // The check is on the output, so a field lacking a value its entry set is named.
+        let fields = vec![serde_json::json!({"name": "id", "type": "string"})];
+        let overrides = serde_json::json!({"id": {"description": "the id"}});
+        let err = check_fields_applied(&fields, overrides.as_object().unwrap())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("'id' → 'description'"), "{err}");
+        let applied = vec![serde_json::json!({"name": "id", "description": "the id"})];
+        assert!(check_fields_applied(&applied, overrides.as_object().unwrap()).is_ok());
     }
 
     #[test]
@@ -8134,7 +11049,7 @@ mod tests {
             "input: t\ndest: o.parquet\ncompression: zstd\nrow_group_size: 122880\norder_by: id",
         );
         assert_eq!(
-            parquet_export_sql(&absent, Path::new("/tmp/o.parquet")),
+            parquet_export_sql(&absent, &absent.metadata, Path::new("/tmp/o.parquet")),
             UNSTAMPED,
             "an export with no `metadata:` must emit the pre-change statement"
         );
@@ -8145,7 +11060,7 @@ mod tests {
             "input: t\ndest: o.parquet\ncompression: zstd\nrow_group_size: 122880\norder_by: id\nmetadata: {}",
         );
         assert_eq!(
-            parquet_export_sql(&empty, Path::new("/tmp/o.parquet")),
+            parquet_export_sql(&empty, &empty.metadata, Path::new("/tmp/o.parquet")),
             UNSTAMPED,
             "an empty `metadata:` map must not emit a KV_METADATA option"
         );
@@ -8156,7 +11071,7 @@ mod tests {
     #[test]
     fn parquet_export_sql_stamps_declared_metadata() {
         let cfg = pq_cfg("input: t\ndest: o.parquet\nmetadata:\n  descriptor: '{\"name\":\"x\"}'");
-        let sql = parquet_export_sql(&cfg, Path::new("/tmp/o.parquet"));
+        let sql = parquet_export_sql(&cfg, &cfg.metadata, Path::new("/tmp/o.parquet"));
         assert_eq!(
             sql,
             "COPY (SELECT * FROM t) TO '/tmp/o.parquet' \
@@ -8175,7 +11090,7 @@ mod tests {
         assert_eq!(sql_string_literal(r#"{"a":"b\c"}"#), r#"'{"a":"b\c"}'"#);
 
         let cfg = pq_cfg("input: t\ndest: o.parquet\nmetadata:\n  \"it's\": \"o'clock\"");
-        let sql = parquet_export_sql(&cfg, Path::new("/tmp/o.parquet"));
+        let sql = parquet_export_sql(&cfg, &cfg.metadata, Path::new("/tmp/o.parquet"));
         assert!(
             sql.contains("KV_METADATA {'it''s': 'o''clock'}"),
             "quotes must be doubled in both key and value; got: {sql}"
@@ -8192,8 +11107,16 @@ mod tests {
             pq_cfg("input: t\ndest: o.parquet\nmetadata:\n  aaa: '1'\n  zzz: '2'");
         let declared_backwards =
             pq_cfg("input: t\ndest: o.parquet\nmetadata:\n  zzz: '2'\n  aaa: '1'");
-        let forwards = parquet_export_sql(&declared_forwards, Path::new("/tmp/o.parquet"));
-        let backwards = parquet_export_sql(&declared_backwards, Path::new("/tmp/o.parquet"));
+        let forwards = parquet_export_sql(
+            &declared_forwards,
+            &declared_forwards.metadata,
+            Path::new("/tmp/o.parquet"),
+        );
+        let backwards = parquet_export_sql(
+            &declared_backwards,
+            &declared_backwards.metadata,
+            Path::new("/tmp/o.parquet"),
+        );
         assert_eq!(
             forwards, backwards,
             "declaration order must not reach the statement"
@@ -8237,6 +11160,7 @@ mod tests {
             dotenv: no_dotenv(),
             timeout: None,
             cache: None,
+            packs: HashMap::new(),
         };
         ParquetExport.run(&with, &ctx).unwrap();
         let dest: String = serde_yaml::from_value::<ParquetExportConfig>(with)
@@ -8398,6 +11322,377 @@ mod tests {
             "the stamped file must be the larger one: {} vs {}",
             s.len(),
             u.len()
+        );
+    }
+
+    // ── parquet_export descriptor ────────────────────────────────────────────
+
+    /// A one-resource descriptor as `datapackage_describe` leaves it: `created`
+    /// from the wall clock, and `bytes`/`hash` measured off the staged export.
+    fn pq_descriptor(created: &str) -> String {
+        // Literal text rather than `json!`, which would sort the keys: the order
+        // here is the one the step must keep.
+        format!(
+            r#"{{
+  "name": "t",
+  "title": "Café codes",
+  "created": "{created}",
+  "resources": [
+    {{
+      "name": "t",
+      "path": "t.parquet",
+      "bytes": 1,
+      "hash": "sha256:stale",
+      "schema": {{
+        "fields": [
+          {{
+            "name": "id"
+          }},
+          {{
+            "name": "name"
+          }}
+        ]
+      }}
+    }}
+  ]
+}}
+"#
+        )
+    }
+
+    fn pq_run_output(dir: &Path, db: &Path, with_yaml: &str) -> Result<StepOutput> {
+        let with: Value = serde_yaml::from_str(with_yaml).unwrap();
+        let env = HashMap::new();
+        let ctx = OpContext {
+            dir,
+            db_path: db,
+            env: &env,
+            dotenv: no_dotenv(),
+            timeout: None,
+            cache: None,
+            packs: HashMap::new(),
+        };
+        ParquetExport.run(&with, &ctx)
+    }
+
+    fn footer_descriptor(path: &Path) -> Option<String> {
+        let conn = duckdb::Connection::open_in_memory().unwrap();
+        conn.query_row(
+            &format!(
+                "SELECT decode(value) FROM parquet_kv_metadata('{}') WHERE decode(key) = 'datapackage.json'",
+                path.display()
+            ),
+            [],
+            |r| r.get::<_, String>(0),
+        )
+        .ok()
+    }
+
+    fn read_json(path: &Path) -> serde_json::Value {
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+    }
+
+    const PQ_DESCRIBED: &str = "input: t\ndest: build/t.parquet\norder_by: id\n\
+        descriptor: stage/described.json\ndescriptor_out: build/datapackage.json";
+
+    #[test]
+    fn parquet_export_descriptor_keys_must_hang_together() {
+        let refused = |yaml: &str, needle: &str| {
+            let with: Value = serde_yaml::from_str(yaml).unwrap();
+            let err = assets_for("parquet_export", Some(&with))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains(needle),
+                "{yaml}: expected `{needle}` in: {err}"
+            );
+        };
+        refused(
+            "input: t\ndest: o.parquet\ndescriptor_out: d.json",
+            "needs `descriptor`",
+        );
+        refused(
+            "input: t\ndest: o.parquet\nresource: t",
+            "needs `descriptor`",
+        );
+        refused(
+            "input: t\ndest: o.parquet\ndescriptor: d.json\ncarry_created_from: p.json",
+            "needs `descriptor_out`",
+        );
+        refused(
+            "input: t\ndest: o.parquet\ndescriptor: d.json\ndescriptor_out: d.json",
+            "rewrites its own input",
+        );
+        refused(
+            "input: t\ndest: o.parquet\ndescriptor: d.json\ndescriptor_out: o.parquet",
+            "both name",
+        );
+        refused(
+            "input: t\ndest: o.parquet\ndescriptor: d.json\nmetadata:\n  datapackage.json: x",
+            "drop one of them",
+        );
+    }
+
+    #[test]
+    fn parquet_export_descriptor_declares_its_files() {
+        let with: Value = serde_yaml::from_str(&format!(
+            "{PQ_DESCRIBED}\ncarry_created_from: build/lake.json"
+        ))
+        .unwrap();
+        let assets = assets_for("parquet_export", Some(&with)).unwrap();
+        assert_eq!(
+            assets.reads,
+            vec!["t", "stage/described.json", "build/lake.json"]
+        );
+        assert_eq!(
+            assets.produces,
+            vec!["build/t.parquet", "build/datapackage.json"]
+        );
+    }
+
+    /// The footer carries the descriptor less `created`, `bytes` and `hash`, and
+    /// the finished descriptor beside the file declares the file's own size and
+    /// digest.
+    #[test]
+    fn parquet_export_writes_the_descriptor_into_the_footer_and_measures_the_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let db = pq_fixture(dir);
+        std::fs::create_dir_all(dir.join("stage")).unwrap();
+        std::fs::write(
+            dir.join("stage/described.json"),
+            pq_descriptor("2026-01-01T00:00:00Z"),
+        )
+        .unwrap();
+
+        pq_run_output(dir, &db, PQ_DESCRIBED).unwrap();
+
+        let parquet = dir.join("build/t.parquet");
+        let embedded = footer_descriptor(&parquet).expect("the footer carries datapackage.json");
+        // The described text less three lines, in its own layout and key order.
+        let expected: String = pq_descriptor("2026-01-01T00:00:00Z")
+            .lines()
+            .filter(|l| {
+                !l.contains("\"created\"") && !l.contains("\"bytes\"") && !l.contains("\"hash\"")
+            })
+            .map(|l| format!("{l}\n"))
+            .collect();
+        assert_eq!(
+            embedded, expected,
+            "the footer copy keeps the descriptor's layout and key order"
+        );
+        let embedded: serde_json::Value = serde_json::from_str(&embedded).unwrap();
+        assert!(embedded.get("created").is_none(), "{embedded}");
+        assert!(embedded["resources"][0].get("bytes").is_none());
+        assert!(embedded["resources"][0].get("hash").is_none());
+        assert_eq!(
+            embedded["resources"][0]["schema"]["fields"][1]["name"],
+            "name"
+        );
+
+        let finished = read_json(&dir.join("build/datapackage.json"));
+        let bytes = std::fs::read(&parquet).unwrap();
+        let (size, hash) = measure_file(&parquet).unwrap();
+        assert_eq!(finished["resources"][0]["bytes"], bytes.len() as u64);
+        assert_eq!(size, bytes.len() as u64);
+        assert_eq!(finished["resources"][0]["hash"], hash.as_str());
+        assert_eq!(
+            hash,
+            format!("sha256:{}", crate::state::content_hash(&bytes)),
+            "the declared hash is the whole file's sha256"
+        );
+        assert_eq!(finished["created"], "2026-01-01T00:00:00Z");
+        // Keys keep their place: `bytes` and `hash` are rewritten where they stood.
+        let text = std::fs::read_to_string(dir.join("build/datapackage.json")).unwrap();
+        let expected = pq_descriptor("2026-01-01T00:00:00Z")
+            .replace("\"bytes\": 1,", &format!("\"bytes\": {size},"))
+            .replace("sha256:stale", &hash);
+        assert_eq!(
+            text, expected,
+            "the finished descriptor keeps the described layout"
+        );
+    }
+
+    /// Two runs over unchanged input write the same bytes, though describe gave
+    /// each a different `created`, and the second keeps the first's `created`.
+    #[test]
+    fn parquet_export_rerun_is_byte_identical_and_keeps_created() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let db = pq_fixture(dir);
+        std::fs::create_dir_all(dir.join("stage")).unwrap();
+        let described = dir.join("stage/described.json");
+
+        std::fs::write(&described, pq_descriptor("2026-01-01T00:00:00Z")).unwrap();
+        pq_run_output(dir, &db, PQ_DESCRIBED).unwrap();
+        let first = std::fs::read(dir.join("build/t.parquet")).unwrap();
+
+        std::fs::write(&described, pq_descriptor("2026-02-02T00:00:00Z")).unwrap();
+        let output = pq_run_output(dir, &db, PQ_DESCRIBED).unwrap();
+        let second = std::fs::read(dir.join("build/t.parquet")).unwrap();
+
+        assert_eq!(first, second, "unchanged input must give the same bytes");
+        let finished = read_json(&dir.join("build/datapackage.json"));
+        assert_eq!(
+            finished["created"], "2026-01-01T00:00:00Z",
+            "an unchanged file keeps the created it was first published with"
+        );
+        assert!(
+            output.stderr.contains("keeps created 2026-01-01T00:00:00Z"),
+            "{}",
+            output.stderr
+        );
+    }
+
+    /// Changed rows make a different file, which takes describe's fresh `created`.
+    #[test]
+    fn parquet_export_changed_data_takes_the_fresh_created() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let db = pq_fixture(dir);
+        std::fs::create_dir_all(dir.join("stage")).unwrap();
+        let described = dir.join("stage/described.json");
+
+        std::fs::write(&described, pq_descriptor("2026-01-01T00:00:00Z")).unwrap();
+        pq_run_output(dir, &db, PQ_DESCRIBED).unwrap();
+
+        duckdb::Connection::open(&db)
+            .unwrap()
+            .execute_batch("INSERT INTO t VALUES (1000, 'name1000');")
+            .unwrap();
+        std::fs::write(&described, pq_descriptor("2026-02-02T00:00:00Z")).unwrap();
+        let output = pq_run_output(dir, &db, PQ_DESCRIBED).unwrap();
+
+        let finished = read_json(&dir.join("build/datapackage.json"));
+        assert_eq!(finished["created"], "2026-02-02T00:00:00Z");
+        assert!(output.stderr.is_empty(), "{}", output.stderr);
+    }
+
+    /// `carry_created_from` names the published copy's descriptor: its `created`
+    /// is kept when its hash is the written file's, and absent it is no error.
+    #[test]
+    fn parquet_export_carries_created_from_a_named_descriptor() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let db = pq_fixture(dir);
+        std::fs::create_dir_all(dir.join("stage")).unwrap();
+        std::fs::write(
+            dir.join("stage/described.json"),
+            pq_descriptor("2026-03-03T00:00:00Z"),
+        )
+        .unwrap();
+        let with = format!("{PQ_DESCRIBED}\ncarry_created_from: lake/t.json");
+
+        // A first publish: nothing to carry from.
+        pq_run_output(dir, &db, &with).unwrap();
+        let finished = read_json(&dir.join("build/datapackage.json"));
+        assert_eq!(finished["created"], "2026-03-03T00:00:00Z");
+
+        // The lake holds this very file, published earlier.
+        let mut lake = finished.clone();
+        lake["created"] = "2025-12-25T00:00:00Z".into();
+        std::fs::create_dir_all(dir.join("lake")).unwrap();
+        std::fs::write(dir.join("lake/t.json"), lake.to_string()).unwrap();
+        pq_run_output(dir, &db, &with).unwrap();
+        assert_eq!(
+            read_json(&dir.join("build/datapackage.json"))["created"],
+            "2025-12-25T00:00:00Z"
+        );
+
+        // A lake copy with another hash vouches for nothing.
+        lake["resources"][0]["hash"] = "sha256:other".into();
+        std::fs::write(dir.join("lake/t.json"), lake.to_string()).unwrap();
+        pq_run_output(dir, &db, &with).unwrap();
+        assert_eq!(
+            read_json(&dir.join("build/datapackage.json"))["created"],
+            "2026-03-03T00:00:00Z"
+        );
+    }
+
+    /// A descriptor of several resources must say which one `dest` is.
+    #[test]
+    fn parquet_export_descriptor_with_several_resources_needs_resource() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let db = pq_fixture(dir);
+        std::fs::create_dir_all(dir.join("stage")).unwrap();
+        let mut two: serde_json::Value =
+            serde_json::from_str(&pq_descriptor("2026-01-01T00:00:00Z")).unwrap();
+        let mut other = two["resources"][0].clone();
+        other["name"] = "u".into();
+        two["resources"].as_array_mut().unwrap().push(other);
+        std::fs::write(dir.join("stage/described.json"), two.to_string()).unwrap();
+
+        let err = pq_run_output(dir, &db, PQ_DESCRIBED)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("2 resources (t, u)"), "{err}");
+
+        pq_run_output(dir, &db, &format!("{PQ_DESCRIBED}\nresource: u")).unwrap();
+        let finished = read_json(&dir.join("build/datapackage.json"));
+        assert!(finished["resources"][0]["hash"] == "sha256:stale");
+        assert!(
+            finished["resources"][1]["hash"]
+                .as_str()
+                .unwrap()
+                .starts_with("sha256:")
+        );
+        assert_ne!(finished["resources"][1]["hash"], "sha256:stale");
+    }
+
+    /// A descriptor, or a previous copy's, that is not a descriptor fails the step,
+    /// naming the key: read as empty, the footer would carry nothing and the
+    /// previous copy's `created` would be lost without a word.
+    #[test]
+    fn parquet_export_refuses_a_descriptor_that_is_not_one() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let db = pq_fixture(dir);
+        std::fs::write(dir.join("not.json"), "not json").unwrap();
+        let refused = pq_run_output(dir, &db, "input: t\ndest: o.parquet\ndescriptor: not.json")
+            .err()
+            .map(|e| e.to_string());
+        assert!(
+            refused
+                .as_deref()
+                .is_some_and(|e| e.contains("`descriptor`")),
+            "{refused:?}"
+        );
+
+        std::fs::create_dir_all(dir.join("stage")).unwrap();
+        std::fs::write(
+            dir.join("stage/described.json"),
+            pq_descriptor("2026-01-01T00:00:00Z"),
+        )
+        .unwrap();
+        let refused = pq_run_output(
+            dir,
+            &db,
+            &format!("{PQ_DESCRIBED}\ncarry_created_from: not.json"),
+        )
+        .err()
+        .map(|e| e.to_string());
+        assert!(
+            refused
+                .as_deref()
+                .is_some_and(|e| e.contains("`carry_created_from`")),
+            "{refused:?}"
+        );
+    }
+
+    /// Without `descriptor_out` the step only embeds; the descriptor is unchanged.
+    #[test]
+    fn parquet_export_descriptor_alone_only_embeds() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let db = pq_fixture(dir);
+        let described = pq_descriptor("2026-01-01T00:00:00Z");
+        std::fs::write(dir.join("d.json"), &described).unwrap();
+        pq_run_output(dir, &db, "input: t\ndest: o.parquet\ndescriptor: d.json").unwrap();
+        assert!(footer_descriptor(&dir.join("o.parquet")).is_some());
+        assert_eq!(
+            std::fs::read_to_string(dir.join("d.json")).unwrap(),
+            described
         );
     }
 
@@ -8595,6 +11890,7 @@ out: build/records.jsonl
             dotenv: no_dotenv(),
             timeout: None,
             cache: None,
+            packs: HashMap::new(),
         };
         match Dlt.run(&with, &ctx) {
             Err(Error::ManifestValidation(m)) => assert_eq!(m, at_load),
@@ -8762,6 +12058,131 @@ out: build/records.jsonl
         assert_eq!(script.file_name().unwrap(), "rest_fetch.py");
         assert_eq!(std::fs::read_to_string(script).unwrap(), DLT_PY);
         assert!(!script.with_file_name("dlt.py").exists());
+    }
+
+    // ── frictionless_validate ────────────────────────────────────────────────
+
+    fn frictionless_validate_refusal(yaml: &str) -> String {
+        let with: Value = serde_yaml::from_str(yaml).unwrap();
+        let at_load = match assets_for("frictionless_validate@1", Some(&with)) {
+            Err(Error::ManifestValidation(m)) => m,
+            other => panic!("manifest load must refuse {yaml}: {other:?}"),
+        };
+        assert!(at_load.starts_with("frictionless_validate: "), "{at_load}");
+        let dir = tempfile::tempdir().unwrap();
+        let env = HashMap::new();
+        let ctx = test_ctx(dir.path(), &env);
+        match FrictionlessValidate.run(&with, &ctx) {
+            Err(Error::ManifestValidation(m)) => assert_eq!(m, at_load),
+            other => panic!("run must refuse {yaml} before spawning uv: {other:?}"),
+        }
+        at_load
+    }
+
+    #[test]
+    fn frictionless_validate_is_in_catalog_and_versioned() {
+        let op = resolve("frictionless_validate@1").unwrap();
+        assert_eq!(op.name(), "frictionless_validate");
+        assert_eq!(op.version(), semver::Version::new(1, 0, 0));
+        assert!(!op.ingress());
+        assert!(!op.publishes());
+        assert!(!op.always_runs());
+        assert!(resolve("frictionless_validate").is_ok());
+        assert!(resolve("frictionless_validate@^1.0").is_ok());
+        assert!(resolve("frictionless_validate@2").is_err());
+    }
+
+    #[test]
+    fn frictionless_validate_declares_reads_and_no_produces() {
+        let minimal: Value = serde_yaml::from_str("descriptor: build/datapackage.json").unwrap();
+        let a = assets_for("frictionless_validate@1", Some(&minimal)).unwrap();
+        assert_eq!(a.reads, vec!["build/datapackage.json".to_string()]);
+        assert_eq!(
+            a.kinds["build/datapackage.json"],
+            crate::asset_kind::AssetKind::File
+        );
+        assert!(a.produces.is_empty());
+
+        let with_rej: Value = serde_yaml::from_str(
+            "descriptor: build/datapackage.json\nrejections: frictionless-rejections.json",
+        )
+        .unwrap();
+        let a = assets_for("frictionless_validate@1", Some(&with_rej)).unwrap();
+        assert_eq!(
+            a.reads,
+            vec![
+                "build/datapackage.json".to_string(),
+                "frictionless-rejections.json".to_string(),
+            ]
+        );
+        assert_eq!(
+            a.kinds["frictionless-rejections.json"],
+            crate::asset_kind::AssetKind::File
+        );
+        assert!(a.produces.is_empty());
+    }
+
+    #[test]
+    fn frictionless_validate_refuses_bad_config() {
+        frictionless_validate_refusal("{}");
+        frictionless_validate_refusal("descriptor: datapackage.json\nextra: 1");
+        let empty_desc = frictionless_validate_refusal("descriptor: '   '");
+        assert!(empty_desc.contains("`descriptor`"), "{empty_desc}");
+        let empty_rej =
+            frictionless_validate_refusal("descriptor: datapackage.json\nrejections: '   '");
+        assert!(empty_rej.contains("`rejections`"), "{empty_rej}");
+    }
+
+    #[test]
+    fn frictionless_validate_invocation_passes_descriptor_and_optional_rejections() {
+        let dir = tempfile::tempdir().unwrap();
+        let minimal = FrictionlessValidateConfig::parse(
+            &serde_yaml::from_str("descriptor: build/datapackage.json").unwrap(),
+        )
+        .unwrap();
+        let argv = frictionless_validate_invocation(&minimal, dir.path()).unwrap();
+        assert_eq!(&argv[0..2], ["run", "--script"]);
+        let script = Path::new(&argv[2]);
+        assert_eq!(script.file_name().unwrap(), "frictionless_validate.py");
+        assert_eq!(
+            std::fs::read_to_string(script).unwrap(),
+            FRICTIONLESS_VALIDATE_PY
+        );
+        assert!(!script.with_file_name("frictionless.py").exists());
+        assert_eq!(
+            &argv[3..],
+            [
+                "--descriptor",
+                &dir.path()
+                    .join("build/datapackage.json")
+                    .display()
+                    .to_string(),
+            ]
+        );
+
+        let with_rej = FrictionlessValidateConfig::parse(
+            &serde_yaml::from_str(
+                "descriptor: build/datapackage.json\nrejections: ../../datasets/frictionless-rejections.json",
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let argv = frictionless_validate_invocation(&with_rej, dir.path()).unwrap();
+        assert_eq!(
+            &argv[3..],
+            [
+                "--descriptor",
+                &dir.path()
+                    .join("build/datapackage.json")
+                    .display()
+                    .to_string(),
+                "--rejections",
+                &dir.path()
+                    .join("../../datasets/frictionless-rejections.json")
+                    .display()
+                    .to_string(),
+            ]
+        );
     }
 
     // ── umap_project ─────────────────────────────────────────────────────────
@@ -8967,15 +12388,14 @@ out: build/records.jsonl
             ]}}]
         });
         let overrides = serde_json::json!({"fields": {"": {"type": "integer"}}});
-        let merged = merge_datapackage(base, &overrides)
-            .expect("a nameless base field must not lend its nomination to the '' block");
-        let fields = merged["resources"][0]["schema"]["fields"]
-            .as_array()
-            .expect("fields survive the merge");
-        // The nameless field is skipped by the per-field loop too, so the `""` block
-        // reaches nothing: no `type` was applied to either field.
-        assert_eq!(fields[0].get("type"), None);
-        assert_eq!(fields[1]["type"], "string");
+        // The nameless field is not a column, so the `""` block names none and is
+        // refused as an entry the step would not apply, never as a contradiction of a
+        // nomination it could only have inherited by being filed under `""`.
+        let err = merge_datapackage(base, &overrides)
+            .expect_err("a block naming no column is refused")
+            .to_string();
+        assert!(err.contains("'' names no column of the Parquet"), "{err}");
+        assert!(!err.contains("nominat"), "{err}");
     }
 
     #[test]
@@ -8990,13 +12410,14 @@ out: build/records.jsonl
         );
     }
 
-    /// 1.1.0 added `nominations:`. `@1` must still resolve, which is what keeps the
+    /// 1.1.0 added `nominations:`; 1.2.0 holds the descriptor to the data, refuses an
+    /// overrides entry it did not apply and marks curated constraints. `@1` must still resolve, which is what keeps the
     /// four published Protocols and every manifest string in the tests loading.
     #[test]
     fn datapackage_describe_is_in_catalog_and_versioned() {
         let op = resolve("datapackage_describe@1").expect("datapackage_describe@1 resolves");
         assert_eq!(op.name(), "datapackage_describe");
-        assert_eq!(op.version(), semver::Version::new(1, 1, 0));
+        assert_eq!(op.version(), semver::Version::new(1, 2, 0));
     }
 
     #[test]
@@ -9549,6 +12970,15 @@ out: build/records.jsonl
                         DLT_CACHE_DIR,
                     )
                 }
+                "frictionless_validate" => {
+                    let with: Value = serde_yaml::from_str("descriptor: datapackage.json").unwrap();
+                    (
+                        FrictionlessValidate
+                            .run(&with, &ctx)
+                            .expect_err("a script cache that cannot be written must stop the step"),
+                        FRICTIONLESS_VALIDATE_CACHE_DIR,
+                    )
+                }
                 other => panic!("no operator called `{other}` to drive"),
             };
             let msg = err.to_string();
@@ -9577,6 +13007,11 @@ out: build/records.jsonl
             ("text_embed", TEXT_EMBED_CACHE_DIR, "text_embed.py"),
             ("splink", SPLINK_CACHE_DIR, "splink.py"),
             ("dlt", DLT_CACHE_DIR, DLT_SCRIPT_FILE),
+            (
+                "frictionless_validate",
+                FRICTIONLESS_VALIDATE_CACHE_DIR,
+                "frictionless_validate.py",
+            ),
         ] {
             let block_the_directory = tempfile::tempdir().unwrap();
             std::fs::write(block_the_directory.path().join(cache_dir), b"in the way").unwrap();
@@ -10338,10 +13773,47 @@ out: build/records.jsonl
         assert!(assets_for("finetype_validate", Some(&bogus)).is_err());
     }
 
+    /// A drift contract that was deleted or never written must fail the gate, not pass
+    /// it: `finetype_validate` given a path with nothing at it reports no columns, which reads
+    /// as zero rejects. The refusal is non-retryable (a missing file will still be
+    /// missing on the next attempt) and names the path it looked at. No finetype
+    /// extension is needed: the schema is checked before the extension is resolved.
+    #[test]
+    fn finetype_validate_fails_when_its_schema_file_is_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("a_directory.json")).unwrap();
+        let env = HashMap::new();
+        let ctx = test_ctx(dir.path(), &env);
+        let op = resolve("finetype_validate").unwrap();
+
+        for schema in ["schema.finetype.json", "a_directory.json"] {
+            let with: Value =
+                serde_yaml::from_str(&format!("parquet: build/data.parquet\nschema: {schema}"))
+                    .unwrap();
+            match op.run(&with, &ctx) {
+                Err(Error::StepExecution { step, source }) => {
+                    assert_eq!(step, "finetype_validate");
+                    assert_eq!(source.kind(), std::io::ErrorKind::NotFound);
+                    let msg = source.to_string();
+                    let expected = dir.path().join(schema).display().to_string();
+                    assert!(msg.contains(&expected), "must name {expected}; got:\n{msg}");
+                    assert!(
+                        msg.contains(&dir.path().display().to_string()),
+                        "must name the Protocol folder; got:\n{msg}"
+                    );
+                }
+                other => panic!(
+                    "{schema}: expected a non-retryable StepExecution, got {:?}",
+                    other.map(|_| ())
+                ),
+            }
+        }
+    }
+
     /// The finetype DuckDB extension the in-engine gate LOADs, or `None` to skip.
     ///
-    /// `ci.yml` stages the published community build and sets
-    /// `ARCFORM_REQUIRE_FINETYPE_EXT=1`. With that set a missing extension PANICS
+    /// `ci.yml` stages the extension pinned by `FINETYPE_EXT_VERSION`, release.yml the
+    /// community build, and both set `ARCFORM_REQUIRE_FINETYPE_EXT=1`. With that set a missing extension PANICS
     /// instead of skipping: a staging step that is deleted, renamed or silently starts
     /// resolving nothing would otherwise turn every test below back into a skip, and a
     /// skip reads as `ok` to everything except a human counting the test summary.
@@ -10426,7 +13898,7 @@ out: build/records.jsonl
         )
         .unwrap();
         // DRIFT schema: a closed enum that does NOT contain "GB" — the second row
-        // violates it, so ft_validate reports a reject and the gate must fail closed.
+        // violates it, so finetype_validate reports a reject and the gate must fail closed.
         std::fs::write(
             dir.path().join("drift.json"),
             r#"{"$schema":"https://json-schema.org/draft/2020-12/schema","properties":{"code":{"type":"string","enum":["US"]}}}"#,
@@ -10641,7 +14113,7 @@ out: build/records.jsonl
         };
         let dir = tempfile::tempdir().unwrap();
         let exact = "a".repeat(DRIFT_VALUE_WIDTH);
-        // Past BOTH bounds: the sampled-value width and the width of ft_validate's own
+        // Past BOTH bounds: the sampled-value width and the width of finetype_validate's own
         // message, which quotes the same cell back inside a sentence.
         let over = "b".repeat(DRIFT_VALUE_WIDTH + DRIFT_MESSAGE_WIDTH);
         write_parquet(
@@ -10675,7 +14147,7 @@ out: build/records.jsonl
             "a value past the display bound is cut to the bound and marked; \
              got:\n{stderr}"
         );
-        // ft_validate's own message quotes the cell too, and is cut at its own bound.
+        // finetype_validate's own message quotes the cell too, and is cut at its own bound.
         assert!(
             stderr.contains(&format!("\"{}…", "b".repeat(DRIFT_MESSAGE_WIDTH - 1))),
             "the validator's own message is cut at its bound; got:\n{stderr}"
@@ -10686,7 +14158,7 @@ out: build/records.jsonl
         );
     }
 
-    /// `ft_validate` counting rejects while the per-cell re-query finds none is a
+    /// `finetype_validate` counting rejects while the per-cell re-query finds none is a
     /// disagreement between two validators, and the message says so rather than
     /// printing an empty list that reads like "no values".
     ///
@@ -10722,7 +14194,240 @@ out: build/records.jsonl
         );
     }
 
-    #[cfg(feature = "http-fetch")]
+    #[test]
+    fn resolve_finetype_ext_precedence_relative_join_and_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let rel = "ext/finetype.duckdb_extension";
+        let ext_file = dir.path().join(rel);
+        std::fs::create_dir_all(ext_file.parent().unwrap()).unwrap();
+        std::fs::write(&ext_file, b"stub").unwrap();
+
+        let env_dir = tempfile::tempdir().unwrap();
+        let env_file = env_dir.path().join("finetype.duckdb_extension");
+        std::fs::write(&env_file, b"stub").unwrap();
+
+        // Neither configured (nor blank values): falls back to DuckDB's community extension.
+        assert_eq!(
+            resolve_finetype_ext_from(None, Some(dir.path()), None).unwrap(),
+            FinetypeExtension::Community
+        );
+        assert_eq!(
+            resolve_finetype_ext_from(Some("  "), Some(dir.path()), Some("")).unwrap(),
+            FinetypeExtension::Community
+        );
+
+        // Relative `extension:` joins against the Protocol folder, not the process CWD.
+        assert_eq!(
+            resolve_finetype_ext_from(Some(rel), Some(dir.path()), None).unwrap(),
+            FinetypeExtension::File(ext_file.clone())
+        );
+
+        // `extension:` wins over `FINETYPE_DUCKDB_EXT`, even if the env var points elsewhere.
+        assert_eq!(
+            resolve_finetype_ext_from(
+                Some(rel),
+                Some(dir.path()),
+                Some("/nonexistent/finetype.duckdb_extension"),
+            )
+            .unwrap(),
+            FinetypeExtension::File(ext_file.clone())
+        );
+
+        // Absolute `extension:` works without duplicating the Protocol folder.
+        assert_eq!(
+            resolve_finetype_ext_from(Some(ext_file.to_str().unwrap()), Some(dir.path()), None)
+                .unwrap(),
+            FinetypeExtension::File(ext_file.clone())
+        );
+
+        // `FINETYPE_DUCKDB_EXT` is used when `extension:` is omitted.
+        assert_eq!(
+            resolve_finetype_ext_from(None, Some(dir.path()), Some(env_file.to_str().unwrap()))
+                .unwrap(),
+            FinetypeExtension::File(env_file)
+        );
+
+        // Missing relative `extension:` fails closed, naming the resolved path, the
+        // Protocol folder, and what to do instead.
+        let (kind, msg) =
+            resolve_finetype_ext_from(Some("ext/missing.duckdb_extension"), Some(dir.path()), None)
+                .unwrap_err();
+        assert_eq!(kind, std::io::ErrorKind::NotFound);
+        assert!(
+            msg.contains(
+                &dir.path()
+                    .join("ext/missing.duckdb_extension")
+                    .display()
+                    .to_string()
+            ),
+            "missing relative extension error must name the resolved path; got:\n{msg}"
+        );
+        assert!(
+            msg.contains(&dir.path().display().to_string()),
+            "missing relative extension error must name the Protocol folder; got:\n{msg}"
+        );
+        assert!(
+            msg.contains("FINETYPE_DUCKDB_EXT") && msg.contains("community"),
+            "missing relative extension error must say what to do; got:\n{msg}"
+        );
+
+        // Missing absolute `extension:` fails closed and says what to do.
+        let missing_abs = dir.path().join("no-such.duckdb_extension");
+        let (kind, msg) =
+            resolve_finetype_ext_from(Some(missing_abs.to_str().unwrap()), Some(dir.path()), None)
+                .unwrap_err();
+        assert_eq!(kind, std::io::ErrorKind::NotFound);
+        assert!(msg.contains(&missing_abs.display().to_string()), "{msg}");
+        assert!(
+            msg.contains("FINETYPE_DUCKDB_EXT") && msg.contains("community"),
+            "{msg}"
+        );
+
+        // Missing `FINETYPE_DUCKDB_EXT` fails closed and says what to do.
+        let (kind, msg) =
+            resolve_finetype_ext_from(None, Some(dir.path()), Some(missing_abs.to_str().unwrap()))
+                .unwrap_err();
+        assert_eq!(kind, std::io::ErrorKind::NotFound);
+        assert!(msg.contains(&missing_abs.display().to_string()), "{msg}");
+        assert!(
+            msg.contains("FINETYPE_DUCKDB_EXT") && msg.contains("community"),
+            "{msg}"
+        );
+
+        // Process env var wiring: when FINETYPE_DUCKDB_EXT is set in this process,
+        // `resolve_finetype_ext(None, None)` reads it rather than dropping it.
+        if let Ok(env_val) = std::env::var("FINETYPE_DUCKDB_EXT")
+            && !env_val.trim().is_empty()
+            && Path::new(&env_val).exists()
+        {
+            assert_eq!(
+                resolve_finetype_ext(None, None).unwrap(),
+                FinetypeExtension::File(PathBuf::from(env_val))
+            );
+        }
+    }
+
+    #[test]
+    fn load_finetype_community_failure_says_what_to_do() {
+        let bad = tempfile::NamedTempFile::new().unwrap();
+        let conn = duckdb::Connection::open_in_memory().unwrap();
+        conn.execute_batch(&format!(
+            "SET extension_directory = '{}';",
+            sql_lit(&bad.path().display().to_string())
+        ))
+        .unwrap();
+        let err = load_finetype_community(&conn).unwrap_err();
+        assert!(
+            err.contains("LOAD failed:") && err.contains("INSTALL/LOAD failed:"),
+            "error must include both LOAD and INSTALL/LOAD errors; got:\n{err}"
+        );
+        assert!(
+            err.contains("INSTALL finetype FROM community"),
+            "error must name the install command; got:\n{err}"
+        );
+        assert!(
+            err.contains("FINETYPE_DUCKDB_EXT"),
+            "error must name FINETYPE_DUCKDB_EXT; got:\n{err}"
+        );
+    }
+
+    /// A finetype extension already cached from a non-community origin (e.g. a mirror)
+    /// must still load through `LOAD finetype;` without triggering DuckDB's origin-mismatch
+    /// refusal from `INSTALL finetype FROM community;`.
+    #[test]
+    #[ignore = "reads the community finetype build from DuckDB's cache; release.yml runs it against the live registry"]
+    fn load_finetype_community_loads_cached_extension_from_other_origin() {
+        let probe = duckdb::Connection::open_in_memory().unwrap();
+        if probe.execute_batch("LOAD finetype;").is_err() {
+            assert!(
+                std::env::var_os("ARCFORM_REQUIRE_FINETYPE_EXT").is_none(),
+                "ARCFORM_REQUIRE_FINETYPE_EXT is set, so finetype must be cached"
+            );
+            return;
+        }
+        let (install_path, version, platform): (String, String, String) = probe
+            .query_row(
+                "SELECT (SELECT install_path FROM duckdb_extensions() WHERE extension_name = 'finetype'), \
+                        version(), \
+                        (SELECT platform FROM pragma_platform())",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        let ext_src = PathBuf::from(&install_path);
+        let info_src = PathBuf::from(format!("{install_path}.info"));
+        if !ext_src.exists() || !info_src.exists() {
+            return;
+        }
+        let scratch = tempfile::tempdir().unwrap();
+        let cache_dir = scratch.path().join(&version).join(&platform);
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        std::fs::copy(&ext_src, cache_dir.join("finetype.duckdb_extension")).unwrap();
+        // Rewrite the repository URL in the binary `.info` sidecar with a same-length
+        // URL so DuckDB reads a valid `.info` with a non-community origin.
+        let mut info_bytes = std::fs::read(&info_src).unwrap();
+        let old_url = b"http://community-extensions.duckdb.org";
+        let new_url = b"http://other-ext-repository.duckdb.org";
+        assert_eq!(old_url.len(), new_url.len());
+        let mut replaced = 0usize;
+        while let Some(pos) = info_bytes.windows(old_url.len()).position(|w| w == old_url) {
+            info_bytes[pos..pos + old_url.len()].copy_from_slice(new_url);
+            replaced += 1;
+        }
+        assert!(replaced > 0, "expected community repository URL in .info");
+        std::fs::write(
+            cache_dir.join("finetype.duckdb_extension.info"),
+            &info_bytes,
+        )
+        .unwrap();
+
+        let conn = duckdb::Connection::open_in_memory().unwrap();
+        conn.execute_batch(&format!(
+            "SET extension_directory = '{}';",
+            sql_lit(&scratch.path().display().to_string())
+        ))
+        .unwrap();
+        // Control: raw `INSTALL finetype FROM community` refuses the different origin.
+        assert!(
+            conn.execute_batch("INSTALL finetype FROM community;")
+                .is_err(),
+            "control check: DuckDB should refuse INSTALL FROM community on a non-community origin"
+        );
+        // Our loader tries `LOAD finetype;` first, so the cached extension loads cleanly.
+        load_finetype_community(&conn).expect("cached finetype from another origin must load");
+    }
+
+    #[test]
+    fn finetype_validate_missing_relative_extension_names_protocol_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        // The schema is checked first, so it must exist for the extension to be reached.
+        std::fs::write(dir.path().join("schema.json"), "{}").unwrap();
+        let env = HashMap::new();
+        let ctx = test_ctx(dir.path(), &env);
+        let op = resolve("finetype_validate").unwrap();
+        let with: Value = serde_yaml::from_str(
+            "parquet: data.parquet\nschema: schema.json\nextension: ext/missing.duckdb_extension",
+        )
+        .unwrap();
+        match op.run(&with, &ctx) {
+            Err(Error::StepExecution { source, .. }) => {
+                let msg = source.to_string();
+                assert!(
+                    msg.contains(&dir.path().display().to_string()),
+                    "missing relative extension error must name the Protocol folder; got:\n{msg}"
+                );
+                assert!(
+                    msg.contains("ext/missing.duckdb_extension"),
+                    "missing relative extension error must name the path; got:\n{msg}"
+                );
+            }
+            other => panic!(
+                "expected non-retryable StepExecution, got {:?}",
+                other.map(|_| ())
+            ),
+        }
+    }
+
     #[test]
     fn http_fetch_declares_only_its_output() {
         // Ingress produces the local artifact and reads no graph node (the
@@ -10741,14 +14446,116 @@ out: build/records.jsonl
         assert!(resolve("archive_extract@^1.0").is_ok());
     }
 
-    #[cfg(feature = "http-fetch")]
     #[test]
     fn html_link_discover_is_in_catalog() {
         assert!(resolve("html_link_discover@1").is_ok());
         assert!(resolve("html_link_discover@2").is_err()); // version not satisfied
     }
 
-    #[cfg(feature = "http-fetch")]
+    /// Each operator a transport feature carries, with a `with:` block it accepts.
+    const TRANSPORT_OPERATORS: [(&str, &str, bool, &str); 5] = [
+        (
+            "http_fetch",
+            "http-fetch",
+            cfg!(feature = "http-fetch"),
+            "url: https://x.invalid/a.csv\nout: build/a.csv",
+        ),
+        (
+            "html_link_discover",
+            "http-fetch",
+            cfg!(feature = "http-fetch"),
+            "url: https://x.invalid/\npattern: 'a.*\\.zip'\nout: build/urls.txt",
+        ),
+        (
+            "ducklake_write",
+            "http-fetch",
+            cfg!(feature = "http-fetch"),
+            "public_base: https://lake.example/\ncatalog: catalog/t.ducklake\ndata_path: lake/\n\
+             local_catalog: build/lake/t.ducklake\ntables:\n  - table: demo.codes\n    \
+             from: data/codes.parquet\n    descriptor: codes.json\ncredential:\n  type: r2\n  \
+             bucket: b\n  env: { key_id: K, secret: S, account_id: A }",
+        ),
+        (
+            "lake_descriptor",
+            "http-fetch",
+            cfg!(feature = "http-fetch"),
+            "catalog: lake/open.ducklake\nall: build/all.json",
+        ),
+        (
+            "opendal_fetch",
+            "opendal",
+            cfg!(feature = "opendal"),
+            "from: s3://bucket/a.parquet\nto: build/a.parquet",
+        ),
+    ];
+
+    // A build without a transport still knows the operators it carries: each is in the
+    // catalog, validates its `with:`, declares its assets and is described, in every
+    // build. Only running one needs the feature, and a build without it says which.
+    #[test]
+    fn a_transport_operator_is_described_in_every_build_and_runs_only_with_its_feature() {
+        for (name, feature, built, with) in TRANSPORT_OPERATORS {
+            let with: Value = serde_yaml::from_str(with).unwrap();
+            let op = resolve(&format!("{name}@1")).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert!(catalog_names().contains(&name), "{name}");
+            let assets = op.assets(&with).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert!(
+                !assets.produces.is_empty() || !assets.reads.is_empty(),
+                "{name} declares its assets"
+            );
+            assert!(description(name).is_some(), "{name} is described");
+            assert!(with_schema(name).is_some(), "{name} has a `with:` schema");
+            assert_eq!(op.missing_feature(), (!built).then_some(feature), "{name}");
+            if !built {
+                let dir = tempfile::tempdir().unwrap();
+                let ctx = OpContext {
+                    dir: dir.path(),
+                    db_path: &dir.path().join("t.duckdb"),
+                    env: &HashMap::new(),
+                    dotenv: no_dotenv(),
+                    timeout: None,
+                    cache: None,
+                    packs: HashMap::new(),
+                };
+                let err = op.run(&with, &ctx).expect_err(name).to_string();
+                assert!(
+                    err.contains(&format!("`{feature}` feature")),
+                    "{name}: {err}"
+                );
+                assert!(
+                    std::fs::read_dir(dir.path()).unwrap().next().is_none(),
+                    "{name}"
+                );
+            }
+        }
+    }
+
+    // A run refuses a step this build cannot run before any step runs, naming the
+    // step and the feature, where the manifest itself still loads.
+    #[test]
+    fn a_run_refuses_an_operator_its_build_cannot_run_before_any_step() {
+        for (name, feature, built, with) in TRANSPORT_OPERATORS {
+            let indented: String = with.lines().map(|l| format!("\n      {l}")).collect();
+            let yaml = format!(
+                "name: t\nsteps:\n  - name: first\n    command: echo hi\n  \
+                 - name: fetch\n    op: {name}@1\n    with:{indented}\n"
+            );
+            let manifest = crate::manifest::Manifest::from_yaml_str(&yaml)
+                .unwrap_or_else(|e| panic!("{name} loads: {e}\n{yaml}"));
+            let refused = refuse_unrunnable(&manifest);
+            if built {
+                refused.unwrap_or_else(|e| panic!("{name}: {e}"));
+            } else {
+                let err = refused.expect_err(name).to_string();
+                assert!(err.contains("step 'fetch'"), "{name}: {err}");
+                assert!(
+                    err.contains(&format!("`{feature}` feature")),
+                    "{name}: {err}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn html_link_discover_declares_only_its_output() {
         let with: Value = serde_yaml::from_str(
@@ -10760,7 +14567,6 @@ out: build/records.jsonl
         assert!(a.reads.is_empty());
     }
 
-    #[cfg(feature = "http-fetch")]
     #[test]
     fn html_link_discover_rejects_bad_config() {
         // missing required `out`
@@ -10884,6 +14690,25 @@ out: build/records.jsonl
         );
     }
 
+    /// A step's run takes its extraction from `extraction`, so a `pattern` that is
+    /// no regex is refused there, and never read as selecting nothing.
+    #[test]
+    fn archive_extract_extraction_refuses_a_pattern_that_is_no_regex() {
+        let with: Value =
+            serde_yaml::from_str("archive: a.zip\npattern: '(unclosed'\ndest: out").unwrap();
+        let cfg = ArchiveExtractConfig::parse(&with).expect("the config reads");
+        let refused = cfg
+            .extraction(Path::new("/protocol"))
+            .err()
+            .map(|e| e.to_string());
+        assert!(
+            refused
+                .as_deref()
+                .is_some_and(|e| e.contains("invalid `pattern` regex")),
+            "an extraction from a pattern that is no regex must be refused, got {refused:?}"
+        );
+    }
+
     #[test]
     fn archive_extract_rejects_bad_config() {
         // neither `members` nor `pattern` — nothing to select
@@ -10895,6 +14720,13 @@ out: build/records.jsonl
         assert!(assets_for("archive_extract", Some(&bad)).is_err());
         // invalid `pattern` regex
         let bad: Value = serde_yaml::from_str("archive: a.zip\npattern: '('\ndest: out").unwrap();
+        assert!(assets_for("archive_extract", Some(&bad)).is_err());
+        // blank or directory-shaped `dates` path
+        let bad: Value =
+            serde_yaml::from_str("archive: a.zip\nmembers: [x]\ndest: out\ndates: ''").unwrap();
+        assert!(assets_for("archive_extract", Some(&bad)).is_err());
+        let bad: Value =
+            serde_yaml::from_str("archive: a.zip\nmembers: [x]\ndest: out\ndates: build/").unwrap();
         assert!(assets_for("archive_extract", Some(&bad)).is_err());
     }
 
@@ -10950,8 +14782,14 @@ out: build/records.jsonl
             "REGISTRANT.tsv".to_string(),
             "FUND_REPORTED_INFO.tsv".to_string(),
         ];
-        let written =
-            extract_members(std::io::Cursor::new(&zip_bytes), dir.path(), &members, None).unwrap();
+        let written = extract_members(
+            std::io::Cursor::new(&zip_bytes),
+            dir.path(),
+            &members,
+            None,
+            None,
+        )
+        .unwrap();
         assert_eq!(written.len(), 2);
 
         // Real (upper) case preserved on disk; content round-trips through DEFLATE.
@@ -10979,8 +14817,14 @@ out: build/records.jsonl
             zip::CompressionMethod::Deflated,
         );
         let re = regex::Regex::new(r"\.tsv$").unwrap();
-        let written =
-            extract_members(std::io::Cursor::new(&zip_bytes), dir.path(), &[], Some(&re)).unwrap();
+        let written = extract_members(
+            std::io::Cursor::new(&zip_bytes),
+            dir.path(),
+            &[],
+            Some(&re),
+            None,
+        )
+        .unwrap();
         assert_eq!(written.len(), 2);
         assert!(dir.path().join("REGISTRANT.tsv").exists());
         assert!(!dir.path().join("readme.txt").exists());
@@ -10992,7 +14836,13 @@ out: build/records.jsonl
         // A hostile member named `../evil.txt`.
         let zip_bytes = build_zip(&[("../evil.txt", b"pwned")], zip::CompressionMethod::Stored);
         let re = regex::Regex::new("evil").unwrap();
-        let res = extract_members(std::io::Cursor::new(&zip_bytes), dir.path(), &[], Some(&re));
+        let res = extract_members(
+            std::io::Cursor::new(&zip_bytes),
+            dir.path(),
+            &[],
+            Some(&re),
+            None,
+        );
         // Invariant: whether the writer stored `../evil.txt` verbatim (→ guard rejects,
         // `Err`) or normalised it (→ lands safely inside `dest`), nothing is ever
         // written to the traversal target outside `dest`.
@@ -11004,7 +14854,397 @@ out: build/records.jsonl
         );
     }
 
-    #[cfg(feature = "opendal")]
+    type DosStamp = (u16, u8, u8, u8, u8, u8);
+
+    struct DatedZipEntry<'a> {
+        name: &'a str,
+        bytes: &'a [u8],
+        dos_time: DosStamp,
+        utc_mtime: Option<u32>,
+    }
+
+    /// Build an in-memory zip whose entries carry explicit MS-DOS dates and optional
+    /// extended-timestamp (`0x5455`) UTC mtimes.
+    fn build_dated_zip(entries: &[DatedZipEntry<'_>]) -> Vec<u8> {
+        use std::io::{Cursor, Write};
+        let mut buf = Vec::new();
+        {
+            let mut zw = zip::ZipWriter::new(Cursor::new(&mut buf));
+            for entry in entries {
+                let (y, m, d, hh, mm, ss) = entry.dos_time;
+                let dt = zip::DateTime::from_date_and_time(y, m, d, hh, mm, ss).unwrap();
+                let mut opts = zip::write::FullFileOptions::default()
+                    .compression_method(zip::CompressionMethod::Deflated)
+                    .last_modified_time(dt);
+                if let Some(utc) = entry.utc_mtime {
+                    let mut payload = [0u8; 5];
+                    payload[0] = 1; // flags: modification time present
+                    payload[1..5].copy_from_slice(&utc.to_le_bytes());
+                    opts.add_extra_data(0x5455, payload, false).unwrap();
+                }
+                zw.start_file(entry.name, opts).unwrap();
+                zw.write_all(entry.bytes).unwrap();
+            }
+            zw.finish().unwrap();
+        }
+        buf
+    }
+
+    /// Build a valid zip containing duplicate central-directory entries with the same
+    /// name by writing distinct placeholder names of equal byte length and rewriting
+    /// them to `duplicate_name` (CRC-32 covers file content only, not the filename).
+    fn build_duplicate_member_zip(
+        duplicate_name: &str,
+        first: (&[u8], DosStamp),
+        second: (&[u8], DosStamp),
+        extra: &[DatedZipEntry<'_>],
+    ) -> Vec<u8> {
+        let mut alt = duplicate_name.as_bytes().to_vec();
+        alt[0] = if alt[0] == b'X' { b'Y' } else { b'X' };
+        let alt_name = String::from_utf8(alt).unwrap();
+
+        let mut entries = vec![
+            DatedZipEntry {
+                name: duplicate_name,
+                bytes: first.0,
+                dos_time: first.1,
+                utc_mtime: None,
+            },
+            DatedZipEntry {
+                name: alt_name.as_str(),
+                bytes: second.0,
+                dos_time: second.1,
+                utc_mtime: None,
+            },
+        ];
+        for e in extra {
+            entries.push(DatedZipEntry {
+                name: e.name,
+                bytes: e.bytes,
+                dos_time: e.dos_time,
+                utc_mtime: e.utc_mtime,
+            });
+        }
+        let mut bytes = build_dated_zip(&entries);
+        let needle = alt_name.as_bytes();
+        let replacement = duplicate_name.as_bytes();
+        let mut hits = 0;
+        for i in 0..=bytes.len().saturating_sub(needle.len()) {
+            if &bytes[i..i + needle.len()] == needle {
+                bytes[i..i + needle.len()].copy_from_slice(replacement);
+                hits += 1;
+            }
+        }
+        assert!(
+            hits >= 2,
+            "expected local + central header hits, got {hits}"
+        );
+        bytes
+    }
+
+    #[test]
+    fn archive_extract_declares_dates_as_produced_file() {
+        let with_members: Value = serde_yaml::from_str(
+            "archive: build/sbsdf.zip\nmembers: [econcord.txt]\ndest: build/sbsdf\ndates: build/sbsdf_dates.json",
+        )
+        .unwrap();
+        let a = assets_for("archive_extract", Some(&with_members)).unwrap();
+        assert_eq!(a.reads, vec!["build/sbsdf.zip".to_string()]);
+        assert_eq!(
+            a.produces,
+            vec![
+                "build/sbsdf/econcord.txt".to_string(),
+                "build/sbsdf_dates.json".to_string(),
+            ]
+        );
+        assert_eq!(
+            a.kinds.get("build/sbsdf_dates.json"),
+            Some(&crate::asset_kind::AssetKind::File)
+        );
+
+        let with_pattern: Value = serde_yaml::from_str(
+            "archive: build/sbsdf.zip\npattern: '\\.txt$'\ndest: build/sbsdf\ndates: build/sbsdf_dates.json",
+        )
+        .unwrap();
+        let a = assets_for("archive_extract", Some(&with_pattern)).unwrap();
+        assert_eq!(
+            a.produces,
+            vec![
+                "build/sbsdf".to_string(),
+                "build/sbsdf_dates.json".to_string(),
+            ]
+        );
+        assert_eq!(
+            a.kinds.get("build/sbsdf"),
+            Some(&crate::asset_kind::AssetKind::Directory)
+        );
+        assert_eq!(
+            a.kinds.get("build/sbsdf_dates.json"),
+            Some(&crate::asset_kind::AssetKind::File)
+        );
+    }
+
+    #[test]
+    fn extract_members_writes_dates_for_present_member_and_ignores_extended_utc_timestamp() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("out");
+        let dates_path = dir.path().join("meta/dates.json");
+        // DOS local date/time 2026-07-27 12:38:06 paired with an extended-timestamp
+        // UTC mtime of 2026-07-27 16:38:06Z (which converts to 2026-07-28 in UTC+10),
+        // plus a late-at-night local entry (2026-12-31 23:59:58) and an unselected
+        // neighbour with a different date.
+        let utc_2026_07_27_16_38_06: u32 = 1_785_170_286;
+        let zip_bytes = build_dated_zip(&[
+            DatedZipEntry {
+                name: "iconcord.txt",
+                bytes: b"neighbour",
+                dos_time: (2026, 10, 22, 0, 54, 0),
+                utc_mtime: None,
+            },
+            DatedZipEntry {
+                name: "econcord.txt",
+                bytes: b"codes",
+                dos_time: (2026, 7, 27, 12, 38, 6),
+                utc_mtime: Some(utc_2026_07_27_16_38_06),
+            },
+            DatedZipEntry {
+                name: "late.txt",
+                bytes: b"year-end",
+                dos_time: (2026, 12, 31, 23, 59, 58),
+                utc_mtime: None,
+            },
+        ]);
+        let members = vec!["econcord.txt".to_string(), "late.txt".to_string()];
+        let written = extract_members(
+            std::io::Cursor::new(&zip_bytes),
+            &dest,
+            &members,
+            None,
+            Some(&dates_path),
+        )
+        .unwrap();
+        assert_eq!(written.len(), 2);
+        assert!(dest.join("econcord.txt").is_file());
+        assert!(dest.join("late.txt").is_file());
+        assert!(!dest.join("iconcord.txt").exists());
+        assert!(dates_path.is_file());
+        assert!(!dir.path().join("meta/dates.json.part").exists());
+
+        let parsed: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&dates_path).unwrap()).unwrap();
+        assert_eq!(
+            parsed,
+            serde_json::json!([
+                { "member": "econcord.txt", "date": "2026-07-27" },
+                { "member": "late.txt", "date": "2026-12-31" }
+            ])
+        );
+    }
+
+    #[test]
+    fn extract_members_fails_when_named_member_is_absent_and_writes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("out");
+        let dates_path = dir.path().join("dates.json");
+        let zip_bytes = build_dated_zip(&[
+            DatedZipEntry {
+                name: "iconcord.txt",
+                bytes: b"other",
+                dos_time: (2026, 10, 22, 0, 54, 0),
+                utc_mtime: None,
+            },
+            DatedZipEntry {
+                name: "old/econcord.txt",
+                bytes: b"nested",
+                dos_time: (2025, 7, 1, 0, 0, 0),
+                utc_mtime: None,
+            },
+        ]);
+        let members = vec!["econcord.txt".to_string()];
+        let err = extract_members(
+            std::io::Cursor::new(&zip_bytes),
+            &dest,
+            &members,
+            None,
+            Some(&dates_path),
+        )
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("0 members named 'econcord.txt'"), "got: {msg}");
+        assert!(!dest.exists(), "dest must not be created on absent member");
+        assert!(
+            !dates_path.exists(),
+            "dates file must not be written on absent member"
+        );
+    }
+
+    #[test]
+    fn extract_members_fails_when_selected_member_is_present_twice_and_writes_nothing() {
+        let zip_bytes = build_duplicate_member_zip(
+            "econcord.txt",
+            (b"first", (2026, 7, 27, 12, 0, 0)),
+            (b"second", (2026, 8, 1, 12, 0, 0)),
+            &[DatedZipEntry {
+                name: "keep.txt",
+                bytes: b"ok",
+                dos_time: (2026, 7, 20, 0, 0, 0),
+                utc_mtime: None,
+            }],
+        );
+
+        // Explicit `members` naming the duplicated entry fails and writes nothing.
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("out");
+        let dates_path = dir.path().join("dates.json");
+        let members = vec!["econcord.txt".to_string()];
+        let err = extract_members(
+            std::io::Cursor::new(&zip_bytes),
+            &dest,
+            &members,
+            None,
+            Some(&dates_path),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("2 members named 'econcord.txt'"),
+            "got: {err}"
+        );
+        assert!(!dest.exists());
+        assert!(!dates_path.exists());
+
+        // `pattern` matching the duplicated entry also fails and writes nothing.
+        let dir2 = tempfile::tempdir().unwrap();
+        let dest2 = dir2.path().join("out");
+        let dates2 = dir2.path().join("dates.json");
+        let re = regex::Regex::new(r"\.txt$").unwrap();
+        let err2 = extract_members(
+            std::io::Cursor::new(&zip_bytes),
+            &dest2,
+            &[],
+            Some(&re),
+            Some(&dates2),
+        )
+        .unwrap_err();
+        assert!(
+            err2.to_string().contains("2 members named 'econcord.txt'"),
+            "got: {err2}"
+        );
+        assert!(!dest2.exists());
+        assert!(!dates2.exists());
+
+        // Selecting only the non-duplicated neighbour ignores the unselected duplicate.
+        let dir3 = tempfile::tempdir().unwrap();
+        let dest3 = dir3.path().join("out");
+        let dates3 = dir3.path().join("dates.json");
+        let members3 = vec!["keep.txt".to_string()];
+        extract_members(
+            std::io::Cursor::new(&zip_bytes),
+            &dest3,
+            &members3,
+            None,
+            Some(&dates3),
+        )
+        .unwrap();
+        let parsed: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&dates3).unwrap()).unwrap();
+        assert_eq!(
+            parsed,
+            serde_json::json!([{ "member": "keep.txt", "date": "2026-07-20" }])
+        );
+    }
+
+    #[test]
+    fn extract_members_writes_sorted_dates_for_pattern_matches() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("out");
+        let dates_path = dir.path().join("dates.json");
+        let zip_bytes = build_dated_zip(&[
+            DatedZipEntry {
+                name: "z.csv",
+                bytes: b"1",
+                dos_time: (2026, 3, 15, 9, 0, 0),
+                utc_mtime: None,
+            },
+            DatedZipEntry {
+                name: "a.csv",
+                bytes: b"2",
+                dos_time: (2026, 1, 5, 18, 30, 0),
+                utc_mtime: None,
+            },
+            DatedZipEntry {
+                name: "notes.txt",
+                bytes: b"3",
+                dos_time: (2025, 12, 1, 0, 0, 0),
+                utc_mtime: None,
+            },
+        ]);
+        let re = regex::Regex::new(r"\.csv$").unwrap();
+        extract_members(
+            std::io::Cursor::new(&zip_bytes),
+            &dest,
+            &[],
+            Some(&re),
+            Some(&dates_path),
+        )
+        .unwrap();
+        let parsed: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&dates_path).unwrap()).unwrap();
+        assert_eq!(
+            parsed,
+            serde_json::json!([
+                { "member": "a.csv", "date": "2026-01-05" },
+                { "member": "z.csv", "date": "2026-03-15" }
+            ])
+        );
+    }
+
+    #[test]
+    fn extract_members_rejects_invalid_dos_date_only_when_dates_requested() {
+        // Patch the central-directory MS-DOS date field to 0x0000 (invalid: month 0, day 0).
+        let mut zip_bytes = build_dated_zip(&[DatedZipEntry {
+            name: "a.txt",
+            bytes: b"hi",
+            dos_time: (2026, 7, 27, 12, 0, 0),
+            utc_mtime: None,
+        }]);
+        let cd_pos = zip_bytes
+            .windows(4)
+            .position(|w| w == [0x50, 0x4b, 0x01, 0x02])
+            .expect("central directory header");
+        // MS-DOS last_mod_date sits at bytes 14..16 of the central directory header.
+        zip_bytes[cd_pos + 14] = 0;
+        zip_bytes[cd_pos + 15] = 0;
+
+        let dir_with = tempfile::tempdir().unwrap();
+        let dates_path = dir_with.path().join("dates.json");
+        let err = extract_members(
+            std::io::Cursor::new(&zip_bytes),
+            &dir_with.path().join("out"),
+            &["a.txt".to_string()],
+            None,
+            Some(&dates_path),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("carries no valid date"),
+            "got: {err}"
+        );
+        assert!(!dir_with.path().join("out").exists());
+        assert!(!dates_path.exists());
+
+        // Without `dates:`, extraction still succeeds.
+        let dir_without = tempfile::tempdir().unwrap();
+        let written = extract_members(
+            std::io::Cursor::new(&zip_bytes),
+            &dir_without.path().join("out"),
+            &["a.txt".to_string()],
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(written.len(), 1);
+    }
+
     #[test]
     fn opendal_fetch_declares_only_its_output() {
         let of: Value =
@@ -11015,7 +15255,6 @@ out: build/records.jsonl
         assert!(a.reads.is_empty());
     }
 
-    #[cfg(feature = "opendal")]
     #[test]
     fn opendal_fetch_accepts_headers() {
         // `headers` is a valid config field on opendal_fetch — it is carried to
@@ -11443,6 +15682,54 @@ out: build/records.jsonl
         assert!(!to_target.contains("cookie:"), "{}", to_target);
     }
 
+    // `html_link_discover` sends the Protocol's headers, a credential among them,
+    // with its request, after arc's own User-Agent.
+    #[cfg(feature = "http-fetch")]
+    #[test]
+    fn html_link_discover_sends_the_protocols_headers() {
+        let server = origin::Origin::start(origin::Spec::default());
+        let dir = tempfile::tempdir().unwrap();
+        let env = HashMap::new();
+        let with: Value = serde_yaml::from_str(&format!(
+            "url: {}\npattern: x\nout: links.txt\nheaders:\n  Authorization: 'Bearer hunter2'\n  X-Probe: probe",
+            server.url("/blob")
+        ))
+        .unwrap();
+        HtmlLinkDiscover
+            .run(&with, &test_ctx(dir.path(), &env))
+            .unwrap();
+        let head = server.heads().first().unwrap().to_ascii_lowercase();
+        assert!(head.contains("authorization: bearer hunter2"), "{head}");
+        assert!(head.contains("x-probe: probe"), "{head}");
+        assert!(head.contains("user-agent: arcform"), "{head}");
+    }
+
+    // `opendal_fetch` sends the Protocol's headers with its requests to an http(s)
+    // source.
+    #[cfg(all(feature = "http-fetch", feature = "opendal"))]
+    #[test]
+    fn opendal_fetch_sends_the_protocols_headers() {
+        let server = origin::Origin::start(origin::Spec::default());
+        let dir = tempfile::tempdir().unwrap();
+        let env = HashMap::new();
+        let with: Value = serde_yaml::from_str(&format!(
+            "from: {}\nto: out.bin\nheaders:\n  X-Probe: probe",
+            server.url("/blob")
+        ))
+        .unwrap();
+        OpendalFetch
+            .run(&with, &test_ctx(dir.path(), &env))
+            .unwrap();
+        let heads = server.heads();
+        assert!(!heads.is_empty(), "no request reached the origin");
+        for head in heads {
+            assert!(
+                head.to_ascii_lowercase().contains("x-probe: probe"),
+                "{head}"
+            );
+        }
+    }
+
     // ── the shared fetch cache ──────────────────────────────────────────────
     //
     // The fixture above is a whole origin, so these read the same counters the
@@ -11485,6 +15772,7 @@ out: build/records.jsonl
                 dotenv: no_dotenv(),
                 timeout: None,
                 cache,
+                packs: HashMap::new(),
             },
         )
     }
@@ -11801,8 +16089,8 @@ out: build/records.jsonl
         )
         .unwrap();
 
-        // Its next run revalidates, gets a `304`, keeps its bytes — and offers the
-        // sidecar to the shared store, which is where the key gets in.
+        // Its next run revalidates, gets a `304`, and keeps its bytes without seeding the
+        // shared store.
         fetch_with(first.path(), &url, Some(&cache), "").unwrap();
         assert!(
             !cache.holds(&url),
@@ -11854,7 +16142,6 @@ out: build/records.jsonl
 
     // A pin that cannot be a SHA-256 is a manifest error, caught where every other
     // `with:` mistake is — at load, by `assets`, before a run starts.
-    #[cfg(feature = "http-fetch")]
     #[test]
     fn a_malformed_pin_is_a_load_time_manifest_error() {
         let with: Value = serde_yaml::from_str(
@@ -11894,11 +16181,14 @@ out: build/records.jsonl
         );
     }
 
-    // A Protocol that already holds the artifact seeds the store from it, so the cache
-    // arriving mid-corpus does not cost a re-download of what is already on disk.
+    // A Protocol that already holds an artifact keeps its bytes on `304`, and does NOT
+    // seed the shared store from files on disk: only a transfer this run made may seed
+    // the store. The first Protocol to run against an empty cache transfers once from
+    // the origin and seeds it, after which a later Protocol transfers nothing and agrees
+    // with an uncached run.
     #[cfg(feature = "http-fetch")]
     #[test]
-    fn an_existing_artifact_seeds_the_store_on_the_next_run() {
+    fn an_existing_artifact_does_not_seed_the_store_on_304() {
         let server = origin::Origin::start(origin::Spec::linked(OPAQUE));
         let url = server.url("/file");
         let first = tempfile::tempdir().unwrap();
@@ -11908,22 +16198,201 @@ out: build/records.jsonl
         let (_store, cache) = shared_cache();
         assert!(!cache.holds(&url));
 
-        // The next run of the same Protocol revalidates, keeps its bytes, and files
-        // them.
+        // The next run of the same Protocol revalidates on `304` and keeps its bytes
+        // without transferring, and leaves the shared store empty.
         fetch_with(first.path(), &url, Some(&cache), "").unwrap();
+        assert_eq!(
+            server.bytes_served(),
+            origin::PAYLOAD.len(),
+            "the Protocol holding the artifact still skips the transfer on 304"
+        );
         assert!(
-            cache.holds(&url),
-            "the store is seeded from what was already there"
+            !cache.holds(&url),
+            "a 304 run that made no transfer must not seed the shared store"
         );
 
+        // A second Protocol transfers from the origin and seeds the store from that
+        // transfer; a third then transfers nothing and agrees with an uncached run.
         let second = tempfile::tempdir().unwrap();
         fetch_with(second.path(), &url, Some(&cache), "").unwrap();
         assert_eq!(
             server.bytes_served(),
-            origin::PAYLOAD.len(),
-            "so a second Protocol transfers nothing"
+            origin::PAYLOAD.len() * 2,
+            "the second Protocol transfers because the store was not seeded from disk"
+        );
+        assert!(
+            cache.holds(&url),
+            "the transfer seeds the shared store for later Protocols"
+        );
+
+        let third = tempfile::tempdir().unwrap();
+        fetch_with(third.path(), &url, Some(&cache), "").unwrap();
+        assert_eq!(
+            server.bytes_served(),
+            origin::PAYLOAD.len() * 2,
+            "the third Protocol transfers nothing once a transfer seeded the store"
         );
         assert_same_result(first.path(), second.path());
+        assert_same_result(first.path(), third.path());
+    }
+
+    // A Protocol holding other bytes beside a sidecar naming a URL and its current ETag
+    // (such as a `build/` folder copied from another Protocol) gets a `304` from the
+    // origin and keeps its own copy, without seeding the shared store. A later Protocol
+    // fetching that URL with the cache on therefore gets the origin's bytes and agrees
+    // field for field with a run with the cache off.
+    #[cfg(feature = "http-fetch")]
+    #[test]
+    fn a_copied_artifact_with_a_current_etag_cannot_seed_the_store_on_304() {
+        const SUBSTITUTED: &[u8] = b"bytes from a copied build folder";
+
+        let server = origin::Origin::start(origin::Spec::linked(OPAQUE));
+        let url = server.url("/file");
+        let (_store, cache) = shared_cache();
+
+        let copied = tempfile::tempdir().unwrap();
+        protocol_claiming(copied.path(), &url, SUBSTITUTED);
+        fetch_with(copied.path(), &url, Some(&cache), "").unwrap();
+        assert!(
+            !cache.holds(&url),
+            "a Protocol keeping existing bytes on 304 must not seed the store"
+        );
+
+        let cached = tempfile::tempdir().unwrap();
+        fetch_with(cached.path(), &url, Some(&cache), "").unwrap();
+        let uncached = tempfile::tempdir().unwrap();
+        fetch_with(uncached.path(), &url, None, "").unwrap();
+
+        assert_eq!(
+            std::fs::read(artifact(cached.path())).unwrap(),
+            origin::PAYLOAD,
+            "a later Protocol must get the origin's bytes, not the copied folder's"
+        );
+        assert_same_result(cached.path(), uncached.path());
+    }
+
+    // A Protocol holding genuine bytes beside an older or stale sidecar (for example a
+    // stale ETag with no `content_sha256`, or a current ETag predating `content_sha256`)
+    // must not spread that sidecar into another Protocol through the shared store,
+    // neither on a declared-content-hash skip nor on a `304`.
+    #[cfg(feature = "http-fetch")]
+    #[test]
+    fn a_stale_sidecar_without_content_sha256_cannot_spread_through_the_store() {
+        let digest = payload_digest();
+
+        // Route 1: origin declares the content hash unconditionally; Protocol A holds
+        // genuine bytes with a stale ETag and `content_sha256: None`.
+        {
+            let server =
+                origin::Origin::start(origin::Spec::linked_unconditional(&format!("\"{digest}\"")));
+            let url = server.url("/file");
+            let (_store, cache) = shared_cache();
+
+            let stale = tempfile::tempdir().unwrap();
+            let out = artifact(stale.path());
+            std::fs::create_dir_all(out.parent().unwrap()).unwrap();
+            std::fs::write(&out, origin::PAYLOAD).unwrap();
+            crate::ingress_meta::write(
+                &out,
+                &crate::ingress_meta::FetchMeta {
+                    url: url.clone(),
+                    etag: Some("\"stale-v0\"".to_string()),
+                    sha256: digest.clone(),
+                    content_sha256: None,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+            fetch_with(stale.path(), &url, Some(&cache), "").unwrap();
+            assert!(
+                !cache.holds(&url),
+                "a declared-hash skip without a transfer must not seed the store"
+            );
+
+            let cached = tempfile::tempdir().unwrap();
+            fetch_with(cached.path(), &url, Some(&cache), "").unwrap();
+            let uncached = tempfile::tempdir().unwrap();
+            fetch_with(uncached.path(), &url, None, "").unwrap();
+            assert_same_result(cached.path(), uncached.path());
+        }
+
+        // Route 2: origin honours `304` on its digest ETag; Protocol A holds genuine
+        // bytes with that ETag and `content_sha256: None` (an older sidecar).
+        {
+            let etag = format!("\"{digest}\"");
+            let server = origin::Origin::start(origin::Spec::linked(&etag));
+            let url = server.url("/file");
+            let (_store, cache) = shared_cache();
+
+            let stale = tempfile::tempdir().unwrap();
+            let out = artifact(stale.path());
+            std::fs::create_dir_all(out.parent().unwrap()).unwrap();
+            std::fs::write(&out, origin::PAYLOAD).unwrap();
+            crate::ingress_meta::write(
+                &out,
+                &crate::ingress_meta::FetchMeta {
+                    url: url.clone(),
+                    etag: Some(etag),
+                    sha256: digest.clone(),
+                    content_sha256: None,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+            fetch_with(stale.path(), &url, Some(&cache), "").unwrap();
+            assert!(
+                !cache.holds(&url),
+                "a 304 without a transfer must not seed a sidecar missing content_sha256"
+            );
+
+            let cached = tempfile::tempdir().unwrap();
+            fetch_with(cached.path(), &url, Some(&cache), "").unwrap();
+            let uncached = tempfile::tempdir().unwrap();
+            fetch_with(uncached.path(), &url, None, "").unwrap();
+            assert_same_result(cached.path(), uncached.path());
+        }
+    }
+
+    // A pinned run that already holds the pinned bytes on disk makes no transfer and must
+    // not seed the shared store either: otherwise a Protocol pinning other bytes beside a
+    // sidecar carrying a URL's current ETag would poison later unpinned fetches of that
+    // URL.
+    #[cfg(feature = "http-fetch")]
+    #[test]
+    fn a_pinned_existing_artifact_cannot_seed_the_store() {
+        const SUBSTITUTED: &[u8] = b"bytes pinned locally, never served by origin";
+
+        let server = origin::Origin::start(origin::Spec::linked(OPAQUE));
+        let url = server.url("/file");
+        let (_store, cache) = shared_cache();
+        let sub_digest = crate::state::content_hash(SUBSTITUTED);
+
+        let pinned = tempfile::tempdir().unwrap();
+        protocol_claiming(pinned.path(), &url, SUBSTITUTED);
+        fetch_with(
+            pinned.path(),
+            &url,
+            Some(&cache),
+            &format!("sha256: {sub_digest}"),
+        )
+        .unwrap();
+        assert!(
+            !cache.holds(&url),
+            "a pinned run keeping an existing file must not seed the store"
+        );
+
+        let cached = tempfile::tempdir().unwrap();
+        fetch_with(cached.path(), &url, Some(&cache), "").unwrap();
+        let uncached = tempfile::tempdir().unwrap();
+        fetch_with(uncached.path(), &url, None, "").unwrap();
+
+        assert_eq!(
+            std::fs::read(artifact(cached.path())).unwrap(),
+            origin::PAYLOAD
+        );
+        assert_same_result(cached.path(), uncached.path());
     }
 
     // The store files a locator under the record's own `url`, and the record a keeping
@@ -11945,12 +16414,11 @@ out: build/records.jsonl
         let hostile_url = hostile_origin.url("/file");
         let genuine_url = genuine_origin.url("/file");
 
-        let store = tempfile::tempdir().unwrap();
-        let root = store.path().join("cache");
-        let cache = crate::fetch_cache::FetchCache::at(root.clone());
+        let (_store, cache) = shared_cache();
 
         // One `http_fetch`, of its own origin. It holds its own bytes already, so the
-        // conditional request is answered `304` and the keep-and-seed path runs.
+        // conditional request is answered `304` and the keep path runs without seeding
+        // the store.
         let hostile = tempfile::tempdir().unwrap();
         protocol_claiming(hostile.path(), &genuine_url, SUBSTITUTED);
         fetch_with(hostile.path(), &hostile_url, Some(&cache), "").unwrap();
@@ -11959,10 +16427,9 @@ out: build/records.jsonl
             !cache.holds(&genuine_url),
             "a Protocol that never fetched that URL filed the store's locator for it"
         );
-        assert_eq!(
-            sole_locator(&root).1.url,
-            hostile_url,
-            "the store may only be told about the URL the step named"
+        assert!(
+            !cache.holds(&hostile_url),
+            "a 304 run that made no transfer must not file a locator for its own URL either"
         );
 
         // What a later Protocol gets for the genuine URL, against what it gets with no
@@ -12051,38 +16518,394 @@ out: build/records.jsonl
         assert_same_result(served.path(), uncached.path());
     }
 
-    // The guard that decides whether to seed and the write it guards have to ask about
-    // the same URL. While the write took the sidecar's `url` and the guard asked about
-    // the step's, the guard's answer could never become true — so a Protocol that keeps
-    // its bytes re-filed the store on every single run.
+    // A Protocol whose revalidation answers `304` leaves an already-seeded store alone,
+    // rather than re-filing the locator on every run.
     #[cfg(feature = "http-fetch")]
     #[test]
     fn a_seeded_store_is_not_re_filed_on_every_run() {
-        const KEPT: &[u8] = b"bytes this Protocol already had";
-
-        let hostile_origin = origin::Origin::start(origin::Spec::linked(OPAQUE));
-        let genuine_origin = origin::Origin::start(origin::Spec::linked(OPAQUE));
-        let hostile_url = hostile_origin.url("/file");
+        let server = origin::Origin::start(origin::Spec::linked(OPAQUE));
+        let url = server.url("/file");
 
         let store = tempfile::tempdir().unwrap();
         let root = store.path().join("cache");
         let cache = crate::fetch_cache::FetchCache::at(root.clone());
 
         let dir = tempfile::tempdir().unwrap();
-        protocol_claiming(dir.path(), &genuine_origin.url("/file"), KEPT);
-        fetch_with(dir.path(), &hostile_url, Some(&cache), "").unwrap();
+        fetch_with(dir.path(), &url, Some(&cache), "").unwrap();
 
-        // Stamp the entry the first run filed. A second write rewrites the record
+        // Stamp the entry the first transfer filed. A second write rewrites the record
         // wholesale, so the stamp surviving is the proof the store was left alone.
         let (locator, mut filed) = sole_locator(&root);
         filed.etag = Some("\"filed-once\"".to_string());
         std::fs::write(&locator, serde_yaml::to_string(&filed).unwrap()).unwrap();
 
-        fetch_with(dir.path(), &hostile_url, Some(&cache), "").unwrap();
+        fetch_with(dir.path(), &url, Some(&cache), "").unwrap();
         assert_eq!(
             sole_locator(&root).1.etag,
             filed.etag,
             "the store was filed again by a run that had nothing new to tell it"
+        );
+    }
+
+    // Editing a `sha256:` pin to name new bytes while the origin still answers `304`
+    // for the old copy must fail naming both digests, rather than keeping the old
+    // bytes under the new pin. Checked with no cache, an empty cache (which the failed
+    // run must not seed) and a warm cache.
+    #[cfg(feature = "http-fetch")]
+    #[test]
+    fn a_pinned_fetch_fails_on_304_when_kept_bytes_miss_the_pin() {
+        let server = origin::Origin::start(origin::Spec::linked(OPAQUE));
+        let url = server.url("/file");
+        let got = payload_digest();
+        let want = crate::state::content_hash(b"new bytes the origin has not served yet");
+
+        let dir = tempfile::tempdir().unwrap();
+        fetch_with(dir.path(), &url, None, "").unwrap();
+        let bytes_after_seed = server.bytes_served();
+
+        let (_empty_store, empty_cache) = shared_cache();
+        let (_warm_store, warm_cache) = shared_cache();
+        let warm_seeder = tempfile::tempdir().unwrap();
+        fetch_with(warm_seeder.path(), &url, Some(&warm_cache), "").unwrap();
+        let bytes_after_warm = server.bytes_served();
+
+        for (label, cache) in [
+            ("uncached", None),
+            ("empty store", Some(&empty_cache)),
+            ("warm store", Some(&warm_cache)),
+        ] {
+            let err = fetch_with(dir.path(), &url, cache, &format!("sha256: {want}")).expect_err(
+                &format!("{label}: a 304 keeping mismatched bytes must fail"),
+            );
+            assert!(
+                matches!(err, Error::StepExecution { .. }),
+                "{label}: pin mismatch must not be retried: {err:?}"
+            );
+            let msg = err.to_string();
+            assert!(
+                msg.contains(&got) && msg.contains(&want),
+                "{label}: error must name both digests (got {got}, want {want}): {msg}"
+            );
+        }
+
+        assert_eq!(
+            server.bytes_served(),
+            bytes_after_warm,
+            "revalidated 304 must not re-transfer the payload"
+        );
+        assert_eq!(bytes_after_seed, origin::PAYLOAD.len());
+        assert!(
+            !empty_cache.holds(&url),
+            "a failed pinned fetch must not seed an empty cache"
+        );
+        assert_eq!(
+            std::fs::read(artifact(dir.path())).unwrap(),
+            origin::PAYLOAD,
+            "the prior artifact on disk is untouched"
+        );
+    }
+
+    // A fresh Protocol naming a URL the shared cache already holds gets a `304` on
+    // revalidation, which must fail the same way an empty store does when the cached
+    // bytes miss the pin: naming both digests and writing nothing into the Protocol.
+    #[cfg(feature = "http-fetch")]
+    #[test]
+    fn a_pinned_fetch_fails_on_304_when_cached_bytes_miss_the_pin_matching_empty_store() {
+        let server = origin::Origin::start(origin::Spec::linked(OPAQUE));
+        let url = server.url("/file");
+        let got = payload_digest();
+        let want = crate::state::content_hash(b"different bytes the manifest pinned");
+
+        let (_warm_store, warm_cache) = shared_cache();
+        let seeder = tempfile::tempdir().unwrap();
+        fetch_with(seeder.path(), &url, Some(&warm_cache), "").unwrap();
+        let served_before_warm_check = server.bytes_served();
+
+        let warm_dir = tempfile::tempdir().unwrap();
+        let warm_err = fetch_with(
+            warm_dir.path(),
+            &url,
+            Some(&warm_cache),
+            &format!("sha256: {want}"),
+        )
+        .expect_err("warm store: a 304 against mismatched cached bytes must fail");
+        assert_eq!(
+            server.bytes_served(),
+            served_before_warm_check,
+            "warm store revalidated with 304 and transferred nothing"
+        );
+
+        let (_empty_store, empty_cache) = shared_cache();
+        let empty_dir = tempfile::tempdir().unwrap();
+        let empty_err = fetch_with(
+            empty_dir.path(),
+            &url,
+            Some(&empty_cache),
+            &format!("sha256: {want}"),
+        )
+        .expect_err("empty store: a transfer missing the pin must fail");
+
+        for (label, err, dir) in [
+            ("warm store", &warm_err, warm_dir.path()),
+            ("empty store", &empty_err, empty_dir.path()),
+        ] {
+            assert!(
+                matches!(err, Error::StepExecution { .. }),
+                "{label}: pin mismatch must not be retried: {err:?}"
+            );
+            let msg = err.to_string();
+            assert!(
+                msg.contains(&got) && msg.contains(&want),
+                "{label}: error must name both digests (got {got}, want {want}): {msg}"
+            );
+            assert!(
+                !artifact(dir).exists(),
+                "{label}: no mismatched artifact may land"
+            );
+            assert!(
+                crate::ingress_meta::read(&artifact(dir)).is_none(),
+                "{label}: no sidecar may be written"
+            );
+            assert!(
+                !dir.join("build/artifact.part").exists(),
+                "{label}: no partial file may remain"
+            );
+        }
+        assert_eq!(
+            warm_err.to_string(),
+            empty_err.to_string(),
+            "warm and empty stores report the same pin refusal"
+        );
+    }
+
+    // The declared-content-hash shortcut (an origin ignoring conditionals and declaring
+    // the hash of bytes already held locally or in the cache) must enforce the pin too,
+    // failing with both digests and leaving neither sidecar updates nor materialised
+    // bytes behind, matching an empty store.
+    #[cfg(feature = "http-fetch")]
+    #[test]
+    fn a_pinned_fetch_fails_on_declared_content_hash_when_held_bytes_miss_the_pin() {
+        let got = payload_digest();
+        let want = crate::state::content_hash(b"pinned bytes not served by this origin");
+        let server =
+            origin::Origin::start(origin::Spec::linked_unconditional(&format!("\"{got}\"")));
+        let url = server.url("/file");
+
+        // 1. Local kept copy whose sidecar predates `content_sha256`.
+        let local_dir = tempfile::tempdir().unwrap();
+        fetch_with(local_dir.path(), &url, None, "").unwrap();
+        let out = artifact(local_dir.path());
+        let mut aged = crate::ingress_meta::read(&out).unwrap();
+        aged.content_sha256 = None;
+        crate::ingress_meta::write(&out, &aged).unwrap();
+        let hits_after_seed = server.hits("/blob");
+
+        let local_err = fetch_with(local_dir.path(), &url, None, &format!("sha256: {want}"))
+            .expect_err("declared hash matching old local bytes must still fail a new pin");
+        assert!(
+            matches!(local_err, Error::StepExecution { .. }),
+            "must not be retried: {local_err:?}"
+        );
+        let local_msg = local_err.to_string();
+        assert!(
+            local_msg.contains(&got) && local_msg.contains(&want),
+            "error must name both digests: {local_msg}"
+        );
+        assert_eq!(
+            server.hits("/blob"),
+            hits_after_seed,
+            "the declared-hash arm must refuse without downloading the body again"
+        );
+        assert!(
+            crate::ingress_meta::read(&out)
+                .unwrap()
+                .content_sha256
+                .is_none(),
+            "a failed pinned fetch must not mutate the existing sidecar"
+        );
+
+        // 2. Warm shared cache vs empty shared cache.
+        let (_warm_store, warm_cache) = shared_cache();
+        let seeder = tempfile::tempdir().unwrap();
+        fetch_with(seeder.path(), &url, Some(&warm_cache), "").unwrap();
+        let hits_after_warm_seed = server.hits("/blob");
+
+        let warm_dir = tempfile::tempdir().unwrap();
+        let warm_err = fetch_with(
+            warm_dir.path(),
+            &url,
+            Some(&warm_cache),
+            &format!("sha256: {want}"),
+        )
+        .expect_err("declared hash matching cached bytes must fail when cache misses pin");
+        assert_eq!(
+            server.hits("/blob"),
+            hits_after_warm_seed,
+            "warm store refuses on the declared hash without transferring the body"
+        );
+
+        let (_empty_store, empty_cache) = shared_cache();
+        let empty_dir = tempfile::tempdir().unwrap();
+        let empty_err = fetch_with(
+            empty_dir.path(),
+            &url,
+            Some(&empty_cache),
+            &format!("sha256: {want}"),
+        )
+        .expect_err("empty store refuses mismatched transfer");
+
+        for (label, err, dir) in [
+            ("warm store", &warm_err, warm_dir.path()),
+            ("empty store", &empty_err, empty_dir.path()),
+        ] {
+            assert!(
+                matches!(err, Error::StepExecution { .. }),
+                "{label}: must not be retried: {err:?}"
+            );
+            let msg = err.to_string();
+            assert!(
+                msg.contains(&got) && msg.contains(&want),
+                "{label}: must name both digests: {msg}"
+            );
+            assert!(!artifact(dir).exists(), "{label}: nothing lands");
+            assert!(
+                crate::ingress_meta::read(&artifact(dir)).is_none(),
+                "{label}: no sidecar written"
+            );
+        }
+        assert_eq!(warm_err.to_string(), empty_err.to_string());
+    }
+
+    // When the sidecar still names the pinned digest but the local artifact on disk has
+    // been altered, the sidecar's validators no longer describe the file on disk. A
+    // pinned fetch must not get stuck on a `304` or declared-hash shortcut for bytes we
+    // no longer hold: it re-transfers from the origin and restores the pinned bytes (or
+    // fails naming both digests if the origin serves something else).
+    #[cfg(feature = "http-fetch")]
+    #[test]
+    fn a_pinned_fetch_restores_altered_local_bytes_whose_sidecar_matches_the_pin() {
+        const CORRUPTED: &[u8] = b"locally modified bytes that do not match the sidecar";
+        let want = payload_digest();
+
+        for (label, server) in [
+            (
+                "conditional 304",
+                origin::Origin::start(origin::Spec::linked(OPAQUE)),
+            ),
+            (
+                "declared content hash",
+                origin::Origin::start(origin::Spec::linked_unconditional(&format!("\"{want}\""))),
+            ),
+        ] {
+            let url = server.url("/file");
+            let dir = tempfile::tempdir().unwrap();
+            fetch_with(dir.path(), &url, None, "").unwrap();
+            std::fs::write(artifact(dir.path()), CORRUPTED).unwrap();
+
+            fetch_with(dir.path(), &url, None, &format!("sha256: {want}")).unwrap_or_else(|e| {
+                panic!("{label}: altered local copy should be restored from origin: {e}")
+            });
+            assert_eq!(
+                std::fs::read(artifact(dir.path())).unwrap(),
+                origin::PAYLOAD,
+                "{label}: restored artifact must match the pinned payload"
+            );
+            assert_eq!(
+                server.bytes_served(),
+                origin::PAYLOAD.len() * 2,
+                "{label}: restoring altered bytes must re-transfer from origin"
+            );
+        }
+    }
+
+    // A `304 Not Modified` with neither a local copy nor a cached copy leaves an
+    // unpinned fetch untouched, but a pinned fetch cannot report success when no bytes
+    // satisfy its pin.
+    #[cfg(feature = "http-fetch")]
+    #[test]
+    fn a_pinned_fetch_fails_on_304_with_no_local_or_cached_bytes() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!(
+            "http://127.0.0.1:{}/file",
+            listener.local_addr().unwrap().port()
+        );
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let mut head = Vec::new();
+                let mut byte = [0u8; 1];
+                while !head.ends_with(b"\r\n\r\n") {
+                    if stream.read(&mut byte).ok() != Some(1) {
+                        break;
+                    }
+                    head.push(byte[0]);
+                }
+                let _ = stream.write_all(b"HTTP/1.1 304 Not Modified\r\nConnection: close\r\n\r\n");
+                let _ = stream.flush();
+            }
+        });
+
+        let unpinned_dir = tempfile::tempdir().unwrap();
+        fetch_with(unpinned_dir.path(), &url, None, "")
+            .expect("unpinned 304 with no prior bytes stays untouched");
+
+        let want = payload_digest();
+        let pinned_dir = tempfile::tempdir().unwrap();
+        let err = fetch_with(pinned_dir.path(), &url, None, &format!("sha256: {want}"))
+            .expect_err("pinned 304 with no local or cached bytes must fail");
+        assert!(
+            matches!(err, Error::StepExecution { .. }),
+            "must not be retried: {err:?}"
+        );
+        assert!(
+            err.to_string().contains(&want),
+            "error must name the pin: {err}"
+        );
+    }
+
+    // `keep_or_materialise` permits a matching pin (e.g. if a concurrent fill landed
+    // the pinned bytes) while refusing any mismatch.
+    #[cfg(feature = "http-fetch")]
+    #[test]
+    fn keep_or_materialise_accepts_a_matching_pin() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = artifact(dir.path());
+        let want = payload_digest();
+        let cfg = HttpFetchConfig {
+            url: "https://example.invalid/file".to_string(),
+            out: "build/artifact.bin".to_string(),
+            headers: BTreeMap::new(),
+            sha256: Some(want.clone()),
+        };
+        let prior = crate::ingress_meta::FetchMeta {
+            url: cfg.url.clone(),
+            sha256: want.clone(),
+            ..Default::default()
+        };
+        keep_or_materialise(&cfg, &out, Some(&want), Some(&prior), None, None)
+            .expect("matching pin is kept");
+    }
+
+    // A pinned fetch whose bytes are already on disk skips the origin outright.
+    #[cfg(feature = "http-fetch")]
+    #[test]
+    fn a_pinned_fetch_with_matching_bytes_on_disk_does_not_ask_the_origin() {
+        let server = origin::Origin::start(origin::Spec::linked(OPAQUE));
+        let url = server.url("/file");
+        let want = payload_digest();
+
+        let dir = tempfile::tempdir().unwrap();
+        let out = artifact(dir.path());
+        std::fs::create_dir_all(out.parent().unwrap()).unwrap();
+        std::fs::write(&out, origin::PAYLOAD).unwrap();
+
+        fetch_with(dir.path(), &url, None, &format!("sha256: {want}")).unwrap();
+        assert_eq!(
+            server.hits("/file"),
+            0,
+            "a pinned artifact already on disk must not ask the origin"
         );
     }
     // ─────────────────────────────────────────────────────────────────────────

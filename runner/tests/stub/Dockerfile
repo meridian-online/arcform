@@ -8,6 +8,7 @@ RUN apt-get update \
 COPY protocols /protocols
 COPY stub/make-forge.sh /stub/make-forge.sh
 RUN sh /stub/make-forge.sh /protocols /srv/forge
+COPY records /stub/records
 COPY stub/stub.py /stub/stub.py
 EXPOSE 8080
 CMD ["python3", "-I", "/stub/stub.py"]

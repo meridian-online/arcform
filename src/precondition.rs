@@ -2,11 +2,11 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use owo_colors::OwoColorize;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
 use crate::ingress_meta::FetchMeta;
+use crate::terminal;
 
 /// A typed precondition that determines whether a step is fresh.
 ///
@@ -55,7 +55,7 @@ pub struct FreshConfig {
 ///   keeps its path *and* its version and changes only its bytes, so contents is the
 ///   only term that moves for it.
 ///
-/// The `version` command runs under `sh -c` in the manifest directory with the step's
+/// The `version` command runs on arc's shell (`arc shell -c`) in the manifest directory with the step's
 /// resolved parameters in its environment, plus `ARC_TOOL` bound to the path that was
 /// resolved. Writing `version: "$ARC_TOOL --version"` is what ties the reported identity
 /// to the file this precondition resolved; a command naming the binary again is free to
@@ -204,7 +204,7 @@ impl Precondition {
                 // validator to replay and downloads rather than 304s.
                 if let Some(refusal) = local_copy_refusal(&file_path, &meta) {
                     let remedy = discard_sidecar(&file_path);
-                    eprintln!("{} {}{}", "warning:".yellow(), refusal, remedy);
+                    terminal::eprintln_warning(format!("{refusal}{remedy}"));
                     return Ok(false);
                 }
 
@@ -218,8 +218,10 @@ impl Precondition {
                 // the runner, which is CLI-only, and `cli` enables `http-fetch`.
                 #[cfg(feature = "http-fetch")]
                 {
-                    let mut req =
-                        ureq::head(&meta.url).set("User-Agent", crate::ingress_meta::DEFAULT_UA);
+                    let mut req = ureq::head(&meta.url).set(
+                        "User-Agent",
+                        &crate::user_agent::naming_caller(crate::ingress_meta::DEFAULT_UA),
+                    );
                     for (k, v) in &meta.request_headers {
                         req = req.set(k, v);
                     }
@@ -258,9 +260,7 @@ impl Precondition {
                 }
             }
             Precondition::Command { command: cmd } => {
-                let output = std::process::Command::new("sh")
-                    .arg("-c")
-                    .arg(cmd)
+                let output = crate::shell::command(cmd)
                     .current_dir(manifest_dir)
                     .envs(env)
                     .output();
@@ -500,9 +500,7 @@ impl ToolConfig {
         }
 
         let command = non_empty(&self.version).unwrap_or_default();
-        let output = std::process::Command::new("sh")
-            .arg("-c")
-            .arg(command)
+        let output = crate::shell::command(command)
             .current_dir(manifest_dir)
             .envs(env)
             .env("ARC_TOOL", &resolved)
@@ -580,7 +578,7 @@ fn is_executable_file(path: &Path) -> bool {
 
 /// Where the identities observed at each step's last successful run are recorded.
 ///
-/// Beside the run records — [`crate::contract::runs_dir`] is `build/.arcform/runs` —
+/// Beside the run logs — [`crate::contract::runs_dir`] is `build/.arcform/runs` —
 /// because it is run state rather than something a human maintains, and because
 /// deleting `build/` should forget it: a forgotten identity makes the step stale, which
 /// is the safe direction.
@@ -648,11 +646,10 @@ pub(crate) fn record_all(
                 }
                 Err(e) => {
                     step_stamps.remove(&tool.stamp_key());
-                    eprintln!(
-                        "{} {e} — the step ran, but its tool identity was not recorded, so it \
-                         will run again",
-                        "warning:".yellow()
-                    );
+                    terminal::eprintln_warning(format!(
+                        "{e} — the step ran, but its tool identity was not recorded, so it \
+                         will run again"
+                    ));
                 }
             }
         }
@@ -666,12 +663,11 @@ pub(crate) fn record_all(
         .and_then(|()| serde_json::to_string_pretty(&stamps).map_err(std::io::Error::other))
         .and_then(|json| std::fs::write(&path, json + "\n"));
     if let Err(e) = written {
-        eprintln!(
-            "{} could not record tool identities for step '{step_name}' at {} ({e}) — the \
+        terminal::eprintln_warning(format!(
+            "could not record tool identities for step '{step_name}' at {} ({e}) — the \
              step will run again",
-            "warning:".yellow(),
             path.display()
-        );
+        ));
     }
 }
 
@@ -1225,6 +1221,7 @@ mod tests {
                     dotenv: crate::operator::no_dotenv(),
                     timeout: None,
                     cache,
+                    packs: HashMap::new(),
                 },
             )
             .expect("the fetch succeeds");

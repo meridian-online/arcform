@@ -36,9 +36,10 @@ pub enum AssetKind {
     Table,
     /// A URL DuckDB reads or writes through one of its file systems (`https://`,
     /// `s3://`, `hf://`, and any other `scheme://`), named in the graph by the URL as
-    /// written. Never hashed and never checked as missing: arc cannot read it from
-    /// disk, so a step reading or producing one is stale on every run until a
-    /// conditional check (an ETag or Last-Modified comparison) exists.
+    /// written. Never hashed from disk and never checked as missing: freshness is
+    /// checked against the source via `remote_freshness` (`ETag`/`Last-Modified` for
+    /// HTTP(S), OpenDAL `stat()` ETag for S3), and a step keeps rerunning when no
+    /// validator can be obtained.
     Remote,
 }
 
@@ -76,9 +77,8 @@ pub fn is_remote(path: &str) -> bool {
 /// entry with nothing on stderr, because `runner::missing_declared_produces`
 /// reports the `produces:` side only.
 ///
-/// **A separator-free `produces:` token is a path too, and for the ordering-edge
-/// shape `examples/code-lists/arcform.yaml` writes as `produces: [raw_tables]` that
-/// is a deliberate, loud cost.** There is no file at `<protocol dir>/raw_tables`, so
+/// **A separator-free `produces:` token is a path too, and for an ordering-edge
+/// token such as `produces: [raw_tables]` that is a deliberate, loud cost.** There is no file at `<protocol dir>/raw_tables`, so
 /// `fs::read` fails, `runner::produced_artifact_hash` returns `None`, the step is
 /// stale on every run, and `runner::missing_declared_produces` names it on stderr
 /// each time.

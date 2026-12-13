@@ -4,13 +4,17 @@
 //!
 //!   1. **database** — arc's data folder without a `db:`, the named file with one;
 //!   2. **run tables** — the newest run's tables and hashes, from the contract;
-//!   3. **report run** — the run id `report.md` names, and none without a report;
+//!   3. **report run** — `None` without a report or for a bound report written by
+//!      `arc report write`, the run id a legacy snapshot report names, and custom
+//!      `manifest.report:` paths honoured;
 //!   4. **log** — every kind of line read, a line that is not the log's skipped.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
-use arcform::spec::{LOG_FILENAME, LogLine, protocol_db_path, read_log, report_run, run_tables};
+use arcform::spec::{
+    VERSIONS_FILENAME, VersionLine, protocol_db_path, read_versions, report_run, run_tables,
+};
 
 fn copy_dir(from: &Path, to: &Path) {
     std::fs::create_dir_all(to).unwrap();
@@ -120,38 +124,90 @@ fn run_tables_reads_the_newest_run() {
 fn report_run_names_the_reports_run() {
     let (_root, dir, history) = ran_protocol();
     assert_eq!(report_run(&dir).unwrap(), None);
+
+    // 1. Bound reports written by `arc report write` carry no `- Run:` section, so `report_run` returns `None`.
     arc(
         &dir,
         &history,
         &["report", "write"],
         Some("Spend is even.\n"),
     );
+    assert_eq!(report_run(&dir).unwrap(), None);
+
+    // 2. A legacy snapshot report containing `- Run: `<id>`` returns `Some(run_id)`.
     let run_id = run_tables(&dir, None).unwrap().run_id;
-    assert_eq!(report_run(&dir).unwrap(), Some(run_id));
+    std::fs::write(
+        dir.join("report.md"),
+        format!("Spend is even.\n\n## Run\n\n- Run: `{run_id}`\n"),
+    )
+    .unwrap();
+    assert_eq!(report_run(&dir).unwrap(), Some(run_id.clone()));
+
+    // 3. A custom `report:` path in `arcform.yaml` is honoured (missing -> None, bound -> None, legacy -> Some).
+    let manifest_path = dir.join("arcform.yaml");
+    let manifest = std::fs::read_to_string(&manifest_path).unwrap();
+    std::fs::write(
+        &manifest_path,
+        format!("report: reports/brief.md\n{manifest}"),
+    )
+    .unwrap();
+    // Even though `report.md` still exists on disk, `report:` points at `reports/brief.md` which does not exist yet.
+    assert_eq!(report_run(&dir).unwrap(), None);
+
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    arc(&dir, &history, &["run"], None);
+    let custom_run_id = run_tables(&dir, None).unwrap().run_id;
+    arc(
+        &dir,
+        &history,
+        &["report", "write"],
+        Some("Custom bound report.\n"),
+    );
+    assert!(dir.join("reports/brief.md").is_file());
+    assert_eq!(report_run(&dir).unwrap(), None);
+
+    std::fs::write(
+        dir.join("reports/brief.md"),
+        format!("Legacy custom.\n\n## Run\n\n- Run: `{custom_run_id}`\n"),
+    )
+    .unwrap();
+    assert_eq!(report_run(&dir).unwrap(), Some(custom_run_id));
+
+    // 4. A directory without `arcform.yaml` falls back to `report.md`.
+    let no_manifest = tempfile::tempdir().unwrap();
+    assert_eq!(report_run(no_manifest.path()).unwrap(), None);
+    std::fs::write(
+        no_manifest.path().join("report.md"),
+        format!("Legacy.\n\n## Run\n\n- Run: `{run_id}`\n"),
+    )
+    .unwrap();
+    assert_eq!(report_run(no_manifest.path()).unwrap(), Some(run_id));
 }
 
 #[test]
-fn read_log_parses_every_line_kind() {
+fn read_versions_parses_every_line_kind() {
     let dir = tempfile::tempdir().unwrap();
-    assert!(read_log(dir.path()).unwrap().is_empty());
+    assert!(read_versions(dir.path()).unwrap().is_empty());
     let lines = [
-        r#"{"at":"2026-10-17T01:02:03.004Z","file":"arcform.yaml","kind":"save","interface":"mcp","version":"v1","step":"load","change":"added"}"#,
+        r#"{"at":"2026-10-17T01:02:03.004Z","protocol":"orders","file":"arcform.yaml","kind":"save","author":"claude-code","interface":"mcp","version":"v1","step":"load","change":"added"}"#,
         r#"{"at":"2026-10-17T01:02:04.004Z","file":"arcform.yaml","kind":"checkpoint","interface":"terminal","version":"v2","steps":[{"step":"a","change":"edited"},{"step":"b","change":"removed"}]}"#,
         r#"{"at":"2026-10-17T01:02:05.004Z","file":"charts/a.yaml","kind":"save","version":"v3"}"#,
         "this is not a log line",
         r#"{"at":"2026-10-17T01:02:06.004Z","file":"report.md","kind":"save","interface":"brightfield","version":"v4"}"#,
     ];
-    std::fs::write(dir.path().join(LOG_FILENAME), lines.join("\n") + "\n").unwrap();
-    let read = read_log(dir.path()).unwrap();
+    std::fs::write(dir.path().join(VERSIONS_FILENAME), lines.join("\n") + "\n").unwrap();
+    let read = read_versions(dir.path()).unwrap();
     let line = |at: &str,
                 file: &str,
                 kind: &str,
                 interface: Option<&str>,
                 version: &str,
-                steps: &[(&str, &str)]| LogLine {
+                steps: &[(&str, &str)]| VersionLine {
         at: at.into(),
+        protocol: None,
         file: file.into(),
         kind: kind.into(),
+        author: None,
         interface: interface.map(Into::into),
         version: version.into(),
         steps: steps
@@ -159,17 +215,22 @@ fn read_log_parses_every_line_kind() {
             .map(|(a, b)| (a.to_string(), b.to_string()))
             .collect(),
     };
+    let named = |mut line: VersionLine| {
+        line.protocol = Some("orders".into());
+        line.author = Some("claude-code".into());
+        line
+    };
     assert_eq!(
         read,
         vec![
-            line(
+            named(line(
                 "2026-10-17T01:02:03.004Z",
                 "arcform.yaml",
                 "save",
                 Some("mcp"),
                 "v1",
                 &[("load", "added")]
-            ),
+            )),
             line(
                 "2026-10-17T01:02:04.004Z",
                 "arcform.yaml",
@@ -196,4 +257,50 @@ fn read_log_parses_every_line_kind() {
             ),
         ]
     );
+}
+
+#[test]
+fn read_versions_reads_a_folder_whose_version_history_has_its_old_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let line =
+        r#"{"at":"2026-10-17T01:02:03.004Z","file":"arcform.yaml","kind":"save","version":"v1"}"#;
+    std::fs::write(dir.path().join("arcform-log.txt"), format!("{line}\n")).unwrap();
+    let read = read_versions(dir.path()).unwrap();
+    assert_eq!(read.len(), 1, "{read:?}");
+    assert_eq!(read[0].version, "v1");
+
+    // A new file beside it does not hide the old one's lines.
+    std::fs::write(dir.path().join(VERSIONS_FILENAME), "").unwrap();
+    assert_eq!(read_versions(dir.path()).unwrap(), read);
+}
+
+#[test]
+fn read_versions_reads_both_names_when_an_older_arc_wrote_the_old_one_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let new =
+        r#"{"at":"2026-10-17T01:02:03.004Z","file":"arcform.yaml","kind":"save","version":"v1"}"#;
+    let old =
+        r#"{"at":"2026-10-17T01:02:04.004Z","file":"arcform.yaml","kind":"save","version":"v2"}"#;
+    std::fs::write(dir.path().join(VERSIONS_FILENAME), format!("{new}\n")).unwrap();
+    std::fs::write(
+        dir.path().join("arcform-log.txt"),
+        format!("{new}\n{old}\n"),
+    )
+    .unwrap();
+    let read = read_versions(dir.path()).unwrap();
+    let versions: Vec<&str> = read.iter().map(|line| line.version.as_str()).collect();
+    assert_eq!(
+        versions,
+        ["v1", "v2"],
+        "each line once, the new file's first"
+    );
+}
+
+#[test]
+fn read_versions_names_the_file_it_could_not_read() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join(VERSIONS_FILENAME), "").unwrap();
+    std::fs::create_dir(dir.path().join("arcform-log.txt")).unwrap();
+    let e = read_versions(dir.path()).unwrap_err().to_string();
+    assert!(e.contains("arcform-log.txt"), "{e}");
 }

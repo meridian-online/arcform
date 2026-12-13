@@ -2,7 +2,7 @@
 //! Parquet the Run built into a DuckLake catalog, as one snapshot.
 //!
 //! Publishing used to happen outside the Run, in a program that then had to prove
-//! from run records that the bytes it uploaded came from a finished Run. As a step,
+//! from run logs that the bytes it uploaded came from a finished Run. As a step,
 //! the proof is structural: the step reads the artefact the build step produced, so
 //! it cannot run before that step succeeds, and it re-runs only when that artefact
 //! was rebuilt. The run contract records what it did (see [`Report`]).
@@ -212,6 +212,29 @@ impl DucklakePublishConfig {
             sql_string_literal(&format!("ducklake:{}", resolve_location(dir, catalog)))
         )
     }
+}
+
+/// The statements a step from `with` runs for its keys: the credential's secret,
+/// with `lookup` standing in for the environment, and the catalog's `ATTACH`. For
+/// the test that holds a key left out to taking no value.
+#[cfg(test)]
+pub(super) fn plan(
+    with: &Value,
+    dir: &Path,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> Result<serde_json::Value> {
+    let cfg = DucklakePublishConfig::parse(with)?;
+    let secret = match &cfg.credential {
+        None => None,
+        Some(credential) => Some(
+            credential.create_secret_sql(
+                &credential
+                    .resolve(lookup)
+                    .map_err(|missing| invalid(format!("unset: {}", missing.join(", "))))?,
+            ),
+        ),
+    };
+    Ok(serde_json::json!({ "secret": secret, "attach": cfg.attach_sql(dir) }))
 }
 
 impl CredentialConfig {
@@ -679,6 +702,7 @@ mod tests {
             dotenv,
             timeout: None,
             cache: None,
+            packs: HashMap::new(),
         };
         DucklakePublish
             .run(&with(yaml), &ctx)

@@ -21,7 +21,7 @@
 //!
 //! ```toml
 //! [dependencies]
-//! arcform = { version = "=0.2.0", default-features = false }
+//! arcform = { version = "=0.3.0", default-features = false }
 //! ```
 //!
 //! The engine itself — the runner, the DuckDB bridge, SQL introspection, the asset
@@ -38,6 +38,7 @@
 
 mod asset;
 mod asset_kind;
+mod author;
 mod bridge;
 mod chart_check;
 mod check;
@@ -55,26 +56,37 @@ mod history;
 mod ingress_meta;
 mod inspect;
 mod introspect;
-#[cfg(feature = "http-fetch")]
 mod lake;
+mod local_assets;
 mod manifest;
 #[cfg(feature = "mcp")]
 mod mcp;
+mod notify;
+#[cfg(feature = "http-fetch")]
+mod object;
 mod operator;
 mod precondition;
 mod protocol_files;
 mod protocol_read;
 mod protocol_reading;
 mod protocol_test;
+#[cfg(feature = "cli")]
+mod protocol_tree;
 mod record;
 mod registry;
+mod remote_freshness;
 mod report;
+mod report_parse;
+mod report_resolve;
 mod runner;
 mod scratch_duckdb;
+mod shell;
 mod skills;
 mod state;
 #[cfg(feature = "cli")]
 mod step_describe;
+mod terminal;
+mod user_agent;
 mod working_db;
 
 pub mod spec;
@@ -99,13 +111,14 @@ pub fn cli_main() {
     use clap::Parser;
 
     let cli = cli::Cli::parse();
+    terminal::set_color_choice(cli.color.into());
 
     if let Err(e) = cli::dispatch(cli) {
         // `arc test` reads a child run's error from this file, not from its standard error.
         if let Some(path) = std::env::var_os(check::ERROR_FILE_ENV) {
             let _ = std::fs::write(path, e.to_string());
         }
-        eprintln!("error: {}", e);
+        terminal::eprintln_error(&e);
         std::process::exit(e.exit_code());
     }
 }

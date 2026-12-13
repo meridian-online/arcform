@@ -94,6 +94,12 @@ impl Protocol {
     fn call_ok(&self, tool: &str, arguments: Value) -> Value {
         let result = self.call(tool, arguments);
         assert_ne!(result["isError"], true, "{result}");
+        if let Some(structured) = result.get("structuredContent") {
+            assert!(
+                structured.is_object(),
+                "{tool}: structuredContent must be a JSON object per MCP schema, got {structured}"
+            );
+        }
         serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap()
     }
 }
@@ -104,32 +110,37 @@ fn stderr(out: &Output) -> String {
 
 #[test]
 fn protocol_edit_matches_cli() {
-    let by_command = Protocol::new();
-    let by_tool = Protocol::new();
-    for protocol in [&by_command, &by_tool] {
-        protocol.record("first");
-    }
-    let out = by_command.arc(&[
-        "edit-protocol",
-        "add",
-        "steps[0]",
-        "description",
-        "The first step",
-    ]);
-    assert!(out.status.success(), "{}", stderr(&out));
+    for (yaml_value, expected) in [
+        ("The first step", "The first step"),
+        ("'Sorted: #1 first'", "Sorted: #1 first"),
+    ] {
+        let by_command = Protocol::new();
+        let by_tool = Protocol::new();
+        for protocol in [&by_command, &by_tool] {
+            protocol.record("first");
+        }
+        let out = by_command.arc(&[
+            "edit-protocol",
+            "add",
+            "steps[0]",
+            "description",
+            yaml_value,
+        ]);
+        assert!(out.status.success(), "{yaml_value:?}: {}", stderr(&out));
 
-    let steps = by_tool.call_ok(
-        "protocol_edit",
-        json!({
-            "edit": "add",
-            "path": "steps[0]",
-            "key": "description",
-            "value": "The first step",
-        }),
-    );
-    assert_eq!(by_command.manifest(), by_tool.manifest());
-    assert_eq!(steps[0]["name"], "first");
-    assert_eq!(steps[0]["description"], "The first step");
+        let steps = by_tool.call_ok(
+            "protocol_edit",
+            json!({
+                "edit": "add",
+                "path": "steps[0]",
+                "key": "description",
+                "value": yaml_value,
+            }),
+        );
+        assert_eq!(by_command.manifest(), by_tool.manifest(), "{yaml_value:?}");
+        assert_eq!(steps[0]["name"], "first");
+        assert_eq!(steps[0]["description"], expected);
+    }
 }
 
 #[test]
@@ -140,6 +151,8 @@ fn protocol_edit_takes_every_edit() {
     let edits = [
         json!({ "edit": "replace", "path": "name", "value": "renamed" }),
         json!({ "edit": "reorder", "path": "steps", "from": 1, "to": 0 }),
+        json!({ "edit": "reorder", "path": "steps", "from": "name=first", "to": "before=second" }),
+        json!({ "edit": "reorder", "path": "steps", "from": "name=second", "to": "before=first" }),
         json!({ "edit": "add", "path": "steps[0]", "key": "description", "value": "Second now" }),
         json!({ "edit": "rewrite", "path": "steps[0].description", "from": "now", "to": "first" }),
         json!({ "edit": "delete", "path": "steps[1]" }),
@@ -165,11 +178,37 @@ fn protocol_edit_refuses_as_the_command_does() {
         json!({ "path": "name", "value": "x" }),
         json!({ "edit": "replace", "path": "name" }),
         json!({ "edit": "reorder", "path": "steps", "from": "a", "to": 0 }),
+        json!({ "edit": "reorder", "path": "steps", "from": "name=first", "to": 0 }),
+        json!({ "edit": "reorder", "path": "steps", "from": "name=nope", "to": "after=first" }),
         json!({ "edit": "replace", "path": "steps[0].name", "value": "" }),
     ] {
         let result = protocol.call("protocol_edit", arguments.clone());
         assert_eq!(result["isError"], true, "{arguments}: {result}");
         assert_eq!(protocol.manifest(), before, "{arguments}");
+    }
+}
+
+/// A reorder's `from` or `to` that is neither a whole number nor a name is
+/// refused by its own name, before the command's parsing sees anything.
+#[test]
+fn protocol_edit_names_the_reorder_argument_it_refuses() {
+    let protocol = Protocol::new();
+    protocol.record("first");
+    protocol.record("second");
+    for (arguments, says) in [
+        (
+            json!({ "edit": "reorder", "path": "steps", "from": true, "to": 0 }),
+            "`from` must be",
+        ),
+        (
+            json!({ "edit": "reorder", "path": "steps", "from": 1, "to": true }),
+            "`to` must be",
+        ),
+    ] {
+        let result = protocol.call("protocol_edit", arguments.clone());
+        assert_eq!(result["isError"], true, "{arguments}: {result}");
+        let text = result["content"][0]["text"].as_str().unwrap_or_default();
+        assert!(text.contains(says), "{arguments}: {text}");
     }
 }
 

@@ -3,7 +3,6 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use indexmap::IndexMap;
-use owo_colors::OwoColorize;
 
 use crate::asset::{AssetGraph, StepAssets};
 use crate::asset_kind::AssetKind;
@@ -15,11 +14,16 @@ use crate::engine::{
     protocol_sql, recheck_extension_pins,
 };
 use crate::error::{Error, Result};
+pub use crate::local_assets::run_plan::AssetRunOptions;
+use crate::local_assets::run_plan::{PackPlan, PreflightReport};
 use crate::manifest::{MANIFEST_FILENAME, Manifest, Param, RetryPolicy};
+use crate::notify;
 use crate::operator;
 use crate::precondition;
 use crate::precondition::Precondition;
+use crate::remote_freshness;
 use crate::state::{self, SkipReason, StateBackend, StepStatus};
+use crate::terminal::{self, VerbTone};
 
 /// Load dotenv files and return their key-value pairs.
 /// Files are loaded in declared order; later files override earlier ones.
@@ -38,9 +42,26 @@ fn load_dotenv_files(dir: &Path, dotenv_paths: &[String]) -> HashMap<String, Str
     vars
 }
 
+/// Resolve one manifest parameter's value with precedence: CLI > the selected target's
+/// `params:` > dotenv > default.
+fn resolve_param_value<'a>(
+    name: &str,
+    param: &'a Param,
+    dotenv_vars: &'a HashMap<String, String>,
+    cli_map: &HashMap<&str, &'a str>,
+) -> Option<&'a str> {
+    cli_map
+        .get(name)
+        .copied()
+        .or(param.target_value.as_deref())
+        .or_else(|| dotenv_vars.get(name).map(String::as_str))
+        .or(param.default.as_deref())
+}
+
 /// Resolve parameters from dotenv files, manifest defaults, and CLI overrides.
 ///
-/// Precedence (highest wins): CLI params > dotenv files > manifest defaults.
+/// Precedence (highest wins): CLI params > the selected target's `params:` > dotenv files >
+/// manifest defaults.
 /// Returns a map of ARC_PARAM_{NAME_UPPERCASED} -> value for all resolved params.
 ///
 /// Missing required params (no default, not in dotenv or CLI) produce MissingParam error.
@@ -58,19 +79,10 @@ pub fn resolve_params(
         .collect();
 
     for (name, param) in manifest_params {
-        // Precedence: CLI > dotenv > default.
-        let value = if let Some(v) = cli_map.get(name.as_str()) {
-            Some(v.to_string())
-        } else if let Some(v) = dotenv_vars.get(name) {
-            Some(v.clone())
-        } else {
-            param.default.clone()
-        };
-
-        match value {
+        match resolve_param_value(name, param, dotenv_vars, &cli_map) {
             Some(v) => {
                 let env_key = format!("ARC_PARAM_{}", name.to_uppercase());
-                resolved.insert(env_key, v);
+                resolved.insert(env_key, v.to_string());
             }
             None => {
                 return Err(Error::MissingParam { name: name.clone() });
@@ -81,11 +93,68 @@ pub fn resolve_params(
     Ok(resolved)
 }
 
+/// Resolve whichever manifest parameters have a value from CLI, dotenv or default,
+/// omitting missing required parameters rather than failing. Used by read-only
+/// staleness queries (`would_run`, `--preflight-assets`).
+fn resolve_available_params(
+    manifest_params: &IndexMap<String, Param>,
+    dotenv_vars: &HashMap<String, String>,
+    cli_params: &[(String, String)],
+) -> HashMap<String, String> {
+    let mut resolved: HashMap<String, String> = HashMap::new();
+    let cli_map: HashMap<&str, &str> = cli_params
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+
+    for (name, param) in manifest_params {
+        if let Some(v) = resolve_param_value(name, param, dotenv_vars, &cli_map) {
+            let env_key = format!("ARC_PARAM_{}", name.to_uppercase());
+            resolved.insert(env_key, v.to_string());
+        }
+    }
+
+    resolved
+}
+
 /// Compute the backoff duration for a retry attempt.
-/// Formula: backoff_sec * 2^(attempt-1) where attempt is 1-indexed.
+/// Formula: backoff_sec * 2^(attempt-1) where attempt is 1-indexed, moved at random by up
+/// to `jitter` of itself either way, then capped at `max_backoff_sec`.
 pub fn backoff_duration(policy: &RetryPolicy, attempt: u32) -> Duration {
-    let secs = policy.backoff_sec * 2f64.powi((attempt as i32) - 1);
+    let unit = if policy.jitter > 0.0 {
+        random_unit()
+    } else {
+        0.0
+    };
+    backoff_with(policy, attempt, unit)
+}
+
+/// [`backoff_duration`] with the random draw passed in: `unit` between -1 and 1 moves the
+/// backoff by `unit * jitter` of itself.
+fn backoff_with(policy: &RetryPolicy, attempt: u32, unit: f64) -> Duration {
+    let base = policy.backoff_sec * 2f64.powi((attempt as i32) - 1);
+    let mut secs = base * (1.0 + unit.clamp(-1.0, 1.0) * policy.jitter);
+    if let Some(max) = policy.max_backoff_sec {
+        secs = secs.min(max);
+    }
+    if !secs.is_finite() || secs < 0.0 {
+        secs = policy.max_backoff_sec.unwrap_or(0.0);
+    }
     Duration::from_secs_f64(secs)
+}
+
+/// A number drawn evenly between -1 and 1, from the standard library's per-process random
+/// hasher keys and the clock: enough to spread retries apart, and nothing more.
+fn random_unit() -> f64 {
+    use std::hash::{BuildHasher, Hasher};
+    let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+    hasher.write_u128(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos()),
+    );
+    let bits = hasher.finish() >> 11;
+    (bits as f64 / (1u64 << 53) as f64) * 2.0 - 1.0
 }
 
 /// Execute the lifecycle hook in `slot`.
@@ -161,6 +230,7 @@ fn run_step_query<T>(
         db_path,
         env,
         timeout,
+        source,
         loaded: extensions.loaded_mut(),
         measures,
         history,
@@ -176,7 +246,7 @@ fn check_again(
     source: &ProtocolSql,
 ) -> Result<()> {
     for warning in extensions.check(engine, source)? {
-        eprintln!("{} {}", "warning:".yellow(), warning);
+        terminal::eprintln_warning(warning);
     }
     Ok(())
 }
@@ -191,7 +261,7 @@ fn check_and_prepare(
 ) -> Result<PreparedSql> {
     let (warnings, prepared) = extensions.check_and_prepare(engine, source)?;
     for warning in warnings {
-        eprintln!("{} {}", "warning:".yellow(), warning);
+        terminal::eprintln_warning(warning);
     }
     Ok(prepared)
 }
@@ -207,14 +277,9 @@ fn execute_prepared_sql(
     timeout: Option<Duration>,
     extensions: &mut ExtensionRecheck,
 ) -> Result<StepOutput> {
-    engine
-        .execute_sql(
-            db_path,
-            prepared.path(),
-            env,
-            timeout,
-            extensions.loaded_mut(),
-        )
+    let mut answer = None;
+    let result = engine
+        .execute_sql(db_path, prepared.path(), env, timeout, &mut answer)
         .map_err(|e| {
             if !prepared.is_copy() {
                 return e;
@@ -229,23 +294,198 @@ fn execute_prepared_sql(
                 },
                 other => other,
             }
-        })
+        });
+    extensions
+        .loaded_mut()
+        .record_result(source, &result, answer);
+    result
 }
 
 /// Report the hook in `slot` that failed where its failure leaves the run's result as it is:
 /// a warning, or an error when the check just before it ran refused it.
 fn report_hook_failure(slot: &str, hook: &crate::manifest::Step, e: &Error) {
     if e.refused_before_it_ran() {
-        eprintln!("{} {}", "error:".red(), e);
+        terminal::eprintln_error(e);
     } else {
-        eprintln!(
-            "{} {} hook '{}' failed: {}",
-            "warning:".yellow(),
-            slot,
-            hook.name,
-            e
-        );
+        terminal::eprintln_warning(format!("{slot} hook '{}' failed: {e}", hook.name));
     }
+}
+
+/// One output a finished step wrote, for its completion line and the closing `+` list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WrittenOutput {
+    kind: &'static str,
+    name: String,
+    detail: Option<String>,
+}
+
+/// Collect the tables, files, and directories `step` produced, with row counts from
+/// `measure` and file sizes from disk where available.
+fn collect_written_outputs(
+    step: &crate::manifest::Step,
+    dir: &Path,
+    graph: &AssetGraph,
+    measure: Option<&contract::MeasureSection>,
+) -> Vec<WrittenOutput> {
+    let Some(assets) = graph.steps.get(&step.name) else {
+        return Vec::new();
+    };
+    let mut outputs = Vec::new();
+    for lowered in &assets.produces {
+        let display_name = match assets.declared_case.get(lowered) {
+            Some(spellings) if spellings.len() == 1 => spellings
+                .iter()
+                .next()
+                .cloned()
+                .unwrap_or_else(|| lowered.clone()),
+            _ => lowered.clone(),
+        };
+        let kind = assets.declared_kind.get(lowered).copied();
+        match kind {
+            Some(AssetKind::Table) => {
+                let key = format!("table:{lowered}.row_count");
+                let detail = measure
+                    .and_then(|m| m.values.get(&key))
+                    .and_then(|v| *v)
+                    .filter(|n| n.is_finite() && *n >= 0.0)
+                    .map(|n| {
+                        let count = n.round() as u64;
+                        format!(
+                            "{} {}",
+                            terminal::format_count(count),
+                            if count == 1 { "row" } else { "rows" }
+                        )
+                    });
+                outputs.push(WrittenOutput {
+                    kind: "table",
+                    name: display_name,
+                    detail,
+                });
+            }
+            Some(AssetKind::File) => {
+                if let Ok(meta) = std::fs::metadata(dir.join(&display_name))
+                    && meta.is_file()
+                {
+                    outputs.push(WrittenOutput {
+                        kind: "file",
+                        name: display_name,
+                        detail: Some(terminal::format_bytes(meta.len())),
+                    });
+                }
+            }
+            Some(AssetKind::Directory) => {
+                let path = dir.join(&display_name);
+                if std::fs::metadata(&path).is_ok_and(|m| m.is_dir()) {
+                    let detail = std::fs::read_dir(&path)
+                        .ok()
+                        .map(|rd| rd.count() as u64)
+                        .filter(|&count| count > 0)
+                        .map(|count| {
+                            format!(
+                                "{} {}",
+                                terminal::format_count(count),
+                                if count == 1 { "entry" } else { "entries" }
+                            )
+                        });
+                    outputs.push(WrittenOutput {
+                        kind: "dir",
+                        name: display_name,
+                        detail,
+                    });
+                }
+            }
+            Some(AssetKind::Pattern | AssetKind::Remote) | None => {
+                let path = dir.join(&display_name);
+                if let Ok(meta) = std::fs::metadata(&path)
+                    && meta.is_file()
+                {
+                    outputs.push(WrittenOutput {
+                        kind: "file",
+                        name: display_name,
+                        detail: Some(terminal::format_bytes(meta.len())),
+                    });
+                } else {
+                    outputs.push(WrittenOutput {
+                        kind: "",
+                        name: display_name,
+                        detail: None,
+                    });
+                }
+            }
+        }
+    }
+    outputs
+}
+
+/// Format up to three outputs for a finished step's inline `-> ...` summary.
+fn format_step_outputs(outputs: &[WrittenOutput], style: terminal::Style) -> Option<String> {
+    if outputs.is_empty() {
+        return None;
+    }
+    const MAX_INLINE: usize = 3;
+    let mut parts: Vec<String> = outputs
+        .iter()
+        .take(MAX_INLINE)
+        .map(|o| match &o.detail {
+            Some(d) => format!("{} {}", o.name, style.dimmed(format!("({d})"))),
+            None => o.name.clone(),
+        })
+        .collect();
+    if outputs.len() > MAX_INLINE {
+        parts.push(style.dimmed(format!("+{} more", outputs.len() - MAX_INLINE)));
+    }
+    Some(format!("{} {}", style.dimmed("->"), parts.join(", ")))
+}
+
+/// Merge `step_outputs` into `run_written`, updating existing entries in place while
+/// preserving first-seen order.
+fn record_run_written(run_written: &mut Vec<WrittenOutput>, step_outputs: &[WrittenOutput]) {
+    for out in step_outputs {
+        if let Some(existing) = run_written
+            .iter_mut()
+            .find(|e| e.kind == out.kind && e.name == out.name)
+        {
+            existing.detail = out.detail.clone();
+        } else {
+            run_written.push(out.clone());
+        }
+    }
+}
+
+/// Combine optional output summary and optional stale reason into one detail string.
+fn combine_step_detail(
+    outputs: Option<String>,
+    stale_reason: Option<&str>,
+    style: terminal::Style,
+) -> Option<String> {
+    let stale = stale_reason.map(|r| style.dimmed(format!("(stale: {r})")));
+    match (outputs, stale) {
+        (Some(o), Some(s)) => Some(format!("{o} {s}")),
+        (Some(o), None) => Some(o),
+        (None, Some(s)) => Some(s),
+        (None, None) => None,
+    }
+}
+
+/// Print the completion line for a lifecycle hook (`on_init`, `on_success`, `on_failure`,
+/// `on_exit`).
+fn print_hook_result(
+    style: terminal::Style,
+    slot: &str,
+    hook_name: &str,
+    ok: bool,
+    elapsed: Duration,
+) {
+    let (tone, verb) = if ok {
+        (VerbTone::Done, "Ran")
+    } else {
+        (VerbTone::Fail, "Failed")
+    };
+    let detail = style.dimmed(format!("({slot} hook)"));
+    println!(
+        "{}",
+        terminal::format_verb_line(style, tone, verb, hook_name, Some(&detail), Some(elapsed))
+    );
 }
 
 /// Write what a successful step's child wrote to stderr and arc held back, as written,
@@ -262,9 +502,9 @@ fn write_held_stderr(held: &str) {
     }
 }
 
-/// Drop terminal escape sequences, which arc writes whatever `NO_COLOR` says, so what a
-/// child `arc run` printed reads as plain text. A control sequence (`ESC [` up to its final
-/// byte) is dropped whole, and any other escape with the one character after it.
+/// Drop terminal escape sequences from captured output so text from child processes
+/// or colour-forced runs can be inspected as plain text. A control sequence (`ESC [` up to
+/// its final byte) is dropped whole, and any other escape with the one character after it.
 pub(crate) fn strip_ansi(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars();
@@ -367,7 +607,7 @@ pub(crate) fn check_engine_version(
 }
 
 /// The notice for a run whose engine differs, in major and minor, from the DuckDB the
-/// Protocol's newest run record names (`previous`, its `run.engine.duckdb_cli`), or `None`.
+/// Protocol's newest run log names (`previous`, its `run.engine.duckdb_cli`), or `None`.
 ///
 /// Both versions are read as the engine check reads them: a development build of a release's
 /// own commit, which Homebrew's DuckDB prints, is that release. A previous version arc cannot
@@ -445,6 +685,63 @@ pub fn run_with_params(
     run_with_publish(dir, engine, state, force, cli_params, false)
 }
 
+/// Every shell line `manifest` runs, with its place in `arcform.yaml`: each step's and
+/// hook's `command:`, and each precondition's `command:` and tool `version:`.
+fn command_lines(manifest: &Manifest) -> Vec<(String, &str)> {
+    let mut lines = Vec::new();
+    let hooks = [
+        ("on_init", &manifest.hooks.on_init),
+        ("on_success", &manifest.hooks.on_success),
+        ("on_failure", &manifest.hooks.on_failure),
+        ("on_exit", &manifest.hooks.on_exit),
+    ];
+    let steps = manifest
+        .steps
+        .iter()
+        .map(|step| (format!("step '{}'", step.name), step))
+        .chain(
+            hooks
+                .into_iter()
+                .filter_map(|(slot, hook)| hook.as_ref().map(|h| (format!("hook {slot}"), h))),
+        );
+    for (place, step) in steps {
+        if let Some(command) = &step.command {
+            lines.push((format!("{place}, command"), command.as_str()));
+        }
+        for precondition in &step.preconditions {
+            match precondition {
+                crate::precondition::Precondition::Command { command } => {
+                    lines.push((format!("{place}, precondition command"), command.as_str()));
+                }
+                crate::precondition::Precondition::Tool { tool } => {
+                    if let Some(version) = &tool.version {
+                        lines.push((format!("{place}, tool version"), version.as_str()));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    lines
+}
+
+/// Refuse a run with a shell line arc's shell cannot parse, before anything runs.
+fn refuse_unparsed_commands(manifest: &Manifest) -> Result<()> {
+    let refusals: Vec<String> = command_lines(manifest)
+        .into_iter()
+        .filter_map(|(place, line)| {
+            crate::shell::parse(line)
+                .err()
+                .map(|reason| format!("{place}: {reason}"))
+        })
+        .collect();
+    if refusals.is_empty() {
+        Ok(())
+    } else {
+        Err(Error::CommandNotParsed { refusals })
+    }
+}
+
 /// The variable each step's environment holds the run's id in.
 pub(crate) const RUN_ID_ENV: &str = "ARC_RUN_ID";
 /// The variable `arc run --publish` sets to `required` in each step's environment: a
@@ -461,15 +758,55 @@ pub fn run_with_publish(
     cli_params: &[(String, String)],
     publish: bool,
 ) -> Result<()> {
-    let manifest = Manifest::load(dir)?;
+    run_with_options(
+        dir,
+        engine,
+        state,
+        force,
+        cli_params,
+        publish,
+        false,
+        AssetRunOptions::default(),
+        None,
+    )
+}
+
+/// Run a pipeline as `arc run` does: `publish` is `--publish`, and `fail_on_warn` is
+/// `--fail-on-warn`, under which a run whose checks warned fails with
+/// [`Error::ChecksWarned`] once everything else is done, its record still saying `success`.
+/// `assets` says whether the run may download the local asset packs its steps need.
+/// `target` is `--target`: the run reads that target's dotenv files, parameter values and
+/// database, and publishes as `--publish` does when the target requires it.
+#[allow(clippy::too_many_arguments)]
+pub fn run_with_options(
+    dir: &Path,
+    engine: &dyn Engine,
+    state: &dyn StateBackend,
+    force: bool,
+    cli_params: &[(String, String)],
+    publish: bool,
+    fail_on_warn: bool,
+    assets: AssetRunOptions,
+    target: Option<&str>,
+) -> Result<()> {
+    let mut manifest = Manifest::load(dir)?;
+    manifest.select_target(dir, target)?;
+    let publish = publish || manifest.publish_required();
 
     // Before anything else is checked, so a run refused below still names the file.
+    let git = contract::git_info(dir);
     let possible_copies = possible_copies(dir);
     for copy in &possible_copies {
-        eprintln!("{} {}", "warning:".yellow(), copy.warning);
+        terminal::eprintln_warning(&copy.warning);
     }
     // Before DuckDB is asked anything: a Protocol of another engine is not DuckDB's to run.
     manifest.refuse_engine_arc_cannot_run(false)?;
+    refuse_unparsed_commands(&manifest)?;
+    // A step this build cannot run, for want of a transport feature, is refused before
+    // DuckDB is asked anything, so a run that could never finish installs nothing.
+    operator::refuse_unrunnable(&manifest)?;
+    // A caller name that cannot go in a header is refused before anything is sent.
+    crate::user_agent::caller()?;
 
     // What the checks before the run read and found, for the check of each SQL step's and
     // hook's file just before it runs; and the pinned extensions each check installed and
@@ -488,7 +825,7 @@ pub fn run_with_publish(
             manifest.engine_version.as_deref(),
             allow_untested,
         )? {
-            eprintln!("{} {}", "warning:".yellow(), warning);
+            terminal::eprintln_warning(warning);
         }
         // Before anything is initialised, so a refused Protocol leaves no run behind.
         let sql = protocol_sql(&manifest, dir);
@@ -514,19 +851,18 @@ pub fn run_with_publish(
             Ok(installs) => installs,
         };
         for warning in &installs.warnings {
-            eprintln!("{} {}", "warning:".yellow(), warning);
+            terminal::eprintln_warning(warning);
         }
         // A development build looks community extensions up under its commit hash, which
         // the registry does not serve. The run goes on: the extension may be installed.
         if let Some(dev_build) = &info.dev_build
             && !installs.installed.is_empty()
         {
-            eprintln!(
-                "{} this DuckDB build ({dev_build}) cannot download community extensions, and \
+            terminal::eprintln_warning(format!(
+                "this DuckDB build ({dev_build}) cannot download community extensions, and \
                  DuckDB's own release build can. {}",
-                "warning:".yellow(),
                 crate::engine::release_install_fix()
-            );
+            ));
         }
         // After the refusal above, so a refused Protocol installs nothing, and before the
         // state backend and the staleness check, so a run whose steps are fresh is checked
@@ -538,7 +874,7 @@ pub fn run_with_publish(
             info.version.as_ref(),
         )?;
         for warning in &warnings {
-            eprintln!("{} {}", "warning:".yellow(), warning);
+            terminal::eprintln_warning(warning);
         }
         extensions = ExtensionRecheck::new(
             installs,
@@ -548,8 +884,9 @@ pub fn run_with_publish(
             info.version.as_ref(),
         );
     }
+    let stdout_style = terminal::Style::stdout();
     if manifest.steps.is_empty() {
-        println!("{}", "No steps defined.".dimmed());
+        println!("{}", stdout_style.dimmed("No steps defined."));
         return Ok(());
     }
 
@@ -568,7 +905,8 @@ pub fn run_with_publish(
 
     // Resolve parameters: dotenv files → manifest defaults → CLI overrides.
     let dotenv_vars = load_dotenv_files(dir, &manifest.dotenv);
-    let mut env_map = resolve_params(&manifest.params, &dotenv_vars, cli_params)?;
+    let resolved_params = resolve_params(&manifest.params, &dotenv_vars, cli_params)?;
+    let mut env_map = resolved_params.clone();
 
     // Where the run's database is, resolved before anything is initialised. With no `db:`
     // it is in arc's data folder rather than beside the manifest, so the run says where
@@ -576,12 +914,16 @@ pub fn run_with_publish(
     // runs the DuckDB CLI by hand opens the database the SQL steps ran on.
     let db_path = manifest.db_path(dir)?;
     if manifest.db.is_none() {
-        println!("{} {}", "database:".dimmed(), db_path.display());
+        println!("{} {}", stdout_style.dimmed("database:"), db_path.display());
     }
     env_map.insert(
         crate::working_db::DB_PATH_ENV.to_string(),
         db_path.display().to_string(),
     );
+
+    // The local asset packs the steps require, resolved against the catalogue and the
+    // store before anything is initialised. Touches neither when no step needs a pack.
+    let mut pack_plan = PackPlan::build(&manifest)?;
 
     // Initialise the state backend (creates tables if needed).
     state.init()?;
@@ -594,19 +936,22 @@ pub fn run_with_publish(
             engine_change_notice(previous.run.engine.duckdb_cli.as_deref(), current)
     {
         for line in notice.lines() {
-            eprintln!("{} {}", "warning:".yellow(), line);
+            terminal::eprintln_warning(line);
         }
     }
 
-    // Start a new run record.
+    // Start a new run log.
     let run_id = state.start_run()?;
     env_map.insert(RUN_ID_ENV.to_string(), run_id.clone());
     if publish {
         env_map.insert(PUBLISH_ENV.to_string(), "required".to_string());
     }
+    if let Some(target) = &manifest.selected_target {
+        env_map.insert(crate::manifest::TARGET_ENV.to_string(), target.clone());
+    }
     // Uploads an earlier run in this process queued and never took are not this run's.
     #[cfg(feature = "http-fetch")]
-    drop(crate::lake::take_run_record_uploads());
+    drop(crate::lake::take_run_log_uploads());
 
     // Who produces what — computed once, consulted both by staleness detection and by
     // the artifact hash each successful step records for the *next* run to compare.
@@ -614,7 +959,7 @@ pub fn run_with_publish(
 
     // Print any warnings from asset discovery (e.g. unparseable SQL).
     for warning in &asset_graph.warnings {
-        eprintln!("{} {}", "warning:".yellow(), warning);
+        terminal::eprintln_warning(warning);
     }
 
     // A case collision (two produces:/depends_on: declarations differing only by
@@ -640,18 +985,28 @@ pub fn run_with_publish(
         &all_produced,
         force,
         Some(&env_map),
+        &resolved_params,
+        &pack_plan,
     )?;
+
+    // Every pack a step that will run needs, present and checked before the first step:
+    // downloaded where the run may, refused by name where it may not. A step that is
+    // skipped needs none of its packs.
+    if let Err(e) = pack_plan.ensure(&staleness.stale, assets) {
+        let _ = state.finish_run(&run_id, 0, "error", 0);
+        return Err(e);
+    }
 
     // The shared fetch cache, resolved once for the run and handed to every operator
     // step. `None` when `$ARCFORM_FETCH_CACHE` says `off` or there is no home
     // directory to put it in — a run without one behaves as every run did before the
     // cache existed, which is the comparison the cache is held to.
     let fetch_cache = crate::fetch_cache::FetchCache::from_env();
-    let total = manifest.steps.len();
     let mut succeeded = 0;
     let mut executed = 0;
     let mut skipped = 0;
     let mut total_retries: usize = 0;
+    let mut run_written: Vec<WrittenOutput> = Vec::new();
 
     // Earlier successful runs' measures are what a check reads as `measure_history`, and
     // are wanted only when a check or measure step could read them. Under `arc test` a CSV
@@ -675,20 +1030,22 @@ pub fn run_with_publish(
     let started_at = contract::now_iso();
     let runs_dir = contract::runs_dir(dir);
     let _ = std::fs::create_dir_all(&runs_dir);
-    let mut stream = contract::RunStream::create(&runs_dir, &run_id);
+    let mut stream = contract::RunStream::create(&runs_dir, &run_id)
+        .with_target(manifest.selected_target.clone());
     let mut step_outcomes: HashMap<String, contract::StepOutcome> = HashMap::new();
     let contract_params = contract::param_entries(&manifest.params, &dotenv_vars, cli_params);
     // Every measure this run has taken so far, in run order: what a check reads as `measures`.
     let mut run_measures: IndexMap<String, Option<f64>> = IndexMap::new();
-    // Otherwise they come from the run records with the same parameters, loaded once
+    // Otherwise they come from the run logs with the same parameters, loaded once
     // before the first step.
     let run_history = match history_csv {
         Some(rows) => rows,
         None if !reads_history => Vec::new(),
-        None => check::load_history(
+        None => check::load_target_history(
             &runs_dir,
             &run_id,
             &contract_params,
+            manifest.selected_target.as_deref(),
             &manifest.measure_history,
             std::time::SystemTime::now(),
         ),
@@ -700,11 +1057,12 @@ pub fn run_with_publish(
 
     // Track whether on_init was attempted (for on_exit try/finally guarantee).
     let mut init_attempted = false;
+    let mut init_error: Option<Error> = None;
 
     // --- on_init hook ---
     if let Some(ref init_hook) = manifest.hooks.on_init {
         init_attempted = true;
-        println!("{} {} ...", "[hook]".dimmed(), init_hook.name.bold());
+        let hook_start = Instant::now();
         if let Err(e) = execute_hook(
             "on_init",
             init_hook,
@@ -714,60 +1072,73 @@ pub fn run_with_publish(
             dir,
             &env_map,
         ) {
-            // on_init failure is fatal — no steps execute.
-            // But on_exit still runs.
-            eprintln!(
-                "{} on_init hook '{}' failed: {}",
-                "error:".red(),
-                init_hook.name,
-                e
+            print_hook_result(
+                stdout_style,
+                "on_init",
+                &init_hook.name,
+                false,
+                hook_start.elapsed(),
             );
-
-            // Run on_exit with ARC_PIPELINE_STATUS=init_failed.
-            if let Some(ref exit_hook) = manifest.hooks.on_exit {
-                let mut exit_env = env_map.clone();
-                exit_env.insert("ARC_PIPELINE_STATUS".to_string(), "init_failed".to_string());
-                println!("{} {} ...", "[hook]".dimmed(), exit_hook.name.bold());
-                if let Err(exit_err) = execute_hook(
-                    "on_exit",
-                    exit_hook,
-                    engine,
-                    &mut extensions,
-                    &db_path,
-                    dir,
-                    &exit_env,
-                ) {
-                    report_hook_failure("on_exit", exit_hook, &exit_err);
-                }
-            }
-
+            // on_init failure is fatal: no steps execute, and on_failure does not run.
+            // The run still writes its record (outcome error, no steps executed), runs
+            // on_exit with ARC_PIPELINE_STATUS=init_failed, completes the status stream
+            // and sends any notify webhook.
+            terminal::eprintln_error_msg(format!("on_init hook '{}' failed: {e}", init_hook.name));
             let _ = state.finish_run(&run_id, executed, "init_failed", total_retries);
-            if let Err(changed) = recheck_extension_pins(extensions.pinned()) {
-                eprintln!("{} {}", "error:".red(), changed);
-            }
-            return Err(e);
+            init_error = Some(e);
+        } else {
+            print_hook_result(
+                stdout_style,
+                "on_init",
+                &init_hook.name,
+                true,
+                hook_start.elapsed(),
+            );
         }
     }
+
+    let init_failed = init_error.is_some();
 
     // --- Step execution loop ---
     // Run the step loop, capturing the result for hook dispatch.
     let step_loop_result: std::result::Result<(), Error> = (|| {
-        for (i, step) in manifest.steps.iter().enumerate() {
-            let is_stale = staleness.stale.contains(&step.name);
+        if let Some(e) = init_error {
+            return Err(e);
+        }
+        for step in &manifest.steps {
+            let mut is_stale = staleness.stale.contains(&step.name);
+            let mut skip_reason = staleness.skip_reasons.get(&step.name).copied();
+            // Stale only because a step upstream of it is: if the steps that ran left
+            // everything this one reads as it last read it, it is fresh after all.
+            if is_stale
+                && let Some(reason) = staleness.propagated.get(&step.name)
+                && upstream_unchanged(
+                    step,
+                    &manifest.steps,
+                    dir,
+                    state,
+                    &asset_graph,
+                    &all_produced,
+                )?
+            {
+                is_stale = false;
+                skip_reason = Some(*reason);
+            }
 
             if !is_stale {
-                // Fresh: report the typed reason (hash_clean / precondition_*) rather than
-                // a bare `[skip]`, and record it so history selectors can read it back.
-                let skip_reason = staleness.skip_reasons.get(&step.name).copied();
-                let reason_tag = skip_reason
-                    .map(|r| format!("[skip: {}]", r.as_str()))
-                    .unwrap_or_else(|| "[skip]".to_string());
+                // Fresh: report the typed reason (hash_clean / precondition_*) and record
+                // it so history selectors can read it back.
+                let detail = skip_reason.map(|r| stdout_style.dimmed(format!("({})", r.as_str())));
                 println!(
-                    "[{}/{}] {} {}",
-                    i + 1,
-                    total,
-                    step.name.bold(),
-                    reason_tag.dimmed(),
+                    "{}",
+                    terminal::format_verb_line(
+                        stdout_style,
+                        VerbTone::Skipped,
+                        "Skipped",
+                        &step.name,
+                        detail.as_deref(),
+                        None,
+                    )
                 );
                 skipped += 1;
                 stream.step(&step.name, "skipped");
@@ -791,6 +1162,7 @@ pub fn run_with_publish(
                         report: None,
                         check: None,
                         measure,
+                        packs: Vec::new(),
                     },
                 );
                 continue;
@@ -800,6 +1172,18 @@ pub fn run_with_publish(
             if let Some(pt) = pipeline_timeout {
                 let elapsed = pipeline_start.elapsed();
                 if elapsed >= pt {
+                    let detail = stdout_style.dimmed("(pipeline timeout)");
+                    println!(
+                        "{}",
+                        terminal::format_verb_line(
+                            stdout_style,
+                            VerbTone::Fail,
+                            "Failed",
+                            &step.name,
+                            Some(&detail),
+                            None,
+                        )
+                    );
                     let _ = state.finish_run(&run_id, executed, "timeout", total_retries);
                     return Err(Error::PipelineTimeout {
                         step: step.name.clone(),
@@ -808,12 +1192,21 @@ pub fn run_with_publish(
                 }
             }
 
-            println!("[{}/{}] {} ...", i + 1, total, step.name.bold());
-
             // Compute the SQL hash for this step (for state recording).
             let sql_hash = if let Some(sql) = step.sql_file() {
                 let sql_path = dir.join(sql);
                 if !sql_path.exists() {
+                    println!(
+                        "{}",
+                        terminal::format_verb_line(
+                            stdout_style,
+                            VerbTone::Fail,
+                            "Failed",
+                            &step.name,
+                            None,
+                            None,
+                        )
+                    );
                     return Err(Error::SqlFileNotFound {
                         step: step.name.clone(),
                         path: sql_path,
@@ -831,6 +1224,17 @@ pub fn run_with_publish(
             } else {
                 String::new()
             };
+
+            // Whether this exact SQL step has previously succeeded in `_arcform_state`
+            // (preserved across any intervening failed attempt via `last_success_sql_hash`),
+            // used to safely drop a previously created `manage-ddl` `rename_table`
+            // destination on re-run without touching untracked tables or table comments.
+            let rerun_owned_rename = !sql_hash.is_empty()
+                && state
+                    .get_step_state(&step.name)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|prev| prev.last_success_sql_hash == sql_hash);
 
             let capture_stdout = step.output.is_some();
 
@@ -855,24 +1259,57 @@ pub fn run_with_publish(
             let step_start = Instant::now();
             let start_sec = step_start.duration_since(pipeline_start).as_secs_f64();
 
+            // The attempts made, which `retry.on` can end before `max_attempts`.
+            let mut attempts_made = 0;
             for attempt in 1..=max_attempts {
+                attempts_made = attempt;
                 if attempt > 1 {
                     // Print retry separator.
                     if let Some(policy) = effective_retry {
                         let delay = backoff_duration(policy, attempt);
-                        eprintln!(
-                            "[retry {}/{}, backoff {:.1}s]",
-                            attempt,
-                            max_attempts,
+                        let err_style = terminal::Style::stderr();
+                        let detail = err_style.dimmed(format!(
+                            "(attempt {attempt}/{max_attempts}, backoff {:.1}s)",
                             delay.as_secs_f64()
+                        ));
+                        eprintln!(
+                            "{}",
+                            terminal::format_verb_line(
+                                err_style,
+                                VerbTone::Warn,
+                                "Retrying",
+                                &step.name,
+                                Some(&detail),
+                                None,
+                            )
                         );
                         std::thread::sleep(delay);
                     }
                     total_retries += 1;
                 }
 
+                // Capture external remote read validators BEFORE execution (and before
+                // clamping `step_timeout` to the remaining pipeline time, so probe time
+                // is accounted for in the pipeline budget). Re-probed per retry attempt
+                // so a retry never reuses an earlier attempt's validator.
+                let step_remote = if step_can_skip(step) {
+                    remote_freshness::step_remote_assets(
+                        asset_graph.steps.get(&step.name),
+                        &all_produced,
+                    )
+                } else {
+                    remote_freshness::StepRemoteAssets::None
+                };
+                let pre_read_validators = match &step_remote {
+                    remote_freshness::StepRemoteAssets::Urls { reads, .. } if !reads.is_empty() => {
+                        remote_freshness::probe_urls(reads)
+                    }
+                    _ => Some(std::collections::BTreeMap::new()),
+                };
+
                 // Compute step timeout per attempt, clamped to remaining pipeline time.
-                // Recomputed each iteration so backoff sleep + prior attempts are accounted for.
+                // Recomputed each iteration so backoff sleep, prior attempts and remote
+                // read probes are accounted for.
                 let step_timeout = {
                     let step_t = step.timeout_sec.map(Duration::from_secs_f64);
                     if let Some(pt) = pipeline_timeout {
@@ -914,13 +1351,10 @@ pub fn run_with_publish(
                             });
                         }
                         if !passed {
-                            eprintln!(
-                                "{} check '{}' found {} rows: {}",
-                                "warning:".yellow(),
-                                step.name,
-                                section.rows_returned,
-                                section.risk
-                            );
+                            terminal::eprintln_warning(format!(
+                                "check '{}' found {} rows: {}",
+                                step.name, section.rows_returned, section.risk
+                            ));
                         }
                         check_section = Some(section);
                         Ok(StepOutput {
@@ -959,6 +1393,29 @@ pub fn run_with_publish(
                     // Before each attempt: a step earlier in the run, or an earlier attempt of
                     // this one, can have written over the file since a check read it.
                     check_and_prepare(&mut extensions, engine, &source).and_then(|prepared| {
+                        let prepared = if rerun_owned_rename {
+                            let sql_text =
+                                std::fs::read_to_string(prepared.path()).map_err(|e| {
+                                    Error::StepExecution {
+                                        step: source.path.display().to_string(),
+                                        source: e,
+                                    }
+                                })?;
+                            if let Some(dest) =
+                                crate::record::manage_ddl_rename_destination_from_sql(
+                                    &step.name, &sql_text,
+                                )
+                            {
+                                let wrapped = format!(
+                                    "BEGIN TRANSACTION;\nDROP TABLE IF EXISTS {dest};\n{sql_text}COMMIT;\n"
+                                );
+                                PreparedSql::copy(&source.path, wrapped.as_bytes())?
+                            } else {
+                                prepared
+                            }
+                        } else {
+                            prepared
+                        };
                         execute_prepared_sql(
                             engine,
                             &db_path,
@@ -970,8 +1427,10 @@ pub fn run_with_publish(
                         )
                     })
                 } else if let Some(ref op_ref) = step.op {
-                    match operator::resolve(op_ref) {
-                        Ok(op) => {
+                    match operator::resolve(op_ref)
+                        .and_then(|op| Ok((op, pack_plan.resolved_for_step(&step.name)?)))
+                    {
+                        Ok((op, packs)) => {
                             // The dotenv variables ride separately, for an operator
                             // that asks for a credential by name; `env` is the run's
                             // own, and is all a spawned process inherits.
@@ -982,6 +1441,7 @@ pub fn run_with_publish(
                                 dotenv: &dotenv_vars,
                                 timeout: step_timeout,
                                 cache: fetch_cache.as_ref(),
+                                packs,
                             };
                             let with = step.with.clone().unwrap_or(serde_yaml::Value::Null);
                             op.run(&with, &ctx)
@@ -1034,7 +1494,15 @@ pub fn run_with_publish(
                             // command step asked outright, because there the
                             // unreadable name was left out of the hash rather than
                             // withholding it and the hash alone no longer says.
-                            if hash.is_none() || unreadable == Unreadable::LeavesTheNameOut {
+                            //
+                            // Not for an operator that always runs: the warning's
+                            // consequence, re-running, holds for it anyway, and such a
+                            // step may leave a declared output unwritten on purpose
+                            // (`lake_descriptor` writes no `out` for a table the lake
+                            // does not hold), saying so itself.
+                            if (hash.is_none() || unreadable == Unreadable::LeavesTheNameOut)
+                                && !always_runs(step)
+                            {
                                 let missing = missing_declared_produces(step, dir, &asset_graph);
                                 if !missing.is_empty() {
                                     let consequence = match unreadable {
@@ -1054,21 +1522,64 @@ pub fn run_with_publish(
                                              alone"
                                         }
                                     };
-                                    eprintln!(
-                                        "{} step '{}' succeeded but does not appear to have produced: {} — {}",
-                                        "warning:".yellow(),
+                                    terminal::eprintln_warning(format!(
+                                        "step '{}' succeeded but does not appear to have produced: {} — {}",
                                         step.name,
                                         missing.join(", "),
                                         consequence
-                                    );
+                                    ));
                                 }
                             }
                             hash.unwrap_or_else(|| "MISSING".to_string())
+                        };
+                        let remote_state = match (&step_remote, pre_read_validators) {
+                            (
+                                remote_freshness::StepRemoteAssets::Urls { produces, .. },
+                                Some(mut map),
+                            ) => {
+                                // Remote outputs are probed AFTER execution so we record
+                                // the ETag / Last-Modified of what the step just wrote.
+                                let post = if produces.is_empty() {
+                                    Some(std::collections::BTreeMap::new())
+                                } else {
+                                    remote_freshness::probe_urls(produces)
+                                };
+                                match post {
+                                    Some(produced_map) => {
+                                        map.extend(produced_map);
+                                        remote_freshness::encode_remote_state(&map)
+                                    }
+                                    None => String::new(),
+                                }
+                            }
+                            _ => String::new(),
+                        };
+                        let (pack_usages, pack_hash) = pack_plan.usage_for_step(&step.name);
+                        let param_hash =
+                            step_param_fingerprint(step, dir, &manifest.params, &resolved_params);
+                        // What it read from upstream, for a later run's upstream re-run to
+                        // compare against. A step with no skip path never needs it.
+                        let input_hash = if step_can_skip(step) {
+                            upstream_input_hash(
+                                step,
+                                &manifest.steps,
+                                dir,
+                                state,
+                                &asset_graph,
+                                &all_produced,
+                            )?
+                            .unwrap_or_default()
+                        } else {
+                            String::new()
                         };
                         let _ = state.record_step(
                             &step.name,
                             &sql_hash,
                             &artifact_hash,
+                            &pack_hash,
+                            &param_hash,
+                            &remote_state,
+                            &input_hash,
                             StepStatus::Success,
                         );
                         // What the step's declared tools were at the moment it ran — the
@@ -1086,6 +1597,7 @@ pub fn run_with_publish(
 
                         last_error = None;
                         stream.step(&step.name, "success");
+                        let measure_own_count = measured.len();
                         let measure = measure_section(
                             std::mem::take(&mut measured),
                             step,
@@ -1093,6 +1605,81 @@ pub fn run_with_publish(
                             &asset_graph,
                             &mut run_measures,
                         );
+                        let step_elapsed = step_start.elapsed();
+                        let written =
+                            collect_written_outputs(step, dir, &asset_graph, measure.as_ref());
+                        record_run_written(&mut run_written, &written);
+                        if step.is_check() {
+                            if let Some(section) = check_section.as_ref().filter(|c| !c.success) {
+                                let rows = section.rows_returned;
+                                let detail = stdout_style.dimmed(format!(
+                                    "({} {})",
+                                    terminal::format_count(rows),
+                                    if rows == 1 { "row" } else { "rows" }
+                                ));
+                                println!(
+                                    "{}",
+                                    terminal::format_verb_line(
+                                        stdout_style,
+                                        VerbTone::Warn,
+                                        "Warned",
+                                        &step.name,
+                                        Some(&detail),
+                                        Some(step_elapsed),
+                                    )
+                                );
+                            } else {
+                                println!(
+                                    "{}",
+                                    terminal::format_verb_line(
+                                        stdout_style,
+                                        VerbTone::Done,
+                                        "Checked",
+                                        &step.name,
+                                        None,
+                                        Some(step_elapsed),
+                                    )
+                                );
+                            }
+                        } else if step.is_measure() {
+                            let detail = stdout_style.dimmed(format!(
+                                "({} {})",
+                                terminal::format_count(measure_own_count as u64),
+                                if measure_own_count == 1 {
+                                    "metric"
+                                } else {
+                                    "metrics"
+                                }
+                            ));
+                            println!(
+                                "{}",
+                                terminal::format_verb_line(
+                                    stdout_style,
+                                    VerbTone::Done,
+                                    "Measured",
+                                    &step.name,
+                                    Some(&detail),
+                                    Some(step_elapsed),
+                                )
+                            );
+                        } else {
+                            let detail = combine_step_detail(
+                                format_step_outputs(&written, stdout_style),
+                                staleness.stale_reasons.get(&step.name).map(String::as_str),
+                                stdout_style,
+                            );
+                            println!(
+                                "{}",
+                                terminal::format_verb_line(
+                                    stdout_style,
+                                    VerbTone::Done,
+                                    "Ran",
+                                    &step.name,
+                                    detail.as_deref(),
+                                    Some(step_elapsed),
+                                )
+                            );
+                        }
                         step_outcomes.insert(
                             step.name.clone(),
                             contract::StepOutcome {
@@ -1100,30 +1687,39 @@ pub fn run_with_publish(
                                 attempts: attempt,
                                 skip_reason: None,
                                 start_sec: Some(start_sec),
-                                duration_sec: Some(step_start.elapsed().as_secs_f64()),
+                                duration_sec: Some(step_elapsed.as_secs_f64()),
                                 report: output.report,
                                 check: check_section.take(),
                                 measure,
+                                packs: pack_usages,
                             },
                         );
                         break;
                     }
                     Err(Error::StepFailed { code, stderr, .. }) => {
+                        let retry = effective_retry.is_some_and(|p| p.retries(Some(code), &stderr));
                         last_error = Some(Error::StepFailed {
                             step: step.name.clone(),
                             code,
                             stderr,
                         });
-                        // Continue to next attempt if retries remain.
+                        // Continue to next attempt if retries remain and `retry.on`
+                        // names this failure.
+                        if !retry {
+                            break;
+                        }
                     }
                     Err(Error::StepTimeout {
                         step: timed_out_step,
                     }) => {
                         // A timed-out step counts as a failed attempt — retryable.
+                        let retry = effective_retry.is_some_and(|p| p.retries(None, ""));
                         last_error = Some(Error::StepTimeout {
                             step: timed_out_step,
                         });
-                        // Continue to next attempt if retries remain.
+                        if !retry {
+                            break;
+                        }
                     }
                     Err(e) => {
                         // Non-retryable errors (StepExecution, a refusal by the check just
@@ -1133,7 +1729,40 @@ pub fn run_with_publish(
                             _ if step.is_check() => Some(check::not_run(step, &e)),
                             _ => None,
                         };
-                        let _ = state.record_step(&step.name, &sql_hash, "", StepStatus::Failed);
+                        let step_elapsed = step_start.elapsed();
+                        let fail_detail = match &e {
+                            Error::CheckFailed { check, .. } => Some(stdout_style.dimmed(format!(
+                                "({} {})",
+                                terminal::format_count(check.rows_returned),
+                                if check.rows_returned == 1 {
+                                    "row"
+                                } else {
+                                    "rows"
+                                }
+                            ))),
+                            _ => None,
+                        };
+                        println!(
+                            "{}",
+                            terminal::format_verb_line(
+                                stdout_style,
+                                VerbTone::Fail,
+                                "Failed",
+                                &step.name,
+                                fail_detail.as_deref(),
+                                Some(step_elapsed),
+                            )
+                        );
+                        let _ = state.record_step(
+                            &step.name,
+                            &sql_hash,
+                            "",
+                            "",
+                            "",
+                            "",
+                            "",
+                            StepStatus::Failed,
+                        );
                         let _ = state.finish_run(&run_id, executed, "error", total_retries);
                         stream.step(&step.name, "failed");
                         step_outcomes.insert(
@@ -1143,10 +1772,11 @@ pub fn run_with_publish(
                                 attempts: attempt,
                                 skip_reason: None,
                                 start_sec: Some(start_sec),
-                                duration_sec: Some(step_start.elapsed().as_secs_f64()),
+                                duration_sec: Some(step_elapsed.as_secs_f64()),
                                 report: None,
                                 check,
                                 measure: None,
+                                packs: Vec::new(),
                             },
                         );
                         return Err(e);
@@ -1156,23 +1786,45 @@ pub fn run_with_publish(
 
             // If we exhausted all attempts with an error, record failure and halt.
             if let Some(err) = last_error {
+                let step_elapsed = step_start.elapsed();
+                println!(
+                    "{}",
+                    terminal::format_verb_line(
+                        stdout_style,
+                        VerbTone::Fail,
+                        "Failed",
+                        &step.name,
+                        None,
+                        Some(step_elapsed),
+                    )
+                );
                 executed += 1;
-                let _ = state.record_step(&step.name, &sql_hash, "", StepStatus::Failed);
+                let _ = state.record_step(
+                    &step.name,
+                    &sql_hash,
+                    "",
+                    "",
+                    "",
+                    "",
+                    "",
+                    StepStatus::Failed,
+                );
                 let _ = state.finish_run(&run_id, executed, "failed", total_retries);
                 stream.step(&step.name, "failed");
                 step_outcomes.insert(
                     step.name.clone(),
                     contract::StepOutcome {
                         state: "failed".to_string(),
-                        attempts: max_attempts,
+                        attempts: attempts_made,
                         skip_reason: None,
                         start_sec: Some(start_sec),
-                        duration_sec: Some(step_start.elapsed().as_secs_f64()),
+                        duration_sec: Some(step_elapsed.as_secs_f64()),
                         report: None,
                         // A check whose query did not run counts as failed, whatever its
                         // severity.
                         check: step.is_check().then(|| check::not_run(step, &err)),
                         measure: None,
+                        packs: Vec::new(),
                     },
                 );
                 return Err(err);
@@ -1207,7 +1859,7 @@ pub fn run_with_publish(
         Ok(()) => {
             // --- on_success hook ---
             if let Some(ref success_hook) = manifest.hooks.on_success {
-                println!("{} {} ...", "[hook]".dimmed(), success_hook.name.bold());
+                let hook_start = Instant::now();
                 if let Err(e) = execute_hook(
                     "on_success",
                     success_hook,
@@ -1217,6 +1869,13 @@ pub fn run_with_publish(
                     dir,
                     &env_map,
                 ) {
+                    print_hook_result(
+                        stdout_style,
+                        "on_success",
+                        &success_hook.name,
+                        false,
+                        hook_start.elapsed(),
+                    );
                     if e.refused_before_it_ran() {
                         step_loop_result = Err(e);
                         refused_after_success = true;
@@ -1224,9 +1883,18 @@ pub fn run_with_publish(
                         // Non-fatal: report but keep Ok result.
                         report_hook_failure("on_success", success_hook, &e);
                     }
+                } else {
+                    print_hook_result(
+                        stdout_style,
+                        "on_success",
+                        &success_hook.name,
+                        true,
+                        hook_start.elapsed(),
+                    );
                 }
             }
         }
+        Err(_) if init_failed => {}
         Err(e) => {
             // --- on_failure hook ---
             if let Some(ref failure_hook) = manifest.hooks.on_failure {
@@ -1264,7 +1932,7 @@ pub fn run_with_publish(
                     _ => {}
                 }
 
-                println!("{} {} ...", "[hook]".dimmed(), failure_hook.name.bold());
+                let hook_start = Instant::now();
                 if let Err(hook_err) = execute_hook(
                     "on_failure",
                     failure_hook,
@@ -1274,21 +1942,138 @@ pub fn run_with_publish(
                     dir,
                     &failure_env,
                 ) {
+                    print_hook_result(
+                        stdout_style,
+                        "on_failure",
+                        &failure_hook.name,
+                        false,
+                        hook_start.elapsed(),
+                    );
                     // Non-fatal: report but keep original error.
                     report_hook_failure("on_failure", failure_hook, &hook_err);
+                } else {
+                    print_hook_result(
+                        stdout_style,
+                        "on_failure",
+                        &failure_hook.name,
+                        true,
+                        hook_start.elapsed(),
+                    );
                 }
             }
         }
     }
 
-    // --- on_exit hook (try/finally) ---
+    // --- The end of the run: record, on_exit, record again, upload, webhook ---
+    // arc writes the run log, then runs `on_exit`, which can read it through
+    // `ARC_RUN_LOG`, then writes it again with what the hook changed (a refused hook
+    // fails a run that had succeeded, as before), then uploads the published copy, then
+    // sends the webhook, so the webhook always reports the final outcome.
     // on_exit runs if on_init was attempted OR if any steps ran (even without on_init).
     let should_run_exit = init_attempted || !manifest.steps.is_empty();
-    if should_run_exit && let Some(ref exit_hook) = manifest.hooks.on_exit {
+    let exit_hook = manifest.hooks.on_exit.as_ref().filter(|_| should_run_exit);
+
+    // Declared outputs are hashed after the last hook and the pin recheck, so the record
+    // holds each file as the run left it; one a hook removed fails the run. With an
+    // `on_exit` hook they are hashed for the record it reads, and again after it.
+    let record_outputs = |result: &mut Result<()>, failed: &mut bool| {
+        if result.is_err() || manifest.outputs.is_empty() {
+            return Vec::new();
+        }
+        match contract::record_outputs(dir, &manifest.outputs) {
+            Ok(outputs) => outputs,
+            Err(e) => {
+                *result = Err(e);
+                *failed = true;
+                Vec::new()
+            }
+        }
+    };
+    // The record as the run stands. What the DuckDB the steps ran on reports is read here,
+    // after the last step and hook so far, so the record names the build each extension the
+    // SQL installs was then, and each other extension a step's or hook's own process
+    // reported loaded. A question DuckDB does not answer leaves each value absent.
+    let build_record = |result: &Result<()>,
+                        outputs: Vec<contract::OutputEntry>,
+                        extensions: &ExtensionRecheck| {
+        let finished_at = contract::now_iso();
+        let outcome = match result {
+            Ok(()) => "success",
+            Err(_) if succeeded > 0 => "partial",
+            Err(_) => "error",
+        };
+        let steps_engine = manifest.has_sql_steps().then(|| {
+            contract::steps_engine(
+                engine.report(extensions.recorded()),
+                extensions.recorded(),
+                extensions.loaded(),
+                extensions.skipped_installs(),
+            )
+        });
+        contract::build_contract(contract::ContractInputs {
+            manifest: &manifest,
+            dir,
+            db_path: &db_path,
+            graph: &asset_graph,
+            run_id: &run_id,
+            started_at: &started_at,
+            finished_at: &finished_at,
+            outcome,
+            params: contract_params.clone(),
+            step_outcomes: &step_outcomes,
+            steps_engine,
+            possible_copies: possible_copies.clone(),
+            git: git.clone(),
+            outputs,
+        })
+    };
+    let write_record = |record: &contract::Contract, again: bool| {
+        if let Err(e) = contract::write_contract(&runs_dir, &run_id, record) {
+            let verb = if again { "rewrite" } else { "write" };
+            terminal::eprintln_warning(format!("could not {verb} run contract: {e}"));
+        }
+    };
+
+    // Each pinned extension is hashed again after the last step and hook: a step can replace
+    // a pinned file with `FORCE INSTALL`, `UPDATE EXTENSIONS` or a command. A run that failed
+    // already keeps its own error and prints this one beside it.
+    let mut changed_after_success = false;
+    if exit_hook.is_none() {
+        (step_loop_result, changed_after_success) = settle_pin_recheck(
+            step_loop_result,
+            recheck_extension_pins(extensions.pinned()),
+        );
+    }
+    let mut outputs_failed = false;
+    let outputs = record_outputs(&mut step_loop_result, &mut outputs_failed);
+    #[cfg_attr(not(feature = "http-fetch"), allow(unused_mut))]
+    let mut run_contract = build_record(&step_loop_result, outputs, &extensions);
+    write_record(&run_contract, false);
+
+    // --- on_exit hook (try/finally) ---
+    if let Some(exit_hook) = exit_hook {
         let mut exit_env = env_map.clone();
+        exit_env.insert(
+            RUN_LOG_ENV.to_string(),
+            runs_dir
+                .join(format!("{run_id}.json"))
+                .display()
+                .to_string(),
+        );
+        exit_env.insert(
+            CHECKS_STATUS_ENV.to_string(),
+            notify::status_word(notify::status(
+                &run_contract.run.outcome,
+                &run_contract.run.checks,
+            ))
+            .to_string(),
+        );
         match &step_loop_result {
             Ok(()) => {
                 exit_env.insert("ARC_PIPELINE_STATUS".to_string(), "success".to_string());
+            }
+            Err(_) if init_failed => {
+                exit_env.insert("ARC_PIPELINE_STATUS".to_string(), "init_failed".to_string());
             }
             Err(e) => {
                 exit_env.insert("ARC_PIPELINE_STATUS".to_string(), "failed".to_string());
@@ -1327,7 +2112,7 @@ pub fn run_with_publish(
             }
         }
 
-        println!("{} {} ...", "[hook]".dimmed(), exit_hook.name.bold());
+        let hook_start = Instant::now();
         if let Err(exit_err) = execute_hook(
             "on_exit",
             exit_hook,
@@ -1337,156 +2122,143 @@ pub fn run_with_publish(
             dir,
             &exit_env,
         ) {
+            print_hook_result(
+                stdout_style,
+                "on_exit",
+                &exit_hook.name,
+                false,
+                hook_start.elapsed(),
+            );
             if exit_err.refused_before_it_ran() && step_loop_result.is_ok() {
                 step_loop_result = Err(exit_err);
                 refused_after_success = true;
             } else {
                 report_hook_failure("on_exit", exit_hook, &exit_err);
             }
+        } else {
+            print_hook_result(
+                stdout_style,
+                "on_exit",
+                &exit_hook.name,
+                true,
+                hook_start.elapsed(),
+            );
         }
+
+        // The record again, as the hook left the run: its outcome, the outputs hashed once
+        // more and the time the run finished.
+        (step_loop_result, changed_after_success) = settle_pin_recheck(
+            step_loop_result,
+            recheck_extension_pins(extensions.pinned()),
+        );
+        let outputs = record_outputs(&mut step_loop_result, &mut outputs_failed);
+        run_contract = build_record(&step_loop_result, outputs, &extensions);
+        write_record(&run_contract, true);
     }
 
-    // --- Each pinned extension, hashed again ---
-    // After the last step and hook: a step can replace a pinned file with `FORCE INSTALL`,
-    // `UPDATE EXTENSIONS` or a command. A run that failed already keeps its own error and
-    // prints this one beside it.
-    let (step_loop_result, changed_after_success) = match (
-        step_loop_result,
-        recheck_extension_pins(extensions.pinned()),
-    ) {
-        (result, Ok(())) => (result, false),
-        (Ok(()), Err(changed)) => (Err(changed), true),
-        (Err(e), Err(changed)) => {
-            eprintln!("{} {}", "error:".red(), changed);
-            (Err(e), false)
-        }
-    };
-
-    // --- Declared outputs, recorded after the last hook ---
-    // Hashed here, after the hooks and the pin recheck, so the record holds each file as the
-    // run left it. One that a hook removed fails the run.
-    let mut step_loop_result = step_loop_result;
-    let mut outputs_failed = false;
-    let outputs = if step_loop_result.is_ok() && !manifest.outputs.is_empty() {
-        match contract::record_outputs(dir, &manifest.outputs) {
-            Ok(outputs) => outputs,
-            Err(e) => {
-                step_loop_result = Err(e);
-                outputs_failed = true;
-                Vec::new()
-            }
-        }
-    } else {
-        Vec::new()
-    };
-
-    // --- Finalize the live Protocol+Run contract ---
-    // Assemble the full contract (assets, per-table row counts, steps), write it to
-    // `<run_id>.json`, mark the status stream complete, and render the asset DAG to
-    // the terminal. Best-effort: a contract-write failure warns but never fails the
-    // run itself.
-    let finished_at = contract::now_iso();
-    let outcome = match &step_loop_result {
-        Ok(()) => "success",
-        Err(_) if succeeded > 0 => "partial",
-        Err(_) => "error",
-    };
+    let outcome = run_contract.run.outcome.clone();
     // The step loop recorded `success` in the state backend before the recheck and the hooks,
     // so a run the recheck or a refused hook failed records the outcome its contract gives in
     // its place.
     if changed_after_success || refused_after_success || outputs_failed {
-        let _ = state.finish_run(&run_id, executed, outcome, total_retries);
+        let _ = state.finish_run(&run_id, executed, &outcome, total_retries);
     }
-    // What the DuckDB the steps ran on reports, after the last step and hook, so the record
-    // names the build each extension the SQL installs was when the run ended; and each other
-    // extension a step's or hook's own process reported loaded, as that process reported it. A
-    // question DuckDB does not answer leaves each value absent: recording refuses no run and
-    // prints nothing.
-    let steps_engine = manifest.has_sql_steps().then(|| {
-        contract::steps_engine(
-            engine.report(extensions.recorded()),
-            extensions.recorded(),
-            extensions.loaded(),
-            extensions.skipped_installs(),
-        )
-    });
-    #[cfg_attr(not(feature = "http-fetch"), allow(unused_mut))]
-    let mut run_contract = contract::build_contract(contract::ContractInputs {
-        manifest: &manifest,
-        dir,
-        db_path: &db_path,
-        graph: &asset_graph,
-        run_id: &run_id,
-        started_at: &started_at,
-        finished_at: &finished_at,
-        outcome,
-        params: contract_params,
-        step_outcomes: &step_outcomes,
-        steps_engine,
-        possible_copies,
-        outputs,
-    });
-    if let Err(e) = contract::write_contract(&runs_dir, &run_id, &run_contract) {
-        eprintln!(
-            "{} could not write run contract: {}",
-            "warning:".yellow(),
-            e
-        );
-    }
-    stream.complete(outcome);
+    stream.complete(&outcome);
     print!("{}", contract::render_dag(&run_contract));
 
-    // A live publish's run record, uploaded beside its snapshot now the record is
+    // A live publish's run log, uploaded beside its snapshot now the record is
     // complete. The snapshot is already committed, so a failed upload fails the run
     // and names both.
     #[cfg(feature = "http-fetch")]
-    let step_loop_result = match (
-        step_loop_result,
-        upload_run_records(
-            dir,
-            &runs_dir,
-            &run_id,
-            crate::lake::take_run_record_uploads(),
-            &record_secrets(&manifest, &dotenv_vars),
-            manifest.check_samples,
-        ),
-    ) {
-        (result, Ok(())) => result,
-        (Ok(()), Err(e)) => {
-            // The run recorded `success` before the upload; the exit code is an error.
-            let _ = state.finish_run(&run_id, executed, "error", total_retries);
-            // The record on disk says the same, so history, the record and the exit
-            // code agree.
-            run_contract.run.outcome = "error".to_string();
-            stream.complete("error");
-            if let Err(w) = contract::write_contract(&runs_dir, &run_id, &run_contract) {
-                eprintln!(
-                    "{} could not rewrite run contract: {}",
-                    "warning:".yellow(),
-                    w
-                );
+    let (step_loop_result, record_address) = {
+        let uploads = crate::lake::take_run_log_uploads();
+        let address = uploads.first().map(|upload| upload.url.clone());
+        match (
+            step_loop_result,
+            upload_run_logs(
+                dir,
+                &runs_dir,
+                &run_id,
+                uploads,
+                &record_secrets(&manifest, &dotenv_vars),
+                manifest.check_samples,
+            ),
+        ) {
+            (result, Ok(())) => (result, address),
+            (Ok(()), Err(e)) => {
+                // The run recorded `success` before the upload; the exit code is an error.
+                let _ = state.finish_run(&run_id, executed, "error", total_retries);
+                // The record on disk says the same, so history, the record and the exit
+                // code agree.
+                run_contract.run.outcome = "error".to_string();
+                stream.complete("error");
+                write_record(&run_contract, true);
+                (Err(e), None)
             }
-            Err(e)
-        }
-        (Err(e), Err(upload)) => {
-            eprintln!("{} {}", "error:".red(), upload);
-            Err(e)
+            (Err(e), Err(upload)) => {
+                terminal::eprintln_error(&upload);
+                (Err(e), None)
+            }
         }
     };
+    #[cfg(not(feature = "http-fetch"))]
+    let record_address: Option<String> = None;
+
+    // --- The webhook, last, so it reports the final outcome ---
+    // Its delivery never changes the run's outcome; how it went is written to the record
+    // on disk.
+    if let Some(notify) = &manifest.notify
+        && notify.on.contains(&notify::status(
+            &run_contract.run.outcome,
+            &run_contract.run.checks,
+        ))
+    {
+        let delivery = send_notify(
+            notify,
+            &run_contract,
+            record_address.as_deref(),
+            &dotenv_vars,
+        );
+        if let Some(error) = &delivery.error {
+            terminal::eprintln_warning(format!("the notify webhook was not delivered: {error}"));
+        }
+        run_contract.run.notify = Some(delivery);
+        write_record(&run_contract, true);
+    }
+
+    // Every warning and failure among the checks, with its risk and first rows.
+    let _ = notify::write_flagged(&mut std::io::stdout(), &run_contract);
 
     // Print summary and return the pipeline result (not hook result).
     match step_loop_result {
         Ok(()) => {
-            if skipped > 0 {
+            let step_noun = if executed == 1 { "step" } else { "steps" };
+            let count_text = format!("{executed} {step_noun}");
+            let extra = (skipped > 0).then(|| format!("{skipped} skipped"));
+            println!(
+                "\n{}",
+                terminal::format_summary_line(
+                    stdout_style,
+                    "Finished",
+                    &count_text,
+                    extra.as_deref(),
+                    pipeline_start.elapsed(),
+                )
+            );
+            for out in &run_written {
                 println!(
-                    "\n{} {}/{} steps succeeded, {} skipped (fresh).",
-                    "✓".green(),
-                    succeeded,
-                    total,
-                    skipped,
+                    "{}",
+                    terminal::format_plus_line(
+                        stdout_style,
+                        out.kind,
+                        &out.name,
+                        out.detail.as_deref(),
+                    )
                 );
-            } else {
-                println!("\n{} {}/{} steps succeeded.", "✓".green(), succeeded, total,);
+            }
+            let warned = run_contract.run.checks.warned;
+            if fail_on_warn && warned > 0 {
+                return Err(Error::ChecksWarned { warned });
             }
             Ok(())
         }
@@ -1494,7 +2266,93 @@ pub fn run_with_publish(
     }
 }
 
-/// The values a public run record must not carry: each credential's `key_id` and
+/// The run's result after each pinned extension is hashed again, and whether the recheck
+/// failed a run that had succeeded. A run that failed already keeps its own error and
+/// prints the recheck's beside it.
+fn settle_pin_recheck(result: Result<()>, recheck: Result<()>) -> (Result<()>, bool) {
+    match (result, recheck) {
+        (result, Ok(())) => (result, false),
+        (Ok(()), Err(changed)) => (Err(changed), true),
+        (Err(e), Err(changed)) => {
+            terminal::eprintln_error(&changed);
+            (Err(e), false)
+        }
+    }
+}
+
+/// The variable `on_exit` reads the run log's path from.
+pub(crate) const RUN_LOG_ENV: &str = "ARC_RUN_LOG";
+/// The variable `on_exit` reads the run's status from: `passed`, `warned` or `failed`.
+pub(crate) const CHECKS_STATUS_ENV: &str = "ARC_CHECKS_STATUS";
+
+/// The value of the variable `name`: from the manifest's dotenv files when one sets it, else
+/// from the process's environment; `None` when neither holds a value.
+fn notify_var(name: &str, dotenv: &HashMap<String, String>) -> Option<String> {
+    dotenv
+        .get(name)
+        .cloned()
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var(name).ok().filter(|v| !v.is_empty()))
+}
+
+/// Send the `notify:` webhook for `record`, naming `address` as the published record's.
+/// Nothing is sent, and the delivery says why, when the URL's variable holds nothing or
+/// a secret is named and its variable holds nothing (an unsigned post where a signed one was
+/// asked for would let a receiver accept anyone's).
+fn send_notify(
+    notify: &crate::manifest::Notify,
+    record: &contract::Contract,
+    address: Option<&str>,
+    dotenv: &HashMap<String, String>,
+) -> contract::NotifyDelivery {
+    let undelivered = |error: String| contract::NotifyDelivery {
+        delivered: false,
+        attempts: 0,
+        status: None,
+        error: Some(error),
+    };
+    let Some(url) = notify_var(&notify.webhook, dotenv) else {
+        return undelivered(format!(
+            "{} is not set, so the webhook was not sent",
+            notify.webhook
+        ));
+    };
+    let secret = match &notify.secret {
+        Some(name) => match notify_var(name, dotenv) {
+            Some(secret) => Some(secret),
+            None => {
+                return undelivered(format!(
+                    "{name} is not set, so the webhook was not sent unsigned"
+                ));
+            }
+        },
+        None => None,
+    };
+    let body = match serde_json::to_vec(&notify::payload(record, address)) {
+        Ok(body) => body,
+        Err(e) => return undelivered(format!("the payload could not be written: {e}")),
+    };
+    #[cfg(feature = "http-fetch")]
+    {
+        notify::deliver(
+            &url,
+            secret.as_deref(),
+            &format!("arc_{}", record.run.run_id),
+            &body,
+            &notify::Policy {
+                public_only: std::env::var(notify::PUBLIC_ONLY_ENV).is_ok_and(|v| v == "1"),
+                ..notify::Policy::default()
+            },
+        )
+    }
+    #[cfg(not(feature = "http-fetch"))]
+    {
+        let _ = (url, secret, body);
+        undelivered("this build of arc cannot send webhooks".to_string())
+    }
+}
+
+/// The values a public run log must not carry: each credential's `key_id` and
 /// `secret` (from the dotenv files or else the process environment), and every
 /// dotenv value whose name looks secret. An endpoint, region or account id is not
 /// one, and nor is an ordinary dotenv param, which the public copy redacts anyway.
@@ -1538,11 +2396,11 @@ fn record_secrets(manifest: &Manifest, dotenv: &HashMap<String, String>) -> Vec<
 /// these bytes (two publish steps in one run queue the same key). Every upload is
 /// tried; the first failure is returned, and any other printed.
 #[cfg(feature = "http-fetch")]
-fn upload_run_records(
+fn upload_run_logs(
     dir: &Path,
     runs_dir: &Path,
     run_id: &str,
-    uploads: Vec<crate::lake::RunRecordUpload>,
+    uploads: Vec<crate::lake::RunLogUpload>,
     secrets: &[String],
     check_samples: bool,
 ) -> Result<()> {
@@ -1572,13 +2430,13 @@ fn upload_run_records(
             }
         });
         if let Err(reason) = result {
-            let e = Error::RunRecordUpload {
+            let e = Error::RunLogUpload {
                 key: upload.key,
                 snapshot_id: upload.snapshot_id,
                 reason,
             };
             if first.is_some() {
-                eprintln!("{} {}", "error:".red(), e);
+                terminal::eprintln_error(&e);
             } else {
                 first = Some(e);
             }
@@ -1587,7 +2445,7 @@ fn upload_run_records(
     first.map_or(Ok(()), Err)
 }
 
-/// The run record as it is published beside a snapshot, in a public bucket: the
+/// The run log as it is published beside a snapshot, in a public bucket: the
 /// Protocol directory, which the record names absolutely, rewritten to `.` in every
 /// key and string, and refused outright if any key or string still names the home
 /// directory or a path under it, anywhere in it. The record on disk keeps its paths.
@@ -1602,7 +2460,7 @@ fn public_record(
     const MIN_SECRET_LEN: usize = 8;
     /// What the published copy says in place of a check's error.
     const PUBLISHED_CHECK_ERROR: &str =
-        "the check's query did not run; the local run record holds DuckDB's message";
+        "the check's query did not run; the local run log holds DuckDB's message";
 
     /// SQL text and command lines give way to their SHA-256, and a parameter that
     /// came from a dotenv file gives up its value: none of them belongs in a public
@@ -1773,9 +2631,19 @@ fn public_record(
 struct Staleness {
     stale: std::collections::HashSet<String>,
     skip_reasons: HashMap<String, SkipReason>,
-    /// Steps whose verdict only their preconditions could give, when they were not
-    /// evaluated, and the fresh steps downstream of one. Always empty for a run.
+    /// For a step made stale by a local asset pack or a referenced parameter alone, why:
+    /// `pack '<id>' updated` or `param '<name>' changed`.
+    stale_reasons: HashMap<String, String>,
+    /// Steps whose verdict only their preconditions or an unresolved required parameter
+    /// could give, when not evaluated, and the fresh steps downstream of one. Always empty
+    /// for a run.
     undecided: std::collections::HashSet<String>,
+    /// Steps in `stale` only because a step upstream of them is, each with the reason it
+    /// would have been skipped otherwise. At its turn in the run such a step is skipped
+    /// with that reason after all when nothing it reads changed (see
+    /// [`upstream_unchanged`]): the steps upstream that ran rewrote their files with the
+    /// same bytes.
+    propagated: HashMap<String, SkipReason>,
 }
 
 /// Pick the typed skip reason for a step whose preconditions all evaluated fresh: a
@@ -1815,14 +2683,29 @@ fn precondition_skip_reason(preconditions: &[Precondition]) -> SkipReason {
 ///   that nothing in the manifest produces, no longer hashes to what it did after
 ///   the step's last success — changed, truncated or deleted all count (see
 ///   [`produced_artifact_hash`])
-/// - An upstream step (via asset graph) is stale (downstream propagation)
+/// - A local asset pack it uses resolves to a different `pack_sha256` than it ran with
+///   (see [`PackPlan::staleness_reason`]); an unpinned rolling pack that is not installed
+///   is not compared, so removing one keeps a clean step clean
+/// - Any REMOTE asset it produces, or reads with no manifest producer, has changed
+///   validator or could not be checked against its prior validator (see
+///   [`remote_freshness`])
+/// - A manifest parameter it references (through `ARC_PARAM_<NAME>`) changed value, was
+///   not recorded at its last run, or was removed from the manifest (see [`param_staleness`])
+/// - An upstream step (via asset graph) is stale (downstream propagation). Such a step
+///   that is otherwise fresh is also kept in `propagated`, and the run skips it after
+///   all if what it reads proves unchanged once its upstream has run (see
+///   [`upstream_unchanged`])
 ///
 /// For every step that stays fresh, a typed [`SkipReason`] is recorded so the run
 /// contract can distinguish a hash-clean skip from a precondition-driven one.
 ///
 /// `env` is what a precondition is evaluated with. With `None` no precondition is
-/// evaluated: a hash-clean step that has them, and each fresh step downstream of one,
-/// is put in `undecided` rather than judged. A run always passes its environment.
+/// evaluated and no remote source is probed: a locally clean step that has either, and
+/// each fresh step downstream of one, is put in `undecided` rather than judged. A run
+/// always passes its environment. `resolved_params` carries the run's resolved
+/// `ARC_PARAM_*` values (every manifest parameter for a run, or the available values for
+/// a read-only `would_run` query).
+#[allow(clippy::too_many_arguments)]
 fn compute_staleness(
     manifest: &Manifest,
     dir: &Path,
@@ -1831,9 +2714,12 @@ fn compute_staleness(
     all_produced: &std::collections::HashSet<String>,
     force: bool,
     env: Option<&HashMap<String, String>>,
+    resolved_params: &HashMap<String, String>,
+    packs: &PackPlan,
 ) -> Result<Staleness> {
     let mut stale: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut undecided: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut stale_reasons: HashMap<String, String> = HashMap::new();
 
     if force {
         // Force mode: everything is stale — nothing is skipped, so no reasons.
@@ -1843,7 +2729,9 @@ fn compute_staleness(
         return Ok(Staleness {
             stale,
             skip_reasons: HashMap::new(),
+            stale_reasons,
             undecided,
+            propagated: HashMap::new(),
         });
     }
 
@@ -1873,36 +2761,74 @@ fn compute_staleness(
         // An operator whose effect is outside the Protocol, such as a publish into a
         // lake, runs on every run: whether it may skip depends on where it went last
         // time and on the run's own flags, which no hash of its inputs records.
-        if step
-            .op
-            .as_deref()
-            .is_some_and(|op| operator::resolve(op).is_ok_and(|o| o.always_runs()))
-        {
+        if always_runs(step) {
             stale.insert(step.name.clone());
             continue;
         }
 
         // Config staleness (a `sql:` file's bytes, an `op:` step's `with:` block, a
-        // `command:` step's own command line) AND artifact staleness (do the bytes
-        // this step is answerable for still hold). A `command:` step used to reach
-        // NEITHER — it returned above on its preconditions alone — so a
-        // precondition-gated one skipped while the artifact it produced was
+        // `command:` step's own command line), local artifact staleness (do the bytes
+        // this step is answerable for still hold), and remote asset freshness (conditional
+        // HTTP(S) HEAD or OpenDAL S3 stat against prior recorded validators). A `command:`
+        // step used to reach NONE of these — it returned above on its preconditions alone
+        // — so a precondition-gated one skipped while the artifact it produced was
         // rewritten underneath it and while its own command line was edited.
-        let hash_stale = is_hash_stale(step, dir, state, asset_graph, all_produced)?;
+        let mut hash_check =
+            is_hash_stale(step, dir, state, asset_graph, all_produced, env.is_some())?;
+        let mut param_undecided = false;
+        // Config and outputs hold: a pack or referenced parameter may still have moved.
+        if hash_check != HashCheck::Stale
+            && let Some(prior) = state.get_step_state(&step.name)?
+        {
+            if packs.requires_packs(&step.name)
+                && let Some(reason) = packs.staleness_reason(&step.name, &prior.pack_hash)
+            {
+                hash_check = HashCheck::Stale;
+                stale_reasons.insert(step.name.clone(), reason);
+            } else {
+                match param_staleness(
+                    step,
+                    dir,
+                    &manifest.params,
+                    resolved_params,
+                    &prior.param_hash,
+                ) {
+                    ParamStaleness::Fresh => {}
+                    ParamStaleness::Stale(reason) => {
+                        hash_check = HashCheck::Stale;
+                        stale_reasons.insert(step.name.clone(), reason);
+                    }
+                    ParamStaleness::Undecided => {
+                        param_undecided = true;
+                    }
+                }
+            }
+        }
 
         if step.preconditions.is_empty() {
-            // No preconditions — hash only (backwards compat).
-            if hash_stale {
-                stale.insert(step.name.clone());
-            } else {
-                reasons.insert(step.name.clone(), SkipReason::HashClean);
+            // No preconditions — hash + remote validators + parameters.
+            match hash_check {
+                HashCheck::Stale => {
+                    stale.insert(step.name.clone());
+                }
+                HashCheck::Undecided => {
+                    undecided.insert(step.name.clone());
+                }
+                HashCheck::Fresh if param_undecided => {
+                    undecided.insert(step.name.clone());
+                }
+                HashCheck::Fresh => {
+                    reasons.insert(step.name.clone(), SkipReason::HashClean);
+                }
             }
         } else if let Some(env) = env {
             // AND: hash AND preconditions must both be fresh to skip.
             let preconditions_fresh =
                 precondition::evaluate_all(&step.preconditions, dir, &step.name, env)?;
-            if hash_stale || !preconditions_fresh {
+            if hash_check != HashCheck::Fresh || !preconditions_fresh {
                 stale.insert(step.name.clone());
+            } else if param_undecided {
+                undecided.insert(step.name.clone());
             } else {
                 // Both clean — the precondition kind is the more specific signal.
                 reasons.insert(
@@ -1910,12 +2836,12 @@ fn compute_staleness(
                     precondition_skip_reason(&step.preconditions),
                 );
             }
-        } else if hash_stale {
+        } else if hash_check == HashCheck::Stale {
             stale.insert(step.name.clone());
         } else {
-            // Evaluating a precondition can run a command, ask the network or discard
-            // a fetch's sidecar, so with no environment none is evaluated, and only they
-            // could say whether this hash-clean step would run.
+            // Evaluating a precondition or probing a remote source can run a command,
+            // ask the network or discard a fetch's sidecar, so with no environment
+            // neither runs, and only they could say whether this step would run.
             undecided.insert(step.name.clone());
         }
     }
@@ -1927,8 +2853,82 @@ fn compute_staleness(
         stale.insert(step_name);
     }
 
-    // Phase 3: A fresh step dragged stale by an upstream change actually executes, so it
-    // is no longer skipped — drop its provisional reason.
+    // Phase 2b: A directly stale `manage-ddl` `rename_table` step (whose `new_name`
+    // differs case-insensitively from `target`) that has previously succeeded has
+    // already consumed its source table; if no earlier directly stale creator is
+    // already rebuilding `target`, pull the last earlier creator of `target` (and
+    // its downstream steps) into `stale` so `target` is rebuilt before the rename
+    // runs again. Provisionally stale (propagated) rename steps and rename steps
+    // that have never succeeded are left alone so unchanged upstream outputs keep
+    // skipping and an intact `target` is not needlessly rebuilt.
+    let mut pulled_any = true;
+    while pulled_any {
+        pulled_any = false;
+        for (step_pos, step) in manifest.steps.iter().enumerate() {
+            if !stale.contains(&step.name) || reasons.contains_key(&step.name) {
+                continue;
+            }
+            let has_prior_success = state
+                .get_step_state(&step.name)
+                .ok()
+                .flatten()
+                .is_some_and(|prev| !prev.last_success_sql_hash.is_empty());
+            if !has_prior_success {
+                continue;
+            }
+            let Some(sql_rel) = step.sql_file() else {
+                continue;
+            };
+            let Ok(sql_text) = std::fs::read_to_string(dir.join(sql_rel)) else {
+                continue;
+            };
+            let Some(target) = crate::record::manage_ddl_rename_source_from_sql(&sql_text) else {
+                continue;
+            };
+            let target_lower = target.to_lowercase();
+            let already_rebuilding = manifest.steps[..step_pos].iter().any(|earlier| {
+                stale.contains(&earlier.name)
+                    && !reasons.contains_key(&earlier.name)
+                    && asset_graph
+                        .steps
+                        .get(&earlier.name)
+                        .is_some_and(|sa| sa.creates.contains(&target_lower))
+            });
+            if already_rebuilding {
+                continue;
+            }
+            if let Some(creator) = manifest.steps[..step_pos].iter().rev().find(|earlier| {
+                asset_graph
+                    .steps
+                    .get(&earlier.name)
+                    .is_some_and(|sa| sa.creates.contains(&target_lower))
+            }) {
+                let creator_name = creator.name.clone();
+                stale.insert(creator_name.clone());
+                stale_reasons
+                    .entry(creator_name.clone())
+                    .or_insert_with(|| {
+                        format!("rebuild '{target}' for rename step '{}'", step.name)
+                    });
+                // Clear any skip reason so Phase 3 treats this creator as directly
+                // stale rather than provisionally skippable via `propagated`.
+                reasons.remove(&creator_name);
+                for ds in asset_graph.downstream_steps(&[creator_name]) {
+                    stale.insert(ds);
+                }
+                pulled_any = true;
+            }
+        }
+    }
+
+    // Phase 3: A fresh step dragged stale by an upstream change executes unless, at its
+    // turn, what it reads from upstream proves unchanged: keep its provisional reason
+    // for that case, and drop it from the skips.
+    let propagated: HashMap<String, SkipReason> = reasons
+        .iter()
+        .filter(|(name, _)| stale.contains(*name))
+        .map(|(name, reason)| (name.clone(), *reason))
+        .collect();
     reasons.retain(|name, _| !stale.contains(name));
 
     // A fresh step downstream of an undecided one is undecided too: it runs exactly
@@ -1940,22 +2940,28 @@ fn compute_staleness(
     Ok(Staleness {
         stale,
         skip_reasons: reasons,
+        stale_reasons,
         undecided,
+        propagated,
     })
 }
 
 /// Which steps `arc run` would run now, without `--force`, as far as can be said
 /// without running anything: `stale`, the steps it would run, and `undecided`, the
-/// steps only a precondition could decide, with the fresh steps downstream of one.
-/// Every other step would be skipped.
+/// steps only a precondition, a remote freshness probe or an unresolved required
+/// parameter (no value from the CLI, dotenv or a default) could decide, with the fresh
+/// steps downstream of one. Every other step would be skipped.
 ///
-/// Runs nothing and writes nothing. The staleness is the run's own, with two
-/// differences. No precondition is evaluated, because evaluating one can run a
-/// command, ask the network or discard a fetch's sidecar. And the state is read from
-/// a [`state::StateSnapshot`], so a Protocol that has never run creates no database
-/// here and reads as every step stale. A run's checks before staleness (the engine,
-/// the extensions, the order of steps) are not made: this says which steps would run,
-/// not whether the run would start.
+/// Runs nothing and writes nothing. The staleness is the run's own, with three
+/// differences. No precondition is evaluated and no remote source is probed, because
+/// either can run a command, ask the network or discard a fetch's sidecar. Parameters
+/// are resolved from available CLI overrides, dotenv files and manifest defaults without
+/// failing on missing required parameters, leaving any hash-clean step that references an
+/// unresolved required parameter undecided. And the state is read from a
+/// [`state::StateSnapshot`], so a Protocol that has never run creates no database here
+/// and reads as every step stale. A run's checks before staleness (the engine, the
+/// extensions, the order of steps) are not made: this says which steps would run, not
+/// whether the run would start.
 pub(crate) struct WouldRun {
     pub stale: std::collections::HashSet<String>,
     pub undecided: std::collections::HashSet<String>,
@@ -1967,8 +2973,22 @@ pub(crate) fn would_run(
     dir: &Path,
     asset_graph: &AssetGraph,
 ) -> Result<WouldRun> {
+    let packs = PackPlan::build(manifest)?;
+    would_run_with(manifest, dir, asset_graph, &packs, &[])
+}
+
+/// [`would_run`] with the packs already resolved and optional CLI `--param` overrides.
+fn would_run_with(
+    manifest: &Manifest,
+    dir: &Path,
+    asset_graph: &AssetGraph,
+    packs: &PackPlan,
+    cli_params: &[(String, String)],
+) -> Result<WouldRun> {
     let all_produced = all_produced_assets(asset_graph);
     let snapshot = state::DuckDbStateBackend::for_protocol(manifest, dir)?.snapshot()?;
+    let dotenv_vars = load_dotenv_files(dir, &manifest.dotenv);
+    let available_params = resolve_available_params(&manifest.params, &dotenv_vars, cli_params);
     let staleness = compute_staleness(
         manifest,
         dir,
@@ -1977,11 +2997,286 @@ pub(crate) fn would_run(
         &all_produced,
         false,
         None,
+        &available_params,
+        packs,
     )?;
     Ok(WouldRun {
         stale: staleness.stale,
         undecided: staleness.undecided,
     })
+}
+
+/// What `arc run --preflight-assets` reports for the Protocol in `dir`: the packs the
+/// steps that would run need (and the steps only a precondition, a remote freshness probe
+/// or an unresolved required parameter could decide), each classed as installed, to
+/// download without asking, to confirm, corrupt, or pinned at a revision this arc does
+/// not know. Runs no step, evaluates no precondition, probes no remote source and
+/// downloads nothing.
+///
+/// With `force`, as `arc run --force` runs every step, every step's packs are reported.
+pub(crate) fn preflight_assets(
+    dir: &Path,
+    force: bool,
+    cli_params: &[(String, String)],
+    target: Option<&str>,
+) -> Result<PreflightReport> {
+    let mut manifest = Manifest::load(dir)?;
+    manifest.select_target(dir, target)?;
+    let packs = PackPlan::build(&manifest)?;
+    let mut steps: std::collections::HashSet<String> = std::collections::HashSet::new();
+    if force {
+        steps.extend(manifest.steps.iter().map(|s| s.name.clone()));
+    } else if !packs.is_empty() {
+        let asset_graph = AssetGraph::build(&manifest, dir);
+        let would = would_run_with(&manifest, dir, &asset_graph, &packs, cli_params)?;
+        steps.extend(would.stale);
+        steps.extend(would.undecided);
+    }
+    packs.preflight(&steps)
+}
+
+/// Strip `--` line comments and `/* ... */` block comments from SQL while keeping single-
+/// and double-quoted literals intact, so a comment naming `ARC_PARAM_*` does not make a
+/// step depend on that parameter.
+fn strip_sql_comments(sql: &str) -> String {
+    let bytes = sql.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\'' | b'"' => {
+                let quote = bytes[i];
+                out.push(quote);
+                i += 1;
+                while i < bytes.len() {
+                    out.push(bytes[i]);
+                    if bytes[i] == quote {
+                        i += 1;
+                        if i < bytes.len() && bytes[i] == quote {
+                            out.push(bytes[i]);
+                            i += 1;
+                        } else {
+                            break;
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            b'-' if i + 1 < bytes.len() && bytes[i + 1] == b'-' => {
+                i += 2;
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                out.push(b' ');
+            }
+            b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'*' => {
+                let mut depth = 1usize;
+                i += 2;
+                while i < bytes.len() && depth > 0 {
+                    if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+                        depth += 1;
+                        i += 2;
+                    } else if bytes[i] == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                        depth -= 1;
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+                out.push(b' ');
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Whether `haystack` contains `needle` bounded on both sides by non-identifier ASCII
+/// characters, so `ARC_PARAM_YEAR` does not match `ARC_PARAM_YEAR_END`.
+fn contains_ident(haystack: &str, needle: &str) -> bool {
+    let bytes = haystack.as_bytes();
+    let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut start = 0;
+    while let Some(rel) = haystack[start..].find(needle) {
+        let at = start + rel;
+        let end = at + needle.len();
+        let before_ok = at == 0 || !is_ident(bytes[at - 1]);
+        let after_ok = end == bytes.len() || !is_ident(bytes[end]);
+        if before_ok && after_ok {
+            return true;
+        }
+        start = at + haystack[at..].chars().next().map_or(1, char::len_utf8);
+    }
+    false
+}
+
+/// Manifest parameter names referenced by `step` via `ARC_PARAM_<NAME_UPPERCASED>`.
+///
+/// Scans comment-stripped SQL for `sql:` steps, the command text for `command:` steps
+/// (consistent with [`command_config_hash`], a parameter read only inside an external
+/// script a precondition-gated command invokes is not detected unless named on the command
+/// line), and the serialised `with:` block for every `op:` step plus `with.script` for
+/// `op: uv@1` steps. Returns `None` if a source file (`sql:` file, or `op: uv@1`'s
+/// `with.script`) cannot be read, so callers fail closed toward staleness rather than
+/// treating an unreadable source as referencing no parameters.
+fn step_referenced_params(
+    step: &crate::manifest::Step,
+    dir: &Path,
+    manifest_params: &IndexMap<String, Param>,
+) -> Option<std::collections::BTreeSet<String>> {
+    let mut referenced = std::collections::BTreeSet::new();
+    if manifest_params.is_empty() {
+        return Some(referenced);
+    }
+
+    let mut texts: Vec<String> = Vec::new();
+    if let Some(sql) = step.sql_file() {
+        let bytes = std::fs::read(dir.join(sql)).ok()?;
+        texts.push(strip_sql_comments(&String::from_utf8_lossy(&bytes)));
+    } else if let Some(cmd) = &step.command {
+        texts.push(cmd.clone());
+    } else if let Some(op) = &step.op
+        && let Some(with) = &step.with
+    {
+        if let Ok(yaml) = serde_yaml::to_string(with) {
+            texts.push(yaml);
+        }
+        if op.split('@').next() == Some("uv")
+            && let Some(script) = with.get("script").and_then(serde_yaml::Value::as_str)
+        {
+            let bytes = std::fs::read(dir.join(script.trim())).ok()?;
+            texts.push(String::from_utf8_lossy(&bytes).into_owned());
+        }
+    }
+
+    for name in manifest_params.keys() {
+        let env_key = format!("ARC_PARAM_{}", name.to_uppercase());
+        if texts.iter().any(|t| contains_ident(t, &env_key)) {
+            referenced.insert(name.clone());
+        }
+    }
+    Some(referenced)
+}
+
+/// Canonical, secret-safe fingerprint of the manifest parameters a step reads:
+/// sorted JSON `{"<param_name>":"<sha256(value)>"}`, or empty when the step reads no
+/// manifest parameters. Raw values are never stored in `_arcform_state`.
+fn param_fingerprint(
+    referenced: &std::collections::BTreeSet<String>,
+    resolved_params: &HashMap<String, String>,
+) -> String {
+    if referenced.is_empty() {
+        return String::new();
+    }
+    let mut map = std::collections::BTreeMap::new();
+    for name in referenced {
+        let env_key = format!("ARC_PARAM_{}", name.to_uppercase());
+        if let Some(value) = resolved_params.get(&env_key) {
+            map.insert(name.as_str(), state::content_hash(value.as_bytes()));
+        }
+    }
+    serde_json::to_string(&map).unwrap_or_default()
+}
+
+/// Parameter fingerprint recorded for `step` after a successful run.
+/// Returns a non-JSON sentinel when the step's source could not be read so the next run
+/// fails closed to stale.
+fn step_param_fingerprint(
+    step: &crate::manifest::Step,
+    dir: &Path,
+    manifest_params: &IndexMap<String, Param>,
+    resolved_params: &HashMap<String, String>,
+) -> String {
+    match step_referenced_params(step, dir, manifest_params) {
+        Some(referenced) => param_fingerprint(&referenced, resolved_params),
+        None => "UNREADABLE".to_string(),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ParamStaleness {
+    Fresh,
+    Stale(String),
+    Undecided,
+}
+
+fn format_param_reason(verb: &str, names: &[&str]) -> String {
+    let quoted = names
+        .iter()
+        .map(|n| format!("'{n}'"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let noun = if names.len() == 1 { "param" } else { "params" };
+    format!("{noun} {quoted} {verb}")
+}
+
+/// Compare the manifest parameters `step` currently references against the fingerprint
+/// recorded at its last successful run.
+fn param_staleness(
+    step: &crate::manifest::Step,
+    dir: &Path,
+    manifest_params: &IndexMap<String, Param>,
+    resolved_params: &HashMap<String, String>,
+    prior_param_hash: &str,
+) -> ParamStaleness {
+    let prior: std::collections::BTreeMap<String, String> = if prior_param_hash.is_empty() {
+        std::collections::BTreeMap::new()
+    } else {
+        match serde_json::from_str(prior_param_hash) {
+            Ok(map) => map,
+            Err(_) => {
+                return ParamStaleness::Stale(
+                    "recorded parameter state could not be read".to_string(),
+                );
+            }
+        }
+    };
+
+    let Some(referenced) = step_referenced_params(step, dir, manifest_params) else {
+        return ParamStaleness::Stale("step source could not be read for parameters".to_string());
+    };
+
+    let mut changed: Vec<&str> = Vec::new();
+    let mut unrecorded: Vec<&str> = Vec::new();
+    let mut has_unresolved = false;
+
+    for name in &referenced {
+        let env_key = format!("ARC_PARAM_{}", name.to_uppercase());
+        match (prior.get(name), resolved_params.get(&env_key)) {
+            (None, _) => unrecorded.push(name.as_str()),
+            (Some(prev_hash), Some(current_val)) => {
+                if state::content_hash(current_val.as_bytes()) != *prev_hash {
+                    changed.push(name.as_str());
+                }
+            }
+            (Some(_), None) => has_unresolved = true,
+        }
+    }
+
+    let removed: Vec<&str> = prior
+        .keys()
+        .filter(|k| !referenced.contains(*k))
+        .map(String::as_str)
+        .collect();
+
+    if !changed.is_empty() {
+        ParamStaleness::Stale(format_param_reason("changed", &changed))
+    } else if !unrecorded.is_empty() {
+        ParamStaleness::Stale(format_param_reason(
+            "not recorded at the step's last run",
+            &unrecorded,
+        ))
+    } else if !removed.is_empty() {
+        ParamStaleness::Stale(format_param_reason("removed", &removed))
+    } else if has_unresolved {
+        ParamStaleness::Undecided
+    } else {
+        ParamStaleness::Fresh
+    }
 }
 
 /// Staleness hash for a `command:` step: its command line, exactly as written.
@@ -2049,12 +3344,26 @@ pub(crate) fn parse_params(raw: &[String]) -> Result<Vec<(String, String)>> {
     Ok(parsed)
 }
 
-/// Check whether a SQL or op step's staleness hash has changed since the last run.
+/// Outcome of checking a step's config hash, local artifacts and remote validators.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HashCheck {
+    /// Config, local artifacts and remote validators all match the prior successful run.
+    Fresh,
+    /// At least one input, output, config or remote validator changed or could not be
+    /// certified.
+    Stale,
+    /// Config and local artifacts match and prior remote validators exist, but network
+    /// probing is disabled (`allow_network == false`, i.e. read-only `would_run`).
+    Undecided,
+}
+
+/// Check whether a step's config hash, local artifacts or remote assets have changed since
+/// its last successful run.
 ///
-/// Returns true (stale) if: no prior state, prior failure, config hash mismatch, a
-/// missing SQL file, **or the step's [`produced_artifact_hash`] no longer matches what
-/// was recorded at its last success** — i.e. a file it produced, or a file it reads
-/// that nothing in the manifest produces, was changed, truncated or deleted since.
+/// Returns [`HashCheck::Stale`] if: no prior state (for `sql:`/`op:`), prior failure,
+/// config hash mismatch, missing SQL file, **the step's [`produced_artifact_hash`] no
+/// longer matches what was recorded at its last success**, or **any remote asset it reads
+/// or produces changed or offered no certifiable validator** (see [`remote_freshness`]).
 ///
 /// The config-hash checks alone can only answer "would the same inputs produce the
 /// same outputs" — never "do the outputs still hold." An asset-centric engine has to
@@ -2066,7 +3375,8 @@ fn is_hash_stale(
     state: &dyn StateBackend,
     asset_graph: &AssetGraph,
     all_produced: &std::collections::HashSet<String>,
-) -> Result<bool> {
+    allow_network: bool,
+) -> Result<HashCheck> {
     let prior = state.get_step_state(&step.name)?;
 
     match prior {
@@ -2079,10 +3389,14 @@ fn is_hash_stale(
         // fresh clone. The cost is that such a step's artifact hash is not baselined
         // until it has run once; until then its bytes are covered by whatever reads
         // them, not by it.
-        None => Ok(step.command.is_none()),
+        None => Ok(if step.command.is_none() {
+            HashCheck::Stale
+        } else {
+            HashCheck::Fresh
+        }),
         Some(prior_state) => {
             if prior_state.status == StepStatus::Failed {
-                return Ok(true); // Previously failed.
+                return Ok(HashCheck::Stale); // Previously failed.
             }
 
             let config_stale = if step.op.is_some() {
@@ -2108,34 +3422,13 @@ fn is_hash_stale(
             };
 
             if config_stale {
-                return Ok(true);
+                return Ok(HashCheck::Stale);
             }
 
-            // Config is unchanged — now ask whether the assets this step is
+            // Config is unchanged — now ask whether the local assets this step is
             // answerable for still hold. This is the check that catches a produced
             // file being edited, truncated or deleted underneath an unchanged
             // manifest, which config hashing alone structurally cannot see.
-            //
-            // `None` means at least one asset this step is answerable for could not
-            // be confidently hashed right now — it is currently unreadable (missing,
-            // permission-denied — NOT truncated: `fs::read` succeeds on an empty
-            // file and yields `Some(hash_of_empty)`, a real digest that compares
-            // correctly against a non-empty prior hash; a Directory-kind asset is
-            // unreadable the same way when the directory itself is absent, via
-            // `hash_directory_contents` — never via a bare `is_dir()` presence
-            // check, which cannot tell an emptied directory from a populated one;
-            // a Pattern or Table never reaches this function at all — see
-            // `produced_artifact_hash`'s kind dispatch), or its
-            // declared spelling is itself ambiguous (see `produced_artifact_hash`). Either way
-            // this forces staleness unconditionally rather than comparing against
-            // `prior_state.artifact_hash` — an absence must never be allowed to read
-            // as "unchanged" against a PRIOR absence. Two runs of a step whose
-            // declared artifact was never actually written under its declared name
-            // would otherwise both hash to the same `MISSING` sentinel and compare
-            // equal forever, which is the graph asserting a file is produced while
-            // nothing is on disk and the run reporting success — the defect this
-            // whole mechanism exists to close, reached through the one case a plain
-            // sentinel string cannot distinguish from genuine freshness.
             match produced_artifact_hash(
                 step,
                 dir,
@@ -2143,13 +3436,42 @@ fn is_hash_stale(
                 all_produced,
                 Unreadable::for_step(step),
             ) {
-                None => Ok(true),
-                Some(current_artifact_hash) => {
-                    Ok(current_artifact_hash != prior_state.artifact_hash)
+                None => return Ok(HashCheck::Stale),
+                Some(current_artifact_hash)
+                    if current_artifact_hash != prior_state.artifact_hash =>
+                {
+                    return Ok(HashCheck::Stale);
                 }
+                Some(_) => {}
+            }
+
+            // Config and local artifacts hold — now check any remote assets this step
+            // reads or produces against their recorded validators.
+            let remote = remote_freshness::step_remote_assets(
+                asset_graph.steps.get(&step.name),
+                all_produced,
+            );
+            match remote_freshness::check_step_remote_freshness(
+                &remote,
+                &prior_state.remote_state,
+                allow_network,
+            ) {
+                remote_freshness::RemoteFreshness::Fresh => Ok(HashCheck::Fresh),
+                remote_freshness::RemoteFreshness::Stale => Ok(HashCheck::Stale),
+                remote_freshness::RemoteFreshness::Undecided => Ok(HashCheck::Undecided),
             }
         }
     }
+}
+
+/// Whether `step` has a skip path at all (false for un-gated command steps, checks,
+/// measures, and `always_runs` operators). Used to avoid probing remote assets for steps
+/// that always execute regardless of validators.
+fn step_can_skip(step: &crate::manifest::Step) -> bool {
+    !(step.is_check()
+        || step.is_measure()
+        || always_runs(step)
+        || (step.command.is_some() && step.preconditions.is_empty()))
 }
 
 /// Every asset name produced by any step in the manifest — the global "who owns this"
@@ -2162,6 +3484,13 @@ fn all_produced_assets(asset_graph: &AssetGraph) -> std::collections::HashSet<St
         .values()
         .flat_map(|sa| sa.produces.iter().cloned())
         .collect()
+}
+
+/// Whether `step` is an operator that runs on every run (`Operator::always_runs`).
+fn always_runs(step: &crate::manifest::Step) -> bool {
+    step.op
+        .as_deref()
+        .is_some_and(|op| operator::resolve(op).is_ok_and(|o| o.always_runs()))
 }
 
 /// Every `produces:` name (raw, case-preserved) this step declares that cannot
@@ -2242,9 +3571,10 @@ fn is_hashable_kind(assets: &StepAssets, name: &str) -> bool {
 /// - `Table` — not hashed. It is not a filesystem path at all, so there are no bytes
 ///   to read; staleness comes from the producing step's own config hash and
 ///   downstream propagation.
-/// - `Remote` — not hashed, and never reported missing: arc does not read a URL from
-///   disk. A step that reads or produces one is stale on every run instead, which
-///   [`produced_artifact_hash`] enforces by withholding the hash.
+/// - `Remote` — not hashed from disk, and never reported missing: arc does not read a
+///   URL from disk. Freshness is checked against the source via [`remote_freshness`]
+///   (`ETag`/`Last-Modified` for HTTP(S), OpenDAL `stat()` ETag for S3), and a step keeps
+///   rerunning whenever no validator can be obtained.
 fn kind_is_hashed(kind: AssetKind) -> bool {
     match kind {
         AssetKind::File | AssetKind::Directory | AssetKind::Pattern => true,
@@ -2593,20 +3923,6 @@ fn produced_artifact_hash(
     let step_assets = asset_graph.steps.get(&step.name);
     let mut names: Vec<&String> = Vec::new();
     if let Some(assets) = step_assets {
-        // A step reading or producing a remote asset has nothing on disk to compare, so
-        // it is stale on every run: withhold the hash, whichever policy the step is
-        // held to. This comes before the names are gathered, so a command step's
-        // habit of leaving unreadable names out of its hash never gets to apply.
-        // Hashing around the URL would instead let the step skip while the data
-        // behind it changes.
-        if assets
-            .reads
-            .iter()
-            .chain(assets.produces.iter())
-            .any(|n| declared_kind_of(assets, n) == AssetKind::Remote)
-        {
-            return None;
-        }
         names.extend(
             assets
                 .produces
@@ -2665,30 +3981,211 @@ fn produced_artifact_hash(
     Some(state::content_hash(buf.as_bytes()))
 }
 
+/// A fingerprint of what `step` reads from upstream, recorded when the step succeeds
+/// and compared by [`upstream_unchanged`] once the steps upstream of it have run again.
+///
+/// For each asset it reads that another step produces:
+///
+/// - a FILE, DIRECTORY or PATTERN with one producer, read but not also written by this
+///   step, enters by its content, hashed as [`produced_artifact_hash`] hashes a name.
+///   Its spelling and kind are the producer's, the declaration that names what is on
+///   disk; a reader may spell it differently.
+/// - anything else (a table or remote object, which has no bytes arc reads; a name
+///   more than one step produces; a file this step also rewrites in place) enters by
+///   the identity of each producer's last execution
+///   ([`StepState::last_run_at`](crate::state::StepState::last_run_at)), so it matches
+///   only while none of them has run since this step last read it.
+///
+/// Every step upstream of this one, directly or through others, that captures its
+/// standard output (`output:`) also enters by its last execution, since what it
+/// captured reaches every later step outside any asset.
+///
+/// `None` when a hashed asset cannot be read or has an ambiguous spelling: an absence
+/// is never evidence of sameness, so nothing unreadable can certify a skip.
+fn upstream_input_hash(
+    step: &crate::manifest::Step,
+    steps: &[crate::manifest::Step],
+    dir: &Path,
+    state: &dyn StateBackend,
+    asset_graph: &AssetGraph,
+    all_produced: &std::collections::HashSet<String>,
+) -> Result<Option<String>> {
+    let Some(assets) = asset_graph.steps.get(&step.name) else {
+        return Ok(None);
+    };
+    let last_run = |producer: &str| -> Result<String> {
+        Ok(state
+            .get_step_state(producer)?
+            .map_or_else(|| "never".to_string(), |s| s.last_run_at))
+    };
+    let mut entries: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
+    for read in &assets.reads {
+        if !all_produced.contains(read.as_str()) {
+            continue;
+        }
+        let producers: Vec<(&String, &StepAssets)> = asset_graph
+            .steps
+            .iter()
+            .filter(|(name, sa)| *name != &step.name && sa.produces.contains(read))
+            .collect();
+        match producers.as_slice() {
+            // Only this step produces it: its own artifact hash covers it.
+            [] => {}
+            [(_, producer)]
+                if is_hashable_kind(producer, read) && !assets.produces.contains(read) =>
+            {
+                let raw = match producer.declared_case.get(read) {
+                    Some(raws) if raws.len() == 1 => raws.iter().next().unwrap(),
+                    Some(raws) if raws.len() > 1 => return Ok(None),
+                    _ => read,
+                };
+                let full = dir.join(raw);
+                let digest = match declared_kind_of(producer, read) {
+                    AssetKind::Directory => state::hash_directory_contents(&full),
+                    AssetKind::Pattern => hash_pattern_matches(dir, raw),
+                    _ => std::fs::read(&full).ok().map(|b| state::content_hash(&b)),
+                };
+                let Some(digest) = digest else {
+                    return Ok(None);
+                };
+                entries.insert(format!("read\u{1f}{read}"), digest);
+            }
+            _ => {
+                for (name, _) in &producers {
+                    entries.insert(format!("ran\u{1f}{name}"), last_run(name)?);
+                }
+            }
+        }
+    }
+    // Steps that change, destroy, or track rebuilds of an asset created/rebuilt by an
+    // earlier step (such as ALTER TABLE, TRUNCATE, DROP, CREATE INDEX or a target-linked
+    // drop_index) depend on that earlier creator's execution so rebuilding the table
+    // re-runs them, while an earlier in-place mutator (such as UPDATE) does not force
+    // later non-idempotent mutators or index steps to repeat.
+    if let Some(step_pos) = steps.iter().position(|s| s.name == step.name) {
+        for mutated in assets
+            .changes
+            .iter()
+            .chain(&assets.destroys)
+            .chain(&assets.tracks_creates)
+        {
+            for earlier in &steps[..step_pos] {
+                if asset_graph
+                    .steps
+                    .get(&earlier.name)
+                    .is_some_and(|sa| sa.creates.contains(mutated))
+                {
+                    entries.insert(
+                        format!("ran\u{1f}{}", earlier.name),
+                        last_run(&earlier.name)?,
+                    );
+                }
+            }
+        }
+    }
+    // A captured value reaches every later step as `ARC_PARAM_<NAME>`, through any
+    // number of steps in between, so every capturing step upstream of this one counts.
+    let mut upstream: std::collections::BTreeSet<&String> = std::collections::BTreeSet::new();
+    let mut frontier: Vec<&String> = vec![&step.name];
+    while let Some(current) = frontier.pop() {
+        let Some(reads) = asset_graph.steps.get(current).map(|sa| &sa.reads) else {
+            continue;
+        };
+        for (name, sa) in &asset_graph.steps {
+            if name != &step.name
+                && sa.produces.iter().any(|p| reads.contains(p))
+                && upstream.insert(name)
+            {
+                frontier.push(name);
+            }
+        }
+    }
+    for name in upstream {
+        if steps.iter().any(|s| &s.name == name && s.output.is_some()) {
+            entries.insert(format!("ran\u{1f}{name}"), last_run(name)?);
+        }
+    }
+    let mut buf = String::new();
+    for (key, value) in &entries {
+        buf.push_str(key);
+        buf.push('\u{1f}');
+        buf.push_str(value);
+        buf.push('\n');
+    }
+    Ok(Some(state::content_hash(buf.as_bytes())))
+}
+
+/// Whether a step that is stale only because a step upstream of it is can stay skipped:
+/// what it reads from upstream is as it was when the step last succeeded, and its own
+/// outputs and external reads still hash as they did then.
+///
+/// The steps upstream that re-run are often ones that re-run on every run (a fetch of a
+/// remote catalogue, a command with no preconditions) and rewrite their output with the
+/// same bytes. A step is held to what it reads, not to whether its upstream ran:
+///
+/// - its recorded [`StepState::input_hash`](crate::state::StepState::input_hash) must
+///   be present and equal to [`upstream_input_hash`] now. An empty one (a step that last
+///   ran before this was recorded) never matches. Comparing against what this step
+///   read, rather than against the upstream step's previous output, keeps a run that
+///   stopped between the two from leaving it skipped on data it never read.
+/// - its [`produced_artifact_hash`] must still equal the one recorded, checked again
+///   here because the steps that ran before it in this run could have written to its
+///   outputs or to a file it reads that no step declares.
+fn upstream_unchanged(
+    step: &crate::manifest::Step,
+    steps: &[crate::manifest::Step],
+    dir: &Path,
+    state: &dyn StateBackend,
+    asset_graph: &AssetGraph,
+    all_produced: &std::collections::HashSet<String>,
+) -> Result<bool> {
+    let Some(prior) = state.get_step_state(&step.name)? else {
+        return Ok(false);
+    };
+    if prior.input_hash.is_empty() {
+        return Ok(false);
+    }
+    let artifacts = produced_artifact_hash(
+        step,
+        dir,
+        asset_graph,
+        all_produced,
+        Unreadable::for_step(step),
+    );
+    if artifacts.as_deref() != Some(prior.artifact_hash.as_str()) {
+        return Ok(false);
+    }
+    Ok(
+        upstream_input_hash(step, steps, dir, state, asset_graph, all_produced)?
+            .is_some_and(|now| now == prior.input_hash),
+    )
+}
+
 #[cfg(all(test, feature = "http-fetch"))]
-mod run_record_upload_tests {
+mod run_log_upload_tests {
     use super::*;
-    use crate::lake::RunRecordUpload;
+    use crate::lake::RunLogUpload;
     use crate::lake::store::{DirStore, ObjectStore, PutCondition};
     use std::sync::Arc;
 
-    fn upload(store: &Arc<DirStore>, key: &str) -> RunRecordUpload {
-        RunRecordUpload {
+    fn upload(store: &Arc<DirStore>, key: &str) -> RunLogUpload {
+        RunLogUpload {
             store: Arc::clone(store) as Arc<dyn ObjectStore>,
             key: key.to_string(),
+            url: format!("https://lake.example/{key}"),
             snapshot_id: 7,
         }
     }
 
     #[test]
-    fn the_run_record_is_uploaded_once_and_a_refusal_names_the_key_and_the_snapshot() {
+    fn the_run_log_is_uploaded_once_and_a_refusal_names_the_key_and_the_snapshot() {
         let dir = tempfile::tempdir().unwrap();
         let runs = dir.path().join("runs");
         std::fs::create_dir_all(&runs).unwrap();
         std::fs::write(runs.join("r1.json"), b"{\"run\":1}").unwrap();
         let store = Arc::new(DirStore::new(dir.path().join("store")));
 
-        upload_run_records(
+        upload_run_logs(
             dir.path(),
             &runs,
             "r1",
@@ -2707,7 +4204,7 @@ mod run_record_upload_tests {
             .put("runs/r2.json", b"other", PutCondition::Any, None)
             .unwrap();
         std::fs::write(runs.join("r2.json"), b"{}").unwrap();
-        let e = upload_run_records(
+        let e = upload_run_logs(
             dir.path(),
             &runs,
             "r2",
@@ -2724,7 +4221,7 @@ mod run_record_upload_tests {
         assert_eq!(store.get("runs/r2.json").unwrap().unwrap().0, b"other");
 
         // Nothing queued: nothing to do.
-        upload_run_records(dir.path(), &runs, "r3", Vec::new(), &[], true).unwrap();
+        upload_run_logs(dir.path(), &runs, "r3", Vec::new(), &[], true).unwrap();
     }
 
     /// Two publish steps in one run queue the same record: the second finds this
@@ -2736,7 +4233,7 @@ mod run_record_upload_tests {
         std::fs::create_dir_all(&runs).unwrap();
         std::fs::write(runs.join("r1.json"), b"{\"run\":1}").unwrap();
         let store = Arc::new(DirStore::new(dir.path().join("store")));
-        upload_run_records(
+        upload_run_logs(
             dir.path(),
             &runs,
             "r1",
@@ -2749,7 +4246,7 @@ mod run_record_upload_tests {
         )
         .unwrap();
         // A later run of the same id (a retry) also finds it in place.
-        upload_run_records(
+        upload_run_logs(
             dir.path(),
             &runs,
             "r1",
@@ -2800,7 +4297,7 @@ mod run_record_upload_tests {
             let v: serde_json::Value = serde_json::from_str(&text).unwrap();
             assert_eq!(
                 v["steps"][0]["check"]["error"],
-                "the check's query did not run; the local run record holds DuckDB's message"
+                "the check's query did not run; the local run log holds DuckDB's message"
             );
             assert_eq!(v["steps"][1]["check"]["error"], serde_json::Value::Null);
         }
@@ -2856,7 +4353,7 @@ mod run_record_upload_tests {
         let secrets = vec!["s3cr3t-value-123".to_string(), "short".to_string()];
         let run = |id: &str, record: serde_json::Value| {
             std::fs::write(runs.join(format!("{id}.json")), record.to_string()).unwrap();
-            upload_run_records(
+            upload_run_logs(
                 dir.path(),
                 &runs,
                 id,
@@ -2933,7 +4430,7 @@ mod run_record_upload_tests {
         let store = Arc::new(DirStore::new(dir.path().join("store")));
         let run = |id: &str, record: serde_json::Value| {
             std::fs::write(runs.join(format!("{id}.json")), record.to_string()).unwrap();
-            upload_run_records(
+            upload_run_logs(
                 dir.path(),
                 &runs,
                 id,
@@ -2974,7 +4471,7 @@ mod run_record_upload_tests {
         let bytes = serde_json::to_vec(&record).unwrap();
         std::fs::write(runs.join("r1.json"), &bytes).unwrap();
         let store = Arc::new(DirStore::new(dir.path().join("store")));
-        upload_run_records(
+        upload_run_logs(
             &protocol,
             &runs,
             "r1",
@@ -3005,7 +4502,7 @@ mod run_record_upload_tests {
             "sql": { "text": format!("SELECT * FROM read_csv('{home}/elsewhere/x.csv')") }
         });
         std::fs::write(runs.join("r3.json"), serde_json::to_vec(&leak).unwrap()).unwrap();
-        let e = upload_run_records(
+        let e = upload_run_logs(
             &protocol,
             &runs,
             "r3",
@@ -3021,7 +4518,7 @@ mod run_record_upload_tests {
         // The directory given with a trailing `/` is rewritten all the same.
         let slashed = std::path::PathBuf::from(format!("{shown}/"));
         std::fs::write(runs.join("r4.json"), &bytes).unwrap();
-        upload_run_records(
+        upload_run_logs(
             &slashed,
             &runs,
             "r4",
@@ -3039,7 +4536,7 @@ mod run_record_upload_tests {
             "sql": { "text": format!("SET home_directory='{home}'") }
         });
         std::fs::write(runs.join("r5.json"), serde_json::to_vec(&bare).unwrap()).unwrap();
-        let e = upload_run_records(
+        let e = upload_run_logs(
             &protocol,
             &runs,
             "r5",
@@ -3069,10 +4566,9 @@ mod run_record_upload_tests {
             )
             .unwrap();
             let key = format!("runs/{id}.json");
-            let e =
-                upload_run_records(&protocol, &runs, &id, vec![upload(&store, &key)], &[], true)
-                    .unwrap_err()
-                    .to_string();
+            let e = upload_run_logs(&protocol, &runs, &id, vec![upload(&store, &key)], &[], true)
+                .unwrap_err()
+                .to_string();
             assert!(e.contains("home directory"), "{text}: {e}");
             assert!(store.get(&key).unwrap().is_none());
         }
@@ -3088,12 +4584,11 @@ mod run_record_upload_tests {
                 serde_json::to_vec(&dotted).unwrap(),
             )
             .unwrap();
-            upload_run_records(&protocol, &runs, &id, vec![upload(&store, &key)], &[], true)
-                .unwrap();
+            upload_run_logs(&protocol, &runs, &id, vec![upload(&store, &key)], &[], true).unwrap();
         }
         let longer = serde_json::json!({ "note": format!("{home}es/x") });
         std::fs::write(runs.join("r6.json"), serde_json::to_vec(&longer).unwrap()).unwrap();
-        upload_run_records(
+        upload_run_logs(
             &protocol,
             &runs,
             "r6",
@@ -3107,7 +4602,7 @@ mod run_record_upload_tests {
         // upload rather than publishing it.
         let leak = serde_json::json!({ "db": format!("{home}/elsewhere/pipeline.db") });
         std::fs::write(runs.join("r2.json"), serde_json::to_vec(&leak).unwrap()).unwrap();
-        let e = upload_run_records(
+        let e = upload_run_logs(
             &protocol,
             &runs,
             "r2",
@@ -3178,6 +4673,44 @@ mod tests {
         let engine = MockEngine::new();
         run(dir.path(), &engine, &MockStateBackend::new(), false).unwrap();
         assert_eq!(*engine.probed.borrow(), 0);
+    }
+
+    // A command line arc's shell cannot parse is refused before the first step, wherever
+    // it sits: a step, a hook or a precondition. Each is named with the parser's reason.
+    #[test]
+    fn a_command_line_the_shell_cannot_parse_is_refused_before_anything_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        setup_project(
+            dir.path(),
+            "name: t\n\
+             hooks:\n  on_exit:\n    name: bye\n    command: echo done\n\
+             \x20 on_failure:\n    name: alert\n    command: \"if true; then echo x\"\n\
+             steps:\n\
+             \x20 - name: first\n    command: echo fine\n\
+             \x20 - name: second\n    command: \"echo 'unterminated\"\n\
+             \x20   preconditions:\n      - command: \"test -f x &&\"\n",
+            &[],
+        );
+        let engine = MockEngine::new();
+        let refused = run(dir.path(), &engine, &MockStateBackend::new(), false).unwrap_err();
+        let message = refused.to_string();
+        assert_eq!(refused.exit_code(), 2, "{message}");
+        assert!(
+            message.starts_with("arc's shell cannot parse these command lines"),
+            "{message}"
+        );
+        for place in [
+            "step 'second', command: ",
+            "step 'second', precondition command: ",
+            "hook on_failure, command: ",
+        ] {
+            assert!(message.contains(place), "{place} not in {message}");
+        }
+        assert!(
+            !message.contains("'first'") && !message.contains("on_exit"),
+            "{message}"
+        );
+        assert!(engine.calls.borrow().is_empty(), "a step ran: {message}");
     }
 
     // arc runs SQL on DuckDB only, and reads another engine's SQL in that engine's dialect,
@@ -3283,7 +4816,7 @@ mod tests {
             "{message}"
         );
         assert!(!message.contains("built without"), "{message}");
-        assert!(message.contains("DUCKDB_VERSION=2.0.0"), "{message}");
+        assert!(message.contains("DUCKDB_VERSION=2.0.1"), "{message}");
     }
 
     #[test]
@@ -3464,7 +4997,7 @@ mod tests {
         );
     }
 
-    // Command steps execute via sh -c, preflight skipped for command-only.
+    // Command steps run on arc's shell, preflight skipped for command-only.
     #[test]
     fn test_run_command_step() {
         let dir = tempfile::tempdir().unwrap();
@@ -4855,6 +6388,368 @@ mod tests {
         );
     }
 
+    // ---- A step whose upstream re-ran and rewrote the same bytes ----
+
+    /// The SQL each step a run executed sent to the engine, as its file's text.
+    fn sql_run(engine: &MockEngine) -> Vec<String> {
+        engine
+            .calls
+            .borrow()
+            .iter()
+            .filter_map(|c| match c {
+                MockCall::Sql { sql_content, .. } => Some(sql_content.trim().to_string()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    const ALWAYS_FETCHES: &str = "name: t\nengine: duckdb\nsteps:\n\
+         \x20 - name: fetch\n    command: \"fetch\"\n    produces: [build/a.txt]\n\
+         \x20 - name: load\n    sql: models/load.sql\n    depends_on: [build/a.txt]\n    produces: [build/b.txt]\n\
+         \x20 - name: shape\n    sql: models/shape.sql\n    depends_on: [build/b.txt]\n    produces: [build/c.txt]\n";
+
+    /// A step that runs on every run and writes the same bytes leaves the steps after it
+    /// skipped, as they would be with nothing upstream re-running, and different bytes
+    /// make them run.
+    #[test]
+    fn an_upstream_rewrite_of_the_same_bytes_leaves_its_dependents_skipped() {
+        let dir = tempfile::tempdir().unwrap();
+        setup_project(
+            dir.path(),
+            ALWAYS_FETCHES,
+            &[
+                ("build/a.txt", "one\n"),
+                ("build/b.txt", "loaded\n"),
+                ("build/c.txt", "shaped\n"),
+                ("models/load.sql", "SELECT 1;\n"),
+                ("models/shape.sql", "SELECT 2;\n"),
+            ],
+        );
+        let state = MockStateBackend::new();
+
+        let first = MockEngine::new();
+        run(dir.path(), &first, &state, false).unwrap();
+        assert_eq!(sql_run(&first), ["SELECT 1;", "SELECT 2;"]);
+
+        // `fetch` runs again and the file holds the same bytes: nothing after it runs.
+        let unchanged = MockEngine::new();
+        run(dir.path(), &unchanged, &state, false).unwrap();
+        assert!(sql_run(&unchanged).is_empty(), "{:?}", sql_run(&unchanged));
+
+        // Rewritten with the same bytes, as a fetch does, the same holds.
+        fs::write(dir.path().join("build/a.txt"), "one\n").unwrap();
+        let rewritten = MockEngine::new();
+        run(dir.path(), &rewritten, &state, false).unwrap();
+        assert!(sql_run(&rewritten).is_empty(), "{:?}", sql_run(&rewritten));
+
+        // Different bytes: `load` runs. It wrote `build/b.txt` with the same bytes (the
+        // mock engine writes nothing), so `shape`, which reads only that, stays skipped.
+        fs::write(dir.path().join("build/a.txt"), "two\n").unwrap();
+        let changed = MockEngine::new();
+        run(dir.path(), &changed, &state, false).unwrap();
+        assert_eq!(sql_run(&changed), ["SELECT 1;"]);
+
+        // A change two steps up reaches `shape` through the file `load` writes.
+        fs::write(dir.path().join("build/a.txt"), "three\n").unwrap();
+        fs::write(dir.path().join("build/b.txt"), "loaded three\n").unwrap();
+        let both = MockEngine::new();
+        run(dir.path(), &both, &state, false).unwrap();
+        assert_eq!(sql_run(&both), ["SELECT 1;", "SELECT 2;"]);
+
+        // And the next unchanged run skips both again.
+        let after = MockEngine::new();
+        run(dir.path(), &after, &state, false).unwrap();
+        assert!(sql_run(&after).is_empty(), "{:?}", sql_run(&after));
+    }
+
+    /// A step that last ran before arc recorded what it read has nothing to compare, so
+    /// an upstream re-run makes it run once, and from then on it is held to its inputs.
+    #[test]
+    fn a_step_with_no_recorded_inputs_runs_once_when_upstream_re_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        setup_project(
+            dir.path(),
+            ALWAYS_FETCHES,
+            &[
+                ("build/a.txt", "one\n"),
+                ("build/b.txt", "loaded\n"),
+                ("build/c.txt", "shaped\n"),
+                ("models/load.sql", "SELECT 1;\n"),
+                ("models/shape.sql", "SELECT 2;\n"),
+            ],
+        );
+        let state = MockStateBackend::new();
+        run(dir.path(), &MockEngine::new(), &state, false).unwrap();
+        // As a state row written before the column existed reads.
+        for name in ["load", "shape"] {
+            state
+                .states
+                .borrow_mut()
+                .get_mut(name)
+                .unwrap()
+                .input_hash
+                .clear();
+        }
+
+        let engine = MockEngine::new();
+        run(dir.path(), &engine, &state, false).unwrap();
+        assert_eq!(sql_run(&engine), ["SELECT 1;", "SELECT 2;"]);
+        let next = MockEngine::new();
+        run(dir.path(), &next, &state, false).unwrap();
+        assert!(sql_run(&next).is_empty(), "{:?}", sql_run(&next));
+    }
+
+    /// The comparison is with what the step itself last read, not with the upstream
+    /// step's previous output: when a run rewrote the file and stopped before the step,
+    /// a later run that writes the same new bytes still runs it.
+    #[test]
+    fn a_step_is_held_to_what_it_read_not_to_its_upstreams_last_output() {
+        let dir = tempfile::tempdir().unwrap();
+        setup_project(
+            dir.path(),
+            ALWAYS_FETCHES,
+            &[
+                ("build/a.txt", "one\n"),
+                ("build/b.txt", "loaded\n"),
+                ("build/c.txt", "shaped\n"),
+                ("models/load.sql", "SELECT 1;\n"),
+                ("models/shape.sql", "SELECT 2;\n"),
+            ],
+        );
+        let state = MockStateBackend::new();
+        run(dir.path(), &MockEngine::new(), &state, false).unwrap();
+
+        // A run in which `fetch` wrote new bytes and that stopped before `load` ran,
+        // killed say, so `load`'s row still says it succeeded on "one".
+        let load_before = state.states.borrow().get("load").cloned().unwrap();
+        assert!(!load_before.input_hash.is_empty());
+        fs::write(dir.path().join("build/a.txt"), "two\n").unwrap();
+        let failing = MockEngine::new();
+        failing.set_fail_on_call(1, 99, "killed");
+        assert!(run(dir.path(), &failing, &state, false).is_err());
+        state
+            .states
+            .borrow_mut()
+            .insert("load".to_string(), load_before);
+
+        // `fetch` writes "two" again, the same as its last output, but not what `load`
+        // read. (`shape` reads `build/b.txt`, which the mock engine leaves as it was.)
+        let engine = MockEngine::new();
+        run(dir.path(), &engine, &state, false).unwrap();
+        assert_eq!(sql_run(&engine), ["SELECT 1;"]);
+    }
+
+    /// A step reading a table a step that ran rewrote has no bytes arc can compare, so it
+    /// runs: only files, directories and patterns can show an upstream re-run changed
+    /// nothing.
+    #[test]
+    fn a_table_from_a_step_that_ran_makes_its_reader_run() {
+        let dir = tempfile::tempdir().unwrap();
+        setup_project(
+            dir.path(),
+            "name: t\nengine: duckdb\nsteps:\n\
+             \x20 - name: emit\n    sql: models/emit.sql\n\
+             \x20   preconditions:\n      - command: \"false\"\n\
+             \x20 - name: consume\n    sql: models/consume.sql\n",
+            &[
+                ("models/emit.sql", "CREATE TABLE customers (id INT);\n"),
+                (
+                    "models/consume.sql",
+                    "CREATE TABLE summary AS SELECT count(*) FROM customers;\n",
+                ),
+            ],
+        );
+        let manifest = crate::manifest::Manifest::load(dir.path()).unwrap();
+        let graph = AssetGraph::build(&manifest, dir.path());
+        assert_eq!(
+            declared_kind_of(&graph.steps["consume"], "customers"),
+            AssetKind::Table
+        );
+        let state = MockStateBackend::new();
+        run(dir.path(), &MockEngine::new(), &state, false).unwrap();
+        for _ in 0..2 {
+            let engine = MockEngine::new();
+            run(dir.path(), &engine, &state, false).unwrap();
+            assert_eq!(
+                sql_run(&engine),
+                [
+                    "CREATE TABLE customers (id INT);",
+                    "CREATE TABLE summary AS SELECT count(*) FROM customers;"
+                ]
+            );
+        }
+    }
+
+    /// A table has no bytes to compare, so a reader of one is held to its producer's
+    /// last execution. A run that rebuilt the table and stopped before the reader leaves
+    /// the reader to run in the next run, even though the producer, its input now
+    /// unchanged, is skipped there.
+    #[test]
+    fn a_table_rebuilt_in_a_stopped_run_makes_its_reader_run_next_time() {
+        let dir = tempfile::tempdir().unwrap();
+        setup_project(
+            dir.path(),
+            "name: t\nengine: duckdb\nsteps:\n\
+             \x20 - name: fetch\n    command: \"fetch\"\n    produces: [build/a.txt]\n\
+             \x20 - name: load\n    sql: models/load.sql\n    depends_on: [build/a.txt]\n\
+             \x20 - name: export\n    sql: models/export.sql\n",
+            &[
+                ("build/a.txt", "one\n"),
+                ("models/load.sql", "CREATE TABLE customers (id INT);\n"),
+                (
+                    "models/export.sql",
+                    "CREATE TABLE summary AS SELECT count(*) FROM customers;\n",
+                ),
+            ],
+        );
+        let load = "CREATE TABLE customers (id INT);";
+        let export = "CREATE TABLE summary AS SELECT count(*) FROM customers;";
+        let state = MockStateBackend::new();
+        run(dir.path(), &MockEngine::new(), &state, false).unwrap();
+        let settled = MockEngine::new();
+        run(dir.path(), &settled, &state, false).unwrap();
+        assert!(sql_run(&settled).is_empty(), "{:?}", sql_run(&settled));
+
+        // New bytes; `load` rebuilds the table and the run is killed before `export`.
+        let export_before = state.states.borrow().get("export").cloned().unwrap();
+        fs::write(dir.path().join("build/a.txt"), "two\n").unwrap();
+        let killed = MockEngine::new();
+        killed.set_fail_on_call(2, 99, "killed");
+        assert!(run(dir.path(), &killed, &state, false).is_err());
+        assert_eq!(sql_run(&killed), [load, export]);
+        state
+            .states
+            .borrow_mut()
+            .insert("export".to_string(), export_before);
+
+        let engine = MockEngine::new();
+        run(dir.path(), &engine, &state, false).unwrap();
+        assert_eq!(sql_run(&engine), [export]);
+    }
+
+    /// What a step captures with `output:` reaches later steps outside any asset, so a
+    /// step reading a file from such a step runs whenever it does, as before.
+    #[test]
+    fn a_step_after_one_that_captures_its_output_runs_when_that_one_does() {
+        let dir = tempfile::tempdir().unwrap();
+        setup_project(
+            dir.path(),
+            "name: t\nengine: duckdb\nsteps:\n\
+             \x20 - name: fetch\n    command: \"fetch\"\n    output: tag\n    produces: [build/a.txt]\n\
+             \x20 - name: load\n    sql: models/load.sql\n    depends_on: [build/a.txt]\n",
+            &[("build/a.txt", "one\n"), ("models/load.sql", "SELECT 1;\n")],
+        );
+        let state = MockStateBackend::new();
+        run(dir.path(), &MockEngine::new(), &state, false).unwrap();
+        for _ in 0..2 {
+            let engine = MockEngine::new();
+            run(dir.path(), &engine, &state, false).unwrap();
+            assert_eq!(sql_run(&engine), ["SELECT 1;"]);
+        }
+    }
+
+    /// A captured value reaches every later step, so a step two hops after a capturing
+    /// step runs whenever that step does, even when the files between them are the same.
+    #[test]
+    fn a_captured_output_two_steps_up_makes_a_step_run() {
+        let dir = tempfile::tempdir().unwrap();
+        setup_project(
+            dir.path(),
+            "name: t\nengine: duckdb\nsteps:\n\
+             \x20 - name: tag\n    command: \"tag\"\n    output: tag\n    produces: [build/b.txt]\n\
+             \x20 - name: copy\n    command: \"copy\"\n    depends_on: [build/b.txt]\n    produces: [build/a.txt]\n\
+             \x20   preconditions:\n      - command: \"true\"\n\
+             \x20 - name: load\n    sql: models/load.sql\n    depends_on: [build/a.txt]\n",
+            &[
+                ("build/a.txt", "a\n"),
+                ("build/b.txt", "b\n"),
+                ("models/load.sql", "SELECT 1;\n"),
+            ],
+        );
+        let state = MockStateBackend::new();
+        run(dir.path(), &MockEngine::new(), &state, false).unwrap();
+        for _ in 0..2 {
+            let engine = MockEngine::new();
+            run(dir.path(), &engine, &state, false).unwrap();
+            assert_eq!(sql_run(&engine), ["SELECT 1;"]);
+        }
+    }
+
+    /// A step earlier in the run can write a file a propagated step reads that no step
+    /// declares; the step's own artifact hash is checked again at its turn, so it runs.
+    #[test]
+    fn an_undeclared_write_earlier_in_the_run_makes_a_step_run() {
+        let dir = tempfile::tempdir().unwrap();
+        setup_project(
+            dir.path(),
+            "name: t\nengine: duckdb\nsteps:\n\
+             \x20 - name: fetch\n    command: \"fetch\"\n    produces: [build/a.txt]\n\
+             \x20 - name: load\n    sql: models/load.sql\n    depends_on: [build/a.txt, build/side.txt]\n",
+            &[
+                ("build/a.txt", "a\n"),
+                ("build/side.txt", "one\n"),
+                ("models/load.sql", "SELECT 1;\n"),
+            ],
+        );
+        let state = MockStateBackend::new();
+        run(dir.path(), &MockEngine::new(), &state, false).unwrap();
+        let settled = MockEngine::new();
+        run(dir.path(), &settled, &state, false).unwrap();
+        assert!(sql_run(&settled).is_empty(), "{:?}", sql_run(&settled));
+
+        let engine = MockEngine::new();
+        engine.set_command_writes("fetch", &dir.path().join("build/side.txt"), b"two\n");
+        run(dir.path(), &engine, &state, false).unwrap();
+        assert_eq!(sql_run(&engine), ["SELECT 1;"]);
+    }
+
+    /// A file a later SQL step rewrites in place (discovered from its `COPY ... TO`,
+    /// not declared on both steps in `arcform.yaml`) holds the rewriter's bytes, not its
+    /// producer's, so it is compared by the producer's last execution: the rewriter runs
+    /// whenever the producer does.
+    #[test]
+    fn a_file_rewritten_in_place_makes_its_rewriter_run_after_its_producer() {
+        let dir = tempfile::tempdir().unwrap();
+        let sql = "COPY (SELECT 1) TO 'out.parquet';\n";
+        setup_project(
+            dir.path(),
+            "name: t\nengine: duckdb\nsteps:\n\
+             \x20 - name: fetch\n    command: \"fetch\"\n    produces: [out.parquet]\n\
+             \x20 - name: tidy\n    sql: models/tidy.sql\n    depends_on: [out.parquet]\n",
+            &[("out.parquet", "a\n"), ("models/tidy.sql", sql)],
+        );
+        let state = MockStateBackend::new();
+        run(dir.path(), &MockEngine::new(), &state, false).unwrap();
+        for _ in 0..2 {
+            let engine = MockEngine::new();
+            run(dir.path(), &engine, &state, false).unwrap();
+            assert_eq!(sql_run(&engine), [sql.trim()]);
+        }
+    }
+
+    /// A reader may spell a file differently from its producer; the bytes on disk are
+    /// found under the producer's spelling, so an unchanged file still skips the reader
+    /// on a case-sensitive filesystem.
+    #[test]
+    fn a_reader_spelling_its_input_differently_still_skips_on_the_same_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        setup_project(
+            dir.path(),
+            "name: t\nengine: duckdb\nsteps:\n\
+             \x20 - name: fetch\n    command: \"fetch\"\n    produces: [build/Data.txt]\n\
+             \x20 - name: load\n    sql: models/load.sql\n    depends_on: [build/data.txt]\n",
+            &[
+                ("build/Data.txt", "a\n"),
+                ("models/load.sql", "SELECT 1;\n"),
+            ],
+        );
+        let state = MockStateBackend::new();
+        run(dir.path(), &MockEngine::new(), &state, false).unwrap();
+        let engine = MockEngine::new();
+        run(dir.path(), &engine, &state, false).unwrap();
+        assert!(sql_run(&engine).is_empty(), "{:?}", sql_run(&engine));
+    }
+
     // ---- Step Preconditions Tests ----
 
     // YAML with preconditions deserialises correctly.
@@ -5277,18 +7172,21 @@ steps:
             "a".to_string(),
             Param {
                 default: Some("default_a".to_string()),
+                target_value: None,
             },
         );
         params.insert(
             "b".to_string(),
             Param {
                 default: Some("default_b".to_string()),
+                target_value: None,
             },
         );
         params.insert(
             "c".to_string(),
             Param {
                 default: Some("default_c".to_string()),
+                target_value: None,
             },
         );
 
@@ -5315,7 +7213,13 @@ steps:
         use indexmap::IndexMap;
 
         let mut params = IndexMap::new();
-        params.insert("required_param".to_string(), Param { default: None });
+        params.insert(
+            "required_param".to_string(),
+            Param {
+                default: None,
+                target_value: None,
+            },
+        );
 
         let dotenv_vars = std::collections::HashMap::new();
         let cli_params: Vec<(String, String)> = vec![];
@@ -5336,7 +7240,13 @@ steps:
         use indexmap::IndexMap;
 
         let mut params = IndexMap::new();
-        params.insert("start_date".to_string(), Param { default: None });
+        params.insert(
+            "start_date".to_string(),
+            Param {
+                default: None,
+                target_value: None,
+            },
+        );
 
         let dotenv_vars = std::collections::HashMap::new();
         let cli_params = vec![("start_date".to_string(), "2026-01-01".to_string())];
@@ -5620,7 +7530,7 @@ steps:
         }
     }
 
-    // Changing param values does not affect SQL staleness.
+    // Changing a param value that a SQL step does not read does not make that step stale.
     #[test]
     fn test_param_param_staleness_independence() {
         let dir = tempfile::tempdir().unwrap();
@@ -5644,7 +7554,7 @@ steps:
         assert_eq!(first_calls, 2, "first run: preflight + 1 SQL");
 
         // Second run with different param value (via run_with_params).
-        // SQL file unchanged → step should be skipped.
+        // SQL file does not reference ARC_PARAM_REGION → step should be skipped.
         let engine2 = MockEngine::new();
         let cli_params = vec![("region".to_string(), "eu-west-1".to_string())];
         run_with_params(dir.path(), &engine2, &state, false, &cli_params).unwrap();
@@ -5657,7 +7567,595 @@ steps:
         assert_eq!(
             sql_calls.len(),
             0,
-            "changing param value should not make SQL step stale (no engine call)"
+            "changing an unreferenced param value should not make SQL step stale"
+        );
+    }
+
+    #[test]
+    fn test_param_strip_sql_comments_keeps_literals_and_removes_comments() {
+        let sql = "\
+-- ARC_PARAM_LINE_COMMENT
+SELECT 'a''--ARC_PARAM_IN_SINGLE/*still*/',
+       \"col\"\"--ARC_PARAM_IN_DOUBLE\",
+       getenv('ARC_PARAM_REAL') /* ARC_PARAM_BLOCK /* nested */ ARC_PARAM_AFTER_NEST */
+FROM t -- trailing comment without newline";
+        let stripped = strip_sql_comments(sql);
+        assert!(stripped.contains("ARC_PARAM_IN_SINGLE"));
+        assert!(stripped.contains("ARC_PARAM_IN_DOUBLE"));
+        assert!(stripped.contains("ARC_PARAM_REAL"));
+        assert!(!stripped.contains("ARC_PARAM_LINE_COMMENT"));
+        assert!(!stripped.contains("ARC_PARAM_BLOCK"));
+        assert!(!stripped.contains("ARC_PARAM_AFTER_NEST"));
+        assert!(!stripped.contains("trailing comment"));
+
+        // Unclosed block comment and quote at EOF do not panic.
+        let unclosed = strip_sql_comments("SELECT 1 /* ARC_PARAM_UNCLOSED");
+        assert!(!unclosed.contains("ARC_PARAM_UNCLOSED"));
+        let unclosed_str = strip_sql_comments("SELECT 'ARC_PARAM_UNCLOSED_STR");
+        assert!(unclosed_str.contains("ARC_PARAM_UNCLOSED_STR"));
+    }
+
+    #[test]
+    fn test_param_contains_ident_respects_identifier_boundaries() {
+        assert!(contains_ident("ARC_PARAM_YEAR", "ARC_PARAM_YEAR"));
+        assert!(contains_ident("getenv('ARC_PARAM_YEAR')", "ARC_PARAM_YEAR"));
+        assert!(contains_ident("echo $ARC_PARAM_YEAR", "ARC_PARAM_YEAR"));
+        assert!(contains_ident("echo ${ARC_PARAM_YEAR}", "ARC_PARAM_YEAR"));
+        assert!(!contains_ident(
+            "getenv('ARC_PARAM_YEAR_END')",
+            "ARC_PARAM_YEAR"
+        ));
+        assert!(!contains_ident(
+            "getenv('MY_ARC_PARAM_YEAR')",
+            "ARC_PARAM_YEAR"
+        ));
+        assert!(!contains_ident(
+            "getenv('ARC_PARAM_YEAR2')",
+            "ARC_PARAM_YEAR"
+        ));
+        assert!(!contains_ident("1ARC_PARAM_YEAR", "ARC_PARAM_YEAR"));
+        // Earlier non-boundary match must not hide a later valid boundary match.
+        assert!(contains_ident(
+            "ARC_PARAM_YEAR_END, getenv('ARC_PARAM_YEAR')",
+            "ARC_PARAM_YEAR"
+        ));
+        assert!(contains_ident(
+            "ARC_PARAM_A_EXTRA 'ARC_PARAM_A'",
+            "ARC_PARAM_A"
+        ));
+    }
+
+    #[test]
+    fn test_param_sql_step_goes_stale_and_propagates_when_referenced_param_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let yaml = r#"
+name: test
+params:
+  year:
+    default: "2026"
+steps:
+  - name: load
+    sql: models/load.sql
+  - name: filter
+    sql: models/filter.sql
+  - name: rank
+    sql: models/rank.sql
+"#;
+        setup_project(
+            dir.path(),
+            yaml,
+            &[
+                (
+                    "models/load.sql",
+                    "-- ARC_PARAM_YEAR is applied in filter.sql, not here\n\
+                     CREATE TABLE raw AS SELECT 1 AS id;\n",
+                ),
+                (
+                    "models/filter.sql",
+                    "CREATE TABLE filtered AS SELECT id, getenv('ARC_PARAM_YEAR') AS yr FROM raw;\n",
+                ),
+                (
+                    "models/rank.sql",
+                    "CREATE TABLE ranked AS SELECT * FROM filtered;\n",
+                ),
+            ],
+        );
+
+        let state = MockStateBackend::new();
+        let sql_step_contents = |engine: &MockEngine| -> Vec<String> {
+            engine
+                .calls
+                .borrow()
+                .iter()
+                .filter_map(|c| match c {
+                    MockCall::Sql { sql_content, .. } => Some(sql_content.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+
+        // Run 1 (default year=2026): all three steps run.
+        let engine1 = MockEngine::new();
+        run(dir.path(), &engine1, &state, false).unwrap();
+        let ran1 = sql_step_contents(&engine1);
+        assert_eq!(ran1.len(), 3);
+        assert!(ran1[0].contains("CREATE TABLE raw"));
+        assert!(ran1[1].contains("CREATE TABLE filtered"));
+        assert!(ran1[2].contains("CREATE TABLE ranked"));
+
+        // Recorded param_hash is empty for load/rank and hashed (never plaintext) for filter.
+        assert_eq!(
+            state.get_step_state("load").unwrap().unwrap().param_hash,
+            ""
+        );
+        assert_eq!(
+            state.get_step_state("rank").unwrap().unwrap().param_hash,
+            ""
+        );
+        let filter_hash = state.get_step_state("filter").unwrap().unwrap().param_hash;
+        assert!(filter_hash.contains("\"year\""), "{filter_hash}");
+        assert!(
+            !filter_hash.contains("2026"),
+            "param_hash must not store raw values: {filter_hash}"
+        );
+
+        // Run 2 (same default year=2026): all three skip.
+        let engine2 = MockEngine::new();
+        run(dir.path(), &engine2, &state, false).unwrap();
+        assert!(sql_step_contents(&engine2).is_empty());
+
+        // Run 3 (--param year=2028): load stays skipped (comment only), filter + rank run.
+        let engine3 = MockEngine::new();
+        let cli_2028 = vec![("year".to_string(), "2028".to_string())];
+        run_with_params(dir.path(), &engine3, &state, false, &cli_2028).unwrap();
+        let ran3 = sql_step_contents(&engine3);
+        assert_eq!(ran3.len(), 2);
+        assert!(ran3[0].contains("CREATE TABLE filtered"));
+        assert!(ran3[1].contains("CREATE TABLE ranked"));
+
+        // Run 4 (--param year=2028 again): all three skip.
+        let engine4 = MockEngine::new();
+        run_with_params(dir.path(), &engine4, &state, false, &cli_2028).unwrap();
+        assert!(sql_step_contents(&engine4).is_empty());
+
+        // Run 5 (back to default year=2026): filter + rank run again, load stays skipped.
+        let engine5 = MockEngine::new();
+        run(dir.path(), &engine5, &state, false).unwrap();
+        let ran5 = sql_step_contents(&engine5);
+        assert_eq!(ran5.len(), 2);
+        assert!(ran5[0].contains("CREATE TABLE filtered"));
+        assert!(ran5[1].contains("CREATE TABLE ranked"));
+    }
+
+    #[test]
+    fn test_param_prefix_param_change_does_not_stale_longer_param_step() {
+        let dir = tempfile::tempdir().unwrap();
+        let yaml = r#"
+name: test
+params:
+  year:
+    default: "2026"
+  year_end:
+    default: "2030"
+steps:
+  - name: step_a
+    sql: models/a.sql
+  - name: step_b
+    sql: models/b.sql
+"#;
+        setup_project(
+            dir.path(),
+            yaml,
+            &[
+                ("models/a.sql", "SELECT getenv('ARC_PARAM_YEAR');\n"),
+                ("models/b.sql", "SELECT getenv('ARC_PARAM_YEAR_END');\n"),
+            ],
+        );
+
+        let state = MockStateBackend::new();
+        let run_and_sqls = |cli: &[(String, String)]| -> Vec<String> {
+            let engine = MockEngine::new();
+            run_with_params(dir.path(), &engine, &state, false, cli).unwrap();
+            engine
+                .calls
+                .borrow()
+                .iter()
+                .filter_map(|c| match c {
+                    MockCall::Sql { sql_content, .. } => Some(sql_content.trim().to_string()),
+                    _ => None,
+                })
+                .collect()
+        };
+
+        assert_eq!(
+            run_and_sqls(&[]),
+            vec![
+                "SELECT getenv('ARC_PARAM_YEAR');",
+                "SELECT getenv('ARC_PARAM_YEAR_END');"
+            ]
+        );
+        assert_eq!(
+            run_and_sqls(&[("year".to_string(), "2027".to_string())]),
+            vec!["SELECT getenv('ARC_PARAM_YEAR');"]
+        );
+        assert_eq!(
+            run_and_sqls(&[
+                ("year".to_string(), "2027".to_string()),
+                ("year_end".to_string(), "2031".to_string()),
+            ]),
+            vec!["SELECT getenv('ARC_PARAM_YEAR_END');"]
+        );
+    }
+
+    #[test]
+    fn test_param_dotenv_change_makes_reading_step_stale() {
+        let dir = tempfile::tempdir().unwrap();
+        let yaml = r#"
+name: test
+dotenv: [.env]
+params:
+  year: {}
+steps:
+  - name: static_step
+    sql: models/static.sql
+  - name: year_step
+    sql: models/year.sql
+"#;
+        setup_project(
+            dir.path(),
+            yaml,
+            &[
+                ("models/static.sql", "SELECT 1;\n"),
+                ("models/year.sql", "SELECT getenv('ARC_PARAM_YEAR');\n"),
+            ],
+        );
+        fs::write(dir.path().join(".env"), "year=2026\n").unwrap();
+
+        let state = MockStateBackend::new();
+        let engine1 = MockEngine::new();
+        run(dir.path(), &engine1, &state, false).unwrap();
+
+        fs::write(dir.path().join(".env"), "year=2027\n").unwrap();
+        let engine2 = MockEngine::new();
+        run(dir.path(), &engine2, &state, false).unwrap();
+
+        let sqls: Vec<String> = engine2
+            .calls
+            .borrow()
+            .iter()
+            .filter_map(|c| match c {
+                MockCall::Sql { sql_content, .. } => Some(sql_content.trim().to_string()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sqls, vec!["SELECT getenv('ARC_PARAM_YEAR');"]);
+    }
+
+    #[test]
+    fn test_param_precondition_gated_command_step_goes_stale_on_param_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let yaml = r#"
+name: test
+params:
+  year:
+    default: "2026"
+steps:
+  - name: fetch_static
+    command: "echo static > data/static.txt"
+    produces: [static_token]
+    preconditions:
+      - modified_after: { path: data/fresh.txt, period: 24h }
+  - name: fetch_year
+    command: "echo $ARC_PARAM_YEAR > data/year.txt"
+    produces: [year_token]
+    preconditions:
+      - modified_after: { path: data/fresh.txt, period: 24h }
+"#;
+        setup_project(dir.path(), yaml, &[]);
+        fs::create_dir_all(dir.path().join("data")).unwrap();
+        fs::write(dir.path().join("data/fresh.txt"), "ok").unwrap();
+
+        let state = MockStateBackend::new();
+        // Force initial run so both steps have recorded state.
+        let engine1 = MockEngine::new();
+        run(dir.path(), &engine1, &state, true).unwrap();
+
+        let cmd_calls = |engine: &MockEngine| -> Vec<String> {
+            engine
+                .calls
+                .borrow()
+                .iter()
+                .filter_map(|c| match c {
+                    MockCall::Command { command, .. } => Some(command.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+
+        // Same param: both skip on their fresh precondition.
+        let engine2 = MockEngine::new();
+        run(dir.path(), &engine2, &state, false).unwrap();
+        assert!(cmd_calls(&engine2).is_empty());
+
+        // Changed param: fetch_static stays skipped, fetch_year re-runs despite fresh precondition.
+        let engine3 = MockEngine::new();
+        run_with_params(
+            dir.path(),
+            &engine3,
+            &state,
+            false,
+            &[("year".to_string(), "2028".to_string())],
+        )
+        .unwrap();
+        let ran = cmd_calls(&engine3);
+        assert_eq!(ran.len(), 1);
+        assert!(ran[0].contains("ARC_PARAM_YEAR"), "{ran:?}");
+    }
+
+    #[test]
+    fn test_param_uv_script_and_op_with_staleness_and_fail_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("scripts")).unwrap();
+        let script_path = dir.path().join("scripts/stamp.py");
+        let script_body = b"import os\nval = os.environ['ARC_PARAM_AS_OF']\n";
+        fs::write(&script_path, script_body).unwrap();
+        let script_sha = state::content_hash(script_body);
+
+        let yaml = format!(
+            r#"name: test
+params:
+  as_of:
+    default: "2026-01-01"
+  note:
+    default: "v1"
+steps:
+  - name: uv_step
+    op: uv@1
+    with:
+      script: scripts/stamp.py
+      sha256: "{script_sha}"
+      args: ["--flag", "ARC_PARAM_NOTE"]
+      reads: [in.parquet]
+      produces: [out.parquet]
+  - name: http_step
+    op: http_fetch@1
+    with:
+      url: https://example.com/data.csv
+      out: data.csv
+"#
+        );
+        setup_project(dir.path(), &yaml, &[]);
+        let manifest = crate::manifest::Manifest::load(dir.path()).unwrap();
+        let uv_step = &manifest.steps[0];
+        let http_step = &manifest.steps[1];
+
+        let mut resolved = HashMap::new();
+        resolved.insert("ARC_PARAM_AS_OF".to_string(), "2026-01-01".to_string());
+        resolved.insert("ARC_PARAM_NOTE".to_string(), "v1".to_string());
+
+        let uv_fp = step_param_fingerprint(uv_step, dir.path(), &manifest.params, &resolved);
+        assert!(
+            uv_fp.contains("\"as_of\"") && uv_fp.contains("\"note\""),
+            "{uv_fp}"
+        );
+        assert_eq!(
+            step_param_fingerprint(http_step, dir.path(), &manifest.params, &resolved),
+            ""
+        );
+        assert_eq!(
+            param_staleness(uv_step, dir.path(), &manifest.params, &resolved, &uv_fp),
+            ParamStaleness::Fresh
+        );
+
+        // Changing both params produces a sorted plural stale reason with no values.
+        let mut both_changed = HashMap::new();
+        both_changed.insert("ARC_PARAM_AS_OF".to_string(), "2026-02-02".to_string());
+        both_changed.insert("ARC_PARAM_NOTE".to_string(), "v2".to_string());
+        assert_eq!(
+            param_staleness(uv_step, dir.path(), &manifest.params, &both_changed, &uv_fp),
+            ParamStaleness::Stale("params 'as_of', 'note' changed".to_string())
+        );
+
+        // Changing only one param produces a singular stale reason.
+        let mut one_changed = resolved.clone();
+        one_changed.insert("ARC_PARAM_AS_OF".to_string(), "2026-02-02".to_string());
+        assert_eq!(
+            param_staleness(uv_step, dir.path(), &manifest.params, &one_changed, &uv_fp),
+            ParamStaleness::Stale("param 'as_of' changed".to_string())
+        );
+
+        // Removing the script fails closed to stale (never treated as referencing no params).
+        fs::remove_file(&script_path).unwrap();
+        assert_eq!(
+            step_param_fingerprint(uv_step, dir.path(), &manifest.params, &resolved),
+            "UNREADABLE"
+        );
+        assert_eq!(
+            param_staleness(uv_step, dir.path(), &manifest.params, &resolved, &uv_fp),
+            ParamStaleness::Stale("step source could not be read for parameters".to_string())
+        );
+    }
+
+    #[test]
+    fn test_param_staleness_migration_removal_and_corrupt_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let yaml = r#"
+name: test
+params:
+  year:
+    default: "2026"
+steps:
+  - name: uses_year
+    sql: models/year.sql
+  - name: plain
+    sql: models/plain.sql
+"#;
+        setup_project(
+            dir.path(),
+            yaml,
+            &[
+                ("models/year.sql", "SELECT getenv('ARC_PARAM_YEAR');\n"),
+                ("models/plain.sql", "SELECT 1;\n"),
+            ],
+        );
+        let manifest = crate::manifest::Manifest::load(dir.path()).unwrap();
+        let uses_year = &manifest.steps[0];
+        let plain = &manifest.steps[1];
+
+        let mut resolved = HashMap::new();
+        resolved.insert("ARC_PARAM_YEAR".to_string(), "2026".to_string());
+
+        // Pre-migration empty param_hash: plain stays fresh, uses_year re-runs once.
+        assert_eq!(
+            param_staleness(plain, dir.path(), &manifest.params, &resolved, ""),
+            ParamStaleness::Fresh
+        );
+        assert_eq!(
+            param_staleness(uses_year, dir.path(), &manifest.params, &resolved, ""),
+            ParamStaleness::Stale("param 'year' not recorded at the step's last run".to_string())
+        );
+
+        // Param removed from manifest while SQL unchanged: fails stale.
+        let empty_params = IndexMap::new();
+        let prior_with_old = format!(r#"{{"year":"{}"}}"#, state::content_hash(b"2026"));
+        assert_eq!(
+            param_staleness(
+                uses_year,
+                dir.path(),
+                &empty_params,
+                &HashMap::new(),
+                &prior_with_old
+            ),
+            ParamStaleness::Stale("param 'year' removed".to_string())
+        );
+
+        // Corrupt / unreadable sentinel in prior state fails closed to stale.
+        assert_eq!(
+            param_staleness(
+                uses_year,
+                dir.path(),
+                &manifest.params,
+                &resolved,
+                "UNREADABLE"
+            ),
+            ParamStaleness::Stale("recorded parameter state could not be read".to_string())
+        );
+
+        // With no manifest params declared, step_referenced_params returns empty without
+        // requiring source files on disk.
+        fs::remove_file(dir.path().join("models/year.sql")).unwrap();
+        assert_eq!(
+            step_referenced_params(uses_year, dir.path(), &empty_params),
+            Some(std::collections::BTreeSet::new())
+        );
+    }
+
+    #[test]
+    fn test_param_would_run_respects_defaults_overrides_and_unresolved_required_params() {
+        let dir = tempfile::tempdir().unwrap();
+        let yaml = r#"
+name: test
+db: build/state.duckdb
+params:
+  as_of: {}
+  mode:
+    default: "a"
+steps:
+  - name: plain
+    sql: models/plain.sql
+  - name: reads_opt
+    sql: models/opt.sql
+  - name: reads_req
+    sql: models/req.sql
+  - name: after_req
+    sql: models/after_req.sql
+"#;
+        setup_project(
+            dir.path(),
+            yaml,
+            &[
+                (
+                    "models/plain.sql",
+                    "CREATE TABLE plain_t AS SELECT 1 AS x;\n",
+                ),
+                (
+                    "models/opt.sql",
+                    "CREATE TABLE opt_t AS SELECT getenv('ARC_PARAM_MODE') AS m;\n",
+                ),
+                (
+                    "models/req.sql",
+                    "CREATE TABLE req_t AS SELECT getenv('ARC_PARAM_AS_OF') AS d;\n",
+                ),
+                (
+                    "models/after_req.sql",
+                    "CREATE TABLE after_t AS SELECT * FROM req_t;\n",
+                ),
+            ],
+        );
+
+        let manifest = crate::manifest::Manifest::load(dir.path()).unwrap();
+        let db = dir.path().join("build/state.duckdb");
+        let backend = state::DuckDbStateBackend::new(&db);
+        let engine = MockEngine::new();
+        run_with_params(
+            dir.path(),
+            &engine,
+            &backend,
+            false,
+            &[("as_of".to_string(), "2026-01-01".to_string())],
+        )
+        .unwrap();
+
+        let graph = AssetGraph::build(&manifest, dir.path());
+        let packs = PackPlan::default();
+        let sorted = |set: &std::collections::HashSet<String>| {
+            let mut v: Vec<String> = set.iter().cloned().collect();
+            v.sort();
+            v
+        };
+
+        // Bare would_run (no --param): plain and reads_opt are fresh; reads_req + after_req undecided.
+        let bare = would_run(&manifest, dir.path(), &graph).unwrap();
+        assert!(bare.stale.is_empty(), "stale={:?}", bare.stale);
+        assert_eq!(sorted(&bare.undecided), vec!["after_req", "reads_req"]);
+
+        // Matching --param as_of=2026-01-01: everything is fresh.
+        let same = would_run_with(
+            &manifest,
+            dir.path(),
+            &graph,
+            &packs,
+            &[("as_of".to_string(), "2026-01-01".to_string())],
+        )
+        .unwrap();
+        assert!(same.stale.is_empty(), "stale={:?}", same.stale);
+        assert!(same.undecided.is_empty(), "undecided={:?}", same.undecided);
+
+        // Changed --param as_of=2026-01-02: reads_req + after_req are stale.
+        let changed_req = would_run_with(
+            &manifest,
+            dir.path(),
+            &graph,
+            &packs,
+            &[("as_of".to_string(), "2026-01-02".to_string())],
+        )
+        .unwrap();
+        assert_eq!(sorted(&changed_req.stale), vec!["after_req", "reads_req"]);
+        assert!(changed_req.undecided.is_empty());
+
+        // Changed --param mode=b (as_of still unset): reads_opt is stale, reads_req + after_req undecided.
+        let changed_opt = would_run_with(
+            &manifest,
+            dir.path(),
+            &graph,
+            &packs,
+            &[("mode".to_string(), "b".to_string())],
+        )
+        .unwrap();
+        assert_eq!(sorted(&changed_opt.stale), vec!["reads_opt"]);
+        assert_eq!(
+            sorted(&changed_opt.undecided),
+            vec!["after_req", "reads_req"]
         );
     }
 
@@ -5746,6 +8244,248 @@ steps:
         assert_eq!(cmd_calls.len(), 2, "should have made 2 attempts");
     }
 
+    /// The command calls `engine` saw.
+    fn command_calls(engine: &MockEngine) -> Vec<HashMap<String, String>> {
+        engine
+            .calls
+            .borrow()
+            .iter()
+            .filter_map(|c| match c {
+                MockCall::Command { env, .. } => Some(env.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A Protocol with one command step retried up to three times on `on`.
+    fn retried_on(on: &str) -> String {
+        format!(
+            "name: test\nsteps:\n  - name: flaky\n    command: \"echo flaky\"\n    timeout_sec: 5\n    retry:\n      max_attempts: 3\n      backoff_sec: 0.0\n      on: {on}\n"
+        )
+    }
+
+    // `retry.on` with exit codes: a failure with a listed code is retried to the limit,
+    // one with another code fails the step at its first attempt.
+    #[test]
+    fn retry_on_exit_codes_decides_whether_a_failure_retries() {
+        for (on, code, attempts) in [("[75]", 75, 3), ("[75]", 1, 1), ("[1, 75]", 1, 3)] {
+            let dir = tempfile::tempdir().unwrap();
+            setup_project(dir.path(), &retried_on(on), &[]);
+            let engine = MockEngine::new();
+            engine.set_failure(code, "failed");
+            let result = run(dir.path(), &engine, &MockStateBackend::new(), false);
+            assert!(result.is_err());
+            assert_eq!(
+                command_calls(&engine).len(),
+                attempts,
+                "on {on}, exit {code}"
+            );
+        }
+    }
+
+    // `retry.on` with a kind: DuckDB's error type in the failure's message decides, and a
+    // timeout retries only when `timeout` is named.
+    #[test]
+    fn retry_on_kinds_reads_duckdb_error_type_and_timeouts() {
+        for (on, stderr, attempts) in [
+            ("[io]", "IO Error: Could not connect to server", 3),
+            ("[io]", "Binder Error: Referenced column not found", 1),
+            ("[http, io]", "HTTP Error: 503", 3),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            setup_project(dir.path(), &retried_on(on), &[]);
+            let engine = MockEngine::new();
+            engine.set_failure(1, stderr);
+            let _ = run(dir.path(), &engine, &MockStateBackend::new(), false);
+            assert_eq!(command_calls(&engine).len(), attempts, "on {on}: {stderr}");
+        }
+        for (on, attempts) in [("[timeout]", 3), ("[io]", 1)] {
+            let dir = tempfile::tempdir().unwrap();
+            setup_project(dir.path(), &retried_on(on), &[]);
+            let engine = MockEngine::new();
+            engine.set_timeout_fire();
+            let _ = run(dir.path(), &engine, &MockStateBackend::new(), false);
+            assert_eq!(command_calls(&engine).len(), attempts, "timeout, on {on}");
+        }
+    }
+
+    // A step `retry.on` stops early records the attempts it made, not `max_attempts`.
+    #[test]
+    fn a_failure_retry_on_does_not_name_records_one_attempt() {
+        let dir = tempfile::tempdir().unwrap();
+        setup_project(dir.path(), &retried_on("[75]"), &[]);
+        let engine = MockEngine::new();
+        engine.set_failure(1, "failed");
+        let _ = run(dir.path(), &engine, &MockStateBackend::new(), false);
+        let record = latest_record(dir.path());
+        let step = record["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["name"] == "flaky")
+            .unwrap();
+        assert_eq!(step["attempts"], 1, "{step}");
+    }
+
+    /// The newest run record under `dir`'s runs folder, as JSON.
+    fn latest_record(dir: &Path) -> serde_json::Value {
+        let mut records: Vec<PathBuf> = std::fs::read_dir(contract::runs_dir(dir))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|x| x == "json"))
+            .collect();
+        records.sort();
+        let path = records.last().expect("a run record");
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+    }
+
+    const TARGETED_RUN: &str = "name: test\ndb: run.duckdb\nparams:\n  prefix:\n    default: local/\n  region:\n    default: here\ndotenv: [.env]\ntargets:\n  prod:\n    db: prod.duckdb\n    dotenv: [.env.prod]\n    params:\n      prefix: live/\n    publish: required\nsteps:\n  - name: show\n    command: \"echo $ARC_PARAM_PREFIX\"\n";
+
+    // A run on a target reads the target's parameter values above its dotenv file, gets
+    // `ARC_TARGET` and `ARC_PUBLISH=required` when the target requires publishing, uses
+    // the target's database, and its run record and status stream name the target.
+    #[test]
+    fn a_run_on_a_target_uses_and_records_it() {
+        let dir = tempfile::tempdir().unwrap();
+        setup_project(
+            dir.path(),
+            TARGETED_RUN,
+            &[
+                (".env", "region=from-dev-env\n"),
+                (".env.prod", "prefix=from-prod-env\nregion=from-prod-env\n"),
+            ],
+        );
+        let engine = MockEngine::new();
+        run_with_options(
+            dir.path(),
+            &engine,
+            &MockStateBackend::new(),
+            false,
+            &[],
+            false,
+            false,
+            AssetRunOptions::default(),
+            Some("prod"),
+        )
+        .unwrap();
+        let env = &command_calls(&engine)[0];
+        assert_eq!(
+            env["ARC_PARAM_PREFIX"], "live/",
+            "target params rank above dotenv"
+        );
+        assert_eq!(
+            env["ARC_PARAM_REGION"], "from-prod-env",
+            "the target's dotenv file"
+        );
+        assert_eq!(env[crate::manifest::TARGET_ENV], "prod");
+        assert_eq!(env[PUBLISH_ENV], "required");
+        assert_eq!(
+            env[crate::working_db::DB_PATH_ENV],
+            dir.path().join("prod.duckdb").display().to_string()
+        );
+
+        let record = latest_record(dir.path());
+        assert_eq!(record["run"]["target"], "prod");
+        // The webhook's body, built from the record, names it too, as does `arc runs show`.
+        let contract: contract::Contract = serde_json::from_value(record.clone()).unwrap();
+        let body = serde_json::to_value(crate::notify::payload(&contract, None)).unwrap();
+        assert_eq!(body["target"], "prod");
+        let mut shown = Vec::new();
+        crate::notify::write_run(&mut shown, &contract, false).unwrap();
+        assert!(
+            String::from_utf8(shown)
+                .unwrap()
+                .contains("\ntarget    prod\n"),
+            "arc runs show names the target"
+        );
+        assert_eq!(crate::notify::checks_json(&contract)["target"], "prod");
+        let prefix = record["run"]["params"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["key"] == "prefix")
+            .unwrap()
+            .clone();
+        assert_eq!(prefix["source"], "target");
+        let run_id = record["run"]["run_id"].as_str().unwrap();
+        let stream =
+            std::fs::read_to_string(contract::runs_dir(dir.path()).join(format!("{run_id}.jsonl")))
+                .unwrap();
+        let last: serde_json::Value = serde_json::from_str(stream.lines().last().unwrap()).unwrap();
+        assert_eq!(last["event"], "run_complete");
+        assert_eq!(last["target"], "prod");
+    }
+
+    // `--param` still ranks above a target's value, and a run on no target carries no
+    // target anywhere: not in its environment, its record or its stream.
+    #[test]
+    fn cli_params_outrank_a_target_and_no_target_records_none() {
+        let dir = tempfile::tempdir().unwrap();
+        setup_project(dir.path(), TARGETED_RUN, &[]);
+        let engine = MockEngine::new();
+        run_with_options(
+            dir.path(),
+            &engine,
+            &MockStateBackend::new(),
+            false,
+            &[("prefix".to_string(), "cli/".to_string())],
+            false,
+            false,
+            AssetRunOptions::default(),
+            Some("prod"),
+        )
+        .unwrap();
+        assert_eq!(command_calls(&engine)[0]["ARC_PARAM_PREFIX"], "cli/");
+
+        let dir = tempfile::tempdir().unwrap();
+        setup_project(dir.path(), TARGETED_RUN, &[]);
+        let engine = MockEngine::new();
+        run(dir.path(), &engine, &MockStateBackend::new(), false).unwrap();
+        let env = &command_calls(&engine)[0];
+        assert_eq!(env["ARC_PARAM_PREFIX"], "local/");
+        assert!(!env.contains_key(crate::manifest::TARGET_ENV));
+        assert!(!env.contains_key(PUBLISH_ENV));
+        let record = latest_record(dir.path());
+        assert!(record["run"].get("target").is_none(), "{}", record["run"]);
+        let contract: contract::Contract = serde_json::from_value(record.clone()).unwrap();
+        let body = serde_json::to_value(crate::notify::payload(&contract, None)).unwrap();
+        assert!(body.get("target").is_none(), "{body}");
+        let mut shown = Vec::new();
+        crate::notify::write_run(&mut shown, &contract, false).unwrap();
+        assert!(!String::from_utf8(shown).unwrap().contains("target"));
+        assert!(
+            crate::notify::checks_json(&contract)
+                .get("target")
+                .is_none()
+        );
+    }
+
+    // Jitter moves a backoff by up to its fraction either way, and the cap holds after it.
+    #[test]
+    fn backoff_jitter_and_cap() {
+        let policy = |jitter: f64, max: Option<f64>| RetryPolicy {
+            max_attempts: 5,
+            backoff_sec: 2.0,
+            max_backoff_sec: max,
+            jitter,
+            on: Vec::new(),
+        };
+        let secs = |p: &RetryPolicy, attempt, unit| backoff_with(p, attempt, unit).as_secs_f64();
+        assert_eq!(
+            secs(&policy(0.0, None), 3, 1.0),
+            8.0,
+            "no jitter ignores the draw"
+        );
+        assert_eq!(secs(&policy(0.25, None), 3, 1.0), 10.0);
+        assert_eq!(secs(&policy(0.25, None), 3, -1.0), 6.0);
+        assert_eq!(secs(&policy(0.25, Some(9.0)), 3, 1.0), 9.0);
+        assert_eq!(secs(&policy(0.0, Some(5.0)), 10, 0.0), 5.0);
+        for _ in 0..200 {
+            let d = backoff_duration(&policy(0.5, Some(100.0)), 2).as_secs_f64();
+            assert!((2.0..=6.0).contains(&d), "{d}");
+        }
+    }
+
     // Retry with fail_on_call — fail first, succeed second.
     #[test]
     fn test_res_retry_succeeds_on_second_attempt() {
@@ -5780,6 +8520,9 @@ steps:
         let policy = RetryPolicy {
             max_attempts: 5,
             backoff_sec: 2.0,
+            max_backoff_sec: None,
+            jitter: 0.0,
+            on: Vec::new(),
         };
         assert_eq!(
             backoff_duration(&policy, 1),
@@ -6506,11 +9249,108 @@ steps:
                 env.get("ARC_PIPELINE_STATUS"),
                 Some(&"init_failed".to_string())
             );
+            assert_eq!(env.get(CHECKS_STATUS_ENV), Some(&"failed".to_string()));
+            assert!(
+                env.get(RUN_LOG_ENV).is_some(),
+                "on_exit should receive ARC_RUN_LOG on init failure"
+            );
             assert!(
                 env.get("ARC_FAILED_STEP").is_none(),
                 "no ARC_FAILED_STEP on init failure"
             );
+            assert!(
+                env.get("ARC_EXIT_CODE").is_none(),
+                "no ARC_EXIT_CODE on init failure"
+            );
         }
+    }
+
+    // on_init failure skips steps and on_failure, writes an error run log, passes
+    // ARC_RUN_LOG and ARC_CHECKS_STATUS=failed to on_exit, and completes the status stream.
+    #[test]
+    fn test_hook_init_failure_writes_record_and_completes_stream() {
+        let dir = tempfile::tempdir().unwrap();
+        let yaml = r#"
+name: test
+hooks:
+  on_init:
+    name: setup
+    command: "echo init"
+  on_failure:
+    name: alert
+    command: "echo fail"
+  on_exit:
+    name: teardown
+    command: "echo exit"
+steps:
+  - name: load
+    command: "echo loading"
+  - name: transform
+    command: "echo transforming"
+"#;
+        setup_project(dir.path(), yaml, &[]);
+        let engine = MockEngine::new();
+        engine.set_fail_on_call(0, 3, "init boom");
+        let state = MockStateBackend::new();
+        let result = run(dir.path(), &engine, &state, false);
+        assert!(result.is_err(), "should fail when on_init fails");
+
+        let calls = engine.calls.borrow();
+        let cmd_calls: Vec<_> = calls
+            .iter()
+            .filter_map(|c| match c {
+                MockCall::Command { command, .. } => Some(command.as_str()),
+                _ => None,
+            })
+            .collect();
+        // on_init fails -> no steps, no on_failure, on_exit still runs.
+        assert_eq!(cmd_calls, vec!["echo init", "echo exit"]);
+
+        let exit_env = calls
+            .iter()
+            .find_map(|c| match c {
+                MockCall::Command { command, env, .. } if command == "echo exit" => Some(env),
+                _ => None,
+            })
+            .expect("on_exit call");
+        assert_eq!(
+            exit_env.get("ARC_PIPELINE_STATUS"),
+            Some(&"init_failed".to_string())
+        );
+        assert_eq!(exit_env.get(CHECKS_STATUS_ENV), Some(&"failed".to_string()));
+        assert!(exit_env.get("ARC_FAILED_STEP").is_none());
+        assert!(exit_env.get("ARC_EXIT_CODE").is_none());
+
+        let record_path = PathBuf::from(exit_env.get(RUN_LOG_ENV).expect("ARC_RUN_LOG"));
+        assert!(record_path.is_file(), "run log written at {record_path:?}");
+        let record: contract::Contract =
+            serde_json::from_str(&std::fs::read_to_string(&record_path).unwrap()).unwrap();
+        assert_eq!(record.run.outcome, "error");
+        assert_eq!(record.run.checks, contract::ChecksSummary::default());
+        assert!(record.outputs.is_empty());
+        assert_eq!(record.steps.len(), 2);
+        for step in &record.steps {
+            assert_eq!(step.status.state, "skipped");
+            assert_eq!(step.status.skip_reason, None);
+            assert_eq!(step.attempts, 0);
+            assert_eq!(step.start_sec, None);
+            assert_eq!(step.duration_sec, None);
+        }
+
+        // The .jsonl stream must hold only the terminal run_complete line with the same outcome.
+        let stream_path = record_path.with_extension("jsonl");
+        let stream_text = std::fs::read_to_string(&stream_path).unwrap();
+        let lines: Vec<&str> = stream_text.lines().collect();
+        assert_eq!(lines.len(), 1, "no step lines on init failure: {lines:?}");
+        let last: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
+        assert_eq!(last["event"], "run_complete");
+        assert_eq!(last["outcome"], "error");
+        assert!(last["ts"].is_string());
+
+        // State backend records init_failed with 0 steps executed.
+        let runs = state.runs.borrow();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].1, Some((0, "init_failed".to_string())));
     }
 
     // Non-fatal — on_success failure doesn't change pipeline result.
@@ -6922,6 +9762,65 @@ steps:
 
     // ---- Live Protocol+Run contract ----
 
+    // The record names the commit the Protocol was at when the run began, and a clean checkout
+    // reads clean though the run wrote an untracked file and its own `build/` output.
+    #[test]
+    fn test_contract_names_the_commit_the_run_began_at() {
+        use crate::contract::Contract;
+
+        let dir = tempfile::tempdir().unwrap();
+        let yaml = "name: git\nsteps:\n  - name: make\n    command: echo hi > made.txt\n";
+        setup_project(dir.path(), yaml, &[]);
+        let git = |args: &[&str]| {
+            let ok = std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir.path())
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+                .args(args)
+                .status()
+                .unwrap()
+                .success();
+            assert!(ok, "git {args:?} failed");
+        };
+        git(&["init", "-q"]);
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "one"]);
+        let head = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir.path())
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap();
+        let head = String::from_utf8(head.stdout).unwrap().trim().to_string();
+
+        let engine = MockEngine::new();
+        engine.set_command_writes("echo hi > made.txt", &dir.path().join("made.txt"), b"hi\n");
+        let state = MockStateBackend::new();
+        run(dir.path(), &engine, &state, false).unwrap();
+        assert!(
+            dir.path().join("made.txt").exists(),
+            "the run wrote an untracked file"
+        );
+        assert!(
+            crate::contract::git_info(dir.path()).unwrap().dirty,
+            "read after the run, the tree is dirty"
+        );
+
+        let raw =
+            std::fs::read_to_string(dir.path().join("build/.arcform/runs/run-1.json")).unwrap();
+        let contract: Contract = serde_json::from_str(&raw).unwrap();
+        let recorded = contract
+            .run
+            .protocol
+            .git
+            .expect("a checkout records its commit");
+        assert_eq!(recorded.commit, head);
+        assert!(
+            !recorded.dirty,
+            "the run's own output must not make it dirty"
+        );
+    }
+
     // A successful run persists a deserializable JSON contract with a measured
     // row-count, per-statement SQL lineage, and a per-step + run_complete status
     // stream. Row-count is measured against a real DuckDB table pre-seeded into the
@@ -6977,6 +9876,21 @@ steps:
         assert_eq!(contract.run.run_id, "run-1");
         assert_eq!(contract.run.attempt_id, "run-1");
         assert_eq!(contract.run.engine.arc, env!("CARGO_PKG_VERSION"));
+        // The commit arc was built from, which a build from a git checkout always knows. It is
+        // the one `arc --version` names, which `tests/build_commit.rs` checks against git.
+        let git = contract
+            .run
+            .engine
+            .arc_git
+            .clone()
+            .expect("built from a git checkout");
+        let line = env!("ARCFORM_VERSION_LINE");
+        let dirty = if git.dirty { "-dirty" } else { "" };
+        assert!(
+            line.ends_with(&format!("({}{dirty})", &git.commit[..12])),
+            "{line} names another commit than {git:?}"
+        );
+        assert_eq!(git.commit.len(), 40);
         assert!(contract.run.protocol.manifest_sha256.is_some());
 
         // (b) At least one asset with a dotted id + kind + a populated row_count.
@@ -7008,11 +9922,11 @@ steps:
             .iter()
             .find(|st| st.produces.contains(&"widgets".to_string()))
             .expect("per-statement lineage records the produced table");
-        // Measured asset fields: a relational asset carries a DuckDB `estimated_size`
+        // Measured asset fields: a relational asset carries its storage bytes
         // and a deterministic sha256-hex content hash of its rows.
         assert!(
             widgets.bytes.is_some(),
-            "table bytes measured via estimated_size"
+            "table bytes measured from storage blocks"
         );
         let hash = widgets
             .content_hash
@@ -7746,7 +10660,7 @@ steps:
     // mutation could delete with the suite staying green, plus the two places it
     // was still inferring rather than carrying.
 
-    /// Runs `body` with each step read from DuckDB v2.0.0's recorded parse, as `arc run`
+    /// Runs `body` with each step read from DuckDB v2.0.1's recorded parse, as `arc run`
     /// reads a step by default. A `COPY`'s options are DuckDB's own, which sqlparser-rs
     /// does not parse, so a test of what a `COPY` writes reads this way.
     fn reading_duckdbs_parse<T>(body: impl FnOnce() -> T) -> T {
@@ -7906,8 +10820,8 @@ steps:
             dir.path(),
             yaml,
             &[
-                // Neither model creates anything called `raw_tables` — exactly the
-                // shape `examples/code-lists/arcform.yaml` ships.
+                // Neither model creates anything called `raw_tables`: an ordering
+                // token, not a table.
                 (
                     "models/load.sql",
                     "CREATE OR REPLACE TABLE naics_raw AS SELECT 1;",
@@ -8768,14 +11682,13 @@ steps:
         dir
     }
 
-    // A URL a step reads is a `Remote` asset: nothing on disk to hash, so the step
-    // reruns on every run rather than settling into a skip, and the URL (read or
-    // produced) is never reported as a missing file. A command step is the hard case,
-    // because it leaves unreadable names out of its hash instead of withholding it.
-    // (A URL lifted from SQL is held to the same by `tests/remote_reads.rs`, which
-    // runs the real DuckDB.)
+    // A URL a step reads is a `Remote` asset: when no validator can be obtained from the
+    // source (here an unreachable `.invalid` host), the step keeps rerunning on every run
+    // rather than settling into a skip, and the URL (read or produced) is never reported
+    // as a missing file. A command step is the hard case, because it leaves unreadable
+    // local names out of its hash instead of withholding it.
     #[test]
-    fn test_a_step_reading_a_remote_asset_is_stale_on_every_run() {
+    fn test_a_step_reading_an_uncheckable_remote_asset_is_stale_on_every_run() {
         let dir = gated_command("https://example.invalid/b.csv", "out.txt");
         let state = MockStateBackend::new();
         // The first run executes (the precondition file is old) and records a baseline;
@@ -8786,7 +11699,7 @@ steps:
             assert_eq!(
                 executed_bodies(dir.path(), &state),
                 vec!["pull-it".to_string()],
-                "warm run {round}: nothing changed, yet a step reading a URL must rerun"
+                "warm run {round}: an uncheckable remote asset must keep rerunning"
             );
         }
 
@@ -8803,11 +11716,12 @@ steps:
         );
     }
 
-    // A step whose only output is a remote COPY target has nothing on disk to settle
-    // against, so it reruns on a warm run too. The SQL is one the recorded DuckDB
+    // A step whose only output is an uncheckable remote COPY target (here an S3 URL with
+    // no configured endpoint/credentials, or built without `opendal`) obtains no
+    // validator and keeps rerunning on warm runs. The SQL is one the recorded DuckDB
     // answers hold (`COPY t TO 's3://b/out.parquet'`).
     #[test]
-    fn test_a_step_producing_only_a_remote_asset_reruns_when_warm() {
+    fn test_a_step_producing_an_uncheckable_remote_asset_reruns_when_warm() {
         let dir = tempfile::tempdir().unwrap();
         let sql = crate::duckdb_lineage::recorded_steps::URL_COPY;
         setup_project(
@@ -8821,7 +11735,7 @@ steps:
             assert_eq!(
                 executed_bodies(dir.path(), &state),
                 vec![sql.to_string()],
-                "warm run {warm}: a remote output cannot be certified unchanged"
+                "warm run {warm}: a remote output with no obtainable validator must rerun"
             );
         }
     }
@@ -8859,6 +11773,338 @@ steps:
             missing_declared_produces(&manifest.steps[0], dir.path(), &graph).is_empty(),
             "a URL is not a file arc could find missing"
         );
+    }
+
+    #[cfg(feature = "http-fetch")]
+    mod remote_http_runner_tests {
+        use super::*;
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::{
+            Arc, Mutex,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        #[derive(Clone)]
+        struct MockRemoteState {
+            status: u16,
+            etag: Option<String>,
+            last_modified: Option<String>,
+            honour_conditionals: bool,
+        }
+
+        struct MockHttpRemote {
+            addr: String,
+            state: Arc<Mutex<MockRemoteState>>,
+            hits: Arc<AtomicUsize>,
+            last_request: Arc<Mutex<Option<String>>>,
+        }
+
+        impl MockHttpRemote {
+            fn start(expected_path: &'static str, initial: MockRemoteState) -> Self {
+                let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+                let addr = format!("http://{}", listener.local_addr().unwrap());
+                let state = Arc::new(Mutex::new(initial));
+                let hits = Arc::new(AtomicUsize::new(0));
+                let last_request = Arc::new(Mutex::new(None));
+
+                let state_bg = Arc::clone(&state);
+                let hits_bg = Arc::clone(&hits);
+                let req_bg = Arc::clone(&last_request);
+                std::thread::spawn(move || {
+                    for stream in listener.incoming().flatten() {
+                        let mut stream = stream;
+                        let mut buf = [0u8; 4096];
+                        let n = stream.read(&mut buf).unwrap_or(0);
+                        if n == 0 {
+                            continue;
+                        }
+                        let raw = String::from_utf8_lossy(&buf[..n]).to_string();
+                        hits_bg.fetch_add(1, Ordering::SeqCst);
+                        *req_bg.lock().unwrap() = Some(raw.clone());
+
+                        let path = raw
+                            .lines()
+                            .next()
+                            .and_then(|l| l.split_whitespace().nth(1))
+                            .unwrap_or("/");
+                        let mut if_none_match = None;
+                        let mut if_modified_since = None;
+                        for line in raw.lines().skip(1) {
+                            if let Some((k, v)) = line.split_once(':') {
+                                if k.eq_ignore_ascii_case("if-none-match") {
+                                    if_none_match = Some(v.trim().to_string());
+                                } else if k.eq_ignore_ascii_case("if-modified-since") {
+                                    if_modified_since = Some(v.trim().to_string());
+                                }
+                            }
+                        }
+
+                        let reply = if path != expected_path {
+                            "HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n".to_string()
+                        } else {
+                            let s = state_bg.lock().unwrap().clone();
+                            let not_modified = s.status == 200
+                                && s.honour_conditionals
+                                && (matches!((if_none_match.as_deref(), s.etag.as_deref()), (Some(a), Some(b)) if a == b)
+                                    || (if_none_match.is_none()
+                                        && matches!((if_modified_since.as_deref(), s.last_modified.as_deref()), (Some(a), Some(b)) if a == b)));
+                            if not_modified {
+                                "HTTP/1.1 304 Not Modified\r\nConnection: close\r\n\r\n".to_string()
+                            } else {
+                                let reason = if s.status == 200 { "OK" } else { "Not Found" };
+                                let mut r = format!("HTTP/1.1 {} {reason}\r\n", s.status);
+                                if let Some(ref etag) = s.etag {
+                                    r.push_str(&format!("ETag: {etag}\r\n"));
+                                }
+                                if let Some(ref lm) = s.last_modified {
+                                    r.push_str(&format!("Last-Modified: {lm}\r\n"));
+                                }
+                                r.push_str("Connection: close\r\n\r\n");
+                                r
+                            }
+                        };
+                        let _ = stream.write_all(reply.as_bytes());
+                    }
+                });
+
+                MockHttpRemote {
+                    addr,
+                    state,
+                    hits,
+                    last_request,
+                }
+            }
+
+            fn url(&self, path: &str) -> String {
+                format!("{}{}", self.addr, path)
+            }
+        }
+
+        #[test]
+        fn test_sql_step_reading_http_url_skips_when_etag_unchanged_and_reruns_on_change() {
+            let server = MockHttpRemote::start(
+                "/Data/Report.CSV",
+                MockRemoteState {
+                    status: 200,
+                    etag: Some("\"v1\"".to_string()),
+                    last_modified: None,
+                    honour_conditionals: true,
+                },
+            );
+            let url = server.url("/Data/Report.CSV");
+            let load_sql = "CREATE TABLE customers (id INT);";
+            let summary_sql = "CREATE TABLE summary AS SELECT count(*) FROM customers;";
+
+            let dir = tempfile::tempdir().unwrap();
+            setup_project(
+                dir.path(),
+                &format!(
+                    "name: test\nsteps:\n  - name: load\n    sql: models/load.sql\n    \
+                     depends_on: [\"{url}\"]\n  \
+                     - name: summary\n    sql: models/summary.sql\n"
+                ),
+                &[
+                    ("models/load.sql", load_sql),
+                    ("models/summary.sql", summary_sql),
+                ],
+            );
+            let state = MockStateBackend::new();
+
+            // Run 1: both execute and baseline the remote ETag.
+            assert_eq!(
+                executed_bodies(dir.path(), &state),
+                vec![load_sql.to_string(), summary_sql.to_string()]
+            );
+
+            // Run 2: server answers 304 to conditional HEAD for mixed-case path -> both skip.
+            assert_eq!(
+                executed_bodies(dir.path(), &state),
+                Vec::<String>::new(),
+                "unchanged HTTP source must skip both the reader and its downstream step"
+            );
+            let last = server.last_request.lock().unwrap().clone().unwrap();
+            assert!(
+                last.starts_with("HEAD /Data/Report.CSV "),
+                "URL case must be preserved in the HEAD probe: {last}"
+            );
+            assert!(
+                last.to_ascii_lowercase().contains("if-none-match: \"v1\""),
+                "staleness probe must send conditional If-None-Match: {last}"
+            );
+
+            // Mutate server ETag -> Run 3 reruns both load and summary.
+            server.state.lock().unwrap().etag = Some("\"v2\"".to_string());
+            assert_eq!(
+                executed_bodies(dir.path(), &state),
+                vec![load_sql.to_string(), summary_sql.to_string()],
+                "changed ETag must rerun the reading step and propagate downstream"
+            );
+
+            // Run 4: unchanged at v2 -> both skip again.
+            assert_eq!(
+                executed_bodies(dir.path(), &state),
+                Vec::<String>::new(),
+                "unchanged at new ETag must skip again"
+            );
+        }
+
+        #[test]
+        fn test_sql_step_reading_http_url_uses_last_modified_and_reruns_when_server_gives_neither()
+        {
+            let server = MockHttpRemote::start(
+                "/feed.csv",
+                MockRemoteState {
+                    status: 200,
+                    etag: None,
+                    last_modified: Some("Mon, 01 Jan 2026 00:00:00 GMT".to_string()),
+                    honour_conditionals: false,
+                },
+            );
+            let url = server.url("/feed.csv");
+            let load_sql = "SELECT 1;";
+
+            let dir = tempfile::tempdir().unwrap();
+            setup_project(
+                dir.path(),
+                &format!(
+                    "name: test\nsteps:\n  - name: load\n    sql: models/load.sql\n    \
+                     depends_on: [\"{url}\"]\n"
+                ),
+                &[("models/load.sql", load_sql)],
+            );
+            let state = MockStateBackend::new();
+
+            assert_eq!(
+                executed_bodies(dir.path(), &state),
+                vec![load_sql.to_string()]
+            );
+            assert_eq!(
+                executed_bodies(dir.path(), &state),
+                Vec::<String>::new(),
+                "matching Last-Modified skips even when server ignores conditionals"
+            );
+
+            server.state.lock().unwrap().last_modified =
+                Some("Tue, 02 Jan 2026 00:00:00 GMT".to_string());
+            assert_eq!(
+                executed_bodies(dir.path(), &state),
+                vec![load_sql.to_string()],
+                "newer Last-Modified triggers rerun"
+            );
+
+            // Drop both validators -> must keep rerunning every time.
+            server.state.lock().unwrap().last_modified = None;
+            for round in 1..=3 {
+                assert_eq!(
+                    executed_bodies(dir.path(), &state),
+                    vec![load_sql.to_string()],
+                    "round {round}: server offering neither ETag nor Last-Modified must rerun"
+                );
+            }
+        }
+
+        #[test]
+        fn test_sql_step_producing_remote_url_skips_when_checkable_and_reruns_when_changed_or_missing()
+         {
+            let server = MockHttpRemote::start(
+                "/out.parquet",
+                MockRemoteState {
+                    status: 200,
+                    etag: Some("\"out-1\"".to_string()),
+                    last_modified: None,
+                    honour_conditionals: true,
+                },
+            );
+            let url = server.url("/out.parquet");
+            let send_sql = "SELECT 1;";
+
+            let dir = tempfile::tempdir().unwrap();
+            setup_project(
+                dir.path(),
+                &format!(
+                    "name: test\nsteps:\n  - name: send\n    sql: models/send.sql\n    \
+                     produces: [\"{url}\"]\n"
+                ),
+                &[("models/send.sql", send_sql)],
+            );
+            let state = MockStateBackend::new();
+
+            assert_eq!(
+                executed_bodies(dir.path(), &state),
+                vec![send_sql.to_string()]
+            );
+            assert_eq!(
+                executed_bodies(dir.path(), &state),
+                Vec::<String>::new(),
+                "checkable remote output skips while its ETag holds"
+            );
+
+            server.state.lock().unwrap().etag = Some("\"out-2\"".to_string());
+            assert_eq!(
+                executed_bodies(dir.path(), &state),
+                vec![send_sql.to_string()],
+                "changed remote output ETag forces rerun"
+            );
+
+            server.state.lock().unwrap().status = 404;
+            assert_eq!(
+                executed_bodies(dir.path(), &state),
+                vec![send_sql.to_string()],
+                "missing remote output forces rerun"
+            );
+        }
+
+        #[test]
+        fn test_would_run_does_not_probe_remote_and_marks_settled_remote_step_undecided() {
+            let server = MockHttpRemote::start(
+                "/data.csv",
+                MockRemoteState {
+                    status: 200,
+                    etag: Some("\"v1\"".to_string()),
+                    last_modified: None,
+                    honour_conditionals: true,
+                },
+            );
+            let url = server.url("/data.csv");
+            let load_sql = "CREATE TABLE customers (id INT);";
+            let summary_sql = "CREATE TABLE summary AS SELECT count(*) FROM customers;";
+
+            let dir = tempfile::tempdir().unwrap();
+            setup_project(
+                dir.path(),
+                &format!(
+                    "name: test\ndb: state.duckdb\nsteps:\n  - name: load\n    sql: models/load.sql\n    \
+                     depends_on: [\"{url}\"]\n  \
+                     - name: summary\n    sql: models/summary.sql\n"
+                ),
+                &[
+                    ("models/load.sql", load_sql),
+                    ("models/summary.sql", summary_sql),
+                ],
+            );
+
+            let manifest = Manifest::load(dir.path()).unwrap();
+            let graph = AssetGraph::build(&manifest, dir.path());
+            let backend = state::DuckDbStateBackend::for_protocol(&manifest, dir.path()).unwrap();
+            let engine = MockEngine::new();
+            run(dir.path(), &engine, &backend, false).unwrap();
+
+            let hits_before = server.hits.load(Ordering::SeqCst);
+            let would = would_run(&manifest, dir.path(), &graph).unwrap();
+            assert_eq!(
+                server.hits.load(Ordering::SeqCst),
+                hits_before,
+                "would_run must not touch the network"
+            );
+            assert!(would.stale.is_empty(), "stale={:?}", would.stale);
+            assert!(would.undecided.contains("load"), "{:?}", would.undecided);
+            assert!(
+                would.undecided.contains("summary"),
+                "downstream of undecided remote step must be undecided: {:?}",
+                would.undecided
+            );
+        }
     }
 
     /// A `umap_project` step that persists its fitted projection, staged in a
@@ -8908,6 +12154,10 @@ steps:
                     &step.name,
                     &op_config_hash(step),
                     &artifact,
+                    "",
+                    "",
+                    "",
+                    "",
                     StepStatus::Success,
                 )
                 .unwrap();
@@ -8958,7 +12208,16 @@ steps:
             )
             .unwrap_or_default();
             state
-                .record_step(&step.name, &config, &artifact, StepStatus::Success)
+                .record_step(
+                    &step.name,
+                    &config,
+                    &artifact,
+                    "",
+                    "",
+                    "",
+                    "",
+                    StepStatus::Success,
+                )
                 .unwrap();
         }
 
@@ -8970,6 +12229,8 @@ steps:
             &all_produced,
             false,
             None,
+            &HashMap::new(),
+            &PackPlan::default(),
         )
         .unwrap();
         let sorted = |set: &std::collections::HashSet<String>| {
@@ -9003,6 +12264,8 @@ steps:
             &all_produced,
             false,
             Some(&env),
+            &env,
+            &PackPlan::default(),
         )
         .unwrap()
         .stale
@@ -9249,12 +12512,11 @@ steps:
         )
         .unwrap();
 
+        // The step reading its file is not dragged with it: the mock engine writes
+        // nothing, so the file holds the bytes that step last read.
         assert_eq!(
             executed_bodies(dir.path(), &state),
-            vec![
-                "fetch-into build/src --v2".to_string(),
-                "CREATE OR REPLACE TABLE t AS SELECT 1;".to_string()
-            ],
+            vec!["fetch-into build/src --v2".to_string()],
             "the edited command line must re-run its step"
         );
         assert_eq!(
@@ -9398,7 +12660,7 @@ steps:
             }
         }
         assert_eq!(
-            gated, 3,
+            gated, 1,
             "precondition-gated command steps across examples/"
         );
         assert_eq!(
@@ -9542,7 +12804,7 @@ steps:
                 AssetKind::File | AssetKind::Directory | AssetKind::Pattern => true,
                 // Table: not a filesystem path, so there are no bytes to read.
                 AssetKind::Table => false,
-                // Remote: not on disk; the reading step reruns instead.
+                // Remote: not on disk; checked via `remote_freshness` instead.
                 AssetKind::Remote => false,
             };
             assert_eq!(
@@ -9604,10 +12866,12 @@ steps:
         let state = MockStateBackend::new();
         run(dir.path(), &engine, &state, false).unwrap();
 
+        let asked = vec!["httpfs".to_string(), "spatial".to_string()];
         assert_eq!(
             *engine.reported.borrow(),
-            vec![vec!["httpfs".to_string(), "spatial".to_string()]],
-            "asked once, about each extension the SQL installs"
+            vec![asked.clone(), asked],
+            "asked for the record written before `on_exit` and again for the one after, \
+             each time about each extension the SQL installs"
         );
         let contract = only_contract(dir.path());
         let engine_info = &contract.run.engine;
@@ -9780,7 +13044,7 @@ steps:
             step_sql
         );
 
-        // Run record carries both skipped statements in execution order.
+        // Run log carries both skipped statements in execution order.
         let contract = only_contract(dir.path());
         assert_eq!(
             contract.run.engine.skipped_installs,
@@ -9829,6 +13093,145 @@ steps:
             parsed["run"]["engine"].get("skipped_installs").is_none(),
             "skipped_installs should be omitted when empty: {}",
             parsed["run"]["engine"]
+        );
+    }
+
+    #[test]
+    fn run_log_marks_unreported_sql_steps_hooks_and_checks_and_omits_when_all_answer() {
+        use crate::contract::UnreportedExtensions;
+
+        // 1. Passing step that answers (loads nothing) omits extensions_unreported.
+        let clean = tempfile::tempdir().unwrap();
+        setup_project(
+            clean.path(),
+            "name: clean\ndb: clean.duckdb\nsteps:\n  - name: s\n    sql: models/s.sql\n",
+            &[("models/s.sql", "SELECT 1;\n")],
+        );
+        let engine = MockEngine::new();
+        let state = MockStateBackend::new();
+        run(clean.path(), &engine, &state, false).unwrap();
+        let raw_clean = std::fs::read_to_string(
+            std::fs::read_dir(crate::contract::runs_dir(clean.path()))
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .find(|p| p.extension().is_some_and(|e| e == "json"))
+                .unwrap(),
+        )
+        .unwrap();
+        let parsed_clean: serde_json::Value = serde_json::from_str(&raw_clean).unwrap();
+        assert_eq!(
+            parsed_clean["run"]["engine"]["extensions"],
+            serde_json::json!([])
+        );
+        assert!(
+            parsed_clean["run"]["engine"]
+                .get("extensions_unreported")
+                .is_none()
+        );
+
+        // 2. Passing step that answers beside a passing step and an on_exit hook that give no
+        //    answer: only the unreported step and hook appear in extensions_unreported.
+        let partial = tempfile::tempdir().unwrap();
+        setup_project(
+            partial.path(),
+            "name: unreported\ndb: u.duckdb\nsteps:\n  - name: ok\n    sql: models/ok.sql\n  - name: quiet\n    sql: models/quiet.sql\nhooks:\n  on_exit:\n    name: bye\n    sql: models/bye.sql\n",
+            &[
+                ("models/ok.sql", "SELECT 1;\n"),
+                ("models/quiet.sql", "SELECT 2;\n"),
+                ("models/bye.sql", "SELECT 3;\n"),
+            ],
+        );
+        let engine = MockEngine::new();
+        engine
+            .unreported_loads
+            .borrow_mut()
+            .insert("quiet.sql".into());
+        engine
+            .unreported_loads
+            .borrow_mut()
+            .insert("bye.sql".into());
+        let state = MockStateBackend::new();
+        run(partial.path(), &engine, &state, false).unwrap();
+        let contract = only_contract(partial.path());
+        assert_eq!(
+            contract.run.engine.extensions_unreported,
+            vec![
+                UnreportedExtensions {
+                    place: "step 'quiet'".into(),
+                    step: Some("quiet".into()),
+                    file: "models/quiet.sql".into(),
+                },
+                UnreportedExtensions {
+                    place: "hook on_exit 'bye'".into(),
+                    step: None,
+                    file: "models/bye.sql".into(),
+                },
+            ]
+        );
+
+        // 3. A SQL step that fails, and a check step that fails, are recorded as unreported.
+        let failing = tempfile::tempdir().unwrap();
+        setup_project(
+            failing.path(),
+            "name: fail\ndb: f.duckdb\nsteps:\n  - name: boom\n    sql: models/boom.sql\n",
+            &[("models/boom.sql", "SELECT 1;\n")],
+        );
+        let engine = MockEngine::new();
+        engine.set_failure(1, "boom");
+        let state = MockStateBackend::new();
+        assert!(run(failing.path(), &engine, &state, false).is_err());
+        assert_eq!(
+            only_contract(failing.path())
+                .run
+                .engine
+                .extensions_unreported,
+            vec![UnreportedExtensions {
+                place: "step 'boom'".into(),
+                step: Some("boom".into()),
+                file: "models/boom.sql".into(),
+            }]
+        );
+
+        // 4. A check step that fails inside DuckDB is recorded as unreported too.
+        let check_fail = tempfile::tempdir().unwrap();
+        setup_project(
+            check_fail.path(),
+            "name: cf\ndb: cf.duckdb\nsteps:\n  - name: c\n    check: models/c.sql\n    risk: bad\n",
+            &[("models/c.sql", "SELECT 1;\n")],
+        );
+        let engine = MockEngine::new();
+        engine.set_failure(1, "check failed");
+        let state = MockStateBackend::new();
+        assert!(run(check_fail.path(), &engine, &state, false).is_err());
+        assert_eq!(
+            only_contract(check_fail.path())
+                .run
+                .engine
+                .extensions_unreported,
+            vec![UnreportedExtensions {
+                place: "step 'c'".into(),
+                step: Some("c".into()),
+                file: "models/c.sql".into(),
+            }]
+        );
+
+        // 5. A step whose SQL file is missing (FileRead before DuckDB runs) is not unreported.
+        let missing = tempfile::tempdir().unwrap();
+        setup_project(
+            missing.path(),
+            "name: missing\ndb: m.duckdb\nsteps:\n  - name: gone\n    sql: models/gone.sql\n",
+            &[("models/gone.sql", "SELECT 1;\n")],
+        );
+        std::fs::remove_file(missing.path().join("models/gone.sql")).unwrap();
+        let engine = MockEngine::new();
+        let state = MockStateBackend::new();
+        assert!(run(missing.path(), &engine, &state, false).is_err());
+        assert!(
+            only_contract(missing.path())
+                .run
+                .engine
+                .extensions_unreported
+                .is_empty()
         );
     }
 }

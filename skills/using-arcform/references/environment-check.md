@@ -14,7 +14,7 @@ Run this once at the start of a session, before the first Protocol. With only th
 arc --version
 ```
 
-It prints `arc <version>`. Compare that with `metadata.arc_version` in the frontmatter of the skill you loaded. With only the server's tools, the version usually cannot be seen before a run: when the client does not show the server version, compare `run.engine.arc` from the first `protocol_run` with `metadata.arc_version`. Make that first run one whose steps neither fetch nor overwrite anything the user cares about, such as a Protocol whose only step loads the user's file. If no run record comes back, tell the user "arc version unknown" rather than passing the check silently. Skills are written against one arc version: an older arc may lack a verb a skill names, and a newer one may have changed what a verb prints.
+It prints `arc <version>`, usually followed in brackets by the first 12 characters of the commit arc was built from. Compare only `<version>` with `metadata.arc_version` in the frontmatter of the skill you loaded. With only the server's tools, the version usually cannot be seen before a run: when the client does not show the server version, compare `run.engine.arc` from the first `protocol_run` with `metadata.arc_version`. Make that first run one whose steps neither fetch nor overwrite anything the user cares about, such as a Protocol whose only step loads the user's file. If no run log comes back, tell the user "arc version unknown" rather than passing the check silently. Skills are written against one arc version: an older arc may lack a verb a skill names, and a newer one may have changed what a verb prints.
 
 When they differ, the remedy depends on how the skills were installed. A skill folder holding a `.arc-skill` file was written by `arc skills install`; skills listed under a plugin's name (such as `arcform:using-arcform`) came with a plugin or extension.
 
@@ -48,7 +48,7 @@ finetype types columns for the profile stage. arc refuses any finetype older tha
 
 - **Not installed.** Tell the user: "Profiling needs finetype 0.6.54 or later; install it and I'll type the columns." Until then, describe tables with `table_describe` and say plainly that the columns are untyped.
 - **Below the floor.** arc refuses with `finetype <found> is older than the minimum 0.6.54`. Tell the user to upgrade finetype, and why: an older one can silently mistype columns.
-- **Validation in the database.** Validating a table in a Protocol (`arc table validate`, `table_validate`) also needs FineType's DuckDB extension, found through the `FINETYPE_DUCKDB_EXT` environment variable. When it is unset, say so and validate the source CSV, or a `parquet_export`, with finetype's own `validate` instead.
+- **Validation in the database.** Validating a table in a Protocol (`arc table validate`, `table_validate`) uses FineType's DuckDB extension, loaded from `FINETYPE_DUCKDB_EXT` when set or installed from DuckDB's community repository on first use. When offline without the extension installed, validate the source CSV, or a `parquet_export`, with finetype's own `validate` instead.
 
 ## What to say when all is well
 

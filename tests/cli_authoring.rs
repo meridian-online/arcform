@@ -311,6 +311,58 @@ fn a_step_named_in_the_path_is_the_step_deleted() {
     assert_eq!(std::fs::read(&spec).unwrap(), before);
 }
 
+/// A step moved by name lands next to the step named as its place, even when
+/// another writer has moved the steps since the caller read the file: the
+/// indices read earlier would now move a different step, the names do not.
+#[test]
+fn a_step_moved_by_name_lands_by_name() {
+    let dir = corpus_copy();
+    let spec = dir.path().join(MANIFEST_FILENAME);
+    let names = || -> Vec<String> {
+        Manifest::from_yaml_str(&std::fs::read_to_string(&spec).unwrap())
+            .unwrap()
+            .steps
+            .into_iter()
+            .map(|step| step.name)
+            .collect()
+    };
+    let read = names();
+    let (mover, place) = (read[1].clone(), read[3].clone());
+
+    // Another writer moves the steps after the caller read the file.
+    arc_ok(dir.path(), &["edit-protocol", "reorder", "steps", "3", "0"]);
+
+    arc_ok(
+        dir.path(),
+        &[
+            "edit-protocol",
+            "reorder",
+            "steps",
+            &format!("name={mover}"),
+            &format!("after={place}"),
+        ],
+    );
+    let now = names();
+    let at = |name: &String| now.iter().position(|n| n == name).unwrap();
+    assert_eq!(at(&mover), at(&place) + 1, "{now:?}");
+    assert_eq!(now.len(), read.len(), "{now:?}");
+
+    // A name with an index is refused, the file untouched.
+    let before = std::fs::read(&spec).unwrap();
+    let stderr = arc_refused(
+        dir.path(),
+        &[
+            "edit-protocol",
+            "reorder",
+            "steps",
+            &format!("name={mover}"),
+            "0",
+        ],
+    );
+    assert!(stderr.contains("before=<name>"), "{stderr}");
+    assert_eq!(std::fs::read(&spec).unwrap(), before);
+}
+
 /// Creation goes through the same gate and the same refusals: an existing
 /// spec is never overwritten, and an invalid manifest never becomes a file.
 #[test]
@@ -525,7 +577,7 @@ fn edit_protocol_leaves_a_db_line_as_it_was_and_the_protocol_runs_where_it_says(
 // would pass over a list that git reads differently from the way it was written.
 
 /// The log a Protocol's folder holds, one line per version arc records.
-const LOG: &str = "arcform-log.txt";
+const LOG: &str = "protocol-versions.jsonl";
 
 /// What `create-protocol` and `init` write when no `--db` puts a database inside the
 /// directory.
@@ -582,7 +634,7 @@ fn staged_by_add_all(dir: &Path) -> Vec<String> {
 /// completes, it stages the model the step generated and nothing arc recorded under
 /// `build/.arcform/`.
 #[test]
-fn a_fresh_protocol_stages_the_manifest_and_not_arcs_run_records() {
+fn a_fresh_protocol_stages_the_manifest_and_not_arcs_run_logs() {
     let base = tempfile::tempdir().expect("tempdir");
     let out = arc_ok(base.path(), &["create-protocol", "fieldbook"]);
     let proto = base.path().join("fieldbook");
@@ -598,7 +650,7 @@ fn a_fresh_protocol_stages_the_manifest_and_not_arcs_run_records() {
     );
     assert_eq!(
         staged_by_add_all(&proto),
-        [".gitattributes", ".gitignore", LOG, "arcform.yaml"],
+        [".gitattributes", ".gitignore", "arcform.yaml", LOG],
         "a fresh Protocol stages the manifest, the list, the merge rule and the log"
     );
 
@@ -627,11 +679,11 @@ fn a_fresh_protocol_stages_the_manifest_and_not_arcs_run_records() {
         [
             ".gitattributes",
             ".gitignore",
-            LOG,
             "arcform.yaml",
-            "models/gen.sql"
+            "models/gen.sql",
+            LOG,
         ],
-        "the generated model is staged and no run record is"
+        "the generated model is staged and no run log is"
     );
 }
 
@@ -748,7 +800,7 @@ fn the_spill_directory_beside_a_database_inside_the_directory_is_not_staged() {
 
         assert_eq!(
             staged_by_add_all(&proto),
-            [".gitattributes", ".gitignore", LOG, "arcform.yaml"],
+            [".gitattributes", ".gitignore", "arcform.yaml", LOG],
             "{db}: staged something of the spill directory"
         );
     }
@@ -1009,7 +1061,7 @@ fn history_list_ends_saying_where_the_snapshots_are_and_where_the_log_is() {
     );
     let log = base.path().canonicalize().unwrap().join("notes").join(LOG);
     let place = format!(
-        "log: one line per version, naming its file and no contents, at {} — inside the \
+        "versions: one line per version, naming its file and no contents, at {} — inside the \
          protocol, so it goes with the folder and `git add` stages it",
         log.display()
     );
@@ -1030,10 +1082,10 @@ struct Outcome {
     /// A database file keeps its name and not its bytes, which DuckDB stamps.
     files: BTreeMap<String, Vec<u8>>,
     /// How many files the run wrote under `build/.arcform/`.
-    run_records: usize,
+    run_logs: usize,
 }
 
-fn tree(root: &Path, dir: &Path, into: &mut BTreeMap<String, Vec<u8>>, run_records: &mut usize) {
+fn tree(root: &Path, dir: &Path, into: &mut BTreeMap<String, Vec<u8>>, run_logs: &mut usize) {
     for entry in std::fs::read_dir(dir).unwrap() {
         let path = entry.unwrap().path();
         let rel = path
@@ -1043,10 +1095,10 @@ fn tree(root: &Path, dir: &Path, into: &mut BTreeMap<String, Vec<u8>>, run_recor
             .into_owned();
         let record = rel.contains("/build/.arcform");
         if record && path.is_file() {
-            *run_records += 1;
+            *run_logs += 1;
         }
         if path.is_dir() {
-            tree(root, &path, into, run_records);
+            tree(root, &path, into, run_logs);
         } else if !record {
             let keeps_bytes = !rel.ends_with(".duckdb") && !rel.ends_with(".wal");
             let bytes = if rel.ends_with(LOG) {
@@ -1109,12 +1161,12 @@ fn author_and_run(path: Option<&OsStr>) -> Outcome {
     );
 
     let mut files = BTreeMap::new();
-    let mut run_records = 0;
-    tree(base.path(), base.path(), &mut files, &mut run_records);
+    let mut run_logs = 0;
+    tree(base.path(), base.path(), &mut files, &mut run_logs);
     Outcome {
         stdout,
         files,
-        run_records,
+        run_logs,
     }
 }
 
@@ -1158,7 +1210,7 @@ fn create_init_and_run_give_the_same_result_with_no_git_on_path() {
 
     let with_git = author_and_run(None);
     let without_git = author_and_run(Some(bin.path().as_os_str()));
-    assert!(with_git.run_records > 0, "the run wrote records");
+    assert!(with_git.run_logs > 0, "the run wrote records");
     assert_eq!(with_git, without_git);
     assert!(
         with_git.files.contains_key("fieldbook/.gitignore")
@@ -1293,26 +1345,57 @@ fn each_edit_protocol_verb_keeps_every_description_byte_for_byte() {
 
 /// `arc edit-protocol add` gives a step without a description one, with no verb
 /// of its own: the key is added to the step's mapping and reads back as the
-/// step's description.
+/// step's description. Because `edit-protocol` splices YAML verbatim, strings
+/// holding YAML syntax (`:`, `#`, leading `-`, or surrounding spaces) carry
+/// YAML quotes in VALUE and read back verbatim.
 #[test]
 fn edit_protocol_add_gives_a_step_a_description() {
+    for (yaml_value, expected_text) in [
+        ("Every order, one row each", "Every order, one row each"),
+        ("'Sorted: biggest first'", "Sorted: biggest first"),
+        ("'Dover only # for now'", "Dover only # for now"),
+        ("'#1 by height'", "#1 by height"),
+        ("'- leading dash'", "- leading dash"),
+        ("' padded on both sides '", " padded on both sides "),
+    ] {
+        let dir = described_copy();
+        arc_ok(
+            dir.path(),
+            &[
+                "edit-protocol",
+                "--dir",
+                ".",
+                "add",
+                "steps[0]",
+                "description",
+                yaml_value,
+            ],
+        );
+        let mut expected = descriptions(described_copy().path());
+        expected.insert("orders".to_string(), Some(expected_text.to_string()));
+        assert_eq!(
+            descriptions(dir.path()),
+            expected,
+            "yaml value {yaml_value:?} did not read back as {expected_text:?}"
+        );
+    }
+}
+
+/// `arc edit-protocol` help tells callers that VALUE is spliced verbatim as
+/// YAML and must be YAML-quoted when it holds YAML syntax.
+#[test]
+fn edit_protocol_help_says_value_is_yaml_and_must_be_quoted() {
     let dir = described_copy();
-    arc_ok(
-        dir.path(),
-        &[
-            "edit-protocol",
-            "--dir",
-            ".",
-            "add",
-            "steps[0]",
-            "description",
-            "Every order, one row each",
-        ],
-    );
-    let mut expected = descriptions(described_copy().path());
-    expected.insert(
-        "orders".to_string(),
-        Some("Every order, one row each".to_string()),
-    );
-    assert_eq!(descriptions(dir.path()), expected);
+    for args in [
+        &["edit-protocol", "--help"][..],
+        &["edit-protocol", "add", "--help"][..],
+        &["edit-protocol", "replace", "--help"][..],
+    ] {
+        let out = arc_ok(dir.path(), args);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains("YAML") && stdout.contains("quote"),
+            "help for {args:?} does not explain YAML quoting:\n{stdout}"
+        );
+    }
 }

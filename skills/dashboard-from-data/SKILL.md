@@ -2,7 +2,7 @@
 name: dashboard-from-data
 description: "Use when the user wants to see what is in a dataset or a folder of related files, or asks for a dashboard, rather than having a specific question answered. Sizes the work from the data instead of by interview, profiles it through arc, explores it with queries each chosen from the last result to find what drives it, states that story as a claim, and composes one linked, crossfiltered dashboard in the Protocol's dashboards/ folder that Brightfield draws: a focal view that carries the claim, the views that let the user test it by brushing, the data's quality beside them and the table's grid within reach. The views follow from what the data says; no view type or count is fixed. Hands a dataset with no story back as its profile. Do not use it for a specific question, which goes to scoping-an-analysis."
 metadata:
-  arc_version: "0.2.0"
+  arc_version: "0.3.0"
 ---
 
 # Dashboard from data
@@ -22,7 +22,7 @@ Load `references/exploring.md` at step 4: the query loop, the drivers to look fo
 | Make the Protocol | `arc create-protocol <dir> --name <name>` | `protocol_create` with `dir`, `name` |
 | Fetch a file from a URL | `arc operator record http_fetch --name <step> --with '{"url": "<url>", "out": "data/<file>"}' --description "<why>" --dir <dir>` | `operator_record` with `operator`, `name`, `with`, `description`, `dir` |
 | Load a file, or make the table the dashboard reads | `arc sql record "<select>" --name <step> --description "<why>" --dir <dir>` | `sql_record` with `sql`, `name`, `description`, `dir` |
-| Run | `arc run` (in the Protocol folder) | `protocol_run` with `dir` |
+| Run | `arc run --dir <dir>` | `protocol_run` with `dir` |
 | Type every column | `arc table profile <table> --sample-size <n> --dir <dir>` | `table_profile` with `table`, `sample_size`, `dir` |
 | Rows, types and nulls | `arc table describe <table> --dir <dir>` | `table_describe` with `table`, `dir` |
 | Explore: read-only queries | `arc sql query "<select>" --limit 100 --dir <dir>` | `sql_query` with `sql`, `limit`, `dir` |
@@ -102,7 +102,7 @@ Two things are always within reach, though not necessarily on the first screen:
 
 A claim that rests on a weak column says so in its own words, in the focal plot's title or the claim you state.
 
-A concat dashboard's top-level `title` is not drawn. Keep the claim there for Mosaic and the report (arc's `report_write` and Brightfield's PDF), and put it as the focal plot's `title` too; for CC BY data, append the credit line to that plot title, since only a drawn title reaches an exported picture.
+A concat dashboard's top-level `title` is not drawn. Keep the claim there for Mosaic and as the fallback caption when a report embeds it with empty alt text (`![](dashboards/<name>.yaml)` in `report_write` and Brightfield's PDF), and put it as the focal plot's `title` too; for CC BY data, append the credit line to that plot title, since only a drawn title reaches an exported picture.
 
 ## 7. Check what was made
 

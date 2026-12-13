@@ -119,7 +119,7 @@ gh run list --workflow release.yml --limit 3
 gh run watch <run-id> --exit-status
 ```
 
-The six jobs are `tag-guard`, `build` (four legs), `release`, `publish-crates`, `update-install-site` and `publish-skills`. When the run is green, check what it published:
+The seven jobs are `tag-guard`, `build` (four legs), `finetype-community`, `release`, `publish-crates`, `update-install-site` and `publish-skills`. When the run is green, check what it published:
 
 ```bash
 gh release view vX.Y.Z --json assets,body,publishedAt   # eight assets; the body is the changelog section
@@ -135,7 +135,7 @@ In `meridian-online/web`, on a new branch:
 
 1. **`src/data/releases.json`**: add `{ "package": "arcform", "version": "X.Y.Z", "date": "YYYY-MM-DD" }`, dated to the release's publish date (`publishedAt` above, not the changelog heading's date), keeping the rows grouped by package and in version order.
 2. **`content/changelog/arcform-vX-Y-Z.mdx`**: a short entry in the form of the existing ones (frontmatter `title`, `date`, `package: arcform`, `version`; a bold lead sentence on what shipped; a link to the arcform docs and to the GitHub release).
-3. **The arcform docs page's install section** (`content/docs/projects/arcform/`): the install line `curl -fsSL https://install.meridian.online/arc | bash`, the `cargo install arcform --locked --features mcp,bundled-duckdb` alternative, and the `duckdb` prerequisite. Change only what this release makes untrue.
+3. **The arcform docs page's install section** (`content/docs/arcform/`): the install line `curl -fsSL https://install.meridian.online/arc | bash`, the `cargo install arcform --locked --features mcp,bundled-duckdb` alternative, and the `duckdb` prerequisite. Change only what this release makes untrue.
 
 Open the pull request with `gh pr create`, wait for its checks, and tell Hugh it is ready with its link. Do not merge it.
 

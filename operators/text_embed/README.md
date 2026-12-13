@@ -78,9 +78,9 @@ Writes a vector for the text in one column of a Parquet file, with a DuckDB embe
 
 ## It writes vectors and nothing else
 
-That is the point of it being its own step. An analyst who wants vectors for
+That is the point of it being its own step. An explorer who wants vectors for
 similarity, clustering, deduplication or as classifier features **stops here**, and the
-file they have is the answer. An analyst who wants a map feeds the vector column to
+file they have is the answer. An explorer who wants a map feeds the vector column to
 `umap_project`:
 
 ```yaml

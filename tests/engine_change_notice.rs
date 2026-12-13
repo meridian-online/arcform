@@ -1,5 +1,5 @@
 //! `arc run` says once, on standard error and before the first step, when the Protocol's
-//! newest run record names a DuckDB whose major.minor differs from the engine about to run.
+//! newest run log names a DuckDB whose major.minor differs from the engine about to run.
 //!
 //! The engine is a shell script that reports a chosen version and writes a marker to
 //! standard error when it runs a step's file, so the order of the notice and the first step
@@ -62,7 +62,7 @@ impl Fixture {
         self.root.path().join("project")
     }
 
-    /// Seed a run record naming `duckdb_cli`.
+    /// Seed a run log naming `duckdb_cli`.
     fn seed(&self, duckdb_cli: &str) {
         let runs = self.project().join("build/.arcform/runs");
         fs::create_dir_all(&runs).unwrap();

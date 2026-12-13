@@ -39,18 +39,62 @@ const CAST_COLUMN: &str = "cast-column";
 const SUMMARISE_ROWS: &str = "summarise-rows";
 const DEDUPE_ROWS: &str = "dedupe-rows";
 const LIMIT_ROWS: &str = "limit-rows";
+const SAMPLE_ROWS: &str = "sample-rows";
+const NUMBER_ROWS: &str = "number-rows";
+const FILL_ROWS: &str = "fill-rows";
+const EXPAND_ROWS: &str = "expand-rows";
+const PATCH_ROWS: &str = "patch-rows";
 const FILL_NULLS: &str = "fill-nulls";
 const JOIN_TABLES: &str = "join-tables";
 const APPEND_ROWS: &str = "append-rows";
+const JOIN_POSITIONAL: &str = "join-positional";
+const SET_OPERATION: &str = "set-operation";
+const COMPARE_TABLES: &str = "compare-tables";
+const JOIN_RANGE: &str = "join-range";
+const JOIN_FUZZY: &str = "join-fuzzy";
+const GROUP_MATCHES: &str = "group-matches";
+const MERGE_TABLES: &str = "merge-tables";
+const PICK_SURVIVOR: &str = "pick-survivor";
 const READ_FILE: &str = "read-file";
+const PIVOT_TABLE: &str = "pivot-table";
+const UNPIVOT_TABLE: &str = "unpivot-table";
+const TRANSPOSE_TABLE: &str = "transpose-table";
+const ROLLUP_ROWS: &str = "rollup-rows";
+const WINDOW_COLUMN: &str = "window-column";
+const NORMALISE_TABLE: &str = "normalise-table";
+const SPLIT_TABLE: &str = "split-table";
+const CORRELATE_COLUMNS: &str = "correlate-columns";
+const REORDER_COLUMNS: &str = "reorder-columns";
+const SPLIT_COLUMN: &str = "split-column";
+const PROMOTE_HEADERS: &str = "promote-headers";
+const SET_COLUMN_METADATA: &str = "set-column-metadata";
+const ENCODE_COLUMN: &str = "encode-column";
+const SCALE_COLUMN: &str = "scale-column";
+const MAP_SCHEMA: &str = "map-schema";
+const CLUSTER_VALUES: &str = "cluster-values";
+const FIND_SIMILAR: &str = "find-similar";
+const FIND_OUTLIERS: &str = "find-outliers";
+const FIND_ITEMSETS: &str = "find-itemsets";
+const EVALUATE_MODEL: &str = "evaluate-model";
+const BUILD_FEATURES: &str = "build-features";
+const WALK_GRAPH: &str = "walk-graph";
+const FIT_REGRESSION: &str = "fit-regression";
+const CLASSIFY_NEIGHBOURS: &str = "classify-neighbours";
+const RESAMPLE_SERIES: &str = "resample-series";
+const READ_DELIMITED: &str = "read-delimited";
+const LIST_FILES: &str = "list-files";
+const GENERATE_ROWS: &str = "generate-rows";
+const MANAGE_DDL: &str = "manage-ddl";
 
-/// The operators the default build holds: the ten every build holds and the three
-/// `http-fetch` adds, which `cli` turns on.
-const OPERATORS: [&str; 13] = [
+/// The operators every build holds, whether or not it can run them: a transport
+/// feature gates only running `http_fetch`, `html_link_discover`, `ducklake_write`,
+/// `lake_descriptor` and `opendal_fetch`.
+const OPERATORS: [&str; 16] = [
     "parquet_export",
     "archive_extract",
     "datapackage_describe",
     "finetype_validate",
+    "frictionless_validate",
     "splink",
     "dlt",
     "umap_project",
@@ -60,16 +104,13 @@ const OPERATORS: [&str; 13] = [
     "http_fetch",
     "html_link_discover",
     "ducklake_write",
+    "lake_descriptor",
+    "opendal_fetch",
 ];
 
-/// Every operator this build holds: [`OPERATORS`], and `opendal_fetch` in a build
-/// with `opendal`.
+/// Every operator this build holds: [`OPERATORS`].
 fn operators() -> Vec<&'static str> {
-    let mut operators = OPERATORS.to_vec();
-    if cfg!(feature = "opendal") {
-        operators.push("opendal_fetch");
-    }
-    operators
+    OPERATORS.to_vec()
 }
 
 /// The keys an operation's description holds, sorted: the five every
@@ -263,10 +304,52 @@ fn list_prints_each_operation_with_a_sentence() {
         SUMMARISE_ROWS,
         DEDUPE_ROWS,
         LIMIT_ROWS,
+        SAMPLE_ROWS,
+        NUMBER_ROWS,
+        FILL_ROWS,
+        EXPAND_ROWS,
+        PATCH_ROWS,
         FILL_NULLS,
         JOIN_TABLES,
         APPEND_ROWS,
+        JOIN_POSITIONAL,
+        SET_OPERATION,
+        COMPARE_TABLES,
+        JOIN_RANGE,
+        JOIN_FUZZY,
+        GROUP_MATCHES,
+        MERGE_TABLES,
+        PICK_SURVIVOR,
         READ_FILE,
+        PIVOT_TABLE,
+        UNPIVOT_TABLE,
+        TRANSPOSE_TABLE,
+        ROLLUP_ROWS,
+        WINDOW_COLUMN,
+        NORMALISE_TABLE,
+        SPLIT_TABLE,
+        CORRELATE_COLUMNS,
+        REORDER_COLUMNS,
+        SPLIT_COLUMN,
+        PROMOTE_HEADERS,
+        SET_COLUMN_METADATA,
+        ENCODE_COLUMN,
+        SCALE_COLUMN,
+        MAP_SCHEMA,
+        CLUSTER_VALUES,
+        FIND_SIMILAR,
+        FIND_OUTLIERS,
+        FIND_ITEMSETS,
+        EVALUATE_MODEL,
+        BUILD_FEATURES,
+        WALK_GRAPH,
+        FIT_REGRESSION,
+        CLASSIFY_NEIGHBOURS,
+        RESAMPLE_SERIES,
+        READ_DELIMITED,
+        LIST_FILES,
+        GENERATE_ROWS,
+        MANAGE_DDL,
     ] {
         let line = line_opening_with(&text, op);
         assert!(
@@ -287,10 +370,52 @@ fn list_prints_each_operation_with_a_sentence() {
         SUMMARISE_ROWS,
         DEDUPE_ROWS,
         LIMIT_ROWS,
+        SAMPLE_ROWS,
+        NUMBER_ROWS,
+        FILL_ROWS,
+        EXPAND_ROWS,
+        PATCH_ROWS,
         FILL_NULLS,
         JOIN_TABLES,
         APPEND_ROWS,
+        JOIN_POSITIONAL,
+        SET_OPERATION,
+        COMPARE_TABLES,
+        JOIN_RANGE,
+        JOIN_FUZZY,
+        GROUP_MATCHES,
+        MERGE_TABLES,
+        PICK_SURVIVOR,
         READ_FILE,
+        PIVOT_TABLE,
+        UNPIVOT_TABLE,
+        TRANSPOSE_TABLE,
+        ROLLUP_ROWS,
+        WINDOW_COLUMN,
+        NORMALISE_TABLE,
+        SPLIT_TABLE,
+        CORRELATE_COLUMNS,
+        REORDER_COLUMNS,
+        SPLIT_COLUMN,
+        PROMOTE_HEADERS,
+        SET_COLUMN_METADATA,
+        ENCODE_COLUMN,
+        SCALE_COLUMN,
+        MAP_SCHEMA,
+        CLUSTER_VALUES,
+        FIND_SIMILAR,
+        FIND_OUTLIERS,
+        FIND_ITEMSETS,
+        EVALUATE_MODEL,
+        BUILD_FEATURES,
+        WALK_GRAPH,
+        FIT_REGRESSION,
+        CLASSIFY_NEIGHBOURS,
+        RESAMPLE_SERIES,
+        READ_DELIMITED,
+        LIST_FILES,
+        GENERATE_ROWS,
+        MANAGE_DDL,
     ] {
         let entry = entries
             .iter()
@@ -490,10 +615,52 @@ fn describe_prints_each_operator_and_each_operation_in_its_own_keys() {
         SUMMARISE_ROWS,
         DEDUPE_ROWS,
         LIMIT_ROWS,
+        SAMPLE_ROWS,
+        NUMBER_ROWS,
+        FILL_ROWS,
+        EXPAND_ROWS,
+        PATCH_ROWS,
         FILL_NULLS,
         JOIN_TABLES,
         APPEND_ROWS,
+        JOIN_POSITIONAL,
+        SET_OPERATION,
+        COMPARE_TABLES,
+        JOIN_RANGE,
+        JOIN_FUZZY,
+        GROUP_MATCHES,
+        MERGE_TABLES,
+        PICK_SURVIVOR,
         READ_FILE,
+        PIVOT_TABLE,
+        UNPIVOT_TABLE,
+        TRANSPOSE_TABLE,
+        ROLLUP_ROWS,
+        WINDOW_COLUMN,
+        NORMALISE_TABLE,
+        SPLIT_TABLE,
+        CORRELATE_COLUMNS,
+        REORDER_COLUMNS,
+        SPLIT_COLUMN,
+        PROMOTE_HEADERS,
+        SET_COLUMN_METADATA,
+        ENCODE_COLUMN,
+        SCALE_COLUMN,
+        MAP_SCHEMA,
+        CLUSTER_VALUES,
+        FIND_SIMILAR,
+        FIND_OUTLIERS,
+        FIND_ITEMSETS,
+        EVALUATE_MODEL,
+        BUILD_FEATURES,
+        WALK_GRAPH,
+        FIT_REGRESSION,
+        CLASSIFY_NEIGHBOURS,
+        RESAMPLE_SERIES,
+        READ_DELIMITED,
+        LIST_FILES,
+        GENERATE_ROWS,
+        MANAGE_DDL,
     ]) {
         let out = arc(&["operation", "describe", op]);
         assert_eq!(
@@ -636,7 +803,19 @@ fn describe_names_what_each_operators_step_reads_and_writes_by_role() {
     let export = arc_json(&["operation", "describe", "parquet_export"]);
     assert_eq!(
         roles(&export, "reads"),
-        [entry("input", "table", None)],
+        [
+            entry("input", "table", None),
+            entry("descriptor", "file", None),
+            entry("carry_created_from", "file", None)
+        ],
+        "{export}"
+    );
+    assert_eq!(
+        roles(&export, "writes"),
+        [
+            entry("dest", "file", None),
+            entry("descriptor_out", "file", None)
+        ],
         "{export}"
     );
 
@@ -661,10 +840,13 @@ fn describe_names_what_each_operators_step_reads_and_writes_by_role() {
 
 #[test]
 fn a_fetcher_reads_nothing_and_a_check_or_a_publish_writes_nothing() {
-    let mut fetchers = vec!["http_fetch", "html_link_discover", "dlt"];
-    if cfg!(feature = "opendal") {
-        fetchers.push("opendal_fetch");
-    }
+    let fetchers = [
+        "http_fetch",
+        "html_link_discover",
+        "dlt",
+        "lake_descriptor",
+        "opendal_fetch",
+    ];
     for op in fetchers {
         let description = arc_json(&["operation", "describe", op]);
         assert_eq!(
@@ -678,7 +860,12 @@ fn a_fetcher_reads_nothing_and_a_check_or_a_publish_writes_nothing() {
             "`{op}` writes what it fetches:\n{description}"
         );
     }
-    for op in ["finetype_validate", "ducklake_publish", "ducklake_write"] {
+    for op in [
+        "finetype_validate",
+        "frictionless_validate",
+        "ducklake_publish",
+        "ducklake_write",
+    ] {
         let description = arc_json(&["operation", "describe", op]);
         assert_eq!(
             description["writes"],
@@ -795,29 +982,22 @@ fn describing_an_operation_arc_does_not_hold_is_refused_with_nothing_on_stdout()
     );
 }
 
-/// `opendal_fetch` has a `with:` schema in every build, and is an operator only in
-/// a build with `opendal`; without it, it is a name arc does not hold.
+/// `opendal_fetch` is in the catalogue in every build: a build without `opendal`
+/// cannot run it, but describes it as any other build does.
 #[cfg(not(feature = "opendal"))]
 #[test]
-fn describing_an_operator_the_build_does_not_hold_is_refused_with_nothing_on_stdout() {
+fn an_operator_the_build_cannot_run_is_still_described() {
     let out = arc(&["operation", "describe", "opendal_fetch"]);
 
     assert_eq!(
         out.status.code(),
-        Some(1),
-        "an operator the build does not hold exits 1:\n{}",
-        String::from_utf8_lossy(&out.stdout)
+        Some(0),
+        "describing it succeeds:\n{}",
+        String::from_utf8_lossy(&out.stderr)
     );
-    assert!(
-        out.stdout.is_empty(),
-        "nothing goes to stdout on a refusal:\n{}",
-        String::from_utf8_lossy(&out.stdout)
-    );
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        stderr.contains("`opendal_fetch`"),
-        "the message does not name what was asked for:\n{stderr}"
-    );
+    let description: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("the description is JSON");
+    assert_eq!(description["long_name"], "opendal_fetch", "{description}");
 }
 
 #[test]
@@ -839,10 +1019,52 @@ fn list_prints_the_operations_and_no_operator() {
             SUMMARISE_ROWS,
             DEDUPE_ROWS,
             LIMIT_ROWS,
+            SAMPLE_ROWS,
+            NUMBER_ROWS,
+            FILL_ROWS,
+            EXPAND_ROWS,
+            PATCH_ROWS,
             FILL_NULLS,
             JOIN_TABLES,
             APPEND_ROWS,
-            READ_FILE
+            JOIN_POSITIONAL,
+            SET_OPERATION,
+            COMPARE_TABLES,
+            JOIN_RANGE,
+            JOIN_FUZZY,
+            GROUP_MATCHES,
+            MERGE_TABLES,
+            PICK_SURVIVOR,
+            READ_FILE,
+            PIVOT_TABLE,
+            UNPIVOT_TABLE,
+            TRANSPOSE_TABLE,
+            ROLLUP_ROWS,
+            WINDOW_COLUMN,
+            NORMALISE_TABLE,
+            SPLIT_TABLE,
+            CORRELATE_COLUMNS,
+            REORDER_COLUMNS,
+            SPLIT_COLUMN,
+            PROMOTE_HEADERS,
+            SET_COLUMN_METADATA,
+            ENCODE_COLUMN,
+            SCALE_COLUMN,
+            MAP_SCHEMA,
+            CLUSTER_VALUES,
+            FIND_SIMILAR,
+            FIND_OUTLIERS,
+            FIND_ITEMSETS,
+            EVALUATE_MODEL,
+            BUILD_FEATURES,
+            WALK_GRAPH,
+            FIT_REGRESSION,
+            CLASSIFY_NEIGHBOURS,
+            RESAMPLE_SERIES,
+            READ_DELIMITED,
+            LIST_FILES,
+            GENERATE_ROWS,
+            MANAGE_DDL,
         ],
         "`arc operation list` prints the operations and nothing else:\n{text}"
     );

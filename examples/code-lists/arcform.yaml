@@ -18,69 +18,131 @@ defaults:
     backoff_sec: 2.0
 
 steps:
-  # --- Fetch (Pre-SQL): pull the two public-domain sources, cached 24h ---------
+  # --- Fetch: pull the two public-domain sources, cached 24h -------------------
   # NAICS 2022 structure workbook (US Census Bureau, public domain).
   - name: fetch_naics
-    command: "mkdir -p data/naics dist && curl -fsSL 'https://www.census.gov/naics/2022NAICS/2022_NAICS_Structure.xlsx' -o data/naics/naics_structure.xlsx"
-    produces: [naics_source]
+    description: Download the NAICS 2022 structure workbook
+    op: http_fetch@1
+    with:
+      url: https://www.census.gov/naics/2022NAICS/2022_NAICS_Structure.xlsx
+      out: data/naics/naics_structure.xlsx
     preconditions:
       - modified_after: { path: data/naics/naics_structure.xlsx, period: 24h }
 
   # ICD-10-CM FY2025 code descriptions / order file (CMS, public domain). The
-  # download is a zip; keep only the fixed-width order file under a stable name.
+  # download is a zip; extract only the fixed-width order file.
   - name: fetch_icd10cm
-    command: "mkdir -p data/icd10cm dist && curl -fsSL 'https://www.cms.gov/files/zip/2025-code-descriptions-tabular-order.zip' -o data/icd10cm/icd10cm.zip && unzip -o -q data/icd10cm/icd10cm.zip 'icd10cm_order_[0-9][0-9][0-9][0-9].txt' -d data/icd10cm && mv -f data/icd10cm/icd10cm_order_[0-9][0-9][0-9][0-9].txt data/icd10cm/icd10cm_order.txt"
-    produces: [icd_source]
+    description: Download the ICD-10-CM FY2025 code descriptions zip
+    op: http_fetch@1
+    with:
+      url: https://www.cms.gov/files/zip/2025-code-descriptions-tabular-order.zip
+      out: data/icd10cm/icd10cm.zip
     preconditions:
-      - modified_after: { path: data/icd10cm/icd10cm_order.txt, period: 24h }
+      - modified_after: { path: data/icd10cm/icd10cm.zip, period: 24h }
 
-  # --- License gate (Pre-SQL): GREEN-list gate, MUST clear before any transform.
-  # Reads each source's SPDX id + redistribution flag from datapackage.json and
-  # exits non-zero (default RED) unless every source is proven GREEN. Also resets
-  # the local open-zone catalogue so each run yields a single frozen snapshot.
-  - name: license_gate
-    command: "bash scripts/license_gate.sh datapackage.json"
-    depends_on: [naics_source, icd_source]
-    produces: [license_cleared]
+  - name: extract_icd10cm
+    description: Extract the ICD-10-CM order file from the zip
+    op: archive_extract@1
+    with:
+      archive: data/icd10cm/icd10cm.zip
+      members: [icd10cm_order_2025.txt]
+      dest: data/icd10cm
+
+  # --- Licence gate: GREEN-list check, MUST clear before any data is loaded -----
+  # Returns every source in datapackage.json whose SPDX id or redistribution flag
+  # is not on the descriptor's own green-list. Default RED: a missing value is a
+  # failure too. Any row returned fails the run before `load` reads a byte.
+  - name: licence_gate
+    description: Refuse any source whose licence or redistribution flag is not on the green-list
+    check: models/licence_gate.sql
+    depends_on: [datapackage.json]
+    risk: a source we may not redistribute is published
 
   # --- Load (SQL): raw sources -> DuckDB staging tables ------------------------
   - name: load
     sql: models/load.sql
-    depends_on: [license_cleared]
-    produces: [raw_tables]
+    depends_on: [data/naics/naics_structure.xlsx, data/icd10cm/icd10cm_order_2025.txt]
+    produces: [naics_raw, icd10cm_raw]
 
-  # --- Transform (SQL): normalise -> code/title/level/parent/as_of -> Parquet ---
+  # --- Transform (SQL): normalise -> code/title/level/parent/as_of tables -------
   - name: transform_naics
     sql: models/transform_naics.sql
-    depends_on: [raw_tables]
-    produces: [naics_parquet]
 
   - name: transform_icd10cm
     sql: models/transform_icd10cm.sql
-    depends_on: [raw_tables]
-    produces: [icd_parquet]
+
+  # --- Export: each table to well-sized Parquet under dist/ ---------------------
+  # Ordered on the primary key, so a rebuild of unchanged data writes the same bytes.
+  - name: export_naics
+    op: parquet_export@1
+    with:
+      input: naics
+      dest: dist/naics.parquet
+      order_by: code
+      row_group_size: 122880
+
+  - name: export_icd10cm
+    op: parquet_export@1
+    with:
+      input: icd10cm
+      dest: dist/icd10cm.parquet
+      order_by: code
+      row_group_size: 122880
 
   # --- Quality gate: finetype validates the published columns against contract --
-  - name: finetype_gate
-    command: "bash scripts/finetype_gate.sh"
-    depends_on: [naics_parquet, icd_parquet]
-    produces: [columns_validated]
+  - name: finetype_naics
+    description: Validate the NAICS columns against schema/naics.schema.json
+    op: finetype_validate@1
+    with:
+      parquet: dist/naics.parquet
+      schema: schema/naics.schema.json
 
-  # --- Catalogue (SQL): frozen open.ducklake registering the Parquet by ref -----
-  - name: catalog
-    sql: models/catalog.sql
-    depends_on: [columns_validated]
-    produces: [open_catalog]
+  - name: finetype_icd10cm
+    description: Validate the ICD-10-CM columns against schema/icd10cm.schema.json
+    op: finetype_validate@1
+    with:
+      parquet: dist/icd10cm.parquet
+      schema: schema/icd10cm.schema.json
 
   # --- Self-validate (SQL): row-count deltas + referential integrity + golden ---
   #     Blocks the pipeline (non-zero exit via error()) on any regression.
   - name: validate
     sql: models/validate.sql
-    depends_on: [open_catalog]
-    produces: [validated]
+    depends_on: [dist/naics.parquet, dist/icd10cm.parquet]
 
-  # --- Publish: upload to the R2 open zone, or stage to ./dist when creds absent.
+  # --- Describe (SQL): one single-resource descriptor per published table -------
+  # The lake stores a descriptor per table, so split datapackage.json's two
+  # resources into dist/naics.datapackage.json and dist/icd10cm.datapackage.json.
+  - name: describe
+    sql: models/describe.sql
+    depends_on: [datapackage.json]
+    produces: [dist/naics.datapackage.json, dist/icd10cm.datapackage.json]
+
+  # --- Publish: both tables into a DuckLake catalogue, one snapshot -------------
+  # With the three CODE_LISTS_R2_* variables set, this publishes to that bucket;
+  # with any unset it publishes into a local lake at dist/lake/ and the run stays
+  # green. `arc run --publish` makes a missing credential fail instead.
   - name: publish
-    command: "bash scripts/publish.sh"
-    depends_on: [validated]
-    produces: [published]
+    description: Publish both code lists into the lake as one snapshot
+    op: ducklake_write@1
+    with:
+      public_base: https://code-lists.example.com/
+      catalog: catalog/open.ducklake
+      data_path: lake/
+      local_catalog: dist/lake/open.ducklake
+      tables:
+        - table: code_lists.naics
+          from: dist/naics.parquet
+          descriptor: dist/naics.datapackage.json
+          readable_copy: code-lists/naics.parquet
+        - table: code_lists.icd10cm
+          from: dist/icd10cm.parquet
+          descriptor: dist/icd10cm.datapackage.json
+          readable_copy: code-lists/icd10cm.parquet
+      credential:
+        type: r2
+        bucket: code-lists-open
+        env:
+          key_id: CODE_LISTS_R2_ACCESS_KEY_ID
+          secret: CODE_LISTS_R2_SECRET_ACCESS_KEY
+          account_id: CODE_LISTS_R2_ACCOUNT_ID

@@ -98,7 +98,7 @@ fn arcs_answers_parse_when_duckdbrc_sets_markdown_mode() {
         .unwrap()
         .filter_map(|e| e.ok().map(|e| e.path()))
         .find(|p| p.extension().and_then(|x| x.to_str()) == Some("json"))
-        .expect("a run record");
+        .expect("a run log");
     let record: serde_json::Value =
         serde_json::from_slice(&std::fs::read(record).unwrap()).unwrap();
     assert!(

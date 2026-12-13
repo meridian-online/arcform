@@ -146,7 +146,7 @@ pub(crate) fn past_bound_sentence(
 /// cannot be read. It counts what `umap_project.py` counts: every row `read_parquet`
 /// returns for the same path.
 pub(crate) fn parquet_row_count(path: &Path) -> Option<u64> {
-    let conn = duckdb::Connection::open_in_memory().ok()?;
+    let conn = crate::scratch_duckdb::open_in_memory().ok()?;
     let rows: i64 = conn
         .query_row(
             &format!(
@@ -171,7 +171,7 @@ mod tests {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).unwrap();
         }
-        let conn = duckdb::Connection::open_in_memory().unwrap();
+        let conn = crate::scratch_duckdb::open_in_memory().unwrap();
         conn.execute_batch(&format!(
             "COPY (SELECT range AS id, range * 0.5 AS x FROM range({rows})) TO '{}' \
              (FORMAT parquet);",

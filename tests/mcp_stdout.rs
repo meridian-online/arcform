@@ -181,19 +181,18 @@ fn protocol_run_returns_the_b5_protocol_and_run_contract() {
 #[test]
 fn protocol_run_failure_carries_bounded_tail() {
     let dir = copy_fixture("mcp_stdout");
-    // A failing `on_init` hook stops the run before it writes a record, so the tool's
-    // error is the one place the run's output can reach the agent. It prints well over
-    // the bound before the marker, so only a tail that keeps the end carries it.
-    let manifest = dir.path().join("arcform.yaml");
-    let text = std::fs::read_to_string(&manifest).unwrap();
-    std::fs::write(
-        &manifest,
-        text.replace(
-            "steps:\n",
-            "hooks:\n  on_init:\n    name: setup\n    command: \"yes noise | head -c 20000; echo marker-xyz; exit 3\"\nsteps:\n",
-        ),
-    )
-    .unwrap();
+    // Unparsed commands stop the run before it writes a record, so the tool's error is
+    // the one place the run's output can reach the agent. Enough refused steps print well
+    // over the 4,000-byte bound before the final marker, so only a tail that keeps the
+    // end carries it.
+    let mut manifest = String::from("name: mcp_stdout\ndb: build/out.duckdb\nsteps:\n");
+    for i in 0..120 {
+        manifest.push_str(&format!(
+            "  - name: noise_{i:03}\n    command: \"echo (\"\n"
+        ));
+    }
+    manifest.push_str("  - name: marker-xyz\n    command: \"echo (\"\n");
+    std::fs::write(dir.path().join("arcform.yaml"), manifest).unwrap();
     let result = protocol_run(dir.path(), json!({}));
     assert_eq!(
         result["isError"], true,
@@ -212,6 +211,31 @@ fn protocol_run_failure_carries_bounded_tail() {
         text.len() < 6_000,
         "the error is not bounded: {} bytes",
         text.len()
+    );
+}
+
+#[test]
+fn protocol_run_failed_on_init_returns_the_record() {
+    let dir = copy_fixture("mcp_stdout");
+    let manifest = dir.path().join("arcform.yaml");
+    let text = std::fs::read_to_string(&manifest).unwrap();
+    std::fs::write(
+        &manifest,
+        text.replace(
+            "steps:\n",
+            "hooks:\n  on_init:\n    name: setup\n    command: \"exit 3\"\nsteps:\n",
+        ),
+    )
+    .unwrap();
+    let result = protocol_run(dir.path(), json!({}));
+    assert_eq!(result["isError"], false, "protocol_run failed: {result}");
+    assert_eq!(result["structuredContent"]["run"]["outcome"], "error");
+    assert_eq!(
+        step_states(&result),
+        vec![
+            ("t".to_string(), "skipped".to_string()),
+            ("echo_step".to_string(), "skipped".to_string()),
+        ]
     );
 }
 

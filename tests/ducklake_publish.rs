@@ -2,7 +2,7 @@
 //! its build into a local DuckLake catalog with `op: ducklake_publish@1`.
 //!
 //! The question each test answers is one a publish outside the Run used to have to
-//! answer after the fact from run records — did the bytes come from a finished Run,
+//! answer after the fact from run logs — did the bytes come from a finished Run,
 //! and from the Protocol that claims to build them. Driven through the binary because
 //! what is being pinned is what a Run does across several invocations against one
 //! state store and one catalog, and because the catalog is what a reader queries.
@@ -207,7 +207,10 @@ fn a_failed_build_never_reaches_the_publish() {
         "a broken build fails the Run:\n{stdout}\n{stderr}"
     );
     assert!(
-        !stdout.contains("] publish ") && !stderr.contains("ducklake_publish:"),
+        !stdout.contains("Ran publish")
+            && !stdout.contains("Failed publish")
+            && !stdout.contains("Skipped publish")
+            && !stderr.contains("ducklake_publish:"),
         "the publish step was reached:\n{stdout}\n{stderr}"
     );
     assert_eq!(snapshots(p), published, "the catalog gained a snapshot");

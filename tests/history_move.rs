@@ -363,7 +363,7 @@ fn a_log_naming_no_version_this_store_holds_takes_nothing() {
     // A fresh Protocol whose files are byte for byte the first's, and no log.
     let fresh = machine.at("fresh");
     copy_folder(&first, &fresh);
-    fs::remove_file(fresh.join(arcform::spec::LOG_FILENAME)).unwrap();
+    fs::remove_file(fresh.join(arcform::spec::VERSIONS_FILENAME)).unwrap();
 
     // A clone from another machine: the same files, and a log naming versions
     // a store this machine never saw recorded.

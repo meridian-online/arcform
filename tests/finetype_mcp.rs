@@ -9,7 +9,8 @@
 //! argument cannot reach a schema untested. finetype then rejects any flag it does
 //! not know, and the call comes back `isError: true`.
 //!
-//! Needs `finetype` at arc's version floor on PATH. It skips with a printed reason
+//! Needs `finetype` on PATH at the release `profile`'s `nominations` needs (0.6.60,
+//! above arc's general floor). It skips with a printed reason
 //! when there is none, unless `ARCFORM_REQUIRE_FINETYPE_CLI` is set, as CI sets it
 //! after installing a pinned release; then it fails.
 
@@ -34,9 +35,10 @@ const CONTACTS: &str = "email,joined\n\
 /// Each tool's calls. Between them they set every property the tool advertises and
 /// use every value of each enum property; `infer` takes `values` or `value`, so it
 /// needs a call for each.
-fn calls(csv: &Path, schema: &Path) -> Vec<(&'static str, Value)> {
+fn calls(csv: &Path, schema: &Path, nominations: &Path) -> Vec<(&'static str, Value)> {
     let csv = csv.to_str().unwrap();
     let schema = schema.to_str().unwrap();
+    let nominations = nominations.to_str().unwrap();
     vec![
         (
             "infer",
@@ -53,6 +55,10 @@ fn calls(csv: &Path, schema: &Path) -> Vec<(&'static str, Value)> {
         (
             "profile",
             json!({ "file": csv, "format": "json-schema", "stats": true }),
+        ),
+        (
+            "profile",
+            json!({ "file": csv, "format": "datapackage", "nominations": nominations }),
         ),
         // `labels` is finetype's own default for its taxonomy, so naming it passes the
         // flag without needing a taxonomy directory of the test's own.
@@ -104,7 +110,7 @@ fn advertised_schemas(dir: &Path) -> BTreeMap<String, Value> {
 
 #[test]
 fn every_advertised_argument_reaches_the_real_finetype() {
-    if !common::finetype_cli_present() {
+    if !common::finetype_cli_present_at(common::finetype_nominations_floor()) {
         return;
     }
     let dir = tempfile::tempdir().unwrap();
@@ -123,7 +129,15 @@ fn every_advertised_argument_reaches_the_real_finetype() {
     );
     std::fs::write(&schema, &profiled.stdout).unwrap();
 
-    let calls = calls(&csv, &schema);
+    // Declares the `email` column of `contacts.csv` (its stem names the resource).
+    let nominations = dir.path().join("nominations.finetype.json");
+    std::fs::write(
+        &nominations,
+        r#"{"version": 1, "resources": {"contacts": {"email": {"label": "identity.person.email", "why": "declared"}}}}"#,
+    )
+    .unwrap();
+
+    let calls = calls(&csv, &schema, &nominations);
 
     // The calls cover each schema, and use nothing a schema does not advertise.
     let schemas = advertised_schemas(dir.path());
@@ -176,5 +190,17 @@ fn every_advertised_argument_reaches_the_real_finetype() {
             !text.trim().is_empty(),
             "`{tool}` with {args} returned nothing"
         );
+        // The nominated profile is a Data Package whose declared column says so.
+        if args.get("nominations").is_some() {
+            let package: Value = serde_json::from_str(text).unwrap_or_else(|e| {
+                panic!("`{tool}` with {args} returned no Data Package ({e}): {text}")
+            });
+            let email = package["resources"][0]["schema"]["fields"]
+                .as_array()
+                .and_then(|fields| fields.iter().find(|f| f["name"] == "email"))
+                .unwrap_or_else(|| panic!("no `email` field in {package}"));
+            assert_eq!(email["x-finetype-label"], "identity.person.email");
+            assert_eq!(email["x-finetype-nominated"], true, "{email}");
+        }
     }
 }

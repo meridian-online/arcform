@@ -2,10 +2,12 @@
 name: profiling-and-typing-data
 description: "Use after scoping, once the Protocol exists and before any analysis step is built, whenever data needs to be understood before it is trusted: a CSV, JSON, a spreadsheet, a file at a URL or a table already in a Protocol. Gets the data into the Protocol, types every column with FineType through arc, saves a table-level JSON Schema into the Protocol's schemas folder, validates the data against it, describes row and null counts, and tells the user what the findings mean for their question. Do not stop after profiling: a profile alone catches no bad rows. Covers FineType's version floor and everything FineType's own agent skills teach, routed through arc."
 metadata:
-  arc_version: "0.2.0"
+  arc_version: "0.3.0"
 ---
 
 # Profiling and typing data
+
+If no Protocol exists yet for this question, load `using-arcform` and `scoping-an-analysis` first so the work is sized and the plan (or `README.md` for a project) is agreed before loading data.
 
 Profile tells you what the data is before you build on it: each column's type and how confident FineType is, a JSON Schema that becomes the data's contract, and which rows break it. The stage ends with a checkpoint: the quality findings and what they mean for the user's question.
 
@@ -32,9 +34,9 @@ A raw step loads the data as it arrives, with no cleaning: cleaning belongs to t
 | --- | --- | --- |
 | Fetch a file from a URL | `arc operator record http_fetch --name fetch_orders --with '{"url": "<url>", "out": "data/orders.json"}' --description "<why>" --dir <dir>` | `operator_record` with `operator`, `name`, `with`, `description`, `dir` |
 | Load a file as it arrives | `arc sql record "SELECT * FROM read_json('data/orders.json')" --name raw_orders --description "<why>" --dir <dir>` | `sql_record` with `sql`, `name`, `description`, `dir` |
-| Run the load | `arc run` (in the Protocol folder) | `protocol_run` with `dir` |
+| Run the load | `arc run --dir <dir>` | `protocol_run` with `dir` |
 
-Say before the first run that a fetch step reaches the network. Read the run record before profiling: a load that skipped or made an empty table gives you nothing to profile.
+Say before the first run that a fetch step reaches the network. Read the run log before profiling: a load that skipped or made an empty table gives you nothing to profile.
 
 ## 2. Profile
 
@@ -61,10 +63,10 @@ Over MCP, pass the schema the profile returned, unchanged, as `content`. From a 
 
 | Step | CLI | MCP |
 | --- | --- | --- |
-| Validate a table in the Protocol (needs `FINETYPE_DUCKDB_EXT`) | `arc table validate <table> --schema schemas/<table>.json --dir <dir>` | `table_validate` with `table`, `schema`, `dir` |
+| Validate a table in the Protocol | `arc table validate <table> --schema schemas/<table>.json --dir <dir>` | `table_validate` with `table`, `schema`, `dir` |
 | Validate a local CSV or Parquet file (`file` and `schema` absolute over MCP) | `finetype validate <file> schemas/<table>.json -o json` | `validate` with `file`, `schema`, `format` |
 
-`table_validate` runs in DuckDB with FineType's extension, found through `FINETYPE_DUCKDB_EXT`. When that is unset, validate a file instead: the source CSV itself, or a Parquet export of the table (record a `parquet_export` operator step, run it, and validate the file it writes). Both validators report rejected rows, and from a shell both `arc table validate` and `finetype validate` exit 1 when there are any. That is a finding to read, not a failure to retry.
+`table_validate` runs in DuckDB with FineType's extension, loaded from `FINETYPE_DUCKDB_EXT` when set or installed from DuckDB's community repository on first use. When offline without the extension installed, validate a file instead: the source CSV itself, or a Parquet export of the table (record a `parquet_export` operator step, run it, and validate the file it writes). Both validators report rejected rows, and from a shell both `arc table validate` and `finetype validate` exit 1 when there are any. That is a finding to read, not a failure to retry.
 
 ## 5. Describe, then report
 
@@ -110,7 +112,7 @@ arc table describe sales
 "rows_profiled": 200
 ```
 
-With `FINETYPE_DUCKDB_EXT` set, validate the table in the database. The schema here is a small one written by hand, as you would write one to correct a type FineType chose wrongly; this needs only the extension, not the finetype binary:
+Validate the table in the database. The schema here is a small one written by hand, as you would write one to correct a type FineType chose wrongly; this uses FineType's DuckDB extension (installed from DuckDB's community repository on first use, or set via `FINETYPE_DUCKDB_EXT`), not the finetype binary:
 
 ```sh arc-example needs=finetype-ext
 arc run
@@ -131,7 +133,7 @@ arc table validate sales --schema schemas/sales.json
 "valid": true
 ```
 
-Without `FINETYPE_DUCKDB_EXT`, validate the table through a Parquet export of it:
+To validate a table as a file with the `finetype` CLI instead, export it to Parquet first:
 
 ```sh arc-example needs=finetype
 arc operator record parquet_export --name export_sales --with '{"input": "sales", "dest": "build/sales.parquet"}' --description "Export sales to validate it against its schema"
@@ -182,12 +184,14 @@ arc table profile raw_orders
 | `profile` fails on a URL or a spreadsheet | Load it with a raw step, run it, and use `table_profile` |
 | `finetype <version> is older than the minimum 0.6.54` | Tell the user to upgrade finetype to 0.6.54 or later: an older one types eight-digit numbers as dates |
 | `no database for this Protocol yet` | Run the load step, then profile |
-| `<table> has no rows to infer a schema from` | The load made an empty table. Read the run record and trace it upstream before profiling again |
-| `finetype DuckDB extension not configured` | Set `FINETYPE_DUCKDB_EXT`, or validate a file: the source CSV, or a `parquet_export` of the table, with `validate` |
+| `<table> has no rows to infer a schema from` | The load made an empty table. Read the run log and trace it upstream before profiling again |
+| `could not install or load the finetype DuckDB extension` | Check network access to install the community extension, set `FINETYPE_DUCKDB_EXT` to a local extension file, or validate a file (the source CSV, or a `parquet_export` of the table) with `validate` |
 | `no schema file at <path>` or `<path> is outside the Protocol folder` from `table_validate` | Save the schema first, at `schemas/<table>.json`, and pass that path relative to the Protocol folder |
 | `profile` or `validate` over MCP cannot find a file that is in the Protocol | Those tools run from the server's working directory and take no `dir`. Pass `file` and `schema` as absolute paths (`<dir>/schemas/<table>.json`) |
 | `the schema is not valid JSON` when saving | The profile before it failed; read its error, not this one |
 | `finetype validate` or `arc table validate` exits 1 | Rows were rejected. Read the report and say what the rejects mean; `finetype validate --lenient` gives the report without the exit code (the MCP `validate` tool is lenient unless `strict` is set) |
+| A hand-written JSON Schema for `table_validate` rejects valid numeric columns | FineType's DuckDB extension checks values as text. Express numeric column rules as string regex patterns (such as `"type": "string", "pattern": "^-?[0-9]+(\\.[0-9]+)?$"`) and check numeric bounds in SQL |
+| `table_validate` over MCP times out on a table of hundreds of thousands or millions of rows | Record a filtered table covering the rows the question rests on (or export a bounded Parquet sample), validate that, and state the scope in your caveats |
 | A column's type changes when you profile again | The first sample missed part of the data. Raise `sample_size`, and trust validation over either profile |
 | The output starts with `Loading model from ...` | FineType's progress on standard error. The JSON follows it on standard output |
 | The user wants a typed DuckDB table with a reject sidecar, or a Data Package | See `references/what-finetype-teaches.md` for the route through arc |

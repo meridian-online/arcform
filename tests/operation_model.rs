@@ -127,15 +127,30 @@ fn notes(out: &Output) -> Vec<String> {
         .collect()
 }
 
-/// `arc`'s refusal on stderr, without its `error: ` prefix.
+/// `arc`'s refusal on stderr, flattened from structured `error:` / `  cause:` lines back
+/// to the single-line `Display` wording for direct comparison with `operation_model`.
 fn refusal(out: &Output) -> String {
     assert!(!out.status.success(), "arc did not refuse");
     let stderr = String::from_utf8_lossy(&out.stderr);
-    stderr
-        .trim_end()
-        .strip_prefix("error: ")
-        .unwrap_or_else(|| panic!("no `error: ` on stderr:\n{stderr}"))
-        .to_string()
+    let mut lines = stderr.trim_end().lines();
+    let head = lines
+        .next()
+        .and_then(|l| l.strip_prefix("error: "))
+        .unwrap_or_else(|| panic!("no `error: ` on stderr:\n{stderr}"));
+    let mut causes = Vec::new();
+    for line in lines {
+        if line.is_empty() || line.starts_with("hint: ") {
+            break;
+        }
+        if let Some(cause) = line.strip_prefix("  cause: ") {
+            causes.push(cause);
+        }
+    }
+    if causes.is_empty() {
+        head.to_string()
+    } else {
+        format!("{head}: {}", causes.join(": "))
+    }
 }
 
 fn cases() -> Vec<Case> {
@@ -154,9 +169,82 @@ fn cases() -> Vec<Case> {
             on: Some("orders"),
             reads: json!({}),
             name: "top_orders",
-            arguments: json!({ "count": 2, "order_by": "amount desc" }),
+            arguments: json!({ "count": 2, "offset": 1, "order_by": "amount desc" }),
             description: None,
-            flags: &["--arg", "order_by=amount desc", "--arg", "count=2"],
+            flags: &[
+                "--arg",
+                "order_by=amount desc",
+                "--arg",
+                "count=2",
+                "--arg",
+                "offset=1",
+            ],
+        },
+        Case {
+            long_name: "sample-rows",
+            on: Some("orders"),
+            reads: json!({}),
+            name: "sampled_orders",
+            arguments: json!({ "percent": 25.5, "seed": 42 }),
+            description: None,
+            flags: &["--arg", "percent=25.5", "--arg", "seed=42"],
+        },
+        Case {
+            long_name: "number-rows",
+            on: Some("orders"),
+            reads: json!({}),
+            name: "numbered_orders",
+            arguments: json!({ "column": "rn", "order_by": "amount desc", "start": 0 }),
+            description: None,
+            flags: &[
+                "--arg",
+                "column=rn",
+                "--arg",
+                "order_by=amount desc",
+                "--arg",
+                "start=0",
+            ],
+        },
+        Case {
+            long_name: "fill-rows",
+            on: Some("orders"),
+            reads: json!({}),
+            name: "filled_orders",
+            arguments: json!({ "columns": ["amount"], "direction": "up", "order_by": "id" }),
+            description: None,
+            flags: &[
+                "--arg",
+                "columns=amount",
+                "--arg",
+                "direction=up",
+                "--arg",
+                "order_by=id",
+            ],
+        },
+        Case {
+            long_name: "expand-rows",
+            on: Some("orders"),
+            reads: json!({}),
+            name: "expanded_orders",
+            arguments: json!({ "column": "amount", "keep_empty": true }),
+            description: None,
+            flags: &["--arg", "column=amount", "--arg", "keep_empty=true"],
+        },
+        Case {
+            long_name: "patch-rows",
+            on: Some("orders"),
+            reads: json!({ "patch": "returns" }),
+            name: "patched_orders",
+            arguments: json!({ "keys": ["id"], "columns": ["amount"] }),
+            description: None,
+            flags: &[
+                "--read",
+                "patch=returns",
+                "--arg",
+                "keys=id",
+                "--arg",
+                "columns=amount",
+            ],
         },
         Case {
             long_name: "join-tables",
@@ -184,6 +272,164 @@ fn cases() -> Vec<Case> {
             flags: &["--read", "other=returns"],
         },
         Case {
+            long_name: "join-positional",
+            on: Some("orders"),
+            reads: json!({ "other": "returns" }),
+            name: "side_by_side",
+            arguments: json!({ "order_by": "id asc", "prefix": "ret_" }),
+            description: None,
+            flags: &[
+                "--read",
+                "other=returns",
+                "--arg",
+                "order_by=id asc",
+                "--arg",
+                "prefix=ret_",
+            ],
+        },
+        Case {
+            long_name: "set-operation",
+            on: Some("orders"),
+            reads: json!({ "other": "returns" }),
+            name: "shared_ids",
+            arguments: json!({ "kind": "intersect", "all": true, "columns": ["id"] }),
+            description: None,
+            flags: &[
+                "--read",
+                "other=returns",
+                "--arg",
+                "kind=intersect",
+                "--arg",
+                "all=true",
+                "--arg",
+                "columns=id",
+            ],
+        },
+        Case {
+            long_name: "compare-tables",
+            on: Some("orders"),
+            reads: json!({ "other": "returns" }),
+            name: "diff_orders",
+            arguments: json!({ "keys": ["id"], "columns": ["amount"], "include_same": true }),
+            description: None,
+            flags: &[
+                "--read",
+                "other=returns",
+                "--arg",
+                "keys=id",
+                "--arg",
+                "columns=amount",
+                "--arg",
+                "include_same=true",
+            ],
+        },
+        Case {
+            long_name: "join-range",
+            on: Some("orders"),
+            reads: json!({ "other": "returns" }),
+            name: "nearest_return",
+            arguments: json!({ "on": "id", "direction": "nearest", "tolerance": "2" }),
+            description: None,
+            flags: &[
+                "--read",
+                "other=returns",
+                "--arg",
+                "on=id",
+                "--arg",
+                "direction=nearest",
+                "--arg",
+                "tolerance=2",
+            ],
+        },
+        Case {
+            long_name: "join-fuzzy",
+            on: Some("orders"),
+            reads: json!({ "other": "returns" }),
+            name: "fuzzy_orders",
+            arguments: json!({
+                "left_column": "id",
+                "metric": "levenshtein",
+                "threshold": 1,
+                "best_only": true,
+                "score_column": "dist"
+            }),
+            description: None,
+            flags: &[
+                "--read",
+                "other=returns",
+                "--arg",
+                "left_column=id",
+                "--arg",
+                "metric=levenshtein",
+                "--arg",
+                "threshold=1",
+                "--arg",
+                "best_only=true",
+                "--arg",
+                "score_column=dist",
+            ],
+        },
+        Case {
+            long_name: "group-matches",
+            on: Some("orders"),
+            reads: json!({ "nodes": "returns" }),
+            name: "grouped_orders",
+            arguments: json!({
+                "left_column": "id",
+                "right_column": "amount",
+                "node_column": "id"
+            }),
+            description: None,
+            flags: &[
+                "--read",
+                "nodes=returns",
+                "--arg",
+                "left_column=id",
+                "--arg",
+                "right_column=amount",
+                "--arg",
+                "node_column=id",
+            ],
+        },
+        Case {
+            long_name: "merge-tables",
+            on: Some("orders"),
+            reads: json!({ "other": "returns" }),
+            name: "merged_orders",
+            arguments: json!({ "mode": "upsert", "keys": ["id"], "columns": ["amount"] }),
+            description: None,
+            flags: &[
+                "--read",
+                "other=returns",
+                "--arg",
+                "mode=upsert",
+                "--arg",
+                "keys=id",
+                "--arg",
+                "columns=amount",
+            ],
+        },
+        Case {
+            long_name: "pick-survivor",
+            on: Some("orders"),
+            reads: json!({}),
+            name: "surviving_orders",
+            arguments: json!({
+                "group_by": ["id"],
+                "rules": [{ "column": "amount", "strategy": "max", "as": "max_amount" }],
+                "count_column": "n"
+            }),
+            description: None,
+            flags: &[
+                "--arg",
+                "group_by=id",
+                "--arg",
+                r#"rules=[{"column":"amount","strategy":"max","as":"max_amount"}]"#,
+                "--arg",
+                "count_column=n",
+            ],
+        },
+        Case {
             long_name: "read-file",
             on: None,
             reads: json!({}),
@@ -191,6 +437,359 @@ fn cases() -> Vec<Case> {
             arguments: json!({ "path": "/tmp/elsewhere.csv" }),
             description: None,
             flags: &["--arg", "path=/tmp/elsewhere.csv"],
+        },
+        Case {
+            long_name: "reorder-columns",
+            on: Some("orders"),
+            reads: json!({}),
+            name: "reordered",
+            arguments: json!({ "columns": ["amount", "id"], "keep_others": false }),
+            description: None,
+            flags: &["--arg", "columns=amount, id", "--arg", "keep_others=false"],
+        },
+        Case {
+            long_name: "split-column",
+            on: Some("orders"),
+            reads: json!({}),
+            name: "split_pos",
+            arguments: json!({
+                "column": "id",
+                "mode": "position",
+                "into": ["a", "b"],
+                "widths": [2, 3],
+                "starts": [1, 4],
+            }),
+            description: None,
+            flags: &[
+                "--arg",
+                "column=id",
+                "--arg",
+                "mode=position",
+                "--arg",
+                "into=a, b",
+                "--arg",
+                "widths=2, 3",
+                "--arg",
+                "starts=[1, 4]",
+            ],
+        },
+        Case {
+            long_name: "scale-column",
+            on: Some("orders"),
+            reads: json!({}),
+            name: "scaled",
+            arguments: json!({ "column": "amount", "method": "minmax", "min": -1.5, "max": 2.5 }),
+            description: None,
+            flags: &[
+                "--arg",
+                "column=amount",
+                "--arg",
+                "method=minmax",
+                "--arg",
+                "min=-1.5",
+                "--arg",
+                "max=2.5",
+            ],
+        },
+        Case {
+            long_name: "map-schema",
+            on: Some("orders"),
+            reads: json!({}),
+            name: "mapped",
+            arguments: json!({
+                "mapping": [{ "to": "total", "from": "amount", "type": "DOUBLE" }],
+                "try_cast": true,
+            }),
+            description: None,
+            flags: &[
+                "--arg",
+                r#"mapping=[{"to":"total","from":"amount","type":"DOUBLE"}]"#,
+                "--arg",
+                "try_cast=true",
+            ],
+        },
+        Case {
+            long_name: "find-similar",
+            on: Some("orders"),
+            reads: json!({ "other": "returns" }),
+            name: "nearest_returns",
+            arguments: json!({
+                "id_column": "id",
+                "columns": ["amount"],
+                "metric": "euclidean",
+                "k": 2
+            }),
+            description: None,
+            flags: &[
+                "--read",
+                "other=returns",
+                "--arg",
+                "id_column=id",
+                "--arg",
+                "columns=amount",
+                "--arg",
+                "metric=euclidean",
+                "--arg",
+                "k=2",
+            ],
+        },
+        Case {
+            long_name: "find-outliers",
+            on: Some("orders"),
+            reads: json!({}),
+            name: "flagged_orders",
+            arguments: json!({ "column": "amount", "method": "iqr", "threshold": 1.5 }),
+            description: None,
+            flags: &[
+                "--arg",
+                "column=amount",
+                "--arg",
+                "method=iqr",
+                "--arg",
+                "threshold=1.5",
+            ],
+        },
+        Case {
+            long_name: "find-itemsets",
+            on: Some("orders"),
+            reads: json!({}),
+            name: "basket_pairs",
+            arguments: json!({ "transaction_column": "id", "item_column": "amount", "min_count": 2 }),
+            description: None,
+            flags: &[
+                "--arg",
+                "transaction_column=id",
+                "--arg",
+                "item_column=amount",
+                "--arg",
+                "min_count=2",
+            ],
+        },
+        Case {
+            long_name: "evaluate-model",
+            on: Some("orders"),
+            reads: json!({}),
+            name: "eval_reg",
+            arguments: json!({
+                "actual_column": "id",
+                "predicted_column": "amount",
+                "task": "regression"
+            }),
+            description: None,
+            flags: &[
+                "--arg",
+                "actual_column=id",
+                "--arg",
+                "predicted_column=amount",
+                "--arg",
+                "task=regression",
+            ],
+        },
+        Case {
+            long_name: "build-features",
+            on: Some("orders"),
+            reads: json!({}),
+            name: "lagged_orders",
+            arguments: json!({
+                "mode": "lag_roll",
+                "columns": ["amount"],
+                "order_by": "id asc",
+                "lags": [1, 2],
+                "windows": [3]
+            }),
+            description: None,
+            flags: &[
+                "--arg",
+                "mode=lag_roll",
+                "--arg",
+                "columns=amount",
+                "--arg",
+                "order_by=id asc",
+                "--arg",
+                "lags=1,2",
+                "--arg",
+                "windows=3",
+            ],
+        },
+        Case {
+            long_name: "walk-graph",
+            on: Some("orders"),
+            reads: json!({}),
+            name: "reach_a",
+            arguments: json!({
+                "mode": "reachability",
+                "source_column": "id",
+                "target_column": "amount",
+                "start": "1"
+            }),
+            description: None,
+            flags: &[
+                "--arg",
+                "mode=reachability",
+                "--arg",
+                "source_column=id",
+                "--arg",
+                "target_column=amount",
+                "--arg",
+                "start=1",
+            ],
+        },
+        Case {
+            long_name: "fit-regression",
+            on: Some("orders"),
+            reads: json!({}),
+            name: "ols_fit",
+            arguments: json!({
+                "target_column": "amount",
+                "predictor_column": "id"
+            }),
+            description: None,
+            flags: &[
+                "--arg",
+                "target_column=amount",
+                "--arg",
+                "predictor_column=id",
+            ],
+        },
+        Case {
+            long_name: "classify-neighbours",
+            on: Some("orders"),
+            reads: json!({ "train": "returns" }),
+            name: "knn_pred",
+            arguments: json!({
+                "features": ["id"],
+                "label_column": "amount",
+                "k": 3
+            }),
+            description: None,
+            flags: &[
+                "--read",
+                "train=returns",
+                "--arg",
+                "features=id",
+                "--arg",
+                "label_column=amount",
+                "--arg",
+                "k=3",
+            ],
+        },
+        Case {
+            long_name: "resample-series",
+            on: Some("orders"),
+            reads: json!({}),
+            name: "acf_orders",
+            arguments: json!({
+                "time_column": "id",
+                "value_column": "amount",
+                "mode": "autocorrelation",
+                "max_lag": 4
+            }),
+            description: None,
+            flags: &[
+                "--arg",
+                "time_column=id",
+                "--arg",
+                "value_column=amount",
+                "--arg",
+                "mode=autocorrelation",
+                "--arg",
+                "max_lag=4",
+            ],
+        },
+        Case {
+            long_name: "read-delimited",
+            on: None,
+            reads: json!({}),
+            name: "delim_data",
+            arguments: json!({
+                "path": "../outside/orders.tsv",
+                "delimiter": "|",
+                "header": true,
+                "skip": 1,
+                "null_values": ["NA", "-"],
+            }),
+            description: None,
+            flags: &[
+                "--arg",
+                "path=../outside/orders.tsv",
+                "--arg",
+                "delimiter=|",
+                "--arg",
+                "header=true",
+                "--arg",
+                "skip=1",
+                "--arg",
+                "null_values=NA,-",
+            ],
+        },
+        Case {
+            long_name: "list-files",
+            on: None,
+            reads: json!({}),
+            name: "csv_inventory",
+            arguments: json!({
+                "path": "data/*.csv",
+                "min_size": 10,
+                "include_content": false,
+            }),
+            description: None,
+            flags: &[
+                "--arg",
+                "path=data/*.csv",
+                "--arg",
+                "min_size=10",
+                "--arg",
+                "include_content=false",
+            ],
+        },
+        Case {
+            long_name: "generate-rows",
+            on: None,
+            reads: json!({}),
+            name: "week_spine",
+            arguments: json!({
+                "mode": "dates",
+                "start_date": "2026-01-01",
+                "end_date": "2026-01-07",
+                "interval": "1 day",
+                "column": "day",
+            }),
+            description: None,
+            flags: &[
+                "--arg",
+                "mode=dates",
+                "--arg",
+                "start_date=2026-01-01",
+                "--arg",
+                "end_date=2026-01-07",
+                "--arg",
+                "interval=1 day",
+                "--arg",
+                "column=day",
+            ],
+        },
+        Case {
+            long_name: "manage-ddl",
+            on: None,
+            reads: json!({}),
+            name: "customers",
+            arguments: json!({
+                "action": "create_table",
+                "columns": [
+                    { "name": "id", "type": "INTEGER", "not_null": true },
+                    { "name": "email", "type": "VARCHAR", "unique": true },
+                ],
+                "primary_key": ["id"],
+            }),
+            description: None,
+            flags: &[
+                "--arg",
+                "action=create_table",
+                "--arg",
+                r#"columns=[{"name":"id","type":"INTEGER","not_null":true},{"name":"email","type":"VARCHAR","unique":true}]"#,
+                "--arg",
+                "primary_key=id",
+            ],
         },
     ]
 }
@@ -272,6 +871,21 @@ fn what_arc_operation_record_refuses_before_the_protocol_is_refused_in_its_words
                 "other=orders",
                 "--arg",
                 "using=id",
+            ],
+            ..base()
+        },
+        Case {
+            long_name: "patch-rows",
+            on: Some("orders"),
+            reads: json!({ "patch": "orders" }),
+            arguments: json!({ "keys": ["id"], "columns": ["amount"] }),
+            flags: &[
+                "--read",
+                "patch=orders",
+                "--arg",
+                "keys=id",
+                "--arg",
+                "columns=amount",
             ],
             ..base()
         },
