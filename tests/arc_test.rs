@@ -1105,3 +1105,48 @@ fn a_table_fixture_in_an_xlsx_file_stands_in_for_a_remote_step() {
         ),
     );
 }
+
+// A DuckDB step that makes its own schema and a table in it, from a remote connection:
+// the copy's load makes the schema too, and a later step reads the table there.
+#[cfg(unix)]
+#[test]
+fn a_table_fixture_loads_into_the_schema_its_step_made() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let tests = "- name: the summary counts the fixture\n  risk: the summary miscounts orders\n  \
+                 fixtures:\n    copy: testdata/recent.csv\n  checks:\n    \
+                 - SELECT * FROM summary WHERE n <> 2 OR total <> 5\n";
+    let p = Protocol::new(tests);
+    p.write(
+        "arcform.yaml",
+        &format!(
+            "name: orders\nconnections:\n  app_db:\n    type: postgres\n    host: 127.0.0.1\n    \
+             port: {port}\nsteps:\n  - name: copy\n    sql: copy.sql\n  - name: summary\n    \
+             sql: summary.sql\n"
+        ),
+    );
+    p.write(
+        "copy.sql",
+        "CREATE SCHEMA IF NOT EXISTS analytics;\nCREATE OR REPLACE TABLE analytics.recent AS SELECT * FROM app_db.public.orders;\n",
+    );
+    p.write(
+        "summary.sql",
+        "CREATE OR REPLACE TABLE summary AS SELECT count(*) AS n, sum(amount) AS total FROM analytics.recent;\n",
+    );
+    p.write("testdata/recent.csv", RECENT_ORDERS);
+    let tools = tempfile::tempdir().unwrap();
+    let (duckdb, log) = logging_duckdb(tools.path());
+    let (code, stdout, stderr) =
+        p.arc_test_env(&[], &[("ARC_DUCKDB_BIN", duckdb.to_str().unwrap())]);
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(
+        has_passed(&stdout, "the summary counts the fixture"),
+        "{stdout}"
+    );
+    assert!(
+        listener.accept().is_err(),
+        "the test connected to the database"
+    );
+    assert!(!calls(&log).contains("ATTACH"), "{}", calls(&log));
+}

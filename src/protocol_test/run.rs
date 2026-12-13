@@ -409,8 +409,8 @@ fn rewrite_manifest(
             ));
         }
         std::fs::create_dir_all(copy.join(STEPS_DIR)).map_err(|e| cannot(e.to_string()))?;
-        std::fs::write(copy.join(&file), table_fixture_sql(target, &placement.dest))
-            .map_err(|e| cannot(e.to_string()))?;
+        let sql = table_fixture_sql(&placement.table_schema, target, &placement.dest);
+        std::fs::write(copy.join(&file), sql).map_err(|e| cannot(e.to_string()))?;
         let Some(step) = steps.iter_mut().find_map(|step| {
             step.as_mapping_mut()
                 .filter(|m| m.get("name").and_then(Value::as_str) == Some(&placement.step_name))
@@ -456,16 +456,22 @@ fn rewrite_manifest(
 }
 
 /// The SQL that loads the placed table fixture `dest` (relative to the copy) into the
-/// table `target`: DuckDB reads the file by its extension, and an `.xlsx` through
-/// `read_xlsx`. The table and the path are quoted, so neither can end the statement; a
-/// schema-qualified target (`analytics.orders`, as a DuckDB step names it) keeps its
-/// schema, each part quoted on its own.
-fn table_fixture_sql(target: &str, dest: &str) -> String {
-    let table = target
-        .split('.')
-        .map(|part| format!("\"{}\"", part.replace('"', "\"\"")))
-        .collect::<Vec<_>>()
-        .join(".");
+/// table `table`, qualified by `schema` when it is not empty: DuckDB reads the file by
+/// its extension, and an `.xlsx` through `read_xlsx`. Every name part is quoted as one
+/// identifier and the path as a literal, so neither can end the statement, and a table
+/// named `orders.v2` stays one table. A qualified table's schema is made first if it is
+/// not there, as the step the load replaces may have made it itself.
+fn table_fixture_sql(schema: &[String], table: &str, dest: &str) -> String {
+    let quote = |part: &String| format!("\"{}\"", part.replace('"', "\"\""));
+    let mut sql = String::new();
+    let mut name: Vec<String> = schema.iter().map(quote).collect();
+    if !name.is_empty() {
+        sql.push_str(&format!(
+            "CREATE SCHEMA IF NOT EXISTS {};\n",
+            name.join(".")
+        ));
+    }
+    name.push(quote(&table.to_string()));
     let file = format!("'{}'", dest.replace('\'', "''"));
     let is_xlsx = Path::new(dest)
         .extension()
@@ -475,7 +481,11 @@ fn table_fixture_sql(target: &str, dest: &str) -> String {
     } else {
         file
     };
-    format!("CREATE OR REPLACE TABLE {table} AS SELECT * FROM {from};\n")
+    sql.push_str(&format!(
+        "CREATE OR REPLACE TABLE {} AS SELECT * FROM {from};\n",
+        name.join(".")
+    ));
+    sql
 }
 
 /// Run `arc run --force` on `copy` from this executable, one `--param` per test parameter,
@@ -886,6 +896,7 @@ LINE 1: SELECT error('x')\n         ^\n";
                 statements: None,
                 step_name: "recent_orders".into(),
                 table_target: Some("recent_orders".into()),
+                table_schema: Vec::new(),
             }],
             writes: Vec::new(),
             removed_connections: vec!["app_db".into()],
@@ -953,6 +964,7 @@ LINE 1: SELECT error('x')\n         ^\n";
                 statements: None,
                 step_name: "recent_orders".into(),
                 table_target: Some("recent_orders".into()),
+                table_schema: Vec::new(),
             }],
             writes: Vec::new(),
             removed_connections: Vec::new(),
@@ -970,17 +982,37 @@ LINE 1: SELECT error('x')\n         ^\n";
     #[test]
     fn a_table_fixtures_load_quotes_its_table_and_path() {
         assert_eq!(
-            table_fixture_sql("we\"ird", ".arc-test/fixtures/it's.json"),
+            table_fixture_sql(&[], "we\"ird", ".arc-test/fixtures/it's.json"),
             "CREATE OR REPLACE TABLE \"we\"\"ird\" AS SELECT * FROM \
              '.arc-test/fixtures/it''s.json';\n"
         );
+        // A table whose own name holds a dot is one identifier, as arc run lands it.
         assert_eq!(
-            table_fixture_sql("analytics.Orders", ".arc-test/fixtures/copy.csv"),
-            "CREATE OR REPLACE TABLE \"analytics\".\"Orders\" AS SELECT * FROM \
-             '.arc-test/fixtures/copy.csv';\n"
+            table_fixture_sql(&[], "orders.v2", ".arc-test/fixtures/orders.v2.csv"),
+            "CREATE OR REPLACE TABLE \"orders.v2\" AS SELECT * FROM \
+             '.arc-test/fixtures/orders.v2.csv';\n"
+        );
+        // A qualified one makes its schema first, catalogue included.
+        assert_eq!(
+            table_fixture_sql(
+                &["analytics".into()],
+                "Orders",
+                ".arc-test/fixtures/copy.csv"
+            ),
+            "CREATE SCHEMA IF NOT EXISTS \"analytics\";\nCREATE OR REPLACE TABLE \
+             \"analytics\".\"Orders\" AS SELECT * FROM '.arc-test/fixtures/copy.csv';\n"
         );
         assert_eq!(
-            table_fixture_sql("t", ".arc-test/fixtures/t.xlsx"),
+            table_fixture_sql(
+                &["db".into(), "analytics".into()],
+                "Orders",
+                ".arc-test/fixtures/copy.csv"
+            ),
+            "CREATE SCHEMA IF NOT EXISTS \"db\".\"analytics\";\nCREATE OR REPLACE TABLE \
+             \"db\".\"analytics\".\"Orders\" AS SELECT * FROM '.arc-test/fixtures/copy.csv';\n"
+        );
+        assert_eq!(
+            table_fixture_sql(&[], "t", ".arc-test/fixtures/t.xlsx"),
             "CREATE OR REPLACE TABLE \"t\" AS SELECT * FROM \
              read_xlsx('.arc-test/fixtures/t.xlsx');\n"
         );

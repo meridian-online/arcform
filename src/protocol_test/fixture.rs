@@ -487,6 +487,7 @@ mod tests {
             statements: statements.map(str::to_string),
             step_name: "fetch".to_string(),
             table_target: None,
+            table_schema: Vec::new(),
         }
     }
 

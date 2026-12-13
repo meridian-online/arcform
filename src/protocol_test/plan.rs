@@ -82,6 +82,10 @@ pub(crate) struct Placement {
     /// table, that table, spelt as the step makes it: the copy's step loads the placed
     /// file into it instead. `None` for a fixture standing in for a file.
     pub table_target: Option<String>,
+    /// The parts that qualify `table_target`, as a DuckDB step writes them (`analytics`,
+    /// or a catalogue then a schema), each one identifier; empty when the table is not
+    /// qualified, which a step on a connection never is.
+    pub table_schema: Vec<String>,
 }
 
 /// The folder in the copy that a table fixture lands in.
@@ -269,20 +273,23 @@ pub(crate) fn plan_test(
             }
         };
         let declared_output = declared(step, &output);
-        let (dest, table_target) = if table {
+        let (dest, table_target, table_schema) = if table {
             // The graph names a DuckDB step's table without its schema; the copy's load
             // must make it where the step made it. A step on a connection lands as the last
             // part of its target, as `arc run` lands it.
-            let target = match resolved_step_connection(manifest, step) {
+            let mut parts = match resolved_step_connection(manifest, step) {
                 None => qualified_target(dir, step, &output),
                 Some(_) => None,
-            };
+            }
+            .unwrap_or_else(|| vec![declared_output.clone()]);
+            let table = parts.pop().unwrap_or_else(|| declared_output.clone());
             (
                 table_fixture_dest(key, &step.name, fixture)?,
-                Some(target.unwrap_or_else(|| declared_output.clone())),
+                Some(table),
+                parts,
             )
         } else {
-            (declared_output.clone(), None)
+            (declared_output.clone(), None, Vec::new())
         };
         if leaves_the_folder(&dest) {
             return Err(fixture_outside(key, &dest));
@@ -300,6 +307,7 @@ pub(crate) fn plan_test(
             statements: test.breaks.get(key).cloned(),
             step_name: step.name.clone(),
             table_target,
+            table_schema,
         });
     }
     // The steps a table fixture stands in for: kept, with their query swapped for a load
@@ -517,15 +525,18 @@ pub(crate) fn plan_test(
         }
     }
 
-    // Two fixtures landing at names that differ only in case are one file on a disk that
-    // ignores case.
-    let mut landed: BTreeMap<String, &str> = BTreeMap::new();
-    for placement in &placements {
-        if let Some(other) = landed.insert(placement.dest.to_lowercase(), &placement.key) {
+    // A table fixture's files in the copy (`.arc-test/fixtures/<step>.<ext>` and
+    // `.arc-test/steps/<step>.sql`) are named after its step, so two steps whose names
+    // differ only in case would share them on a disk that ignores case.
+    let mut named: BTreeMap<String, &str> = BTreeMap::new();
+    for placement in placements.iter().filter(|p| p.table_target.is_some()) {
+        if let Some(other) = named.insert(placement.step_name.to_lowercase(), &placement.step_name)
+        {
             return Err(format!(
-                "fixture '{}' lands at {}, the same file as fixture '{other}' on a disk that \
-                 ignores case; rename one of their steps",
-                placement.key, placement.dest
+                "fixture '{}': steps '{other}' and '{}' both have a table fixture, and their \
+                 files in the test's copy would be the same on a disk that ignores case; \
+                 rename one of the steps",
+                placement.key, placement.step_name
             ));
         }
     }
@@ -637,12 +648,12 @@ impl<'a> Reach<'a> {
     }
 }
 
-/// The name, as written and with its schema, that a DuckDB SQL step's `CREATE TABLE`
-/// gives the table `table` (lowercased, as the graph names it): `analytics.Orders` for
-/// `CREATE TABLE analytics.Orders AS ...`. `None` when the file cannot be read as one
-/// such statement, or a part of the name holds a `.` of its own, and the graph's name
-/// is then used.
-fn qualified_target(dir: &Path, step: &Step, table: &str) -> Option<String> {
+/// The parts of the name, as written and with its schema, that a DuckDB SQL step's
+/// `CREATE TABLE` gives the table `table` (lowercased, as the graph names it):
+/// `analytics`, `Orders` for `CREATE TABLE analytics.Orders AS ...`. `None` when
+/// sqlparser-rs cannot read the file or no `CREATE TABLE` in it makes that table, and the
+/// graph's name, unqualified, is then used.
+fn qualified_target(dir: &Path, step: &Step, table: &str) -> Option<Vec<String>> {
     use sqlparser::ast::Statement;
     use sqlparser::dialect::DuckDbDialect;
     use sqlparser::parser::Parser;
@@ -658,8 +669,7 @@ fn qualified_target(dir: &Path, step: &Step, table: &str) -> Option<String> {
             .iter()
             .map(|part| part.as_ident().map(|ident| ident.value.clone()))
             .collect::<Option<_>>()?;
-        let names_it = parts.last()?.to_lowercase() == table;
-        (names_it && !parts.iter().any(|part| part.contains('.'))).then(|| parts.join("."))
+        (parts.last()?.to_lowercase() == table).then_some(parts)
     })
 }
 
@@ -831,6 +841,7 @@ mod tests {
             statements: statements.map(str::to_string),
             step_name: step.into(),
             table_target: None,
+            table_schema: Vec::new(),
         }
     }
 
@@ -1704,13 +1715,23 @@ mod tests {
             ("a.sql", "CREATE TABLE first AS SELECT 1 AS id"),
             ("b.sql", "CREATE TABLE second AS SELECT 2 AS id"),
         ];
-        let test = test_with(&[("Recent", "a.csv"), ("recent", "b.csv")], &[]);
-        let err = plan_manifest(&yaml, &files, &test).unwrap_err();
-        assert_eq!(
-            err,
-            "fixture 'recent' lands at .arc-test/fixtures/recent.csv, the same file as fixture \
-             'Recent' on a disk that ignores case; rename one of their steps"
-        );
+        // Different file types still share `.arc-test/steps/<step>.sql`.
+        for second in ["b.csv", "b.parquet"] {
+            let test = test_with(&[("Recent", "a.csv"), ("recent", second)], &[]);
+            let err = plan_manifest(&yaml, &files, &test).unwrap_err();
+            assert_eq!(
+                err,
+                "fixture 'recent': steps 'Recent' and 'recent' both have a table fixture, and \
+                 their files in the test's copy would be the same on a disk that ignores case; \
+                 rename one of the steps",
+                "{second}"
+            );
+        }
+        // Fixtures for files are held to the manifest's own case rules, as before.
+        let steps = "  - name: Split\n    command: \"true\"\n    produces: [build/raw/a.csv]\n  \
+                     - name: split\n    command: \"true\"\n    produces: [build/raw/b.csv]\n";
+        let test = test_with(&[("Split", "a.csv"), ("split", "b.csv")], &[]);
+        assert!(plan(steps, &[], &test).is_ok());
     }
 
     #[test]
@@ -1725,10 +1746,19 @@ mod tests {
             &test_with(&[("copy", "t.csv")], &[]),
         )
         .unwrap();
-        assert_eq!(
-            plan.placements[0].table_target.as_deref(),
-            Some("analytics.Orders")
-        );
+        assert_eq!(plan.placements[0].table_target.as_deref(), Some("Orders"));
+        assert_eq!(plan.placements[0].table_schema, ["analytics"]);
+
+        // A quoted name holding a dot is one table, unqualified.
+        let sql = "CREATE TABLE \"my.table\" AS SELECT * FROM app_db.public.orders;\n";
+        let plan = plan_manifest(
+            &yaml,
+            &[("copy.sql", sql)],
+            &test_with(&[("copy", "t.csv")], &[]),
+        )
+        .unwrap();
+        assert_eq!(plan.placements[0].table_target.as_deref(), Some("my.table"));
+        assert!(plan.placements[0].table_schema.is_empty());
 
         let yaml = format!("name: t\n{APP_DB}steps:\n{RECENT}");
         let sql = "CREATE TABLE analytics.recent AS SELECT id FROM orders";
@@ -1739,5 +1769,23 @@ mod tests {
         )
         .unwrap();
         assert_eq!(plan.placements[0].table_target.as_deref(), Some("recent"));
+        assert!(plan.placements[0].table_schema.is_empty());
+
+        // A bare query lands as its step's name, dots and all.
+        let yaml = format!(
+            "name: t\n{APP_DB}steps:\n  - name: orders.v2\n    sql: recent.sql\n    connection: app_db\n"
+        );
+        let plan = plan_manifest(
+            &yaml,
+            &[("recent.sql", RECENT_SQL)],
+            &test_with(&[("orders.v2", "t.csv")], &[]),
+        )
+        .unwrap();
+        assert_eq!(
+            plan.placements[0].table_target.as_deref(),
+            Some("orders.v2")
+        );
+        assert!(plan.placements[0].table_schema.is_empty());
+        assert_eq!(plan.placements[0].dest, ".arc-test/fixtures/orders.v2.csv");
     }
 }
