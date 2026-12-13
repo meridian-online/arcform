@@ -178,17 +178,17 @@ fn logging_duckdb(dir: &Path) -> (PathBuf, PathBuf) {
     (program, log)
 }
 
-/// A `duckdb` that says it is DuckDB 2.0.0 when asked its version, and is otherwise the
-/// real one.
+/// A `duckdb` that says it is DuckDB 2.0.0 when asked its version, and otherwise hands
+/// every call to `logging`, the logging DuckDB, so what it was asked is still logged.
 #[cfg(unix)]
-fn duckdb_saying_2_0_0(dir: &Path) -> PathBuf {
+fn duckdb_saying_2_0_0(dir: &Path, logging: &Path) -> PathBuf {
     let program = dir.join("duckdb-2.0.0");
     write_script(
         &program,
         &format!(
             "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'v2.0.0 (Kyoto) d54cbbe3df'; exit 0; fi\n\
              exec '{}' \"$@\"\n",
-            real_duckdb().display()
+            logging.display()
         ),
     );
     program
@@ -331,17 +331,22 @@ fn a_sqlite_connection_joins_a_local_table_and_reruns_only_when_its_file_changes
         );
     }
 
-    // Cy moves to New Zealand: every step reading the file runs again, and the one that
-    // does not stays clean.
+    // Cy moves to New Zealand: every step reading the file runs again (the view over it
+    // and the check included), and the one that does not stays clean.
     p.sqlite("ATTACH 'data/crm.sqlite' AS s (TYPE sqlite); UPDATE s.customers SET country = 'NZ' WHERE id = 3;");
     let third = p.run().ok();
     assert_eq!(
         common::step_outcome(&third.stdout, "orders"),
         "skip: hash_clean"
     );
-    for name in ["combined", "au_customers"] {
+    for name in ["combined", "au_customers", "v_crm"] {
         assert_eq!(common::step_outcome(&third.stdout, name), "ran", "{name}");
     }
+    assert!(
+        third.stdout.contains("Checked every_order_has_a_customer"),
+        "{}",
+        third.stdout
+    );
     assert_eq!(
         step(&p.newest_record(), "totals")["measure"]["values"],
         json!({"totals.countries": 2.0, "totals.total": 22.0})
@@ -555,10 +560,11 @@ fn protocol_read_reports_connections_without_opening_a_database() {
 // Refused before step 1
 // ---------------------------------------------------------------------------------------
 
-/// Run a Protocol with one step on a connection of `ty` (with `settings`), and assert the
-/// run is refused before any step with `cause`, reaching nothing.
+/// Run a Protocol with one step on a connection of `ty` (with `settings`), on the real
+/// DuckDB or, with `claims_2_0_0`, on one that says it is 2.0.0, and assert the run is
+/// refused before any step with `cause`, reaching nothing.
 #[cfg(unix)]
-fn refused_before_step_1(ty: &str, settings: &str, duckdb: Option<&Path>, cause: &str) {
+fn refused_before_step_1(ty: &str, settings: &str, claims_2_0_0: bool, cause: &str) {
     let p = Protocol::new(&format!(
         "name: warehouse\nconnections:\n  wh:\n    type: {ty}\n{settings}steps:\n  \
          - name: pull\n    sql: pull.sql\n    connection: wh\n"
@@ -566,7 +572,11 @@ fn refused_before_step_1(ty: &str, settings: &str, duckdb: Option<&Path>, cause:
     p.write("pull.sql", "SELECT 1 AS x\n");
     let tools = tempfile::tempdir().unwrap();
     let (logging, log) = logging_duckdb(tools.path());
-    let program = duckdb.unwrap_or(&logging);
+    let program = if claims_2_0_0 {
+        duckdb_saying_2_0_0(tools.path(), &logging)
+    } else {
+        logging
+    };
     let out = p.arc(&["run"], &[("ARC_DUCKDB_BIN", program.to_str().unwrap())]);
     assert_eq!(out.code, Some(1), "{ty}: {}", out.both());
     assert!(
@@ -575,7 +585,12 @@ fn refused_before_step_1(ty: &str, settings: &str, duckdb: Option<&Path>, cause:
         out.both()
     );
     assert!(!out.stdout.contains("Ran pull"), "{ty}: {}", out.both());
-    assert!(!calls(&log).contains("ATTACH"), "{ty}: {}", calls(&log));
+    let calls = calls(&log);
+    assert!(
+        calls.contains("call: "),
+        "{ty}: the logging DuckDB never ran"
+    );
+    assert!(!calls.contains("ATTACH"), "{ty}: {calls}");
 }
 
 // A community extension's connection type is refused until its extension is on the
@@ -586,14 +601,14 @@ fn a_community_extension_connection_is_refused_until_vetted() {
     refused_before_step_1(
         "bigquery",
         "    database: project\n",
-        None,
+        false,
         "connection 'wh' needs the bigquery extension from community, and bigquery is not on \
          the vetted list as a community extension",
     );
     refused_before_step_1(
         "snowflake",
         "    host: account\n",
-        None,
+        false,
         "connection 'wh' needs the snowflake extension from community, and snowflake is not \
          on the vetted list as a community extension",
     );
@@ -604,13 +619,11 @@ fn a_community_extension_connection_is_refused_until_vetted() {
 #[cfg(unix)]
 #[test]
 fn an_aws_repository_connection_is_refused_on_every_duckdb() {
-    let tools = tempfile::tempdir().unwrap();
-    let old = duckdb_saying_2_0_0(tools.path());
     for ty in ["athena", "redshift"] {
         refused_before_step_1(
             ty,
             "    database: db\n",
-            Some(&old),
+            true,
             &format!(
                 "connection 'wh' needs the {ty} extension from the AWS extension repository, \
                  which needs DuckDB >=2.0.1, and this engine is DuckDB 2.0.0"
@@ -619,7 +632,7 @@ fn an_aws_repository_connection_is_refused_on_every_duckdb() {
         refused_before_step_1(
             ty,
             "    database: db\n",
-            None,
+            false,
             &format!(
                 "connection 'wh' needs the {ty} extension, and arc has pinned no public key \
                  for the AWS extension repository yet, so it cannot install from it"
@@ -728,6 +741,50 @@ fn a_break_on_a_table_fixture_under_engine_postgres_is_checked_against_its_contr
     let calls = calls(&log);
     assert!(calls.contains("call: "), "the logging DuckDB never ran");
     assert!(!calls.contains("ATTACH"), "{calls}");
+}
+
+// Under `engine: duckdb`, a step on a declared remote connection with no fixture fails its
+// test at planning, naming the step and the connection: nothing connects to the database
+// and no DuckDB attaches it.
+#[cfg(unix)]
+#[test]
+fn arc_test_refuses_an_unfixtured_step_on_a_declared_connection() {
+    let (listener, port) = closed_port();
+    let p = Protocol::new(&format!(
+        "name: orders\nengine: duckdb\nconnections:\n  app_db:\n    type: postgres\n    \
+         host: 127.0.0.1\n    port: {port}\nsteps:\n  - name: recent_orders\n    \
+         sql: recent.sql\n    connection: app_db\n"
+    ));
+    p.write("recent.sql", "SELECT id, amount FROM public.orders\n");
+    p.write(
+        "tests.yaml",
+        "- name: no fixture\n  risk: the test reaches the database\n",
+    );
+    let tools = tempfile::tempdir().unwrap();
+    let (duckdb, log) = logging_duckdb(tools.path());
+    let dir = p.dir();
+    let out = p.arc(
+        &["test", "--dir", dir.to_str().unwrap()],
+        &[("ARC_DUCKDB_BIN", duckdb.to_str().unwrap())],
+    );
+    assert_eq!(out.code, Some(1), "{}", out.both());
+    assert!(
+        out.stdout.contains(
+            "step 'recent_orders' runs its query on connection 'app_db', which a test cannot \
+             reach; give the step a table fixture under fixtures:"
+        ),
+        "{}",
+        out.both()
+    );
+    assert!(
+        out.stdout
+            .lines()
+            .any(|l| l.starts_with("     Failed no fixture in ")),
+        "{}",
+        out.both()
+    );
+    assert_untouched(&listener);
+    assert!(!calls(&log).contains("ATTACH"), "{}", calls(&log));
 }
 
 // ---------------------------------------------------------------------------------------
