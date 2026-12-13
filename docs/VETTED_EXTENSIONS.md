@@ -50,7 +50,7 @@ A Protocol's `connections:` (see `docs/ARCHITECTURE.md`, "Connections to other d
 |---|---|---|---|
 | `postgres` | `postgres` | `core` | installs and loads it |
 | `mysql` | `mysql` | `core` | installs and loads it |
-| `sqlite` | `sqlite` (and `httpfs` when `path:` is an `s3://` or `http(s)://` URL) | `core` | installs and loads them |
+| `sqlite` | `sqlite` (`path:` is always a local file; a URL is refused) | `core` | installs and loads it |
 | `ducklake` | `ducklake` (and `httpfs` when the catalogue path or `options.data_path` is an `s3://` or `http(s)://` URL, or when the connection declares `credentials:`) | `core` | installs and loads them |
 | `motherduck` | `motherduck` | `core` | installs and loads it; refuses a connection with no token |
 | `duckdb` | none (`httpfs` when `path:` is an `s3://` or `http(s)://` URL) | `core` | attaches the file, loading `httpfs` for a URL |

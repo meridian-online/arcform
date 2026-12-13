@@ -149,15 +149,16 @@ impl ConnectionType {
     }
 
     /// Whether a connection of this type with `path` reads a file on this machine, which
-    /// the asset graph then tracks as a file. A `sqlite` connection always does; a
-    /// `duckdb` or `ducklake` one does when its path names no URL or other scheme.
+    /// the asset graph then tracks as a file. A `sqlite` connection always does (a URL is
+    /// refused at validation); a `duckdb` one does when its path names no URL or other
+    /// scheme, and a `ducklake` one when its catalogue path, read without an optional
+    /// `ducklake:` prefix ([`ducklake_catalogue`]), names none.
     pub fn is_local_file(&self, path: Option<&str>) -> bool {
+        let local = |p: &str| !p.is_empty() && (is_windows_path(p) || !p.contains(':'));
         match self {
             Self::Sqlite => true,
-            Self::Duckdb | Self::Ducklake => path.is_some_and(|p| {
-                let p = p.trim();
-                !p.is_empty() && (is_windows_path(p) || !p.contains(':'))
-            }),
+            Self::Duckdb => path.is_some_and(|p| local(p.trim())),
+            Self::Ducklake => path.is_some_and(|p| local(ducklake_catalogue(p))),
             _ => false,
         }
     }
@@ -224,7 +225,13 @@ pub(crate) fn connection_catalog(manifest: &Manifest) -> ConnectionCatalog {
         .map(|(name, conn)| {
             let target = match &conn.path {
                 Some(path) if conn.r#type.is_local_file(Some(path)) => {
-                    ConnectionAssetTarget::LocalFile(path.clone())
+                    // A ducklake catalogue is the file without its `ducklake:` prefix.
+                    let file = if conn.r#type == ConnectionType::Ducklake {
+                        ducklake_catalogue(path).to_string()
+                    } else {
+                        path.clone()
+                    };
+                    ConnectionAssetTarget::LocalFile(file)
                 }
                 _ => ConnectionAssetTarget::Remote,
             };
@@ -328,6 +335,16 @@ fn refuse(message: String) -> Error {
     Error::ManifestValidation(message)
 }
 
+/// A ducklake connection's catalogue path: trimmed, without an optional `ducklake:`
+/// prefix in any case, so `ducklake:meta.ducklake`, `DuckLake:meta.ducklake` and
+/// `meta.ducklake` name one file.
+pub(crate) fn ducklake_catalogue(path: &str) -> &str {
+    let path = path.trim();
+    path.get(..9)
+        .filter(|head| head.eq_ignore_ascii_case("ducklake:"))
+        .map_or(path, |_| path[9..].trim_start())
+}
+
 /// Whether a path names a MotherDuck database (`md:` or `motherduck:`, in any case).
 fn names_motherduck(path: &str) -> bool {
     let path = path.trim();
@@ -347,11 +364,7 @@ pub(crate) fn motherduck_field(conn: &Connection) -> Option<&'static str> {
     match conn.r#type {
         ConnectionType::Duckdb => path.is_some_and(names_motherduck).then_some("path"),
         ConnectionType::Ducklake => {
-            let catalogue = path.map(|p| {
-                p.get(..9)
-                    .filter(|head| head.eq_ignore_ascii_case("ducklake:"))
-                    .map_or(p, |_| &p[9..])
-            });
+            let catalogue = path.map(ducklake_catalogue);
             if catalogue.is_some_and(names_motherduck) {
                 Some("path")
             } else if conn
@@ -481,6 +494,17 @@ fn validate_connection(manifest: &Manifest, name: &str, conn: &Connection) -> Re
                  manifest; name an environment variable under credentials: instead"
             )));
         }
+        if conn
+            .options
+            .get(key)
+            .is_some_and(|value| holds_inline_secret(value))
+        {
+            return Err(refuse(format!(
+                "{at}.options.{key}: the value carries a password, token or login; keep it \
+                 out of the manifest and name an environment variable under credentials: \
+                 instead"
+            )));
+        }
         if !kind.option_keys().contains(&key.as_str()) {
             let allowed = if kind.option_keys().is_empty() {
                 "it takes none".to_string()
@@ -509,6 +533,15 @@ fn validate_connection(manifest: &Manifest, name: &str, conn: &Connection) -> Re
             if blank(&conn.path) {
                 return Err(refuse(format!(
                     "{at}: a {type_name} connection needs path: the database file"
+                )));
+            }
+            if kind == ConnectionType::Sqlite
+                && conn.path.as_deref().is_some_and(|p| p.contains("://"))
+            {
+                return Err(refuse(format!(
+                    "{at}.path: a sqlite connection reads a file on this machine, not a URL; \
+                     download the file first, or use a duckdb connection for a remote \
+                     DuckDB file"
                 )));
             }
             for (set, field) in [(conn.host.is_some(), "host"), (conn.port.is_some(), "port")] {
@@ -929,6 +962,100 @@ steps:
 
         let duckdb = load(HEAD).unwrap();
         assert!(connection_catalog(&duckdb).is_empty());
+    }
+
+    #[test]
+    fn a_ducklake_catalogue_reads_the_same_with_or_without_its_prefix() {
+        for path in [
+            "ducklake:meta.ducklake",
+            "DuckLake:meta.ducklake",
+            " meta.ducklake ",
+        ] {
+            assert!(ConnectionType::Ducklake.is_local_file(Some(path)), "{path}");
+            let manifest = load(&with_connection(&format!(
+                "  lake:\n    type: ducklake\n    path: \"{path}\"\n"
+            )))
+            .unwrap();
+            assert_eq!(
+                connection_catalog(&manifest)["lake"],
+                ConnectionAssetTarget::LocalFile("meta.ducklake".to_string()),
+                "{path}"
+            );
+        }
+        for path in ["ducklake:postgres:dbname=meta", "s3://bucket/meta.ducklake"] {
+            assert!(
+                !ConnectionType::Ducklake.is_local_file(Some(path)),
+                "{path}"
+            );
+            let manifest = load(&with_connection(&format!(
+                "  lake:\n    type: ducklake\n    path: \"{path}\"\n"
+            )))
+            .unwrap();
+            assert_eq!(
+                connection_catalog(&manifest)["lake"],
+                ConnectionAssetTarget::Remote,
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_sqlite_url_is_refused() {
+        for path in [
+            "https://host/crm.sqlite",
+            "s3://bucket/crm.sqlite",
+            "http://h/x.db",
+        ] {
+            let err = refused(&with_connection(&format!(
+                "  crm:\n    type: sqlite\n    path: \"{path}\"\n"
+            )));
+            assert!(err.contains("connections.crm.path"), "{path}: {err}");
+            assert!(err.contains("not a URL"), "{path}: {err}");
+        }
+        load(&with_connection(
+            "  crm:\n    type: duckdb\n    path: https://h/x.duckdb\n",
+        ))
+        .expect("a duckdb connection may read a remote file");
+    }
+
+    #[test]
+    fn an_option_value_carrying_a_secret_is_refused_without_echoing_it() {
+        for (kind, key, value) in [
+            ("ducklake", "data_path", "https://user:p4ss@host/lake"),
+            ("ducklake", "data_path", "s3://bucket/lake?token=p4ss"),
+            ("postgres", "sslmode", "require password=p4ss"),
+        ] {
+            let path = if kind == "ducklake" {
+                "    path: meta.ducklake\n"
+            } else {
+                ""
+            };
+            let err = refused(&with_connection(&format!(
+                "  c:\n    type: {kind}\n{path}    options:\n      {key}: \"{value}\"\n"
+            )));
+            assert!(
+                err.contains(&format!("connections.c.options.{key}")),
+                "{err}"
+            );
+            assert!(err.contains("credentials:"), "{err}");
+            assert!(!err.contains("p4ss"), "echoed: {err}");
+        }
+        for (kind, key, value) in [
+            ("ducklake", "data_path", "s3://bucket/lake/"),
+            ("ducklake", "data_path", "data/author=x/"),
+            ("postgres", "sslmode", "require"),
+            ("mysql", "ssl_ca", "/etc/ssl/certs/ca.pem"),
+        ] {
+            let path = if kind == "ducklake" {
+                "    path: meta.ducklake\n"
+            } else {
+                ""
+            };
+            load(&with_connection(&format!(
+                "  c:\n    type: {kind}\n{path}    options:\n      {key}: \"{value}\"\n"
+            )))
+            .unwrap_or_else(|e| panic!("{key}={value} should load: {e}"));
+        }
     }
 
     #[test]

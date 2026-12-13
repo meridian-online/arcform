@@ -1431,6 +1431,27 @@ mod tests {
     }
 
     #[test]
+    fn a_ducklake_catalogue_with_its_prefix_stays_in_the_copy() {
+        let step = "steps:\n  - name: s\n    command: \"true\"\n";
+        for path in [
+            "ducklake:meta.ducklake",
+            "DuckLake:meta.ducklake",
+            "meta.ducklake",
+        ] {
+            let yaml = format!(
+                "name: t\nconnections:\n  lake:\n    type: ducklake\n    path: {path}\n{step}"
+            );
+            let plan = plan_manifest(&yaml, &[], &test_with(&[], &[])).unwrap();
+            assert!(plan.removed_connections.is_empty(), "{path}");
+        }
+        let yaml = format!(
+            "name: t\nconnections:\n  lake:\n    type: ducklake\n    path: ducklake:../meta.ducklake\n{step}"
+        );
+        let err = plan_manifest(&yaml, &[], &test_with(&[], &[])).unwrap_err();
+        assert!(err.contains("outside the Protocol's folder"), "{err}");
+    }
+
+    #[test]
     fn table_fixture_replaces_single_table_remote_step() {
         let files = [("recent.sql", RECENT_SQL)];
         let yaml = format!("name: t\n{APP_DB}steps:\n{RECENT}");

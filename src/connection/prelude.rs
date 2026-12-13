@@ -11,7 +11,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use super::{Connection, ConnectionType, is_windows_path, motherduck_field};
+use super::{Connection, ConnectionType, ducklake_catalogue, is_windows_path, motherduck_field};
 use crate::error::{Error, Result};
 use crate::manifest::{Manifest, Step};
 
@@ -712,7 +712,8 @@ fn attach(
                 return Err(format!("a {type_name} connection needs path:"));
             };
             attach_target = local_path(protocol_dir, path, kind.is_local_file(Some(path)));
-            if is_http_or_s3(path) {
+            // A sqlite path is always a file here; only a duckdb file can be remote.
+            if kind == ConnectionType::Duckdb && is_http_or_s3(path) {
                 needs.push(HTTPFS);
             }
             if kind == ConnectionType::Sqlite {
@@ -725,7 +726,7 @@ fn attach(
                     "a ducklake connection needs path: the catalogue's metadata database".into(),
                 );
             };
-            let path = path.strip_prefix("ducklake:").unwrap_or(path);
+            let path = ducklake_catalogue(path);
             let local = kind.is_local_file(Some(path));
             attach_target = format!("ducklake:{}", local_path(protocol_dir, path, local));
             let data_path = option("data_path").map(|p| {
@@ -759,14 +760,23 @@ fn attach(
             }
         }
         ConnectionType::Motherduck => {
-            attach_target = match (conn.path.as_deref(), conn.database.as_deref()) {
-                (Some(path), _) if path.starts_with("md:") => path.to_string(),
-                (Some(path), _) => format!("md:{path}"),
-                (None, Some(db)) => format!("md:{db}"),
-                (None, None) => {
-                    return Err("a motherduck connection needs database: or path:".into());
-                }
+            // Path before database, skipping a blank one; a name already carrying `md:` or
+            // `motherduck:`, in any case, is written once as `md:<name>`.
+            fn named(v: &Option<String>) -> Option<&str> {
+                v.as_deref().map(str::trim).filter(|v| !v.is_empty())
+            }
+            let Some(name) = named(&conn.path).or_else(|| named(&conn.database)) else {
+                return Err("a motherduck connection needs database: or path:".into());
             };
+            let bare = ["md:", "motherduck:"]
+                .iter()
+                .find_map(|prefix| {
+                    name.get(..prefix.len())
+                        .filter(|head| head.eq_ignore_ascii_case(prefix))
+                        .map(|_| &name[prefix.len()..])
+                })
+                .unwrap_or(name);
+            attach_target = format!("md:{bare}");
             // Without a token the motherduck extension opens a browser login, which an
             // unattended run must never do.
             let token = creds.get("token").or_else(|| {
@@ -1738,6 +1748,69 @@ steps:
         assert!(!shown.contains("s3cr3t"), "{shown}");
         assert!(shown.contains("MOTHERDUCK_TOKEN"), "keeps names: {shown}");
         assert!(shown.contains("GOOGLE_APPLICATION_CREDENTIALS"), "{shown}");
+    }
+
+    #[test]
+    fn a_motherduck_target_is_written_once_as_md_name() {
+        for (fields, target) in [
+            ("database: sales", "md:sales"),
+            ("path: sales", "md:sales"),
+            ("path: md:sales", "md:sales"),
+            ("path: MD:sales", "md:sales"),
+            ("path: motherduck:sales", "md:sales"),
+            ("path: MotherDuck:sales", "md:sales"),
+            ("database: md:sales", "md:sales"),
+            ("path: \"  \"\n    database: sales", "md:sales"),
+            ("path: \" md:sales \"", "md:sales"),
+        ] {
+            let yaml = with_connection(&format!("  md:\n    type: motherduck\n    {fields}\n"));
+            let p = prelude(&yaml, &[("MOTHERDUCK_TOKEN", "tok")], &strict()).expect("builds");
+            let attach = attaches(&p);
+            assert_eq!(attach.len(), 1, "{fields}: {attach:?}");
+            assert!(
+                attach[0].starts_with(&format!("ATTACH '{target}' AS")),
+                "{fields}: {}",
+                attach[0]
+            );
+        }
+    }
+
+    #[test]
+    fn a_sqlite_connection_never_loads_httpfs() {
+        // Validation refuses a sqlite URL; a hand-built one still gets no httpfs.
+        let yaml = with_connection("  crm:\n    type: sqlite\n    path: data/crm.sqlite\n");
+        let mut manifest = load(&yaml).expect("manifest loads");
+        manifest.connections.get_mut("crm").unwrap().path = Some("https://h/crm.sqlite".into());
+        let p = connection_prelude(&manifest, Path::new(PROTOCOL_DIR), &env(&[]), &strict())
+            .expect("builds");
+        let names: Vec<&str> = p
+            .required_extensions
+            .iter()
+            .map(|e| e.name.as_str())
+            .collect();
+        assert_eq!(names, ["sqlite"]);
+        let duck = with_connection("  lake:\n    type: duckdb\n    path: https://h/x.duckdb\n");
+        let p = prelude(&duck, &[], &strict()).expect("builds");
+        assert!(p.required_extensions.iter().any(|e| e.name == "httpfs"));
+    }
+
+    #[test]
+    fn a_ducklake_catalogue_attaches_the_same_with_or_without_its_prefix() {
+        let mut targets = Vec::new();
+        for path in [
+            "ducklake:meta.ducklake",
+            "DuckLake:meta.ducklake",
+            "meta.ducklake",
+        ] {
+            let yaml = with_connection(&format!("  lake:\n    type: ducklake\n    path: {path}\n"));
+            let p = prelude(&yaml, &[], &strict()).expect("builds");
+            targets.push(attaches(&p)[0].to_string());
+        }
+        assert!(
+            targets[0].contains("'ducklake:/work/shop/meta.ducklake'"),
+            "{targets:?}"
+        );
+        assert!(targets.iter().all(|t| *t == targets[0]), "{targets:?}");
     }
 
     #[test]
