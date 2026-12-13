@@ -42,14 +42,20 @@ pub(crate) fn run_tests(
         tests.retain(|t| t.name == name);
     }
     let manifest = Manifest::load(dir)?;
-    // A break and an inline check are SQL arc runs on DuckDB too, so a test with either is
-    // refused as a run is, once and before any test.
-    manifest.refuse_engine_arc_cannot_run(
+    // A break and an inline check are SQL arc runs too, so a test with either is refused as
+    // a run is, once and before any test.
+    crate::connection::refuse_unrunnable_engine(
+        &manifest,
         tests
             .iter()
             .any(|t| !t.breaks.is_empty() || !t.checks.is_empty()),
     )?;
     let graph = AssetGraph::build(&manifest, dir);
+    // A step on a connection whose SQL is not one query arc can send there is refused by
+    // name, once and before any test, as `arc run` refuses it.
+    if !graph.passthrough_refusals.is_empty() {
+        return Err(Error::SqlReader(graph.passthrough_refusals.join("\n")));
+    }
     let mut results = Vec::with_capacity(tests.len());
     for test in &tests {
         let result = run::run_test(dir, &manifest, &graph, test, &DuckDbEngine);

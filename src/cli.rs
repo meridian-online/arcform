@@ -3294,6 +3294,9 @@ fn format_protocol_reading_summary(reading: &crate::protocol_reading::ProtocolRe
         if let Some(op) = &step.operator {
             details.push(format!("{}@{}", op.name, op.version));
         }
+        if let Some(connection) = &step.connection {
+            details.push(format!("on {connection}"));
+        }
         if !step.statements.is_empty() {
             let suffix = if step.statements.len() == 1 { "" } else { "s" };
             details.push(format!("{} statement{suffix}", step.statements.len()));
@@ -3317,6 +3320,22 @@ fn format_protocol_reading_summary(reading: &crate::protocol_reading::ProtocolRe
             let _ = writeln!(out, "  {} [{}]", step.name, kind);
         } else {
             let _ = writeln!(out, "  {} [{}]: {}", step.name, kind, details.join("; "));
+        }
+    }
+    if !reading.connections.is_empty() {
+        let _ = writeln!(out, "connections ({}):", reading.connections.len());
+        for connection in &reading.connections {
+            let access = if connection.read_only {
+                "read-only"
+            } else {
+                "read-write"
+            };
+            let _ = writeln!(
+                out,
+                "  {} ({}, {access})",
+                connection.name,
+                connection.r#type.canonical_name()
+            );
         }
     }
     if !reading.assets.is_empty() {
@@ -5152,6 +5171,54 @@ mod tests {
         }
     }
 
+    // A step on a connection says so, and the Protocol's connections are listed by name,
+    // type and access.
+    #[test]
+    fn protocol_reading_summary_names_connections() {
+        use crate::connection::{ConnectionDescriptor, ConnectionType};
+        use crate::protocol_reading::{Declared, ProtocolReading, StepKind, StepReading};
+
+        let descriptor = |name: &str, r#type, read_only| ConnectionDescriptor {
+            name: name.to_string(),
+            r#type,
+            read_only,
+            host: None,
+            port: None,
+            database: None,
+            schema: None,
+            path: None,
+            options: Default::default(),
+        };
+        let reading = ProtocolReading {
+            name: "shop".to_string(),
+            steps: vec![StepReading {
+                name: "recent".to_string(),
+                kind: StepKind::Sql,
+                operator: None,
+                statements: Vec::new(),
+                reads: vec!["app_db.orders".to_string()],
+                creates: vec!["recent".to_string()],
+                changes: Vec::new(),
+                sources: Vec::new(),
+                depends_on: Declared::Absent,
+                produces: Declared::Absent,
+                connection: Some("app_db".to_string()),
+            }],
+            assets: Vec::new(),
+            warnings: Vec::new(),
+            connections: vec![
+                descriptor("app_db", ConnectionType::Postgres, true),
+                descriptor("crm", ConnectionType::Sqlite, false),
+            ],
+        };
+        assert_eq!(
+            format_protocol_reading_summary(&reading),
+            "protocol: shop\nsteps (1):\n  \
+             recent [sql]: on app_db; reads app_db.orders; creates recent\n\
+             connections (2):\n  app_db (postgres, read-only)\n  crm (sqlite, read-write)\n"
+        );
+    }
+
     #[test]
     fn write_protocol_reading_summary_renders_all_step_kinds_assets_and_warnings() {
         use crate::protocol_reading::{
@@ -5164,6 +5231,7 @@ mod tests {
             steps: Vec::new(),
             assets: Vec::new(),
             warnings: Vec::new(),
+            connections: Vec::new(),
         };
         assert_eq!(
             format_protocol_reading_summary(&empty),
@@ -5195,6 +5263,7 @@ mod tests {
                     sources: Vec::new(),
                     depends_on: Declared::Absent,
                     produces: Declared::Absent,
+                    connection: None,
                 },
                 StepReading {
                     name: "load".to_string(),
@@ -5207,6 +5276,7 @@ mod tests {
                     sources: Vec::new(),
                     depends_on: Declared::Absent,
                     produces: Declared::Absent,
+                    connection: None,
                 },
                 StepReading {
                     name: "patch".to_string(),
@@ -5222,6 +5292,7 @@ mod tests {
                         "items".to_string(),
                     ]),
                     produces: Declared::Empty,
+                    connection: None,
                 },
                 StepReading {
                     name: "export".to_string(),
@@ -5238,6 +5309,7 @@ mod tests {
                     sources: Vec::new(),
                     depends_on: Declared::Absent,
                     produces: Declared::Names(vec!["orders.parquet".to_string()]),
+                    connection: None,
                 },
                 StepReading {
                     name: "note".to_string(),
@@ -5250,6 +5322,7 @@ mod tests {
                     sources: Vec::new(),
                     depends_on: Declared::Empty,
                     produces: Declared::Absent,
+                    connection: None,
                 },
                 StepReading {
                     name: "verify".to_string(),
@@ -5262,6 +5335,7 @@ mod tests {
                     sources: Vec::new(),
                     depends_on: Declared::Absent,
                     produces: Declared::Absent,
+                    connection: None,
                 },
                 StepReading {
                     name: "count".to_string(),
@@ -5274,6 +5348,7 @@ mod tests {
                     sources: Vec::new(),
                     depends_on: Declared::Absent,
                     produces: Declared::Absent,
+                    connection: None,
                 },
             ],
             assets: vec![
@@ -5291,6 +5366,7 @@ mod tests {
                 },
             ],
             warnings: vec!["step 'load': unread statement".to_string()],
+            connections: Vec::new(),
         };
         assert_eq!(
             format_protocol_reading_summary(&full),

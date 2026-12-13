@@ -5,6 +5,7 @@ use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
+use crate::connection::RequiredExtension;
 use crate::contract::{SkippedInstall, UnreportedExtensions};
 use crate::duckdb_lineage::Refusal;
 use crate::duckdb_tokens::{BatchTokens, FileTokens, Token, TokenCache, to_tok};
@@ -192,7 +193,8 @@ pub trait Engine {
     /// `timeout` is the maximum duration before the step is killed.
     /// When the step passes and its DuckDB process answers which extensions it loaded, sets
     /// `loaded` to `Some(extensions)` (even when empty); a step that fails, times out, or
-    /// gives no answer leaves `loaded` as `None`.
+    /// gives no answer leaves `loaded` as `None`. `extra` carries the connection prelude
+    /// the process runs first, and what it needs; [`SqlExecutionExtra::none`] adds nothing.
     fn execute_sql(
         &self,
         db_path: &Path,
@@ -200,6 +202,7 @@ pub trait Engine {
         env: &HashMap<String, String>,
         timeout: Option<Duration>,
         loaded: &mut Option<Vec<(String, ReportedExtension)>>,
+        extra: SqlExecutionExtra<'_>,
     ) -> Result<StepOutput>;
 
     /// Execute a raw shell command.
@@ -542,6 +545,194 @@ impl Drop for AnswerDir {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
     }
+}
+
+/// What a SQL step's DuckDB process needs beyond its own file to reach the Protocol's
+/// connections: the session prelude it runs first, the variables and files the prelude
+/// reads, and the secret values nothing it prints may carry. [`SqlExecutionExtra::none`]
+/// for a Protocol with no connection, which runs exactly as it did before connections.
+#[derive(Clone, Copy)]
+pub(crate) struct SqlExecutionExtra<'a> {
+    /// The prelude's statements, run in the same process before the step's own.
+    pub prelude_sql: Option<&'a str>,
+    /// Variables the prelude reads, set on the DuckDB process and on nothing else.
+    pub env_vars: &'a BTreeMap<String, String>,
+    /// Files written at mode 0600 in the process's temporary directory, each path bound to
+    /// its variable, and removed when the process exits.
+    pub temp_files: &'a [crate::connection::PreludeTempFile],
+    /// Values replaced by `[redacted]` in anything the process prints that arc keeps.
+    pub secrets_to_scrub: &'a [String],
+}
+
+impl SqlExecutionExtra<'static> {
+    /// No prelude, no variables, no files and nothing to scrub.
+    pub(crate) fn none() -> Self {
+        static NO_VARS: BTreeMap<String, String> = BTreeMap::new();
+        SqlExecutionExtra {
+            prelude_sql: None,
+            env_vars: &NO_VARS,
+            temp_files: &[],
+            secrets_to_scrub: &[],
+        }
+    }
+}
+
+/// A connection credential shorter than this is too likely to match ordinary text by
+/// chance (`1`, `on`), so it is not scrubbed. The heuristic secrets a published run log is
+/// refused for keep their own, longer floor there.
+pub(crate) const MIN_SCRUBBED_LEN: usize = 4;
+
+/// A value arc did not write itself but treats as a secret (a dotenv value whose name looks
+/// secret, a credential an extension reads from the environment) shorter than this is too
+/// likely to match by chance (`true`, `1`), so it is neither scrubbed nor refused in a
+/// published record.
+pub(crate) const MIN_HEURISTIC_SECRET_LEN: usize = 8;
+
+/// What stands in for a secret value scrubbed from text arc keeps or prints.
+pub(crate) const SCRUBBED: &str = "[redacted]";
+
+/// Every form a credential takes in the session prelude, as DuckDB may print it back: as
+/// resolved, as a SQL string literal writes it (`'` doubled), as a libpq connection
+/// string writes it (`\` and `'` escaped with `\`), and that connection string inside a
+/// SQL literal. A credential over several lines (a service-account file) also goes line
+/// by line, since DuckDB's output is scrubbed a line at a time.
+fn secret_forms(secrets: &[String]) -> Vec<String> {
+    let mut forms: Vec<String> = Vec::new();
+    for secret in secrets {
+        let conninfo = secret.replace('\\', "\\\\").replace('\'', "\\'");
+        let mut add = |form: String| {
+            if form.len() >= MIN_SCRUBBED_LEN && !forms.contains(&form) {
+                forms.push(form);
+            }
+        };
+        add(secret.clone());
+        add(secret.replace('\'', "''"));
+        add(conninfo.clone());
+        add(conninfo.replace('\'', "''"));
+        if secret.contains('\n') {
+            for line in secret.lines() {
+                add(line.trim().to_string());
+            }
+        }
+    }
+    // The longest first, so a form holding a shorter one goes whole.
+    forms.sort_by_key(|f| std::cmp::Reverse(f.len()));
+    forms
+}
+
+/// `text` with every form of every value in `secrets` ([`secret_forms`]) at least
+/// [`MIN_SCRUBBED_LEN`] long replaced by [`SCRUBBED`].
+pub(crate) fn scrub_secrets(text: &str, secrets: &[String]) -> String {
+    scrub_forms(text, &secret_forms(secrets))
+}
+
+fn scrub_forms(text: &str, forms: &[String]) -> String {
+    let mut out = text.to_string();
+    for form in forms {
+        if out.contains(form.as_str()) {
+            out = out.replace(form.as_str(), SCRUBBED);
+        }
+    }
+    out
+}
+
+/// `error` with what DuckDB printed scrubbed of `secrets`, as [`scrub_secrets`] does, so
+/// neither the terminal, the run log nor `arc test`'s error file is handed one.
+pub(crate) fn scrub_error(error: Error, secrets: &[String]) -> Error {
+    match error {
+        Error::StepFailed { step, code, stderr } => Error::StepFailed {
+            step,
+            code,
+            stderr: scrub_secrets(&stderr, secrets),
+        },
+        other => other,
+    }
+}
+
+/// Write `contents` to `path` readable by its owner only, failing if anything is there.
+fn write_private(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut file = options.open(path)?;
+    std::io::Write::write_all(&mut file, contents)
+}
+
+/// The file a step's process runs when it has a prelude: the prelude, with what its
+/// statements print sent to a file of `answer`'s and not to the step's output, then the
+/// step's own SQL. One file, so a failing prelude statement stops the process before the
+/// step, and the step's statements keep their own line numbers (DuckDB counts a
+/// statement's lines from its start). Written at mode 0600, since the prelude holds
+/// secrets; `answer` removes it when the process is done.
+fn write_prelude_step(
+    answer: &AnswerDir,
+    prelude: &str,
+    step_sql: &[u8],
+) -> std::io::Result<PathBuf> {
+    let printed = answer.path().join("prelude.out");
+    let mut text = Vec::new();
+    // A path holding a quote cannot be named to `.output`; the prelude's results (a
+    // `Success` row per secret) then reach the step's output, which holds no secret.
+    let redirect = printed.to_str().filter(|p| !p.contains('\''));
+    if let Some(path) = redirect {
+        text.extend_from_slice(format!(".output '{path}'\n").as_bytes());
+    }
+    text.extend_from_slice(prelude.as_bytes());
+    if !prelude.ends_with('\n') {
+        text.push(b'\n');
+    }
+    if redirect.is_some() {
+        text.extend_from_slice(b".output\n");
+    }
+    text.extend_from_slice(step_sql);
+    let path = answer.path().join("step.sql");
+    write_private(&path, &text)?;
+    Ok(path)
+}
+
+/// Read a child's standard error as [`stream_stderr`] does, scrubbed of `secrets`: a
+/// prelude statement DuckDB refuses to parse is quoted back with its secret. When `secrets`
+/// holds a form worth scrubbing ([`secret_forms`]), each complete line is scrubbed and
+/// printed as soon as it arrives, and a trailing partial line is scrubbed and printed when
+/// the process closes its stderr. A credential spanning several lines is matched line by
+/// line, since [`secret_forms`] holds each of its lines. The returned text is the scrubbed
+/// output.
+fn stream_stderr_scrubbed(child: &mut std::process::Child, secrets: &[String]) -> String {
+    let forms = secret_forms(secrets);
+    if forms.is_empty() {
+        return stream_stderr(child);
+    }
+    let Some(mut stderr) = child.stderr.take() else {
+        return String::new();
+    };
+    let mut buf = [0u8; 4096];
+    let mut pending: Vec<u8> = Vec::new();
+    let mut captured = String::new();
+    let emit = |line: &[u8], captured: &mut String| {
+        let text = scrub_forms(&String::from_utf8_lossy(line), &forms);
+        let _ = std::io::Write::write_all(&mut std::io::stderr(), text.as_bytes());
+        captured.push_str(&text);
+    };
+    loop {
+        match stderr.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                pending.extend_from_slice(&buf[..n]);
+                // Each whole line goes out as soon as it is in, scrubbed.
+                while let Some(end) = pending.iter().position(|b| *b == b'\n') {
+                    let line: Vec<u8> = pending.drain(..=end).collect();
+                    emit(&line, &mut captured);
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    if !pending.is_empty() {
+        emit(&pending, &mut captured);
+    }
+    captured
 }
 
 /// How long a timed-out process has to stop after it is asked before it is killed.
@@ -918,25 +1109,70 @@ impl Engine for DuckDbEngine {
         env: &HashMap<String, String>,
         timeout: Option<Duration>,
         loaded: &mut Option<Vec<(String, ReportedExtension)>>,
+        extra: SqlExecutionExtra<'_>,
     ) -> Result<StepOutput> {
         let step_name = sql_path.display().to_string();
-        // Removed when this returns, whichever way it returns.
+        // Removed when this returns, whichever way it returns, with the prelude and every
+        // temporary file written into it.
         let answer = AnswerDir::new();
         let question = answer
             .as_ref()
             .and_then(|answer| loaded_question(&answer.file()))
             .unwrap_or_default();
+        let unwritable = |e: std::io::Error| Error::StepExecution {
+            step: step_name.clone(),
+            source: std::io::Error::new(
+                e.kind(),
+                format!("arc could not write the connection prelude to a temporary directory: {e}"),
+            ),
+        };
+        let mut connection_env: Vec<(String, std::ffi::OsString)> = extra
+            .env_vars
+            .iter()
+            .map(|(k, v)| (k.clone(), v.into()))
+            .collect();
+        let mut run_path = sql_path.to_path_buf();
+        if extra.prelude_sql.is_some() || !extra.temp_files.is_empty() {
+            let Some(answer) = answer.as_ref() else {
+                return Err(unwritable(std::io::Error::other(
+                    "no temporary directory could be made",
+                )));
+            };
+            #[cfg(unix)]
+            std::fs::set_permissions(
+                answer.path(),
+                std::os::unix::fs::PermissionsExt::from_mode(0o700),
+            )
+            .map_err(unwritable)?;
+            for (i, file) in extra.temp_files.iter().enumerate() {
+                let path = answer.path().join(format!("connection-{i}"));
+                write_private(&path, file.contents.as_bytes()).map_err(unwritable)?;
+                connection_env.push((file.env_var.clone(), path.into_os_string()));
+            }
+            if let Some(prelude) = extra.prelude_sql {
+                let step_sql = std::fs::read(sql_path).map_err(|e| Error::FileRead {
+                    path: sql_path.to_path_buf(),
+                    source: e,
+                })?;
+                run_path = write_prelude_step(answer, prelude, &step_sql).map_err(unwritable)?;
+            }
+        }
         // Run before the step's file, so the step's own `extra_http_headers` still wins, and
-        // only for a file that can reach the network: setting the header loads httpfs, which
-        // a step reading only local data would otherwise load, and record, for nothing. A
-        // value that cannot go in a header refused the run before any step, so here, as at
-        // every other request, such a value is left out.
+        // only for a step that can reach the network: setting the header loads httpfs, which
+        // a step reading only local data would otherwise load, and record, for nothing. The
+        // step's own SQL decides, and the prelude only where it attaches something over HTTP
+        // or an object store, not wherever it holds a `://`. A value that cannot go in a
+        // header refused the run before any step, so here, as at every other request, such a
+        // value is left out.
         let caller = crate::user_agent::caller()
             .ok()
             .flatten()
             .filter(|_| {
-                std::fs::read_to_string(sql_path)
-                    .is_ok_and(|sql| crate::user_agent::sql_may_reach_network(&sql))
+                extra
+                    .prelude_sql
+                    .is_some_and(crate::user_agent::prelude_may_reach_network)
+                    || std::fs::read_to_string(sql_path)
+                        .is_ok_and(|sql| crate::user_agent::sql_may_reach_network(&sql))
             })
             .map(|caller| vec!["-cmd".to_string(), crate::user_agent::duckdb_sql(&caller)])
             .unwrap_or_default();
@@ -945,12 +1181,15 @@ impl Engine for DuckDbEngine {
             .arg(db_path)
             .args(caller)
             .arg("-f")
-            .arg(sql_path)
+            .arg(&run_path)
             .args(question)
             // Every name arc adds here starts `ARC_` (a parameter is `ARC_PARAM_<NAME>`), so
             // nothing a Protocol declares sets `PATH` or `DUCKDB_AGENT_MODE` for the step: it
             // runs the DuckDB arc asked for the version and the file's tokens.
             .envs(env)
+            // What the connection prelude reads (a token, a credentials file's path), set on
+            // this process only.
+            .envs(connection_env)
             .stdout(Stdio::inherit())
             .stderr(Stdio::piped())
             .spawn()
@@ -959,7 +1198,7 @@ impl Engine for DuckDbEngine {
                 source: e,
             })?;
 
-        let stderr = stream_stderr(&mut child);
+        let stderr = stream_stderr_scrubbed(&mut child, extra.secrets_to_scrub);
         let status = wait_with_timeout(&mut child, timeout, &step_name)?;
 
         if !status.success() {
@@ -1474,14 +1713,66 @@ pub(crate) const QUERY_FARM_PUBLIC_KEYS: [&str; 2] = [
     "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAmWRL7Nbf52fA+tthCdnEvkg3tZ3rbiGYbPp76W+sf+ys+hlIEaHKzs9Hu7l+OlDcmFQdtooFEmX836BV4cedEOQ0Y/8TuXOaGuDkpJiBfErQUn2M61kjDXw4nBXZqKeJwWK3remBUsSWdrgj3Dx654yQTzz/FthThtQWhAQ/izmkqPu4YgA58R9G0IFR7/n6UAWaIBmnvjH55fw43jOOUQtN/JsiI4Gs8pT6xUU0TzBnXB2+0AeR9jYZpnw6yFcrT+9RuDHMLAjcSXfCI+ftvCYZnZDqL9c719o58vBp6WsE/FKhxaZVjjxno1bdtEJYlKOLEtTmr3bfh5/QXrVfiQIDAQAB",
 ];
 
+/// An extension repository arc admits: registered under its alias with its URL prefix and
+/// every one of its public keys pinned, never by host name, which DuckDB 2.0.1 answers by
+/// fetching and trusting whatever keys that host serves.
+#[derive(Debug)]
+pub(crate) struct PinnedRepository {
+    /// The name SQL installs from: `INSTALL <name> FROM <alias>`.
+    pub alias: &'static str,
+    /// The URL prefix `WITH PREFIX` takes.
+    pub prefix: &'static str,
+    /// The repository's full public keys (SPKI base64), as `USING PUBLIC KEY` takes them.
+    pub public_keys: &'static [&'static str],
+    /// The oldest DuckDB release that installs from it.
+    pub min_duckdb: &'static str,
+}
+
+/// The extension repositories arc admits beyond DuckDB's own and the community registry.
+/// The AWS repository, which serves `athena` and `redshift`, joins once its keys are pinned;
+/// until then a connection needing either is refused before any step runs.
+pub(crate) const PINNED_REPOSITORIES: &[PinnedRepository] = &[PinnedRepository {
+    alias: QUERY_FARM_ALIAS,
+    prefix: QUERY_FARM_PREFIX,
+    public_keys: &QUERY_FARM_PUBLIC_KEYS,
+    min_duckdb: "2.0.0",
+}];
+
+/// The pinned repository registered under `alias`, in any case.
+fn pinned_repository(alias: &str) -> Option<&'static PinnedRepository> {
+    PINNED_REPOSITORIES
+        .iter()
+        .find(|repo| repo.alias.eq_ignore_ascii_case(alias))
+}
+
+/// A repository as prose names it.
+fn repository_label(alias: &str) -> String {
+    match alias {
+        QUERY_FARM_ALIAS => "Query.Farm".to_string(),
+        "aws" => "AWS".to_string(),
+        other => format!("'{other}'"),
+    }
+}
+
+/// SQL that enables custom extension repositories and registers `repo` with every pinned
+/// public key, replacing any prior registration.
+fn repository_setup_sql(repo: &PinnedRepository) -> String {
+    let keys: Vec<String> = repo.public_keys.iter().map(|k| format!("'{k}'")).collect();
+    format!(
+        "SET allow_extension_repositories = 'allowed'; \
+         CREATE OR REPLACE EXTENSION REPOSITORY {} WITH PREFIX '{}' \
+         USING PUBLIC KEY {};",
+        repo.alias,
+        repo.prefix,
+        keys.join(", ")
+    )
+}
+
 /// SQL that enables custom extension repositories and registers `query_farm` with both pinned
 /// public keys, replacing any prior registration.
 pub(crate) fn query_farm_setup_sql() -> String {
-    format!(
-        "SET allow_extension_repositories = 'allowed'; \
-         CREATE OR REPLACE EXTENSION REPOSITORY {QUERY_FARM_ALIAS} WITH PREFIX '{QUERY_FARM_PREFIX}' \
-         USING PUBLIC KEY '{}', '{}';",
-        QUERY_FARM_PUBLIC_KEYS[0], QUERY_FARM_PUBLIC_KEYS[1]
+    repository_setup_sql(
+        pinned_repository(QUERY_FARM_ALIAS).expect("Query.Farm is a pinned repository"),
     )
 }
 
@@ -1522,7 +1813,7 @@ const PARSER_SWITCHES: [&str; 2] = ["allow_parser_override_extension", "current_
 /// takes a single `SELECT` alone (`src/function/table/query_function.cpp:90-93`,
 /// `extension/json/json_functions/json_serialize_sql.cpp:170-203`), and no function a
 /// `SELECT` calls sets a setting, so what they run cannot be an `INSTALL` or a parser switch.
-const RUNS_SQL: [&str; 2] = ["query", "json_execute_serialized_sql"];
+pub(crate) const RUNS_SQL: [&str; 2] = ["query", "json_execute_serialized_sql"];
 
 /// The words after which a name is one a statement declares or writes to, and a column list
 /// can follow it: `CREATE TABLE query (a INT)` makes a table called `query`. DuckDB takes no
@@ -1625,8 +1916,8 @@ enum InstallFrom {
 /// The check's verdict on a `CREATE [OR REPLACE] EXTENSION REPOSITORY …` statement.
 #[derive(Debug, Clone, PartialEq)]
 enum RepoStatement {
-    /// `query_farm` with `WITH PREFIX 'https://duckdb-extensions.query.farm'` and both pinned
-    /// public keys in `USING PUBLIC KEY`.
+    /// A repository in [`PINNED_REPOSITORIES`] (today `query_farm`), with its `WITH PREFIX`
+    /// and every one of its pinned public keys in `USING PUBLIC KEY`.
     Admitted,
     /// Any other repository statement, with the reason arc refuses it.
     Refused(String),
@@ -2436,14 +2727,24 @@ fn parse_create_extension_repository(stmt: &[(Tok, usize)]) -> Option<RepoStatem
             ));
         }
     };
-    if !repo.eq_ignore_ascii_case(QUERY_FARM_ALIAS) {
+    let Some(pinned) = pinned_repository(&repo) else {
+        let aliases: Vec<&str> = PINNED_REPOSITORIES.iter().map(|r| r.alias).collect();
+        let verb = if aliases.len() == 1 { "is" } else { "are" };
         return Some(RepoStatement::Refused(format!(
-            "creates the extension repository {repo}; only {QUERY_FARM_ALIAS} is vetted"
+            "creates the extension repository {repo}; only {} {verb} vetted",
+            aliases.join(", ")
         )));
-    }
+    };
+    let (alias, expected) = (pinned.alias, pinned.prefix);
+    let label = repository_label(alias);
+    let all_keys = if pinned.public_keys.len() == 2 {
+        "both"
+    } else {
+        "all"
+    };
     if !(is_kw(stmt.get(i), "with") && is_kw(stmt.get(i + 1), "prefix")) {
         return Some(RepoStatement::Refused(format!(
-            "creates the extension repository {repo} without WITH PREFIX '{QUERY_FARM_PREFIX}'"
+            "creates the extension repository {repo} without WITH PREFIX '{expected}'"
         )));
     }
     i += 2;
@@ -2454,13 +2755,13 @@ fn parse_create_extension_repository(stmt: &[(Tok, usize)]) -> Option<RepoStatem
         }
         _ => {
             return Some(RepoStatement::Refused(format!(
-                "creates the extension repository {repo} without WITH PREFIX '{QUERY_FARM_PREFIX}'"
+                "creates the extension repository {repo} without WITH PREFIX '{expected}'"
             )));
         }
     };
-    if prefix != QUERY_FARM_PREFIX {
+    if prefix != expected {
         return Some(RepoStatement::Refused(format!(
-            "creates the extension repository {repo} with prefix '{prefix}'; {QUERY_FARM_ALIAS} must use '{QUERY_FARM_PREFIX}'"
+            "creates the extension repository {repo} with prefix '{prefix}'; {alias} must use '{expected}'"
         )));
     }
     if !(is_kw(stmt.get(i), "using")
@@ -2468,7 +2769,7 @@ fn parse_create_extension_repository(stmt: &[(Tok, usize)]) -> Option<RepoStatem
         && (is_kw(stmt.get(i + 2), "key") || is_kw(stmt.get(i + 2), "keys")))
     {
         return Some(RepoStatement::Refused(format!(
-            "creates the extension repository {repo} without pinning both Query.Farm public keys with USING PUBLIC KEY"
+            "creates the extension repository {repo} without pinning {all_keys} {label} public keys with USING PUBLIC KEY"
         )));
     }
     i += 3;
@@ -2498,15 +2799,16 @@ fn parse_create_extension_repository(stmt: &[(Tok, usize)]) -> Option<RepoStatem
     }
     let all_pinned = keys
         .iter()
-        .all(|k| QUERY_FARM_PUBLIC_KEYS.contains(&k.as_str()));
-    let has_both = QUERY_FARM_PUBLIC_KEYS
+        .all(|k| pinned.public_keys.contains(&k.as_str()));
+    let has_all = pinned
+        .public_keys
         .iter()
         .all(|pinned| keys.iter().any(|k| k == pinned));
-    if all_pinned && has_both {
+    if all_pinned && has_all {
         Some(RepoStatement::Admitted)
     } else {
         Some(RepoStatement::Refused(format!(
-            "creates the extension repository {repo} without pinning both Query.Farm public keys"
+            "creates the extension repository {repo} without pinning {all_keys} {label} public keys"
         )))
     }
 }
@@ -3346,6 +3648,29 @@ impl ExtensionRecheck {
         &self.skipped_installs
     }
 
+    /// The extensions (names and aliases, lower-cased) `engine` reports statically linked,
+    /// asked once per run and shared with the check of each file.
+    pub(crate) fn statically_linked(&mut self, engine: &dyn Engine) -> &BTreeSet<String> {
+        self.statically_linked
+            .get_or_insert_with(|| engine.statically_linked_extensions())
+    }
+
+    /// Add what [`check_connection_extensions`] found before the run: the extensions equal
+    /// to their pins, hashed again when the run ends, and the warnings it gave, which the
+    /// check of a file then does not print again.
+    pub(crate) fn add_connection_extensions(
+        &mut self,
+        pinned: Vec<PinnedExtension>,
+        warnings: &[String],
+    ) {
+        for found in pinned {
+            if !self.pinned.contains(&found) {
+                self.pinned.push(found);
+            }
+        }
+        self.warned.extend(warnings.iter().cloned());
+    }
+
     /// Just before the step or hook `source` names runs: read its file again, refuse it on
     /// what [`check_extension_installs`] refuses in a file, and check each vetted community
     /// extension it installs that no check has found against its pin, as
@@ -3600,6 +3925,119 @@ pub(crate) fn check_extension_pins(
     Ok((pinned, warnings))
 }
 
+/// Before any step runs: refuse a run whose connections need an extension arc does not
+/// admit, and pin-check the vetted ones, as [`check_extension_installs`] and
+/// [`check_extension_pins`] do for the extensions a Protocol's SQL installs.
+///
+/// `required` is a session prelude's `required_extensions`. A `core` extension passes. A
+/// `community` one must be on the vetted list as a community extension, and then goes
+/// through [`check_extension_pins`] against `manifest_extensions`. Any other repository
+/// must be in [`PINNED_REPOSITORIES`], with the extension vetted from it, on a DuckDB at
+/// least as new as both the extension and the repository need. Every refusal is returned at
+/// once, one line each, naming the connection. Returns the extensions found equal to their
+/// pins, and the warnings for vetted extensions with no pin or not vetted on this version.
+pub(crate) fn check_connection_extensions(
+    required: &[RequiredExtension],
+    engine_version: Option<&semver::Version>,
+    manifest_extensions: &ExtensionPins,
+    engine: &dyn Engine,
+) -> Result<(Vec<PinnedExtension>, Vec<String>)> {
+    let vetted = admit_connection_extensions(required, engine_version)?;
+    let names: Vec<String> = vetted.iter().map(|entry| entry.name.clone()).collect();
+    let (pinned, pin_warnings) =
+        check_extension_pins(engine, &names, manifest_extensions, engine_version)?;
+    let warnings = vetted
+        .into_iter()
+        .filter_map(|entry| unvetted_version_warning(entry, engine_version))
+        .chain(pin_warnings)
+        .collect();
+    Ok((pinned, warnings))
+}
+
+/// The repository and vetting half of [`check_connection_extensions`], with no engine
+/// asked: refuse a connection's extension arc does not admit, every refusal at once, one
+/// line each, naming the connection. Returns the vetted entries of the community and
+/// pinned-repository extensions, which still have their pins to be checked; a `core`
+/// extension passes and is not returned. Read-only inspection uses it on its own.
+pub(crate) fn admit_connection_extensions(
+    required: &[RequiredExtension],
+    engine_version: Option<&semver::Version>,
+) -> Result<Vec<&'static VettedExtension>> {
+    let mut refusals = Vec::new();
+    let mut vetted: Vec<&'static VettedExtension> = Vec::new();
+    for ext in required {
+        let at = format!(
+            "connection '{}' needs the {} extension",
+            ext.connection, ext.name
+        );
+        let source = match ext.repository.as_str() {
+            "core" => continue,
+            "community" => ExtensionSource::Community.alias(),
+            alias => {
+                let floors: Vec<&str> = ext
+                    .min_duckdb
+                    .iter()
+                    .map(String::as_str)
+                    .chain(pinned_repository(alias).map(|repo| repo.min_duckdb))
+                    .collect();
+                // A floor arc cannot read is not dropped: it refuses.
+                if let Some(bad) = floors
+                    .iter()
+                    .find(|min| semver::Version::parse(min).is_err())
+                {
+                    refusals.push(format!(
+                        "{at} from the {} extension repository, which needs DuckDB >={bad}, \
+                         and arc cannot read that version",
+                        repository_label(alias)
+                    ));
+                    continue;
+                }
+                let too_old = floors
+                    .iter()
+                    .filter_map(|min| semver::Version::parse(min).ok())
+                    .filter(|min| engine_version.is_none_or(|found| found < min))
+                    .max();
+                if let Some(min) = too_old {
+                    let found = engine_version.map_or_else(
+                        || "arc could not read this engine's version".to_string(),
+                        |v| format!("this engine is DuckDB {v}"),
+                    );
+                    refusals.push(format!(
+                        "{at} from the {} extension repository, which needs DuckDB >={min}, and {found}",
+                        repository_label(alias)
+                    ));
+                    continue;
+                }
+                match pinned_repository(alias) {
+                    Some(repo) => repo.alias,
+                    None => {
+                        refusals.push(format!(
+                            "{at}, and arc has pinned no public key for the {} extension repository yet, so it cannot install from it",
+                            repository_label(alias)
+                        ));
+                        continue;
+                    }
+                }
+            }
+        };
+        match vetted_entry(&ext.name) {
+            Some(entry) if entry.source.alias() == source => {
+                if !vetted.iter().any(|seen| seen.name == entry.name) {
+                    vetted.push(entry);
+                }
+            }
+            _ => refusals.push(format!(
+                "{at} from {source}, and {} is not on the vetted list as a {source} extension",
+                ext.name
+            )),
+        }
+    }
+    if !refusals.is_empty() {
+        return Err(Error::ExtensionRefused { refusals });
+    }
+    Ok(vetted)
+}
+
 /// When the run ends: hash each file [`check_extension_pins`] found equal to its pin
 /// again, and fail the run when one differs, because a step replaced it.
 pub(crate) fn recheck_extension_pins(pinned: &[PinnedExtension]) -> Result<()> {
@@ -3698,6 +4136,12 @@ pub mod mock {
             db_path: String,
             sql_content: String,
             env: HashMap<String, String>,
+            /// The connection prelude the process would run first.
+            prelude: Option<String>,
+            /// The variables the prelude adds to the process.
+            connection_env: BTreeMap<String, String>,
+            /// The variables bound to the prelude's temporary files.
+            temp_file_vars: Vec<String>,
         },
         Command {
             command: String,
@@ -3812,6 +4256,7 @@ pub mod mock {
             env: &HashMap<String, String>,
             timeout: Option<Duration>,
             loaded: &mut Option<Vec<(String, ReportedExtension)>>,
+            extra: SqlExecutionExtra<'_>,
         ) -> Result<StepOutput> {
             let sql_content = fs::read_to_string(sql_path).map_err(|e| Error::FileRead {
                 path: sql_path.to_path_buf(),
@@ -3822,6 +4267,9 @@ pub mod mock {
                 db_path: db_path.display().to_string(),
                 sql_content,
                 env: env.clone(),
+                prelude: extra.prelude_sql.map(str::to_string),
+                connection_env: extra.env_vars.clone(),
+                temp_file_vars: extra.temp_files.iter().map(|f| f.env_var.clone()).collect(),
             });
 
             // Simulate timeout if configured and a timeout was provided.
@@ -3995,6 +4443,108 @@ pub mod mock {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scrubbing_replaces_the_longest_secret_first_and_leaves_short_values() {
+        let secrets = vec![
+            "sup3rs3cret".to_string(),
+            "sup3rs3cretvalue".to_string(),
+            String::new(),
+            "abc".to_string(),
+        ];
+        assert_eq!(
+            scrub_secrets("PASSWORD 'sup3rs3cretvalue' and sup3rs3cret, abc", &secrets),
+            "PASSWORD '[redacted]' and [redacted], abc"
+        );
+        assert_eq!(scrub_secrets("nothing here", &[]), "nothing here");
+        match scrub_error(
+            Error::StepFailed {
+                step: "s".into(),
+                code: 1,
+                stderr: "Parser Error: near 'sup3rs3cretvalue'".into(),
+            },
+            &secrets,
+        ) {
+            Error::StepFailed { stderr, .. } => {
+                assert_eq!(stderr, "Parser Error: near '[redacted]'")
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    // A credential holding a quote or a backslash is not in the prelude as resolved: a SQL
+    // literal doubles its `'`, and a libpq connection string escapes `'` and `\` with `\`
+    // before a literal quotes it again. Every one of those forms goes.
+    #[test]
+    fn every_form_a_secret_takes_in_the_prelude_is_scrubbed() {
+        let secret = r"pa'ss\w0rd".to_string();
+        let forms = [
+            r"pa'ss\w0rd",
+            r"pa''ss\w0rd",
+            r"pa\'ss\\w0rd",
+            r"pa\''ss\\w0rd",
+        ];
+        for form in forms {
+            let text = format!("LINE 1: ... PASSWORD '{form}' BOGUS");
+            let out = scrub_secrets(&text, std::slice::from_ref(&secret));
+            assert_eq!(out, "LINE 1: ... PASSWORD '[redacted]' BOGUS", "{form}");
+        }
+        // A credential the prelude writes goes from four characters up.
+        assert_eq!(
+            scrub_secrets("pw=hunt", &["hunt".to_string()]),
+            "pw=[redacted]"
+        );
+        assert_eq!(scrub_secrets("pw=abc", &["abc".to_string()]), "pw=abc");
+        // One over several lines goes line by line too, as stderr is scrubbed a line at
+        // a time.
+        let key = "-----BEGIN KEY-----\nMIIEabcdefgh\n-----END KEY-----".to_string();
+        assert!(!scrub_secrets("bad key MIIEabcdefgh\n", &[key]).contains("MIIEabcdefgh"));
+    }
+
+    // DuckDB's stderr still streams with a secret to scrub: each line goes out scrubbed as
+    // it is written, and the text kept for the error is scrubbed the same way.
+    #[cfg(unix)]
+    #[test]
+    fn stderr_is_scrubbed_a_line_at_a_time() {
+        let mut child = std::process::Command::new("sh")
+            .arg("-c")
+            .arg("printf 'one sup3rs3cret\\n' >&2; printf 'two sup3r' >&2; printf 's3cret' >&2")
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let text = stream_stderr_scrubbed(&mut child, &["sup3rs3cret".to_string()]);
+        child.wait().unwrap();
+        assert_eq!(text, "one [redacted]\ntwo [redacted]");
+    }
+
+    #[test]
+    fn the_prelude_and_the_step_go_in_one_private_file_with_the_preludes_output_set_aside() {
+        let answer = AnswerDir::new().unwrap();
+        let path = write_prelude_step(
+            &answer,
+            "CREATE TEMP SECRET s (TYPE postgres, PASSWORD 'p');\nATTACH 'x' AS \"x\";",
+            b"SELECT 1;\n",
+        )
+        .unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let printed = answer.path().join("prelude.out");
+        assert_eq!(
+            text,
+            format!(
+                ".output '{}'\nCREATE TEMP SECRET s (TYPE postgres, PASSWORD 'p');\nATTACH 'x' AS \"x\";\n.output\nSELECT 1;\n",
+                printed.display()
+            )
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        let dir = answer.path().to_path_buf();
+        drop(answer);
+        assert!(!dir.exists(), "the prelude goes with its directory");
+    }
 
     #[test]
     fn a_failed_command_keeps_its_stderr_and_a_passing_one_returns_promptly() {
@@ -5827,6 +6377,245 @@ mod extension_tests {
         assert_eq!(loaded_question(Path::new("/tmp/it's/loaded")), None);
     }
 
+    // ---- a connection prelude on the DuckDB command line ----
+
+    // The catalogue arc names the Protocol's own database by is the one the DuckDB on PATH
+    // attaches the file as: read back with `current_database()` for names DuckDB cuts or
+    // reserves.
+    #[test]
+    #[ignore = "starts the duckdb on PATH; ci.yml's build job runs it"]
+    fn the_local_catalogue_name_is_the_one_duckdb_attaches_the_file_as() {
+        let tmp = tempfile::tempdir().unwrap();
+        for file in [
+            "main.duckdb",
+            "MAIN.duckdb",
+            ".local.duckdb",
+            "data.v2.duckdb",
+            "temp.duckdb",
+            "System.db",
+        ] {
+            let db = tmp.path().join(file);
+            let out = duckdb_program()
+                .unwrap()
+                .command()
+                .arg(&db)
+                .args(["-noheader", "-list", "-c", "SELECT current_database();"])
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{file}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert_eq!(
+                String::from_utf8_lossy(&out.stdout).trim(),
+                crate::runner::duckdb_catalog_name(&db),
+                "{file}"
+            );
+        }
+    }
+
+    /// Run `sql` through [`DuckDbEngine`] on `db` with `prelude` first, as a step would.
+    #[allow(clippy::too_many_arguments)]
+    fn run_with_prelude(
+        dir: &Path,
+        db: &Path,
+        sql: &str,
+        prelude: Option<&str>,
+        vars: &BTreeMap<String, String>,
+        temp_files: &[crate::connection::PreludeTempFile],
+        secrets: &[String],
+        loaded: &mut Option<Vec<(String, ReportedExtension)>>,
+    ) -> Result<StepOutput> {
+        let file = dir.join("step.sql");
+        std::fs::write(&file, sql).unwrap();
+        DuckDbEngine.execute_sql(
+            db,
+            &file,
+            &HashMap::new(),
+            None,
+            loaded,
+            SqlExecutionExtra {
+                prelude_sql: prelude,
+                env_vars: vars,
+                temp_files,
+                secrets_to_scrub: secrets,
+            },
+        )
+    }
+
+    #[test]
+    #[ignore = "starts the duckdb on PATH; ci.yml's build job runs it"]
+    fn a_prelude_runs_before_the_step_and_a_failing_one_stops_it_with_its_secret_scrubbed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let crm = dir.join("crm.duckdb");
+        let db = dir.join("local.duckdb");
+        let none = BTreeMap::new();
+        let secrets = vec!["sup3rs3cretvalue".to_string()];
+        run_with_prelude(
+            dir,
+            &crm,
+            "CREATE TABLE customers AS SELECT 1 AS id UNION ALL SELECT 2;",
+            None,
+            &none,
+            &[],
+            &[],
+            &mut None,
+        )
+        .unwrap();
+        let attach = format!("ATTACH '{}' AS \"crm\" (READ_ONLY);", crm.display());
+
+        // The step reads the attached catalogue, and the loaded extensions are still asked.
+        let mut loaded = None;
+        run_with_prelude(
+            dir,
+            &db,
+            "CREATE TABLE local_c AS SELECT * FROM crm.customers;",
+            Some(&attach),
+            &none,
+            &[],
+            &secrets,
+            &mut loaded,
+        )
+        .unwrap();
+        assert!(loaded.is_some(), "the step still answers what it loaded");
+
+        // A prelude statement DuckDB cannot parse is quoted back with its secret: the run
+        // stops before the step, and the secret is scrubbed from what arc keeps.
+        let bad = format!(
+            "CREATE TEMP SECRET __arc_conn_x (TYPE postgres, PASSWORD 'sup3rs3cretvalue' BOGUS);\n{attach}"
+        );
+        match run_with_prelude(
+            dir,
+            &db,
+            "CREATE TABLE never AS SELECT 1;",
+            Some(&bad),
+            &none,
+            &[],
+            &secrets,
+            &mut None,
+        ) {
+            Err(Error::StepFailed { stderr, .. }) => {
+                assert!(!stderr.contains("sup3rs3cretvalue"), "{stderr}");
+                assert!(stderr.contains("[redacted]"), "{stderr}");
+            }
+            other => panic!("expected StepFailed, got {:?}", other.map(|_| ())),
+        }
+
+        // A password holding `'` and `\` is in the prelude escaped, as a SQL literal and as
+        // a connection string inside one; DuckDB quotes either back, and neither survives.
+        let quoted = vec![r"pa'ss\w0rd9".to_string()];
+        for bad in [
+            r"CREATE TEMP SECRET __arc_conn_x (TYPE postgres, PASSWORD 'pa''ss\w0rd9' BOGUS);",
+            r"ATTACH 'host=nowhere password=''pa\''ss\\w0rd9''' BOGUS AS x (TYPE postgres);",
+        ] {
+            match run_with_prelude(
+                dir,
+                &db,
+                "CREATE TABLE never AS SELECT 1;",
+                Some(bad),
+                &none,
+                &[],
+                &quoted,
+                &mut None,
+            ) {
+                Err(Error::StepFailed { stderr, .. }) => {
+                    assert!(!stderr.contains("w0rd9"), "{stderr}");
+                    assert!(stderr.contains("[redacted]"), "{stderr}");
+                }
+                other => panic!("expected StepFailed, got {:?}", other.map(|_| ())),
+            }
+        }
+        // A failing ATTACH stops it too.
+        let missing = format!(
+            "ATTACH '{}' AS \"gone\" (READ_ONLY);",
+            dir.join("missing.duckdb").display()
+        );
+        assert!(matches!(
+            run_with_prelude(
+                dir,
+                &db,
+                "CREATE TABLE never AS SELECT 1;",
+                Some(&missing),
+                &none,
+                &[],
+                &secrets,
+                &mut None,
+            ),
+            Err(Error::StepFailed { .. })
+        ));
+        // Neither failing prelude let the step run.
+        assert!(matches!(
+            run_with_prelude(
+                dir,
+                &db,
+                "SELECT * FROM never;",
+                None,
+                &none,
+                &[],
+                &[],
+                &mut None
+            ),
+            Err(Error::StepFailed { .. })
+        ));
+    }
+
+    #[test]
+    #[ignore = "starts the duckdb on PATH; ci.yml's build job runs it"]
+    fn a_failing_step_after_a_prelude_names_its_own_line_and_the_files_are_removed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let db = dir.join("local.duckdb");
+        let out = dir.join("seen.csv");
+        let mut vars = BTreeMap::new();
+        vars.insert(
+            "ARC_PRELUDE_TEST_VAR".to_string(),
+            "from-the-prelude".to_string(),
+        );
+        let files = vec![crate::connection::PreludeTempFile {
+            env_var: "ARC_PRELUDE_TEST_FILE".into(),
+            contents: "{}".into(),
+        }];
+        run_with_prelude(
+            dir,
+            &db,
+            &format!(
+                "COPY (SELECT getenv('ARC_PRELUDE_TEST_VAR') AS v, getenv('ARC_PRELUDE_TEST_FILE') AS f) TO '{}' (HEADER false);",
+                out.display()
+            ),
+            Some("SELECT 1;"),
+            &vars,
+            &files,
+            &[],
+            &mut None,
+        )
+        .unwrap();
+        let seen = std::fs::read_to_string(&out).unwrap();
+        let (value, file) = seen.trim().split_once(',').unwrap();
+        assert_eq!(value, "from-the-prelude");
+        assert!(
+            !Path::new(file).exists(),
+            "{file} is removed when the step exits"
+        );
+
+        match run_with_prelude(
+            dir,
+            &db,
+            "SELECT 1;\nSELECT *\nFROM nonexistent_tbl;\n",
+            Some("SELECT 1;\nSELECT 2;\nSELECT 3;"),
+            &vars,
+            &files,
+            &[],
+            &mut None,
+        ) {
+            Err(Error::StepFailed { stderr, .. }) => {
+                assert!(stderr.contains("LINE 2:"), "{stderr}")
+            }
+            other => panic!("expected StepFailed, got {:?}", other.map(|_| ())),
+        }
+    }
+
     // ---- read from DuckDB 2.0's own tokens ----
 
     /// The findings in `file`, with their lines, read from the tokens the DuckDB
@@ -6818,5 +7607,158 @@ mod extension_tests {
             !set.contains("httpfs"),
             "httpfs is not statically linked on release: {set:?}"
         );
+    }
+
+    #[test]
+    fn query_farm_is_the_first_pinned_repository_and_its_setup_is_unchanged() {
+        let first = &PINNED_REPOSITORIES[0];
+        assert_eq!(first.alias, QUERY_FARM_ALIAS);
+        assert_eq!(first.prefix, QUERY_FARM_PREFIX);
+        assert_eq!(first.public_keys, &QUERY_FARM_PUBLIC_KEYS[..]);
+        // Each entry is registered by alias and prefix, never by a host name, and holds
+        // full keys as `USING PUBLIC KEY` takes them.
+        for repo in PINNED_REPOSITORIES {
+            assert!(!repo.alias.contains('.'), "{}", repo.alias);
+            assert!(repo.prefix.starts_with("https://"), "{}", repo.prefix);
+            assert!(!repo.public_keys.is_empty());
+            for key in repo.public_keys {
+                assert_eq!(normalize_public_key(key), *key);
+                assert!(!key.starts_with("sha256:") && key.len() > 64, "{key}");
+            }
+            assert!(semver::Version::parse(repo.min_duckdb).is_ok());
+        }
+        // No key for the AWS extension repository is pinned yet.
+        assert!(PINNED_REPOSITORIES.iter().all(|repo| repo.alias != "aws"));
+        assert_eq!(
+            query_farm_setup_sql(),
+            format!(
+                "SET allow_extension_repositories = 'allowed'; \
+                 CREATE OR REPLACE EXTENSION REPOSITORY query_farm WITH PREFIX \
+                 'https://duckdb-extensions.query.farm' USING PUBLIC KEY '{}', '{}';",
+                QUERY_FARM_PUBLIC_KEYS[0], QUERY_FARM_PUBLIC_KEYS[1]
+            )
+        );
+    }
+
+    fn required(name: &str, repository: &str, min_duckdb: Option<&str>) -> RequiredExtension {
+        RequiredExtension {
+            name: name.into(),
+            repository: repository.into(),
+            min_duckdb: min_duckdb.map(str::to_string),
+            connection: format!("{name}_conn"),
+        }
+    }
+
+    fn guard_refusals(
+        required: &[RequiredExtension],
+        version: Option<&semver::Version>,
+    ) -> Vec<String> {
+        let engine = mock::MockEngine::new();
+        match check_connection_extensions(required, version, &ExtensionPins::new(), &engine) {
+            Err(Error::ExtensionRefused { refusals }) => refusals,
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn connection_extension_guard_gates_community_and_vendor_repos() {
+        // Core extensions pass on the oldest DuckDB arc accepts, and ask the engine nothing.
+        let engine = mock::MockEngine::new();
+        let core = [
+            required("postgres", "core", None),
+            required("mysql", "core", None),
+            required("sqlite", "core", None),
+            required("aws", "core", None),
+            required("httpfs", "core", None),
+        ];
+        let (pinned, warnings) =
+            check_connection_extensions(&core, Some(&v("2.0.0")), &ExtensionPins::new(), &engine)
+                .unwrap();
+        assert!(pinned.is_empty() && warnings.is_empty(), "{warnings:?}");
+        assert!(engine.calls.borrow().is_empty());
+
+        // Community extensions off the vetted list are refused, naming the connection.
+        for name in ["bigquery", "snowflake"] {
+            let refused = guard_refusals(&[required(name, "community", None)], Some(&v("2.0.1")));
+            assert_eq!(refused.len(), 1);
+            assert!(
+                refused[0].contains(&format!("connection '{name}_conn'"))
+                    && refused[0].contains(&format!("{name} is not on the vetted list")),
+                "{}",
+                refused[0]
+            );
+        }
+
+        // A vetted community extension goes through the pin check: with no pin it is
+        // let through with the pin check's warning.
+        let engine = mock::MockEngine::new();
+        let (pinned, warnings) = check_connection_extensions(
+            &[required("h3", "community", None)],
+            Some(&v("2.0.0")),
+            &ExtensionPins::new(),
+            &engine,
+        )
+        .unwrap();
+        assert!(pinned.is_empty());
+        assert!(
+            warnings.iter().any(|w| w.contains("h3 has no pin")),
+            "{warnings:?}"
+        );
+
+        // The AWS repository's extensions are refused on every version: below 2.0.1 for
+        // the version, from 2.0.1 on for the key arc has not pinned.
+        for name in ["athena", "redshift"] {
+            let ext = [required(name, "aws", Some("2.0.1"))];
+            let old = guard_refusals(&ext, Some(&v("2.0.0")));
+            assert!(
+                old[0].contains(&format!("connection '{name}_conn'"))
+                    && old[0].contains(">=2.0.1")
+                    && old[0].contains("2.0.0"),
+                "{}",
+                old[0]
+            );
+            let unknown = guard_refusals(&ext, None);
+            assert!(unknown[0].contains(">=2.0.1"), "{}", unknown[0]);
+            for version in ["2.0.1", "2.1.0"] {
+                let new = guard_refusals(&ext, Some(&v(version)));
+                assert!(
+                    new[0].contains(
+                        "arc has pinned no public key for the AWS extension repository yet"
+                    ),
+                    "{}",
+                    new[0]
+                );
+            }
+        }
+
+        // A version floor arc cannot read refuses rather than being dropped.
+        let refused = guard_refusals(
+            &[required("athena", "aws", Some("two point one"))],
+            Some(&v("9.0.0")),
+        );
+        assert!(
+            refused[0].contains(">=two point one") && refused[0].contains("cannot read"),
+            "{}",
+            refused[0]
+        );
+
+        // Any repository with no entry in the pinned table is refused.
+        let refused = guard_refusals(&[required("x", "nightly", None)], Some(&v("2.0.1")));
+        assert!(
+            refused[0].contains("pinned no public key") && refused[0].contains("nightly"),
+            "{}",
+            refused[0]
+        );
+
+        // Every refusal is reported at once, one line each.
+        let refused = guard_refusals(
+            &[
+                required("bigquery", "community", None),
+                required("athena", "aws", Some("2.0.1")),
+                required("postgres", "core", None),
+            ],
+            Some(&v("2.0.1")),
+        );
+        assert_eq!(refused.len(), 2, "{refused:?}");
     }
 }

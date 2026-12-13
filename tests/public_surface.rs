@@ -49,7 +49,7 @@ use std::path::{Path, PathBuf};
 
 /// Every type, constant and function `arcform::spec` re-exports, and the module that
 /// owns it. An `impl` on any of these names may only appear in its owning file.
-const EXPORTED: [(&str, &str); 113] = [
+const EXPORTED: [(&str, &str); 124] = [
     ("Manifest", "manifest.rs"),
     ("Step", "manifest.rs"),
     ("Severity", "manifest.rs"),
@@ -68,6 +68,19 @@ const EXPORTED: [(&str, &str); 113] = [
     ("AssetOverride", "manifest.rs"),
     ("PackPin", "manifest.rs"),
     ("MANIFEST_FILENAME", "manifest.rs"),
+    // Named connections to databases other than the Protocol's own.
+    ("Connection", "connection.rs"),
+    ("ConnectionType", "connection.rs"),
+    // The pure session prelude that attaches those connections in a DuckDB process.
+    ("connection_prelude", "connection/prelude.rs"),
+    ("PreludeMode", "connection/prelude.rs"),
+    ("PreludeOptions", "connection/prelude.rs"),
+    ("ConnectionPrelude", "connection/prelude.rs"),
+    ("PreludeTempFile", "connection/prelude.rs"),
+    ("RequiredExtension", "connection/prelude.rs"),
+    ("SkippedConnection", "connection/prelude.rs"),
+    ("ConnectionDescriptor", "connection/prelude.rs"),
+    ("IMPLICIT_ENGINE_ALIAS", "connection/prelude.rs"),
     ("Precondition", "precondition.rs"),
     ("ModifiedAfterConfig", "precondition.rs"),
     ("FreshConfig", "precondition.rs"),
@@ -201,7 +214,7 @@ const WORDS_EXPORTED: [(&str, &str); 7] = [
 
 /// Every module file in the crate. Frozen so a new one cannot be added without
 /// passing under the checks below.
-const MODULE_FILES: [&str; 89] = [
+const MODULE_FILES: [&str; 92] = [
     "asset.rs",
     "asset_kind.rs",
     // Who made a version, and the configuration file that names the explorer.
@@ -211,6 +224,14 @@ const MODULE_FILES: [&str; 89] = [
     // Reads a check or measure step's file as one query. Private to the crate.
     "check.rs",
     "cli.rs",
+    // The `connections:` schema and its validation: named databases a Protocol reads
+    // from, holding the names of credential variables and never their values.
+    "connection.rs",
+    // Reads a passthrough step's query in its connection's dialect and writes the DuckDB
+    // SQL that runs it there. Private to the crate.
+    "connection/passthrough.rs",
+    // The pure session prelude that attaches those connections in a DuckDB process.
+    "connection/prelude.rs",
     "contract.rs",
     // Reads a DuckDB SQL step from DuckDB 2.0's own parse of it. Private to the crate.
     "duckdb_lineage.rs",
@@ -367,7 +388,7 @@ const MODULE_FILES: [&str; 89] = [
 /// `src/spec.rs`: editing an existing spec goes through the write path, which splices
 /// original bytes and never re-serialises. This freeze keeps any change to that
 /// arrangement a deliberate, version-visible act instead of a silent drift.
-const FROZEN_DERIVES: [(&str, &str, &[&str]); 78] = [
+const FROZEN_DERIVES: [(&str, &str, &[&str]); 87] = [
     (
         "words.rs",
         "Alias",
@@ -561,6 +582,77 @@ const FROZEN_DERIVES: [(&str, &str, &[&str]); 78] = [
         "precondition.rs",
         "Precondition",
         &["Debug", "Clone", "Serialize", "Deserialize"],
+    ),
+    (
+        "connection.rs",
+        "ConnectionType",
+        &[
+            "Debug",
+            "Clone",
+            "Copy",
+            "PartialEq",
+            "Eq",
+            "Serialize",
+            "Deserialize",
+        ],
+    ),
+    (
+        "connection.rs",
+        "Connection",
+        &[
+            "Debug",
+            "Clone",
+            "PartialEq",
+            "Eq",
+            "Serialize",
+            "Deserialize",
+        ],
+    ),
+    // The prelude's values are plain data a caller builds, inspects and runs. Only the
+    // descriptor is serde: it is what a run records of a connection.
+    (
+        "connection/prelude.rs",
+        "PreludeMode",
+        &["Debug", "Clone", "Copy", "PartialEq", "Eq"],
+    ),
+    (
+        "connection/prelude.rs",
+        "PreludeOptions",
+        &["Debug", "Clone", "PartialEq", "Eq"],
+    ),
+    (
+        "connection/prelude.rs",
+        "RequiredExtension",
+        &["Debug", "Clone", "PartialEq", "Eq"],
+    ),
+    (
+        "connection/prelude.rs",
+        "ConnectionDescriptor",
+        &[
+            "Debug",
+            "Clone",
+            "PartialEq",
+            "Eq",
+            "Serialize",
+            "Deserialize",
+        ],
+    ),
+    // `PreludeTempFile` and `ConnectionPrelude` implement `Debug` by hand, so it never
+    // prints a credential they carry.
+    (
+        "connection/prelude.rs",
+        "PreludeTempFile",
+        &["Clone", "PartialEq", "Eq"],
+    ),
+    (
+        "connection/prelude.rs",
+        "SkippedConnection",
+        &["Debug", "Clone", "PartialEq", "Eq"],
+    ),
+    (
+        "connection/prelude.rs",
+        "ConnectionPrelude",
+        &["Clone", "PartialEq", "Eq"],
     ),
     // The edit values are plain data — comparable and cloneable so a caller can
     // build, inspect and log a proposed edit. Deliberately NOT serde types: an
@@ -1588,6 +1680,42 @@ fn exported_modules_declare_only_contracted_items() {
     );
 
     assert_eq!(
+        pub_items(&src("connection.rs")),
+        frozen(&[
+            // Re-exported types.
+            "ConnectionType",
+            "Connection",
+            // `ConnectionType`'s reading of an `engine:` name and its three answers:
+            // the name it is written as, the dialect its SQL is read in, and whether a
+            // path it is given is a file on this machine. Validation is `pub(crate)`.
+            "from_engine_name",
+            "canonical_name",
+            "dialect_name",
+            "is_local_file",
+        ]),
+        "a `pub` item in `connection.rs` is public API once its types are re-exported; \
+         use `pub(crate)` unless you mean to promise it"
+    );
+
+    assert_eq!(
+        pub_items(&src("connection/prelude.rs")),
+        frozen(&[
+            // The session prelude: its builder, its options and what it returns.
+            "connection_prelude",
+            "PreludeMode",
+            "PreludeOptions",
+            "ConnectionPrelude",
+            "PreludeTempFile",
+            "RequiredExtension",
+            "SkippedConnection",
+            "ConnectionDescriptor",
+            "IMPLICIT_ENGINE_ALIAS",
+        ]),
+        "a `pub` item in `connection/prelude.rs` is public API once its types are \
+         re-exported; use `pub(crate)` unless you mean to promise it"
+    );
+
+    assert_eq!(
         pub_items(&src("precondition.rs")),
         frozen(&[
             "Precondition",
@@ -1849,6 +1977,8 @@ fn exported_modules_declare_only_contracted_items() {
 fn the_schema_types_derive_exactly_what_is_recorded() {
     for owner in [
         "manifest.rs",
+        "connection.rs",
+        "connection/prelude.rs",
         "precondition.rs",
         "edit.rs",
         "record.rs",

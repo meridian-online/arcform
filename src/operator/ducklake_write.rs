@@ -1158,13 +1158,7 @@ impl Operator for DucklakeWrite {
         }
         // The manifest's dotenv files, then the process environment. Never `ctx.env`:
         // that is the run's own `ARC_*` variables.
-        let lookup = |var: &str| {
-            ctx.dotenv
-                .get(var)
-                .cloned()
-                .filter(|v| !v.is_empty())
-                .or_else(|| std::env::var(var).ok())
-        };
+        let lookup = |var: &str| crate::runner::resolve_env_value(ctx.dotenv, var);
         let credential = cfg.credential.resolve(lookup);
         // Before anything is read: a required publish that cannot go live fails here,
         // naming only the variables.

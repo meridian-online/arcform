@@ -773,6 +773,7 @@ fn create_spec_serialises_directly_and_the_result_runs() {
         targets: Default::default(),
         report: None,
         selected_target: None,
+        connections: Default::default(),
     };
     manifest.steps.push(Step {
         name: "hello".into(),
@@ -791,6 +792,7 @@ fn create_spec_serialises_directly_and_the_result_runs() {
         measure: None,
         risk: None,
         severity: None,
+        connection: None,
     });
 
     let out = create_spec(&project, &manifest).expect("create succeeds");

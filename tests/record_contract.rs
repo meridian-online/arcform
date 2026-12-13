@@ -640,6 +640,7 @@ fn a_spec_grown_by_recording_runs_under_the_bare_binary() {
         targets: Default::default(),
         report: None,
         selected_target: None,
+        connections: Default::default(),
     };
     manifest.steps.push(Step {
         name: "fetch".into(),
@@ -661,6 +662,7 @@ fn a_spec_grown_by_recording_runs_under_the_bare_binary() {
         measure: None,
         risk: None,
         severity: None,
+        connection: None,
     });
     create_spec(&proto, &manifest).expect("the seed spec is created");
 

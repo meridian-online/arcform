@@ -44,6 +44,7 @@ mod chart_check;
 mod check;
 #[cfg(feature = "cli")]
 mod cli;
+mod connection;
 mod contract;
 mod duckdb_lineage;
 mod duckdb_tokens;

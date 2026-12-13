@@ -67,6 +67,8 @@
 //! - [`Notify`], [`NotifyOn`]: the end-of-run webhook block and the outcomes it sends on
 //! - [`AssetOverride`] — an entry in the top-level `assets:` block
 //! - [`PackPin`] — an entry in the top-level `packs:` block
+//! - [`Connection`], [`ConnectionType`]: an entry in the top-level `connections:` block and the
+//!   kind of database it reaches
 //! - [`Precondition`], [`ModifiedAfterConfig`], [`FreshConfig`], [`ToolConfig`] — step
 //!   freshness checks
 //!
@@ -76,6 +78,20 @@
 //! - [`Manifest::from_yaml_str`] — validate YAML text that is not (yet) on disk
 //! - [`Precondition::validate`] — the well-formedness check `load` applies per step
 //! - [`MANIFEST_FILENAME`] — the filename [`Manifest::load`] looks for
+//!
+//! Reaching a Protocol's connections (pure: the caller resolves the environment and
+//! passes it in, and runs what comes back):
+//!
+//! - [`connection_prelude`]: the `INSTALL`, `LOAD`, `CREATE TEMP SECRET` and `ATTACH`
+//!   statements, environment variables and temp-file contents a DuckDB process needs
+//!   first to reach the declared connections, with every secret value it embeds listed
+//! - [`PreludeOptions`], [`PreludeMode`]: how it is built, and whether a connection it
+//!   cannot attach fails the call or is skipped
+//! - [`ConnectionPrelude`], [`PreludeTempFile`], [`RequiredExtension`],
+//!   [`SkippedConnection`], [`ConnectionDescriptor`]: what it returns, the descriptor
+//!   being the non-secret record of a connection a run keeps
+//! - [`IMPLICIT_ENGINE_ALIAS`]: the name a top-level non-DuckDB `engine:` is attached
+//!   under when no connection is named after it
 //!
 //! The write path (see the discussion above):
 //!
@@ -315,6 +331,11 @@ pub use crate::author::{
 };
 pub use crate::chart_check::{
     ChartFinding, CheckedCharts, check_chart, check_charts, check_charts_for_target,
+};
+pub use crate::connection::{
+    Connection, ConnectionDescriptor, ConnectionPrelude, ConnectionType, IMPLICIT_ENGINE_ALIAS,
+    PreludeMode, PreludeOptions, PreludeTempFile, RequiredExtension, SkippedConnection,
+    connection_prelude,
 };
 pub use crate::edit::{
     Landing, PathPart, SpecEdit, ValidatedSpec, apply_edits, apply_yaml_edits, create_spec,

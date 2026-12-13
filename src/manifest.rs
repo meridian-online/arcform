@@ -280,6 +280,14 @@ pub struct Manifest {
     /// to `arcform.yaml`.
     #[serde(skip)]
     pub selected_target: Option<String>,
+
+    /// Named connections to databases other than the Protocol's own, by name, in
+    /// declaration order. A step names one with `connection:`; a SQL step can also read an
+    /// attached connection as `<name>.<table>`. A connection holds no secret, only the
+    /// names of the environment variables that do. Left out of a manifest serialised from
+    /// this struct when empty.
+    #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
+    pub connections: IndexMap<String, crate::connection::Connection>,
 }
 
 /// One entry of `targets:`: dotenv files, values for declared parameters, a database
@@ -676,6 +684,12 @@ pub struct Step {
     /// `error` (the default) or `warn`. Only a check takes one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub severity: Option<Severity>,
+
+    /// The connection a `sql:`, `check:` or `measure:` step runs its query on, in that
+    /// connection's own SQL, by the name it has under `connections:`. Unset: the step
+    /// runs on the Protocol's own DuckDB database.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connection: Option<String>,
 }
 
 /// Lifecycle hooks for pipeline setup, teardown, and notification.
@@ -745,6 +759,7 @@ impl Step {
             measure: None,
             risk: None,
             severity: None,
+            connection: None,
         }
     }
 
@@ -1245,6 +1260,8 @@ impl Manifest {
             notify.validate()?;
         }
 
+        crate::connection::validate_connections(self)?;
+
         // Validate defaults.retry if present.
         if let Some(ref defaults) = self.defaults
             && let Some(ref retry) = defaults.retry
@@ -1718,6 +1735,7 @@ impl Manifest {
             targets: Default::default(),
             report: None,
             selected_target: None,
+            connections: Default::default(),
         }
     }
 
@@ -1732,24 +1750,6 @@ impl Manifest {
         .iter()
         .any(|h| h.as_ref().is_some_and(|s| s.sql_file().is_some()));
         self.steps.iter().any(|s| s.sql_file().is_some()) || hook_has_sql
-    }
-
-    /// Refuse to run a Protocol that holds SQL and whose `engine:` is not DuckDB. arc runs
-    /// every SQL step, hook, check and measure on DuckDB, and reads another engine's SQL in
-    /// that engine's dialect: run on DuckDB, such SQL would do what arc did not read, so the
-    /// refusals of a remote read and the remote asset freshness checks could both miss it.
-    /// `also_sql` is whether there is SQL to run beyond the manifest's own, as a test's
-    /// breaks and inline checks are.
-    pub(crate) fn refuse_engine_arc_cannot_run(&self, also_sql: bool) -> Result<()> {
-        if crate::introspect::engine_is_duckdb(&self.engine) || !(self.has_sql_steps() || also_sql)
-        {
-            return Ok(());
-        }
-        Err(Error::ManifestValidation(format!(
-            "engine '{}': arc runs SQL on DuckDB only. It reads this Protocol's SQL in that \
-             engine's dialect and does not run it",
-            self.engine.trim()
-        )))
     }
 }
 
@@ -1870,6 +1870,7 @@ mod tests {
             measure: None,
             risk: None,
             severity: None,
+            connection: None,
         }
     }
 
@@ -1892,6 +1893,7 @@ mod tests {
             measure: None,
             risk: None,
             severity: None,
+            connection: None,
         }
     }
 
@@ -1918,6 +1920,7 @@ mod tests {
             targets: Default::default(),
             report: None,
             selected_target: None,
+            connections: Default::default(),
         }
     }
 
@@ -1999,6 +2002,7 @@ mod tests {
                 measure: None,
                 risk: None,
                 severity: None,
+                connection: None,
             }],
         );
         let err = m.validate().unwrap_err();
@@ -2027,6 +2031,7 @@ mod tests {
                 measure: None,
                 risk: None,
                 severity: None,
+                connection: None,
             }],
         );
         let err = m.validate().unwrap_err();
