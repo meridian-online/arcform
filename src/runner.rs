@@ -2232,6 +2232,7 @@ pub fn run_with_options(
             params: contract_params.clone(),
             step_outcomes: &step_outcomes,
             steps_engine,
+            connections: descriptors.clone(),
             possible_copies: possible_copies.clone(),
             git: git.clone(),
             outputs,
@@ -5136,6 +5137,106 @@ mod tests {
             env.keys()
                 .all(|k| k.starts_with("ARC_") && !k.starts_with("ARC_T5")),
             "{env:?}"
+        );
+        drop(calls);
+
+        // The record names the connection by its settings, never its credentials, and the
+        // step by the connection it ran on.
+        let record = latest_record(dir.path());
+        assert_eq!(
+            record["run"]["engine"]["connections"],
+            serde_json::json!([{
+                "name": "app_db", "type": "postgres", "read_only": true,
+                "host": "db.internal", "database": "app"
+            }])
+        );
+        assert_eq!(record["steps"][0]["connection"], "app_db");
+        let text = record.to_string();
+        assert!(
+            !text.contains(APP_DB_PASSWORD) && !text.contains("ARC_T5_PG"),
+            "{text}"
+        );
+    }
+
+    // Every record a run writes agrees on a step on a connection: a run that fails after it
+    // ran, and an unchanged run after that, whose step on the connection runs again.
+    #[test]
+    fn records_agree_after_a_failure_past_a_connection_step_and_an_unchanged_rerun() {
+        let dir = tempfile::tempdir().unwrap();
+        setup_app_db(dir.path());
+        let yaml = format!("{APP_DB}  - name: tally\n    sql: tally.sql\n");
+        setup_project(
+            dir.path(),
+            &yaml,
+            &[(
+                "tally.sql",
+                "CREATE OR REPLACE TABLE tally AS SELECT count(*) AS n FROM recent_orders;",
+            )],
+        );
+        let state = MockStateBackend::new();
+        let engine = MockEngine::new();
+        engine.set_fail_on_call(1, 1, "boom");
+        assert!(run(dir.path(), &engine, &state, false).is_err());
+
+        let check = |run_id: &str, outcome: &str, tally: &str| {
+            let raw =
+                fs::read_to_string(contract::runs_dir(dir.path()).join(format!("{run_id}.json")))
+                    .unwrap();
+            let record: serde_json::Value = serde_json::from_str(&raw).unwrap();
+            assert_eq!(record["run"]["outcome"], outcome);
+            assert_eq!(record["run"]["engine"]["connections"][0]["name"], "app_db");
+            assert_eq!(record["steps"][0]["connection"], "app_db");
+            assert_eq!(record["steps"][0]["status"]["state"], "success");
+            assert_eq!(record["steps"][1]["status"]["state"], tally);
+            assert!(record["steps"][1].get("connection").is_none());
+            let lines: Vec<serde_json::Value> =
+                fs::read_to_string(contract::runs_dir(dir.path()).join(format!("{run_id}.jsonl")))
+                    .unwrap()
+                    .lines()
+                    .map(|l| serde_json::from_str(l).unwrap())
+                    .collect();
+            assert!(
+                lines
+                    .iter()
+                    .any(|l| l["step"] == "recent_orders" && l["state"] == "success"),
+                "{lines:?}"
+            );
+            assert!(
+                lines
+                    .iter()
+                    .any(|l| l["step"] == "tally" && l["state"] == tally),
+                "{lines:?}"
+            );
+            assert!(
+                lines
+                    .iter()
+                    .any(|l| l["event"] == "run_complete" && l["outcome"] == outcome),
+                "{lines:?}"
+            );
+        };
+        check("run-1", "partial", "failed");
+        assert_eq!(
+            state
+                .get_step_state("recent_orders")
+                .unwrap()
+                .unwrap()
+                .status,
+            StepStatus::Success
+        );
+        assert_eq!(
+            state.get_step_state("tally").unwrap().unwrap().status,
+            StepStatus::Failed
+        );
+
+        // Nothing changed: the step on app_db runs again, as it always does, and so does
+        // what reads it.
+        let engine = MockEngine::new();
+        run(dir.path(), &engine, &state, false).unwrap();
+        assert_eq!(sql_runs(&engine), 2);
+        check("run-2", "success", "success");
+        assert_eq!(
+            state.get_step_state("tally").unwrap().unwrap().status,
+            StepStatus::Success
         );
     }
 

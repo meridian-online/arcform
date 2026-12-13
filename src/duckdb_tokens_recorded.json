@@ -136,6 +136,7 @@
 "CREATE OR REPLACE TABLE t AS SELECT * FROM read_csv('build/src/*.csv');":[[0,"CREATE"],[7,"OR"],[10,"REPLACE"],[18,"TABLE"],[24,"t"],[26,"AS"],[29,"SELECT"],[36,"*"],[38,"FROM"],[43,"read_csv"],[51,"("],[52,"'build/src/*.csv'"],[69,")"],[70,";"]],
 "CREATE OR REPLACE TABLE t AS SELECT 1":[[0,"CREATE"],[7,"OR"],[10,"REPLACE"],[18,"TABLE"],[24,"t"],[26,"AS"],[29,"SELECT"],[36,"1"]],
 "CREATE OR REPLACE TABLE t AS SELECT 1;":[[0,"CREATE"],[7,"OR"],[10,"REPLACE"],[18,"TABLE"],[24,"t"],[26,"AS"],[29,"SELECT"],[36,"1"],[37,";"]],
+"CREATE OR REPLACE TABLE tally AS SELECT count(*) AS n FROM recent_orders;":[[0,"CREATE"],[7,"OR"],[10,"REPLACE"],[18,"TABLE"],[24,"tally"],[30,"AS"],[33,"SELECT"],[40,"count"],[45,"("],[46,"*"],[47,")"],[49,"AS"],[52,"n"],[54,"FROM"],[59,"recent_orders"],[72,";"]],
 "CREATE OR REPLACE TEMP TABLE \"R \"\"x\"\"\" AS SELECT * FROM a;":[[0,"CREATE"],[7,"OR"],[10,"REPLACE"],[18,"TEMP"],[23,"TABLE"],[29,"\"R \"\"x\"\"\""],[39,"AS"],[42,"SELECT"],[49,"*"],[51,"FROM"],[56,"a"],[57,";"]],
 "CREATE SCHEMA staging;":[[0,"CREATE"],[7,"SCHEMA"],[14,"staging"],[21,";"]],
 "CREATE SECRET probe (TYPE s3, KEY_ID 'x', SECRET 'y');":[[0,"CREATE"],[7,"SECRET"],[14,"probe"],[20,"("],[21,"TYPE"],[26,"s3"],[28,","],[30,"KEY_ID"],[37,"'x'"],[40,","],[42,"SECRET"],[49,"'y'"],[52,")"],[53,";"]],
