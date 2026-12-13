@@ -374,7 +374,8 @@ pub(crate) struct CheckPassthrough {
     /// SQL to run first: empty, or `USE "<conn>";` for a type DuckDB runs itself.
     pub before: String,
     /// The table expression to select from: `postgres_query('<conn>', '<sql>')` and its
-    /// kin, or the query in parentheses for a type DuckDB runs itself.
+    /// kin, or the query in parentheses, the `)` on its own line, for a type DuckDB runs
+    /// itself.
     pub expr: String,
     /// SQL to run last: empty, or `USE "<local_catalog>";` to give the session back its
     /// default database.
@@ -399,7 +400,9 @@ pub(crate) fn render_check_passthrough_expr(
         },
         None => CheckPassthrough {
             before: format!("USE {};", sql_ident(conn_alias)),
-            expr: format!("({remote_sql})"),
+            // The `)` on a line of its own: a query ending in a `--` comment would
+            // otherwise swallow it.
+            expr: format!("({remote_sql}\n)"),
             after: format!(
                 "USE {};",
                 local_catalog_for(conn_alias, conn_type, local_catalog)?
@@ -841,7 +844,7 @@ mod tests {
                 .unwrap(),
                 CheckPassthrough {
                     before: "USE \"local_crm\";".into(),
-                    expr: "(SELECT id FROM orders WHERE s = 'x')".into(),
+                    expr: "(SELECT id FROM orders WHERE s = 'x'\n)".into(),
                     after: "USE \"shop_db\";".into(),
                 },
                 "{kind:?}"
@@ -863,5 +866,20 @@ mod tests {
                 );
             }
         }
+    }
+
+    // A step's query ending in a `--` comment keeps the `;` and `USE` after it: the
+    // comment is not part of the query sent on, so it swallows nothing.
+    #[test]
+    fn a_step_query_ending_in_a_comment_leaves_the_closing_use_whole() {
+        let query = extract_passthrough_query(
+            "SELECT id FROM orders\nWHERE id > 0  -- recent only",
+            "recent_orders",
+            ConnectionType::Sqlite,
+        )
+        .unwrap();
+        assert_eq!(query.remote_sql, "SELECT id FROM orders\nWHERE id > 0");
+        let sql = render_passthrough_sql("crm", ConnectionType::Sqlite, &query, Some("t")).unwrap();
+        assert!(sql.ends_with("WHERE id > 0; USE \"t\";"), "{sql}");
     }
 }

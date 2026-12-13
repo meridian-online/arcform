@@ -326,18 +326,15 @@ impl ConnectionSession {
         extensions: &mut ExtensionRecheck,
     ) -> Result<Self> {
         use crate::connection::{PreludeMode, PreludeOptions, connection_prelude};
-        if manifest.connections.is_empty() && crate::introspect::engine_is_duckdb(&manifest.engine)
+        // Only SQL (a step, check, measure or hook) reaches a connection, so a Protocol
+        // running none needs no session, and is not refused for a credential it never uses.
+        if !manifest.has_sql_steps()
+            || (manifest.connections.is_empty()
+                && crate::introspect::engine_is_duckdb(&manifest.engine))
         {
             return Ok(Self::default());
         }
-        // The engine is only there to ask when the Protocol holds SQL, and only SQL reaches a
-        // connection.
-        let runs_sql = manifest.has_sql_steps();
-        let statically_linked = if runs_sql {
-            extensions.statically_linked(engine).clone()
-        } else {
-            Default::default()
-        };
+        let statically_linked = extensions.statically_linked(engine).clone();
         let prelude = connection_prelude(
             manifest,
             dir,
@@ -350,18 +347,16 @@ impl ConnectionSession {
                 installed_extensions: None,
             },
         )?;
-        if runs_sql {
-            let (pinned, warnings) = crate::engine::check_connection_extensions(
-                &prelude.required_extensions,
-                engine_version,
-                &manifest.extensions,
-                engine,
-            )?;
-            for warning in &warnings {
-                terminal::eprintln_warning(warning);
-            }
-            extensions.add_connection_extensions(pinned, &warnings);
+        let (pinned, warnings) = crate::engine::check_connection_extensions(
+            &prelude.required_extensions,
+            engine_version,
+            &manifest.extensions,
+            engine,
+        )?;
+        for warning in &warnings {
+            terminal::eprintln_warning(warning);
         }
+        extensions.add_connection_extensions(pinned, &warnings);
         let statements: Vec<&str> = prelude
             .install_statements
             .iter()
@@ -373,10 +368,16 @@ impl ConnectionSession {
             env_vars: prelude.env_vars,
             temp_files: prelude.temp_files,
             // The prelude's own secrets, and any a connection's extension reads from the
-            // environment by itself.
+            // environment by itself. Those were not written by arc, so, as a dotenv value
+            // whose name looks secret, they are scrubbed only from the longer floor at
+            // which a chance match is unlikely.
             secrets: {
                 let mut secrets = prelude.secret_values;
-                secrets.extend(connection_secrets(manifest, dotenv));
+                secrets.extend(
+                    ambient_connection_secrets(manifest, dotenv)
+                        .into_iter()
+                        .filter(|v| v.len() >= crate::engine::MIN_HEURISTIC_SECRET_LEN),
+                );
                 secrets.sort();
                 secrets.dedup();
                 secrets
@@ -394,15 +395,50 @@ impl ConnectionSession {
     }
 }
 
-/// The name DuckDB gives the catalogue of the database file at `db_path`: the file's name up
-/// to its first `.`, as DuckDB's own `ExtractBaseName` cuts it. A step on a connection DuckDB
-/// itself runs `USE`s that connection, then this one again.
+/// The name DuckDB gives the catalogue of the database file at `db_path`, as DuckDB 2.0.1
+/// names it: the file name's first piece between dots, empty pieces skipped
+/// (`.local.duckdb` is `local`, `data.v2.duckdb` is `data`), with `_db` added to a name
+/// DuckDB reserves (`main`, `temp` and `system`, in any case: `main.duckdb` is `main_db`).
+/// A step on a connection DuckDB itself runs `USE`s that connection, then this one again.
 fn duckdb_catalog_name(db_path: &Path) -> String {
     let name = db_path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    name.split('.').next().unwrap_or_default().to_string()
+    let base = name.split('.').find(|p| !p.is_empty()).unwrap_or_default();
+    if ["main", "temp", "system"]
+        .iter()
+        .any(|reserved| base.eq_ignore_ascii_case(reserved))
+    {
+        format!("{base}_db")
+    } else {
+        base.to_string()
+    }
+}
+
+/// Refuse a connection named as the Protocol's own database is attached (`local_catalog`,
+/// ignoring case, as DuckDB compares catalogue names): `USE` could not tell them apart.
+fn refuse_connection_named_as_the_database(
+    manifest: &Manifest,
+    local_catalog: &str,
+    db_path: &Path,
+) -> Result<()> {
+    let file = db_path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    match manifest
+        .connections
+        .keys()
+        .find(|alias| alias.eq_ignore_ascii_case(local_catalog))
+    {
+        Some(alias) => Err(Error::ManifestValidation(format!(
+            "connection '{alias}' has the name DuckDB gives the Protocol's own database \
+             '{file}' ('{local_catalog}'), and names are compared ignoring case. Rename the \
+             connection, or set db: to a file with another name"
+        ))),
+        None => Ok(()),
+    }
 }
 
 /// Run `prepared` on `engine`, keeping `source.path` as the path named in any timeout or
@@ -1076,6 +1112,7 @@ pub fn run_with_options(
     // runs the DuckDB CLI by hand opens the database the SQL steps ran on.
     let db_path = manifest.db_path(dir)?;
     let local_catalog = duckdb_catalog_name(&db_path);
+    refuse_connection_named_as_the_database(&manifest, &local_catalog, &db_path)?;
     if manifest.db.is_none() {
         println!("{} {}", stdout_style.dimmed("database:"), db_path.display());
     }
@@ -2588,16 +2625,37 @@ fn connection_secrets(manifest: &Manifest, dotenv: &HashMap<String, String>) -> 
     )
     .map(|prelude| prelude.secret_values)
     .unwrap_or_default();
-    let kinds = manifest.connections.values().map(|c| c.r#type).chain(
-        crate::connection::ConnectionType::from_engine_name(&manifest.engine),
-    );
-    for kind in kinds {
-        for var in crate::connection::ambient_secret_env_vars(kind) {
+    out.extend(ambient_connection_secrets(manifest, dotenv));
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// The values of the environment variables a connection's extension reads by itself
+/// (`PGPASSWORD` and its kin), from the dotenv files or else the process environment: for
+/// the connection `engine:` implies, every one of its type's, and for a declared connection
+/// only those standing in for a credential slot it does not declare. A connection that
+/// names its own password never reads `PGPASSWORD`, so a value left in the shell is not one
+/// of its secrets.
+fn ambient_connection_secrets(
+    manifest: &Manifest,
+    dotenv: &HashMap<String, String>,
+) -> Vec<String> {
+    use crate::connection::{ConnectionType, ambient_secret_env_vars, ambient_secret_slot};
+    let declared = manifest
+        .connections
+        .values()
+        .map(|c| (c.r#type, Some(&c.credentials)));
+    let implicit = ConnectionType::from_engine_name(&manifest.engine).map(|kind| (kind, None));
+    let mut out = Vec::new();
+    for (kind, credentials) in declared.chain(implicit) {
+        for var in ambient_secret_env_vars(kind) {
+            if credentials.is_some_and(|c| c.contains_key(ambient_secret_slot(var))) {
+                continue;
+            }
             out.extend(resolve_env_value(dotenv, var).filter(|v| !v.is_empty()));
         }
     }
-    out.sort();
-    out.dedup();
     out
 }
 
@@ -2702,8 +2760,7 @@ fn public_record(
     secrets: &[String],
     check_samples: bool,
 ) -> std::result::Result<Vec<u8>, String> {
-    /// A value shorter than this is too likely to match by chance (`true`, `1`).
-    const MIN_SECRET_LEN: usize = 8;
+    use crate::engine::MIN_HEURISTIC_SECRET_LEN as MIN_SECRET_LEN;
     /// What the published copy says in place of a check's error.
     const PUBLISHED_CHECK_ERROR: &str =
         "the check's query did not run; the local run log holds DuckDB's message";
@@ -2856,6 +2913,25 @@ fn public_record(
         return Err(
             "a credential value appears in the record, and the bucket is public; \
              not uploading it"
+                .to_string(),
+        );
+    }
+    // A connection's path (a SQLite or DuckDB file) is named apart, so the refusal can
+    // point at the setting to change.
+    let mut connection_leaked = false;
+    if let Some(connections) = record.pointer_mut("/run/engine/connections") {
+        walk(
+            connections,
+            &prefixes,
+            home.as_deref(),
+            &mut connection_leaked,
+        );
+    }
+    if connection_leaked {
+        return Err(
+            "a connection's path (run.engine.connections) is under the home directory, and \
+             the bucket is public; not uploading it. Put the connection's file in the \
+             Protocol's folder, or publish from a Protocol whose connections name no home path"
                 .to_string(),
         );
     }
@@ -3624,6 +3700,11 @@ fn step_connections<'a>(
 /// connection, that connection's non-secret settings too, so pointing a connection at
 /// another host or database re-runs the steps that use it. A step that reaches none hashes
 /// its bytes alone, as every step did before connections, so its recorded hash still holds.
+///
+/// For a step that reaches a connection, the `sql_hash` kept in the run state therefore
+/// differs, on purpose, from the run record's `sql.sql_hash`: the record's is the file's
+/// bytes alone, which says what SQL ran; this one also says where it ran, which is what
+/// decides whether the step must run again.
 fn sql_config_hash(
     manifest: &Manifest,
     step: &crate::manifest::Step,
@@ -5156,6 +5237,197 @@ mod tests {
             !text.contains(APP_DB_PASSWORD) && !text.contains("ARC_T5_PG"),
             "{text}"
         );
+    }
+
+    // DuckDB 2.0.1 names a database file's catalogue by the first piece of its name
+    // between dots, empty pieces skipped, with `_db` after a name it reserves.
+    #[test]
+    fn the_local_catalogue_is_named_as_duckdb_names_it() {
+        for (file, catalogue) in [
+            ("shop.duckdb", "shop"),
+            ("data.v2.duckdb", "data"),
+            (".local.duckdb", "local"),
+            ("...x.duckdb", "x"),
+            ("my db.duckdb", "my db"),
+            ("plain", "plain"),
+            ("main.duckdb", "main_db"),
+            ("MAIN.duckdb", "MAIN_db"),
+            ("temp.duckdb", "temp_db"),
+            ("System.db", "System_db"),
+            (".main.duckdb", "main_db"),
+            ("memory.duckdb", "memory"),
+        ] {
+            assert_eq!(
+                duckdb_catalog_name(&Path::new("/x").join(file)),
+                catalogue,
+                "{file}"
+            );
+        }
+    }
+
+    // A step on a connection DuckDB runs itself lands its rows in the catalogue DuckDB
+    // attached the Protocol's own database as, whatever `db:` names.
+    #[test]
+    fn a_sqlite_step_lands_in_the_catalogue_its_db_file_is_attached_as() {
+        for (db, catalogue) in [
+            ("main.duckdb", "main_db"),
+            (".local.duckdb", "local"),
+            ("data.v2.duckdb", "data"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            setup_project(
+                dir.path(),
+                &format!(
+                    "name: t\ndb: {db}\nconnections:\n  crm:\n    type: sqlite\n    \
+                     path: crm.sqlite\nsteps:\n  - name: recent\n    sql: recent.sql\n    \
+                     connection: crm\n"
+                ),
+                &[
+                    ("recent.sql", "SELECT * FROM customers -- all of them\n"),
+                    ("crm.sqlite", ""),
+                ],
+            );
+            let engine = MockEngine::new();
+            run(dir.path(), &engine, &MockStateBackend::new(), false).unwrap();
+            let calls = engine.calls.borrow();
+            let Some(MockCall::Sql { sql_content, .. }) =
+                calls.iter().find(|c| matches!(c, MockCall::Sql { .. }))
+            else {
+                panic!("no SQL step ran: {calls:?}");
+            };
+            assert_eq!(
+                sql_content,
+                &format!(
+                    "USE \"crm\"; CREATE OR REPLACE TABLE \"{catalogue}\".main.\"recent\" AS \
+                     SELECT * FROM customers; USE \"{catalogue}\";"
+                ),
+                "{db}"
+            );
+        }
+    }
+
+    // A connection with the name DuckDB gives the Protocol's own database, in any case,
+    // is refused before anything runs: `USE` could not tell the two apart.
+    #[test]
+    fn a_connection_named_as_the_local_database_is_refused_before_step_one() {
+        let dir = tempfile::tempdir().unwrap();
+        setup_project(
+            dir.path(),
+            "name: t\ndb: Shop.duckdb\nconnections:\n  shop:\n    type: sqlite\n    \
+             path: crm.sqlite\nsteps:\n  - name: recent\n    sql: recent.sql\n    \
+             connection: shop\n",
+            &[
+                ("recent.sql", "SELECT * FROM customers\n"),
+                ("crm.sqlite", ""),
+            ],
+        );
+        let engine = MockEngine::new();
+        let err = run(dir.path(), &engine, &MockStateBackend::new(), false)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("connection 'shop'")
+                && err.contains("'Shop.duckdb'")
+                && err.contains("('Shop')"),
+            "{err}"
+        );
+        assert_eq!(sql_runs(&engine), 0);
+        assert!(!dir.path().join("Shop.duckdb").exists());
+    }
+
+    // A Protocol that runs no SQL reaches no connection, so a credential it never uses
+    // being unset does not stop it.
+    #[test]
+    fn a_protocol_running_no_sql_is_not_refused_for_an_unset_credential() {
+        let dir = tempfile::tempdir().unwrap();
+        setup_project(
+            dir.path(),
+            "name: t\nconnections:\n  app_db:\n    type: postgres\n    host: db.internal\n    \
+             credentials:\n      password: ARC_T5_UNSET_PASSWORD\nsteps:\n  - name: hello\n    \
+             command: echo hello\n",
+            &[],
+        );
+        let engine = MockEngine::new();
+        run(dir.path(), &engine, &MockStateBackend::new(), false).unwrap();
+        assert_eq!(sql_runs(&engine), 0);
+    }
+
+    // `PGPASSWORD` is a secret only for a Postgres connection that might read it: one that
+    // names its own password never does, so a common value left in the shell neither
+    // stops its run log being published nor alters DuckDB's messages.
+    #[test]
+    fn an_ambient_password_is_a_secret_only_where_the_connection_names_none() {
+        let pgpassword = HashMap::from([("PGPASSWORD".to_string(), "postgres".to_string())]);
+        let declares = Manifest::from_yaml_str(&APP_DB.replace("dotenv: [.env]\n", "")).unwrap();
+        let mut dotenv = pgpassword.clone();
+        dotenv.insert("ARC_T5_PG_PASSWORD".into(), APP_DB_PASSWORD.into());
+        let secrets = connection_secrets(&declares, &dotenv);
+        assert!(!secrets.iter().any(|s| s == "postgres"), "{secrets:?}");
+        assert!(ambient_connection_secrets(&declares, &pgpassword).is_empty());
+        let user_only = Manifest::from_yaml_str(
+            "name: t\nconnections:\n  app_db:\n    type: postgres\n    host: h\n    \
+             credentials:\n      user: ARC_T5_PG_USER\nsteps:\n  - name: s\n    command: x\n",
+        )
+        .unwrap();
+        assert_eq!(
+            ambient_connection_secrets(&user_only, &pgpassword),
+            ["postgres"]
+        );
+        let implicit = Manifest::from_yaml_str(
+            "name: t\nengine: postgres\nsteps:\n  - name: s\n    command: x\n",
+        )
+        .unwrap();
+        assert_eq!(
+            ambient_connection_secrets(&implicit, &pgpassword),
+            ["postgres"]
+        );
+
+        // DuckDB's message naming the postgres extension reaches the error as it was.
+        let dir = tempfile::tempdir().unwrap();
+        setup_app_db(dir.path());
+        std::fs::write(
+            dir.path().join(".env"),
+            format!(
+                "ARC_T5_PG_USER=analyst\nARC_T5_PG_PASSWORD={APP_DB_PASSWORD}\n\
+                 PGPASSWORD=postgres\n"
+            ),
+        )
+        .unwrap();
+        let message = "IO Error: Unable to connect to postgres at db.internal: postgres refused";
+        let engine = MockEngine::new();
+        engine.set_failure(1, message);
+        match run(dir.path(), &engine, &MockStateBackend::new(), false).unwrap_err() {
+            Error::StepFailed { stderr, .. } => assert_eq!(stderr, message),
+            other => panic!("expected StepFailed, got {other:?}"),
+        }
+
+        // And a record naming the connection's type publishes.
+        #[cfg(feature = "http-fetch")]
+        {
+            let record = serde_json::json!({
+                "run": { "engine": { "connections": [{ "name": "app_db", "type": "postgres" }] } }
+            });
+            public_record(record.to_string().as_bytes(), dir.path(), &secrets, false).unwrap();
+        }
+    }
+
+    // A connection's file under the home directory refuses the published copy with a
+    // message naming the connection's path as the thing to change.
+    #[cfg(feature = "http-fetch")]
+    #[test]
+    fn a_connection_path_under_home_refuses_the_published_copy_by_name() {
+        let Ok(home) = std::env::var("HOME") else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let record = serde_json::json!({
+            "run": { "engine": { "connections": [{
+                "name": "crm", "type": "sqlite", "path": format!("{home}/data/crm.sqlite")
+            }] } }
+        });
+        let err = public_record(record.to_string().as_bytes(), dir.path(), &[], false).unwrap_err();
+        assert!(err.contains("connection's path"), "{err}");
+        assert!(err.contains("run.engine.connections"), "{err}");
     }
 
     // Every record a run writes agrees on a step on a connection: a run that fails after it

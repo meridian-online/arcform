@@ -418,6 +418,8 @@
 "SELECT * FROM a; /* trailing */":[[0,"SELECT"],[7,"*"],[9,"FROM"],[14,"a"],[15,";"],[17,"/* trailing */"]],
 "SELECT * FROM b":[[0,"SELECT"],[7,"*"],[9,"FROM"],[14,"b"]],
 "SELECT * FROM b;":[[0,"SELECT"],[7,"*"],[9,"FROM"],[14,"b"],[15,";"]],
+"SELECT * FROM customers\n":[[0,"SELECT"],[7,"*"],[9,"FROM"],[14,"customers"]],
+"SELECT * FROM customers -- all of them\n":[[0,"SELECT"],[7,"*"],[9,"FROM"],[14,"customers"],[24,"-- all of them\n"]],
 "SELECT * FROM customers;":[[0,"SELECT"],[7,"*"],[9,"FROM"],[14,"customers"],[23,";"]],
 "SELECT * FROM onager_pth_dijkstra((SELECT src FROM edges), directed := false), f(name := (SELECT 1)), g(1 IN (SELECT x FROM t)), h((SELECT 1) + 1);":[[0,"SELECT"],[7,"*"],[9,"FROM"],[14,"onager_pth_dijkstra"],[33,"("],[34,"("],[35,"SELECT"],[42,"src"],[46,"FROM"],[51,"edges"],[56,")"],[57,","],[59,"directed"],[68,":="],[71,"false"],[76,")"],[77,","],[79,"f"],[80,"("],[81,"name"],[86,":="],[89,"("],[90,"SELECT"],[97,"1"],[98,")"],[99,")"],[100,","],[102,"g"],[103,"("],[104,"1"],[106,"IN"],[109,"("],[110,"SELECT"],[117,"x"],[119,"FROM"],[124,"t"],[125,")"],[126,")"],[127,","],[129,"h"],[130,"("],[131,"("],[132,"SELECT"],[139,"1"],[140,")"],[142,"+"],[144,"1"],[145,")"],[146,";"]],
 "SELECT * FROM orders WHERE placed_at > now() - interval '7 days';":[[0,"SELECT"],[7,"*"],[9,"FROM"],[14,"orders"],[21,"WHERE"],[27,"placed_at"],[37,">"],[39,"now"],[42,"("],[43,")"],[45,"-"],[47,"interval"],[56,"'7 days'"],[64,";"]],

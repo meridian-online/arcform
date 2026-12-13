@@ -24,12 +24,12 @@ mod prelude;
 pub(crate) use passthrough::{
     extract_passthrough_query, render_check_passthrough_expr, render_passthrough_sql,
 };
-pub(crate) use prelude::ambient_secret_env_vars;
 pub(crate) use prelude::resolved_step_connection;
 pub use prelude::{
     ConnectionDescriptor, ConnectionPrelude, IMPLICIT_ENGINE_ALIAS, PreludeMode, PreludeOptions,
     PreludeTempFile, RequiredExtension, SkippedConnection, connection_prelude,
 };
+pub(crate) use prelude::{ambient_secret_env_vars, ambient_secret_slot};
 
 /// The kind of database a connection reaches, which decides the DuckDB extension that
 /// runs it, the credential slots it takes and the dialect its own SQL is written in.

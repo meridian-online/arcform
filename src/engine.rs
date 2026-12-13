@@ -577,29 +577,60 @@ impl SqlExecutionExtra<'static> {
     }
 }
 
-/// A value shorter than this is too likely to match by chance (`true`, `1`), so it is
-/// neither scrubbed from text nor refused in a published record.
-pub(crate) const MIN_SECRET_LEN: usize = 8;
+/// A connection credential shorter than this is too likely to match ordinary text by
+/// chance (`1`, `on`), so it is not scrubbed. The heuristic secrets a published run log is
+/// refused for keep their own, longer floor there.
+pub(crate) const MIN_SCRUBBED_LEN: usize = 4;
+
+/// A value arc did not write itself but treats as a secret (a dotenv value whose name looks
+/// secret, a credential an extension reads from the environment) shorter than this is too
+/// likely to match by chance (`true`, `1`), so it is neither scrubbed nor refused in a
+/// published record.
+pub(crate) const MIN_HEURISTIC_SECRET_LEN: usize = 8;
 
 /// What stands in for a secret value scrubbed from text arc keeps or prints.
 pub(crate) const SCRUBBED: &str = "[redacted]";
 
-/// `text` with every value in `secrets` at least [`MIN_SECRET_LEN`] long replaced by
-/// [`SCRUBBED`], the longest first so a secret holding a shorter one goes whole.
-pub(crate) fn scrub_secrets(text: &str, secrets: &[String]) -> String {
-    let mut values: Vec<&str> = secrets
-        .iter()
-        .map(String::as_str)
-        .filter(|v| v.len() >= MIN_SECRET_LEN)
-        .collect();
-    if values.is_empty() {
-        return text.to_string();
+/// Every form a credential takes in the session prelude, as DuckDB may print it back: as
+/// resolved, as a SQL string literal writes it (`'` doubled), as a libpq connection
+/// string writes it (`\` and `'` escaped with `\`), and that connection string inside a
+/// SQL literal. A credential over several lines (a service-account file) also goes line
+/// by line, since DuckDB's output is scrubbed a line at a time.
+fn secret_forms(secrets: &[String]) -> Vec<String> {
+    let mut forms: Vec<String> = Vec::new();
+    for secret in secrets {
+        let conninfo = secret.replace('\\', "\\\\").replace('\'', "\\'");
+        let mut add = |form: String| {
+            if form.len() >= MIN_SCRUBBED_LEN && !forms.contains(&form) {
+                forms.push(form);
+            }
+        };
+        add(secret.clone());
+        add(secret.replace('\'', "''"));
+        add(conninfo.clone());
+        add(conninfo.replace('\'', "''"));
+        if secret.contains('\n') {
+            for line in secret.lines() {
+                add(line.trim().to_string());
+            }
+        }
     }
-    values.sort_by_key(|v| std::cmp::Reverse(v.len()));
+    // The longest first, so a form holding a shorter one goes whole.
+    forms.sort_by_key(|f| std::cmp::Reverse(f.len()));
+    forms
+}
+
+/// `text` with every form of every value in `secrets` ([`secret_forms`]) at least
+/// [`MIN_SCRUBBED_LEN`] long replaced by [`SCRUBBED`].
+pub(crate) fn scrub_secrets(text: &str, secrets: &[String]) -> String {
+    scrub_forms(text, &secret_forms(secrets))
+}
+
+fn scrub_forms(text: &str, forms: &[String]) -> String {
     let mut out = text.to_string();
-    for value in values {
-        if out.contains(value) {
-            out = out.replace(value, SCRUBBED);
+    for form in forms {
+        if out.contains(form.as_str()) {
+            out = out.replace(form.as_str(), SCRUBBED);
         }
     }
     out
@@ -664,17 +695,40 @@ fn write_prelude_step(
 /// value worth scrubbing, hold it until the process closes it and print it scrubbed: a
 /// prelude statement DuckDB refuses to parse is quoted back with its secret.
 fn stream_stderr_scrubbed(child: &mut std::process::Child, secrets: &[String]) -> String {
-    if !secrets.iter().any(|v| v.len() >= MIN_SECRET_LEN) {
+    let forms = secret_forms(secrets);
+    if forms.is_empty() {
         return stream_stderr(child);
     }
     let Some(mut stderr) = child.stderr.take() else {
         return String::new();
     };
-    let mut captured = Vec::new();
-    let _ = stderr.read_to_end(&mut captured);
-    let text = scrub_secrets(&String::from_utf8_lossy(&captured), secrets);
-    let _ = std::io::Write::write_all(&mut std::io::stderr(), text.as_bytes());
-    text
+    let mut buf = [0u8; 4096];
+    let mut pending: Vec<u8> = Vec::new();
+    let mut captured = String::new();
+    let emit = |line: &[u8], captured: &mut String| {
+        let text = scrub_forms(&String::from_utf8_lossy(line), &forms);
+        let _ = std::io::Write::write_all(&mut std::io::stderr(), text.as_bytes());
+        captured.push_str(&text);
+    };
+    loop {
+        match stderr.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                pending.extend_from_slice(&buf[..n]);
+                // Each whole line goes out as soon as it is in, scrubbed.
+                while let Some(end) = pending.iter().position(|b| *b == b'\n') {
+                    let line: Vec<u8> = pending.drain(..=end).collect();
+                    emit(&line, &mut captured);
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    if !pending.is_empty() {
+        emit(&pending, &mut captured);
+    }
+    captured
 }
 
 /// How long a timed-out process has to stop after it is asked before it is killed.
@@ -1100,16 +1154,21 @@ impl Engine for DuckDbEngine {
             }
         }
         // Run before the step's file, so the step's own `extra_http_headers` still wins, and
-        // only for a file that can reach the network: setting the header loads httpfs, which
-        // a step reading only local data would otherwise load, and record, for nothing. A
-        // value that cannot go in a header refused the run before any step, so here, as at
-        // every other request, such a value is left out.
+        // only for a step that can reach the network: setting the header loads httpfs, which
+        // a step reading only local data would otherwise load, and record, for nothing. The
+        // step's own SQL decides, and the prelude only where it attaches something over HTTP
+        // or an object store, not wherever it holds a `://`. A value that cannot go in a
+        // header refused the run before any step, so here, as at every other request, such a
+        // value is left out.
         let caller = crate::user_agent::caller()
             .ok()
             .flatten()
             .filter(|_| {
-                std::fs::read_to_string(&run_path)
-                    .is_ok_and(|sql| crate::user_agent::sql_may_reach_network(&sql))
+                extra
+                    .prelude_sql
+                    .is_some_and(crate::user_agent::prelude_may_reach_network)
+                    || std::fs::read_to_string(sql_path)
+                        .is_ok_and(|sql| crate::user_agent::sql_may_reach_network(&sql))
             })
             .map(|caller| vec!["-cmd".to_string(), crate::user_agent::duckdb_sql(&caller)])
             .unwrap_or_default();
@@ -4374,14 +4433,11 @@ mod tests {
             "sup3rs3cret".to_string(),
             "sup3rs3cretvalue".to_string(),
             String::new(),
-            "short".to_string(),
+            "abc".to_string(),
         ];
         assert_eq!(
-            scrub_secrets(
-                "PASSWORD 'sup3rs3cretvalue' and sup3rs3cret, short",
-                &secrets
-            ),
-            "PASSWORD '[redacted]' and [redacted], short"
+            scrub_secrets("PASSWORD 'sup3rs3cretvalue' and sup3rs3cret, abc", &secrets),
+            "PASSWORD '[redacted]' and [redacted], abc"
         );
         assert_eq!(scrub_secrets("nothing here", &[]), "nothing here");
         match scrub_error(
@@ -4397,6 +4453,51 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    // A credential holding a quote or a backslash is not in the prelude as resolved: a SQL
+    // literal doubles its `'`, and a libpq connection string escapes `'` and `\` with `\`
+    // before a literal quotes it again. Every one of those forms goes.
+    #[test]
+    fn every_form_a_secret_takes_in_the_prelude_is_scrubbed() {
+        let secret = r"pa'ss\w0rd".to_string();
+        let forms = [
+            r"pa'ss\w0rd",
+            r"pa''ss\w0rd",
+            r"pa\'ss\\w0rd",
+            r"pa\''ss\\w0rd",
+        ];
+        for form in forms {
+            let text = format!("LINE 1: ... PASSWORD '{form}' BOGUS");
+            let out = scrub_secrets(&text, std::slice::from_ref(&secret));
+            assert_eq!(out, "LINE 1: ... PASSWORD '[redacted]' BOGUS", "{form}");
+        }
+        // A credential the prelude writes goes from four characters up.
+        assert_eq!(
+            scrub_secrets("pw=hunt", &["hunt".to_string()]),
+            "pw=[redacted]"
+        );
+        assert_eq!(scrub_secrets("pw=abc", &["abc".to_string()]), "pw=abc");
+        // One over several lines goes line by line too, as stderr is scrubbed a line at
+        // a time.
+        let key = "-----BEGIN KEY-----\nMIIEabcdefgh\n-----END KEY-----".to_string();
+        assert!(!scrub_secrets("bad key MIIEabcdefgh\n", &[key]).contains("MIIEabcdefgh"));
+    }
+
+    // DuckDB's stderr still streams with a secret to scrub: each line goes out scrubbed as
+    // it is written, and the text kept for the error is scrubbed the same way.
+    #[cfg(unix)]
+    #[test]
+    fn stderr_is_scrubbed_a_line_at_a_time() {
+        let mut child = std::process::Command::new("sh")
+            .arg("-c")
+            .arg("printf 'one sup3rs3cret\\n' >&2; printf 'two sup3r' >&2; printf 's3cret' >&2")
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let text = stream_stderr_scrubbed(&mut child, &["sup3rs3cret".to_string()]);
+        child.wait().unwrap();
+        assert_eq!(text, "one [redacted]\ntwo [redacted]");
     }
 
     #[test]
@@ -6347,6 +6448,31 @@ mod extension_tests {
                 assert!(stderr.contains("[redacted]"), "{stderr}");
             }
             other => panic!("expected StepFailed, got {:?}", other.map(|_| ())),
+        }
+
+        // A password holding `'` and `\` is in the prelude escaped, as a SQL literal and as
+        // a connection string inside one; DuckDB quotes either back, and neither survives.
+        let quoted = vec![r"pa'ss\w0rd9".to_string()];
+        for bad in [
+            r"CREATE TEMP SECRET __arc_conn_x (TYPE postgres, PASSWORD 'pa''ss\w0rd9' BOGUS);",
+            r"ATTACH 'host=nowhere password=''pa\''ss\\w0rd9''' BOGUS AS x (TYPE postgres);",
+        ] {
+            match run_with_prelude(
+                dir,
+                &db,
+                "CREATE TABLE never AS SELECT 1;",
+                Some(bad),
+                &none,
+                &[],
+                &quoted,
+                &mut None,
+            ) {
+                Err(Error::StepFailed { stderr, .. }) => {
+                    assert!(!stderr.contains("w0rd9"), "{stderr}");
+                    assert!(stderr.contains("[redacted]"), "{stderr}");
+                }
+                other => panic!("expected StepFailed, got {:?}", other.map(|_| ())),
+            }
         }
         // A failing ATTACH stops it too.
         let missing = format!(

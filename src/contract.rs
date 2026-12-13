@@ -1916,8 +1916,6 @@ steps:
         entry.sql.expect("a SQL step").statements
     }
 
-    // A step of another engine is recorded as sqlparser-rs read it in that engine's dialect,
-    // with each statement's range in the file as written; DuckDB is not asked.
     // A step's statements are read as the step runs, as the asset graph reads them: a query
     // on a connection in its dialect, its tables placed on the connection and its result
     // landing locally; a DuckDB step's reads of an attached connection kept whole.
@@ -1973,6 +1971,8 @@ steps:
         assert_eq!(entry.connection, None);
     }
 
+    // A step of another engine is recorded as sqlparser-rs read it in that engine's dialect,
+    // with each statement's range in the file as written; DuckDB is not asked.
     #[test]
     fn a_non_duckdb_manifests_statements_are_read_in_its_dialect_without_duckdb() {
         let sql = "CREATE TABLE paths AS\nSELECT data\n#>> '{a,b}' AS p FROM events;\n\

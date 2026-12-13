@@ -188,6 +188,22 @@ fn extension_for(kind: ConnectionType) -> Option<ExtensionSpec> {
     })
 }
 
+/// The credential slot an ambient secret variable stands in for: a connection that declares
+/// that slot under `credentials:` hands its extension the value itself, and the variable
+/// goes unread.
+pub(crate) fn ambient_secret_slot(var: &str) -> &'static str {
+    match var {
+        "PGPASSWORD" | "MYSQL_PWD" | "SNOWFLAKE_PASSWORD" => "password",
+        "PGOAUTHTOKEN" => "oauth_token",
+        "MOTHERDUCK_TOKEN" | "motherduck_token" | "SNOWFLAKE_TOKEN" => "token",
+        "SNOWFLAKE_PRIVATE_KEY" => "private_key",
+        "AWS_ACCESS_KEY_ID" => "key_id",
+        "AWS_SECRET_ACCESS_KEY" => "secret",
+        "AWS_SESSION_TOKEN" => "session_token",
+        _ => "",
+    }
+}
+
 /// Whether `path` is read over the network through `httpfs`.
 fn is_http_or_s3(path: &str) -> bool {
     ["s3://", "http://", "https://"]
@@ -1570,6 +1586,23 @@ steps:
         let aws = ambient_secret_env_vars(ConnectionType::Redshift);
         assert!(aws.contains(&"AWS_SECRET_ACCESS_KEY"), "{aws:?}");
         assert!(ambient_secret_env_vars(ConnectionType::Sqlite).is_empty());
+        // Each stands in for a slot its type declares.
+        for kind in [
+            ConnectionType::Postgres,
+            ConnectionType::Mysql,
+            ConnectionType::Motherduck,
+            ConnectionType::Snowflake,
+            ConnectionType::Ducklake,
+            ConnectionType::Athena,
+            ConnectionType::Redshift,
+        ] {
+            for var in ambient_secret_env_vars(kind) {
+                assert!(
+                    kind.credential_slots().contains(&ambient_secret_slot(var)),
+                    "{kind:?} {var}"
+                );
+            }
+        }
     }
 
     fn engine_yaml(engine: &str) -> String {

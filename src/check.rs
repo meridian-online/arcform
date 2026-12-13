@@ -969,10 +969,41 @@ mod tests {
         assert!(
             sql.contains(
                 "USE \"crm\";\nCREATE TEMP TABLE __arc_rows AS SELECT * FROM (SELECT * FROM \
-                 customers WHERE id < 0)\n;\nUSE \"my db\";\nCOPY"
+                 customers WHERE id < 0\n)\n;\nUSE \"my db\";\nCOPY"
             ),
             "{sql}"
         );
+    }
+
+    // A check whose query ends in a `--` comment, with no `;`, still closes its
+    // parenthesis: the `)` goes on a line of its own, out of the comment's reach.
+    #[test]
+    fn a_check_on_a_sqlite_connection_ending_in_a_comment_keeps_its_parenthesis() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("c.sql"),
+            "SELECT * FROM customers\nWHERE id < 0  -- none expected",
+        )
+        .unwrap();
+        let manifest = Manifest::from_yaml_str(
+            "name: t\nconnections:\n  crm:\n    type: sqlite\n    path: crm.sqlite\nsteps:\n  \
+             - name: c\n    check: c.sql\n    risk: rows go missing\n    connection: crm\n",
+        )
+        .unwrap();
+        let q = check_query(dir.path(), &manifest, &manifest.steps[0], "t").unwrap();
+        let sql = wrapper_around(
+            Path::new("/tmp/a"),
+            &q.query,
+            &q.before,
+            &q.after,
+            "SELECT 1",
+        );
+        let comment_line = sql
+            .lines()
+            .find(|l| l.contains("-- none expected"))
+            .unwrap_or_else(|| panic!("the comment is gone: {sql}"));
+        assert!(!comment_line.contains(')'), "{sql}");
+        assert!(sql.contains("-- none expected\n)\n;\nUSE \"t\";"), "{sql}");
     }
 
     #[test]
