@@ -541,10 +541,16 @@ pub(crate) fn plan_test(
         }
     }
     // Two fixtures for files landing at paths that differ only in case are one file on a
-    // disk that ignores case.
+    // disk that ignores case, once each is read without the file system (`./build/Data.csv`
+    // is `build/data.csv` too). A path that leaves the folder was refused above.
     let mut landed: BTreeMap<String, &str> = BTreeMap::new();
     for placement in &placements {
-        if let Some(other) = landed.insert(placement.dest.to_lowercase(), &placement.key) {
+        let dest = Path::new(&placement.dest);
+        let key = super::run::normalise(dest)
+            .unwrap_or_else(|| dest.to_path_buf())
+            .to_string_lossy()
+            .to_lowercase();
+        if let Some(other) = landed.insert(key, &placement.key) {
             return Err(format!(
                 "fixture '{}' lands at {}, the same file as fixture '{other}' on a disk that \
                  ignores case; have the two steps write files whose names differ in more than \
@@ -1751,6 +1757,17 @@ mod tests {
         let steps = "  - name: upper\n    command: \"true\"\n    produces: [build/raw/Data.csv]\n  \
                      - name: lower\n    command: \"true\"\n    produces: [build/raw/data.csv]\n";
         let test = test_with(&[("upper", "a.csv"), ("lower", "b.csv")], &[]);
+        let err = plan(steps, &[], &test).unwrap_err();
+        assert_eq!(
+            err,
+            "fixture 'lower' lands at build/raw/data.csv, the same file as fixture 'upper' on \
+             a disk that ignores case; have the two steps write files whose names differ in \
+             more than case"
+        );
+
+        // Two spellings of one path that also differ in case are the same file.
+        let steps = "  - name: upper\n    command: \"true\"\n    produces: [./build/raw/Data.csv]\n  \
+                     - name: lower\n    command: \"true\"\n    produces: [build/raw/data.csv]\n";
         let err = plan(steps, &[], &test).unwrap_err();
         assert_eq!(
             err,

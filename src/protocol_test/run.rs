@@ -295,7 +295,7 @@ pub(super) fn inside_copy(copy: &Path, path: &Path) -> bool {
 /// The relative `path` read without the file system: each `.` dropped and each `..`
 /// taking back the name before it, so `./models/../data.duckdb` is `data.duckdb`. `None`
 /// when it is absolute or a `..` has nothing to take back, since it then leaves the folder.
-fn normalise(path: &Path) -> Option<PathBuf> {
+pub(super) fn normalise(path: &Path) -> Option<PathBuf> {
     let mut out = PathBuf::new();
     for component in path.components() {
         match component {
