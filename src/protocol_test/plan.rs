@@ -540,6 +540,19 @@ pub(crate) fn plan_test(
             ));
         }
     }
+    // Two fixtures for files landing at paths that differ only in case are one file on a
+    // disk that ignores case.
+    let mut landed: BTreeMap<String, &str> = BTreeMap::new();
+    for placement in &placements {
+        if let Some(other) = landed.insert(placement.dest.to_lowercase(), &placement.key) {
+            return Err(format!(
+                "fixture '{}' lands at {}, the same file as fixture '{other}' on a disk that \
+                 ignores case; have the two steps write files whose names differ in more than \
+                 case",
+                placement.key, placement.dest
+            ));
+        }
+    }
 
     Ok(TestPlan {
         removed_steps,
@@ -1732,6 +1745,19 @@ mod tests {
                      - name: split\n    command: \"true\"\n    produces: [build/raw/b.csv]\n";
         let test = test_with(&[("Split", "a.csv"), ("split", "b.csv")], &[]);
         assert!(plan(steps, &[], &test).is_ok());
+
+        // Two fixtures for files landing at paths that differ only in case are refused,
+        // with advice that fits a file a step writes.
+        let steps = "  - name: upper\n    command: \"true\"\n    produces: [build/raw/Data.csv]\n  \
+                     - name: lower\n    command: \"true\"\n    produces: [build/raw/data.csv]\n";
+        let test = test_with(&[("upper", "a.csv"), ("lower", "b.csv")], &[]);
+        let err = plan(steps, &[], &test).unwrap_err();
+        assert_eq!(
+            err,
+            "fixture 'lower' lands at build/raw/data.csv, the same file as fixture 'upper' on \
+             a disk that ignores case; have the two steps write files whose names differ in \
+             more than case"
+        );
     }
 
     #[test]
