@@ -231,13 +231,13 @@ fn the_run_log_readers_take_the_newest_run_on_the_chosen_target() {
     .unwrap();
 
     let bound_md = "The answer.\n\n![Chart](charts/c.yaml)\n";
-    let report = |args: &[&str], env_target: Option<&str>| {
+    let report = |args: &[&str], env_target: Option<&str>, markdown: &str| {
         let mut all = vec!["report", "write"];
         all.extend_from_slice(args);
-        arc(p, &all, env_target, bound_md)
+        arc(p, &all, env_target, markdown)
     };
     for (args, env_target) in [(&["--target", "prod"][..], None), (&[][..], Some("prod"))] {
-        let out = report(args, env_target);
+        let out = report(args, env_target, bound_md);
         assert!(
             out.status.success(),
             "{args:?} {env_target:?}: {}",
@@ -259,7 +259,8 @@ fn the_run_log_readers_take_the_newest_run_on_the_chosen_target() {
         );
     }
 
-    let untargeted_write = report(&[], None);
+    let untargeted_md = "# Untargeted attempt\n\n![Chart](charts/c.yaml)\n";
+    let untargeted_write = report(&[], None, untargeted_md);
     assert!(
         !untargeted_write.status.success(),
         "the untargeted run's t has no prod_only"

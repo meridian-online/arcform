@@ -4,7 +4,9 @@
 //!
 //!   1. **database** — arc's data folder without a `db:`, the named file with one;
 //!   2. **run tables** — the newest run's tables and hashes, from the contract;
-//!   3. **report run** — the run id `report.md` names, and none without a report;
+//!   3. **report run** — `None` without a report or for a bound report written by
+//!      `arc report write`, the run id a legacy snapshot report names, and custom
+//!      `manifest.report:` paths honoured;
 //!   4. **log** — every kind of line read, a line that is not the log's skipped.
 
 use std::path::{Path, PathBuf};
@@ -120,15 +122,66 @@ fn run_tables_reads_the_newest_run() {
 
 #[test]
 fn report_run_names_the_reports_run() {
-    let (_root, dir, _history) = ran_protocol();
+    let (_root, dir, history) = ran_protocol();
     assert_eq!(report_run(&dir).unwrap(), None);
+
+    // 1. Bound reports written by `arc report write` carry no `- Run:` section, so `report_run` returns `None`.
+    arc(
+        &dir,
+        &history,
+        &["report", "write"],
+        Some("Spend is even.\n"),
+    );
+    assert_eq!(report_run(&dir).unwrap(), None);
+
+    // 2. A legacy snapshot report containing `- Run: `<id>`` returns `Some(run_id)`.
     let run_id = run_tables(&dir, None).unwrap().run_id;
     std::fs::write(
         dir.join("report.md"),
         format!("Spend is even.\n\n## Run\n\n- Run: `{run_id}`\n"),
     )
     .unwrap();
-    assert_eq!(report_run(&dir).unwrap(), Some(run_id));
+    assert_eq!(report_run(&dir).unwrap(), Some(run_id.clone()));
+
+    // 3. A custom `report:` path in `arcform.yaml` is honoured (missing -> None, bound -> None, legacy -> Some).
+    let manifest_path = dir.join("arcform.yaml");
+    let manifest = std::fs::read_to_string(&manifest_path).unwrap();
+    std::fs::write(
+        &manifest_path,
+        format!("report: reports/brief.md\n{manifest}"),
+    )
+    .unwrap();
+    // Even though `report.md` still exists on disk, `report:` points at `reports/brief.md` which does not exist yet.
+    assert_eq!(report_run(&dir).unwrap(), None);
+
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    arc(&dir, &history, &["run"], None);
+    let custom_run_id = run_tables(&dir, None).unwrap().run_id;
+    arc(
+        &dir,
+        &history,
+        &["report", "write"],
+        Some("Custom bound report.\n"),
+    );
+    assert!(dir.join("reports/brief.md").is_file());
+    assert_eq!(report_run(&dir).unwrap(), None);
+
+    std::fs::write(
+        dir.join("reports/brief.md"),
+        format!("Legacy custom.\n\n## Run\n\n- Run: `{custom_run_id}`\n"),
+    )
+    .unwrap();
+    assert_eq!(report_run(&dir).unwrap(), Some(custom_run_id));
+
+    // 4. A directory without `arcform.yaml` falls back to `report.md`.
+    let no_manifest = tempfile::tempdir().unwrap();
+    assert_eq!(report_run(no_manifest.path()).unwrap(), None);
+    std::fs::write(
+        no_manifest.path().join("report.md"),
+        format!("Legacy.\n\n## Run\n\n- Run: `{run_id}`\n"),
+    )
+    .unwrap();
+    assert_eq!(report_run(no_manifest.path()).unwrap(), Some(run_id));
 }
 
 #[test]

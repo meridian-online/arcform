@@ -141,7 +141,8 @@
 //!   held to the database a run on no target, or on a target, uses
 //! - [`run_tables`], [`RunTables`] — the tables a run made, with their content hashes,
 //!   from the run's contract (sources it only read are not included)
-//! - [`report_run`] — the run `report.md` names
+//! - [`report_run`] — the run id a legacy snapshot report names (`None` for bound
+//!   reports, which resolve live against the latest run via [`resolve_report`])
 //! - [`read_versions`] — the lines of the log, in file order
 //!
 //! Reading a Protocol without running it (the `protocol_reading` module's docs
@@ -281,8 +282,11 @@
 //! }
 //! let newest = run_tables(dir, None)?;
 //! println!("{} made {} tables", newest.run_id, newest.tables.len());
-//! // The report is current when it names the newest run.
-//! println!("{}", report_run(dir)?.as_deref() == Some(newest.run_id.as_str()));
+//! // Bound reports written by `arc report write` resolve live against the latest run
+//! // via `resolve_report` and return `None` here; legacy snapshot reports carry `- Run: `<id>``.
+//! if let Some(legacy_run) = report_run(dir)? {
+//!     println!("legacy report run: {legacy_run}");
+//! }
 //! # Ok(())
 //! # }
 //! ```
