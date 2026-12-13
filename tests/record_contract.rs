@@ -663,6 +663,7 @@ fn a_spec_grown_by_recording_runs_under_the_bare_binary() {
         risk: None,
         severity: None,
         connection: None,
+        extensions: Vec::new(),
     });
     create_spec(&proto, &manifest).expect("the seed spec is created");
 

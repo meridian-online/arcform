@@ -838,6 +838,7 @@ mod tests {
             risk: None,
             severity: None,
             connection: None,
+            extensions: vec![],
         }
     }
 
@@ -866,6 +867,7 @@ mod tests {
             risk: None,
             severity: None,
             connection: None,
+            extensions: vec![],
         }
     }
 
@@ -889,6 +891,7 @@ mod tests {
             risk: None,
             severity: None,
             connection: None,
+            extensions: vec![],
         }
     }
 
@@ -912,6 +915,7 @@ mod tests {
             risk: None,
             severity: None,
             connection: None,
+            extensions: vec![],
         }
     }
 

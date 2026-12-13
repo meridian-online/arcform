@@ -49,7 +49,7 @@ use std::path::{Path, PathBuf};
 
 /// Every type, constant and function `arcform::spec` re-exports, and the module that
 /// owns it. An `impl` on any of these names may only appear in its owning file.
-const EXPORTED: [(&str, &str); 124] = [
+const EXPORTED: [(&str, &str); 130] = [
     ("Manifest", "manifest.rs"),
     ("Step", "manifest.rs"),
     ("Severity", "manifest.rs"),
@@ -68,6 +68,13 @@ const EXPORTED: [(&str, &str); 124] = [
     ("AssetOverride", "manifest.rs"),
     ("PackPin", "manifest.rs"),
     ("MANIFEST_FILENAME", "manifest.rs"),
+    ("protocol_declared_extensions", "manifest.rs"),
+    // Read-only vetted DuckDB extension metadata and Query.Farm pinned key fingerprints.
+    ("ExtensionSource", "extension_meta.rs"),
+    ("VettedExtensionInfo", "extension_meta.rs"),
+    ("vetted_extensions", "extension_meta.rs"),
+    ("QUERY_FARM_PREFIX", "extension_meta.rs"),
+    ("QUERY_FARM_KEY_FINGERPRINTS", "extension_meta.rs"),
     // Named connections to databases other than the Protocol's own.
     ("Connection", "connection.rs"),
     ("ConnectionType", "connection.rs"),
@@ -214,7 +221,7 @@ const WORDS_EXPORTED: [(&str, &str); 7] = [
 
 /// Every module file in the crate. Frozen so a new one cannot be added without
 /// passing under the checks below.
-const MODULE_FILES: [&str; 92] = [
+const MODULE_FILES: [&str; 93] = [
     "asset.rs",
     "asset_kind.rs",
     // Who made a version, and the configuration file that names the explorer.
@@ -241,6 +248,8 @@ const MODULE_FILES: [&str; 92] = [
     "edit.rs",
     "engine.rs",
     "error.rs",
+    // Read-only vetted DuckDB extension metadata and Query.Farm pinned key fingerprints.
+    "extension_meta.rs",
     // The shared fetch cache: one transfer per URL however many Protocols want it.
     // Private to the crate — a store is a run-time facility, not a schema.
     "fetch_cache.rs",
@@ -388,7 +397,7 @@ const MODULE_FILES: [&str; 92] = [
 /// `src/spec.rs`: editing an existing spec goes through the write path, which splices
 /// original bytes and never re-serialises. This freeze keeps any change to that
 /// arrangement a deliberate, version-visible act instead of a silent drift.
-const FROZEN_DERIVES: [(&str, &str, &[&str]); 87] = [
+const FROZEN_DERIVES: [(&str, &str, &[&str]); 89] = [
     (
         "words.rs",
         "Alias",
@@ -898,6 +907,16 @@ const FROZEN_DERIVES: [(&str, &str, &[&str]); 87] = [
         &["Debug", "Clone", "PartialEq", "Eq"],
     ),
     ("error.rs", "Error", &["Debug", "thiserror::Error"]),
+    (
+        "extension_meta.rs",
+        "ExtensionSource",
+        &["Debug", "Clone", "Copy", "PartialEq", "Eq", "Hash"],
+    ),
+    (
+        "extension_meta.rs",
+        "VettedExtensionInfo",
+        &["Debug", "Clone", "Copy", "PartialEq", "Eq"],
+    ),
 ];
 
 // ------------------------------------------------------------------- reading
@@ -1666,6 +1685,7 @@ fn exported_modules_declare_only_contracted_items() {
             "Notify",
             "NotifyOn",
             "MANIFEST_FILENAME",
+            "protocol_declared_extensions",
             // Re-exported entry points. Everything else on these types —
             // `new_project`, `has_sql_steps`, `Step::new`, `Step::is_sql` —
             // is `pub(crate)` on purpose: authoring and execution are not the contract.
@@ -1733,6 +1753,19 @@ fn exported_modules_declare_only_contracted_items() {
         pub_items(&src("error.rs")),
         frozen(&["Error", "Result"]),
         "`error.rs` contributes exactly the error type and its alias"
+    );
+
+    assert_eq!(
+        pub_items(&src("extension_meta.rs")),
+        frozen(&[
+            "ExtensionSource",
+            "VettedExtensionInfo",
+            "vetted_extensions",
+            "QUERY_FARM_PREFIX",
+            "QUERY_FARM_KEY_FINGERPRINTS",
+        ]),
+        "a `pub` item in `extension_meta.rs` is public API once re-exported; \
+         use `pub(crate)` unless you mean to promise it"
     );
 
     assert_eq!(
@@ -1989,6 +2022,7 @@ fn the_schema_types_derive_exactly_what_is_recorded() {
         "report_parse.rs",
         "report_resolve.rs",
         "error.rs",
+        "extension_meta.rs",
         "words.rs",
     ] {
         let found = pub_type_derives(&src(owner));

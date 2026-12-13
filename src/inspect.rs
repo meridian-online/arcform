@@ -257,7 +257,7 @@ fn refused_extensions(
             }
         };
         let pin = pins
-            .get(&entry.name)
+            .get(entry.name)
             .and_then(|by_version| by_version.get(&format!("v{version}")))
             .and_then(|by_platform| by_platform.get(platform));
         let Some(pin) = pin else {
