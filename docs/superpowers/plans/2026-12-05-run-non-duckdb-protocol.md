@@ -6,21 +6,22 @@
 
 **Architecture:** `arcform.yaml` stays DuckDB-centred (`engine: duckdb` default) and gains an engine-neutral `connections:` block plus optional per-step `connection: <name>`, with top-level `engine: <other>` acting as a single-connection shorthand for independent remote extracts into local DuckDB. A pure module `src/connection.rs` owns the connection schema, per-engine descriptor table, `connection_prelude` SQL/env generator (exported via `arcform::spec` for downstream tools), and `sqlparser-rs` passthrough query extractor; `asset.rs`, `runner.rs`, `check.rs`, `protocol_test/`, `inspect.rs`, and `contract.rs` consume that single source of truth.
 
-**Tech Stack:** Rust (edition 2024), `duckdb = "=1.20000.0"` (DuckDB 2.0.0 CLI and linked library), `sqlparser` 0.64.x, `serde` / `serde_yaml` / `serde_json`, `indexmap`, `sha2`, `dotenvy`, `tempfile`.
+**Tech Stack:** Rust (edition 2024), `duckdb = "=1.20001.0"` (DuckDB 2.0.1 CLI and linked library; arc still accepts a 2.0.0 CLI), `sqlparser` 0.64.x, `serde` / `serde_yaml` / `serde_json`, `indexmap`, `sha2`, `dotenvy`, `tempfile`.
 
 **Spec:** `docs/superpowers/specs/2026-12-05-run-non-duckdb-protocol-design.md`
 
 ## Global Constraints
 
-- DuckDB runtime is `2.0.0` (`>=2.0, <3`); `arc` runs real unmodified DuckDB releases and never persists `ATTACH` across processes.
+- The linked DuckDB is `2.0.1` and the oldest CLI arc accepts is `2.0.0` (`>=2.0, <3`); `arc` runs real unmodified DuckDB releases and never persists `ATTACH` across processes.
 - Connection names match `[a-z][a-z0-9_]*` and must not be `memory`, `temp`, `system`, `main`, or `manifest.name`; implicit top-level `engine: <other>` alias is `_engine`.
 - No inline secret values in `arcform.yaml` (`#[serde(deny_unknown_fields)]` on `Connection`, valid env-var names `[A-Za-z_][A-Za-z0-9_]*` under `credentials:`, and `contract::is_secret_key` refused in `options:`).
 - Credentials resolve in `dotenv:` order then process environment; declared `credentials:` slots fail fast in `Strict` mode while omitted slots allow ambient auth; secrets go into `CREATE TEMP SECRET` or child env vars, never into `ATTACH` connection strings, run records, history, or published copies.
 - `arcform::spec` stays strictly pure (no execution, no database open, no disk writes, no network) and every new module, exported symbol, `impl` block, and derive must be registered in `tests/public_surface.rs`.
 - `manifest.db` always remains the Protocol's local DuckDB working database (`Manifest::db_path`, `protocol_db_path`, `arc test`); `engine: sqlite` never overloads `db:`.
 - Existing `engine: duckdb` Protocols without `connections:` behave identically, start no extra DuckDB processes, and keep `contract_version` backward-compatible on read.
-- Community connection extensions (`bigquery`, `snowflake`) remain gated by `src/vetted_extensions.json` and `manifest.extensions:` SHA-256 pins; vendor-signed repository extensions (`athena`, `redshift`) remain gated by pinned public keys and DuckDB `>=2.0.1`.
-- Development builds require DuckDB 2.0.0 release `DUCKDB_LIB_DIR`, `DYLD_LIBRARY_PATH` (or `LD_LIBRARY_PATH`), and release `duckdb` first on `PATH`; run one `cargo` build at a time.
+- Community connection extensions (`bigquery`, `snowflake`) remain gated by `src/vetted_extensions.json` and `manifest.extensions:` SHA-256 pins; vendor-signed repository extensions (`athena`, `redshift`) remain gated by pinned public keys and DuckDB `>=2.0.1`. No `aws.amazon.com` key is pinned in this change, so both stay refused before step 1 on every DuckDB version: on a `2.0.0` CLI the refusal names the `>=2.0.1` requirement, and on `2.0.1` or later it says arc has pinned no public key for `aws.amazon.com` yet. Build the pinned-repository table on the repository admission `src/engine.rs` already holds, not beside it.
+- Line numbers under each task's **Files** were taken before the branch caught up with `main`; treat them as hints and find the code by name.
+- Development builds require DuckDB 2.0.1 release `DUCKDB_LIB_DIR`, `DYLD_LIBRARY_PATH` (or `LD_LIBRARY_PATH`), and release `duckdb` first on `PATH`; run one `cargo` build at a time.
 
 ## Review Focus
 
@@ -186,7 +187,7 @@ Add tests in `src/connection.rs` and `src/engine.rs`:
 - `passthrough_ctas_preserves_comments_cte_and_vendor_sql` (**Review Focus #2**): `-- pull\nCREATE OR REPLACE TABLE analytics.recent_orders AS WITH base AS (SELECT SAFE_DIVIDE(a, b) AS r FROM raw.t) SELECT * FROM base;` in `bigquery` dialect yields `target_table == "recent_orders"` and `remote_sql == "WITH base AS (SELECT SAFE_DIVIDE(a, b) AS r FROM raw.t) SELECT * FROM base"` verbatim (sliced from original bytes, not reformatted).
 - `passthrough_refuses_mutating_dml_ddl_and_multi_statement`: `INSERT`, `UPDATE`, `DELETE`, `DROP TABLE`, `ALTER TABLE`, empty file, and two `SELECT` statements are each refused with a clear message.
 - `passthrough_renders_snowflake_and_sqlite_signatures`: `snowflake` renders `snowflake_query('<sql>', '__arc_conn_sf')`; `sqlite` renders `USE "local_crm"; CREATE OR REPLACE TABLE "<local_catalog>".main."recent_orders" AS <query>;`.
-- `connection_extension_guard_gates_community_and_vendor_repos`: `postgres`/`mysql`/`sqlite` pass on DuckDB `2.0.0`; `bigquery`/`snowflake` fail with vetted-list refusal until on `src/vetted_extensions.json`; `athena`/`redshift` fail on DuckDB `2.0.0` naming the `>=2.0.1` requirement for `aws.amazon.com`.
+- `connection_extension_guard_gates_community_and_vendor_repos`: `postgres`/`mysql`/`sqlite` pass on DuckDB `2.0.0`; `bigquery`/`snowflake` fail with vetted-list refusal until on `src/vetted_extensions.json`; `athena`/`redshift` fail on DuckDB `2.0.0` naming the `>=2.0.1` requirement for `aws.amazon.com`, and fail on DuckDB `2.0.1` saying no public key is pinned for `aws.amazon.com`.
 
 - [ ] **Step 2: Run tests to verify they fail**
 
@@ -201,7 +202,7 @@ Expected: FAIL to compile.
    - For `Statement::CreateTable(ct)` with `ct.query.is_some()`, set `target_table` to the last identifier of `ct.name` and slice `ct.query`'s exact byte span from `sql` (using `Spanned::span()` -> line/column byte offset helper, falling back to token scan after `AS` if span is empty).
    - Refuse every other statement kind with a message explaining that passthrough steps hold one `SELECT` or `CREATE TABLE ... AS SELECT` query landing in local DuckDB.
 2. Implement `render_passthrough_sql` and `render_check_passthrough_expr` in `src/connection.rs`.
-3. Add `PINNED_REPOSITORIES` and `check_connection_extensions` in `src/engine.rs`, delegating community extensions to `vetted_extensions()` and `check_extension_pins`, and validating vendor-repo extensions against `PINNED_REPOSITORIES` and `engine_version >= min_duckdb`.
+3. Add `PINNED_REPOSITORIES` and `check_connection_extensions` in `src/engine.rs`, delegating community extensions to `vetted_extensions()` and `check_extension_pins`, and validating vendor-repo extensions against `PINNED_REPOSITORIES` (an entry with no pinned public key refuses) and `engine_version >= min_duckdb`.
 
 - [ ] **Step 4: Run tests to verify they pass**
 
@@ -285,6 +286,7 @@ git commit -m "feat: add catalog-aware SQL lineage, multi-step guard, and protoc
 - Modify: `src/check.rs:189-260`, `src/check.rs:610-676`, `src/check.rs:720-760`
 - Modify: `src/runner.rs:200-260`, `src/runner.rs:455-580`, `src/runner.rs:640-740`, `src/runner.rs:885-985`, `src/runner.rs:1495-1545`
 - Modify: `src/contract.rs:185-235`, `src/contract.rs:290-340`, `src/contract.rs:1060-1140`
+- Modify: `src/protocol_test/mod.rs` (replace the `refuse_engine_arc_cannot_run` call with the runnable-engine check, so this commit builds)
 
 **Interfaces:**
 - Consumes: `connection_prelude`, `extract_passthrough_query`, `render_passthrough_sql`, `render_check_passthrough_expr`, `check_connection_extensions`, `AssetGraph::validate_passthrough_refs`, `ambient_secret_env_vars` from Tasks 1-4.
@@ -292,7 +294,8 @@ git commit -m "feat: add catalog-aware SQL lineage, multi-step guard, and protoc
   - `pub(crate) struct SqlExecutionExtra<'a> { pub prelude_sql: Option<&'a str>, pub env_vars: &'a BTreeMap<String, String>, pub temp_files: &'a [PreludeTempFile], pub secrets_to_scrub: &'a [String] }` threaded into `execute_prepared_sql` and `DuckDbEngine`.
   - `EngineInfo.connections: Vec<ConnectionDescriptor>` and `StepEntry.connection: Option<String>` in `src/contract.rs`.
   - Shared credential lookup helper `resolve_env_value(dotenv: &HashMap<String, String>, var: &str) -> Option<String>` (matching `ducklake_write@1`: `dotenv` first, then `std::env::var`).
-  - Removal of `Manifest::refuse_engine_arc_cannot_run`.
+  - `pub(crate) fn refuse_unrunnable_engine(manifest: &Manifest, also_sql: bool) -> Result<()>` in `src/connection.rs`, the one runnable-engine check `arc run` and `arc test` both call.
+  - Removal of `Manifest::refuse_engine_arc_cannot_run` and both of its call sites (`src/runner.rs`, `src/protocol_test/mod.rs`).
 
 - [ ] **Step 1: Write failing tests for execution, checks, staleness, secret scrubbing, and contract**
 
@@ -302,6 +305,7 @@ Add tests in `src/runner.rs`, `src/check.rs`, and `src/contract.rs`:
 - `remote_connection_step_is_always_stale_and_descriptor_change_invalidates`: mock `Engine` run twice re-runs a step reading `app_db.orders`; changing `connections.local_crm.options` changes step config hash.
 - `secret_in_duckdb_stderr_is_scrubbed_everywhere` (**Review Focus #3**): mock `Engine` returning a `StepFailed` error containing the resolved `PG_PASSWORD` verifies `Error::StepFailed`, the written run record JSON, and `ARC_TEST_ERROR_FILE` contain `[redacted]` in place of the password, and `public_record` refuses any record containing a connection secret.
 - `check_step_runs_duckdb_by_default_and_passthrough_when_connection_set`: verifies `check:` on `engine: postgres` without `connection:` reads as DuckDB SQL; `check:` with `connection: app_db` reads in Postgres dialect and wraps `postgres_query(...)` inside `__arc_rows`.
+- `contract_statements_follow_the_steps_connection`: a `connection: app_db` step holding `SELECT * FROM orders` records `steps[].sql.statements[].reads == ["app_db.orders"]` and produces `recent_orders`; a DuckDB step reading `app_db.public.orders` in an `engine: duckdb` Protocol records `app_db.public.orders`, agreeing with `AssetGraph`.
 - Update `src/check.rs::a_non_duckdb_protocols_check_is_read_in_its_dialect_without_duckdb` to test an unrunnable engine (`custom`) for read-only fallback and add a test for runnable `postgres` dialect parity.
 
 - [ ] **Step 2: Run tests to verify they fail**
@@ -311,7 +315,7 @@ Expected: FAIL.
 
 - [ ] **Step 3: Implement runner, check, engine prelude execution, secret scrubbing, and contract recording**
 
-1. Delete `Manifest::refuse_engine_arc_cannot_run` in `src/manifest.rs`.
+1. Delete `Manifest::refuse_engine_arc_cannot_run` in `src/manifest.rs`, add `refuse_unrunnable_engine` in `src/connection.rs`, and call it from `src/runner.rs` and `src/protocol_test/mod.rs` in place of the deleted method (Task 6 adds the rest of `arc test`'s connection handling).
 2. In `src/runner.rs`:
    - Before preflight / step 1, verify `manifest.engine` is `duckdb` or a runnable `ConnectionType` when `manifest.has_sql_steps()`.
    - Resolve `dotenv_vars` + process env into a merged lookup map (preserving `dotenv` > process env precedence), call `connection_prelude` with `PreludeMode::Strict`, `statically_linked: engine.statically_linked_extensions()`, `include_install: true`, `force_read_only: false`.
@@ -321,17 +325,17 @@ Expected: FAIL.
    - Fold deterministic SHA-256 of referenced non-secret `ConnectionDescriptor`s into step `sql_hash` for staleness.
    - Add `prelude.secret_values` + ambient `_engine` secret env values into `record_secrets`.
 3. In `src/check.rs`, update `check_query`, `run_check`, and `run_measure` to apply the prelude, use DuckDB dialect when `step.connection.is_none()` on runnable engines, and wrap `render_check_passthrough_expr` inside `CREATE TEMP TABLE __arc_rows AS ...` when `step.connection.is_some()`.
-4. In `src/contract.rs`, add `EngineInfo.connections` and `StepEntry.connection` (both `#[serde(default, skip_serializing_if = ...)]`) and ensure `build_assets` skips local DuckDB table stats for `AssetKind::Remote` outputs/inputs.
+4. In `src/contract.rs`, add `EngineInfo.connections` and `StepEntry.connection` (both `#[serde(default, skip_serializing_if = ...)]`) and ensure `build_assets` skips local DuckDB table stats for `AssetKind::Remote` outputs/inputs. Route the per-statement reading that fills `steps[].sql.statements` through the same per-step choice `AssetGraph` makes (one shared helper, not a second copy): a passthrough step is read in its connection's dialect with remote reads prefixed `<conn>.` and its local target as the produced table; a DuckDB step goes through `read_sql_with_connections` with the connection catalogue.
 
 - [ ] **Step 4: Run tests to verify they pass**
 
-Run: `cargo test runner::tests && cargo test check::tests && cargo test contract::tests`
+Run: `cargo test runner::tests && cargo test check::tests && cargo test contract::tests && cargo test protocol_test::`
 Expected: PASS.
 
 - [ ] **Step 5: Commit**
 
 ```bash
-git add src/manifest.rs src/engine.rs src/check.rs src/runner.rs src/contract.rs
+git add src/manifest.rs src/connection.rs src/engine.rs src/check.rs src/runner.rs src/contract.rs src/protocol_test/mod.rs
 git commit -m "feat: execute connection preludes, passthrough steps, checks, secret scrubbing, and run contract"
 ```
 
@@ -367,7 +371,7 @@ Expected: FAIL.
 
 - [ ] **Step 3: Implement `arc test` remote refusals and table-fixture replacement**
 
-1. In `src/protocol_test/mod.rs`, replace `manifest.refuse_engine_arc_cannot_run(...)` with runnable-engine validation (allowing `engine: <runnable>` to proceed into `plan_test`).
+1. `src/protocol_test/mod.rs` already calls `refuse_unrunnable_engine` (Task 5); confirm `engine: <runnable>` proceeds into `plan_test`.
 2. In `src/protocol_test/plan.rs`:
    - Allow `refuse_unfixturable` to admit a step when it does not publish, reads at least one `AssetKind::Remote` asset (and writes no remote asset), and produces exactly one `AssetKind::Table` and zero `AssetKind::File` outputs.
    - Check every kept step, check, measure, and SQL hook for `AssetKind::Remote` reads or writes (refusing with step + connection name) and check local file-backed connections with `leaves_the_folder`.
@@ -450,7 +454,7 @@ git commit -m "feat: attach connections best-effort and scope table describe to 
 - [ ] **Step 1: Write end-to-end integration tests in `tests/connections.rs`**
 
 Cover:
-1. **Real DuckDB 2.0 + real SQLite end-to-end (no network, runs on every CI build):**
+1. **Real DuckDB 2.0.1 + real SQLite end-to-end (no network, runs on every CI build):**
    - Multi-backend DuckDB Protocol (`connections.local_crm` -> `sqlite`) joining attached SQLite table with local DuckDB table, running a check and a measure, verifying `contract.json` (`run.engine.connections`, loaded `sqlite` extension, `AssetKind::File` staleness skip on second run, invalidation when SQLite file changes).
    - Top-level `engine: sqlite` shorthand with `ARC_SQLITE_PATH` landing tables into the Protocol's separate local DuckDB working database (`manifest.db` untouched as SQLite source) and passing DuckDB checks.
    - Live view (`CREATE VIEW v_crm AS SELECT * FROM local_crm.customers`) inspected across processes via `arc table describe v_crm` and `arc sql query "SELECT * FROM v_crm"`.
@@ -460,7 +464,7 @@ Cover:
    - Table-fixtured `connection: app_db` step (and top-level `engine: postgres` Protocol) passes `arc test` with a checked-in CSV fixture, and catches a `break:` mutation with a passing control run.
 3. **Mock-`Engine` / CLI refusal coverage for all remote types:**
    - Community extension (`bigquery`, `snowflake`) refused cleanly before step 1 when not on `src/vetted_extensions.json`.
-   - Vendor-repo (`athena`, `redshift`) refused cleanly on DuckDB `2.0.0` naming `>=2.0.1` requirement.
+   - Vendor-repo (`athena`, `redshift`) refused cleanly: on DuckDB `2.0.0` naming the `>=2.0.1` requirement, on `2.0.1` naming the unpinned `aws.amazon.com` key.
    - Multi-step top-level `engine: postgres` reading an upstream local table refused with guidance to use `engine: duckdb` + `connections:`.
 4. **Optional `#[ignore]` live-Postgres smoke test** gated on `ARC_TEST_PG_DSN` env var so maintainers can verify live `postgres` `ATTACH` + `postgres_query` against a real Postgres instance on demand.
 
@@ -476,7 +480,7 @@ Expected: All non-ignored tests PASS.
 
 - [ ] **Step 4: Run the full verification gate**
 
-Run (one cargo command at a time, with DuckDB 2.0.0 release `DUCKDB_LIB_DIR`, `DYLD_LIBRARY_PATH`, and `PATH` configured):
+Run (one cargo command at a time, with DuckDB 2.0.1 release `DUCKDB_LIB_DIR`, `DYLD_LIBRARY_PATH`, and `PATH` configured):
 1. `cargo fmt --check` (fast, ~1s)
 2. `cargo clippy --all-targets --all-features -- -D warnings` (medium, ~30-90s warm)
 3. `cargo build --no-default-features` (fast, ~10-20s warm)
