@@ -386,7 +386,7 @@ pub(crate) fn engine_is_duckdb(engine: &str) -> bool {
 
 /// The sqlparser-rs dialect a step of `engine` is read in, the name matched in any case. An
 /// engine sqlparser-rs has no dialect for is read in its generic one.
-fn dialect_for_engine(engine: &str) -> Box<dyn Dialect> {
+pub(crate) fn dialect_for_engine(engine: &str) -> Box<dyn Dialect> {
     match engine_name(engine).as_str() {
         "duckdb" => Box::new(DuckDbDialect {}),
         "postgres" | "postgresql" => Box::new(PostgreSqlDialect {}),

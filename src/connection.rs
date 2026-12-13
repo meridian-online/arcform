@@ -7,7 +7,8 @@
 //! database, reads no environment and writes nothing.
 //!
 //! The session prelude that attaches them in a DuckDB process lives in the `prelude`
-//! submodule and is re-exported here.
+//! submodule and is re-exported here; the reading of a passthrough step's SQL, and the
+//! DuckDB SQL that runs it on its connection, live in `passthrough`.
 
 use std::collections::BTreeMap;
 
@@ -17,11 +18,20 @@ use crate::contract::is_secret_key;
 use crate::error::{Error, Result};
 use crate::manifest::{Manifest, Step, check_protocol_name};
 
+// Its items are called by the runner and the check reader in later changes.
+#[allow(dead_code)]
+mod passthrough;
 mod prelude;
 
 pub use prelude::{
     ConnectionDescriptor, ConnectionPrelude, IMPLICIT_ENGINE_ALIAS, PreludeMode, PreludeOptions,
     PreludeTempFile, RequiredExtension, SkippedConnection, connection_prelude,
+};
+// Read by the runner and the check reader in later changes.
+#[allow(unused_imports)]
+pub(crate) use passthrough::{
+    PassthroughQuery, extract_passthrough_query, render_check_passthrough_expr,
+    render_passthrough_sql,
 };
 // Read by the runner, the asset graph and run-record redaction in later changes.
 #[allow(unused_imports)]

@@ -5,6 +5,7 @@ use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
+use crate::connection::RequiredExtension;
 use crate::contract::{SkippedInstall, UnreportedExtensions};
 use crate::duckdb_lineage::Refusal;
 use crate::duckdb_tokens::{BatchTokens, FileTokens, Token, TokenCache, to_tok};
@@ -1474,14 +1475,66 @@ pub(crate) const QUERY_FARM_PUBLIC_KEYS: [&str; 2] = [
     "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAmWRL7Nbf52fA+tthCdnEvkg3tZ3rbiGYbPp76W+sf+ys+hlIEaHKzs9Hu7l+OlDcmFQdtooFEmX836BV4cedEOQ0Y/8TuXOaGuDkpJiBfErQUn2M61kjDXw4nBXZqKeJwWK3remBUsSWdrgj3Dx654yQTzz/FthThtQWhAQ/izmkqPu4YgA58R9G0IFR7/n6UAWaIBmnvjH55fw43jOOUQtN/JsiI4Gs8pT6xUU0TzBnXB2+0AeR9jYZpnw6yFcrT+9RuDHMLAjcSXfCI+ftvCYZnZDqL9c719o58vBp6WsE/FKhxaZVjjxno1bdtEJYlKOLEtTmr3bfh5/QXrVfiQIDAQAB",
 ];
 
+/// An extension repository arc admits: registered under its alias with its URL prefix and
+/// every one of its public keys pinned, never by host name, which DuckDB 2.0.1 answers by
+/// fetching and trusting whatever keys that host serves.
+#[derive(Debug)]
+pub(crate) struct PinnedRepository {
+    /// The name SQL installs from: `INSTALL <name> FROM <alias>`.
+    pub alias: &'static str,
+    /// The URL prefix `WITH PREFIX` takes.
+    pub prefix: &'static str,
+    /// The repository's full public keys (SPKI base64), as `USING PUBLIC KEY` takes them.
+    pub public_keys: &'static [&'static str],
+    /// The oldest DuckDB release that installs from it.
+    pub min_duckdb: &'static str,
+}
+
+/// The extension repositories arc admits beyond DuckDB's own and the community registry.
+/// The AWS repository, which serves `athena` and `redshift`, joins once its keys are pinned;
+/// until then a connection needing either is refused before any step runs.
+pub(crate) const PINNED_REPOSITORIES: &[PinnedRepository] = &[PinnedRepository {
+    alias: QUERY_FARM_ALIAS,
+    prefix: QUERY_FARM_PREFIX,
+    public_keys: &QUERY_FARM_PUBLIC_KEYS,
+    min_duckdb: "2.0.0",
+}];
+
+/// The pinned repository registered under `alias`, in any case.
+fn pinned_repository(alias: &str) -> Option<&'static PinnedRepository> {
+    PINNED_REPOSITORIES
+        .iter()
+        .find(|repo| repo.alias.eq_ignore_ascii_case(alias))
+}
+
+/// A repository as prose names it.
+fn repository_label(alias: &str) -> String {
+    match alias {
+        QUERY_FARM_ALIAS => "Query.Farm".to_string(),
+        "aws" => "AWS".to_string(),
+        other => format!("'{other}'"),
+    }
+}
+
+/// SQL that enables custom extension repositories and registers `repo` with every pinned
+/// public key, replacing any prior registration.
+fn repository_setup_sql(repo: &PinnedRepository) -> String {
+    let keys: Vec<String> = repo.public_keys.iter().map(|k| format!("'{k}'")).collect();
+    format!(
+        "SET allow_extension_repositories = 'allowed'; \
+         CREATE OR REPLACE EXTENSION REPOSITORY {} WITH PREFIX '{}' \
+         USING PUBLIC KEY {};",
+        repo.alias,
+        repo.prefix,
+        keys.join(", ")
+    )
+}
+
 /// SQL that enables custom extension repositories and registers `query_farm` with both pinned
 /// public keys, replacing any prior registration.
 pub(crate) fn query_farm_setup_sql() -> String {
-    format!(
-        "SET allow_extension_repositories = 'allowed'; \
-         CREATE OR REPLACE EXTENSION REPOSITORY {QUERY_FARM_ALIAS} WITH PREFIX '{QUERY_FARM_PREFIX}' \
-         USING PUBLIC KEY '{}', '{}';",
-        QUERY_FARM_PUBLIC_KEYS[0], QUERY_FARM_PUBLIC_KEYS[1]
+    repository_setup_sql(
+        pinned_repository(QUERY_FARM_ALIAS).expect("Query.Farm is a pinned repository"),
     )
 }
 
@@ -1625,8 +1678,8 @@ enum InstallFrom {
 /// The check's verdict on a `CREATE [OR REPLACE] EXTENSION REPOSITORY …` statement.
 #[derive(Debug, Clone, PartialEq)]
 enum RepoStatement {
-    /// `query_farm` with `WITH PREFIX 'https://duckdb-extensions.query.farm'` and both pinned
-    /// public keys in `USING PUBLIC KEY`.
+    /// A repository in [`PINNED_REPOSITORIES`] (today `query_farm`), with its `WITH PREFIX`
+    /// and every one of its pinned public keys in `USING PUBLIC KEY`.
     Admitted,
     /// Any other repository statement, with the reason arc refuses it.
     Refused(String),
@@ -2436,14 +2489,24 @@ fn parse_create_extension_repository(stmt: &[(Tok, usize)]) -> Option<RepoStatem
             ));
         }
     };
-    if !repo.eq_ignore_ascii_case(QUERY_FARM_ALIAS) {
+    let Some(pinned) = pinned_repository(&repo) else {
+        let aliases: Vec<&str> = PINNED_REPOSITORIES.iter().map(|r| r.alias).collect();
+        let verb = if aliases.len() == 1 { "is" } else { "are" };
         return Some(RepoStatement::Refused(format!(
-            "creates the extension repository {repo}; only {QUERY_FARM_ALIAS} is vetted"
+            "creates the extension repository {repo}; only {} {verb} vetted",
+            aliases.join(", ")
         )));
-    }
+    };
+    let (alias, expected) = (pinned.alias, pinned.prefix);
+    let label = repository_label(alias);
+    let all_keys = if pinned.public_keys.len() == 2 {
+        "both"
+    } else {
+        "all"
+    };
     if !(is_kw(stmt.get(i), "with") && is_kw(stmt.get(i + 1), "prefix")) {
         return Some(RepoStatement::Refused(format!(
-            "creates the extension repository {repo} without WITH PREFIX '{QUERY_FARM_PREFIX}'"
+            "creates the extension repository {repo} without WITH PREFIX '{expected}'"
         )));
     }
     i += 2;
@@ -2454,13 +2517,13 @@ fn parse_create_extension_repository(stmt: &[(Tok, usize)]) -> Option<RepoStatem
         }
         _ => {
             return Some(RepoStatement::Refused(format!(
-                "creates the extension repository {repo} without WITH PREFIX '{QUERY_FARM_PREFIX}'"
+                "creates the extension repository {repo} without WITH PREFIX '{expected}'"
             )));
         }
     };
-    if prefix != QUERY_FARM_PREFIX {
+    if prefix != expected {
         return Some(RepoStatement::Refused(format!(
-            "creates the extension repository {repo} with prefix '{prefix}'; {QUERY_FARM_ALIAS} must use '{QUERY_FARM_PREFIX}'"
+            "creates the extension repository {repo} with prefix '{prefix}'; {alias} must use '{expected}'"
         )));
     }
     if !(is_kw(stmt.get(i), "using")
@@ -2468,7 +2531,7 @@ fn parse_create_extension_repository(stmt: &[(Tok, usize)]) -> Option<RepoStatem
         && (is_kw(stmt.get(i + 2), "key") || is_kw(stmt.get(i + 2), "keys")))
     {
         return Some(RepoStatement::Refused(format!(
-            "creates the extension repository {repo} without pinning both Query.Farm public keys with USING PUBLIC KEY"
+            "creates the extension repository {repo} without pinning {all_keys} {label} public keys with USING PUBLIC KEY"
         )));
     }
     i += 3;
@@ -2498,15 +2561,16 @@ fn parse_create_extension_repository(stmt: &[(Tok, usize)]) -> Option<RepoStatem
     }
     let all_pinned = keys
         .iter()
-        .all(|k| QUERY_FARM_PUBLIC_KEYS.contains(&k.as_str()));
-    let has_both = QUERY_FARM_PUBLIC_KEYS
+        .all(|k| pinned.public_keys.contains(&k.as_str()));
+    let has_all = pinned
+        .public_keys
         .iter()
         .all(|pinned| keys.iter().any(|k| k == pinned));
-    if all_pinned && has_both {
+    if all_pinned && has_all {
         Some(RepoStatement::Admitted)
     } else {
         Some(RepoStatement::Refused(format!(
-            "creates the extension repository {repo} without pinning both Query.Farm public keys"
+            "creates the extension repository {repo} without pinning {all_keys} {label} public keys"
         )))
     }
 }
@@ -3597,6 +3661,97 @@ pub(crate) fn check_extension_pins(
     if !refusals.is_empty() {
         return Err(Error::ExtensionPinRefused { refusals });
     }
+    Ok((pinned, warnings))
+}
+
+/// Before any step runs: refuse a run whose connections need an extension arc does not
+/// admit, and pin-check the vetted ones, as [`check_extension_installs`] and
+/// [`check_extension_pins`] do for the extensions a Protocol's SQL installs.
+///
+/// `required` is a session prelude's `required_extensions`. A `core` extension passes. A
+/// `community` one must be on the vetted list as a community extension, and then goes
+/// through [`check_extension_pins`] against `manifest_extensions`. Any other repository
+/// must be in [`PINNED_REPOSITORIES`], with the extension vetted from it, on a DuckDB at
+/// least as new as both the extension and the repository need. Every refusal is returned at
+/// once, one line each, naming the connection. Returns the extensions found equal to their
+/// pins, and the warnings for vetted extensions with no pin or not vetted on this version.
+// Called by the run's checks before step 1 in a later change.
+#[allow(dead_code)]
+pub(crate) fn check_connection_extensions(
+    required: &[RequiredExtension],
+    engine_version: Option<&semver::Version>,
+    manifest_extensions: &ExtensionPins,
+    engine: &dyn Engine,
+) -> Result<(Vec<PinnedExtension>, Vec<String>)> {
+    let mut refusals = Vec::new();
+    let mut vetted: Vec<&VettedExtension> = Vec::new();
+    for ext in required {
+        let at = format!(
+            "connection '{}' needs the {} extension",
+            ext.connection, ext.name
+        );
+        let source = match ext.repository.as_str() {
+            "core" => continue,
+            "community" => ExtensionSource::Community.alias(),
+            alias => {
+                let needs = |min: &str| {
+                    semver::Version::parse(min)
+                        .ok()
+                        .filter(|min| engine_version.is_none_or(|found| found < min))
+                };
+                let too_old = ext
+                    .min_duckdb
+                    .iter()
+                    .map(String::as_str)
+                    .chain(pinned_repository(alias).map(|repo| repo.min_duckdb))
+                    .filter_map(needs)
+                    .max();
+                if let Some(min) = too_old {
+                    let found = engine_version.map_or_else(
+                        || "arc could not read this engine's version".to_string(),
+                        |v| format!("this engine is DuckDB {v}"),
+                    );
+                    refusals.push(format!(
+                        "{at} from the {} extension repository, which needs DuckDB >={min}, and {found}",
+                        repository_label(alias)
+                    ));
+                    continue;
+                }
+                match pinned_repository(alias) {
+                    Some(repo) => repo.alias,
+                    None => {
+                        refusals.push(format!(
+                            "{at}, and arc has pinned no public key for the {} extension repository yet, so it cannot install from it",
+                            repository_label(alias)
+                        ));
+                        continue;
+                    }
+                }
+            }
+        };
+        match vetted_entry(&ext.name) {
+            Some(entry) if entry.source.alias() == source => {
+                if !vetted.iter().any(|seen| seen.name == entry.name) {
+                    vetted.push(entry);
+                }
+            }
+            _ => refusals.push(format!(
+                "{at} from {source}, and {} is not on the vetted list as a {source} extension",
+                ext.name
+            )),
+        }
+    }
+    if !refusals.is_empty() {
+        return Err(Error::ExtensionRefused { refusals });
+    }
+    let names: Vec<String> = vetted.iter().map(|entry| entry.name.clone()).collect();
+    let (pinned, pin_warnings) =
+        check_extension_pins(engine, &names, manifest_extensions, engine_version)?;
+    let warnings = vetted
+        .into_iter()
+        .filter_map(|entry| unvetted_version_warning(entry, engine_version))
+        .chain(pin_warnings)
+        .collect();
     Ok((pinned, warnings))
 }
 
@@ -6818,5 +6973,147 @@ mod extension_tests {
             !set.contains("httpfs"),
             "httpfs is not statically linked on release: {set:?}"
         );
+    }
+
+    #[test]
+    fn query_farm_is_the_first_pinned_repository_and_its_setup_is_unchanged() {
+        let first = &PINNED_REPOSITORIES[0];
+        assert_eq!(first.alias, QUERY_FARM_ALIAS);
+        assert_eq!(first.prefix, QUERY_FARM_PREFIX);
+        assert_eq!(first.public_keys, &QUERY_FARM_PUBLIC_KEYS[..]);
+        // Each entry is registered by alias and prefix, never by a host name, and holds
+        // full keys as `USING PUBLIC KEY` takes them.
+        for repo in PINNED_REPOSITORIES {
+            assert!(!repo.alias.contains('.'), "{}", repo.alias);
+            assert!(repo.prefix.starts_with("https://"), "{}", repo.prefix);
+            assert!(!repo.public_keys.is_empty());
+            for key in repo.public_keys {
+                assert_eq!(normalize_public_key(key), *key);
+                assert!(!key.starts_with("sha256:") && key.len() > 64, "{key}");
+            }
+            assert!(semver::Version::parse(repo.min_duckdb).is_ok());
+        }
+        // No key for the AWS extension repository is pinned yet.
+        assert!(PINNED_REPOSITORIES.iter().all(|repo| repo.alias != "aws"));
+        assert_eq!(
+            query_farm_setup_sql(),
+            format!(
+                "SET allow_extension_repositories = 'allowed'; \
+                 CREATE OR REPLACE EXTENSION REPOSITORY query_farm WITH PREFIX \
+                 'https://duckdb-extensions.query.farm' USING PUBLIC KEY '{}', '{}';",
+                QUERY_FARM_PUBLIC_KEYS[0], QUERY_FARM_PUBLIC_KEYS[1]
+            )
+        );
+    }
+
+    fn required(name: &str, repository: &str, min_duckdb: Option<&str>) -> RequiredExtension {
+        RequiredExtension {
+            name: name.into(),
+            repository: repository.into(),
+            min_duckdb: min_duckdb.map(str::to_string),
+            connection: format!("{name}_conn"),
+        }
+    }
+
+    fn guard_refusals(
+        required: &[RequiredExtension],
+        version: Option<&semver::Version>,
+    ) -> Vec<String> {
+        let engine = mock::MockEngine::new();
+        match check_connection_extensions(required, version, &ExtensionPins::new(), &engine) {
+            Err(Error::ExtensionRefused { refusals }) => refusals,
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn connection_extension_guard_gates_community_and_vendor_repos() {
+        // Core extensions pass on the oldest DuckDB arc accepts, and ask the engine nothing.
+        let engine = mock::MockEngine::new();
+        let core = [
+            required("postgres", "core", None),
+            required("mysql", "core", None),
+            required("sqlite", "core", None),
+            required("aws", "core", None),
+            required("httpfs", "core", None),
+        ];
+        let (pinned, warnings) =
+            check_connection_extensions(&core, Some(&v("2.0.0")), &ExtensionPins::new(), &engine)
+                .unwrap();
+        assert!(pinned.is_empty() && warnings.is_empty(), "{warnings:?}");
+        assert!(engine.calls.borrow().is_empty());
+
+        // Community extensions off the vetted list are refused, naming the connection.
+        for name in ["bigquery", "snowflake"] {
+            let refused = guard_refusals(&[required(name, "community", None)], Some(&v("2.0.1")));
+            assert_eq!(refused.len(), 1);
+            assert!(
+                refused[0].contains(&format!("connection '{name}_conn'"))
+                    && refused[0].contains(&format!("{name} is not on the vetted list")),
+                "{}",
+                refused[0]
+            );
+        }
+
+        // A vetted community extension goes through the pin check: with no pin it is
+        // let through with the pin check's warning.
+        let engine = mock::MockEngine::new();
+        let (pinned, warnings) = check_connection_extensions(
+            &[required("h3", "community", None)],
+            Some(&v("2.0.0")),
+            &ExtensionPins::new(),
+            &engine,
+        )
+        .unwrap();
+        assert!(pinned.is_empty());
+        assert!(
+            warnings.iter().any(|w| w.contains("h3 has no pin")),
+            "{warnings:?}"
+        );
+
+        // The AWS repository's extensions are refused on every version: below 2.0.1 for
+        // the version, from 2.0.1 on for the key arc has not pinned.
+        for name in ["athena", "redshift"] {
+            let ext = [required(name, "aws", Some("2.0.1"))];
+            let old = guard_refusals(&ext, Some(&v("2.0.0")));
+            assert!(
+                old[0].contains(&format!("connection '{name}_conn'"))
+                    && old[0].contains(">=2.0.1")
+                    && old[0].contains("2.0.0"),
+                "{}",
+                old[0]
+            );
+            let unknown = guard_refusals(&ext, None);
+            assert!(unknown[0].contains(">=2.0.1"), "{}", unknown[0]);
+            for version in ["2.0.1", "2.1.0"] {
+                let new = guard_refusals(&ext, Some(&v(version)));
+                assert!(
+                    new[0].contains(
+                        "arc has pinned no public key for the AWS extension repository yet"
+                    ),
+                    "{}",
+                    new[0]
+                );
+            }
+        }
+
+        // Any repository with no entry in the pinned table is refused.
+        let refused = guard_refusals(&[required("x", "nightly", None)], Some(&v("2.0.1")));
+        assert!(
+            refused[0].contains("pinned no public key") && refused[0].contains("nightly"),
+            "{}",
+            refused[0]
+        );
+
+        // Every refusal is reported at once, one line each.
+        let refused = guard_refusals(
+            &[
+                required("bigquery", "community", None),
+                required("athena", "aws", Some("2.0.1")),
+                required("postgres", "core", None),
+            ],
+            Some(&v("2.0.1")),
+        );
+        assert_eq!(refused.len(), 2, "{refused:?}");
     }
 }
