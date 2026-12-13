@@ -310,15 +310,16 @@ fn holds_inline_secret(value: &str) -> bool {
 
 /// Whether the key of a `key=value` pair in a free-text field names a credential. The
 /// caller splits on `/` first, so a partition folder such as `data/author=x/` gives the
-/// key `author`; and `auth` counts only as a whole key or a plain credential prefix
-/// (`auth`, `auth_token`, `authorization`), never inside a word such as `author`.
+/// key `author`. Within the key, split into words on anything not a letter or digit, a
+/// word counts when it starts with `auth` (`auth`, `authorization`, `authkey`), save a
+/// word such as `author` or `authors`, or ends with it (`oauth`, `basicauth`).
 fn is_credential_key(key: &str) -> bool {
     let key = key.to_ascii_lowercase();
-    let auth = key == "auth"
-        || key.starts_with("auth_")
-        || key.starts_with("auth-")
-        || key.starts_with("authoriz")
-        || key.ends_with("_auth");
+    let auth = key.split(|c: char| !c.is_ascii_alphanumeric()).any(|word| {
+        let starts = word.starts_with("auth")
+            && (!word.starts_with("author") || word.starts_with("authoriz"));
+        starts || word.ends_with("auth")
+    });
     // Every other word `is_secret_key` looks for still counts anywhere in the key.
     auth || is_secret_key(&key.replace("auth", ""))
 }
@@ -328,7 +329,7 @@ fn refuse(message: String) -> Error {
 }
 
 /// Whether a path names a MotherDuck database (`md:` or `motherduck:`, in any case).
-pub(crate) fn names_motherduck(path: &str) -> bool {
+fn names_motherduck(path: &str) -> bool {
     let path = path.trim();
     ["md:", "motherduck:"].iter().any(|prefix| {
         path.get(..prefix.len())
@@ -336,17 +337,35 @@ pub(crate) fn names_motherduck(path: &str) -> bool {
     })
 }
 
-/// Refuse a MotherDuck database reached through another connection type: DuckDB would
-/// attach it without the token check a `motherduck` connection makes, and with no token
-/// it opens a browser login, which a pipeline run must never do.
-fn refuse_motherduck_target(at: &str, field: &str, value: Option<&str>) -> Result<()> {
-    if value.is_some_and(names_motherduck) {
-        return Err(refuse(format!(
-            "{at}.{field}: the value names a MotherDuck database; declare it as its own \
-             connection with type: motherduck, which checks for a token before attaching"
-        )));
+/// The field of a `duckdb` or `ducklake` connection that names a MotherDuck database, if
+/// any: a duckdb `path`, or a ducklake `path` (with or without `ducklake:`, in any case)
+/// or `options.data_path`. Through either type DuckDB would attach MotherDuck without the
+/// token check a `motherduck` connection makes, and with no token it opens a browser
+/// login, which a pipeline run must never do. Validation and the prelude both ask this.
+pub(crate) fn motherduck_field(conn: &Connection) -> Option<&'static str> {
+    let path = conn.path.as_deref().map(str::trim);
+    match conn.r#type {
+        ConnectionType::Duckdb => path.is_some_and(names_motherduck).then_some("path"),
+        ConnectionType::Ducklake => {
+            let catalogue = path.map(|p| {
+                p.get(..9)
+                    .filter(|head| head.eq_ignore_ascii_case("ducklake:"))
+                    .map_or(p, |_| &p[9..])
+            });
+            if catalogue.is_some_and(names_motherduck) {
+                Some("path")
+            } else if conn
+                .options
+                .get("data_path")
+                .is_some_and(|p| names_motherduck(p))
+            {
+                Some("options.data_path")
+            } else {
+                None
+            }
+        }
+        _ => None,
     }
-    Ok(())
 }
 
 /// Check the manifest's `connections:` block and every step's `connection:`.
@@ -475,6 +494,14 @@ fn validate_connection(manifest: &Manifest, name: &str, conn: &Connection) -> Re
         }
     }
 
+    // A SQLite path is always a file in the Protocol's folder, so only a duckdb or
+    // ducklake connection can reach MotherDuck.
+    if let Some(field) = motherduck_field(conn) {
+        return Err(refuse(format!(
+            "{at}.{field}: the value names a MotherDuck database; declare it as its own \
+             connection with type: motherduck, which checks for a token before attaching"
+        )));
+    }
     let blank = |value: &Option<String>| value.as_deref().is_none_or(|v| v.trim().is_empty());
     match kind {
         ConnectionType::Sqlite | ConnectionType::Duckdb => {
@@ -492,25 +519,6 @@ fn validate_connection(manifest: &Manifest, name: &str, conn: &Connection) -> Re
                     )));
                 }
             }
-            // A SQLite path is always a file in the Protocol's folder, so only a duckdb
-            // path can reach MotherDuck.
-            if kind == ConnectionType::Duckdb {
-                refuse_motherduck_target(&at, "path", conn.path.as_deref())?;
-            }
-        }
-        ConnectionType::Ducklake => {
-            let catalogue = conn.path.as_deref().map(|p| {
-                let p = p.trim();
-                p.get(..9)
-                    .filter(|head| head.eq_ignore_ascii_case("ducklake:"))
-                    .map_or(p, |_| &p[9..])
-            });
-            refuse_motherduck_target(&at, "path", catalogue)?;
-            refuse_motherduck_target(
-                &at,
-                "options.data_path",
-                conn.options.get("data_path").map(String::as_str),
-            )?;
         }
         ConnectionType::Motherduck => {
             if blank(&conn.database) && blank(&conn.path) {
@@ -815,6 +823,14 @@ steps:
             "https://host/file.duckdb?x=1&auth_token=s3cr3t",
             "https://host/file.duckdb?Authorization=s3cr3t",
             "https://host/file.duckdb?oauth_token=s3cr3t",
+            "https://host/file.duckdb?oauth=s3cr3t",
+            "https://host/file.duckdb?x-auth-key=s3cr3t",
+            "https://host/file.duckdb?authkey=s3cr3t",
+            "https://host/file.duckdb?authcode=s3cr3t",
+            "https://host/file.duckdb?proxyauth=s3cr3t",
+            "https://host/file.duckdb?basicauth=s3cr3t",
+            "https://host/file.duckdb?authpass=s3cr3t",
+            "https://host/file.duckdb?x-auth=s3cr3t",
             "data/password=s3cr3t/file.duckdb",
             "data/year=2024/api_key=s3cr3t/file.duckdb",
             "dbname=meta auth=s3cr3t",

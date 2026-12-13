@@ -11,7 +11,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use super::{Connection, ConnectionType, is_windows_path, names_motherduck};
+use super::{Connection, ConnectionType, is_windows_path, motherduck_field};
 use crate::error::{Error, Result};
 use crate::manifest::{Manifest, Step};
 
@@ -617,6 +617,12 @@ fn attach(
     let mut temp_files: Vec<PreludeTempFile> = Vec::new();
     let mut secrets: Vec<String> = Vec::new();
 
+    // Validation refuses this; a hand-built connection must not slip past the token
+    // check a motherduck connection makes.
+    if motherduck_field(conn).is_some() {
+        return Err(MOTHERDUCK_ELSEWHERE.into());
+    }
+
     match kind {
         ConnectionType::Postgres | ConnectionType::Mysql => {
             let postgres = kind == ConnectionType::Postgres;
@@ -705,11 +711,6 @@ fn attach(
             let Some(path) = conn.path.as_deref() else {
                 return Err(format!("a {type_name} connection needs path:"));
             };
-            // Validation refuses this; a hand-built connection must not slip past the
-            // token check a motherduck connection makes.
-            if kind == ConnectionType::Duckdb && names_motherduck(path) {
-                return Err(MOTHERDUCK_ELSEWHERE.into());
-            }
             attach_target = local_path(protocol_dir, path, kind.is_local_file(Some(path)));
             if is_http_or_s3(path) {
                 needs.push(HTTPFS);
@@ -725,9 +726,6 @@ fn attach(
                 );
             };
             let path = path.strip_prefix("ducklake:").unwrap_or(path);
-            if names_motherduck(path) || option("data_path").is_some_and(names_motherduck) {
-                return Err(MOTHERDUCK_ELSEWHERE.into());
-            }
             let local = kind.is_local_file(Some(path));
             attach_target = format!("ducklake:{}", local_path(protocol_dir, path, local));
             let data_path = option("data_path").map(|p| {
@@ -1701,6 +1699,9 @@ steps:
         for (kind, path, data_path) in [
             ("duckdb", "md:sales", None),
             ("ducklake", "ducklake:md:meta", None),
+            ("ducklake", "DuckLake:md:meta", None),
+            ("ducklake", "  ducklake:MD:meta", None),
+            ("duckdb", "  md:sales", None),
             ("ducklake", "meta.ducklake", Some("md:files")),
         ] {
             let yaml = with_connection(&format!("  c:\n    type: {kind}\n    path: x.db\n"));
