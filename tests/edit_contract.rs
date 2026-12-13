@@ -793,6 +793,7 @@ fn create_spec_serialises_directly_and_the_result_runs() {
         risk: None,
         severity: None,
         connection: None,
+        extensions: Vec::new(),
     });
 
     let out = create_spec(&project, &manifest).expect("create succeeds");

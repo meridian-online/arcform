@@ -76,6 +76,7 @@
 //!
 //! - [`Manifest::load`] — read and validate `arcform.yaml` from a directory
 //! - [`Manifest::from_yaml_str`] — validate YAML text that is not (yet) on disk
+//! - [`protocol_declared_extensions`] — deduplicated DuckDB extensions declared on steps and hooks
 //! - [`Precondition::validate`] — the well-formedness check `load` applies per step
 //! - [`MANIFEST_FILENAME`] — the filename [`Manifest::load`] looks for
 //!
@@ -92,6 +93,13 @@
 //!   being the non-secret record of a connection a run keeps
 //! - [`IMPLICIT_ENGINE_ALIAS`]: the name a top-level non-DuckDB `engine:` is attached
 //!   under when no connection is named after it
+//!
+//! Vetted DuckDB extension metadata (read-only, compiled into the crate):
+//!
+//! - [`ExtensionSource`], [`VettedExtensionInfo`], [`vetted_extensions`] — the repository
+//!   each extension installs from and the vetted third-party list
+//! - [`QUERY_FARM_PREFIX`], [`QUERY_FARM_KEY_FINGERPRINTS`] — Query.Farm's repository
+//!   prefix and pinned signing-key SHA-256 fingerprints
 //!
 //! The write path (see the discussion above):
 //!
@@ -342,6 +350,10 @@ pub use crate::edit::{
     edit_spec,
 };
 pub use crate::error::{Error, Result};
+pub use crate::extension_meta::{
+    ExtensionSource, QUERY_FARM_KEY_FINGERPRINTS, QUERY_FARM_PREFIX, VettedExtensionInfo,
+    vetted_extensions,
+};
 pub use crate::history::{
     HISTORY_MAX_ENTRIES, HISTORY_MERGE_WINDOW, HISTORY_WAY_ENV, HistoryEntry, HistoryKind,
     HistoryWay, LocalHistory, VERSIONS_FILENAME, VersionLine, edit_spec_with_history,
@@ -350,7 +362,7 @@ pub use crate::history::{
 pub use crate::manifest::{
     AssetOverride, Defaults, HistoryWindow, Hooks, MANIFEST_FILENAME, Manifest, MeasureHistory,
     Notify, NotifyOn, PackPin, Param, PublishMode, RetryClass, RetryOn, RetryPolicy, Severity,
-    Step, TargetConfig,
+    Step, TargetConfig, protocol_declared_extensions,
 };
 pub use crate::precondition::{FreshConfig, ModifiedAfterConfig, Precondition, ToolConfig};
 pub use crate::protocol_read::{

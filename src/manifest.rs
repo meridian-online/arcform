@@ -690,6 +690,16 @@ pub struct Step {
     /// runs on the Protocol's own DuckDB database.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub connection: Option<String>,
+
+    /// DuckDB extensions required by this SQL step or SQL hook (plain lowercase names, e.g.
+    /// `fts`, `webbed`, `textplot`). Valid only on SQL steps and SQL hooks; refused on
+    /// `command:` and `op:` steps. Omitted when serialised if empty.
+    #[serde(
+        default,
+        deserialize_with = "null_as_empty",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub extensions: Vec<String>,
 }
 
 /// Lifecycle hooks for pipeline setup, teardown, and notification.
@@ -760,6 +770,7 @@ impl Step {
             risk: None,
             severity: None,
             connection: None,
+            extensions: Vec::new(),
         }
     }
 
@@ -892,6 +903,62 @@ fn normalize_declared_path(raw: &str) -> String {
 /// `build/x.parquet` or `datapackage.json`) are always checked as files.
 fn is_bare_sql_table_name(step: &Step, raw: &str) -> bool {
     step.sql.is_some() && !raw.contains(['/', '\\', '.'])
+}
+
+/// Whether `name` is a valid plain DuckDB extension identifier (`[a-z][a-z0-9_]*`).
+fn is_valid_extension_name(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    bytes.next().is_some_and(|b| b.is_ascii_lowercase())
+        && bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+}
+
+/// Validate a step's or hook's `extensions:` list: allowed only on SQL steps/hooks,
+/// plain lowercase identifiers matching `[a-z][a-z0-9_]*`, and free of duplicates.
+fn validate_step_extensions(context: &str, is_sql: bool, extensions: &[String]) -> Result<()> {
+    if extensions.is_empty() {
+        return Ok(());
+    }
+    if !is_sql {
+        return Err(Error::ManifestValidation(format!(
+            "{context}: extensions: applies only to SQL steps and SQL hooks"
+        )));
+    }
+    let mut seen = std::collections::HashSet::new();
+    for ext in extensions {
+        if !is_valid_extension_name(ext) {
+            return Err(Error::ManifestValidation(format!(
+                "{context}: invalid extension name '{ext}': use a plain lowercase identifier matching [a-z][a-z0-9_]*"
+            )));
+        }
+        if !seen.insert(ext.as_str()) {
+            return Err(Error::ManifestValidation(format!(
+                "{context}: duplicate extension '{ext}' in extensions:"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Every DuckDB extension declared on a Protocol's steps and hooks, deduplicated in
+/// first-seen order (steps in manifest order, then `on_init`, `on_success`, `on_failure`,
+/// `on_exit`).
+pub fn protocol_declared_extensions(manifest: &Manifest) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let hooks = [
+        manifest.hooks.on_init.as_ref(),
+        manifest.hooks.on_success.as_ref(),
+        manifest.hooks.on_failure.as_ref(),
+        manifest.hooks.on_exit.as_ref(),
+    ];
+    for step in manifest.steps.iter().chain(hooks.into_iter().flatten()) {
+        for ext in &step.extensions {
+            if seen.insert(ext.as_str()) {
+                out.push(ext.clone());
+            }
+        }
+    }
+    out
 }
 
 /// Validate a retry policy's fields.
@@ -1076,7 +1143,8 @@ impl Manifest {
     /// `sql`/`command`/`op`/`check`/`measure` per step, a `risk:` on each check and none
     /// on any other step, no `produces:`/`output:`/`preconditions:` on a check or measure,
     /// `op:` steps resolvable against the operator catalog with a `with:` block that
-    /// deserialises, well-formed preconditions, retry policies and `engine_version`
+    /// deserialises, `extensions:` only on SQL steps and SQL hooks with valid lowercase
+    /// unique names, well-formed preconditions, retry policies and `engine_version`
     /// constraint, and the hook restrictions. It does not touch the filesystem —
     /// referenced SQL files, dotenv files, fetched artifacts, and `report:` symlink
     /// targets on disk are checked on load or preflight, not here.
@@ -1488,6 +1556,13 @@ impl Manifest {
                 )));
             }
 
+            // Validate step-level extensions (SQL steps only, valid names, no duplicates).
+            validate_step_extensions(
+                &format!("step '{}'", step.name),
+                step.sql_file().is_some(),
+                &step.extensions,
+            )?;
+
             // Validate step-level retry policy if present.
             if let Some(ref retry) = step.retry {
                 validate_retry_policy(retry, &format!("step '{}'", step.name))?;
@@ -1648,6 +1723,9 @@ impl Manifest {
                         label
                     )));
                 }
+
+                // Hook extensions: SQL hooks only, valid names, no duplicates.
+                validate_step_extensions(label, hook.sql.is_some(), &hook.extensions)?;
             }
         }
 
@@ -1871,6 +1949,7 @@ mod tests {
             risk: None,
             severity: None,
             connection: None,
+            extensions: vec![],
         }
     }
 
@@ -1894,6 +1973,7 @@ mod tests {
             risk: None,
             severity: None,
             connection: None,
+            extensions: vec![],
         }
     }
 
@@ -2003,6 +2083,7 @@ mod tests {
                 risk: None,
                 severity: None,
                 connection: None,
+                extensions: vec![],
             }],
         );
         let err = m.validate().unwrap_err();
@@ -2032,6 +2113,7 @@ mod tests {
                 risk: None,
                 severity: None,
                 connection: None,
+                extensions: vec![],
             }],
         );
         let err = m.validate().unwrap_err();
@@ -3540,6 +3622,198 @@ assets:
 ";
         Manifest::from_yaml_str(unknown_override_producer).expect(
             "override referencing a nonexistent step must not masquerade as a second writer",
+        );
+    }
+
+    #[test]
+    fn extensions_accepted_on_sql_steps_and_hooks_and_omitted_when_empty() {
+        let yaml = "\
+name: demo
+hooks:
+  on_init:
+    name: init_ext
+    sql: hooks/init.sql
+    extensions: [spatial]
+steps:
+  - name: parse_xml
+    sql: models/01_parse.sql
+    extensions: [fts, webbed]
+  - name: plain
+    sql: models/02_plain.sql
+  - name: check_xml
+    check: checks/xml.sql
+    risk: xml rows are malformed
+    extensions: [webbed]
+  - name: measure_xml
+    measure: measures/xml.sql
+    extensions: [fts]
+";
+        let manifest = Manifest::from_yaml_str(yaml).expect("valid SQL extensions must load");
+        assert_eq!(manifest.steps[0].extensions, vec!["fts", "webbed"]);
+        assert!(manifest.steps[1].extensions.is_empty());
+        assert_eq!(manifest.steps[2].extensions, vec!["webbed"]);
+        assert_eq!(manifest.steps[3].extensions, vec!["fts"]);
+        assert_eq!(
+            manifest.hooks.on_init.as_ref().unwrap().extensions,
+            vec!["spatial"]
+        );
+
+        let serialised_plain = serde_yaml::to_string(&manifest.steps[1]).unwrap();
+        assert!(
+            !serialised_plain.contains("extensions"),
+            "empty step.extensions must be omitted when serialising: {serialised_plain}"
+        );
+        let serialised_ext = serde_yaml::to_string(&manifest.steps[0]).unwrap();
+        assert!(
+            serialised_ext.contains("extensions:"),
+            "non-empty step.extensions must serialise: {serialised_ext}"
+        );
+    }
+
+    #[test]
+    fn extensions_refused_on_command_and_op_steps_and_command_hooks() {
+        let cmd_step = "\
+name: demo
+steps:
+  - name: fetch_data
+    command: echo hi
+    extensions: [fts]
+";
+        let err = Manifest::from_yaml_str(cmd_step)
+            .expect_err("command step with extensions must be refused")
+            .to_string();
+        assert!(err.contains("fetch_data"), "{err}");
+        assert!(err.contains("SQL"), "{err}");
+
+        let op_step = "\
+name: demo
+steps:
+  - name: export_rows
+    op: parquet_export@1
+    with:
+      input: t
+      dest: build/out.parquet
+    extensions: [fts]
+";
+        let err = Manifest::from_yaml_str(op_step)
+            .expect_err("op step with extensions must be refused")
+            .to_string();
+        assert!(err.contains("export_rows"), "{err}");
+        assert!(err.contains("SQL"), "{err}");
+
+        let cmd_hook = "\
+name: demo
+hooks:
+  on_init:
+    name: init_cmd
+    command: echo hi
+    extensions: [fts]
+steps: []
+";
+        let err = Manifest::from_yaml_str(cmd_hook)
+            .expect_err("command hook with extensions must be refused")
+            .to_string();
+        assert!(err.contains("hooks.on_init"), "{err}");
+        assert!(err.contains("SQL"), "{err}");
+    }
+
+    #[test]
+    fn extensions_refused_for_invalid_names_and_duplicates() {
+        for bad in [
+            "Webbed",
+            "community:webbed",
+            "/tmp/a.ext",
+            "",
+            "a-b",
+            "1abc",
+            "fts ",
+        ] {
+            let yaml = format!(
+                "\
+name: demo
+steps:
+  - name: bad_step
+    sql: models/01.sql
+    extensions: [{bad:?}]
+"
+            );
+            let err = Manifest::from_yaml_str(&yaml)
+                .expect_err(&format!("invalid extension {bad:?} must be refused"))
+                .to_string();
+            assert!(err.contains("bad_step"), "[{bad:?}] {err}");
+            assert!(err.contains(bad), "[{bad:?}] {err}");
+        }
+
+        let dup_yaml = "\
+name: demo
+steps:
+  - name: dup_step
+    sql: models/01.sql
+    extensions: [fts, webbed, fts]
+";
+        let err = Manifest::from_yaml_str(dup_yaml)
+            .expect_err("duplicate extension in step must be refused")
+            .to_string();
+        assert!(err.contains("dup_step"), "{err}");
+        assert!(err.contains("fts"), "{err}");
+
+        let hook_dup_yaml = "\
+name: demo
+hooks:
+  on_exit:
+    name: cleanup
+    sql: hooks/exit.sql
+    extensions: [fts, fts]
+steps: []
+";
+        let err = Manifest::from_yaml_str(hook_dup_yaml)
+            .expect_err("duplicate extension in hook must be refused")
+            .to_string();
+        assert!(err.contains("hooks.on_exit"), "{err}");
+        assert!(err.contains("fts"), "{err}");
+    }
+
+    #[test]
+    fn extensions_protocol_declared_deduplicates_in_first_seen_order() {
+        let yaml = "\
+name: demo
+hooks:
+  on_init:
+    name: h_init
+    sql: hooks/init.sql
+    extensions: [spatial, fts]
+  on_success:
+    name: h_ok
+    sql: hooks/ok.sql
+    extensions: [textplot]
+  on_failure:
+    name: h_fail
+    sql: hooks/fail.sql
+    extensions: [webbed, h3]
+  on_exit:
+    name: h_exit
+    sql: hooks/exit.sql
+    extensions: [zipfs, textplot]
+steps:
+  - name: s1
+    sql: models/01.sql
+    extensions: [fts, webbed]
+  - name: s2
+    sql: models/02.sql
+    extensions: [webbed, rapidfuzz]
+";
+        let manifest = Manifest::from_yaml_str(yaml).unwrap();
+        assert_eq!(
+            protocol_declared_extensions(&manifest),
+            vec![
+                "fts",
+                "webbed",
+                "rapidfuzz",
+                "spatial",
+                "textplot",
+                "h3",
+                "zipfs"
+            ]
         );
     }
 }

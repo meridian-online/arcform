@@ -2,7 +2,6 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use crate::connection::RequiredExtension;
@@ -10,6 +9,10 @@ use crate::contract::{SkippedInstall, UnreportedExtensions};
 use crate::duckdb_lineage::Refusal;
 use crate::duckdb_tokens::{BatchTokens, FileTokens, Token, TokenCache, to_tok};
 use crate::error::{Error, Result};
+pub(crate) use crate::extension_meta::{
+    ExtensionSource, QUERY_FARM_ALIAS, QUERY_FARM_PREFIX, QUERY_FARM_PUBLIC_KEYS,
+    VettedExtensionInfo, vetted_entry, vetted_extensions,
+};
 use crate::manifest::{Manifest, Step};
 
 /// The tokens of each string a `query(…)` call is given, by its text: [`FileTokens::literals`].
@@ -1337,6 +1340,11 @@ impl Engine for DuckDbEngine {
         source: ExtensionSource,
     ) -> Result<Option<PathBuf>> {
         match source {
+            ExtensionSource::Core => install_and_name(
+                name,
+                &format!("INSTALL {name} FROM core;"),
+                &format!("install {name} from DuckDB's core repository"),
+            ),
             ExtensionSource::Community => install_and_name(
                 name,
                 &format!("INSTALL {name} FROM community;"),
@@ -1359,6 +1367,11 @@ impl Engine for DuckDbEngine {
         source: ExtensionSource,
     ) -> Result<Option<PathBuf>> {
         match source {
+            ExtensionSource::Core => install_and_name(
+                name,
+                &format!("FORCE INSTALL {name} FROM core; LOAD {name};"),
+                &format!("install and load the build of {name} DuckDB's core repository serves"),
+            ),
             ExtensionSource::Community => install_and_name(
                 name,
                 &format!("FORCE INSTALL {name} FROM community; LOAD {name};"),
@@ -1653,11 +1666,6 @@ fn printed_commit_is_release(output: &str, ver: &semver::Version) -> bool {
 
 // ---- The community extensions a Protocol's SQL installs ----
 
-/// The community extensions a Protocol's SQL may install, as arc holds them. The page
-/// [`VETTED_EXTENSIONS_DOC`] is the same list for a person, and a test fails when the two
-/// differ.
-const VETTED_EXTENSIONS_JSON: &str = include_str!("vetted_extensions.json");
-
 /// The page every refusal and warning about an extension points to.
 pub(crate) const VETTED_EXTENSIONS_DOC: &str =
     "https://github.com/meridian-online/arcform/blob/main/docs/VETTED_EXTENSIONS.md";
@@ -1696,22 +1704,6 @@ const REPOSITORY_POLICY_SETTING: &str = "allow_extension_repositories";
 /// `'allowed'`, which registering `query_farm` by its prefix needs, and the two values that
 /// narrow what DuckDB adds and trusts. A running database accepts no change back to `'hosts'`.
 const ADMITTED_REPOSITORY_POLICIES: [&str; 3] = ["allowed", "hosts_only", "forbidden"];
-
-/// The repository alias arc admits for Query.Farm's extension repository.
-pub(crate) const QUERY_FARM_ALIAS: &str = "query_farm";
-
-/// The URL prefix of Query.Farm's extension repository.
-pub(crate) const QUERY_FARM_PREFIX: &str = "https://duckdb-extensions.query.farm";
-
-/// Query.Farm's two RSA public keys (SPKI base64, from
-/// `https://duckdb-extensions.query.farm/.well-known/duckdb-extension-repo.json`), whose
-/// SHA-256 fingerprints are `sha256:b293ba6145db8f51f301618f59a720cb8c0c21e7efc6119aab43ea5c708947b5`
-/// and `sha256:6959de1c16b783b14d4c904f69361811f737017d79ea7078729a74ec2f7f7753`. Both must be
-/// pinned with `USING PUBLIC KEY` whenever `query_farm` is registered.
-pub(crate) const QUERY_FARM_PUBLIC_KEYS: [&str; 2] = [
-    "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAwDrhV7fERQExCTYqwcpyAGEVUeWZFGuC0x4+oZquZvd0u0Y+1jNedBSAk3j8zAiwDLpab3qpB8+XHXA4Xe/MJSOop97G1u5zlwUHz3N1upkl7mRbLF9fwzc+aPTprpnI9EoQAdHXrMWRFEGeStTR/GFsc2E2uwN47KkQuU8ZVQIFrQfo8XZjam/PW4lWFkBDCeEfmBOXmx58u9/xzOMHQElJua3gbyfXqm+BDQmQ6tmo+CU0B+l19Yt9aJx5rlDT7h4ymBdx6bczEx8dOfLswI+g9G+igjdCNmNimfvajJF39soN6s+t8Q7Ai/zV7In2F0hiP+JY9yZ76DmW79mKRwIDAQAB",
-    "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAmWRL7Nbf52fA+tthCdnEvkg3tZ3rbiGYbPp76W+sf+ys+hlIEaHKzs9Hu7l+OlDcmFQdtooFEmX836BV4cedEOQ0Y/8TuXOaGuDkpJiBfErQUn2M61kjDXw4nBXZqKeJwWK3remBUsSWdrgj3Dx654yQTzz/FthThtQWhAQ/izmkqPu4YgA58R9G0IFR7/n6UAWaIBmnvjH55fw43jOOUQtN/JsiI4Gs8pT6xUU0TzBnXB2+0AeR9jYZpnw6yFcrT+9RuDHMLAjcSXfCI+ftvCYZnZDqL9c719o58vBp6WsE/FKhxaZVjjxno1bdtEJYlKOLEtTmr3bfh5/QXrVfiQIDAQAB",
-];
 
 /// An extension repository arc admits: registered under its alias with its URL prefix and
 /// every one of its public keys pinned, never by host name, which DuckDB 2.0.1 answers by
@@ -1767,7 +1759,6 @@ fn repository_setup_sql(repo: &PinnedRepository) -> String {
         keys.join(", ")
     )
 }
-
 /// SQL that enables custom extension repositories and registers `query_farm` with both pinned
 /// public keys, replacing any prior registration.
 pub(crate) fn query_farm_setup_sql() -> String {
@@ -1820,67 +1811,6 @@ pub(crate) const RUNS_SQL: [&str; 2] = ["query", "json_execute_serialized_sql"];
 /// call there: `CREATE TABLE query(getvariable('q'))` does not parse.
 const NAMED_BEFORE_A_COLUMN_LIST: [&str; 6] =
     ["table", "view", "into", "exists", "with", "recursive"];
-
-/// The extension repository a vetted extension installs from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum ExtensionSource {
-    /// DuckDB's community extension registry (`FROM community`).
-    Community,
-    /// Query.Farm's extension repository (`FROM query_farm`), verified against pinned keys.
-    QueryFarm,
-}
-
-impl ExtensionSource {
-    /// The repository alias written in SQL (`community` or `query_farm`).
-    pub(crate) fn alias(self) -> &'static str {
-        match self {
-            ExtensionSource::Community => "community",
-            ExtensionSource::QueryFarm => QUERY_FARM_ALIAS,
-        }
-    }
-
-    /// The repository named in prose messages (`the community registry` or `Query.Farm's repository`).
-    pub(crate) fn description(self) -> &'static str {
-        match self {
-            ExtensionSource::Community => "the community registry",
-            ExtensionSource::QueryFarm => "Query.Farm's repository",
-        }
-    }
-}
-
-/// One third-party extension a Protocol may install from its listed repository. The file
-/// also carries each entry's licence, repository and proof, which the page shows and the
-/// check does not read.
-#[derive(Debug, serde::Deserialize)]
-pub(crate) struct VettedExtension {
-    pub(crate) name: String,
-    /// The extension repository this extension installs from (`community` or `query_farm`).
-    pub(crate) source: ExtensionSource,
-    /// The DuckDB versions its build was probed for and its proof was run on, as DuckDB
-    /// prints them: `v2.0.0`.
-    pub(crate) duckdb_versions: Vec<String>,
-}
-
-#[derive(Debug, serde::Deserialize)]
-struct VettedList {
-    extensions: Vec<VettedExtension>,
-}
-
-/// The vetted list arc holds, read once from the file compiled into the binary.
-pub(crate) fn vetted_extensions() -> &'static [VettedExtension] {
-    static LIST: OnceLock<Vec<VettedExtension>> = OnceLock::new();
-    LIST.get_or_init(|| {
-        serde_json::from_str::<VettedList>(VETTED_EXTENSIONS_JSON)
-            .expect("src/vetted_extensions.json is a valid vetted list")
-            .extensions
-    })
-}
-
-/// Look up a vetted extension by name.
-pub(crate) fn vetted_entry(name: &str) -> Option<&'static VettedExtension> {
-    vetted_extensions().iter().find(|entry| entry.name == name)
-}
 
 /// A token of DuckDB SQL, as much of one as the extension check reads:
 /// [`crate::duckdb_tokens::to_tok`] makes them from DuckDB's own tokens.
@@ -2886,7 +2816,11 @@ fn sets_an_admitted_policy(after: &[(Tok, usize)]) -> bool {
 /// `FROM Community` and `LOAD … FROM Query_Farm` as unknown repositories.
 fn scan_tokens(toks: &[(Tok, usize)]) -> Vec<(ExtensionSql, usize)> {
     let mut found = Vec::new();
+    let mut skip_until = 0usize;
     for (k, (tok, line)) in toks.iter().enumerate() {
+        if k < skip_until {
+            continue;
+        }
         let switch = match tok {
             Tok::Word { text, .. } => PARSER_SWITCHES
                 .iter()
@@ -2962,7 +2896,17 @@ fn scan_tokens(toks: &[(Tok, usize)]) -> Vec<(ExtensionSql, usize)> {
         {
             continue;
         }
-        let name = match toks.get(k + 1) {
+        // DuckDB v2.0+ supports `[FORCE] INSTALL AND LOAD <ext> [FROM <repo>]`.
+        // Skip the consumed `AND LOAD` tokens so `LOAD` is not double-processed, while
+        // still visiting the extension name and following tokens in later iterations.
+        let is_and_load = is_kw(toks.get(k + 1), "and") && is_kw(toks.get(k + 2), "load");
+        let name_idx = if is_and_load {
+            skip_until = k + 3;
+            k + 3
+        } else {
+            k + 1
+        };
+        let name = match toks.get(name_idx) {
             Some((Tok::Word { text, quoted }, _))
                 if *quoted || !text.eq_ignore_ascii_case("from") =>
             {
@@ -2977,8 +2921,8 @@ fn scan_tokens(toks: &[(Tok, usize)]) -> Vec<(ExtensionSql, usize)> {
             found.push((ExtensionSql::InstallPath(name.clone()), *line));
             continue;
         }
-        let from = if is_kw(toks.get(k + 2), "from") && toks.len() > k + 3 {
-            let Some(from) = parse_install_from(&toks[k + 3..]) else {
+        let from = if is_kw(toks.get(name_idx + 1), "from") && toks.len() > name_idx + 2 {
+            let Some(from) = parse_install_from(&toks[name_idx + 2..]) else {
                 continue;
             };
             from
@@ -3072,7 +3016,7 @@ pub(crate) struct ExtensionInstalls {
 /// community`, likewise, and each place the file runs SQL that is not in it.
 struct FileCheck {
     refusals: Vec<String>,
-    installed: Vec<&'static VettedExtension>,
+    installed: Vec<&'static VettedExtensionInfo>,
     recorded: Vec<String>,
     shapes: Vec<(RunTimeSql, usize)>,
 }
@@ -3096,7 +3040,7 @@ fn check_file(source: &ProtocolSql, tokens: &FileTokens) -> FileCheck {
         recorded: Vec::new(),
         shapes: Vec::new(),
     };
-    fn record_vetted(found: &mut FileCheck, entry: &'static VettedExtension, name: String) {
+    fn record_vetted(found: &mut FileCheck, entry: &'static VettedExtensionInfo, name: String) {
         if !found.installed.iter().any(|seen| seen.name == entry.name) {
             found.installed.push(entry);
         }
@@ -3269,7 +3213,7 @@ pub(crate) fn check_extension_installs(
 ) -> Result<ExtensionInstalls> {
     let mut tokens = TokenCache::default();
     let mut refusals = Vec::new();
-    let mut installed: Vec<&VettedExtension> = Vec::new();
+    let mut installed: Vec<&VettedExtensionInfo> = Vec::new();
     let mut recorded = Vec::new();
     let mut unread = Vec::new();
     for source in sql {
@@ -3296,7 +3240,10 @@ pub(crate) fn check_extension_installs(
     if !refusals.is_empty() {
         return Err(Error::ExtensionRefused { refusals });
     }
-    let names = installed.iter().map(|entry| entry.name.clone()).collect();
+    let names = installed
+        .iter()
+        .map(|entry| entry.name.to_string())
+        .collect();
     let warnings = installed
         .into_iter()
         .filter_map(|entry| unvetted_version_warning(entry, engine_version))
@@ -3332,7 +3279,7 @@ fn not_read(source: &ProtocolSql, refusal: Refusal) -> Error {
     }
 }
 
-/// One `INSTALL <name>` or `INSTALL <name> FROM core` statement in a SQL file that may be
+/// One standalone `INSTALL [AND LOAD] <name> [FROM core]` statement in a SQL file that may be
 /// skipped if the DuckDB running the step reports `<name>` statically linked.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CoreInstallCandidate {
@@ -3340,12 +3287,17 @@ struct CoreInstallCandidate {
     extension: String,
     /// 1-based line in the file where the statement starts.
     line: usize,
-    /// `[start, end)` byte offsets of the statement in the file.
+    /// `[start, end)` byte offsets of the full statement in the file (recorded in `SkippedInstall`).
     byte_range: (usize, usize),
+    /// `[start, end)` byte offsets to replace with ASCII spaces in the rewritten SQL.
+    /// Equals `byte_range` for `INSTALL <name> [FROM core]`; covers only the `INSTALL ... AND `
+    /// prefix before `LOAD` for `INSTALL AND LOAD <name> [FROM core]` so `LOAD` stays intact.
+    blank_range: (usize, usize),
 }
 
-/// Every standalone `INSTALL <name>` or `INSTALL <name> FROM core` statement in `file`, read
-/// from `tokens` (DuckDB's own tokenization of each CLI batch), with its file byte range.
+/// Every standalone `INSTALL [AND LOAD] <name>` or `INSTALL [AND LOAD] <name> FROM core`
+/// statement in `file`, read from `tokens` (DuckDB's own tokenization of each CLI batch),
+/// with its file byte range.
 ///
 /// Not matched: `FORCE INSTALL`, any `FROM` repository other than `core`, an address or file
 /// path (`INSTALL '<path>'`), a statement with `VERSION` or other clauses, or an `INSTALL`
@@ -3387,9 +3339,10 @@ fn core_install_candidates(file: &[u8], tokens: &FileTokens) -> Vec<CoreInstallC
     found
 }
 
-/// Match one statement of `batch` as a standalone `INSTALL <name>` or `INSTALL <name> FROM core`,
-/// returning its lower-cased extension name, 1-based file line and `[start, end)` byte range in
-/// `file`. `end` is the byte offset of the terminating `;` when `terminated` is true.
+/// Match one statement of `batch` as a standalone `INSTALL [AND LOAD] <name>` or
+/// `INSTALL [AND LOAD] <name> FROM core`, returning its lower-cased extension name, 1-based
+/// file line, full statement `[start, end)` byte range, and `[start, end)` byte range to blank.
+/// `end` is the byte offset of the terminating `;` when `terminated` is true.
 fn match_core_install(
     batch: &BatchTokens,
     stmt_tokens: &[Token],
@@ -3400,7 +3353,7 @@ fn match_core_install(
 ) -> Option<CoreInstallCandidate> {
     let (first, last) = (*words.first()?, *words.last()?);
     let toks = to_tok(batch.text.as_bytes(), stmt_tokens);
-    let name_tok = match toks.as_slice() {
+    let (name_tok, is_and_load) = match toks.as_slice() {
         [
             (
                 Tok::Word {
@@ -3410,7 +3363,7 @@ fn match_core_install(
                 _,
             ),
             (name, _),
-        ] if kw.eq_ignore_ascii_case("install") => name,
+        ] if kw.eq_ignore_ascii_case("install") => (name, false),
         [
             (
                 Tok::Word {
@@ -3432,7 +3385,75 @@ fn match_core_install(
             && from_kw.eq_ignore_ascii_case("from")
             && repo == "core" =>
         {
-            name
+            (name, false)
+        }
+        [
+            (
+                Tok::Word {
+                    text: kw,
+                    quoted: false,
+                },
+                _,
+            ),
+            (
+                Tok::Word {
+                    text: and_kw,
+                    quoted: false,
+                },
+                _,
+            ),
+            (
+                Tok::Word {
+                    text: load_kw,
+                    quoted: false,
+                },
+                _,
+            ),
+            (name, _),
+        ] if kw.eq_ignore_ascii_case("install")
+            && and_kw.eq_ignore_ascii_case("and")
+            && load_kw.eq_ignore_ascii_case("load") =>
+        {
+            (name, true)
+        }
+        [
+            (
+                Tok::Word {
+                    text: kw,
+                    quoted: false,
+                },
+                _,
+            ),
+            (
+                Tok::Word {
+                    text: and_kw,
+                    quoted: false,
+                },
+                _,
+            ),
+            (
+                Tok::Word {
+                    text: load_kw,
+                    quoted: false,
+                },
+                _,
+            ),
+            (name, _),
+            (
+                Tok::Word {
+                    text: from_kw,
+                    quoted: false,
+                },
+                _,
+            ),
+            (Tok::Word { text: repo, .. }, _),
+        ] if kw.eq_ignore_ascii_case("install")
+            && and_kw.eq_ignore_ascii_case("and")
+            && load_kw.eq_ignore_ascii_case("load")
+            && from_kw.eq_ignore_ascii_case("from")
+            && repo == "core" =>
+        {
+            (name, true)
         }
         _ => return None,
     };
@@ -3455,8 +3476,22 @@ fn match_core_install(
     if file_start >= file_end || file_end > file.len() {
         return None;
     }
+    let blank_end = if is_and_load {
+        let load_tok = words
+            .get(2)
+            .filter(|t| t.word.eq_ignore_ascii_case("load"))?;
+        let file_load_start = batch.origin.at(load_tok.start)?;
+        if file_start >= file_load_start || file_load_start >= file_end {
+            return None;
+        }
+        file_load_start
+    } else {
+        file_end
+    };
     if let Ok(text) = std::str::from_utf8(file)
-        && (!text.is_char_boundary(file_start) || !text.is_char_boundary(file_end))
+        && (!text.is_char_boundary(file_start)
+            || !text.is_char_boundary(blank_end)
+            || !text.is_char_boundary(file_end))
     {
         return None;
     }
@@ -3470,15 +3505,17 @@ fn match_core_install(
         extension: raw_name.to_lowercase(),
         line,
         byte_range: (file_start, file_end),
+        blank_range: (file_start, blank_end),
     })
 }
 
 /// Blank out each candidate in `candidates` whose extension is in `statically_linked`, returning
 /// the rewritten SQL bytes and the recorded [`SkippedInstall`] entries, or `None` when none match.
 ///
-/// Each skipped statement's bytes are replaced with ASCII spaces, keeping `\n`, `\r` and `\0`
+/// Each skipped span's bytes are replaced with ASCII spaces, keeping `\n`, `\r` and `\0`
 /// intact so line numbers, column offsets and CLI line reading of every following statement stay
-/// identical to the Protocol's file.
+/// identical to the Protocol's file. For `INSTALL AND LOAD`, only the `INSTALL ... AND ` prefix
+/// is blanked so `LOAD <name> [FROM core];` stays intact.
 fn strip_statically_linked_installs(
     source: &ProtocolSql,
     file: &[u8],
@@ -3496,8 +3533,9 @@ fn strip_statically_linked_installs(
     let mut skipped = Vec::with_capacity(matched.len());
     for candidate in matched {
         let (start, end) = candidate.byte_range;
+        let (blank_start, blank_end) = candidate.blank_range;
         let statement = String::from_utf8_lossy(&file[start..end]).into_owned();
-        for b in &mut rewritten[start..end] {
+        for b in &mut rewritten[blank_start..blank_end] {
             if !matches!(*b, b'\n' | b'\r' | 0) {
                 *b = b' ';
             }
@@ -3749,12 +3787,12 @@ impl ExtensionRecheck {
                 refusals: found.refusals,
             });
         }
-        let new: Vec<&VettedExtension> = found
+        let new: Vec<&VettedExtensionInfo> = found
             .installed
             .into_iter()
-            .filter(|entry| !self.installed.contains(&entry.name))
+            .filter(|entry| !self.installed.iter().any(|seen| seen == entry.name))
             .collect();
-        let names: Vec<String> = new.iter().map(|entry| entry.name.clone()).collect();
+        let names: Vec<String> = new.iter().map(|entry| entry.name.to_string()).collect();
         let (pinned, pin_warnings) =
             check_extension_pins(engine, &names, &self.pins, self.engine_version.as_ref())
                 .map_err(|e| match e {
@@ -3785,13 +3823,13 @@ impl ExtensionRecheck {
 /// The warning for a vetted extension whose entry does not name `engine_version`, or `None`
 /// when it names it. `arc run` and `arc upgrade` print it and go ahead.
 pub(crate) fn unvetted_version_warning(
-    entry: &VettedExtension,
+    entry: &VettedExtensionInfo,
     engine_version: Option<&semver::Version>,
 ) -> Option<String> {
     let engine = engine_version.map(|v| format!("v{v}"));
     if engine
-        .as_ref()
-        .is_some_and(|v| entry.duckdb_versions.contains(v))
+        .as_deref()
+        .is_some_and(|v| entry.duckdb_versions.contains(&v))
     {
         return None;
     }
@@ -3943,7 +3981,7 @@ pub(crate) fn check_connection_extensions(
     engine: &dyn Engine,
 ) -> Result<(Vec<PinnedExtension>, Vec<String>)> {
     let vetted = admit_connection_extensions(required, engine_version)?;
-    let names: Vec<String> = vetted.iter().map(|entry| entry.name.clone()).collect();
+    let names: Vec<String> = vetted.iter().map(|entry| entry.name.to_string()).collect();
     let (pinned, pin_warnings) =
         check_extension_pins(engine, &names, manifest_extensions, engine_version)?;
     let warnings = vetted
@@ -3962,9 +4000,9 @@ pub(crate) fn check_connection_extensions(
 pub(crate) fn admit_connection_extensions(
     required: &[RequiredExtension],
     engine_version: Option<&semver::Version>,
-) -> Result<Vec<&'static VettedExtension>> {
+) -> Result<Vec<&'static VettedExtensionInfo>> {
     let mut refusals = Vec::new();
-    let mut vetted: Vec<&'static VettedExtension> = Vec::new();
+    let mut vetted: Vec<&'static VettedExtensionInfo> = Vec::new();
     for ext in required {
         let at = format!(
             "connection '{}' needs the {} extension",
@@ -4846,6 +4884,254 @@ mod tests {
         engine.set_version(None);
         let info = engine.preflight().unwrap();
         assert!(info.version.is_none());
+    }
+
+    fn lex_simple_batch(sql: &str) -> FileTokens {
+        let mut tokens = Vec::new();
+        let bytes = sql.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i].is_ascii_whitespace() {
+                i += 1;
+                continue;
+            }
+            if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                let start = i;
+                i += 2;
+                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    i += 1;
+                }
+                i = (i + 2).min(bytes.len());
+                tokens.push(Token {
+                    start,
+                    token_type: String::new(),
+                    word: sql[start..i].to_string(),
+                });
+                continue;
+            }
+            if bytes[i] == b'\'' {
+                let start = i;
+                i += 1;
+                while i < bytes.len() && bytes[i] != b'\'' {
+                    i += 1;
+                }
+                i = (i + 1).min(bytes.len());
+                tokens.push(Token {
+                    start,
+                    token_type: String::new(),
+                    word: sql[start..i].to_string(),
+                });
+                continue;
+            }
+            if bytes[i] == b'"' {
+                let start = i;
+                i += 1;
+                while i < bytes.len() && bytes[i] != b'"' {
+                    i += 1;
+                }
+                i = (i + 1).min(bytes.len());
+                tokens.push(Token {
+                    start,
+                    token_type: String::new(),
+                    word: sql[start..i].to_string(),
+                });
+                continue;
+            }
+            if bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' {
+                let start = i;
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                tokens.push(Token {
+                    start,
+                    token_type: String::new(),
+                    word: sql[start..i].to_string(),
+                });
+                continue;
+            }
+            tokens.push(Token {
+                start: i,
+                token_type: String::new(),
+                word: (bytes[i] as char).to_string(),
+            });
+            i += 1;
+        }
+        let line_count = sql.matches('\n').count() + 1;
+        let mut origin = Origin::default();
+        origin.push_bytes(0, sql.len());
+        FileTokens {
+            version: "v2.0.1".to_string(),
+            batches: vec![BatchTokens {
+                text: sql.to_string(),
+                lines: (1..=line_count).collect(),
+                origin,
+                tokens,
+            }],
+            literals: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn install_and_load_guard_refuses_unvetted_and_paths_and_admits_vetted() {
+        let source = ProtocolSql {
+            place: "step 's'".into(),
+            step: Some("s".into()),
+            file: "models/s.sql".into(),
+            path: PathBuf::from("models/s.sql"),
+        };
+
+        // Refused INSTALL AND LOAD / FORCE INSTALL AND LOAD forms.
+        for (label, sql, needle) in [
+            (
+                "unvetted community",
+                "INSTALL AND LOAD anofox_forecast FROM community;",
+                "anofox_forecast",
+            ),
+            (
+                "comment between INSTALL and AND",
+                "INSTALL /* c */ AND LOAD shellfs FROM query_farm;",
+                "shellfs",
+            ),
+            (
+                "force install and load unvetted",
+                "FORCE INSTALL AND LOAD anofox_forecast FROM community;",
+                "anofox_forecast",
+            ),
+            (
+                "mixed case",
+                "install and load Anofox_Forecast from community;",
+                "anofox_forecast",
+            ),
+            (
+                "install and load path",
+                "INSTALL AND LOAD '/tmp/x.duckdb_extension';",
+                "/tmp/x.duckdb_extension",
+            ),
+            (
+                "wrong repo for vetted ext",
+                "INSTALL AND LOAD webbed FROM query_farm;",
+                "vetted from community",
+            ),
+        ] {
+            let file_tokens = lex_simple_batch(sql);
+            let check = check_file(&source, &file_tokens);
+            assert!(
+                !check.refusals.is_empty(),
+                "[{label}] expected refusal for `{sql}`, got none (installed={:?}, recorded={:?})",
+                check.installed,
+                check.recorded
+            );
+            assert!(
+                check.refusals.iter().any(|r| r.contains(needle)),
+                "[{label}] expected {needle:?} in {:?}",
+                check.refusals
+            );
+        }
+
+        // Admitted vetted INSTALL AND LOAD forms record both `installed` and `recorded`.
+        for (label, sql, expected_name) in [
+            (
+                "vetted community",
+                "INSTALL AND LOAD webbed FROM community;",
+                "webbed",
+            ),
+            (
+                "vetted query_farm",
+                "INSTALL AND LOAD textplot FROM query_farm;",
+                "textplot",
+            ),
+            (
+                "force vetted community",
+                "FORCE INSTALL AND LOAD webbed FROM community;",
+                "webbed",
+            ),
+        ] {
+            let file_tokens = lex_simple_batch(sql);
+            let check = check_file(&source, &file_tokens);
+            assert!(
+                check.refusals.is_empty(),
+                "[{label}] unexpected refusals: {:?}",
+                check.refusals
+            );
+            assert_eq!(
+                check.installed.iter().map(|e| e.name).collect::<Vec<_>>(),
+                vec![expected_name],
+                "[{label}] installed"
+            );
+            assert_eq!(check.recorded, vec![expected_name], "[{label}] recorded");
+        }
+    }
+
+    #[test]
+    fn install_and_load_strip_statically_linked_blanks_only_install_and_prefix() {
+        let source = ProtocolSql {
+            place: "step 's'".into(),
+            step: Some("s".into()),
+            file: "models/s.sql".into(),
+            path: PathBuf::from("models/s.sql"),
+        };
+        let statically_linked = BTreeSet::from(["spatial".to_string()]);
+
+        // Blanks only `INSTALL AND ` prefix, leaving `LOAD spatial [FROM core];` and line numbers intact.
+        for (label, sql, expected_sql) in [
+            (
+                "bare",
+                "INSTALL AND LOAD spatial;\nSELECT 1;\n",
+                "            LOAD spatial;\nSELECT 1;\n",
+            ),
+            (
+                "from core",
+                "INSTALL AND LOAD spatial FROM core;\nSELECT 1;\n",
+                "            LOAD spatial FROM core;\nSELECT 1;\n",
+            ),
+            (
+                "multiline with comment",
+                "INSTALL /* c */\nAND LOAD spatial;\nSELECT 1;\n",
+                "               \n    LOAD spatial;\nSELECT 1;\n",
+            ),
+        ] {
+            let tokens = lex_simple_batch(sql);
+            let candidates = core_install_candidates(sql.as_bytes(), &tokens);
+            let (rewritten, skipped) = strip_statically_linked_installs(
+                &source,
+                sql.as_bytes(),
+                candidates,
+                &statically_linked,
+            )
+            .unwrap_or_else(|| panic!("[{label}] expected rewrite for `{sql}`"));
+            assert_eq!(
+                String::from_utf8(rewritten).unwrap(),
+                expected_sql,
+                "[{label}] rewritten SQL"
+            );
+            assert_eq!(skipped.len(), 1, "[{label}] skip count");
+            assert_eq!(skipped[0].extension, "spatial", "[{label}]");
+        }
+
+        // FORCE INSTALL AND LOAD and non-core INSTALL AND LOAD must remain unskipped.
+        for (label, sql) in [
+            ("force", "FORCE INSTALL AND LOAD spatial;\n"),
+            (
+                "from community",
+                "INSTALL AND LOAD spatial FROM community;\n",
+            ),
+            (
+                "from query_farm",
+                "INSTALL AND LOAD spatial FROM query_farm;\n",
+            ),
+            ("versioned", "INSTALL AND LOAD spatial VERSION 'v1.0.0';\n"),
+            (
+                "path",
+                "INSTALL AND LOAD '/tmp/spatial.duckdb_extension';\n",
+            ),
+        ] {
+            let tokens = lex_simple_batch(sql);
+            let candidates = core_install_candidates(sql.as_bytes(), &tokens);
+            assert!(
+                candidates.is_empty(),
+                "[{label}] must not match as candidate: {candidates:?}"
+            );
+        }
     }
 }
 
@@ -5929,7 +6215,7 @@ mod extension_tests {
         }
         for entry in vetted_extensions() {
             assert!(
-                is_plain_extension_name(&entry.name),
+                is_plain_extension_name(entry.name),
                 "{} on the vetted list is not a plain name",
                 entry.name
             );
@@ -5938,7 +6224,11 @@ mod extension_tests {
 
     #[test]
     fn duckdb_is_not_started_to_install_a_name_that_is_not_plain() {
-        for source in [ExtensionSource::Community, ExtensionSource::QueryFarm] {
+        for source in [
+            ExtensionSource::Core,
+            ExtensionSource::Community,
+            ExtensionSource::QueryFarm,
+        ] {
             match DuckDbEngine.install_vetted_extension("x'; SELECT 1; --", source) {
                 Err(Error::EngineQuery { what, reason }) => {
                     assert!(what.contains("x'; SELECT 1; --"), "{what}");
@@ -5951,10 +6241,7 @@ mod extension_tests {
 
     #[test]
     fn the_list_arc_holds_names_each_extension_once() {
-        let names: Vec<&str> = vetted_extensions()
-            .iter()
-            .map(|e| e.name.as_str())
-            .collect();
+        let names: Vec<&str> = vetted_extensions().iter().map(|e| e.name).collect();
         let mut unique = names.clone();
         unique.sort_unstable();
         unique.dedup();
@@ -7298,6 +7585,13 @@ mod extension_tests {
         while i < bytes.len() {
             match bytes[i] {
                 b' ' | b'\t' | b'\r' | b'\n' => i += 1,
+                b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                    i += 2;
+                    while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                        i += 1;
+                    }
+                    i = (i + 2).min(bytes.len());
+                }
                 b'\'' => {
                     i += 1;
                     let start = i;
@@ -7422,6 +7716,49 @@ mod extension_tests {
             vec![ExtensionSql::Setting(
                 "extension_repository_directory".into()
             )]
+        );
+    }
+
+    #[test]
+    fn scan_reads_install_and_load_variants_without_bypass() {
+        assert_eq!(
+            scan_tokens_direct("INSTALL AND LOAD anofox_forecast FROM community;"),
+            vec![ExtensionSql::Install {
+                name: "anofox_forecast".into(),
+                from: InstallFrom::Community,
+            }]
+        );
+        assert_eq!(
+            scan_tokens_direct("INSTALL /* c */ AND LOAD shellfs FROM query_farm;"),
+            vec![ExtensionSql::Install {
+                name: "shellfs".into(),
+                from: InstallFrom::QueryFarm,
+            }]
+        );
+        assert_eq!(
+            scan_tokens_direct("FORCE INSTALL AND LOAD anofox_forecast FROM community;"),
+            vec![ExtensionSql::Install {
+                name: "anofox_forecast".into(),
+                from: InstallFrom::Community,
+            }]
+        );
+        assert_eq!(
+            scan_tokens_direct("INSTALL AND LOAD '/tmp/x.duckdb_extension';"),
+            vec![ExtensionSql::InstallPath("/tmp/x.duckdb_extension".into())]
+        );
+        assert_eq!(
+            scan_tokens_direct("INSTALL AND LOAD webbed FROM community;"),
+            vec![ExtensionSql::Install {
+                name: "webbed".into(),
+                from: InstallFrom::Community,
+            }]
+        );
+        assert_eq!(
+            scan_tokens_direct("INSTALL AND LOAD textplot FROM query_farm;"),
+            vec![ExtensionSql::Install {
+                name: "textplot".into(),
+                from: InstallFrom::QueryFarm,
+            }]
         );
     }
 
@@ -7760,5 +8097,63 @@ mod extension_tests {
             Some(&v("2.0.1")),
         );
         assert_eq!(refused.len(), 2, "{refused:?}");
+    }
+
+    #[test]
+    #[ignore = "starts the DuckDB 2.0 build ARC_DUCKDB_RECORD_BIN names; ci.yml's build job runs it"]
+    fn real_duckdb_install_and_load_guard_and_static_skip() {
+        let program = record_program();
+        let source = ProtocolSql {
+            place: "step 's'".into(),
+            step: Some("s".into()),
+            file: "models/s.sql".into(),
+            path: PathBuf::from("models/s.sql"),
+        };
+
+        for (label, sql, needle) in [
+            (
+                "unvetted community",
+                "INSTALL AND LOAD anofox_forecast FROM community;",
+                "anofox_forecast",
+            ),
+            (
+                "comment between INSTALL and AND",
+                "INSTALL /* c */ AND LOAD shellfs FROM query_farm;",
+                "shellfs",
+            ),
+            (
+                "force install and load",
+                "FORCE INSTALL AND LOAD anofox_forecast FROM community;",
+                "anofox_forecast",
+            ),
+            (
+                "path install and load",
+                "INSTALL AND LOAD '/tmp/x.duckdb_extension';",
+                "/tmp/x.duckdb_extension",
+            ),
+        ] {
+            let tokens = tokenize_file(&program, sql.as_bytes()).expect("DuckDB tokenizes SQL");
+            let check = check_file(&source, &tokens);
+            assert!(
+                check.refusals.iter().any(|r| r.contains(needle)),
+                "[{label}] expected {needle:?} in {:?}",
+                check.refusals
+            );
+        }
+
+        let sql = "INSTALL AND LOAD json FROM core;\nSELECT 1;\n";
+        let tokens = tokenize_file(&program, sql.as_bytes()).expect("DuckDB tokenizes SQL");
+        let candidates = core_install_candidates(sql.as_bytes(), &tokens);
+        let static_set = statically_linked_extensions_of(&program);
+        let (rewritten, skipped) =
+            strip_statically_linked_installs(&source, sql.as_bytes(), candidates, &static_set)
+                .expect("json is statically linked in DuckDB v2.0.1");
+        assert_eq!(
+            String::from_utf8(rewritten).unwrap(),
+            "            LOAD json FROM core;\nSELECT 1;\n"
+        );
+        assert_eq!(skipped.len(), 1);
+        assert_eq!(skipped[0].extension, "json");
+        assert_eq!(skipped[0].statement, "INSTALL AND LOAD json FROM core;");
     }
 }

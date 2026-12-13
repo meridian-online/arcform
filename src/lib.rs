@@ -51,6 +51,7 @@ mod duckdb_tokens;
 mod edit;
 mod engine;
 mod error;
+mod extension_meta;
 mod fetch_cache;
 mod finetype_cli;
 mod history;
