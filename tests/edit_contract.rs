@@ -759,6 +759,7 @@ fn create_spec_serialises_directly_and_the_result_runs() {
         extensions: Default::default(),
         packs: Default::default(),
         db: None,
+        secrets: Default::default(),
         params: Default::default(),
         dotenv: Vec::new(),
         timeout_sec: None,
@@ -794,6 +795,7 @@ fn create_spec_serialises_directly_and_the_result_runs() {
         severity: None,
         connection: None,
         extensions: Vec::new(),
+        secrets: Vec::new(),
     });
 
     let out = create_spec(&project, &manifest).expect("create succeeds");

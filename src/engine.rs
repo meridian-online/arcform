@@ -3211,6 +3211,19 @@ pub(crate) fn check_extension_installs(
     engine_version: Option<&semver::Version>,
     engine: &dyn Engine,
 ) -> Result<ExtensionInstalls> {
+    check_extension_installs_with_secrets(sql, &[], engine_version, engine)
+}
+
+/// [`check_extension_installs`], also checking the DuckDB extensions required by top-level
+/// `manifest.secrets:` declarations so an unvetted or mis-sourced community secret extension
+/// is refused before step 1, and any vetted community secret extension flows into
+/// [`check_extension_pins`].
+pub(crate) fn check_extension_installs_with_secrets(
+    sql: &[ProtocolSql],
+    secret_extensions: &[crate::secrets::RequiredSecretExtension],
+    engine_version: Option<&semver::Version>,
+    engine: &dyn Engine,
+) -> Result<ExtensionInstalls> {
     let mut tokens = TokenCache::default();
     let mut refusals = Vec::new();
     let mut installed: Vec<&VettedExtensionInfo> = Vec::new();
@@ -3235,6 +3248,53 @@ pub(crate) fn check_extension_installs(
         add_new(&mut recorded, found.recorded);
         if !found.shapes.is_empty() {
             unread.push((source, found.shapes));
+        }
+    }
+    let vetted = vetted_extensions();
+    for ext in secret_extensions {
+        match ext.repository.as_str() {
+            "core" => {
+                // Core secret extensions (`httpfs`, `azure`) are permitted without a vetted-list
+                // entry. Do not pre-record them in `recorded`: the run log records extensions
+                // that steps actually install or report loaded.
+            }
+            "community" => match vetted.iter().find(|entry| entry.name == ext.name) {
+                Some(entry) if entry.source == ExtensionSource::Community => {
+                    if !installed.iter().any(|seen| seen.name == entry.name) {
+                        installed.push(entry);
+                    }
+                    add_new(&mut recorded, [ext.name.clone()]);
+                }
+                Some(entry) => {
+                    for secret in &ext.secrets {
+                        refusals.push(format!(
+                            "secrets.{secret} requires extension {} from the community registry, \
+                             and {} is vetted from {}, not community",
+                            ext.name,
+                            ext.name,
+                            entry.source.alias()
+                        ));
+                    }
+                }
+                None => {
+                    for secret in &ext.secrets {
+                        refusals.push(format!(
+                            "secrets.{secret} requires extension {} from the community registry, \
+                             and {} is not on the vetted list",
+                            ext.name, ext.name
+                        ));
+                    }
+                }
+            },
+            other => {
+                for secret in &ext.secrets {
+                    refusals.push(format!(
+                        "secrets.{secret} requires extension {} from repository '{other}', \
+                         which is not permitted",
+                        ext.name
+                    ));
+                }
+            }
         }
     }
     if !refusals.is_empty() {
@@ -8155,5 +8215,65 @@ mod extension_tests {
         assert_eq!(skipped.len(), 1);
         assert_eq!(skipped[0].extension, "json");
         assert_eq!(skipped[0].statement, "INSTALL AND LOAD json FROM core;");
+    }
+
+    #[test]
+    fn secret_extensions_refuse_unvetted_community_and_admit_core_and_vetted() {
+        use crate::secrets::RequiredSecretExtension;
+
+        let engine = mock::MockEngine::new();
+
+        // Unvetted community extension (`ai`) is refused before step 1.
+        let unvetted = vec![RequiredSecretExtension {
+            name: "ai".to_string(),
+            repository: "community".to_string(),
+            secrets: vec!["openai".to_string()],
+        }];
+        let err = check_extension_installs_with_secrets(&[], &unvetted, Some(&v("2.0.1")), &engine)
+            .expect_err("unvetted community secret extension must be refused");
+        match err {
+            Error::ExtensionRefused { refusals } => {
+                assert_eq!(refusals.len(), 1);
+                assert!(
+                    refusals[0].contains("secrets.openai")
+                        && refusals[0].contains("not on the vetted list"),
+                    "{}",
+                    refusals[0]
+                );
+            }
+            other => panic!("expected ExtensionRefused, got {other:?}"),
+        }
+
+        // Core extensions (`httpfs`, `azure`) are admitted without requiring a community pin
+        // and without pre-recording extensions that no SQL step has installed or loaded yet.
+        let core = vec![
+            RequiredSecretExtension {
+                name: "httpfs".to_string(),
+                repository: "core".to_string(),
+                secrets: vec!["private_lake".to_string()],
+            },
+            RequiredSecretExtension {
+                name: "azure".to_string(),
+                repository: "core".to_string(),
+                secrets: vec!["az_store".to_string()],
+            },
+        ];
+        let installs =
+            check_extension_installs_with_secrets(&[], &core, Some(&v("2.0.1")), &engine)
+                .expect("core secret extensions are allowed");
+        assert!(installs.installed.is_empty());
+        assert!(installs.recorded.is_empty());
+
+        // A vetted community extension flows into `installed` so `check_extension_pins` verifies it.
+        let vetted_comm = vec![RequiredSecretExtension {
+            name: "zipfs".to_string(),
+            repository: "community".to_string(),
+            secrets: vec!["zip_secret".to_string()],
+        }];
+        let installs =
+            check_extension_installs_with_secrets(&[], &vetted_comm, Some(&v("2.0.1")), &engine)
+                .expect("vetted community extension admitted");
+        assert_eq!(installs.installed, vec!["zipfs"]);
+        assert_eq!(installs.recorded, vec!["zipfs"]);
     }
 }

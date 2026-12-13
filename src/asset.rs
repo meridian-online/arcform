@@ -839,6 +839,7 @@ mod tests {
             severity: None,
             connection: None,
             extensions: vec![],
+            secrets: vec![],
         }
     }
 
@@ -868,6 +869,7 @@ mod tests {
             severity: None,
             connection: None,
             extensions: vec![],
+            secrets: vec![],
         }
     }
 
@@ -892,6 +894,7 @@ mod tests {
             severity: None,
             connection: None,
             extensions: vec![],
+            secrets: vec![],
         }
     }
 
@@ -916,6 +919,7 @@ mod tests {
             severity: None,
             connection: None,
             extensions: vec![],
+            secrets: vec![],
         }
     }
 
@@ -952,6 +956,7 @@ mod tests {
             extensions: Default::default(),
             packs: Default::default(),
             db: None,
+            secrets: indexmap::IndexMap::new(),
             params: indexmap::IndexMap::new(),
             dotenv: Vec::new(),
             timeout_sec: None,

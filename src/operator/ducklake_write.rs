@@ -2088,6 +2088,7 @@ credential:
             timeout: None,
             cache: None,
             packs: HashMap::new(),
+            secrets: crate::operator::ResolvedStepSecrets::empty(),
         };
         let out = DucklakeWrite.run(&with(&yaml), &ctx).unwrap();
         let report = out.report.unwrap();
@@ -2141,6 +2142,7 @@ credential:
             timeout: None,
             cache: None,
             packs: HashMap::new(),
+            secrets: crate::operator::ResolvedStepSecrets::empty(),
         };
         let e = DucklakeWrite
             .run(&with(&yaml), &ctx)
@@ -2165,6 +2167,7 @@ credential:
             timeout: None,
             cache: None,
             packs: HashMap::new(),
+            secrets: crate::operator::ResolvedStepSecrets::empty(),
         };
         let e = DucklakeWrite
             .run(&with(BASE), &ctx)
@@ -2192,6 +2195,7 @@ credential:
             timeout: None,
             cache: None,
             packs: HashMap::new(),
+            secrets: crate::operator::ResolvedStepSecrets::empty(),
         };
         let e = DucklakeWrite
             .run(&with(BASE), &ctx)
