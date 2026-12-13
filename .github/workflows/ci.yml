@@ -315,6 +315,15 @@ jobs:
           "$HOME/duckdb/duckdb" -c "INSTALL excel;"
           test -f "$HOME/.duckdb/extensions/${DUCKDB_VERSION}/linux_amd64/excel.duckdb_extension"
 
+      # The read-only inspection tests in src/inspect.rs that attach a real SQLite file
+      # load DuckDB's `sqlite` extension and never install it, as `arc sql query` and
+      # `arc table describe` never do; they are #[ignore]d and run in the DuckDB step below.
+      - name: Stage the sqlite DuckDB extension
+        run: |
+          set -euo pipefail
+          "$HOME/duckdb/duckdb" -c "INSTALL sqlite;"
+          test -f "$HOME/.duckdb/extensions/${DUCKDB_VERSION}/linux_amd64/sqlite_scanner.duckdb_extension"
+
       # `--all-targets` so the test modules are linted too, not just the binary.
       - name: clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
@@ -341,7 +350,8 @@ jobs:
       # tests/reader_parity.rs, which holds that DuckDB's parse reads every SQL file in the repo,
       # the token-cache test in tests/vetted_extensions.rs, `arc test`'s fixture round
       # trips in src/protocol_test/fixture.rs and its .xlsx table fixture in
-      # tests/arc_test.rs (both need the excel extension) are #[ignore]d so the step
+      # tests/arc_test.rs (both need the excel extension), and the inspection tests in
+      # src/inspect.rs that attach a SQLite file, are #[ignore]d so the step
       # above reports them as ignored; run them here on the v2.0.1 release command line
       # the install step put in $HOME/duckdb. Every job runs 2.0.1, so this is
       # unconditional. The tests that read from captured answers ran above; with
@@ -363,6 +373,7 @@ jobs:
           cargo test --workspace --test vetted_extensions -- --include-ignored a_file_read_again_unchanged_is_not_asked_again
           cargo test --workspace --lib protocol_test -- --include-ignored
           cargo test --workspace --test arc_test -- --include-ignored a_table_fixture_in_an_xlsx_file
+          cargo test --workspace --lib inspect::tests -- --include-ignored
 
       # `uv` — and unlike the subtoken extension, it is cheap enough to belong on
       # the routine gate. `tests/uv_operator.rs` proves three of its four properties

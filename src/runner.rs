@@ -28,7 +28,7 @@ use crate::terminal::{self, VerbTone};
 /// Load dotenv files and return their key-value pairs.
 /// Files are loaded in declared order; later files override earlier ones.
 /// Missing files are silently skipped.
-fn load_dotenv_files(dir: &Path, dotenv_paths: &[String]) -> HashMap<String, String> {
+pub(crate) fn load_dotenv_files(dir: &Path, dotenv_paths: &[String]) -> HashMap<String, String> {
     let mut vars = HashMap::new();
     for path_str in dotenv_paths {
         let path = dir.join(path_str);
@@ -56,7 +56,7 @@ pub(crate) fn resolve_env_value(dotenv: &HashMap<String, String>, var: &str) -> 
 /// Every name the `dotenv:` files or the process environment set, each with the value
 /// [`resolve_env_value`] gives it: what a connection's prelude reads its credentials and
 /// implicit settings from. Read only by the prelude, never handed to a process whole.
-fn connection_lookup(dotenv: &HashMap<String, String>) -> HashMap<String, String> {
+pub(crate) fn connection_lookup(dotenv: &HashMap<String, String>) -> HashMap<String, String> {
     let names: std::collections::BTreeSet<String> = dotenv
         .keys()
         .cloned()

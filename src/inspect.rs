@@ -4,12 +4,18 @@
 //!
 //! The database is opened with DuckDB's read-only access mode, so nothing here can
 //! write to it, and a file that is not there is refused rather than created.
+//! `arc table describe` and `arc sql query` also attach the Protocol's connections to
+//! it, read-only and where they can be ([`open_with_connections`]).
 
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 use duckdb::{AccessMode, Config, Connection};
 use serde_json::{Value, json};
 
+use crate::connection::{
+    IMPLICIT_ENGINE_ALIAS, PreludeMode, PreludeOptions, SkippedConnection, connection_prelude,
+};
 use crate::error::{Error, Result};
 
 /// How many rows `describe_table` samples.
@@ -28,6 +34,272 @@ const SAMPLE_ROWS: usize = 5;
 /// query naming a file or a URL, can be read. Installing an extension DuckDB knows
 /// is off: an extension already installed may still load, but none is fetched.
 pub(crate) fn open_read_only(dir: &Path, target: Option<&str>) -> Result<(Connection, PathBuf)> {
+    let (_, conn, path) = open_local(dir, target)?;
+    Ok((conn, path))
+}
+
+/// The Protocol's database opened read-only, as [`open_read_only`] opens it, with the
+/// Protocol's connections attached to it where they can be: what `arc sql query` and
+/// `arc table describe` read through, so a view over an attached catalogue can be read.
+pub(crate) struct Inspection {
+    pub(crate) conn: Connection,
+    pub(crate) path: PathBuf,
+    /// The connections left unattached, and why.
+    pub(crate) skipped: Vec<SkippedConnection>,
+    /// Every credential the attached connections were given, scrubbed from what DuckDB
+    /// says back.
+    secrets: Vec<String>,
+}
+
+/// [`open_read_only`], then each of the manifest's connections attached on a best-effort
+/// basis: see [`attach_connections`]. A Protocol with no connection is opened exactly as
+/// [`open_read_only`] opens it, and nothing more is run.
+pub(crate) fn open_with_connections(dir: &Path, target: Option<&str>) -> Result<Inspection> {
+    let (manifest, conn, path) = open_local(dir, target)?;
+    let mut inspection = Inspection {
+        conn,
+        path,
+        skipped: Vec::new(),
+        secrets: Vec::new(),
+    };
+    if manifest.connections.is_empty() && !implies_a_connection(&manifest) {
+        return Ok(inspection);
+    }
+    let dotenv = crate::runner::load_dotenv_files(dir, &manifest.dotenv);
+    let lookup = crate::runner::connection_lookup(&dotenv);
+    let (installed, linked) = extensions_on_hand(&inspection.conn);
+    let attached = attach_connections(
+        &inspection.conn,
+        &manifest,
+        dir,
+        &lookup,
+        &|var| std::env::var(var).ok(),
+        installed,
+        linked,
+    );
+    inspection.skipped = attached.skipped;
+    inspection.secrets = attached.secrets;
+    Ok(inspection)
+}
+
+/// The extensions DuckDB has on hand in this process, lowercased: those installed, which
+/// may be loaded, and those linked into it. `None` for the installed set when DuckDB
+/// cannot say, which the prelude reads as "do not check".
+fn extensions_on_hand(conn: &Connection) -> (Option<BTreeSet<String>>, BTreeSet<String>) {
+    let names = |sql: &str| -> Option<BTreeSet<String>> {
+        let mut stmt = conn.prepare(sql).ok()?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0)).ok()?;
+        rows.map(|r| r.map(|n| n.to_lowercase()))
+            .collect::<std::result::Result<_, _>>()
+            .ok()
+    };
+    let installed = names("SELECT extension_name FROM duckdb_extensions() WHERE installed");
+    let linked = names(
+        "SELECT extension_name FROM duckdb_extensions() \
+         WHERE install_mode = 'STATICALLY_LINKED'",
+    )
+    .unwrap_or_default();
+    (installed, linked)
+}
+
+/// How long a Postgres connection being inspected waits to connect, in seconds, when the
+/// manifest sets no `connect_timeout` of its own: an unreachable host is skipped rather
+/// than holding the command.
+const INSPECT_CONNECT_TIMEOUT: &str = "5";
+
+/// What [`attach_connections`] left behind.
+struct Attachments {
+    skipped: Vec<SkippedConnection>,
+    secrets: Vec<String>,
+}
+
+/// Whether a `sql:` step of `manifest` runs on the connection its top-level `engine:`
+/// implies, which the prelude then attaches as [`IMPLICIT_ENGINE_ALIAS`].
+fn implies_a_connection(manifest: &crate::manifest::Manifest) -> bool {
+    manifest.steps.iter().any(|step| {
+        matches!(
+            crate::connection::resolved_step_connection(manifest, step),
+            Some((IMPLICIT_ENGINE_ALIAS, _))
+        )
+    })
+}
+
+/// The manifest cut down to each connection the prelude attaches, one at a time, each
+/// named, so one connection's failure leaves the others attached. A declared Postgres
+/// connection with no `connect_timeout` is given [`INSPECT_CONNECT_TIMEOUT`].
+fn one_connection_each(
+    manifest: &crate::manifest::Manifest,
+) -> Vec<(String, crate::manifest::Manifest)> {
+    let mut out = Vec::new();
+    for (name, connection) in &manifest.connections {
+        let mut connection = connection.clone();
+        if connection.r#type == crate::connection::ConnectionType::Postgres {
+            connection
+                .options
+                .entry("connect_timeout".to_string())
+                .or_insert_with(|| INSPECT_CONNECT_TIMEOUT.to_string());
+        }
+        let mut one = manifest.clone();
+        one.connections = [(name.clone(), connection)].into_iter().collect();
+        // With no step, no connection is implied by `engine:`.
+        one.steps = Vec::new();
+        out.push((name.clone(), one));
+    }
+    if implies_a_connection(manifest) {
+        // A step resolves to the implied connection only when no declared one is named
+        // after the engine, so clearing the declared ones changes no step's connection.
+        let mut one = manifest.clone();
+        one.connections.clear();
+        out.push((IMPLICIT_ENGINE_ALIAS.to_string(), one));
+    }
+    out
+}
+
+/// Attach each of `manifest`'s connections to `conn`, read-only, on a best-effort basis.
+///
+/// Each connection's prelude is built by [`connection_prelude`] in
+/// [`PreludeMode::BestEffort`], forced read-only and with no `INSTALL`, from `env` (the
+/// `dotenv:` files, then the process environment). A connection is skipped, never
+/// fatal, and the reason recorded, when the prelude skips it (a declared credential
+/// unset, its extension not installed), when it needs an environment variable or a
+/// credential file handed to DuckDB (DuckDB runs inside this process here, whose
+/// environment arc does not change, so a variable is usable only when `process_env`
+/// already holds the same value), or when one of its statements fails (the host is
+/// unreachable, the file is not a database). Nothing is written to disk.
+fn attach_connections(
+    conn: &Connection,
+    manifest: &crate::manifest::Manifest,
+    dir: &Path,
+    env: &HashMap<String, String>,
+    process_env: &dyn Fn(&str) -> Option<String>,
+    installed: Option<BTreeSet<String>>,
+    linked: BTreeSet<String>,
+) -> Attachments {
+    let options = PreludeOptions {
+        mode: PreludeMode::BestEffort,
+        force_read_only: true,
+        include_install: false,
+        statically_linked: linked,
+        installed_extensions: installed,
+    };
+    let mut skipped: Vec<SkippedConnection> = Vec::new();
+    let mut attached_secrets: Vec<String> = Vec::new();
+    let mut skip = |name: &str, reason: String| {
+        skipped.push(SkippedConnection {
+            name: name.to_string(),
+            reason,
+        })
+    };
+    for (name, one) in one_connection_each(manifest) {
+        let prelude = match connection_prelude(&one, dir, env, &options) {
+            Ok(prelude) => prelude,
+            Err(e) => {
+                skip(&name, e.to_string());
+                continue;
+            }
+        };
+        if let Some(left) = prelude.skipped.into_iter().next() {
+            skip(&name, left.reason);
+            continue;
+        }
+        if let Some(file) = prelude.temp_files.first() {
+            skip(
+                &name,
+                format!(
+                    "its credential is handed to DuckDB as a file named by {}, which arc \
+                     cannot give the database it opens inside its own process; set {} in \
+                     the environment to the path of a key file to inspect through it",
+                    file.env_var, file.env_var
+                ),
+            );
+            continue;
+        }
+        if let Some((var, _)) = prelude
+            .env_vars
+            .iter()
+            .find(|(var, value)| process_env(var).as_ref() != Some(*value))
+        {
+            skip(
+                &name,
+                format!(
+                    "it reads {var} from DuckDB's environment, and that value comes from \
+                     dotenv: or a credential, which arc cannot give the database it opens \
+                     inside its own process; set {var} in the environment to inspect \
+                     through it"
+                ),
+            );
+            continue;
+        }
+        let failed = prelude
+            .attach_statements
+            .iter()
+            .find_map(|statement| conn.execute_batch(statement).err());
+        match failed {
+            None => attached_secrets.extend(prelude.secret_values),
+            Some(e) => {
+                // A secret made before the ATTACH failed is dropped, so nothing of this
+                // connection is left in the session.
+                let _ = conn.execute_batch(&format!(
+                    "DROP TEMP SECRET IF EXISTS {};",
+                    quote(&format!("__arc_conn_{name}"))
+                ));
+                // Scrubbed of every credential handed to DuckDB so far, this one's too.
+                let mut secrets = attached_secrets.clone();
+                secrets.extend(prelude.secret_values);
+                let said = crate::engine::scrub_secrets(&e.to_string(), &secrets);
+                skip(&name, format!("DuckDB could not attach it: {said}"));
+            }
+        }
+    }
+    Attachments {
+        skipped,
+        secrets: attached_secrets,
+    }
+}
+
+impl Inspection {
+    /// `message`, from DuckDB or a refusal of arc's, with every credential of an attached
+    /// connection scrubbed, and the reason each skipped connection it names was not
+    /// attached added. `table`, when given, is the name the reader asked for, whose first
+    /// part may name a skipped connection's catalogue.
+    fn explain(&self, message: &str, table: Option<&str>) -> String {
+        let mut out = crate::engine::scrub_secrets(message, &self.secrets);
+        let lower = out.to_lowercase();
+        // `app_db.orders` asked for by name: its first part is the catalogue.
+        let named_in_table = |name: &str| {
+            table
+                .and_then(|t| t.split_once('.'))
+                .is_some_and(|(first, _)| first.trim_matches('"').eq_ignore_ascii_case(name))
+        };
+        for skipped in &self.skipped {
+            let name = skipped.name.to_lowercase();
+            let named = lower.contains(&format!("\"{name}\""))
+                || lower.contains(&format!("\"{name}."))
+                || named_in_table(&name);
+            if named {
+                out.push_str(&format!(
+                    "\nconnection '{}' is not attached: {}",
+                    skipped.name, skipped.reason
+                ));
+            }
+        }
+        out
+    }
+
+    /// `e` as [`Inspection::explain`] words it, as a refusal.
+    fn explain_error(&self, e: Error, table: Option<&str>) -> Error {
+        match e {
+            Error::Io(io) => refusal(self.explain(&io.to_string(), table)),
+            other => other,
+        }
+    }
+}
+
+/// The Protocol's manifest, and its database opened read-only: see [`open_read_only`].
+fn open_local(
+    dir: &Path,
+    target: Option<&str>,
+) -> Result<(crate::manifest::Manifest, Connection, PathBuf)> {
     let manifest = crate::manifest::Manifest::load_on_target(dir, target)?;
     let path = manifest.db_path(dir)?;
     if !path.is_file() {
@@ -51,7 +323,7 @@ pub(crate) fn open_read_only(dir: &Path, target: Option<&str>) -> Result<(Connec
             db_error(e)
         }
     })?;
-    Ok((conn, path))
+    Ok((manifest, conn, path))
 }
 
 /// The refusal for a database file another process holds.
@@ -157,13 +429,17 @@ fn json_rows(
 /// come back as strings: see [`json_value_sql`] and [`cell_value`].
 ///
 /// `table` is `schema.table` or a bare name. A bare name is the one in `main` if
-/// there is one, else the one schema that holds it.
+/// there is one, else the one schema that holds it. Only the Protocol's own database is
+/// looked in: a connection's attached catalogue never answers for a name, so a table it
+/// shares a name with is not described, and a view over it is.
 pub(crate) fn describe_table(dir: &Path, table: &str, target: Option<&str>) -> Result<Value> {
-    let (conn, path) = open_read_only(dir, target)?;
-    describe_in(&conn, &path, table).map_err(|e| match e {
-        DescribeError::Ours(e) => e,
-        DescribeError::Duck(e) => db_error(e),
-    })
+    let inspection = open_with_connections(dir, target)?;
+    describe_in(&inspection.conn, &inspection.path, table)
+        .map_err(|e| match e {
+            DescribeError::Ours(e) => e,
+            DescribeError::Duck(e) => db_error(e),
+        })
+        .map_err(|e| inspection.explain_error(e, Some(table)))
 }
 
 enum DescribeError {
@@ -233,7 +509,9 @@ fn resolve(
     }
 }
 
-/// Which `(schema, table)` of the database `table` names, or why none does.
+/// Which `(schema, table)` of the database `table` names, or why none does. Only the
+/// database DuckDB opened is read (`current_database()`), never a catalogue attached
+/// beside it.
 fn find_table(
     conn: &Connection,
     table: &str,
@@ -241,7 +519,8 @@ fn find_table(
 ) -> std::result::Result<(String, String), DescribeError> {
     let mut stmt = conn.prepare(
         "SELECT table_schema, table_name FROM information_schema.tables \
-         WHERE table_schema NOT IN ('information_schema', 'pg_catalog')",
+         WHERE table_catalog = current_database() \
+         AND table_schema NOT IN ('information_schema', 'pg_catalog')",
     )?;
     let entries: Vec<(String, String)> = stmt
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
@@ -264,7 +543,9 @@ fn describe_in(
     table: &str,
 ) -> std::result::Result<Value, DescribeError> {
     let (schema, name) = find_table(conn, table, path)?;
-    let quoted = format!("{}.{}", quote(&schema), quote(&name));
+    // Named in full, so a catalogue attached under the schema's name cannot answer.
+    let database: String = conn.query_row("SELECT current_database()", [], |r| r.get(0))?;
+    let quoted = format!("{}.{}.{}", quote(&database), quote(&schema), quote(&name));
 
     let mut stmt = conn.prepare(&format!(
         "SELECT column_name, column_type FROM (DESCRIBE {quoted})"
@@ -355,8 +636,14 @@ const SELECT_NODES: [&str; 4] = [
 /// second time under `count(*)`, so over data that changed in between it is the
 /// second run's count, never below 0.
 ///
+/// **Connections.** The Protocol's connections are attached read-only where they can
+/// be ([`open_with_connections`]), so a statement may read `<connection>.<table>` and a
+/// view over one. A connection left unattached is not an error until a statement
+/// names its catalogue; that statement's error then says why it was left.
+///
 /// **Errors.** A statement that fails while running gives `{"statement": n,
 /// "error": <DuckDB's message>}` in its place, and the others' results are kept.
+/// DuckDB's message has every credential of an attached connection scrubbed.
 /// The `Err` this returns is a refusal before anything ran: the gate, a `limit`
 /// above [`MAX_LIMIT`], a database that is missing or held by another process.
 pub(crate) fn query(dir: &Path, sql: &str, limit: usize, target: Option<&str>) -> Result<Value> {
@@ -365,14 +652,19 @@ pub(crate) fn query(dir: &Path, sql: &str, limit: usize, target: Option<&str>) -
             "the limit is at most {MAX_LIMIT} rows for each statement; {limit} was asked for"
         )));
     }
-    let (conn, _path) = open_read_only(dir, target)?;
-    let statements = gate(&conn, sql)?;
+    let inspection = open_with_connections(dir, target)?;
+    let conn = &inspection.conn;
+    let statements = gate(conn, sql).map_err(|e| inspection.explain_error(e, None))?;
     let results: Vec<Value> = statements
         .iter()
         .enumerate()
         .map(|(index, statement)| {
-            run_statement(&conn, index + 1, statement, limit)
-                .unwrap_or_else(|e| json!({ "statement": index + 1, "error": e.to_string() }))
+            run_statement(conn, index + 1, statement, limit).unwrap_or_else(|e| {
+                json!({
+                    "statement": index + 1,
+                    "error": inspection.explain(&e.to_string(), None),
+                })
+            })
         })
         .collect();
     Ok(json!({ "results": results, "keep": KEEP }))
@@ -725,4 +1017,336 @@ pub(crate) fn validate_table(
         "valid": valid,
         "columns": columns,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A Protocol folder whose manifest is `db: data.duckdb` followed by `rest`, and whose
+    /// database is made by `setup`, run on a writable connection to it, with `{dir}` in it
+    /// standing for the folder.
+    fn protocol(rest: &str, setup: &str) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("arcform.yaml"),
+            format!("name: p\nengine: duckdb\ndb: data.duckdb\n{rest}"),
+        )
+        .unwrap();
+        let conn = Connection::open(dir.path().join("data.duckdb")).unwrap();
+        let folder = dir.path().display().to_string().replace('\'', "''");
+        conn.execute_batch(&setup.replace("{dir}", &folder))
+            .unwrap();
+        drop(conn);
+        dir
+    }
+
+    fn statement_error(answer: &Value) -> String {
+        answer["results"][0]["error"]
+            .as_str()
+            .unwrap_or_else(|| panic!("the statement did not fail: {answer}"))
+            .to_string()
+    }
+
+    fn attached_catalogues(conn: &Connection) -> Vec<String> {
+        let mut stmt = conn
+            .prepare("SELECT database_name FROM duckdb_databases() WHERE NOT internal ORDER BY 1")
+            .unwrap();
+        stmt.query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<std::result::Result<_, _>>()
+            .unwrap()
+    }
+
+    #[test]
+    fn a_protocol_without_connections_attaches_nothing() {
+        let dir = protocol("steps: []\n", "CREATE TABLE t AS SELECT 1 AS a;");
+        let inspection = open_with_connections(dir.path(), None).unwrap();
+        assert!(inspection.skipped.is_empty());
+        assert!(inspection.secrets.is_empty());
+        assert_eq!(attached_catalogues(&inspection.conn), ["data"]);
+        let secrets: i64 = inspection
+            .conn
+            .query_row("SELECT count(*) FROM duckdb_secrets()", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(secrets, 0);
+        assert_eq!(
+            describe_table(dir.path(), "t", None).unwrap()["row_count"],
+            1
+        );
+    }
+
+    /// Review focus: a remote connection whose credential is unset leaves the local
+    /// tables readable, and a query naming it says which variable is missing.
+    #[test]
+    fn describe_and_query_local_table_succeed_offline_with_missing_remote_creds() {
+        let dir = protocol(
+            "connections:\n  app_db:\n    type: postgres\n    host: 127.0.0.1\n    \
+             credentials:\n      password: MISSING_PG_PW\nsteps: []\n",
+            "CREATE TABLE recent_orders AS SELECT * FROM range(3) t(id);",
+        );
+        let described = describe_table(dir.path(), "recent_orders", None).unwrap();
+        assert_eq!(described["row_count"], 3);
+
+        let counted = query(dir.path(), "SELECT count(*) FROM recent_orders", 10, None).unwrap();
+        assert_eq!(counted["results"][0]["rows"], json!([[3]]));
+
+        let remote = query(dir.path(), "SELECT * FROM app_db.orders", 10, None).unwrap();
+        let error = statement_error(&remote);
+        assert!(error.contains("app_db"), "{error}");
+        assert!(error.contains("MISSING_PG_PW"), "{error}");
+
+        let err = describe_table(dir.path(), "app_db.orders", None)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("MISSING_PG_PW"), "{err}");
+    }
+
+    /// Review focus: a bare name is the local table, whatever an attached catalogue holds.
+    fn bare_name_is_local(connection: &str, attach: &str) {
+        let dir = protocol(
+            &format!("connections:\n  crm:\n{connection}steps: []\n"),
+            &format!(
+                "{attach}
+                 CREATE TABLE crm.orders AS SELECT * FROM range(7) t(id);
+                 CREATE TABLE crm.leads AS SELECT * FROM range(7) t(id);
+                 DETACH crm;
+                 CREATE TABLE orders AS SELECT * FROM range(2) t(id);
+                 CREATE SCHEMA staging;
+                 CREATE TABLE staging.leads AS SELECT * FROM range(2) t(id);"
+            ),
+        );
+        let inspection = open_with_connections(dir.path(), None).unwrap();
+        assert!(inspection.skipped.is_empty(), "{:?}", inspection.skipped);
+        assert_eq!(attached_catalogues(&inspection.conn), ["crm", "data"]);
+        drop(inspection);
+
+        let described = describe_table(dir.path(), "orders", None).unwrap();
+        assert_eq!(described["row_count"], 2);
+        // The attached catalogue's `main` does not take precedence over a local schema.
+        let described = describe_table(dir.path(), "leads", None).unwrap();
+        assert_eq!(described["row_count"], 2);
+        let remote = query(dir.path(), "SELECT count(*) FROM crm.orders", 10, None).unwrap();
+        assert_eq!(remote["results"][0]["rows"], json!([[7]]));
+    }
+
+    #[test]
+    fn describe_bare_local_table_ignores_attached_duckdb_file_with_same_table_name() {
+        bare_name_is_local(
+            "    type: duckdb\n    path: crm.duckdb\n",
+            "ATTACH '{dir}/crm.duckdb' AS crm;",
+        );
+    }
+
+    #[test]
+    #[ignore = "needs DuckDB's sqlite extension installed"]
+    fn describe_bare_local_table_ignores_attached_catalog_with_same_table_name() {
+        bare_name_is_local(
+            "    type: sqlite\n    path: crm.sqlite\n",
+            "LOAD sqlite; ATTACH '{dir}/crm.sqlite' AS crm (TYPE sqlite);",
+        );
+    }
+
+    fn view_over_attached_reads(connection: &str, attach: &str) {
+        let dir = protocol(
+            &format!("connections:\n  local_crm:\n{connection}steps: []\n"),
+            &format!(
+                "{attach}
+                 CREATE TABLE local_crm.customers AS SELECT * FROM range(4) t(id);
+                 CREATE VIEW v_customers AS SELECT * FROM local_crm.customers;
+                 DETACH local_crm;"
+            ),
+        );
+        let described = describe_table(dir.path(), "v_customers", None).unwrap();
+        assert_eq!(described["row_count"], 4);
+        let rows = query(dir.path(), "SELECT * FROM v_customers", 10, None).unwrap();
+        assert_eq!(rows["results"][0]["row_count"], 4);
+    }
+
+    #[test]
+    fn describe_local_view_over_attached_duckdb_file_succeeds() {
+        view_over_attached_reads(
+            "    type: duckdb\n    path: crm.duckdb\n",
+            "ATTACH '{dir}/crm.duckdb' AS local_crm;",
+        );
+    }
+
+    #[test]
+    #[ignore = "needs DuckDB's sqlite extension installed"]
+    fn describe_local_view_over_attached_sqlite_succeeds() {
+        view_over_attached_reads(
+            "    type: sqlite\n    path: crm.sqlite\n",
+            "LOAD sqlite; ATTACH '{dir}/crm.sqlite' AS local_crm (TYPE sqlite);",
+        );
+    }
+
+    #[test]
+    fn a_connection_that_cannot_attach_is_skipped_and_the_rest_still_attach() {
+        let dir = protocol(
+            "connections:\n  broken:\n    type: duckdb\n    path: broken.duckdb\n  \
+             crm:\n    type: duckdb\n    path: crm.duckdb\nsteps: []\n",
+            "ATTACH '{dir}/crm.duckdb' AS crm; CREATE TABLE crm.people AS SELECT 1 AS id; DETACH crm;
+             CREATE TABLE t AS SELECT 1 AS a;",
+        );
+        std::fs::write(dir.path().join("broken.duckdb"), "not a database").unwrap();
+        let inspection = open_with_connections(dir.path(), None).unwrap();
+        assert_eq!(inspection.skipped.len(), 1, "{:?}", inspection.skipped);
+        assert_eq!(inspection.skipped[0].name, "broken");
+        assert!(
+            inspection.skipped[0]
+                .reason
+                .starts_with("DuckDB could not attach it:"),
+            "{:?}",
+            inspection.skipped
+        );
+        assert_eq!(attached_catalogues(&inspection.conn), ["crm", "data"]);
+        drop(inspection);
+
+        assert_eq!(
+            describe_table(dir.path(), "t", None).unwrap()["row_count"],
+            1
+        );
+        let answer = query(dir.path(), "SELECT * FROM broken.t", 10, None).unwrap();
+        let error = statement_error(&answer);
+        assert!(
+            error.contains("connection 'broken' is not attached: DuckDB could not attach it"),
+            "{error}"
+        );
+    }
+
+    /// A manifest loaded from a folder holding `yaml` and the step file it names.
+    fn manifest(yaml: &str) -> (tempfile::TempDir, crate::manifest::Manifest) {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("arcform.yaml"), yaml).unwrap();
+        std::fs::write(dir.path().join("a.sql"), "SELECT 1").unwrap();
+        let manifest = crate::manifest::Manifest::load(dir.path()).unwrap();
+        (dir, manifest)
+    }
+
+    fn installed(names: &[&str]) -> Option<BTreeSet<String>> {
+        Some(names.iter().map(|n| n.to_string()).collect())
+    }
+
+    /// A value from `dotenv:` cannot reach a database opened inside arc's own process, so
+    /// the connection reading it is skipped before any statement runs.
+    #[test]
+    fn a_setting_from_dotenv_is_not_handed_to_the_in_process_database() {
+        let (dir, manifest) = manifest(
+            "name: p\nengine: postgres\ndb: data.duckdb\nsteps:\n  - name: a\n    sql: a.sql\n",
+        );
+        let env: HashMap<String, String> = [("PGHOST", "127.0.0.1"), ("PGPORT", "1")]
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        let conn = Connection::open_in_memory().unwrap();
+        let attached = attach_connections(
+            &conn,
+            &manifest,
+            dir.path(),
+            &env,
+            &|_| None,
+            installed(&["postgres"]),
+            BTreeSet::new(),
+        );
+        assert_eq!(attached.skipped.len(), 1);
+        assert_eq!(attached.skipped[0].name, IMPLICIT_ENGINE_ALIAS);
+        assert!(
+            attached.skipped[0].reason.contains("PGHOST"),
+            "{:?}",
+            attached.skipped
+        );
+        assert_eq!(attached_catalogues(&conn), ["memory"]);
+    }
+
+    /// A credential DuckDB would read from a file is never written out.
+    #[test]
+    fn a_credential_file_is_not_written_for_inspection() {
+        let (dir, manifest) = manifest(
+            "name: p\ndb: data.duckdb\nconnections:\n  wh:\n    type: bigquery\n    \
+             database: proj\n    credentials:\n      service_account_json: BQ_KEY\nsteps: []\n",
+        );
+        let env: HashMap<String, String> = [(
+            "BQ_KEY".to_string(),
+            "{\"private_key\": \"k-123456\"}".to_string(),
+        )]
+        .into();
+        let conn = Connection::open_in_memory().unwrap();
+        let before: Vec<_> = std::fs::read_dir(dir.path()).unwrap().collect();
+        let attached = attach_connections(
+            &conn,
+            &manifest,
+            dir.path(),
+            &env,
+            &|_| None,
+            installed(&["bigquery"]),
+            BTreeSet::new(),
+        );
+        assert_eq!(attached.skipped.len(), 1);
+        assert!(
+            attached.skipped[0]
+                .reason
+                .contains("GOOGLE_APPLICATION_CREDENTIALS"),
+            "{:?}",
+            attached.skipped
+        );
+        assert!(!attached.skipped[0].reason.contains("k-123456"));
+        let after: Vec<_> = std::fs::read_dir(dir.path()).unwrap().collect();
+        assert_eq!(before.len(), after.len());
+    }
+
+    /// An unreachable Postgres host does not hold the command: each declared Postgres
+    /// connection is given a short connect timeout unless it sets its own.
+    #[test]
+    fn a_postgres_connection_is_given_a_short_connect_timeout() {
+        let (dir, manifest) = manifest(
+            "name: p\ndb: data.duckdb\nconnections:\n  a:\n    type: postgres\n    \
+             host: db.example\n  b:\n    type: postgres\n    host: db.example\n    \
+             options:\n      connect_timeout: '30'\nsteps: []\n",
+        );
+        let options = PreludeOptions {
+            mode: PreludeMode::BestEffort,
+            force_read_only: true,
+            include_install: false,
+            statically_linked: BTreeSet::new(),
+            installed_extensions: None,
+        };
+        let attaches: Vec<String> = one_connection_each(&manifest)
+            .iter()
+            .map(|(_, one)| {
+                let prelude =
+                    connection_prelude(one, dir.path(), &HashMap::new(), &options).unwrap();
+                prelude.attach_statements.last().unwrap().clone()
+            })
+            .collect();
+        assert!(attaches[0].contains("connect_timeout=5"), "{attaches:?}");
+        assert!(attaches[1].contains("connect_timeout=30"), "{attaches:?}");
+        assert!(
+            attaches.iter().all(|a| a.contains("READ_ONLY")),
+            "{attaches:?}"
+        );
+    }
+
+    #[test]
+    fn an_error_is_scrubbed_and_names_why_its_connection_was_skipped() {
+        let inspection = Inspection {
+            conn: Connection::open_in_memory().unwrap(),
+            path: PathBuf::from("data.duckdb"),
+            skipped: vec![SkippedConnection {
+                name: "app_db".into(),
+                reason: "credentials.password names PW".into(),
+            }],
+            secrets: vec!["hunter22".into()],
+        };
+        let said = inspection.explain(
+            "Catalog Error: Table with name \"app_db.orders\" does not exist; hunter22",
+            None,
+        );
+        assert!(!said.contains("hunter22"), "{said}");
+        assert!(
+            said.ends_with("\nconnection 'app_db' is not attached: credentials.password names PW"),
+            "{said}"
+        );
+        let unrelated = inspection.explain("Catalog Error: \"app_dbx.t\" does not exist", None);
+        assert!(!unrelated.contains("not attached"), "{unrelated}");
+    }
 }
