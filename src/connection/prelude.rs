@@ -613,6 +613,17 @@ fn attach(
                         pairs.push((key, value.to_string()));
                     }
                 }
+                // The connection `engine: postgres` implies takes its connect timeout from
+                // PGCONNECT_TIMEOUT in the resolved environment, so a value set only in
+                // dotenv: still bounds the connect. Kept out of its descriptor, which
+                // records what the manifest says.
+                if postgres
+                    && implicit
+                    && option("connect_timeout").is_none()
+                    && let Some(timeout) = env.get("PGCONNECT_TIMEOUT")
+                {
+                    pairs.push(("connect_timeout", timeout.clone()));
+                }
                 attach_target = conninfo(&pairs);
             } else {
                 secret.push(format!("TYPE {type_name}"));

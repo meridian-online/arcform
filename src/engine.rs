@@ -3942,8 +3942,29 @@ pub(crate) fn check_connection_extensions(
     manifest_extensions: &ExtensionPins,
     engine: &dyn Engine,
 ) -> Result<(Vec<PinnedExtension>, Vec<String>)> {
+    let vetted = admit_connection_extensions(required, engine_version)?;
+    let names: Vec<String> = vetted.iter().map(|entry| entry.name.clone()).collect();
+    let (pinned, pin_warnings) =
+        check_extension_pins(engine, &names, manifest_extensions, engine_version)?;
+    let warnings = vetted
+        .into_iter()
+        .filter_map(|entry| unvetted_version_warning(entry, engine_version))
+        .chain(pin_warnings)
+        .collect();
+    Ok((pinned, warnings))
+}
+
+/// The repository and vetting half of [`check_connection_extensions`], with no engine
+/// asked: refuse a connection's extension arc does not admit, every refusal at once, one
+/// line each, naming the connection. Returns the vetted entries of the community and
+/// pinned-repository extensions, which still have their pins to be checked; a `core`
+/// extension passes and is not returned. Read-only inspection uses it on its own.
+pub(crate) fn admit_connection_extensions(
+    required: &[RequiredExtension],
+    engine_version: Option<&semver::Version>,
+) -> Result<Vec<&'static VettedExtension>> {
     let mut refusals = Vec::new();
-    let mut vetted: Vec<&VettedExtension> = Vec::new();
+    let mut vetted: Vec<&'static VettedExtension> = Vec::new();
     for ext in required {
         let at = format!(
             "connection '{}' needs the {} extension",
@@ -4014,15 +4035,7 @@ pub(crate) fn check_connection_extensions(
     if !refusals.is_empty() {
         return Err(Error::ExtensionRefused { refusals });
     }
-    let names: Vec<String> = vetted.iter().map(|entry| entry.name.clone()).collect();
-    let (pinned, pin_warnings) =
-        check_extension_pins(engine, &names, manifest_extensions, engine_version)?;
-    let warnings = vetted
-        .into_iter()
-        .filter_map(|entry| unvetted_version_warning(entry, engine_version))
-        .chain(pin_warnings)
-        .collect();
-    Ok((pinned, warnings))
+    Ok(vetted)
 }
 
 /// When the run ends: hash each file [`check_extension_pins`] found equal to its pin

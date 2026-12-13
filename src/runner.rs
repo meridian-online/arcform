@@ -364,46 +364,11 @@ impl ConnectionSession {
             .chain(&prelude.attach_statements)
             .map(String::as_str)
             .collect();
-        // What the connection `engine:` implies takes from the environment as it is
-        // (`PGPASSWORD` and its kin), arc did not write: like every ambient credential it is
-        // scrubbed only from the longer floor, at which a chance match is unlikely, unless a
-        // connection also declares that value under `credentials:`.
-        let declared: std::collections::HashSet<&String> = manifest
-            .connections
-            .values()
-            .flat_map(|c| c.credentials.values())
-            .filter_map(|var| lookup.get(var))
-            .collect();
-        let implicit_ambient: std::collections::HashSet<&String> =
-            crate::connection::ConnectionType::from_engine_name(&manifest.engine)
-                .into_iter()
-                .flat_map(crate::connection::ambient_secret_env_vars)
-                .filter_map(|var| prelude.env_vars.get(*var))
-                .filter(|v| !declared.contains(v))
-                .collect();
-        let mut prelude_secrets = prelude.secret_values.clone();
-        prelude_secrets.retain(|v| {
-            v.len() >= crate::engine::MIN_HEURISTIC_SECRET_LEN || !implicit_ambient.contains(v)
-        });
         Ok(ConnectionSession {
             prelude_sql: (!statements.is_empty()).then(|| statements.join("\n")),
+            secrets: connection_scrub_list(manifest, dotenv, &lookup, &prelude),
             env_vars: prelude.env_vars,
             temp_files: prelude.temp_files,
-            // The prelude's own secrets, and any a connection's extension reads from the
-            // environment by itself. Those were not written by arc, so, as a dotenv value
-            // whose name looks secret, they are scrubbed only from the longer floor at
-            // which a chance match is unlikely.
-            secrets: {
-                let mut secrets = prelude_secrets;
-                secrets.extend(
-                    ambient_connection_secrets(manifest, dotenv)
-                        .into_iter()
-                        .filter(|v| v.len() >= crate::engine::MIN_HEURISTIC_SECRET_LEN),
-                );
-                secrets.sort();
-                secrets.dedup();
-                secrets
-            },
         })
     }
 
@@ -415,6 +380,47 @@ impl ConnectionSession {
             secrets_to_scrub: &self.secrets,
         }
     }
+}
+
+/// What a process holding `prelude` has scrubbed from what DuckDB prints: the prelude's
+/// own secrets, and any a connection's extension reads from the environment by itself.
+/// The second kind, and a value the connection `engine:` implies copies in from the
+/// environment as it is (`PGPASSWORD` and its kin), were not written by arc, so, as a
+/// dotenv value whose name looks secret, they are scrubbed only from the longer floor at
+/// which a chance match is unlikely, unless a connection also declares that value under
+/// `credentials:`. `lookup` is [`connection_lookup`] of `dotenv`.
+pub(crate) fn connection_scrub_list(
+    manifest: &Manifest,
+    dotenv: &HashMap<String, String>,
+    lookup: &HashMap<String, String>,
+    prelude: &crate::connection::ConnectionPrelude,
+) -> Vec<String> {
+    let declared: std::collections::HashSet<&String> = manifest
+        .connections
+        .values()
+        .flat_map(|c| c.credentials.values())
+        .filter_map(|var| lookup.get(var))
+        .collect();
+    let implicit_ambient: std::collections::HashSet<&String> =
+        crate::connection::ConnectionType::from_engine_name(&manifest.engine)
+            .into_iter()
+            .flat_map(crate::connection::ambient_secret_env_vars)
+            .filter_map(|var| prelude.env_vars.get(*var))
+            .filter(|v| !declared.contains(v))
+            .collect();
+    let mut prelude_secrets = prelude.secret_values.clone();
+    prelude_secrets.retain(|v| {
+        v.len() >= crate::engine::MIN_HEURISTIC_SECRET_LEN || !implicit_ambient.contains(v)
+    });
+    let mut secrets = prelude_secrets;
+    secrets.extend(
+        ambient_connection_secrets(manifest, dotenv)
+            .into_iter()
+            .filter(|v| v.len() >= crate::engine::MIN_HEURISTIC_SECRET_LEN),
+    );
+    secrets.sort();
+    secrets.dedup();
+    secrets
 }
 
 /// The name DuckDB gives the catalogue of the database file at `db_path`, as DuckDB 2.0.1
@@ -2659,7 +2665,7 @@ fn connection_secrets(manifest: &Manifest, dotenv: &HashMap<String, String>) -> 
 /// only those standing in for a credential slot it does not declare. A connection that
 /// names its own password never reads `PGPASSWORD`, so a value left in the shell is not one
 /// of its secrets.
-fn ambient_connection_secrets(
+pub(crate) fn ambient_connection_secrets(
     manifest: &Manifest,
     dotenv: &HashMap<String, String>,
 ) -> Vec<String> {
