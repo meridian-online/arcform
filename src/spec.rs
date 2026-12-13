@@ -207,6 +207,19 @@
 //!   [`check_report`], [`check_report_markdown`]: validate report syntax,
 //!   bindings, charts, and guards with line-numbered diagnostics
 //!
+//! Local secrets management (the `secrets` module's docs carry the detail; pure
+//! manifest discovery and DuckDB `CREATE TEMP SECRET` prelude generation with no
+//! OS keychain or filesystem I/O):
+//!
+//! - [`ServiceSecret`], [`ServiceSecretType`]: top-level `secrets:` service
+//!   credential declarations in `arcform.yaml` (names and non-secret metadata only)
+//! - [`SecretRequirement`], [`SecretConsumer`], [`DeclaredSecret`],
+//!   [`SecretSourceKind`], [`required_secrets`]: deduplicated secret discovery
+//!   across top-level `secrets:`, step and hook `secrets:`, operators, and `notify:`
+//! - [`RequiredSecretExtension`], [`SecretPreludeOptions`], [`SecretPrelude`],
+//!   [`build_secret_prelude`]: pure DuckDB `INSTALL`/`LOAD`/`CREATE TEMP SECRET`
+//!   prelude builder
+//!
 //! Exported error types:
 //!
 //! - [`Error`] — `#[non_exhaustive]`; new variants are not a breaking change
@@ -385,4 +398,9 @@ pub use crate::report_resolve::{
     DiagnosticSeverity, GuardStatus, ReportCheckResult, ReportDiagnostic, ResolvedBlock,
     ResolvedChart, ResolvedReport, ResolvedTable, RunSummary, SummaryAsset, SummaryCheck,
     SummaryStep, TableSource, check_report, check_report_markdown, resolve_report, run_summary,
+};
+pub use crate::secrets::{
+    DeclaredSecret, RequiredSecretExtension, SecretConsumer, SecretPrelude, SecretPreludeOptions,
+    SecretRequirement, SecretSourceKind, ServiceSecret, ServiceSecretType, build_secret_prelude,
+    required_secrets,
 };

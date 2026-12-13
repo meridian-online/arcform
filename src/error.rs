@@ -388,6 +388,9 @@ pub enum Error {
     #[error("local asset pack '{pack_id}' is not available in this run context")]
     LocalAssetNotResolved { pack_id: String },
 
+    #[error("missing required secret environment variable '{env_var}'")]
+    MissingSecret { env_var: String },
+
     #[error(
         "local assets: no store root (set ARCFORM_ASSETS_DIR to a writable directory, \
          or ensure a home directory exists)"
@@ -969,6 +972,12 @@ impl Error {
             Error::LocalAssetNotResolved { pack_id } => Diagnostic::new(format!(
                 "local asset pack '{pack_id}' is not available in this run context"
             )),
+            Error::MissingSecret { env_var } => Diagnostic::new(format!(
+                "missing required secret environment variable '{env_var}'"
+            ))
+            .with_hint(
+                "Set it in the environment or a declared dotenv file before running.",
+            ),
             Error::LocalAssetRootMissing => Diagnostic::new("local assets: no store root")
                 .with_hint(
                     "Set ARCFORM_ASSETS_DIR to a writable directory, or ensure a home directory exists.",

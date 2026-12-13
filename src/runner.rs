@@ -10,7 +10,7 @@ use crate::check;
 use crate::contract;
 use crate::engine::{
     ALLOW_UNTESTED_ENGINE_ENV, Engine, ExtensionRecheck, OLDEST_ENGINE, PreparedSql, ProtocolSql,
-    SUPPORTED_ENGINE_RANGE, SqlExecutionExtra, StepOutput, check_extension_installs,
+    SUPPORTED_ENGINE_RANGE, SqlExecutionExtra, StepOutput, check_extension_installs_with_secrets,
     check_extension_pins, protocol_sql, recheck_extension_pins,
 };
 use crate::error::{Error, Result};
@@ -1046,7 +1046,13 @@ pub fn run_with_options(
             which: engine.which(&info.printed),
             error,
         };
-        let installs = match check_extension_installs(&sql, info.version.as_ref(), engine) {
+        let secret_exts = crate::secrets::manifest_secret_extensions(&manifest);
+        let installs = match check_extension_installs_with_secrets(
+            &sql,
+            &secret_exts,
+            info.version.as_ref(),
+            engine,
+        ) {
             Err(refused @ Error::SqlNotRead { .. }) => {
                 return Err(engine.tokenizer_failure().map_or(refused, no_tokenizer));
             }
@@ -1718,6 +1724,7 @@ pub fn run_with_options(
                                 timeout: step_timeout,
                                 cache: fetch_cache.as_ref(),
                                 packs,
+                                secrets: operator::ResolvedStepSecrets::empty(),
                             };
                             let with = step.with.clone().unwrap_or(serde_yaml::Value::Null);
                             op.run(&with, &ctx)

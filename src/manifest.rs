@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
 use crate::precondition::Precondition;
+use crate::secrets::ServiceSecret;
 
 /// The manifest filename `arc` looks for in a protocol directory.
 ///
@@ -206,6 +207,13 @@ pub struct Manifest {
     /// manifest carrying `db: null` still loads with it unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub db: Option<String>,
+
+    /// Named service credentials that `arc` materialises as DuckDB `CREATE TEMP SECRET`
+    /// statements for SQL, check, and measure steps that opt into them. Holds only logical
+    /// environment-variable names and non-secret metadata, never secret values. Insertion
+    /// order is preserved for deterministic prelude generation.
+    #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
+    pub secrets: IndexMap<String, ServiceSecret>,
 
     /// Named runtime parameters with optional defaults.
     /// Insertion order is preserved for deterministic merge semantics.
@@ -705,6 +713,16 @@ pub struct Step {
         skip_serializing_if = "Vec::is_empty"
     )]
     pub extensions: Vec<String>,
+
+    /// Secrets this step opts into: top-level `secrets:` keys for `sql:`/`check:`/`measure:`
+    /// steps, or logical environment-variable names for `command:` and `op: uv@1` steps.
+    /// Refused on other `op:` steps (which declare secrets in `with:`).
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "null_as_empty"
+    )]
+    pub secrets: Vec<String>,
 }
 
 /// Lifecycle hooks for pipeline setup, teardown, and notification.
@@ -776,6 +794,7 @@ impl Step {
             severity: None,
             connection: None,
             extensions: Vec::new(),
+            secrets: Vec::new(),
         }
     }
 
@@ -1334,6 +1353,10 @@ impl Manifest {
             }
         }
 
+        for (name, secret) in &self.secrets {
+            crate::secrets::validate_service_secret(name, secret)?;
+        }
+
         if let Some(notify) = &self.notify {
             notify.validate()?;
         }
@@ -1577,6 +1600,13 @@ impl Manifest {
             if let Some(ref retry) = step.retry {
                 validate_retry_policy(retry, &format!("step '{}'", step.name))?;
             }
+
+            // Validate step-level secret opt-in after op resolution.
+            crate::secrets::validate_step_secrets(
+                &format!("step '{}'", step.name),
+                step,
+                &self.secrets,
+            )?;
         }
 
         // Top-level `assets:` overrides can also declare which step produces a path.
@@ -1736,6 +1766,10 @@ impl Manifest {
 
                 // Hook extensions: SQL hooks only, valid names, no duplicates.
                 validate_step_extensions(label, hook.sql.is_some(), &hook.extensions)?;
+
+                // Validate hook-level secrets (service secret names for SQL hooks,
+                // environment-variable names for command hooks).
+                crate::secrets::validate_step_secrets(label, hook, &self.secrets)?;
             }
         }
 
@@ -1809,6 +1843,7 @@ impl Manifest {
             extensions: BTreeMap::new(),
             packs: BTreeMap::new(),
             db: None,
+            secrets: IndexMap::new(),
             params: IndexMap::new(),
             dotenv: Vec::new(),
             timeout_sec: None,
@@ -1960,6 +1995,7 @@ mod tests {
             severity: None,
             connection: None,
             extensions: vec![],
+            secrets: vec![],
         }
     }
 
@@ -1984,6 +2020,7 @@ mod tests {
             severity: None,
             connection: None,
             extensions: vec![],
+            secrets: vec![],
         }
     }
 
@@ -1996,6 +2033,7 @@ mod tests {
             extensions: BTreeMap::new(),
             packs: BTreeMap::new(),
             db: None,
+            secrets: IndexMap::new(),
             params: IndexMap::new(),
             dotenv: Vec::new(),
             timeout_sec: None,
@@ -2094,6 +2132,7 @@ mod tests {
                 severity: None,
                 connection: None,
                 extensions: vec![],
+                secrets: vec![],
             }],
         );
         let err = m.validate().unwrap_err();
@@ -2124,6 +2163,7 @@ mod tests {
                 severity: None,
                 connection: None,
                 extensions: vec![],
+                secrets: vec![],
             }],
         );
         let err = m.validate().unwrap_err();

@@ -626,6 +626,7 @@ fn a_spec_grown_by_recording_runs_under_the_bare_binary() {
         extensions: Default::default(),
         packs: Default::default(),
         db: None,
+        secrets: Default::default(),
         params: Default::default(),
         dotenv: Vec::new(),
         timeout_sec: None,
@@ -664,6 +665,7 @@ fn a_spec_grown_by_recording_runs_under_the_bare_binary() {
         severity: None,
         connection: None,
         extensions: Vec::new(),
+        secrets: Vec::new(),
     });
     create_spec(&proto, &manifest).expect("the seed spec is created");
 

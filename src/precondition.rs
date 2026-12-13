@@ -1222,6 +1222,7 @@ mod tests {
                     timeout: None,
                     cache,
                     packs: HashMap::new(),
+                    secrets: crate::operator::ResolvedStepSecrets::empty(),
                 },
             )
             .expect("the fetch succeeds");

@@ -82,6 +82,7 @@ mod report_parse;
 mod report_resolve;
 mod runner;
 mod scratch_duckdb;
+mod secrets;
 mod shell;
 mod skills;
 mod state;

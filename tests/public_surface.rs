@@ -49,7 +49,7 @@ use std::path::{Path, PathBuf};
 
 /// Every type, constant and function `arcform::spec` re-exports, and the module that
 /// owns it. An `impl` on any of these names may only appear in its owning file.
-const EXPORTED: [(&str, &str); 130] = [
+const EXPORTED: [(&str, &str); 141] = [
     ("Manifest", "manifest.rs"),
     ("Step", "manifest.rs"),
     ("Severity", "manifest.rs"),
@@ -202,6 +202,18 @@ const EXPORTED: [(&str, &str); 130] = [
     ("check_report", "report_resolve.rs"),
     ("check_report_markdown", "report_resolve.rs"),
     ("resolve_report", "report_resolve.rs"),
+    // Local secrets management: manifest service secrets, discovery, and DuckDB prelude builder.
+    ("ServiceSecret", "secrets.rs"),
+    ("ServiceSecretType", "secrets.rs"),
+    ("SecretRequirement", "secrets.rs"),
+    ("SecretConsumer", "secrets.rs"),
+    ("DeclaredSecret", "secrets.rs"),
+    ("SecretSourceKind", "secrets.rs"),
+    ("RequiredSecretExtension", "secrets.rs"),
+    ("SecretPreludeOptions", "secrets.rs"),
+    ("SecretPrelude", "secrets.rs"),
+    ("required_secrets", "secrets.rs"),
+    ("build_secret_prelude", "secrets.rs"),
     ("Error", "error.rs"),
     ("Result", "error.rs"),
 ];
@@ -221,7 +233,7 @@ const WORDS_EXPORTED: [(&str, &str); 7] = [
 
 /// Every module file in the crate. Frozen so a new one cannot be added without
 /// passing under the checks below.
-const MODULE_FILES: [&str; 93] = [
+const MODULE_FILES: [&str; 94] = [
     "asset.rs",
     "asset_kind.rs",
     // Who made a version, and the configuration file that names the explorer.
@@ -358,6 +370,9 @@ const MODULE_FILES: [&str; 93] = [
     // The in-memory DuckDB the DuckLake code opens, with scan read-ahead off.
     // Private to the crate.
     "scratch_duckdb.rs",
+    // Local secrets management: service secret declarations, discovery, and DuckDB
+    // CREATE TEMP SECRET prelude builder. Private runtime helpers stay pub(crate).
+    "secrets.rs",
     // The shell every `command:` runs on (brush, pinned) and `arc shell`. Private to
     // the crate.
     "shell.rs",
@@ -397,7 +412,7 @@ const MODULE_FILES: [&str; 93] = [
 /// `src/spec.rs`: editing an existing spec goes through the write path, which splices
 /// original bytes and never re-serialises. This freeze keeps any change to that
 /// arrangement a deliberate, version-visible act instead of a silent drift.
-const FROZEN_DERIVES: [(&str, &str, &[&str]); 89] = [
+const FROZEN_DERIVES: [(&str, &str, &[&str]); 98] = [
     (
         "words.rs",
         "Alias",
@@ -905,6 +920,104 @@ const FROZEN_DERIVES: [(&str, &str, &[&str]); 89] = [
         "report_resolve.rs",
         "ReportCheckResult",
         &["Debug", "Clone", "PartialEq", "Eq"],
+    ),
+    (
+        "secrets.rs",
+        "ServiceSecretType",
+        &[
+            "Debug",
+            "Clone",
+            "Copy",
+            "PartialEq",
+            "Eq",
+            "Hash",
+            "Serialize",
+            "Deserialize",
+        ],
+    ),
+    (
+        "secrets.rs",
+        "ServiceSecret",
+        &[
+            "Debug",
+            "Clone",
+            "PartialEq",
+            "Eq",
+            "Serialize",
+            "Deserialize",
+        ],
+    ),
+    (
+        "secrets.rs",
+        "SecretRequirement",
+        &[
+            "Debug",
+            "Clone",
+            "PartialEq",
+            "Eq",
+            "Serialize",
+            "Deserialize",
+        ],
+    ),
+    (
+        "secrets.rs",
+        "SecretConsumer",
+        &[
+            "Debug",
+            "Clone",
+            "PartialEq",
+            "Eq",
+            "Serialize",
+            "Deserialize",
+        ],
+    ),
+    (
+        "secrets.rs",
+        "DeclaredSecret",
+        &[
+            "Debug",
+            "Clone",
+            "PartialEq",
+            "Eq",
+            "Serialize",
+            "Deserialize",
+        ],
+    ),
+    (
+        "secrets.rs",
+        "SecretSourceKind",
+        &[
+            "Debug",
+            "Clone",
+            "Copy",
+            "PartialEq",
+            "Eq",
+            "Hash",
+            "Serialize",
+            "Deserialize",
+        ],
+    ),
+    (
+        "secrets.rs",
+        "RequiredSecretExtension",
+        &[
+            "Debug",
+            "Clone",
+            "PartialEq",
+            "Eq",
+            "Serialize",
+            "Deserialize",
+        ],
+    ),
+    (
+        "secrets.rs",
+        "SecretPreludeOptions",
+        &["Debug", "Clone", "Default", "PartialEq", "Eq"],
+    ),
+    (
+        "secrets.rs",
+        "SecretPrelude",
+        &["Debug", "Clone", "Default", "PartialEq", "Eq"],
     ),
     ("error.rs", "Error", &["Debug", "thiserror::Error"]),
     (
@@ -2000,6 +2113,25 @@ fn exported_modules_declare_only_contracted_items() {
         "a `pub` item in `report_resolve.rs` is public API once its types are re-exported; \
          use `pub(crate)` unless you mean to promise it"
     );
+
+    assert_eq!(
+        pub_items(&src("secrets.rs")),
+        frozen(&[
+            "ServiceSecretType",
+            "ServiceSecret",
+            "SecretRequirement",
+            "SecretConsumer",
+            "DeclaredSecret",
+            "SecretSourceKind",
+            "RequiredSecretExtension",
+            "SecretPreludeOptions",
+            "SecretPrelude",
+            "required_secrets",
+            "build_secret_prelude",
+        ]),
+        "a `pub` item in `secrets.rs` is public API once its types are re-exported; \
+         use `pub(crate)` unless you mean to promise it"
+    );
 }
 
 /// A derive on an exported type is part of the surface. Freeze the lists so neither
@@ -2021,6 +2153,7 @@ fn the_schema_types_derive_exactly_what_is_recorded() {
         "protocol_reading.rs",
         "report_parse.rs",
         "report_resolve.rs",
+        "secrets.rs",
         "error.rs",
         "extension_meta.rs",
         "words.rs",
