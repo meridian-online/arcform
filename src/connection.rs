@@ -298,7 +298,7 @@ fn is_env_var_name(name: &str) -> bool {
 /// (`//user:pw@host`, or `user:pw@host` as a host), or a `key=value` pair, in a query
 /// string, a path segment or a connection string, whose key names a credential. Narrow
 /// on purpose: plain URLs, `md:name`, file paths and host names pass.
-fn holds_inline_secret(value: &str) -> bool {
+pub(crate) fn holds_inline_secret(value: &str) -> bool {
     if let Some((_, rest)) = value.split_once("://") {
         let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
         if authority.contains('@') {

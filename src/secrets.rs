@@ -561,6 +561,13 @@ fn check_non_secret_field(context: &str, field: &str, value: &str) -> Result<()>
             "{context}.{field} cannot contain control characters"
         )));
     }
+    if crate::connection::holds_inline_secret(value) {
+        // Never echo `value`: it may carry inline credentials or tokens.
+        return Err(Error::ManifestValidation(format!(
+            "{context}.{field} appears to carry inline credentials; secret values stay out of \
+             arcform.yaml — declare environment variables under env: instead"
+        )));
+    }
     Ok(())
 }
 
@@ -1750,6 +1757,44 @@ secrets:
       api_key: OPENAI_API_KEY
 "#,
             ),
+            (
+                "user:pass",
+                r#"
+name: bad_endpoint_userinfo
+secrets:
+  lake:
+    type: s3
+    endpoint: https://user:pass@minio.local
+    env:
+      key_id: LAKE_KEY
+      secret: LAKE_SECRET
+"#,
+            ),
+            (
+                "u:pw",
+                r#"
+name: bad_proxy_userinfo
+secrets:
+  api:
+    type: bearer
+    options:
+      http_proxy: http://u:pw@proxy.internal:8080
+    env:
+      token: API_TOKEN
+"#,
+            ),
+            (
+                "sk-live-secret-12345",
+                r#"
+name: bad_scope_query_secret
+secrets:
+  api:
+    type: bearer
+    scope: https://api.example.com/?api_key=sk-live-secret-12345
+    env:
+      token: API_TOKEN
+"#,
+            ),
         ];
 
         for (pasted_secret, yaml) in cases {
@@ -1760,6 +1805,27 @@ secrets:
                 "error message must never echo pasted secret '{pasted_secret}': {msg}"
             );
         }
+
+        // Plain non-secret URLs, bucket prefixes, and proxy hosts without userinfo still pass.
+        let clean = r#"
+name: clean_non_secret_urls
+secrets:
+  lake:
+    type: s3
+    scope: s3://my-bucket/prefix/
+    endpoint: https://minio.local:9000
+    env:
+      key_id: LAKE_KEY
+      secret: LAKE_SECRET
+  api:
+    type: bearer
+    scope: https://api.example.com/v1/
+    options:
+      http_proxy: http://proxy.internal:8080
+    env:
+      token: API_TOKEN
+"#;
+        Manifest::from_yaml_str(clean).expect("plain URLs and proxies without userinfo must pass");
     }
 
     #[test]
