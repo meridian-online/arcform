@@ -42,6 +42,32 @@ fn load_dotenv_files(dir: &Path, dotenv_paths: &[String]) -> HashMap<String, Str
     vars
 }
 
+/// A credential or setting a run reads by name: the `dotenv:` files' value when set and
+/// not empty, else the process environment's. The one lookup a connection, a publish
+/// credential and a run log's secrets share.
+pub(crate) fn resolve_env_value(dotenv: &HashMap<String, String>, var: &str) -> Option<String> {
+    dotenv
+        .get(var)
+        .cloned()
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var(var).ok())
+}
+
+/// Every name the `dotenv:` files or the process environment set, each with the value
+/// [`resolve_env_value`] gives it: what a connection's prelude reads its credentials and
+/// implicit settings from. Read only by the prelude, never handed to a process whole.
+fn connection_lookup(dotenv: &HashMap<String, String>) -> HashMap<String, String> {
+    let names: std::collections::BTreeSet<String> = dotenv
+        .keys()
+        .cloned()
+        .chain(std::env::vars_os().filter_map(|(k, _)| k.into_string().ok()))
+        .collect();
+    names
+        .into_iter()
+        .filter_map(|name| resolve_env_value(dotenv, &name).map(|v| (name, v)))
+        .collect()
+}
+
 /// Resolve one manifest parameter's value with precedence: CLI > the selected target's
 /// `params:` > dotenv > default.
 fn resolve_param_value<'a>(
@@ -285,6 +311,70 @@ struct ConnectionSession {
 }
 
 impl ConnectionSession {
+    /// Build the session for `manifest`'s connections, and the connection its `engine:`
+    /// implies, refusing the run before anything is initialised when one cannot be
+    /// attached: a declared credential unset, an extension arc does not admit or one not
+    /// equal to its pin. Nothing is built, and DuckDB is not asked, for a DuckDB Protocol
+    /// with no `connections:`.
+    fn build(
+        manifest: &Manifest,
+        dir: &Path,
+        dotenv: &HashMap<String, String>,
+        engine: &dyn Engine,
+        engine_version: Option<&semver::Version>,
+        extensions: &mut ExtensionRecheck,
+    ) -> Result<Self> {
+        use crate::connection::{PreludeMode, PreludeOptions, connection_prelude};
+        if manifest.connections.is_empty() && crate::introspect::engine_is_duckdb(&manifest.engine)
+        {
+            return Ok(Self::default());
+        }
+        // The engine is only there to ask when the Protocol holds SQL, and only SQL reaches a
+        // connection.
+        let runs_sql = manifest.has_sql_steps();
+        let statically_linked = if runs_sql {
+            extensions.statically_linked(engine).clone()
+        } else {
+            Default::default()
+        };
+        let prelude = connection_prelude(
+            manifest,
+            dir,
+            &connection_lookup(dotenv),
+            &PreludeOptions {
+                mode: PreludeMode::Strict,
+                force_read_only: false,
+                include_install: true,
+                statically_linked,
+                installed_extensions: None,
+            },
+        )?;
+        if runs_sql {
+            let (pinned, warnings) = crate::engine::check_connection_extensions(
+                &prelude.required_extensions,
+                engine_version,
+                &manifest.extensions,
+                engine,
+            )?;
+            for warning in &warnings {
+                terminal::eprintln_warning(warning);
+            }
+            extensions.add_connection_extensions(pinned, &warnings);
+        }
+        let statements: Vec<&str> = prelude
+            .install_statements
+            .iter()
+            .chain(&prelude.attach_statements)
+            .map(String::as_str)
+            .collect();
+        Ok(ConnectionSession {
+            prelude_sql: (!statements.is_empty()).then(|| statements.join("\n")),
+            env_vars: prelude.env_vars,
+            temp_files: prelude.temp_files,
+            secrets: prelude.secret_values,
+        })
+    }
+
     fn extra(&self) -> SqlExecutionExtra<'_> {
         SqlExecutionExtra {
             prelude_sql: self.prelude_sql.as_deref(),
@@ -831,8 +921,8 @@ pub fn run_with_options(
     for copy in &possible_copies {
         terminal::eprintln_warning(&copy.warning);
     }
-    // Before DuckDB is asked anything: a Protocol of another engine is not DuckDB's to run.
-    manifest.refuse_engine_arc_cannot_run(false)?;
+    // Before DuckDB is asked anything: SQL of an engine arc only reads is not run.
+    crate::connection::refuse_unrunnable_engine(&manifest, false)?;
     refuse_unparsed_commands(&manifest)?;
     // A step this build cannot run, for want of a transport feature, is refused before
     // DuckDB is asked anything, so a run that could never finish installs nothing.
@@ -946,7 +1036,17 @@ pub fn run_with_options(
     let dotenv_vars = load_dotenv_files(dir, &manifest.dotenv);
     let resolved_params = resolve_params(&manifest.params, &dotenv_vars, cli_params)?;
     let mut env_map = resolved_params.clone();
-    let session = ConnectionSession::default();
+    // The connections' session prelude, checked before anything is initialised, so a run
+    // that could not reach one leaves no run behind.
+    asset_graph.validate_passthrough_refs(&manifest)?;
+    let session = ConnectionSession::build(
+        &manifest,
+        dir,
+        &dotenv_vars,
+        engine,
+        engine_version.as_ref(),
+        &mut extensions,
+    )?;
 
     // Where the run's database is, resolved before anything is initialised. With no `db:`
     // it is in arc's data folder rather than beside the manifest, so the run says where
@@ -2425,12 +2525,7 @@ fn record_secrets(manifest: &Manifest, dotenv: &HashMap<String, String>) -> Vec<
                 continue;
             }
             let Some(var) = var.as_str() else { continue };
-            let value = dotenv
-                .get(var)
-                .cloned()
-                .filter(|v| !v.is_empty())
-                .or_else(|| std::env::var(var).ok());
-            out.extend(value);
+            out.extend(resolve_env_value(dotenv, var));
         }
     }
     out.sort();
@@ -4763,6 +4858,40 @@ mod tests {
         }
     }
 
+    // A declared connection whose credential is unset refuses the run before its first
+    // step, whether a step uses it or not: nothing runs and no run is started.
+    #[test]
+    fn a_declared_connection_missing_its_credential_refuses_the_run_before_step_one() {
+        let dir = tempfile::tempdir().unwrap();
+        setup_project(
+            dir.path(),
+            "name: t\ndotenv: [.env]\nconnections:\n  app_db:\n    type: postgres\n    \
+             host: db.internal\n    credentials:\n      user: ARC_T5_PG_USER\n      \
+             password: ARC_T5_UNSET_PASSWORD\nsteps:\n  - name: s\n    sql: s.sql\n",
+            &[
+                ("s.sql", "CREATE TABLE a AS SELECT 1 AS n;"),
+                (".env", "ARC_T5_PG_USER=analyst\n"),
+            ],
+        );
+        let engine = MockEngine::new();
+        let state = MockStateBackend::new();
+        let err = run(dir.path(), &engine, &state, false).unwrap_err();
+        assert!(
+            matches!(&err, Error::ConnectionUnavailable { connection, .. } if connection == "app_db"),
+            "{err:?}"
+        );
+        assert!(err.to_string().contains("app_db"), "{err}");
+        assert!(
+            !engine
+                .calls
+                .borrow()
+                .iter()
+                .any(|c| matches!(c, MockCall::Sql { .. })),
+            "a step ran"
+        );
+        assert!(!contract::runs_dir(dir.path()).join("latest.json").exists());
+    }
+
     // A command line arc's shell cannot parse is refused before the first step, wherever
     // it sits: a step, a hook or a precondition. Each is named with the parser's reason.
     #[test]
@@ -4801,13 +4930,14 @@ mod tests {
         assert!(engine.calls.borrow().is_empty(), "a step ran: {message}");
     }
 
-    // arc runs SQL on DuckDB only, and reads another engine's SQL in that engine's dialect,
-    // so it does not run a Protocol of another engine that holds SQL: DuckDB is not asked.
+    // arc reads the SQL of an engine it cannot run in that engine's dialect and does not run
+    // it: DuckDB is not asked, and the refusal names the engines arc runs. An engine a
+    // connection type stands for, in any case, is not refused.
     #[test]
-    fn a_protocol_of_another_engine_that_holds_sql_is_refused_before_duckdb_is_asked() {
+    fn unsupported_engine_with_sql_is_refused_before_step_one() {
         for (engine_line, named) in [
-            ("engine: postgres\n", "postgres"),
-            ("engine: ' BigQuery '\n", "BigQuery"),
+            ("engine: custom\n", "custom"),
+            ("engine: ' Oracle '\n", "Oracle"),
         ] {
             let dir = tempfile::tempdir().unwrap();
             setup_project(
@@ -4821,11 +4951,31 @@ mod tests {
             assert_eq!(
                 refused.to_string(),
                 format!(
-                    "invalid manifest: engine '{named}': arc runs SQL on DuckDB only. It reads \
-                     this Protocol's SQL in that engine's dialect and does not run it"
+                    "invalid manifest: engine '{named}': arc cannot run SQL on this engine, only \
+                     read it. Set engine: to one arc runs (duckdb, postgres, mysql, sqlite, \
+                     ducklake, motherduck, bigquery, snowflake, athena, redshift), or reach the \
+                     database through connections:"
                 )
             );
             assert!(engine.calls.borrow().is_empty(), "DuckDB was asked");
+        }
+        for engine_line in ["engine: postgres\n", "engine: ' PostgreSQL '\n"] {
+            let dir = tempfile::tempdir().unwrap();
+            setup_project(
+                dir.path(),
+                &ONE_SQL_STEP.replacen("steps:", &format!("{engine_line}steps:"), 1),
+                &[("s.sql", "SELECT 1;")],
+            );
+            let engine = MockEngine::new();
+            run(dir.path(), &engine, &MockStateBackend::new(), false).unwrap();
+            assert!(
+                engine.calls.borrow().iter().any(|c| matches!(
+                    c,
+                    MockCall::Sql { prelude: Some(p), .. } if p.contains("AS \"_engine\"")
+                )),
+                "{:?}",
+                engine.calls.borrow()
+            );
         }
     }
 

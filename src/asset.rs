@@ -500,8 +500,6 @@ impl AssetGraph {
     /// connection's own table of that name, or the local one by mistake. A qualified name
     /// (`public.orders`) is not refused. Table names are matched in any case, as DuckDB
     /// resolves them.
-    // Called by the runner and `arc test` in a later change.
-    #[allow(dead_code)]
     pub(crate) fn validate_passthrough_refs(&self, manifest: &Manifest) -> Result<()> {
         // Each local table made so far, lowercased, and the first step that made it.
         let mut local_tables: BTreeMap<String, &str> = BTreeMap::new();

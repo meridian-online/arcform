@@ -3585,6 +3585,29 @@ impl ExtensionRecheck {
         &self.skipped_installs
     }
 
+    /// The extensions (names and aliases, lower-cased) `engine` reports statically linked,
+    /// asked once per run and shared with the check of each file.
+    pub(crate) fn statically_linked(&mut self, engine: &dyn Engine) -> &BTreeSet<String> {
+        self.statically_linked
+            .get_or_insert_with(|| engine.statically_linked_extensions())
+    }
+
+    /// Add what [`check_connection_extensions`] found before the run: the extensions equal
+    /// to their pins, hashed again when the run ends, and the warnings it gave, which the
+    /// check of a file then does not print again.
+    pub(crate) fn add_connection_extensions(
+        &mut self,
+        pinned: Vec<PinnedExtension>,
+        warnings: &[String],
+    ) {
+        for found in pinned {
+            if !self.pinned.contains(&found) {
+                self.pinned.push(found);
+            }
+        }
+        self.warned.extend(warnings.iter().cloned());
+    }
+
     /// Just before the step or hook `source` names runs: read its file again, refuse it on
     /// what [`check_extension_installs`] refuses in a file, and check each vetted community
     /// extension it installs that no check has found against its pin, as
@@ -3850,8 +3873,6 @@ pub(crate) fn check_extension_pins(
 /// least as new as both the extension and the repository need. Every refusal is returned at
 /// once, one line each, naming the connection. Returns the extensions found equal to their
 /// pins, and the warnings for vetted extensions with no pin or not vetted on this version.
-// Called by the run's checks before step 1 in a later change.
-#[allow(dead_code)]
 pub(crate) fn check_connection_extensions(
     required: &[RequiredExtension],
     engine_version: Option<&semver::Version>,

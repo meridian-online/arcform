@@ -260,6 +260,25 @@ pub(crate) fn engine_is_runnable(engine: &str) -> bool {
         || ConnectionType::from_engine_name(engine).is_some()
 }
 
+/// The engines arc can run, as a refusal lists them.
+const RUNNABLE_ENGINES: &str = "duckdb, postgres, mysql, sqlite, ducklake, motherduck, \
+                                bigquery, snowflake, athena, redshift";
+
+/// Refuse to run a Protocol that holds SQL and whose `engine:` is not one arc can run
+/// ([`engine_is_runnable`]): such SQL is only read, in its own dialect. `also_sql` is
+/// whether there is SQL to run beyond the manifest's own, as a test's breaks and inline
+/// checks are. Checked before DuckDB is asked anything.
+pub(crate) fn refuse_unrunnable_engine(manifest: &Manifest, also_sql: bool) -> Result<()> {
+    if engine_is_runnable(&manifest.engine) || !(manifest.has_sql_steps() || also_sql) {
+        return Ok(());
+    }
+    Err(Error::ManifestValidation(format!(
+        "engine '{}': arc cannot run SQL on this engine, only read it. Set engine: to one \
+         arc runs ({RUNNABLE_ENGINES}), or reach the database through connections:",
+        manifest.engine.trim()
+    )))
+}
+
 /// A Windows drive path (`C:\data\x.db`), whose colon is not a URL scheme.
 fn is_windows_path(p: &str) -> bool {
     let b = p.as_bytes();

@@ -42,9 +42,10 @@ pub(crate) fn run_tests(
         tests.retain(|t| t.name == name);
     }
     let manifest = Manifest::load(dir)?;
-    // A break and an inline check are SQL arc runs on DuckDB too, so a test with either is
-    // refused as a run is, once and before any test.
-    manifest.refuse_engine_arc_cannot_run(
+    // A break and an inline check are SQL arc runs too, so a test with either is refused as
+    // a run is, once and before any test.
+    crate::connection::refuse_unrunnable_engine(
+        &manifest,
         tests
             .iter()
             .any(|t| !t.breaks.is_empty() || !t.checks.is_empty()),
