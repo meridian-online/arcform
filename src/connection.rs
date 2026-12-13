@@ -18,23 +18,18 @@ use crate::contract::is_secret_key;
 use crate::error::{Error, Result};
 use crate::manifest::{Manifest, Step, check_protocol_name};
 
-// Its rendering is called by the runner and the check reader in later changes.
-#[allow(dead_code)]
 mod passthrough;
 mod prelude;
 
+pub(crate) use passthrough::{
+    extract_passthrough_query, render_check_passthrough_expr, render_passthrough_sql,
+};
+pub(crate) use prelude::ambient_secret_env_vars;
+pub(crate) use prelude::resolved_step_connection;
 pub use prelude::{
     ConnectionDescriptor, ConnectionPrelude, IMPLICIT_ENGINE_ALIAS, PreludeMode, PreludeOptions,
     PreludeTempFile, RequiredExtension, SkippedConnection, connection_prelude,
 };
-// Read by the runner and the check reader in later changes.
-#[allow(unused_imports)]
-pub(crate) use passthrough::{
-    CheckPassthrough, PassthroughQuery, extract_passthrough_query, render_check_passthrough_expr,
-    render_passthrough_sql,
-};
-pub(crate) use prelude::ambient_secret_env_vars;
-pub(crate) use prelude::resolved_step_connection;
 
 /// The kind of database a connection reaches, which decides the DuckDB extension that
 /// runs it, the credential slots it takes and the dialect its own SQL is written in.
