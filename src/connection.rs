@@ -289,7 +289,7 @@ fn is_env_var_name(name: &str) -> bool {
 
 /// Whether a free-text field carries a secret inline: login details before the host
 /// (`//user:pw@host`, or `user:pw@host` as a host), or a `key=value` pair, in a query
-/// string or a connection string, whose key looks like a secret. Narrow on purpose:
+/// string, a path segment or a connection string, whose key names a credential. Narrow on purpose:
 /// plain URLs, `md:name`, file paths and host names pass.
 fn holds_inline_secret(value: &str) -> bool {
     if let Some((_, rest)) = value.split_once("://") {
@@ -301,9 +301,26 @@ fn holds_inline_secret(value: &str) -> bool {
         return true;
     }
     value
-        .split(|c: char| c.is_whitespace() || c.is_control() || matches!(c, '&' | ';' | '?'))
+        .split(|c: char| {
+            c.is_whitespace() || c.is_control() || matches!(c, '&' | ';' | '?' | '/' | '\\')
+        })
         .filter_map(|pair| pair.split_once('='))
-        .any(|(key, _)| is_secret_key(key))
+        .any(|(key, _)| is_credential_key(key))
+}
+
+/// Whether the key of a `key=value` pair in a free-text field names a credential. The
+/// caller splits on `/` first, so a partition folder such as `data/author=x/` gives the
+/// key `author`; and `auth` counts only as a whole key or a plain credential prefix
+/// (`auth`, `auth_token`, `authorization`), never inside a word such as `author`.
+fn is_credential_key(key: &str) -> bool {
+    let key = key.to_ascii_lowercase();
+    let auth = key == "auth"
+        || key.starts_with("auth_")
+        || key.starts_with("auth-")
+        || key.starts_with("authoriz")
+        || key.ends_with("_auth");
+    // Every other word `is_secret_key` looks for still counts anywhere in the key.
+    auth || is_secret_key(&key.replace("auth", ""))
 }
 
 fn refuse(message: String) -> Error {
@@ -775,6 +792,37 @@ steps:
         ] {
             let yaml = with_connection(&format!("  c:\n    type: {kind}\n    {field}\n"));
             load(&yaml).unwrap_or_else(|e| panic!("{kind} {field} should load: {e}"));
+        }
+    }
+
+    #[test]
+    fn a_partition_folder_whose_name_holds_auth_is_not_a_secret() {
+        for value in [
+            "data/author=x/file.duckdb",
+            "s3://bucket/authors=all/lake.duckdb",
+            "data/year=2024/author=jo/x.duckdb",
+            "https://host/file.duckdb?author=jo",
+        ] {
+            let yaml = with_connection(&format!("  c:\n    type: duckdb\n    path: \"{value}\"\n"));
+            load(&yaml).unwrap_or_else(|e| panic!("{value} should load: {e}"));
+        }
+    }
+
+    #[test]
+    fn a_credential_key_is_refused_wherever_it_sits_in_a_path() {
+        for value in [
+            "https://host/file.duckdb?auth=s3cr3t",
+            "https://host/file.duckdb?x=1&auth_token=s3cr3t",
+            "https://host/file.duckdb?Authorization=s3cr3t",
+            "https://host/file.duckdb?oauth_token=s3cr3t",
+            "data/password=s3cr3t/file.duckdb",
+            "data/year=2024/api_key=s3cr3t/file.duckdb",
+            "dbname=meta auth=s3cr3t",
+        ] {
+            let yaml = with_connection(&format!("  c:\n    type: duckdb\n    path: \"{value}\"\n"));
+            let err = refused(&yaml);
+            assert!(err.contains("connections.c.path"), "{value}: {err}");
+            assert!(!err.contains("s3cr3t"), "echoed: {err}");
         }
     }
 
