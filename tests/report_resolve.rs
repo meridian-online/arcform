@@ -1182,3 +1182,254 @@ CREATE OR REPLACE VIEW v_boom AS SELECT 10 / divisor AS ratio, label FROM base_t
         check_res.diagnostics
     );
 }
+
+#[test]
+fn check_report_restricts_results_fallback_for_unrun_target_corrupt_contract_and_mismatched_run_id()
+{
+    let manifest = "\
+name: fallback_guard
+db: data.duckdb
+targets:
+  staging:
+    db: staging.duckdb
+steps:
+  - name: make_data
+    sql: models/make_data.sql
+";
+    let sql = "CREATE OR REPLACE TABLE items AS SELECT 42 AS val;\n";
+    let report_md = "Value: {{ tables.items.val }}\n";
+
+    // (a) Unrun `--target staging` alongside `.results/run-summary.json` must refuse, never fall back.
+    let tmp_ab = tempfile::tempdir().unwrap();
+    let dir_ab = tmp_ab.path();
+    write_files(
+        dir_ab,
+        manifest,
+        &[("models/make_data.sql", sql), ("report.md", report_md)],
+    );
+    common::arc_run(dir_ab);
+
+    let results_dir = dir_ab.join(".results");
+    std::fs::create_dir_all(&results_dir).unwrap();
+    {
+        let conn = duckdb::Connection::open(dir_ab.join("data.duckdb")).unwrap();
+        let copy_sql = format!(
+            "COPY items TO '{}' (FORMAT PARQUET)",
+            results_dir.join(parquet_name("items")).display()
+        );
+        conn.execute_batch(&copy_sql).unwrap();
+    }
+    let summary = run_summary(dir_ab).unwrap();
+    std::fs::write(
+        results_dir.join("run-summary.json"),
+        serde_json::to_string_pretty(&summary).unwrap(),
+    )
+    .unwrap();
+    std::fs::remove_file(dir_ab.join("data.duckdb")).unwrap();
+    std::fs::remove_dir_all(dir_ab.join("build")).unwrap();
+
+    // Baseline: untargeted `.results/`-only directory without run contracts still passes.
+    let baseline = check_report(dir_ab).unwrap();
+    assert!(!baseline.has_errors(), "{:?}", baseline.diagnostics);
+
+    let staging_out = std::process::Command::new(env!("CARGO_BIN_EXE_arc"))
+        .current_dir(dir_ab)
+        .env("ARCFORM_DB_DIR", std::env::temp_dir().join("arc-tests-db"))
+        .env_remove("ARC_TARGET")
+        .args(["report", "check", "--target", "staging"])
+        .output()
+        .expect("spawn arc report check --target staging");
+    assert!(
+        !staging_out.status.success(),
+        "unrun --target staging must fail even with .results/ present"
+    );
+    let staging_stdout = String::from_utf8_lossy(&staging_out.stdout);
+    assert!(
+        staging_stdout.contains("staging") && staging_stdout.contains("has not run"),
+        "expected unrun target error, got stdout:\n{staging_stdout}\nstderr:\n{}",
+        String::from_utf8_lossy(&staging_out.stderr)
+    );
+
+    // (b) Corrupt `.json` contract in `build/.arcform/runs/` alongside `.results/` must fail closed.
+    let runs_dir = dir_ab.join("build").join(".arcform").join("runs");
+    std::fs::create_dir_all(&runs_dir).unwrap();
+    std::fs::write(
+        runs_dir.join("2099-01-01T000000Z-corrupt.json"),
+        "{not valid json",
+    )
+    .unwrap();
+    let corrupt_res = check_report(dir_ab).unwrap();
+    assert!(corrupt_res.has_errors());
+    assert!(
+        corrupt_res
+            .diagnostics
+            .iter()
+            .any(|d| d.severity == DiagnosticSeverity::Error && d.message.contains("unreadable")),
+        "corrupt contract must surface contract error instead of falling back: {:?}",
+        corrupt_res.diagnostics
+    );
+
+    // (c) Missing `.duckdb` paired with `.results/run-summary.json` from a different `run_id` must
+    // report the missing database and never mix runs.
+    let tmp_c = tempfile::tempdir().unwrap();
+    let dir_c = tmp_c.path();
+    write_files(
+        dir_c,
+        manifest,
+        &[("models/make_data.sql", sql), ("report.md", report_md)],
+    );
+    common::arc_run(dir_c);
+
+    let results_c = dir_c.join(".results");
+    std::fs::create_dir_all(&results_c).unwrap();
+    {
+        let conn = duckdb::Connection::open(dir_c.join("data.duckdb")).unwrap();
+        let copy_sql = format!(
+            "COPY items TO '{}' (FORMAT PARQUET)",
+            results_c.join(parquet_name("items")).display()
+        );
+        conn.execute_batch(&copy_sql).unwrap();
+    }
+    let real_summary = run_summary(dir_c).unwrap();
+    let mut mismatched = real_summary.clone();
+    mismatched.run_id = "other-run-id".into();
+    std::fs::write(
+        results_c.join("run-summary.json"),
+        serde_json::to_string_pretty(&mismatched).unwrap(),
+    )
+    .unwrap();
+    std::fs::remove_file(dir_c.join("data.duckdb")).unwrap();
+
+    let mismatch_res = check_report(dir_c).unwrap();
+    assert!(mismatch_res.has_errors());
+    assert!(
+        mismatch_res.diagnostics.iter().any(|d| {
+            d.severity == DiagnosticSeverity::Error
+                && d.message.contains("no database for this Protocol yet")
+        }),
+        "mismatched run_id in .results/ must report missing database: {:?}",
+        mismatch_res.diagnostics
+    );
+
+    // Matching `run_id` in `.results/run-summary.json` is accepted when untargeted.
+    std::fs::write(
+        results_c.join("run-summary.json"),
+        serde_json::to_string_pretty(&real_summary).unwrap(),
+    )
+    .unwrap();
+    let matched_res = check_report(dir_c).unwrap();
+    assert!(!matched_res.has_errors(), "{:?}", matched_res.diagnostics);
+}
+
+#[test]
+fn check_report_deduplicates_failed_guards_while_keeping_line_diagnostics() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+
+    let manifest = "\
+name: dup_guard
+db: data.duckdb
+steps:
+  - name: make_data
+    sql: models/make_data.sql
+  - name: warn_fail
+    check: checks/warn_fail.sql
+    risk: values exceeded threshold
+    severity: warn
+";
+    write_files(
+        dir,
+        manifest,
+        &[
+            (
+                "models/make_data.sql",
+                "CREATE OR REPLACE TABLE nums AS SELECT 42 AS n;\n",
+            ),
+            ("checks/warn_fail.sql", "SELECT n FROM nums WHERE n > 10;\n"),
+        ],
+    );
+    common::arc_run(dir);
+
+    let md = "\
+<!-- guard: warn_fail -->
+First claim {{ tables.nums.n }}.
+<!-- /guard -->
+
+<!-- guard: warn_fail -->
+Second claim {{ tables.nums.n }}.
+<!-- /guard -->
+";
+    let res = check_report_markdown(dir, md).unwrap();
+    assert!(res.has_errors());
+    assert_eq!(res.guards_checked, 2);
+    assert_eq!(res.failed_guards.len(), 1);
+    assert!(matches!(
+        &res.failed_guards[0],
+        GuardStatus::Failed { name, .. } if name == "warn_fail"
+    ));
+
+    let guard_warnings: Vec<Option<usize>> = res
+        .diagnostics
+        .iter()
+        .filter(|d| d.severity == DiagnosticSeverity::Warning && d.message.contains("warn_fail"))
+        .map(|d| d.line)
+        .collect();
+    assert_eq!(guard_warnings, vec![Some(1), Some(5)]);
+}
+
+#[test]
+fn resolve_and_check_handle_timestamptz_lookups_and_measure_diagnostic_line_prefixes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+
+    let manifest = "\
+name: tz_and_measure_diag
+db: data.duckdb
+steps:
+  - name: make_data
+    sql: models/make_data.sql
+";
+    write_files(
+        dir,
+        manifest,
+        &[
+            (
+                "models/make_data.sql",
+                "CREATE OR REPLACE TABLE tz_tbl AS SELECT TIMESTAMPTZ '2026-10-16 07:30:00+00' AS ts, 'utc_match' AS label;\n",
+            ),
+            (
+                "report.md",
+                "Matched: {{ tables.tz_tbl[ts=\"2026-10-16T09:30:00+02:00\"].label }}.\n",
+            ),
+        ],
+    );
+    common::arc_run(dir);
+
+    let check_ok = check_report(dir).unwrap();
+    assert!(!check_ok.has_errors(), "{:?}", check_ok.diagnostics);
+
+    let db = TableSource::Database(dir.join("data.duckdb"));
+    let resolved = resolve_report(dir, &db).unwrap();
+    assert_eq!(
+        resolved.blocks,
+        vec![ResolvedBlock::Markdown("Matched: utc_match.\n".into())]
+    );
+
+    let bad_measures = "\
+{{ measures.missing_step.val }}
+{{ measures.make_data.val }}
+";
+    let diag_res = check_report_markdown(dir, bad_measures).unwrap();
+    assert!(diag_res.has_errors());
+    let msgs: Vec<(Option<usize>, &str)> = diag_res
+        .diagnostics
+        .iter()
+        .filter(|d| d.severity == DiagnosticSeverity::Error)
+        .map(|d| (d.line, d.message.as_str()))
+        .collect();
+    assert_eq!(msgs.len(), 2, "{msgs:?}");
+    assert_eq!(msgs[0].0, Some(1));
+    assert!(msgs[0].1.starts_with("line 1: "), "{:?}", msgs[0]);
+    assert_eq!(msgs[1].0, Some(2));
+    assert!(msgs[1].1.starts_with("line 2: "), "{:?}", msgs[1]);
+}

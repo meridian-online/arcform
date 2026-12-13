@@ -322,7 +322,7 @@ const MODULE_FILES: [&str; 89] = [
     "report.rs",
     // Parser and dependency extraction for Protocol-bound Markdown reports.
     "report_parse.rs",
-    // Validator, pre-Trust RunSummary, and resolver for Protocol-bound Markdown reports.
+    // Validator, offline RunSummary, and resolver for Protocol-bound Markdown reports.
     "report_resolve.rs",
     "runner.rs",
     // The in-memory DuckDB the DuckLake code opens, with scan read-ahead off.

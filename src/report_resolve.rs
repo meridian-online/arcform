@@ -2,7 +2,7 @@
 //!
 //! Resolves `{{ measures.<step>.<col> }}`, `{{ tables.<table>... }}`, `{{ run.<field> }}`,
 //! standalone `{{ table(...) }}` directives, inline chart embeds, and `<!-- guard: ... -->`
-//! blocks against either a Protocol's read-only DuckDB database or a pre-Trust `.results/`
+//! blocks against either a Protocol's read-only DuckDB database or an offline `.results/`
 //! Parquet directory + `run-summary.json`. No SQL from the report or Protocol is ever
 //! executed during validation or resolution.
 
@@ -17,7 +17,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::asset::AssetGraph;
 use crate::chart_check::{CHARTS_DIR, check_chart_for_target, not_a_chart, not_a_dashboard};
-use crate::contract::{Contract, load_contract, load_contract_exact_target, quote_ident};
+use crate::contract::{
+    Contract, load_contract, load_contract_exact_target, newest_contract, quote_ident, runs_dir,
+};
 use crate::error::{Error, Result};
 use crate::manifest::{MANIFEST_FILENAME, Manifest, Severity};
 use crate::protocol_files::{resolves_inside, stays_inside_by_name};
@@ -56,7 +58,7 @@ pub struct SummaryCheck {
 }
 
 /// Compact, host-path-free run provenance written to `.results/run-summary.json` for
-/// pre-Trust report previews and attached to [`ResolvedReport`].
+/// offline report previews and attached to [`ResolvedReport`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RunSummary {
     pub run_id: String,
@@ -74,7 +76,7 @@ pub struct RunSummary {
 pub enum TableSource {
     /// Read-only access to the Protocol's DuckDB database (and latest run contract).
     Database(PathBuf),
-    /// Pre-Trust access to exported `.results/*.parquet` files and a [`RunSummary`].
+    /// Offline access to exported `.results/*.parquet` files and a [`RunSummary`].
     ParquetResults {
         results_dir: PathBuf,
         summary: RunSummary,
@@ -470,7 +472,10 @@ pub(crate) fn check_report_markdown_for_target(
                 },
                 Ok(db_path) => {
                     let results_dir = dir.join(".results");
-                    if results_dir.join("run-summary.json").is_file() {
+                    let matching_results = effective_target.is_none()
+                        && read_run_summary_file(&results_dir.join("run-summary.json"))
+                            .is_ok_and(|rs| rs.run_id == contract.run.run_id);
+                    if matching_results {
                         match TableBackend::open_parquet(&results_dir) {
                             Ok(b) => backend = Some(b),
                             Err(e) => result.diagnostics.push(ReportDiagnostic {
@@ -498,9 +503,10 @@ pub(crate) fn check_report_markdown_for_target(
             }
         }
         Err(contract_err) => {
+            let runs = runs_dir(dir);
             let results_dir = dir.join(".results");
             let summary_path = results_dir.join("run-summary.json");
-            if summary_path.is_file() {
+            if target.is_none() && newest_contract(&runs).is_none() && summary_path.is_file() {
                 match read_run_summary_file(&summary_path) {
                     Ok(s) => {
                         if let Err(err) = ensure_run_green(&s, None) {
@@ -557,6 +563,7 @@ pub(crate) fn check_report_markdown_for_target(
         backend: backend.as_mut(),
         produced_tables: produced_tables.as_ref(),
         result: &mut result,
+        seen_failed_guards: BTreeSet::new(),
     };
     check_nodes(&parsed.nodes, &mut ctx);
     Ok(result)
@@ -856,6 +863,7 @@ struct CheckCtx<'a> {
     backend: Option<&'a mut TableBackend>,
     produced_tables: Option<&'a BTreeSet<String>>,
     result: &'a mut ReportCheckResult,
+    seen_failed_guards: BTreeSet<String>,
 }
 
 fn check_nodes(nodes: &[ReportNode], ctx: &mut CheckCtx<'_>) {
@@ -896,7 +904,7 @@ fn check_value_binding(binding: &ValueBinding, ctx: &mut CheckCtx<'_>) {
                 ctx.result.diagnostics.push(ReportDiagnostic {
                     line: Some(binding.line),
                     severity: DiagnosticSeverity::Error,
-                    message: err,
+                    message: format!("line {}: {err}", binding.line),
                 });
                 return;
             }
@@ -1076,7 +1084,9 @@ fn check_guard_ref(check_name: &str, line: usize, ctx: &mut CheckCtx<'_>) {
                         "line {line}: guard '{name}' failed ({rows_returned} rows returned): risk: {risk}"
                     ),
                 });
-                ctx.result.failed_guards.push(status);
+                if ctx.seen_failed_guards.insert(check_name.to_string()) {
+                    ctx.result.failed_guards.push(status);
+                }
             }
             GuardStatus::NotRun { name } => {
                 ctx.result.diagnostics.push(ReportDiagnostic {
@@ -1084,7 +1094,9 @@ fn check_guard_ref(check_name: &str, line: usize, ctx: &mut CheckCtx<'_>) {
                     severity: DiagnosticSeverity::Warning,
                     message: format!("line {line}: guard '{name}' did not run in the latest run"),
                 });
-                ctx.result.failed_guards.push(status);
+                if ctx.seen_failed_guards.insert(check_name.to_string()) {
+                    ctx.result.failed_guards.push(status);
+                }
             }
         }
     }
@@ -1808,6 +1820,11 @@ fn build_lookup_where(
                     format!("{qkey} = TRY_CAST(? AS DATE)"),
                     DuckValue::Text(s.clone()),
                 ))
+            } else if upper == "TIMESTAMPTZ" || upper.starts_with("TIMESTAMP WITH TIME ZONE") {
+                Ok((
+                    format!("{qkey} = TRY_CAST(? AS TIMESTAMPTZ)"),
+                    DuckValue::Text(s.clone()),
+                ))
             } else if upper.starts_with("TIMESTAMP") {
                 Ok((
                     format!("{qkey} = TRY_CAST(? AS TIMESTAMP)"),
@@ -2218,7 +2235,7 @@ fn format_date_iso(year: i64, month: u32, day: u32) -> String {
 
 fn parse_date_parts(s: &str) -> Option<(i64, u32, u32)> {
     let trimmed = s.trim();
-    if trimmed.len() < 10 {
+    if !trimmed.is_ascii() || trimmed.len() < 10 {
         return None;
     }
     let bytes = trimmed.as_bytes();
@@ -2253,7 +2270,7 @@ fn days_in_month(year: i64, month: u32) -> u32 {
 /// Parse an RFC3339/ISO-8601 UTC/offset timestamp into `(epoch_secs, optional_nanos)`.
 fn parse_rfc3339_utc(text: &str) -> Option<(i64, Option<u32>)> {
     let trimmed = text.trim();
-    if trimmed.len() < 20 {
+    if !trimmed.is_ascii() || trimmed.len() < 20 {
         return None;
     }
     let bytes = trimmed.as_bytes();
@@ -2347,4 +2364,23 @@ fn days_to_civil(days: i64) -> (i64, u32, u32) {
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let y = if m <= 2 { y + 1 } else { y };
     (y, m as u32, d as u32)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{parse_date_parts, parse_rfc3339_utc};
+
+    #[test]
+    fn date_and_timestamp_parsers_reject_non_ascii_without_panicking() {
+        for bad in [
+            "2026-10-16T00:00:\u{2014}Z",
+            "2026-10-16T00:00:00+é:00",
+            "2026-10-\u{2014}",
+            "2026-10-16\u{00e9}",
+            "20\u{2014}-10-16T00:00:00Z",
+        ] {
+            assert_eq!(parse_rfc3339_utc(bad), None, "input: {bad}");
+            assert_eq!(parse_date_parts(bad), None, "input: {bad}");
+        }
+    }
 }
