@@ -1,7 +1,7 @@
 //! Planning one test against the manifest: which steps its fixtures replace, which
 //! steps never run, and whether anything left would reach the network.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use indexmap::IndexMap;
@@ -9,8 +9,8 @@ use indexmap::IndexMap;
 use crate::asset::{AssetGraph, StepAssets};
 use crate::asset_kind::{AssetKind, is_remote};
 use crate::connection::{
-    ConnectionAssetTarget, ConnectionCatalog, IMPLICIT_ENGINE_ALIAS, connection_catalog,
-    engine_is_runnable, resolved_step_connection,
+    ConnectionAssetTarget, ConnectionCatalog, ConnectionType, IMPLICIT_ENGINE_ALIAS,
+    connection_catalog, engine_is_runnable, resolved_step_connection,
 };
 use crate::introspect::{StepSql, engine_is_duckdb};
 use crate::manifest::{Manifest, Step};
@@ -18,6 +18,7 @@ use crate::operator::Operator;
 use crate::record::leaves_the_folder;
 
 use super::ProtocolTest;
+use super::run::inside_copy;
 
 /// What a test changes in its copy of the Protocol before it runs.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -114,9 +115,11 @@ enum StandsIn {
 /// fixture lands at `.arc-test/fixtures/<step>.<ext>`, and the copy's step loads it into
 /// the table in place of the query. Any other step, check, measure, hook or break that
 /// reads or writes a remote connection refuses the test, naming it and the connection,
-/// as does a local database file connection outside the folder. The remote connections
-/// are taken out of the copy, and a non-DuckDB `engine:` becomes `duckdb` there once
-/// every step that ran on it has a table fixture.
+/// as does a local database file connection (or a ducklake's local data folder) outside
+/// the folder or reached through a link out of it. A ducklake whose data is at a URL is
+/// remote to a test. The remote connections are taken out of the copy, and a non-DuckDB
+/// `engine:` becomes `duckdb` there unless a kept step still runs on its (local)
+/// database, in which case a table fixture is refused, as its step would run there too.
 ///
 /// Nothing a fixture or a step arc runs writes may land outside the folder: a fixture
 /// whose output path, or a path a kept `sql:`, `check:`, `measure:` or `op:` step, a
@@ -153,7 +156,8 @@ pub(crate) fn plan_test(
             .cloned()
             .collect()
     };
-    let catalog = connection_catalog(manifest);
+    let reach = Reach::new(manifest);
+    let catalog = &reach.catalog;
     // A fixture cannot stand in for a publishing step, nor for one that makes a table,
     // unless that step reads a remote connection and makes only that one table.
     let refuse_unfixturable = |key: &str, step: &Step| -> std::result::Result<StandsIn, String> {
@@ -165,20 +169,20 @@ pub(crate) fn plan_test(
             ));
         }
         let a = assets(step);
-        if let Some(written) = a
-            .produces
-            .iter()
-            .find(|p| is_on_connection(p, a.declared_kind.get(*p).copied()))
-        {
+        if let Some((written, conn)) = a.produces.iter().find_map(|p| {
+            reach
+                .connection_of(p, a.declared_kind.get(p).copied())
+                .map(|conn| (p, conn))
+        }) {
             return Err(format!(
                 "fixture '{key}': step '{}' writes {} on {}, and a fixture cannot stand in for \
                  a step that writes to a connection",
                 step.name,
                 declared(step, written),
-                describe_connection(manifest, connection_of(written))
+                reach.describe(&conn)
             ));
         }
-        if let Some(conn) = reads_a_remote_connection(manifest, &catalog, step, a) {
+        if let Some(conn) = reach.read_by(step, a) {
             let kinds: Vec<Option<&AssetKind>> =
                 a.produces.iter().map(|p| a.declared_kind.get(p)).collect();
             return match (a.produces.iter().next(), kinds.as_slice()) {
@@ -190,7 +194,7 @@ pub(crate) fn plan_test(
                      step only when it is a sql: step that makes exactly one table and \
                      writes nothing else",
                     step.name,
-                    describe_connection(manifest, &conn)
+                    reach.describe(&conn)
                 )),
             };
         }
@@ -266,9 +270,16 @@ pub(crate) fn plan_test(
         };
         let declared_output = declared(step, &output);
         let (dest, table_target) = if table {
+            // The graph names a DuckDB step's table without its schema; the copy's load
+            // must make it where the step made it. A step on a connection lands as the last
+            // part of its target, as `arc run` lands it.
+            let target = match resolved_step_connection(manifest, step) {
+                None => qualified_target(dir, step, &output),
+                Some(_) => None,
+            };
             (
                 table_fixture_dest(key, &step.name, fixture)?,
-                Some(declared_output.clone()),
+                Some(target.unwrap_or_else(|| declared_output.clone())),
             )
         } else {
             (declared_output.clone(), None)
@@ -349,11 +360,11 @@ pub(crate) fn plan_test(
             "give the step a table fixture under fixtures:"
         };
         if let Some((alias, _)) = resolved_step_connection(manifest, step)
-            && is_remote_connection(&catalog, alias)
+            && reach.is_remote(alias)
         {
             return Err(format!(
                 "{who} runs its query on {}, which a test cannot reach; {instead}",
-                describe_connection(manifest, alias)
+                reach.describe(alias)
             ));
         }
         // A step DuckDB runs reads and writes what its SQL names; a URL or a table on a
@@ -362,7 +373,7 @@ pub(crate) fn plan_test(
             let a = assets(step);
             let kind = |name: &String| a.declared_kind.get(name).copied();
             refuse_remote(
-                manifest,
+                &reach,
                 &who,
                 instead,
                 a.reads.iter().map(|r| (declared(step, r), kind(r))),
@@ -407,10 +418,10 @@ pub(crate) fn plan_test(
         let Ok(sql) = std::fs::read_to_string(dir.join(path)) else {
             continue;
         };
-        let assets = read_unfixturable_sql(manifest, &catalog, &sql).merged();
+        let assets = read_unfixturable_sql(manifest, catalog, &sql).merged();
         let who = format!("hook '{slot}'");
         refuse_remote(
-            manifest,
+            &reach,
             &who,
             "a test cannot give a hook a fixture",
             with_kinds(&assets, assets.inputs.iter()),
@@ -427,10 +438,10 @@ pub(crate) fn plan_test(
 
     // A break is SQL the engine runs too, so it is read and refused the same way.
     for (key, statements) in &test.breaks {
-        let assets = read_unfixturable_sql(manifest, &catalog, statements).merged();
+        let assets = read_unfixturable_sql(manifest, catalog, statements).merged();
         let who = format!("the break of {key}");
         refuse_remote(
-            manifest,
+            &reach,
             &who,
             "a break runs on its fixture alone",
             with_kinds(&assets, assets.inputs.iter()),
@@ -446,40 +457,78 @@ pub(crate) fn plan_test(
     }
 
     // Every connection is attached in every DuckDB process a run starts. A database file
-    // outside the folder is not the test's to open, and one written to must stay in the copy.
+    // outside the folder, or reached through a link that leads out of it, is not the
+    // test's to open, and one written to must stay in the copy. A ducklake's data folder
+    // is held to the same rule as its catalogue.
     let mut removed_connections = Vec::new();
     for (name, conn) in &manifest.connections {
-        match catalog.get(&name.to_ascii_lowercase()) {
-            Some(ConnectionAssetTarget::LocalFile(path)) => {
-                if leaves_the_folder(path) {
-                    return Err(format!(
-                        "connection '{name}' opens {path}, outside the Protocol's folder, which \
-                         a test must not reach; keep its database file inside the folder"
-                    ));
-                }
-                if conn.read_only == Some(false) {
-                    keep_inside(&mut writes, &format!("connection '{name}'"), path.clone())?;
-                }
-            }
+        let Some(ConnectionAssetTarget::LocalFile(path)) = catalog.get(&name.to_ascii_lowercase())
+        else {
             // Nothing kept reads a remote connection, or the test was refused above.
-            _ => removed_connections.push(name.clone()),
+            removed_connections.push(name.clone());
+            continue;
+        };
+        let data_path = conn
+            .options
+            .get("data_path")
+            .filter(|_| conn.r#type == ConnectionType::Ducklake);
+        for opened in std::iter::once(path).chain(data_path) {
+            if leaves_the_folder(opened) || !inside_copy(dir, Path::new(opened)) {
+                return Err(format!(
+                    "connection '{name}' opens {opened}, outside the Protocol's folder, which \
+                     a test must not reach; keep its files inside the folder"
+                ));
+            }
+            if conn.read_only == Some(false) {
+                keep_inside(&mut writes, &format!("connection '{name}'"), opened.clone())?;
+            }
         }
     }
 
-    // The engine's own database is reached by a `sql:` step with no `connection:`; once
-    // each such step loads a fixture instead, the copy runs on DuckDB alone.
-    let through_engine: Vec<&Step> = manifest
-        .steps
-        .iter()
-        .filter(|step| {
-            step.connection.is_none() && resolved_step_connection(manifest, step).is_some()
-        })
-        .collect();
-    let engine_to_duckdb = !engine_is_duckdb(&manifest.engine)
-        && !through_engine.is_empty()
-        && through_engine
-            .iter()
-            .all(|step| tabled.contains(step.name.as_str()));
+    // A step with no `connection:` under a non-DuckDB `engine:` runs on the engine's
+    // database, and a table fixture's step has its `connection:` taken out in the copy.
+    // So the copy's engine becomes `duckdb` unless a kept step still runs on it (only a
+    // local database file can, as a remote one refused the test above), and then a table
+    // fixture's step would run on that engine too, which is refused.
+    let mut engine_to_duckdb = false;
+    if engine_is_runnable(&manifest.engine) && !engine_is_duckdb(&manifest.engine) {
+        let on_engine = manifest.steps.iter().find(|step| {
+            !tabled.contains(step.name.as_str())
+                && !removed_steps.contains(&step.name)
+                && step.connection.is_none()
+                && resolved_step_connection(manifest, step).is_some()
+        });
+        match (
+            on_engine,
+            placements.iter().find(|p| p.table_target.is_some()),
+        ) {
+            (None, _) => engine_to_duckdb = true,
+            (Some(kept), Some(fixtured)) => {
+                return Err(format!(
+                    "step '{}' has a table fixture, and in the test's copy it would run on the \
+                     engine: {} database, which step '{}' still runs on; name that step's \
+                     connection under connection: so the copy can run on DuckDB",
+                    fixtured.step_name,
+                    manifest.engine.trim(),
+                    kept.name
+                ));
+            }
+            (Some(_), None) => {}
+        }
+    }
+
+    // Two fixtures landing at names that differ only in case are one file on a disk that
+    // ignores case.
+    let mut landed: BTreeMap<String, &str> = BTreeMap::new();
+    for placement in &placements {
+        if let Some(other) = landed.insert(placement.dest.to_lowercase(), &placement.key) {
+            return Err(format!(
+                "fixture '{}' lands at {}, the same file as fixture '{other}' on a disk that \
+                 ignores case; rename one of their steps",
+                placement.key, placement.dest
+            ));
+        }
+    }
 
     Ok(TestPlan {
         removed_steps,
@@ -509,54 +558,115 @@ fn with_kinds<'a>(
     names.map(|name| (name.clone(), assets.kinds.get(name).copied()))
 }
 
-/// Whether `alias` names a connection on another machine.
-fn is_remote_connection(catalog: &ConnectionCatalog, alias: &str) -> bool {
-    !matches!(
-        catalog.get(&alias.to_ascii_lowercase()),
-        Some(ConnectionAssetTarget::LocalFile(_))
-    )
+/// What in a Protocol a test cannot reach: its remote connections, which for a test
+/// include a ducklake whose catalogue is a local file but whose data is at a URL.
+struct Reach<'a> {
+    manifest: &'a Manifest,
+    /// The Protocol's connections, with such a ducklake made remote.
+    catalog: ConnectionCatalog,
+    /// The catalogue file of each such ducklake, lowercased as the asset graph names it,
+    /// to its connection: a step's graph reads it as that file.
+    remote_files: BTreeMap<String, String>,
 }
 
-/// A remote connection `step` reads: the one its query runs on, or the first a table it
-/// reads is on. `None` when it reads none.
-fn reads_a_remote_connection(
-    manifest: &Manifest,
-    catalog: &ConnectionCatalog,
-    step: &Step,
-    assets: &StepAssets,
-) -> Option<String> {
-    if let Some((alias, _)) = resolved_step_connection(manifest, step)
-        && is_remote_connection(catalog, alias)
-    {
-        return Some(alias.to_string());
+impl<'a> Reach<'a> {
+    fn new(manifest: &'a Manifest) -> Self {
+        let mut catalog = connection_catalog(manifest);
+        let mut remote_files = BTreeMap::new();
+        for (name, conn) in &manifest.connections {
+            let remote_data = conn.r#type == ConnectionType::Ducklake
+                && conn
+                    .options
+                    .get("data_path")
+                    .is_some_and(|dp| !ConnectionType::Ducklake.is_local_file(Some(dp)));
+            let alias = name.to_ascii_lowercase();
+            if let Some(ConnectionAssetTarget::LocalFile(path)) = catalog.get(&alias)
+                && remote_data
+            {
+                remote_files.insert(path.to_lowercase(), alias.clone());
+                catalog.insert(alias, ConnectionAssetTarget::Remote);
+            }
+        }
+        Reach {
+            manifest,
+            catalog,
+            remote_files,
+        }
     }
-    assets
-        .reads
-        .iter()
-        .find(|r| is_on_connection(r, assets.declared_kind.get(*r).copied()))
-        .map(|r| connection_of(r).to_string())
+
+    /// Whether `alias` names a connection a test cannot reach.
+    fn is_remote(&self, alias: &str) -> bool {
+        !matches!(
+            self.catalog.get(&alias.to_ascii_lowercase()),
+            Some(ConnectionAssetTarget::LocalFile(_))
+        )
+    }
+
+    /// The remote connection an asset of this kind named `name` is on: a remote asset
+    /// that is not a URL (`app_db.public.orders`, `app_db:`) is on the connection its name
+    /// starts with, and a file is on the ducklake whose catalogue it is. `None` otherwise.
+    fn connection_of(&self, name: &str, kind: Option<AssetKind>) -> Option<String> {
+        if kind == Some(AssetKind::Remote) && !is_remote(name) {
+            return Some(connection_of(name).to_string());
+        }
+        self.remote_files.get(&name.to_lowercase()).cloned()
+    }
+
+    /// A remote connection `step` reads: the one its query runs on, or the first a table it
+    /// reads is on. `None` when it reads none.
+    fn read_by(&self, step: &Step, assets: &StepAssets) -> Option<String> {
+        if let Some((alias, _)) = resolved_step_connection(self.manifest, step)
+            && self.is_remote(alias)
+        {
+            return Some(alias.to_string());
+        }
+        assets
+            .reads
+            .iter()
+            .find_map(|r| self.connection_of(r, assets.declared_kind.get(r).copied()))
+    }
+
+    /// `connection 'app_db'`, or for the implicit connection of a non-DuckDB `engine:`,
+    /// which the manifest does not name, `the engine: postgres database`.
+    fn describe(&self, alias: &str) -> String {
+        if alias.eq_ignore_ascii_case(IMPLICIT_ENGINE_ALIAS) {
+            format!("the engine: {} database", self.manifest.engine.trim())
+        } else {
+            format!("connection '{alias}'")
+        }
+    }
 }
 
-/// Whether an asset of this kind named `name` is a table on a remote connection: remote,
-/// and not a URL.
-fn is_on_connection(name: &str, kind: Option<AssetKind>) -> bool {
-    kind == Some(AssetKind::Remote) && !is_remote(name)
+/// The name, as written and with its schema, that a DuckDB SQL step's `CREATE TABLE`
+/// gives the table `table` (lowercased, as the graph names it): `analytics.Orders` for
+/// `CREATE TABLE analytics.Orders AS ...`. `None` when the file cannot be read as one
+/// such statement, or a part of the name holds a `.` of its own, and the graph's name
+/// is then used.
+fn qualified_target(dir: &Path, step: &Step, table: &str) -> Option<String> {
+    use sqlparser::ast::Statement;
+    use sqlparser::dialect::DuckDbDialect;
+    use sqlparser::parser::Parser;
+    let sql = std::fs::read_to_string(dir.join(step.sql.as_deref()?)).ok()?;
+    let statements = Parser::parse_sql(&DuckDbDialect {}, &sql).ok()?;
+    statements.iter().find_map(|statement| {
+        let Statement::CreateTable(create) = statement else {
+            return None;
+        };
+        let parts: Vec<String> = create
+            .name
+            .0
+            .iter()
+            .map(|part| part.as_ident().map(|ident| ident.value.clone()))
+            .collect::<Option<_>>()?;
+        let names_it = parts.last()?.to_lowercase() == table;
+        (names_it && !parts.iter().any(|part| part.contains('.'))).then(|| parts.join("."))
+    })
 }
 
 /// The connection a remote connection asset is on: its name up to the first `.`
 /// (`app_db.public.orders`) or `:` (`app_db:`), as connection names hold neither.
 fn connection_of(name: &str) -> &str {
     name.split(['.', ':']).next().unwrap_or(name)
-}
-
-/// `connection 'app_db'`, or for the implicit connection of a non-DuckDB `engine:`, which
-/// the manifest does not name, `the engine: postgres database`.
-fn describe_connection(manifest: &Manifest, alias: &str) -> String {
-    if alias.eq_ignore_ascii_case(IMPLICIT_ENGINE_ALIAS) {
-        format!("the engine: {} database", manifest.engine.trim())
-    } else {
-        format!("connection '{alias}'")
-    }
 }
 
 /// Where a table fixture for `step` lands: `.arc-test/fixtures/<step>.<ext>`, the
@@ -598,13 +708,12 @@ pub(crate) fn is_file_name(name: &str) -> bool {
 /// `hook 'on_init'` or `the break of x`) reads, then in what it writes. `instead` says what
 /// to do about a table on a connection.
 fn refuse_remote(
-    manifest: &Manifest,
+    reach: &Reach,
     who: &str,
     instead: &str,
     reads: impl Iterator<Item = (String, Option<AssetKind>)>,
     writes: impl Iterator<Item = (String, Option<AssetKind>)>,
 ) -> std::result::Result<(), String> {
-    let on = |name: &str| describe_connection(manifest, connection_of(name));
     for (name, kind) in reads {
         if is_remote(&name) {
             return Err(format!(
@@ -612,10 +721,10 @@ fn refuse_remote(
                  and give that a fixture"
             ));
         }
-        if is_on_connection(&name, kind) {
+        if let Some(conn) = reach.connection_of(&name, kind) {
             return Err(format!(
                 "{who} reads {name} on {}, which a test cannot reach; {instead}",
-                on(&name)
+                reach.describe(&conn)
             ));
         }
     }
@@ -623,10 +732,10 @@ fn refuse_remote(
         if is_remote(&name) {
             return Err(format!("{who} writes {name}, which a test must not reach"));
         }
-        if is_on_connection(&name, kind) {
+        if let Some(conn) = reach.connection_of(&name, kind) {
             return Err(format!(
                 "{who} writes {name} on {}, which a test must not reach",
-                on(&name)
+                reach.describe(&conn)
             ));
         }
     }
@@ -1266,7 +1375,7 @@ mod tests {
                 err,
                 format!(
                     "connection 'ext' opens {path}, outside the Protocol's folder, which a test \
-                     must not reach; keep its database file inside the folder"
+                     must not reach; keep its files inside the folder"
                 )
             );
         }
@@ -1437,5 +1546,198 @@ mod tests {
                 )
             );
         }
+    }
+    #[test]
+    fn a_fixtured_step_naming_a_connection_runs_on_duckdb_under_another_engine() {
+        // Every step names its connection, so none runs on the engine; the fixtured step
+        // loses its connection: in the copy and would fall onto the engine's database.
+        let yaml = format!(
+            "name: t\nengine: postgres\n{APP_DB}steps:\n{RECENT}  - name: ids\n    check: ids.sql\n    risk: r\n"
+        );
+        let files = [
+            ("recent.sql", RECENT_SQL),
+            ("ids.sql", "SELECT * FROM recent_orders WHERE id IS NULL"),
+        ];
+        let plan = plan_manifest(
+            &yaml,
+            &files,
+            &test_with(&[("recent_orders", "testdata/recent.csv")], &[]),
+        )
+        .unwrap();
+        assert!(plan.engine_to_duckdb);
+        assert_eq!(plan.removed_connections, ["app_db"]);
+    }
+
+    #[test]
+    fn a_table_fixture_is_refused_when_a_kept_step_runs_on_a_local_engine() {
+        let yaml = format!(
+            "name: t\nengine: sqlite\nconnections:\n  sqlite:\n    type: sqlite\n    path: data/crm.sqlite\n  \
+             app_db:\n    type: postgres\n    host: 127.0.0.1\n    port: 9\nsteps:\n  \
+             - name: people\n    sql: people.sql\n{RECENT}"
+        );
+        let files = [
+            ("people.sql", "SELECT name FROM people"),
+            ("recent.sql", RECENT_SQL),
+        ];
+        let err = plan_manifest(
+            &yaml,
+            &files,
+            &test_with(&[("recent_orders", "testdata/recent.csv")], &[]),
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            "step 'recent_orders' has a table fixture, and in the test's copy it would run on \
+             the engine: sqlite database, which step 'people' still runs on; name that step's \
+             connection under connection: so the copy can run on DuckDB"
+        );
+        // With the local step naming its connection, the copy runs on DuckDB.
+        let yaml = yaml.replace(
+            "sql: people.sql\n",
+            "sql: people.sql\n    connection: sqlite\n",
+        );
+        let plan = plan_manifest(
+            &yaml,
+            &files,
+            &test_with(&[("recent_orders", "testdata/recent.csv")], &[]),
+        )
+        .unwrap();
+        assert!(plan.engine_to_duckdb);
+        assert_eq!(plan.removed_connections, ["app_db"]);
+    }
+
+    const REMOTE_LAKE: &str = "connections:\n  lake:\n    type: ducklake\n    path: lake/cat.ducklake\n    options:\n      data_path: s3://bucket/lake/\n";
+
+    #[test]
+    fn a_ducklake_with_remote_data_is_remote_to_a_test() {
+        let yaml = format!("name: t\n{REMOTE_LAKE}steps:\n  - name: copy\n    sql: copy.sql\n");
+        let sql = "CREATE TABLE local_t AS SELECT * FROM lake.t;\n";
+        let err = plan_manifest(&yaml, &[("copy.sql", sql)], &test_with(&[], &[])).unwrap_err();
+        assert_eq!(
+            err,
+            "step 'copy' reads lake/cat.ducklake on connection 'lake', which a test cannot \
+             reach; give the step a table fixture under fixtures:"
+        );
+        // A table fixture stands in for it, and the copy leaves the connection out.
+        let plan = plan_manifest(
+            &yaml,
+            &[("copy.sql", sql)],
+            &test_with(&[("copy", "testdata/t.csv")], &[]),
+        )
+        .unwrap();
+        assert_eq!(plan.removed_connections, ["lake"]);
+        assert_eq!(plan.placements[0].table_target.as_deref(), Some("local_t"));
+        // A hook reading it is refused.
+        let yaml = format!(
+            "name: t\n{REMOTE_LAKE}hooks:\n  on_exit:\n    name: count\n    sql: hook.sql\nsteps:\n  - name: s\n    command: \"true\"\n"
+        );
+        let err = plan_manifest(
+            &yaml,
+            &[("hook.sql", "SELECT count(*) FROM lake.t;\n")],
+            &test_with(&[], &[]),
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            "hook 'on_exit' reads lake.t on connection 'lake', which a test cannot reach; a test \
+             cannot give a hook a fixture"
+        );
+    }
+
+    #[test]
+    fn a_ducklakes_local_data_path_is_held_inside_the_folder() {
+        let lake = |data: &str, extra: &str| {
+            format!(
+                "name: t\nconnections:\n  lake:\n    type: ducklake\n    path: lake/cat.ducklake\n{extra}    \
+                 options:\n      data_path: {data}\nsteps:\n  - name: s\n    command: \"true\"\n"
+            )
+        };
+        let err = plan_manifest(&lake("../shared/", ""), &[], &test_with(&[], &[])).unwrap_err();
+        assert_eq!(
+            err,
+            "connection 'lake' opens ../shared/, outside the Protocol's folder, which a test \
+             must not reach; keep its files inside the folder"
+        );
+        let plan = plan_manifest(
+            &lake("lake/data/", "    read_only: false\n"),
+            &[],
+            &test_with(&[], &[]),
+        )
+        .unwrap();
+        assert!(plan.removed_connections.is_empty());
+        let written: Vec<&str> = plan.writes.iter().map(|w| w.path.as_str()).collect();
+        assert_eq!(written, ["lake/cat.ducklake", "lake/data/"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_local_connection_file_linked_out_of_the_folder_is_refused() {
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("crm.sqlite"), "").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("data")).unwrap();
+        std::os::unix::fs::symlink(
+            outside.path().join("crm.sqlite"),
+            dir.path().join("data/crm.sqlite"),
+        )
+        .unwrap();
+        let manifest = Manifest::from_yaml_str(
+            "name: t\nconnections:\n  crm:\n    type: sqlite\n    path: data/crm.sqlite\nsteps:\n  - name: s\n    command: \"true\"\n",
+        )
+        .unwrap();
+        let graph = AssetGraph::build(&manifest, dir.path());
+        let err = plan_test(&manifest, &graph, dir.path(), &test_with(&[], &[])).unwrap_err();
+        assert_eq!(
+            err,
+            "connection 'crm' opens data/crm.sqlite, outside the Protocol's folder, which a \
+             test must not reach; keep its files inside the folder"
+        );
+    }
+
+    #[test]
+    fn table_fixtures_landing_at_names_differing_only_in_case_are_refused() {
+        let yaml = format!(
+            "name: t\n{APP_DB}steps:\n  - name: Recent\n    sql: a.sql\n    connection: app_db\n  \
+             - name: recent\n    sql: b.sql\n    connection: app_db\n"
+        );
+        let files = [
+            ("a.sql", "CREATE TABLE first AS SELECT 1 AS id"),
+            ("b.sql", "CREATE TABLE second AS SELECT 2 AS id"),
+        ];
+        let test = test_with(&[("Recent", "a.csv"), ("recent", "b.csv")], &[]);
+        let err = plan_manifest(&yaml, &files, &test).unwrap_err();
+        assert_eq!(
+            err,
+            "fixture 'recent' lands at .arc-test/fixtures/recent.csv, the same file as fixture \
+             'Recent' on a disk that ignores case; rename one of their steps"
+        );
+    }
+
+    #[test]
+    fn a_schema_qualified_target_keeps_its_schema() {
+        // A DuckDB step names the table with its schema; a passthrough step lands as the
+        // last part of its target, as arc run lands it.
+        let yaml = format!("name: t\n{APP_DB}steps:\n  - name: copy\n    sql: copy.sql\n");
+        let sql = "CREATE TABLE analytics.Orders AS SELECT * FROM app_db.public.orders;\n";
+        let plan = plan_manifest(
+            &yaml,
+            &[("copy.sql", sql)],
+            &test_with(&[("copy", "t.csv")], &[]),
+        )
+        .unwrap();
+        assert_eq!(
+            plan.placements[0].table_target.as_deref(),
+            Some("analytics.Orders")
+        );
+
+        let yaml = format!("name: t\n{APP_DB}steps:\n{RECENT}");
+        let sql = "CREATE TABLE analytics.recent AS SELECT id FROM orders";
+        let plan = plan_manifest(
+            &yaml,
+            &[("recent.sql", sql)],
+            &test_with(&[("recent_orders", "t.csv")], &[]),
+        )
+        .unwrap();
+        assert_eq!(plan.placements[0].table_target.as_deref(), Some("recent"));
     }
 }

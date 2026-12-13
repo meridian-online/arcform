@@ -277,7 +277,7 @@ fn random_suffix(attempt: u32) -> String {
 /// leads out of it. The deepest part of the path as written that exists (a dangling link
 /// counts, and refuses) is resolved, links and `..` the way the system follows them, and
 /// must lie under the copy.
-fn inside_copy(copy: &Path, path: &Path) -> bool {
+pub(super) fn inside_copy(copy: &Path, path: &Path) -> bool {
     if normalise(path).is_none() {
         return false;
     }
@@ -457,9 +457,15 @@ fn rewrite_manifest(
 
 /// The SQL that loads the placed table fixture `dest` (relative to the copy) into the
 /// table `target`: DuckDB reads the file by its extension, and an `.xlsx` through
-/// `read_xlsx`. The table and the path are quoted, so neither can end the statement.
+/// `read_xlsx`. The table and the path are quoted, so neither can end the statement; a
+/// schema-qualified target (`analytics.orders`, as a DuckDB step names it) keeps its
+/// schema, each part quoted on its own.
 fn table_fixture_sql(target: &str, dest: &str) -> String {
-    let table = format!("\"{}\"", target.replace('"', "\"\""));
+    let table = target
+        .split('.')
+        .map(|part| format!("\"{}\"", part.replace('"', "\"\"")))
+        .collect::<Vec<_>>()
+        .join(".");
     let file = format!("'{}'", dest.replace('\'', "''"));
     let is_xlsx = Path::new(dest)
         .extension()
@@ -967,6 +973,11 @@ LINE 1: SELECT error('x')\n         ^\n";
             table_fixture_sql("we\"ird", ".arc-test/fixtures/it's.json"),
             "CREATE OR REPLACE TABLE \"we\"\"ird\" AS SELECT * FROM \
              '.arc-test/fixtures/it''s.json';\n"
+        );
+        assert_eq!(
+            table_fixture_sql("analytics.Orders", ".arc-test/fixtures/copy.csv"),
+            "CREATE OR REPLACE TABLE \"analytics\".\"Orders\" AS SELECT * FROM \
+             '.arc-test/fixtures/copy.csv';\n"
         );
         assert_eq!(
             table_fixture_sql("t", ".arc-test/fixtures/t.xlsx"),
