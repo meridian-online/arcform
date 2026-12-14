@@ -12,8 +12,8 @@ No line-length or multi-line limit is enforced. A hard character cap is arbitrar
 
 - Refuse, before the first step runs (exit 2), any `command:` line in `arcform.yaml` that invokes a program outside its allowed set, reporting every offending call in one pass with its location (`step '<name>', command`, `hook <slot>, command`, `step '<name>', precondition command`, `step '<name>', tool version`), the disallowed program or construct, and a hint pointing to `tool:` preconditions.
 - Allow a small core set without declaration:
-  - Brush shell builtins (`BuiltinSet::BashMode`), except `eval`, `source` and `.` (which execute unparsed code at run time).
-  - `arc` itself (for triggering another Protocol via `arc run`).
+  - Brush shell builtins (`BuiltinSet::BashMode`), excluding builtins that execute unparsed code strings, alias or remap commands, disable builtins, or run interactive callbacks (`eval`, `source`, `.`, `trap`, `alias`, `hash`, `enable`, `fc`, `complete`, `compgen`, `compopt`, `bind`, `mapfile`, `readarray`); `command`, `exec` and `builtin` are unwrapped as wrapper builtins.
+  - `arc run` (for triggering another Protocol; `arc shell` and any other or dynamic `arc` subcommand are refused).
   - 11 POSIX file and path utilities: `mkdir`, `cp`, `mv`, `rm`, `touch`, `ln`, `cat`, `head`, `tail`, `basename`, `dirname`.
 - On steps, additionally allow external programs declared in that step's `tool:` preconditions (both in the step's `command:` and in its `command:` preconditions), and allow `$ARC_TOOL` inside a `tool:` precondition's own `version:` command.
 - Restrict lifecycle hooks (`on_init`, `on_success`, `on_failure`, `on_exit`) to the core set (hooks forbid `preconditions:` by design).
@@ -31,13 +31,13 @@ No line-length or multi-line limit is enforced. A hard character cap is arbitrar
 ## Anti-goals
 
 - Breaking valid Protocols that use only core utilities (for example `mkdir -p build && cp data/orders.csv build/prepared_orders.csv`) or properly declared `tool:` preconditions.
-- Letting `eval`, `source`/`.`, dynamic command words (`$cmd`), wrapper builtins (`command`, `exec`, `builtin`), or calls inside command substitutions (`$(...)`, backticks), process substitutions (`<(...)`, `>(...)`), compound commands or shell function bodies slip past the check unchecked.
+- Letting `eval`, `source`/`.`, `trap`, `alias`, `hash`, `enable`, `fc`, `complete`/`compgen`/`compopt`, `bind`, `mapfile`/`readarray`, `arc shell`, `PATH` reassignment, dynamic command words (`$cmd`), wrapper builtins (`command`, `exec`, `builtin`), or calls inside command substitutions (`$(...)`, backticks), process substitutions (`<(...)`, `>(...)`), compound commands or shell function bodies slip past the check unchecked.
 - Altering `tool:` precondition staleness behaviour (a `command:` step with a `tool:` precondition continues to skip on re-run when its command text, declared outputs and tool identity are unchanged).
 
 ## Constraints
 
 - The check must use `brush-parser` (already a non-optional dependency in `Cargo.toml`) so it compiles and runs in library-only builds (`default-features = false`) as well as CLI builds.
-- The allowed builtin list must stay in step with `brush_builtins::BuiltinSet::BashMode`, pinned by a unit test so future brush upgrades cannot silently drift.
+- The allowed, wrapper and refused builtin lists live as hard-coded constants in `src/shell.rs` (available in library-only builds where `brush-builtins` is not compiled), pinned by a `#[cfg(feature = "cli")]` unit test against `brush_builtins::default_builtins(BuiltinSet::BashMode)` (run by CI's `build` job under both default features and `--features mcp`) so future brush upgrades cannot silently drift.
 - Every refusal happens before the first step runs and exits 2, matching parse-error refusals.
 - `examples/almanac/arcform.yaml` is the byte-preservation test corpus for `tests/edit_contract.rs` (and is also exercised by `cli_authoring`, `record_contract` and `working_database`), so updating it for the allowed-programs rule must keep its multi-line `command: |` block scalar with an interior blank line and comment shapes intact.
 
@@ -53,7 +53,7 @@ No line-length or multi-line limit is enforced. A hard character cap is arbitrar
 
 ### Decided with the author
 
-- **Core set (allowed without declaration):** brush builtins (`BashMode`) excluding `eval`, `source` and `.`; `arc`; and the 11 file/path utilities `mkdir`, `cp`, `mv`, `rm`, `touch`, `ln`, `cat`, `head`, `tail`, `basename`, `dirname`.
+- **Core set (allowed without declaration):** brush builtins (`BashMode`) excluding the refused runtime-code/remapping/interactive builtins below; `arc run`; and the 11 file/path utilities `mkdir`, `cp`, `mv`, `rm`, `touch`, `ln`, `cat`, `head`, `tail`, `basename`, `dirname`.
 - **External programs:** steps declare programs outside the core set via `preconditions: [{ tool: ... }]`; hooks are restricted to the core set.
 - **Short-line limit:** dropped (guidance stays in docs and skills only).
 - **Rollout:** refuse immediately (exit 2 before step 1).
@@ -67,11 +67,13 @@ No line-length or multi-line limit is enforced. A hard character cap is arbitrar
   - `tool: { env: VAR, ... }` allows a command word that expands solely `"$VAR"` or `${VAR}` (quoted or unquoted).
   - Inside a `tool:` precondition's own `version:` command, `"$ARC_TOOL"` / `${ARC_TOOL}` is allowed alongside the core set (and does not inherit other `tool:` preconditions on the step).
 - **Step `command:` preconditions:** a `preconditions: [{ command: ... }]` entry on a step shares that step's allowed set (core set plus that step's `tool:` preconditions).
-- **Wrapper builtins, functions and edge cases:**
-  - `eval`, `source` and `.` are refused outright.
-  - `command` (without `-v`/`-V`), `exec` and `builtin` are unwrapped so their target is checked against the allowed set (`command -v`/`-V` only inspects existence without running a program and is allowed; `builtin <name>` requires an allowed core builtin).
+- **Wrapper builtins, refused builtins, `arc` subcommands, `PATH` and edge cases:**
+  - Refused builtins (14): `eval`, `source`, `.` (unparsed code/file execution), `trap` (runtime signal/EXIT command string), `alias` (runtime command rewriting with `shopt -s expand_aliases`), `hash` (`hash -p` remaps bare command names to arbitrary paths), `enable` (`enable -n` disables builtins so PATH binaries run instead; `enable -f` loads shared objects), `fc` (`fc -s` executes history strings), `complete`, `compgen`, `compopt` (interactive completion; `compgen -C` executes a command string in brush 0.6.0), `bind` (interactive keybindings), `mapfile`, `readarray` (support `-C` command callbacks; `read` covers line reading).
+  - `arc` in the core set allows only `arc run` (accepting global flags `--verbose`, `--color`, `--author` before `run`). `arc shell` (which executes an arbitrary shell string) and any other or dynamic `arc` subcommand are refused.
+  - `command` (without `-v`/`-V`), `exec` and `builtin` are unwrapped so their target is checked against the allowed set (`command -v`/`-V` only inspects existence without running a program and is allowed; bare `exec` with only redirections is allowed; `builtin <name>` requires an allowed core builtin and refuses any refused builtin).
+  - Reassigning `PATH` inside a `command:` line is refused (standalone or prefix `PATH=...` / `PATH+=...`, declaration builtins `export`/`declare`/`typeset`/`local`/`readonly` assigning `PATH`, `for PATH in ...`, and `${PATH:=...}` / `${PATH=...}`) so bare core names and `tool: { name: ... }` resolve against the same `PATH` that preconditions saw.
   - Shell functions defined inside the same `command:` line (`f() { ... }; f`) may be called within that line, and their bodies are checked against the same allowed set.
-  - Assignment-only commands (`x=1`) and bare redirects with no command name are allowed (any substitutions inside their words or redirects are still checked).
+  - Assignment-only commands (`x=1`, except `PATH`) and bare redirects with no command name are allowed (any substitutions inside their words or redirects are still checked).
   - Dynamic or unresolvable command words (`$cmd`, `foo$bar`, `$(echo rm)`) are refused, except the allowed `$ARC_TOOL` and `tool: { env: ... }` forms above.
   - Sub-shells (`sh`, `bash`, `zsh`, `dash`) and wrapper binaries (`env`, `nohup`, `xargs`, `timeout`) are external programs outside the core set and are refused unless declared via `tool:`.
 - **Standalone `arc shell -c`:** stays unrestricted because it runs outside a manifest.
