@@ -826,7 +826,7 @@ fn validate_outputs(outputs: &[String]) -> Result<()> {
 /// Lexically normalise a manifest-declared file or directory path so equivalent
 /// spellings (`build/x.parquet`, `./build/x.parquet`, `build//x.parquet`,
 /// `build/sub/../x.parquet`, `build/dir/`) compare equal without touching the filesystem.
-fn normalize_declared_path(raw: &str) -> String {
+pub(crate) fn normalize_declared_path(raw: &str) -> String {
     use std::path::Component;
 
     let trimmed = raw.trim();
