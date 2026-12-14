@@ -2906,11 +2906,6 @@ fn connection_secrets_with_lookup(
     out
 }
 
-#[cfg(all(test, feature = "http-fetch"))]
-fn connection_secrets(manifest: &Manifest, dotenv: &HashMap<String, String>) -> Vec<String> {
-    connection_secrets_with_lookup(manifest, &connection_lookup(dotenv))
-}
-
 /// The values of the environment variables a connection's extension reads by itself
 /// (`PGPASSWORD` and its kin), resolved through `lookup`: for the connection `engine:`
 /// implies, every one of its type's, and for a declared connection only those standing in
@@ -2967,37 +2962,6 @@ fn record_secrets_with_resolver(
         &resolver.connection_env_map(),
     ));
     out.extend(resolver.resolved_sensitive_values(manifest));
-    out.sort();
-    out.dedup();
-    out
-}
-
-#[cfg(all(test, feature = "http-fetch"))]
-fn record_secrets(manifest: &Manifest, dotenv: &HashMap<String, String>) -> Vec<String> {
-    let mut out: Vec<String> = dotenv
-        .iter()
-        .filter(|(name, _)| contract::is_secret_key(name))
-        .map(|(_, v)| v.clone())
-        .collect();
-    out.extend(connection_secrets(manifest, dotenv));
-    for step in &manifest.steps {
-        let Some(env) = step
-            .with
-            .as_ref()
-            .and_then(|w| w.get("credential"))
-            .and_then(|c| c.get("env"))
-            .and_then(serde_yaml::Value::as_mapping)
-        else {
-            continue;
-        };
-        for (param, var) in env {
-            if !matches!(param.as_str(), Some("key_id" | "secret")) {
-                continue;
-            }
-            let Some(var) = var.as_str() else { continue };
-            out.extend(resolve_env_value(dotenv, var));
-        }
-    }
     out.sort();
     out.dedup();
     out
@@ -5234,7 +5198,8 @@ mod run_log_upload_tests {
         .iter()
         .map(|(k, v)| (k.to_string(), v.to_string()))
         .collect();
-        let secrets = record_secrets(&manifest, &dotenv);
+        let resolver = crate::secrets::SecretResolver::new(None, dotenv.clone());
+        let secrets = record_secrets_with_resolver(&manifest, &dotenv, &resolver);
         assert!(secrets.contains(&"AKIAEXAMPLEKEY1".to_string()));
         assert!(secrets.contains(&"wJalrXUtnFEMI-secret".to_string()));
         assert!(secrets.contains(&"token-value-123".to_string()));
@@ -5742,7 +5707,7 @@ mod tests {
         let declares = Manifest::from_yaml_str(&APP_DB.replace("dotenv: [.env]\n", "")).unwrap();
         let mut dotenv = pgpassword.clone();
         dotenv.insert("ARC_TEST_APP_DB_PASSWORD".into(), APP_DB_PASSWORD.into());
-        let secrets = connection_secrets(&declares, &dotenv);
+        let secrets = connection_secrets_with_lookup(&declares, &connection_lookup(&dotenv));
         assert!(!secrets.iter().any(|s| s == "postgres"), "{secrets:?}");
         assert!(ambient_connection_secrets(&declares, &pgpassword).is_empty());
         let user_only = Manifest::from_yaml_str(
@@ -5979,7 +5944,8 @@ mod tests {
         {
             let manifest = Manifest::load(dir.path()).unwrap();
             let dotenv = load_dotenv_files(dir.path(), &manifest.dotenv);
-            let secrets = record_secrets(&manifest, &dotenv);
+            let resolver = crate::secrets::SecretResolver::new(None, dotenv.clone());
+            let secrets = record_secrets_with_resolver(&manifest, &dotenv, &resolver);
             assert!(secrets.iter().any(|s| s == APP_DB_PASSWORD), "{secrets:?}");
             let leaked = serde_json::json!({ "run": { "note": format!("x {APP_DB_PASSWORD} y") } });
             assert!(
