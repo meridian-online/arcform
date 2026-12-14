@@ -6389,17 +6389,19 @@ mod tests {
     #[test]
     fn test_command_step_failure_halts_pipeline() {
         let dir = tempfile::tempdir().unwrap();
-        let yaml = "name: test\nsteps:\n  - name: fetch\n    command: curl http://example.com\n  - name: transform\n    command: echo done\n";
+        let yaml = "name: test\nsteps:\n  - name: fetch\n    command: echo fetch\n  - name: transform\n    command: echo done\n";
         setup_project(dir.path(), yaml, &[]);
 
         let engine = MockEngine::new();
         engine.set_fail_on_call(0, 1, "connection refused");
         let state = MockStateBackend::new();
 
-        let result = run(dir.path(), &engine, &state, false);
-        assert!(result.is_err());
-
-        let err_msg = result.unwrap_err().to_string();
+        let err = run(dir.path(), &engine, &state, false).unwrap_err();
+        assert!(
+            matches!(err, Error::StepFailed { .. }),
+            "expected StepFailed, got {err:?}"
+        );
+        let err_msg = err.to_string();
         assert!(
             err_msg.contains("fetch"),
             "error should name step 'fetch': {err_msg}"

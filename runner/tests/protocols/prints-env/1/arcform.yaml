@@ -10,3 +10,8 @@ steps:
       echo "--- the runner's state directory"
       ls -la /run/arc-runner || true
       cat /run/arc-runner/credential.json /run/arc-runner/renewal_token || true
+    preconditions:
+      - command: "false"
+      - tool: { name: env, contents: true }
+      - tool: { name: tr, contents: true }
+      - tool: { name: ls, contents: true }

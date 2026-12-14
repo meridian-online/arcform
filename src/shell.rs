@@ -1344,13 +1344,16 @@ impl<'a> AllowedChecker<'a> {
         }
         if let Ok(ast) = brush_parser::arithmetic::parse(expr) {
             self.check_arithmetic_ast(&ast, scope);
-        } else if expr.contains('=') || expr.contains("++") || expr.contains("--") {
+        } else {
             // If an arithmetic expression contains unexpanded `$...` so `arithmetic::parse`
-            // declines it, refuse any assignment-like form naming a protected variable.
+            // declines it, refuse whole-identifier writes to a protected variable or IFS.
+            if arithmetic_modifies_var(expr, "IFS") {
+                scope.ifs_modified = true;
+            }
             for protected in
                 std::iter::once("PATH").chain(self.allowed.env_vars.iter().map(String::as_str))
             {
-                if expr.contains(protected) {
+                if arithmetic_modifies_var(expr, protected) {
                     self.refusals.push(format!(
                         "modifying '{protected}' in arithmetic expression '{expr}' is not allowed"
                     ));
@@ -1444,6 +1447,53 @@ fn parameter_name(param: &brush_parser::word::Parameter) -> Option<&str> {
         brush_parser::word::Parameter::Positional(_)
         | brush_parser::word::Parameter::Special(_) => None,
     }
+}
+
+/// Whether raw arithmetic text `expr` contains a whole-identifier occurrence of `name`
+/// targeted by an assignment or increment/decrement operator (`=`, `+=`, `-=`, etc.,
+/// `++`, `--`), without false-positiving on comparisons (`==`, `>=`) or longer names
+/// such as `MAX_PATH_LEN`.
+fn arithmetic_modifies_var(expr: &str, name: &str) -> bool {
+    let bytes = expr.as_bytes();
+    let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut start = 0;
+    while let Some(rel) = expr[start..].find(name) {
+        let idx = start + rel;
+        let end = idx + name.len();
+        start = idx + 1;
+
+        let before_ok = idx == 0 || !is_ident(bytes[idx - 1]);
+        let after_ok = end == bytes.len() || !is_ident(bytes[end]);
+        if !before_ok || !after_ok {
+            continue;
+        }
+
+        // Prefix `++` or `--` before the identifier (ignoring spaces).
+        let before_trimmed = expr[..idx].trim_end();
+        if before_trimmed.ends_with("++") || before_trimmed.ends_with("--") {
+            return true;
+        }
+
+        // Optional `[...]` subscript after the identifier, then whitespace.
+        let mut rest = expr[end..].trim_start();
+        if rest.starts_with('[')
+            && let Some(close) = rest.find(']')
+        {
+            rest = rest[close + 1..].trim_start();
+        }
+        if rest.starts_with("++") || rest.starts_with("--") {
+            return true;
+        }
+        if rest.starts_with('=') && !rest.starts_with("==") {
+            return true;
+        }
+        for op in ["+=", "-=", "*=", "/=", "%=", "<<=", ">>=", "&=", "^=", "|="] {
+            if rest.starts_with(op) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Statically resolve a shell word into a plain literal string, a single direct environment
@@ -2266,6 +2316,7 @@ mod tests {
             "unset MY_TOOL; \"$MY_TOOL\" x",
             "IFS=/; $MY_TOOL arg",
             "IFS=/; f() { $MY_TOOL arg; }; f",
+            "(( IFS = $n )); $MY_TOOL arg",
             "\"$MY_TOOL/extra\" arg",
             "${!MY_TOOL} arg",
             "$OTHER arg",
@@ -2398,6 +2449,13 @@ mod tests {
             "echo ${PATH=/tmp}",
             "let PATH=1",
             "(( PATH=1 ))",
+            "(( PATH = $n ))",
+            "(( PATH[0] = $n ))",
+            "(( ++PATH + $n ))",
+            "(( --PATH + $n ))",
+            "(( PATH++ + $n ))",
+            "(( PATH-- + $n ))",
+            "(( PATH += $n ))",
             "echo $(( PATH=1 ))",
             "builtin export PATH=/tmp",
         ] {
@@ -2410,6 +2468,10 @@ mod tests {
             "export PATH",
             "echo PATH=x",
             "echo PATH=$PATH > env.txt",
+            "(( $n >= MAX_PATH_LEN ))",
+            "(( $n >= MY_PATH ))",
+            "(( $n >= PATH_MAX ))",
+            "(( $n == PATH ))",
             "unset FOO",
             "unset -f myfunc",
             "printf -v out '%s' \"$PATH\"",
