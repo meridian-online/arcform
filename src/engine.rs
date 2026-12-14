@@ -1219,6 +1219,9 @@ impl Engine for DuckDbEngine {
             })
             .map(|caller| vec!["-cmd".to_string(), crate::user_agent::duckdb_sql(&caller)])
             .unwrap_or_default();
+        let prelude_forms = secret_forms(extra.secrets_to_scrub);
+        let active_scrubber = extra.scrubber.filter(|s| !s.is_empty());
+        let pipe_scrubbed_stdout = !prelude_forms.is_empty() || active_scrubber.is_some();
         let mut cmd = duckdb_program()?.command();
         crate::secrets::strip_secret_vars(&mut cmd, extra.strip_env_vars);
         let mut child = cmd
@@ -1234,7 +1237,11 @@ impl Engine for DuckDbEngine {
             // What the connection prelude reads (a token, a credentials file's path), set on
             // this process only.
             .envs(connection_env)
-            .stdout(Stdio::inherit())
+            .stdout(if pipe_scrubbed_stdout {
+                Stdio::piped()
+            } else {
+                Stdio::inherit()
+            })
             .stderr(Stdio::piped())
             .spawn()
             .map_err(|e| Error::StepExecution {
@@ -1242,16 +1249,39 @@ impl Engine for DuckDbEngine {
                 source: e,
             })?;
 
+        let scrubbed_stdout = if pipe_scrubbed_stdout {
+            let scrubber = active_scrubber.cloned().unwrap_or_default();
+            let pre_max_len = prelude_forms.first().map_or(0, String::len);
+            let pre_scrub = (!prelude_forms.is_empty()).then(|| {
+                let forms = prelude_forms;
+                Box::new(move |text: &str| scrub_forms(text, &forms)) as crate::secrets::PreScrubFn
+            });
+            Some(crate::secrets::ScrubbedStdout::start_with_transform(
+                &mut child,
+                scrubber,
+                pre_max_len,
+                pre_scrub,
+            ))
+        } else {
+            None
+        };
+
         let stderr = stream_stderr_scrubbed(&mut child, extra.secrets_to_scrub, extra.scrubber);
         let status = wait_with_timeout(&mut child, timeout, &step_name)?;
 
         if !status.success() {
+            if let Some(out) = scrubbed_stdout {
+                out.wait(STDERR_GRACE);
+            }
             let code = status.code().unwrap_or(1);
             return Err(Error::StepFailed {
                 step: String::new(),
                 code,
                 stderr,
             });
+        }
+        if let Some(out) = scrubbed_stdout {
+            out.wait(STDERR_SETTLE);
         }
         if let Some(answer) = answer
             && let Ok(text) = std::fs::read_to_string(answer.file())
@@ -1292,6 +1322,12 @@ impl Engine for DuckDbEngine {
         // script's own refusal and not only its exit code.
         let mut cmd = crate::shell::command(command);
         crate::secrets::strip_secret_vars(&mut cmd, strip_env);
+        if pipe_scrubbed_stdout
+            && !env.contains_key("PYTHONUNBUFFERED")
+            && std::env::var_os("PYTHONUNBUFFERED").is_none()
+        {
+            cmd.env("PYTHONUNBUFFERED", "1");
+        }
         let mut child = cmd
             .envs(env)
             .stdout(stdout_cfg)

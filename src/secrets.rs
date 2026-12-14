@@ -1820,12 +1820,28 @@ impl SecretScrubber {
 /// (and any trailing incomplete UTF-8 sequence) so a secret straddling a read boundary is
 /// never split across flush chunks.
 pub(crate) fn stream_scrubbed<R: Read>(
-    mut reader: R,
+    reader: R,
     scrubber: &SecretScrubber,
+    on_chunk: impl FnMut(&[u8]),
+) {
+    stream_scrubbed_with(
+        reader,
+        scrubber.max_pattern_len(),
+        scrubber.is_empty(),
+        |text| scrubber.scrub(text),
+        on_chunk,
+    );
+}
+
+fn stream_scrubbed_with<R: Read>(
+    mut reader: R,
+    max_pattern_len: usize,
+    passthrough: bool,
+    mut scrub_fn: impl FnMut(&str) -> String,
     mut on_chunk: impl FnMut(&[u8]),
 ) {
     let mut buf = [0u8; 8192];
-    if scrubber.is_empty() {
+    if passthrough {
         loop {
             match reader.read(&mut buf) {
                 Ok(0) => break,
@@ -1838,7 +1854,7 @@ pub(crate) fn stream_scrubbed<R: Read>(
     }
 
     let mut pending: Vec<u8> = Vec::new();
-    let overlap = scrubber.max_pattern_len().saturating_sub(1);
+    let overlap = max_pattern_len.saturating_sub(1);
 
     loop {
         match reader.read(&mut buf) {
@@ -1851,7 +1867,7 @@ pub(crate) fn stream_scrubbed<R: Read>(
                 while let Some(end) = pending.iter().position(|b| *b == b'\n' || *b == b'\r') {
                     let line: Vec<u8> = pending.drain(..=end).collect();
                     let text = String::from_utf8_lossy(&line);
-                    let scrubbed = scrubber.scrub(&text);
+                    let scrubbed = scrub_fn(&text);
                     on_chunk(scrubbed.as_bytes());
                 }
                 if pending.len() >= MAX_STREAM_LINE_BYTES {
@@ -1862,7 +1878,7 @@ pub(crate) fn stream_scrubbed<R: Read>(
                     };
                     if complete_end > 0 {
                         let text = String::from_utf8_lossy(&pending[..complete_end]);
-                        let scrubbed = scrubber.scrub(&text);
+                        let scrubbed = scrub_fn(&text);
                         let mut split = scrubbed.len().saturating_sub(overlap);
                         while split > 0 && !scrubbed.is_char_boundary(split) {
                             split -= 1;
@@ -1886,13 +1902,21 @@ pub(crate) fn stream_scrubbed<R: Read>(
 
     if !pending.is_empty() {
         let text = String::from_utf8_lossy(&pending);
-        let scrubbed = scrubber.scrub(&text);
+        let scrubbed = scrub_fn(&text);
         on_chunk(scrubbed.as_bytes());
     }
 }
 
+/// Optional pre-scrub transformation (for example SQL prelude escaped forms) applied ahead
+/// of [`SecretScrubber`] on each flushed chunk of [`ScrubbedStdout`].
+pub(crate) type PreScrubFn = Box<dyn Fn(&str) -> String + Send + 'static>;
+
 /// A child process's piped stdout, streamed line-by-line to this process's stdout
 /// through a [`SecretScrubber`] on a background reader thread.
+///
+/// Piping stdout when a run carries sensitive secrets means child processes see a non-TTY
+/// stdout (changing child buffering and TTY-gated progress bars); callers set
+/// `PYTHONUNBUFFERED=1` when unset so Python steps continue to flush promptly.
 pub(crate) struct ScrubbedStdout {
     done: Option<std::sync::mpsc::Receiver<()>>,
 }
@@ -1900,16 +1924,43 @@ pub(crate) struct ScrubbedStdout {
 impl ScrubbedStdout {
     /// Take `child`'s piped stdout and begin streaming scrubbed lines to `std::io::stdout()`.
     pub(crate) fn start(child: &mut std::process::Child, scrubber: SecretScrubber) -> Self {
+        Self::start_with_transform(child, scrubber, 0, None)
+    }
+
+    /// Like [`Self::start`], applying an optional `pre_scrub` pass (such as SQL prelude
+    /// forms, whose longest pattern length is `pre_max_len`) ahead of `scrubber` on each
+    /// flushed chunk.
+    pub(crate) fn start_with_transform(
+        child: &mut std::process::Child,
+        scrubber: SecretScrubber,
+        pre_max_len: usize,
+        pre_scrub: Option<PreScrubFn>,
+    ) -> Self {
         let Some(pipe) = child.stdout.take() else {
             return Self { done: None };
         };
         let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let max_len = scrubber.max_pattern_len().max(pre_max_len);
+        let passthrough = scrubber.is_empty() && pre_scrub.is_none();
         std::thread::spawn(move || {
-            stream_scrubbed(pipe, &scrubber, |chunk| {
-                let mut out = std::io::stdout().lock();
-                let _ = std::io::Write::write_all(&mut out, chunk);
-                let _ = std::io::Write::flush(&mut out);
-            });
+            stream_scrubbed_with(
+                pipe,
+                max_len,
+                passthrough,
+                |text| {
+                    if let Some(ref pre) = pre_scrub {
+                        let first = pre(text);
+                        scrubber.scrub(&first)
+                    } else {
+                        scrubber.scrub(text)
+                    }
+                },
+                |bytes| {
+                    let mut out = std::io::stdout().lock();
+                    let _ = std::io::Write::write_all(&mut out, bytes);
+                    let _ = std::io::Write::flush(&mut out);
+                },
+            );
             let _ = done_tx.send(());
         });
         Self {

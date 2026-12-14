@@ -566,3 +566,62 @@ steps:
     );
     assert!(!stdout.contains(auth_url));
 }
+
+#[test]
+fn scrubs_sql_step_stdout_carrying_secret() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+    let secret = "sql-stdout-secret-value-445566";
+
+    std::fs::create_dir_all(p.join("build")).unwrap();
+    std::fs::create_dir_all(p.join("models")).unwrap();
+    std::fs::write(
+        p.join("models/echo_param.sql"),
+        "SELECT getenv('ARC_PARAM_LEAK') AS leaked;\n",
+    )
+    .unwrap();
+    std::fs::write(
+        p.join("arcform.yaml"),
+        r#"name: sql_stdout_scrub_test
+db: build/sql_scrub.duckdb
+params:
+  leak:
+    type: string
+    default: "none"
+notify:
+  webhook: NOTIFY_HOOK_URL
+  on: [fail]
+steps:
+  - name: echo_param
+    sql: models/echo_param.sql
+"#,
+    )
+    .unwrap();
+
+    let (code, stdout, stderr) = run_arc(
+        p,
+        &[
+            "run",
+            "--force",
+            "--secrets-stdin",
+            "--param",
+            &format!("leak={secret}"),
+        ],
+        &[],
+        Some(format!(r#"{{"NOTIFY_HOOK_URL": "{secret}"}}"#).as_bytes()),
+    );
+
+    assert_eq!(code, Some(0), "SQL step failed:\n{stdout}\n{stderr}");
+    assert!(
+        !stdout.contains(secret),
+        "SQL step stdout leaked secret:\n{stdout}"
+    );
+    assert!(
+        !stderr.contains(secret),
+        "SQL step stderr leaked secret:\n{stderr}"
+    );
+    assert!(
+        stdout.contains("***REDACTED***"),
+        "SQL step stdout should contain redacted placeholder:\n{stdout}"
+    );
+}

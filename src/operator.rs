@@ -5124,6 +5124,12 @@ fn run_process(
             // through a line-buffered scrubbing pipe.
             let active_scrubber = (!ctx.scrubber.is_empty()).then_some(ctx.scrubber);
             let pipe_scrubbed_stdout = active_scrubber.is_some();
+            if pipe_scrubbed_stdout
+                && !ctx.env.contains_key("PYTHONUNBUFFERED")
+                && std::env::var_os("PYTHONUNBUFFERED").is_none()
+            {
+                cmd.env("PYTHONUNBUFFERED", "1");
+            }
             cmd.stdout(if pipe_scrubbed_stdout {
                 Stdio::piped()
             } else {
