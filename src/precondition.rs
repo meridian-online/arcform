@@ -748,6 +748,26 @@ fn discard_sidecar(file_path: &Path) -> String {
     }
 }
 
+impl ToolConfig {
+    /// Trimmed, non-empty `env:` variable name declared by this tool precondition, if any.
+    pub(crate) fn trimmed_env(&self) -> Option<&str> {
+        non_empty(&self.env)
+    }
+
+    /// Collect the trimmed, non-empty `tool: { env: ... }` variable names across a step's
+    /// preconditions so static allow-list checking and runtime read-only enforcement share
+    /// a single derivation.
+    pub(crate) fn env_vars_for(preconditions: &[Precondition]) -> Vec<String> {
+        preconditions
+            .iter()
+            .filter_map(|p| match p {
+                Precondition::Tool { tool } => tool.trimmed_env().map(str::to_string),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
 /// Evaluate all preconditions for a step. Returns Ok(true) if ALL pass (step is fresh).
 /// Returns Ok(false) if any precondition says stale.
 /// Returns Err if a command precondition fails to execute.
@@ -758,18 +778,7 @@ pub(crate) fn evaluate_all(
     env: &HashMap<String, String>,
     strip_env: &BTreeSet<String>,
 ) -> Result<bool> {
-    let readonly_vars: Vec<String> = preconditions
-        .iter()
-        .filter_map(|p| match p {
-            Precondition::Tool { tool } => tool
-                .env
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string),
-            _ => None,
-        })
-        .collect();
+    let readonly_vars = ToolConfig::env_vars_for(preconditions);
     for p in preconditions {
         if !p.evaluate_isolated(manifest_dir, step_name, env, strip_env, &readonly_vars)? {
             return Ok(false);

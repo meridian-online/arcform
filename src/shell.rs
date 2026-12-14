@@ -124,7 +124,7 @@ impl AllowedPrograms {
                     .paths
                     .insert(crate::manifest::normalize_declared_path(path));
             }
-            if let Some(var) = tool.env.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(var) = tool.trimmed_env() {
                 allowed.env_vars.insert(var.to_string());
             }
         }
@@ -288,9 +288,12 @@ impl<'a> AllowedChecker<'a> {
         for item in &list.0 {
             if matches!(item.1, brush_parser::ast::SeparatorOperator::Async) {
                 // Background items run on a cloned shell in brush, so their function
-                // definitions and scope changes never reach later commands in the parent.
+                // definitions and scope changes never reach later commands in the parent,
+                // while usage facts (cwd/env tools and outer callees) still apply to the
+                // enclosing function's summary.
                 let mut bg_scope = scope.clone();
                 self.check_and_or_list(&item.0, &mut bg_scope);
+                Self::merge_usage_facts(scope, &bg_scope);
             } else {
                 self.check_and_or_list(&item.0, scope);
             }
@@ -303,7 +306,12 @@ impl<'a> AllowedChecker<'a> {
             match additional {
                 brush_parser::ast::AndOr::And(pipeline)
                 | brush_parser::ast::AndOr::Or(pipeline) => {
-                    self.check_pipeline(pipeline, scope);
+                    // Right-hand `&&`/`||` operands execute conditionally, so check them
+                    // on a cloned scope and merge conservative effects without leaking
+                    // conditional function definitions.
+                    let mut branch_scope = scope.clone();
+                    self.check_pipeline(pipeline, &mut branch_scope);
+                    Self::merge_branch_effects(scope, &branch_scope);
                 }
             }
         }
@@ -315,6 +323,7 @@ impl<'a> AllowedChecker<'a> {
             for cmd in &pipeline.seq {
                 let mut stage_scope = scope.clone();
                 self.check_command(cmd, &mut stage_scope);
+                Self::merge_usage_facts(scope, &stage_scope);
             }
         } else if let Some(cmd) = pipeline.seq.first() {
             self.check_command(cmd, scope);
@@ -400,6 +409,7 @@ impl<'a> AllowedChecker<'a> {
             CompoundCommand::Subshell(subshell) => {
                 let mut sub_scope = scope.clone();
                 self.check_compound_list(&subshell.list, &mut sub_scope);
+                Self::merge_usage_facts(scope, &sub_scope);
             }
             CompoundCommand::ForClause(for_clause) => {
                 self.record_var_write(&for_clause.variable_name, scope, "assigning");
@@ -463,6 +473,7 @@ impl<'a> AllowedChecker<'a> {
             CompoundCommand::Coprocess(coproc) => {
                 let mut sub_scope = scope.clone();
                 self.check_command(&coproc.body, &mut sub_scope);
+                Self::merge_usage_facts(scope, &sub_scope);
             }
             CompoundCommand::ExtendedTest(test) => {
                 self.check_extended_test_expr(&test.expr, scope);
@@ -509,14 +520,26 @@ impl<'a> AllowedChecker<'a> {
         }
     }
 
+    /// Propagate usage facts (`used_cwd_tool`, `used_unquoted_env_tool`, and outer
+    /// callees) from an isolated child scope (subshell, background job, pipeline stage,
+    /// substitution, coprocess) without leaking its state mutations.
+    fn merge_usage_facts(parent: &mut CheckScope, child: &CheckScope) {
+        parent.used_cwd_tool |= child.used_cwd_tool;
+        parent.used_unquoted_env_tool |= child.used_unquoted_env_tool;
+        for callee in &child.called_outer_functions {
+            if !parent.defined_in_body.contains(callee) {
+                parent.called_outer_functions.insert(callee.clone());
+            }
+        }
+    }
+
     /// Propagate conservative side effects (`dir_changed`, `used_cwd_tool`, `ifs_modified`,
     /// function removals, and function redefinitions) from a conditional or loop body
     /// without letting conditional function definitions become unconditionally available
     /// after the branch.
     fn merge_branch_effects(parent: &mut CheckScope, branch: &CheckScope) {
+        Self::merge_usage_facts(parent, branch);
         parent.dir_changed |= branch.dir_changed;
-        parent.used_cwd_tool |= branch.used_cwd_tool;
-        parent.used_unquoted_env_tool |= branch.used_unquoted_env_tool;
         parent.ifs_modified |= branch.ifs_modified;
         parent.functions.retain(|k, parent_summary| {
             if let Some(branch_summary) = branch.functions.get(k) {
@@ -530,11 +553,6 @@ impl<'a> AllowedChecker<'a> {
             .unset_functions
             .extend(branch.unset_functions.iter().cloned());
         parent.clears_all_functions |= branch.clears_all_functions;
-        for callee in &branch.called_outer_functions {
-            if !parent.defined_in_body.contains(callee) {
-                parent.called_outer_functions.insert(callee.clone());
-            }
-        }
         for (name, summary) in &branch.redefined_functions {
             parent
                 .redefined_functions
@@ -618,6 +636,7 @@ impl<'a> AllowedChecker<'a> {
                     Item::ProcessSubstitution(_, subshell) => {
                         let mut sub_scope = scope.clone();
                         self.check_compound_list(&subshell.list, &mut sub_scope);
+                        Self::merge_usage_facts(scope, &sub_scope);
                     }
                 }
             }
@@ -643,6 +662,7 @@ impl<'a> AllowedChecker<'a> {
                     Item::ProcessSubstitution(_, subshell) => {
                         let mut sub_scope = scope.clone();
                         self.check_compound_list(&subshell.list, &mut sub_scope);
+                        Self::merge_usage_facts(scope, &sub_scope);
                         args.push(ArgItem::Dynamic);
                     }
                 }
@@ -729,6 +749,7 @@ impl<'a> AllowedChecker<'a> {
                 IoFileRedirectTarget::ProcessSubstitution(_, subshell) => {
                     let mut sub_scope = scope.clone();
                     self.check_compound_list(&subshell.list, &mut sub_scope);
+                    Self::merge_usage_facts(scope, &sub_scope);
                 }
             },
             IoRedirect::HereDocument(_, here_doc) => {
@@ -1120,6 +1141,7 @@ impl<'a> AllowedChecker<'a> {
     ) {
         let can_nameref = matches!(builtin, "declare" | "typeset" | "local");
         let bare_shadows_local = matches!(builtin, "declare" | "typeset" | "local");
+        let mut inspect_only = false;
         let mut after_double_dash = false;
         for arg in args {
             match arg {
@@ -1139,13 +1161,18 @@ impl<'a> AllowedChecker<'a> {
                             self.refusals
                                 .push(format!("nameref flag '{s}' on '{builtin}' is not allowed"));
                         }
+                        if s.starts_with('-')
+                            && s[1..].chars().any(|c| matches!(c, 'p' | 'f' | 'F'))
+                        {
+                            inspect_only = true;
+                        }
                     }
                     ResolvedWord::Literal(s) => {
                         if let Some((lhs, _)) = s.split_once('=') {
                             let var = lhs.strip_suffix('+').unwrap_or(lhs);
                             let var = var.split('[').next().unwrap_or(var);
                             self.record_var_write(var, scope, "assigning");
-                        } else if bare_shadows_local {
+                        } else if bare_shadows_local && !inspect_only {
                             self.record_var_write(&s, scope, "shadowing");
                         }
                     }
@@ -1438,6 +1465,7 @@ impl<'a> AllowedChecker<'a> {
                     Ok(program) => {
                         let mut sub_scope = scope.clone();
                         self.check_program(&program, &mut sub_scope);
+                        Self::merge_usage_facts(scope, &sub_scope);
                     }
                     Err(reason) => {
                         self.refusals.push(format!(
@@ -2560,6 +2588,9 @@ mod tests {
             "unset MY_TOOL; \"$MY_TOOL\" x",
             "IFS=/; $MY_TOOL arg",
             "IFS=/; f() { $MY_TOOL arg; }; f",
+            "f() { \"$MY_TOOL\" arg & }; cd sub; f",
+            "f() { $MY_TOOL arg & }; IFS=/; f",
+            "f() { ( \"$MY_TOOL\" arg ); }; cd sub; f",
             "(( IFS = $n )); $MY_TOOL arg",
             "\"$MY_TOOL/extra\" arg",
             "${!MY_TOOL} arg",
@@ -2710,6 +2741,8 @@ mod tests {
         }
         for ok in [
             "export PATH",
+            "declare -p PATH",
+            "typeset -p PS1",
             "echo PATH=x",
             "echo PATH=$PATH > env.txt",
             "(( $n >= MAX_PATH_LEN ))",
@@ -2739,6 +2772,8 @@ mod tests {
             "x=hi; echo \"${x@Q}\" \"${x@E}\" \"${x@U}\"",
             "curl() { echo ok; }; ( unset -f curl ); curl",
             "f() { :; }; if true; then :; fi; f",
+            "f() { :; }; true && f",
+            "f() { :; } && f",
             "g() { helper() { echo ok; }; helper; }; g",
         ] {
             assert_eq!(check_allowed(ok, &core), Ok(()), "{ok}");
@@ -2747,6 +2782,8 @@ mod tests {
             "f() { curl https://x; }; f",
             "curl https://x; curl() { echo ok; }",
             "if false; then curl() { echo ok; }; fi; curl https://x",
+            "false && curl() { :; }; curl https://x",
+            "true || curl() { :; }; curl https://x",
             "( f() { echo ok; }; f ); f",
             "f() { echo ok; }; unset -f f; f",
             "f() { echo ok; }; command f",
@@ -2763,6 +2800,9 @@ mod tests {
             "h() { :; }; g() { h; }; h() { unset -f curl; }; curl() { :; }; g; curl https://x",
             "f() { :; }; g() { f() { unset -f curl; }; }; curl() { :; }; g; f; curl https://x",
             "curl() { :; }; g() { curl https://x; }; unset -f curl; g",
+            "curl() { :; }; g() { curl https://x & }; unset -f curl; g",
+            "curl() { :; }; g() { ( curl https://x ); }; unset -f curl; g",
+            "curl() { :; }; g() { echo $(curl https://x); }; unset -f curl; g",
             "curl() { :; } & wait; curl https://x",
             "{ curl() { :; }; } & wait; curl https://x",
         ] {

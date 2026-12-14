@@ -1989,19 +1989,8 @@ pub(crate) fn run_with_secrets(
                         })
                 } else if let Some(ref command) = step.command {
                     let step_env = env_with_step_secrets(&env_map, &step.secrets, &secret_resolver);
-                    let step_readonly_vars: Vec<String> = step
-                        .preconditions
-                        .iter()
-                        .filter_map(|p| match p {
-                            crate::precondition::Precondition::Tool { tool } => tool
-                                .env
-                                .as_deref()
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                                .map(str::to_string),
-                            _ => None,
-                        })
-                        .collect();
+                    let step_readonly_vars =
+                        crate::precondition::ToolConfig::env_vars_for(&step.preconditions);
                     engine.execute_command(
                         command,
                         &step_env,
