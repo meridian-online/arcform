@@ -87,12 +87,12 @@ const STDERR_TAIL_BYTES: usize = 64 * 1024;
 
 /// How long arc waits, after a step's process exits, for its standard error to close. A
 /// process the step left behind (`sleep 30 &`) inherits the pipe and holds it open.
-const STDERR_GRACE: Duration = Duration::from_secs(2);
+pub(crate) const STDERR_GRACE: Duration = Duration::from_secs(2);
 
 /// How long a step that passed waits for the rest of its standard error to reach the
 /// terminal: long enough for what was still in the pipe, short enough that a process the
 /// step left holding it does not hold the run up.
-const STDERR_SETTLE: Duration = Duration::from_millis(200);
+pub(crate) const STDERR_SETTLE: Duration = Duration::from_millis(200);
 
 /// A child's standard error, streamed to the terminal as it arrives by a reader thread
 /// that keeps its last [`STDERR_TAIL_BYTES`].
@@ -122,27 +122,45 @@ impl TailBuffer {
 impl StderrTail {
     /// Take `child`'s piped standard error and start streaming it. A child with no piped
     /// standard error gives an empty tail.
+    #[cfg(test)]
     pub(crate) fn start(child: &mut std::process::Child) -> Self {
+        Self::start_scrubbed(child, None)
+    }
+
+    /// Take `child`'s piped standard error and start streaming it, scrubbing every line
+    /// through `scrubber` (when non-empty) before writing to stderr and retaining the tail.
+    pub(crate) fn start_scrubbed(
+        child: &mut std::process::Child,
+        scrubber: Option<&crate::secrets::SecretScrubber>,
+    ) -> Self {
         let kept = std::sync::Arc::new(std::sync::Mutex::new(TailBuffer::default()));
         let Some(mut pipe) = child.stderr.take() else {
             return StderrTail { kept, done: None };
         };
         let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
         let shared = std::sync::Arc::clone(&kept);
+        let active_scrubber = scrubber.filter(|s| !s.is_empty()).cloned();
         std::thread::spawn(move || {
-            let mut chunk = [0u8; 8192];
-            loop {
-                match pipe.read(&mut chunk) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        let _ = std::io::Write::write_all(&mut std::io::stderr(), &chunk[..n]);
-                        shared
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .push(&chunk[..n]);
+            if let Some(scrubber) = active_scrubber {
+                crate::secrets::stream_scrubbed(pipe, &scrubber, |chunk| {
+                    let _ = std::io::Write::write_all(&mut std::io::stderr(), chunk);
+                    shared.lock().unwrap_or_else(|e| e.into_inner()).push(chunk);
+                });
+            } else {
+                let mut chunk = [0u8; 8192];
+                loop {
+                    match pipe.read(&mut chunk) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            let _ = std::io::Write::write_all(&mut std::io::stderr(), &chunk[..n]);
+                            shared
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .push(&chunk[..n]);
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(_) => break,
                     }
-                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                    Err(_) => break,
                 }
             }
             let _ = done_tx.send(());
@@ -211,7 +229,9 @@ pub trait Engine {
     /// Execute a raw shell command.
     /// `env` contains ARC_PARAM_ and step-declared secret variables to inject into the child
     /// process environment after every variable in `strip_env` has been removed.
-    /// If `capture_stdout` is true, stdout is piped and captured instead of inherited.
+    /// If `capture_stdout` is true, stdout is piped and captured verbatim for `ARC_PARAM_`
+    /// hand-off to downstream steps. Otherwise, when `scrubber` is non-empty, inherited stdout
+    /// streams through a line-buffered scrubbing pipe.
     /// `timeout` is the maximum duration before the step is killed.
     fn execute_command(
         &self,
@@ -219,6 +239,7 @@ pub trait Engine {
         env: &HashMap<String, String>,
         strip_env: &BTreeSet<String>,
         capture_stdout: bool,
+        scrubber: Option<&crate::secrets::SecretScrubber>,
         timeout: Option<Duration>,
     ) -> Result<StepOutput>;
 
@@ -570,6 +591,9 @@ pub(crate) struct SqlExecutionExtra<'a> {
     /// Declared secret environment variables stripped from the DuckDB child process before
     /// `env` and `env_vars` are applied.
     pub strip_env_vars: &'a BTreeSet<String>,
+    /// Central run-level secret scrubber applied to streamed DuckDB stderr alongside the
+    /// SQL prelude forms in `secrets_to_scrub`.
+    pub scrubber: Option<&'a crate::secrets::SecretScrubber>,
 }
 
 impl SqlExecutionExtra<'static> {
@@ -583,6 +607,7 @@ impl SqlExecutionExtra<'static> {
             temp_files: &[],
             secrets_to_scrub: &[],
             strip_env_vars: &NO_STRIP,
+            scrubber: None,
         }
     }
 }
@@ -708,9 +733,14 @@ fn write_prelude_step(
 /// the process closes its stderr. A credential spanning several lines is matched line by
 /// line, since [`secret_forms`] holds each of its lines. The returned text is the scrubbed
 /// output.
-fn stream_stderr_scrubbed(child: &mut std::process::Child, secrets: &[String]) -> String {
+fn stream_stderr_scrubbed(
+    child: &mut std::process::Child,
+    secrets: &[String],
+    scrubber: Option<&crate::secrets::SecretScrubber>,
+) -> String {
     let forms = secret_forms(secrets);
-    if forms.is_empty() {
+    let active_scrubber = scrubber.filter(|s| !s.is_empty());
+    if forms.is_empty() && active_scrubber.is_none() {
         return stream_stderr(child);
     }
     let Some(mut stderr) = child.stderr.take() else {
@@ -720,7 +750,10 @@ fn stream_stderr_scrubbed(child: &mut std::process::Child, secrets: &[String]) -
     let mut pending: Vec<u8> = Vec::new();
     let mut captured = String::new();
     let emit = |line: &[u8], captured: &mut String| {
-        let text = scrub_forms(&String::from_utf8_lossy(line), &forms);
+        let mut text = scrub_forms(&String::from_utf8_lossy(line), &forms);
+        if let Some(scrubber) = active_scrubber {
+            text = scrubber.scrub(&text);
+        }
         let _ = std::io::Write::write_all(&mut std::io::stderr(), text.as_bytes());
         captured.push_str(&text);
     };
@@ -729,8 +762,8 @@ fn stream_stderr_scrubbed(child: &mut std::process::Child, secrets: &[String]) -
             Ok(0) => break,
             Ok(n) => {
                 pending.extend_from_slice(&buf[..n]);
-                // Each whole line goes out as soon as it is in, scrubbed.
-                while let Some(end) = pending.iter().position(|b| *b == b'\n') {
+                // Each whole line (or `\r`-terminated progress segment) goes out as soon as it is in, scrubbed.
+                while let Some(end) = pending.iter().position(|b| *b == b'\n' || *b == b'\r') {
                     let line: Vec<u8> = pending.drain(..=end).collect();
                     emit(&line, &mut captured);
                 }
@@ -1186,6 +1219,9 @@ impl Engine for DuckDbEngine {
             })
             .map(|caller| vec!["-cmd".to_string(), crate::user_agent::duckdb_sql(&caller)])
             .unwrap_or_default();
+        let prelude_forms = secret_forms(extra.secrets_to_scrub);
+        let active_scrubber = extra.scrubber.filter(|s| !s.is_empty());
+        let pipe_scrubbed_stdout = !prelude_forms.is_empty() || active_scrubber.is_some();
         let mut cmd = duckdb_program()?.command();
         crate::secrets::strip_secret_vars(&mut cmd, extra.strip_env_vars);
         let mut child = cmd
@@ -1201,7 +1237,11 @@ impl Engine for DuckDbEngine {
             // What the connection prelude reads (a token, a credentials file's path), set on
             // this process only.
             .envs(connection_env)
-            .stdout(Stdio::inherit())
+            .stdout(if pipe_scrubbed_stdout {
+                Stdio::piped()
+            } else {
+                Stdio::inherit()
+            })
             .stderr(Stdio::piped())
             .spawn()
             .map_err(|e| Error::StepExecution {
@@ -1209,16 +1249,39 @@ impl Engine for DuckDbEngine {
                 source: e,
             })?;
 
-        let stderr = stream_stderr_scrubbed(&mut child, extra.secrets_to_scrub);
+        let scrubbed_stdout = if pipe_scrubbed_stdout {
+            let scrubber = active_scrubber.cloned().unwrap_or_default();
+            let pre_max_len = prelude_forms.first().map_or(0, String::len);
+            let pre_scrub = (!prelude_forms.is_empty()).then(|| {
+                let forms = prelude_forms;
+                Box::new(move |text: &str| scrub_forms(text, &forms)) as crate::secrets::PreScrubFn
+            });
+            Some(crate::secrets::ScrubbedStdout::start_with_transform(
+                &mut child,
+                scrubber,
+                pre_max_len,
+                pre_scrub,
+            ))
+        } else {
+            None
+        };
+
+        let stderr = stream_stderr_scrubbed(&mut child, extra.secrets_to_scrub, extra.scrubber);
         let status = wait_with_timeout(&mut child, timeout, &step_name)?;
 
         if !status.success() {
+            if let Some(out) = scrubbed_stdout {
+                out.wait(STDERR_GRACE);
+            }
             let code = status.code().unwrap_or(1);
             return Err(Error::StepFailed {
                 step: String::new(),
                 code,
                 stderr,
             });
+        }
+        if let Some(out) = scrubbed_stdout {
+            out.wait(STDERR_SETTLE);
         }
         if let Some(answer) = answer
             && let Ok(text) = std::fs::read_to_string(answer.file())
@@ -1244,9 +1307,12 @@ impl Engine for DuckDbEngine {
         env: &HashMap<String, String>,
         strip_env: &BTreeSet<String>,
         capture_stdout: bool,
+        scrubber: Option<&crate::secrets::SecretScrubber>,
         timeout: Option<Duration>,
     ) -> Result<StepOutput> {
-        let stdout_cfg = if capture_stdout {
+        let active_scrubber = scrubber.filter(|s| !s.is_empty());
+        let pipe_scrubbed_stdout = !capture_stdout && active_scrubber.is_some();
+        let stdout_cfg = if capture_stdout || pipe_scrubbed_stdout {
             Stdio::piped()
         } else {
             Stdio::inherit()
@@ -1256,6 +1322,12 @@ impl Engine for DuckDbEngine {
         // script's own refusal and not only its exit code.
         let mut cmd = crate::shell::command(command);
         crate::secrets::strip_secret_vars(&mut cmd, strip_env);
+        if pipe_scrubbed_stdout
+            && !env.contains_key("PYTHONUNBUFFERED")
+            && std::env::var_os("PYTHONUNBUFFERED").is_none()
+        {
+            cmd.env("PYTHONUNBUFFERED", "1");
+        }
         let mut child = cmd
             .envs(env)
             .stdout(stdout_cfg)
@@ -1265,10 +1337,17 @@ impl Engine for DuckDbEngine {
                 step: command.to_string(),
                 source: e,
             })?;
-        let stderr = StderrTail::start(&mut child);
+        let scrubbed_stdout = if pipe_scrubbed_stdout {
+            active_scrubber.map(|s| crate::secrets::ScrubbedStdout::start(&mut child, s.clone()))
+        } else {
+            None
+        };
+        let stderr = StderrTail::start_scrubbed(&mut child, active_scrubber);
 
         // If capturing, read stdout before wait() to avoid deadlocks.
-        // Timeout applies to the wait after stdout drain (constraint #10).
+        // Keep captured stdout verbatim for `ARC_PARAM_` hand-off between steps: it is not
+        // printed or written to the run record, and any later output or error is scrubbed at
+        // its own boundary. Timeout applies to the wait after stdout drain (constraint #10).
         let captured_stdout = if capture_stdout {
             let mut stdout_buf = String::new();
             if let Some(mut stdout) = child.stdout.take() {
@@ -1285,12 +1364,18 @@ impl Engine for DuckDbEngine {
         // A failure waits up to two seconds for the tail; a step that passed waits only a
         // moment, so a process it left holding its standard error does not hold it up.
         if !status.success() {
+            if let Some(out) = scrubbed_stdout {
+                out.wait(STDERR_GRACE);
+            }
             let code = status.code().unwrap_or(1);
             return Err(Error::StepFailed {
                 step: String::new(),
                 code,
                 stderr: stderr.finish(),
             });
+        }
+        if let Some(out) = scrubbed_stdout {
+            out.wait(STDERR_SETTLE);
         }
         stderr.settle();
 
@@ -4419,6 +4504,7 @@ pub mod mock {
             env: &HashMap<String, String>,
             _strip_env: &BTreeSet<String>,
             capture_stdout: bool,
+            scrubber: Option<&crate::secrets::SecretScrubber>,
             timeout: Option<Duration>,
         ) -> Result<StepOutput> {
             self.calls.borrow_mut().push(MockCall::Command {
@@ -4444,6 +4530,10 @@ pub mod mock {
             }
 
             if let Some((code, stderr)) = self.should_fail_now() {
+                let stderr = match scrubber {
+                    Some(s) => s.scrub(&stderr),
+                    None => stderr,
+                };
                 return Err(Error::StepFailed {
                     step: String::new(),
                     code,
@@ -4622,7 +4712,7 @@ mod tests {
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
-        let text = stream_stderr_scrubbed(&mut child, &["sup3rs3cret".to_string()]);
+        let text = stream_stderr_scrubbed(&mut child, &["sup3rs3cret".to_string()], None);
         child.wait().unwrap();
         assert_eq!(text, "one [redacted]\ntwo [redacted]");
     }
@@ -4666,6 +4756,7 @@ mod tests {
             &no_strip,
             false,
             None,
+            None,
         ) {
             Err(Error::StepFailed { code, stderr, .. }) => {
                 assert_eq!(code, 4);
@@ -4681,6 +4772,7 @@ mod tests {
                 &env,
                 &no_strip,
                 true,
+                None,
                 None,
             )
             .unwrap();
@@ -4724,7 +4816,7 @@ mod tests {
             // Long enough for the line to start its program on a loaded machine.
             let timeout = Duration::from_secs(3);
             let started = Instant::now();
-            match DuckDbEngine.execute_command(&line, &env, &no_strip, false, Some(timeout)) {
+            match DuckDbEngine.execute_command(&line, &env, &no_strip, false, None, Some(timeout)) {
                 Err(Error::StepTimeout { .. }) => {}
                 other => panic!("{name}: expected StepTimeout, got {:?}", other.map(|_| ())),
             }
@@ -6810,6 +6902,7 @@ mod extension_tests {
                 temp_files,
                 secrets_to_scrub: secrets,
                 strip_env_vars: &no_strip,
+                scrubber: None,
             },
         )
     }

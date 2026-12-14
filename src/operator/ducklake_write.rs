@@ -2096,6 +2096,7 @@ credential:
             packs: HashMap::new(),
             secrets: crate::operator::ResolvedStepSecrets::empty(),
             strip_env: crate::operator::no_strip_env(),
+            scrubber: crate::operator::no_scrubber(),
         };
         let out = DucklakeWrite.run(&with(&yaml), &ctx).unwrap();
         let report = out.report.unwrap();
@@ -2151,6 +2152,7 @@ credential:
             packs: HashMap::new(),
             secrets: crate::operator::ResolvedStepSecrets::empty(),
             strip_env: crate::operator::no_strip_env(),
+            scrubber: crate::operator::no_scrubber(),
         };
         let e = DucklakeWrite
             .run(&with(&yaml), &ctx)
@@ -2177,6 +2179,7 @@ credential:
             packs: HashMap::new(),
             secrets: crate::operator::ResolvedStepSecrets::empty(),
             strip_env: crate::operator::no_strip_env(),
+            scrubber: crate::operator::no_scrubber(),
         };
         let e = DucklakeWrite
             .run(&with(BASE), &ctx)
@@ -2206,6 +2209,7 @@ credential:
             packs: HashMap::new(),
             secrets: crate::operator::ResolvedStepSecrets::empty(),
             strip_env: crate::operator::no_strip_env(),
+            scrubber: crate::operator::no_scrubber(),
         };
         let e = DucklakeWrite
             .run(&with(BASE), &ctx)

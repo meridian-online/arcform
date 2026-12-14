@@ -158,6 +158,8 @@ pub struct OpContext<'a> {
     /// Every declared secret variable across the manifest, stripped from any child process
     /// spawned by [`run_process`] before `env` is applied.
     pub strip_env: &'a std::collections::BTreeSet<String>,
+    /// Central run-level secret scrubber applied to child stdout/stderr in [`run_process`].
+    pub scrubber: &'a crate::secrets::SecretScrubber,
 }
 
 impl<'a> OpContext<'a> {
@@ -202,6 +204,13 @@ pub(crate) fn no_strip_env() -> &'static std::collections::BTreeSet<String> {
     static EMPTY: std::sync::OnceLock<std::collections::BTreeSet<String>> =
         std::sync::OnceLock::new();
     EMPTY.get_or_init(std::collections::BTreeSet::new)
+}
+
+/// An empty secret scrubber, for a context built outside a run.
+#[cfg(test)]
+pub(crate) fn no_scrubber() -> &'static crate::secrets::SecretScrubber {
+    static EMPTY: std::sync::OnceLock<crate::secrets::SecretScrubber> = std::sync::OnceLock::new();
+    EMPTY.get_or_init(crate::secrets::SecretScrubber::default)
 }
 
 /// A first-class typed operator. Registered in the [`catalog`], addressed by
@@ -5109,21 +5118,44 @@ fn run_process(
 
     match mode {
         OutputMode::Inherit => {
-            // Stderr streams to the terminal through arc, which keeps its last lines for
-            // the error of a process that fails, as a `command:` step's are.
-            cmd.stdout(Stdio::inherit()).stderr(Stdio::piped());
+            // Stderr streams to the terminal through arc, which scrubs any sensitive values
+            // and keeps its last lines for the error of a process that fails, as a `command:`
+            // step's are. Whenever the run carries sensitive secrets, stdout also streams
+            // through a line-buffered scrubbing pipe.
+            let active_scrubber = (!ctx.scrubber.is_empty()).then_some(ctx.scrubber);
+            let pipe_scrubbed_stdout = active_scrubber.is_some();
+            if pipe_scrubbed_stdout
+                && !ctx.env.contains_key("PYTHONUNBUFFERED")
+                && std::env::var_os("PYTHONUNBUFFERED").is_none()
+            {
+                cmd.env("PYTHONUNBUFFERED", "1");
+            }
+            cmd.stdout(if pipe_scrubbed_stdout {
+                Stdio::piped()
+            } else {
+                Stdio::inherit()
+            })
+            .stderr(Stdio::piped());
             let mut child = cmd.spawn().map_err(|e| Error::StepExecution {
                 step: name.to_string(),
                 source: e,
             })?;
-            let stderr = crate::engine::StderrTail::start(&mut child);
+            let scrubbed_stdout = active_scrubber
+                .map(|s| crate::secrets::ScrubbedStdout::start(&mut child, s.clone()));
+            let stderr = crate::engine::StderrTail::start_scrubbed(&mut child, active_scrubber);
             let status = crate::engine::wait_with_timeout(&mut child, ctx.timeout, name)?;
             if !status.success() {
+                if let Some(out) = scrubbed_stdout {
+                    out.wait(crate::engine::STDERR_GRACE);
+                }
                 return Err(Error::StepFailed {
                     step: String::new(), // runner rewrites with the step name
                     code: status.code().unwrap_or(1),
                     stderr: stderr.finish(),
                 });
+            }
+            if let Some(out) = scrubbed_stdout {
+                out.wait(crate::engine::STDERR_SETTLE);
             }
             stderr.settle();
             Ok(StepOutput {
@@ -5137,7 +5169,7 @@ fn run_process(
                 step: name.to_string(),
                 source: e,
             })?;
-            let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+            let stderr = ctx.scrubber.scrub(&String::from_utf8_lossy(&out.stderr));
             if !out.status.success() {
                 return Err(Error::StepFailed {
                     step: String::new(),
@@ -10528,6 +10560,7 @@ mod tests {
             packs: HashMap::new(),
             secrets: ResolvedStepSecrets::empty(),
             strip_env: no_strip_env(),
+            scrubber: no_scrubber(),
         }
     }
 
@@ -11015,6 +11048,81 @@ mod tests {
     }
 
     #[test]
+    fn run_process_capture_and_inherit_scrub_secrets() {
+        let dir = std::env::temp_dir();
+        let secret = "op-secret-value-887766";
+        let env = HashMap::from([("OP_SECRET".to_string(), secret.to_string())]);
+        let scrubber = crate::secrets::SecretScrubber::new(vec![secret.to_string()]);
+        let step_secrets = ResolvedStepSecrets::new(std::collections::BTreeMap::from([(
+            "OP_SECRET".to_string(),
+            secret.to_string(),
+        )]));
+        let ctx = OpContext {
+            dir: &dir,
+            db_path: &dir,
+            env: &env,
+            dotenv: no_dotenv(),
+            timeout: None,
+            cache: None,
+            packs: HashMap::new(),
+            secrets: &step_secrets,
+            strip_env: no_strip_env(),
+            scrubber: &scrubber,
+        };
+
+        // Capture success: stderr is scrubbed while structured stdout stays intact for the operator.
+        let ok = run_process(
+            "sh",
+            &[
+                "-c".to_string(),
+                "printf 'out=ok'; printf 'err=%s' \"$OP_SECRET\" >&2".to_string(),
+            ],
+            &ctx,
+            OutputMode::Capture,
+            "t",
+        )
+        .unwrap();
+        assert_eq!(ok.stdout.as_deref(), Some("out=ok"));
+        assert_eq!(ok.stderr, "err=***REDACTED***");
+
+        // Capture failure: StepFailed.stderr is scrubbed.
+        match run_process(
+            "sh",
+            &[
+                "-c".to_string(),
+                "printf 'boom=%s' \"$OP_SECRET\" >&2; exit 3".to_string(),
+            ],
+            &ctx,
+            OutputMode::Capture,
+            "t",
+        ) {
+            Err(Error::StepFailed { code, stderr, .. }) => {
+                assert_eq!(code, 3);
+                assert_eq!(stderr, "boom=***REDACTED***");
+            }
+            other => panic!("expected StepFailed, got {:?}", other.map(|_| ())),
+        }
+
+        // Inherit failure: StepFailed.stderr is scrubbed.
+        match run_process(
+            "sh",
+            &[
+                "-c".to_string(),
+                "printf 'inh=%s\\n' \"$OP_SECRET\" >&2; exit 4".to_string(),
+            ],
+            &ctx,
+            OutputMode::Inherit,
+            "t",
+        ) {
+            Err(Error::StepFailed { code, stderr, .. }) => {
+                assert_eq!(code, 4);
+                assert_eq!(stderr, "inh=***REDACTED***");
+            }
+            other => panic!("expected StepFailed, got {:?}", other.map(|_| ())),
+        }
+    }
+
+    #[test]
     fn a_failed_process_keeps_the_end_of_its_stderr_in_its_error() {
         let dir = std::env::temp_dir();
         let env = HashMap::new();
@@ -11241,6 +11349,7 @@ mod tests {
             packs: HashMap::new(),
             secrets: ResolvedStepSecrets::empty(),
             strip_env: no_strip_env(),
+            scrubber: no_scrubber(),
         };
         ParquetExport.run(&with, &ctx).unwrap();
         let dest: String = serde_yaml::from_value::<ParquetExportConfig>(with)
@@ -11453,6 +11562,7 @@ mod tests {
             packs: HashMap::new(),
             secrets: ResolvedStepSecrets::empty(),
             strip_env: no_strip_env(),
+            scrubber: no_scrubber(),
         };
         ParquetExport.run(&with, &ctx)
     }
@@ -11975,6 +12085,7 @@ out: build/records.jsonl
             packs: HashMap::new(),
             secrets: ResolvedStepSecrets::empty(),
             strip_env: no_strip_env(),
+            scrubber: no_scrubber(),
         };
         match Dlt.run(&with, &ctx) {
             Err(Error::ManifestValidation(m)) => assert_eq!(m, at_load),
@@ -14602,6 +14713,7 @@ out: build/records.jsonl
                     packs: HashMap::new(),
                     secrets: ResolvedStepSecrets::empty(),
                     strip_env: no_strip_env(),
+                    scrubber: no_scrubber(),
                 };
                 let err = op.run(&with, &ctx).expect_err(name).to_string();
                 assert!(
@@ -15861,6 +15973,7 @@ out: build/records.jsonl
                 packs: HashMap::new(),
                 secrets: ResolvedStepSecrets::empty(),
                 strip_env: no_strip_env(),
+                scrubber: no_scrubber(),
             },
         )
     }
@@ -17515,6 +17628,7 @@ produces: ["build/out.json"]
             packs: HashMap::new(),
             secrets: &secrets,
             strip_env: no_strip_env(),
+            scrubber: no_scrubber(),
         };
 
         assert_eq!(ctx.secret("API_KEY").unwrap(), "tok_12345678");

@@ -638,6 +638,7 @@ pub(crate) fn record_all(
     step_name: &str,
     env: &HashMap<String, String>,
     strip_env: &BTreeSet<String>,
+    scrubber: Option<&crate::secrets::SecretScrubber>,
 ) {
     let tools: Vec<&ToolConfig> = preconditions
         .iter()
@@ -660,10 +661,15 @@ pub(crate) fn record_all(
                 }
                 Err(e) => {
                     step_stamps.remove(&tool.stamp_key());
-                    terminal::eprintln_warning(format!(
+                    let msg = format!(
                         "{e} — the step ran, but its tool identity was not recorded, so it \
                          will run again"
-                    ));
+                    );
+                    if let Some(scrubber) = scrubber {
+                        terminal::eprintln_warning_scrubbed(msg, scrubber);
+                    } else {
+                        terminal::eprintln_warning(msg);
+                    }
                 }
             }
         }
@@ -1259,6 +1265,7 @@ mod tests {
                     packs: HashMap::new(),
                     secrets: crate::operator::ResolvedStepSecrets::empty(),
                     strip_env: crate::operator::no_strip_env(),
+                    scrubber: crate::operator::no_scrubber(),
                 },
             )
             .expect("the fetch succeeds");
@@ -1596,7 +1603,14 @@ mod tests {
     // Stand in for the runner: the step ran and succeeded, so its tool identities are
     // recorded. Every fresh verdict in the tests below is reached through this.
     fn step_ran(p: &Precondition, dir: &Path, step: &str, env: &HashMap<String, String>) {
-        record_all(std::slice::from_ref(p), dir, step, env, &BTreeSet::new());
+        record_all(
+            std::slice::from_ref(p),
+            dir,
+            step,
+            env,
+            &BTreeSet::new(),
+            None,
+        );
     }
 
     // A manifest step accepts the kind, and both halves of the declaration are required
@@ -1947,7 +1961,7 @@ mod tests {
         let both = vec![alpha.clone(), beta.clone()];
 
         let no_strip = BTreeSet::new();
-        record_all(&both, dir.path(), "describe", &empty_env(), &no_strip);
+        record_all(&both, dir.path(), "describe", &empty_env(), &no_strip, None);
         assert!(evaluate_all(&both, dir.path(), "describe", &empty_env(), &no_strip).unwrap());
 
         write_tool(&dir.path().join("bin/beta"), &banner("2.0.1"));
