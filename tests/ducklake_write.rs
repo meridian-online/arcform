@@ -343,17 +343,23 @@ fn publish_after_a_local_run_still_requires_the_credential() {
     let (code, stdout, stderr) = arc(p, &[], &[]);
     assert_eq!(code, Some(0), "arc run failed:\n{stdout}\n{stderr}");
 
-    // Nothing changed since, but the local publish is not the live one: the step runs
-    // again, and without the credential a required publish fails.
+    // Nothing changed since, but the local publish is not the live one: the publish step
+    // stays runnable, and without the credential `--publish` refuses before step 1 with
+    // exit 1 naming the step and its missing variables.
     let (code, stdout, stderr) = arc(p, &["--publish"], &[]);
-    assert_ne!(
+    assert_eq!(
         code,
-        Some(0),
-        "a required publish after a local one must not pass as fresh:\n{stdout}\n{stderr}"
+        Some(1),
+        "a required publish after a local one must fail before step 1 with exit 1:\n{stdout}\n{stderr}"
     );
-    assert_eq!(step_outcome(&stdout, "publish"), "ran");
     assert!(
-        stderr.contains("ARC_TEST_LAKE_KEY_ID") && stderr.contains("ARC_TEST_LAKE_SECRET"),
+        !stdout.contains("Skipped publish"),
+        "a required publish must not be skipped as fresh:\n{stdout}\n{stderr}"
+    );
+    assert!(
+        stderr.contains("publish")
+            && stderr.contains("ARC_TEST_LAKE_KEY_ID")
+            && stderr.contains("ARC_TEST_LAKE_SECRET"),
         "{stderr}"
     );
 }

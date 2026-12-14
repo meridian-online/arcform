@@ -231,6 +231,16 @@ pub enum Commands {
         /// than checking each file's presence and length.
         #[arg(long)]
         verify_assets: bool,
+
+        /// Read a JSON object of secret environment variables (UTF-8, max 1 MiB) from stdin
+        /// before running. Mutually exclusive with --secrets-file.
+        #[arg(long, conflicts_with = "secrets_file")]
+        secrets_stdin: bool,
+
+        /// Read secret environment variables from a JSON or dotenv file (must be mode 0600
+        /// or stricter on Unix). Mutually exclusive with --secrets-stdin.
+        #[arg(long, value_name = "PATH", conflicts_with = "secrets_stdin")]
+        secrets_file: Option<PathBuf>,
     },
 
     /// Run the Protocol's tests in tests.yaml against their fixture files, in a temporary copy
@@ -397,6 +407,53 @@ pub enum Commands {
     Assets {
         #[command(subcommand)]
         cmd: AssetsCmd,
+    },
+
+    /// Inspect declared secret environment variables for a Protocol.
+    Secrets {
+        #[command(subcommand)]
+        cmd: SecretsCmd,
+    },
+}
+
+/// The `arc secrets` verbs.
+#[derive(Subcommand)]
+pub enum SecretsCmd {
+    /// Check whether secret environment variables declared in arcform.yaml are set in
+    /// the environment or declared dotenv files. Never prints secret values. Exits 0
+    /// when every required secret is present, 1 when any required secret is missing.
+    Check {
+        /// Protocol directory (where arcform.yaml lives).
+        #[arg(long, default_value = ".")]
+        dir: PathBuf,
+
+        /// Evaluate for a named target declared in arcform.yaml's `targets:`.
+        /// Default: ARC_TARGET when set, else no target.
+        #[arg(long, value_name = "NAME")]
+        target: Option<String>,
+
+        /// Set a runtime parameter (repeatable). Format: KEY=VALUE.
+        /// Used with --runnable when evaluating step staleness.
+        #[arg(long = "param", value_name = "KEY=VALUE")]
+        params: Vec<String>,
+
+        /// Require publish steps to publish live (as `arc run --publish`), marking
+        /// publish credentials as required.
+        #[arg(long)]
+        publish: bool,
+
+        /// Check only secrets needed by steps that would run (skipping fresh steps,
+        /// matching `arc run --preflight-assets`).
+        #[arg(long)]
+        runnable: bool,
+
+        /// Treat all steps as runnable (as `arc run --force`), overriding --runnable staleness.
+        #[arg(long)]
+        force: bool,
+
+        /// Print the report as JSON.
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -2045,6 +2102,7 @@ fn print_preflight(
 }
 
 /// Execute the `arc run` command.
+#[allow(clippy::too_many_arguments)]
 pub fn run_pipeline(
     dir: &Path,
     force: bool,
@@ -2053,6 +2111,7 @@ pub fn run_pipeline(
     raw_params: &[String],
     assets: crate::runner::AssetRunOptions,
     target: Option<&str>,
+    secrets_input: Option<crate::secrets::SecretInput>,
 ) -> Result<()> {
     let cli_params = crate::runner::parse_params(raw_params)?;
     enter_protocol_dir(dir)?;
@@ -2062,7 +2121,7 @@ pub fn run_pipeline(
     manifest.select_target(dir, target)?;
     let engine = DuckDbEngine;
     let state = DuckDbStateBackend::for_protocol(&manifest, dir)?;
-    crate::runner::run_with_options(
+    crate::runner::run_with_secrets(
         dir,
         &engine,
         &state,
@@ -2072,6 +2131,7 @@ pub fn run_pipeline(
         fail_on_warn,
         assets,
         target,
+        secrets_input,
     )
 }
 
@@ -2366,6 +2426,8 @@ pub fn dispatch(cli: Cli) -> Result<()> {
             no_download_assets,
             offline,
             verify_assets,
+            secrets_stdin,
+            secrets_file,
         } => {
             if preflight_assets {
                 let cli_params = crate::runner::parse_params(&params)?;
@@ -2376,6 +2438,15 @@ pub fn dispatch(cli: Cli) -> Result<()> {
                     crate::runner::preflight_assets(&dir, force, &cli_params, target.as_deref())?;
                 print_preflight(&report, json, &mut std::io::stdout())
             } else {
+                // Read explicit secrets BEFORE `enter_protocol_dir` changes cwd, so a relative
+                // `--secrets-file` path resolves from the caller's working directory.
+                let secrets_input = if secrets_stdin {
+                    Some(crate::secrets::SecretInput::from_stdin()?)
+                } else if let Some(ref path) = secrets_file {
+                    Some(crate::secrets::SecretInput::from_file(path)?)
+                } else {
+                    None
+                };
                 let assets = crate::runner::AssetRunOptions {
                     download_assets,
                     no_download: no_download_assets || offline,
@@ -2390,6 +2461,7 @@ pub fn dispatch(cli: Cli) -> Result<()> {
                     &params,
                     assets,
                     target.as_deref(),
+                    secrets_input,
                 )
             }
         }
@@ -2422,6 +2494,89 @@ pub fn dispatch(cli: Cli) -> Result<()> {
         Commands::Table { cmd } => dispatch_table(cmd, &mut std::io::stdout()),
         Commands::Skills { cmd } => dispatch_skills(cmd, &mut std::io::stdout()),
         Commands::Assets { cmd } => dispatch_assets(cmd, &mut std::io::stdout()),
+        Commands::Secrets { cmd } => dispatch_secrets(cmd, &mut std::io::stdout()),
+    }
+}
+
+/// Execute an `arc secrets` verb.
+fn dispatch_secrets(cmd: SecretsCmd, out: &mut impl Write) -> Result<()> {
+    match cmd {
+        SecretsCmd::Check {
+            dir,
+            target,
+            params,
+            publish,
+            runnable,
+            force,
+            json,
+        } => {
+            let cli_params = crate::runner::parse_params(&params)?;
+            let target = crate::manifest::chosen_target(target);
+            enter_protocol_dir(&dir)?;
+            let dir = std::env::current_dir()?;
+            let report = crate::runner::check_secrets(
+                &dir,
+                target.as_deref(),
+                &cli_params,
+                publish,
+                runnable,
+                force,
+            )?;
+            if json {
+                let encoded =
+                    serde_json::to_string_pretty(&report).map_err(std::io::Error::other)?;
+                writeln!(out, "{encoded}")?;
+            } else if report.secrets.is_empty() {
+                writeln!(out, "No secrets declared in arcform.yaml.")?;
+            } else {
+                for entry in &report.secrets {
+                    let status = if entry.present {
+                        let source = match entry.source {
+                            Some(crate::secrets::SecretSourceKind::ProcessEnv) => "process_env",
+                            Some(crate::secrets::SecretSourceKind::SecretsStdin) => "secrets_stdin",
+                            Some(crate::secrets::SecretSourceKind::SecretsFile) => "secrets_file",
+                            Some(crate::secrets::SecretSourceKind::Dotenv) => "dotenv",
+                            None => "set",
+                        };
+                        format!("ok ({source})")
+                    } else if entry.required {
+                        "MISSING (required)".to_string()
+                    } else {
+                        "unset (optional)".to_string()
+                    };
+                    let where_list: Vec<&str> = entry
+                        .consumers
+                        .iter()
+                        .map(|c| c.where_used.as_str())
+                        .collect();
+                    writeln!(
+                        out,
+                        "  {}  {}  [{}]",
+                        entry.env_var,
+                        status,
+                        where_list.join(", ")
+                    )?;
+                }
+            }
+            if !report.missing_required.is_empty() {
+                let missing = report
+                    .secrets
+                    .iter()
+                    .filter(|s| s.required && !s.present)
+                    .map(|s| {
+                        let consumers: Vec<&str> =
+                            s.consumers.iter().map(|c| c.where_used.as_str()).collect();
+                        if consumers.is_empty() {
+                            s.env_var.clone()
+                        } else {
+                            format!("{} (needed by {})", s.env_var, consumers.join(", "))
+                        }
+                    })
+                    .collect();
+                return Err(Error::MissingSecrets { missing });
+            }
+            Ok(())
+        }
     }
 }
 

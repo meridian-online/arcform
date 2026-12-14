@@ -49,7 +49,7 @@ use std::path::{Path, PathBuf};
 
 /// Every type, constant and function `arcform::spec` re-exports, and the module that
 /// owns it. An `impl` on any of these names may only appear in its owning file.
-const EXPORTED: [(&str, &str); 140] = [
+const EXPORTED: [(&str, &str); 141] = [
     ("Manifest", "manifest.rs"),
     ("Step", "manifest.rs"),
     ("Severity", "manifest.rs"),
@@ -208,6 +208,7 @@ const EXPORTED: [(&str, &str); 140] = [
     ("SecretRequirement", "secrets.rs"),
     ("SecretConsumer", "secrets.rs"),
     ("DeclaredSecret", "secrets.rs"),
+    ("SecretSourceKind", "secrets.rs"),
     ("RequiredSecretExtension", "secrets.rs"),
     ("SecretPreludeOptions", "secrets.rs"),
     ("SecretPrelude", "secrets.rs"),
@@ -411,7 +412,7 @@ const MODULE_FILES: [&str; 94] = [
 /// `src/spec.rs`: editing an existing spec goes through the write path, which splices
 /// original bytes and never re-serialises. This freeze keeps any change to that
 /// arrangement a deliberate, version-visible act instead of a silent drift.
-const FROZEN_DERIVES: [(&str, &str, &[&str]); 97] = [
+const FROZEN_DERIVES: [(&str, &str, &[&str]); 98] = [
     (
         "words.rs",
         "Alias",
@@ -978,6 +979,20 @@ const FROZEN_DERIVES: [(&str, &str, &[&str]); 97] = [
             "Clone",
             "PartialEq",
             "Eq",
+            "Serialize",
+            "Deserialize",
+        ],
+    ),
+    (
+        "secrets.rs",
+        "SecretSourceKind",
+        &[
+            "Debug",
+            "Clone",
+            "Copy",
+            "PartialEq",
+            "Eq",
+            "Hash",
             "Serialize",
             "Deserialize",
         ],
@@ -2107,6 +2122,7 @@ fn exported_modules_declare_only_contracted_items() {
             "SecretRequirement",
             "SecretConsumer",
             "DeclaredSecret",
+            "SecretSourceKind",
             "RequiredSecretExtension",
             "SecretPreludeOptions",
             "SecretPrelude",

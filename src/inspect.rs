@@ -289,7 +289,7 @@ fn refused_extensions(
 ///
 /// Each connection's prelude is built by [`connection_prelude`] in
 /// [`PreludeMode::BestEffort`], forced read-only and with no `INSTALL`, from `env` (the
-/// `dotenv:` files, then the process environment). A connection is skipped, never
+/// process environment, then the manifest's `dotenv:` files). A connection is skipped, never
 /// fatal, and the reason recorded, when the prelude skips it (a declared credential
 /// unset, its extension not installed); when `arc run` would refuse its extension (a
 /// repository arc has pinned no key for, an extension not vetted, an installed file
@@ -377,8 +377,7 @@ fn attach_connections(
             continue;
         }
         let lookup = env.clone();
-        let secrets =
-            crate::runner::connection_scrub_list(&one, &HashMap::new(), &lookup, &prelude);
+        let secrets = crate::runner::connection_scrub_list(&one, &lookup, &prelude);
         let failed = prelude
             .attach_statements
             .iter()
@@ -2004,7 +2003,7 @@ mod tests {
             let (_, one) = one_connection_each(&manifest).pop().unwrap();
             let prelude = connection_prelude(&one, dir.path(), &env, &options).unwrap();
             assert!(prelude.secret_values.contains(&password.to_string()));
-            crate::runner::connection_scrub_list(&one, &HashMap::new(), &env, &prelude)
+            crate::runner::connection_scrub_list(&one, &env, &prelude)
         };
         assert!(!scrubbed("abc12").contains(&"abc12".to_string()));
         assert!(scrubbed("abcdef1234").contains(&"abcdef1234".to_string()));

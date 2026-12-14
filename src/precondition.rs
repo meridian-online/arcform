@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -157,11 +157,22 @@ impl Precondition {
     ///
     /// For `ModifiedWithin`: file issues return Ok(false) — stale, not error.
     /// For `Command`: execution errors return Err — pipeline halts.
+    #[cfg(test)]
     pub(crate) fn evaluate(
         &self,
         manifest_dir: &Path,
         step_name: &str,
         env: &HashMap<String, String>,
+    ) -> Result<bool> {
+        self.evaluate_isolated(manifest_dir, step_name, env, &BTreeSet::new())
+    }
+
+    pub(crate) fn evaluate_isolated(
+        &self,
+        manifest_dir: &Path,
+        step_name: &str,
+        env: &HashMap<String, String>,
+        strip_env: &BTreeSet<String>,
     ) -> Result<bool> {
         match self {
             Precondition::ModifiedAfter { modified_after } => {
@@ -260,10 +271,9 @@ impl Precondition {
                 }
             }
             Precondition::Command { command: cmd } => {
-                let output = crate::shell::command(cmd)
-                    .current_dir(manifest_dir)
-                    .envs(env)
-                    .output();
+                let mut command = crate::shell::command(cmd);
+                crate::secrets::strip_secret_vars(&mut command, strip_env);
+                let output = command.current_dir(manifest_dir).envs(env).output();
 
                 match output {
                     Ok(o) => Ok(o.status.success()),
@@ -278,7 +288,7 @@ impl Precondition {
                 // Observe first: an unidentifiable tool is an error whatever is on
                 // record, so a stamped step cannot outlive the thing it was stamped
                 // against.
-                let observed = tool.observe(manifest_dir, step_name, env)?;
+                let observed = tool.observe(manifest_dir, step_name, env, strip_env)?;
                 let recorded = recorded_identity(manifest_dir, step_name, &tool.stamp_key());
                 Ok(recorded.as_deref() == Some(observed.as_str()))
             }
@@ -484,6 +494,7 @@ impl ToolConfig {
         manifest_dir: &Path,
         step_name: &str,
         env: &HashMap<String, String>,
+        strip_env: &BTreeSet<String>,
     ) -> Result<String> {
         let resolved = self
             .resolve(manifest_dir, env)
@@ -500,7 +511,9 @@ impl ToolConfig {
         }
 
         let command = non_empty(&self.version).unwrap_or_default();
-        let output = crate::shell::command(command)
+        let mut cmd = crate::shell::command(command);
+        crate::secrets::strip_secret_vars(&mut cmd, strip_env);
+        let output = cmd
             .current_dir(manifest_dir)
             .envs(env)
             .env("ARC_TOOL", &resolved)
@@ -624,6 +637,7 @@ pub(crate) fn record_all(
     manifest_dir: &Path,
     step_name: &str,
     env: &HashMap<String, String>,
+    strip_env: &BTreeSet<String>,
 ) {
     let tools: Vec<&ToolConfig> = preconditions
         .iter()
@@ -640,7 +654,7 @@ pub(crate) fn record_all(
     {
         let step_stamps = stamps.entry(step_name.to_string()).or_default();
         for tool in tools {
-            match tool.observe(manifest_dir, step_name, env) {
+            match tool.observe(manifest_dir, step_name, env, strip_env) {
                 Ok(identity) => {
                     step_stamps.insert(tool.stamp_key(), identity);
                 }
@@ -741,9 +755,10 @@ pub(crate) fn evaluate_all(
     manifest_dir: &Path,
     step_name: &str,
     env: &HashMap<String, String>,
+    strip_env: &BTreeSet<String>,
 ) -> Result<bool> {
     for p in preconditions {
-        if !p.evaluate(manifest_dir, step_name, env)? {
+        if !p.evaluate_isolated(manifest_dir, step_name, env, strip_env)? {
             return Ok(false);
         }
     }
@@ -907,7 +922,17 @@ mod tests {
         fs::write(dir.path().join("b.json"), "{}").unwrap();
 
         let preconditions = vec![ma("a.json", "1h"), ma("b.json", "1h")];
-        assert!(evaluate_all(&preconditions, dir.path(), "test-step", &empty_env()).unwrap());
+        let no_strip = BTreeSet::new();
+        assert!(
+            evaluate_all(
+                &preconditions,
+                dir.path(),
+                "test-step",
+                &empty_env(),
+                &no_strip
+            )
+            .unwrap()
+        );
     }
 
     // AND semantics — one stale makes all stale.
@@ -917,7 +942,17 @@ mod tests {
         fs::write(dir.path().join("fresh.json"), "{}").unwrap();
 
         let preconditions = vec![ma("fresh.json", "1h"), ma("stale.json", "1h")];
-        assert!(!evaluate_all(&preconditions, dir.path(), "test-step", &empty_env()).unwrap());
+        let no_strip = BTreeSet::new();
+        assert!(
+            !evaluate_all(
+                &preconditions,
+                dir.path(),
+                "test-step",
+                &empty_env(),
+                &no_strip
+            )
+            .unwrap()
+        );
     }
 
     // command non-zero exit = stale (not error).
@@ -1223,6 +1258,7 @@ mod tests {
                     cache,
                     packs: HashMap::new(),
                     secrets: crate::operator::ResolvedStepSecrets::empty(),
+                    strip_env: crate::operator::no_strip_env(),
                 },
             )
             .expect("the fetch succeeds");
@@ -1560,7 +1596,7 @@ mod tests {
     // Stand in for the runner: the step ran and succeeded, so its tool identities are
     // recorded. Every fresh verdict in the tests below is reached through this.
     fn step_ran(p: &Precondition, dir: &Path, step: &str, env: &HashMap<String, String>) {
-        record_all(std::slice::from_ref(p), dir, step, env);
+        record_all(std::slice::from_ref(p), dir, step, env, &BTreeSet::new());
     }
 
     // A manifest step accepts the kind, and both halves of the declaration are required
@@ -1910,12 +1946,13 @@ mod tests {
         let beta = versioned("bin/beta");
         let both = vec![alpha.clone(), beta.clone()];
 
-        record_all(&both, dir.path(), "describe", &empty_env());
-        assert!(evaluate_all(&both, dir.path(), "describe", &empty_env()).unwrap());
+        let no_strip = BTreeSet::new();
+        record_all(&both, dir.path(), "describe", &empty_env(), &no_strip);
+        assert!(evaluate_all(&both, dir.path(), "describe", &empty_env(), &no_strip).unwrap());
 
         write_tool(&dir.path().join("bin/beta"), &banner("2.0.1"));
         assert!(
-            !evaluate_all(&both, dir.path(), "describe", &empty_env()).unwrap(),
+            !evaluate_all(&both, dir.path(), "describe", &empty_env(), &no_strip).unwrap(),
             "one moved tool is enough to make the step stale"
         );
         assert!(
