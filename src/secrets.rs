@@ -1202,10 +1202,20 @@ pub(crate) fn manifest_secret_extensions(manifest: &Manifest) -> Vec<RequiredSec
 pub(crate) const MAX_SECRETS_INPUT_BYTES: usize = 1024 * 1024;
 
 /// Secrets loaded from an explicit run channel (`--secrets-stdin` or `--secrets-file`).
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub(crate) struct SecretInput {
     source: SecretSourceKind,
     values: BTreeMap<String, String>,
+}
+
+impl std::fmt::Debug for SecretInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let keys: Vec<&str> = self.values.keys().map(String::as_str).collect();
+        f.debug_struct("SecretInput")
+            .field("source", &self.source)
+            .field("keys", &keys)
+            .finish()
+    }
 }
 
 impl SecretInput {
@@ -1391,12 +1401,28 @@ fn parse_secrets_dotenv(text: &str, path: &Path) -> Result<BTreeMap<String, Stri
 /// 2. Explicit secrets channel (`--secrets-stdin` or `--secrets-file`, if present and non-empty).
 /// 3. Manifest `dotenv:` files (if present and non-empty).
 ///
-/// Empty strings count as unset at every tier.
-#[derive(Debug, Clone)]
+/// Empty or whitespace-only strings count as unset at every tier.
+#[derive(Clone)]
 pub(crate) struct SecretResolver {
     process_env: Option<BTreeMap<String, String>>,
     explicit: Option<SecretInput>,
     dotenv: HashMap<String, String>,
+}
+
+impl std::fmt::Debug for SecretResolver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut dotenv_keys: Vec<&str> = self.dotenv.keys().map(String::as_str).collect();
+        dotenv_keys.sort_unstable();
+        let proc_keys: Option<Vec<&str>> = self
+            .process_env
+            .as_ref()
+            .map(|m| m.keys().map(String::as_str).collect());
+        f.debug_struct("SecretResolver")
+            .field("process_env_keys", &proc_keys)
+            .field("explicit", &self.explicit)
+            .field("dotenv_keys", &dotenv_keys)
+            .finish()
+    }
 }
 
 impl SecretResolver {
@@ -3437,6 +3463,16 @@ steps:
             Some("from-stdin-k5")
         );
         assert_eq!(resolver.resolve("MISSING"), None);
+
+        // Debug output must list variable names/sources only and never secret values.
+        let dbg_resolver = format!("{resolver:?}");
+        assert!(dbg_resolver.contains("K1"), "{dbg_resolver}");
+        for secret in ["from-proc", "from-stdin", "from-dotenv", "from-stdin-k5"] {
+            assert!(
+                !dbg_resolver.contains(secret),
+                "Debug leaked secret value {secret}: {dbg_resolver}"
+            );
+        }
     }
 
     #[test]

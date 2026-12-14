@@ -139,8 +139,8 @@ pub struct OpContext<'a> {
     /// `ARC_RUN_ID`, `ARC_PUBLISH`), passed through to subprocess operators.
     pub env: &'a HashMap<String, String>,
     /// The variables of the manifest's `dotenv:` files. Not passed to any subprocess:
-    /// an operator that reads a credential looks here, then in the process
-    /// environment.
+    /// credential lookups read `secrets` (process env > explicit `--secrets-stdin` /
+    /// `--secrets-file` > `dotenv:`), falling back to process env then `dotenv:` in tests.
     pub dotenv: &'a HashMap<String, String>,
     /// Step timeout, if any — enforced by `run_process` (Inherit mode).
     pub timeout: Option<Duration>,

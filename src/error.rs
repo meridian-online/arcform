@@ -1002,7 +1002,7 @@ impl Error {
             ))
             .with_causes(missing.iter().cloned())
             .with_hint(
-                "Set in environment, .env, or pass via --secrets-file / Brightfield Credentials.",
+                "Set in environment, .env, or pass via `arc run --secrets-file` / Brightfield Credentials (`arc secrets check` checks environment and declared dotenv files).",
             ),
             Error::InvalidSecretsInput(detail) => {
                 Diagnostic::new("invalid secrets input").with_cause(detail.clone())

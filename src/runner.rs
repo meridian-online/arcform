@@ -435,7 +435,6 @@ impl ConnectionSession {
     fn build(
         manifest: &Manifest,
         dir: &Path,
-        dotenv: &HashMap<String, String>,
         resolver: &crate::secrets::SecretResolver,
         engine: &dyn Engine,
         engine_version: Option<&semver::Version>,
@@ -482,7 +481,7 @@ impl ConnectionSession {
             .collect();
         Ok(ConnectionSession {
             prelude_sql: (!statements.is_empty()).then(|| statements.join("\n")),
-            secrets: connection_scrub_list(manifest, dotenv, &lookup, &prelude),
+            secrets: connection_scrub_list(manifest, &lookup, &prelude),
             env_vars: prelude.env_vars,
             temp_files: prelude.temp_files,
         })
@@ -495,10 +494,9 @@ impl ConnectionSession {
 /// environment as it is (`PGPASSWORD` and its kin), were not written by arc, so, as a
 /// dotenv value whose name looks secret, they are scrubbed only from the longer floor at
 /// which a chance match is unlikely, unless a connection also declares that value under
-/// `credentials:`. `lookup` is [`connection_lookup`] of `dotenv`.
+/// `credentials:`. `lookup` is [`SecretResolver::connection_env_map`] (or [`connection_lookup`]).
 pub(crate) fn connection_scrub_list(
     manifest: &Manifest,
-    dotenv: &HashMap<String, String>,
     lookup: &HashMap<String, String>,
     prelude: &crate::connection::ConnectionPrelude,
 ) -> Vec<String> {
@@ -521,7 +519,7 @@ pub(crate) fn connection_scrub_list(
     });
     let mut secrets = prelude_secrets;
     secrets.extend(
-        ambient_connection_secrets(manifest, dotenv)
+        ambient_connection_secrets_with_lookup(manifest, |var| lookup.get(var).cloned())
             .into_iter()
             .filter(|v| v.len() >= crate::engine::MIN_HEURISTIC_SECRET_LEN),
     );
@@ -1275,7 +1273,6 @@ pub(crate) fn run_with_secrets(
     let session = ConnectionSession::build(
         &manifest,
         dir,
-        &dotenv_vars,
         &secret_resolver,
         engine,
         engine_version.as_ref(),
@@ -2876,9 +2873,12 @@ fn send_notify(
 
 /// Every secret value a run's connections can put in front of DuckDB: each credential
 /// the session prelude reads, and the value of each variable a connection's extension
-/// reads a secret from by itself (`PGPASSWORD` for Postgres), from the dotenv files or
-/// else the process environment. Empty values are left out.
-fn connection_secrets(manifest: &Manifest, dotenv: &HashMap<String, String>) -> Vec<String> {
+/// reads a secret from by itself (`PGPASSWORD` for Postgres), resolved through `lookup`.
+/// Empty values are left out.
+fn connection_secrets_with_lookup(
+    manifest: &Manifest,
+    lookup: &HashMap<String, String>,
+) -> Vec<String> {
     use crate::connection::{PreludeMode, PreludeOptions, connection_prelude};
     if manifest.connections.is_empty() && crate::introspect::engine_is_duckdb(&manifest.engine) {
         return Vec::new();
@@ -2887,7 +2887,7 @@ fn connection_secrets(manifest: &Manifest, dotenv: &HashMap<String, String>) -> 
     let mut out = connection_prelude(
         manifest,
         Path::new(""),
-        &connection_lookup(dotenv),
+        lookup,
         &PreludeOptions {
             mode: PreludeMode::BestEffort,
             force_read_only: false,
@@ -2898,21 +2898,27 @@ fn connection_secrets(manifest: &Manifest, dotenv: &HashMap<String, String>) -> 
     )
     .map(|prelude| prelude.secret_values)
     .unwrap_or_default();
-    out.extend(ambient_connection_secrets(manifest, dotenv));
+    out.extend(ambient_connection_secrets_with_lookup(manifest, |var| {
+        lookup.get(var).cloned()
+    }));
     out.sort();
     out.dedup();
     out
 }
 
+#[cfg(all(test, feature = "http-fetch"))]
+fn connection_secrets(manifest: &Manifest, dotenv: &HashMap<String, String>) -> Vec<String> {
+    connection_secrets_with_lookup(manifest, &connection_lookup(dotenv))
+}
+
 /// The values of the environment variables a connection's extension reads by itself
-/// (`PGPASSWORD` and its kin), from the dotenv files or else the process environment: for
-/// the connection `engine:` implies, every one of its type's, and for a declared connection
-/// only those standing in for a credential slot it does not declare. A connection that
-/// names its own password never reads `PGPASSWORD`, so a value left in the shell is not one
-/// of its secrets.
-pub(crate) fn ambient_connection_secrets(
+/// (`PGPASSWORD` and its kin), resolved through `lookup`: for the connection `engine:`
+/// implies, every one of its type's, and for a declared connection only those standing in
+/// for a credential slot it does not declare. A connection that names its own password
+/// never reads `PGPASSWORD`, so a value left in the shell is not one of its secrets.
+fn ambient_connection_secrets_with_lookup(
     manifest: &Manifest,
-    dotenv: &HashMap<String, String>,
+    lookup: impl Fn(&str) -> Option<String>,
 ) -> Vec<String> {
     use crate::connection::{ConnectionType, ambient_secret_env_vars, ambient_secret_slot};
     let declared = manifest
@@ -2926,31 +2932,47 @@ pub(crate) fn ambient_connection_secrets(
             if credentials.is_some_and(|c| c.contains_key(ambient_secret_slot(var))) {
                 continue;
             }
-            out.extend(resolve_env_value(dotenv, var).filter(|v| !v.is_empty()));
+            out.extend(lookup(var).filter(|v| !v.trim().is_empty()));
         }
     }
     out
 }
 
-/// The values a public run log must not carry: each credential's `key_id` and
-/// `secret` (from the dotenv files or else the process environment), every
-/// dotenv value whose name looks secret, and every secret a connection can use
-/// ([`connection_secrets`]). An endpoint, region or account id is not one, and nor is
-/// an ordinary dotenv param, which the public copy redacts anyway.
+/// [`ambient_connection_secrets_with_lookup`] reading process env then `dotenv:`.
+pub(crate) fn ambient_connection_secrets(
+    manifest: &Manifest,
+    dotenv: &HashMap<String, String>,
+) -> Vec<String> {
+    ambient_connection_secrets_with_lookup(manifest, |var| resolve_env_value(dotenv, var))
+}
+
+/// The values a public run log must not carry: each credential's sensitive values (from
+/// process env, explicit `--secrets-stdin`/`--secrets-file`, or `dotenv:`), every dotenv
+/// value whose name looks secret, and every secret (declared or ambient) a connection can
+/// use ([`connection_secrets_with_lookup`]). An endpoint, region or account id is not one,
+/// and nor is an ordinary dotenv param, which the public copy redacts anyway.
 #[cfg(feature = "http-fetch")]
 fn record_secrets_with_resolver(
     manifest: &Manifest,
     dotenv: &HashMap<String, String>,
     resolver: &crate::secrets::SecretResolver,
 ) -> Vec<String> {
-    let mut out = record_secrets(manifest, dotenv);
+    let mut out: Vec<String> = dotenv
+        .iter()
+        .filter(|(name, _)| contract::is_secret_key(name))
+        .map(|(_, v)| v.clone())
+        .collect();
+    out.extend(connection_secrets_with_lookup(
+        manifest,
+        &resolver.connection_env_map(),
+    ));
     out.extend(resolver.resolved_sensitive_values(manifest));
     out.sort();
     out.dedup();
     out
 }
 
-#[cfg(feature = "http-fetch")]
+#[cfg(all(test, feature = "http-fetch"))]
 fn record_secrets(manifest: &Manifest, dotenv: &HashMap<String, String>) -> Vec<String> {
     let mut out: Vec<String> = dotenv
         .iter()
@@ -14848,6 +14870,41 @@ steps:
         assert!(
             public_record(leaked.to_string().as_bytes(), dir.path(), &secrets, false).is_err(),
             "public_record must refuse a record containing a stdin-supplied secret"
+        );
+    }
+
+    #[cfg(feature = "http-fetch")]
+    #[test]
+    fn record_secrets_with_resolver_refuses_stdin_ambient_connection_secret_in_public_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let yaml = r#"name: pg_ambient_stdin_test
+engine: postgres
+db: p.duckdb
+steps:
+  - name: q
+    sql: models/q.sql
+"#;
+        setup_project(dir.path(), yaml, &[("models/q.sql", "SELECT 1;\n")]);
+        let manifest = Manifest::load(dir.path()).unwrap();
+        let dotenv = HashMap::new();
+        let input = crate::secrets::SecretInput::from_stdin_reader(
+            br#"{"PGPASSWORD": "stdin-ambient-pg-password-9999"}"#.as_slice(),
+        )
+        .unwrap();
+        let resolver = crate::secrets::SecretResolver::new(Some(input), dotenv.clone());
+        let secrets = record_secrets_with_resolver(&manifest, &dotenv, &resolver);
+        assert!(
+            secrets
+                .iter()
+                .any(|s| s == "stdin-ambient-pg-password-9999"),
+            "stdin-supplied ambient PGPASSWORD must enter record_secrets_with_resolver: {secrets:?}"
+        );
+        let leaked = serde_json::json!({
+            "run": { "note": "leaked stdin-ambient-pg-password-9999 here" }
+        });
+        assert!(
+            public_record(leaked.to_string().as_bytes(), dir.path(), &secrets, false).is_err(),
+            "public_record must refuse a record containing a stdin-supplied ambient connection secret"
         );
     }
 
