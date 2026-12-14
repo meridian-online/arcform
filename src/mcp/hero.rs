@@ -478,7 +478,8 @@ fn operation_search_schema() -> Value {
 /// names the one table read. `arguments` is an object, absent when the
 /// operation takes none. `description` is a string, absent for a step with none,
 /// as `--description` is. The answer names the step and its model, with what the
-/// operation says of the recording under `notes`, empty when it says nothing. A
+/// operation says of the recording under `notes` (empty when it says nothing)
+/// and `extensions` when the operation declares non-static DuckDB extensions. A
 /// refusal is an error result naming what was wrong, with the Protocol's
 /// directory untouched.
 fn operation_record(args: &Value) -> ToolResult {
@@ -520,11 +521,7 @@ fn operation_record(args: &Value) -> ToolResult {
     };
     let recorded =
         crate::record::record_operation(&dir, &request, &history).map_err(|e| e.to_string())?;
-    Ok(ToolOutput::json(json!({
-        "step": name,
-        "model": recorded.model.display().to_string(),
-        "notes": recorded.notes,
-    })))
+    Ok(ToolOutput::json(recorded.to_json(name)))
 }
 
 /// The local-history store as a tool of `arc mcp` opens it: the conventional
@@ -989,7 +986,7 @@ fn sql_rewrite_schema() -> Value {
     json!({
         "type": "object",
         "properties": {
-            "sql": { "type": "string", "description": "The new SQL: one statement or a script of several, as typed. It may be the model's current text, edited; arc reads off its own header and `CREATE OR REPLACE TABLE` line." },
+            "sql": { "type": "string", "description": "The new SQL: one statement or a script of several, as typed. It may be the model's current text, edited; arc reads off its own header, operation-emitted `LOAD` lines and `CREATE OR REPLACE TABLE` line." },
             "step": { "type": "string", "description": "The name of the SQL step whose model is rewritten." },
             "dir": { "type": "string", "description": "Protocol directory (where arcform.yaml lives). Defaults to the current directory." }
         },
@@ -1541,7 +1538,7 @@ pub(super) fn tools() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "sql_rewrite",
-            description: "Rewrite an existing SQL step's model in place from new SQL; the step keeps its name, its place in arcform.yaml and its file. A statement sql_recognise reads as an operation is written as that operation's generated model, header and operation record included. Any other statement, an edit past what the step's operation covers among them, makes the file the explorer's own SQL with no `-- generated:` line (a SELECT behind `CREATE OR REPLACE TABLE \"<step>\" AS`); a script of several statements is written as typed. DuckDB parses the SQL first; the text the file held is kept in history. Runs nothing.",
+            description: "Rewrite an existing SQL step's model in place from new SQL; the step keeps its name, its place in arcform.yaml and its file. A statement sql_recognise reads as an operation (including one preceded by leading `LOAD` lines matching the operation's own extensions) is written as that operation's generated model, header and operation record included, and syncs the operation's own `extensions:` on the step in arcform.yaml while keeping any user-declared extensions. Any other statement, an edit past what the step's operation covers among them, makes the file the explorer's own SQL with no `-- generated:` line (a SELECT behind `CREATE OR REPLACE TABLE \"<step>\" AS`), leaving `step.extensions` intact; any other script of several statements (including one with unrelated leading `LOAD` lines) is written as typed. DuckDB parses the SQL first; the text the file held is kept in history. Runs nothing.",
             input_schema: sql_rewrite_schema,
             handler: sql_rewrite,
             annotations: Annotations::EDITS,

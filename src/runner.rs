@@ -42,18 +42,17 @@ pub(crate) fn load_dotenv_files(dir: &Path, dotenv_paths: &[String]) -> HashMap<
     vars
 }
 
-/// A credential or setting a run reads by name: the `dotenv:` files' value when set and
-/// not blank, else the process environment's when not blank. A blank (empty or
+/// A credential or setting a run reads by name: the process environment's value when set
+/// and not blank, else the `dotenv:` files' value when not blank. A blank (empty or
 /// whitespace-only) value is unset wherever it comes from, so a CI secret expanded from
-/// nothing is reported missing rather than used. The one lookup a connection, a publish
-/// credential and a run log's secrets share.
+/// nothing is reported missing rather than used. Matches [`crate::secrets::SecretResolver`]'s
+/// precedence (process env > explicit secrets channel > `dotenv:`).
 pub(crate) fn resolve_env_value(dotenv: &HashMap<String, String>, var: &str) -> Option<String> {
     let present = |v: &String| !v.trim().is_empty();
-    dotenv
-        .get(var)
-        .cloned()
+    std::env::var(var)
+        .ok()
         .filter(present)
-        .or_else(|| std::env::var(var).ok().filter(present))
+        .or_else(|| dotenv.get(var).cloned().filter(present))
 }
 
 /// Every name the `dotenv:` files or the process environment set, each with the value
@@ -186,6 +185,105 @@ fn random_unit() -> f64 {
     (bits as f64 / (1u64 << 53) as f64) * 2.0 - 1.0
 }
 
+/// Build `base` extended with only the secret environment variables explicitly declared on
+/// a `command:` step, command hook, or `op: uv@1` step.
+fn env_with_step_secrets(
+    base: &HashMap<String, String>,
+    step_secrets: &[String],
+    resolver: &crate::secrets::SecretResolver,
+) -> HashMap<String, String> {
+    let mut env = base.clone();
+    for var in step_secrets {
+        if let Some(val) = resolver.resolve_value(var) {
+            env.insert(var.clone(), val);
+        }
+    }
+    env
+}
+
+/// Combined connection prelude + per-step DuckDB `CREATE TEMP SECRET` prelude for one SQL
+/// step, check, measure, or SQL hook.
+struct StepSqlSession<'a> {
+    prelude_sql: Option<String>,
+    env_vars: &'a std::collections::BTreeMap<String, String>,
+    temp_files: &'a [crate::connection::PreludeTempFile],
+    secrets_to_scrub: Vec<String>,
+    strip_env_vars: &'a std::collections::BTreeSet<String>,
+}
+
+impl<'a> StepSqlSession<'a> {
+    #[allow(clippy::too_many_arguments)]
+    fn for_step(
+        manifest: &Manifest,
+        step: &crate::manifest::Step,
+        session: &'a ConnectionSession,
+        resolver: &crate::secrets::SecretResolver,
+        engine: &dyn Engine,
+        extensions: &mut ExtensionRecheck,
+        strip_env_vars: &'a std::collections::BTreeSet<String>,
+    ) -> Result<Self> {
+        if step.secrets.is_empty() {
+            return Ok(Self {
+                prelude_sql: session.prelude_sql.clone(),
+                env_vars: &session.env_vars,
+                temp_files: &session.temp_files,
+                secrets_to_scrub: session.secrets.clone(),
+                strip_env_vars,
+            });
+        }
+        let statically_linked = extensions.statically_linked(engine).clone();
+        let secret_prelude = crate::secrets::build_secret_prelude(
+            manifest,
+            &step.secrets,
+            &crate::secrets::SecretPreludeOptions {
+                include_install: true,
+                statically_linked,
+            },
+            &|var| resolver.resolve_value(var),
+        )?;
+        if !secret_prelude.missing.is_empty() {
+            let missing = secret_prelude
+                .missing
+                .into_iter()
+                .map(|v| format!("{v} (needed by step '{}')", step.name))
+                .collect();
+            return Err(Error::MissingSecrets { missing });
+        }
+
+        let mut parts: Vec<String> = Vec::new();
+        if let Some(ref conn_sql) = session.prelude_sql {
+            parts.push(conn_sql.clone());
+        }
+        parts.extend(secret_prelude.install_statements);
+        parts.extend(secret_prelude.secret_statements);
+
+        let mut secrets_to_scrub = session.secrets.clone();
+        for val in secret_prelude.secret_values {
+            if !secrets_to_scrub.contains(&val) {
+                secrets_to_scrub.push(val);
+            }
+        }
+
+        Ok(Self {
+            prelude_sql: (!parts.is_empty()).then(|| parts.join("\n")),
+            env_vars: &session.env_vars,
+            temp_files: &session.temp_files,
+            secrets_to_scrub,
+            strip_env_vars,
+        })
+    }
+
+    fn extra(&self) -> SqlExecutionExtra<'_> {
+        SqlExecutionExtra {
+            prelude_sql: self.prelude_sql.as_deref(),
+            env_vars: self.env_vars,
+            temp_files: self.temp_files,
+            secrets_to_scrub: &self.secrets_to_scrub,
+            strip_env_vars: self.strip_env_vars,
+        }
+    }
+}
+
 /// Execute the lifecycle hook in `slot`.
 ///
 /// Hooks use the Engine's execute paths (SQL or command) with the given env vars. A SQL
@@ -195,20 +293,34 @@ fn random_unit() -> f64 {
 fn execute_hook(
     slot: &str,
     hook: &crate::manifest::Step,
+    manifest: &Manifest,
     engine: &dyn Engine,
     extensions: &mut ExtensionRecheck,
     db_path: &Path,
     dir: &Path,
     env: &HashMap<String, String>,
-    extra: SqlExecutionExtra<'_>,
+    session: &ConnectionSession,
+    resolver: &crate::secrets::SecretResolver,
+    strip_env: &std::collections::BTreeSet<String>,
 ) -> Result<()> {
     if let Some(source) = ProtocolSql::hook(slot, hook, dir) {
         let prepared = check_and_prepare(extensions, engine, &source)?;
+        let step_session = StepSqlSession::for_step(
+            manifest, hook, session, resolver, engine, extensions, strip_env,
+        )?;
         execute_prepared_sql(
-            engine, db_path, &source, &prepared, env, None, extensions, extra,
+            engine,
+            db_path,
+            &source,
+            &prepared,
+            env,
+            None,
+            extensions,
+            step_session.extra(),
         )?;
     } else if let Some(ref command) = hook.command {
-        engine.execute_command(command, env, false, None)?;
+        let hook_env = env_with_step_secrets(env, &hook.secrets, resolver);
+        engine.execute_command(command, &hook_env, strip_env, false, None)?;
     }
     Ok(())
 }
@@ -323,7 +435,7 @@ impl ConnectionSession {
     fn build(
         manifest: &Manifest,
         dir: &Path,
-        dotenv: &HashMap<String, String>,
+        resolver: &crate::secrets::SecretResolver,
         engine: &dyn Engine,
         engine_version: Option<&semver::Version>,
         extensions: &mut ExtensionRecheck,
@@ -338,7 +450,7 @@ impl ConnectionSession {
             return Ok(Self::default());
         }
         let statically_linked = extensions.statically_linked(engine).clone();
-        let lookup = connection_lookup(dotenv);
+        let lookup = resolver.connection_env_map();
         let prelude = connection_prelude(
             manifest,
             dir,
@@ -369,19 +481,10 @@ impl ConnectionSession {
             .collect();
         Ok(ConnectionSession {
             prelude_sql: (!statements.is_empty()).then(|| statements.join("\n")),
-            secrets: connection_scrub_list(manifest, dotenv, &lookup, &prelude),
+            secrets: connection_scrub_list(manifest, &lookup, &prelude),
             env_vars: prelude.env_vars,
             temp_files: prelude.temp_files,
         })
-    }
-
-    fn extra(&self) -> SqlExecutionExtra<'_> {
-        SqlExecutionExtra {
-            prelude_sql: self.prelude_sql.as_deref(),
-            env_vars: &self.env_vars,
-            temp_files: &self.temp_files,
-            secrets_to_scrub: &self.secrets,
-        }
     }
 }
 
@@ -391,10 +494,9 @@ impl ConnectionSession {
 /// environment as it is (`PGPASSWORD` and its kin), were not written by arc, so, as a
 /// dotenv value whose name looks secret, they are scrubbed only from the longer floor at
 /// which a chance match is unlikely, unless a connection also declares that value under
-/// `credentials:`. `lookup` is [`connection_lookup`] of `dotenv`.
+/// `credentials:`. `lookup` is [`SecretResolver::connection_env_map`] (or [`connection_lookup`]).
 pub(crate) fn connection_scrub_list(
     manifest: &Manifest,
-    dotenv: &HashMap<String, String>,
     lookup: &HashMap<String, String>,
     prelude: &crate::connection::ConnectionPrelude,
 ) -> Vec<String> {
@@ -417,7 +519,7 @@ pub(crate) fn connection_scrub_list(
     });
     let mut secrets = prelude_secrets;
     secrets.extend(
-        ambient_connection_secrets(manifest, dotenv)
+        ambient_connection_secrets_with_lookup(manifest, |var| lookup.get(var).cloned())
             .into_iter()
             .filter(|v| v.len() >= crate::engine::MIN_HEURISTIC_SECRET_LEN),
     );
@@ -1044,6 +1146,35 @@ pub fn run_with_options(
     assets: AssetRunOptions,
     target: Option<&str>,
 ) -> Result<()> {
+    run_with_secrets(
+        dir,
+        engine,
+        state,
+        force,
+        cli_params,
+        publish,
+        fail_on_warn,
+        assets,
+        target,
+        None,
+    )
+}
+
+/// [`run_with_options`] with an optional explicit secrets channel (`--secrets-stdin` or
+/// `--secrets-file`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_with_secrets(
+    dir: &Path,
+    engine: &dyn Engine,
+    state: &dyn StateBackend,
+    force: bool,
+    cli_params: &[(String, String)],
+    publish: bool,
+    fail_on_warn: bool,
+    assets: AssetRunOptions,
+    target: Option<&str>,
+    secrets_input: Option<crate::secrets::SecretInput>,
+) -> Result<()> {
     let mut manifest = Manifest::load(dir)?;
     manifest.select_target(dir, target)?;
     let publish = publish || manifest.publish_required();
@@ -1146,9 +1277,6 @@ pub fn run_with_options(
             info.version.as_ref(),
         );
     }
-    // Fail closed before step 1 when a manifest declares step/hook secrets that runtime
-    // execution does not yet inject, so a secret-bearing step never runs unauthenticated.
-    crate::secrets::refuse_unwired_step_secrets(&manifest)?;
     let stdout_style = terminal::Style::stdout();
     if manifest.steps.is_empty() {
         println!("{}", stdout_style.dimmed("No steps defined."));
@@ -1179,6 +1307,11 @@ pub fn run_with_options(
     let dotenv_vars = load_dotenv_files(dir, &manifest.dotenv);
     let resolved_params = resolve_params(&manifest.params, &dotenv_vars, cli_params)?;
     let mut env_map = resolved_params.clone();
+    // Union of every secret variable declared anywhere in the manifest (stripped from every
+    // child process before per-step re-injection), plus the unified secret resolver
+    // (Process env > --secrets-stdin / --secrets-file > dotenv:).
+    let all_declared_secret_vars = crate::secrets::all_declared_secret_vars(&manifest)?;
+    let secret_resolver = crate::secrets::SecretResolver::new(secrets_input, dotenv_vars.clone());
     // Each connection's non-secret settings, for the steps' config hashes.
     let descriptors = connection_descriptors(&manifest, dir);
     // The connections' session prelude, checked before anything is initialised, so a run
@@ -1187,7 +1320,7 @@ pub fn run_with_options(
     let session = ConnectionSession::build(
         &manifest,
         dir,
-        &dotenv_vars,
+        &secret_resolver,
         engine,
         engine_version.as_ref(),
         &mut extensions,
@@ -1272,9 +1405,22 @@ pub fn run_with_options(
         &all_produced,
         force,
         Some(&env_map),
+        &all_declared_secret_vars,
         &resolved_params,
         &pack_plan,
     )?;
+
+    // Refuse before step 1 (and before downloading packs or running hooks) if any required
+    // secret for runnable steps, lifecycle hooks, or active connections is missing or empty.
+    if let Err(e) = crate::secrets::check_missing_secrets(
+        &manifest,
+        &staleness.stale,
+        publish,
+        &secret_resolver,
+    ) {
+        let _ = state.finish_run(&run_id, 0, "error", 0);
+        return Err(e);
+    }
 
     // Every pack a step that will run needs, present and checked before the first step:
     // downloaded where the run may, refused by name where it may not. A step that is
@@ -1353,12 +1499,15 @@ pub fn run_with_options(
         if let Err(e) = execute_hook(
             "on_init",
             init_hook,
+            &manifest,
             engine,
             &mut extensions,
             &db_path,
             dir,
             &env_map,
-            session.extra(),
+            &session,
+            &secret_resolver,
+            &all_declared_secret_vars,
         ) {
             print_hook_result(
                 stdout_style,
@@ -1621,22 +1770,33 @@ pub fn run_with_options(
                     && let Some(source) = ProtocolSql::step(step, dir)
                 {
                     // The wrapper counts and samples the check's rows.
-                    run_step_query(
-                        step,
-                        &source,
-                        dir,
-                        engine,
+                    StepSqlSession::for_step(
                         &manifest,
-                        &local_catalog,
+                        step,
+                        &session,
+                        &secret_resolver,
+                        engine,
                         &mut extensions,
-                        &db_path,
-                        &env_map,
-                        step_timeout,
-                        &run_measures,
-                        &run_history,
-                        session.extra(),
-                        |query, ctx| check::run_check(step, query, ctx),
+                        &all_declared_secret_vars,
                     )
+                    .and_then(|step_session| {
+                        run_step_query(
+                            step,
+                            &source,
+                            dir,
+                            engine,
+                            &manifest,
+                            &local_catalog,
+                            &mut extensions,
+                            &db_path,
+                            &env_map,
+                            step_timeout,
+                            &run_measures,
+                            &run_history,
+                            step_session.extra(),
+                            |query, ctx| check::run_check(step, query, ctx),
+                        )
+                    })
                     .and_then(|section| {
                         let passed = section.success;
                         let severity = step.severity_or_default();
@@ -1663,22 +1823,33 @@ pub fn run_with_options(
                     && let Some(source) = ProtocolSql::step(step, dir)
                 {
                     // The wrapper hands back the one row the measure must return.
-                    run_step_query(
-                        step,
-                        &source,
-                        dir,
-                        engine,
+                    StepSqlSession::for_step(
                         &manifest,
-                        &local_catalog,
+                        step,
+                        &session,
+                        &secret_resolver,
+                        engine,
                         &mut extensions,
-                        &db_path,
-                        &env_map,
-                        step_timeout,
-                        &run_measures,
-                        &run_history,
-                        session.extra(),
-                        |query, ctx| check::run_measure(step, query, ctx),
+                        &all_declared_secret_vars,
                     )
+                    .and_then(|step_session| {
+                        run_step_query(
+                            step,
+                            &source,
+                            dir,
+                            engine,
+                            &manifest,
+                            &local_catalog,
+                            &mut extensions,
+                            &db_path,
+                            &env_map,
+                            step_timeout,
+                            &run_measures,
+                            &run_history,
+                            step_session.extra(),
+                            |query, ctx| check::run_measure(step, query, ctx),
+                        )
+                    })
                     .map(|values| {
                         measured = values;
                         StepOutput {
@@ -1691,6 +1862,15 @@ pub fn run_with_options(
                     // Before each attempt: a step earlier in the run, or an earlier attempt of
                     // this one, can have written over the file since a check read it.
                     check_and_prepare(&mut extensions, engine, &source).and_then(|prepared| {
+                        let step_session = StepSqlSession::for_step(
+                            &manifest,
+                            step,
+                            &session,
+                            &secret_resolver,
+                            engine,
+                            &mut extensions,
+                            &all_declared_secret_vars,
+                        )?;
                         // A step on a connection runs its one query there, through the
                         // connection's extension, and lands the result in a local table.
                         if let Some((alias, kind)) =
@@ -1721,7 +1901,7 @@ pub fn run_with_options(
                                 &env_map,
                                 step_timeout,
                                 &mut extensions,
-                                session.extra(),
+                                step_session.extra(),
                             );
                         }
                         let prepared = if rerun_owned_rename {
@@ -1755,34 +1935,67 @@ pub fn run_with_options(
                             &env_map,
                             step_timeout,
                             &mut extensions,
-                            session.extra(),
+                            step_session.extra(),
                         )
                     })
                 } else if let Some(ref op_ref) = step.op {
-                    match operator::resolve(op_ref)
+                    operator::resolve(op_ref)
                         .and_then(|op| Ok((op, pack_plan.resolved_for_step(&step.name)?)))
-                    {
-                        Ok((op, packs)) => {
+                        .and_then(|(op, packs)| {
+                            let with = step.with.clone().unwrap_or(serde_yaml::Value::Null);
+                            let (step_env_owned, step_secrets) = if op.name() == "uv" {
+                                (
+                                    Some(env_with_step_secrets(
+                                        &env_map,
+                                        &step.secrets,
+                                        &secret_resolver,
+                                    )),
+                                    secret_resolver.resolve_step_secrets(
+                                        step.secrets.iter().map(String::as_str),
+                                    ),
+                                )
+                            } else {
+                                let reqs = op.required_secrets(&with)?;
+                                let effective_reqs = if reqs.is_empty() {
+                                    crate::secrets::legacy_ducklake_credential_slots(step, publish)
+                                } else {
+                                    reqs
+                                };
+                                (
+                                    None,
+                                    secret_resolver.resolve_step_secrets(
+                                        effective_reqs.iter().map(|r| r.env_var.as_str()),
+                                    ),
+                                )
+                            };
+                            let op_env = step_env_owned.as_ref().unwrap_or(&env_map);
                             // The dotenv variables ride separately, for an operator
                             // that asks for a credential by name; `env` is the run's
-                            // own, and is all a spawned process inherits.
+                            // own (plus declared `step.secrets` for `uv@1`), and
+                            // `strip_env` clears every other declared secret from child
+                            // processes.
                             let ctx = operator::OpContext {
                                 dir,
                                 db_path: db_path.as_path(),
-                                env: &env_map,
+                                env: op_env,
                                 dotenv: &dotenv_vars,
                                 timeout: step_timeout,
                                 cache: fetch_cache.as_ref(),
                                 packs,
-                                secrets: operator::ResolvedStepSecrets::empty(),
+                                secrets: &step_secrets,
+                                strip_env: &all_declared_secret_vars,
                             };
-                            let with = step.with.clone().unwrap_or(serde_yaml::Value::Null);
                             op.run(&with, &ctx)
-                        }
-                        Err(e) => Err(e),
-                    }
+                        })
                 } else if let Some(ref command) = step.command {
-                    engine.execute_command(command, &env_map, capture_stdout, step_timeout)
+                    let step_env = env_with_step_secrets(&env_map, &step.secrets, &secret_resolver);
+                    engine.execute_command(
+                        command,
+                        &step_env,
+                        &all_declared_secret_vars,
+                        capture_stdout,
+                        step_timeout,
+                    )
                 } else {
                     unreachable!("validation ensures sql, command, or op is present")
                 };
@@ -1919,7 +2132,13 @@ pub fn run_with_options(
                         // identity the next run compares against. Recorded here rather
                         // than at plan time so a step that was un-skipped and then never
                         // reached keeps its old identity and runs again.
-                        precondition::record_all(&step.preconditions, dir, &step.name, &env_map);
+                        precondition::record_all(
+                            &step.preconditions,
+                            dir,
+                            &step.name,
+                            &env_map,
+                            &all_declared_secret_vars,
+                        );
 
                         // If this step captures output, inject it as ARC_PARAM_ for downstream steps.
                         if let Some(ref output_name) = step.output {
@@ -2196,12 +2415,15 @@ pub fn run_with_options(
                 if let Err(e) = execute_hook(
                     "on_success",
                     success_hook,
+                    &manifest,
                     engine,
                     &mut extensions,
                     &db_path,
                     dir,
                     &env_map,
-                    session.extra(),
+                    &session,
+                    &secret_resolver,
+                    &all_declared_secret_vars,
                 ) {
                     print_hook_result(
                         stdout_style,
@@ -2270,12 +2492,15 @@ pub fn run_with_options(
                 if let Err(hook_err) = execute_hook(
                     "on_failure",
                     failure_hook,
+                    &manifest,
                     engine,
                     &mut extensions,
                     &db_path,
                     dir,
                     &failure_env,
-                    session.extra(),
+                    &session,
+                    &secret_resolver,
+                    &all_declared_secret_vars,
                 ) {
                     print_hook_result(
                         stdout_style,
@@ -2452,12 +2677,15 @@ pub fn run_with_options(
         if let Err(exit_err) = execute_hook(
             "on_exit",
             exit_hook,
+            &manifest,
             engine,
             &mut extensions,
             &db_path,
             dir,
             &exit_env,
-            session.extra(),
+            &session,
+            &secret_resolver,
+            &all_declared_secret_vars,
         ) {
             print_hook_result(
                 stdout_style,
@@ -2517,7 +2745,7 @@ pub fn run_with_options(
                 &runs_dir,
                 &run_id,
                 uploads,
-                &record_secrets(&manifest, &dotenv_vars),
+                &record_secrets_with_resolver(&manifest, &dotenv_vars, &secret_resolver),
                 manifest.check_samples,
             ),
         ) {
@@ -2554,7 +2782,7 @@ pub fn run_with_options(
             notify,
             &run_contract,
             record_address.as_deref(),
-            &dotenv_vars,
+            &secret_resolver,
         );
         if let Some(error) = &delivery.error {
             terminal::eprintln_warning(format!("the notify webhook was not delivered: {error}"));
@@ -2622,16 +2850,6 @@ pub(crate) const RUN_LOG_ENV: &str = "ARC_RUN_LOG";
 /// The variable `on_exit` reads the run's status from: `passed`, `warned` or `failed`.
 pub(crate) const CHECKS_STATUS_ENV: &str = "ARC_CHECKS_STATUS";
 
-/// The value of the variable `name`: from the manifest's dotenv files when one sets it, else
-/// from the process's environment; `None` when neither holds a value.
-fn notify_var(name: &str, dotenv: &HashMap<String, String>) -> Option<String> {
-    dotenv
-        .get(name)
-        .cloned()
-        .filter(|v| !v.is_empty())
-        .or_else(|| std::env::var(name).ok().filter(|v| !v.is_empty()))
-}
-
 /// Send the `notify:` webhook for `record`, naming `address` as the published record's.
 /// Nothing is sent, and the delivery says why, when the URL's variable holds nothing or
 /// a secret is named and its variable holds nothing (an unsigned post where a signed one was
@@ -2640,7 +2858,7 @@ fn send_notify(
     notify: &crate::manifest::Notify,
     record: &contract::Contract,
     address: Option<&str>,
-    dotenv: &HashMap<String, String>,
+    resolver: &crate::secrets::SecretResolver,
 ) -> contract::NotifyDelivery {
     let undelivered = |error: String| contract::NotifyDelivery {
         delivered: false,
@@ -2648,14 +2866,14 @@ fn send_notify(
         status: None,
         error: Some(error),
     };
-    let Some(url) = notify_var(&notify.webhook, dotenv) else {
+    let Some(url) = resolver.resolve_value(&notify.webhook) else {
         return undelivered(format!(
             "{} is not set, so the webhook was not sent",
             notify.webhook
         ));
     };
     let secret = match &notify.secret {
-        Some(name) => match notify_var(name, dotenv) {
+        Some(name) => match resolver.resolve_value(name) {
             Some(secret) => Some(secret),
             None => {
                 return undelivered(format!(
@@ -2691,9 +2909,12 @@ fn send_notify(
 
 /// Every secret value a run's connections can put in front of DuckDB: each credential
 /// the session prelude reads, and the value of each variable a connection's extension
-/// reads a secret from by itself (`PGPASSWORD` for Postgres), from the dotenv files or
-/// else the process environment. Empty values are left out.
-fn connection_secrets(manifest: &Manifest, dotenv: &HashMap<String, String>) -> Vec<String> {
+/// reads a secret from by itself (`PGPASSWORD` for Postgres), resolved through `lookup`.
+/// Empty values are left out.
+fn connection_secrets_with_lookup(
+    manifest: &Manifest,
+    lookup: &HashMap<String, String>,
+) -> Vec<String> {
     use crate::connection::{PreludeMode, PreludeOptions, connection_prelude};
     if manifest.connections.is_empty() && crate::introspect::engine_is_duckdb(&manifest.engine) {
         return Vec::new();
@@ -2702,7 +2923,7 @@ fn connection_secrets(manifest: &Manifest, dotenv: &HashMap<String, String>) -> 
     let mut out = connection_prelude(
         manifest,
         Path::new(""),
-        &connection_lookup(dotenv),
+        lookup,
         &PreludeOptions {
             mode: PreludeMode::BestEffort,
             force_read_only: false,
@@ -2713,21 +2934,22 @@ fn connection_secrets(manifest: &Manifest, dotenv: &HashMap<String, String>) -> 
     )
     .map(|prelude| prelude.secret_values)
     .unwrap_or_default();
-    out.extend(ambient_connection_secrets(manifest, dotenv));
+    out.extend(ambient_connection_secrets_with_lookup(manifest, |var| {
+        lookup.get(var).cloned()
+    }));
     out.sort();
     out.dedup();
     out
 }
 
 /// The values of the environment variables a connection's extension reads by itself
-/// (`PGPASSWORD` and its kin), from the dotenv files or else the process environment: for
-/// the connection `engine:` implies, every one of its type's, and for a declared connection
-/// only those standing in for a credential slot it does not declare. A connection that
-/// names its own password never reads `PGPASSWORD`, so a value left in the shell is not one
-/// of its secrets.
-pub(crate) fn ambient_connection_secrets(
+/// (`PGPASSWORD` and its kin), resolved through `lookup`: for the connection `engine:`
+/// implies, every one of its type's, and for a declared connection only those standing in
+/// for a credential slot it does not declare. A connection that names its own password
+/// never reads `PGPASSWORD`, so a value left in the shell is not one of its secrets.
+fn ambient_connection_secrets_with_lookup(
     manifest: &Manifest,
-    dotenv: &HashMap<String, String>,
+    lookup: impl Fn(&str) -> Option<String>,
 ) -> Vec<String> {
     use crate::connection::{ConnectionType, ambient_secret_env_vars, ambient_secret_slot};
     let declared = manifest
@@ -2741,43 +2963,41 @@ pub(crate) fn ambient_connection_secrets(
             if credentials.is_some_and(|c| c.contains_key(ambient_secret_slot(var))) {
                 continue;
             }
-            out.extend(resolve_env_value(dotenv, var).filter(|v| !v.is_empty()));
+            out.extend(lookup(var).filter(|v| !v.trim().is_empty()));
         }
     }
     out
 }
 
-/// The values a public run log must not carry: each credential's `key_id` and
-/// `secret` (from the dotenv files or else the process environment), every
-/// dotenv value whose name looks secret, and every secret a connection can use
-/// ([`connection_secrets`]). An endpoint, region or account id is not one, and nor is
-/// an ordinary dotenv param, which the public copy redacts anyway.
+/// [`ambient_connection_secrets_with_lookup`] reading process env then `dotenv:`.
+pub(crate) fn ambient_connection_secrets(
+    manifest: &Manifest,
+    dotenv: &HashMap<String, String>,
+) -> Vec<String> {
+    ambient_connection_secrets_with_lookup(manifest, |var| resolve_env_value(dotenv, var))
+}
+
+/// The values a public run log must not carry: each credential's sensitive values (from
+/// process env, explicit `--secrets-stdin`/`--secrets-file`, or `dotenv:`), every dotenv
+/// value whose name looks secret, and every secret (declared or ambient) a connection can
+/// use ([`connection_secrets_with_lookup`]). An endpoint, region or account id is not one,
+/// and nor is an ordinary dotenv param, which the public copy redacts anyway.
 #[cfg(feature = "http-fetch")]
-fn record_secrets(manifest: &Manifest, dotenv: &HashMap<String, String>) -> Vec<String> {
+fn record_secrets_with_resolver(
+    manifest: &Manifest,
+    dotenv: &HashMap<String, String>,
+    resolver: &crate::secrets::SecretResolver,
+) -> Vec<String> {
     let mut out: Vec<String> = dotenv
         .iter()
         .filter(|(name, _)| contract::is_secret_key(name))
         .map(|(_, v)| v.clone())
         .collect();
-    out.extend(connection_secrets(manifest, dotenv));
-    for step in &manifest.steps {
-        let Some(env) = step
-            .with
-            .as_ref()
-            .and_then(|w| w.get("credential"))
-            .and_then(|c| c.get("env"))
-            .and_then(serde_yaml::Value::as_mapping)
-        else {
-            continue;
-        };
-        for (param, var) in env {
-            if !matches!(param.as_str(), Some("key_id" | "secret")) {
-                continue;
-            }
-            let Some(var) = var.as_str() else { continue };
-            out.extend(resolve_env_value(dotenv, var));
-        }
-    }
+    out.extend(connection_secrets_with_lookup(
+        manifest,
+        &resolver.connection_env_map(),
+    ));
+    out.extend(resolver.resolved_sensitive_values(manifest));
     out.sort();
     out.dedup();
     out
@@ -3124,6 +3344,7 @@ fn compute_staleness(
     all_produced: &std::collections::HashSet<String>,
     force: bool,
     env: Option<&HashMap<String, String>>,
+    strip_env: &std::collections::BTreeSet<String>,
     resolved_params: &HashMap<String, String>,
     packs: &PackPlan,
 ) -> Result<Staleness> {
@@ -3245,7 +3466,7 @@ fn compute_staleness(
         } else if let Some(env) = env {
             // AND: hash AND preconditions must both be fresh to skip.
             let preconditions_fresh =
-                precondition::evaluate_all(&step.preconditions, dir, &step.name, env)?;
+                precondition::evaluate_all(&step.preconditions, dir, &step.name, env, strip_env)?;
             if hash_check != HashCheck::Fresh || !preconditions_fresh {
                 stale.insert(step.name.clone());
             } else if param_undecided {
@@ -3410,6 +3631,7 @@ fn would_run_with(
     let snapshot = state::DuckDbStateBackend::for_protocol(manifest, dir)?.snapshot()?;
     let dotenv_vars = load_dotenv_files(dir, &manifest.dotenv);
     let available_params = resolve_available_params(&manifest.params, &dotenv_vars, cli_params);
+    let no_strip = std::collections::BTreeSet::new();
     let staleness = compute_staleness(
         manifest,
         dir,
@@ -3418,6 +3640,7 @@ fn would_run_with(
         &all_produced,
         false,
         None,
+        &no_strip,
         &available_params,
         packs,
     )?;
@@ -3454,6 +3677,50 @@ pub(crate) fn preflight_assets(
         steps.extend(would.undecided);
     }
     packs.preflight(&steps)
+}
+
+/// What `arc secrets check` reports for the Protocol in `dir`: every declared secret
+/// environment variable, whether it is required, whether it is sensitive, whether it is
+/// currently set in process env or declared `dotenv:` files, and which consumers need it.
+///
+/// When `runnable` is true (and `force` is false), uses [`would_run_with`] staleness
+/// calculation so fresh steps that would be skipped do not demand secrets they will not use.
+pub(crate) fn check_secrets(
+    dir: &Path,
+    target: Option<&str>,
+    cli_params: &[(String, String)],
+    publish: bool,
+    runnable: bool,
+    force: bool,
+) -> Result<crate::secrets::SecretsCheckReport> {
+    let mut manifest = Manifest::load(dir)?;
+    manifest.select_target(dir, target)?;
+    let publish = publish || manifest.publish_required();
+    let dotenv_vars = load_dotenv_files(dir, &manifest.dotenv);
+    let resolver = crate::secrets::SecretResolver::new(None, dotenv_vars);
+
+    let runnable_steps = if runnable {
+        if force {
+            Some(manifest.steps.iter().map(|s| s.name.clone()).collect())
+        } else {
+            let packs = PackPlan::build(&manifest)?;
+            let asset_graph = AssetGraph::build(&manifest, dir);
+            let would = would_run_with(&manifest, dir, &asset_graph, &packs, cli_params)?;
+            let mut active = would.stale;
+            active.extend(would.undecided);
+            Some(active)
+        }
+    } else {
+        None
+    };
+
+    crate::secrets::build_secrets_check_report(
+        &manifest,
+        runnable_steps.as_ref(),
+        runnable,
+        publish,
+        &resolver,
+    )
 }
 
 /// Strip `--` line comments and `/* ... */` block comments from SQL while keeping single-
@@ -3720,7 +3987,14 @@ fn param_staleness(
 /// re-running rather than toward skipping, which is the safe direction, and it
 /// happens once per step.
 fn command_config_hash(step: &crate::manifest::Step) -> String {
-    state::content_hash(step.command.as_deref().unwrap_or_default().as_bytes())
+    let cmd = step.command.as_deref().unwrap_or_default();
+    if step.secrets.is_empty() {
+        return state::content_hash(cmd.as_bytes());
+    }
+    let mut bytes = cmd.as_bytes().to_vec();
+    bytes.extend_from_slice(b"\n\x1fsecrets\n");
+    bytes.extend_from_slice(step.secrets.join("\n").as_bytes());
+    state::content_hash(&bytes)
 }
 
 /// Each connection's non-secret settings, as a run records them: from the manifest, and
@@ -3801,12 +4075,24 @@ fn sql_config_hash(
     descriptors: &[crate::connection::ConnectionDescriptor],
 ) -> String {
     let used = step_connections(manifest, step, assets, descriptors);
-    if used.is_empty() {
+    if used.is_empty() && step.secrets.is_empty() {
         return state::content_hash(content);
     }
     let mut bytes = content.to_vec();
-    bytes.extend_from_slice(b"\n\x1fconnections\n");
-    bytes.extend_from_slice(&serde_json::to_vec(&used).unwrap_or_default());
+    if !used.is_empty() {
+        bytes.extend_from_slice(b"\n\x1fconnections\n");
+        bytes.extend_from_slice(&serde_json::to_vec(&used).unwrap_or_default());
+    }
+    if !step.secrets.is_empty() {
+        // Hash only declared secret names and non-secret manifest metadata, never secret values.
+        let decls: Vec<(&str, Option<&crate::secrets::ServiceSecret>)> = step
+            .secrets
+            .iter()
+            .map(|name| (name.as_str(), manifest.secrets.get(name)))
+            .collect();
+        bytes.extend_from_slice(b"\n\x1fsecrets\n");
+        bytes.extend_from_slice(&serde_json::to_vec(&decls).unwrap_or_default());
+    }
     state::content_hash(&bytes)
 }
 
@@ -3830,7 +4116,12 @@ fn op_config_hash(step: &crate::manifest::Step) -> String {
         .as_ref()
         .and_then(|v| serde_yaml::to_string(v).ok())
         .unwrap_or_default();
-    state::content_hash(format!("{}\n{}", op, with).as_bytes())
+    if step.secrets.is_empty() {
+        return state::content_hash(format!("{}\n{}", op, with).as_bytes());
+    }
+    state::content_hash(
+        format!("{}\n{}\n\x1fsecrets\n{}", op, with, step.secrets.join("\n")).as_bytes(),
+    )
 }
 
 /// Parse `--param KEY=VALUE` flags into (key, value) pairs.
@@ -4943,7 +5234,8 @@ mod run_log_upload_tests {
         .iter()
         .map(|(k, v)| (k.to_string(), v.to_string()))
         .collect();
-        let secrets = record_secrets(&manifest, &dotenv);
+        let resolver = crate::secrets::SecretResolver::new(None, dotenv.clone());
+        let secrets = record_secrets_with_resolver(&manifest, &dotenv, &resolver);
         assert!(secrets.contains(&"AKIAEXAMPLEKEY1".to_string()));
         assert!(secrets.contains(&"wJalrXUtnFEMI-secret".to_string()));
         assert!(secrets.contains(&"token-value-123".to_string()));
@@ -5451,7 +5743,7 @@ mod tests {
         let declares = Manifest::from_yaml_str(&APP_DB.replace("dotenv: [.env]\n", "")).unwrap();
         let mut dotenv = pgpassword.clone();
         dotenv.insert("ARC_TEST_APP_DB_PASSWORD".into(), APP_DB_PASSWORD.into());
-        let secrets = connection_secrets(&declares, &dotenv);
+        let secrets = connection_secrets_with_lookup(&declares, &connection_lookup(&dotenv));
         assert!(!secrets.iter().any(|s| s == "postgres"), "{secrets:?}");
         assert!(ambient_connection_secrets(&declares, &pgpassword).is_empty());
         let user_only = Manifest::from_yaml_str(
@@ -5688,7 +5980,8 @@ mod tests {
         {
             let manifest = Manifest::load(dir.path()).unwrap();
             let dotenv = load_dotenv_files(dir.path(), &manifest.dotenv);
-            let secrets = record_secrets(&manifest, &dotenv);
+            let resolver = crate::secrets::SecretResolver::new(None, dotenv.clone());
+            let secrets = record_secrets_with_resolver(&manifest, &dotenv, &resolver);
             assert!(secrets.iter().any(|s| s == APP_DB_PASSWORD), "{secrets:?}");
             let leaked = serde_json::json!({ "run": { "note": format!("x {APP_DB_PASSWORD} y") } });
             assert!(
@@ -13514,6 +13807,7 @@ steps:
                 .unwrap();
         }
 
+        let no_strip = std::collections::BTreeSet::new();
         let staleness = compute_staleness(
             &manifest,
             dir.path(),
@@ -13522,6 +13816,7 @@ steps:
             &all_produced,
             false,
             None,
+            &no_strip,
             &HashMap::new(),
             &PackPlan::default(),
         )
@@ -13549,6 +13844,7 @@ steps:
         let asset_graph = AssetGraph::build(&manifest, dir);
         let all_produced = all_produced_assets(&asset_graph);
         let env = HashMap::new();
+        let no_strip = std::collections::BTreeSet::new();
         compute_staleness(
             &manifest,
             dir,
@@ -13557,6 +13853,7 @@ steps:
             &all_produced,
             false,
             Some(&env),
+            &no_strip,
             &env,
             &PackPlan::default(),
         )
@@ -14532,12 +14829,12 @@ steps:
     }
 
     #[test]
-    fn run_log_skips_unused_secret_extensions_and_refuses_unwired_or_unvetted_step_secrets() {
+    fn run_log_skips_unused_secret_extensions_and_refuses_missing_or_unvetted_step_secrets() {
         // 1. An unused top-level s3 secret does not inject `httpfs` into the run record's extensions.
         let unused = tempfile::tempdir().unwrap();
         setup_project(
             unused.path(),
-            "name: unused_secret\ndb: u.duckdb\nsecrets:\n  lake:\n    type: s3\n    env:\n      key_id: LAKE_KEY\n      secret: LAKE_SECRET\nsteps:\n  - name: ok\n    sql: models/ok.sql\n",
+            "name: unused_secret\ndb: u.duckdb\nsecrets:\n  lake:\n    type: s3\n    env:\n      key_id: ARC_TEST_RUNNER_LAKE_KEY\n      secret: ARC_TEST_RUNNER_LAKE_SECRET\nsteps:\n  - name: ok\n    sql: models/ok.sql\n",
             &[("models/ok.sql", "SELECT 1;\n")],
         );
         let engine = MockEngine::new();
@@ -14553,20 +14850,29 @@ steps:
             "unused top-level s3 secret must not record httpfs in run.engine.extensions"
         );
 
-        // 2. A step declaring `secrets:` fails closed before step 1 rather than running unauthenticated.
-        let unwired = tempfile::tempdir().unwrap();
+        // 2. A step declaring `secrets:` fails closed before step 1 when required secrets are missing,
+        // and runs cleanly once provided via the explicit secrets channel.
+        let missing = tempfile::tempdir().unwrap();
         setup_project(
-            unwired.path(),
-            "name: unwired_secret\ndb: w.duckdb\nsecrets:\n  lake:\n    type: s3\n    env:\n      key_id: LAKE_KEY\n      secret: LAKE_SECRET\nsteps:\n  - name: q\n    sql: models/q.sql\n    secrets: [lake]\n",
+            missing.path(),
+            "name: missing_secret\ndb: w.duckdb\nsecrets:\n  lake:\n    type: s3\n    env:\n      key_id: ARC_TEST_RUNNER_LAKE_KEY\n      secret: ARC_TEST_RUNNER_LAKE_SECRET\nsteps:\n  - name: q\n    sql: models/q.sql\n    secrets: [lake]\n",
             &[("models/q.sql", "SELECT 1;\n")],
         );
         let engine = MockEngine::new();
         let state = MockStateBackend::new();
-        let err = run(unwired.path(), &engine, &state, false)
-            .expect_err("unwired step secrets must fail closed before step 1");
+        let err = run(missing.path(), &engine, &state, false)
+            .expect_err("missing step secrets must fail closed before step 1");
         assert!(
-            err.to_string().contains("not yet wired"),
-            "unexpected error: {err}"
+            matches!(err, Error::MissingSecrets { .. }),
+            "expected MissingSecrets, got {err:?}"
+        );
+        assert!(
+            err.to_string().contains("ARC_TEST_RUNNER_LAKE_KEY"),
+            "{err}"
+        );
+        assert!(
+            err.to_string().contains("ARC_TEST_RUNNER_LAKE_SECRET"),
+            "{err}"
         );
         assert!(
             !engine
@@ -14574,7 +14880,34 @@ steps:
                 .borrow()
                 .iter()
                 .any(|c| matches!(c, MockCall::Sql { .. } | MockCall::Command { .. })),
-            "no step may execute when step secrets are refused"
+            "no step may execute when required secrets are missing"
+        );
+
+        let input = crate::secrets::SecretInput::from_stdin_reader(
+            br#"{"ARC_TEST_RUNNER_LAKE_KEY": "k1234", "ARC_TEST_RUNNER_LAKE_SECRET": "s5678"}"#
+                .as_slice(),
+        )
+        .unwrap();
+        run_with_secrets(
+            missing.path(),
+            &engine,
+            &state,
+            false,
+            &[],
+            false,
+            false,
+            AssetRunOptions::default(),
+            None,
+            Some(input),
+        )
+        .expect("step runs cleanly when secrets are supplied");
+        assert!(
+            engine
+                .calls
+                .borrow()
+                .iter()
+                .any(|c| matches!(c, MockCall::Sql { .. })),
+            "SQL step must execute once secrets are supplied"
         );
 
         // 3. A SQL step referencing an unvetted community `ai` secret is refused by the extension guard.
@@ -14599,6 +14932,183 @@ steps:
                 .iter()
                 .any(|c| matches!(c, MockCall::Sql { .. } | MockCall::Command { .. })),
             "no step may execute when extension guard refuses"
+        );
+    }
+
+    #[cfg(feature = "http-fetch")]
+    #[test]
+    fn record_secrets_with_resolver_refuses_stdin_secret_in_public_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let yaml = r#"name: pub_secret_test
+db: p.duckdb
+secrets:
+  api:
+    type: bearer
+    env:
+      token: ARC_TEST_PUB_STDIN_TOKEN
+steps:
+  - name: q
+    sql: models/q.sql
+    secrets: [api]
+"#;
+        setup_project(dir.path(), yaml, &[("models/q.sql", "SELECT 1;\n")]);
+        let manifest = Manifest::load(dir.path()).unwrap();
+        let dotenv = HashMap::new();
+        let input = crate::secrets::SecretInput::from_stdin_reader(
+            br#"{"ARC_TEST_PUB_STDIN_TOKEN": "stdin-only-secret-token-7777"}"#.as_slice(),
+        )
+        .unwrap();
+        let resolver = crate::secrets::SecretResolver::new(Some(input), dotenv.clone());
+        let secrets = record_secrets_with_resolver(&manifest, &dotenv, &resolver);
+        assert!(
+            secrets.iter().any(|s| s == "stdin-only-secret-token-7777"),
+            "stdin sensitive secret must enter record_secrets_with_resolver: {secrets:?}"
+        );
+        let leaked = serde_json::json!({
+            "run": { "note": "leaked stdin-only-secret-token-7777 here" }
+        });
+        assert!(
+            public_record(leaked.to_string().as_bytes(), dir.path(), &secrets, false).is_err(),
+            "public_record must refuse a record containing a stdin-supplied secret"
+        );
+    }
+
+    #[cfg(feature = "http-fetch")]
+    #[test]
+    fn record_secrets_with_resolver_refuses_stdin_ambient_connection_secret_in_public_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let yaml = r#"name: pg_ambient_stdin_test
+engine: postgres
+db: p.duckdb
+steps:
+  - name: q
+    sql: models/q.sql
+"#;
+        setup_project(dir.path(), yaml, &[("models/q.sql", "SELECT 1;\n")]);
+        let manifest = Manifest::load(dir.path()).unwrap();
+        let dotenv = HashMap::new();
+        let input = crate::secrets::SecretInput::from_stdin_reader(
+            br#"{"PGPASSWORD": "stdin-ambient-pg-password-9999"}"#.as_slice(),
+        )
+        .unwrap();
+        let resolver = crate::secrets::SecretResolver::new(Some(input), dotenv.clone());
+        let secrets = record_secrets_with_resolver(&manifest, &dotenv, &resolver);
+        assert!(
+            secrets
+                .iter()
+                .any(|s| s == "stdin-ambient-pg-password-9999"),
+            "stdin-supplied ambient PGPASSWORD must enter record_secrets_with_resolver: {secrets:?}"
+        );
+        let leaked = serde_json::json!({
+            "run": { "note": "leaked stdin-ambient-pg-password-9999 here" }
+        });
+        assert!(
+            public_record(leaked.to_string().as_bytes(), dir.path(), &secrets, false).is_err(),
+            "public_record must refuse a record containing a stdin-supplied ambient connection secret"
+        );
+    }
+
+    #[test]
+    fn connection_lookup_and_secret_resolver_agree_on_process_env_over_dotenv() {
+        // Both `connection_lookup` (used by `inspect` / `arc connection test`) and
+        // `SecretResolver::connection_env_map` (used by `arc run`) share Process env > dotenv.
+        let var = "ARC_TEST_CONFLICTING_PRECEDENCE_VAR";
+        struct EnvGuard(&'static str);
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                // SAFETY: test-unique variable name not read by other tests.
+                unsafe { std::env::remove_var(self.0) };
+            }
+        }
+        // SAFETY: test-unique variable name not read by other tests.
+        unsafe { std::env::set_var(var, "from-process-env") };
+        let _guard = EnvGuard(var);
+
+        let dotenv = HashMap::from([(var.to_string(), "from-dotenv".to_string())]);
+        let inspect_lookup = connection_lookup(&dotenv);
+        let run_lookup = crate::secrets::SecretResolver::new(None, dotenv).connection_env_map();
+        assert_eq!(
+            inspect_lookup.get(var).map(String::as_str),
+            Some("from-process-env")
+        );
+        assert_eq!(
+            run_lookup.get(var).map(String::as_str),
+            Some("from-process-env")
+        );
+    }
+
+    #[test]
+    fn config_hashes_change_when_declared_secret_names_change() {
+        let cmd_plain =
+            Manifest::from_yaml_str("name: h\nsteps:\n  - name: s\n    command: echo hi\n")
+                .unwrap();
+        let cmd_secret_a = Manifest::from_yaml_str(
+            "name: h\nsteps:\n  - name: s\n    command: echo hi\n    secrets: [TOK_A]\n",
+        )
+        .unwrap();
+        let cmd_secret_b = Manifest::from_yaml_str(
+            "name: h\nsteps:\n  - name: s\n    command: echo hi\n    secrets: [TOK_B]\n",
+        )
+        .unwrap();
+        assert_ne!(
+            command_config_hash(&cmd_plain.steps[0]),
+            command_config_hash(&cmd_secret_a.steps[0])
+        );
+        assert_ne!(
+            command_config_hash(&cmd_secret_a.steps[0]),
+            command_config_hash(&cmd_secret_b.steps[0])
+        );
+
+        let sha = "0".repeat(64);
+        let uv_plain = Manifest::from_yaml_str(&format!(
+            "name: h\nsteps:\n  - name: s\n    op: uv@1\n    with:\n      script: run.py\n      sha256: {sha}\n      reads: [in.csv]\n      produces: [out.csv]\n"
+        ))
+        .unwrap();
+        let uv_secret = Manifest::from_yaml_str(&format!(
+            "name: h\nsteps:\n  - name: s\n    op: uv@1\n    secrets: [TOK_A]\n    with:\n      script: run.py\n      sha256: {sha}\n      reads: [in.csv]\n      produces: [out.csv]\n"
+        ))
+        .unwrap();
+        assert_ne!(
+            op_config_hash(&uv_plain.steps[0]),
+            op_config_hash(&uv_secret.steps[0])
+        );
+
+        let sql_plain =
+            Manifest::from_yaml_str("name: h\nsteps:\n  - name: s\n    sql: models/s.sql\n")
+                .unwrap();
+        let sql_secret_a = Manifest::from_yaml_str(
+            "name: h\nsecrets:\n  api:\n    type: bearer\n    env:\n      token: TOK_A\nsteps:\n  - name: s\n    sql: models/s.sql\n    secrets: [api]\n",
+        )
+        .unwrap();
+        let sql_secret_b = Manifest::from_yaml_str(
+            "name: h\nsecrets:\n  api:\n    type: bearer\n    env:\n      token: TOK_B\nsteps:\n  - name: s\n    sql: models/s.sql\n    secrets: [api]\n",
+        )
+        .unwrap();
+        assert_ne!(
+            sql_config_hash(&sql_plain, &sql_plain.steps[0], b"SELECT 1;", None, &[]),
+            sql_config_hash(
+                &sql_secret_a,
+                &sql_secret_a.steps[0],
+                b"SELECT 1;",
+                None,
+                &[]
+            )
+        );
+        assert_ne!(
+            sql_config_hash(
+                &sql_secret_a,
+                &sql_secret_a.steps[0],
+                b"SELECT 1;",
+                None,
+                &[]
+            ),
+            sql_config_hash(
+                &sql_secret_b,
+                &sql_secret_b.steps[0],
+                b"SELECT 1;",
+                None,
+                &[]
+            )
         );
     }
 }

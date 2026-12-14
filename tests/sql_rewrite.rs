@@ -167,6 +167,57 @@ fn sql_duckdb_cannot_parse_is_refused_with_the_protocol_untouched() {
     assert_eq!(protocol.manifest(), MANIFEST);
 }
 
+#[test]
+fn rewrite_preserves_user_extensions_and_user_leading_loads() {
+    let manifest_with_ext = "\
+name: shop
+engine: duckdb
+db: shop.duckdb
+
+steps:
+  - name: load_orders
+    sql: models/01_orders.sql
+  - name: big_orders
+    sql: models/02_big_orders.sql
+    extensions:
+      - spatial
+";
+    // Arbitrary non-operation SQL leaves step.extensions intact.
+    let kept_arbitrary = Protocol::new();
+    std::fs::write(kept_arbitrary.dir.join("arcform.yaml"), manifest_with_ext).unwrap();
+    ok(
+        &kept_arbitrary.rewrite("SELECT id, amount + 1 AS adjusted FROM orders"),
+        "arc sql rewrite arbitrary sql",
+    );
+    assert_eq!(kept_arbitrary.manifest(), manifest_with_ext);
+
+    // Recognised operation (filter-rows, which declares no extensions of its own)
+    // must NOT delete a user-declared extension that filter-rows did not contribute.
+    let kept_filter = Protocol::new();
+    std::fs::write(kept_filter.dir.join("arcform.yaml"), manifest_with_ext).unwrap();
+    ok(
+        &kept_filter.rewrite("SELECT * FROM orders WHERE amount > 200"),
+        "arc sql rewrite filter-rows",
+    );
+    assert_eq!(kept_filter.manifest(), manifest_with_ext);
+
+    // User-written leading `LOAD <ext>;` ahead of a recognisable filter must NOT be
+    // stripped or swallowed into filter-rows: written verbatim as non-operation SQL.
+    let user_load = Protocol::new();
+    std::fs::write(user_load.dir.join("arcform.yaml"), manifest_with_ext).unwrap();
+    let script = "LOAD h3;\nCREATE OR REPLACE TABLE \"big_orders\" AS\nSELECT * FROM orders WHERE amount > 200;";
+    ok(&user_load.rewrite(script), "arc sql rewrite user load");
+    assert_eq!(user_load.model(), format!("{script}\n"));
+    assert_eq!(user_load.manifest(), manifest_with_ext);
+    let read = user_load.arc(&["operation", "read", "big_orders"]);
+    ok(&read, "arc operation read");
+    assert!(
+        String::from_utf8_lossy(&read.stdout).contains("\"operation\": null"),
+        "{}",
+        String::from_utf8_lossy(&read.stdout)
+    );
+}
+
 #[cfg(feature = "mcp")]
 mod mcp {
     use std::io::Write;

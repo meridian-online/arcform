@@ -683,6 +683,7 @@ fn every_line_is_one_json_object_with_the_readme_keys_and_odd_names_read_back_as
         sql: "SELECT 1 AS n\n".to_string(),
         provenance: "a test".to_string(),
         description: None,
+        extensions: Vec::new(),
     };
     record_step_with_history(&protocol.dir, &step, &history).unwrap();
 

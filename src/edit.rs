@@ -1919,6 +1919,99 @@ pub(crate) fn sequence_item_indent(text: &str, path: &[PathPart]) -> Result<Stri
     Ok(" ".repeat(indent_of(text, ls)))
 }
 
+/// The [`SpecEdit`]s that bring `step_name`'s `extensions:` key in `text` into
+/// line with `extensions`: removing the key when `extensions` is empty, or
+/// adding/replacing it as a YAML sequence matching the step's own indentation
+/// when non-empty. Returns an empty `Vec` when no manifest edit is needed.
+pub(crate) fn step_extensions_edits(
+    text: &str,
+    step_name: &str,
+    extensions: &[String],
+) -> Result<Vec<SpecEdit>> {
+    let step_path = vec![
+        PathPart::Key("steps".to_string()),
+        PathPart::Named(step_name.to_string()),
+    ];
+    let resolved_step = names_resolved(text, &step_path)?;
+    let mut resolved_ext = resolved_step.clone();
+    resolved_ext.push(PathPart::Key("extensions".to_string()));
+    let mut named_ext = step_path.clone();
+    named_ext.push(PathPart::Key("extensions".to_string()));
+
+    let doc = parse(text)?;
+    let has_key = doc.query_exists(&route_of(&resolved_ext));
+    let step_feature = doc
+        .query_exact(&route_of(&resolved_step))
+        .map_err(|e| target_err(&step_path, e))?
+        .ok_or_else(|| target_err(&step_path, "step mapping has no value"))?;
+
+    if extensions.is_empty() {
+        if !has_key {
+            return Ok(Vec::new());
+        }
+        return match step_feature.kind() {
+            yamlpath::FeatureKind::FlowMapping => Ok(vec![SpecEdit::Replace {
+                path: named_ext,
+                value: "[]".to_string(),
+            }]),
+            _ => Ok(vec![SpecEdit::Delete { path: named_ext }]),
+        };
+    }
+
+    match step_feature.kind() {
+        yamlpath::FeatureKind::FlowMapping => {
+            let flow = format!("[{}]", extensions.join(", "));
+            if has_key {
+                Ok(vec![SpecEdit::Replace {
+                    path: named_ext,
+                    value: flow,
+                }])
+            } else {
+                Ok(vec![SpecEdit::Add {
+                    path: step_path,
+                    key: "extensions".to_string(),
+                    value: flow,
+                }])
+            }
+        }
+        yamlpath::FeatureKind::BlockMapping => {
+            let (start, end) = element_span_at(text, &doc, &resolved_step)?;
+            let child_indent =
+                block_child_indent(text, start, end, step_feature.location.byte_span.0);
+            let item_indent = " ".repeat(child_indent + 2);
+            let mut value = String::new();
+            for ext in extensions {
+                value.push('\n');
+                value.push_str(&item_indent);
+                value.push_str("- ");
+                value.push_str(ext);
+            }
+            if has_key {
+                Ok(vec![SpecEdit::Replace {
+                    path: named_ext,
+                    value,
+                }])
+            } else {
+                Ok(vec![
+                    SpecEdit::Add {
+                        path: step_path,
+                        key: "extensions".to_string(),
+                        value: String::new(),
+                    },
+                    SpecEdit::Replace {
+                        path: named_ext,
+                        value,
+                    },
+                ])
+            }
+        }
+        other => Err(target_err(
+            &step_path,
+            format!("cannot set extensions on a {other:?}; the step must be a mapping"),
+        )),
+    }
+}
+
 /// The indentation for a new key in the block mapping spanning
 /// `[start, end)`: the column of its keys. When the first key sits on the
 /// element's own line — a sequence item's `- key:` — that key's column is the

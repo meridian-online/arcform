@@ -8,8 +8,9 @@
 //!
 //! # Live or local
 //!
-//! The write credential comes from the step's environment: the manifest's `dotenv:`
-//! files, then the process environment. With every variable set, the step publishes
+//! The write credential comes from the run's secret resolution order: process
+//! environment, explicit `--secrets-stdin`/`--secrets-file`, then the manifest's `dotenv:`
+//! files. With every variable set, the step publishes
 //! into the live lake. With any unset, it publishes into a lake of its own at
 //! `local_catalog`, whose data sits beside it, and the run stays green, saying which
 //! variables the live lake needs. `arc run --publish` (which sets
@@ -1156,9 +1157,14 @@ impl Operator for DucklakeWrite {
                 )));
             }
         }
-        // The manifest's dotenv files, then the process environment. Never `ctx.env`:
-        // that is the run's own `ARC_*` variables.
-        let lookup = |var: &str| crate::runner::resolve_env_value(ctx.dotenv, var);
+        // Unified secret resolution: step-scoped resolved secrets (process env >
+        // --secrets-stdin / --secrets-file > dotenv:), falling back to process env > dotenv
+        // when invoked directly in unit tests. Never `ctx.env`: that is the run's own `ARC_*`.
+        let lookup = |var: &str| {
+            ctx.optional_secret(var)
+                .map(str::to_string)
+                .or_else(|| crate::runner::resolve_env_value(ctx.dotenv, var))
+        };
         let credential = cfg.credential.resolve(lookup);
         // Before anything is read: a required publish that cannot go live fails here,
         // naming only the variables.
@@ -2089,6 +2095,7 @@ credential:
             cache: None,
             packs: HashMap::new(),
             secrets: crate::operator::ResolvedStepSecrets::empty(),
+            strip_env: crate::operator::no_strip_env(),
         };
         let out = DucklakeWrite.run(&with(&yaml), &ctx).unwrap();
         let report = out.report.unwrap();
@@ -2143,6 +2150,7 @@ credential:
             cache: None,
             packs: HashMap::new(),
             secrets: crate::operator::ResolvedStepSecrets::empty(),
+            strip_env: crate::operator::no_strip_env(),
         };
         let e = DucklakeWrite
             .run(&with(&yaml), &ctx)
@@ -2168,6 +2176,7 @@ credential:
             cache: None,
             packs: HashMap::new(),
             secrets: crate::operator::ResolvedStepSecrets::empty(),
+            strip_env: crate::operator::no_strip_env(),
         };
         let e = DucklakeWrite
             .run(&with(BASE), &ctx)
@@ -2196,6 +2205,7 @@ credential:
             cache: None,
             packs: HashMap::new(),
             secrets: crate::operator::ResolvedStepSecrets::empty(),
+            strip_env: crate::operator::no_strip_env(),
         };
         let e = DucklakeWrite
             .run(&with(BASE), &ctx)

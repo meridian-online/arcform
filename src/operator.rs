@@ -115,6 +115,7 @@ impl ResolvedStepSecrets {
     }
 
     /// An empty step-scoped secret map for steps or contexts with no declared secrets.
+    #[cfg(test)]
     pub(crate) fn empty() -> &'static Self {
         static EMPTY: std::sync::OnceLock<ResolvedStepSecrets> = std::sync::OnceLock::new();
         EMPTY.get_or_init(ResolvedStepSecrets::default)
@@ -124,7 +125,7 @@ impl ResolvedStepSecrets {
         self.values
             .get(env_var)
             .map(String::as_str)
-            .filter(|v| !v.is_empty())
+            .filter(|v| !v.trim().is_empty())
     }
 }
 
@@ -138,8 +139,8 @@ pub struct OpContext<'a> {
     /// `ARC_RUN_ID`, `ARC_PUBLISH`), passed through to subprocess operators.
     pub env: &'a HashMap<String, String>,
     /// The variables of the manifest's `dotenv:` files. Not passed to any subprocess:
-    /// an operator that reads a credential looks here, then in the process
-    /// environment.
+    /// credential lookups read `secrets` (process env > explicit `--secrets-stdin` /
+    /// `--secrets-file` > `dotenv:`), falling back to process env then `dotenv:` in tests.
     pub dotenv: &'a HashMap<String, String>,
     /// Step timeout, if any — enforced by `run_process` (Inherit mode).
     pub timeout: Option<Duration>,
@@ -154,6 +155,9 @@ pub struct OpContext<'a> {
     /// Resolved secrets declared for this step (never another step's secrets).
     #[allow(dead_code)]
     pub secrets: &'a ResolvedStepSecrets,
+    /// Every declared secret variable across the manifest, stripped from any child process
+    /// spawned by [`run_process`] before `env` is applied.
+    pub strip_env: &'a std::collections::BTreeSet<String>,
 }
 
 impl<'a> OpContext<'a> {
@@ -190,6 +194,14 @@ impl<'a> OpContext<'a> {
 pub(crate) fn no_dotenv() -> &'static HashMap<String, String> {
     static EMPTY: std::sync::OnceLock<HashMap<String, String>> = std::sync::OnceLock::new();
     EMPTY.get_or_init(HashMap::new)
+}
+
+/// An empty stripped-secret set, for a context built outside a run.
+#[cfg(test)]
+pub(crate) fn no_strip_env() -> &'static std::collections::BTreeSet<String> {
+    static EMPTY: std::sync::OnceLock<std::collections::BTreeSet<String>> =
+        std::sync::OnceLock::new();
+    EMPTY.get_or_init(std::collections::BTreeSet::new)
 }
 
 /// A first-class typed operator. Registered in the [`catalog`], addressed by
@@ -695,7 +707,7 @@ pub(crate) fn with_schema(op_name: &str) -> Option<serde_json::Value> {
                 "credential": {
                     "type": "object",
                     "additionalProperties": false,
-                    "description": "The write credential, its values read from the environment: the manifest's dotenv files, then the process environment. With any variable unset the step publishes into `local_catalog` and succeeds, unless the run is `arc run --publish`.",
+                    "description": "The write credential, its values read from the environment: process environment, explicit --secrets-stdin/--secrets-file, then the manifest's dotenv files. With any variable unset the step publishes into `local_catalog` and succeeds, unless the run is `arc run --publish`.",
                     "properties": {
                         "type": { "type": "string", "enum": ["r2", "s3"], "description": "`r2` for Cloudflare R2, `s3` for another S3-compatible store." },
                         "bucket": { "type": "string", "description": "The bucket the lake lives in." },
@@ -5092,6 +5104,7 @@ fn run_process(
     use std::process::{Command, Stdio};
 
     let mut cmd = Command::new(program);
+    crate::secrets::strip_secret_vars(&mut cmd, ctx.strip_env);
     cmd.args(args).current_dir(ctx.dir).envs(ctx.env);
 
     match mode {
@@ -10514,6 +10527,7 @@ mod tests {
             cache: None,
             packs: HashMap::new(),
             secrets: ResolvedStepSecrets::empty(),
+            strip_env: no_strip_env(),
         }
     }
 
@@ -11226,6 +11240,7 @@ mod tests {
             cache: None,
             packs: HashMap::new(),
             secrets: ResolvedStepSecrets::empty(),
+            strip_env: no_strip_env(),
         };
         ParquetExport.run(&with, &ctx).unwrap();
         let dest: String = serde_yaml::from_value::<ParquetExportConfig>(with)
@@ -11437,6 +11452,7 @@ mod tests {
             cache: None,
             packs: HashMap::new(),
             secrets: ResolvedStepSecrets::empty(),
+            strip_env: no_strip_env(),
         };
         ParquetExport.run(&with, &ctx)
     }
@@ -11958,6 +11974,7 @@ out: build/records.jsonl
             cache: None,
             packs: HashMap::new(),
             secrets: ResolvedStepSecrets::empty(),
+            strip_env: no_strip_env(),
         };
         match Dlt.run(&with, &ctx) {
             Err(Error::ManifestValidation(m)) => assert_eq!(m, at_load),
@@ -14584,6 +14601,7 @@ out: build/records.jsonl
                     cache: None,
                     packs: HashMap::new(),
                     secrets: ResolvedStepSecrets::empty(),
+                    strip_env: no_strip_env(),
                 };
                 let err = op.run(&with, &ctx).expect_err(name).to_string();
                 assert!(
@@ -15842,6 +15860,7 @@ out: build/records.jsonl
                 cache,
                 packs: HashMap::new(),
                 secrets: ResolvedStepSecrets::empty(),
+                strip_env: no_strip_env(),
             },
         )
     }
@@ -17495,6 +17514,7 @@ produces: ["build/out.json"]
             cache: None,
             packs: HashMap::new(),
             secrets: &secrets,
+            strip_env: no_strip_env(),
         };
 
         assert_eq!(ctx.secret("API_KEY").unwrap(), "tok_12345678");

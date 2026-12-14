@@ -939,7 +939,11 @@ fn is_valid_extension_name(name: &str) -> bool {
 
 /// Validate a step's or hook's `extensions:` list: allowed only on SQL steps/hooks,
 /// plain lowercase identifiers matching `[a-z][a-z0-9_]*`, and free of duplicates.
-fn validate_step_extensions(context: &str, is_sql: bool, extensions: &[String]) -> Result<()> {
+pub(crate) fn validate_step_extensions(
+    context: &str,
+    is_sql: bool,
+    extensions: &[String],
+) -> Result<()> {
     if extensions.is_empty() {
         return Ok(());
     }

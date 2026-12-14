@@ -209,13 +209,15 @@ pub trait Engine {
     ) -> Result<StepOutput>;
 
     /// Execute a raw shell command.
-    /// `env` contains ARC_PARAM_ variables to inject into the child process environment.
+    /// `env` contains ARC_PARAM_ and step-declared secret variables to inject into the child
+    /// process environment after every variable in `strip_env` has been removed.
     /// If `capture_stdout` is true, stdout is piped and captured instead of inherited.
     /// `timeout` is the maximum duration before the step is killed.
     fn execute_command(
         &self,
         command: &str,
         env: &HashMap<String, String>,
+        strip_env: &BTreeSet<String>,
         capture_stdout: bool,
         timeout: Option<Duration>,
     ) -> Result<StepOutput>;
@@ -565,17 +567,22 @@ pub(crate) struct SqlExecutionExtra<'a> {
     pub temp_files: &'a [crate::connection::PreludeTempFile],
     /// Values replaced by `[redacted]` in anything the process prints that arc keeps.
     pub secrets_to_scrub: &'a [String],
+    /// Declared secret environment variables stripped from the DuckDB child process before
+    /// `env` and `env_vars` are applied.
+    pub strip_env_vars: &'a BTreeSet<String>,
 }
 
 impl SqlExecutionExtra<'static> {
     /// No prelude, no variables, no files and nothing to scrub.
     pub(crate) fn none() -> Self {
         static NO_VARS: BTreeMap<String, String> = BTreeMap::new();
+        static NO_STRIP: BTreeSet<String> = BTreeSet::new();
         SqlExecutionExtra {
             prelude_sql: None,
             env_vars: &NO_VARS,
             temp_files: &[],
             secrets_to_scrub: &[],
+            strip_env_vars: &NO_STRIP,
         }
     }
 }
@@ -1126,7 +1133,7 @@ impl Engine for DuckDbEngine {
             step: step_name.clone(),
             source: std::io::Error::new(
                 e.kind(),
-                format!("arc could not write the connection prelude to a temporary directory: {e}"),
+                format!("arc could not write the session prelude to a temporary directory: {e}"),
             ),
         };
         let mut connection_env: Vec<(String, std::ffi::OsString)> = extra
@@ -1179,8 +1186,9 @@ impl Engine for DuckDbEngine {
             })
             .map(|caller| vec!["-cmd".to_string(), crate::user_agent::duckdb_sql(&caller)])
             .unwrap_or_default();
-        let mut child = duckdb_program()?
-            .command()
+        let mut cmd = duckdb_program()?.command();
+        crate::secrets::strip_secret_vars(&mut cmd, extra.strip_env_vars);
+        let mut child = cmd
             .arg(db_path)
             .args(caller)
             .arg("-f")
@@ -1234,6 +1242,7 @@ impl Engine for DuckDbEngine {
         &self,
         command: &str,
         env: &HashMap<String, String>,
+        strip_env: &BTreeSet<String>,
         capture_stdout: bool,
         timeout: Option<Duration>,
     ) -> Result<StepOutput> {
@@ -1245,7 +1254,9 @@ impl Engine for DuckDbEngine {
         // Stderr streams to the terminal as it arrives, and its last lines are kept for
         // the error of a step that fails, so `arc test`'s `fails_with` can match a
         // script's own refusal and not only its exit code.
-        let mut child = crate::shell::command(command)
+        let mut cmd = crate::shell::command(command);
+        crate::secrets::strip_secret_vars(&mut cmd, strip_env);
+        let mut child = cmd
             .envs(env)
             .stdout(stdout_cfg)
             .stderr(Stdio::piped())
@@ -4406,6 +4417,7 @@ pub mod mock {
             &self,
             command: &str,
             env: &HashMap<String, String>,
+            _strip_env: &BTreeSet<String>,
             capture_stdout: bool,
             timeout: Option<Duration>,
         ) -> Result<StepOutput> {
@@ -4647,9 +4659,11 @@ mod tests {
     #[test]
     fn a_failed_command_keeps_its_stderr_and_a_passing_one_returns_promptly() {
         let env = HashMap::new();
+        let no_strip = BTreeSet::new();
         match DuckDbEngine.execute_command(
             "echo 'first' >&2; echo 'the refusal' >&2; exit 4",
             &env,
+            &no_strip,
             false,
             None,
         ) {
@@ -4662,7 +4676,13 @@ mod tests {
         // A process left behind holds the pipe open; a step that passed does not wait on it.
         let started = Instant::now();
         let out = DuckDbEngine
-            .execute_command("sleep 5 >/dev/null & echo done", &env, true, None)
+            .execute_command(
+                "sleep 5 >/dev/null & echo done",
+                &env,
+                &no_strip,
+                true,
+                None,
+            )
             .unwrap();
         assert_eq!(out.stdout.as_deref(), Some("done"));
         assert!(
@@ -4680,6 +4700,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let env = HashMap::new();
         let pid_file = |name: &str| dir.path().join(name).display().to_string();
+        let no_strip = BTreeSet::new();
         for (name, line) in [
             ("alone", "sh -c 'echo $$ > {}; exec sleep 30'"),
             (
@@ -4703,7 +4724,7 @@ mod tests {
             // Long enough for the line to start its program on a loaded machine.
             let timeout = Duration::from_secs(3);
             let started = Instant::now();
-            match DuckDbEngine.execute_command(&line, &env, false, Some(timeout)) {
+            match DuckDbEngine.execute_command(&line, &env, &no_strip, false, Some(timeout)) {
                 Err(Error::StepTimeout { .. }) => {}
                 other => panic!("{name}: expected StepTimeout, got {:?}", other.map(|_| ())),
             }
@@ -6776,6 +6797,7 @@ mod extension_tests {
     ) -> Result<StepOutput> {
         let file = dir.join("step.sql");
         std::fs::write(&file, sql).unwrap();
+        let no_strip = BTreeSet::new();
         DuckDbEngine.execute_sql(
             db,
             &file,
@@ -6787,6 +6809,7 @@ mod extension_tests {
                 env_vars: vars,
                 temp_files,
                 secrets_to_scrub: secrets,
+                strip_env_vars: &no_strip,
             },
         )
     }

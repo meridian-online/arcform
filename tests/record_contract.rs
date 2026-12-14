@@ -70,6 +70,7 @@ fn tide_capture() -> RecordedStep {
             .to_string(),
         provenance: "grid filter on tide_table (port = 'dover')".to_string(),
         description: None,
+        extensions: Vec::new(),
     }
 }
 
@@ -135,6 +136,7 @@ fn a_second_recording_takes_the_next_number() {
             .to_string(),
         provenance: "grid filter on dover_tides (tide_m > 5.5)".to_string(),
         description: None,
+        extensions: Vec::new(),
     };
     let (sql_rel, validated) = record_step(dir.path(), &second).expect("second records");
     assert_eq!(sql_rel, Path::new("models").join("02_spring_tides.sql"));
@@ -172,6 +174,7 @@ fn a_refused_promotion_leaves_manifest_and_models_untouched() {
         sql: "SELECT 1;".to_string(),
         provenance: "duplicate".to_string(),
         description: None,
+        extensions: Vec::new(),
     };
     match record_step(dir.path(), &duplicate) {
         Err(Error::ManifestValidation(msg)) => {
@@ -677,6 +680,7 @@ fn a_spec_grown_by_recording_runs_under_the_bare_binary() {
             sql: "CREATE OR REPLACE TABLE tides AS SELECT * FROM read_csv('tides.csv');".into(),
             provenance: "table load of tides.csv".into(),
             description: None,
+            extensions: Vec::new(),
         },
     )
     .expect("first promotion records");
@@ -693,6 +697,7 @@ fn a_spec_grown_by_recording_runs_under_the_bare_binary() {
                 .into(),
             provenance: "grid filter on tides (port = 'dover')".into(),
             description: None,
+            extensions: Vec::new(),
         },
     )
     .expect("second promotion records");
@@ -711,4 +716,30 @@ fn a_spec_grown_by_recording_runs_under_the_bare_binary() {
         "{dover}"
     );
     assert!(!dover.contains("hobart"), "the filter filtered: {dover}");
+}
+
+#[test]
+fn recording_with_extensions_splices_sequence_and_preserves_every_other_byte() {
+    let dir = corpus_copy();
+    let original = corpus();
+    let step = RecordedStep {
+        name: "parse_xml".to_string(),
+        sql: "LOAD webbed;\nCREATE OR REPLACE TABLE parse_xml AS SELECT 1;".to_string(),
+        provenance: "extension-backed operation".to_string(),
+        description: Some("Extract XML rows".to_string()),
+        extensions: vec!["fts".to_string(), "webbed".to_string()],
+    };
+
+    let (sql_rel, validated) = record_step(dir.path(), &step).expect("records with extensions");
+    assert_eq!(sql_rel, Path::new("models").join("01_parse_xml.sql"));
+
+    let item = "  - name: parse_xml\n    sql: models/01_parse_xml.sql\n    description: Extract XML rows\n    extensions:\n      - fts\n      - webbed\n";
+    let expected = original.replacen("\n# fin —", &format!("{item}\n# fin —"), 1);
+    let on_disk = std::fs::read_to_string(dir.path().join(MANIFEST_FILENAME)).unwrap();
+    assert_eq!(on_disk, expected, "every untargeted byte is identical");
+    assert_eq!(on_disk, validated.text());
+
+    let reloaded = Manifest::load(dir.path()).expect("reloads cleanly");
+    let last = reloaded.steps.last().unwrap();
+    assert_eq!(last.extensions, vec!["fts", "webbed"]);
 }
