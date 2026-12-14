@@ -185,6 +185,21 @@ fn random_unit() -> f64 {
     (bits as f64 / (1u64 << 53) as f64) * 2.0 - 1.0
 }
 
+/// Whether `step` receives its `step.secrets` as child-process environment variables
+/// (`command:` steps and `op: uv@1` steps — not SQL steps, whose `step.secrets` name
+/// top-level `manifest.secrets` entries).
+fn step_uses_env_secrets(step: &crate::manifest::Step) -> bool {
+    if step.secrets.is_empty() {
+        return false;
+    }
+    if step.command.is_some() {
+        return true;
+    }
+    step.op
+        .as_deref()
+        .is_some_and(|op_ref| operator::resolve(op_ref).is_ok_and(|op| op.name() == "uv"))
+}
+
 /// Build `base` extended with only the secret environment variables explicitly declared on
 /// a `command:` step, command hook, or `op: uv@1` step.
 fn env_with_step_secrets(
@@ -209,6 +224,7 @@ struct StepSqlSession<'a> {
     temp_files: &'a [crate::connection::PreludeTempFile],
     secrets_to_scrub: Vec<String>,
     strip_env_vars: &'a std::collections::BTreeSet<String>,
+    scrubber: &'a crate::secrets::SecretScrubber,
 }
 
 impl<'a> StepSqlSession<'a> {
@@ -221,6 +237,7 @@ impl<'a> StepSqlSession<'a> {
         engine: &dyn Engine,
         extensions: &mut ExtensionRecheck,
         strip_env_vars: &'a std::collections::BTreeSet<String>,
+        scrubber: &'a crate::secrets::SecretScrubber,
     ) -> Result<Self> {
         if step.secrets.is_empty() {
             return Ok(Self {
@@ -229,6 +246,7 @@ impl<'a> StepSqlSession<'a> {
                 temp_files: &session.temp_files,
                 secrets_to_scrub: session.secrets.clone(),
                 strip_env_vars,
+                scrubber,
             });
         }
         let statically_linked = extensions.statically_linked(engine).clone();
@@ -270,6 +288,7 @@ impl<'a> StepSqlSession<'a> {
             temp_files: &session.temp_files,
             secrets_to_scrub,
             strip_env_vars,
+            scrubber,
         })
     }
 
@@ -280,6 +299,7 @@ impl<'a> StepSqlSession<'a> {
             temp_files: self.temp_files,
             secrets_to_scrub: &self.secrets_to_scrub,
             strip_env_vars: self.strip_env_vars,
+            scrubber: Some(self.scrubber),
         }
     }
 }
@@ -302,11 +322,12 @@ fn execute_hook(
     session: &ConnectionSession,
     resolver: &crate::secrets::SecretResolver,
     strip_env: &std::collections::BTreeSet<String>,
+    scrubber: &crate::secrets::SecretScrubber,
 ) -> Result<()> {
     if let Some(source) = ProtocolSql::hook(slot, hook, dir) {
         let prepared = check_and_prepare(extensions, engine, &source)?;
         let step_session = StepSqlSession::for_step(
-            manifest, hook, session, resolver, engine, extensions, strip_env,
+            manifest, hook, session, resolver, engine, extensions, strip_env, scrubber,
         )?;
         execute_prepared_sql(
             engine,
@@ -320,7 +341,15 @@ fn execute_hook(
         )?;
     } else if let Some(ref command) = hook.command {
         let hook_env = env_with_step_secrets(env, &hook.secrets, resolver);
-        engine.execute_command(command, &hook_env, strip_env, false, None)?;
+        engine.execute_command(
+            command,
+            &hook_env,
+            strip_env,
+            false,
+            !hook.secrets.is_empty(),
+            Some(scrubber),
+            None,
+        )?;
     }
     Ok(())
 }
@@ -383,7 +412,13 @@ fn run_step_query<T>(
         history,
         extra,
     };
-    run(&query, &mut ctx).map_err(|e| crate::engine::scrub_error(e, extra.secrets_to_scrub))
+    run(&query, &mut ctx).map_err(|e| {
+        let e = crate::engine::scrub_error(e, extra.secrets_to_scrub);
+        match extra.scrubber {
+            Some(scrubber) => scrubber.scrub_error(e),
+            None => e,
+        }
+    })
 }
 
 /// Check a SQL step's or hook's file again just before it runs, and print each warning the
@@ -592,6 +627,10 @@ fn execute_prepared_sql(
         .execute_sql(db_path, prepared.path(), env, timeout, &mut answer, extra)
         .map_err(|e| {
             let e = crate::engine::scrub_error(e, extra.secrets_to_scrub);
+            let e = match extra.scrubber {
+                Some(scrubber) => scrubber.scrub_error(e),
+                None => e,
+            };
             if !prepared.is_copy() {
                 return e;
             }
@@ -614,11 +653,19 @@ fn execute_prepared_sql(
 
 /// Report the hook in `slot` that failed where its failure leaves the run's result as it is:
 /// a warning, or an error when the check just before it ran refused it.
-fn report_hook_failure(slot: &str, hook: &crate::manifest::Step, e: &Error) {
+fn report_hook_failure(
+    slot: &str,
+    hook: &crate::manifest::Step,
+    e: &Error,
+    scrubber: &crate::secrets::SecretScrubber,
+) {
     if e.refused_before_it_ran() {
-        terminal::eprintln_error(e);
+        terminal::eprintln_error_scrubbed(e, scrubber);
     } else {
-        terminal::eprintln_warning(format!("{slot} hook '{}' failed: {e}", hook.name));
+        terminal::eprintln_warning_scrubbed(
+            format!("{slot} hook '{}' failed: {e}", hook.name),
+            scrubber,
+        );
     }
 }
 
@@ -1129,6 +1176,37 @@ pub(crate) fn run_with_secrets(
     target: Option<&str>,
     secrets_input: Option<crate::secrets::SecretInput>,
 ) -> Result<()> {
+    run_with_secrets_scrubber(
+        dir,
+        engine,
+        state,
+        force,
+        cli_params,
+        publish,
+        fail_on_warn,
+        assets,
+        target,
+        secrets_input,
+        None,
+    )
+}
+
+/// [`run_with_secrets`] also returning the run's [`crate::secrets::SecretScrubber`] via
+/// `scrubber_out` so `cli_main` can scrub final terminal diagnostics and `ARC_ERROR_FILE`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_with_secrets_scrubber(
+    dir: &Path,
+    engine: &dyn Engine,
+    state: &dyn StateBackend,
+    force: bool,
+    cli_params: &[(String, String)],
+    publish: bool,
+    fail_on_warn: bool,
+    assets: AssetRunOptions,
+    target: Option<&str>,
+    secrets_input: Option<crate::secrets::SecretInput>,
+    mut scrubber_out: Option<&mut Option<crate::secrets::SecretScrubber>>,
+) -> Result<()> {
     let mut manifest = Manifest::load(dir)?;
     manifest.select_target(dir, target)?;
     let publish = publish || manifest.publish_required();
@@ -1262,9 +1340,14 @@ pub(crate) fn run_with_secrets(
     let mut env_map = resolved_params.clone();
     // Union of every secret variable declared anywhere in the manifest (stripped from every
     // child process before per-step re-injection), plus the unified secret resolver
-    // (Process env > --secrets-stdin / --secrets-file > dotenv:).
+    // (Process env > --secrets-stdin / --secrets-file > dotenv:) and central scrubber.
     let all_declared_secret_vars = crate::secrets::all_declared_secret_vars(&manifest)?;
     let secret_resolver = crate::secrets::SecretResolver::new(secrets_input, dotenv_vars.clone());
+    let scrubber =
+        crate::secrets::SecretScrubber::from_run(&manifest, &dotenv_vars, &secret_resolver)?;
+    if let Some(slot) = scrubber_out.as_mut() {
+        **slot = Some(scrubber.clone());
+    }
     // Each connection's non-secret settings, for the steps' config hashes.
     let descriptors = connection_descriptors(&manifest, dir);
     // The connections' session prelude, checked before anything is initialised, so a run
@@ -1277,7 +1360,8 @@ pub(crate) fn run_with_secrets(
         engine,
         engine_version.as_ref(),
         &mut extensions,
-    )?;
+    )
+    .map_err(|e| scrubber.scrub_error(e))?;
 
     // Where the run's database is, resolved before anything is initialised. With no `db:`
     // it is in arc's data folder rather than beside the manifest, so the run says where
@@ -1359,9 +1443,11 @@ pub(crate) fn run_with_secrets(
         force,
         Some(&env_map),
         &all_declared_secret_vars,
+        Some(&secret_resolver),
         &resolved_params,
         &pack_plan,
-    )?;
+    )
+    .map_err(|e| scrubber.scrub_error(e))?;
 
     // Refuse before step 1 (and before downloading packs or running hooks) if any required
     // secret for runnable steps, lifecycle hooks, or active connections is missing or empty.
@@ -1461,7 +1547,9 @@ pub(crate) fn run_with_secrets(
             &session,
             &secret_resolver,
             &all_declared_secret_vars,
+            &scrubber,
         ) {
+            let e = scrubber.scrub_error(e);
             print_hook_result(
                 stdout_style,
                 "on_init",
@@ -1473,7 +1561,10 @@ pub(crate) fn run_with_secrets(
             // The run still writes its record (outcome error, no steps executed), runs
             // on_exit with ARC_PIPELINE_STATUS=init_failed, completes the status stream
             // and sends any notify webhook.
-            terminal::eprintln_error_msg(format!("on_init hook '{}' failed: {e}", init_hook.name));
+            terminal::eprintln_error_msg_scrubbed(
+                format!("on_init hook '{}' failed: {e}", init_hook.name),
+                &scrubber,
+            );
             let _ = state.finish_run(&run_id, executed, "init_failed", total_retries);
             init_error = Some(e);
         } else {
@@ -1731,6 +1822,7 @@ pub(crate) fn run_with_secrets(
                         engine,
                         &mut extensions,
                         &all_declared_secret_vars,
+                        &scrubber,
                     )
                     .and_then(|step_session| {
                         run_step_query(
@@ -1750,7 +1842,8 @@ pub(crate) fn run_with_secrets(
                             |query, ctx| check::run_check(step, query, ctx),
                         )
                     })
-                    .and_then(|section| {
+                    .and_then(|mut section| {
+                        scrubber.scrub_check_section(&mut section);
                         let passed = section.success;
                         let severity = step.severity_or_default();
                         if !passed && severity == crate::manifest::Severity::Error {
@@ -1760,10 +1853,13 @@ pub(crate) fn run_with_secrets(
                             });
                         }
                         if !passed {
-                            terminal::eprintln_warning(format!(
-                                "check '{}' found {} rows: {}",
-                                step.name, section.rows_returned, section.risk
-                            ));
+                            terminal::eprintln_warning_scrubbed(
+                                format!(
+                                    "check '{}' found {} rows: {}",
+                                    step.name, section.rows_returned, section.risk
+                                ),
+                                &scrubber,
+                            );
                         }
                         check_section = Some(section);
                         Ok(StepOutput {
@@ -1784,6 +1880,7 @@ pub(crate) fn run_with_secrets(
                         engine,
                         &mut extensions,
                         &all_declared_secret_vars,
+                        &scrubber,
                     )
                     .and_then(|step_session| {
                         run_step_query(
@@ -1823,6 +1920,7 @@ pub(crate) fn run_with_secrets(
                             engine,
                             &mut extensions,
                             &all_declared_secret_vars,
+                            &scrubber,
                         )?;
                         // A step on a connection runs its one query there, through the
                         // connection's extension, and lands the result in a local table.
@@ -1937,6 +2035,7 @@ pub(crate) fn run_with_secrets(
                                 packs,
                                 secrets: &step_secrets,
                                 strip_env: &all_declared_secret_vars,
+                                scrubber: &scrubber,
                             };
                             op.run(&with, &ctx)
                         })
@@ -1947,6 +2046,8 @@ pub(crate) fn run_with_secrets(
                         &step_env,
                         &all_declared_secret_vars,
                         capture_stdout,
+                        !step.secrets.is_empty(),
+                        Some(&scrubber),
                         step_timeout,
                     )
                 } else {
@@ -1964,7 +2065,7 @@ pub(crate) fn run_with_secrets(
                         // same lines live, and a diagnostic written on success, such
                         // as a count of rows that embedded as zero vectors, is meant
                         // to be read.
-                        write_held_stderr(&output.stderr);
+                        write_held_stderr(&scrubber.scrub(&output.stderr));
                         // Hashed AFTER execution, so it reflects what the step just
                         // wrote — the baseline the *next* run's staleness check
                         // compares against. Recorded for EVERY step kind, `command:`
@@ -2085,12 +2186,17 @@ pub(crate) fn run_with_secrets(
                         // identity the next run compares against. Recorded here rather
                         // than at plan time so a step that was un-skipped and then never
                         // reached keeps its old identity and runs again.
+                        let record_env_owned = step_uses_env_secrets(step).then(|| {
+                            env_with_step_secrets(&env_map, &step.secrets, &secret_resolver)
+                        });
+                        let record_env = record_env_owned.as_ref().unwrap_or(&env_map);
                         precondition::record_all(
                             &step.preconditions,
                             dir,
                             &step.name,
-                            &env_map,
+                            record_env,
                             &all_declared_secret_vars,
+                            Some(&scrubber),
                         );
 
                         // If this step captures output, inject it as ARC_PARAM_ for downstream steps.
@@ -2202,6 +2308,7 @@ pub(crate) fn run_with_secrets(
                         break;
                     }
                     Err(Error::StepFailed { code, stderr, .. }) => {
+                        let stderr = scrubber.scrub(&stderr);
                         let retry = effective_retry.is_some_and(|p| p.retries(Some(code), &stderr));
                         last_error = Some(Error::StepFailed {
                             step: step.name.clone(),
@@ -2227,11 +2334,16 @@ pub(crate) fn run_with_secrets(
                         }
                     }
                     Err(e) => {
+                        let e = scrubber.scrub_error(e);
                         // Non-retryable errors (StepExecution, a refusal by the check just
                         // before the step runs, a failed error check, etc.) — halt immediately.
                         let check = match &e {
                             Error::CheckFailed { check, .. } => Some((**check).clone()),
-                            _ if step.is_check() => Some(check::not_run(step, &e)),
+                            _ if step.is_check() => {
+                                let mut c = check::not_run(step, &e);
+                                scrubber.scrub_check_section(&mut c);
+                                Some(c)
+                            }
                             _ => None,
                         };
                         let step_elapsed = step_start.elapsed();
@@ -2327,7 +2439,11 @@ pub(crate) fn run_with_secrets(
                         report: None,
                         // A check whose query did not run counts as failed, whatever its
                         // severity.
-                        check: step.is_check().then(|| check::not_run(step, &err)),
+                        check: step.is_check().then(|| {
+                            let mut c = check::not_run(step, &err);
+                            scrubber.scrub_check_section(&mut c);
+                            c
+                        }),
                         measure: None,
                         packs: Vec::new(),
                     },
@@ -2377,7 +2493,9 @@ pub(crate) fn run_with_secrets(
                     &session,
                     &secret_resolver,
                     &all_declared_secret_vars,
+                    &scrubber,
                 ) {
+                    let e = scrubber.scrub_error(e);
                     print_hook_result(
                         stdout_style,
                         "on_success",
@@ -2390,7 +2508,7 @@ pub(crate) fn run_with_secrets(
                         refused_after_success = true;
                     } else {
                         // Non-fatal: report but keep Ok result.
-                        report_hook_failure("on_success", success_hook, &e);
+                        report_hook_failure("on_success", success_hook, &e, &scrubber);
                     }
                 } else {
                     print_hook_result(
@@ -2454,7 +2572,9 @@ pub(crate) fn run_with_secrets(
                     &session,
                     &secret_resolver,
                     &all_declared_secret_vars,
+                    &scrubber,
                 ) {
+                    let hook_err = scrubber.scrub_error(hook_err);
                     print_hook_result(
                         stdout_style,
                         "on_failure",
@@ -2463,7 +2583,7 @@ pub(crate) fn run_with_secrets(
                         hook_start.elapsed(),
                     );
                     // Non-fatal: report but keep original error.
-                    report_hook_failure("on_failure", failure_hook, &hook_err);
+                    report_hook_failure("on_failure", failure_hook, &hook_err, &scrubber);
                 } else {
                     print_hook_result(
                         stdout_style,
@@ -2542,9 +2662,12 @@ pub(crate) fn run_with_secrets(
         })
     };
     let write_record = |record: &contract::Contract, again: bool| {
-        if let Err(e) = contract::write_contract(&runs_dir, &run_id, record) {
+        if let Err(e) = contract::write_contract_scrubbed(&runs_dir, &run_id, record, &scrubber) {
             let verb = if again { "rewrite" } else { "write" };
-            terminal::eprintln_warning(format!("could not {verb} run contract: {e}"));
+            terminal::eprintln_warning_scrubbed(
+                format!("could not {verb} run contract: {e}"),
+                &scrubber,
+            );
         }
     };
 
@@ -2639,7 +2762,9 @@ pub(crate) fn run_with_secrets(
             &session,
             &secret_resolver,
             &all_declared_secret_vars,
+            &scrubber,
         ) {
+            let exit_err = scrubber.scrub_error(exit_err);
             print_hook_result(
                 stdout_style,
                 "on_exit",
@@ -2651,7 +2776,7 @@ pub(crate) fn run_with_secrets(
                 step_loop_result = Err(exit_err);
                 refused_after_success = true;
             } else {
-                report_hook_failure("on_exit", exit_hook, &exit_err);
+                report_hook_failure("on_exit", exit_hook, &exit_err, &scrubber);
             }
         } else {
             print_hook_result(
@@ -2698,12 +2823,13 @@ pub(crate) fn run_with_secrets(
                 &runs_dir,
                 &run_id,
                 uploads,
-                &record_secrets_with_resolver(&manifest, &dotenv_vars, &secret_resolver),
+                scrubber.values(),
                 manifest.check_samples,
             ),
         ) {
             (result, Ok(())) => (result, address),
             (Ok(()), Err(e)) => {
+                let e = scrubber.scrub_error(e);
                 // The run recorded `success` before the upload; the exit code is an error.
                 let _ = state.finish_run(&run_id, executed, "error", total_retries);
                 // The record on disk says the same, so history, the record and the exit
@@ -2714,7 +2840,8 @@ pub(crate) fn run_with_secrets(
                 (Err(e), None)
             }
             (Err(e), Err(upload)) => {
-                terminal::eprintln_error(&upload);
+                let upload = scrubber.scrub_error(upload);
+                terminal::eprintln_error_scrubbed(&upload, &scrubber);
                 (Err(e), None)
             }
         }
@@ -2731,14 +2858,18 @@ pub(crate) fn run_with_secrets(
             &run_contract.run.checks,
         ))
     {
-        let delivery = send_notify(
+        let mut delivery = send_notify(
             notify,
             &run_contract,
             record_address.as_deref(),
             &secret_resolver,
         );
-        if let Some(error) = &delivery.error {
-            terminal::eprintln_warning(format!("the notify webhook was not delivered: {error}"));
+        if let Some(ref mut error) = delivery.error {
+            *error = scrubber.scrub(error);
+            terminal::eprintln_warning_scrubbed(
+                format!("the notify webhook was not delivered: {error}"),
+                &scrubber,
+            );
         }
         run_contract.run.notify = Some(delivery);
         write_record(&run_contract, true);
@@ -2780,7 +2911,7 @@ pub(crate) fn run_with_secrets(
             }
             Ok(())
         }
-        Err(e) => Err(e),
+        Err(e) => Err(scrubber.scrub_error(e)),
     }
 }
 
@@ -2864,7 +2995,7 @@ fn send_notify(
 /// the session prelude reads, and the value of each variable a connection's extension
 /// reads a secret from by itself (`PGPASSWORD` for Postgres), resolved through `lookup`.
 /// Empty values are left out.
-fn connection_secrets_with_lookup(
+pub(crate) fn connection_secrets_with_lookup(
     manifest: &Manifest,
     lookup: &HashMap<String, String>,
 ) -> Vec<String> {
@@ -2928,32 +3059,6 @@ pub(crate) fn ambient_connection_secrets(
     dotenv: &HashMap<String, String>,
 ) -> Vec<String> {
     ambient_connection_secrets_with_lookup(manifest, |var| resolve_env_value(dotenv, var))
-}
-
-/// The values a public run log must not carry: each credential's sensitive values (from
-/// process env, explicit `--secrets-stdin`/`--secrets-file`, or `dotenv:`), every dotenv
-/// value whose name looks secret, and every secret (declared or ambient) a connection can
-/// use ([`connection_secrets_with_lookup`]). An endpoint, region or account id is not one,
-/// and nor is an ordinary dotenv param, which the public copy redacts anyway.
-#[cfg(feature = "http-fetch")]
-fn record_secrets_with_resolver(
-    manifest: &Manifest,
-    dotenv: &HashMap<String, String>,
-    resolver: &crate::secrets::SecretResolver,
-) -> Vec<String> {
-    let mut out: Vec<String> = dotenv
-        .iter()
-        .filter(|(name, _)| contract::is_secret_key(name))
-        .map(|(_, v)| v.clone())
-        .collect();
-    out.extend(connection_secrets_with_lookup(
-        manifest,
-        &resolver.connection_env_map(),
-    ));
-    out.extend(resolver.resolved_sensitive_values(manifest));
-    out.sort();
-    out.dedup();
-    out
 }
 
 /// Upload `<runs_dir>/<run_id>.json`, as [`public_record`] gives it, to each key in
@@ -3298,6 +3403,7 @@ fn compute_staleness(
     force: bool,
     env: Option<&HashMap<String, String>>,
     strip_env: &std::collections::BTreeSet<String>,
+    secret_resolver: Option<&crate::secrets::SecretResolver>,
     resolved_params: &HashMap<String, String>,
     packs: &PackPlan,
 ) -> Result<Staleness> {
@@ -3418,8 +3524,22 @@ fn compute_staleness(
             }
         } else if let Some(env) = env {
             // AND: hash AND preconditions must both be fresh to skip.
-            let preconditions_fresh =
-                precondition::evaluate_all(&step.preconditions, dir, &step.name, env, strip_env)?;
+            // Pass a `command:` / `uv@1` step's own declared secrets into its preconditions
+            // while `strip_env` keeps every other declared secret stripped.
+            let step_env_owned = match secret_resolver {
+                Some(resolver) if step_uses_env_secrets(step) => {
+                    Some(env_with_step_secrets(env, &step.secrets, resolver))
+                }
+                _ => None,
+            };
+            let prec_env = step_env_owned.as_ref().unwrap_or(env);
+            let preconditions_fresh = precondition::evaluate_all(
+                &step.preconditions,
+                dir,
+                &step.name,
+                prec_env,
+                strip_env,
+            )?;
             if hash_check != HashCheck::Fresh || !preconditions_fresh {
                 stale.insert(step.name.clone());
             } else if param_undecided {
@@ -3594,6 +3714,7 @@ fn would_run_with(
         false,
         None,
         &no_strip,
+        None,
         &available_params,
         packs,
     )?;
@@ -5188,12 +5309,14 @@ mod run_log_upload_tests {
         .map(|(k, v)| (k.to_string(), v.to_string()))
         .collect();
         let resolver = crate::secrets::SecretResolver::new(None, dotenv.clone());
-        let secrets = record_secrets_with_resolver(&manifest, &dotenv, &resolver);
-        assert!(secrets.contains(&"AKIAEXAMPLEKEY1".to_string()));
-        assert!(secrets.contains(&"wJalrXUtnFEMI-secret".to_string()));
-        assert!(secrets.contains(&"token-value-123".to_string()));
+        let scrubber =
+            crate::secrets::SecretScrubber::from_run(&manifest, &dotenv, &resolver).unwrap();
+        let secrets = scrubber.values();
+        assert!(secrets.iter().any(|s| s == "AKIAEXAMPLEKEY1"));
+        assert!(secrets.iter().any(|s| s == "wJalrXUtnFEMI-secret"));
+        assert!(secrets.iter().any(|s| s == "token-value-123"));
         for not in ["https://ep.example.com", "region-east-1", "ordinary-value"] {
-            assert!(!secrets.contains(&not.to_string()), "{not}");
+            assert!(!secrets.iter().any(|s| s == not), "{not}");
         }
 
         let dir = tempfile::tempdir().unwrap();
@@ -5207,7 +5330,7 @@ mod run_log_upload_tests {
                 &runs,
                 id,
                 vec![upload(&store, &format!("runs/{id}.json"))],
-                &secrets,
+                secrets,
                 true,
             )
         };
@@ -5934,11 +6057,13 @@ mod tests {
             let manifest = Manifest::load(dir.path()).unwrap();
             let dotenv = load_dotenv_files(dir.path(), &manifest.dotenv);
             let resolver = crate::secrets::SecretResolver::new(None, dotenv.clone());
-            let secrets = record_secrets_with_resolver(&manifest, &dotenv, &resolver);
+            let scrubber =
+                crate::secrets::SecretScrubber::from_run(&manifest, &dotenv, &resolver).unwrap();
+            let secrets = scrubber.values();
             assert!(secrets.iter().any(|s| s == APP_DB_PASSWORD), "{secrets:?}");
             let leaked = serde_json::json!({ "run": { "note": format!("x {APP_DB_PASSWORD} y") } });
             assert!(
-                public_record(leaked.to_string().as_bytes(), dir.path(), &secrets, false).is_err(),
+                public_record(leaked.to_string().as_bytes(), dir.path(), secrets, false).is_err(),
                 "a record holding a connection secret was published"
             );
         }
@@ -13675,6 +13800,7 @@ steps:
             false,
             None,
             &no_strip,
+            None,
             &HashMap::new(),
             &PackPlan::default(),
         )
@@ -13712,6 +13838,7 @@ steps:
             false,
             Some(&env),
             &no_strip,
+            None,
             &env,
             &PackPlan::default(),
         )
@@ -14814,16 +14941,18 @@ steps:
         )
         .unwrap();
         let resolver = crate::secrets::SecretResolver::new(Some(input), dotenv.clone());
-        let secrets = record_secrets_with_resolver(&manifest, &dotenv, &resolver);
+        let scrubber =
+            crate::secrets::SecretScrubber::from_run(&manifest, &dotenv, &resolver).unwrap();
+        let secrets = scrubber.values();
         assert!(
             secrets.iter().any(|s| s == "stdin-only-secret-token-7777"),
-            "stdin sensitive secret must enter record_secrets_with_resolver: {secrets:?}"
+            "stdin sensitive secret must enter SecretScrubber::from_run: {secrets:?}"
         );
         let leaked = serde_json::json!({
             "run": { "note": "leaked stdin-only-secret-token-7777 here" }
         });
         assert!(
-            public_record(leaked.to_string().as_bytes(), dir.path(), &secrets, false).is_err(),
+            public_record(leaked.to_string().as_bytes(), dir.path(), secrets, false).is_err(),
             "public_record must refuse a record containing a stdin-supplied secret"
         );
     }
@@ -14847,20 +14976,87 @@ steps:
         )
         .unwrap();
         let resolver = crate::secrets::SecretResolver::new(Some(input), dotenv.clone());
-        let secrets = record_secrets_with_resolver(&manifest, &dotenv, &resolver);
+        let scrubber =
+            crate::secrets::SecretScrubber::from_run(&manifest, &dotenv, &resolver).unwrap();
+        let secrets = scrubber.values();
         assert!(
             secrets
                 .iter()
                 .any(|s| s == "stdin-ambient-pg-password-9999"),
-            "stdin-supplied ambient PGPASSWORD must enter record_secrets_with_resolver: {secrets:?}"
+            "stdin-supplied ambient PGPASSWORD must enter SecretScrubber::from_run: {secrets:?}"
         );
         let leaked = serde_json::json!({
             "run": { "note": "leaked stdin-ambient-pg-password-9999 here" }
         });
         assert!(
-            public_record(leaked.to_string().as_bytes(), dir.path(), &secrets, false).is_err(),
+            public_record(leaked.to_string().as_bytes(), dir.path(), secrets, false).is_err(),
             "public_record must refuse a record containing a stdin-supplied ambient connection secret"
         );
+    }
+
+    #[cfg(feature = "http-fetch")]
+    #[test]
+    fn the_public_record_allows_non_secret_env_slots_and_refuses_sensitive_and_notify_secrets() {
+        let dir = tempfile::tempdir().unwrap();
+        let yaml = r#"name: pub_non_secret_slot_test
+db: p.duckdb
+notify:
+  webhook: NOTIFY_WEBHOOK_URL
+  secret: NOTIFY_SIGN_SECRET
+  on: [fail]
+secrets:
+  lake:
+    type: s3
+    env:
+      key_id: AWS_KEY_ID
+      secret: AWS_SECRET_KEY
+      region: AWS_REGION
+      endpoint: LAKE_ENDPOINT
+steps:
+  - name: q
+    sql: models/q.sql
+    secrets: [lake]
+"#;
+        setup_project(dir.path(), yaml, &[("models/q.sql", "SELECT 1;\n")]);
+        let manifest = Manifest::load(dir.path()).unwrap();
+        let dotenv = HashMap::new();
+        let input = crate::secrets::SecretInput::from_stdin_reader(
+            br#"{
+                "AWS_KEY_ID": "AKIAEXAMPLEKEY8888",
+                "AWS_SECRET_KEY": "wJalrXUtnFEMI-secret-8888",
+                "AWS_REGION": "us-west-2",
+                "LAKE_ENDPOINT": "https://lake.example/",
+                "NOTIFY_WEBHOOK_URL": "https://hooks.example.test/services/secret-hook",
+                "NOTIFY_SIGN_SECRET": "whsec_notify_secret_7777"
+            }"#
+            .as_slice(),
+        )
+        .unwrap();
+        let resolver = crate::secrets::SecretResolver::new(Some(input), dotenv.clone());
+        let scrubber =
+            crate::secrets::SecretScrubber::from_run(&manifest, &dotenv, &resolver).unwrap();
+        let secrets = scrubber.values();
+
+        // Non-secret env slots pass public_record cleanly.
+        let clean = serde_json::json!({
+            "run": { "note": "region us-west-2 at https://lake.example/" }
+        });
+        public_record(clean.to_string().as_bytes(), dir.path(), secrets, false)
+            .expect("non-secret region and endpoint must pass public_record");
+
+        // Surviving sensitive secrets (including notify webhook and signing secret) fail closed.
+        for leaked_val in [
+            "AKIAEXAMPLEKEY8888",
+            "wJalrXUtnFEMI-secret-8888",
+            "https://hooks.example.test/services/secret-hook",
+            "whsec_notify_secret_7777",
+        ] {
+            let leaked = serde_json::json!({ "run": { "note": format!("leak {leaked_val}") } });
+            assert!(
+                public_record(leaked.to_string().as_bytes(), dir.path(), secrets, false).is_err(),
+                "public_record must fail closed on surviving sensitive secret {leaked_val}"
+            );
+        }
     }
 
     #[test]

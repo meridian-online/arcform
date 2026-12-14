@@ -1,0 +1,517 @@
+//! End-to-end integration tests through the real `arc` binary for central secret
+//! scrubbing across command stdout/stderr, local `build/.arcform/runs/<run_id>.json`,
+//! CLI diagnostics, non-secret env slots, `notify:` secrets, and secret-bearing
+//! step preconditions.
+
+use std::io::Write;
+use std::path::Path;
+use std::process::{Command, Stdio};
+
+#[allow(dead_code)]
+mod common;
+use common::strip_ansi;
+
+/// Environment variables used by tests here, cleared before every spawn so ambient shell
+/// state cannot leak into assertions.
+const TEST_ENV_VARS: &[&str] = &[
+    "MY_TOKEN",
+    "SECRET_LONG",
+    "SECRET_SHORT",
+    "AWS_ACCESS_KEY_ID",
+    "AWS_SECRET_ACCESS_KEY",
+    "AWS_REGION",
+    "LAKE_ENDPOINT",
+    "NOTIFY_HOOK_URL",
+    "NOTIFY_SIGN_KEY",
+    "STEP_A_TOKEN",
+    "STEP_B_TOKEN",
+    "ARC_TEST_ERROR_FILE",
+    "ARC_TARGET",
+    "ARC_PUBLISH",
+    "ARC_DUCKDB_BIN",
+];
+
+fn run_arc(
+    dir: &Path,
+    args: &[&str],
+    env: &[(&str, &str)],
+    stdin_bytes: Option<&[u8]>,
+) -> (Option<i32>, String, String) {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_arc"));
+    cmd.current_dir(dir)
+        .env("ARCFORM_DB_DIR", dir.join(".arc-db"))
+        .args(args);
+    for var in TEST_ENV_VARS {
+        cmd.env_remove(var);
+    }
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    if stdin_bytes.is_some() {
+        cmd.stdin(Stdio::piped());
+    } else {
+        cmd.stdin(Stdio::null());
+    }
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+
+    let mut child = cmd.spawn().expect("spawn arc");
+    if let Some(bytes) = stdin_bytes {
+        let mut stdin = child.stdin.take().expect("piped stdin");
+        stdin.write_all(bytes).expect("write secrets stdin");
+        drop(stdin);
+    }
+    let out = child.wait_with_output().expect("wait arc");
+    (
+        out.status.code(),
+        strip_ansi(&String::from_utf8_lossy(&out.stdout)),
+        strip_ansi(&String::from_utf8_lossy(&out.stderr)),
+    )
+}
+
+fn read_all_run_logs(dir: &Path) -> Vec<(String, String)> {
+    let runs_dir = dir.join("build/.arcform/runs");
+    let Ok(entries) = std::fs::read_dir(&runs_dir) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().is_some_and(|e| e == "json") {
+            let name = path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned();
+            let text = std::fs::read_to_string(&path).expect("read run log");
+            out.push((name, text));
+        }
+    }
+    out
+}
+
+#[test]
+fn scrubs_command_stdout_stderr_and_local_run_json() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+    let secret = "super-secret-token-value-987654";
+
+    std::fs::create_dir_all(p.join("build")).unwrap();
+    std::fs::write(
+        p.join("arcform.yaml"),
+        r#"name: scrub_cmd_test
+db: build/scrub.duckdb
+params:
+  note:
+    type: string
+    default: "placeholder"
+steps:
+  - name: leak_and_fail
+    command: |
+      printf 'STDOUT_LEAK=%s\n' "$MY_TOKEN"
+      printf 'STDERR_LEAK=%s\n' "$MY_TOKEN" >&2
+      exit 1
+    secrets: [MY_TOKEN]
+"#,
+    )
+    .unwrap();
+
+    let error_file = p.join("build/arc-error.txt");
+    let (code, stdout, stderr) = run_arc(
+        p,
+        &[
+            "run",
+            "--force",
+            "--secrets-stdin",
+            "--param",
+            &format!("note=carries-{secret}-inline"),
+        ],
+        &[("ARC_TEST_ERROR_FILE", error_file.to_str().unwrap())],
+        Some(format!(r#"{{"MY_TOKEN": "{secret}"}}"#).as_bytes()),
+    );
+
+    assert_eq!(
+        code,
+        Some(2),
+        "failing command step should exit 2:\n{stderr}"
+    );
+    assert!(!stdout.contains(secret), "stdout leaked secret:\n{stdout}");
+    assert!(!stderr.contains(secret), "stderr leaked secret:\n{stderr}");
+    assert!(
+        stdout.contains("STDOUT_LEAK=***REDACTED***"),
+        "stdout should contain redacted placeholder:\n{stdout}"
+    );
+    assert!(
+        stderr.contains("STDERR_LEAK=***REDACTED***"),
+        "stderr and StepFailed diagnostic should contain redacted placeholder:\n{stderr}"
+    );
+
+    let err_file_text = std::fs::read_to_string(&error_file).expect("read error file");
+    assert!(
+        !err_file_text.contains(secret),
+        "ARC_ERROR_FILE leaked secret:\n{err_file_text}"
+    );
+    assert!(
+        err_file_text.contains("***REDACTED***"),
+        "ARC_ERROR_FILE should hold redacted stderr:\n{err_file_text}"
+    );
+
+    let run_logs = read_all_run_logs(p);
+    assert!(
+        !run_logs.is_empty(),
+        "expected a local run log in build/.arcform/runs/"
+    );
+    for (name, text) in &run_logs {
+        assert!(
+            !text.contains(secret),
+            "local run log {name} leaked secret:\n{text}"
+        );
+        assert!(
+            text.contains("***REDACTED***"),
+            "local run log {name} should replace secret with ***REDACTED***:\n{text}"
+        );
+    }
+}
+
+#[test]
+fn scrubs_overlapping_secrets_longest_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+    let secret_long = "abc123456789";
+    let secret_short = "abc12345";
+
+    std::fs::create_dir_all(p.join("build")).unwrap();
+    std::fs::write(
+        p.join("arcform.yaml"),
+        r#"name: overlap_scrub_test
+db: build/overlap.duckdb
+steps:
+  - name: emit_both
+    command: |
+      printf 'LONG=[%s] SHORT=[%s]\n' "$SECRET_LONG" "$SECRET_SHORT"
+      printf 'ERR_LONG=[%s] ERR_SHORT=[%s]\n' "$SECRET_LONG" "$SECRET_SHORT" >&2
+    secrets: [SECRET_LONG, SECRET_SHORT]
+"#,
+    )
+    .unwrap();
+
+    let payload =
+        format!(r#"{{"SECRET_LONG": "{secret_long}", "SECRET_SHORT": "{secret_short}"}}"#);
+    let (code, stdout, stderr) = run_arc(
+        p,
+        &["run", "--force", "--secrets-stdin"],
+        &[],
+        Some(payload.as_bytes()),
+    );
+
+    assert_eq!(code, Some(0), "command failed:\n{stdout}\n{stderr}");
+    assert!(
+        stdout.contains("LONG=[***REDACTED***] SHORT=[***REDACTED***]"),
+        "stdout must scrub longest secret whole without trailing '6789':\n{stdout}"
+    );
+    assert!(
+        stderr.contains("ERR_LONG=[***REDACTED***] ERR_SHORT=[***REDACTED***]"),
+        "stderr must scrub longest secret whole without trailing '6789':\n{stderr}"
+    );
+    assert!(
+        !stdout.contains("6789") && !stderr.contains("6789"),
+        "trailing suffix '6789' from partial short-secret match leaked:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+}
+
+#[test]
+fn non_secret_env_slots_are_not_scrubbed_and_pass_public_record() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+
+    std::fs::create_dir_all(p.join("build")).unwrap();
+    std::fs::create_dir_all(p.join("models")).unwrap();
+    std::fs::write(p.join("models/q.sql"), "SELECT 1 AS ok;\n").unwrap();
+    std::fs::write(
+        p.join("arcform.yaml"),
+        r#"name: non_secret_slot_test
+db: build/non_secret.duckdb
+dotenv: [.env]
+params:
+  region_echo:
+    type: string
+    default: "us-west-2"
+  endpoint_echo:
+    type: string
+    default: "https://lake.example/"
+secrets:
+  bucket:
+    type: s3
+    env:
+      key_id: AWS_ACCESS_KEY_ID
+      secret: AWS_SECRET_ACCESS_KEY
+      region: AWS_REGION
+      endpoint: LAKE_ENDPOINT
+steps:
+  - name: report_values
+    command: |
+      printf 'REGION=us-west-2 ENDPOINT=https://lake.example/ KEY=%s\n' "$AWS_SECRET_ACCESS_KEY"
+      printf 'ERR_REGION=us-west-2 ERR_ENDPOINT=https://lake.example/ ERR_KEY=%s\n' "$AWS_SECRET_ACCESS_KEY" >&2
+    secrets: [AWS_SECRET_ACCESS_KEY]
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        p.join(".env"),
+        "AWS_ACCESS_KEY_ID=AKIAEXAMPLEKEY9999\n\
+         AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI-secret-key-9999\n\
+         AWS_REGION=us-west-2\n\
+         LAKE_ENDPOINT=https://lake.example/\n",
+    )
+    .unwrap();
+
+    let (code, stdout, stderr) = run_arc(p, &["run", "--force"], &[], None);
+    assert_eq!(code, Some(0), "run failed:\n{stdout}\n{stderr}");
+
+    // Non-secret env slots stay intact in stdout, stderr, and local run.json.
+    assert!(
+        stdout.contains("REGION=us-west-2 ENDPOINT=https://lake.example/ KEY=***REDACTED***"),
+        "non-secret region/endpoint must remain intact while secret key is redacted:\n{stdout}"
+    );
+    assert!(
+        stderr.contains(
+            "ERR_REGION=us-west-2 ERR_ENDPOINT=https://lake.example/ ERR_KEY=***REDACTED***"
+        ),
+        "non-secret region/endpoint must remain intact on stderr:\n{stderr}"
+    );
+    assert!(!stdout.contains("wJalrXUtnFEMI-secret-key-9999"));
+    assert!(!stderr.contains("wJalrXUtnFEMI-secret-key-9999"));
+
+    let run_logs = read_all_run_logs(p);
+    assert!(!run_logs.is_empty());
+    for (name, text) in &run_logs {
+        assert!(
+            text.contains("us-west-2") && text.contains("https://lake.example/"),
+            "local run log {name} must keep non-secret region/endpoint intact:\n{text}"
+        );
+        assert!(
+            !text.contains("wJalrXUtnFEMI-secret-key-9999") && !text.contains("AKIAEXAMPLEKEY9999"),
+            "local run log {name} must not leak sensitive keys:\n{text}"
+        );
+    }
+}
+
+#[test]
+fn notify_webhook_and_secret_enter_central_scrubber() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+    let webhook = "https://hooks.example.test/services/T0000/B0000/secret-path-xyz";
+    let signing_secret = "whsec_super_signing_secret_4242";
+
+    std::fs::create_dir_all(p.join("build")).unwrap();
+    // Neither notify variable is declared in `step.secrets`: they enter SecretScrubber
+    // purely from top-level `notify:`.
+    std::fs::write(
+        p.join("arcform.yaml"),
+        r#"name: notify_scrub_test
+db: build/notify.duckdb
+notify:
+  webhook: NOTIFY_HOOK_URL
+  secret: NOTIFY_SIGN_KEY
+  on: [pass]
+params:
+  leaked_param:
+    type: string
+    default: "none"
+steps:
+  - name: emit_leaked_param
+    command: |
+      printf 'ERR=%s\n' "$ARC_PARAM_LEAKED_PARAM" >&2
+      exit 1
+"#,
+    )
+    .unwrap();
+
+    let payload =
+        format!(r#"{{"NOTIFY_HOOK_URL": "{webhook}", "NOTIFY_SIGN_KEY": "{signing_secret}"}}"#);
+    let (code, stdout, stderr) = run_arc(
+        p,
+        &[
+            "run",
+            "--force",
+            "--secrets-stdin",
+            "--param",
+            &format!("leaked_param={webhook}|{signing_secret}"),
+        ],
+        &[],
+        Some(payload.as_bytes()),
+    );
+
+    assert_eq!(
+        code,
+        Some(2),
+        "failing step should exit 2:\n{stdout}\n{stderr}"
+    );
+    assert!(
+        stderr.contains("ERR=***REDACTED***|***REDACTED***"),
+        "notify webhook and secret must be scrubbed in stderr even when absent from step.secrets:\n{stderr}"
+    );
+    assert!(!stdout.contains(webhook) && !stdout.contains(signing_secret));
+    assert!(!stderr.contains(webhook) && !stderr.contains(signing_secret));
+
+    let run_logs = read_all_run_logs(p);
+    assert!(!run_logs.is_empty());
+    for (name, text) in &run_logs {
+        assert!(
+            !text.contains(webhook) && !text.contains(signing_secret),
+            "local run log {name} leaked notify webhook or signing secret:\n{text}"
+        );
+        assert!(
+            text.contains("***REDACTED***"),
+            "local run log {name} should replace notify secrets with ***REDACTED***:\n{text}"
+        );
+    }
+}
+
+#[test]
+fn command_precondition_and_tool_stamp_receive_own_secrets_and_strip_others() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+
+    std::fs::create_dir_all(p.join("build")).unwrap();
+    // Create a small executable tool whose version probe checks env isolation:
+    // it requires STEP_A_TOKEN to be set and STEP_B_TOKEN to be absent.
+    let probe = p.join("probe-tool.sh");
+    std::fs::write(
+        &probe,
+        "#!/bin/sh\n\
+         if [ -z \"$STEP_A_TOKEN\" ]; then echo 'missing STEP_A_TOKEN' >&2; exit 1; fi\n\
+         if [ -n \"$STEP_B_TOKEN\" ]; then echo 'leaked STEP_B_TOKEN' >&2; exit 1; fi\n\
+         echo 'probe-v1'\n",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&probe, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    std::fs::write(
+        p.join("arcform.yaml"),
+        r#"name: precondition_secret_test
+db: build/prec_sec.duckdb
+steps:
+  - name: step_a
+    command: |
+      printf 'ran\n' >> build/runs.log
+      printf 'ok' > build/a.txt
+    secrets: [STEP_A_TOKEN]
+    produces: [build/a.txt]
+    preconditions:
+      - command: 'test "$STEP_A_TOKEN" = "token-for-step-a-only" && test -z "$STEP_B_TOKEN"'
+      - tool:
+          path: probe-tool.sh
+          version: '"$ARC_TOOL"'
+  - name: step_b
+    command: 'printf "b" > build/b.txt'
+    secrets: [STEP_B_TOKEN]
+    produces: [build/b.txt]
+"#,
+    )
+    .unwrap();
+
+    let env = [
+        ("STEP_A_TOKEN", "token-for-step-a-only"),
+        ("STEP_B_TOKEN", "token-for-step-b-only"),
+    ];
+
+    // Run 1: cold — step_a runs and records tool stamp with STEP_A_TOKEN present and STEP_B_TOKEN stripped.
+    let (code, stdout, stderr) = run_arc(p, &["run"], &env, None);
+    assert_eq!(code, Some(0), "run 1 failed:\n{stdout}\n{stderr}");
+    assert_eq!(
+        std::fs::read_to_string(p.join("build/runs.log"))
+            .unwrap()
+            .lines()
+            .count(),
+        1,
+        "step_a must run once on cold run"
+    );
+
+    // Run 2: warm — both preconditions evaluate with STEP_A_TOKEN present and STEP_B_TOKEN stripped,
+    // so step_a skips cleanly instead of re-running.
+    let (code, stdout, stderr) = run_arc(p, &["run"], &env, None);
+    assert_eq!(code, Some(0), "run 2 failed:\n{stdout}\n{stderr}");
+    assert_eq!(
+        std::fs::read_to_string(p.join("build/runs.log"))
+            .unwrap()
+            .lines()
+            .count(),
+        1,
+        "step_a should skip on run 2 when its secret-bearing preconditions pass:\n{stdout}\n{stderr}"
+    );
+}
+
+#[test]
+fn scrubs_check_error_and_sample_in_local_run_json() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+    let secret = "check-secret-value-556677";
+
+    std::fs::create_dir_all(p.join("build")).unwrap();
+    std::fs::create_dir_all(p.join("checks")).unwrap();
+    // Query fails with a cast error quoting the secret value read from the parameter.
+    std::fs::write(
+        p.join("checks/broken_check.sql"),
+        "SELECT CAST(getenv('ARC_PARAM_LEAK') AS INTEGER) AS bad;\n",
+    )
+    .unwrap();
+    std::fs::write(
+        p.join("arcform.yaml"),
+        r#"name: check_scrub_test
+db: build/check_scrub.duckdb
+params:
+  leak:
+    type: string
+    default: "none"
+secrets:
+  api:
+    type: bearer
+    env:
+      token: MY_TOKEN
+steps:
+  - name: broken_check
+    check: checks/broken_check.sql
+    risk: "check failure must not leak secret"
+    secrets: [api]
+"#,
+    )
+    .unwrap();
+
+    let (code, stdout, stderr) = run_arc(
+        p,
+        &[
+            "run",
+            "--force",
+            "--secrets-stdin",
+            "--param",
+            &format!("leak={secret}"),
+        ],
+        &[],
+        Some(format!(r#"{{"MY_TOKEN": "{secret}"}}"#).as_bytes()),
+    );
+
+    assert_eq!(code, Some(2), "failing check should exit 2:\n{stderr}");
+    assert!(!stdout.contains(secret), "stdout leaked secret:\n{stdout}");
+    assert!(!stderr.contains(secret), "stderr leaked secret:\n{stderr}");
+
+    let run_logs = read_all_run_logs(p);
+    assert!(!run_logs.is_empty(), "expected local run log");
+    for (name, text) in &run_logs {
+        assert!(
+            !text.contains(secret),
+            "local run log {name} leaked secret in check error:\n{text}"
+        );
+        let parsed: serde_json::Value = serde_json::from_str(text).unwrap();
+        let check_err = parsed["steps"][0]["check"]["error"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(
+            !check_err.contains(secret),
+            "check.error leaked secret: {check_err}"
+        );
+    }
+}

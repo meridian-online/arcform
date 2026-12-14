@@ -2103,7 +2103,7 @@ fn print_preflight(
 
 /// Execute the `arc run` command.
 #[allow(clippy::too_many_arguments)]
-pub fn run_pipeline(
+fn run_pipeline_with_scrubber(
     dir: &Path,
     force: bool,
     publish: bool,
@@ -2112,6 +2112,7 @@ pub fn run_pipeline(
     assets: crate::runner::AssetRunOptions,
     target: Option<&str>,
     secrets_input: Option<crate::secrets::SecretInput>,
+    scrubber_out: Option<&mut Option<crate::secrets::SecretScrubber>>,
 ) -> Result<()> {
     let cli_params = crate::runner::parse_params(raw_params)?;
     enter_protocol_dir(dir)?;
@@ -2121,7 +2122,7 @@ pub fn run_pipeline(
     manifest.select_target(dir, target)?;
     let engine = DuckDbEngine;
     let state = DuckDbStateBackend::for_protocol(&manifest, dir)?;
-    crate::runner::run_with_secrets(
+    crate::runner::run_with_secrets_scrubber(
         dir,
         &engine,
         &state,
@@ -2132,6 +2133,7 @@ pub fn run_pipeline(
         assets,
         target,
         secrets_input,
+        scrubber_out,
     )
 }
 
@@ -2392,8 +2394,23 @@ pub(crate) fn declared_author() -> Option<&'static str> {
     DECLARED_AUTHOR.get().and_then(Option::as_deref)
 }
 
+/// CLI dispatch failure carrying an optional [`crate::secrets::SecretScrubber`] so
+/// `cli_main` can scrub final terminal diagnostics and `ARC_ERROR_FILE`.
+pub(crate) struct CliError {
+    pub(crate) error: Error,
+    pub(crate) scrubber: Option<crate::secrets::SecretScrubber>,
+}
+
 /// Dispatch CLI commands.
-pub fn dispatch(cli: Cli) -> Result<()> {
+pub(crate) fn dispatch(cli: Cli) -> std::result::Result<(), Box<CliError>> {
+    let mut scrubber: Option<crate::secrets::SecretScrubber> = None;
+    dispatch_inner(cli, &mut scrubber).map_err(|error| Box::new(CliError { error, scrubber }))
+}
+
+fn dispatch_inner(
+    cli: Cli,
+    scrubber_out: &mut Option<crate::secrets::SecretScrubber>,
+) -> Result<()> {
     let verbose = cli.verbose || std::env::var_os(VERBOSE_ENV).is_some();
     let _ = DECLARED_AUTHOR.set(cli.author.clone());
     match cli.command {
@@ -2447,13 +2464,16 @@ pub fn dispatch(cli: Cli) -> Result<()> {
                 } else {
                     None
                 };
+                if let Some(ref input) = secrets_input {
+                    *scrubber_out = Some(crate::secrets::SecretScrubber::from_secret_input(input));
+                }
                 let assets = crate::runner::AssetRunOptions {
                     download_assets,
                     no_download: no_download_assets || offline,
                     verify_assets,
                 };
                 let target = crate::manifest::chosen_target(target);
-                run_pipeline(
+                run_pipeline_with_scrubber(
                     &dir,
                     force,
                     publish,
@@ -2462,6 +2482,7 @@ pub fn dispatch(cli: Cli) -> Result<()> {
                     assets,
                     target.as_deref(),
                     secrets_input,
+                    Some(scrubber_out),
                 )
             }
         }

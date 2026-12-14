@@ -1329,6 +1329,16 @@ impl SecretInput {
             values,
         })
     }
+    /// Extract any secret-named values from an explicit channel input (`--secrets-stdin` /
+    /// `--secrets-file`), used as an early-failure scrubbing fallback before a run's full
+    /// [`SecretScrubber`] is built.
+    pub(crate) fn secret_named_values(&self) -> Vec<String> {
+        self.values
+            .iter()
+            .filter(|(k, v)| is_secret_key(k) && !v.trim().is_empty())
+            .map(|(_, v)| v.clone())
+            .collect()
+    }
 }
 
 fn read_bounded<R: Read>(reader: R, label: &str) -> Result<Vec<u8>> {
@@ -1519,22 +1529,395 @@ impl SecretResolver {
             })
             .collect()
     }
+}
 
-    /// All resolved `sensitive: true` values declared across `manifest` (including legacy
-    /// `ducklake_write`/`ducklake_publish` credentials), for scrubbing published run records.
-    #[cfg(feature = "http-fetch")]
-    pub(crate) fn resolved_sensitive_values(&self, manifest: &Manifest) -> Vec<String> {
-        let mut out = Vec::new();
-        if let Ok(declared) = collect_secrets_for_run(manifest, None, false) {
-            for item in declared {
-                if item.sensitive
-                    && let Some(val) = self.resolve_value(&item.env_var)
-                {
-                    out.push(val);
+/// Minimum byte length of a sensitive value for free-text substring scrubbing
+/// (matches `public_record` and `engine::MIN_HEURISTIC_SECRET_LEN`).
+pub(crate) const MIN_SECRET_LEN: usize = 8;
+
+/// Placeholder replacing scrubbed sensitive values in free-text output and local run logs.
+pub(crate) const REDACTED: &str = "***REDACTED***";
+
+/// Maximum buffered bytes for a single line without a newline before flushing a scrubbed
+/// prefix while retaining an overlap tail so a secret spanning a chunk boundary is never split.
+const MAX_STREAM_LINE_BYTES: usize = 64 * 1024;
+
+/// Central per-run scrubber holding every resolved `sensitive: true` secret value
+/// (sorted longest-first and deduplicated), used across step stdout/stderr, local
+/// `build/.arcform/runs/<run_id>.json`, CLI error diagnostics, and `public_record`.
+#[derive(Clone, Default)]
+pub(crate) struct SecretScrubber {
+    /// Sensitive values of length `>= MIN_SECRET_LEN`, sorted longest-first and deduplicated.
+    values: Vec<String>,
+    /// Free-text patterns: `values` plus trimmed non-empty lines (`>= MIN_SECRET_LEN`) of
+    /// multiline secrets, sorted longest-first and deduplicated.
+    forms: Vec<String>,
+}
+
+impl std::fmt::Debug for SecretScrubber {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SecretScrubber")
+            .field("count", &self.values.len())
+            .finish()
+    }
+}
+
+impl SecretScrubber {
+    /// Build a scrubber from sensitive values. Values shorter than [`MIN_SECRET_LEN`] or
+    /// blank are excluded from substring scrubbing; remaining values are sorted longest-first
+    /// and deduplicated so overlapping secrets are replaced whole.
+    pub(crate) fn new(sensitive_values: Vec<String>) -> Self {
+        let mut values: Vec<String> = sensitive_values
+            .into_iter()
+            .filter(|v| !v.trim().is_empty() && v.len() >= MIN_SECRET_LEN)
+            .collect();
+        values.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+        values.dedup();
+
+        let mut forms = values.clone();
+        for value in &values {
+            if value.contains('\n') {
+                for line in value.lines() {
+                    let trimmed = line.trim();
+                    if trimmed.len() >= MIN_SECRET_LEN {
+                        forms.push(trimmed.to_string());
+                    }
                 }
             }
         }
+        forms.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+        forms.dedup();
+
+        Self { values, forms }
+    }
+
+    /// Build the central scrubber for one run by collecting:
+    /// - every resolved `sensitive: true` secret declared anywhere in `manifest` (including
+    ///   top-level `secrets:`, step/hook `secrets:`, operator `required_secrets`, legacy
+    ///   `ducklake_write`/`ducklake_publish` sensitive slots, `connections:`, and `notify:`)
+    /// - derived sensitive strings from top-level `manifest.secrets` (such as Base64-encoded
+    ///   HTTP Basic credentials and synthesised Azure connection strings)
+    /// - connection prelude and ambient connection secrets (such as `PGPASSWORD`)
+    /// - any `dotenv:` entry whose key matches `contract::is_secret_key` (excluding variables
+    ///   explicitly declared as `sensitive: false`).
+    ///
+    /// Propagates errors from secret discovery so publishing and execution fail closed rather
+    /// than continuing with a partial scrub list.
+    pub(crate) fn from_run(
+        manifest: &Manifest,
+        dotenv: &HashMap<String, String>,
+        resolver: &SecretResolver,
+    ) -> Result<Self> {
+        let declared = collect_secrets_for_run(manifest, None, false)?;
+        let mut non_sensitive_declared: HashSet<&str> = HashSet::new();
+        let mut collected: Vec<String> = Vec::new();
+
+        for item in &declared {
+            if item.sensitive {
+                if let Some(val) = resolver.resolve_value(&item.env_var) {
+                    collected.push(val);
+                }
+            } else {
+                non_sensitive_declared.insert(item.env_var.as_str());
+            }
+        }
+
+        if !manifest.secrets.is_empty() {
+            let names: Vec<String> = manifest.secrets.keys().cloned().collect();
+            let prelude =
+                build_secret_prelude(manifest, &names, &SecretPreludeOptions::default(), &|var| {
+                    resolver.resolve_value(var)
+                })?;
+            collected.extend(prelude.secret_values);
+        }
+
+        collected.extend(crate::runner::connection_secrets_with_lookup(
+            manifest,
+            &resolver.connection_env_map(),
+        ));
+
+        for (name, val) in dotenv {
+            if is_secret_key(name) && !non_sensitive_declared.contains(name.as_str()) {
+                collected.push(val.clone());
+            }
+        }
+
+        Ok(Self::new(collected))
+    }
+
+    /// Build a best-effort scrubber from secret-named keys in an explicit `--secrets-stdin`
+    /// or `--secrets-file` payload for early failures before `from_run` executes.
+    #[cfg(feature = "cli")]
+    pub(crate) fn from_secret_input(input: &SecretInput) -> Self {
+        Self::new(input.secret_named_values())
+    }
+
+    /// Whether this scrubber holds zero sensitive patterns.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.forms.is_empty()
+    }
+
+    /// Sensitive values (`>= MIN_SECRET_LEN`, sorted longest-first), suitable for
+    /// `public_record` fail-closed verification.
+    pub(crate) fn values(&self) -> &[String] {
+        &self.values
+    }
+
+    /// Byte length of the longest pattern held by this scrubber (0 when empty).
+    pub(crate) fn max_pattern_len(&self) -> usize {
+        self.forms.first().map_or(0, String::len)
+    }
+
+    /// Replace every sensitive value in `text` (longest-first) with [`REDACTED`].
+    pub(crate) fn scrub(&self, text: &str) -> String {
+        if self.forms.is_empty() || text.is_empty() {
+            return text.to_string();
+        }
+        let mut out = text.to_string();
+        for form in &self.forms {
+            if out.contains(form.as_str()) {
+                out = out.replace(form.as_str(), REDACTED);
+            }
+        }
         out
+    }
+
+    /// Recursively scrub every JSON string value and object key in place.
+    pub(crate) fn scrub_json(&self, value: &mut serde_json::Value) {
+        if self.forms.is_empty() {
+            return;
+        }
+        match value {
+            serde_json::Value::String(s) => {
+                *s = self.scrub(s);
+            }
+            serde_json::Value::Array(items) => {
+                for item in items {
+                    self.scrub_json(item);
+                }
+            }
+            serde_json::Value::Object(map) => {
+                let entries = std::mem::take(map);
+                for (key, mut item) in entries {
+                    let scrubbed_key = self.scrub(&key);
+                    self.scrub_json(&mut item);
+                    map.insert(scrubbed_key, item);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Scrub free-text fields in a [`crate::contract::CheckSection`] (`risk`, `error`, and
+    /// every sample cell).
+    pub(crate) fn scrub_check_section(&self, check: &mut crate::contract::CheckSection) {
+        if self.forms.is_empty() {
+            return;
+        }
+        check.risk = self.scrub(&check.risk);
+        if let Some(ref mut err) = check.error {
+            *err = self.scrub(err);
+        }
+        for row in &mut check.sample {
+            for cell in row.iter_mut().flatten() {
+                *cell = self.scrub(cell);
+            }
+        }
+    }
+
+    /// Scrub sensitive values from an [`Error`] before returning or printing it.
+    pub(crate) fn scrub_error(&self, error: Error) -> Error {
+        if self.forms.is_empty() {
+            return error;
+        }
+        let scrub_io = |source: std::io::Error| {
+            let raw = source.to_string();
+            let scrubbed = self.scrub(&raw);
+            if scrubbed != raw {
+                std::io::Error::new(source.kind(), scrubbed)
+            } else {
+                source
+            }
+        };
+        match error {
+            Error::StepFailed { step, code, stderr } => Error::StepFailed {
+                step,
+                code,
+                stderr: self.scrub(&stderr),
+            },
+            Error::StepExecution { step, source } => Error::StepExecution {
+                step,
+                source: scrub_io(source),
+            },
+            Error::CheckFailed { step, mut check } => {
+                self.scrub_check_section(&mut check);
+                Error::CheckFailed { step, check }
+            }
+            Error::Precondition {
+                step,
+                command,
+                detail,
+            } => Error::Precondition {
+                step,
+                command: self.scrub(&command),
+                detail: self.scrub(&detail),
+            },
+            Error::ToolPrecondition { step, tool, detail } => Error::ToolPrecondition {
+                step,
+                tool: self.scrub(&tool),
+                detail: self.scrub(&detail),
+            },
+            Error::RunLogUpload {
+                key,
+                snapshot_id,
+                reason,
+            } => Error::RunLogUpload {
+                key: self.scrub(&key),
+                snapshot_id,
+                reason: self.scrub(&reason),
+            },
+            Error::ConnectionUnavailable { connection, reason } => Error::ConnectionUnavailable {
+                connection,
+                reason: self.scrub(&reason),
+            },
+            Error::EngineQuery { what, reason } => Error::EngineQuery {
+                what: self.scrub(&what),
+                reason: self.scrub(&reason),
+            },
+            Error::StateBackend(msg) => Error::StateBackend(self.scrub(&msg)),
+            Error::SqlReader(msg) => Error::SqlReader(self.scrub(&msg)),
+            Error::SqlNotRead {
+                place,
+                step,
+                file,
+                reason,
+            } => Error::SqlNotRead {
+                place,
+                step,
+                file,
+                reason: self.scrub(&reason),
+            },
+            Error::NoTokenizer { which, error } => Error::NoTokenizer {
+                which,
+                error: self.scrub(&error),
+            },
+            Error::OutputMissing { path, why } => Error::OutputMissing {
+                path,
+                why: self.scrub(&why),
+            },
+            Error::Io(source) => Error::Io(scrub_io(source)),
+            other => other,
+        }
+    }
+}
+
+/// Drain `reader` line-by-line, scrubbing every complete line (and any trailing partial
+/// line at EOF) with `scrubber` before invoking `on_chunk`.
+///
+/// Lines longer than [`MAX_STREAM_LINE_BYTES`] without a newline are scrubbed as a whole,
+/// flushing the safe prefix while keeping an overlap tail of `max_pattern_len() - 1` bytes
+/// (and any trailing incomplete UTF-8 sequence) so a secret straddling a read boundary is
+/// never split across flush chunks.
+pub(crate) fn stream_scrubbed<R: Read>(
+    mut reader: R,
+    scrubber: &SecretScrubber,
+    mut on_chunk: impl FnMut(&[u8]),
+) {
+    let mut buf = [0u8; 8192];
+    if scrubber.is_empty() {
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => on_chunk(&buf[..n]),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+        return;
+    }
+
+    let mut pending: Vec<u8> = Vec::new();
+    let overlap = scrubber.max_pattern_len().saturating_sub(1);
+
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                pending.extend_from_slice(&buf[..n]);
+                while let Some(end) = pending.iter().position(|b| *b == b'\n') {
+                    let line: Vec<u8> = pending.drain(..=end).collect();
+                    let text = String::from_utf8_lossy(&line);
+                    let scrubbed = scrubber.scrub(&text);
+                    on_chunk(scrubbed.as_bytes());
+                }
+                if pending.len() >= MAX_STREAM_LINE_BYTES {
+                    let complete_end = match std::str::from_utf8(&pending) {
+                        Ok(_) => pending.len(),
+                        Err(e) if e.error_len().is_none() => e.valid_up_to(),
+                        Err(_) => pending.len(),
+                    };
+                    if complete_end > 0 {
+                        let text = String::from_utf8_lossy(&pending[..complete_end]);
+                        let scrubbed = scrubber.scrub(&text);
+                        let mut split = scrubbed.len().saturating_sub(overlap);
+                        while split > 0 && !scrubbed.is_char_boundary(split) {
+                            split -= 1;
+                        }
+                        if split > 0 {
+                            on_chunk(&scrubbed.as_bytes()[..split]);
+                            let mut next = Vec::with_capacity(
+                                (scrubbed.len() - split) + (pending.len() - complete_end),
+                            );
+                            next.extend_from_slice(&scrubbed.as_bytes()[split..]);
+                            next.extend_from_slice(&pending[complete_end..]);
+                            pending = next;
+                        }
+                    }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+
+    if !pending.is_empty() {
+        let text = String::from_utf8_lossy(&pending);
+        let scrubbed = scrubber.scrub(&text);
+        on_chunk(scrubbed.as_bytes());
+    }
+}
+
+/// A child process's piped stdout, streamed line-by-line to this process's stdout
+/// through a [`SecretScrubber`] on a background reader thread.
+pub(crate) struct ScrubbedStdout {
+    done: Option<std::sync::mpsc::Receiver<()>>,
+}
+
+impl ScrubbedStdout {
+    /// Take `child`'s piped stdout and begin streaming scrubbed lines to `std::io::stdout()`.
+    pub(crate) fn start(child: &mut std::process::Child, scrubber: SecretScrubber) -> Self {
+        let Some(pipe) = child.stdout.take() else {
+            return Self { done: None };
+        };
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            stream_scrubbed(pipe, &scrubber, |chunk| {
+                let mut out = std::io::stdout().lock();
+                let _ = std::io::Write::write_all(&mut out, chunk);
+                let _ = std::io::Write::flush(&mut out);
+            });
+            let _ = done_tx.send(());
+        });
+        Self {
+            done: Some(done_rx),
+        }
+    }
+
+    /// Wait up to `timeout` for the background stdout reader thread to flush and close.
+    pub(crate) fn wait(self, timeout: std::time::Duration) {
+        if let Some(done) = self.done {
+            let _ = done.recv_timeout(timeout);
+        }
     }
 }
 
@@ -3525,5 +3908,207 @@ secrets:
             )
             .unwrap();
         assert_eq!(count, 2);
+    }
+
+    #[test]
+    fn secret_scrubber_sorts_longest_first_dedups_and_enforces_min_len() {
+        let scrubber = SecretScrubber::new(vec![
+            "abc12345".to_string(),
+            "abc123456789".to_string(),
+            "abc12345".to_string(),
+            "short".to_string(),
+            "   ".to_string(),
+            "".to_string(),
+        ]);
+        assert_eq!(
+            scrubber.values(),
+            &["abc123456789".to_string(), "abc12345".to_string()]
+        );
+        assert_eq!(
+            scrubber.scrub("long=abc123456789 short=abc12345 tiny=short"),
+            "long=***REDACTED*** short=***REDACTED*** tiny=short"
+        );
+        let debug = format!("{scrubber:?}");
+        assert!(!debug.contains("abc12345"), "Debug leaked secret: {debug}");
+    }
+
+    #[test]
+    fn secret_scrubber_scrub_json_replaces_strings_and_keys() {
+        let scrubber = SecretScrubber::new(vec!["top-secret-token-999".to_string()]);
+        let mut value = serde_json::json!({
+            "top-secret-token-999": "nested top-secret-token-999 value",
+            "list": ["clean", "has top-secret-token-999 inside"],
+            "count": 42
+        });
+        scrubber.scrub_json(&mut value);
+        let rendered = serde_json::to_string(&value).unwrap();
+        assert!(!rendered.contains("top-secret-token-999"), "{rendered}");
+        assert!(rendered.contains("***REDACTED***"), "{rendered}");
+        assert_eq!(value["***REDACTED***"], "nested ***REDACTED*** value");
+        assert_eq!(value["list"][1], "has ***REDACTED*** inside");
+    }
+
+    #[test]
+    fn secret_scrubber_from_run_collects_notify_and_excludes_non_sensitive_slots() {
+        let yaml = r#"
+name: scrub_from_run
+notify:
+  webhook: NOTIFY_WEBHOOK_URL
+  secret: NOTIFY_SIGNING_SECRET
+  on: [fail]
+secrets:
+  bucket:
+    type: s3
+    env:
+      key_id: AWS_KEY_ID
+      secret: AWS_SECRET_KEY
+      region: AWS_REGION
+      endpoint: LAKE_ENDPOINT
+steps:
+  - name: s
+    command: echo hi
+    secrets: [CMD_SECRET]
+"#;
+        let manifest = Manifest::from_yaml_str(yaml).unwrap();
+        let dotenv = HashMap::from([
+            ("AWS_KEY_ID".to_string(), "AKIAEXAMPLE12345".to_string()),
+            (
+                "AWS_SECRET_KEY".to_string(),
+                "wJalrXUtnFEMI-secret-val".to_string(),
+            ),
+            ("AWS_REGION".to_string(), "us-west-2".to_string()),
+            (
+                "LAKE_ENDPOINT".to_string(),
+                "https://lake.example/".to_string(),
+            ),
+            (
+                "NOTIFY_WEBHOOK_URL".to_string(),
+                "https://hooks.example.test/t/secret123".to_string(),
+            ),
+            (
+                "NOTIFY_SIGNING_SECRET".to_string(),
+                "whsec_signing_key_8888".to_string(),
+            ),
+            (
+                "CMD_SECRET".to_string(),
+                "cmd-secret-value-7777".to_string(),
+            ),
+            (
+                "EXTRA_API_TOKEN".to_string(),
+                "extra-dotenv-token-6666".to_string(),
+            ),
+            (
+                "PLAIN_DOTENV".to_string(),
+                "ordinary-dotenv-val".to_string(),
+            ),
+        ]);
+        let resolver = SecretResolver::with_process_env(BTreeMap::new(), None, dotenv.clone());
+        let scrubber = SecretScrubber::from_run(&manifest, &dotenv, &resolver).unwrap();
+        for expected in [
+            "AKIAEXAMPLE12345",
+            "wJalrXUtnFEMI-secret-val",
+            "https://hooks.example.test/t/secret123",
+            "whsec_signing_key_8888",
+            "cmd-secret-value-7777",
+            "extra-dotenv-token-6666",
+        ] {
+            assert!(
+                scrubber.values().iter().any(|v| v == expected),
+                "missing sensitive value {expected}: {:?}",
+                scrubber.values()
+            );
+        }
+        for excluded in ["us-west-2", "https://lake.example/", "ordinary-dotenv-val"] {
+            assert!(
+                !scrubber.values().iter().any(|v| v == excluded),
+                "non-secret value {excluded} must not enter SecretScrubber"
+            );
+        }
+    }
+
+    #[test]
+    fn secret_scrubber_from_run_propagates_collect_secrets_error() {
+        // An unknown operator ref in a manifest step causes `collect_secrets_for_run` to
+        // return an Err; `SecretScrubber::from_run` must propagate it (fail closed) rather
+        // than ignoring it and returning a partial scrub list.
+        let yaml = r#"
+name: broken_op_scrub
+steps:
+  - name: bad
+    op: nonexistent_operator@1
+"#;
+        let manifest: Manifest = serde_yaml::from_str(yaml).unwrap();
+        let dotenv = HashMap::new();
+        let resolver = SecretResolver::with_process_env(BTreeMap::new(), None, dotenv.clone());
+        let err = SecretScrubber::from_run(&manifest, &dotenv, &resolver)
+            .expect_err("from_run must fail closed when collect_secrets_for_run fails");
+        assert!(
+            err.to_string().contains("nonexistent_operator"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn stream_scrubbed_handles_small_chunks_and_long_lines_across_boundaries() {
+        struct TinyReader<'a> {
+            data: &'a [u8],
+            pos: usize,
+            step: usize,
+        }
+        impl Read for TinyReader<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.pos >= self.data.len() {
+                    return Ok(0);
+                }
+                let n = (self.data.len() - self.pos).min(self.step).min(buf.len());
+                buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+                self.pos += n;
+                Ok(n)
+            }
+        }
+
+        let secret = "boundary-secret-1234567890";
+        let scrubber = SecretScrubber::new(vec![secret.to_string()]);
+
+        // 1. Secret split across 3-byte reads on a normal line.
+        let input = format!("before-{secret}-after\nno-newline-{secret}");
+        let mut out = Vec::new();
+        stream_scrubbed(
+            TinyReader {
+                data: input.as_bytes(),
+                pos: 0,
+                step: 3,
+            },
+            &scrubber,
+            |chunk| out.extend_from_slice(chunk),
+        );
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "before-***REDACTED***-after\nno-newline-***REDACTED***"
+        );
+
+        // 2. Single very long line (> MAX_STREAM_LINE_BYTES) with secret straddling the 64 KiB boundary.
+        let mut long_input = "a".repeat(MAX_STREAM_LINE_BYTES - 10);
+        long_input.push_str(secret);
+        long_input.push_str("tail");
+        let mut long_out = Vec::new();
+        stream_scrubbed(
+            TinyReader {
+                data: long_input.as_bytes(),
+                pos: 0,
+                step: 4096,
+            },
+            &scrubber,
+            |chunk| long_out.extend_from_slice(chunk),
+        );
+        let long_out = String::from_utf8(long_out).unwrap();
+        assert!(
+            !long_out.contains(secret),
+            "long-line boundary flush leaked secret"
+        );
+        assert!(
+            long_out.ends_with("***REDACTED***tail"),
+            "long-line flush corrupted output tail"
+        );
     }
 }
