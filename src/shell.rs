@@ -182,6 +182,7 @@ pub(crate) fn check_allowed(
 struct FunctionSummary {
     changes_dir: bool,
     uses_cwd_tool: bool,
+    uses_unquoted_env_tool: bool,
     modifies_ifs: bool,
 }
 
@@ -190,6 +191,7 @@ struct CheckScope {
     functions: BTreeMap<String, FunctionSummary>,
     dir_changed: bool,
     used_cwd_tool: bool,
+    used_unquoted_env_tool: bool,
     ifs_modified: bool,
 }
 
@@ -291,6 +293,7 @@ impl<'a> AllowedChecker<'a> {
                     functions: scope.functions.clone(),
                     dir_changed: false,
                     used_cwd_tool: false,
+                    used_unquoted_env_tool: false,
                     ifs_modified: false,
                 };
                 body_scope
@@ -305,6 +308,7 @@ impl<'a> AllowedChecker<'a> {
                     FunctionSummary {
                         changes_dir: body_scope.dir_changed,
                         uses_cwd_tool: body_scope.used_cwd_tool,
+                        uses_unquoted_env_tool: body_scope.used_unquoted_env_tool,
                         modifies_ifs: body_scope.ifs_modified,
                     },
                 );
@@ -414,6 +418,7 @@ impl<'a> AllowedChecker<'a> {
     fn merge_branch_effects(parent: &mut CheckScope, branch: &CheckScope) {
         parent.dir_changed |= branch.dir_changed;
         parent.used_cwd_tool |= branch.used_cwd_tool;
+        parent.used_unquoted_env_tool |= branch.used_unquoted_env_tool;
         parent.ifs_modified |= branch.ifs_modified;
     }
 
@@ -614,6 +619,9 @@ impl<'a> AllowedChecker<'a> {
                     ));
                 } else {
                     scope.used_cwd_tool = true;
+                    if !quoted {
+                        scope.used_unquoted_env_tool = true;
+                    }
                 }
             }
             ResolvedWord::Literal(name) => {
@@ -636,8 +644,14 @@ impl<'a> AllowedChecker<'a> {
                             "function '{name}' invokes a directory-dependent tool after changing directory"
                         ));
                     }
+                    if summary.uses_unquoted_env_tool && scope.ifs_modified {
+                        self.refusals.push(format!(
+                            "function '{name}' invokes an unquoted env tool after modifying IFS"
+                        ));
+                    }
                     scope.dir_changed |= summary.changes_dir;
                     scope.used_cwd_tool |= summary.uses_cwd_tool;
+                    scope.used_unquoted_env_tool |= summary.uses_unquoted_env_tool;
                     scope.ifs_modified |= summary.modifies_ifs;
                     return;
                 }
@@ -2224,6 +2238,7 @@ mod tests {
             "\"$MY_TOOL\" arg",
             "${MY_TOOL} arg",
             "\"${MY_TOOL}\" arg",
+            "IFS=/; f() { \"$MY_TOOL\" arg; }; f",
             "echo \"$MY_TOOL\"",
             "export MY_TOOL",
         ] {
@@ -2235,6 +2250,7 @@ mod tests {
             "export MY_TOOL=curl; \"$MY_TOOL\" x",
             "unset MY_TOOL; \"$MY_TOOL\" x",
             "IFS=/; $MY_TOOL arg",
+            "IFS=/; f() { $MY_TOOL arg; }; f",
             "\"$MY_TOOL/extra\" arg",
             "${!MY_TOOL} arg",
             "$OTHER arg",
