@@ -175,7 +175,7 @@ fn a_check_reading_measures_lists_no_measures_asset() {
 #[test]
 fn a_protocol_whose_only_sql_is_a_check_gets_the_engine_preflight() {
     let dir = project(
-        "name: c\ndb: build/c.duckdb\nsteps:\n  - name: t\n    command: duckdb \"$ARC_DB_PATH\" \"CREATE OR REPLACE TABLE t AS SELECT 1 AS n\"\n  - name: c\n    check: checks/c.sql\n    risk: the analyst reads a wrong table\n",
+        "name: c\ndb: build/c.duckdb\nsteps:\n  - name: t\n    command: duckdb \"$ARC_DB_PATH\" \"CREATE OR REPLACE TABLE t AS SELECT 1 AS n\"\n    preconditions:\n      - tool: { name: duckdb, contents: true }\n  - name: c\n    check: checks/c.sql\n    risk: the analyst reads a wrong table\n",
         &[("checks/c.sql", "SELECT * FROM t WHERE n < 0;\n")],
     );
     let out = common::arc_run(dir.path());

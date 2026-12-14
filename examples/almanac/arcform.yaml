@@ -45,6 +45,10 @@ steps:
       wc -l < data/report.csv | tr -d ' ' > data/rows.txt
     depends_on: [tides_csv, moons_csv]
     produces: [report_csv]
+    preconditions:
+      - tool: { name: awk, contents: true }
+      - tool: { name: wc, contents: true }
+      - tool: { name: tr, contents: true }
     timeout_sec: 30   # generous; awk is instant
 
   # Console tail: the demo ends by printing the table it built.

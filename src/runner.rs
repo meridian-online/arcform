@@ -6544,7 +6544,7 @@ mod tests {
     }
 
     const ALWAYS_FETCHES: &str = "name: t\nengine: duckdb\nsteps:\n\
-         \x20 - name: fetch\n    command: \"fetch\"\n    produces: [build/a.txt]\n\
+         \x20 - name: fetch\n    command: \"echo fetch\"\n    produces: [build/a.txt]\n\
          \x20 - name: load\n    sql: models/load.sql\n    depends_on: [build/a.txt]\n    produces: [build/b.txt]\n\
          \x20 - name: shape\n    sql: models/shape.sql\n    depends_on: [build/b.txt]\n    produces: [build/c.txt]\n";
 
@@ -6730,7 +6730,7 @@ mod tests {
         setup_project(
             dir.path(),
             "name: t\nengine: duckdb\nsteps:\n\
-             \x20 - name: fetch\n    command: \"fetch\"\n    produces: [build/a.txt]\n\
+             \x20 - name: fetch\n    command: \"echo fetch\"\n    produces: [build/a.txt]\n\
              \x20 - name: load\n    sql: models/load.sql\n    depends_on: [build/a.txt]\n\
              \x20 - name: export\n    sql: models/export.sql\n",
             &[
@@ -6775,7 +6775,7 @@ mod tests {
         setup_project(
             dir.path(),
             "name: t\nengine: duckdb\nsteps:\n\
-             \x20 - name: fetch\n    command: \"fetch\"\n    output: tag\n    produces: [build/a.txt]\n\
+             \x20 - name: fetch\n    command: \"echo fetch\"\n    output: tag\n    produces: [build/a.txt]\n\
              \x20 - name: load\n    sql: models/load.sql\n    depends_on: [build/a.txt]\n",
             &[("build/a.txt", "one\n"), ("models/load.sql", "SELECT 1;\n")],
         );
@@ -6796,8 +6796,8 @@ mod tests {
         setup_project(
             dir.path(),
             "name: t\nengine: duckdb\nsteps:\n\
-             \x20 - name: tag\n    command: \"tag\"\n    output: tag\n    produces: [build/b.txt]\n\
-             \x20 - name: copy\n    command: \"copy\"\n    depends_on: [build/b.txt]\n    produces: [build/a.txt]\n\
+             \x20 - name: tag\n    command: \"echo tag\"\n    output: tag\n    produces: [build/b.txt]\n\
+             \x20 - name: copy\n    command: \"echo copy\"\n    depends_on: [build/b.txt]\n    produces: [build/a.txt]\n\
              \x20   preconditions:\n      - command: \"true\"\n\
              \x20 - name: load\n    sql: models/load.sql\n    depends_on: [build/a.txt]\n",
             &[
@@ -6823,7 +6823,7 @@ mod tests {
         setup_project(
             dir.path(),
             "name: t\nengine: duckdb\nsteps:\n\
-             \x20 - name: fetch\n    command: \"fetch\"\n    produces: [build/a.txt]\n\
+             \x20 - name: fetch\n    command: \"echo fetch\"\n    produces: [build/a.txt]\n\
              \x20 - name: load\n    sql: models/load.sql\n    depends_on: [build/a.txt, build/side.txt]\n",
             &[
                 ("build/a.txt", "a\n"),
@@ -6838,7 +6838,7 @@ mod tests {
         assert!(sql_run(&settled).is_empty(), "{:?}", sql_run(&settled));
 
         let engine = MockEngine::new();
-        engine.set_command_writes("fetch", &dir.path().join("build/side.txt"), b"two\n");
+        engine.set_command_writes("echo fetch", &dir.path().join("build/side.txt"), b"two\n");
         run(dir.path(), &engine, &state, false).unwrap();
         assert_eq!(sql_run(&engine), ["SELECT 1;"]);
     }
@@ -6854,7 +6854,7 @@ mod tests {
         setup_project(
             dir.path(),
             "name: t\nengine: duckdb\nsteps:\n\
-             \x20 - name: fetch\n    command: \"fetch\"\n    produces: [out.parquet]\n\
+             \x20 - name: fetch\n    command: \"echo fetch\"\n    produces: [out.parquet]\n\
              \x20 - name: tidy\n    sql: models/tidy.sql\n    depends_on: [out.parquet]\n",
             &[("out.parquet", "a\n"), ("models/tidy.sql", sql)],
         );
@@ -6876,7 +6876,7 @@ mod tests {
         setup_project(
             dir.path(),
             "name: t\nengine: duckdb\nsteps:\n\
-             \x20 - name: fetch\n    command: \"fetch\"\n    produces: [build/Data.txt]\n\
+             \x20 - name: fetch\n    command: \"echo fetch\"\n    produces: [build/Data.txt]\n\
              \x20 - name: load\n    sql: models/load.sql\n    depends_on: [build/data.txt]\n",
             &[
                 ("build/Data.txt", "a\n"),
@@ -8757,7 +8757,7 @@ steps:
 name: test
 steps:
   - name: slow
-    command: "sleep 999"
+    command: "echo slow"
     timeout_sec: 5.0
 "#;
         setup_project(dir.path(), yaml, &[]);
@@ -11726,7 +11726,7 @@ steps:
     fn glob_read_project() -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
         let yaml = "name: test\nsteps:\n  \
-                    - name: fetch\n    command: \"fetch-into build/src\"\n    \
+                    - name: fetch\n    command: \"echo fetch-into build/src\"\n    \
                     produces: [src_raw]\n    preconditions:\n      \
                     - modified_after: { path: build/src, period: 24h }\n  \
                     - name: load\n    sql: models/load.sql\n    depends_on: [src_raw]\n";
@@ -11810,7 +11810,7 @@ steps:
     fn gated_command(reads: &str, produces: &str) -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
         let yaml = format!(
-            "name: test\nsteps:\n  - name: pull\n    command: \"pull-it\"\n    \
+            "name: test\nsteps:\n  - name: pull\n    command: \"echo pull-it\"\n    \
              depends_on: [\"{reads}\"]\n    produces: [\"{produces}\"]\n    \
              preconditions:\n      - modified_after: {{ path: build/src/data.csv, period: 24h }}\n"
         );
@@ -11838,7 +11838,7 @@ steps:
         for round in 1..=3 {
             assert_eq!(
                 executed_bodies(dir.path(), &state),
-                vec!["pull-it".to_string()],
+                vec!["echo pull-it".to_string()],
                 "warm run {round}: an uncheckable remote asset must keep rerunning"
             );
         }
@@ -11890,7 +11890,7 @@ steps:
         age_file(&dir.path().join("build/src/data.csv"), 0);
         assert_eq!(
             executed_bodies(dir.path(), &state),
-            vec!["pull-it".to_string()]
+            vec!["echo pull-it".to_string()]
         );
     }
 
@@ -11904,7 +11904,7 @@ steps:
         age_file(&dir.path().join("build/src/data.csv"), 0);
         assert_eq!(
             executed_bodies(dir.path(), &state),
-            vec!["pull-it".to_string()]
+            vec!["echo pull-it".to_string()]
         );
 
         let manifest = crate::manifest::Manifest::load(dir.path()).unwrap();
@@ -12571,10 +12571,10 @@ steps:
     // one, so all three skipped at exit 0.
     #[test]
     fn test_command_step_produced_file_change_forces_it_and_its_consumer_stale() {
-        let dir = command_produces_file_project("fetch-into build/src");
+        let dir = command_produces_file_project("echo fetch-into build/src");
         let state = MockStateBackend::new();
         let csv = dir.path().join("build/src/data.csv");
-        let fetch = "fetch-into build/src".to_string();
+        let fetch = "echo fetch-into build/src".to_string();
         let load = "CREATE OR REPLACE TABLE t AS SELECT 1;".to_string();
 
         // Run 1 executes the step (the seeded file is older than the precondition's
@@ -12634,7 +12634,7 @@ steps:
     // manifest left the old command's output standing at `[skip: precondition_*]`.
     #[test]
     fn test_command_line_edit_forces_the_command_step_stale() {
-        let dir = command_produces_file_project("fetch-into build/src");
+        let dir = command_produces_file_project("echo fetch-into build/src");
         let state = MockStateBackend::new();
 
         executed_bodies(dir.path(), &state);
@@ -12648,7 +12648,10 @@ steps:
         let yaml = fs::read_to_string(dir.path().join("arcform.yaml")).unwrap();
         fs::write(
             dir.path().join("arcform.yaml"),
-            yaml.replace("fetch-into build/src", "fetch-into build/src --v2"),
+            yaml.replace(
+                "echo fetch-into build/src",
+                "echo fetch-into build/src --v2",
+            ),
         )
         .unwrap();
 
@@ -12656,7 +12659,7 @@ steps:
         // nothing, so the file holds the bytes that step last read.
         assert_eq!(
             executed_bodies(dir.path(), &state),
-            vec!["fetch-into build/src --v2".to_string()],
+            vec!["echo fetch-into build/src --v2".to_string()],
             "the edited command line must re-run its step"
         );
         assert_eq!(
@@ -12699,7 +12702,7 @@ steps:
     fn ordering_token_project() -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
         let yaml = "name: test\nsteps:\n  \
-                    - name: fetch\n    command: \"fetch-into build/src\"\n    \
+                    - name: fetch\n    command: \"echo fetch-into build/src\"\n    \
                     produces: [src_raw]\n    preconditions:\n      \
                     - modified_after: { path: build/src/data.csv, period: 24h }\n";
         setup_project(dir.path(), yaml, &[]);
@@ -12724,7 +12727,7 @@ steps:
     fn test_an_ordering_token_command_step_with_prior_state_still_skips() {
         let dir = ordering_token_project();
         let state = MockStateBackend::new();
-        let fetch = "fetch-into build/src".to_string();
+        let fetch = "echo fetch-into build/src".to_string();
 
         assert_eq!(
             executed_bodies(dir.path(), &state),
@@ -12745,7 +12748,7 @@ steps:
         // The control, so the skips above are this configuration and not a step that
         // can no longer be marked stale at all: the same step with a `produces:` its
         // work really does write DOES notice that file changing.
-        let real = command_produces_file_project("fetch-into build/src");
+        let real = command_produces_file_project("echo fetch-into build/src");
         let real_state = MockStateBackend::new();
         executed_bodies(real.path(), &real_state);
         age_file(&real.path().join("build/src/data.csv"), 0);
@@ -12756,7 +12759,7 @@ steps:
         fs::write(real.path().join("build/src/data.csv"), b"changed").unwrap();
         assert_eq!(
             executed_bodies(real.path(), &real_state).first(),
-            Some(&"fetch-into build/src".to_string()),
+            Some(&"echo fetch-into build/src".to_string()),
             "control: a readable declared produces: is still hashed and still bites"
         );
     }
@@ -12800,7 +12803,7 @@ steps:
             }
         }
         assert_eq!(
-            gated, 1,
+            gated, 2,
             "precondition-gated command steps across examples/"
         );
         assert_eq!(

@@ -48,7 +48,8 @@ const ALLOWED_BUILTINS: &[&str] = &[
 ];
 
 /// Brush `BashMode` builtins that wrap another command or builtin; unwrapped and checked
-/// against the allowed set rather than accepted blindly.
+/// against the allowed set rather than accepted blindly. Kept here for the pin test.
+#[cfg(all(test, feature = "cli"))]
 const WRAPPER_BUILTINS: &[&str] = &["builtin", "command", "exec"];
 
 /// Brush `BashMode` builtins refused outright because they execute unparsed code strings,
