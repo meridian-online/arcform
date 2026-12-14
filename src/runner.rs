@@ -685,41 +685,69 @@ pub fn run_with_params(
     run_with_publish(dir, engine, state, force, cli_params, false)
 }
 
+/// One shell line `manifest` runs, with its place in `arcform.yaml` and the programs
+/// allowed in that slot beyond the core set.
+struct CommandLine<'a> {
+    place: String,
+    line: &'a str,
+    allowed: crate::shell::AllowedPrograms,
+}
+
 /// Every shell line `manifest` runs, with its place in `arcform.yaml`: each step's and
 /// hook's `command:`, and each precondition's `command:` and tool `version:`.
-fn command_lines(manifest: &Manifest) -> Vec<(String, &str)> {
+fn command_lines(manifest: &Manifest) -> Vec<CommandLine<'_>> {
     let mut lines = Vec::new();
+    for step in &manifest.steps {
+        let place = format!("step '{}'", step.name);
+        let step_tools = step.preconditions.iter().filter_map(|p| match p {
+            crate::precondition::Precondition::Tool { tool } => Some(tool),
+            _ => None,
+        });
+        let step_allowed = crate::shell::AllowedPrograms::from_tools(step_tools);
+        if let Some(command) = &step.command {
+            lines.push(CommandLine {
+                place: format!("{place}, command"),
+                line: command.as_str(),
+                allowed: step_allowed.clone(),
+            });
+        }
+        for precondition in &step.preconditions {
+            match precondition {
+                crate::precondition::Precondition::Command { command } => {
+                    lines.push(CommandLine {
+                        place: format!("{place}, precondition command"),
+                        line: command.as_str(),
+                        allowed: step_allowed.clone(),
+                    });
+                }
+                crate::precondition::Precondition::Tool { tool } => {
+                    if let Some(version) = &tool.version {
+                        lines.push(CommandLine {
+                            place: format!("{place}, tool version"),
+                            line: version.as_str(),
+                            allowed: crate::shell::AllowedPrograms::with_arc_tool(),
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
     let hooks = [
         ("on_init", &manifest.hooks.on_init),
         ("on_success", &manifest.hooks.on_success),
         ("on_failure", &manifest.hooks.on_failure),
         ("on_exit", &manifest.hooks.on_exit),
     ];
-    let steps = manifest
-        .steps
-        .iter()
-        .map(|step| (format!("step '{}'", step.name), step))
-        .chain(
-            hooks
-                .into_iter()
-                .filter_map(|(slot, hook)| hook.as_ref().map(|h| (format!("hook {slot}"), h))),
-        );
-    for (place, step) in steps {
-        if let Some(command) = &step.command {
-            lines.push((format!("{place}, command"), command.as_str()));
-        }
-        for precondition in &step.preconditions {
-            match precondition {
-                crate::precondition::Precondition::Command { command } => {
-                    lines.push((format!("{place}, precondition command"), command.as_str()));
-                }
-                crate::precondition::Precondition::Tool { tool } => {
-                    if let Some(version) = &tool.version {
-                        lines.push((format!("{place}, tool version"), version.as_str()));
-                    }
-                }
-                _ => {}
-            }
+    for (slot, hook) in hooks {
+        if let Some(hook) = hook
+            && let Some(command) = &hook.command
+        {
+            lines.push(CommandLine {
+                place: format!("hook {slot}, command"),
+                line: command.as_str(),
+                allowed: crate::shell::AllowedPrograms::core(),
+            });
         }
     }
     lines
@@ -729,16 +757,34 @@ fn command_lines(manifest: &Manifest) -> Vec<(String, &str)> {
 fn refuse_unparsed_commands(manifest: &Manifest) -> Result<()> {
     let refusals: Vec<String> = command_lines(manifest)
         .into_iter()
-        .filter_map(|(place, line)| {
-            crate::shell::parse(line)
+        .filter_map(|entry| {
+            crate::shell::parse(entry.line)
                 .err()
-                .map(|reason| format!("{place}: {reason}"))
+                .map(|reason| format!("{}: {reason}", entry.place))
         })
         .collect();
     if refusals.is_empty() {
         Ok(())
     } else {
         Err(Error::CommandNotParsed { refusals })
+    }
+}
+
+/// Refuse a run with a shell line that calls a program or construct outside its allowed
+/// set, before anything runs.
+fn refuse_disallowed_commands(manifest: &Manifest) -> Result<()> {
+    let mut refusals = Vec::new();
+    for entry in command_lines(manifest) {
+        if let Err(reasons) = crate::shell::check_allowed(entry.line, &entry.allowed) {
+            for reason in reasons {
+                refusals.push(format!("{}: {reason}", entry.place));
+            }
+        }
+    }
+    if refusals.is_empty() {
+        Ok(())
+    } else {
+        Err(Error::CommandNotAllowed { refusals })
     }
 }
 
@@ -802,6 +848,7 @@ pub fn run_with_options(
     // Before DuckDB is asked anything: a Protocol of another engine is not DuckDB's to run.
     manifest.refuse_engine_arc_cannot_run(false)?;
     refuse_unparsed_commands(&manifest)?;
+    refuse_disallowed_commands(&manifest)?;
     // A step this build cannot run, for want of a transport feature, is refused before
     // DuckDB is asked anything, so a run that could never finish installs nothing.
     operator::refuse_unrunnable(&manifest)?;
@@ -4711,6 +4758,99 @@ mod tests {
             "{message}"
         );
         assert!(engine.calls.borrow().is_empty(), "a step ran: {message}");
+    }
+
+    #[test]
+    fn refuses_disallowed_commands_across_steps_hooks_and_preconditions_before_anything_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        setup_project(
+            dir.path(),
+            "name: t\n\
+             hooks:\n\
+             \x20 on_exit:\n    name: bye\n    command: echo done\n\
+             \x20 on_failure:\n    name: alert\n    command: \"curl https://hooks.example.com\"\n\
+             steps:\n\
+             \x20 - name: first\n    command: echo fine\n\
+             \x20 - name: second\n    command: \"curl https://example.com\"\n\
+             \x20   preconditions:\n\
+             \x20     - command: \"python3 -c 1\"\n\
+             \x20     - tool:\n\
+             \x20         name: faketool\n\
+             \x20         version: \"jq --version\"\n",
+            &[],
+        );
+        let engine = MockEngine::new();
+        let refused = run(dir.path(), &engine, &MockStateBackend::new(), false).unwrap_err();
+        let message = refused.to_string();
+        assert_eq!(refused.exit_code(), 2, "{message}");
+        assert!(
+            matches!(refused, Error::CommandNotAllowed { .. }),
+            "expected CommandNotAllowed, got {refused:?}"
+        );
+        for place in [
+            "step 'second', command: ",
+            "step 'second', precondition command: ",
+            "step 'second', tool version: ",
+            "hook on_failure, command: ",
+        ] {
+            assert!(message.contains(place), "{place} not in {message}");
+        }
+        assert!(
+            !message.contains("'first'") && !message.contains("on_exit"),
+            "{message}"
+        );
+        assert!(engine.calls.borrow().is_empty(), "a step ran: {message}");
+    }
+
+    #[test]
+    fn allows_declared_tool_in_step_command_precondition_and_arc_tool_in_version() {
+        let dir = tempfile::tempdir().unwrap();
+        setup_project(
+            dir.path(),
+            "name: t\n\
+             steps:\n\
+             \x20 - name: run_tools\n\
+             \x20   command: \"faketool --go && bin/localtool && \\\"$CUSTOM_BIN\\\" --ok\"\n\
+             \x20   preconditions:\n\
+             \x20     - command: \"faketool --check\"\n\
+             \x20     - tool:\n\
+             \x20         name: faketool\n\
+             \x20         version: \"\\\"$ARC_TOOL\\\" --version\"\n\
+             \x20     - tool:\n\
+             \x20         path: ./bin/localtool\n\
+             \x20         contents: true\n\
+             \x20     - tool:\n\
+             \x20         env: CUSTOM_BIN\n\
+             \x20         contents: true\n",
+            &[],
+        );
+        let manifest = Manifest::load(dir.path()).unwrap();
+        assert!(refuse_disallowed_commands(&manifest).is_ok());
+    }
+
+    #[test]
+    fn tool_version_does_not_inherit_other_tools_on_the_step() {
+        let dir = tempfile::tempdir().unwrap();
+        setup_project(
+            dir.path(),
+            "name: t\n\
+             steps:\n\
+             \x20 - name: s\n\
+             \x20   command: \"alpha && beta\"\n\
+             \x20   preconditions:\n\
+             \x20     - tool:\n\
+             \x20         name: alpha\n\
+             \x20         version: \"\\\"$ARC_TOOL\\\" --version\"\n\
+             \x20     - tool:\n\
+             \x20         name: beta\n\
+             \x20         version: \"alpha --version\"\n",
+            &[],
+        );
+        let manifest = Manifest::load(dir.path()).unwrap();
+        let err = refuse_disallowed_commands(&manifest).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("step 's', tool version: "), "{msg}");
+        assert!(msg.contains("alpha"), "{msg}");
     }
 
     // arc runs SQL on DuckDB only, and reads another engine's SQL in that engine's dialect,
