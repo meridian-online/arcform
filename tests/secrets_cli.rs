@@ -560,7 +560,7 @@ for arg in "$@"; do
   if [ "$prev" = "-f" ]; then
     case "$arg" in
       *arc-loaded-*/step.sql)
-        mode=$(stat -f '%Lp' "$arg" 2>/dev/null || stat -c '%a' "$arg")
+        mode=$(stat -c '%a' "$arg" 2>/dev/null || stat -f '%Lp' "$arg")
         printf '%s %s\n' "$mode" "$arg" > "{observed}"
         ;;
     esac

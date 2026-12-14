@@ -1892,10 +1892,9 @@ pub(crate) fn run_with_secrets(
                         )
                     })
                 } else if let Some(ref op_ref) = step.op {
-                    match operator::resolve(op_ref)
+                    operator::resolve(op_ref)
                         .and_then(|op| Ok((op, pack_plan.resolved_for_step(&step.name)?)))
-                    {
-                        Ok((op, packs)) => {
+                        .and_then(|(op, packs)| {
                             let with = step.with.clone().unwrap_or(serde_yaml::Value::Null);
                             let (step_env_owned, step_secrets) = if op.name() == "uv" {
                                 (
@@ -1909,26 +1908,18 @@ pub(crate) fn run_with_secrets(
                                     ),
                                 )
                             } else {
-                                match op.required_secrets(&with) {
-                                    Ok(reqs) => {
-                                        let effective_reqs = if reqs.is_empty() {
-                                            crate::secrets::legacy_ducklake_credential_slots(
-                                                step, publish,
-                                            )
-                                        } else {
-                                            reqs
-                                        };
-                                        (
-                                            None,
-                                            secret_resolver.resolve_step_secrets(
-                                                effective_reqs.iter().map(|r| r.env_var.as_str()),
-                                            ),
-                                        )
-                                    }
-                                    Err(e) => {
-                                        return Err(e);
-                                    }
-                                }
+                                let reqs = op.required_secrets(&with)?;
+                                let effective_reqs = if reqs.is_empty() {
+                                    crate::secrets::legacy_ducklake_credential_slots(step, publish)
+                                } else {
+                                    reqs
+                                };
+                                (
+                                    None,
+                                    secret_resolver.resolve_step_secrets(
+                                        effective_reqs.iter().map(|r| r.env_var.as_str()),
+                                    ),
+                                )
                             };
                             let op_env = step_env_owned.as_ref().unwrap_or(&env_map);
                             // The dotenv variables ride separately, for an operator
@@ -1948,9 +1939,7 @@ pub(crate) fn run_with_secrets(
                                 strip_env: &all_declared_secret_vars,
                             };
                             op.run(&with, &ctx)
-                        }
-                        Err(e) => Err(e),
-                    }
+                        })
                 } else if let Some(ref command) = step.command {
                     let step_env = env_with_step_secrets(&env_map, &step.secrets, &secret_resolver);
                     engine.execute_command(
