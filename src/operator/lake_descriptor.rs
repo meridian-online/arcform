@@ -303,6 +303,7 @@ mod tests {
             packs: HashMap::new(),
             secrets: super::super::ResolvedStepSecrets::empty(),
             strip_env: super::super::no_strip_env(),
+            scrubber: super::super::no_scrubber(),
         };
         LakeDescriptor.run(&with(yaml), &ctx)
     }

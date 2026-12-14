@@ -709,6 +709,7 @@ mod tests {
             packs: HashMap::new(),
             secrets: super::super::ResolvedStepSecrets::empty(),
             strip_env: super::super::no_strip_env(),
+            scrubber: super::super::no_scrubber(),
         };
         DucklakePublish
             .run(&with(yaml), &ctx)
@@ -1253,6 +1254,7 @@ mod tests {
             packs: HashMap::new(),
             secrets: &step_secrets,
             strip_env: super::super::no_strip_env(),
+            scrubber: super::super::no_scrubber(),
         };
         let report = DucklakePublish
             .run(&with(&yaml), &ctx)
