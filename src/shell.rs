@@ -203,14 +203,17 @@ enum ResolvedWord {
 
 enum ArgItem<'a> {
     Word(&'a brush_parser::ast::Word),
-    Assignment(&'a brush_parser::ast::Word),
+    Assignment(
+        &'a brush_parser::ast::Assignment,
+        &'a brush_parser::ast::Word,
+    ),
     Dynamic,
 }
 
 impl<'a> ArgItem<'a> {
     fn raw_text(&self) -> &str {
         match self {
-            ArgItem::Word(w) | ArgItem::Assignment(w) => w.value.as_str(),
+            ArgItem::Word(w) | ArgItem::Assignment(_, w) => w.value.as_str(),
             ArgItem::Dynamic => "<process substitution>",
         }
     }
@@ -472,7 +475,6 @@ impl<'a> AllowedChecker<'a> {
 
         let mut args: Vec<ArgItem<'_>> = Vec::new();
         if let Some(suffix) = &simple.suffix {
-            let mut suffix_ifs = false;
             for item in &suffix.0 {
                 match item {
                     Item::Word(word) => {
@@ -480,8 +482,12 @@ impl<'a> AllowedChecker<'a> {
                         args.push(ArgItem::Word(word));
                     }
                     Item::AssignmentWord(assignment, word) => {
-                        self.check_assignment(assignment, scope, &mut suffix_ifs);
-                        args.push(ArgItem::Assignment(word));
+                        // brush-parser's suffix grammar parses any unquoted `NAME=val`
+                        // argument as `AssignmentWord` regardless of command (e.g.
+                        // `echo PATH=$PATH`). Only check its expansions here; variable
+                        // writes are enforced when the command is a declaration builtin.
+                        self.check_assignment_expansions(assignment, scope);
+                        args.push(ArgItem::Assignment(assignment, word));
                     }
                     Item::IoRedirect(redirect) => self.check_redirect(redirect, scope),
                     Item::ProcessSubstitution(_, subshell) => {
@@ -491,7 +497,6 @@ impl<'a> AllowedChecker<'a> {
                     }
                 }
             }
-            scope.ifs_modified |= suffix_ifs;
         }
 
         let Some(cmd_word) = &simple.word_or_name else {
@@ -527,6 +532,14 @@ impl<'a> AllowedChecker<'a> {
             self.refusals
                 .push(format!("assigning '{base_name}' is not allowed"));
         }
+        self.check_assignment_expansions(assignment, scope);
+    }
+
+    fn check_assignment_expansions(
+        &mut self,
+        assignment: &brush_parser::ast::Assignment,
+        scope: &mut CheckScope,
+    ) {
         if let brush_parser::ast::AssignmentName::ArrayElementName(_, index) = &assignment.name {
             self.check_arithmetic_expr(index, scope);
         }
@@ -755,7 +768,7 @@ impl<'a> AllowedChecker<'a> {
             return;
         };
         match target {
-            ArgItem::Word(word) | ArgItem::Assignment(word) => {
+            ArgItem::Word(word) | ArgItem::Assignment(_, word) => {
                 self.check_invocation(word, &args[idx + 1..], scope, false, false);
             }
             ArgItem::Dynamic => {
@@ -816,7 +829,7 @@ impl<'a> AllowedChecker<'a> {
             return;
         };
         match target {
-            ArgItem::Word(word) | ArgItem::Assignment(word) => {
+            ArgItem::Word(word) | ArgItem::Assignment(_, word) => {
                 self.check_invocation(word, &args[idx + 1..], scope, false, false);
             }
             ArgItem::Dynamic => {
@@ -837,7 +850,7 @@ impl<'a> AllowedChecker<'a> {
             return;
         };
         match target {
-            ArgItem::Word(word) | ArgItem::Assignment(word) => {
+            ArgItem::Word(word) | ArgItem::Assignment(_, word) => {
                 self.check_invocation(word, &args[idx + 1..], scope, false, true);
             }
             ArgItem::Dynamic => {
@@ -903,7 +916,7 @@ impl<'a> AllowedChecker<'a> {
             "let" => {
                 for arg in args {
                     match arg {
-                        ArgItem::Word(w) | ArgItem::Assignment(w) => {
+                        ArgItem::Word(w) | ArgItem::Assignment(_, w) => {
                             let expr = match resolve_word(&w.value) {
                                 ResolvedWord::Literal(s) => s,
                                 _ => w.value.clone(),
@@ -929,8 +942,8 @@ impl<'a> AllowedChecker<'a> {
         let mut after_double_dash = false;
         for arg in args {
             match arg {
-                ArgItem::Assignment(_) => {
-                    // Assignment targets were already checked in `check_simple_command`.
+                ArgItem::Assignment(assignment, _) => {
+                    self.record_var_write(assignment.name.base_name(), scope, "assigning");
                 }
                 ArgItem::Word(word) => match resolve_word(&word.value) {
                     ResolvedWord::Literal(s) if !after_double_dash && s == "--" => {
@@ -2239,6 +2252,8 @@ mod tests {
             "${MY_TOOL} arg",
             "\"${MY_TOOL}\" arg",
             "IFS=/; f() { \"$MY_TOOL\" arg; }; f",
+            "echo IFS=,; $MY_TOOL arg",
+            "printf '%s\\n' MY_TOOL=x",
             "echo \"$MY_TOOL\"",
             "export MY_TOOL",
         ] {
@@ -2393,6 +2408,8 @@ mod tests {
         }
         for ok in [
             "export PATH",
+            "echo PATH=x",
+            "echo PATH=$PATH > env.txt",
             "unset FOO",
             "unset -f myfunc",
             "printf -v out '%s' \"$PATH\"",

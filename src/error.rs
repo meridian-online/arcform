@@ -313,7 +313,9 @@ pub enum Error {
     // each entry names the line's place in arcform.yaml and the offending call.
     #[error(
         "{} in arcform.yaml {} outside the allowed set, so nothing ran:\n{}\n\
-         Declare external programs in the step's `preconditions:` with a `tool:` entry, \
+         Declare external programs in the step's `preconditions:` with a `tool:` entry \
+         (note: a `tool:` precondition lets the step skip when unchanged; pair with \
+         `- command: \"false\"`, `modified_after:` or `fresh:` if it must run every time), \
          or move the work to a `sql:` or `op:` step. Hooks may call only shell builtins, \
          `arc run` and the core file utilities.",
         if refusals.len() == 1 { "a command line" } else { "these command lines" },
@@ -920,7 +922,9 @@ impl Error {
             ))
             .with_causes(refusals.iter().cloned())
             .with_hint(
-                "Declare external programs in the step's `preconditions:` with a `tool:` entry, \
+                "Declare external programs in the step's `preconditions:` with a `tool:` entry \
+                 (a `tool:` precondition lets the step skip when unchanged; pair with \
+                 `- command: \"false\"`, `modified_after:` or `fresh:` if it must run every time), \
                  or move the work to a `sql:` or `op:` step. Hooks may call only shell builtins, \
                  `arc run` and the core file utilities.",
             ),
@@ -1738,10 +1742,18 @@ mod diagnostic_tests {
         assert!(rendered_one.contains("\nhint: "), "{rendered_one}");
         assert!(rendered_one.contains("tool:"), "{rendered_one}");
         assert!(
+            rendered_one.contains("command: \"false\""),
+            "hint should explain how to keep a tool-gated step always running: {rendered_one}"
+        );
+        assert!(
             one.to_string().starts_with(
                 "a command line in arcform.yaml calls a program outside the allowed set"
             ),
             "{one}"
+        );
+        assert!(
+            one.to_string().contains("command: \"false\""),
+            "display text should note the always-run opt-out: {one}"
         );
 
         let many = Error::CommandNotAllowed {
