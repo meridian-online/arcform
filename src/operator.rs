@@ -127,10 +127,6 @@ impl ResolvedStepSecrets {
             .map(String::as_str)
             .filter(|v| !v.trim().is_empty())
     }
-
-    pub(crate) fn is_empty(&self) -> bool {
-        self.values.is_empty()
-    }
 }
 
 /// Execution context handed to an operator's [`Operator::run`].
@@ -5124,10 +5120,10 @@ fn run_process(
         OutputMode::Inherit => {
             // Stderr streams to the terminal through arc, which scrubs any sensitive values
             // and keeps its last lines for the error of a process that fails, as a `command:`
-            // step's are. When this step carries declared secrets, stdout also streams
+            // step's are. Whenever the run carries sensitive secrets, stdout also streams
             // through a line-buffered scrubbing pipe.
             let active_scrubber = (!ctx.scrubber.is_empty()).then_some(ctx.scrubber);
-            let pipe_scrubbed_stdout = !ctx.secrets.is_empty() && active_scrubber.is_some();
+            let pipe_scrubbed_stdout = active_scrubber.is_some();
             cmd.stdout(if pipe_scrubbed_stdout {
                 Stdio::piped()
             } else {
@@ -5138,12 +5134,8 @@ fn run_process(
                 step: name.to_string(),
                 source: e,
             })?;
-            let scrubbed_stdout = if pipe_scrubbed_stdout {
-                active_scrubber
-                    .map(|s| crate::secrets::ScrubbedStdout::start(&mut child, s.clone()))
-            } else {
-                None
-            };
+            let scrubbed_stdout = active_scrubber
+                .map(|s| crate::secrets::ScrubbedStdout::start(&mut child, s.clone()));
             let stderr = crate::engine::StderrTail::start_scrubbed(&mut child, active_scrubber);
             let status = crate::engine::wait_with_timeout(&mut child, ctx.timeout, name)?;
             if !status.success() {
@@ -5179,10 +5171,9 @@ fn run_process(
                     stderr,
                 });
             }
-            let stdout = ctx.scrubber.scrub(&String::from_utf8_lossy(&out.stdout));
             Ok(StepOutput {
                 stderr,
-                stdout: Some(stdout),
+                stdout: Some(String::from_utf8_lossy(&out.stdout).to_string()),
                 report: None,
             })
         }
@@ -11073,19 +11064,19 @@ mod tests {
             scrubber: &scrubber,
         };
 
-        // Capture success: both stdout and stderr are scrubbed.
+        // Capture success: stderr is scrubbed while structured stdout stays intact for the operator.
         let ok = run_process(
             "sh",
             &[
                 "-c".to_string(),
-                "printf 'out=%s' \"$OP_SECRET\"; printf 'err=%s' \"$OP_SECRET\" >&2".to_string(),
+                "printf 'out=ok'; printf 'err=%s' \"$OP_SECRET\" >&2".to_string(),
             ],
             &ctx,
             OutputMode::Capture,
             "t",
         )
         .unwrap();
-        assert_eq!(ok.stdout.as_deref(), Some("out=***REDACTED***"));
+        assert_eq!(ok.stdout.as_deref(), Some("out=ok"));
         assert_eq!(ok.stderr, "err=***REDACTED***");
 
         // Capture failure: StepFailed.stderr is scrubbed.

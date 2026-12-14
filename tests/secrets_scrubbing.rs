@@ -320,6 +320,7 @@ params:
 steps:
   - name: emit_leaked_param
     command: |
+      printf 'OUT=%s\n' "$ARC_PARAM_LEAKED_PARAM"
       printf 'ERR=%s\n' "$ARC_PARAM_LEAKED_PARAM" >&2
       exit 1
 "#,
@@ -345,6 +346,10 @@ steps:
         code,
         Some(2),
         "failing step should exit 2:\n{stdout}\n{stderr}"
+    );
+    assert!(
+        stdout.contains("OUT=***REDACTED***|***REDACTED***"),
+        "notify webhook and secret must be scrubbed in stdout even when absent from step.secrets:\n{stdout}"
     );
     assert!(
         stderr.contains("ERR=***REDACTED***|***REDACTED***"),
@@ -514,4 +519,50 @@ steps:
             "check.error leaked secret: {check_err}"
         );
     }
+}
+
+#[test]
+fn captured_step_output_passes_verbatim_to_downstream_param() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+    let auth_url = "https://auth.example.com/oauth";
+
+    std::fs::create_dir_all(p.join("build")).unwrap();
+    // `AUTH_URL` in `.env` matches `is_secret_key` ("auth"), so it enters SecretScrubber.
+    // Capturing a step's stdout for `output: endpoint` must hand the raw value to downstream
+    // `$ARC_PARAM_ENDPOINT` without substituting `***REDACTED***`, while printing it to
+    // stdout/stderr is still scrubbed.
+    std::fs::write(p.join(".env"), format!("AUTH_URL={auth_url}\n")).unwrap();
+    std::fs::write(
+        p.join("arcform.yaml"),
+        format!(
+            r#"name: capture_output_verbatim_test
+db: build/capture.duckdb
+dotenv: [.env]
+steps:
+  - name: produce_param
+    command: "printf '%s' '{auth_url}'"
+    output: endpoint
+  - name: consume_param
+    command: |
+      printf '%s' "$ARC_PARAM_ENDPOINT" > build/received.txt
+      printf 'PRINTED=%s\n' "$ARC_PARAM_ENDPOINT"
+    produces: [build/received.txt]
+"#
+        ),
+    )
+    .unwrap();
+
+    let (code, stdout, stderr) = run_arc(p, &["run", "--force"], &[], None);
+    assert_eq!(code, Some(0), "run failed:\n{stdout}\n{stderr}");
+    assert_eq!(
+        std::fs::read_to_string(p.join("build/received.txt")).unwrap(),
+        auth_url,
+        "captured step output must reach downstream ARC_PARAM_ verbatim"
+    );
+    assert!(
+        stdout.contains("PRINTED=***REDACTED***"),
+        "terminal stdout from downstream step must still be scrubbed:\n{stdout}"
+    );
+    assert!(!stdout.contains(auth_url));
 }

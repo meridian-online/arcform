@@ -229,18 +229,16 @@ pub trait Engine {
     /// Execute a raw shell command.
     /// `env` contains ARC_PARAM_ and step-declared secret variables to inject into the child
     /// process environment after every variable in `strip_env` has been removed.
-    /// If `capture_stdout` is true, stdout is piped and captured instead of inherited.
-    /// If `scrub_stdout` is true (and `capture_stdout` is false) with a non-empty `scrubber`,
-    /// stdout is streamed through a line-buffered scrubbing pipe.
+    /// If `capture_stdout` is true, stdout is piped and captured verbatim for `ARC_PARAM_`
+    /// hand-off to downstream steps. Otherwise, when `scrubber` is non-empty, inherited stdout
+    /// streams through a line-buffered scrubbing pipe.
     /// `timeout` is the maximum duration before the step is killed.
-    #[allow(clippy::too_many_arguments)]
     fn execute_command(
         &self,
         command: &str,
         env: &HashMap<String, String>,
         strip_env: &BTreeSet<String>,
         capture_stdout: bool,
-        scrub_stdout: bool,
         scrubber: Option<&crate::secrets::SecretScrubber>,
         timeout: Option<Duration>,
     ) -> Result<StepOutput>;
@@ -764,8 +762,8 @@ fn stream_stderr_scrubbed(
             Ok(0) => break,
             Ok(n) => {
                 pending.extend_from_slice(&buf[..n]);
-                // Each whole line goes out as soon as it is in, scrubbed.
-                while let Some(end) = pending.iter().position(|b| *b == b'\n') {
+                // Each whole line (or `\r`-terminated progress segment) goes out as soon as it is in, scrubbed.
+                while let Some(end) = pending.iter().position(|b| *b == b'\n' || *b == b'\r') {
                     let line: Vec<u8> = pending.drain(..=end).collect();
                     emit(&line, &mut captured);
                 }
@@ -1279,12 +1277,11 @@ impl Engine for DuckDbEngine {
         env: &HashMap<String, String>,
         strip_env: &BTreeSet<String>,
         capture_stdout: bool,
-        scrub_stdout: bool,
         scrubber: Option<&crate::secrets::SecretScrubber>,
         timeout: Option<Duration>,
     ) -> Result<StepOutput> {
         let active_scrubber = scrubber.filter(|s| !s.is_empty());
-        let pipe_scrubbed_stdout = !capture_stdout && scrub_stdout && active_scrubber.is_some();
+        let pipe_scrubbed_stdout = !capture_stdout && active_scrubber.is_some();
         let stdout_cfg = if capture_stdout || pipe_scrubbed_stdout {
             Stdio::piped()
         } else {
@@ -1312,17 +1309,15 @@ impl Engine for DuckDbEngine {
         let stderr = StderrTail::start_scrubbed(&mut child, active_scrubber);
 
         // If capturing, read stdout before wait() to avoid deadlocks.
-        // Timeout applies to the wait after stdout drain (constraint #10).
+        // Keep captured stdout verbatim for `ARC_PARAM_` hand-off between steps: it is not
+        // printed or written to the run record, and any later output or error is scrubbed at
+        // its own boundary. Timeout applies to the wait after stdout drain (constraint #10).
         let captured_stdout = if capture_stdout {
             let mut stdout_buf = String::new();
             if let Some(mut stdout) = child.stdout.take() {
                 let _ = stdout.read_to_string(&mut stdout_buf);
             }
             let trimmed = stdout_buf.trim_end_matches('\n').to_string();
-            let trimmed = match active_scrubber {
-                Some(s) => s.scrub(&trimmed),
-                None => trimmed,
-            };
             Some(trimmed)
         } else {
             None
@@ -4473,7 +4468,6 @@ pub mod mock {
             env: &HashMap<String, String>,
             _strip_env: &BTreeSet<String>,
             capture_stdout: bool,
-            _scrub_stdout: bool,
             scrubber: Option<&crate::secrets::SecretScrubber>,
             timeout: Option<Duration>,
         ) -> Result<StepOutput> {
@@ -4512,11 +4506,7 @@ pub mod mock {
             }
 
             let stdout = if capture_stdout {
-                let raw = self.simulated_stdout.borrow().clone().unwrap_or_default();
-                Some(match scrubber {
-                    Some(s) => s.scrub(&raw),
-                    None => raw,
-                })
+                Some(self.simulated_stdout.borrow().clone().unwrap_or_default())
             } else {
                 None
             };
@@ -4729,7 +4719,6 @@ mod tests {
             &env,
             &no_strip,
             false,
-            false,
             None,
             None,
         ) {
@@ -4747,7 +4736,6 @@ mod tests {
                 &env,
                 &no_strip,
                 true,
-                false,
                 None,
                 None,
             )
@@ -4792,15 +4780,7 @@ mod tests {
             // Long enough for the line to start its program on a loaded machine.
             let timeout = Duration::from_secs(3);
             let started = Instant::now();
-            match DuckDbEngine.execute_command(
-                &line,
-                &env,
-                &no_strip,
-                false,
-                false,
-                None,
-                Some(timeout),
-            ) {
+            match DuckDbEngine.execute_command(&line, &env, &no_strip, false, None, Some(timeout)) {
                 Err(Error::StepTimeout { .. }) => {}
                 other => panic!("{name}: expected StepTimeout, got {:?}", other.map(|_| ())),
             }

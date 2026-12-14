@@ -1535,8 +1535,9 @@ impl SecretResolver {
 /// (matches `public_record` and `engine::MIN_HEURISTIC_SECRET_LEN`).
 pub(crate) const MIN_SECRET_LEN: usize = 8;
 
-/// Placeholder replacing scrubbed sensitive values in free-text output and local run logs.
-pub(crate) const REDACTED: &str = "***REDACTED***";
+/// Placeholder replacing scrubbed sensitive values in free-text output and local run logs
+/// (shared with `contract::REDACTED` so `contract::is_redaction_marker` always recognises it).
+pub(crate) use crate::contract::REDACTED;
 
 /// Maximum buffered bytes for a single line without a newline before flushing a scrubbed
 /// prefix while retaining an overlap tail so a secret spanning a chunk boundary is never split.
@@ -1844,7 +1845,10 @@ pub(crate) fn stream_scrubbed<R: Read>(
             Ok(0) => break,
             Ok(n) => {
                 pending.extend_from_slice(&buf[..n]);
-                while let Some(end) = pending.iter().position(|b| *b == b'\n') {
+                // Flush on both `\n` and `\r` so progress bars drawn with carriage returns
+                // (`uv`, `pip`, `curl`, `dlt`) continue to stream live while still scrubbing
+                // every segment whole.
+                while let Some(end) = pending.iter().position(|b| *b == b'\n' || *b == b'\r') {
                     let line: Vec<u8> = pending.drain(..=end).collect();
                     let text = String::from_utf8_lossy(&line);
                     let scrubbed = scrubber.scrub(&text);
@@ -4110,5 +4114,20 @@ steps:
             long_out.ends_with("***REDACTED***tail"),
             "long-line flush corrupted output tail"
         );
+
+        // 3. Carriage-return progress output flushes each `\r`-terminated segment live
+        // while scrubbing any secret inside it.
+        let progress = format!("10%\r50% tok={secret}\r100%\n");
+        let mut chunks: Vec<String> = Vec::new();
+        stream_scrubbed(
+            TinyReader {
+                data: progress.as_bytes(),
+                pos: 0,
+                step: 5,
+            },
+            &scrubber,
+            |chunk| chunks.push(String::from_utf8_lossy(chunk).into_owned()),
+        );
+        assert_eq!(chunks, vec!["10%\r", "50% tok=***REDACTED***\r", "100%\n"]);
     }
 }

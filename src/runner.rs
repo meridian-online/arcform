@@ -341,15 +341,7 @@ fn execute_hook(
         )?;
     } else if let Some(ref command) = hook.command {
         let hook_env = env_with_step_secrets(env, &hook.secrets, resolver);
-        engine.execute_command(
-            command,
-            &hook_env,
-            strip_env,
-            false,
-            !hook.secrets.is_empty(),
-            Some(scrubber),
-            None,
-        )?;
+        engine.execute_command(command, &hook_env, strip_env, false, Some(scrubber), None)?;
     }
     Ok(())
 }
@@ -2046,7 +2038,6 @@ pub(crate) fn run_with_secrets_scrubber(
                         &step_env,
                         &all_declared_secret_vars,
                         capture_stdout,
-                        !step.secrets.is_empty(),
                         Some(&scrubber),
                         step_timeout,
                     )

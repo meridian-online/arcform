@@ -1083,14 +1083,6 @@ pub fn newest_contract_with_engine(runs_dir: &Path) -> Option<Contract> {
     })
 }
 
-/// Write the contract to `<runs_dir>/<run_id>.json` (pretty-printed).
-#[allow(dead_code)]
-pub fn write_contract(runs_dir: &Path, run_id: &str, contract: &Contract) -> std::io::Result<()> {
-    let path = runs_dir.join(format!("{run_id}.json"));
-    let json = serde_json::to_string_pretty(contract).map_err(std::io::Error::other)?;
-    std::fs::write(path, json)
-}
-
 /// Write the contract to `<runs_dir>/<run_id>.json` (pretty-printed) after scrubbing every
 /// sensitive value held by `scrubber` from all JSON strings and keys.
 pub(crate) fn write_contract_scrubbed(
@@ -1571,7 +1563,7 @@ pub fn render_dag(contract: &Contract) -> String {
 // Helpers
 // ─────────────────────────────────────────────────────────────────────────────
 
-const REDACTED: &str = "***REDACTED***";
+pub(crate) const REDACTED: &str = "***REDACTED***";
 
 /// What the published copy of a run log writes in place of a dotenv parameter's value.
 pub(crate) const PUBLISHED_REDACTED: &str = "[redacted]";
