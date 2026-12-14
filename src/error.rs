@@ -391,6 +391,20 @@ pub enum Error {
     #[error("missing required secret environment variable '{env_var}'")]
     MissingSecret { env_var: String },
 
+    /// One or more required secret environment variables are missing before step 1
+    /// (or reported missing by `arc secrets check`). Exits 1.
+    #[error(
+        "missing required {}:\n{}",
+        if missing.len() == 1 { "secret" } else { "secrets" },
+        indented(missing)
+    )]
+    MissingSecrets { missing: Vec<String> },
+
+    /// `--secrets-stdin` or `--secrets-file` input could not be read, had unsafe
+    /// permissions, or could not be parsed. Never echoes secret values. Exits 1.
+    #[error("invalid secrets input: {0}")]
+    InvalidSecretsInput(String),
+
     #[error(
         "local assets: no store root (set ARCFORM_ASSETS_DIR to a writable directory, \
          or ensure a home directory exists)"
@@ -978,6 +992,21 @@ impl Error {
             .with_hint(
                 "Set it in the environment or a declared dotenv file before running.",
             ),
+            Error::MissingSecrets { missing } => Diagnostic::new(format!(
+                "missing required {}",
+                if missing.len() == 1 {
+                    "secret"
+                } else {
+                    "secrets"
+                }
+            ))
+            .with_causes(missing.iter().cloned())
+            .with_hint(
+                "Set in environment, .env, or pass via --secrets-file / Brightfield Credentials.",
+            ),
+            Error::InvalidSecretsInput(detail) => {
+                Diagnostic::new("invalid secrets input").with_cause(detail.clone())
+            }
             Error::LocalAssetRootMissing => Diagnostic::new("local assets: no store root")
                 .with_hint(
                     "Set ARCFORM_ASSETS_DIR to a writable directory, or ensure a home directory exists.",

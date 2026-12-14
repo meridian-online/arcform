@@ -5,7 +5,9 @@
 //! and zero `clap` types. Manifests declare only logical environment-variable names and
 //! non-secret service metadata; secret values stay outside `arcform.yaml`.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::io::Read;
+use std::path::Path;
 
 use base64::Engine as _;
 use indexmap::IndexMap;
@@ -119,6 +121,20 @@ pub struct DeclaredSecret {
     pub sensitive: bool,
     /// Every manifest consumer referencing this variable, in first-seen order.
     pub consumers: Vec<SecretConsumer>,
+}
+
+/// Where a secret's resolved value came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SecretSourceKind {
+    /// Calling process's environment (`std::env::var`).
+    ProcessEnv,
+    /// Explicit JSON object piped on stdin (`arc run --secrets-stdin`).
+    SecretsStdin,
+    /// Explicit permissions-checked file (`arc run --secrets-file <path>`).
+    SecretsFile,
+    /// One of the manifest's `dotenv:` files.
+    Dotenv,
 }
 
 /// One DuckDB extension required by one or more top-level `secrets:` declarations.
@@ -367,7 +383,7 @@ impl ServiceSecretType {
             extension_name: "httpfs",
             extension_repo: "core",
             allowed_slots: HTTP_SLOTS,
-            allowed_options: &["header_name", "http_proxy", "keep_alive"],
+            allowed_options: &["header_name", "http_proxy"],
             allowed_providers: &["config"],
             allows_region: false,
             allows_endpoint: false,
@@ -661,7 +677,7 @@ pub(crate) fn validate_service_secret(name: &str, secret: &ServiceSecret) -> Res
         }
         check_non_secret_field(&ctx, &format!("options.{key}"), value)?;
         match key.as_str() {
-            "use_ssl" | "url_compatibility_mode" | "keep_alive" => {
+            "use_ssl" | "url_compatibility_mode" => {
                 if value != "true" && value != "false" {
                     return Err(Error::ManifestValidation(format!(
                         "{ctx}.options.{key} must be 'true' or 'false'"
@@ -1182,35 +1198,830 @@ pub(crate) fn manifest_secret_extensions(manifest: &Manifest) -> Vec<RequiredSec
     extensions
 }
 
-/// Fail closed before step 1 when a manifest declares step-level or hook-level `secrets:`
-/// that runtime execution does not yet inject, so a secret-bearing step never runs
-/// silently unauthenticated.
-pub(crate) fn refuse_unwired_step_secrets(manifest: &Manifest) -> Result<()> {
-    for step in &manifest.steps {
-        if !step.secrets.is_empty() {
-            return Err(Error::ManifestValidation(format!(
-                "step '{}': runtime secret injection and DuckDB secret prelude execution are \
-                 not yet wired in this build",
-                step.name
+/// Maximum accepted byte size for `--secrets-stdin` and `--secrets-file` payloads (1 MiB).
+pub(crate) const MAX_SECRETS_INPUT_BYTES: usize = 1024 * 1024;
+
+/// Secrets loaded from an explicit run channel (`--secrets-stdin` or `--secrets-file`).
+#[derive(Debug, Clone)]
+pub(crate) struct SecretInput {
+    source: SecretSourceKind,
+    values: BTreeMap<String, String>,
+}
+
+impl SecretInput {
+    /// Read a strict JSON object (`{ "ENV_VAR": "value", ... }`, UTF-8, max 1 MiB) from stdin.
+    /// Never echoes input bytes in error messages.
+    pub(crate) fn from_stdin() -> Result<Self> {
+        let stdin = std::io::stdin();
+        let lock = stdin.lock();
+        Self::from_stdin_reader(lock)
+    }
+
+    pub(crate) fn from_stdin_reader<R: Read>(reader: R) -> Result<Self> {
+        let bytes = read_bounded(reader, "secrets stdin")?;
+        let text = std::str::from_utf8(&bytes).map_err(|_| {
+            Error::InvalidSecretsInput("secrets stdin input must be valid UTF-8".to_string())
+        })?;
+        let values = parse_secrets_json(text, "secrets stdin")?;
+        Ok(Self {
+            source: SecretSourceKind::SecretsStdin,
+            values,
+        })
+    }
+
+    /// Read a JSON object or dotenv `KEY=VALUE` file from `path`.
+    ///
+    /// On Unix, verifies both via `symlink_metadata` and via `fstat` on the open descriptor
+    /// (opened with `O_NOFOLLOW`) that `path` is a regular file with no group or other
+    /// permission bits set (`mode & 0o077 == 0`). Never echoes file contents in errors.
+    pub(crate) fn from_file(path: &Path) -> Result<Self> {
+        let sym_meta = std::fs::symlink_metadata(path).map_err(|e| {
+            Error::InvalidSecretsInput(format!(
+                "cannot read secrets file '{}': {e}",
+                path.display()
+            ))
+        })?;
+        if sym_meta.file_type().is_symlink() {
+            return Err(Error::InvalidSecretsInput(format!(
+                "secrets file '{}' must be a regular file, not a symbolic link",
+                path.display()
             )));
         }
-    }
-    for (label, hook_opt) in [
-        ("hooks.on_init", &manifest.hooks.on_init),
-        ("hooks.on_success", &manifest.hooks.on_success),
-        ("hooks.on_failure", &manifest.hooks.on_failure),
-        ("hooks.on_exit", &manifest.hooks.on_exit),
-    ] {
-        if let Some(hook) = hook_opt
-            && !hook.secrets.is_empty()
+        if !sym_meta.file_type().is_file() {
+            return Err(Error::InvalidSecretsInput(format!(
+                "secrets file '{}' must be a regular file",
+                path.display()
+            )));
+        }
+
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
         {
-            return Err(Error::ManifestValidation(format!(
-                "{label}: runtime secret injection and DuckDB secret prelude execution are \
-                 not yet wired in this build"
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(libc::O_NOFOLLOW);
+        }
+        let file = opts.open(path).map_err(|e| {
+            Error::InvalidSecretsInput(format!(
+                "cannot open secrets file '{}': {e}",
+                path.display()
+            ))
+        })?;
+
+        let fd_meta = file.metadata().map_err(|e| {
+            Error::InvalidSecretsInput(format!(
+                "cannot inspect secrets file '{}': {e}",
+                path.display()
+            ))
+        })?;
+        if !fd_meta.is_file() {
+            return Err(Error::InvalidSecretsInput(format!(
+                "secrets file '{}' must be a regular file",
+                path.display()
             )));
         }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fd_meta.permissions().mode();
+            if mode & 0o077 != 0 {
+                return Err(Error::InvalidSecretsInput(format!(
+                    "secrets file '{}' has permissions {:04o}; group and other permissions must \
+                     be 0 (run `chmod 600`)",
+                    path.display(),
+                    mode & 0o777
+                )));
+            }
+        }
+        if fd_meta.len() > MAX_SECRETS_INPUT_BYTES as u64 {
+            return Err(Error::InvalidSecretsInput(format!(
+                "secrets file '{}' exceeds the 1 MiB limit",
+                path.display()
+            )));
+        }
+
+        let bytes = read_bounded(file, "secrets file")?;
+        let text = std::str::from_utf8(&bytes).map_err(|_| {
+            Error::InvalidSecretsInput(format!(
+                "secrets file '{}' must be valid UTF-8",
+                path.display()
+            ))
+        })?;
+
+        let values = if text.trim_start().starts_with('{') {
+            parse_secrets_json(text, "secrets file")?
+        } else {
+            parse_secrets_dotenv(text, path)?
+        };
+
+        Ok(Self {
+            source: SecretSourceKind::SecretsFile,
+            values,
+        })
     }
-    Ok(())
+}
+
+fn read_bounded<R: Read>(reader: R, label: &str) -> Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    reader
+        .take((MAX_SECRETS_INPUT_BYTES as u64) + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| Error::InvalidSecretsInput(format!("failed to read {label}: {e}")))?;
+    if buf.len() > MAX_SECRETS_INPUT_BYTES {
+        return Err(Error::InvalidSecretsInput(format!(
+            "{label} exceeds the 1 MiB limit"
+        )));
+    }
+    Ok(buf)
+}
+
+fn parse_secrets_json(text: &str, label: &str) -> Result<BTreeMap<String, String>> {
+    let parsed: serde_json::Value = serde_json::from_str(text).map_err(|_| {
+        // Never echo serde_json error text or input bytes in case they contain secret values.
+        Error::InvalidSecretsInput(format!(
+            "{label} must be a JSON object mapping environment-variable names to string values"
+        ))
+    })?;
+    let Some(obj) = parsed.as_object() else {
+        return Err(Error::InvalidSecretsInput(format!(
+            "{label} must be a JSON object mapping environment-variable names to string values"
+        )));
+    };
+    let mut out = BTreeMap::new();
+    for (key, value) in obj {
+        if !is_env_var_name(key) {
+            return Err(Error::InvalidSecretsInput(format!(
+                "{label} contains an invalid environment-variable name (must match [A-Za-z_][A-Za-z0-9_]*)"
+            )));
+        }
+        let Some(s) = value.as_str() else {
+            return Err(Error::InvalidSecretsInput(format!(
+                "{label} JSON value for '{key}' must be a string"
+            )));
+        };
+        out.insert(key.clone(), s.to_string());
+    }
+    Ok(out)
+}
+
+fn parse_secrets_dotenv(text: &str, path: &Path) -> Result<BTreeMap<String, String>> {
+    let mut out = BTreeMap::new();
+    for item in dotenvy::from_read_iter(text.as_bytes()) {
+        let (key, value) = item.map_err(|_| {
+            // Never echo offending line contents.
+            Error::InvalidSecretsInput(format!(
+                "secrets file '{}' could not be parsed as JSON or dotenv KEY=VALUE lines",
+                path.display()
+            ))
+        })?;
+        if !is_env_var_name(&key) {
+            return Err(Error::InvalidSecretsInput(format!(
+                "secrets file '{}' contains an invalid environment-variable name (must match [A-Za-z_][A-Za-z0-9_]*)",
+                path.display()
+            )));
+        }
+        out.insert(key, value);
+    }
+    Ok(out)
+}
+
+/// Resolves secret environment variables with precedence:
+///
+/// 1. Process environment (`std::env::var`, if present and non-empty).
+/// 2. Explicit secrets channel (`--secrets-stdin` or `--secrets-file`, if present and non-empty).
+/// 3. Manifest `dotenv:` files (if present and non-empty).
+///
+/// Empty strings count as unset at every tier.
+#[derive(Debug, Clone)]
+pub(crate) struct SecretResolver {
+    process_env: Option<BTreeMap<String, String>>,
+    explicit: Option<SecretInput>,
+    dotenv: HashMap<String, String>,
+}
+
+impl SecretResolver {
+    pub(crate) fn new(explicit: Option<SecretInput>, dotenv: HashMap<String, String>) -> Self {
+        Self {
+            process_env: None,
+            explicit,
+            dotenv,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_process_env(
+        process_env: BTreeMap<String, String>,
+        explicit: Option<SecretInput>,
+        dotenv: HashMap<String, String>,
+    ) -> Self {
+        Self {
+            process_env: Some(process_env),
+            explicit,
+            dotenv,
+        }
+    }
+
+    /// Resolve `var` according to Process env > explicit channel > `dotenv:`.
+    /// Empty strings count as unset.
+    pub(crate) fn resolve(&self, var: &str) -> Option<(String, SecretSourceKind)> {
+        let proc_val = match &self.process_env {
+            Some(map) => map.get(var).cloned(),
+            None => std::env::var(var).ok(),
+        };
+        if let Some(v) = proc_val
+            && !v.is_empty()
+        {
+            return Some((v, SecretSourceKind::ProcessEnv));
+        }
+
+        if let Some(ref explicit) = self.explicit
+            && let Some(v) = explicit.values.get(var)
+            && !v.is_empty()
+        {
+            return Some((v.clone(), explicit.source));
+        }
+
+        if let Some(v) = self.dotenv.get(var)
+            && !v.is_empty()
+        {
+            return Some((v.clone(), SecretSourceKind::Dotenv));
+        }
+
+        None
+    }
+
+    /// Convenience wrapper returning only the resolved value.
+    pub(crate) fn resolve_value(&self, var: &str) -> Option<String> {
+        self.resolve(var).map(|(v, _)| v)
+    }
+
+    /// Resolve only the variables declared for one step into a [`ResolvedStepSecrets`].
+    pub(crate) fn resolve_step_secrets<'a>(
+        &self,
+        vars: impl IntoIterator<Item = &'a str>,
+    ) -> crate::operator::ResolvedStepSecrets {
+        let mut map = BTreeMap::new();
+        for var in vars {
+            if let Some(val) = self.resolve_value(var) {
+                map.insert(var.to_string(), val);
+            }
+        }
+        crate::operator::ResolvedStepSecrets::new(map)
+    }
+
+    /// All non-blank environment variables from process env, explicit secrets channel, and
+    /// `dotenv:` resolved with Process env > explicit channel > `dotenv:` precedence, for
+    /// `connection_prelude`.
+    pub(crate) fn connection_env_map(&self) -> HashMap<String, String> {
+        let mut names: BTreeSet<String> = self.dotenv.keys().cloned().collect();
+        if let Some(ref explicit) = self.explicit {
+            names.extend(explicit.values.keys().cloned());
+        }
+        match &self.process_env {
+            Some(map) => names.extend(map.keys().cloned()),
+            None => {
+                names.extend(std::env::vars_os().filter_map(|(k, _)| k.into_string().ok()));
+            }
+        }
+        names
+            .into_iter()
+            .filter_map(|name| {
+                self.resolve_value(&name)
+                    .filter(|v| !v.trim().is_empty())
+                    .map(|v| (name, v))
+            })
+            .collect()
+    }
+
+    /// All resolved `sensitive: true` values declared across `manifest` (plus secret-named
+    /// `dotenv:` values), for scrubbing published run records.
+    #[cfg(feature = "http-fetch")]
+    pub(crate) fn resolved_sensitive_values(&self, manifest: &Manifest) -> Vec<String> {
+        let mut out = Vec::new();
+        if let Ok(declared) = required_secrets(manifest) {
+            for item in declared {
+                if item.sensitive
+                    && let Some(val) = self.resolve_value(&item.env_var)
+                {
+                    out.push(val);
+                }
+            }
+        }
+        out
+    }
+}
+
+/// Remove every declared secret environment variable from `cmd` before re-injecting only
+/// the subset explicitly declared for that step.
+pub(crate) fn strip_secret_vars(cmd: &mut std::process::Command, vars: &BTreeSet<String>) {
+    for var in vars {
+        cmd.env_remove(var);
+    }
+}
+
+/// Extract legacy `ducklake_write` / `ducklake_publish` `with.credential.env` slots until
+/// those operators migrate onto `Operator::required_secrets`.
+fn legacy_ducklake_credential_slots(step: &Step, publish_required: bool) -> Vec<SecretRequirement> {
+    let Some(op_ref) = step.op.as_deref() else {
+        return Vec::new();
+    };
+    let op_name = crate::operator::resolve(op_ref)
+        .map(|op| op.name())
+        .unwrap_or(op_ref);
+    if op_name != "ducklake_write" && op_name != "ducklake_publish" {
+        return Vec::new();
+    }
+    let Some(cred) = step.with.as_ref().and_then(|w| w.get("credential")) else {
+        return Vec::new();
+    };
+    let Some(env_map) = cred.get("env").and_then(serde_yaml::Value::as_mapping) else {
+        return Vec::new();
+    };
+    let cred_type = cred
+        .get("type")
+        .and_then(serde_yaml::Value::as_str)
+        .unwrap_or("s3");
+    let group_kind = match cred_type {
+        "r2" | "s3" => Some("s3_r2".to_string()),
+        other => Some(other.to_string()),
+    };
+    let mut out = Vec::new();
+    for (k, v) in env_map {
+        let (Some(slot), Some(env_var)) = (k.as_str(), v.as_str()) else {
+            continue;
+        };
+        let sensitive = is_secret_key(slot)
+            || matches!(
+                slot,
+                "key_id" | "secret" | "token" | "password" | "account_key" | "session_token"
+            );
+        let required = if op_name == "ducklake_write" {
+            publish_required
+                && match cred_type {
+                    "r2" => matches!(slot, "key_id" | "secret" | "account_id"),
+                    "s3" => matches!(slot, "key_id" | "secret" | "endpoint" | "region"),
+                    _ => true,
+                }
+        } else {
+            // `ducklake_publish@1` migrates onto `Operator::required_secrets` in the
+            // operator-auth pass; keep its legacy step-level refusal intact until then
+            // while still stripping its env vars from other steps' child processes.
+            false
+        };
+        out.push(SecretRequirement {
+            env_var: env_var.to_string(),
+            slot: slot.to_string(),
+            group_kind: group_kind.clone(),
+            required,
+            sensitive,
+        });
+    }
+    out
+}
+
+/// Union of every secret environment-variable name referenced anywhere in `manifest`,
+/// stripped from every child process spawned during a run before per-step re-injection.
+pub(crate) fn all_declared_secret_vars(manifest: &Manifest) -> Result<BTreeSet<String>> {
+    let mut vars: BTreeSet<String> = required_secrets(manifest)?
+        .into_iter()
+        .map(|d| d.env_var)
+        .collect();
+    for step in &manifest.steps {
+        for req in legacy_ducklake_credential_slots(step, false) {
+            vars.insert(req.env_var);
+        }
+    }
+    Ok(vars)
+}
+
+/// One missing required secret and the consumers that need it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct MissingSecret {
+    pub env_var: String,
+    pub consumers: Vec<String>,
+}
+
+impl MissingSecret {
+    pub(crate) fn format_line(&self) -> String {
+        if self.consumers.is_empty() {
+            self.env_var.clone()
+        } else {
+            format!("{} (needed by {})", self.env_var, self.consumers.join(", "))
+        }
+    }
+}
+
+/// Consumer entry inside `arc secrets check --json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct SecretCheckConsumer {
+    #[serde(rename = "where")]
+    pub where_used: String,
+    pub slot: String,
+    pub group_hint: Option<String>,
+}
+
+/// One secret status row inside `arc secrets check --json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct SecretCheckEntry {
+    pub env_var: String,
+    pub required: bool,
+    pub sensitive: bool,
+    pub present: bool,
+    pub source: Option<SecretSourceKind>,
+    pub consumers: Vec<SecretCheckConsumer>,
+}
+
+/// Output of `arc secrets check` (serialised directly for `--json`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct SecretsCheckReport {
+    pub protocol: String,
+    pub target: Option<String>,
+    pub runnable_only: bool,
+    pub secrets: Vec<SecretCheckEntry>,
+    pub missing_required: Vec<String>,
+}
+
+fn format_consumer_where(c: &SecretConsumer) -> String {
+    match c.kind.as_str() {
+        "step" | "operator" => format!("step:{}", c.step_name),
+        "hook" => format!(
+            "hook:{}",
+            c.step_name.strip_prefix("hooks.").unwrap_or(&c.step_name)
+        ),
+        "connection" => format!(
+            "connection:{}",
+            c.step_name
+                .strip_prefix("connections.")
+                .unwrap_or(&c.step_name)
+        ),
+        "service_secret" => format!(
+            "secret:{}",
+            c.step_name.strip_prefix("secrets.").unwrap_or(&c.step_name)
+        ),
+        "notify" => "notify".to_string(),
+        _ => c.step_name.clone(),
+    }
+}
+
+fn format_consumer_human(c: &SecretConsumer) -> String {
+    match c.kind.as_str() {
+        "step" | "operator" => format!("step '{}'", c.step_name),
+        "hook" => format!(
+            "hook '{}'",
+            c.step_name.strip_prefix("hooks.").unwrap_or(&c.step_name)
+        ),
+        "connection" => format!(
+            "connection '{}'",
+            c.step_name
+                .strip_prefix("connections.")
+                .unwrap_or(&c.step_name)
+        ),
+        "service_secret" => format!(
+            "secret '{}'",
+            c.step_name.strip_prefix("secrets.").unwrap_or(&c.step_name)
+        ),
+        "notify" => "notify".to_string(),
+        _ => c.step_name.clone(),
+    }
+}
+
+/// Collect declared secrets for either the whole manifest (`runnable_steps == None`) or only
+/// runnable steps + hooks + active connections + notify (`runnable_steps == Some(...)`),
+/// folding in `publish: required` on `ducklake_write@1` steps.
+///
+/// Shared by both `arc run`'s pre-run check and `arc secrets check [--runnable]` so they
+/// agree on every step and variable.
+pub(crate) fn collect_secrets_for_run(
+    manifest: &Manifest,
+    runnable_steps: Option<&HashSet<String>>,
+    publish: bool,
+) -> Result<Vec<DeclaredSecret>> {
+    let mut found: IndexMap<String, DeclaredSecret> = IndexMap::new();
+    let mut referenced_service_secrets: BTreeSet<String> = BTreeSet::new();
+
+    let mut record =
+        |env_var: String, required: bool, sensitive: bool, consumer: SecretConsumer| {
+            let entry = found
+                .entry(env_var.clone())
+                .or_insert_with(|| DeclaredSecret {
+                    env_var,
+                    required: false,
+                    sensitive: false,
+                    consumers: Vec::new(),
+                });
+            entry.required |= required;
+            entry.sensitive |= sensitive;
+            if !entry.consumers.contains(&consumer) {
+                entry.consumers.push(consumer);
+            }
+        };
+
+    // 1. Pipeline steps (filtered by `runnable_steps` when provided).
+    for step in &manifest.steps {
+        if let Some(active) = runnable_steps
+            && !active.contains(&step.name)
+        {
+            continue;
+        }
+        if step.sql_file().is_some() {
+            for secret_name in &step.secrets {
+                referenced_service_secrets.insert(secret_name.clone());
+                let Some(service) = manifest.secrets.get(secret_name) else {
+                    continue;
+                };
+                for req in service.slot_requirements() {
+                    record(
+                        req.env_var,
+                        req.required,
+                        req.sensitive,
+                        SecretConsumer {
+                            step_name: step.name.clone(),
+                            kind: "step".to_string(),
+                            slot: req.slot,
+                            group_hint: req.group_kind,
+                        },
+                    );
+                }
+            }
+        } else if step.command.is_some() {
+            for env_var in &step.secrets {
+                record(
+                    env_var.clone(),
+                    true,
+                    true,
+                    SecretConsumer {
+                        step_name: step.name.clone(),
+                        kind: "step".to_string(),
+                        slot: "env".to_string(),
+                        group_hint: Some("single".to_string()),
+                    },
+                );
+            }
+        } else if let Some(ref op_ref) = step.op {
+            for env_var in &step.secrets {
+                record(
+                    env_var.clone(),
+                    true,
+                    true,
+                    SecretConsumer {
+                        step_name: step.name.clone(),
+                        kind: "step".to_string(),
+                        slot: "env".to_string(),
+                        group_hint: Some("single".to_string()),
+                    },
+                );
+            }
+            let op_reqs = crate::operator::required_secrets_for(op_ref, step.with.as_ref())?;
+            let has_op_reqs = !op_reqs.is_empty();
+            for req in op_reqs {
+                let is_ducklake_write =
+                    crate::operator::resolve(op_ref).is_ok_and(|o| o.name() == "ducklake_write");
+                let required = req.required || (publish && is_ducklake_write);
+                record(
+                    req.env_var,
+                    required,
+                    req.sensitive,
+                    SecretConsumer {
+                        step_name: step.name.clone(),
+                        kind: "operator".to_string(),
+                        slot: req.slot,
+                        group_hint: req.group_kind.or_else(|| Some("single".to_string())),
+                    },
+                );
+            }
+            if !has_op_reqs {
+                for req in legacy_ducklake_credential_slots(step, publish) {
+                    record(
+                        req.env_var,
+                        req.required,
+                        req.sensitive,
+                        SecretConsumer {
+                            step_name: step.name.clone(),
+                            kind: "operator".to_string(),
+                            slot: req.slot,
+                            group_hint: req.group_kind.or_else(|| Some("single".to_string())),
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    // 2. Lifecycle hooks (always eligible to run during `arc run`).
+    let hooks: [(&str, Option<&Step>); 4] = [
+        ("hooks.on_init", manifest.hooks.on_init.as_ref()),
+        ("hooks.on_success", manifest.hooks.on_success.as_ref()),
+        ("hooks.on_failure", manifest.hooks.on_failure.as_ref()),
+        ("hooks.on_exit", manifest.hooks.on_exit.as_ref()),
+    ];
+    for (label, hook_opt) in hooks {
+        let Some(hook) = hook_opt else { continue };
+        if hook.sql_file().is_some() {
+            for secret_name in &hook.secrets {
+                referenced_service_secrets.insert(secret_name.clone());
+                let Some(service) = manifest.secrets.get(secret_name) else {
+                    continue;
+                };
+                for req in service.slot_requirements() {
+                    record(
+                        req.env_var,
+                        req.required,
+                        req.sensitive,
+                        SecretConsumer {
+                            step_name: label.to_string(),
+                            kind: "hook".to_string(),
+                            slot: req.slot,
+                            group_hint: req.group_kind,
+                        },
+                    );
+                }
+            }
+        } else if hook.command.is_some() {
+            for env_var in &hook.secrets {
+                record(
+                    env_var.clone(),
+                    true,
+                    true,
+                    SecretConsumer {
+                        step_name: label.to_string(),
+                        kind: "hook".to_string(),
+                        slot: "env".to_string(),
+                        group_hint: Some("single".to_string()),
+                    },
+                );
+            }
+        }
+    }
+
+    // 3. Top-level `connections.<name>.credentials` (attached whenever SQL steps exist).
+    let include_connections = runnable_steps.is_none() || manifest.has_sql_steps();
+    if include_connections {
+        for (conn_name, conn) in &manifest.connections {
+            let group_hint = match conn.r#type {
+                crate::connection::ConnectionType::Postgres => "postgres",
+                crate::connection::ConnectionType::Mysql => "mysql",
+                crate::connection::ConnectionType::Snowflake => "snowflake",
+                crate::connection::ConnectionType::Bigquery => "bigquery",
+                crate::connection::ConnectionType::Ducklake
+                | crate::connection::ConnectionType::Athena
+                | crate::connection::ConnectionType::Redshift => "s3_r2",
+                crate::connection::ConnectionType::Motherduck
+                | crate::connection::ConnectionType::Sqlite
+                | crate::connection::ConnectionType::Duckdb => "single",
+            };
+            for (slot, env_var) in &conn.credentials {
+                let sensitive = !matches!(slot.as_str(), "user" | "service_account_path");
+                record(
+                    env_var.clone(),
+                    true,
+                    sensitive,
+                    SecretConsumer {
+                        step_name: format!("connections.{conn_name}"),
+                        kind: "connection".to_string(),
+                        slot: slot.clone(),
+                        group_hint: Some(group_hint.to_string()),
+                    },
+                );
+            }
+        }
+    }
+
+    // 4. Unreferenced top-level `secrets:` (only when reporting the full manifest).
+    if runnable_steps.is_none() {
+        for (name, service) in &manifest.secrets {
+            if referenced_service_secrets.contains(name) {
+                continue;
+            }
+            for req in service.slot_requirements() {
+                record(
+                    req.env_var,
+                    false,
+                    req.sensitive,
+                    SecretConsumer {
+                        step_name: format!("secrets.{name}"),
+                        kind: "service_secret".to_string(),
+                        slot: req.slot,
+                        group_hint: req.group_kind,
+                    },
+                );
+            }
+        }
+    }
+
+    // 5. Optional `notify:` webhook URL and signing secret.
+    if let Some(ref notify) = manifest.notify {
+        record(
+            notify.webhook.clone(),
+            false,
+            true,
+            SecretConsumer {
+                step_name: "notify".to_string(),
+                kind: "notify".to_string(),
+                slot: "webhook".to_string(),
+                group_hint: Some("single".to_string()),
+            },
+        );
+        if let Some(ref secret) = notify.secret {
+            record(
+                secret.clone(),
+                false,
+                true,
+                SecretConsumer {
+                    step_name: "notify".to_string(),
+                    kind: "notify".to_string(),
+                    slot: "secret".to_string(),
+                    group_hint: Some("single".to_string()),
+                },
+            );
+        }
+    }
+
+    Ok(found.into_values().collect())
+}
+
+/// Fail fast before step 1 with [`Error::MissingSecrets`] if any required secret for
+/// `runnable_steps`, lifecycle hooks, or active connections is unset or empty.
+pub(crate) fn check_missing_secrets(
+    manifest: &Manifest,
+    runnable_steps: &HashSet<String>,
+    publish: bool,
+    resolver: &SecretResolver,
+) -> Result<()> {
+    let declared = collect_secrets_for_run(manifest, Some(runnable_steps), publish)?;
+    let mut missing = Vec::new();
+    for secret in declared {
+        if !secret.required {
+            continue;
+        }
+        if resolver.resolve(&secret.env_var).is_none() {
+            let mut consumers = Vec::new();
+            for c in &secret.consumers {
+                let label = format_consumer_human(c);
+                if !consumers.contains(&label) {
+                    consumers.push(label);
+                }
+            }
+            missing.push(
+                MissingSecret {
+                    env_var: secret.env_var,
+                    consumers,
+                }
+                .format_line(),
+            );
+        }
+    }
+    if missing.is_empty() {
+        Ok(())
+    } else {
+        Err(Error::MissingSecrets { missing })
+    }
+}
+
+/// Build the report for `arc secrets check`. Never records or prints secret values.
+pub(crate) fn build_secrets_check_report(
+    manifest: &Manifest,
+    runnable_steps: Option<&HashSet<String>>,
+    runnable_only: bool,
+    publish: bool,
+    resolver: &SecretResolver,
+) -> Result<SecretsCheckReport> {
+    let declared = collect_secrets_for_run(manifest, runnable_steps, publish)?;
+    let mut entries = Vec::with_capacity(declared.len());
+    let mut missing_required = Vec::new();
+
+    for secret in declared {
+        let resolved = resolver.resolve(&secret.env_var);
+        let present = resolved.is_some();
+        let source = resolved.map(|(_, kind)| kind);
+        if secret.required && !present {
+            missing_required.push(secret.env_var.clone());
+        }
+        let consumers = secret
+            .consumers
+            .iter()
+            .map(|c| SecretCheckConsumer {
+                where_used: format_consumer_where(c),
+                slot: c.slot.clone(),
+                group_hint: c.group_hint.clone(),
+            })
+            .collect();
+        entries.push(SecretCheckEntry {
+            env_var: secret.env_var,
+            required: secret.required,
+            sensitive: secret.sensitive,
+            present,
+            source,
+            consumers,
+        });
+    }
+
+    Ok(SecretsCheckReport {
+        protocol: manifest.name.clone(),
+        target: manifest.selected_target.clone(),
+        runnable_only,
+        secrets: entries,
+        missing_required,
+    })
 }
 
 fn record_required_extension(
@@ -1239,6 +2050,10 @@ fn quote_sql_string(value: &str) -> Result<String> {
         ));
     }
     Ok(format!("'{}'", value.replace('\'', "''")))
+}
+
+fn quote_sql_ident(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
 }
 
 fn push_unique(list: &mut Vec<String>, value: String) {
@@ -1528,9 +2343,6 @@ fn build_single_secret_sql(
             if let Some(proxy) = secret.options.get("http_proxy") {
                 clauses.push(format!("HTTP_PROXY {}", quote_sql_string(proxy)?));
             }
-            if let Some(keep_alive) = secret.options.get("keep_alive") {
-                clauses.push(format!("KEEP_ALIVE {keep_alive}"));
-            }
         }
         ServiceSecretType::Huggingface => {
             clauses.push("TYPE huggingface".to_string());
@@ -1554,7 +2366,11 @@ fn build_single_secret_sql(
     }
 
     Ok((
-        format!("CREATE TEMP SECRET {name} ({});", clauses.join(", ")),
+        format!(
+            "CREATE TEMP SECRET {} ({});",
+            quote_sql_ident(name),
+            clauses.join(", ")
+        ),
         extra_sensitive,
     ))
 }
@@ -1971,18 +2787,19 @@ steps:
             "statically linked extension must not emit INSTALL: {:?}",
             prelude.install_statements
         );
-        // LOAD httpfs; must appear immediately before CREATE TEMP SECRET private_lake (...).
+        // LOAD httpfs; must appear immediately before CREATE TEMP SECRET "private_lake" (...).
         assert_eq!(prelude.secret_statements.len(), 3);
         assert_eq!(prelude.secret_statements[0], "LOAD httpfs;");
         assert!(
-            prelude.secret_statements[1].starts_with("CREATE TEMP SECRET private_lake (TYPE s3,"),
+            prelude.secret_statements[1]
+                .starts_with("CREATE TEMP SECRET \"private_lake\" (TYPE s3,"),
             "unexpected statement: {}",
             prelude.secret_statements[1]
         );
         assert!(prelude.secret_statements[1].contains("REGION 'us-west-2'"));
         assert!(prelude.secret_statements[1].contains("ENDPOINT 'https://lake.example/'"));
         assert!(
-            prelude.secret_statements[2].starts_with("CREATE TEMP SECRET r2_lake (TYPE r2,"),
+            prelude.secret_statements[2].starts_with("CREATE TEMP SECRET \"r2_lake\" (TYPE r2,"),
             "unexpected statement: {}",
             prelude.secret_statements[2]
         );
@@ -2093,7 +2910,7 @@ secrets:
         assert_eq!(present.secret_statements[0], "LOAD ai;");
         assert_eq!(
             present.secret_statements[1],
-            "CREATE TEMP SECRET openai (TYPE duckdb_ai, AI_PROVIDER 'openai', API_KEY 'sk-test''quoted', BASE_URL 'https://api.example.com/v1', MODEL 'gpt-4o');"
+            "CREATE TEMP SECRET \"openai\" (TYPE duckdb_ai, AI_PROVIDER 'openai', API_KEY 'sk-test''quoted', BASE_URL 'https://api.example.com/v1', MODEL 'gpt-4o');"
         );
         assert_eq!(present.secret_values, vec!["sk-test'quoted"]);
     }
@@ -2382,10 +3199,41 @@ secrets:
             "unexpected error: {err}"
         );
 
-        // Fail-closed guard refuses running a manifest with step-level secrets until wired.
-        let err = refuse_unwired_step_secrets(&manifest).expect_err("unwired step secrets refused");
+        // Azure `options.chain` is rejected (credential_chain is not supported).
+        let bad_azure_chain = r#"
+name: bad_azure_chain
+secrets:
+  az:
+    type: azure
+    options:
+      chain: cli
+    env:
+      connection_string: AZ_CONN
+"#;
+        let err = Manifest::from_yaml_str(bad_azure_chain)
+            .expect_err("azure options.chain must be refused");
         assert!(
-            err.to_string().contains("not yet wired"),
+            err.to_string()
+                .contains("options.chain is not an allowed option"),
+            "unexpected error: {err}"
+        );
+
+        // HTTP `options.keep_alive` is rejected (DuckDB 2.0.1 does not accept it as a secret parameter).
+        let bad_http_keep_alive = r#"
+name: bad_http_keep_alive
+secrets:
+  api:
+    type: http
+    options:
+      keep_alive: "true"
+    env:
+      bearer_token: API_TOKEN
+"#;
+        let err = Manifest::from_yaml_str(bad_http_keep_alive)
+            .expect_err("http options.keep_alive must be refused");
+        assert!(
+            err.to_string()
+                .contains("options.keep_alive is not an allowed option"),
             "unexpected error: {err}"
         );
     }
@@ -2451,5 +3299,180 @@ steps:
         assert!(by_var["PG_PASSWORD"].required);
         assert!(by_var["PG_PASSWORD"].sensitive);
         assert_eq!(by_var["PG_PASSWORD"].consumers[0].slot, "password");
+    }
+
+    #[test]
+    fn secret_input_stdin_validates_strict_json_size_and_never_echoes() {
+        // Valid JSON object.
+        let input = SecretInput::from_stdin_reader(
+            br#"{"MY_TOKEN": "tok-1234", "EMPTY_VAL": ""}"#.as_slice(),
+        )
+        .expect("valid stdin json");
+        assert_eq!(input.source, SecretSourceKind::SecretsStdin);
+        assert_eq!(
+            input.values.get("MY_TOKEN").map(String::as_str),
+            Some("tok-1234")
+        );
+
+        // Invalid JSON never echoes input.
+        let err = SecretInput::from_stdin_reader(b"sk-secret-never-echo-9999".as_slice())
+            .expect_err("invalid json refused");
+        assert!(matches!(err, Error::InvalidSecretsInput(_)));
+        assert!(!err.to_string().contains("sk-secret-never-echo-9999"));
+
+        // Non-object JSON refused.
+        let err = SecretInput::from_stdin_reader(br#"["sk-array-leak"]"#.as_slice())
+            .expect_err("array refused");
+        assert!(!err.to_string().contains("sk-array-leak"));
+
+        // Non-string value refused without echoing.
+        let err = SecretInput::from_stdin_reader(br#"{"MY_TOKEN": 123456}"#.as_slice())
+            .expect_err("numeric value refused");
+        assert!(err.to_string().contains("must be a string"));
+        assert!(!err.to_string().contains("123456"));
+
+        // Invalid env-var name refused.
+        let err = SecretInput::from_stdin_reader(br#"{"bad-key": "val"}"#.as_slice())
+            .expect_err("invalid key refused");
+        assert!(!err.to_string().contains("bad-key"));
+
+        // Oversized (> 1 MiB) payload refused.
+        let huge = vec![b'a'; MAX_SECRETS_INPUT_BYTES + 1];
+        let err =
+            SecretInput::from_stdin_reader(huge.as_slice()).expect_err("oversized payload refused");
+        assert!(err.to_string().contains("1 MiB"));
+    }
+
+    #[test]
+    fn secret_input_file_checks_permissions_symlinks_and_formats() {
+        let dir = tempfile::tempdir().unwrap();
+        let json_path = dir.path().join("s.json");
+        std::fs::write(&json_path, r#"{"API_KEY": "json-val-1234"}"#).unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&json_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+            let err = SecretInput::from_file(&json_path).expect_err("0644 refused");
+            assert!(matches!(err, Error::InvalidSecretsInput(_)));
+            assert!(err.to_string().contains("0644"));
+            assert!(!err.to_string().contains("json-val-1234"));
+
+            std::fs::set_permissions(&json_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+            // Symlink refused even when pointing to a 0600 file.
+            let link_path = dir.path().join("link.json");
+            std::os::unix::fs::symlink(&json_path, &link_path).unwrap();
+            let err = SecretInput::from_file(&link_path).expect_err("symlink refused");
+            assert!(err.to_string().contains("symbolic link"));
+        }
+
+        let loaded = SecretInput::from_file(&json_path).expect("0600 json loads");
+        assert_eq!(loaded.source, SecretSourceKind::SecretsFile);
+        assert_eq!(
+            loaded.values.get("API_KEY").map(String::as_str),
+            Some("json-val-1234")
+        );
+
+        let env_path = dir.path().join("s.env");
+        std::fs::write(&env_path, "API_KEY=dotenv-val-5678\n# comment\nOTHER=ok\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&env_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let loaded = SecretInput::from_file(&env_path).expect("0600 dotenv loads");
+        assert_eq!(
+            loaded.values.get("API_KEY").map(String::as_str),
+            Some("dotenv-val-5678")
+        );
+        assert_eq!(loaded.values.get("OTHER").map(String::as_str), Some("ok"));
+    }
+
+    #[test]
+    fn secret_resolver_enforces_precedence_and_treats_empty_as_unset() {
+        let explicit = SecretInput::from_stdin_reader(
+            br#"{"K1": "from-stdin", "K2": "from-stdin", "K3": "", "K4": ""}"#.as_slice(),
+        )
+        .unwrap();
+        let process_env = BTreeMap::from([
+            ("K1".to_string(), "from-proc".to_string()),
+            ("K2".to_string(), String::new()),
+            ("K4".to_string(), String::new()),
+        ]);
+        let dotenv = HashMap::from([
+            ("K1".to_string(), "from-dotenv".to_string()),
+            ("K2".to_string(), "from-dotenv".to_string()),
+            ("K3".to_string(), "from-dotenv".to_string()),
+            ("K4".to_string(), String::new()),
+        ]);
+
+        let resolver = SecretResolver::with_process_env(process_env, Some(explicit), dotenv);
+        assert_eq!(
+            resolver.resolve("K1"),
+            Some(("from-proc".to_string(), SecretSourceKind::ProcessEnv))
+        );
+        assert_eq!(
+            resolver.resolve("K2"),
+            Some(("from-stdin".to_string(), SecretSourceKind::SecretsStdin))
+        );
+        assert_eq!(
+            resolver.resolve("K3"),
+            Some(("from-dotenv".to_string(), SecretSourceKind::Dotenv))
+        );
+        assert_eq!(resolver.resolve("K4"), None);
+        assert_eq!(resolver.resolve("MISSING"), None);
+    }
+
+    #[test]
+    fn build_secret_prelude_double_quotes_reserved_duckdb_keywords() {
+        let yaml = r#"
+name: reserved_names_demo
+secrets:
+  default:
+    type: bearer
+    env:
+      token: TOK_DEFAULT
+  order:
+    type: http
+    env:
+      bearer_token: TOK_ORDER
+"#;
+        let manifest = Manifest::from_yaml_str(yaml).expect("valid manifest");
+        let prelude = build_secret_prelude(
+            &manifest,
+            &["default".to_string(), "order".to_string()],
+            &SecretPreludeOptions::default(),
+            &|k| match k {
+                "TOK_DEFAULT" => Some("tok-def-1234".to_string()),
+                "TOK_ORDER" => Some("tok-ord-5678".to_string()),
+                _ => None,
+            },
+        )
+        .expect("prelude builds");
+        assert!(prelude.missing.is_empty());
+        assert_eq!(
+            prelude.secret_statements[1],
+            "CREATE TEMP SECRET \"default\" (TYPE http, BEARER_TOKEN 'tok-def-1234');"
+        );
+        assert_eq!(
+            prelude.secret_statements[2],
+            "CREATE TEMP SECRET \"order\" (TYPE http, BEARER_TOKEN 'tok-ord-5678');"
+        );
+
+        let conn = duckdb::Connection::open_in_memory().unwrap();
+        conn.execute_batch("SET autoload_known_extensions = false;")
+            .unwrap();
+        let batch = prelude.secret_statements[1..].join("\n");
+        conn.execute_batch(&batch)
+            .unwrap_or_else(|e| panic!("reserved keyword prelude failed:\n{batch}\nerr: {e}"));
+        let count: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM duckdb_secrets() WHERE name IN ('default', 'order')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 2);
     }
 }

@@ -704,6 +704,7 @@ mod tests {
             cache: None,
             packs: HashMap::new(),
             secrets: super::super::ResolvedStepSecrets::empty(),
+            strip_env: super::super::no_strip_env(),
         };
         DucklakePublish
             .run(&with(yaml), &ctx)
