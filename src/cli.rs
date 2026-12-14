@@ -1025,6 +1025,11 @@ pub enum OperationCmd {
         /// Protocol directory (where arcform.yaml lives).
         #[arg(long, default_value = ".")]
         dir: PathBuf,
+
+        /// Print the recorded step (`step`, `model`, `notes`, and `extensions`
+        /// when non-empty) as JSON instead of text.
+        #[arg(long)]
+        json: bool,
     },
     /// Print what a step was recorded as, as JSON: the operation, the tables it
     /// reads and the arguments it was recorded with, read from the record its
@@ -3529,6 +3534,7 @@ fn dispatch_operation(cmd: OperationCmd, out: &mut impl Write) -> Result<()> {
             args,
             description,
             dir,
+            json,
         } => {
             // `--arg` gives strings; an argument the operation types `integer`
             // is turned into one here, as `arc mcp`'s JSON gives it. `--read`
@@ -3546,7 +3552,7 @@ fn dispatch_operation(cmd: OperationCmd, out: &mut impl Write) -> Result<()> {
                 arguments: &arguments,
                 description: description.as_deref(),
             };
-            operation_record(&dir, &request, &history, out)
+            operation_record(&dir, &request, &history, json, out)
         }
         OperationCmd::Read { step, dir } => {
             let answer = crate::record::read_step(&dir, &step)?;
@@ -3801,9 +3807,14 @@ fn operation_record(
     dir: &Path,
     request: &crate::record::OperationRequest,
     history: &LocalHistory,
+    json: bool,
     out: &mut impl Write,
 ) -> Result<()> {
     let recorded = crate::record::record_operation(dir, request, history)?;
+    if json {
+        writeln!(out, "{:#}", recorded.to_json(request.name))?;
+        return Ok(());
+    }
     writeln!(
         out,
         "recorded step {} as {} in {} — `arc run` runs it",
@@ -5093,7 +5104,8 @@ mod tests {
             arguments: &arguments,
             description: None,
         };
-        let err = operation_record(&dir, &request, &history, &mut FailingWriter).unwrap_err();
+        let err =
+            operation_record(&dir, &request, &history, false, &mut FailingWriter).unwrap_err();
         assert!(err.to_string().contains("stdout is closed"), "{err}");
     }
 

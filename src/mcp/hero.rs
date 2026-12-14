@@ -478,7 +478,8 @@ fn operation_search_schema() -> Value {
 /// names the one table read. `arguments` is an object, absent when the
 /// operation takes none. `description` is a string, absent for a step with none,
 /// as `--description` is. The answer names the step and its model, with what the
-/// operation says of the recording under `notes`, empty when it says nothing. A
+/// operation says of the recording under `notes` (empty when it says nothing)
+/// and `extensions` when the operation declares non-static DuckDB extensions. A
 /// refusal is an error result naming what was wrong, with the Protocol's
 /// directory untouched.
 fn operation_record(args: &Value) -> ToolResult {
@@ -520,11 +521,7 @@ fn operation_record(args: &Value) -> ToolResult {
     };
     let recorded =
         crate::record::record_operation(&dir, &request, &history).map_err(|e| e.to_string())?;
-    Ok(ToolOutput::json(json!({
-        "step": name,
-        "model": recorded.model.display().to_string(),
-        "notes": recorded.notes,
-    })))
+    Ok(ToolOutput::json(recorded.to_json(name)))
 }
 
 /// The local-history store as a tool of `arc mcp` opens it: the conventional

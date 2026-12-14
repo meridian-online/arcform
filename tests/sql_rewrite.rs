@@ -167,6 +167,40 @@ fn sql_duckdb_cannot_parse_is_refused_with_the_protocol_untouched() {
     assert_eq!(protocol.manifest(), MANIFEST);
 }
 
+#[test]
+fn rewrite_preserves_extensions_on_arbitrary_sql_and_syncs_for_recognised_operation() {
+    let manifest_with_ext = "\
+name: shop
+engine: duckdb
+db: shop.duckdb
+
+steps:
+  - name: load_orders
+    sql: models/01_orders.sql
+  - name: big_orders
+    sql: models/02_big_orders.sql
+    extensions:
+      - webbed
+";
+    // Arbitrary non-operation SQL leaves step.extensions intact.
+    let kept = Protocol::new();
+    std::fs::write(kept.dir.join("arcform.yaml"), manifest_with_ext).unwrap();
+    ok(
+        &kept.rewrite("SELECT id, amount + 1 AS adjusted FROM orders"),
+        "arc sql rewrite arbitrary sql",
+    );
+    assert_eq!(kept.manifest(), manifest_with_ext);
+
+    // Recognised operation (filter-rows, which requires no extensions) removes stale extensions:.
+    let synced = Protocol::new();
+    std::fs::write(synced.dir.join("arcform.yaml"), manifest_with_ext).unwrap();
+    ok(
+        &synced.rewrite("SELECT * FROM orders WHERE amount > 200"),
+        "arc sql rewrite filter-rows",
+    );
+    assert_eq!(synced.manifest(), MANIFEST);
+}
+
 #[cfg(feature = "mcp")]
 mod mcp {
     use std::io::Write;

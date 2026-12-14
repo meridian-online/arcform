@@ -118,6 +118,13 @@ pub struct RecordedStep {
     /// exactly itself and single-quoted where it would not. Refused if it is
     /// empty, spans lines or holds another control character.
     pub description: Option<String>,
+
+    /// DuckDB extensions declared for this SQL step (plain lowercase identifiers
+    /// matching `[a-z][a-z0-9_]*`, no duplicates), or empty when none are needed.
+    /// Spliced onto the step as a YAML sequence under `extensions:` when
+    /// non-empty, and omitted otherwise so steps without extensions splice
+    /// byte-identically to before.
+    pub extensions: Vec<String>,
 }
 
 /// Promote an exploration into the protocol at `dir`: write its SQL as a new
@@ -126,8 +133,9 @@ pub struct RecordedStep {
 /// The generated model lands at `models/NN_<name>.sql`, where `NN` continues
 /// the highest number-prefixed model already present (a hand-authored,
 /// unnumbered model neither collides nor moves). The spliced step carries
-/// `name:` and `sql:`, then `description:` when the step has one, and nothing
-/// else — inputs and outputs are discovered
+/// `name:` and `sql:`, then `description:` when the step has one, then
+/// `extensions:` as a YAML sequence when non-empty, and nothing else — inputs
+/// and outputs are discovered
 /// from the SQL itself at load, exactly as they are for a hand-written step,
 /// so the recorded step is indistinguishable in shape from one typed in an
 /// editor.
@@ -159,6 +167,11 @@ pub fn record_step(dir: &Path, step: &RecordedStep) -> Result<(PathBuf, Validate
     if let Some(description) = &step.description {
         valid_description(description)?;
     }
+    crate::manifest::validate_step_extensions(
+        &format!("step '{}'", step.name),
+        true,
+        &step.extensions,
+    )?;
     record_gated(dir, step)
 }
 
@@ -233,10 +246,12 @@ fn write_recorded(
 
 /// `original`, a manifest's text, with a step named `step.name` citing
 /// `sql_cited` spliced onto the end of its `steps`, `step.description` as its
-/// `description:` when it has one, gated and read back in memory: what
+/// `description:` when it has one, and `step.extensions` as its `extensions:`
+/// sequence when non-empty, gated and read back in memory: what
 /// [`write_recorded`] writes, before it writes anything. The new item copies the
 /// indentation of the last existing step, so the appended lines match the
-/// document's own convention. Of `step` it reads the name and the description.
+/// document's own convention. Of `step` it reads the name, description, and
+/// extensions.
 fn spliced(original: &str, step: &RecordedStep, sql_cited: &str) -> Result<ValidatedSpec> {
     let steps_before = Manifest::from_yaml_str(original)?.steps.len();
     let steps_path = vec![PathPart::Key("steps".to_string())];
@@ -250,6 +265,12 @@ fn spliced(original: &str, step: &RecordedStep, sql_cited: &str) -> Result<Valid
                 "{indent}  description: {}\n",
                 description_scalar(description)
             ));
+        }
+        if !step.extensions.is_empty() {
+            item.push_str(&format!("{indent}  extensions:\n"));
+            for ext in &step.extensions {
+                item.push_str(&format!("{indent}    - {ext}\n"));
+            }
         }
         item
     };
@@ -460,10 +481,11 @@ fn one_line(provenance: &str) -> Result<()> {
 
 /// Whether `manifest`, reloaded from the spliced text, carries exactly the step
 /// that was asked for: one step more than the `steps_before` it had, the last
-/// of them named `step.name`, citing `sql_cited` and carrying `step.description`.
-/// The name and description gates refuse the constructions they can name; this
-/// refuses the ones they cannot — any value that parses but records something
-/// other than itself.
+/// of them named `step.name`, citing `sql_cited`, carrying `step.description`,
+/// and carrying `step.extensions`.
+/// The name, description, and extension gates refuse the constructions they can
+/// name; this refuses the ones they cannot — any value that parses but records
+/// something other than itself.
 fn reads_back(
     manifest: &Manifest,
     steps_before: usize,
@@ -491,6 +513,16 @@ fn reads_back(
                 "the description {:?} does not record faithfully — spliced into the manifest \
                  it reads back as something other than itself",
                 step.description.as_deref().unwrap_or_default()
+            ),
+        });
+    }
+    if last.map(|last| last.extensions.as_slice()) != Some(step.extensions.as_slice()) {
+        return Err(Error::EditTarget {
+            path: "(extensions)".to_string(),
+            detail: format!(
+                "the extensions {:?} do not record faithfully — spliced into the manifest \
+                 they read back as something other than themselves",
+                step.extensions
             ),
         });
     }
@@ -773,6 +805,55 @@ pub(crate) struct Operation {
     /// note says what the recording cannot show, such as a choice the step's
     /// SQL makes that the caller may not have meant.
     notes: Option<Notes>,
+    /// DuckDB extensions outside the static core (`core_functions`, `icu`,
+    /// `json`, `parquet`) required for this recording, returning deduplicated,
+    /// sorted lowercase extension names, or `None` when the operation needs no
+    /// non-static extensions.
+    pub(crate) extensions: Option<ExtensionsFn>,
+    /// Static metadata hint for `arc operation describe` showing whether this
+    /// operation uses non-static DuckDB extensions, without requiring concrete
+    /// arguments. `None` when the operation uses no non-static extensions.
+    pub(crate) extension_hint: Option<ExtensionHint>,
+}
+
+/// DuckDB extensions outside the static core required by a recording.
+pub(crate) type ExtensionsFn = fn(&Recording) -> Vec<&'static str>;
+
+/// Static extension-requirement hint emitted under `extensions` by
+/// `arc operation describe` (omitted when an operation uses no non-static
+/// extensions).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
+pub(crate) enum ExtensionHint {
+    /// The operation always requires these extensions regardless of arguments.
+    Fixed(&'static [&'static str]),
+    /// Required extensions depend on the admitted arguments, drawn from this
+    /// candidate set (omitted when empty).
+    ByArgument(&'static [&'static str]),
+}
+
+/// Render `LOAD`-only SQL statements for declared DuckDB extensions:
+/// `LOAD <ext>;\n` for core and community extensions and
+/// `LOAD <ext> FROM query_farm;\n` for vetted Query.Farm extensions.
+///
+/// Emits no `INSTALL`, no `SET`, and no `CREATE EXTENSION REPOSITORY`:
+/// installation and repository registration happen outside step SQL.
+#[allow(dead_code)]
+pub(crate) fn load_extensions_sql(extensions: &[&str]) -> String {
+    let mut out = String::new();
+    for ext in extensions {
+        let is_query_farm = crate::extension_meta::vetted_entry(ext)
+            .is_some_and(|entry| entry.source == crate::extension_meta::ExtensionSource::QueryFarm);
+        if is_query_farm {
+            out.push_str(&format!(
+                "LOAD {ext} FROM {};\n",
+                crate::extension_meta::QUERY_FARM_ALIAS
+            ));
+        } else {
+            out.push_str(&format!("LOAD {ext};\n"));
+        }
+    }
+    out
 }
 
 /// A check of an operation's arguments taken together: `Ok`, or the refusal.
@@ -1005,6 +1086,8 @@ const CATALOGUE: &[Operation] = &[
         checks: None,
         reads_checks: None,
         notes: None,
+        extensions: None,
+        extension_hint: None,
     },
     Operation {
         long_name: SORT_ROWS,
@@ -1037,6 +1120,8 @@ const CATALOGUE: &[Operation] = &[
         checks: None,
         reads_checks: None,
         notes: None,
+        extensions: None,
+        extension_hint: None,
     },
     Operation {
         long_name: HIDE_COLUMN,
@@ -1069,6 +1154,8 @@ const CATALOGUE: &[Operation] = &[
         checks: None,
         reads_checks: None,
         notes: None,
+        extensions: None,
+        extension_hint: None,
     },
     Operation {
         long_name: RENAME_COLUMN,
@@ -1101,6 +1188,8 @@ const CATALOGUE: &[Operation] = &[
         checks: None,
         reads_checks: None,
         notes: None,
+        extensions: None,
+        extension_hint: None,
     },
     Operation {
         long_name: DERIVE_COLUMN,
@@ -1133,6 +1222,8 @@ const CATALOGUE: &[Operation] = &[
         checks: None,
         reads_checks: None,
         notes: None,
+        extensions: None,
+        extension_hint: None,
     },
     Operation {
         long_name: CAST_COLUMN,
@@ -1165,6 +1256,8 @@ const CATALOGUE: &[Operation] = &[
         checks: None,
         reads_checks: None,
         notes: None,
+        extensions: None,
+        extension_hint: None,
     },
     Operation {
         long_name: SUMMARISE_ROWS,
@@ -1197,6 +1290,8 @@ const CATALOGUE: &[Operation] = &[
         checks: Some(summarise_rows_checks),
         reads_checks: None,
         notes: None,
+        extensions: None,
+        extension_hint: None,
     },
     Operation {
         long_name: DEDUPE_ROWS,
@@ -1229,6 +1324,8 @@ const CATALOGUE: &[Operation] = &[
         checks: Some(dedupe_rows_checks),
         reads_checks: None,
         notes: None,
+        extensions: None,
+        extension_hint: None,
     },
     Operation {
         long_name: LIMIT_ROWS,
@@ -1261,6 +1358,8 @@ const CATALOGUE: &[Operation] = &[
         checks: Some(limit_rows_checks),
         reads_checks: None,
         notes: None,
+        extensions: None,
+        extension_hint: None,
     },
     Operation {
         long_name: SAMPLE_ROWS,
@@ -1293,6 +1392,8 @@ const CATALOGUE: &[Operation] = &[
         checks: Some(sample_rows_checks),
         reads_checks: None,
         notes: None,
+        extensions: None,
+        extension_hint: None,
     },
     Operation {
         long_name: NUMBER_ROWS,
@@ -1325,6 +1426,8 @@ const CATALOGUE: &[Operation] = &[
         checks: Some(number_rows_checks),
         reads_checks: None,
         notes: None,
+        extensions: None,
+        extension_hint: None,
     },
     Operation {
         long_name: FILL_ROWS,
@@ -1357,6 +1460,8 @@ const CATALOGUE: &[Operation] = &[
         checks: Some(fill_rows_checks),
         reads_checks: None,
         notes: None,
+        extensions: None,
+        extension_hint: None,
     },
     Operation {
         long_name: EXPAND_ROWS,
@@ -1389,6 +1494,8 @@ const CATALOGUE: &[Operation] = &[
         checks: Some(expand_rows_checks),
         reads_checks: None,
         notes: None,
+        extensions: None,
+        extension_hint: None,
     },
     Operation {
         long_name: PATCH_ROWS,
@@ -1430,6 +1537,8 @@ const CATALOGUE: &[Operation] = &[
         checks: Some(patch_rows_checks),
         reads_checks: Some(patch_rows_reads_checks),
         notes: None,
+        extensions: None,
+        extension_hint: None,
     },
     Operation {
         long_name: FILL_NULLS,
@@ -1462,6 +1571,8 @@ const CATALOGUE: &[Operation] = &[
         checks: None,
         reads_checks: None,
         notes: None,
+        extensions: None,
+        extension_hint: None,
     },
     Operation {
         long_name: JOIN_TABLES,
@@ -1503,6 +1614,8 @@ const CATALOGUE: &[Operation] = &[
         checks: Some(join_tables_checks),
         reads_checks: Some(join_tables_reads_checks),
         notes: None,
+        extensions: None,
+        extension_hint: None,
     },
     Operation {
         long_name: APPEND_ROWS,
@@ -1544,6 +1657,8 @@ const CATALOGUE: &[Operation] = &[
         checks: None,
         reads_checks: None,
         notes: None,
+        extensions: None,
+        extension_hint: None,
     },
     Operation {
         long_name: JOIN_POSITIONAL,
@@ -1585,6 +1700,8 @@ const CATALOGUE: &[Operation] = &[
         checks: Some(join_positional_checks),
         reads_checks: None,
         notes: None,
+        extensions: None,
+        extension_hint: None,
     },
     Operation {
         long_name: SET_OPERATION,
@@ -1626,6 +1743,8 @@ const CATALOGUE: &[Operation] = &[
         checks: Some(set_operation_checks),
         reads_checks: None,
         notes: None,
+        extensions: None,
+        extension_hint: None,
     },
     Operation {
         long_name: COMPARE_TABLES,
@@ -1667,6 +1786,8 @@ const CATALOGUE: &[Operation] = &[
         checks: Some(compare_tables_checks),
         reads_checks: Some(compare_tables_reads_checks),
         notes: None,
+        extensions: None,
+        extension_hint: None,
     },
     Operation {
         long_name: JOIN_RANGE,
@@ -1708,6 +1829,8 @@ const CATALOGUE: &[Operation] = &[
         checks: Some(join_range_checks),
         reads_checks: Some(join_range_reads_checks),
         notes: None,
+        extensions: None,
+        extension_hint: None,
     },
     Operation {
         long_name: JOIN_FUZZY,
@@ -1749,6 +1872,8 @@ const CATALOGUE: &[Operation] = &[
         checks: Some(join_fuzzy_checks),
         reads_checks: Some(join_fuzzy_reads_checks),
         notes: None,
+        extensions: None,
+        extension_hint: None,
     },
     Operation {
         long_name: GROUP_MATCHES,
@@ -1790,6 +1915,8 @@ const CATALOGUE: &[Operation] = &[
         checks: Some(group_matches_checks),
         reads_checks: Some(group_matches_reads_checks),
         notes: None,
+        extensions: None,
+        extension_hint: None,
     },
     Operation {
         long_name: MERGE_TABLES,
@@ -1831,6 +1958,8 @@ const CATALOGUE: &[Operation] = &[
         checks: Some(merge_tables_checks),
         reads_checks: Some(merge_tables_reads_checks),
         notes: None,
+        extensions: None,
+        extension_hint: None,
     },
     Operation {
         long_name: PICK_SURVIVOR,
@@ -1863,6 +1992,8 @@ const CATALOGUE: &[Operation] = &[
         checks: Some(pick_survivor_checks),
         reads_checks: None,
         notes: None,
+        extensions: None,
+        extension_hint: None,
     },
     Operation {
         long_name: READ_FILE,
@@ -1876,6 +2007,8 @@ const CATALOGUE: &[Operation] = &[
         checks: None,
         reads_checks: None,
         notes: Some(read_file_notes),
+        extensions: None,
+        extension_hint: None,
     },
     table_ops::PIVOT_TABLE_OP,
     table_ops::UNPIVOT_TABLE_OP,
@@ -1916,6 +2049,8 @@ const CATALOGUE: &[Operation] = &[
         checks: Some(reorder_columns_checks),
         reads_checks: None,
         notes: None,
+        extensions: None,
+        extension_hint: None,
     },
     Operation {
         long_name: SPLIT_COLUMN,
@@ -1948,6 +2083,8 @@ const CATALOGUE: &[Operation] = &[
         checks: Some(split_column_checks),
         reads_checks: None,
         notes: None,
+        extensions: None,
+        extension_hint: None,
     },
     Operation {
         long_name: PROMOTE_HEADERS,
@@ -1980,6 +2117,8 @@ const CATALOGUE: &[Operation] = &[
         checks: Some(promote_headers_checks),
         reads_checks: None,
         notes: None,
+        extensions: None,
+        extension_hint: None,
     },
     Operation {
         long_name: SET_COLUMN_METADATA,
@@ -2012,6 +2151,8 @@ const CATALOGUE: &[Operation] = &[
         checks: Some(set_column_metadata_checks),
         reads_checks: None,
         notes: None,
+        extensions: None,
+        extension_hint: None,
     },
     Operation {
         long_name: ENCODE_COLUMN,
@@ -2044,6 +2185,8 @@ const CATALOGUE: &[Operation] = &[
         checks: Some(encode_column_checks),
         reads_checks: None,
         notes: None,
+        extensions: None,
+        extension_hint: None,
     },
     Operation {
         long_name: SCALE_COLUMN,
@@ -2076,6 +2219,8 @@ const CATALOGUE: &[Operation] = &[
         checks: Some(scale_column_checks),
         reads_checks: None,
         notes: None,
+        extensions: None,
+        extension_hint: None,
     },
     Operation {
         long_name: MAP_SCHEMA,
@@ -2108,6 +2253,8 @@ const CATALOGUE: &[Operation] = &[
         checks: Some(map_schema_checks),
         reads_checks: None,
         notes: None,
+        extensions: None,
+        extension_hint: None,
     },
     Operation {
         long_name: CLUSTER_VALUES,
@@ -2140,6 +2287,8 @@ const CATALOGUE: &[Operation] = &[
         checks: Some(cluster_values_checks),
         reads_checks: None,
         notes: None,
+        extensions: None,
+        extension_hint: None,
     },
     model_ops::FIND_SIMILAR_OP,
     model_ops::FIND_OUTLIERS_OP,
@@ -9002,7 +9151,8 @@ impl Operation {
     }
 
     /// The full description: the listing entry, what the operation reads and
-    /// writes, and a `parameters` JSON Schema of what it takes.
+    /// writes, a `parameters` JSON Schema of what it takes, and an optional
+    /// `extensions` hint when the operation uses non-static DuckDB extensions.
     pub(crate) fn description(&self) -> serde_json::Value {
         let mut entry = description(
             self.long_name,
@@ -9012,7 +9162,25 @@ impl Operation {
             (self.parameters)(),
         );
         self.add_words(&mut entry);
+        if let Some(hint) = self.extension_hint_json() {
+            entry["extensions"] = hint;
+        }
         entry
+    }
+
+    fn extension_hint_json(&self) -> Option<serde_json::Value> {
+        match self.extension_hint {
+            Some(ExtensionHint::Fixed(exts)) if !exts.is_empty() => {
+                Some(serde_json::json!({ "fixed": exts }))
+            }
+            Some(ExtensionHint::ByArgument(candidates)) if !candidates.is_empty() => {
+                Some(serde_json::json!({ "by_argument": true, "candidates": candidates }))
+            }
+            Some(ExtensionHint::ByArgument(_)) => Some(serde_json::json!({ "by_argument": true })),
+            Some(ExtensionHint::Fixed(_)) => None,
+            None if self.extensions.is_some() => Some(serde_json::json!({ "by_argument": true })),
+            None => None,
+        }
     }
 
     /// Put the operation's stage and the catalogue's words for it into
@@ -9122,6 +9290,13 @@ pub(crate) fn recognise(sql: &str) -> Result<serde_json::Value> {
 /// none. The one reading [`recognise`] answers from and [`record_sql`] records
 /// on, refused as [`recognise`] describes.
 fn read_as_operation(sql: &str) -> Result<Option<(&'static str, Reading)>> {
+    read_as_operation_with_catalogue(sql, CATALOGUE)
+}
+
+fn read_as_operation_with_catalogue(
+    sql: &str,
+    catalogue: &[Operation],
+) -> Result<Option<(&'static str, Reading)>> {
     match duckdb_statement_count(sql) {
         1 => {}
         0 => {
@@ -9138,7 +9313,7 @@ fn read_as_operation(sql: &str) -> Result<Option<(&'static str, Reading)>> {
         }
     }
     let statement = Statement::parse(sql)?;
-    for op in CATALOGUE {
+    for op in catalogue {
         let Some(recognised) = op.recognised else {
             continue;
         };
@@ -9267,6 +9442,24 @@ pub(crate) struct Recorded {
     /// What the operation says of the recording, a sentence each, for the
     /// caller to pass on: empty for an operation that says nothing.
     pub(crate) notes: Vec<String>,
+    /// DuckDB extensions declared on the recorded step, or empty when none are needed.
+    pub(crate) extensions: Vec<String>,
+}
+
+impl Recorded {
+    /// Structured JSON representation shared by `arc operation record --json`
+    /// and `arc mcp`'s `operation_record`. Omits `extensions` when empty.
+    pub(crate) fn to_json(&self, step: &str) -> serde_json::Value {
+        let mut out = serde_json::json!({
+            "step": step,
+            "model": self.model.display().to_string(),
+            "notes": self.notes,
+        });
+        if !self.extensions.is_empty() {
+            out["extensions"] = serde_json::json!(self.extensions);
+        }
+        out
+    }
 }
 
 /// Record the operation `request.long_name`, reading the tables `request.on`
@@ -9323,6 +9516,9 @@ pub struct OperationModel {
     /// What the operation says of the step, a sentence each, as `arc operation
     /// record` says them: empty for an operation that says nothing.
     pub notes: Vec<String>,
+    /// DuckDB extensions outside the static core required by this step (plain
+    /// lowercase identifiers, sorted and deduplicated), or empty when none are needed.
+    pub extensions: Vec<String>,
 }
 
 /// **The model arc would write for `request`, writing nothing**: the bytes
@@ -9352,6 +9548,10 @@ pub fn operation_model(request: &OperationRequest) -> Result<OperationModel> {
     let Some(op) = operation(request.long_name) else {
         return Err(not_held(request.long_name));
     };
+    operation_model_for(op, request)
+}
+
+fn operation_model_for(op: &Operation, request: &OperationRequest) -> Result<OperationModel> {
     let OperationRequest {
         long_name: _,
         on,
@@ -9360,18 +9560,21 @@ pub fn operation_model(request: &OperationRequest) -> Result<OperationModel> {
         arguments,
         description,
     } = *request;
-    let (_, model) = op.model(on, reads, name, arguments)?;
+    let (_, model, extensions) = op.model(on, reads, name, arguments)?;
     valid_step_name(name)?;
     if let Some(description) = description {
         valid_description(description)?;
     }
-    // The splice the record path makes, onto a Protocol of no steps, so a name
-    // or a description that would not read back as itself is refused here too.
+    crate::manifest::validate_step_extensions(&format!("step '{name}'"), true, &extensions)?;
+    // The splice the record path makes, onto a Protocol of no steps, so a name,
+    // description, or extension list that would not read back as itself is
+    // refused here too.
     let recorded = RecordedStep {
         name: name.to_string(),
         sql: String::new(),
         provenance: String::new(),
         description: description.map(str::to_string),
+        extensions: extensions.clone(),
     };
     spliced(
         "name: model\nsteps: []\n",
@@ -9379,7 +9582,11 @@ pub fn operation_model(request: &OperationRequest) -> Result<OperationModel> {
         &format!("models/01_{}.sql", filename_slug(name)),
     )?;
     let notes = op.notes.map(|notes| notes(arguments)).unwrap_or_default();
-    Ok(OperationModel { model, notes })
+    Ok(OperationModel {
+        model,
+        notes,
+        extensions,
+    })
 }
 
 /// The refusal of a request for an operation arc does not hold, naming those it
@@ -9428,7 +9635,7 @@ impl Operation {
             arguments,
             description,
         } = *request;
-        let (reads, contents) = self.model(on, reads, name, arguments)?;
+        let (reads, contents, extensions) = self.model(on, reads, name, arguments)?;
         for table in reads.tables() {
             made_by_a_step(dir, table)?;
         }
@@ -9445,15 +9652,21 @@ impl Operation {
             name,
             description,
             contents: &contents,
+            extensions: &extensions,
         };
         let (model, _) = crate::history::record_sql_step_with_history(dir, &step, history)?;
         let notes = self.notes.map(|notes| notes(arguments)).unwrap_or_default();
-        Ok(Recorded { model, notes })
+        Ok(Recorded {
+            model,
+            notes,
+            extensions,
+        })
     }
 
-    /// The tables a recording of this operation reads, admitted, and the bytes of
-    /// its model: the [`GENERATED_MARKER`] line with the [`provenance`], the
-    /// [`OPERATION_RECORD`] line, then the operation's SQL. Refused as
+    /// The tables a recording of this operation reads, admitted, the bytes of
+    /// its model (the [`GENERATED_MARKER`] line with the [`provenance`], the
+    /// [`OPERATION_RECORD`] line, then the operation's SQL), and the required
+    /// DuckDB extensions (sorted and deduplicated). Refused as
     /// [`record_operation`] describes for the arguments and the reads, and for a
     /// provenance that spans lines; it reads no protocol, so whether a step makes
     /// each table is the caller's to ask.
@@ -9463,7 +9676,7 @@ impl Operation {
         reads: &serde_json::Map<String, serde_json::Value>,
         name: &str,
         arguments: &serde_json::Map<String, serde_json::Value>,
-    ) -> Result<(Reads, String)> {
+    ) -> Result<(Reads, String, Vec<String>)> {
         self.admit(arguments)?;
         let reads = self.admit_reads(on, reads)?;
         if let Some(reads_checks) = self.reads_checks {
@@ -9471,19 +9684,31 @@ impl Operation {
         }
         let provenance = provenance(self.long_name, &reads);
         one_line(&provenance)?;
-        let sql = (self.sql)(&Recording {
+        let recording = Recording {
             name,
             on: reads.one("table"),
             reads: &reads,
             arguments,
-        });
+        };
+        let sql = (self.sql)(&recording);
+        let extensions = self.required_extensions(&recording);
         let record = self.record_of(&reads, arguments);
         let mut contents =
             format!("{GENERATED_MARKER} {provenance}\n{OPERATION_RECORD} {record}\n{sql}");
         if !contents.ends_with('\n') {
             contents.push('\n');
         }
-        Ok((reads, contents))
+        Ok((reads, contents, extensions))
+    }
+
+    fn required_extensions(&self, recording: &Recording) -> Vec<String> {
+        let Some(f) = self.extensions else {
+            return Vec::new();
+        };
+        let mut exts: Vec<String> = f(recording).into_iter().map(str::to_string).collect();
+        exts.sort();
+        exts.dedup();
+        exts
     }
 
     /// The record of a recording, as its model's [`OPERATION_RECORD`] line holds
@@ -9638,7 +9863,7 @@ pub(crate) fn read_step(dir: &Path, step_name: &str) -> Result<serde_json::Value
     };
     let as_recorded = operation(long_name).is_some_and(|op| {
         op.model(on, reads, step_name, arguments)
-            .is_ok_and(|(_, contents)| contents == model)
+            .is_ok_and(|(_, contents, _)| contents == model)
     });
 
     let mut answer = serde_json::Map::new();
@@ -9710,7 +9935,7 @@ pub(crate) fn manage_ddl_rename_destination_from_sql(step_name: &str, sql: &str)
     let dest = acquire_ddl_ops::manage_ddl_rename_destination(&args)?;
     let op = operation(acquire_ddl_ops::MANAGE_DDL)?;
     let empty = serde_json::Map::new();
-    let (_, expected) = op.model(None, &empty, step_name, &args).ok()?;
+    let (_, expected, _) = op.model(None, &empty, step_name, &args).ok()?;
     if expected != sql {
         return None;
     }
@@ -9880,6 +10105,8 @@ pub(crate) struct SqlStep<'a> {
     pub(crate) description: Option<&'a str>,
     /// The bytes of the model, written as given.
     pub(crate) contents: &'a str,
+    /// DuckDB extensions declared on the step, or empty when none are needed.
+    pub(crate) extensions: &'a [String],
 }
 
 /// Record the SQL statement `request.sql` as a new step named `request.name` at
@@ -9931,6 +10158,7 @@ pub(crate) fn record_sql(
         name,
         description,
         contents: &contents,
+        extensions: &[],
     };
     let (model, _) = crate::history::record_sql_step_with_history(dir, &step, history)?;
     Ok(SqlRecorded {
@@ -9939,18 +10167,24 @@ pub(crate) fn record_sql(
     })
 }
 
-/// [`record_step`] for a model whose bytes are given: the same gates on the name
-/// and the description, the same order of writes, and no marker line.
+/// [`record_step`] for a model whose bytes are given: the same gates on the name,
+/// description, and extensions, the same order of writes, and no marker line.
 pub(crate) fn record_sql_step(dir: &Path, step: &SqlStep) -> Result<(PathBuf, ValidatedSpec)> {
     valid_step_name(step.name)?;
     if let Some(description) = step.description {
         valid_description(description)?;
     }
+    crate::manifest::validate_step_extensions(
+        &format!("step '{}'", step.name),
+        true,
+        step.extensions,
+    )?;
     let recorded = RecordedStep {
         name: step.name.to_string(),
         sql: String::new(),
         provenance: String::new(),
         description: step.description.map(str::to_string),
+        extensions: step.extensions.to_vec(),
     };
     write_recorded(dir, &recorded, step.contents)
 }
@@ -10008,14 +10242,20 @@ pub(crate) struct SqlRewritten {
     /// `None` for an operation that reads no table; or `None` when the model is
     /// the analyst's own SQL.
     pub(crate) operation: AsOperation,
-    /// Whether the model's bytes changed. `false` when the file already held
-    /// what the SQL is written as, in which case nothing was written or recorded.
+    /// Whether the model's bytes or the step's `extensions:` in `arcform.yaml`
+    /// changed. `false` when neither changed, in which case nothing was written
+    /// or recorded.
     pub(crate) changed: bool,
 }
 
 /// Rewrite the model of the SQL step `step_name` of the Protocol at `dir` from
 /// `sql`, in place: the step keeps its name, its place among the steps and the
-/// file the manifest cites, and the manifest is not touched.
+/// file the manifest cites. When the rewritten SQL is recognised as a catalogue
+/// operation whose required DuckDB extensions differ from the step's current
+/// `extensions:` in `arcform.yaml`, `step.extensions` is synced through
+/// [`edit_spec_with_history`](crate::history::edit_spec_with_history); for
+/// non-operation SQL (`operation.is_none()`), `arcform.yaml` and any existing
+/// `step.extensions` are left untouched.
 ///
 /// `sql` is one statement or a whole script. What the file then holds is what
 /// recording the same SQL would write:
@@ -10056,6 +10296,16 @@ pub(crate) fn rewrite_sql(
     step_name: &str,
     sql: &str,
     history: &crate::history::LocalHistory,
+) -> Result<SqlRewritten> {
+    rewrite_sql_with_catalogue(dir, step_name, sql, history, CATALOGUE)
+}
+
+fn rewrite_sql_with_catalogue(
+    dir: &Path,
+    step_name: &str,
+    sql: &str,
+    history: &crate::history::LocalHistory,
+    catalogue: &[Operation],
 ) -> Result<SqlRewritten> {
     use crate::protocol_files::{replace_file_with_history, resolves_inside, stays_inside_by_name};
 
@@ -10101,43 +10351,133 @@ pub(crate) fn rewrite_sql(
             changed: false,
         });
     }
-    let (contents, operation) = rewritten_contents(dir, step_name, sql)?;
-    let changed = contents != current;
-    if changed {
+    let (contents, operation, new_extensions) =
+        rewritten_contents_with_catalogue(dir, step_name, sql, catalogue)?;
+    let sql_changed = contents != current;
+
+    // Sync `step.extensions` in arcform.yaml only when rewritten SQL matches a
+    // catalogue operation and its required extensions differ from the manifest.
+    // Non-operation SQL (`operation.is_none()`) leaves `step.extensions` intact.
+    let manifest_edits = if operation.is_some() && step.extensions != new_extensions {
+        let manifest_path = dir.join(MANIFEST_FILENAME);
+        let manifest_text =
+            std::fs::read_to_string(&manifest_path).map_err(|e| Error::FileRead {
+                path: manifest_path,
+                source: e,
+            })?;
+        let edits = crate::edit::step_extensions_edits(&manifest_text, step_name, &new_extensions)?;
+        if !edits.is_empty() {
+            // Gate the manifest edit in memory before writing the SQL file.
+            apply_edits(&manifest_text, &edits)?;
+        }
+        edits
+    } else {
+        Vec::new()
+    };
+
+    if sql_changed {
         replace_file_with_history(&sql_abs, &contents, history)?;
+    }
+    let extensions_changed = !manifest_edits.is_empty();
+    if extensions_changed {
+        crate::history::edit_spec_with_history(dir, &manifest_edits, history)?;
     }
     Ok(SqlRewritten {
         model: PathBuf::from(sql_rel),
         operation,
-        changed,
+        changed: sql_changed || extensions_changed,
     })
 }
 
-/// The bytes [`rewrite_sql`] writes for the step `name` from `sql`, and the
-/// operation they were written as, refused as that describes.
-fn rewritten_contents(dir: &Path, name: &str, sql: &str) -> Result<(String, AsOperation)> {
-    let body = without_generated_header(sql);
-    let body = query_of_step_table(name, body).unwrap_or(body);
-    match duckdb_statement_count(body) {
-        0 => {
-            return Err(refused(
-                "DuckDB cannot parse the SQL, or it holds no statement, so arc does not write it"
-                    .to_string(),
-            ));
-        }
-        1 => {
-            if let Some((long_name, (on, reads, arguments))) = read_as_operation(body)? {
-                let op = operation(long_name).ok_or_else(|| not_held(long_name))?;
-                let (reads, contents) = op.model(Some(&on), &reads, name, &arguments)?;
-                for table in reads.tables() {
-                    made_by_a_step_before(dir, table, Some(name))?;
-                }
-                return Ok((contents, Some((long_name, Some(on)))));
-            }
-        }
-        _ => {}
+/// The bytes [`rewrite_sql`] writes for the step `name` from `sql`, the
+/// operation they were written as, and the operation's required extensions
+/// (empty when `operation` is `None`), refused as that describes.
+fn rewritten_contents_with_catalogue(
+    dir: &Path,
+    name: &str,
+    sql: &str,
+    catalogue: &[Operation],
+) -> Result<(String, AsOperation, Vec<String>)> {
+    let raw_body = without_generated_header(sql);
+    let body = query_of_step_table(name, raw_body).unwrap_or(raw_body);
+    let statement_count = duckdb_statement_count(body);
+    if statement_count == 0 {
+        return Err(refused(
+            "DuckDB cannot parse the SQL, or it holds no statement, so arc does not write it"
+                .to_string(),
+        ));
     }
-    Ok((sql_step_contents(name, body)?, None))
+
+    // Check for a recognised catalogue operation: either `body` is one statement,
+    // or `raw_body` begins with leading `LOAD <ext> [FROM <repo>];` statements
+    // emitted by an extension-backed operation followed by one statement.
+    let candidate = if statement_count == 1 {
+        Some(body)
+    } else {
+        let stripped = without_leading_loads(raw_body);
+        let stripped = query_of_step_table(name, stripped).unwrap_or(stripped);
+        (stripped != raw_body && duckdb_statement_count(stripped) == 1).then_some(stripped)
+    };
+    if let Some(candidate) = candidate
+        && let Some((long_name, (on, reads, arguments))) =
+            read_as_operation_with_catalogue(candidate, catalogue)?
+    {
+        let op = catalogue
+            .iter()
+            .find(|op| op.long_name == long_name)
+            .ok_or_else(|| not_held(long_name))?;
+        let (reads, contents, extensions) = op.model(Some(&on), &reads, name, &arguments)?;
+        for table in reads.tables() {
+            made_by_a_step_before(dir, table, Some(name))?;
+        }
+        return Ok((contents, Some((long_name, Some(on))), extensions));
+    }
+
+    Ok((sql_step_contents(name, body)?, None, Vec::new()))
+}
+
+/// Strip leading single-line `LOAD <ident>;` or `LOAD <ident> FROM <ident>;`
+/// statements from `sql` (as [`load_extensions_sql`] emits at the top of an
+/// extension-backed generated model), returning the remaining slice. Used only
+/// to probe whether an edited model still matches a catalogue operation; when
+/// it does not, the caller keeps the unstripped SQL verbatim.
+fn without_leading_loads(mut sql: &str) -> &str {
+    loop {
+        let trimmed = sql.trim_start_matches([' ', '\t', '\r', '\n']);
+        let Some((line, rest)) = trimmed.split_once('\n') else {
+            break;
+        };
+        if is_simple_load_line(line) {
+            sql = rest;
+        } else {
+            break;
+        }
+    }
+    sql
+}
+
+fn is_simple_load_line(line: &str) -> bool {
+    let Some(stmt) = line.trim().strip_suffix(';') else {
+        return false;
+    };
+    let tokens: Vec<&str> = stmt.split_whitespace().collect();
+    let is_ident = |s: &str| {
+        let mut bytes = s.bytes();
+        bytes
+            .next()
+            .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+            && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    };
+    match tokens.as_slice() {
+        [load, ext] => load.eq_ignore_ascii_case("LOAD") && is_ident(ext),
+        [load, ext, from, repo] => {
+            load.eq_ignore_ascii_case("LOAD")
+                && is_ident(ext)
+                && from.eq_ignore_ascii_case("FROM")
+                && is_ident(repo)
+        }
+        _ => false,
+    }
 }
 
 /// The operation a model's [`OPERATION_RECORD`] line names, when it is one arc
@@ -11098,6 +11438,7 @@ mod tests {
             sql: "SELECT 1".to_string(),
             provenance: "test".to_string(),
             description: None,
+            extensions: Vec::new(),
         };
         let error = record_step(dir, &step).expect_err("refused");
         assert!(
@@ -11188,6 +11529,7 @@ mod tests {
             sql: "SELECT 1;".to_string(),
             provenance: "test".to_string(),
             description: Some("Keep the big ones".to_string()),
+            extensions: Vec::new(),
         };
         let sql = "models/02_big.sql";
         let recorded =
@@ -11262,6 +11604,22 @@ mod tests {
             Err(Error::EditTarget { path, .. }) => assert_eq!(path, "(description)"),
             other => panic!("a description nobody asked for: got {other:?}"),
         }
+
+        let with_ext = RecordedStep {
+            extensions: vec!["webbed".to_string()],
+            ..undescribed.clone()
+        };
+        match reads_back(
+            &manifest(&format!(
+                "{first}  - name: big\n    sql: models/02_big.sql\n"
+            )),
+            1,
+            &with_ext,
+            sql,
+        ) {
+            Err(Error::EditTarget { path, .. }) => assert_eq!(path, "(extensions)"),
+            other => panic!("missing extensions: got {other:?}"),
+        }
     }
 
     /// The read-back check is wired into the record path: a name or a
@@ -11291,6 +11649,7 @@ mod tests {
                 sql: "SELECT 1;".to_string(),
                 provenance: "test".to_string(),
                 description: description.map(str::to_string),
+                extensions: Vec::new(),
             };
             match record_gated(dir.path(), &step) {
                 Err(Error::EditTarget { path, .. }) => assert_eq!(path, expected, "{what}"),
@@ -15061,6 +15420,8 @@ mod tests {
             checks: None,
             reads_checks: None,
             notes: None,
+            extensions: None,
+            extension_hint: None,
         }
     }
 
@@ -16602,5 +16963,484 @@ mod tests {
         ] {
             assert!(op.admit(&arguments(bad.clone())).is_err(), "{bad}");
         }
+    }
+
+    // ----------------------------------------- operation and step extensions
+
+    #[test]
+    fn extensions_load_extensions_sql_emits_load_only_statements() {
+        let sql = load_extensions_sql(&["fts", "webbed", "textplot"]);
+        assert_eq!(
+            sql,
+            "LOAD fts;\nLOAD webbed;\nLOAD textplot FROM query_farm;\n"
+        );
+        let upper = sql.to_ascii_uppercase();
+        assert!(!upper.contains("INSTALL"), "{sql}");
+        assert!(!upper.contains("SET "), "{sql}");
+        assert!(!upper.contains("CREATE EXTENSION REPOSITORY"), "{sql}");
+        assert_eq!(load_extensions_sql(&[]), "");
+    }
+
+    #[test]
+    fn extensions_record_step_splices_yaml_sequence_and_preserves_comments() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let before = "\
+# Leading comment
+name: shop
+steps:
+  # Existing step comment
+  - name: orders
+    sql: models/01_orders.sql
+# Trailing footer comment
+";
+        std::fs::write(dir.join(MANIFEST_FILENAME), before).unwrap();
+
+        let step = RecordedStep {
+            name: "parse_xml".to_string(),
+            sql: "LOAD webbed;\nCREATE OR REPLACE TABLE parse_xml AS SELECT 1;".to_string(),
+            provenance: "test op".to_string(),
+            description: None,
+            extensions: vec!["webbed".to_string()],
+        };
+        let (_, validated) = record_step(dir, &step).expect("record_step with extensions");
+        let expected = "\
+# Leading comment
+name: shop
+steps:
+  # Existing step comment
+  - name: orders
+    sql: models/01_orders.sql
+  - name: parse_xml
+    sql: models/01_parse_xml.sql
+    extensions:
+      - webbed
+# Trailing footer comment
+";
+        let on_disk = std::fs::read_to_string(dir.join(MANIFEST_FILENAME)).unwrap();
+        assert_eq!(on_disk, expected);
+        assert_eq!(validated.text(), expected);
+
+        let reloaded = Manifest::load(dir).expect("spliced manifest reloads");
+        assert_eq!(reloaded.steps.last().unwrap().extensions, vec!["webbed"]);
+
+        // Empty extensions writes byte-identical YAML to before (no extensions key).
+        let plain_root = tempfile::tempdir().unwrap();
+        std::fs::write(plain_root.path().join(MANIFEST_FILENAME), before).unwrap();
+        let plain = RecordedStep {
+            name: "plain_step".to_string(),
+            sql: "SELECT 1;".to_string(),
+            provenance: "test op".to_string(),
+            description: None,
+            extensions: Vec::new(),
+        };
+        record_step(plain_root.path(), &plain).expect("record_step without extensions");
+        let plain_disk =
+            std::fs::read_to_string(plain_root.path().join(MANIFEST_FILENAME)).unwrap();
+        assert!(!plain_disk.contains("extensions"), "{plain_disk}");
+
+        // Invalid extension names or duplicates are refused before touching disk.
+        let bad_root = tempfile::tempdir().unwrap();
+        std::fs::write(bad_root.path().join(MANIFEST_FILENAME), before).unwrap();
+        for bad_exts in [
+            vec!["Webbed".to_string()],
+            vec!["community:webbed".to_string()],
+            vec!["fts".to_string(), "fts".to_string()],
+        ] {
+            let bad_step = RecordedStep {
+                name: "bad_ext".to_string(),
+                sql: "SELECT 1;".to_string(),
+                provenance: "test".to_string(),
+                description: None,
+                extensions: bad_exts,
+            };
+            assert!(record_step(bad_root.path(), &bad_step).is_err());
+            assert_eq!(
+                std::fs::read_to_string(bad_root.path().join(MANIFEST_FILENAME)).unwrap(),
+                before
+            );
+            assert!(!bad_root.path().join("models").exists());
+        }
+    }
+
+    #[test]
+    fn extensions_operation_model_populates_argument_dependent_extensions() {
+        fn ext_params() -> serde_json::Value {
+            serde_json::json!({
+                "type": "object",
+                "required": ["format"],
+                "additionalProperties": false,
+                "properties": {
+                    "format": { "type": "string", "enum": ["a", "b", "c"] }
+                }
+            })
+        }
+        fn ext_for(recording: &Recording) -> Vec<&'static str> {
+            match recording.text("format") {
+                "a" => vec![],
+                "b" => vec!["webbed"],
+                "c" => vec!["textplot"],
+                _ => vec![],
+            }
+        }
+        fn ext_sql(recording: &Recording) -> String {
+            let exts = ext_for(recording);
+            let prelude = load_extensions_sql(&exts);
+            format!(
+                "{prelude}CREATE OR REPLACE TABLE {} AS\nSELECT '{}' AS fmt FROM {};\n",
+                quote_ident(recording.name),
+                recording.text("format"),
+                from_ident(recording.on),
+            )
+        }
+        let op = Operation {
+            long_name: FILTER_ROWS,
+            stage: Stage::Shape,
+            summary: "Test operation with argument-dependent extensions.",
+            reads: &[Role {
+                name: "table",
+                kind: "table",
+                list: false,
+                required: true,
+                of: None,
+                min_items: None,
+                description: "Source table.",
+            }],
+            writes: &[Role {
+                name: "table",
+                kind: "table",
+                list: false,
+                required: true,
+                of: None,
+                min_items: None,
+                description: "Output table.",
+            }],
+            parameters: ext_params,
+            sql: ext_sql,
+            recognised: None,
+            checks: None,
+            reads_checks: None,
+            notes: None,
+            extensions: Some(ext_for),
+            extension_hint: Some(ExtensionHint::ByArgument(&["textplot", "webbed"])),
+        };
+
+        let empty_reads = serde_json::Map::new();
+        for (fmt, expected_exts, expected_load) in [
+            ("a", vec![], None),
+            ("b", vec!["webbed".to_string()], Some("LOAD webbed;\n")),
+            (
+                "c",
+                vec!["textplot".to_string()],
+                Some("LOAD textplot FROM query_farm;\n"),
+            ),
+        ] {
+            let args = arguments(serde_json::json!({ "format": fmt }));
+            let req = OperationRequest {
+                long_name: op.long_name,
+                on: Some("orders"),
+                reads: &empty_reads,
+                name: "out",
+                arguments: &args,
+                description: None,
+            };
+            let built = operation_model_for(&op, &req).expect("operation_model_for");
+            assert_eq!(built.extensions, expected_exts, "format {fmt}");
+            if let Some(load) = expected_load {
+                assert!(built.model.contains(load), "format {fmt}: {}", built.model);
+            } else {
+                assert!(
+                    !built.model.contains("LOAD "),
+                    "format {fmt}: {}",
+                    built.model
+                );
+            }
+        }
+
+        // Verify describe hint shapes: omitted for None, fixed, and by_argument.
+        let desc = op.description();
+        assert_eq!(
+            desc["extensions"],
+            serde_json::json!({ "by_argument": true, "candidates": ["textplot", "webbed"] })
+        );
+        let fixed_op = Operation {
+            extension_hint: Some(ExtensionHint::Fixed(&["webbed"])),
+            ..op
+        };
+        assert_eq!(
+            fixed_op.description()["extensions"],
+            serde_json::json!({ "fixed": ["webbed"] })
+        );
+        let plain_op = Operation {
+            extensions: None,
+            extension_hint: None,
+            ..op
+        };
+        assert!(plain_op.description().get("extensions").is_none());
+
+        // Verify Operation::record splices extensions into arcform.yaml and
+        // Recorded::to_json includes extensions when non-empty and omits when empty.
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("shop");
+        let history = crate::history::LocalHistory::at_root(root.path().join("history"));
+        std::fs::create_dir_all(dir.join("models")).unwrap();
+        std::fs::write(
+            dir.join(MANIFEST_FILENAME),
+            "name: shop\nsteps:\n  - name: load_orders\n    sql: models/01_orders.sql\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("models/01_orders.sql"),
+            "CREATE OR REPLACE TABLE orders AS SELECT 1 AS id;\n",
+        )
+        .unwrap();
+
+        let args_b = arguments(serde_json::json!({ "format": "b" }));
+        let req_b = OperationRequest {
+            long_name: op.long_name,
+            on: Some("orders"),
+            reads: &empty_reads,
+            name: "step_b",
+            arguments: &args_b,
+            description: Some("Parse XML"),
+        };
+        let rec_b = op.record(&dir, &req_b, &history).expect("record with ext");
+        assert_eq!(rec_b.extensions, vec!["webbed"]);
+        assert_eq!(
+            rec_b.to_json("step_b"),
+            serde_json::json!({
+                "step": "step_b",
+                "model": "models/02_step_b.sql",
+                "notes": [],
+                "extensions": ["webbed"],
+            })
+        );
+        let manifest_after = Manifest::load(&dir).unwrap();
+        let step_b = manifest_after.steps.last().unwrap();
+        assert_eq!(step_b.description.as_deref(), Some("Parse XML"));
+        assert_eq!(step_b.extensions, vec!["webbed"]);
+
+        let args_a = arguments(serde_json::json!({ "format": "a" }));
+        let req_a = OperationRequest {
+            long_name: op.long_name,
+            on: Some("orders"),
+            reads: &empty_reads,
+            name: "step_a",
+            arguments: &args_a,
+            description: None,
+        };
+        let rec_a = op
+            .record(&dir, &req_a, &history)
+            .expect("record without ext");
+        assert!(rec_a.extensions.is_empty());
+        assert_eq!(
+            rec_a.to_json("step_a"),
+            serde_json::json!({
+                "step": "step_a",
+                "model": "models/03_step_a.sql",
+                "notes": [],
+            })
+        );
+    }
+
+    #[test]
+    fn extensions_rewrite_sql_syncs_for_operations_and_preserves_for_arbitrary_sql() {
+        fn ext_params() -> serde_json::Value {
+            serde_json::json!({
+                "type": "object",
+                "required": ["format"],
+                "additionalProperties": false,
+                "properties": {
+                    "format": { "type": "string", "enum": ["a", "b", "c"] }
+                }
+            })
+        }
+        fn ext_for(recording: &Recording) -> Vec<&'static str> {
+            match recording.text("format") {
+                "a" => vec![],
+                "b" => vec!["webbed"],
+                "c" => vec!["textplot"],
+                _ => vec![],
+            }
+        }
+        fn ext_sql(recording: &Recording) -> String {
+            let exts = ext_for(recording);
+            let prelude = load_extensions_sql(&exts);
+            format!(
+                "{prelude}CREATE OR REPLACE TABLE {} AS\nSELECT '{}' AS fmt FROM {};\n",
+                quote_ident(recording.name),
+                recording.text("format"),
+                from_ident(recording.on),
+            )
+        }
+        fn ext_recognise(statement: &Statement) -> Option<Reading> {
+            for fmt in ["a", "b", "c"] {
+                let candidate = format!("SELECT '{fmt}' AS fmt FROM orders");
+                if statement.reads_as(&candidate) {
+                    return Some((
+                        "orders".to_string(),
+                        serde_json::Map::new(),
+                        arguments(serde_json::json!({ "format": fmt })),
+                    ));
+                }
+            }
+            None
+        }
+        let catalogue = [Operation {
+            long_name: "ext-test",
+            stage: Stage::Shape,
+            summary: "Test operation.",
+            reads: &[Role {
+                name: "table",
+                kind: "table",
+                list: false,
+                required: true,
+                of: None,
+                min_items: None,
+                description: "Source table.",
+            }],
+            writes: &[Role {
+                name: "table",
+                kind: "table",
+                list: false,
+                required: true,
+                of: None,
+                min_items: None,
+                description: "Output table.",
+            }],
+            parameters: ext_params,
+            sql: ext_sql,
+            recognised: Some(ext_recognise),
+            checks: None,
+            reads_checks: None,
+            notes: None,
+            extensions: Some(ext_for),
+            extension_hint: Some(ExtensionHint::ByArgument(&["textplot", "webbed"])),
+        }];
+
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("shop");
+        let history = crate::history::LocalHistory::at_root(root.path().join("history"));
+        std::fs::create_dir_all(dir.join("models")).unwrap();
+        std::fs::write(
+            dir.join(MANIFEST_FILENAME),
+            "# Keep this comment\nname: shop\nsteps:\n  - name: load_orders\n    sql: models/01_orders.sql\n  - name: parsed\n    sql: models/02_parsed.sql\n# Keep footer\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("models/01_orders.sql"),
+            "CREATE OR REPLACE TABLE orders AS SELECT 1 AS id;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("models/02_parsed.sql"),
+            "CREATE OR REPLACE TABLE \"parsed\" AS\nSELECT 'a' AS fmt FROM orders;\n",
+        )
+        .unwrap();
+
+        // 1. Gain extension when rewritten to format b.
+        let r1 = rewrite_sql_with_catalogue(
+            &dir,
+            "parsed",
+            "SELECT 'b' AS fmt FROM orders",
+            &history,
+            &catalogue,
+        )
+        .unwrap();
+        assert!(r1.changed);
+        assert_eq!(r1.operation, Some(("ext-test", Some("orders".to_string()))));
+        let m1 = Manifest::load(&dir).unwrap();
+        assert_eq!(m1.steps[1].extensions, vec!["webbed"]);
+        let raw1 = std::fs::read_to_string(dir.join(MANIFEST_FILENAME)).unwrap();
+        assert!(raw1.contains("# Keep this comment") && raw1.contains("# Keep footer"));
+        assert!(raw1.contains("    extensions:\n      - webbed\n"), "{raw1}");
+
+        // 2. Change extension when argument changes from b to c (sending full model with LOAD).
+        let current_model = std::fs::read_to_string(dir.join("models/02_parsed.sql")).unwrap();
+        let edited_to_c = current_model.replace("'b'", "'c'");
+        let r2 =
+            rewrite_sql_with_catalogue(&dir, "parsed", &edited_to_c, &history, &catalogue).unwrap();
+        assert!(r2.changed);
+        assert_eq!(r2.operation, Some(("ext-test", Some("orders".to_string()))));
+        let m2 = Manifest::load(&dir).unwrap();
+        assert_eq!(m2.steps[1].extensions, vec!["textplot"]);
+        let model2 = std::fs::read_to_string(dir.join("models/02_parsed.sql")).unwrap();
+        assert!(
+            model2.contains("LOAD textplot FROM query_farm;\n"),
+            "{model2}"
+        );
+
+        // 3. Remove extensions key when rewritten to format a (no extensions).
+        let r3 = rewrite_sql_with_catalogue(
+            &dir,
+            "parsed",
+            "SELECT 'a' AS fmt FROM orders",
+            &history,
+            &catalogue,
+        )
+        .unwrap();
+        assert!(r3.changed);
+        let m3 = Manifest::load(&dir).unwrap();
+        assert!(m3.steps[1].extensions.is_empty());
+        let raw3 = std::fs::read_to_string(dir.join(MANIFEST_FILENAME)).unwrap();
+        assert!(!raw3.contains("extensions"), "{raw3}");
+
+        // 4. Gain extension again, then rewrite with arbitrary non-operation SQL:
+        //    existing step.extensions must be preserved unchanged.
+        rewrite_sql_with_catalogue(
+            &dir,
+            "parsed",
+            "SELECT 'b' AS fmt FROM orders",
+            &history,
+            &catalogue,
+        )
+        .unwrap();
+        let manifest_before_arbitrary =
+            std::fs::read_to_string(dir.join(MANIFEST_FILENAME)).unwrap();
+        let r4 = rewrite_sql_with_catalogue(
+            &dir,
+            "parsed",
+            "SELECT id, 42 AS custom FROM orders",
+            &history,
+            &catalogue,
+        )
+        .unwrap();
+        assert!(r4.changed);
+        assert_eq!(r4.operation, None);
+        assert_eq!(
+            std::fs::read_to_string(dir.join(MANIFEST_FILENAME)).unwrap(),
+            manifest_before_arbitrary
+        );
+        let m4 = Manifest::load(&dir).unwrap();
+        assert_eq!(m4.steps[1].extensions, vec!["webbed"]);
+    }
+
+    #[test]
+    fn extensions_amend_step_sql_leaves_manifest_byte_identical() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        std::fs::write(
+            dir.join(MANIFEST_FILENAME),
+            "name: shop\nsteps:\n  - name: orders\n    sql: models/01_orders.sql\n",
+        )
+        .unwrap();
+        let step = RecordedStep {
+            name: "parse_xml".to_string(),
+            sql: "LOAD webbed;\nSELECT 1;".to_string(),
+            provenance: "test op".to_string(),
+            description: None,
+            extensions: vec!["webbed".to_string()],
+        };
+        record_step(dir, &step).expect("record");
+        let manifest_before = std::fs::read_to_string(dir.join(MANIFEST_FILENAME)).unwrap();
+
+        amend_step_sql(dir, "parse_xml", "LOAD webbed;\nSELECT 2;", "test amend")
+            .expect("amend succeeds");
+        assert_eq!(
+            std::fs::read_to_string(dir.join(MANIFEST_FILENAME)).unwrap(),
+            manifest_before
+        );
+        let model = std::fs::read_to_string(dir.join("models/01_parse_xml.sql")).unwrap();
+        assert_eq!(model, "-- generated: test amend\nLOAD webbed;\nSELECT 2;\n");
     }
 }
