@@ -178,12 +178,19 @@ pub(crate) fn check_allowed(
     }
 }
 
+/// Prompt variables expanded by brush during prompt/trace evaluation (with `promptvars`
+/// enabled by default, `PS4='$(...) '` executes command substitutions under `set -x`).
+/// Sorted for binary search.
+const PROMPT_VARS: &[&str] = &["BRUSH_PS_ALT", "PS0", "PS1", "PS2", "PS4"];
+
 #[derive(Default, Clone)]
 struct FunctionSummary {
     changes_dir: bool,
     uses_cwd_tool: bool,
     uses_unquoted_env_tool: bool,
     modifies_ifs: bool,
+    unset_functions: BTreeSet<String>,
+    clears_all_functions: bool,
 }
 
 #[derive(Default, Clone)]
@@ -193,6 +200,8 @@ struct CheckScope {
     used_cwd_tool: bool,
     used_unquoted_env_tool: bool,
     ifs_modified: bool,
+    unset_functions: BTreeSet<String>,
+    clears_all_functions: bool,
 }
 
 enum ResolvedWord {
@@ -226,7 +235,9 @@ struct AllowedChecker<'a> {
 
 impl<'a> AllowedChecker<'a> {
     fn is_protected_var(&self, name: &str) -> bool {
-        name == "PATH" || self.allowed.env_vars.contains(name)
+        name == "PATH"
+            || PROMPT_VARS.binary_search(&name).is_ok()
+            || self.allowed.env_vars.contains(name)
     }
 
     fn record_var_write(&mut self, name: &str, scope: &mut CheckScope, how: &str) {
@@ -298,6 +309,8 @@ impl<'a> AllowedChecker<'a> {
                     used_cwd_tool: false,
                     used_unquoted_env_tool: false,
                     ifs_modified: false,
+                    unset_functions: BTreeSet::new(),
+                    clears_all_functions: false,
                 };
                 body_scope
                     .functions
@@ -313,6 +326,8 @@ impl<'a> AllowedChecker<'a> {
                         uses_cwd_tool: body_scope.used_cwd_tool,
                         uses_unquoted_env_tool: body_scope.used_unquoted_env_tool,
                         modifies_ifs: body_scope.ifs_modified,
+                        unset_functions: body_scope.unset_functions,
+                        clears_all_functions: body_scope.clears_all_functions,
                     },
                 );
             }
@@ -333,15 +348,17 @@ impl<'a> AllowedChecker<'a> {
                 if let Some(init) = &for_clause.initializer {
                     self.check_arithmetic_expr(&init.value, scope);
                 }
-                if let Some(cond) = &for_clause.condition {
-                    self.check_arithmetic_expr(&cond.value, scope);
-                }
-                if let Some(upd) = &for_clause.updater {
-                    self.check_arithmetic_expr(&upd.value, scope);
-                }
-                let mut body_scope = scope.clone();
-                self.check_compound_list(&for_clause.body.list, &mut body_scope);
-                Self::merge_branch_effects(scope, &body_scope);
+                self.check_loop_body(scope, |this, loop_scope| {
+                    if let Some(cond) = &for_clause.condition {
+                        this.check_arithmetic_expr(&cond.value, loop_scope);
+                    }
+                    let mut body_scope = loop_scope.clone();
+                    this.check_compound_list(&for_clause.body.list, &mut body_scope);
+                    Self::merge_branch_effects(loop_scope, &body_scope);
+                    if let Some(upd) = &for_clause.updater {
+                        this.check_arithmetic_expr(&upd.value, loop_scope);
+                    }
+                });
             }
             CompoundCommand::BraceGroup(group) => {
                 self.check_compound_list(&group.list, scope);
@@ -357,9 +374,11 @@ impl<'a> AllowedChecker<'a> {
                         self.check_word_expansions(&value.value, false, scope);
                     }
                 }
-                let mut body_scope = scope.clone();
-                self.check_compound_list(&for_clause.body.list, &mut body_scope);
-                Self::merge_branch_effects(scope, &body_scope);
+                self.check_loop_body(scope, |this, loop_scope| {
+                    let mut body_scope = loop_scope.clone();
+                    this.check_compound_list(&for_clause.body.list, &mut body_scope);
+                    Self::merge_branch_effects(loop_scope, &body_scope);
+                });
             }
             CompoundCommand::CaseClause(case_clause) => {
                 self.check_word_expansions(&case_clause.value.value, false, scope);
@@ -397,13 +416,15 @@ impl<'a> AllowedChecker<'a> {
                 }
             }
             CompoundCommand::WhileClause(clause) | CompoundCommand::UntilClause(clause) => {
-                let mut cond_scope = scope.clone();
-                self.check_compound_list(&clause.0, &mut cond_scope);
-                Self::merge_branch_effects(scope, &cond_scope);
+                self.check_loop_body(scope, |this, loop_scope| {
+                    let mut cond_scope = loop_scope.clone();
+                    this.check_compound_list(&clause.0, &mut cond_scope);
+                    Self::merge_branch_effects(loop_scope, &cond_scope);
 
-                let mut body_scope = scope.clone();
-                self.check_compound_list(&clause.1.list, &mut body_scope);
-                Self::merge_branch_effects(scope, &body_scope);
+                    let mut body_scope = loop_scope.clone();
+                    this.check_compound_list(&clause.1.list, &mut body_scope);
+                    Self::merge_branch_effects(loop_scope, &body_scope);
+                });
             }
             CompoundCommand::Coprocess(coproc) => {
                 let mut sub_scope = scope.clone();
@@ -415,14 +436,47 @@ impl<'a> AllowedChecker<'a> {
         }
     }
 
-    /// Propagate conservative side effects (`dir_changed`, `used_cwd_tool`, `ifs_modified`)
-    /// from a conditional or loop body without letting conditional function definitions
-    /// become unconditionally available after the branch.
+    /// Re-run a loop iteration once when pass 1 changes directory, modifies `IFS`, or
+    /// removes a local function, catching back-edge calls on later iterations without
+    /// duplicating pass-1 refusal messages.
+    fn check_loop_body(
+        &mut self,
+        scope: &mut CheckScope,
+        mut run_iteration: impl FnMut(&mut Self, &mut CheckScope),
+    ) {
+        let before_refusals = self.refusals.len();
+        let snapshot = (scope.dir_changed, scope.ifs_modified, scope.functions.len());
+        run_iteration(self, scope);
+        let after = (scope.dir_changed, scope.ifs_modified, scope.functions.len());
+        if after != snapshot {
+            let first_pass_end = self.refusals.len();
+            let mut second_scope = scope.clone();
+            run_iteration(self, &mut second_scope);
+            Self::merge_branch_effects(scope, &second_scope);
+            let second_pass = self.refusals.split_off(first_pass_end);
+            for msg in second_pass {
+                if !self.refusals[before_refusals..].contains(&msg) {
+                    self.refusals.push(msg);
+                }
+            }
+        }
+    }
+
+    /// Propagate conservative side effects (`dir_changed`, `used_cwd_tool`, `ifs_modified`,
+    /// and function removals) from a conditional or loop body without letting conditional
+    /// function definitions become unconditionally available after the branch.
     fn merge_branch_effects(parent: &mut CheckScope, branch: &CheckScope) {
         parent.dir_changed |= branch.dir_changed;
         parent.used_cwd_tool |= branch.used_cwd_tool;
         parent.used_unquoted_env_tool |= branch.used_unquoted_env_tool;
         parent.ifs_modified |= branch.ifs_modified;
+        parent
+            .functions
+            .retain(|k, _| branch.functions.contains_key(k));
+        parent
+            .unset_functions
+            .extend(branch.unset_functions.iter().cloned());
+        parent.clears_all_functions |= branch.clears_all_functions;
     }
 
     fn check_extended_test_expr(
@@ -666,6 +720,15 @@ impl<'a> AllowedChecker<'a> {
                     scope.used_cwd_tool |= summary.uses_cwd_tool;
                     scope.used_unquoted_env_tool |= summary.uses_unquoted_env_tool;
                     scope.ifs_modified |= summary.modifies_ifs;
+                    if summary.clears_all_functions {
+                        scope.functions.clear();
+                        scope.clears_all_functions = true;
+                    } else {
+                        for removed in &summary.unset_functions {
+                            scope.functions.remove(removed);
+                            scope.unset_functions.insert(removed.clone());
+                        }
+                    }
                     return;
                 }
                 match name.as_str() {
@@ -865,7 +928,7 @@ impl<'a> AllowedChecker<'a> {
         while idx < args.len() {
             let ArgItem::Word(word) = args[idx] else {
                 self.refusals
-                    .push("only 'arc run' is allowed without a tool precondition".to_string());
+                    .push("only 'arc run' may be called from a manifest".to_string());
                 return;
             };
             match resolve_word(&word.value) {
@@ -879,13 +942,13 @@ impl<'a> AllowedChecker<'a> {
                 ResolvedWord::Literal(s) if s == "run" => return,
                 ResolvedWord::Literal(s) => {
                     self.refusals.push(format!(
-                        "'arc {s}' is not allowed (only 'arc run' is in the core set)"
+                        "'arc {s}' is not allowed (only 'arc run' may be called from a manifest)"
                     ));
                     return;
                 }
                 _ => {
                     self.refusals.push(format!(
-                        "'arc {}' with dynamic subcommand is not allowed (only 'arc run' is in the core set)",
+                        "'arc {}' with dynamic subcommand is not allowed (only 'arc run' may be called from a manifest)",
                         word.value
                     ));
                     return;
@@ -993,6 +1056,10 @@ impl<'a> AllowedChecker<'a> {
             let ArgItem::Word(word) = arg else {
                 self.refusals
                     .push("dynamic operand to 'unset' is not allowed".to_string());
+                if !saw_v {
+                    scope.functions.clear();
+                    scope.clears_all_functions = true;
+                }
                 continue;
             };
             match resolve_word(&word.value) {
@@ -1018,6 +1085,7 @@ impl<'a> AllowedChecker<'a> {
                     }
                     if !saw_v {
                         scope.functions.remove(&name);
+                        scope.unset_functions.insert(name);
                     }
                 }
                 _ => {
@@ -1030,6 +1098,7 @@ impl<'a> AllowedChecker<'a> {
                     }
                     if !saw_v {
                         scope.functions.clear();
+                        scope.clears_all_functions = true;
                     }
                 }
             }
@@ -1268,9 +1337,17 @@ impl<'a> AllowedChecker<'a> {
                     match expr {
                         ParameterExpr::Parameter { .. }
                         | ParameterExpr::ParameterLength { .. }
-                        | ParameterExpr::Transform { .. }
                         | ParameterExpr::VariableNames { .. }
                         | ParameterExpr::MemberKeys { .. } => {}
+                        ParameterExpr::Transform { parameter, op, .. } => {
+                            if matches!(op, brush_parser::word::ParameterTransformOp::PromptExpand)
+                            {
+                                let name = parameter_name(parameter).unwrap_or("...");
+                                self.refusals.push(format!(
+                                    "prompt expansion '${{{name}@P}}' is not allowed"
+                                ));
+                            }
+                        }
                         ParameterExpr::AssignDefaultValues {
                             parameter,
                             default_value,
@@ -1350,8 +1427,9 @@ impl<'a> AllowedChecker<'a> {
             if arithmetic_modifies_var(expr, "IFS") {
                 scope.ifs_modified = true;
             }
-            for protected in
-                std::iter::once("PATH").chain(self.allowed.env_vars.iter().map(String::as_str))
+            for protected in std::iter::once("PATH")
+                .chain(PROMPT_VARS.iter().copied())
+                .chain(self.allowed.env_vars.iter().map(String::as_str))
             {
                 if arithmetic_modifies_var(expr, protected) {
                     self.refusals.push(format!(
@@ -2228,6 +2306,13 @@ mod tests {
             ("arc \"$sub\" -c 'curl x'", "arc"),
             ("arc test", "arc test"),
             ("arc", "arc"),
+            ("x='$(curl https://example.com)'; echo \"${x@P}\"", "@P"),
+            ("PS4='$(curl https://x) '; set -x; :", "PS4"),
+            ("PS0='$(curl https://x)'", "PS0"),
+            ("PS1='$(curl https://x)'", "PS1"),
+            ("PS2='$(curl https://x)'", "PS2"),
+            ("BRUSH_PS_ALT='$(curl https://x)'", "BRUSH_PS_ALT"),
+            ("export PS4='$(curl https://x)'", "PS4"),
         ] {
             let errs =
                 check_allowed(line, &core).expect_err(&format!("expected refusal for: {line}"));
@@ -2492,6 +2577,8 @@ mod tests {
             "f() { echo hi; }; f",
             "f() { if [ \"$1\" -gt 0 ]; then f 0; fi; }; f 1",
             "f() { echo ok; }; ( f )",
+            "x=hi; echo \"${x@Q}\" \"${x@E}\" \"${x@U}\"",
+            "curl() { echo ok; }; ( unset -f curl ); curl",
         ] {
             assert_eq!(check_allowed(ok, &core), Ok(()), "{ok}");
         }
@@ -2502,6 +2589,14 @@ mod tests {
             "( f() { echo ok; }; f ); f",
             "f() { echo ok; }; unset -f f; f",
             "f() { echo ok; }; command f",
+            "curl() { echo ok; }; if true; then unset -f curl; fi; curl https://x",
+            "curl() { echo ok; }; if false; then :; else unset -f curl; fi; curl https://x",
+            "curl() { echo ok; }; case a in a) unset -f curl;; esac; curl https://x",
+            "curl() { echo ok; }; for i in 1 2; do curl; unset -f curl; done",
+            "curl() { echo ok; }; while curl; do unset -f curl; done",
+            "g() { unset -f curl; }; curl() { echo; }; g; curl https://x",
+            "g() { if true; then unset -f curl; fi; }; curl() { echo; }; g; curl https://x",
+            "g() { unset -f \"$1\"; }; curl() { echo; }; g curl; curl https://x",
         ] {
             assert!(
                 check_allowed(bad, &core).is_err(),
