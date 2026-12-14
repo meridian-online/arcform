@@ -1227,4 +1227,38 @@ mod tests {
             Err(vec!["K".to_string()])
         );
     }
+
+    #[test]
+    fn step_secrets_satisfy_credential_without_dotenv_or_process_env() {
+        let dir = tempfile::tempdir().unwrap();
+        build(dir.path(), "SELECT range AS id FROM range(2)");
+        let yaml = format!(
+            "{PUBLISH}credential:\n  type: s3\n  env:\n    key_id: ARC_TEST_PUB_STEP_SECRET_KEY\n    secret: ARC_TEST_PUB_STEP_SECRET_VAL\n"
+        );
+        let step_secrets = super::super::ResolvedStepSecrets::new(BTreeMap::from([
+            ("ARC_TEST_PUB_STEP_SECRET_KEY".to_string(), "id".to_string()),
+            (
+                "ARC_TEST_PUB_STEP_SECRET_VAL".to_string(),
+                "secret".to_string(),
+            ),
+        ]));
+        let empty = HashMap::new();
+        let ctx = OpContext {
+            dir: dir.path(),
+            db_path: dir.path(),
+            env: &empty,
+            dotenv: &empty,
+            timeout: None,
+            cache: None,
+            packs: HashMap::new(),
+            secrets: &step_secrets,
+            strip_env: super::super::no_strip_env(),
+        };
+        let report = DucklakePublish
+            .run(&with(&yaml), &ctx)
+            .unwrap()
+            .report
+            .unwrap();
+        assert_eq!(report["action"], "registered");
+    }
 }

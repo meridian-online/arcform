@@ -1823,4 +1823,66 @@ mod diagnostic_tests {
             "{rendered_plural}"
         );
     }
+
+    #[test]
+    fn missing_secrets_and_invalid_secrets_input_display_and_diagnostics() {
+        let single = Error::MissingSecrets {
+            missing: vec!["API_KEY (needed by step 'fetch')".into()],
+        };
+        assert_eq!(single.exit_code(), 1);
+        assert_eq!(
+            single.to_string(),
+            "missing required secret:\n  API_KEY (needed by step 'fetch')"
+        );
+        let rendered_single = render(&single);
+        assert!(
+            rendered_single.contains("error: missing required secret\n"),
+            "{rendered_single}"
+        );
+        assert!(
+            rendered_single.contains("  cause: API_KEY (needed by step 'fetch')\n"),
+            "{rendered_single}"
+        );
+        assert!(
+            rendered_single.contains("\nhint: Set in environment"),
+            "{rendered_single}"
+        );
+
+        let plural = Error::MissingSecrets {
+            missing: vec![
+                "KEY_A (needed by step 'a')".into(),
+                "KEY_B (needed by step 'b')".into(),
+            ],
+        };
+        assert_eq!(plural.exit_code(), 1);
+        assert_eq!(
+            plural.to_string(),
+            "missing required secrets:\n  KEY_A (needed by step 'a')\n  KEY_B (needed by step 'b')"
+        );
+        let rendered_plural = render(&plural);
+        assert!(
+            rendered_plural.contains("error: missing required secrets\n"),
+            "{rendered_plural}"
+        );
+        assert!(
+            rendered_plural.contains("  cause: KEY_B (needed by step 'b')\n"),
+            "{rendered_plural}"
+        );
+
+        let invalid = Error::InvalidSecretsInput("mode 0644 refused".into());
+        assert_eq!(invalid.exit_code(), 1);
+        assert_eq!(
+            invalid.to_string(),
+            "invalid secrets input: mode 0644 refused"
+        );
+        let rendered_invalid = render(&invalid);
+        assert!(
+            rendered_invalid.contains("error: invalid secrets input\n"),
+            "{rendered_invalid}"
+        );
+        assert!(
+            rendered_invalid.contains("  cause: mode 0644 refused\n"),
+            "{rendered_invalid}"
+        );
+    }
 }

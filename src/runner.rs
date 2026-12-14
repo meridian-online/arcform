@@ -14891,4 +14891,79 @@ steps:
             Some("from-process-env")
         );
     }
+
+    #[test]
+    fn config_hashes_change_when_declared_secret_names_change() {
+        let cmd_plain =
+            Manifest::from_yaml_str("name: h\nsteps:\n  - name: s\n    command: echo hi\n")
+                .unwrap();
+        let cmd_secret_a = Manifest::from_yaml_str(
+            "name: h\nsteps:\n  - name: s\n    command: echo hi\n    secrets: [TOK_A]\n",
+        )
+        .unwrap();
+        let cmd_secret_b = Manifest::from_yaml_str(
+            "name: h\nsteps:\n  - name: s\n    command: echo hi\n    secrets: [TOK_B]\n",
+        )
+        .unwrap();
+        assert_ne!(
+            command_config_hash(&cmd_plain.steps[0]),
+            command_config_hash(&cmd_secret_a.steps[0])
+        );
+        assert_ne!(
+            command_config_hash(&cmd_secret_a.steps[0]),
+            command_config_hash(&cmd_secret_b.steps[0])
+        );
+
+        let sha = "0".repeat(64);
+        let uv_plain = Manifest::from_yaml_str(&format!(
+            "name: h\nsteps:\n  - name: s\n    op: uv@1\n    with:\n      script: run.py\n      sha256: {sha}\n      reads: [in.csv]\n      produces: [out.csv]\n"
+        ))
+        .unwrap();
+        let uv_secret = Manifest::from_yaml_str(&format!(
+            "name: h\nsteps:\n  - name: s\n    op: uv@1\n    secrets: [TOK_A]\n    with:\n      script: run.py\n      sha256: {sha}\n      reads: [in.csv]\n      produces: [out.csv]\n"
+        ))
+        .unwrap();
+        assert_ne!(
+            op_config_hash(&uv_plain.steps[0]),
+            op_config_hash(&uv_secret.steps[0])
+        );
+
+        let sql_plain =
+            Manifest::from_yaml_str("name: h\nsteps:\n  - name: s\n    sql: models/s.sql\n")
+                .unwrap();
+        let sql_secret_a = Manifest::from_yaml_str(
+            "name: h\nsecrets:\n  api:\n    type: bearer\n    env:\n      token: TOK_A\nsteps:\n  - name: s\n    sql: models/s.sql\n    secrets: [api]\n",
+        )
+        .unwrap();
+        let sql_secret_b = Manifest::from_yaml_str(
+            "name: h\nsecrets:\n  api:\n    type: bearer\n    env:\n      token: TOK_B\nsteps:\n  - name: s\n    sql: models/s.sql\n    secrets: [api]\n",
+        )
+        .unwrap();
+        assert_ne!(
+            sql_config_hash(&sql_plain, &sql_plain.steps[0], b"SELECT 1;", None, &[]),
+            sql_config_hash(
+                &sql_secret_a,
+                &sql_secret_a.steps[0],
+                b"SELECT 1;",
+                None,
+                &[]
+            )
+        );
+        assert_ne!(
+            sql_config_hash(
+                &sql_secret_a,
+                &sql_secret_a.steps[0],
+                b"SELECT 1;",
+                None,
+                &[]
+            ),
+            sql_config_hash(
+                &sql_secret_b,
+                &sql_secret_b.steps[0],
+                b"SELECT 1;",
+                None,
+                &[]
+            )
+        );
+    }
 }
