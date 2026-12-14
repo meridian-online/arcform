@@ -1637,8 +1637,12 @@ impl SecretScrubber {
             &resolver.connection_env_map(),
         ));
 
+        let superseded_ambient = superseded_ambient_connection_vars(manifest);
         for (name, val) in dotenv {
-            if is_secret_key(name) && !non_sensitive_declared.contains(name.as_str()) {
+            if is_secret_key(name)
+                && !non_sensitive_declared.contains(name.as_str())
+                && !superseded_ambient.contains(name.as_str())
+            {
                 collected.push(val.clone());
             }
         }
@@ -1974,6 +1978,31 @@ impl ScrubbedStdout {
             let _ = done.recv_timeout(timeout);
         }
     }
+}
+
+/// Ambient connection environment variables (such as `PGPASSWORD`) that are superseded by
+/// explicit `connections.<name>.credentials` declarations on every connection of that type
+/// in `manifest`. A connection that names its own password never reads `PGPASSWORD`, so a
+/// common value left in `.env` (like `PGPASSWORD=postgres`) is not treated as a run secret.
+fn superseded_ambient_connection_vars(manifest: &Manifest) -> HashSet<&'static str> {
+    use crate::connection::{ConnectionType, ambient_secret_env_vars, ambient_secret_slot};
+    let mut active_ambient: HashSet<&'static str> = HashSet::new();
+    let mut superseded: HashSet<&'static str> = HashSet::new();
+
+    if let Some(kind) = ConnectionType::from_engine_name(&manifest.engine) {
+        active_ambient.extend(ambient_secret_env_vars(kind).iter().copied());
+    }
+    for conn in manifest.connections.values() {
+        for &var in ambient_secret_env_vars(conn.r#type) {
+            if conn.credentials.contains_key(ambient_secret_slot(var)) {
+                superseded.insert(var);
+            } else {
+                active_ambient.insert(var);
+            }
+        }
+    }
+    superseded.retain(|var| !active_ambient.contains(var));
+    superseded
 }
 
 /// Remove every declared secret environment variable from `cmd` before re-injecting only
