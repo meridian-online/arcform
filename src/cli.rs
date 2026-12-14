@@ -904,16 +904,21 @@ pub enum SqlCmd {
     },
     /// Rewrite the model of an existing SQL step in place from new SQL: the step
     /// keeps its name, its place in arcform.yaml and its file. A statement `arc
-    /// sql recognise` reads as an operation is written as that operation's
-    /// generated model, header and operation record included. Any other
-    /// statement, an edit past what the step's operation covers among them, makes
-    /// the file your own SQL with no `-- generated:` line: a `SELECT`
-    /// behind `CREATE OR REPLACE TABLE "<step>" AS`, anything else as typed. A
-    /// script of several statements is written as typed. The SQL may be the
-    /// model's current text, edited: arc's header and its `CREATE OR REPLACE
-    /// TABLE` line are read off first. DuckDB parses the SQL before anything is
-    /// written; the file is replaced atomically and the text it held is kept in
-    /// its history. Runs nothing; `arc run` runs the step.
+    /// sql recognise` reads as an operation (including one preceded by leading
+    /// `LOAD` lines matching the operation's own extensions) is written as that
+    /// operation's generated model, header and operation record included, and
+    /// syncs the operation's own `extensions:` on the step in arcform.yaml while
+    /// keeping any user-declared extensions. Any other statement, an edit past
+    /// what the step's operation covers among them, makes the file your own SQL
+    /// with no `-- generated:` line: a `SELECT` behind `CREATE OR REPLACE TABLE
+    /// "<step>" AS`, anything else as typed, leaving `step.extensions` intact.
+    /// Any other script of several statements (including one with unrelated
+    /// leading `LOAD` lines) is written as typed. The SQL may be the model's
+    /// current text, edited: arc's header, its operation-emitted `LOAD` lines
+    /// and its `CREATE OR REPLACE TABLE` line are read off first. DuckDB parses
+    /// the SQL before anything is written; the file is replaced atomically and
+    /// the text it held is kept in its history. Runs nothing; `arc run` runs the
+    /// step.
     Rewrite {
         /// The new SQL: one statement or a script of several, as typed.
         #[arg(allow_hyphen_values = true)]
@@ -1025,6 +1030,11 @@ pub enum OperationCmd {
         /// Protocol directory (where arcform.yaml lives).
         #[arg(long, default_value = ".")]
         dir: PathBuf,
+
+        /// Print the recorded step (`step`, `model`, `notes`, and `extensions`
+        /// when non-empty) as JSON instead of text.
+        #[arg(long)]
+        json: bool,
     },
     /// Print what a step was recorded as, as JSON: the operation, the tables it
     /// reads and the arguments it was recorded with, read from the record its
@@ -3529,6 +3539,7 @@ fn dispatch_operation(cmd: OperationCmd, out: &mut impl Write) -> Result<()> {
             args,
             description,
             dir,
+            json,
         } => {
             // `--arg` gives strings; an argument the operation types `integer`
             // is turned into one here, as `arc mcp`'s JSON gives it. `--read`
@@ -3546,7 +3557,7 @@ fn dispatch_operation(cmd: OperationCmd, out: &mut impl Write) -> Result<()> {
                 arguments: &arguments,
                 description: description.as_deref(),
             };
-            operation_record(&dir, &request, &history, out)
+            operation_record(&dir, &request, &history, json, out)
         }
         OperationCmd::Read { step, dir } => {
             let answer = crate::record::read_step(&dir, &step)?;
@@ -3801,9 +3812,14 @@ fn operation_record(
     dir: &Path,
     request: &crate::record::OperationRequest,
     history: &LocalHistory,
+    json: bool,
     out: &mut impl Write,
 ) -> Result<()> {
     let recorded = crate::record::record_operation(dir, request, history)?;
+    if json {
+        writeln!(out, "{:#}", recorded.to_json(request.name))?;
+        return Ok(());
+    }
     writeln!(
         out,
         "recorded step {} as {} in {} — `arc run` runs it",
@@ -5093,7 +5109,8 @@ mod tests {
             arguments: &arguments,
             description: None,
         };
-        let err = operation_record(&dir, &request, &history, &mut FailingWriter).unwrap_err();
+        let err =
+            operation_record(&dir, &request, &history, false, &mut FailingWriter).unwrap_err();
         assert!(err.to_string().contains("stdout is closed"), "{err}");
     }
 
