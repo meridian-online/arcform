@@ -1,0 +1,2289 @@
+//! The session prelude: what a DuckDB process runs first to reach a Protocol's
+//! connections (`INSTALL`, `LOAD`, `CREATE TEMP SECRET` and `ATTACH`), and the
+//! environment variables and temp-file contents its caller sets up around it.
+//!
+//! Pure: it reads the environment its caller resolves and passes in, never the
+//! process's, and joins relative paths without touching the filesystem.
+
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+
+use super::{Connection, ConnectionType, ducklake_catalogue, is_windows_path, motherduck_field};
+use crate::error::{Error, Result};
+use crate::manifest::{Manifest, Step};
+
+/// The name a top-level non-DuckDB `engine:` is attached under when the manifest
+/// declares no connection named after that engine. A Protocol's name cannot start with
+/// `_`, so it never meets one.
+pub const IMPLICIT_ENGINE_ALIAS: &str = "_engine";
+
+/// What [`connection_prelude`] does with a connection it cannot attach.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreludeMode {
+    /// Fail on any missing declared credential or unavailable extension (used by `arc run`).
+    Strict,
+    /// Skip connections missing credentials or uninstalled extensions, recording each in
+    /// `skipped` (used by `arc sql query`, `arc table describe`, and offline Brightfield).
+    BestEffort,
+}
+
+/// How [`connection_prelude`] builds the prelude for the DuckDB process that runs it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreludeOptions {
+    pub mode: PreludeMode,
+    /// Force `READ_ONLY` on every `ATTACH` (except Redshift handles, which reject
+    /// `READ_ONLY` and require `READ_WRITE` on a read-only DuckDB).
+    pub force_read_only: bool,
+    /// Emit `INSTALL` statements (true for `arc run`, false for read-only inspection where
+    /// `autoinstall_known_extensions = false`).
+    pub include_install: bool,
+    /// Lowercased names/aliases of statically linked extensions whose `INSTALL` must be
+    /// omitted.
+    pub statically_linked: BTreeSet<String>,
+    /// Optional set of extensions already installed locally (used in `BestEffort` mode
+    /// when `include_install == false` to skip uninstalled extensions cleanly).
+    pub installed_extensions: Option<BTreeSet<String>>,
+}
+
+/// A DuckDB extension an attached connection needs, for extension vetting and pin checks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RequiredExtension {
+    /// The extension's name, as `INSTALL` and `LOAD` take it.
+    pub name: String,
+    /// `core`, `community`, or a vendor repository's alias (`aws`), as
+    /// `ExtensionEntry.repository` in the run contract names it.
+    pub repository: String,
+    /// The oldest DuckDB release the extension runs on, where it is newer than arc's own
+    /// floor.
+    pub min_duckdb: Option<String>,
+    /// The connection that needs it.
+    pub connection: String,
+}
+
+/// A connection as a run records it: its non-secret settings only, never a credential
+/// or the name of the variable holding one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConnectionDescriptor {
+    /// The connection's name under `connections:`, or [`IMPLICIT_ENGINE_ALIAS`].
+    pub name: String,
+    #[serde(rename = "type")]
+    pub r#type: ConnectionType,
+    /// Whether it is attached read-only.
+    pub read_only: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub database: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema: Option<String>,
+    /// The path as the manifest (or the environment, for an implicit connection) gives
+    /// it, not resolved against the Protocol's folder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub options: BTreeMap<String, String>,
+}
+
+/// A file a caller writes before running the prelude, and the variable bound to its path.
+/// Its `Debug` output names the variable and never shows the contents.
+#[derive(Clone, PartialEq, Eq)]
+pub struct PreludeTempFile {
+    /// Env var to bind to the written temp file path (for example
+    /// `GOOGLE_APPLICATION_CREDENTIALS`).
+    pub env_var: String,
+    /// File contents (for example raw BigQuery service-account JSON); callers write with
+    /// mode 0600 inside their temp dir.
+    pub contents: String,
+}
+
+/// A connection [`PreludeMode::BestEffort`] left unattached, and why.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkippedConnection {
+    pub name: String,
+    pub reason: String,
+}
+
+/// What a DuckDB process runs first to reach a Protocol's connections, and what its
+/// caller must set up around it. DuckDB keeps no `ATTACH` past the process that made it,
+/// so every process that reads an attached catalogue runs this first. Its `Debug` output
+/// keeps names and counts and leaves out the statements, values and file contents, which
+/// can carry credentials.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ConnectionPrelude {
+    /// Extension repository + `INSTALL` statements (empty when `include_install == false`
+    /// or all required extensions are statically linked).
+    pub install_statements: Vec<String>,
+    /// `LOAD`, `CREATE TEMP SECRET`, and `ATTACH` statements, in manifest connection order.
+    pub attach_statements: Vec<String>,
+    /// Environment variables callers must inject into the DuckDB process (for example
+    /// `MOTHERDUCK_TOKEN`, `GOOGLE_APPLICATION_CREDENTIALS`).
+    pub env_vars: BTreeMap<String, String>,
+    /// Temp files callers must materialise at mode 0600 before running the prelude (for
+    /// example raw BigQuery `service_account_json`).
+    pub temp_files: Vec<PreludeTempFile>,
+    /// Extensions required by attached connections, for extension-guard vetting and pin
+    /// checks.
+    pub required_extensions: Vec<RequiredExtension>,
+    /// Every resolved secret value embedded in secrets, env vars, or temp files, for
+    /// redaction and stderr scrubbing.
+    pub secret_values: Vec<String>,
+    /// Non-secret descriptors for `run.engine.connections`, one per connection, attached
+    /// or skipped.
+    pub descriptors: Vec<ConnectionDescriptor>,
+    /// Connections skipped in `BestEffort` mode, with human-readable reasons.
+    pub skipped: Vec<SkippedConnection>,
+}
+
+/// Why a `duckdb` or `ducklake` connection naming a MotherDuck database is not attached.
+const MOTHERDUCK_ELSEWHERE: &str = "the path names a MotherDuck database; declare it as its \
+     own connection with type: motherduck, which checks for a token before attaching";
+
+impl std::fmt::Debug for PreludeTempFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PreludeTempFile")
+            .field("env_var", &self.env_var)
+            .field(
+                "contents",
+                &format_args!("<{} bytes redacted>", self.contents.len()),
+            )
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for ConnectionPrelude {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let count = |n: usize| format!("<{n} redacted>");
+        f.debug_struct("ConnectionPrelude")
+            .field(
+                "install_statements",
+                &format_args!("{}", count(self.install_statements.len())),
+            )
+            .field(
+                "attach_statements",
+                &format_args!("{}", count(self.attach_statements.len())),
+            )
+            .field("env_vars", &self.env_vars.keys().collect::<Vec<_>>())
+            .field("temp_files", &self.temp_files)
+            .field("required_extensions", &self.required_extensions)
+            .field(
+                "secret_values",
+                &format_args!("{}", count(self.secret_values.len())),
+            )
+            .field("descriptors", &self.descriptors)
+            .field("skipped", &self.skipped)
+            .finish()
+    }
+}
+
+/// A DuckDB extension the prelude's SQL depends on.
+#[derive(Clone, Copy)]
+struct ExtensionSpec {
+    name: &'static str,
+    repository: &'static str,
+    min_duckdb: Option<&'static str>,
+    /// Every name DuckDB may list it under in `duckdb_extensions()`.
+    aliases: &'static [&'static str],
+}
+
+const fn ext(
+    name: &'static str,
+    repository: &'static str,
+    min_duckdb: Option<&'static str>,
+    aliases: &'static [&'static str],
+) -> ExtensionSpec {
+    ExtensionSpec {
+        name,
+        repository,
+        min_duckdb,
+        aliases,
+    }
+}
+
+/// Needed by a `CREATE SECRET (TYPE aws, ...)`.
+const AWS: ExtensionSpec = ext("aws", "core", None, &["aws"]);
+/// Needed by a `CREATE SECRET (TYPE s3, ...)` and by an `s3://` or `http(s)://` path.
+const HTTPFS: ExtensionSpec = ext("httpfs", "core", None, &["httpfs"]);
+
+/// The extension a connection type attaches through, if any.
+fn extension_for(kind: ConnectionType) -> Option<ExtensionSpec> {
+    Some(match kind {
+        ConnectionType::Duckdb => return None,
+        ConnectionType::Postgres => {
+            ext("postgres", "core", None, &["postgres", "postgres_scanner"])
+        }
+        ConnectionType::Mysql => ext("mysql", "core", None, &["mysql", "mysql_scanner"]),
+        ConnectionType::Sqlite => ext(
+            "sqlite",
+            "core",
+            None,
+            &["sqlite", "sqlite_scanner", "sqlite3"],
+        ),
+        ConnectionType::Ducklake => ext("ducklake", "core", None, &["ducklake"]),
+        ConnectionType::Motherduck => ext("motherduck", "core", None, &["motherduck"]),
+        ConnectionType::Bigquery => ext("bigquery", "community", None, &["bigquery"]),
+        ConnectionType::Snowflake => ext("snowflake", "community", None, &["snowflake"]),
+        ConnectionType::Athena => ext("athena", "aws", Some("2.0.1"), &["athena"]),
+        ConnectionType::Redshift => ext("redshift", "aws", Some("2.0.1"), &["redshift"]),
+    })
+}
+
+/// The credential slot an ambient secret variable stands in for: a connection that declares
+/// that slot under `credentials:` hands its extension the value itself, and the variable
+/// goes unread.
+pub(crate) fn ambient_secret_slot(var: &str) -> &'static str {
+    match var {
+        "PGPASSWORD" | "MYSQL_PWD" | "SNOWFLAKE_PASSWORD" => "password",
+        "PGOAUTHTOKEN" => "oauth_token",
+        "MOTHERDUCK_TOKEN" | "motherduck_token" | "SNOWFLAKE_TOKEN" => "token",
+        "SNOWFLAKE_PRIVATE_KEY" => "private_key",
+        "AWS_ACCESS_KEY_ID" => "key_id",
+        "AWS_SECRET_ACCESS_KEY" => "secret",
+        "AWS_SESSION_TOKEN" => "session_token",
+        _ => "",
+    }
+}
+
+/// Whether `path` is read over the network through `httpfs`.
+fn is_http_or_s3(path: &str) -> bool {
+    ["s3://", "http://", "https://"]
+        .iter()
+        .any(|scheme| path.starts_with(scheme))
+}
+
+/// The environment variables whose values a connection of `conn_type` may take from the
+/// process when the manifest names none, which a run must treat as secrets.
+pub(crate) fn ambient_secret_env_vars(conn_type: ConnectionType) -> &'static [&'static str] {
+    match conn_type {
+        ConnectionType::Postgres => &["PGPASSWORD", "PGOAUTHTOKEN"],
+        ConnectionType::Mysql => &["MYSQL_PWD"],
+        ConnectionType::Motherduck => &["MOTHERDUCK_TOKEN", "motherduck_token"],
+        ConnectionType::Snowflake => &[
+            "SNOWFLAKE_PASSWORD",
+            "SNOWFLAKE_PRIVATE_KEY",
+            "SNOWFLAKE_TOKEN",
+        ],
+        ConnectionType::Ducklake | ConnectionType::Athena | ConnectionType::Redshift => &[
+            "AWS_ACCESS_KEY_ID",
+            "AWS_SECRET_ACCESS_KEY",
+            "AWS_SESSION_TOKEN",
+        ],
+        ConnectionType::Sqlite | ConnectionType::Duckdb | ConnectionType::Bigquery => &[],
+    }
+}
+
+/// The non-secret environment variables a type's extension reads for ambient
+/// settings, which an implicit connection passes on to the DuckDB process.
+fn ambient_setting_env_vars(conn_type: ConnectionType) -> &'static [&'static str] {
+    match conn_type {
+        ConnectionType::Postgres => &[
+            "PGHOST",
+            "PGPORT",
+            "PGDATABASE",
+            "PGUSER",
+            "PGSSLMODE",
+            "PGPASSFILE",
+        ],
+        ConnectionType::Mysql => &[
+            "MYSQL_HOST",
+            "MYSQL_TCP_PORT",
+            "MYSQL_DATABASE",
+            "MYSQL_USER",
+        ],
+        ConnectionType::Bigquery => &["GOOGLE_APPLICATION_CREDENTIALS", "GOOGLE_CLOUD_PROJECT"],
+        ConnectionType::Athena | ConnectionType::Redshift => &[
+            "AWS_PROFILE",
+            "AWS_REGION",
+            "AWS_DEFAULT_REGION",
+            "AWS_CONFIG_FILE",
+            "AWS_SHARED_CREDENTIALS_FILE",
+        ],
+        // Snowflake's settings are read into its secret; the others have no implicit form.
+        _ => &[],
+    }
+}
+
+/// The connection a step's query runs on: its own `connection:`; else, for a `sql:`
+/// step under a top-level non-DuckDB `engine:`, the connection named after that engine,
+/// or [`IMPLICIT_ENGINE_ALIAS`] when there is none. Checks, measures and other steps
+/// without `connection:` run on the Protocol's own DuckDB database.
+pub(crate) fn resolved_step_connection<'a>(
+    manifest: &'a Manifest,
+    step: &'a Step,
+) -> Option<(&'a str, ConnectionType)> {
+    if let Some(name) = step.connection.as_deref() {
+        let (key, conn) = manifest.connections.get_key_value(name)?;
+        return Some((key.as_str(), conn.r#type));
+    }
+    if step.sql.is_none() || crate::introspect::engine_is_duckdb(&manifest.engine) {
+        return None;
+    }
+    let kind = ConnectionType::from_engine_name(&manifest.engine)?;
+    match manifest.connections.get_key_value(kind.canonical_name()) {
+        Some((key, conn)) => Some((key.as_str(), conn.r#type)),
+        None => Some((IMPLICIT_ENGINE_ALIAS, kind)),
+    }
+}
+
+/// Build the prelude that attaches `manifest`'s connections, and the implicit
+/// [`IMPLICIT_ENGINE_ALIAS`] connection where a top-level `engine:` calls for one.
+///
+/// Pure: credentials and implicit settings are read from `env` (the resolved `dotenv:`
+/// and process environment), never from the process itself, and relative paths are
+/// joined to `protocol_dir` without touching the filesystem. Secret values go into
+/// `CREATE TEMP SECRET`, `env_vars` or `temp_files`, never into an `ATTACH` string or a
+/// descriptor, and each is listed in `secret_values`.
+pub fn connection_prelude(
+    manifest: &Manifest,
+    protocol_dir: &Path,
+    env: &HashMap<String, String>,
+    options: &PreludeOptions,
+) -> Result<ConnectionPrelude> {
+    let mut out = ConnectionPrelude {
+        install_statements: Vec::new(),
+        attach_statements: Vec::new(),
+        env_vars: BTreeMap::new(),
+        temp_files: Vec::new(),
+        required_extensions: Vec::new(),
+        secret_values: Vec::new(),
+        descriptors: Vec::new(),
+        skipped: Vec::new(),
+    };
+
+    // A blank value is an unset one: an empty `MOTHERDUCK_TOKEN` (a CI secret that was
+    // never set, expanded) must be refused as missing, not handed to DuckDB, which would
+    // fall back to a browser login. Every credential and setting below reads this view.
+    let env: HashMap<String, String> = env
+        .iter()
+        .filter(|(_, value)| !value.trim().is_empty())
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .collect();
+    let env = &env;
+
+    let implicit = implicit_engine_connection(manifest, env);
+    let declared = manifest
+        .connections
+        .iter()
+        .map(|(name, conn)| (name.as_str(), Cow::Borrowed(conn), None));
+    let implicit = implicit
+        .into_iter()
+        .map(|(conn, missing)| (IMPLICIT_ENGINE_ALIAS, Cow::Owned(conn), missing));
+
+    for (name, conn, missing) in declared.chain(implicit) {
+        out.descriptors.push(descriptor(name, &conn, options));
+        let implicit = name == IMPLICIT_ENGINE_ALIAS;
+        let attached = match missing {
+            Some(reason) => Err(reason),
+            None => attach(name, &conn, implicit, protocol_dir, env, options, &out),
+        };
+        match attached {
+            Ok(attached) => out.absorb(attached),
+            Err(reason) => match options.mode {
+                PreludeMode::Strict => {
+                    return Err(Error::ConnectionUnavailable {
+                        connection: name.to_string(),
+                        reason,
+                    });
+                }
+                PreludeMode::BestEffort => out.skipped.push(SkippedConnection {
+                    name: name.to_string(),
+                    reason,
+                }),
+            },
+        }
+    }
+    Ok(out)
+}
+
+/// What one connection adds to the prelude, merged only once all of it is built.
+struct Attached {
+    /// Each extension's `INSTALL` (empty when none is due) and the requirement it records.
+    extensions: Vec<(String, RequiredExtension)>,
+    statements: Vec<String>,
+    env_vars: Vec<(String, String)>,
+    temp_files: Vec<PreludeTempFile>,
+    secrets: Vec<String>,
+}
+
+impl ConnectionPrelude {
+    fn absorb(&mut self, attached: Attached) {
+        for (install, required) in attached.extensions {
+            let load = format!("LOAD {};", required.name);
+            if !install.is_empty() && !self.install_statements.contains(&install) {
+                self.install_statements.push(install);
+            }
+            if !self.attach_statements.contains(&load) {
+                self.attach_statements.push(load);
+            }
+            self.required_extensions.push(required);
+        }
+        self.attach_statements.extend(attached.statements);
+        self.env_vars.extend(attached.env_vars);
+        for file in attached.temp_files {
+            if !self.temp_files.contains(&file) {
+                self.temp_files.push(file);
+            }
+        }
+        for secret in attached.secrets {
+            if !secret.is_empty() && !self.secret_values.contains(&secret) {
+                self.secret_values.push(secret);
+            }
+        }
+    }
+
+    /// The value already bound to `var`, by an env var or a temp file.
+    fn bound(&self, var: &str) -> Option<&str> {
+        self.env_vars.get(var).map(String::as_str).or_else(|| {
+            self.temp_files
+                .iter()
+                .find(|f| f.env_var == var)
+                .map(|f| f.contents.as_str())
+        })
+    }
+}
+
+/// The connection a top-level non-DuckDB `engine:` implies, built from `env`, with the
+/// reason it cannot be attached when a setting it needs is unset. `None` when no `sql:`
+/// step resolves to [`IMPLICIT_ENGINE_ALIAS`].
+fn implicit_engine_connection(
+    manifest: &Manifest,
+    env: &HashMap<String, String>,
+) -> Option<(Connection, Option<String>)> {
+    let kind =
+        manifest
+            .steps
+            .iter()
+            .find_map(|step| match resolved_step_connection(manifest, step) {
+                Some((IMPLICIT_ENGINE_ALIAS, kind)) => Some(kind),
+                _ => None,
+            })?;
+    let var = |name: &str| env.get(name).cloned();
+    let mut conn = Connection {
+        r#type: kind,
+        host: None,
+        port: None,
+        database: None,
+        schema: None,
+        path: None,
+        read_only: None,
+        options: BTreeMap::new(),
+        credentials: BTreeMap::new(),
+    };
+    let engine = kind.canonical_name();
+    let unset = |what: &str, var: &str| {
+        Some(format!(
+            "engine: {engine} reads {what} from {var}, which is set in neither dotenv: nor \
+             the environment; set it, or declare connections.{engine}"
+        ))
+    };
+    let region = var("AWS_REGION").or_else(|| var("AWS_DEFAULT_REGION"));
+    let missing = match kind {
+        ConnectionType::Postgres | ConnectionType::Mysql => None,
+        ConnectionType::Sqlite => {
+            conn.path = var("ARC_SQLITE_PATH");
+            conn.path
+                .is_none()
+                .then(|| unset("the SQLite file", "ARC_SQLITE_PATH"))
+                .flatten()
+        }
+        ConnectionType::Bigquery => {
+            conn.database = var("GOOGLE_CLOUD_PROJECT");
+            conn.database
+                .is_none()
+                .then(|| unset("the Google Cloud project", "GOOGLE_CLOUD_PROJECT"))
+                .flatten()
+        }
+        ConnectionType::Snowflake => {
+            conn.host = var("SNOWFLAKE_ACCOUNT");
+            conn.database = var("SNOWFLAKE_DATABASE");
+            if env.contains_key("SNOWFLAKE_USER") {
+                conn.credentials
+                    .insert("user".into(), "SNOWFLAKE_USER".into());
+            }
+            // One way to sign in, by a fixed precedence: key pair, then token, then
+            // password.
+            if let Some((slot, name)) = [
+                ("private_key", "SNOWFLAKE_PRIVATE_KEY"),
+                ("token", "SNOWFLAKE_TOKEN"),
+                ("password", "SNOWFLAKE_PASSWORD"),
+            ]
+            .into_iter()
+            .find(|(_, name)| env.contains_key(*name))
+            {
+                conn.credentials.insert(slot.into(), name.into());
+            }
+            conn.host
+                .is_none()
+                .then(|| unset("the account", "SNOWFLAKE_ACCOUNT"))
+                .flatten()
+        }
+        ConnectionType::Athena | ConnectionType::Redshift => {
+            if let Some(region) = &region {
+                conn.options.insert("region".into(), region.clone());
+            }
+            if kind == ConnectionType::Athena {
+                if let Some(workgroup) = var("ARC_ATHENA_WORKGROUP") {
+                    conn.options.insert("workgroup".into(), workgroup);
+                }
+            } else {
+                conn.path = var("ARC_REDSHIFT_TARGET");
+            }
+            if region.is_none() {
+                unset("the region", "AWS_REGION (or AWS_DEFAULT_REGION)")
+            } else if kind == ConnectionType::Redshift && conn.path.is_none() {
+                unset("the cluster or workgroup", "ARC_REDSHIFT_TARGET")
+            } else {
+                None
+            }
+        }
+        ConnectionType::Duckdb | ConnectionType::Ducklake | ConnectionType::Motherduck => {
+            Some(format!(
+                "engine: {engine} has no settings arc can take from the environment; \
+                 declare connections.{engine}"
+            ))
+        }
+    };
+    Some((conn, missing))
+}
+
+fn descriptor(name: &str, conn: &Connection, options: &PreludeOptions) -> ConnectionDescriptor {
+    ConnectionDescriptor {
+        name: name.to_string(),
+        r#type: conn.r#type,
+        read_only: attached_read_only(conn, options),
+        host: conn.host.clone(),
+        port: conn.port,
+        database: conn.database.clone(),
+        schema: conn.schema.clone(),
+        path: conn.path.clone(),
+        options: conn.options.clone(),
+    }
+}
+
+/// Whether the connection is attached `READ_ONLY`. A Redshift handle never is: it takes
+/// no `READ_ONLY`, and is attached `READ_WRITE` from a read-only DuckDB database.
+fn attached_read_only(conn: &Connection, options: &PreludeOptions) -> bool {
+    conn.r#type != ConnectionType::Redshift
+        && (options.force_read_only || conn.read_only.unwrap_or(true))
+}
+
+/// Build one connection's part of the prelude, or say why it cannot be attached.
+fn attach(
+    name: &str,
+    conn: &Connection,
+    implicit: bool,
+    protocol_dir: &Path,
+    env: &HashMap<String, String>,
+    options: &PreludeOptions,
+    so_far: &ConnectionPrelude,
+) -> std::result::Result<Attached, String> {
+    let kind = conn.r#type;
+    let type_name = kind.canonical_name();
+    let mut needs: Vec<ExtensionSpec> = extension_for(kind).into_iter().collect();
+    // Every declared slot must resolve: a slot left out is how ambient auth is asked for.
+    let mut creds: BTreeMap<&str, String> = BTreeMap::new();
+    for (slot, var) in &conn.credentials {
+        match env.get(var) {
+            Some(value) => {
+                creds.insert(slot.as_str(), value.clone());
+            }
+            None => {
+                return Err(format!(
+                    "credentials.{slot} names {var}, which is set in neither dotenv: nor the \
+                     environment; set it, or remove the slot to let the {type_name} extension \
+                     use ambient auth"
+                ));
+            }
+        }
+    }
+    let one_of = |slots: &[&str]| -> std::result::Result<(), String> {
+        let set: Vec<&str> = slots
+            .iter()
+            .copied()
+            .filter(|s| creds.contains_key(s))
+            .collect();
+        if set.len() > 1 {
+            return Err(format!(
+                "credentials: names both {}; a {type_name} connection takes only one of \
+                 them, so remove the others",
+                set.join(" and ")
+            ));
+        }
+        Ok(())
+    };
+
+    let secret_name = format!("__arc_conn_{name}");
+    let read_only = attached_read_only(conn, options);
+    let alias = sql_ident(name);
+    let option = |key: &str| conn.options.get(key).map(String::as_str);
+    let mut secret: Vec<String> = Vec::new();
+    let mut attach_target = String::new();
+    let mut attach_options: Vec<String> = Vec::new();
+    let mut env_vars: Vec<(String, String)> = Vec::new();
+    let mut temp_files: Vec<PreludeTempFile> = Vec::new();
+    let mut secrets: Vec<String> = Vec::new();
+
+    // Validation refuses this; a hand-built connection must not slip past the token
+    // check a motherduck connection makes.
+    if motherduck_field(conn).is_some() {
+        return Err(MOTHERDUCK_ELSEWHERE.into());
+    }
+
+    match kind {
+        ConnectionType::Postgres | ConnectionType::Mysql => {
+            let postgres = kind == ConnectionType::Postgres;
+            let password = if postgres {
+                // A bearer token travels to libpq as the password.
+                one_of(&["password", "oauth_token"])?;
+                creds.get("password").or_else(|| creds.get("oauth_token"))
+            } else {
+                creds.get("password")
+            };
+            let (db_key, option_keys): (&str, &[(&str, &str)]) = if postgres {
+                (
+                    "dbname",
+                    &[
+                        ("connect_timeout", "connect_timeout"),
+                        ("sslmode", "sslmode"),
+                    ],
+                )
+            } else {
+                (
+                    "database",
+                    &[("ssl_ca", "SSL_CA"), ("ssl_mode", "SSL_MODE")],
+                )
+            };
+            if conn.credentials.is_empty() {
+                let mut pairs: Vec<(&str, String)> = Vec::new();
+                if let Some(host) = &conn.host {
+                    pairs.push(("host", host.clone()));
+                }
+                if let Some(port) = conn.port {
+                    pairs.push(("port", port.to_string()));
+                }
+                if let Some(db) = &conn.database {
+                    pairs.push((db_key, db.clone()));
+                }
+                for (key, _) in option_keys {
+                    if let Some(value) = option(key) {
+                        pairs.push((key, value.to_string()));
+                    }
+                }
+                // The connection `engine: postgres` implies takes its connect timeout from
+                // PGCONNECT_TIMEOUT in the resolved environment, so a value set only in
+                // dotenv: still bounds the connect. Kept out of its descriptor, which
+                // records what the manifest says.
+                if postgres
+                    && implicit
+                    && option("connect_timeout").is_none()
+                    && let Some(timeout) = env.get("PGCONNECT_TIMEOUT")
+                {
+                    pairs.push(("connect_timeout", timeout.clone()));
+                }
+                attach_target = conninfo(&pairs);
+            } else {
+                secret.push(format!("TYPE {type_name}"));
+                push_param(&mut secret, "HOST", conn.host.as_deref());
+                if let Some(port) = conn.port {
+                    secret.push(format!("PORT {port}"));
+                }
+                push_param(&mut secret, "DATABASE", conn.database.as_deref());
+                push_param(&mut secret, "USER", creds.get("user").map(String::as_str));
+                push_param(&mut secret, "PASSWORD", password.map(String::as_str));
+                if postgres {
+                    // libpq settings the secret has no parameter for ride in the
+                    // connection string, which holds nothing secret.
+                    let pairs: Vec<(&str, String)> = option_keys
+                        .iter()
+                        .filter_map(|(key, _)| option(key).map(|v| (*key, v.to_string())))
+                        .collect();
+                    attach_target = conninfo(&pairs);
+                } else {
+                    for (key, param) in option_keys {
+                        push_param(&mut secret, param, option(key));
+                    }
+                }
+                secrets.extend(password.cloned());
+            }
+            attach_options.push(format!("TYPE {type_name}"));
+            if !secret.is_empty() {
+                attach_options.push(format!("SECRET {secret_name}"));
+            }
+            if postgres && let Some(schema) = &conn.schema {
+                attach_options.push(format!("SCHEMA {}", sql_lit(schema)));
+            }
+        }
+        ConnectionType::Sqlite | ConnectionType::Duckdb => {
+            let Some(path) = conn.path.as_deref() else {
+                return Err(format!("a {type_name} connection needs path:"));
+            };
+            attach_target = local_path(protocol_dir, path, kind.is_local_file(Some(path)));
+            // A sqlite path is always a file here; only a duckdb file can be remote.
+            if kind == ConnectionType::Duckdb && is_http_or_s3(path) {
+                needs.push(HTTPFS);
+            }
+            if kind == ConnectionType::Sqlite {
+                attach_options.push("TYPE sqlite".into());
+            }
+        }
+        ConnectionType::Ducklake => {
+            let Some(path) = conn.path.as_deref() else {
+                return Err(
+                    "a ducklake connection needs path: the catalogue's metadata database".into(),
+                );
+            };
+            let path = ducklake_catalogue(path);
+            let local = kind.is_local_file(Some(path));
+            attach_target = format!("ducklake:{}", local_path(protocol_dir, path, local));
+            let data_path = option("data_path").map(|p| {
+                let local = !p.contains(':') || is_windows_path(p);
+                local_path(protocol_dir, p, local)
+            });
+            if let Some(data_path) = &data_path {
+                attach_options.push(format!("DATA_PATH {}", sql_lit(data_path)));
+            }
+            if is_http_or_s3(path) || data_path.as_deref().is_some_and(is_http_or_s3) {
+                needs.push(HTTPFS);
+            }
+            if !creds.is_empty() {
+                // An unscoped S3 secret would answer every S3 read in the process, so
+                // two lakes' keys could cross. The scope is what ties it to this lake.
+                let Some(scope) = data_path.as_deref().filter(|p| p.starts_with("s3://")) else {
+                    return Err(
+                        "credentials: on a ducklake connection need options.data_path set to \
+                         the lake's remote data location (s3://...), which scopes the keys \
+                         to this lake alone"
+                            .into(),
+                    );
+                };
+                // The ATTACH names no secret: DuckDB picks an S3 secret for each read by
+                // the longest SCOPE that prefixes the path, which this one does.
+                secret.push("TYPE s3".into());
+                push_aws_keys(&mut secret, &creds);
+                push_param(&mut secret, "SCOPE", Some(scope));
+                secrets.extend(creds.values().cloned());
+                needs.push(HTTPFS);
+            }
+        }
+        ConnectionType::Motherduck => {
+            // Path before database, skipping a blank one; a name already carrying `md:` or
+            // `motherduck:`, in any case, is written once as `md:<name>`.
+            fn named(v: &Option<String>) -> Option<&str> {
+                v.as_deref().map(str::trim).filter(|v| !v.is_empty())
+            }
+            let Some(name) = named(&conn.path).or_else(|| named(&conn.database)) else {
+                return Err("a motherduck connection needs database: or path:".into());
+            };
+            let bare = ["md:", "motherduck:"]
+                .iter()
+                .find_map(|prefix| {
+                    name.get(..prefix.len())
+                        .filter(|head| head.eq_ignore_ascii_case(prefix))
+                        .map(|_| &name[prefix.len()..])
+                })
+                .unwrap_or(name);
+            attach_target = format!("md:{bare}");
+            // Without a token the motherduck extension opens a browser login, which an
+            // unattended run must never do.
+            let token = creds.get("token").or_else(|| {
+                env.get("MOTHERDUCK_TOKEN")
+                    .or_else(|| env.get("motherduck_token"))
+            });
+            let Some(token) = token else {
+                return Err(
+                    "no MotherDuck token is set; name the variable holding one under \
+                    credentials.token, or set MOTHERDUCK_TOKEN"
+                        .into(),
+                );
+            };
+            env_vars.push(("MOTHERDUCK_TOKEN".into(), token.clone()));
+            secrets.push(token.clone());
+        }
+        ConnectionType::Bigquery => {
+            let Some(project) = conn.database.as_deref() else {
+                return Err(
+                    "a bigquery connection needs database: the Google Cloud project".into(),
+                );
+            };
+            let mut pairs = vec![("project", project.to_string())];
+            if let Some(dataset) = &conn.schema {
+                pairs.push(("dataset", dataset.clone()));
+            }
+            if let Some(billing) = option("billing_project") {
+                pairs.push(("billing_project", billing.to_string()));
+            }
+            attach_target = conninfo(&pairs);
+            attach_options.push("TYPE bigquery".into());
+            one_of(&["service_account_path", "service_account_json"])?;
+            let key = "GOOGLE_APPLICATION_CREDENTIALS";
+            if let Some(path) = creds.get("service_account_path") {
+                env_vars.push((key.into(), path.clone()));
+            } else if let Some(json) = creds.get("service_account_json") {
+                if json.trim_start().starts_with('{') {
+                    temp_files.push(PreludeTempFile {
+                        env_var: key.into(),
+                        contents: json.clone(),
+                    });
+                    secrets.push(json.clone());
+                } else {
+                    env_vars.push((key.into(), json.clone()));
+                }
+            }
+        }
+        ConnectionType::Snowflake => {
+            let Some(account) = conn.host.as_deref() else {
+                return Err("a snowflake connection needs host: the account identifier".into());
+            };
+            one_of(&["password", "private_key", "token"])?;
+            let cred = |slot: &str| creds.get(slot).map(String::as_str);
+            secret.push("TYPE snowflake".into());
+            push_param(&mut secret, "ACCOUNT", Some(account));
+            push_param(&mut secret, "USER", cred("user"));
+            if cred("private_key").is_some() {
+                secret.push("AUTH_TYPE 'key_pair'".into());
+                push_param(&mut secret, "PRIVATE_KEY", cred("private_key"));
+                push_param(
+                    &mut secret,
+                    "PRIVATE_KEY_PASSPHRASE",
+                    cred("private_key_password"),
+                );
+            } else if cred("token").is_some() {
+                secret.push("AUTH_TYPE 'oauth'".into());
+                push_param(&mut secret, "TOKEN", cred("token"));
+            } else {
+                push_param(&mut secret, "PASSWORD", cred("password"));
+            }
+            push_param(&mut secret, "DATABASE", conn.database.as_deref());
+            push_param(&mut secret, "SCHEMA", conn.schema.as_deref());
+            push_param(&mut secret, "WAREHOUSE", option("warehouse"));
+            push_param(&mut secret, "ROLE", option("role"));
+            for slot in ["password", "private_key", "private_key_password", "token"] {
+                secrets.extend(creds.get(slot).cloned());
+            }
+            attach_options.push("TYPE snowflake".into());
+            attach_options.push(format!("SECRET {secret_name}"));
+        }
+        ConnectionType::Athena | ConnectionType::Redshift => {
+            secret.push("TYPE aws".into());
+            if creds.is_empty() {
+                secret.push("PROVIDER credential_chain".into());
+            }
+            push_aws_keys(&mut secret, &creds);
+            push_param(&mut secret, "REGION", option("region"));
+            needs.push(AWS);
+            secrets.extend(creds.values().cloned());
+            attach_target = conn
+                .path
+                .clone()
+                .or_else(|| conn.database.clone())
+                .unwrap_or_default();
+            attach_options.push(format!("TYPE {type_name}"));
+            attach_options.push(format!("SECRET {secret_name}"));
+            push_param(&mut attach_options, "WORKGROUP", option("workgroup"));
+        }
+    }
+
+    // A Redshift handle takes no READ_ONLY, and needs READ_WRITE to attach from a
+    // read-only DuckDB database.
+    if kind == ConnectionType::Redshift {
+        if options.force_read_only {
+            attach_options.push("READ_WRITE".into());
+        }
+    } else if read_only {
+        attach_options.push("READ_ONLY".into());
+    }
+
+    // An implicit connection authenticates from the environment, and dotenv: values
+    // reach the DuckDB process only through env_vars.
+    if implicit {
+        // Implicit Snowflake reads its one chosen sign-in into its secret; the others stay
+        // out of the process.
+        let secret_vars = if kind == ConnectionType::Snowflake {
+            &[]
+        } else {
+            ambient_secret_env_vars(kind)
+        };
+        for var in ambient_setting_env_vars(kind).iter().chain(secret_vars) {
+            if let Some(value) = env.get(*var) {
+                env_vars.push((var.to_string(), value.clone()));
+                if secret_vars.contains(var) {
+                    secrets.push(value.clone());
+                }
+            }
+        }
+    }
+
+    for (var, value) in env_vars
+        .iter()
+        .map(|(var, value)| (var.as_str(), value.as_str()))
+        .chain(
+            temp_files
+                .iter()
+                .map(|f| (f.env_var.as_str(), f.contents.as_str())),
+        )
+    {
+        if so_far.bound(var).is_some_and(|bound| bound != value) {
+            return Err(format!(
+                "another connection already sets {var} to a different value, and one DuckDB \
+                 process holds only one; attach them in separate steps"
+            ));
+        }
+    }
+
+    let mut extensions = Vec::new();
+    for ext in needs {
+        let linked = ext
+            .aliases
+            .iter()
+            .any(|a| options.statically_linked.contains(*a));
+        if !options.include_install
+            && !linked
+            && let Some(installed) = &options.installed_extensions
+            && !ext.aliases.iter().any(|a| installed.contains(*a))
+        {
+            return Err(format!(
+                "the {} extension it needs is not installed; `arc run` installs it",
+                ext.name
+            ));
+        }
+        let install = match (options.include_install && !linked, ext.repository) {
+            (false, _) => String::new(),
+            (true, "core") => format!("INSTALL {};", ext.name),
+            (true, repository) => format!("INSTALL {} FROM {repository};", ext.name),
+        };
+        let required = RequiredExtension {
+            name: ext.name.to_string(),
+            repository: ext.repository.to_string(),
+            min_duckdb: ext.min_duckdb.map(str::to_string),
+            connection: name.to_string(),
+        };
+        if !extensions
+            .iter()
+            .any(|(_, r): &(String, RequiredExtension)| r == &required)
+        {
+            extensions.push((install, required));
+        }
+    }
+
+    let mut statements = Vec::new();
+    if !secret.is_empty() {
+        statements.push(format!(
+            "CREATE TEMP SECRET {secret_name} ({});",
+            secret.join(", ")
+        ));
+    }
+    let attach_options = if attach_options.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", attach_options.join(", "))
+    };
+    statements.push(format!(
+        "ATTACH {} AS {alias}{attach_options};",
+        sql_lit(&attach_target)
+    ));
+
+    Ok(Attached {
+        extensions,
+        statements,
+        env_vars,
+        temp_files,
+        secrets,
+    })
+}
+
+/// Push an AWS-style key's `KEY_ID`, `SECRET` and `SESSION_TOKEN`, where set.
+fn push_aws_keys(params: &mut Vec<String>, creds: &BTreeMap<&str, String>) {
+    for (slot, key) in [
+        ("key_id", "KEY_ID"),
+        ("secret", "SECRET"),
+        ("session_token", "SESSION_TOKEN"),
+    ] {
+        push_param(params, key, creds.get(slot).map(String::as_str));
+    }
+}
+
+/// Push `KEY 'value'` onto a secret's or an `ATTACH`'s parameter list, when there is one.
+fn push_param(params: &mut Vec<String>, key: &str, value: Option<&str>) {
+    if let Some(value) = value {
+        params.push(format!("{key} {}", sql_lit(value)));
+    }
+}
+
+/// A relative local path joined to the Protocol's folder, lexically; anything else as
+/// written.
+fn local_path(protocol_dir: &Path, path: &str, local: bool) -> String {
+    if local && !Path::new(path).is_absolute() && !is_windows_path(path) {
+        protocol_dir.join(path).to_string_lossy().into_owned()
+    } else {
+        path.to_string()
+    }
+}
+
+/// A `key=value key=value` connection string, each value quoted libpq's way when it is
+/// empty or holds whitespace, a control character, a quote or a backslash (libpq splits
+/// on any whitespace).
+fn conninfo(pairs: &[(&str, String)]) -> String {
+    pairs
+        .iter()
+        .map(|(key, value)| {
+            let plain =
+                |c: char| !(c.is_whitespace() || c.is_control() || matches!(c, '\'' | '\\'));
+            if !value.is_empty() && value.chars().all(plain) {
+                format!("{key}={value}")
+            } else {
+                let escaped = value.replace('\\', "\\\\").replace('\'', "\\'");
+                format!("{key}='{escaped}'")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// A SQL string literal, `'` doubled.
+fn sql_lit(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "''"))
+}
+
+/// A SQL identifier, `"` doubled.
+fn sql_ident(value: &str) -> String {
+    format!("\"{}\"", value.replace('"', "\"\""))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const HEAD: &str = "name: shop\nsteps:\n  - name: a\n    sql: a.sql\n";
+
+    fn load(yaml: &str) -> Result<Manifest> {
+        Manifest::from_yaml_str(yaml)
+    }
+
+    fn with_connection(block: &str) -> String {
+        format!("name: shop\nconnections:\n{block}steps:\n  - name: a\n    sql: a.sql\n")
+    }
+
+    const PROTOCOL_DIR: &str = "/work/shop";
+
+    fn env(pairs: &[(&str, &str)]) -> HashMap<String, String> {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    fn strict() -> PreludeOptions {
+        PreludeOptions {
+            mode: PreludeMode::Strict,
+            force_read_only: false,
+            include_install: true,
+            statically_linked: BTreeSet::new(),
+            installed_extensions: None,
+        }
+    }
+
+    fn best_effort() -> PreludeOptions {
+        PreludeOptions {
+            mode: PreludeMode::BestEffort,
+            ..strict()
+        }
+    }
+
+    fn prelude(
+        yaml: &str,
+        vars: &[(&str, &str)],
+        options: &PreludeOptions,
+    ) -> Result<ConnectionPrelude> {
+        let manifest = load(yaml).expect("manifest loads");
+        connection_prelude(&manifest, Path::new(PROTOCOL_DIR), &env(vars), options)
+    }
+
+    fn attaches(p: &ConnectionPrelude) -> Vec<&str> {
+        p.attach_statements
+            .iter()
+            .map(String::as_str)
+            .filter(|s| s.starts_with("ATTACH"))
+            .collect()
+    }
+
+    const POSTGRES_WITH_CREDENTIALS: &str = "name: shop
+connections:
+  app_db:
+    type: postgres
+    host: db.internal
+    port: 5432
+    database: app
+    credentials:
+      user: PG_USER
+      password: PG_PASSWORD
+steps:
+  - name: a
+    sql: a.sql
+";
+
+    #[test]
+    fn postgres_prelude_uses_temp_secret_never_inline_password() {
+        let password = "s3cr'et";
+        let p = prelude(
+            POSTGRES_WITH_CREDENTIALS,
+            &[("PG_USER", "analyst"), ("PG_PASSWORD", password)],
+            &strict(),
+        )
+        .expect("builds");
+        assert_eq!(p.install_statements, ["INSTALL postgres;"]);
+        assert_eq!(
+            p.attach_statements,
+            [
+                "LOAD postgres;",
+                "CREATE TEMP SECRET __arc_conn_app_db (TYPE postgres, HOST 'db.internal', \
+                 PORT 5432, DATABASE 'app', USER 'analyst', PASSWORD 's3cr''et');",
+                "ATTACH '' AS \"app_db\" (TYPE postgres, SECRET __arc_conn_app_db, READ_ONLY);",
+            ]
+        );
+        assert_eq!(p.secret_values, [password]);
+        for attach in attaches(&p) {
+            assert!(!attach.contains("s3cr"), "password in ATTACH: {attach}");
+        }
+        assert!(
+            !format!("{:?}", p.descriptors).contains("s3cr"),
+            "password in descriptors"
+        );
+        assert_eq!(
+            p.descriptors,
+            [ConnectionDescriptor {
+                name: "app_db".into(),
+                r#type: ConnectionType::Postgres,
+                read_only: true,
+                host: Some("db.internal".into()),
+                port: Some(5432),
+                database: Some("app".into()),
+                schema: None,
+                path: None,
+                options: BTreeMap::new(),
+            }]
+        );
+        assert_eq!(
+            p.required_extensions,
+            [RequiredExtension {
+                name: "postgres".into(),
+                repository: "core".into(),
+                min_duckdb: None,
+                connection: "app_db".into(),
+            }]
+        );
+        assert!(p.env_vars.is_empty() && p.temp_files.is_empty() && p.skipped.is_empty());
+    }
+
+    #[test]
+    fn postgres_ambient_auth_allowed_when_credentials_omitted() {
+        let yaml = "name: shop
+connections:
+  app_db:
+    type: postgres
+    host: db.internal
+    port: 5432
+    database: app
+    schema: public
+    options:
+      sslmode: require
+steps:
+  - name: a
+    sql: a.sql
+";
+        let p = prelude(yaml, &[], &strict()).expect("ambient auth builds in Strict mode");
+        assert_eq!(
+            p.attach_statements,
+            [
+                "LOAD postgres;",
+                "ATTACH 'host=db.internal port=5432 dbname=app sslmode=require' AS \"app_db\" \
+                 (TYPE postgres, SCHEMA 'public', READ_ONLY);",
+            ]
+        );
+        assert!(p.secret_values.is_empty());
+    }
+
+    #[test]
+    fn declared_credential_missing_fails_in_strict_and_skips_in_best_effort() {
+        let vars = [("PG_USER", "analyst")];
+        let err = prelude(POSTGRES_WITH_CREDENTIALS, &vars, &strict())
+            .expect_err("a declared credential that is unset fails fast")
+            .to_string();
+        for needle in ["app_db", "password", "PG_PASSWORD"] {
+            assert!(err.contains(needle), "names {needle}: {err}");
+        }
+
+        let p = prelude(POSTGRES_WITH_CREDENTIALS, &vars, &best_effort()).expect("skips");
+        assert_eq!(p.skipped.len(), 1);
+        assert_eq!(p.skipped[0].name, "app_db");
+        assert!(
+            p.skipped[0].reason.contains("PG_PASSWORD"),
+            "{:?}",
+            p.skipped
+        );
+        assert!(p.install_statements.is_empty() && p.attach_statements.is_empty());
+        assert!(p.required_extensions.is_empty() && p.secret_values.is_empty());
+        assert_eq!(
+            p.descriptors.len(),
+            1,
+            "a skipped connection is still described"
+        );
+    }
+
+    #[test]
+    fn statically_linked_extension_omits_install_and_best_effort_skips_uninstalled() {
+        let vars = [("PG_USER", "u"), ("PG_PASSWORD", "p")];
+        let linked = PreludeOptions {
+            statically_linked: BTreeSet::from(["postgres".to_string()]),
+            ..strict()
+        };
+        let p = prelude(POSTGRES_WITH_CREDENTIALS, &vars, &linked).expect("builds");
+        assert!(
+            p.install_statements.is_empty(),
+            "{:?}",
+            p.install_statements
+        );
+        assert_eq!(p.attach_statements[0], "LOAD postgres;");
+
+        let offline = |mode, installed: &[&str]| PreludeOptions {
+            mode,
+            include_install: false,
+            installed_extensions: Some(installed.iter().map(|s| s.to_string()).collect()),
+            ..strict()
+        };
+        let p = prelude(
+            POSTGRES_WITH_CREDENTIALS,
+            &vars,
+            &offline(PreludeMode::BestEffort, &[]),
+        )
+        .expect("skips");
+        assert_eq!(p.skipped.len(), 1);
+        assert_eq!(p.skipped[0].name, "app_db");
+        assert!(p.skipped[0].reason.contains("postgres"), "{:?}", p.skipped);
+        assert!(p.attach_statements.is_empty() && p.install_statements.is_empty());
+
+        let err = prelude(
+            POSTGRES_WITH_CREDENTIALS,
+            &vars,
+            &offline(PreludeMode::Strict, &[]),
+        )
+        .expect_err("Strict refuses an extension that is not installed")
+        .to_string();
+        assert!(err.contains("app_db") && err.contains("postgres"), "{err}");
+
+        // DuckDB lists the extension under its scanner name.
+        let p = prelude(
+            POSTGRES_WITH_CREDENTIALS,
+            &vars,
+            &offline(PreludeMode::BestEffort, &["postgres_scanner"]),
+        )
+        .expect("attaches");
+        assert!(p.skipped.is_empty(), "{:?}", p.skipped);
+        assert!(p.install_statements.is_empty(), "include_install: false");
+        assert_eq!(attaches(&p).len(), 1);
+    }
+
+    #[test]
+    fn bigquery_path_vs_raw_json_credential() {
+        let yaml = |slot: &str| {
+            format!(
+                "name: shop
+connections:
+  bq:
+    type: bigquery
+    database: my-proj
+    credentials:
+      {slot}: GCP_KEY
+steps:
+  - name: a
+    sql: a.sql
+"
+            )
+        };
+        let p = prelude(
+            &yaml("service_account_path"),
+            &[("GCP_KEY", "/keys/sa.json")],
+            &strict(),
+        )
+        .expect("builds");
+        assert_eq!(p.install_statements, ["INSTALL bigquery FROM community;"]);
+        assert_eq!(
+            p.attach_statements,
+            [
+                "LOAD bigquery;",
+                "ATTACH 'project=my-proj' AS \"bq\" (TYPE bigquery, READ_ONLY);",
+            ]
+        );
+        assert_eq!(
+            p.env_vars,
+            BTreeMap::from([(
+                "GOOGLE_APPLICATION_CREDENTIALS".to_string(),
+                "/keys/sa.json".to_string()
+            )])
+        );
+        assert!(p.temp_files.is_empty());
+        assert_eq!(p.required_extensions[0].repository, "community");
+
+        let json = r#"{"type":"service_account","private_key":"-----BEGIN KEY-----"}"#;
+        let p = prelude(
+            &yaml("service_account_json"),
+            &[("GCP_KEY", json)],
+            &strict(),
+        )
+        .expect("builds");
+        assert_eq!(
+            p.temp_files,
+            [PreludeTempFile {
+                env_var: "GOOGLE_APPLICATION_CREDENTIALS".into(),
+                contents: json.into(),
+            }]
+        );
+        assert!(p.env_vars.is_empty(), "{:?}", p.env_vars);
+        assert_eq!(p.secret_values, [json]);
+        assert!(p.attach_statements.iter().all(|s| !s.contains("BEGIN KEY")));
+    }
+
+    #[test]
+    fn snowflake_motherduck_athena_redshift_and_sqlite_preludes() {
+        let one = |block: &str, vars: &[(&str, &str)], options: &PreludeOptions| {
+            prelude(&with_connection(block), vars, options).expect("builds")
+        };
+
+        let p = one(
+            "  sf:
+    type: snowflake
+    host: xy12345
+    database: ANALYTICS
+    options:
+      warehouse: wh
+      role: analyst
+    credentials:
+      user: SF_USER
+      password: SF_PASSWORD
+",
+            &[("SF_USER", "u"), ("SF_PASSWORD", "sfpw")],
+            &strict(),
+        );
+        assert_eq!(p.install_statements, ["INSTALL snowflake FROM community;"]);
+        assert_eq!(
+            p.attach_statements,
+            [
+                "LOAD snowflake;",
+                "CREATE TEMP SECRET __arc_conn_sf (TYPE snowflake, ACCOUNT 'xy12345', \
+                 USER 'u', PASSWORD 'sfpw', DATABASE 'ANALYTICS', WAREHOUSE 'wh', \
+                 ROLE 'analyst');",
+                "ATTACH '' AS \"sf\" (TYPE snowflake, SECRET __arc_conn_sf, READ_ONLY);",
+            ]
+        );
+        assert_eq!(p.secret_values, ["sfpw"]);
+
+        let p = one(
+            "  md:\n    type: motherduck\n    database: sales\n    credentials:\n      token: MD_TOKEN\n",
+            &[("MD_TOKEN", "mdtok")],
+            &strict(),
+        );
+        assert_eq!(p.install_statements, ["INSTALL motherduck;"]);
+        assert_eq!(
+            p.attach_statements,
+            [
+                "LOAD motherduck;",
+                "ATTACH 'md:sales' AS \"md\" (READ_ONLY);"
+            ]
+        );
+        assert_eq!(
+            p.env_vars,
+            BTreeMap::from([("MOTHERDUCK_TOKEN".to_string(), "mdtok".to_string())])
+        );
+        assert_eq!(p.secret_values, ["mdtok"]);
+
+        let p = one(
+            "  ath:
+    type: athena
+    options:
+      region: us-east-1
+      workgroup: primary
+    credentials:
+      key_id: AWS_KEY
+      secret: AWS_SECRET
+",
+            &[("AWS_KEY", "AKIAEXAMPLE"), ("AWS_SECRET", "awssecret")],
+            &strict(),
+        );
+        assert_eq!(
+            p.install_statements,
+            ["INSTALL athena FROM aws;", "INSTALL aws;"]
+        );
+        assert_eq!(
+            p.attach_statements,
+            [
+                "LOAD athena;",
+                "LOAD aws;",
+                "CREATE TEMP SECRET __arc_conn_ath (TYPE aws, KEY_ID 'AKIAEXAMPLE', \
+                 SECRET 'awssecret', REGION 'us-east-1');",
+                "ATTACH '' AS \"ath\" (TYPE athena, SECRET __arc_conn_ath, \
+                 WORKGROUP 'primary', READ_ONLY);",
+            ]
+        );
+        assert_eq!(
+            p.required_extensions,
+            [
+                RequiredExtension {
+                    name: "athena".into(),
+                    repository: "aws".into(),
+                    min_duckdb: Some("2.0.1".into()),
+                    connection: "ath".into(),
+                },
+                RequiredExtension {
+                    name: "aws".into(),
+                    repository: "core".into(),
+                    min_duckdb: None,
+                    connection: "ath".into(),
+                },
+            ]
+        );
+        assert!(p.secret_values.contains(&"awssecret".to_string()));
+        assert!(attaches(&p).iter().all(|s| !s.contains("awssecret")));
+
+        let redshift = "  rs:\n    type: redshift\n    path: my-cluster/dev\n    options:\n      region: us-east-1\n";
+        let p = one(redshift, &[], &strict());
+        assert_eq!(p.required_extensions[0].repository, "aws");
+        assert_eq!(
+            p.required_extensions[0].min_duckdb.as_deref(),
+            Some("2.0.1")
+        );
+        assert_eq!(
+            p.attach_statements,
+            [
+                "LOAD redshift;",
+                "LOAD aws;",
+                "CREATE TEMP SECRET __arc_conn_rs (TYPE aws, PROVIDER credential_chain, \
+                 REGION 'us-east-1');",
+                "ATTACH 'my-cluster/dev' AS \"rs\" (TYPE redshift, SECRET __arc_conn_rs);",
+            ]
+        );
+        let forced = PreludeOptions {
+            force_read_only: true,
+            ..strict()
+        };
+        let p = one(redshift, &[], &forced);
+        assert_eq!(
+            attaches(&p),
+            [
+                "ATTACH 'my-cluster/dev' AS \"rs\" (TYPE redshift, SECRET __arc_conn_rs, READ_WRITE);"
+            ]
+        );
+        assert!(p.attach_statements.iter().all(|s| !s.contains("READ_ONLY")));
+
+        let p = one(
+            "  crm:\n    type: sqlite\n    path: data/crm.sqlite\n",
+            &[],
+            &strict(),
+        );
+        assert_eq!(p.install_statements, ["INSTALL sqlite;"]);
+        assert_eq!(
+            p.attach_statements,
+            [
+                "LOAD sqlite;",
+                "ATTACH '/work/shop/data/crm.sqlite' AS \"crm\" (TYPE sqlite, READ_ONLY);",
+            ]
+        );
+        assert_eq!(
+            p.descriptors[0].path.as_deref(),
+            Some("data/crm.sqlite"),
+            "the descriptor keeps the path as written"
+        );
+        let writable =
+            "  crm:\n    type: sqlite\n    path: /abs/crm.sqlite\n    read_only: false\n";
+        let p = one(writable, &[], &strict());
+        assert_eq!(
+            attaches(&p),
+            ["ATTACH '/abs/crm.sqlite' AS \"crm\" (TYPE sqlite);"]
+        );
+        let p = one(writable, &[], &forced);
+        assert_eq!(
+            attaches(&p),
+            ["ATTACH '/abs/crm.sqlite' AS \"crm\" (TYPE sqlite, READ_ONLY);"]
+        );
+    }
+
+    #[test]
+    fn connections_attach_in_declaration_order_loading_each_extension_once() {
+        let yaml = "name: shop
+connections:
+  zeta:
+    type: postgres
+  crm:
+    type: sqlite
+    path: crm.sqlite
+  alpha:
+    type: postgres
+    host: other
+  lake:
+    type: duckdb
+    path: lake.duckdb
+steps:
+  - name: a
+    sql: a.sql
+";
+        let p = prelude(yaml, &[], &strict()).expect("builds");
+        assert_eq!(
+            p.install_statements,
+            ["INSTALL postgres;", "INSTALL sqlite;"]
+        );
+        assert_eq!(
+            p.attach_statements,
+            [
+                "LOAD postgres;",
+                "ATTACH '' AS \"zeta\" (TYPE postgres, READ_ONLY);",
+                "LOAD sqlite;",
+                "ATTACH '/work/shop/crm.sqlite' AS \"crm\" (TYPE sqlite, READ_ONLY);",
+                "ATTACH 'host=other' AS \"alpha\" (TYPE postgres, READ_ONLY);",
+                "ATTACH '/work/shop/lake.duckdb' AS \"lake\" (READ_ONLY);",
+            ]
+        );
+        let names: Vec<_> = p.descriptors.iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(names, ["zeta", "crm", "alpha", "lake"]);
+        let required: Vec<_> = p
+            .required_extensions
+            .iter()
+            .map(|r| (r.name.as_str(), r.connection.as_str()))
+            .collect();
+        assert_eq!(
+            required,
+            [
+                ("postgres", "zeta"),
+                ("sqlite", "crm"),
+                ("postgres", "alpha")
+            ]
+        );
+    }
+
+    #[test]
+    fn implicit_engine_shorthand_synthesis() {
+        // A top-level postgres engine with a sql: step and no connections.postgres.
+        let yaml = "name: shop\nengine: postgres\nsteps:\n  - name: a\n    sql: a.sql\n  - name: c\n    check: c.sql\n    risk: drift\n";
+        let manifest = load(yaml).expect("loads");
+        assert_eq!(
+            resolved_step_connection(&manifest, &manifest.steps[0]),
+            Some((IMPLICIT_ENGINE_ALIAS, ConnectionType::Postgres))
+        );
+        assert_eq!(
+            resolved_step_connection(&manifest, &manifest.steps[1]),
+            None,
+            "a check runs on the local DuckDB database"
+        );
+        let p = prelude(yaml, &[], &strict()).expect("builds");
+        assert_eq!(
+            p.attach_statements,
+            [
+                "LOAD postgres;",
+                "ATTACH '' AS \"_engine\" (TYPE postgres, READ_ONLY);",
+            ]
+        );
+        assert_eq!(p.descriptors[0].name, "_engine");
+
+        // engine: sqlite reads ARC_SQLITE_PATH and never manifest.db.
+        let sqlite = "name: shop\nengine: sqlite\ndb: build/shop.duckdb\nsteps:\n  - name: a\n    sql: a.sql\n";
+        let p =
+            prelude(sqlite, &[("ARC_SQLITE_PATH", "data/src.sqlite")], &strict()).expect("builds");
+        assert_eq!(
+            attaches(&p),
+            ["ATTACH '/work/shop/data/src.sqlite' AS \"_engine\" (TYPE sqlite, READ_ONLY);"]
+        );
+        assert!(
+            p.attach_statements
+                .iter()
+                .all(|s| !s.contains("shop.duckdb")),
+            "manifest.db is the local working database"
+        );
+        let err = prelude(sqlite, &[], &strict())
+            .expect_err("ARC_SQLITE_PATH is required")
+            .to_string();
+        assert!(
+            err.contains("ARC_SQLITE_PATH") && err.contains("_engine"),
+            "{err}"
+        );
+
+        // Every sql: step names its connection: no _engine.
+        let explicit = "name: shop
+engine: postgres
+connections:
+  prod:
+    type: postgres
+steps:
+  - name: a
+    connection: prod
+    sql: a.sql
+";
+        let manifest = load(explicit).expect("loads");
+        assert_eq!(
+            resolved_step_connection(&manifest, &manifest.steps[0]),
+            Some(("prod", ConnectionType::Postgres))
+        );
+        let p = prelude(explicit, &[], &strict()).expect("builds");
+        let names: Vec<_> = p.descriptors.iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(names, ["prod"]);
+        assert!(p.attach_statements.iter().all(|s| !s.contains("_engine")));
+
+        // A connection named after the engine stands in for it.
+        let named = "name: shop
+engine: postgresql
+connections:
+  postgres:
+    type: postgres
+steps:
+  - name: a
+    sql: a.sql
+";
+        let manifest = load(named).expect("loads");
+        assert_eq!(
+            resolved_step_connection(&manifest, &manifest.steps[0]),
+            Some(("postgres", ConnectionType::Postgres))
+        );
+        let p = prelude(named, &[], &strict()).expect("builds");
+        assert_eq!(p.descriptors.len(), 1);
+
+        // A DuckDB Protocol resolves no connection for an unnamed step.
+        let manifest = load(HEAD).expect("loads");
+        assert_eq!(
+            resolved_step_connection(&manifest, &manifest.steps[0]),
+            None
+        );
+        let p = prelude(HEAD, &[], &strict()).expect("builds");
+        assert!(p.descriptors.is_empty() && p.attach_statements.is_empty());
+    }
+
+    #[test]
+    fn ambient_secret_variables_are_named_per_type() {
+        let postgres = ambient_secret_env_vars(ConnectionType::Postgres);
+        assert!(postgres.contains(&"PGPASSWORD"), "{postgres:?}");
+        assert_eq!(
+            ambient_secret_env_vars(ConnectionType::Mysql),
+            ["MYSQL_PWD"]
+        );
+        let aws = ambient_secret_env_vars(ConnectionType::Redshift);
+        assert!(aws.contains(&"AWS_SECRET_ACCESS_KEY"), "{aws:?}");
+        assert!(ambient_secret_env_vars(ConnectionType::Sqlite).is_empty());
+        // Each stands in for a slot its type declares.
+        for kind in [
+            ConnectionType::Postgres,
+            ConnectionType::Mysql,
+            ConnectionType::Motherduck,
+            ConnectionType::Snowflake,
+            ConnectionType::Ducklake,
+            ConnectionType::Athena,
+            ConnectionType::Redshift,
+        ] {
+            for var in ambient_secret_env_vars(kind) {
+                assert!(
+                    kind.credential_slots().contains(&ambient_secret_slot(var)),
+                    "{kind:?} {var}"
+                );
+            }
+        }
+    }
+
+    fn engine_yaml(engine: &str) -> String {
+        format!("name: shop\nengine: {engine}\nsteps:\n  - name: a\n    sql: a.sql\n")
+    }
+
+    fn reason(p: &ConnectionPrelude) -> &str {
+        assert_eq!(p.skipped.len(), 1, "{:?}", p.skipped);
+        &p.skipped[0].reason
+    }
+
+    #[test]
+    fn motherduck_without_a_token_is_refused_never_left_to_a_browser_login() {
+        let yaml = with_connection("  md:\n    type: motherduck\n    database: sales\n");
+        let err = prelude(&yaml, &[], &strict())
+            .expect_err("no token")
+            .to_string();
+        assert!(
+            err.contains("'md'") && err.contains("MOTHERDUCK_TOKEN"),
+            "{err}"
+        );
+        assert!(
+            err.contains("holding one under credentials.token"),
+            "one space before credentials.token: {err}"
+        );
+        let p = prelude(&yaml, &[], &best_effort()).expect("skips");
+        assert!(reason(&p).contains("token"), "{:?}", p.skipped);
+        assert!(p.attach_statements.is_empty());
+    }
+
+    #[test]
+    fn a_hand_built_duckdb_or_ducklake_connection_to_motherduck_is_never_attached() {
+        for (kind, path, data_path) in [
+            ("duckdb", "md:sales", None),
+            ("ducklake", "ducklake:md:meta", None),
+            ("ducklake", "DuckLake:md:meta", None),
+            ("ducklake", "  ducklake:MD:meta", None),
+            ("duckdb", "  md:sales", None),
+            ("ducklake", "meta.ducklake", Some("md:files")),
+        ] {
+            let yaml = with_connection(&format!("  c:\n    type: {kind}\n    path: x.db\n"));
+            let mut manifest = load(&yaml).expect("manifest loads");
+            let conn = manifest.connections.get_mut("c").expect("declared");
+            conn.path = Some(path.into());
+            if let Some(data_path) = data_path {
+                conn.options.insert("data_path".into(), data_path.into());
+            }
+            let err = connection_prelude(&manifest, Path::new(PROTOCOL_DIR), &env(&[]), &strict())
+                .expect_err("refused")
+                .to_string();
+            assert!(err.contains("type: motherduck"), "{kind} {path}: {err}");
+        }
+    }
+
+    #[test]
+    fn debug_output_never_shows_a_secret() {
+        let yaml = with_connection(
+            "  md:\n    type: motherduck\n    database: sales\n  bq:\n    type: bigquery\n    \
+             database: proj\n    credentials:\n      service_account_json: BQ_JSON\n",
+        );
+        let p = prelude(
+            &yaml,
+            &[
+                ("MOTHERDUCK_TOKEN", "mdtok-s3cr3t"),
+                ("BQ_JSON", "{\"private_key\": \"bq-s3cr3t\"}"),
+            ],
+            &strict(),
+        )
+        .expect("builds");
+        assert!(!p.temp_files.is_empty() && !p.secret_values.is_empty());
+        let shown = format!("{p:?}");
+        assert!(!shown.contains("s3cr3t"), "{shown}");
+        assert!(shown.contains("MOTHERDUCK_TOKEN"), "keeps names: {shown}");
+        assert!(shown.contains("GOOGLE_APPLICATION_CREDENTIALS"), "{shown}");
+    }
+
+    #[test]
+    fn a_motherduck_target_is_written_once_as_md_name() {
+        for (fields, target) in [
+            ("database: sales", "md:sales"),
+            ("path: sales", "md:sales"),
+            ("path: md:sales", "md:sales"),
+            ("path: MD:sales", "md:sales"),
+            ("path: motherduck:sales", "md:sales"),
+            ("path: MotherDuck:sales", "md:sales"),
+            ("database: md:sales", "md:sales"),
+            ("path: \"  \"\n    database: sales", "md:sales"),
+            ("path: \" md:sales \"", "md:sales"),
+        ] {
+            let yaml = with_connection(&format!("  md:\n    type: motherduck\n    {fields}\n"));
+            let p = prelude(&yaml, &[("MOTHERDUCK_TOKEN", "tok")], &strict()).expect("builds");
+            let attach = attaches(&p);
+            assert_eq!(attach.len(), 1, "{fields}: {attach:?}");
+            assert!(
+                attach[0].starts_with(&format!("ATTACH '{target}' AS")),
+                "{fields}: {}",
+                attach[0]
+            );
+        }
+    }
+
+    #[test]
+    fn a_sqlite_connection_never_loads_httpfs() {
+        // Validation refuses a sqlite URL; a hand-built one still gets no httpfs.
+        let yaml = with_connection("  crm:\n    type: sqlite\n    path: data/crm.sqlite\n");
+        let mut manifest = load(&yaml).expect("manifest loads");
+        manifest.connections.get_mut("crm").unwrap().path = Some("https://h/crm.sqlite".into());
+        let p = connection_prelude(&manifest, Path::new(PROTOCOL_DIR), &env(&[]), &strict())
+            .expect("builds");
+        let names: Vec<&str> = p
+            .required_extensions
+            .iter()
+            .map(|e| e.name.as_str())
+            .collect();
+        assert_eq!(names, ["sqlite"]);
+        let duck = with_connection("  lake:\n    type: duckdb\n    path: https://h/x.duckdb\n");
+        let p = prelude(&duck, &[], &strict()).expect("builds");
+        assert!(p.required_extensions.iter().any(|e| e.name == "httpfs"));
+    }
+
+    #[test]
+    fn a_ducklake_catalogue_attaches_the_same_with_or_without_its_prefix() {
+        let mut targets = Vec::new();
+        for path in [
+            "ducklake:meta.ducklake",
+            "DuckLake:meta.ducklake",
+            "meta.ducklake",
+        ] {
+            let yaml = with_connection(&format!("  lake:\n    type: ducklake\n    path: {path}\n"));
+            let p = prelude(&yaml, &[], &strict()).expect("builds");
+            targets.push(attaches(&p)[0].to_string());
+        }
+        assert!(
+            targets[0].contains("'ducklake:/work/shop/meta.ducklake'"),
+            "{targets:?}"
+        );
+        assert!(targets.iter().all(|t| *t == targets[0]), "{targets:?}");
+    }
+
+    #[test]
+    fn a_blank_value_counts_as_unset() {
+        // A blank MotherDuck token, however it is named, is refused, never attached.
+        let md = with_connection("  md:\n    type: motherduck\n    database: sales\n");
+        let declared = with_connection(
+            "  md:\n    type: motherduck\n    database: sales\n    credentials:\n      \
+             token: MD_TOKEN\n",
+        );
+        for (yaml, var) in [
+            (&md, "MOTHERDUCK_TOKEN"),
+            (&md, "motherduck_token"),
+            (&declared, "MD_TOKEN"),
+        ] {
+            for blank in ["", "   ", "\t\n"] {
+                let err = prelude(yaml, &[(var, blank)], &strict())
+                    .expect_err("a blank token is missing")
+                    .to_string();
+                assert!(err.contains("'md'"), "{var}={blank:?}: {err}");
+                if var == "MD_TOKEN" {
+                    assert!(err.contains("credentials.token names MD_TOKEN"), "{err}");
+                } else {
+                    assert!(err.contains("MOTHERDUCK_TOKEN"), "{err}");
+                }
+                let p = prelude(yaml, &[(var, blank)], &best_effort()).expect("skips");
+                assert_eq!(p.skipped.len(), 1, "{var}={blank:?}");
+                assert!(p.attach_statements.is_empty() && p.env_vars.is_empty());
+            }
+        }
+
+        // A blank implicit setting is not set: ARC_SQLITE_PATH, and AWS_REGION falls
+        // through to AWS_DEFAULT_REGION.
+        let p = prelude(
+            &engine_yaml("sqlite"),
+            &[("ARC_SQLITE_PATH", " ")],
+            &best_effort(),
+        )
+        .expect("skips");
+        assert!(reason(&p).contains("ARC_SQLITE_PATH"), "{:?}", p.skipped);
+        let p = prelude(
+            &engine_yaml("athena"),
+            &[("AWS_REGION", ""), ("AWS_DEFAULT_REGION", "eu-west-1")],
+            &best_effort(),
+        )
+        .expect("builds");
+        assert!(p.skipped.is_empty(), "{:?}", p.skipped);
+        assert_eq!(p.descriptors[0].options["region"], "eu-west-1");
+    }
+
+    #[test]
+    fn motherduck_token_from_the_environment_reaches_env_vars_and_secret_values() {
+        let yaml = with_connection("  md:\n    type: motherduck\n    database: sales\n");
+        for var in ["MOTHERDUCK_TOKEN", "motherduck_token"] {
+            let p = prelude(&yaml, &[(var, "envtok")], &strict()).expect("builds");
+            assert_eq!(p.env_vars["MOTHERDUCK_TOKEN"], "envtok", "{var}");
+            assert_eq!(p.secret_values, ["envtok"], "{var}");
+        }
+    }
+
+    #[test]
+    fn ducklake_scopes_its_s3_secret_to_the_data_path() {
+        let yaml = with_connection(
+            "  lake:
+    type: ducklake
+    path: ducklake:meta.ducklake
+    options:
+      data_path: s3://bucket/lake/
+    credentials:
+      key_id: LAKE_KEY
+      secret: LAKE_SECRET
+",
+        );
+        let p = prelude(
+            &yaml,
+            &[("LAKE_KEY", "AKLAKE"), ("LAKE_SECRET", "lakesecret")],
+            &strict(),
+        )
+        .expect("builds");
+        assert_eq!(
+            p.install_statements,
+            ["INSTALL ducklake;", "INSTALL httpfs;"]
+        );
+        assert_eq!(
+            p.attach_statements,
+            [
+                "LOAD ducklake;",
+                "LOAD httpfs;",
+                "CREATE TEMP SECRET __arc_conn_lake (TYPE s3, KEY_ID 'AKLAKE', \
+                 SECRET 'lakesecret', SCOPE 's3://bucket/lake/');",
+                "ATTACH 'ducklake:/work/shop/meta.ducklake' AS \"lake\" \
+                 (DATA_PATH 's3://bucket/lake/', READ_ONLY);",
+            ]
+        );
+        assert!(p.secret_values.contains(&"lakesecret".to_string()));
+    }
+
+    #[test]
+    fn ducklake_credentials_without_a_remote_data_path_are_refused() {
+        let yaml = "name: shop
+connections:
+  lake_a:
+    type: ducklake
+    path: a.ducklake
+    credentials:
+      key_id: A_KEY
+      secret: A_SECRET
+  lake_b:
+    type: ducklake
+    path: b.ducklake
+    options:
+      data_path: data/b
+    credentials:
+      key_id: B_KEY
+      secret: B_SECRET
+  lake_c:
+    type: ducklake
+    path: c.ducklake
+    options:
+      data_path: file:///x/
+    credentials:
+      key_id: C_KEY
+      secret: C_SECRET
+steps:
+  - name: a
+    sql: a.sql
+";
+        let vars = [
+            ("A_KEY", "ka"),
+            ("A_SECRET", "sa"),
+            ("B_KEY", "kb"),
+            ("B_SECRET", "sb"),
+            ("C_KEY", "kc"),
+            ("C_SECRET", "sc"),
+        ];
+        let err = prelude(yaml, &vars, &strict())
+            .expect_err("an unscoped S3 secret")
+            .to_string();
+        assert!(
+            err.contains("lake_a") && err.contains("options.data_path"),
+            "{err}"
+        );
+        let p = prelude(yaml, &vars, &best_effort()).expect("skips both");
+        let skipped: Vec<_> = p.skipped.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(skipped, ["lake_a", "lake_b", "lake_c"]);
+        assert!(p.attach_statements.is_empty() && p.secret_values.is_empty());
+    }
+
+    #[test]
+    fn mysql_with_and_without_credentials() {
+        let block = |creds: &str| {
+            with_connection(&format!(
+                "  m:\n    type: mysql\n    host: h\n    port: 3306\n    database: app\n    options:\n      ssl_mode: required\n{creds}"
+            ))
+        };
+        let p = prelude(&block(""), &[], &strict()).expect("builds");
+        assert_eq!(
+            attaches(&p),
+            [
+                "ATTACH 'host=h port=3306 database=app ssl_mode=required' AS \"m\" \
+              (TYPE mysql, READ_ONLY);"
+            ]
+        );
+        let p = prelude(
+            &block("    credentials:\n      user: MY_USER\n      password: MY_PWD\n"),
+            &[("MY_USER", "u"), ("MY_PWD", "mypw")],
+            &strict(),
+        )
+        .expect("builds");
+        assert_eq!(
+            p.attach_statements,
+            [
+                "LOAD mysql;",
+                "CREATE TEMP SECRET __arc_conn_m (TYPE mysql, HOST 'h', PORT 3306, \
+                 DATABASE 'app', USER 'u', PASSWORD 'mypw', SSL_MODE 'required');",
+                "ATTACH '' AS \"m\" (TYPE mysql, SECRET __arc_conn_m, READ_ONLY);",
+            ]
+        );
+        assert_eq!(p.secret_values, ["mypw"]);
+    }
+
+    #[test]
+    fn snowflake_key_pair_and_oauth_secrets() {
+        let block = |creds: &str| {
+            with_connection(&format!(
+                "  sf:\n    type: snowflake\n    host: acct\n    credentials:\n      user: SF_USER\n{creds}"
+            ))
+        };
+        let p = prelude(
+            &block("      private_key: SF_KEY\n      private_key_password: SF_PASS\n"),
+            &[("SF_USER", "u"), ("SF_KEY", "-----KEY"), ("SF_PASS", "pp")],
+            &strict(),
+        )
+        .expect("builds");
+        assert_eq!(
+            p.attach_statements[1],
+            "CREATE TEMP SECRET __arc_conn_sf (TYPE snowflake, ACCOUNT 'acct', USER 'u', \
+             AUTH_TYPE 'key_pair', PRIVATE_KEY '-----KEY', PRIVATE_KEY_PASSPHRASE 'pp');"
+        );
+        assert_eq!(p.secret_values, ["-----KEY", "pp"]);
+
+        let p = prelude(
+            &block("      token: SF_TOKEN\n"),
+            &[("SF_USER", "u"), ("SF_TOKEN", "oauthtok")],
+            &strict(),
+        )
+        .expect("builds");
+        assert_eq!(
+            p.attach_statements[1],
+            "CREATE TEMP SECRET __arc_conn_sf (TYPE snowflake, ACCOUNT 'acct', USER 'u', \
+             AUTH_TYPE 'oauth', TOKEN 'oauthtok');"
+        );
+    }
+
+    #[test]
+    fn two_exclusive_credential_slots_are_refused() {
+        let yaml = with_connection(
+            "  pg:\n    type: postgres\n    credentials:\n      password: PW\n      oauth_token: TOK\n",
+        );
+        let err = prelude(&yaml, &[("PW", "a"), ("TOK", "b")], &strict())
+            .expect_err("both slots")
+            .to_string();
+        assert!(
+            err.contains("password and oauth_token") && err.contains("only one"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn two_connections_needing_one_process_variable_differently_are_refused() {
+        let yaml = "name: shop
+connections:
+  md_a:
+    type: motherduck
+    database: a
+    credentials:
+      token: TOKEN_A
+  md_b:
+    type: motherduck
+    database: b
+    credentials:
+      token: TOKEN_B
+steps:
+  - name: a
+    sql: a.sql
+";
+        let vars = [("TOKEN_A", "tok-alpha"), ("TOKEN_B", "tok-beta")];
+        let err = prelude(yaml, &vars, &strict())
+            .expect_err("conflict")
+            .to_string();
+        assert!(
+            err.contains("md_b") && err.contains("MOTHERDUCK_TOKEN"),
+            "{err}"
+        );
+        assert!(!err.contains("tok-"), "never echoes a token: {err}");
+        let p = prelude(yaml, &vars, &best_effort()).expect("skips the second");
+        assert_eq!(p.skipped[0].name, "md_b");
+        assert_eq!(p.env_vars["MOTHERDUCK_TOKEN"], "tok-alpha");
+    }
+
+    #[test]
+    fn implicit_postgres_passes_ambient_environment_to_the_process() {
+        let p = prelude(
+            &engine_yaml("postgres"),
+            &[("PGPASSWORD", "pgsecret"), ("PGHOST", "db"), ("HOME", "/h")],
+            &strict(),
+        )
+        .expect("builds");
+        assert_eq!(p.env_vars["PGPASSWORD"], "pgsecret");
+        assert_eq!(p.env_vars["PGHOST"], "db");
+        assert!(!p.env_vars.contains_key("HOME"), "only known variables");
+        assert_eq!(p.secret_values, ["pgsecret"], "PGHOST is no secret");
+    }
+
+    #[test]
+    fn declared_connections_do_not_copy_ambient_environment() {
+        let yaml = with_connection("  pg:\n    type: postgres\n");
+        let p = prelude(&yaml, &[("PGPASSWORD", "pgsecret")], &strict()).expect("builds");
+        assert!(p.env_vars.is_empty() && p.secret_values.is_empty());
+    }
+
+    #[test]
+    fn implicit_bigquery_snowflake_athena_and_redshift() {
+        let p = prelude(
+            &engine_yaml("bigquery"),
+            &[("GOOGLE_CLOUD_PROJECT", "proj")],
+            &strict(),
+        )
+        .expect("builds");
+        assert_eq!(
+            attaches(&p),
+            ["ATTACH 'project=proj' AS \"_engine\" (TYPE bigquery, READ_ONLY);"]
+        );
+        let err = prelude(&engine_yaml("bigquery"), &[], &strict())
+            .expect_err("no project")
+            .to_string();
+        assert!(err.contains("GOOGLE_CLOUD_PROJECT"), "{err}");
+
+        let p = prelude(
+            &engine_yaml("snowflake"),
+            &[("SNOWFLAKE_ACCOUNT", "acct"), ("SNOWFLAKE_PASSWORD", "pw")],
+            &strict(),
+        )
+        .expect("builds");
+        assert_eq!(
+            p.attach_statements[1],
+            "CREATE TEMP SECRET __arc_conn__engine (TYPE snowflake, ACCOUNT 'acct', \
+             PASSWORD 'pw');"
+        );
+
+        let p = prelude(
+            &engine_yaml("athena"),
+            &[
+                ("AWS_REGION", "eu-west-1"),
+                ("ARC_ATHENA_WORKGROUP", "wg"),
+                ("AWS_PROFILE", "dev"),
+            ],
+            &strict(),
+        )
+        .expect("builds");
+        assert!(
+            p.attach_statements.contains(
+                &"CREATE TEMP SECRET __arc_conn__engine (TYPE aws, PROVIDER credential_chain, \
+              REGION 'eu-west-1');"
+                    .to_string()
+            )
+        );
+        assert_eq!(
+            attaches(&p),
+            [
+                "ATTACH '' AS \"_engine\" (TYPE athena, SECRET __arc_conn__engine, \
+              WORKGROUP 'wg', READ_ONLY);"
+            ]
+        );
+        assert_eq!(p.env_vars["AWS_PROFILE"], "dev");
+        let err = prelude(&engine_yaml("athena"), &[], &strict())
+            .expect_err("no region")
+            .to_string();
+        assert!(err.contains("AWS_REGION"), "{err}");
+
+        let p = prelude(
+            &engine_yaml("redshift"),
+            &[
+                ("AWS_DEFAULT_REGION", "us-east-1"),
+                ("ARC_REDSHIFT_TARGET", "wg/dev"),
+            ],
+            &strict(),
+        )
+        .expect("builds");
+        assert_eq!(
+            attaches(&p),
+            ["ATTACH 'wg/dev' AS \"_engine\" (TYPE redshift, SECRET __arc_conn__engine);"]
+        );
+        let err = prelude(
+            &engine_yaml("redshift"),
+            &[("AWS_REGION", "us-east-1")],
+            &strict(),
+        )
+        .expect_err("no target")
+        .to_string();
+        assert!(err.contains("ARC_REDSHIFT_TARGET"), "{err}");
+    }
+
+    #[test]
+    fn best_effort_skips_an_implicit_connection_missing_a_setting() {
+        let p = prelude(&engine_yaml("sqlite"), &[], &best_effort()).expect("skips");
+        assert_eq!(p.skipped[0].name, IMPLICIT_ENGINE_ALIAS);
+        assert!(reason(&p).contains("ARC_SQLITE_PATH"), "{:?}", p.skipped);
+        assert_eq!(p.descriptors.len(), 1, "still described");
+    }
+
+    #[test]
+    fn implicit_snowflake_picks_one_sign_in_by_precedence() {
+        let all = [
+            ("SNOWFLAKE_ACCOUNT", "acct"),
+            ("SNOWFLAKE_PASSWORD", "pw"),
+            ("SNOWFLAKE_TOKEN", "tok"),
+            ("SNOWFLAKE_PRIVATE_KEY", "key"),
+        ];
+        let secret = |vars: &[(&str, &str)]| {
+            prelude(&engine_yaml("snowflake"), vars, &strict())
+                .expect("builds")
+                .attach_statements[1]
+                .clone()
+        };
+        assert!(secret(&all).contains("PRIVATE_KEY 'key'"));
+        assert!(!secret(&all).contains("'pw'") && !secret(&all).contains("'tok'"));
+        assert!(secret(&all[..3]).contains("TOKEN 'tok'"));
+        assert!(secret(&all[..2]).contains("PASSWORD 'pw'"));
+        // No sign-in reaches the process environment; the chosen one is still a secret.
+        let p = prelude(&engine_yaml("snowflake"), &all, &strict()).expect("builds");
+        for var in [
+            "SNOWFLAKE_PASSWORD",
+            "SNOWFLAKE_PRIVATE_KEY",
+            "SNOWFLAKE_TOKEN",
+        ] {
+            assert!(!p.env_vars.contains_key(var), "{var} in {:?}", p.env_vars);
+        }
+        assert!(p.secret_values.contains(&"key".to_string()));
+        assert!(!p.secret_values.iter().any(|v| v == "pw" || v == "tok"));
+    }
+
+    #[test]
+    fn redshift_descriptor_reports_how_the_handle_is_attached() {
+        let yaml = with_connection("  rs:\n    type: redshift\n    path: c/dev\n");
+        for options in [
+            strict(),
+            PreludeOptions {
+                force_read_only: true,
+                ..strict()
+            },
+        ] {
+            let p = prelude(&yaml, &[("AWS_REGION", "x")], &options).expect("builds");
+            assert!(
+                !p.descriptors[0].read_only,
+                "a Redshift handle is never READ_ONLY (force: {})",
+                options.force_read_only
+            );
+        }
+    }
+
+    #[test]
+    fn conninfo_quotes_values_holding_whitespace_or_control_characters() {
+        for (db, quoted) in [
+            // The libpq quotes are doubled again inside the SQL literal.
+            ("my db", "dbname=''my db''"),
+            ("a\nb", "dbname=''a\nb''"),
+        ] {
+            let yaml = with_connection(&format!(
+                "  pg:\n    type: postgres\n    database: {:?}\n",
+                db
+            ));
+            let p = prelude(&yaml, &[], &strict()).expect("builds");
+            assert_eq!(
+                attaches(&p),
+                [format!(
+                    "ATTACH '{quoted}' AS \"pg\" (TYPE postgres, READ_ONLY);"
+                )]
+            );
+        }
+    }
+
+    #[test]
+    fn httpfs_and_aws_are_required_and_their_absence_skips_offline() {
+        let yaml = with_connection("  remote:\n    type: duckdb\n    path: s3://bucket/x.duckdb\n");
+        let p = prelude(&yaml, &[], &strict()).expect("builds");
+        let required: Vec<_> = p
+            .required_extensions
+            .iter()
+            .map(|r| (r.name.as_str(), r.repository.as_str()))
+            .collect();
+        assert_eq!(required, [("httpfs", "core")]);
+
+        let offline = PreludeOptions {
+            mode: PreludeMode::BestEffort,
+            include_install: false,
+            installed_extensions: Some(BTreeSet::from(["athena".to_string()])),
+            ..strict()
+        };
+        let athena = with_connection("  ath:\n    type: athena\n");
+        let p = prelude(&athena, &[], &offline).expect("skips");
+        assert!(reason(&p).contains("aws extension"), "{:?}", p.skipped);
+        let p = prelude(&yaml, &[], &offline).expect("skips");
+        assert!(reason(&p).contains("httpfs"), "{:?}", p.skipped);
+    }
+}

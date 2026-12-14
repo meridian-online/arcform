@@ -629,7 +629,16 @@ fn check_file(dir: &Path, rel: &Path, catalogue: &Catalogue) -> Result<Vec<Chart
 /// the Protocol in `dir` does not make. A file under `charts/` is checked as a
 /// chart, and any other as a dashboard.
 pub fn check_chart(dir: &Path, file: &Path) -> Result<Vec<ChartFinding>> {
-    let catalogue = Catalogue::load(dir, None)?;
+    check_chart_for_target(dir, file, None)
+}
+
+/// [`check_chart`] against the database a run on `target` uses.
+pub(crate) fn check_chart_for_target(
+    dir: &Path,
+    file: &Path,
+    target: Option<&str>,
+) -> Result<Vec<ChartFinding>> {
+    let catalogue = Catalogue::load(dir, target)?;
     // A path given under `dir` is read relative to it, so its folder decides its kind.
     let rel = file.strip_prefix(dir).unwrap_or(file);
     check_file(dir, rel, &catalogue)

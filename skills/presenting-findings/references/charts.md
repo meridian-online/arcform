@@ -19,7 +19,7 @@ yLabel: category
 - **Marks go in the list under `plot`.** Each reads its table through `data: { from: <table> }`.
 - **Plot attributes are siblings of `plot`**, at its indent: `title`, `xLabel`, `yLabel`, `width`, `height`, `marginLeft`, `projectionType`. Indented one level further, under the last list entry, they parse as options of that mark or interactor and do something else, with no error.
 - **A channel written as a bare string is a column** (`x: total`). An object is a transform Brightfield runs in SQL: `{ count: }`, `{ sum: amount }`, `{ bin: amount }`.
-- **`title`** is the plot's title, and the line `report_write` lists the chart under.
+- **`title`** is the plot's title, and the caption `report_write` falls back to when an inline chart embed omits alt text (`![](charts/<name>.yaml)`).
 - **A selection must be declared.** An interactor that binds `as: $sel` needs `params: { sel: { select: crossfilter } }` at the top level; without it Brightfield draws the chart and puts a banner over it saying the instruction had no effect.
 
 ## The six chart kinds
@@ -144,7 +144,7 @@ yLabel: category
 marginLeft: 90
 ```
 
-Prefer this: the number on the chart is then the number in a table the Protocol makes, which `arc chart check` can check and the report lists.
+Prefer this: the number on the chart is then the number in a table the Protocol makes, which `arc chart check` can check and the report can bind or embed.
 
 ## Past eight series
 

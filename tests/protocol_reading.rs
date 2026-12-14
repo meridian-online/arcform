@@ -918,3 +918,72 @@ steps:
         "local ducklake:-prefixed paths must not be reported as web sources"
     );
 }
+
+// DuckDB's own reading keeps one bare table name apart across the Protocol's database and
+// two attached connections: two remote assets and one local table, no collision, and a
+// statement that keeps the table a local SQLite connection reads while the step reads
+// its file. Read by the DuckDB on PATH, as `arc run` reads it.
+#[test]
+fn duckdbs_reading_keeps_the_same_table_name_apart_across_connections() {
+    let dir = tempfile::tempdir().unwrap();
+    write_protocol(
+        dir.path(),
+        "name: shop\nengine: duckdb\nconnections:\n  \
+         app_db:\n    type: postgres\n    host: db.example.com\n  \
+         warehouse:\n    type: bigquery\n    database: analytics\n  \
+         local_crm:\n    type: sqlite\n    path: data/crm.sqlite\n\
+         steps:\n  \
+         - name: load\n    sql: load.sql\n  \
+         - name: joined\n    sql: joined.sql\n",
+        &[
+            ("load.sql", "CREATE TABLE orders AS SELECT 1 AS id;\n"),
+            (
+                "joined.sql",
+                "CREATE TABLE joined AS SELECT * FROM app_db.public.orders \
+                 JOIN warehouse.raw.orders USING (id) JOIN orders USING (id) \
+                 JOIN local_crm.customers USING (id);\n",
+            ),
+        ],
+    );
+    let reading = read_protocol(dir.path(), &default_options()).unwrap();
+    let joined = step(&reading, "joined");
+    assert_eq!(joined.statements[0].read_by, "duckdb");
+    assert_eq!(
+        joined.reads,
+        [
+            "app_db.public.orders",
+            "data/crm.sqlite",
+            "orders",
+            "warehouse.raw.orders"
+        ]
+    );
+    assert_eq!(
+        joined.statements[0].reads,
+        [
+            "app_db.public.orders",
+            "local_crm.customers",
+            "orders",
+            "warehouse.raw.orders"
+        ]
+    );
+    let kind = |name: &str| {
+        reading
+            .assets
+            .iter()
+            .find(|a| a.name == name)
+            .unwrap_or_else(|| panic!("no asset {name}: {:?}", reading.assets))
+            .kind
+            .clone()
+    };
+    assert_eq!(kind("app_db.public.orders"), "remote");
+    assert_eq!(kind("warehouse.raw.orders"), "remote");
+    assert_eq!(kind("orders"), "table");
+    assert_eq!(kind("data/crm.sqlite"), "file");
+    let names: Vec<&str> = reading
+        .connections
+        .iter()
+        .map(|c| c.name.as_str())
+        .collect();
+    // In the order the manifest declares them.
+    assert_eq!(names, ["app_db", "warehouse", "local_crm"]);
+}

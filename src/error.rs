@@ -25,6 +25,26 @@ pub enum Error {
     #[error("invalid manifest: {0}")]
     ManifestValidation(String),
 
+    /// A bound report could not be parsed.
+    #[error("report parse error at line {line}: {detail}")]
+    ReportParse { line: usize, detail: String },
+
+    /// The latest Protocol run did not succeed, so a bound report cannot resolve.
+    #[error("report: latest run did not succeed (outcome: {outcome}){detail}")]
+    ReportRunNotGreen { outcome: String, detail: String },
+
+    /// A manifest or SQL step file changed after the latest run started.
+    #[error("report: '{file}' was modified after the latest run ({detail})")]
+    ReportStale { file: String, detail: String },
+
+    /// One or more bound report references could not be resolved.
+    #[error(
+        "report: could not resolve {}:\n{}",
+        if errors.len() == 1 { "binding" } else { "bindings" },
+        indented(errors)
+    )]
+    ReportResolve { errors: Vec<String> },
+
     /// A Protocol's `tests.yaml` is missing, unreadable or refused. `reason` is the
     /// whole message and starts with `tests.yaml`.
     #[error("{reason}")]
@@ -370,10 +390,20 @@ pub enum Error {
     #[error("missing required parameter '{name}' (no default, not in dotenv or CLI)")]
     MissingParam { name: String },
 
+    /// A connection under `connections:`, or the one a top-level `engine:` stands for,
+    /// cannot be attached: a declared credential is unset, its extension is not
+    /// installed, or a setting it needs is missing. Names the connection and the
+    /// environment variable or extension at fault; never carries a secret value.
+    #[error("connection '{connection}' cannot be attached: {reason}")]
+    ConnectionUnavailable { connection: String, reason: String },
+
     /// An operator asked `OpContext::pack` for a local asset pack that was not resolved
     /// into the step's execution context.
     #[error("local asset pack '{pack_id}' is not available in this run context")]
     LocalAssetNotResolved { pack_id: String },
+
+    #[error("missing required secret environment variable '{env_var}'")]
+    MissingSecret { env_var: String },
 
     #[error(
         "local assets: no store root (set ARCFORM_ASSETS_DIR to a writable directory, \
@@ -645,6 +675,34 @@ impl Error {
             Error::ManifestValidation(msg) => {
                 Diagnostic::new("invalid manifest").with_cause(msg.clone())
             }
+            Error::ReportParse { line, detail } => {
+                Diagnostic::new(format!("report parse error at line {line}"))
+                    .with_cause(detail.clone())
+            }
+            Error::ReportRunNotGreen { outcome, detail } => {
+                let mut diag = Diagnostic::new(format!(
+                    "report: latest run did not succeed (outcome: {outcome})"
+                ));
+                let trimmed = detail.trim_start_matches(": ").trim();
+                if !trimmed.is_empty() {
+                    diag = diag.with_cause(trimmed);
+                }
+                diag.with_hint("Run the Protocol cleanly (`arc run`) before rendering its report.")
+            }
+            Error::ReportStale { file, detail } => Diagnostic::new(format!(
+                "report: '{file}' was modified after the latest run"
+            ))
+            .with_cause(detail.clone())
+            .with_hint("Re-run the Protocol (`arc run`) so the report reads fresh tables."),
+            Error::ReportResolve { errors } => Diagnostic::new(format!(
+                "report: could not resolve {}",
+                if errors.len() == 1 {
+                    "binding"
+                } else {
+                    "bindings"
+                }
+            ))
+            .with_causes(errors.iter().cloned()),
             Error::EditTarget { path, detail } => {
                 Diagnostic::new(format!("edit: {path}")).with_cause(detail.clone())
             }
@@ -941,9 +999,19 @@ impl Error {
                         "Pass `--param {name}=<value>` on the command line or add `{name}` to your dotenv file."
                     ))
             }
+            Error::ConnectionUnavailable { connection, reason } => {
+                Diagnostic::new(format!("connection '{connection}' cannot be attached"))
+                    .with_cause(reason.clone())
+            }
             Error::LocalAssetNotResolved { pack_id } => Diagnostic::new(format!(
                 "local asset pack '{pack_id}' is not available in this run context"
             )),
+            Error::MissingSecret { env_var } => Diagnostic::new(format!(
+                "missing required secret environment variable '{env_var}'"
+            ))
+            .with_hint(
+                "Set it in the environment or a declared dotenv file before running.",
+            ),
             Error::LocalAssetRootMissing => Diagnostic::new("local assets: no store root")
                 .with_hint(
                     "Set ARCFORM_ASSETS_DIR to a writable directory, or ensure a home directory exists.",
@@ -1355,6 +1423,10 @@ mod exit_code_tests {
                 path: PathBuf::from("missing.sql"),
             },
             Error::MissingParam { name: "p".into() },
+            Error::ConnectionUnavailable {
+                connection: "app_db".into(),
+                reason: "credentials.password names PG_PASSWORD, which is unset".into(),
+            },
             Error::EngineNotFound {
                 engine: "duckdb".into(),
             },
@@ -1688,6 +1760,123 @@ mod diagnostic_tests {
                 "these command lines in arcform.yaml call programs outside the allowed set"
             ),
             "{many}"
+        );
+    }
+
+    #[test]
+    fn report_errors_format_display_and_diagnostics() {
+        let parse = Error::ReportParse {
+            line: 7,
+            detail: "unclosed '{{'".into(),
+        };
+        assert_eq!(
+            parse.to_string(),
+            "report parse error at line 7: unclosed '{{'"
+        );
+        let rendered_parse = render(&parse);
+        assert!(
+            rendered_parse.contains("error: report parse error at line 7\n"),
+            "{rendered_parse}"
+        );
+        assert!(
+            rendered_parse.contains("  cause: unclosed '{{'\n"),
+            "{rendered_parse}"
+        );
+
+        let not_green = Error::ReportRunNotGreen {
+            outcome: "error".into(),
+            detail: ": step 'load' failed".into(),
+        };
+        assert_eq!(
+            not_green.to_string(),
+            "report: latest run did not succeed (outcome: error): step 'load' failed"
+        );
+        let rendered_not_green = render(&not_green);
+        assert!(
+            rendered_not_green
+                .contains("error: report: latest run did not succeed (outcome: error)\n"),
+            "{rendered_not_green}"
+        );
+        assert!(
+            rendered_not_green.contains("  cause: step 'load' failed\n"),
+            "{rendered_not_green}"
+        );
+        assert!(
+            rendered_not_green.contains("\nhint: Run the Protocol cleanly (`arc run`)"),
+            "{rendered_not_green}"
+        );
+
+        let not_green_bare = Error::ReportRunNotGreen {
+            outcome: "partial".into(),
+            detail: String::new(),
+        };
+        let rendered_bare = render(&not_green_bare);
+        assert!(
+            rendered_bare
+                .contains("error: report: latest run did not succeed (outcome: partial)\n"),
+            "{rendered_bare}"
+        );
+        assert!(!rendered_bare.contains("  cause:"), "{rendered_bare}");
+
+        let stale = Error::ReportStale {
+            file: "models/summary.sql".into(),
+            detail: "modified after run".into(),
+        };
+        assert_eq!(
+            stale.to_string(),
+            "report: 'models/summary.sql' was modified after the latest run (modified after run)"
+        );
+        let rendered_stale = render(&stale);
+        assert!(
+            rendered_stale.contains(
+                "error: report: 'models/summary.sql' was modified after the latest run\n"
+            ),
+            "{rendered_stale}"
+        );
+        assert!(
+            rendered_stale.contains("  cause: modified after run\n"),
+            "{rendered_stale}"
+        );
+        assert!(
+            rendered_stale.contains("\nhint: Re-run the Protocol (`arc run`)"),
+            "{rendered_stale}"
+        );
+
+        let single = Error::ReportResolve {
+            errors: vec!["line 3: missing table 't'".into()],
+        };
+        assert_eq!(
+            single.to_string(),
+            "report: could not resolve binding:\n  line 3: missing table 't'"
+        );
+        let rendered_single = render(&single);
+        assert!(
+            rendered_single.contains("error: report: could not resolve binding\n"),
+            "{rendered_single}"
+        );
+        assert!(
+            rendered_single.contains("  cause: line 3: missing table 't'\n"),
+            "{rendered_single}"
+        );
+
+        let plural = Error::ReportResolve {
+            errors: vec![
+                "line 3: missing table 't'".into(),
+                "line 5: missing column 'c'".into(),
+            ],
+        };
+        assert_eq!(
+            plural.to_string(),
+            "report: could not resolve bindings:\n  line 3: missing table 't'\n  line 5: missing column 'c'"
+        );
+        let rendered_plural = render(&plural);
+        assert!(
+            rendered_plural.contains("error: report: could not resolve bindings\n"),
+            "{rendered_plural}"
+        );
+        assert!(
+            rendered_plural.contains("  cause: line 5: missing column 'c'\n"),
+            "{rendered_plural}"
         );
     }
 }

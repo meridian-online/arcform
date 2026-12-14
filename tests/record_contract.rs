@@ -626,6 +626,7 @@ fn a_spec_grown_by_recording_runs_under_the_bare_binary() {
         extensions: Default::default(),
         packs: Default::default(),
         db: None,
+        secrets: Default::default(),
         params: Default::default(),
         dotenv: Vec::new(),
         timeout_sec: None,
@@ -638,7 +639,9 @@ fn a_spec_grown_by_recording_runs_under_the_bare_binary() {
         check_samples: true,
         notify: None,
         targets: Default::default(),
+        report: None,
         selected_target: None,
+        connections: Default::default(),
     };
     manifest.steps.push(Step {
         name: "fetch".into(),
@@ -660,6 +663,9 @@ fn a_spec_grown_by_recording_runs_under_the_bare_binary() {
         measure: None,
         risk: None,
         severity: None,
+        connection: None,
+        extensions: Vec::new(),
+        secrets: Vec::new(),
     });
     create_spec(&proto, &manifest).expect("the seed spec is created");
 

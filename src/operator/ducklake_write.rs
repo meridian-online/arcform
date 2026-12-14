@@ -1158,13 +1158,7 @@ impl Operator for DucklakeWrite {
         }
         // The manifest's dotenv files, then the process environment. Never `ctx.env`:
         // that is the run's own `ARC_*` variables.
-        let lookup = |var: &str| {
-            ctx.dotenv
-                .get(var)
-                .cloned()
-                .filter(|v| !v.is_empty())
-                .or_else(|| std::env::var(var).ok())
-        };
+        let lookup = |var: &str| crate::runner::resolve_env_value(ctx.dotenv, var);
         let credential = cfg.credential.resolve(lookup);
         // Before anything is read: a required publish that cannot go live fails here,
         // naming only the variables.
@@ -2094,6 +2088,7 @@ credential:
             timeout: None,
             cache: None,
             packs: HashMap::new(),
+            secrets: crate::operator::ResolvedStepSecrets::empty(),
         };
         let out = DucklakeWrite.run(&with(&yaml), &ctx).unwrap();
         let report = out.report.unwrap();
@@ -2147,6 +2142,7 @@ credential:
             timeout: None,
             cache: None,
             packs: HashMap::new(),
+            secrets: crate::operator::ResolvedStepSecrets::empty(),
         };
         let e = DucklakeWrite
             .run(&with(&yaml), &ctx)
@@ -2171,6 +2167,7 @@ credential:
             timeout: None,
             cache: None,
             packs: HashMap::new(),
+            secrets: crate::operator::ResolvedStepSecrets::empty(),
         };
         let e = DucklakeWrite
             .run(&with(BASE), &ctx)
@@ -2198,6 +2195,7 @@ credential:
             timeout: None,
             cache: None,
             packs: HashMap::new(),
+            secrets: crate::operator::ResolvedStepSecrets::empty(),
         };
         let e = DucklakeWrite
             .run(&with(BASE), &ctx)

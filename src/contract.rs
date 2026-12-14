@@ -283,6 +283,11 @@ pub struct EngineInfo {
     /// answered; a record written before this field reads with the list empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extensions_unreported: Vec<UnreportedExtensions>,
+    /// Each connection the Protocol declares, and the one its `engine:` implies, by its
+    /// non-secret settings only: never a credential or the variable holding one. Omitted
+    /// for a Protocol with none; a record written before this field reads with it empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub connections: Vec<crate::connection::ConnectionDescriptor>,
 }
 
 /// A SQL step or SQL hook whose DuckDB process ran and gave no answer when asked which
@@ -432,6 +437,11 @@ pub struct StepEntry {
     /// none, so a reader that does not know the field reads the record as before.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub packs: Vec<PackUsage>,
+    /// The connection the step's query ran on, by its name in `run.engine.connections`:
+    /// its own `connection:`, or the one a top-level `engine:` implies. Absent for a step
+    /// that ran on the Protocol's own database.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connection: Option<String>,
 }
 
 /// A resolved `op:` reference.
@@ -581,10 +591,13 @@ pub(crate) fn newest_contract(runs: &Path) -> Option<PathBuf> {
         .max()
 }
 
-/// The newest contract under `runs` whose run was on `target`, or `None` when no run was.
-/// A record newer than that run that cannot be read is refused, as the newest record is
-/// without a target: it may be the target's newest run.
-fn newest_contract_on(runs: &Path, target: &str) -> crate::error::Result<Option<PathBuf>> {
+/// The newest contract under `runs` whose run target satisfies `predicate`, or `None` when no
+/// matching run exists. A record newer than the match that cannot be read is refused, as the
+/// newest record is without a target: it may be the matching newest run.
+fn newest_contract_matching(
+    runs: &Path,
+    predicate: impl Fn(Option<&str>) -> bool,
+) -> crate::error::Result<Option<PathBuf>> {
     #[derive(Deserialize)]
     struct Head {
         run: HeadRun,
@@ -613,11 +626,24 @@ fn newest_contract_on(runs: &Path, target: &str) -> crate::error::Result<Option<
                 path.display()
             ))
         })?;
-        if head.run.target.as_deref() == Some(target) {
+        if predicate(head.run.target.as_deref()) {
             return Ok(Some(path));
         }
     }
     Ok(None)
+}
+
+fn read_contract_file(path: &Path) -> crate::error::Result<Contract> {
+    let json = std::fs::read_to_string(path).map_err(|e| crate::error::Error::FileRead {
+        path: path.to_path_buf(),
+        source: e,
+    })?;
+    serde_json::from_str(&json).map_err(|e| {
+        crate::record::refused(format!(
+            "the run contract {} is unreadable: {e}",
+            path.display()
+        ))
+    })
 }
 
 /// The contract of the run `run_id` names, or of the newest run, in the Protocol
@@ -653,24 +679,17 @@ pub(crate) fn load_contract(
                 dir.display()
             ))
         })?,
-        (None, Some(name)) => newest_contract_on(&runs, name)?.ok_or_else(|| {
-            refuse(format!(
-                "{} has not run on target {name} yet: run it there first (arc run --target \
-                 {name}, or protocol_run with ARC_TARGET={name})",
-                dir.display()
-            ))
-        })?,
+        (None, Some(name)) => {
+            newest_contract_matching(&runs, |t| t == Some(name))?.ok_or_else(|| {
+                refuse(format!(
+                    "{} has not run on target {name} yet: run it there first (arc run --target \
+                     {name}, or protocol_run with ARC_TARGET={name})",
+                    dir.display()
+                ))
+            })?
+        }
     };
-    let json = std::fs::read_to_string(&path).map_err(|e| crate::error::Error::FileRead {
-        path: path.clone(),
-        source: e,
-    })?;
-    let contract: Contract = serde_json::from_str(&json).map_err(|e| {
-        refuse(format!(
-            "the run contract {} is unreadable: {e}",
-            path.display()
-        ))
-    })?;
+    let contract = read_contract_file(&path)?;
     if let Some(name) = target
         && contract.run.target.as_deref() != Some(name)
     {
@@ -685,6 +704,29 @@ pub(crate) fn load_contract(
         )));
     }
     Ok(contract)
+}
+
+/// The newest contract in `dir` matching `target` strictly: when `target` is `Some(name)`,
+/// the newest run on `name`; when `target` is `None`, the newest run on no target
+/// (`run.target.is_none()`), never a targeted run.
+pub(crate) fn load_contract_exact_target(
+    dir: &Path,
+    target: Option<&str>,
+) -> crate::error::Result<Contract> {
+    match target {
+        Some(name) => load_contract(dir, None, Some(name)),
+        None => {
+            let runs = runs_dir(dir);
+            let path = newest_contract_matching(&runs, |t| t.is_none())?.ok_or_else(|| {
+                crate::record::refused(format!(
+                    "{} has not run without a target yet: run the Protocol first (arc run, or \
+                     protocol_run)",
+                    dir.display()
+                ))
+            })?;
+            read_contract_file(&path)
+        }
+    }
 }
 
 /// One local asset pack a step ran with (`steps[i].packs`): the revision and digest it
@@ -802,6 +844,8 @@ pub struct ContractInputs<'a> {
     /// What the DuckDB the SQL steps ran on reported; `None` for a Protocol with no SQL step
     /// or hook.
     pub steps_engine: Option<StepsEngine>,
+    /// Each connection's non-secret settings, for `run.engine.connections`.
+    pub connections: Vec<crate::connection::ConnectionDescriptor>,
     /// The files beside the Protocol's file the run named as possible copies and did not read.
     pub possible_copies: Vec<PossibleCopy>,
     /// The checkout the Protocol ran from, read by [`git_info`] before the run began, so what
@@ -865,6 +909,7 @@ pub fn build_contract(inp: ContractInputs) -> Contract {
                     extensions,
                     skipped_installs,
                     extensions_unreported,
+                    connections: inp.connections,
                 }
             },
             params: inp.params,
@@ -1326,7 +1371,18 @@ fn build_step(
             Ok(bytes) => {
                 let text = String::from_utf8_lossy(&bytes).to_string();
                 let hash = crate::state::content_hash(&bytes);
-                let step_sql = crate::introspect::read_sql_for_engine(&text, &manifest.engine);
+                // Read as the step ran, as the asset graph reads it: a query on a connection
+                // in that connection's dialect, any other in DuckDB's.
+                let step_sql = crate::asset::read_step_sql(
+                    manifest,
+                    step,
+                    &text,
+                    None,
+                    &crate::connection::connection_catalog(manifest),
+                )
+                .unwrap_or_else(|_| {
+                    crate::introspect::read_sql_for_engine(&text, &manifest.engine)
+                });
                 let read_by = step_sql.read_by;
                 let ranges = step_sql.byte_ranges;
                 // Each statement's source byte range comes with its reading: from DuckDB's
@@ -1406,6 +1462,8 @@ fn build_step(
         check: outcome.check,
         measure: outcome.measure,
         packs: outcome.packs,
+        connection: crate::connection::resolved_step_connection(manifest, step)
+            .map(|(name, _)| name.to_string()),
     }
 }
 
@@ -1856,6 +1914,61 @@ steps:
             },
         );
         entry.sql.expect("a SQL step").statements
+    }
+
+    // A step's statements are read as the step runs, as the asset graph reads them: a query
+    // on a connection in its dialect, its tables placed on the connection and its result
+    // landing locally; a DuckDB step's reads of an attached connection kept whole.
+    #[test]
+    fn contract_statements_follow_the_steps_connection() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("recent.sql"), "SELECT * FROM orders").unwrap();
+        let manifest = Manifest::from_yaml_str(
+            "name: test\nconnections:\n  app_db:\n    type: postgres\n    host: db.internal\n\
+             steps:\n  - name: recent_orders\n    sql: recent.sql\n    connection: app_db\n",
+        )
+        .unwrap();
+        let entry = crate::introspect::test_reading::with(
+            |_| panic!("a query on a connection must not be read by DuckDB"),
+            || {
+                let graph = AssetGraph::build(&manifest, dir.path());
+                build_step(
+                    &manifest.steps[0],
+                    dir.path(),
+                    &graph,
+                    &manifest,
+                    &HashMap::new(),
+                )
+            },
+        );
+        let statements = entry.sql.expect("a SQL step").statements;
+        assert_eq!(statements.len(), 1);
+        assert_eq!(statements[0].reads, ["app_db.orders"]);
+        assert_eq!(statements[0].produces, ["recent_orders"]);
+        assert_eq!(entry.connection.as_deref(), Some("app_db"));
+
+        std::fs::write(
+            dir.path().join("copy.sql"),
+            "CREATE TABLE orders_copy AS SELECT * FROM app_db.public.orders;",
+        )
+        .unwrap();
+        let manifest = Manifest::from_yaml_str(
+            "name: test\nengine: duckdb\nconnections:\n  app_db:\n    type: postgres\n    \
+             host: db.internal\nsteps:\n  - name: copy\n    sql: copy.sql\n",
+        )
+        .unwrap();
+        let graph = AssetGraph::build(&manifest, dir.path());
+        let entry = build_step(
+            &manifest.steps[0],
+            dir.path(),
+            &graph,
+            &manifest,
+            &HashMap::new(),
+        );
+        let statements = entry.sql.expect("a SQL step").statements;
+        assert_eq!(statements[0].reads, ["app_db.public.orders"]);
+        assert!(graph.steps["copy"].reads.contains("app_db.public.orders"));
+        assert_eq!(entry.connection, None);
     }
 
     // A step of another engine is recorded as sqlparser-rs read it in that engine's dialect,
@@ -2506,6 +2619,7 @@ steps:
             extensions: Some(Vec::new()),
             skipped_installs: Vec::new(),
             extensions_unreported: vec![entry],
+            connections: Vec::new(),
         };
         let v = serde_json::to_value(&engine_with).unwrap();
         assert_eq!(
@@ -2522,6 +2636,7 @@ steps:
             extensions: Some(Vec::new()),
             skipped_installs: Vec::new(),
             extensions_unreported: Vec::new(),
+            connections: Vec::new(),
         };
         let v_empty = serde_json::to_value(&engine_without).unwrap();
         // `build.rs`'s value is empty when the commit is unknown, and carries `-dirty` when

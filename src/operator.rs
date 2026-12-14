@@ -98,6 +98,36 @@ pub(crate) struct ResolvedPack {
     pub data_dir: PathBuf,
 }
 
+/// Resolved secret environment-variable values declared for a single operator step.
+///
+/// Holds only the secrets that step declared, never another step's secrets or ambient
+/// process environment variables.
+#[derive(Debug, Clone, Default)]
+pub struct ResolvedStepSecrets {
+    values: BTreeMap<String, String>,
+}
+
+impl ResolvedStepSecrets {
+    /// Build a step-scoped secret map from resolved env-var pairs.
+    #[allow(dead_code)]
+    pub(crate) fn new(values: BTreeMap<String, String>) -> Self {
+        Self { values }
+    }
+
+    /// An empty step-scoped secret map for steps or contexts with no declared secrets.
+    pub(crate) fn empty() -> &'static Self {
+        static EMPTY: std::sync::OnceLock<ResolvedStepSecrets> = std::sync::OnceLock::new();
+        EMPTY.get_or_init(ResolvedStepSecrets::default)
+    }
+
+    pub(crate) fn get(&self, env_var: &str) -> Option<&str> {
+        self.values
+            .get(env_var)
+            .map(String::as_str)
+            .filter(|v| !v.is_empty())
+    }
+}
+
 /// Execution context handed to an operator's [`Operator::run`].
 pub struct OpContext<'a> {
     /// Manifest directory — resolve relative paths (`dest`, `out`) against this.
@@ -121,6 +151,9 @@ pub struct OpContext<'a> {
     /// Resolved local asset packs available to this step, keyed by pack id.
     #[allow(dead_code)]
     pub packs: HashMap<String, ResolvedPack>,
+    /// Resolved secrets declared for this step (never another step's secrets).
+    #[allow(dead_code)]
+    pub secrets: &'a ResolvedStepSecrets,
 }
 
 impl<'a> OpContext<'a> {
@@ -133,6 +166,22 @@ impl<'a> OpContext<'a> {
             .ok_or_else(|| Error::LocalAssetNotResolved {
                 pack_id: pack_id.to_string(),
             })
+    }
+
+    /// Look up a required secret declared by this step. Fails cleanly if absent or empty.
+    #[allow(dead_code)]
+    pub fn secret(&self, env_var: &str) -> Result<&str> {
+        self.secrets
+            .get(env_var)
+            .ok_or_else(|| Error::MissingSecret {
+                env_var: env_var.to_string(),
+            })
+    }
+
+    /// Look up an optional secret declared by this step.
+    #[allow(dead_code)]
+    pub fn optional_secret(&self, env_var: &str) -> Option<&str> {
+        self.secrets.get(env_var)
     }
 }
 
@@ -192,6 +241,12 @@ pub trait Operator: Sync {
     /// Local asset packs this step requires at run time. Returns an empty list for
     /// operators that need no downloaded pack; revision pins come from top-level `packs:`.
     fn required_packs(&self, _with: &Value) -> Result<Vec<PackRequirement>> {
+        Ok(Vec::new())
+    }
+
+    /// Environment-variable secrets and credential config this step reads at run time.
+    /// Returns an empty list for operators that need no secrets.
+    fn required_secrets(&self, _with: &Value) -> Result<Vec<crate::secrets::SecretRequirement>> {
         Ok(Vec::new())
     }
 }
@@ -334,6 +389,14 @@ pub(crate) fn required_packs_for(
     with: Option<&Value>,
 ) -> Result<Vec<PackRequirement>> {
     resolve(op_ref)?.required_packs(with.unwrap_or(&Value::Null))
+}
+
+/// Resolve an operator step and return the environment-variable secrets it requires.
+pub(crate) fn required_secrets_for(
+    op_ref: &str,
+    with: Option<&Value>,
+) -> Result<Vec<crate::secrets::SecretRequirement>> {
+    resolve(op_ref)?.required_secrets(with.unwrap_or(&Value::Null))
 }
 
 /// Every operator in the built-in [`catalog`], by name, in catalog order.
@@ -10450,6 +10513,7 @@ mod tests {
             timeout: None,
             cache: None,
             packs: HashMap::new(),
+            secrets: ResolvedStepSecrets::empty(),
         }
     }
 
@@ -11161,6 +11225,7 @@ mod tests {
             timeout: None,
             cache: None,
             packs: HashMap::new(),
+            secrets: ResolvedStepSecrets::empty(),
         };
         ParquetExport.run(&with, &ctx).unwrap();
         let dest: String = serde_yaml::from_value::<ParquetExportConfig>(with)
@@ -11371,6 +11436,7 @@ mod tests {
             timeout: None,
             cache: None,
             packs: HashMap::new(),
+            secrets: ResolvedStepSecrets::empty(),
         };
         ParquetExport.run(&with, &ctx)
     }
@@ -11891,6 +11957,7 @@ out: build/records.jsonl
             timeout: None,
             cache: None,
             packs: HashMap::new(),
+            secrets: ResolvedStepSecrets::empty(),
         };
         match Dlt.run(&with, &ctx) {
             Err(Error::ManifestValidation(m)) => assert_eq!(m, at_load),
@@ -14516,6 +14583,7 @@ out: build/records.jsonl
                     timeout: None,
                     cache: None,
                     packs: HashMap::new(),
+                    secrets: ResolvedStepSecrets::empty(),
                 };
                 let err = op.run(&with, &ctx).expect_err(name).to_string();
                 assert!(
@@ -15773,6 +15841,7 @@ out: build/records.jsonl
                 timeout: None,
                 cache,
                 packs: HashMap::new(),
+                secrets: ResolvedStepSecrets::empty(),
             },
         )
     }
@@ -17407,5 +17476,46 @@ produces: ["build/out.json"]
         assert_eq!(assets.kinds["build/parts/"], AssetKind::Directory);
         assert_eq!(assets.kinds["build/shards/*.parquet"], AssetKind::Pattern);
         assert_eq!(assets.kinds["build/out.json"], AssetKind::File);
+    }
+
+    #[test]
+    fn op_context_secret_and_optional_secret_respect_step_scope() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = HashMap::new();
+        let secrets = ResolvedStepSecrets::new(BTreeMap::from([
+            ("API_KEY".to_string(), "tok_12345678".to_string()),
+            ("EMPTY_KEY".to_string(), String::new()),
+        ]));
+        let ctx = OpContext {
+            dir: dir.path(),
+            db_path: dir.path(),
+            env: &env,
+            dotenv: no_dotenv(),
+            timeout: None,
+            cache: None,
+            packs: HashMap::new(),
+            secrets: &secrets,
+        };
+
+        assert_eq!(ctx.secret("API_KEY").unwrap(), "tok_12345678");
+        assert_eq!(ctx.optional_secret("API_KEY"), Some("tok_12345678"));
+        // Empty string counts as unset.
+        assert_eq!(ctx.optional_secret("EMPTY_KEY"), None);
+        assert!(matches!(
+            ctx.secret("EMPTY_KEY"),
+            Err(Error::MissingSecret { env_var }) if env_var == "EMPTY_KEY"
+        ));
+        assert!(matches!(
+            ctx.secret("OTHER_STEP_KEY"),
+            Err(Error::MissingSecret { env_var }) if env_var == "OTHER_STEP_KEY"
+        ));
+        assert_eq!(ctx.optional_secret("OTHER_STEP_KEY"), None);
+
+        // Default Operator::required_secrets returns empty.
+        assert!(
+            required_secrets_for("parquet_export@1", None)
+                .unwrap()
+                .is_empty()
+        );
     }
 }

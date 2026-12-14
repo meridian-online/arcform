@@ -703,6 +703,7 @@ mod tests {
             timeout: None,
             cache: None,
             packs: HashMap::new(),
+            secrets: super::super::ResolvedStepSecrets::empty(),
         };
         DucklakePublish
             .run(&with(yaml), &ctx)
