@@ -1448,12 +1448,7 @@ pub(crate) fn run_with_secrets_scrubber(
             &manifest.extensions,
             info.version.as_ref(),
         );
-        extensions.add_declared_extensions(
-            &declared,
-            &declared_outcomes,
-            declared_pinned,
-            &declared_warnings,
-        );
+        extensions.add_declared_extensions(&declared_outcomes, declared_pinned, &declared_warnings);
     }
     let stdout_style = terminal::Style::stdout();
     if manifest.steps.is_empty() {
@@ -15632,6 +15627,74 @@ steps:
                 .any(|c| matches!(c, MockCall::Install { name } if name == "fts")),
             "fts should have been installed"
         );
+    }
+
+    #[test]
+    fn declared_extensions_alias_records_single_canonical_entry_in_run_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let ext_dir = tempfile::tempdir().unwrap();
+        let sqlite_file = ext_dir.path().join("sqlite_scanner.duckdb_extension");
+        std::fs::write(&sqlite_file, b"sqlite-scanner-binary").unwrap();
+        let expected_sha = crate::fetch_cache::hash_file(&sqlite_file).unwrap();
+
+        setup_project(
+            dir.path(),
+            "name: ext_alias\ndb: alias.duckdb\nsteps:\n  - name: read_sql\n    sql: models/read.sql\n    extensions:\n      - sqlite\n",
+            &[("models/read.sql", "SELECT 1;\n")],
+        );
+
+        let engine = MockEngine::new();
+        engine.set_version(Some(semver::Version::new(2, 0, 1)));
+        engine
+            .catalog
+            .borrow_mut()
+            .extensions
+            .push(crate::engine::CatalogExtension {
+                name: "sqlite_scanner".into(),
+                aliases: vec!["sqlite".into(), "sqlite3".into()],
+                installed: true,
+                install_mode: "REPOSITORY".into(),
+                installed_from: "core".into(),
+                install_path: Some(sqlite_file.clone()),
+            });
+        {
+            let mut report = engine.report.borrow_mut();
+            report.version = Some("v2.0.1".into());
+            report.platform = Some("linux_amd64".into());
+            report.extensions.insert(
+                "sqlite_scanner".into(),
+                crate::engine::ReportedExtension {
+                    path: Some(sqlite_file.clone()),
+                    repository: Some("core".into()),
+                    version: Some("v2.0.1".into()),
+                },
+            );
+        }
+        engine.loads.borrow_mut().insert(
+            "read.sql".into(),
+            vec![(
+                "sqlite_scanner".into(),
+                crate::engine::ReportedExtension {
+                    path: Some(sqlite_file.clone()),
+                    repository: Some("core".into()),
+                    version: Some("v2.0.1".into()),
+                },
+            )],
+        );
+
+        run(dir.path(), &engine, &MockStateBackend::new(), false)
+            .expect("declared alias sqlite succeeds");
+
+        let contract = only_contract(dir.path());
+        let recorded = contract.run.engine.extensions.as_deref().unwrap_or(&[]);
+        assert_eq!(
+            recorded.len(),
+            1,
+            "expected single canonical entry: {recorded:?}"
+        );
+        assert_eq!(recorded[0].name, "sqlite_scanner");
+        assert_eq!(recorded[0].repository.as_deref(), Some("core"));
+        assert_eq!(recorded[0].sha256.as_deref(), Some(expected_sha.as_str()));
     }
 
     #[test]

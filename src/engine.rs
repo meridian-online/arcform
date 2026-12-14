@@ -447,6 +447,9 @@ pub(crate) enum EnsureRefusalCode {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ExtensionEnsureOutcome {
     pub(crate) name: String,
+    /// Canonical `extension_name` reported by DuckDB's catalog (for example `"sqlite_scanner"`
+    /// when a step declares its alias `"sqlite"`), used when recording `run.engine.extensions`.
+    pub(crate) canonical_name: String,
     pub(crate) source: ExtensionSource,
     pub(crate) status: ExtensionEnsureStatus,
     pub(crate) install_path: Option<PathBuf>,
@@ -4164,18 +4167,21 @@ impl ExtensionRecheck {
     }
 
     /// Fold what [`ensure_declared_extensions`] validated and ensured before the run into
-    /// this recheck state: declared names join `recorded` (for `run.engine.extensions`),
-    /// third-party names join `installed` (so per-step SQL rechecks do not duplicate work),
-    /// pinned extensions join `pinned` (for end-of-run tamper recheck), and warnings are
-    /// remembered so they are not printed twice.
+    /// this recheck state: canonical extension names join `recorded` (for
+    /// `run.engine.extensions`, avoiding duplicate or null-provenance entries when a step
+    /// declares an alias such as `sqlite`), third-party names join `installed` (so per-step
+    /// SQL rechecks do not duplicate work), pinned extensions join `pinned` (for end-of-run
+    /// tamper recheck), and warnings are remembered so they are not printed twice.
     pub(crate) fn add_declared_extensions(
         &mut self,
-        declared: &[String],
         outcomes: &[ExtensionEnsureOutcome],
         pinned: Vec<PinnedExtension>,
         warnings: &[String],
     ) {
-        add_new(&mut self.recorded, declared.iter().cloned());
+        add_new(
+            &mut self.recorded,
+            outcomes.iter().map(|o| o.canonical_name.clone()),
+        );
         for outcome in outcomes {
             if outcome.source != ExtensionSource::Core
                 && !self.installed.iter().any(|seen| seen == &outcome.name)
@@ -4644,7 +4650,6 @@ pub(crate) fn ensure_declared_extensions(
         }
     }
 
-    let statically_linked = engine.statically_linked_extensions();
     let catalog = engine.extension_catalog()?;
 
     // Phase 1: Classify every declared extension before installing anything.
@@ -4687,7 +4692,7 @@ pub(crate) fn ensure_declared_extensions(
     if let Some(Err(ref e)) = platform_result {
         let mut refusals = Vec::new();
         for (name, source) in &classified {
-            let is_static = statically_linked.contains(name) || catalog.is_statically_linked(name);
+            let is_static = catalog.is_statically_linked(name);
             if *source != ExtensionSource::Core && !is_static && for_version(name).is_some() {
                 let msg = format!(
                     "{name} has a pin for DuckDB {}, and arc could not choose it: {e}",
@@ -4719,6 +4724,14 @@ pub(crate) fn ensure_declared_extensions(
             extension: name.clone(),
             source,
         });
+        let canonical_name = if source == ExtensionSource::Core {
+            catalog
+                .find_extension(&name)
+                .map(|ext| ext.name.to_ascii_lowercase())
+                .unwrap_or_else(|| name.clone())
+        } else {
+            name.clone()
+        };
         let mut ext_warnings = Vec::new();
         if source != ExtensionSource::Core
             && let Some(entry) = vetted_entry(&name)
@@ -4729,7 +4742,7 @@ pub(crate) fn ensure_declared_extensions(
 
         // Statically linked fast path (checked before source-specific install/pin branches so
         // compiled-in vetted third-party extensions such as `finetype` on Store succeed cleanly).
-        if statically_linked.contains(&name) || catalog.is_statically_linked(&name) {
+        if catalog.is_statically_linked(&name) {
             if source != ExtensionSource::Core {
                 let has_pin = match (&version, &platform) {
                     (Some(_), Some(plat)) => {
@@ -4747,6 +4760,7 @@ pub(crate) fn ensure_declared_extensions(
             all_warnings.extend(ext_warnings.iter().cloned());
             let outcome = ExtensionEnsureOutcome {
                 name,
+                canonical_name,
                 source,
                 status: ExtensionEnsureStatus::StaticallyLinked,
                 install_path: Some(PathBuf::from(BUILT_IN)),
@@ -4808,6 +4822,7 @@ pub(crate) fn ensure_declared_extensions(
                 all_warnings.extend(ext_warnings.iter().cloned());
                 let outcome = ExtensionEnsureOutcome {
                     name,
+                    canonical_name,
                     source,
                     status,
                     install_path,
@@ -4964,6 +4979,7 @@ pub(crate) fn ensure_declared_extensions(
                 all_warnings.extend(ext_warnings.iter().cloned());
                 let outcome = ExtensionEnsureOutcome {
                     name,
+                    canonical_name,
                     source,
                     status,
                     install_path: Some(path),
