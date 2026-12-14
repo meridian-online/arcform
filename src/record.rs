@@ -10262,23 +10262,30 @@ pub(crate) struct SqlRewritten {
 /// `sql` is one statement or a whole script. What the file then holds is what
 /// recording the same SQL would write:
 ///
-/// - **One statement [`recognise`] reads as an operation** is written as that
-///   operation's generated model, its [`GENERATED_MARKER`] line and its
+/// - **One statement [`recognise`] reads as an operation** (optionally preceded
+///   by leading `LOAD` lines matching what the previous recorded operation or
+///   the newly recognised operation emits) is written as that operation's
+///   generated model, its [`GENERATED_MARKER`] line and its
 ///   [`OPERATION_RECORD`] line first, so the step stays (or becomes) that
-///   operation's step and [`read_step`] reads its new arguments back.
+///   operation's step, [`read_step`] reads its new arguments back, and
+///   `step.extensions` in `arcform.yaml` is synced for the operation's own
+///   extensions.
 /// - **Any other statement**, including an edit that takes a generated step past
 ///   what its operation covers, is written as the analyst's own SQL, with no
 ///   marker and no record, as [`sql_step_contents`] writes it: a `SELECT` behind
-///   `CREATE OR REPLACE TABLE "<step>" AS`, anything else as typed.
-/// - **A script of several statements** (macros, variables, a transaction) is
-///   written as typed, also as the analyst's own SQL.
+///   `CREATE OR REPLACE TABLE "<step>" AS`, anything else as typed, leaving
+///   `step.extensions` untouched.
+/// - **Any other script of several statements** (macros, variables, a
+///   transaction, or a `LOAD`-led script whose `LOAD` lines do not match the
+///   operation's own extensions) is written as typed, also as the analyst's own
+///   SQL, leaving `step.extensions` untouched.
 ///
 /// `sql` may be the model's text as it stands, edited: a leading
-/// [`GENERATED_MARKER`] line and the [`OPERATION_RECORD`] line under it are
-/// dropped, and one statement that opens with the
-/// `CREATE OR REPLACE TABLE "<step>" AS` line arc writes is read without it,
-/// so an editor can send back the whole file and an unchanged file is written
-/// as the same bytes.
+/// [`GENERATED_MARKER`] line, the [`OPERATION_RECORD`] line under it, and
+/// leading `LOAD` lines matching the operation's extensions are read off, and
+/// one statement that opens with the `CREATE OR REPLACE TABLE "<step>" AS` line
+/// arc writes is read without it, so an editor can send back the whole file and
+/// an unchanged file is written as the same bytes.
 ///
 /// The SQL is parsed by the DuckDB library arc is linked with before anything is
 /// written; nothing runs. The file is replaced atomically, and the text it held
@@ -10400,8 +10407,15 @@ fn rewrite_sql_with_catalogue(
         replace_file_with_history(&sql_abs, &contents, history)?;
     }
     let extensions_changed = !manifest_edits.is_empty();
-    if extensions_changed {
-        crate::history::edit_spec_with_history(dir, &manifest_edits, history)?;
+    if extensions_changed
+        && let Err(e) = crate::history::edit_spec_with_history(dir, &manifest_edits, history)
+    {
+        // Restore the SQL file if the manifest write failed so the step's
+        // model and `step.extensions` stay consistent.
+        if sql_changed {
+            let _ = write_atomic(&sql_abs, current.as_bytes());
+        }
+        return Err(e);
     }
     Ok(SqlRewritten {
         model: PathBuf::from(sql_rel),
@@ -10523,11 +10537,14 @@ fn normalise_simple_load_line(line: &str) -> Option<String> {
 
 fn loads_match_extensions(stripped_loads: &[String], extensions: &[String]) -> bool {
     let refs: Vec<&str> = extensions.iter().map(String::as_str).collect();
-    let expected: Vec<String> = load_extensions_sql(&refs)
+    let mut actual = stripped_loads.to_vec();
+    actual.sort();
+    let mut expected: Vec<String> = load_extensions_sql(&refs)
         .lines()
         .filter_map(normalise_simple_load_line)
         .collect();
-    stripped_loads == expected.as_slice()
+    expected.sort();
+    actual == expected
 }
 
 /// The operation a model's [`OPERATION_RECORD`] line names, when it is one
@@ -17577,6 +17594,59 @@ steps:
         assert_eq!(
             Manifest::load(&dir).unwrap().steps[1].extensions,
             vec!["spatial"]
+        );
+
+        // 7. An operation returning multiple extensions in unsorted order still
+        //    matches its own leading LOAD lines when rewritten.
+        fn multi_ext_for(_recording: &Recording) -> Vec<&'static str> {
+            vec!["webbed", "fts"]
+        }
+        fn multi_ext_sql(recording: &Recording) -> String {
+            let exts = multi_ext_for(recording);
+            let prelude = load_extensions_sql(&exts);
+            format!(
+                "{prelude}CREATE OR REPLACE TABLE {} AS\nSELECT 'd' AS fmt FROM {};\n",
+                quote_ident(recording.name),
+                from_ident(recording.on),
+            )
+        }
+        fn multi_ext_recognise(statement: &Statement) -> Option<Reading> {
+            statement
+                .reads_as("SELECT 'd' AS fmt FROM orders")
+                .then(|| {
+                    (
+                        "orders".to_string(),
+                        serde_json::Map::new(),
+                        serde_json::Map::new(),
+                    )
+                })
+        }
+        let multi_catalogue = [Operation {
+            long_name: "multi-ext-test",
+            stage: Stage::Shape,
+            summary: "Test operation returning multiple extensions in unsorted order.",
+            reads: catalogue[0].reads,
+            writes: catalogue[0].writes,
+            parameters: || serde_json::json!({ "type": "object", "additionalProperties": false }),
+            sql: multi_ext_sql,
+            recognised: Some(multi_ext_recognise),
+            checks: None,
+            reads_checks: None,
+            notes: None,
+            extensions: Some(multi_ext_for),
+            extension_hint: Some(ExtensionHint::Fixed(&["fts", "webbed"])),
+        }];
+        let edited_multi = "LOAD webbed;\nLOAD fts;\nCREATE OR REPLACE TABLE \"parsed\" AS\nSELECT 'd' AS fmt FROM orders;";
+        let r_multi =
+            rewrite_sql_with_catalogue(&dir, "parsed", edited_multi, &history, &multi_catalogue)
+                .unwrap();
+        assert_eq!(
+            r_multi.operation,
+            Some(("multi-ext-test", Some("orders".to_string())))
+        );
+        assert_eq!(
+            Manifest::load(&dir).unwrap().steps[1].extensions,
+            vec!["spatial", "fts", "webbed"]
         );
     }
 

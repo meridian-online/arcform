@@ -904,16 +904,21 @@ pub enum SqlCmd {
     },
     /// Rewrite the model of an existing SQL step in place from new SQL: the step
     /// keeps its name, its place in arcform.yaml and its file. A statement `arc
-    /// sql recognise` reads as an operation is written as that operation's
-    /// generated model, header and operation record included. Any other
-    /// statement, an edit past what the step's operation covers among them, makes
-    /// the file your own SQL with no `-- generated:` line: a `SELECT`
-    /// behind `CREATE OR REPLACE TABLE "<step>" AS`, anything else as typed. A
-    /// script of several statements is written as typed. The SQL may be the
-    /// model's current text, edited: arc's header and its `CREATE OR REPLACE
-    /// TABLE` line are read off first. DuckDB parses the SQL before anything is
-    /// written; the file is replaced atomically and the text it held is kept in
-    /// its history. Runs nothing; `arc run` runs the step.
+    /// sql recognise` reads as an operation (including one preceded by leading
+    /// `LOAD` lines matching the operation's own extensions) is written as that
+    /// operation's generated model, header and operation record included, and
+    /// syncs the operation's own `extensions:` on the step in arcform.yaml while
+    /// keeping any user-declared extensions. Any other statement, an edit past
+    /// what the step's operation covers among them, makes the file your own SQL
+    /// with no `-- generated:` line: a `SELECT` behind `CREATE OR REPLACE TABLE
+    /// "<step>" AS`, anything else as typed, leaving `step.extensions` intact.
+    /// Any other script of several statements (including one with unrelated
+    /// leading `LOAD` lines) is written as typed. The SQL may be the model's
+    /// current text, edited: arc's header, its operation-emitted `LOAD` lines
+    /// and its `CREATE OR REPLACE TABLE` line are read off first. DuckDB parses
+    /// the SQL before anything is written; the file is replaced atomically and
+    /// the text it held is kept in its history. Runs nothing; `arc run` runs the
+    /// step.
     Rewrite {
         /// The new SQL: one statement or a script of several, as typed.
         #[arg(allow_hyphen_values = true)]
