@@ -376,6 +376,8 @@ hooks:
     sql: models/load.sql
   - name: peek
     command: \"duckdb \\\"$ARC_DB_PATH\\\" -noheader -list -c 'SELECT count(*) FROM t' > peek.txt\"
+    preconditions:
+      - tool: {{ name: duckdb, contents: true }}
 ",
         hook("init"),
         hook("success"),

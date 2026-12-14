@@ -308,6 +308,22 @@ pub enum Error {
     )]
     CommandNotParsed { refusals: Vec<String> },
 
+    // A `command:` line (step, hook, command precondition or tool version) that calls a
+    // program or construct outside its allowed set. Checked before the first step runs;
+    // each entry names the line's place in arcform.yaml and the offending call.
+    #[error(
+        "{} in arcform.yaml {} outside the allowed set, so nothing ran:\n{}\n\
+         Declare external programs in the step's `preconditions:` with a `tool:` entry \
+         (note: a `tool:` precondition lets the step skip when unchanged; pair with \
+         `- command: \"false\"`, `modified_after:` or `fresh:` if it must run every time), \
+         or move the work to a `sql:` or `op:` step. Hooks may call only shell builtins, \
+         `arc run` and the core file utilities.",
+        if refusals.len() == 1 { "a command line" } else { "these command lines" },
+        if refusals.len() == 1 { "calls a program" } else { "call programs" },
+        indented(refusals)
+    )]
+    CommandNotAllowed { refusals: Vec<String> },
+
     // DuckDB's answer for a SQL step could not be read, so `arc run` cannot take what the
     // step reads and produces from DuckDB's parse. The message names each such step and why.
     #[error("{0}")]
@@ -633,6 +649,7 @@ impl Error {
             | Error::SqlNotRead { .. }
             | Error::NoTokenizer { .. }
             | Error::CommandNotParsed { .. }
+            | Error::CommandNotAllowed { .. }
             | Error::ProtocolCheckFault(_)
             | Error::ObjectCheckFault(_)
             | Error::LakeCheckFault(_) => 2,
@@ -904,6 +921,27 @@ impl Error {
             ))
             .with_causes(refusals.iter().cloned())
             .with_hint("Run `arc shell -c '<line>'` to test a line on the same shell."),
+            Error::CommandNotAllowed { refusals } => Diagnostic::new(format!(
+                "{} in arcform.yaml {} outside the allowed set, so nothing ran",
+                if refusals.len() == 1 {
+                    "a command line"
+                } else {
+                    "these command lines"
+                },
+                if refusals.len() == 1 {
+                    "calls a program"
+                } else {
+                    "call programs"
+                }
+            ))
+            .with_causes(refusals.iter().cloned())
+            .with_hint(
+                "Declare external programs in the step's `preconditions:` with a `tool:` entry \
+                 (a `tool:` precondition lets the step skip when unchanged; pair with \
+                 `- command: \"false\"`, `modified_after:` or `fresh:` if it must run every time), \
+                 or move the work to a `sql:` or `op:` step. Hooks may call only shell builtins, \
+                 `arc run` and the core file utilities.",
+            ),
             Error::OutputMissing { path, why } => {
                 Diagnostic::new(format!("declared output '{path}' cannot be recorded"))
                     .with_cause(why.clone())
@@ -1508,6 +1546,11 @@ mod exit_code_tests {
                 step: None,
                 refusals: vec!["mlpack".into()],
             },
+            Error::CommandNotAllowed {
+                refusals: vec![
+                    "step 's', command: program 'curl' is not in the allowed set".into(),
+                ],
+            },
         ] {
             assert_eq!(e.exit_code(), 2, "expected 'found a problem' (2) for {e:?}");
         }
@@ -1704,6 +1747,60 @@ mod diagnostic_tests {
         assert!(
             !rendered.contains("defaults:"),
             "Manifest Defaults has no timeout_sec field: {rendered}"
+        );
+    }
+
+    #[test]
+    fn command_not_allowed_lists_causes_and_tool_hint() {
+        let one = Error::CommandNotAllowed {
+            refusals: vec![
+                "step 'fetch', command: program 'curl' is not in the allowed set".into(),
+            ],
+        };
+        let rendered_one = render(&one);
+        assert!(
+            rendered_one.contains("error: a command line in arcform.yaml calls a program outside the allowed set, so nothing ran\n"),
+            "{rendered_one}"
+        );
+        assert!(
+            rendered_one.contains(
+                "  cause: step 'fetch', command: program 'curl' is not in the allowed set\n"
+            ),
+            "{rendered_one}"
+        );
+        assert!(rendered_one.contains("\nhint: "), "{rendered_one}");
+        assert!(rendered_one.contains("tool:"), "{rendered_one}");
+        assert!(
+            rendered_one.contains("command: \"false\""),
+            "hint should explain how to keep a tool-gated step always running: {rendered_one}"
+        );
+        assert!(
+            one.to_string().starts_with(
+                "a command line in arcform.yaml calls a program outside the allowed set"
+            ),
+            "{one}"
+        );
+        assert!(
+            one.to_string().contains("command: \"false\""),
+            "display text should note the always-run opt-out: {one}"
+        );
+
+        let many = Error::CommandNotAllowed {
+            refusals: vec![
+                "step 'fetch', command: program 'curl' is not in the allowed set".into(),
+                "hook on_exit, command: program 'python3' is not in the allowed set".into(),
+            ],
+        };
+        let rendered_many = render(&many);
+        assert!(
+            rendered_many.contains("error: these command lines in arcform.yaml call programs outside the allowed set, so nothing ran\n"),
+            "{rendered_many}"
+        );
+        assert!(
+            many.to_string().starts_with(
+                "these command lines in arcform.yaml call programs outside the allowed set"
+            ),
+            "{many}"
         );
     }
 

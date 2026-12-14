@@ -57,6 +57,19 @@ fn with_command(dir: &Path, command: &str) {
     std::fs::write(&manifest, text).expect("write arcform.yaml");
 }
 
+/// Swap the fixture's command step for one that runs `command` and declares `tool`
+/// alongside `- command: "false"` so the step keeps running on every run.
+fn with_command_and_tool(dir: &Path, command: &str, tool: &str) {
+    let manifest = dir.join("arcform.yaml");
+    let text = std::fs::read_to_string(&manifest).expect("read arcform.yaml");
+    let replacement = format!(
+        "command: {}\n    preconditions:\n      - command: \"false\"\n      - tool: {{ name: {tool}, contents: true }}",
+        serde_json::to_string(command).unwrap()
+    );
+    let text = text.replace("command: echo hello-from-command", &replacement);
+    std::fs::write(&manifest, text).expect("write arcform.yaml");
+}
+
 fn initialize(id: u64) -> Value {
     json!({
         "jsonrpc": "2.0",
@@ -260,7 +273,7 @@ fn protocol_run_failure_with_a_record_returns_the_record() {
 #[test]
 fn protocol_run_survives_large_child_output() {
     let dir = copy_fixture("mcp_stdout");
-    with_command(dir.path(), "yes line | head -c 5000000");
+    with_command_and_tool(dir.path(), "yes line | head -c 5000000", "yes");
     let result = protocol_run(dir.path(), json!({}));
     assert_eq!(result["isError"], false, "protocol_run failed: {result}");
     assert_eq!(result["structuredContent"]["run"]["outcome"], "success");
@@ -378,7 +391,7 @@ fn protocol_run_answers_when_a_step_leaves_a_process_holding_its_output() {
     let dir = copy_fixture("mcp_stdout");
     // The background `sleep` inherits the run's standard output and standard error and
     // keeps both open for 30 seconds after `arc run` has exited.
-    with_command(dir.path(), "sleep 30 &");
+    with_command_and_tool(dir.path(), "sleep 30 &", "sleep");
     let started = std::time::Instant::now();
     let result = protocol_run(dir.path(), json!({}));
     let elapsed = started.elapsed();

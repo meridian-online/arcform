@@ -170,6 +170,10 @@ pub enum Commands {
         /// The command line to run.
         #[arg(short = 'c', value_name = "LINE")]
         command: String,
+
+        /// Internal: shell variables to mark read-only before executing `command`.
+        #[arg(long = "readonly-var", value_name = "NAME", hide = true)]
+        readonly_vars: Vec<String>,
     },
 
     /// Run the pipeline defined in arcform.yaml.
@@ -2414,7 +2418,10 @@ fn dispatch_inner(
     let verbose = cli.verbose || std::env::var_os(VERBOSE_ENV).is_some();
     let _ = DECLARED_AUTHOR.set(cli.author.clone());
     match cli.command {
-        Commands::Shell { command } => std::process::exit(crate::shell::run(&command)),
+        Commands::Shell {
+            command,
+            readonly_vars,
+        } => std::process::exit(crate::shell::run(&command, &readonly_vars)),
         Commands::Init {
             name,
             from_descriptor,

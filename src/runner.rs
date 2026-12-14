@@ -341,7 +341,15 @@ fn execute_hook(
         )?;
     } else if let Some(ref command) = hook.command {
         let hook_env = env_with_step_secrets(env, &hook.secrets, resolver);
-        engine.execute_command(command, &hook_env, strip_env, false, Some(scrubber), None)?;
+        engine.execute_command(
+            command,
+            &hook_env,
+            strip_env,
+            &[],
+            false,
+            Some(scrubber),
+            None,
+        )?;
     }
     Ok(())
 }
@@ -1035,41 +1043,69 @@ pub fn run_with_params(
     run_with_publish(dir, engine, state, force, cli_params, false)
 }
 
+/// One shell line `manifest` runs, with its place in `arcform.yaml` and the programs
+/// allowed in that slot beyond the core set.
+struct CommandLine<'a> {
+    place: String,
+    line: &'a str,
+    allowed: crate::shell::AllowedPrograms,
+}
+
 /// Every shell line `manifest` runs, with its place in `arcform.yaml`: each step's and
 /// hook's `command:`, and each precondition's `command:` and tool `version:`.
-fn command_lines(manifest: &Manifest) -> Vec<(String, &str)> {
+fn command_lines(manifest: &Manifest) -> Vec<CommandLine<'_>> {
     let mut lines = Vec::new();
+    for step in &manifest.steps {
+        let place = format!("step '{}'", step.name);
+        let step_tools = step.preconditions.iter().filter_map(|p| match p {
+            crate::precondition::Precondition::Tool { tool } => Some(tool),
+            _ => None,
+        });
+        let step_allowed = crate::shell::AllowedPrograms::from_tools(step_tools);
+        if let Some(command) = &step.command {
+            lines.push(CommandLine {
+                place: format!("{place}, command"),
+                line: command.as_str(),
+                allowed: step_allowed.clone(),
+            });
+        }
+        for precondition in &step.preconditions {
+            match precondition {
+                crate::precondition::Precondition::Command { command } => {
+                    lines.push(CommandLine {
+                        place: format!("{place}, precondition command"),
+                        line: command.as_str(),
+                        allowed: step_allowed.clone(),
+                    });
+                }
+                crate::precondition::Precondition::Tool { tool } => {
+                    if let Some(version) = &tool.version {
+                        lines.push(CommandLine {
+                            place: format!("{place}, tool version"),
+                            line: version.as_str(),
+                            allowed: crate::shell::AllowedPrograms::with_arc_tool(),
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
     let hooks = [
         ("on_init", &manifest.hooks.on_init),
         ("on_success", &manifest.hooks.on_success),
         ("on_failure", &manifest.hooks.on_failure),
         ("on_exit", &manifest.hooks.on_exit),
     ];
-    let steps = manifest
-        .steps
-        .iter()
-        .map(|step| (format!("step '{}'", step.name), step))
-        .chain(
-            hooks
-                .into_iter()
-                .filter_map(|(slot, hook)| hook.as_ref().map(|h| (format!("hook {slot}"), h))),
-        );
-    for (place, step) in steps {
-        if let Some(command) = &step.command {
-            lines.push((format!("{place}, command"), command.as_str()));
-        }
-        for precondition in &step.preconditions {
-            match precondition {
-                crate::precondition::Precondition::Command { command } => {
-                    lines.push((format!("{place}, precondition command"), command.as_str()));
-                }
-                crate::precondition::Precondition::Tool { tool } => {
-                    if let Some(version) = &tool.version {
-                        lines.push((format!("{place}, tool version"), version.as_str()));
-                    }
-                }
-                _ => {}
-            }
+    for (slot, hook) in hooks {
+        if let Some(hook) = hook
+            && let Some(command) = &hook.command
+        {
+            lines.push(CommandLine {
+                place: format!("hook {slot}, command"),
+                line: command.as_str(),
+                allowed: crate::shell::AllowedPrograms::core(),
+            });
         }
     }
     lines
@@ -1079,16 +1115,34 @@ fn command_lines(manifest: &Manifest) -> Vec<(String, &str)> {
 fn refuse_unparsed_commands(manifest: &Manifest) -> Result<()> {
     let refusals: Vec<String> = command_lines(manifest)
         .into_iter()
-        .filter_map(|(place, line)| {
-            crate::shell::parse(line)
+        .filter_map(|entry| {
+            crate::shell::parse(entry.line)
                 .err()
-                .map(|reason| format!("{place}: {reason}"))
+                .map(|reason| format!("{}: {reason}", entry.place))
         })
         .collect();
     if refusals.is_empty() {
         Ok(())
     } else {
         Err(Error::CommandNotParsed { refusals })
+    }
+}
+
+/// Refuse a run with a shell line that calls a program or construct outside its allowed
+/// set, before anything runs.
+fn refuse_disallowed_commands(manifest: &Manifest) -> Result<()> {
+    let mut refusals = Vec::new();
+    for entry in command_lines(manifest) {
+        if let Err(reasons) = crate::shell::check_allowed(entry.line, &entry.allowed) {
+            for reason in reasons {
+                refusals.push(format!("{}: {reason}", entry.place));
+            }
+        }
+    }
+    if refusals.is_empty() {
+        Ok(())
+    } else {
+        Err(Error::CommandNotAllowed { refusals })
     }
 }
 
@@ -1212,6 +1266,7 @@ pub(crate) fn run_with_secrets_scrubber(
     // Before DuckDB is asked anything: SQL of an engine arc only reads is not run.
     crate::connection::refuse_unrunnable_engine(&manifest, false)?;
     refuse_unparsed_commands(&manifest)?;
+    refuse_disallowed_commands(&manifest)?;
     // A step this build cannot run, for want of a transport feature, is refused before
     // DuckDB is asked anything, so a run that could never finish installs nothing.
     operator::refuse_unrunnable(&manifest)?;
@@ -2033,10 +2088,13 @@ pub(crate) fn run_with_secrets_scrubber(
                         })
                 } else if let Some(ref command) = step.command {
                     let step_env = env_with_step_secrets(&env_map, &step.secrets, &secret_resolver);
+                    let step_readonly_vars =
+                        crate::precondition::ToolConfig::env_vars_for(&step.preconditions);
                     engine.execute_command(
                         command,
                         &step_env,
                         &all_declared_secret_vars,
+                        &step_readonly_vars,
                         capture_stdout,
                         Some(&scrubber),
                         step_timeout,
@@ -6219,6 +6277,99 @@ mod tests {
         assert!(engine.calls.borrow().is_empty(), "a step ran: {message}");
     }
 
+    #[test]
+    fn refuses_disallowed_commands_across_steps_hooks_and_preconditions_before_anything_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        setup_project(
+            dir.path(),
+            "name: t\n\
+             hooks:\n\
+             \x20 on_exit:\n    name: bye\n    command: echo done\n\
+             \x20 on_failure:\n    name: alert\n    command: \"curl https://hooks.example.com\"\n\
+             steps:\n\
+             \x20 - name: first\n    command: echo fine\n\
+             \x20 - name: second\n    command: \"curl https://example.com\"\n\
+             \x20   preconditions:\n\
+             \x20     - command: \"python3 -c 1\"\n\
+             \x20     - tool:\n\
+             \x20         name: faketool\n\
+             \x20         version: \"jq --version\"\n",
+            &[],
+        );
+        let engine = MockEngine::new();
+        let refused = run(dir.path(), &engine, &MockStateBackend::new(), false).unwrap_err();
+        let message = refused.to_string();
+        assert_eq!(refused.exit_code(), 2, "{message}");
+        assert!(
+            matches!(refused, Error::CommandNotAllowed { .. }),
+            "expected CommandNotAllowed, got {refused:?}"
+        );
+        for place in [
+            "step 'second', command: ",
+            "step 'second', precondition command: ",
+            "step 'second', tool version: ",
+            "hook on_failure, command: ",
+        ] {
+            assert!(message.contains(place), "{place} not in {message}");
+        }
+        assert!(
+            !message.contains("'first'") && !message.contains("on_exit"),
+            "{message}"
+        );
+        assert!(engine.calls.borrow().is_empty(), "a step ran: {message}");
+    }
+
+    #[test]
+    fn allows_declared_tool_in_step_command_precondition_and_arc_tool_in_version() {
+        let dir = tempfile::tempdir().unwrap();
+        setup_project(
+            dir.path(),
+            "name: t\n\
+             steps:\n\
+             \x20 - name: run_tools\n\
+             \x20   command: \"faketool --go && bin/localtool && \\\"$CUSTOM_BIN\\\" --ok\"\n\
+             \x20   preconditions:\n\
+             \x20     - command: \"faketool --check\"\n\
+             \x20     - tool:\n\
+             \x20         name: faketool\n\
+             \x20         version: \"\\\"$ARC_TOOL\\\" --version\"\n\
+             \x20     - tool:\n\
+             \x20         path: ./bin/localtool\n\
+             \x20         contents: true\n\
+             \x20     - tool:\n\
+             \x20         env: CUSTOM_BIN\n\
+             \x20         contents: true\n",
+            &[],
+        );
+        let manifest = Manifest::load(dir.path()).unwrap();
+        assert!(refuse_disallowed_commands(&manifest).is_ok());
+    }
+
+    #[test]
+    fn tool_version_does_not_inherit_other_tools_on_the_step() {
+        let dir = tempfile::tempdir().unwrap();
+        setup_project(
+            dir.path(),
+            "name: t\n\
+             steps:\n\
+             \x20 - name: s\n\
+             \x20   command: \"alpha && beta\"\n\
+             \x20   preconditions:\n\
+             \x20     - tool:\n\
+             \x20         name: alpha\n\
+             \x20         version: \"\\\"$ARC_TOOL\\\" --version\"\n\
+             \x20     - tool:\n\
+             \x20         name: beta\n\
+             \x20         version: \"alpha --version\"\n",
+            &[],
+        );
+        let manifest = Manifest::load(dir.path()).unwrap();
+        let err = refuse_disallowed_commands(&manifest).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("step 's', tool version: "), "{msg}");
+        assert!(msg.contains("alpha"), "{msg}");
+    }
+
     // arc reads the SQL of an engine it cannot run in that engine's dialect and does not run
     // it: DuckDB is not asked, and the refusal names the engines arc runs. An engine a
     // connection type stands for, in any case, is not refused.
@@ -6658,17 +6809,19 @@ mod tests {
     #[test]
     fn test_command_step_failure_halts_pipeline() {
         let dir = tempfile::tempdir().unwrap();
-        let yaml = "name: test\nsteps:\n  - name: fetch\n    command: curl http://example.com\n  - name: transform\n    command: echo done\n";
+        let yaml = "name: test\nsteps:\n  - name: fetch\n    command: echo fetch\n  - name: transform\n    command: echo done\n";
         setup_project(dir.path(), yaml, &[]);
 
         let engine = MockEngine::new();
         engine.set_fail_on_call(0, 1, "connection refused");
         let state = MockStateBackend::new();
 
-        let result = run(dir.path(), &engine, &state, false);
-        assert!(result.is_err());
-
-        let err_msg = result.unwrap_err().to_string();
+        let err = run(dir.path(), &engine, &state, false).unwrap_err();
+        assert!(
+            matches!(err, Error::StepFailed { .. }),
+            "expected StepFailed, got {err:?}"
+        );
+        let err_msg = err.to_string();
         assert!(
             err_msg.contains("fetch"),
             "error should name step 'fetch': {err_msg}"
@@ -7964,7 +8117,7 @@ mod tests {
     }
 
     const ALWAYS_FETCHES: &str = "name: t\nengine: duckdb\nsteps:\n\
-         \x20 - name: fetch\n    command: \"fetch\"\n    produces: [build/a.txt]\n\
+         \x20 - name: fetch\n    command: \"echo fetch\"\n    produces: [build/a.txt]\n\
          \x20 - name: load\n    sql: models/load.sql\n    depends_on: [build/a.txt]\n    produces: [build/b.txt]\n\
          \x20 - name: shape\n    sql: models/shape.sql\n    depends_on: [build/b.txt]\n    produces: [build/c.txt]\n";
 
@@ -8150,7 +8303,7 @@ mod tests {
         setup_project(
             dir.path(),
             "name: t\nengine: duckdb\nsteps:\n\
-             \x20 - name: fetch\n    command: \"fetch\"\n    produces: [build/a.txt]\n\
+             \x20 - name: fetch\n    command: \"echo fetch\"\n    produces: [build/a.txt]\n\
              \x20 - name: load\n    sql: models/load.sql\n    depends_on: [build/a.txt]\n\
              \x20 - name: export\n    sql: models/export.sql\n",
             &[
@@ -8195,7 +8348,7 @@ mod tests {
         setup_project(
             dir.path(),
             "name: t\nengine: duckdb\nsteps:\n\
-             \x20 - name: fetch\n    command: \"fetch\"\n    output: tag\n    produces: [build/a.txt]\n\
+             \x20 - name: fetch\n    command: \"echo fetch\"\n    output: tag\n    produces: [build/a.txt]\n\
              \x20 - name: load\n    sql: models/load.sql\n    depends_on: [build/a.txt]\n",
             &[("build/a.txt", "one\n"), ("models/load.sql", "SELECT 1;\n")],
         );
@@ -8216,8 +8369,8 @@ mod tests {
         setup_project(
             dir.path(),
             "name: t\nengine: duckdb\nsteps:\n\
-             \x20 - name: tag\n    command: \"tag\"\n    output: tag\n    produces: [build/b.txt]\n\
-             \x20 - name: copy\n    command: \"copy\"\n    depends_on: [build/b.txt]\n    produces: [build/a.txt]\n\
+             \x20 - name: tag\n    command: \"echo tag\"\n    output: tag\n    produces: [build/b.txt]\n\
+             \x20 - name: copy\n    command: \"echo copy\"\n    depends_on: [build/b.txt]\n    produces: [build/a.txt]\n\
              \x20   preconditions:\n      - command: \"true\"\n\
              \x20 - name: load\n    sql: models/load.sql\n    depends_on: [build/a.txt]\n",
             &[
@@ -8243,7 +8396,7 @@ mod tests {
         setup_project(
             dir.path(),
             "name: t\nengine: duckdb\nsteps:\n\
-             \x20 - name: fetch\n    command: \"fetch\"\n    produces: [build/a.txt]\n\
+             \x20 - name: fetch\n    command: \"echo fetch\"\n    produces: [build/a.txt]\n\
              \x20 - name: load\n    sql: models/load.sql\n    depends_on: [build/a.txt, build/side.txt]\n",
             &[
                 ("build/a.txt", "a\n"),
@@ -8258,7 +8411,7 @@ mod tests {
         assert!(sql_run(&settled).is_empty(), "{:?}", sql_run(&settled));
 
         let engine = MockEngine::new();
-        engine.set_command_writes("fetch", &dir.path().join("build/side.txt"), b"two\n");
+        engine.set_command_writes("echo fetch", &dir.path().join("build/side.txt"), b"two\n");
         run(dir.path(), &engine, &state, false).unwrap();
         assert_eq!(sql_run(&engine), ["SELECT 1;"]);
     }
@@ -8274,7 +8427,7 @@ mod tests {
         setup_project(
             dir.path(),
             "name: t\nengine: duckdb\nsteps:\n\
-             \x20 - name: fetch\n    command: \"fetch\"\n    produces: [out.parquet]\n\
+             \x20 - name: fetch\n    command: \"echo fetch\"\n    produces: [out.parquet]\n\
              \x20 - name: tidy\n    sql: models/tidy.sql\n    depends_on: [out.parquet]\n",
             &[("out.parquet", "a\n"), ("models/tidy.sql", sql)],
         );
@@ -8296,7 +8449,7 @@ mod tests {
         setup_project(
             dir.path(),
             "name: t\nengine: duckdb\nsteps:\n\
-             \x20 - name: fetch\n    command: \"fetch\"\n    produces: [build/Data.txt]\n\
+             \x20 - name: fetch\n    command: \"echo fetch\"\n    produces: [build/Data.txt]\n\
              \x20 - name: load\n    sql: models/load.sql\n    depends_on: [build/data.txt]\n",
             &[
                 ("build/Data.txt", "a\n"),
@@ -10177,7 +10330,7 @@ steps:
 name: test
 steps:
   - name: slow
-    command: "sleep 999"
+    command: "echo slow"
     timeout_sec: 5.0
 "#;
         setup_project(dir.path(), yaml, &[]);
@@ -13146,7 +13299,7 @@ steps:
     fn glob_read_project() -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
         let yaml = "name: test\nsteps:\n  \
-                    - name: fetch\n    command: \"fetch-into build/src\"\n    \
+                    - name: fetch\n    command: \"echo fetch-into build/src\"\n    \
                     produces: [src_raw]\n    preconditions:\n      \
                     - modified_after: { path: build/src, period: 24h }\n  \
                     - name: load\n    sql: models/load.sql\n    depends_on: [src_raw]\n";
@@ -13230,7 +13383,7 @@ steps:
     fn gated_command(reads: &str, produces: &str) -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
         let yaml = format!(
-            "name: test\nsteps:\n  - name: pull\n    command: \"pull-it\"\n    \
+            "name: test\nsteps:\n  - name: pull\n    command: \"echo pull-it\"\n    \
              depends_on: [\"{reads}\"]\n    produces: [\"{produces}\"]\n    \
              preconditions:\n      - modified_after: {{ path: build/src/data.csv, period: 24h }}\n"
         );
@@ -13258,7 +13411,7 @@ steps:
         for round in 1..=3 {
             assert_eq!(
                 executed_bodies(dir.path(), &state),
-                vec!["pull-it".to_string()],
+                vec!["echo pull-it".to_string()],
                 "warm run {round}: an uncheckable remote asset must keep rerunning"
             );
         }
@@ -13310,7 +13463,7 @@ steps:
         age_file(&dir.path().join("build/src/data.csv"), 0);
         assert_eq!(
             executed_bodies(dir.path(), &state),
-            vec!["pull-it".to_string()]
+            vec!["echo pull-it".to_string()]
         );
     }
 
@@ -13324,7 +13477,7 @@ steps:
         age_file(&dir.path().join("build/src/data.csv"), 0);
         assert_eq!(
             executed_bodies(dir.path(), &state),
-            vec!["pull-it".to_string()]
+            vec!["echo pull-it".to_string()]
         );
 
         let manifest = crate::manifest::Manifest::load(dir.path()).unwrap();
@@ -13997,10 +14150,10 @@ steps:
     // one, so all three skipped at exit 0.
     #[test]
     fn test_command_step_produced_file_change_forces_it_and_its_consumer_stale() {
-        let dir = command_produces_file_project("fetch-into build/src");
+        let dir = command_produces_file_project("echo fetch-into build/src");
         let state = MockStateBackend::new();
         let csv = dir.path().join("build/src/data.csv");
-        let fetch = "fetch-into build/src".to_string();
+        let fetch = "echo fetch-into build/src".to_string();
         let load = "CREATE OR REPLACE TABLE t AS SELECT 1;".to_string();
 
         // Run 1 executes the step (the seeded file is older than the precondition's
@@ -14060,7 +14213,7 @@ steps:
     // manifest left the old command's output standing at `[skip: precondition_*]`.
     #[test]
     fn test_command_line_edit_forces_the_command_step_stale() {
-        let dir = command_produces_file_project("fetch-into build/src");
+        let dir = command_produces_file_project("echo fetch-into build/src");
         let state = MockStateBackend::new();
 
         executed_bodies(dir.path(), &state);
@@ -14074,7 +14227,10 @@ steps:
         let yaml = fs::read_to_string(dir.path().join("arcform.yaml")).unwrap();
         fs::write(
             dir.path().join("arcform.yaml"),
-            yaml.replace("fetch-into build/src", "fetch-into build/src --v2"),
+            yaml.replace(
+                "echo fetch-into build/src",
+                "echo fetch-into build/src --v2",
+            ),
         )
         .unwrap();
 
@@ -14082,7 +14238,7 @@ steps:
         // nothing, so the file holds the bytes that step last read.
         assert_eq!(
             executed_bodies(dir.path(), &state),
-            vec!["fetch-into build/src --v2".to_string()],
+            vec!["echo fetch-into build/src --v2".to_string()],
             "the edited command line must re-run its step"
         );
         assert_eq!(
@@ -14125,7 +14281,7 @@ steps:
     fn ordering_token_project() -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
         let yaml = "name: test\nsteps:\n  \
-                    - name: fetch\n    command: \"fetch-into build/src\"\n    \
+                    - name: fetch\n    command: \"echo fetch-into build/src\"\n    \
                     produces: [src_raw]\n    preconditions:\n      \
                     - modified_after: { path: build/src/data.csv, period: 24h }\n";
         setup_project(dir.path(), yaml, &[]);
@@ -14150,7 +14306,7 @@ steps:
     fn test_an_ordering_token_command_step_with_prior_state_still_skips() {
         let dir = ordering_token_project();
         let state = MockStateBackend::new();
-        let fetch = "fetch-into build/src".to_string();
+        let fetch = "echo fetch-into build/src".to_string();
 
         assert_eq!(
             executed_bodies(dir.path(), &state),
@@ -14171,7 +14327,7 @@ steps:
         // The control, so the skips above are this configuration and not a step that
         // can no longer be marked stale at all: the same step with a `produces:` its
         // work really does write DOES notice that file changing.
-        let real = command_produces_file_project("fetch-into build/src");
+        let real = command_produces_file_project("echo fetch-into build/src");
         let real_state = MockStateBackend::new();
         executed_bodies(real.path(), &real_state);
         age_file(&real.path().join("build/src/data.csv"), 0);
@@ -14182,7 +14338,7 @@ steps:
         fs::write(real.path().join("build/src/data.csv"), b"changed").unwrap();
         assert_eq!(
             executed_bodies(real.path(), &real_state).first(),
-            Some(&"fetch-into build/src".to_string()),
+            Some(&"echo fetch-into build/src".to_string()),
             "control: a readable declared produces: is still hashed and still bites"
         );
     }
@@ -14226,7 +14382,7 @@ steps:
             }
         }
         assert_eq!(
-            gated, 1,
+            gated, 2,
             "precondition-gated command steps across examples/"
         );
         assert_eq!(

@@ -486,6 +486,7 @@ jobs:
       - name: test (no default features)
         run: |
           cargo test --no-default-features --lib operator::
+          cargo test --no-default-features --lib shell::
           cargo test --no-default-features --test transport_free_reading
 
   # What crates.io would receive, checked on every pull request so a packaging fault

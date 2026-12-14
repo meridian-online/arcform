@@ -3,3 +3,6 @@ db: slow.duckdb
 steps:
   - name: wait
     command: echo "slow - started" && sleep 7 && echo "slow - done"
+    preconditions:
+      - command: "false"
+      - tool: { name: sleep, contents: true }

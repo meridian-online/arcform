@@ -122,7 +122,7 @@ fn a_protocol_is_authored_and_amended_through_the_binary_alone() {
             "fieldbook",
             "append",
             "steps",
-            "  - name: tally\n    command: \"wc -l < field.csv | tr -d ' ' > tally.txt\"\n    depends_on: [field_csv]",
+            "  - name: tally\n    command: \"n=0; while read -r _; do n=$((n+1)); done < field.csv; echo $n > tally.txt\"\n    depends_on: [field_csv]",
         ],
     );
 

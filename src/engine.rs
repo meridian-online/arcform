@@ -233,11 +233,13 @@ pub trait Engine {
     /// hand-off to downstream steps. Otherwise, when `scrubber` is non-empty, inherited stdout
     /// streams through a line-buffered scrubbing pipe.
     /// `timeout` is the maximum duration before the step is killed.
+    #[allow(clippy::too_many_arguments)]
     fn execute_command(
         &self,
         command: &str,
         env: &HashMap<String, String>,
         strip_env: &BTreeSet<String>,
+        readonly_vars: &[String],
         capture_stdout: bool,
         scrubber: Option<&crate::secrets::SecretScrubber>,
         timeout: Option<Duration>,
@@ -1306,6 +1308,7 @@ impl Engine for DuckDbEngine {
         command: &str,
         env: &HashMap<String, String>,
         strip_env: &BTreeSet<String>,
+        readonly_vars: &[String],
         capture_stdout: bool,
         scrubber: Option<&crate::secrets::SecretScrubber>,
         timeout: Option<Duration>,
@@ -1320,7 +1323,7 @@ impl Engine for DuckDbEngine {
         // Stderr streams to the terminal as it arrives, and its last lines are kept for
         // the error of a step that fails, so `arc test`'s `fails_with` can match a
         // script's own refusal and not only its exit code.
-        let mut cmd = crate::shell::command(command);
+        let mut cmd = crate::shell::command_with_readonly(command, readonly_vars);
         crate::secrets::strip_secret_vars(&mut cmd, strip_env);
         if pipe_scrubbed_stdout
             && !env.contains_key("PYTHONUNBUFFERED")
@@ -4503,6 +4506,7 @@ pub mod mock {
             command: &str,
             env: &HashMap<String, String>,
             _strip_env: &BTreeSet<String>,
+            _readonly_vars: &[String],
             capture_stdout: bool,
             scrubber: Option<&crate::secrets::SecretScrubber>,
             timeout: Option<Duration>,
@@ -4754,6 +4758,7 @@ mod tests {
             "echo 'first' >&2; echo 'the refusal' >&2; exit 4",
             &env,
             &no_strip,
+            &[],
             false,
             None,
             None,
@@ -4771,6 +4776,7 @@ mod tests {
                 "sleep 5 >/dev/null & echo done",
                 &env,
                 &no_strip,
+                &[],
                 true,
                 None,
                 None,
@@ -4816,7 +4822,15 @@ mod tests {
             // Long enough for the line to start its program on a loaded machine.
             let timeout = Duration::from_secs(3);
             let started = Instant::now();
-            match DuckDbEngine.execute_command(&line, &env, &no_strip, false, None, Some(timeout)) {
+            match DuckDbEngine.execute_command(
+                &line,
+                &env,
+                &no_strip,
+                &[],
+                false,
+                None,
+                Some(timeout),
+            ) {
                 Err(Error::StepTimeout { .. }) => {}
                 other => panic!("{name}: expected StepTimeout, got {:?}", other.map(|_| ())),
             }

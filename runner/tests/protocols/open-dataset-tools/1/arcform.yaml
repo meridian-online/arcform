@@ -12,6 +12,12 @@ steps:
       finetype --version
       test -f "$FINETYPE_DUCKDB_EXT"
       duckdb -unsigned -noheader -list -c "LOAD '$FINETYPE_DUCKDB_EXT'; SELECT 'tools - finetype extension ' || extension_version FROM duckdb_extensions() WHERE extension_name = 'finetype'"
+    preconditions:
+      - command: "false"
+      - tool: { name: python3, contents: true }
+      - tool: { name: uv, contents: true }
+      - tool: { name: finetype, contents: true }
+      - tool: { name: duckdb, contents: true }
   - name: hello
     op: uv@1
     with:

@@ -6,6 +6,10 @@ steps:
       mkdir -p build/parts/sub && printf a > build/parts/a.txt && printf b > build/parts/sub/b.txt
       printf c > 'build/parts/ edge .txt'
       nohup sh -c 'while :; do date >> build/noise.txt; sleep 0.1; done' >/dev/null 2>&1 &
+    preconditions:
+      - command: "false"
+      - tool: { name: nohup, contents: true }
+      - tool: { name: sh, contents: true }
   - name: out
     sql: models/out.sql
 outputs:
