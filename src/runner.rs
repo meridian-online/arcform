@@ -320,7 +320,7 @@ fn execute_hook(
         )?;
     } else if let Some(ref command) = hook.command {
         let hook_env = env_with_step_secrets(env, &hook.secrets, resolver);
-        engine.execute_command(command, &hook_env, strip_env, false, None)?;
+        engine.execute_command(command, &hook_env, strip_env, &[], false, None)?;
     }
     Ok(())
 }
@@ -1989,10 +1989,24 @@ pub(crate) fn run_with_secrets(
                         })
                 } else if let Some(ref command) = step.command {
                     let step_env = env_with_step_secrets(&env_map, &step.secrets, &secret_resolver);
+                    let step_readonly_vars: Vec<String> = step
+                        .preconditions
+                        .iter()
+                        .filter_map(|p| match p {
+                            crate::precondition::Precondition::Tool { tool } => tool
+                                .env
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string),
+                            _ => None,
+                        })
+                        .collect();
                     engine.execute_command(
                         command,
                         &step_env,
                         &all_declared_secret_vars,
+                        &step_readonly_vars,
                         capture_stdout,
                         step_timeout,
                     )

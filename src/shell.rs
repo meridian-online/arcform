@@ -183,7 +183,7 @@ pub(crate) fn check_allowed(
 /// Sorted for binary search.
 const PROMPT_VARS: &[&str] = &["BRUSH_PS_ALT", "PS0", "PS1", "PS2", "PS4"];
 
-#[derive(Default, Clone)]
+#[derive(Default, Clone, PartialEq, Eq)]
 struct FunctionSummary {
     changes_dir: bool,
     uses_cwd_tool: bool,
@@ -191,6 +191,28 @@ struct FunctionSummary {
     modifies_ifs: bool,
     unset_functions: BTreeSet<String>,
     clears_all_functions: bool,
+    called_outer_functions: BTreeSet<String>,
+    redefined_functions: BTreeMap<String, FunctionSummary>,
+}
+
+impl FunctionSummary {
+    fn merge_from(&mut self, other: &FunctionSummary) {
+        self.changes_dir |= other.changes_dir;
+        self.uses_cwd_tool |= other.uses_cwd_tool;
+        self.uses_unquoted_env_tool |= other.uses_unquoted_env_tool;
+        self.modifies_ifs |= other.modifies_ifs;
+        self.unset_functions
+            .extend(other.unset_functions.iter().cloned());
+        self.clears_all_functions |= other.clears_all_functions;
+        self.called_outer_functions
+            .extend(other.called_outer_functions.iter().cloned());
+        for (name, summary) in &other.redefined_functions {
+            self.redefined_functions
+                .entry(name.clone())
+                .and_modify(|existing| existing.merge_from(summary))
+                .or_insert_with(|| summary.clone());
+        }
+    }
 }
 
 #[derive(Default, Clone)]
@@ -202,6 +224,9 @@ struct CheckScope {
     ifs_modified: bool,
     unset_functions: BTreeSet<String>,
     clears_all_functions: bool,
+    defined_in_body: BTreeSet<String>,
+    called_outer_functions: BTreeSet<String>,
+    redefined_functions: BTreeMap<String, FunctionSummary>,
 }
 
 enum ResolvedWord {
@@ -261,7 +286,14 @@ impl<'a> AllowedChecker<'a> {
         scope: &mut CheckScope,
     ) {
         for item in &list.0 {
-            self.check_and_or_list(&item.0, scope);
+            if matches!(item.1, brush_parser::ast::SeparatorOperator::Async) {
+                // Background items run on a cloned shell in brush, so their function
+                // definitions and scope changes never reach later commands in the parent.
+                let mut bg_scope = scope.clone();
+                self.check_and_or_list(&item.0, &mut bg_scope);
+            } else {
+                self.check_and_or_list(&item.0, scope);
+            }
         }
     }
 
@@ -305,31 +337,33 @@ impl<'a> AllowedChecker<'a> {
                 // changes directory, modifies IFS, or invokes a cwd-dependent tool.
                 let mut body_scope = CheckScope {
                     functions: scope.functions.clone(),
-                    dir_changed: false,
-                    used_cwd_tool: false,
-                    used_unquoted_env_tool: false,
-                    ifs_modified: false,
-                    unset_functions: BTreeSet::new(),
-                    clears_all_functions: false,
+                    ..CheckScope::default()
                 };
                 body_scope
                     .functions
                     .insert(def.fname.value.clone(), FunctionSummary::default());
+                body_scope.defined_in_body.insert(def.fname.value.clone());
                 self.check_compound_command(&def.body.0, &mut body_scope);
                 if let Some(redirects) = &def.body.1 {
                     self.check_redirect_list(redirects, &mut body_scope);
                 }
-                scope.functions.insert(
-                    def.fname.value.clone(),
-                    FunctionSummary {
-                        changes_dir: body_scope.dir_changed,
-                        uses_cwd_tool: body_scope.used_cwd_tool,
-                        uses_unquoted_env_tool: body_scope.used_unquoted_env_tool,
-                        modifies_ifs: body_scope.ifs_modified,
-                        unset_functions: body_scope.unset_functions,
-                        clears_all_functions: body_scope.clears_all_functions,
-                    },
-                );
+                let summary = FunctionSummary {
+                    changes_dir: body_scope.dir_changed,
+                    uses_cwd_tool: body_scope.used_cwd_tool,
+                    uses_unquoted_env_tool: body_scope.used_unquoted_env_tool,
+                    modifies_ifs: body_scope.ifs_modified,
+                    unset_functions: body_scope.unset_functions,
+                    clears_all_functions: body_scope.clears_all_functions,
+                    called_outer_functions: body_scope.called_outer_functions,
+                    redefined_functions: body_scope.redefined_functions,
+                };
+                scope.defined_in_body.insert(def.fname.value.clone());
+                scope
+                    .redefined_functions
+                    .entry(def.fname.value.clone())
+                    .and_modify(|existing| existing.merge_from(&summary))
+                    .or_insert_with(|| summary.clone());
+                scope.functions.insert(def.fname.value.clone(), summary);
             }
         }
     }
@@ -436,25 +470,38 @@ impl<'a> AllowedChecker<'a> {
         }
     }
 
-    /// Re-run a loop iteration once when pass 1 changes directory, modifies `IFS`, or
-    /// removes a local function, catching back-edge calls on later iterations without
-    /// duplicating pass-1 refusal messages.
+    /// Re-run a loop iteration to a bounded fixed point while an iteration changes
+    /// directory, modifies `IFS`, removes a local function, or redefines a function with
+    /// new effects, catching back-edge calls on later iterations without duplicating
+    /// earlier-pass refusal messages.
     fn check_loop_body(
         &mut self,
         scope: &mut CheckScope,
         mut run_iteration: impl FnMut(&mut Self, &mut CheckScope),
     ) {
         let before_refusals = self.refusals.len();
-        let snapshot = (scope.dir_changed, scope.ifs_modified, scope.functions.len());
+        let mut snapshot = (
+            scope.dir_changed,
+            scope.ifs_modified,
+            scope.functions.clone(),
+        );
         run_iteration(self, scope);
-        let after = (scope.dir_changed, scope.ifs_modified, scope.functions.len());
-        if after != snapshot {
-            let first_pass_end = self.refusals.len();
-            let mut second_scope = scope.clone();
-            run_iteration(self, &mut second_scope);
-            Self::merge_branch_effects(scope, &second_scope);
-            let second_pass = self.refusals.split_off(first_pass_end);
-            for msg in second_pass {
+        for _ in 0..8 {
+            let after = (
+                scope.dir_changed,
+                scope.ifs_modified,
+                scope.functions.clone(),
+            );
+            if after == snapshot {
+                break;
+            }
+            snapshot = after;
+            let pass_start = self.refusals.len();
+            let mut next_scope = scope.clone();
+            run_iteration(self, &mut next_scope);
+            Self::merge_branch_effects(scope, &next_scope);
+            let extra = self.refusals.split_off(pass_start);
+            for msg in extra {
                 if !self.refusals[before_refusals..].contains(&msg) {
                     self.refusals.push(msg);
                 }
@@ -463,20 +510,69 @@ impl<'a> AllowedChecker<'a> {
     }
 
     /// Propagate conservative side effects (`dir_changed`, `used_cwd_tool`, `ifs_modified`,
-    /// and function removals) from a conditional or loop body without letting conditional
-    /// function definitions become unconditionally available after the branch.
+    /// function removals, and function redefinitions) from a conditional or loop body
+    /// without letting conditional function definitions become unconditionally available
+    /// after the branch.
     fn merge_branch_effects(parent: &mut CheckScope, branch: &CheckScope) {
         parent.dir_changed |= branch.dir_changed;
         parent.used_cwd_tool |= branch.used_cwd_tool;
         parent.used_unquoted_env_tool |= branch.used_unquoted_env_tool;
         parent.ifs_modified |= branch.ifs_modified;
-        parent
-            .functions
-            .retain(|k, _| branch.functions.contains_key(k));
+        parent.functions.retain(|k, parent_summary| {
+            if let Some(branch_summary) = branch.functions.get(k) {
+                parent_summary.merge_from(branch_summary);
+                true
+            } else {
+                false
+            }
+        });
         parent
             .unset_functions
             .extend(branch.unset_functions.iter().cloned());
         parent.clears_all_functions |= branch.clears_all_functions;
+        for callee in &branch.called_outer_functions {
+            if !parent.defined_in_body.contains(callee) {
+                parent.called_outer_functions.insert(callee.clone());
+            }
+        }
+        for (name, summary) in &branch.redefined_functions {
+            parent
+                .redefined_functions
+                .entry(name.clone())
+                .and_modify(|existing| existing.merge_from(summary))
+                .or_insert_with(|| summary.clone());
+        }
+    }
+
+    /// Resolve a function's effective summary against the definitions currently in scope
+    /// at the call site, traversing transitively called outer functions with cycle
+    /// protection and collecting any outer callees that have since been unset.
+    fn resolve_function_summary(
+        name: &str,
+        functions: &BTreeMap<String, FunctionSummary>,
+    ) -> (FunctionSummary, Vec<String>) {
+        let mut combined = FunctionSummary::default();
+        let mut missing_callees = Vec::new();
+        let mut visited = BTreeSet::new();
+        let mut stack = vec![name.to_string()];
+        while let Some(current) = stack.pop() {
+            if !visited.insert(current.clone()) {
+                continue;
+            }
+            if let Some(summary) = functions.get(&current) {
+                combined.merge_from(summary);
+                for callee in &summary.called_outer_functions {
+                    if functions.contains_key(callee) {
+                        if !visited.contains(callee) {
+                            stack.push(callee.clone());
+                        }
+                    } else if !missing_callees.contains(callee) {
+                        missing_callees.push(callee.clone());
+                    }
+                }
+            }
+        }
+        (combined, missing_callees)
     }
 
     fn check_extended_test_expr(
@@ -702,10 +798,14 @@ impl<'a> AllowedChecker<'a> {
                         .push(format!("builtin '{name}' is not allowed"));
                     return;
                 }
-                if allow_functions
-                    && !builtins_only
-                    && let Some(summary) = scope.functions.get(&name).cloned()
-                {
+                if allow_functions && !builtins_only && scope.functions.contains_key(&name) {
+                    let (summary, missing_callees) =
+                        Self::resolve_function_summary(&name, &scope.functions);
+                    for missing in missing_callees {
+                        self.refusals.push(format!(
+                            "function '{name}' calls '{missing}' which is no longer defined in this scope"
+                        ));
+                    }
                     if summary.uses_cwd_tool && scope.dir_changed {
                         self.refusals.push(format!(
                             "function '{name}' invokes a directory-dependent tool after changing directory"
@@ -716,10 +816,28 @@ impl<'a> AllowedChecker<'a> {
                             "function '{name}' invokes an unquoted env tool after modifying IFS"
                         ));
                     }
+                    if !scope.defined_in_body.contains(&name) {
+                        scope.called_outer_functions.insert(name.clone());
+                    }
+                    for callee in &summary.called_outer_functions {
+                        if !scope.defined_in_body.contains(callee) {
+                            scope.called_outer_functions.insert(callee.clone());
+                        }
+                    }
                     scope.dir_changed |= summary.changes_dir;
                     scope.used_cwd_tool |= summary.uses_cwd_tool;
                     scope.used_unquoted_env_tool |= summary.uses_unquoted_env_tool;
                     scope.ifs_modified |= summary.modifies_ifs;
+                    for (redefined_name, redefined_summary) in &summary.redefined_functions {
+                        if let Some(existing) = scope.functions.get_mut(redefined_name) {
+                            existing.merge_from(redefined_summary);
+                        }
+                        scope
+                            .redefined_functions
+                            .entry(redefined_name.clone())
+                            .and_modify(|existing| existing.merge_from(redefined_summary))
+                            .or_insert_with(|| redefined_summary.clone());
+                    }
                     if summary.clears_all_functions {
                         scope.functions.clear();
                         scope.clears_all_functions = true;
@@ -1656,15 +1774,41 @@ fn arc_executable() -> PathBuf {
 
 /// A process that runs `line` on arc's shell, for the caller to give its environment,
 /// directory and pipes, as it would have given `sh -c <line>`.
+/// Marks `PATH` and prompt variables read-only inside the shell before running `line`.
+#[cfg(test)]
 pub(crate) fn command(line: &str) -> Command {
+    command_with_readonly(line, std::iter::empty::<&str>())
+}
+
+/// Like [`command`], additionally marking `extra_readonly` (for example a step's declared
+/// `tool: { env: ... }` variables or `ARC_TOOL`) read-only inside brush before running `line`.
+pub(crate) fn command_with_readonly<I, S>(line: &str, extra_readonly: I) -> Command
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
     let mut command = Command::new(arc_executable());
-    command.arg(SUBCOMMAND).arg("-c").arg(line);
+    command.arg(SUBCOMMAND);
+    command.arg("--readonly-var").arg("PATH");
+    for var in PROMPT_VARS {
+        command.arg("--readonly-var").arg(var);
+    }
+    for var in extra_readonly {
+        let name = var.as_ref().trim();
+        if !name.is_empty() {
+            command.arg("--readonly-var").arg(name);
+        }
+    }
+    command.arg("-c").arg(line);
     command
 }
 
 /// Run `line` on brush in this process and return its exit status: the body of
 /// `arc shell -c <line>`. No profile or rc file is read, so the machine's shell
-/// configuration does not reach the line.
+/// configuration does not reach the line. When `readonly_vars` is non-empty (passed by
+/// `arc run` / `arc test`, never by standalone `arc shell -c`), each named variable is
+/// marked read-only in the shell before `line` executes so runtime indirection such as
+/// arithmetic dereference (`x='PATH=5'; ((x))`) cannot overwrite protected variables.
 ///
 /// A background job that only runs programs (`nohup cmd >log &`) is left running once
 /// they start, as `sh -c` leaves it. Brush runs any other background job, such as the group
@@ -1680,7 +1824,7 @@ pub(crate) fn command(line: &str) -> Command {
 /// line starts; the programs, which the terminal sent Ctrl-C as well, have two seconds to
 /// finish their own cleanup before any still running is killed.
 #[cfg(feature = "cli")]
-pub(crate) fn run(line: &str) -> i32 {
+pub(crate) fn run(line: &str, readonly_vars: &[String]) -> i32 {
     use brush_builtins::{BuiltinSet, ShellBuilderExt};
 
     let runtime = match tokio::runtime::Builder::new_current_thread()
@@ -1709,6 +1853,21 @@ pub(crate) fn run(line: &str) -> i32 {
                 return 1;
             }
         };
+        for name in readonly_vars {
+            if let Some((_, var)) = shell.env_mut().get_mut(name) {
+                var.set_readonly();
+            } else {
+                let mut var = brush_core::ShellVariable::new(brush_core::ShellValue::Unset(
+                    brush_core::variables::ShellValueUnsetType::Untyped,
+                ));
+                var.set_readonly();
+                let _ = shell.env_mut().add(
+                    name.clone(),
+                    var,
+                    brush_core::env::EnvironmentScope::Global,
+                );
+            }
+        }
         #[cfg(unix)]
         {
             use tokio::signal::unix::{SignalKind, signal};
@@ -2579,6 +2738,8 @@ mod tests {
             "f() { echo ok; }; ( f )",
             "x=hi; echo \"${x@Q}\" \"${x@E}\" \"${x@U}\"",
             "curl() { echo ok; }; ( unset -f curl ); curl",
+            "f() { :; }; if true; then :; fi; f",
+            "g() { helper() { echo ok; }; helper; }; g",
         ] {
             assert_eq!(check_allowed(ok, &core), Ok(()), "{ok}");
         }
@@ -2597,6 +2758,13 @@ mod tests {
             "g() { unset -f curl; }; curl() { echo; }; g; curl https://x",
             "g() { if true; then unset -f curl; fi; }; curl() { echo; }; g; curl https://x",
             "g() { unset -f \"$1\"; }; curl() { echo; }; g curl; curl https://x",
+            "f() { :; }; if true; then f() { unset -f curl; }; fi; curl() { :; }; f; curl https://x",
+            "f() { :; }; curl() { :; }; for i in 1 2 3; do curl; f; f() { unset -f curl; }; done",
+            "h() { :; }; g() { h; }; h() { unset -f curl; }; curl() { :; }; g; curl https://x",
+            "f() { :; }; g() { f() { unset -f curl; }; }; curl() { :; }; g; f; curl https://x",
+            "curl() { :; }; g() { curl https://x; }; unset -f curl; g",
+            "curl() { :; } & wait; curl https://x",
+            "{ curl() { :; }; } & wait; curl https://x",
         ] {
             assert!(
                 check_allowed(bad, &core).is_err(),

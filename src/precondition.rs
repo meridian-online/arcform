@@ -164,7 +164,7 @@ impl Precondition {
         step_name: &str,
         env: &HashMap<String, String>,
     ) -> Result<bool> {
-        self.evaluate_isolated(manifest_dir, step_name, env, &BTreeSet::new())
+        self.evaluate_isolated(manifest_dir, step_name, env, &BTreeSet::new(), &[])
     }
 
     pub(crate) fn evaluate_isolated(
@@ -173,6 +173,7 @@ impl Precondition {
         step_name: &str,
         env: &HashMap<String, String>,
         strip_env: &BTreeSet<String>,
+        readonly_vars: &[String],
     ) -> Result<bool> {
         match self {
             Precondition::ModifiedAfter { modified_after } => {
@@ -271,7 +272,7 @@ impl Precondition {
                 }
             }
             Precondition::Command { command: cmd } => {
-                let mut command = crate::shell::command(cmd);
+                let mut command = crate::shell::command_with_readonly(cmd, readonly_vars);
                 crate::secrets::strip_secret_vars(&mut command, strip_env);
                 let output = command.current_dir(manifest_dir).envs(env).output();
 
@@ -511,7 +512,7 @@ impl ToolConfig {
         }
 
         let command = non_empty(&self.version).unwrap_or_default();
-        let mut cmd = crate::shell::command(command);
+        let mut cmd = crate::shell::command_with_readonly(command, ["ARC_TOOL"]);
         crate::secrets::strip_secret_vars(&mut cmd, strip_env);
         let output = cmd
             .current_dir(manifest_dir)
@@ -757,8 +758,20 @@ pub(crate) fn evaluate_all(
     env: &HashMap<String, String>,
     strip_env: &BTreeSet<String>,
 ) -> Result<bool> {
+    let readonly_vars: Vec<String> = preconditions
+        .iter()
+        .filter_map(|p| match p {
+            Precondition::Tool { tool } => tool
+                .env
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            _ => None,
+        })
+        .collect();
     for p in preconditions {
-        if !p.evaluate_isolated(manifest_dir, step_name, env, strip_env)? {
+        if !p.evaluate_isolated(manifest_dir, step_name, env, strip_env, &readonly_vars)? {
             return Ok(false);
         }
     }

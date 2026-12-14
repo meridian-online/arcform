@@ -179,3 +179,43 @@ fn arc_shell_standalone_stays_unrestricted() {
     assert_eq!(out.status.code(), Some(0));
     assert_eq!(String::from_utf8_lossy(&out.stdout), "standalone-ok\n");
 }
+
+#[test]
+fn manifest_command_cannot_overwrite_protected_vars_via_arithmetic_dereference() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("arcform.yaml"),
+        r#"name: readonly_protected_vars
+steps:
+  - name: try_path_deref
+    command: "x='PATH=5'; ((x)); printf '%s' \"$PATH\" > path.txt"
+"#,
+    )
+    .unwrap();
+
+    let out = arc_cmd(dir.path(), db_dir.path())
+        .arg("run")
+        .output()
+        .expect("spawn arc run");
+    let stderr = common::strip_ansi(&String::from_utf8_lossy(&out.stderr));
+    assert!(
+        !out.status.success(),
+        "step modifying readonly PATH via arithmetic dereference must fail; stderr:\n{stderr}"
+    );
+    if let Ok(contents) = std::fs::read_to_string(dir.path().join("path.txt")) {
+        assert_ne!(
+            contents.trim(),
+            "5",
+            "PATH must never be overwritten to '5'"
+        );
+    }
+
+    // Standalone `arc shell -c` remains unrestricted and can still modify PATH.
+    let standalone = Command::new(env!("CARGO_BIN_EXE_arc"))
+        .args(["shell", "-c", "x='PATH=5'; ((x)); echo \"$PATH\""])
+        .output()
+        .expect("spawn arc shell");
+    assert_eq!(standalone.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&standalone.stdout), "5\n");
+}
