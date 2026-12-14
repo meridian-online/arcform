@@ -130,7 +130,7 @@ Group the failures by cause, not by task: "the description lost to the default d
 
 ## 7. Report in the release pull request
 
-Attach the filled `score.md` to the release pull request: the summary table, the pass bar's verdict, each failure cluster with the edit made, and the reruns. The release skill (`.claude/skills/release/SKILL.md`) has the step.
+Attach the filled `score.md` and `score-dashboard.md` to the release pull request: both summary tables, both pass-bar verdicts, each failure cluster with the edit made, and the reruns. The release skill (`.claude/skills/release/SKILL.md`) has the step.
 
 ## The pass bar
 
