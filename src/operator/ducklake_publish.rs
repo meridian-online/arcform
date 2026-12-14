@@ -149,18 +149,17 @@ fn has_scheme(s: &str) -> bool {
         .is_some_and(|(scheme, _)| scheme.len() > 1 && is_identifier(scheme))
 }
 
-/// A variable's value from the dotenv files, where an empty entry defers to the
-/// process environment as `ducklake_write` does.
+/// A variable's value from the process environment, where a blank or unset entry defers
+/// to the manifest's `dotenv:` files, matching [`crate::runner::resolve_env_value`].
 fn lookup_var(
     dotenv: &HashMap<String, String>,
     var: &str,
     process_env: impl Fn(&str) -> Option<String>,
 ) -> Option<String> {
-    dotenv
-        .get(var)
-        .cloned()
-        .filter(|v| !v.is_empty())
-        .or_else(|| process_env(var))
+    let present = |v: &String| !v.trim().is_empty();
+    process_env(var)
+        .filter(present)
+        .or_else(|| dotenv.get(var).cloned().filter(present))
 }
 
 /// A location from the manifest: a relative path resolves against the manifest
@@ -570,9 +569,14 @@ impl Operator for DucklakePublish {
             None => None,
             Some(credential) => {
                 let values = credential
-                    // The manifest's dotenv files, then the process environment;
-                    // never the run's own `ARC_*` variables in `ctx.env`.
-                    .resolve(|var| lookup_var(ctx.dotenv, var, |v| std::env::var(v).ok()))
+                    // Unified secret resolution: step-scoped resolved secrets (process env >
+                    // --secrets-stdin / --secrets-file > dotenv:), falling back to process
+                    // env > dotenv when invoked directly in unit tests; never `ctx.env`.
+                    .resolve(|var| {
+                        ctx.optional_secret(var)
+                            .map(str::to_string)
+                            .or_else(|| lookup_var(ctx.dotenv, var, |v| std::env::var(v).ok()))
+                    })
                     .map_err(|missing| {
                         failed(format!(
                             "no credential available — `credential.env` names {} but {} unset \
@@ -968,8 +972,8 @@ mod tests {
         assert_eq!(report["action"], "registered");
     }
 
-    /// The credential comes from the manifest's dotenv files (then the process
-    /// environment), never from the run's own `ARC_*` variables.
+    /// The credential comes from the process environment (or explicit secrets channel)
+    /// then the manifest's dotenv files, never from the run's own `ARC_*` variables.
     #[test]
     fn a_dotenv_credential_satisfies_the_check() {
         let dir = tempfile::tempdir().unwrap();
@@ -995,12 +999,17 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_dotenv_entry_defers_to_the_process_environment() {
-        let dotenv: HashMap<String, String> = [("K".to_string(), String::new())].into();
-        let env = |v: &str| (v == "K").then(|| "from-env".to_string());
-        assert_eq!(lookup_var(&dotenv, "K", env).as_deref(), Some("from-env"));
-        let set: HashMap<String, String> = [("K".to_string(), "dot".to_string())].into();
-        assert_eq!(lookup_var(&set, "K", env).as_deref(), Some("dot"));
+    fn process_env_beats_dotenv_and_blank_env_defers_to_dotenv() {
+        let dotenv: HashMap<String, String> = [("K".to_string(), "dot".to_string())].into();
+        let env_set = |v: &str| (v == "K").then(|| "from-env".to_string());
+        assert_eq!(
+            lookup_var(&dotenv, "K", env_set).as_deref(),
+            Some("from-env")
+        );
+        let env_blank = |v: &str| (v == "K").then(|| "   ".to_string());
+        assert_eq!(lookup_var(&dotenv, "K", env_blank).as_deref(), Some("dot"));
+        let env_none = |_: &str| None;
+        assert_eq!(lookup_var(&dotenv, "K", env_none).as_deref(), Some("dot"));
     }
 
     #[test]

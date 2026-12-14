@@ -42,18 +42,17 @@ pub(crate) fn load_dotenv_files(dir: &Path, dotenv_paths: &[String]) -> HashMap<
     vars
 }
 
-/// A credential or setting a run reads by name: the `dotenv:` files' value when set and
-/// not blank, else the process environment's when not blank. A blank (empty or
+/// A credential or setting a run reads by name: the process environment's value when set
+/// and not blank, else the `dotenv:` files' value when not blank. A blank (empty or
 /// whitespace-only) value is unset wherever it comes from, so a CI secret expanded from
-/// nothing is reported missing rather than used. The one lookup a connection, a publish
-/// credential and a run log's secrets share.
+/// nothing is reported missing rather than used. Matches [`crate::secrets::SecretResolver`]'s
+/// precedence (process env > explicit secrets channel > `dotenv:`).
 pub(crate) fn resolve_env_value(dotenv: &HashMap<String, String>, var: &str) -> Option<String> {
     let present = |v: &String| !v.trim().is_empty();
-    dotenv
-        .get(var)
-        .cloned()
+    std::env::var(var)
+        .ok()
         .filter(present)
-        .or_else(|| std::env::var(var).ok().filter(present))
+        .or_else(|| dotenv.get(var).cloned().filter(present))
 }
 
 /// Every name the `dotenv:` files or the process environment set, each with the value
@@ -1914,12 +1913,21 @@ pub(crate) fn run_with_secrets(
                                 )
                             } else {
                                 match op.required_secrets(&with) {
-                                    Ok(reqs) => (
-                                        None,
-                                        secret_resolver.resolve_step_secrets(
-                                            reqs.iter().map(|r| r.env_var.as_str()),
-                                        ),
-                                    ),
+                                    Ok(reqs) => {
+                                        let effective_reqs = if reqs.is_empty() {
+                                            crate::secrets::legacy_ducklake_credential_slots(
+                                                step, publish,
+                                            )
+                                        } else {
+                                            reqs
+                                        };
+                                        (
+                                            None,
+                                            secret_resolver.resolve_step_secrets(
+                                                effective_reqs.iter().map(|r| r.env_var.as_str()),
+                                            ),
+                                        )
+                                    }
                                     Err(e) => {
                                         return Err(e);
                                     }
@@ -14802,6 +14810,73 @@ steps:
                 .iter()
                 .any(|c| matches!(c, MockCall::Sql { .. } | MockCall::Command { .. })),
             "no step may execute when extension guard refuses"
+        );
+    }
+
+    #[cfg(feature = "http-fetch")]
+    #[test]
+    fn record_secrets_with_resolver_refuses_stdin_secret_in_public_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let yaml = r#"name: pub_secret_test
+db: p.duckdb
+secrets:
+  api:
+    type: bearer
+    env:
+      token: ARC_TEST_PUB_STDIN_TOKEN
+steps:
+  - name: q
+    sql: models/q.sql
+    secrets: [api]
+"#;
+        setup_project(dir.path(), yaml, &[("models/q.sql", "SELECT 1;\n")]);
+        let manifest = Manifest::load(dir.path()).unwrap();
+        let dotenv = HashMap::new();
+        let input = crate::secrets::SecretInput::from_stdin_reader(
+            br#"{"ARC_TEST_PUB_STDIN_TOKEN": "stdin-only-secret-token-7777"}"#.as_slice(),
+        )
+        .unwrap();
+        let resolver = crate::secrets::SecretResolver::new(Some(input), dotenv.clone());
+        let secrets = record_secrets_with_resolver(&manifest, &dotenv, &resolver);
+        assert!(
+            secrets.iter().any(|s| s == "stdin-only-secret-token-7777"),
+            "stdin sensitive secret must enter record_secrets_with_resolver: {secrets:?}"
+        );
+        let leaked = serde_json::json!({
+            "run": { "note": "leaked stdin-only-secret-token-7777 here" }
+        });
+        assert!(
+            public_record(leaked.to_string().as_bytes(), dir.path(), &secrets, false).is_err(),
+            "public_record must refuse a record containing a stdin-supplied secret"
+        );
+    }
+
+    #[test]
+    fn connection_lookup_and_secret_resolver_agree_on_process_env_over_dotenv() {
+        // Both `connection_lookup` (used by `inspect` / `arc connection test`) and
+        // `SecretResolver::connection_env_map` (used by `arc run`) share Process env > dotenv.
+        let var = "ARC_TEST_CONFLICTING_PRECEDENCE_VAR";
+        struct EnvGuard(&'static str);
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                // SAFETY: test-unique variable name not read by other tests.
+                unsafe { std::env::remove_var(self.0) };
+            }
+        }
+        // SAFETY: test-unique variable name not read by other tests.
+        unsafe { std::env::set_var(var, "from-process-env") };
+        let _guard = EnvGuard(var);
+
+        let dotenv = HashMap::from([(var.to_string(), "from-dotenv".to_string())]);
+        let inspect_lookup = connection_lookup(&dotenv);
+        let run_lookup = crate::secrets::SecretResolver::new(None, dotenv).connection_env_map();
+        assert_eq!(
+            inspect_lookup.get(var).map(String::as_str),
+            Some("from-process-env")
+        );
+        assert_eq!(
+            run_lookup.get(var).map(String::as_str),
+            Some("from-process-env")
         );
     }
 }

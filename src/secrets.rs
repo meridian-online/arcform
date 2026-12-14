@@ -1422,27 +1422,28 @@ impl SecretResolver {
     }
 
     /// Resolve `var` according to Process env > explicit channel > `dotenv:`.
-    /// Empty strings count as unset.
+    /// Empty or whitespace-only strings count as unset at every tier.
     pub(crate) fn resolve(&self, var: &str) -> Option<(String, SecretSourceKind)> {
+        let present = |v: &str| !v.trim().is_empty();
         let proc_val = match &self.process_env {
             Some(map) => map.get(var).cloned(),
             None => std::env::var(var).ok(),
         };
         if let Some(v) = proc_val
-            && !v.is_empty()
+            && present(&v)
         {
             return Some((v, SecretSourceKind::ProcessEnv));
         }
 
         if let Some(ref explicit) = self.explicit
             && let Some(v) = explicit.values.get(var)
-            && !v.is_empty()
+            && present(v)
         {
             return Some((v.clone(), explicit.source));
         }
 
         if let Some(v) = self.dotenv.get(var)
-            && !v.is_empty()
+            && present(v)
         {
             return Some((v.clone(), SecretSourceKind::Dotenv));
         }
@@ -1493,12 +1494,12 @@ impl SecretResolver {
             .collect()
     }
 
-    /// All resolved `sensitive: true` values declared across `manifest` (plus secret-named
-    /// `dotenv:` values), for scrubbing published run records.
+    /// All resolved `sensitive: true` values declared across `manifest` (including legacy
+    /// `ducklake_write`/`ducklake_publish` credentials), for scrubbing published run records.
     #[cfg(feature = "http-fetch")]
     pub(crate) fn resolved_sensitive_values(&self, manifest: &Manifest) -> Vec<String> {
         let mut out = Vec::new();
-        if let Ok(declared) = required_secrets(manifest) {
+        if let Ok(declared) = collect_secrets_for_run(manifest, None, false) {
             for item in declared {
                 if item.sensitive
                     && let Some(val) = self.resolve_value(&item.env_var)
@@ -1521,7 +1522,10 @@ pub(crate) fn strip_secret_vars(cmd: &mut std::process::Command, vars: &BTreeSet
 
 /// Extract legacy `ducklake_write` / `ducklake_publish` `with.credential.env` slots until
 /// those operators migrate onto `Operator::required_secrets`.
-fn legacy_ducklake_credential_slots(step: &Step, publish_required: bool) -> Vec<SecretRequirement> {
+pub(crate) fn legacy_ducklake_credential_slots(
+    step: &Step,
+    publish_required: bool,
+) -> Vec<SecretRequirement> {
     let Some(op_ref) = step.op.as_deref() else {
         return Vec::new();
     };
@@ -2122,7 +2126,7 @@ pub fn build_secret_prelude(
         let mut resolved: BTreeMap<&str, String> = BTreeMap::new();
         let mut secret_missing = false;
         for (slot, env_var) in &secret.env {
-            let value = lookup(env_var).filter(|v| !v.is_empty());
+            let value = lookup(env_var).filter(|v| !v.trim().is_empty());
             match value {
                 Some(val) => {
                     let sensitive = secret
@@ -3392,19 +3396,21 @@ steps:
     #[test]
     fn secret_resolver_enforces_precedence_and_treats_empty_as_unset() {
         let explicit = SecretInput::from_stdin_reader(
-            br#"{"K1": "from-stdin", "K2": "from-stdin", "K3": "", "K4": ""}"#.as_slice(),
+            br#"{"K1": "from-stdin", "K2": "from-stdin", "K3": "", "K4": "   ", "K5": "from-stdin-k5"}"#.as_slice(),
         )
         .unwrap();
         let process_env = BTreeMap::from([
             ("K1".to_string(), "from-proc".to_string()),
             ("K2".to_string(), String::new()),
-            ("K4".to_string(), String::new()),
+            ("K4".to_string(), "\t\n".to_string()),
+            ("K5".to_string(), "   ".to_string()),
         ]);
         let dotenv = HashMap::from([
             ("K1".to_string(), "from-dotenv".to_string()),
             ("K2".to_string(), "from-dotenv".to_string()),
             ("K3".to_string(), "from-dotenv".to_string()),
-            ("K4".to_string(), String::new()),
+            ("K4".to_string(), "  \n ".to_string()),
+            ("K5".to_string(), "from-dotenv-k5".to_string()),
         ]);
 
         let resolver = SecretResolver::with_process_env(process_env, Some(explicit), dotenv);
@@ -3421,6 +3427,15 @@ steps:
             Some(("from-dotenv".to_string(), SecretSourceKind::Dotenv))
         );
         assert_eq!(resolver.resolve("K4"), None);
+        // Whitespace-only process env falls through to explicit stdin channel (and connection_env_map agrees).
+        assert_eq!(
+            resolver.resolve("K5"),
+            Some(("from-stdin-k5".to_string(), SecretSourceKind::SecretsStdin))
+        );
+        assert_eq!(
+            resolver.connection_env_map().get("K5").map(String::as_str),
+            Some("from-stdin-k5")
+        );
         assert_eq!(resolver.resolve("MISSING"), None);
     }
 

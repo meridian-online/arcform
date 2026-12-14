@@ -764,3 +764,116 @@ steps:
         "STEP=|HOOK=hook-secret-val-2222"
     );
 }
+
+#[test]
+fn ducklake_write_receives_credentials_from_secrets_stdin() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+    std::fs::create_dir_all(p.join("data")).unwrap();
+
+    // Write a tiny valid parquet input and Frictionless descriptor.
+    {
+        let conn = duckdb::Connection::open_in_memory().unwrap();
+        conn.execute_batch(&format!(
+            "COPY (SELECT 'c001' AS code, 'alpha' AS label) TO '{}' (FORMAT parquet);",
+            p.join("data/codes.parquet").display()
+        ))
+        .unwrap();
+    }
+    std::fs::write(
+        p.join("codes.datapackage.json"),
+        r#"{
+  "profile": "data-package",
+  "name": "codes",
+  "resources": [
+    {
+      "name": "codes",
+      "path": "data/codes.parquet",
+      "format": "parquet",
+      "schema": {
+        "fields": [
+          { "name": "code", "type": "string" },
+          { "name": "label", "type": "string" }
+        ],
+        "primaryKey": "code"
+      }
+    }
+  ]
+}
+"#,
+    )
+    .unwrap();
+
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = closed.local_addr().unwrap().port();
+    drop(closed);
+
+    std::fs::write(
+        p.join("arcform.yaml"),
+        r#"name: stdin_publish_test
+db: build/pipeline.duckdb
+steps:
+  - name: publish
+    op: ducklake_write@1
+    with:
+      public_base: https://lake.example/
+      catalog: catalog/test.ducklake
+      data_path: lake/
+      local_catalog: build/lake/test.ducklake
+      tables:
+        - table: demo.codes
+          from: data/codes.parquet
+          descriptor: codes.datapackage.json
+      credential:
+        type: s3
+        bucket: test-bucket
+        env:
+          key_id: ARC_TEST_S3_KEY
+          secret: ARC_TEST_S3_SECRET
+          endpoint: ARC_TEST_STEP1_SECRET
+          region: ARC_TEST_STEP2_SECRET
+"#,
+    )
+    .unwrap();
+
+    let payload = serde_json::json!({
+        "ARC_TEST_S3_KEY": "stdin-lake-key-id-9a8b",
+        "ARC_TEST_S3_SECRET": "stdin-lake-secret-3c4d",
+        "ARC_TEST_STEP1_SECRET": format!("http://127.0.0.1:{port}"),
+        "ARC_TEST_STEP2_SECRET": "us-east-1",
+    })
+    .to_string();
+
+    let (code, stdout, stderr) = run_arc(
+        p,
+        &["run", "--publish", "--secrets-stdin"],
+        &[],
+        Some(payload.as_bytes()),
+    );
+    // Must pass pre-run secret check, pass stdin credentials into `ducklake_write@1`,
+    // attempt the live publish (failing against the closed port naming the catalogue),
+    // never fall back to the local lake, and never leak the stdin secret values.
+    assert_ne!(code, Some(0), "live publish to closed port must fail");
+    assert!(
+        stderr.contains("catalog/test.ducklake"),
+        "expected ducklake_write to attempt live publish using stdin credentials:\n{stdout}\n{stderr}"
+    );
+    assert!(
+        !stderr.contains("missing required secret"),
+        "pre-run check must accept stdin credentials:\n{stderr}"
+    );
+    assert!(
+        !p.join("build/lake/test.ducklake").exists(),
+        "live publish with stdin credentials must never fall back to local lake"
+    );
+    for sentinel in ["stdin-lake-key-id-9a8b", "stdin-lake-secret-3c4d"] {
+        assert!(
+            !stdout.contains(sentinel),
+            "stdout leaked {sentinel}:\n{stdout}"
+        );
+        assert!(
+            !stderr.contains(sentinel),
+            "stderr leaked {sentinel}:\n{stderr}"
+        );
+    }
+}

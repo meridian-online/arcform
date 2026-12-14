@@ -125,7 +125,7 @@ impl ResolvedStepSecrets {
         self.values
             .get(env_var)
             .map(String::as_str)
-            .filter(|v| !v.is_empty())
+            .filter(|v| !v.trim().is_empty())
     }
 }
 
@@ -707,7 +707,7 @@ pub(crate) fn with_schema(op_name: &str) -> Option<serde_json::Value> {
                 "credential": {
                     "type": "object",
                     "additionalProperties": false,
-                    "description": "The write credential, its values read from the environment: the manifest's dotenv files, then the process environment. With any variable unset the step publishes into `local_catalog` and succeeds, unless the run is `arc run --publish`.",
+                    "description": "The write credential, its values read from the environment: process environment, explicit --secrets-stdin/--secrets-file, then the manifest's dotenv files. With any variable unset the step publishes into `local_catalog` and succeeds, unless the run is `arc run --publish`.",
                     "properties": {
                         "type": { "type": "string", "enum": ["r2", "s3"], "description": "`r2` for Cloudflare R2, `s3` for another S3-compatible store." },
                         "bucket": { "type": "string", "description": "The bucket the lake lives in." },
