@@ -13,11 +13,13 @@
 //! are pipes arc reads as before, and a line that changes directory or sets a variable
 //! changes nothing in arc.
 //!
-//! Before a run starts, arc parses every such line with brush's own parser and refuses a
-//! line it cannot parse, naming where it sits in `arcform.yaml`, so a syntax error stops
+//! Before a run starts, arc parses every such line with brush's own parser and checks
+//! every program it invokes against the line's allowed set, naming where each offending
+//! line sits in `arcform.yaml`, so a syntax error or undeclared external program stops
 //! the run before its first step rather than partway through.
 //!
-//! See `docs/COMMAND_SHELL.md` for why brush, and the other shells weighed against it.
+//! See `docs/COMMAND_SHELL.md` for why brush, the allowed-programs contract, and the
+//! other shells weighed against it.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
