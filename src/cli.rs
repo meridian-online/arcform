@@ -226,7 +226,7 @@ pub enum Commands {
         #[arg(long)]
         no_download_assets: bool,
 
-        /// Touch no network for packs; the same as --no-download-assets (or
+        /// Touch no network for packs or declared DuckDB extensions (the same as
         /// ARCFORM_OFFLINE=1).
         #[arg(long)]
         offline: bool,
@@ -2477,6 +2477,7 @@ fn dispatch_inner(
                 let assets = crate::runner::AssetRunOptions {
                     download_assets,
                     no_download: no_download_assets || offline,
+                    offline,
                     verify_assets,
                 };
                 let target = crate::manifest::chosen_target(target);

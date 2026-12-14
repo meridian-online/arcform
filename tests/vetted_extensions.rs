@@ -4879,3 +4879,503 @@ fn arc_upgrade_pins_a_query_farm_extension_with_pinned_keys_and_refuses_shellfs_
         up2.stdout
     );
 }
+
+/// Deterministic, zero-network end-to-end tests of declared `step.extensions` against real
+/// DuckDB v2.0.1: `--offline` / `ARCFORM_OFFLINE=1` refusals, statically linked `-cmd` preload,
+/// offline refusal when `query_farm` repository keys are unregistered, and refusal of a locally
+/// staged unvetted extension.
+#[test]
+fn real_duckdb_declared_step_extensions_offline_preload_and_unvetted() {
+    let duckdb = real_duckdb();
+    let home = tempfile::tempdir().unwrap();
+    let ask = |db: Option<&Path>, sql: &str| {
+        let mut cmd = Command::new(&duckdb);
+        cmd.env("DUCKDB_AGENT_MODE", "0").env("HOME", home.path());
+        if let Some(db) = db {
+            cmd.arg(db);
+        }
+        let out = cmd
+            .args(["-init", "/dev/null", "-noheader", "-list", "-c", sql])
+            .output()
+            .expect("real duckdb");
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    let version = ask(None, "SELECT version();");
+    let platform = ask(None, "SELECT platform FROM pragma_platform();");
+
+    let run_arc = |protocol: &Protocol, args: &[&str], extra_env: &[(&str, &str)]| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_arc"));
+        cmd.current_dir(protocol.project())
+            .args(args)
+            .env("ARC_DUCKDB_BIN", &duckdb)
+            .env("HOME", home.path())
+            .env("ARCFORM_HISTORY_DIR", protocol.root.path().join("history"))
+            .env("ARCFORM_DB_DIR", protocol.root.path().join("db"))
+            .env_remove("ARC_ALLOW_UNTESTED_ENGINE")
+            .env_remove("ARCFORM_OFFLINE");
+        for (k, v) in extra_env {
+            cmd.env(k, v);
+        }
+        cmd.output().expect("spawn arc run")
+    };
+
+    // 1. Offline (--offline and ARCFORM_OFFLINE=1) refuses missing core extension `fts`
+    //    before step 1 without touching the network, and names an existing remedy.
+    let fts_yaml = "\
+name: fts_offline
+db: fts.duckdb
+steps:
+  - name: stem_step
+    sql: models/stem.sql
+    extensions:
+      - fts
+";
+    let fts_ext_path = home.path().join(format!(
+        ".duckdb/extensions/{version}/{platform}/fts.duckdb_extension"
+    ));
+
+    for (args, env) in [
+        (&["run", "--offline"][..], &[][..]),
+        (&["run"][..], &[("ARCFORM_OFFLINE", "1")][..]),
+    ] {
+        let p = Protocol::with(fts_yaml, &[("models/stem.sql".into(), "SELECT 1;\n")]);
+        let out = run_arc(&p, args, env);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "offline must refuse:\n{stderr}");
+        assert!(
+            stderr.contains("fts")
+                && stderr.contains("offline")
+                && stderr.contains("without --offline"),
+            "expected offline refusal naming remedy:\n{stderr}"
+        );
+        assert!(
+            !stderr.contains("arc extensions ensure"),
+            "must not name a non-existent subcommand:\n{stderr}"
+        );
+        assert!(!fts_ext_path.exists(), "offline must not install fts");
+    }
+
+    // 2. Statically linked `json` succeeds completely offline via `-cmd "LOAD json;"` preload
+    //    and records `json` in run.engine.extensions.
+    let json_yaml = "\
+name: json_static
+db: json.duckdb
+steps:
+  - name: extract
+    sql: models/extract.sql
+    extensions:
+      - json
+";
+    let json_p = Protocol::with(
+        json_yaml,
+        &[(
+            "models/extract.sql".into(),
+            "CREATE TABLE out AS SELECT json_extract_string('{\"k\":\"ok\"}', '$.k') AS v;\n",
+        )],
+    );
+    let out = run_arc(&json_p, &["run", "--offline"], &[]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "statically linked json should run offline:\n{stderr}"
+    );
+    assert_eq!(
+        ask(
+            Some(&json_p.project().join("json.duckdb")),
+            "SELECT v FROM out;"
+        ),
+        "ok"
+    );
+    let json_record = json_p.record();
+    let json_exts = json_record["run"]["engine"]["extensions"]
+        .as_array()
+        .expect("run.engine.extensions array");
+    assert!(
+        json_exts.iter().any(|e| e["name"] == "json"),
+        "expected json recorded in run.engine.extensions: {json_exts:?}"
+    );
+
+    // 3. Staged Query.Farm extension file WITHOUT pinned `query_farm` repository registered
+    //    is refused offline (must not trust an unregistered or unpinned repo).
+    let qf_path = home.path().join(format!(
+        ".duckdb/extensions/{version}/{platform}/repositories/query_farm/textplot.duckdb_extension"
+    ));
+    fs::create_dir_all(qf_path.parent().unwrap()).unwrap();
+    fs::write(&qf_path, b"staged-textplot").unwrap();
+    let qf_yaml = "\
+name: qf_offline
+db: qf.duckdb
+steps:
+  - name: chart
+    sql: models/chart.sql
+    extensions:
+      - textplot
+";
+    let qf_p = Protocol::with(qf_yaml, &[("models/chart.sql".into(), "SELECT 1;\n")]);
+    let out = run_arc(&qf_p, &["run", "--offline"], &[]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "unregistered query_farm repo must refuse offline:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("query_farm") && stderr.contains("offline"),
+        "expected query_farm offline refusal:\n{stderr}"
+    );
+
+    // 4. Unvetted extension `anofox_forecast` is refused before step 1 even when a file sits
+    //    in DuckDB's extension directory.
+    let unvetted_ext = home.path().join(format!(
+        ".duckdb/extensions/{version}/{platform}/anofox_forecast.duckdb_extension"
+    ));
+    fs::write(&unvetted_ext, b"unvetted-extension-bytes").unwrap();
+    let unvetted_yaml = "\
+name: unvetted_declared
+db: bad.duckdb
+steps:
+  - name: forecast
+    sql: models/f.sql
+    extensions:
+      - anofox_forecast
+";
+    let unvetted_p = Protocol::with(unvetted_yaml, &[("models/f.sql".into(), "SELECT 1;\n")]);
+    let out = run_arc(&unvetted_p, &["run"], &[]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "unvetted declared extension must refuse:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("forecast") && stderr.contains("anofox_forecast"),
+        "refusal must name step and extension:\n{stderr}"
+    );
+}
+
+#[test]
+#[ignore = "not run by CI: installs live fts, webbed, and textplot builds from external registries over the network"]
+fn real_duckdb_declared_step_extensions_install_preload_pin_and_offline() {
+    let duckdb = real_duckdb();
+    let home = tempfile::tempdir().unwrap();
+    let ask = |db: Option<&Path>, sql: &str| {
+        let mut cmd = Command::new(&duckdb);
+        cmd.env("DUCKDB_AGENT_MODE", "0").env("HOME", home.path());
+        if let Some(db) = db {
+            cmd.arg(db);
+        }
+        let out = cmd
+            .args(["-init", "/dev/null", "-noheader", "-list", "-c", sql])
+            .output()
+            .expect("real duckdb");
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    let version = ask(None, "SELECT version();");
+    let platform = ask(None, "SELECT platform FROM pragma_platform();");
+
+    let run_arc = |protocol: &Protocol, args: &[&str], extra_env: &[(&str, &str)]| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_arc"));
+        cmd.current_dir(protocol.project())
+            .args(args)
+            .env("ARC_DUCKDB_BIN", &duckdb)
+            .env("HOME", home.path())
+            .env("ARCFORM_HISTORY_DIR", protocol.root.path().join("history"))
+            .env("ARCFORM_DB_DIR", protocol.root.path().join("db"))
+            .env_remove("ARC_ALLOW_UNTESTED_ENGINE")
+            .env_remove("ARCFORM_OFFLINE");
+        for (k, v) in extra_env {
+            cmd.env(k, v);
+        }
+        cmd.output().expect("spawn arc run")
+    };
+
+    // 1. Offline (--offline and ARCFORM_OFFLINE=1) refuses missing core extension `fts`
+    //    before step 1 without installing it.
+    let fts_no_load_yaml = "\
+name: fts_test
+db: fts.duckdb
+steps:
+  - name: stem_step
+    sql: models/stem.sql
+    extensions:
+      - fts
+";
+    let fts_no_load_sql = "CREATE TABLE out AS SELECT stem('running', 'english') AS s;\n";
+    let fts_ext_path = home.path().join(format!(
+        ".duckdb/extensions/{version}/{platform}/fts.duckdb_extension"
+    ));
+
+    let offline_p = Protocol::with(
+        fts_no_load_yaml,
+        &[("models/stem.sql".into(), fts_no_load_sql)],
+    );
+    let out = run_arc(&offline_p, &["run", "--offline"], &[]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "--offline must refuse:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("fts") && stderr.contains("offline"),
+        "expected offline refusal for fts:\n{stderr}"
+    );
+    assert!(!fts_ext_path.exists(), "--offline must not install fts");
+
+    let env_offline_p = Protocol::with(
+        fts_no_load_yaml,
+        &[("models/stem.sql".into(), fts_no_load_sql)],
+    );
+    let out = run_arc(&env_offline_p, &["run"], &[("ARCFORM_OFFLINE", "1")]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "ARCFORM_OFFLINE=1 must refuse:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("fts") && stderr.contains("offline"),
+        "expected offline refusal for fts:\n{stderr}"
+    );
+    assert!(
+        !fts_ext_path.exists(),
+        "ARCFORM_OFFLINE=1 must not install fts"
+    );
+
+    // 2. --no-download-assets stays packs-only and allows installing `fts`, preloading via
+    //    `-cmd` so SQL without `LOAD fts;` succeeds, and recording `fts` in run.engine.extensions.
+    let fts_p = Protocol::with(
+        fts_no_load_yaml,
+        &[("models/stem.sql".into(), fts_no_load_sql)],
+    );
+    let out = run_arc(&fts_p, &["run", "--no-download-assets"], &[]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "fts preload run failed:\n{stderr}"
+    );
+    assert_eq!(
+        ask(
+            Some(&fts_p.project().join("fts.duckdb")),
+            "SELECT s FROM out;"
+        ),
+        "run"
+    );
+    let fts_record = fts_p.record();
+    let fts_exts = fts_record["run"]["engine"]["extensions"]
+        .as_array()
+        .expect("run.engine.extensions array");
+    assert!(
+        fts_exts
+            .iter()
+            .any(|e| e["name"] == "fts" && e["repository"] == "core" && e["sha256"].is_string()),
+        "expected fts recorded in run.engine.extensions: {fts_exts:?}"
+    );
+
+    // 3. Repeated `LOAD fts;` inside step SQL alongside `step.extensions: [fts]` succeeds
+    //    as an idempotent no-op.
+    let fts_with_load_p = Protocol::with(
+        fts_no_load_yaml,
+        &[(
+            "models/stem.sql".into(),
+            "LOAD fts;\nCREATE TABLE out AS SELECT stem('running', 'english') AS s;\n",
+        )],
+    );
+    let out = run_arc(&fts_with_load_p, &["run"], &[]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "fts with LOAD failed:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        ask(
+            Some(&fts_with_load_p.project().join("fts.duckdb")),
+            "SELECT s FROM out;"
+        ),
+        "run"
+    );
+
+    // 4. Community extension `webbed`: unpinned warns & installs/preloads; pinned matches;
+    //    mismatched pin refuses with exit 1; mid-run tamper fails with exit 2.
+    let webbed_unpinned_yaml = "\
+name: webbed_test
+db: webbed.duckdb
+steps:
+  - name: parse_xml
+    sql: models/xml.sql
+    extensions:
+      - webbed
+";
+    let webbed_sql = "CREATE TABLE out AS SELECT xml_extract_text('<a>hi</a>', '/a') AS v;\n";
+    let webbed_p = Protocol::with(
+        webbed_unpinned_yaml,
+        &[("models/xml.sql".into(), webbed_sql)],
+    );
+    let out = run_arc(&webbed_p, &["run"], &[]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "unpinned webbed run failed:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("arc upgrade webbed"),
+        "expected unpinned warning:\n{stderr}"
+    );
+    assert_eq!(
+        ask(
+            Some(&webbed_p.project().join("webbed.duckdb")),
+            "SELECT v FROM out;"
+        ),
+        "[hi]"
+    );
+    let webbed_ext_path = home.path().join(format!(
+        ".duckdb/extensions/{version}/{platform}/webbed.duckdb_extension"
+    ));
+    let webbed_pin = sha256(&webbed_ext_path);
+    let webbed_pinned_yaml = format!(
+        "name: webbed_pin\ndb: webbed.duckdb\nextensions:\n  webbed:\n    {version}:\n      {platform}: {webbed_pin}\nsteps:\n  - name: parse_xml\n    sql: models/xml.sql\n    extensions:\n      - webbed\n"
+    );
+    let webbed_pin_p = Protocol::with(
+        &webbed_pinned_yaml,
+        &[("models/xml.sql".into(), webbed_sql)],
+    );
+    let out = run_arc(&webbed_pin_p, &["run"], &[]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "pinned webbed run failed:\n{stderr}"
+    );
+    assert!(
+        !stderr.contains("no pin"),
+        "pinned webbed should not warn unpinned:\n{stderr}"
+    );
+
+    let bad_pin = "0".repeat(64);
+    let webbed_bad_pin_yaml = format!(
+        "name: webbed_bad\ndb: webbed.duckdb\nextensions:\n  webbed:\n    {version}:\n      {platform}: {bad_pin}\nsteps:\n  - name: parse_xml\n    sql: models/xml.sql\n    extensions:\n      - webbed\n"
+    );
+    let webbed_bad_p = Protocol::with(
+        &webbed_bad_pin_yaml,
+        &[("models/xml.sql".into(), webbed_sql)],
+    );
+    let out = run_arc(&webbed_bad_p, &["run"], &[]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "bad pin must refuse with exit 1:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("arc upgrade webbed"),
+        "bad pin refusal must name arc upgrade webbed:\n{stderr}"
+    );
+
+    let original_webbed = fs::read(&webbed_ext_path).unwrap();
+    let webbed_tamper_yaml = format!(
+        "name: webbed_tamper\ndb: webbed.duckdb\nextensions:\n  webbed:\n    {version}:\n      {platform}: {webbed_pin}\nsteps:\n  - name: parse_xml\n    sql: models/xml.sql\n    extensions:\n      - webbed\n  - name: tamper\n    command: \"printf 'tampered' > '{}'\"\n",
+        webbed_ext_path.display()
+    );
+    let webbed_tamper_p = Protocol::with(
+        &webbed_tamper_yaml,
+        &[("models/xml.sql".into(), webbed_sql)],
+    );
+    let out = run_arc(&webbed_tamper_p, &["run"], &[]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "mid-run tamper must fail with exit 2:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("changed during the run") && stderr.contains("webbed"),
+        "{stderr}"
+    );
+    fs::write(&webbed_ext_path, &original_webbed).unwrap();
+
+    // 5. Query.Farm extension `textplot`: registers pinned-key repo, installs, preloads via
+    //    `-cmd "LOAD textplot FROM query_farm;"`, and records in run.engine.extensions.
+    let qf_yaml = "\
+name: qf_declared
+db: qf.duckdb
+steps:
+  - name: chart
+    sql: models/chart.sql
+    extensions:
+      - textplot
+";
+    let qf_sql =
+        "CREATE TABLE out AS SELECT tp_bar(5.0, min := 0.0, max := 10.0, width := 5) AS bar;\n";
+    let qf_p = Protocol::with(qf_yaml, &[("models/chart.sql".into(), qf_sql)]);
+    let out = run_arc(&qf_p, &["run"], &[]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "declared textplot run failed:\n{stderr}"
+    );
+    let bar = ask(
+        Some(&qf_p.project().join("qf.duckdb")),
+        "SELECT bar FROM out;",
+    );
+    assert!(!bar.is_empty(), "tp_bar output should be non-empty");
+    let repo_json = fs::read_to_string(
+        home.path()
+            .join(".duckdb/extension_repositories/query_farm.duckdb_extension.repo.json"),
+    )
+    .expect("query_farm repo json written");
+    assert!(repo_json.contains(QUERY_FARM_KEY_1), "{repo_json}");
+    assert!(repo_json.contains(QUERY_FARM_KEY_2), "{repo_json}");
+    let qf_record = qf_p.record();
+    let qf_exts = qf_record["run"]["engine"]["extensions"]
+        .as_array()
+        .expect("run.engine.extensions array");
+    assert!(
+        qf_exts.iter().any(|e| {
+            e["name"] == "textplot" && e["repository"] == "query_farm" && e["sha256"].is_string()
+        }),
+        "expected textplot recorded with query_farm repo and sha256: {qf_exts:?}"
+    );
+
+    // 6. Unvetted extension `anofox_forecast` is refused before step 1 even if a file sits
+    //    in DuckDB's extension directory.
+    let unvetted_ext = home.path().join(format!(
+        ".duckdb/extensions/{version}/{platform}/anofox_forecast.duckdb_extension"
+    ));
+    fs::write(&unvetted_ext, b"unvetted-extension-bytes").unwrap();
+    let unvetted_yaml = "\
+name: unvetted_declared
+db: bad.duckdb
+steps:
+  - name: forecast
+    sql: models/f.sql
+    extensions:
+      - anofox_forecast
+";
+    let unvetted_p = Protocol::with(unvetted_yaml, &[("models/f.sql".into(), "SELECT 1;\n")]);
+    let out = run_arc(&unvetted_p, &["run"], &[]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "unvetted declared extension must refuse:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("forecast") && stderr.contains("anofox_forecast"),
+        "refusal must name step and extension:\n{stderr}"
+    );
+}
