@@ -83,6 +83,7 @@ mod skills;
 mod state;
 #[cfg(feature = "cli")]
 mod step_describe;
+mod subflow;
 mod terminal;
 mod user_agent;
 mod working_db;

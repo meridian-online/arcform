@@ -954,7 +954,7 @@ pub fn run_with_overrides(
         .source_dir
         .clone()
         .or_else(|| {
-            std::env::var_os("ARC_SUBFLOW_SOURCE_DIR")
+            std::env::var_os(crate::subflow::SUBFLOW_SOURCE_DIR_ENV)
                 .filter(|v| !v.is_empty())
                 .map(PathBuf::from)
         })
@@ -3449,118 +3449,6 @@ pub(crate) fn parse_inputs(raw: &[String]) -> Result<Vec<(String, PathBuf)>> {
     Ok(parsed)
 }
 
-fn deepest_existing_canonical(path: &Path) -> Option<PathBuf> {
-    for ancestor in path.ancestors() {
-        if ancestor.as_os_str().is_empty() {
-            continue;
-        }
-        if let Ok(canon) = std::fs::canonicalize(ancestor) {
-            return Some(canon);
-        }
-    }
-    None
-}
-
-/// Link an external file or directory input (`src`) into `dst` without copying bytes.
-///
-/// If `src` and `dst` already resolve to the same canonical path, returns `Ok(())`
-/// without unlinking `dst`. Refuses ancestor/descendant overlaps between `src` and `dst`
-/// before creating parent directories or unlinking `dst`, then hardlinks files (falling
-/// back to a symlink on cross-device `EXDEV`) and symlinks directories.
-pub(crate) fn link_input_zero_copy(src: &Path, dst: &Path, is_dir: bool) -> Result<()> {
-    let canon_src = std::fs::canonicalize(src)?;
-    if let Ok(canon_dst) = std::fs::canonicalize(dst)
-        && canon_src == canon_dst
-    {
-        return Ok(());
-    }
-
-    let parent_to_check = match dst.parent() {
-        Some(p) if !p.as_os_str().is_empty() => p,
-        _ => Path::new("."),
-    };
-    if let Some(canon_parent) = deepest_existing_canonical(parent_to_check)
-        && canon_parent.starts_with(&canon_src)
-    {
-        return Err(Error::ManifestValidation(format!(
-            "cannot stage input '{}' into '{}': destination sits inside the source directory, \
-             which would create a symlink loop",
-            src.display(),
-            dst.display()
-        )));
-    }
-
-    let existing_meta = match std::fs::symlink_metadata(dst) {
-        Ok(meta) => {
-            if !meta.file_type().is_symlink()
-                && let Ok(canon_dst) = std::fs::canonicalize(dst)
-            {
-                if canon_src.starts_with(&canon_dst) {
-                    return Err(Error::ManifestValidation(format!(
-                        "cannot stage input '{}' into '{}': source sits inside the existing \
-                         destination path that would be removed",
-                        src.display(),
-                        dst.display()
-                    )));
-                }
-                if canon_dst.starts_with(&canon_src) {
-                    return Err(Error::ManifestValidation(format!(
-                        "cannot stage input '{}' into '{}': destination sits inside the source \
-                         directory, which would create a symlink loop",
-                        src.display(),
-                        dst.display()
-                    )));
-                }
-            }
-            Some(meta)
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(e) => return Err(Error::Io(e)),
-    };
-
-    if let Some(meta) = existing_meta {
-        if meta.file_type().is_dir() {
-            std::fs::remove_dir_all(dst)?;
-        } else {
-            std::fs::remove_file(dst)?;
-        }
-    }
-
-    if let Some(parent) = dst.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent)?;
-    }
-
-    if is_dir {
-        create_input_symlink(&canon_src, dst, true)?;
-    } else {
-        match std::fs::hard_link(&canon_src, dst) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => {
-                create_input_symlink(&canon_src, dst, false)?;
-            }
-            Err(e) => return Err(Error::Io(e)),
-        }
-    }
-    Ok(())
-}
-
-fn create_input_symlink(target: &Path, link: &Path, _is_dir: bool) -> Result<()> {
-    #[cfg(unix)]
-    {
-        std::os::unix::fs::symlink(target, link).map_err(Error::Io)
-    }
-    #[cfg(windows)]
-    {
-        if _is_dir {
-            std::os::windows::fs::symlink_dir(target, link).map_err(Error::Io)
-        } else {
-            std::os::windows::fs::symlink_file(target, link).map_err(Error::Io)
-        }
-    }
-}
-
 fn check_input_kind(
     slot: &str,
     path_display: &str,
@@ -3739,7 +3627,7 @@ fn stage_inputs_inner(
                 ))
             })?;
             check_input_kind(slot, &src.display().to_string(), &meta, spec.kind)?;
-            link_input_zero_copy(
+            crate::subflow::link_input_zero_copy(
                 src,
                 &dest,
                 spec.kind == crate::manifest::InputKind::Directory,

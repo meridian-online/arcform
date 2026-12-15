@@ -1,0 +1,1693 @@
+//! Subflow protocol resolution, workspace mirroring, transitive tree hashing,
+//! zero-copy input/output exchange, and recursion/cycle guards.
+
+use std::collections::BTreeSet;
+use std::path::{Component, Path, PathBuf};
+
+use sha2::{Digest, Sha256};
+
+use crate::error::{Error, Result};
+use crate::manifest::{MANIFEST_FILENAME, Manifest, check_protocol_name, normalize_declared_path};
+
+/// Maximum subflow nesting depth before spawning another child protocol is refused.
+#[allow(dead_code)]
+pub(crate) const MAX_SUBFLOW_DEPTH: usize = 16;
+
+/// Environment variable carrying the `\x1f`-delimited stack of active protocol canonical IDs.
+#[allow(dead_code)]
+pub(crate) const SUBFLOW_STACK_ENV: &str = "ARC_SUBFLOW_STACK";
+
+/// Environment variable carrying the current subflow nesting depth.
+#[allow(dead_code)]
+pub(crate) const SUBFLOW_DEPTH_ENV: &str = "ARC_SUBFLOW_DEPTH";
+
+/// Environment variable carrying the original source directory of a subflow invocation.
+pub(crate) const SUBFLOW_SOURCE_DIR_ENV: &str = "ARC_SUBFLOW_SOURCE_DIR";
+
+/// Parsed reference to a child protocol: either a relative local path or a registry entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)]
+pub enum ProtocolRef {
+    Local(String),
+    Registry {
+        namespace: String,
+        name: String,
+        revision: Option<String>,
+    },
+}
+
+/// Parse a child protocol reference into [`ProtocolRef`].
+#[allow(dead_code)]
+pub(crate) fn parse_protocol_ref(raw: &str) -> Result<ProtocolRef> {
+    if raw.trim().is_empty() {
+        return Err(Error::ManifestValidation(
+            "protocol reference cannot be empty".to_string(),
+        ));
+    }
+    if raw.trim() != raw {
+        return Err(Error::ManifestValidation(format!(
+            "protocol reference '{raw}' cannot have leading or trailing whitespace"
+        )));
+    }
+    if raw.chars().any(char::is_control) {
+        return Err(Error::ManifestValidation(
+            "protocol reference cannot contain control characters".to_string(),
+        ));
+    }
+    if raw.starts_with('/') || Path::new(raw).is_absolute() {
+        return Err(Error::ManifestValidation(format!(
+            "protocol reference '{raw}' must be a relative path (./ or ../) or '<namespace>/<name>[@<revision>]', not an absolute path"
+        )));
+    }
+    if let Some(rest) = raw.strip_prefix("./").or_else(|| raw.strip_prefix("../")) {
+        if rest.trim().is_empty() {
+            return Err(Error::ManifestValidation(format!(
+                "local protocol reference '{raw}' cannot be empty after its relative prefix"
+            )));
+        }
+        return Ok(ProtocolRef::Local(raw.to_string()));
+    }
+
+    let (left, revision) = match raw.split_once('@') {
+        Some((left, rev)) => {
+            validate_registry_revision(raw, rev)?;
+            (left, Some(rev.to_string()))
+        }
+        None => (raw, None),
+    };
+
+    let mut parts = left.split('/');
+    let (Some(ns), Some(name), None) = (parts.next(), parts.next(), parts.next()) else {
+        return Err(Error::ManifestValidation(format!(
+            "protocol reference '{raw}' must be a relative path (./ or ../) or '<namespace>/<name>[@<revision>]'"
+        )));
+    };
+    check_protocol_name(ns).map_err(|e| match e {
+        Error::ManifestValidation(msg) => {
+            Error::ManifestValidation(format!("protocol reference '{raw}' namespace: {msg}"))
+        }
+        other => other,
+    })?;
+    check_protocol_name(name).map_err(|e| match e {
+        Error::ManifestValidation(msg) => {
+            Error::ManifestValidation(format!("protocol reference '{raw}' name: {msg}"))
+        }
+        other => other,
+    })?;
+
+    Ok(ProtocolRef::Registry {
+        namespace: ns.to_string(),
+        name: name.to_string(),
+        revision,
+    })
+}
+
+fn validate_registry_revision(raw: &str, rev: &str) -> Result<()> {
+    if rev.is_empty() {
+        return Err(Error::ManifestValidation(format!(
+            "protocol reference '{raw}' has an empty revision after '@'"
+        )));
+    }
+    if rev.starts_with('-') {
+        return Err(Error::ManifestValidation(format!(
+            "protocol reference '{raw}': revision '{rev}' cannot start with '-'"
+        )));
+    }
+    if rev.contains("..") {
+        return Err(Error::ManifestValidation(format!(
+            "protocol reference '{raw}': revision '{rev}' cannot contain '..'"
+        )));
+    }
+    if rev.chars().any(|c| {
+        c.is_whitespace()
+            || c.is_control()
+            || (!c.is_ascii_alphanumeric() && !matches!(c, '.' | '_' | '-' | '/' | '+'))
+    }) {
+        return Err(Error::ManifestValidation(format!(
+            "protocol reference '{raw}': revision '{rev}' contains invalid characters"
+        )));
+    }
+    if rev.split('/').any(|seg| {
+        seg.is_empty() || seg.starts_with('.') || seg.ends_with('.') || seg.ends_with(".lock")
+    }) {
+        return Err(Error::ManifestValidation(format!(
+            "protocol reference '{raw}': revision '{rev}' is not a valid git reference"
+        )));
+    }
+    let all_hex = rev.bytes().all(|b| b.is_ascii_hexdigit());
+    if all_hex && (7..=39).contains(&rev.len()) {
+        return Err(Error::ManifestValidation(format!(
+            "protocol reference '{raw}': abbreviated commit hash '{rev}' is not allowed; \
+             use a full 40-character lowercase hex SHA, tag, branch, or 'latest'"
+        )));
+    }
+    if all_hex
+        && rev.len() == 40
+        && !rev
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+    {
+        return Err(Error::ManifestValidation(format!(
+            "protocol reference '{raw}': 40-character commit hash '{rev}' must use lowercase hex"
+        )));
+    }
+    Ok(())
+}
+
+/// Result of resolving a child protocol reference to an authored directory and hash.
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+pub struct ResolvedProtocol {
+    pub source_dir: PathBuf,
+    pub canonical_id: String,
+    pub revision: Option<String>,
+    pub source_hash: String,
+}
+
+/// Strategy for resolving a [`ProtocolRef`] against a caller's source directory.
+#[allow(dead_code)]
+pub(crate) trait ProtocolResolver {
+    fn resolve(
+        &self,
+        reference: &ProtocolRef,
+        caller_source_dir: &Path,
+    ) -> Result<ResolvedProtocol>;
+}
+
+/// Resolver for local relative protocol paths (`./...` and `../...`).
+#[allow(dead_code)]
+pub(crate) struct LocalProtocolResolver;
+
+impl ProtocolResolver for LocalProtocolResolver {
+    fn resolve(
+        &self,
+        reference: &ProtocolRef,
+        caller_source_dir: &Path,
+    ) -> Result<ResolvedProtocol> {
+        let ProtocolRef::Local(rel) = reference else {
+            return Err(Error::ManifestValidation(
+                "LocalProtocolResolver cannot resolve a registry protocol reference".to_string(),
+            ));
+        };
+        let (source_dir, manifest) = resolve_local_dir_and_manifest(rel, caller_source_dir)?;
+        let mut active = BTreeSet::new();
+        let source_hash = hash_authored_tree(&source_dir, &manifest, &mut active, 0)?;
+        let canonical_id = source_dir.to_string_lossy().into_owned();
+        Ok(ResolvedProtocol {
+            source_dir,
+            canonical_id,
+            revision: None,
+            source_hash,
+        })
+    }
+}
+
+/// Resolver for registry protocol references (`<namespace>/<name>[@<revision>]`).
+#[allow(dead_code)]
+pub(crate) struct RegistryProtocolResolver;
+
+impl ProtocolResolver for RegistryProtocolResolver {
+    fn resolve(
+        &self,
+        reference: &ProtocolRef,
+        _caller_source_dir: &Path,
+    ) -> Result<ResolvedProtocol> {
+        let ProtocolRef::Registry {
+            namespace,
+            name,
+            revision,
+        } = reference
+        else {
+            return Err(Error::ManifestValidation(
+                "RegistryProtocolResolver cannot resolve a local protocol reference".to_string(),
+            ));
+        };
+        let display = match revision {
+            Some(rev) => format!("{namespace}/{name}@{rev}"),
+            None => format!("{namespace}/{name}"),
+        };
+        Err(Error::RegistryUnimplemented {
+            feature: format!(
+                "subflow registry protocol resolution for '{display}' is not yet enabled; use a relative local path (./ or ../)"
+            ),
+        })
+    }
+}
+
+/// Dispatch resolution of `reference` to the matching resolver.
+#[allow(dead_code)]
+pub(crate) fn resolve_protocol(
+    reference: &ProtocolRef,
+    caller_source_dir: &Path,
+) -> Result<ResolvedProtocol> {
+    match reference {
+        ProtocolRef::Local(_) => LocalProtocolResolver.resolve(reference, caller_source_dir),
+        ProtocolRef::Registry { .. } => {
+            RegistryProtocolResolver.resolve(reference, caller_source_dir)
+        }
+    }
+}
+
+fn resolve_local_dir_and_manifest(
+    raw_rel: &str,
+    caller_source_dir: &Path,
+) -> Result<(PathBuf, Manifest)> {
+    let candidate = caller_source_dir.join(raw_rel);
+    let canon_dir = std::fs::canonicalize(&candidate).map_err(|e| Error::FileRead {
+        path: candidate.clone(),
+        source: e,
+    })?;
+    if !canon_dir.is_dir() {
+        return Err(Error::ManifestValidation(format!(
+            "subflow path '{}' is not a directory",
+            canon_dir.display()
+        )));
+    }
+    let manifest_path = canon_dir.join(MANIFEST_FILENAME);
+    if !manifest_path.exists() {
+        return Err(Error::ManifestNotFound);
+    }
+    let contents = std::fs::read_to_string(&manifest_path).map_err(|e| Error::FileRead {
+        path: manifest_path.clone(),
+        source: e,
+    })?;
+    // Parse without calling Manifest::validate so transitive hashing works before or outside full
+    // operator catalog validation; run-time execution calls Manifest::load directly.
+    let manifest: Manifest = serde_yaml::from_str(&contents)?;
+    Ok((canon_dir, manifest))
+}
+
+/// Derive a safe, collision-resistant directory key for a step's isolated subflow workspace.
+#[allow(dead_code)]
+pub(crate) fn step_workspace_key(step_name: &str) -> String {
+    let mut slug = String::new();
+    let mut prev_dash = false;
+    for ch in step_name.chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !slug.is_empty() && !prev_dash {
+            slug.push('-');
+            prev_dash = true;
+        }
+        if slug.len() >= 32 {
+            break;
+        }
+    }
+    let slug = slug.trim_matches('-');
+    let prefix = if slug.is_empty() { "step" } else { slug };
+    let digest = Sha256::digest(step_name.as_bytes());
+    let hex12: String = digest[..6].iter().map(|b| format!("{b:02x}")).collect();
+    format!("{prefix}-{hex12}")
+}
+
+/// Find the deepest existing ancestor of `path`, canonicalised, together with the non-existent tail.
+pub(crate) fn deepest_existing_canonical(path: &Path) -> Option<(PathBuf, PathBuf)> {
+    for ancestor in path.ancestors() {
+        if ancestor.as_os_str().is_empty() {
+            if path.is_relative()
+                && let Ok(canon) = std::fs::canonicalize(".")
+            {
+                return Some((canon, path.to_path_buf()));
+            }
+            continue;
+        }
+        if let Ok(canon) = std::fs::canonicalize(ancestor) {
+            let tail = path
+                .strip_prefix(ancestor)
+                .map(Path::to_path_buf)
+                .unwrap_or_default();
+            return Some((canon, tail));
+        }
+    }
+    None
+}
+
+/// Canonicalise `path` (up to its deepest existing ancestor) and verify it remains inside `root`.
+pub(crate) fn canonicalize_inside(root: &Path, path: &Path) -> Result<PathBuf> {
+    if path.as_os_str().is_empty() {
+        return Err(Error::ManifestValidation(
+            "empty path cannot resolve inside root".to_string(),
+        ));
+    }
+    let canonical_root = std::fs::canonicalize(root)?;
+    let Some((mut resolved, tail)) = deepest_existing_canonical(path) else {
+        return Err(Error::ManifestValidation(format!(
+            "path '{}' escapes root '{}'",
+            path.display(),
+            canonical_root.display()
+        )));
+    };
+    let mut checked_first_tail = false;
+    for component in tail.components() {
+        match component {
+            Component::Normal(part) => {
+                if !checked_first_tail {
+                    checked_first_tail = true;
+                    let probe = resolved.join(part);
+                    if let Ok(meta) = std::fs::symlink_metadata(&probe)
+                        && meta.file_type().is_symlink()
+                    {
+                        return Err(Error::ManifestValidation(format!(
+                            "path '{}' traverses an unresolvable symbolic link inside '{}'",
+                            path.display(),
+                            root.display()
+                        )));
+                    }
+                }
+                resolved.push(part);
+            }
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(Error::ManifestValidation(format!(
+                    "path '{}' contains a disallowed component outside '{}'",
+                    path.display(),
+                    root.display()
+                )));
+            }
+        }
+    }
+    if !resolved.starts_with(&canonical_root) {
+        return Err(Error::ManifestValidation(format!(
+            "path '{}' resolves to '{}', outside '{}'",
+            path.display(),
+            resolved.display(),
+            canonical_root.display()
+        )));
+    }
+    Ok(resolved)
+}
+
+/// Collect normalised relative paths for all manifest and target DuckDB databases and their WAL files.
+pub(crate) fn excluded_db_paths(manifest: &Manifest) -> BTreeSet<String> {
+    let mut excluded = BTreeSet::new();
+    for raw in manifest
+        .db
+        .iter()
+        .chain(manifest.targets.values().filter_map(|t| t.db.as_ref()))
+    {
+        let norm = normalize_declared_path(raw);
+        if norm != "." && !norm.is_empty() {
+            excluded.insert(format!("{norm}.wal"));
+            excluded.insert(norm);
+        }
+    }
+    excluded
+}
+
+fn is_excluded_rel(rel: &str, excluded_dbs: &BTreeSet<String>) -> bool {
+    if rel == "build"
+        || rel.starts_with("build/")
+        || rel == ".git"
+        || rel.starts_with(".git/")
+        || rel == crate::history::VERSIONS_FILENAME
+    {
+        return true;
+    }
+    if rel.split('/').any(|seg| seg.starts_with(".env")) {
+        return true;
+    }
+    excluded_dbs.contains(rel)
+}
+
+fn collect_authored_files(
+    canon_source: &Path,
+    manifest: &Manifest,
+) -> Result<Vec<(String, PathBuf)>> {
+    let excluded_dbs = excluded_db_paths(manifest);
+    let mut active_dirs = BTreeSet::new();
+    active_dirs.insert(canon_source.to_path_buf());
+    let mut files = Vec::new();
+    walk_authored_dir(
+        canon_source,
+        canon_source,
+        "",
+        &excluded_dbs,
+        &mut active_dirs,
+        &mut files,
+    )?;
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(files)
+}
+
+fn walk_authored_dir(
+    canon_source: &Path,
+    dir: &Path,
+    rel_prefix: &str,
+    excluded_dbs: &BTreeSet<String>,
+    active_dirs: &mut BTreeSet<PathBuf>,
+    out: &mut Vec<(String, PathBuf)>,
+) -> Result<()> {
+    let mut entries: Vec<_> =
+        std::fs::read_dir(dir)?.collect::<std::result::Result<Vec<_>, _>>()?;
+    entries.sort_by_key(|e| e.file_name());
+
+    for entry in entries {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let rel = if rel_prefix.is_empty() {
+            name
+        } else {
+            format!("{rel_prefix}/{name}")
+        };
+        if is_excluded_rel(&rel, excluded_dbs) {
+            continue;
+        }
+        let path = entry.path();
+        let sym_meta = std::fs::symlink_metadata(&path)?;
+        let effective_path = if sym_meta.file_type().is_symlink() {
+            let Ok(canon_target) = std::fs::canonicalize(&path) else {
+                continue;
+            };
+            if !canon_target.starts_with(canon_source) {
+                continue;
+            }
+            if let Ok(target_rel) = canon_target.strip_prefix(canon_source) {
+                let target_rel_str = target_rel
+                    .to_string_lossy()
+                    .replace(std::path::MAIN_SEPARATOR, "/");
+                if !target_rel_str.is_empty() && is_excluded_rel(&target_rel_str, excluded_dbs) {
+                    continue;
+                }
+            }
+            canon_target
+        } else {
+            path
+        };
+
+        let meta = std::fs::metadata(&effective_path)?;
+        if meta.is_dir() {
+            let canon_dir = std::fs::canonicalize(&effective_path)?;
+            if !canon_dir.starts_with(canon_source) || !active_dirs.insert(canon_dir.clone()) {
+                continue;
+            }
+            let res = walk_authored_dir(
+                canon_source,
+                &canon_dir,
+                &rel,
+                excluded_dbs,
+                active_dirs,
+                out,
+            );
+            active_dirs.remove(&canon_dir);
+            res?;
+        } else if meta.is_file() {
+            out.push((rel, effective_path));
+        }
+    }
+    Ok(())
+}
+
+fn clean_work_dir(
+    dir: &Path,
+    rel_prefix: &str,
+    synced_files: &BTreeSet<String>,
+    needed_dirs: &BTreeSet<String>,
+) -> Result<()> {
+    let entries: Vec<_> = std::fs::read_dir(dir)?.collect::<std::result::Result<Vec<_>, _>>()?;
+    for entry in entries {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let rel = if rel_prefix.is_empty() {
+            name
+        } else {
+            format!("{rel_prefix}/{name}")
+        };
+        if rel == "build" {
+            continue;
+        }
+        let path = entry.path();
+        let meta = std::fs::symlink_metadata(&path)?;
+        if meta.file_type().is_symlink() {
+            remove_existing_entry(&path, &meta)?;
+        } else if meta.file_type().is_dir() {
+            if synced_files.contains(&rel) {
+                std::fs::remove_dir_all(&path)?;
+            } else {
+                clean_work_dir(&path, &rel, synced_files, needed_dirs)?;
+                if !needed_dirs.contains(&rel) && std::fs::read_dir(&path)?.next().is_none() {
+                    std::fs::remove_dir(&path)?;
+                }
+            }
+        } else if !synced_files.contains(&rel) || needed_dirs.contains(&rel) {
+            std::fs::remove_file(&path)?;
+        }
+    }
+    Ok(())
+}
+
+/// Mirror authored files from `source_dir` into `work_dir`, deleting stale authored entries while
+/// preserving `work_dir/build/`.
+#[allow(dead_code)]
+pub(crate) fn sync_authored_files(
+    source_dir: &Path,
+    work_dir: &Path,
+    manifest: &Manifest,
+) -> Result<()> {
+    let canon_source = std::fs::canonicalize(source_dir)?;
+    let work_parent = match work_dir.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let canon_work = if std::fs::symlink_metadata(work_parent).is_ok() {
+        canonicalize_inside(work_parent, work_dir)?
+    } else {
+        let Some((existing_root, _)) = deepest_existing_canonical(work_parent) else {
+            return Err(Error::ManifestValidation(format!(
+                "work directory '{}' has no existing ancestor",
+                work_dir.display()
+            )));
+        };
+        canonicalize_inside(&existing_root, work_dir)?
+    };
+    if canon_source == canon_work || canon_source.starts_with(&canon_work) {
+        return Err(Error::ManifestValidation(format!(
+            "refusing to mirror '{}' into overlapping work directory '{}'",
+            canon_source.display(),
+            canon_work.display()
+        )));
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(&canon_work)
+        && !meta.is_dir()
+    {
+        return Err(Error::ManifestValidation(format!(
+            "work directory '{}' exists and is not a directory",
+            canon_work.display()
+        )));
+    }
+    std::fs::create_dir_all(&canon_work)?;
+
+    let files = collect_authored_files(&canon_source, manifest)?;
+    let mut synced_files = BTreeSet::new();
+    let mut needed_dirs = BTreeSet::new();
+    for (rel, _) in &files {
+        synced_files.insert(rel.clone());
+        let mut prefix = String::new();
+        let segments: Vec<&str> = rel.split('/').collect();
+        for seg in segments.iter().take(segments.len().saturating_sub(1)) {
+            if !prefix.is_empty() {
+                prefix.push('/');
+            }
+            prefix.push_str(seg);
+            needed_dirs.insert(prefix.clone());
+        }
+    }
+
+    clean_work_dir(&canon_work, "", &synced_files, &needed_dirs)?;
+
+    for (rel, src_file) in &files {
+        let dst_file = canonicalize_inside(&canon_work, &canon_work.join(rel))?;
+        if let Some(parent) = dst_file.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let src_meta = std::fs::metadata(src_file)?;
+        if let Ok(dst_meta) = std::fs::symlink_metadata(&dst_file) {
+            if dst_meta.file_type().is_file()
+                && dst_meta.len() == src_meta.len()
+                && dst_meta.permissions() == src_meta.permissions()
+                && std::fs::read(&dst_file)? == std::fs::read(src_file)?
+            {
+                continue;
+            }
+            remove_existing_entry(&dst_file, &dst_meta)?;
+        }
+        std::fs::copy(src_file, &dst_file)?;
+    }
+
+    Ok(())
+}
+
+fn is_run_protocol_step(step: &crate::manifest::Step) -> bool {
+    step.op
+        .as_deref()
+        .map(|s| s.split('@').next().unwrap_or(s).trim())
+        == Some("run_protocol")
+}
+
+/// Compute a deterministic SHA-256 digest over a protocol's authored files and transitive local subflows.
+#[allow(dead_code)]
+pub(crate) fn hash_authored_tree(
+    source_dir: &Path,
+    manifest: &Manifest,
+    active_path: &mut BTreeSet<PathBuf>,
+    depth: usize,
+) -> Result<String> {
+    let canon_source = std::fs::canonicalize(source_dir)?;
+    if !active_path.insert(canon_source.clone()) {
+        return Err(Error::ManifestValidation(format!(
+            "subflow cycle detected at '{}'",
+            canon_source.display()
+        )));
+    }
+    let result = hash_authored_tree_inner(&canon_source, manifest, active_path, depth);
+    active_path.remove(&canon_source);
+    result
+}
+
+fn hash_authored_tree_inner(
+    canon_source: &Path,
+    manifest: &Manifest,
+    active_path: &mut BTreeSet<PathBuf>,
+    depth: usize,
+) -> Result<String> {
+    let files = collect_authored_files(canon_source, manifest)?;
+    let mut hasher = Sha256::new();
+    for (rel, path) in &files {
+        let bytes = std::fs::read(path).map_err(|e| Error::FileRead {
+            path: path.clone(),
+            source: e,
+        })?;
+        let file_hash = crate::state::content_hash(&bytes);
+        hasher.update(rel.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(file_hash.as_bytes());
+        hasher.update(b"\n");
+    }
+
+    hasher.update(b"\0subflows\0\n");
+    for step in &manifest.steps {
+        if !is_run_protocol_step(step) {
+            continue;
+        }
+        let Some(raw_proto) = step
+            .with
+            .as_ref()
+            .and_then(|v| v.as_mapping())
+            .and_then(|m| m.get(serde_yaml::Value::String("protocol".to_string())))
+            .and_then(|v| v.as_str())
+        else {
+            return Err(Error::ManifestValidation(format!(
+                "step '{}': run_protocol step is missing string 'with.protocol'",
+                step.name
+            )));
+        };
+        let proto_ref = parse_protocol_ref(raw_proto)?;
+        if let ProtocolRef::Local(rel_proto) = proto_ref {
+            if depth >= MAX_SUBFLOW_DEPTH {
+                return Err(Error::ManifestValidation(format!(
+                    "maximum subflow nesting depth ({MAX_SUBFLOW_DEPTH}) exceeded at step '{}'",
+                    step.name
+                )));
+            }
+            let (child_canonical, child_manifest) =
+                resolve_local_dir_and_manifest(&rel_proto, canon_source)?;
+            if active_path.contains(&child_canonical) {
+                return Err(Error::ManifestValidation(format!(
+                    "subflow cycle detected: step '{}' in '{}' resolves to '{}', which is already active",
+                    step.name,
+                    canon_source.display(),
+                    child_canonical.display()
+                )));
+            }
+            let child_hash =
+                hash_authored_tree(&child_canonical, &child_manifest, active_path, depth + 1)?;
+            hasher.update(step.name.as_bytes());
+            hasher.update(b"\0");
+            hasher.update(child_hash.as_bytes());
+            hasher.update(b"\n");
+        }
+    }
+
+    Ok(format!("{:x}", hasher.finalize()))
+}
+
+fn remove_existing_entry(path: &Path, meta: &std::fs::Metadata) -> Result<()> {
+    if meta.file_type().is_dir() {
+        std::fs::remove_dir_all(path)?;
+        return Ok(());
+    }
+    #[cfg(windows)]
+    if meta.file_type().is_symlink() {
+        return match std::fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(_) => std::fs::remove_dir(path).map_err(Error::Io),
+        };
+    }
+    std::fs::remove_file(path).map_err(Error::Io)
+}
+
+fn create_input_symlink(target: &Path, link: &Path, _is_dir: bool) -> Result<()> {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target, link).map_err(Error::Io)
+    }
+    #[cfg(windows)]
+    {
+        if _is_dir {
+            std::os::windows::fs::symlink_dir(target, link).map_err(Error::Io)
+        } else {
+            std::os::windows::fs::symlink_file(target, link).map_err(Error::Io)
+        }
+    }
+}
+
+/// Link an external file or directory input (`src`) into `dst` without copying bytes.
+///
+/// If `src` and `dst` already resolve to the same canonical path, returns `Ok(())`
+/// without unlinking `dst`. Refuses ancestor/descendant overlaps between `src` and `dst`
+/// before creating parent directories or unlinking `dst`, then hardlinks files (falling
+/// back to a symlink on cross-device `EXDEV`) and symlinks directories.
+pub(crate) fn link_input_zero_copy(src: &Path, dst: &Path, is_dir: bool) -> Result<()> {
+    let canon_src = std::fs::canonicalize(src)?;
+    if let Ok(canon_dst) = std::fs::canonicalize(dst)
+        && canon_src == canon_dst
+    {
+        return Ok(());
+    }
+
+    let parent_to_check = match dst.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    if let Some((canon_parent, _)) = deepest_existing_canonical(parent_to_check)
+        && canon_parent.starts_with(&canon_src)
+    {
+        return Err(Error::ManifestValidation(format!(
+            "cannot stage input '{}' into '{}': destination sits inside the source directory, \
+             which would create a symlink loop",
+            src.display(),
+            dst.display()
+        )));
+    }
+
+    let existing_meta = match std::fs::symlink_metadata(dst) {
+        Ok(meta) => {
+            if !meta.file_type().is_symlink()
+                && let Ok(canon_dst) = std::fs::canonicalize(dst)
+                && canon_src.starts_with(&canon_dst)
+            {
+                return Err(Error::ManifestValidation(format!(
+                    "cannot stage input '{}' into '{}': source sits inside the existing \
+                     destination path that would be removed",
+                    src.display(),
+                    dst.display()
+                )));
+            }
+            Some(meta)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(Error::Io(e)),
+    };
+
+    if let Some(meta) = existing_meta {
+        remove_existing_entry(dst, &meta)?;
+    }
+
+    if let Some(parent) = dst.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+
+    if is_dir {
+        create_input_symlink(&canon_src, dst, true)?;
+    } else {
+        match std::fs::hard_link(&canon_src, dst) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => {
+                create_input_symlink(&canon_src, dst, false)?;
+            }
+            Err(e) => return Err(Error::Io(e)),
+        }
+    }
+    Ok(())
+}
+
+fn unique_sibling_path(dst: &Path, prefix: &str) -> Result<PathBuf> {
+    let parent = match dst.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let pid = std::process::id();
+    for attempt in 0u32..64 {
+        let candidate = if attempt == 0 {
+            parent.join(format!("{prefix}-{pid}-{nanos}"))
+        } else {
+            parent.join(format!("{prefix}-{pid}-{nanos}-{attempt}"))
+        };
+        match std::fs::symlink_metadata(&candidate) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(candidate),
+            Ok(_) => continue,
+            Err(e) => return Err(Error::Io(e)),
+        }
+    }
+    Err(Error::Io(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        format!(
+            "could not allocate unique sibling path under '{}'",
+            parent.display()
+        ),
+    )))
+}
+
+fn copy_dir_recursive(
+    root_canon: &Path,
+    src: &Path,
+    dst: &Path,
+    active_dirs: &mut BTreeSet<PathBuf>,
+) -> Result<()> {
+    std::fs::create_dir_all(dst)?;
+    let mut entries: Vec<_> =
+        std::fs::read_dir(src)?.collect::<std::result::Result<Vec<_>, _>>()?;
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
+        let from = entry.path();
+        let to = dst.join(entry.file_name());
+        let sym_meta = std::fs::symlink_metadata(&from)?;
+        let effective = if sym_meta.file_type().is_symlink() {
+            let Ok(canon) = std::fs::canonicalize(&from) else {
+                continue;
+            };
+            if !canon.starts_with(root_canon) {
+                return Err(Error::ManifestValidation(format!(
+                    "output directory '{}' contains symbolic link '{}' escaping '{}'",
+                    root_canon.display(),
+                    from.display(),
+                    root_canon.display()
+                )));
+            }
+            canon
+        } else {
+            from
+        };
+        let meta = std::fs::metadata(&effective)?;
+        if meta.is_dir() {
+            let canon_dir = std::fs::canonicalize(&effective)?;
+            if !active_dirs.insert(canon_dir.clone()) {
+                continue;
+            }
+            let res = copy_dir_recursive(root_canon, &canon_dir, &to, active_dirs);
+            active_dirs.remove(&canon_dir);
+            res?;
+        } else if meta.is_file() {
+            std::fs::copy(&effective, &to)?;
+        }
+    }
+    Ok(())
+}
+
+fn move_dir_zero_copy(
+    src: &Path,
+    canon_src: &Path,
+    dst: &Path,
+    src_sym_meta: &std::fs::Metadata,
+) -> Result<()> {
+    if !src_sym_meta.file_type().is_symlink() {
+        match std::fs::rename(src, dst) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => {}
+            Err(e) => return Err(Error::Io(e)),
+        }
+    }
+    let staging = unique_sibling_path(dst, ".arc-subflow-stage")?;
+    let mut active_dirs = BTreeSet::new();
+    active_dirs.insert(canon_src.to_path_buf());
+    if let Err(err) = copy_dir_recursive(canon_src, canon_src, &staging, &mut active_dirs) {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(err);
+    }
+    if let Err(err) = std::fs::rename(&staging, dst) {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(Error::Io(err));
+    }
+    remove_existing_entry(src, src_sym_meta)
+}
+
+fn move_file_zero_copy(src: &Path, dst: &Path, src_sym_meta: &std::fs::Metadata) -> Result<()> {
+    if !src_sym_meta.file_type().is_symlink() {
+        match std::fs::rename(src, dst) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => {}
+            Err(e) => return Err(Error::Io(e)),
+        }
+    }
+    let tmp = unique_sibling_path(dst, ".arc-subflow-tmp")?;
+    if let Err(err) = std::fs::copy(src, &tmp) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(Error::Io(err));
+    }
+    if let Err(err) = std::fs::rename(&tmp, dst) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(Error::Io(err));
+    }
+    remove_existing_entry(src, src_sym_meta)
+}
+
+/// Hand back a produced file or directory (`src`) into the parent destination (`dst`) without copying
+/// when on the same filesystem, falling back across devices cleanly.
+#[allow(dead_code)]
+pub(crate) fn hand_back_output_zero_copy(src: &Path, dst: &Path, is_dir: bool) -> Result<()> {
+    let src: PathBuf = src.components().collect();
+    let dst: PathBuf = dst.components().collect();
+    let canon_src = std::fs::canonicalize(&src)?;
+    let src_sym_meta = std::fs::symlink_metadata(&src)?;
+    let src_meta = std::fs::metadata(&src)?;
+    if is_dir && !src_meta.is_dir() {
+        return Err(Error::ManifestValidation(format!(
+            "expected output directory at '{}', found a file",
+            src.display()
+        )));
+    }
+    if !is_dir && !src_meta.is_file() {
+        return Err(Error::ManifestValidation(format!(
+            "expected output file at '{}', found a directory",
+            src.display()
+        )));
+    }
+    if let Ok(canon_dst) = std::fs::canonicalize(&dst)
+        && canon_src == canon_dst
+    {
+        return Ok(());
+    }
+
+    let parent_to_check = match dst.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    if let Some((canon_parent, _)) = deepest_existing_canonical(parent_to_check)
+        && canon_parent.starts_with(&canon_src)
+    {
+        return Err(Error::ManifestValidation(format!(
+            "cannot hand back '{}' into '{}': destination sits inside source",
+            src.display(),
+            dst.display()
+        )));
+    }
+
+    let existing_meta = match std::fs::symlink_metadata(&dst) {
+        Ok(meta) => {
+            if !meta.file_type().is_symlink()
+                && let Ok(canon_dst) = std::fs::canonicalize(&dst)
+                && canon_src.starts_with(&canon_dst)
+            {
+                return Err(Error::ManifestValidation(format!(
+                    "cannot hand back '{}' into '{}': source sits inside destination",
+                    src.display(),
+                    dst.display()
+                )));
+            }
+            Some(meta)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(Error::Io(e)),
+    };
+
+    if let Some(parent) = dst.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+
+    let backup = if let Some(ref meta) = existing_meta
+        && (is_dir || meta.file_type().is_dir())
+    {
+        let bak = unique_sibling_path(&dst, ".arc-subflow-bak")?;
+        std::fs::rename(&dst, &bak)?;
+        Some((bak, meta.clone()))
+    } else {
+        None
+    };
+
+    let move_res = if is_dir {
+        move_dir_zero_copy(&src, &canon_src, &dst, &src_sym_meta)
+    } else {
+        move_file_zero_copy(&src, &dst, &src_sym_meta)
+    };
+
+    match move_res {
+        Ok(()) => {
+            if let Some((bak, meta)) = backup {
+                remove_existing_entry(&bak, &meta)?;
+            }
+            Ok(())
+        }
+        Err(err) => {
+            if let Some((bak, _)) = backup {
+                let _ = std::fs::rename(&bak, &dst);
+            }
+            Err(err)
+        }
+    }
+}
+
+/// Validate subflow recursion depth and cycle membership, returning the updated stack and child depth.
+#[allow(dead_code)]
+pub(crate) fn check_cycle_and_depth(
+    stack_env: Option<&str>,
+    depth_env: Option<&str>,
+    caller_canonical_id: &str,
+    child_canonical_id: &str,
+) -> Result<(String, usize)> {
+    let current_depth = match depth_env.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => raw.parse::<usize>().map_err(|_| {
+            Error::ManifestValidation(format!(
+                "invalid {SUBFLOW_DEPTH_ENV} value '{raw}': expected a non-negative integer"
+            ))
+        })?,
+        None => 0,
+    };
+    if current_depth >= MAX_SUBFLOW_DEPTH {
+        return Err(Error::ManifestValidation(format!(
+            "maximum subflow nesting depth ({MAX_SUBFLOW_DEPTH}) reached while invoking '{child_canonical_id}'"
+        )));
+    }
+
+    let mut stack: Vec<String> = match stack_env.filter(|s| !s.is_empty()) {
+        Some(raw) => raw
+            .split('\x1f')
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect(),
+        None => Vec::new(),
+    };
+    if stack.is_empty() {
+        stack.push(caller_canonical_id.to_string());
+    } else if stack.last().map(String::as_str) != Some(caller_canonical_id) {
+        if let Some(pos) = stack.iter().position(|id| id == caller_canonical_id) {
+            let mut chain = stack[pos..].to_vec();
+            chain.push(caller_canonical_id.to_string());
+            return Err(Error::ManifestValidation(format!(
+                "subflow cycle detected: {}",
+                chain.join(" -> ")
+            )));
+        }
+        stack.push(caller_canonical_id.to_string());
+    }
+
+    if let Some(pos) = stack.iter().position(|id| id == child_canonical_id) {
+        let mut chain = stack[pos..].to_vec();
+        chain.push(child_canonical_id.to_string());
+        return Err(Error::ManifestValidation(format!(
+            "subflow cycle detected: {}",
+            chain.join(" -> ")
+        )));
+    }
+
+    stack.push(child_canonical_id.to_string());
+    Ok((stack.join("\x1f"), current_depth + 1))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use tempfile::tempdir;
+
+    fn write_file(path: &Path, contents: &str) {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(path, contents).unwrap();
+    }
+
+    #[test]
+    fn parse_protocol_ref_handles_local_and_registry_grammar() {
+        assert_eq!(
+            parse_protocol_ref("./child").unwrap(),
+            ProtocolRef::Local("./child".to_string())
+        );
+        assert_eq!(
+            parse_protocol_ref("../hts_outline").unwrap(),
+            ProtocolRef::Local("../hts_outline".to_string())
+        );
+        assert_eq!(
+            parse_protocol_ref("../nested/child_two").unwrap(),
+            ProtocolRef::Local("../nested/child_two".to_string())
+        );
+
+        assert_eq!(
+            parse_protocol_ref("usitc/hts_outline").unwrap(),
+            ProtocolRef::Registry {
+                namespace: "usitc".to_string(),
+                name: "hts_outline".to_string(),
+                revision: None,
+            }
+        );
+        assert_eq!(
+            parse_protocol_ref("usitc/hts_outline@latest").unwrap(),
+            ProtocolRef::Registry {
+                namespace: "usitc".to_string(),
+                name: "hts_outline".to_string(),
+                revision: Some("latest".to_string()),
+            }
+        );
+        assert_eq!(
+            parse_protocol_ref("usitc/hts_outline@v1.0.0").unwrap(),
+            ProtocolRef::Registry {
+                namespace: "usitc".to_string(),
+                name: "hts_outline".to_string(),
+                revision: Some("v1.0.0".to_string()),
+            }
+        );
+        assert_eq!(
+            parse_protocol_ref("usitc/hts_outline@main").unwrap(),
+            ProtocolRef::Registry {
+                namespace: "usitc".to_string(),
+                name: "hts_outline".to_string(),
+                revision: Some("main".to_string()),
+            }
+        );
+        let commit_40 = "0123456789abcdef0123456789abcdef01234567";
+        assert_eq!(
+            parse_protocol_ref(&format!("usitc/hts_outline@{commit_40}")).unwrap(),
+            ProtocolRef::Registry {
+                namespace: "usitc".to_string(),
+                name: "hts_outline".to_string(),
+                revision: Some(commit_40.to_string()),
+            }
+        );
+
+        for invalid in [
+            "",
+            "   ",
+            "./",
+            "../",
+            "./   ",
+            "./child\0bad",
+            "/abs/path",
+            "hts_outline",
+            "a/b/c",
+            "/hts",
+            "usitc/",
+            "USITC/hts",
+            "usitc/HTS",
+            "usitc/hts-dash",
+            "usitc/hts@",
+            "usitc/hts@0123456",
+            "usitc/hts@0123456789ab",
+            "usitc/hts@0123456789abcdef0123456789abcdef0123456",
+            "usitc/hts@0123456789ABCDEF0123456789ABCDEF01234567",
+            "usitc/hts@0123456789abcdef0123456789abcdef0123456A",
+            "usitc/hts@a..b",
+            "usitc/hts@a b",
+            "usitc/hts@a\tb",
+            "usitc/hts@a\nb",
+            "usitc/hts@\x01",
+            "usitc/hts@-flag",
+            "usitc/hts@a~1",
+            "usitc/hts@a^1",
+            "usitc/hts@a:b",
+            "usitc/hts@a@b",
+            "usitc/hts@.hidden",
+            "usitc/hts@branch.lock",
+            "usitc/hts@a//b",
+        ] {
+            assert!(
+                parse_protocol_ref(invalid).is_err(),
+                "expected refusal for '{invalid:?}'"
+            );
+        }
+    }
+
+    #[test]
+    fn step_workspace_key_prevents_traversal_and_case_collisions() {
+        let traversal = step_workspace_key("../../../../tmp/target");
+        assert!(!traversal.contains('/'), "{traversal}");
+        assert!(!traversal.contains('\\'), "{traversal}");
+        assert!(!traversal.contains(".."), "{traversal}");
+        assert!(
+            traversal
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-'),
+            "{traversal}"
+        );
+        let (_, hex) = traversal.rsplit_once('-').expect("suffix hash");
+        assert_eq!(hex.len(), 12, "{traversal}");
+        assert!(hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+
+        let upper = step_workspace_key("Step");
+        let lower = step_workspace_key("step");
+        assert_ne!(upper, lower);
+        assert_eq!(upper, step_workspace_key("Step"));
+
+        let dots = step_workspace_key("...");
+        assert!(!dots.is_empty() && !dots.contains(".."), "{dots}");
+    }
+
+    #[test]
+    fn canonicalize_inside_refuses_symlink_escape() {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path().join("root");
+        let outside = tmp.path().join("outside");
+        fs::create_dir_all(root.join("real")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        write_file(&outside.join("secret.txt"), "secret");
+        write_file(&root.join("real/ok.txt"), "ok");
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside, root.join("escape")).unwrap();
+            std::os::unix::fs::symlink(outside.join("missing"), root.join("dangling")).unwrap();
+            std::os::unix::fs::symlink(root.join("real"), root.join("alias")).unwrap();
+        }
+
+        let canon_root = fs::canonicalize(&root).unwrap();
+        assert_eq!(
+            canonicalize_inside(&root, &root.join("real/ok.txt")).unwrap(),
+            canon_root.join("real/ok.txt")
+        );
+        assert_eq!(
+            canonicalize_inside(&root, &root.join("new_dir/out.parquet")).unwrap(),
+            canon_root.join("new_dir/out.parquet")
+        );
+        assert!(canonicalize_inside(&root, &root.join("missing/../escape")).is_err());
+        assert!(canonicalize_inside(&root, &outside.join("secret.txt")).is_err());
+
+        #[cfg(unix)]
+        {
+            assert!(canonicalize_inside(&root, &root.join("escape")).is_err());
+            assert!(canonicalize_inside(&root, &root.join("escape/secret.txt")).is_err());
+            assert!(canonicalize_inside(&root, &root.join("escape/new.txt")).is_err());
+            assert!(canonicalize_inside(&root, &root.join("dangling")).is_err());
+            assert!(canonicalize_inside(&root, &root.join("dangling/sub")).is_err());
+            assert_eq!(
+                canonicalize_inside(&root, &root.join("alias/ok.txt")).unwrap(),
+                canon_root.join("real/ok.txt")
+            );
+        }
+    }
+
+    #[test]
+    fn sync_authored_files_mirrors_removes_stale_and_preserves_build_and_excludes_db() {
+        let tmp = tempdir().unwrap();
+        let src = tmp.path().join("src");
+        let work_root = tmp.path().join("work_root");
+        let work = work_root.join("work");
+        let outside = tmp.path().join("outside");
+        fs::create_dir_all(&src).unwrap();
+        fs::create_dir_all(&work_root).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        let manifest_yaml = "\
+name: child
+db: ./local.duckdb
+targets:
+  prod:
+    db: data/prod.duckdb
+steps:
+  - name: model
+    sql: models/model.sql
+";
+        write_file(&src.join("arcform.yaml"), manifest_yaml);
+        write_file(&src.join("models/model.sql"), "SELECT 1 AS n;");
+        write_file(&src.join("scripts/run.sh"), "#!/bin/sh\necho hi\n");
+        write_file(&src.join("build/src_artifact.parquet"), "skip");
+        write_file(&src.join(".git/config"), "[core]");
+        write_file(&src.join("protocol-versions.jsonl"), "{}\n");
+        write_file(&src.join(".env"), "SECRET=1\n");
+        write_file(&src.join(".env.local"), "SECRET=2\n");
+        write_file(&src.join("nested/.env.staging"), "SECRET=3\n");
+        write_file(&src.join("local.duckdb"), "db");
+        write_file(&src.join("local.duckdb.wal"), "wal");
+        write_file(&src.join("data/prod.duckdb"), "db");
+        write_file(&src.join("data/prod.duckdb.wal"), "wal");
+        write_file(&outside.join("secret.txt"), "outside");
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(outside.join("secret.txt"), src.join("escape_link.txt"))
+                .unwrap();
+            std::os::unix::fs::symlink(src.join(".env"), src.join("env_alias.txt")).unwrap();
+        }
+
+        // Pre-populate work_dir with preserved build artifacts and stale authored files.
+        write_file(&work.join("build/.arcform/state.duckdb"), "preserve-state");
+        write_file(&work.join("build/out.parquet"), "preserve-out");
+        write_file(&work.join("arcform.yaml"), "stale yaml");
+        write_file(&work.join("models/stale.sql"), "SELECT 0;");
+        write_file(&work.join("old_dir/old.txt"), "old");
+
+        let manifest: Manifest = serde_yaml::from_str(manifest_yaml).unwrap();
+        sync_authored_files(&src, &work, &manifest).unwrap();
+
+        assert_eq!(
+            fs::read_to_string(work.join("arcform.yaml")).unwrap(),
+            manifest_yaml
+        );
+        assert_eq!(
+            fs::read_to_string(work.join("models/model.sql")).unwrap(),
+            "SELECT 1 AS n;"
+        );
+        assert_eq!(
+            fs::read_to_string(work.join("scripts/run.sh")).unwrap(),
+            "#!/bin/sh\necho hi\n"
+        );
+        assert_eq!(
+            fs::read_to_string(work.join("build/.arcform/state.duckdb")).unwrap(),
+            "preserve-state"
+        );
+        assert_eq!(
+            fs::read_to_string(work.join("build/out.parquet")).unwrap(),
+            "preserve-out"
+        );
+
+        for absent in [
+            "build/src_artifact.parquet",
+            ".git",
+            "protocol-versions.jsonl",
+            ".env",
+            ".env.local",
+            "nested",
+            "local.duckdb",
+            "local.duckdb.wal",
+            "data/prod.duckdb",
+            "data/prod.duckdb.wal",
+            "escape_link.txt",
+            "env_alias.txt",
+            "models/stale.sql",
+            "old_dir",
+        ] {
+            assert!(
+                fs::symlink_metadata(work.join(absent)).is_err(),
+                "expected '{absent}' to be absent from work_dir"
+            );
+        }
+
+        // Escaping work_dir symlink must be refused.
+        #[cfg(unix)]
+        {
+            let bad_work = work_root.join("bad_work");
+            std::os::unix::fs::symlink(&outside, &bad_work).unwrap();
+            assert!(sync_authored_files(&src, &bad_work, &manifest).is_err());
+        }
+    }
+
+    #[test]
+    fn hash_authored_tree_is_deterministic_transitive_diamond_safe_and_cycle_safe() {
+        let tmp = tempdir().unwrap();
+        let a = tmp.path().join("a");
+        let b = tmp.path().join("b");
+        let c = tmp.path().join("c");
+        let d = tmp.path().join("d");
+
+        write_file(
+            &a.join("arcform.yaml"),
+            "\
+name: proto_a
+steps:
+  - name: call_b
+    op: run_protocol@1
+    with:
+      protocol: ../b
+",
+        );
+        write_file(
+            &b.join("arcform.yaml"),
+            "\
+name: proto_b
+db: local.duckdb
+steps:
+  - name: call_c
+    op: run_protocol@1
+    with:
+      protocol: ../c
+",
+        );
+        write_file(
+            &c.join("arcform.yaml"),
+            "\
+name: proto_c
+steps:
+  - name: leaf
+    sql: models/c.sql
+",
+        );
+        write_file(&c.join("models/c.sql"), "SELECT 1 AS v;\n");
+        write_file(&b.join("local.duckdb"), "db-v1");
+        write_file(&b.join("local.duckdb.wal"), "wal-v1");
+
+        let manifest_a: Manifest =
+            serde_yaml::from_str(&fs::read_to_string(a.join("arcform.yaml")).unwrap()).unwrap();
+
+        let mut active = BTreeSet::new();
+        let h1 = hash_authored_tree(&a, &manifest_a, &mut active, 0).unwrap();
+        assert!(active.is_empty());
+        let h2 = hash_authored_tree(&a, &manifest_a, &mut active, 0).unwrap();
+        assert_eq!(h1, h2);
+        assert_eq!(h1.len(), 64);
+
+        // Editing B's declared db and WAL must NOT change A's hash.
+        write_file(&b.join("local.duckdb"), "db-v2-changed");
+        write_file(&b.join("local.duckdb.wal"), "wal-v2-changed");
+        write_file(&b.join(".env"), "TOKEN=changed");
+        write_file(&b.join("build/output.parquet"), "changed");
+        let h_after_db = hash_authored_tree(&a, &manifest_a, &mut active, 0).unwrap();
+        assert_eq!(h1, h_after_db);
+
+        // Editing C's SQL file MUST change A's hash.
+        write_file(&c.join("models/c.sql"), "SELECT 2 AS v;\n");
+        let h_after_c = hash_authored_tree(&a, &manifest_a, &mut active, 0).unwrap();
+        assert_ne!(h1, h_after_c);
+
+        // Diamond + repeated sibling calls: A -> B -> D, A -> C -> D, and A -> D twice.
+        write_file(
+            &d.join("arcform.yaml"),
+            "\
+name: proto_d
+steps:
+  - name: leaf_d
+    sql: models/d.sql
+",
+        );
+        write_file(&d.join("models/d.sql"), "SELECT 42 AS d;\n");
+        write_file(
+            &b.join("arcform.yaml"),
+            "\
+name: proto_b
+steps:
+  - name: call_d
+    op: run_protocol@1
+    with:
+      protocol: ../d
+",
+        );
+        write_file(
+            &c.join("arcform.yaml"),
+            "\
+name: proto_c
+steps:
+  - name: call_d
+    op: run_protocol@1
+    with:
+      protocol: ../d
+",
+        );
+        write_file(
+            &a.join("arcform.yaml"),
+            "\
+name: proto_a
+steps:
+  - name: call_b
+    op: run_protocol@1
+    with:
+      protocol: ../b
+  - name: call_c
+    op: run_protocol@1
+    with:
+      protocol: ../c
+  - name: call_d_1
+    op: run_protocol@1
+    with:
+      protocol: ../d
+  - name: call_d_2
+    op: run_protocol@1
+    with:
+      protocol: ../d
+",
+        );
+        let manifest_diamond: Manifest =
+            serde_yaml::from_str(&fs::read_to_string(a.join("arcform.yaml")).unwrap()).unwrap();
+        let d1 = hash_authored_tree(&a, &manifest_diamond, &mut active, 0).unwrap();
+        let d2 = hash_authored_tree(&a, &manifest_diamond, &mut active, 0).unwrap();
+        assert_eq!(d1, d2);
+        assert!(active.is_empty());
+
+        // True back-edge cycle: A -> B -> A must return Err rather than recursing forever.
+        write_file(
+            &a.join("arcform.yaml"),
+            "\
+name: proto_a
+steps:
+  - name: call_b
+    op: run_protocol@1
+    with:
+      protocol: ../b
+",
+        );
+        write_file(
+            &b.join("arcform.yaml"),
+            "\
+name: proto_b
+steps:
+  - name: call_a
+    op: run_protocol@1
+    with:
+      protocol: ../a
+",
+        );
+        let manifest_cycle: Manifest =
+            serde_yaml::from_str(&fs::read_to_string(a.join("arcform.yaml")).unwrap()).unwrap();
+        let err = hash_authored_tree(&a, &manifest_cycle, &mut active, 0)
+            .unwrap_err()
+            .to_string();
+        assert!(err.to_lowercase().contains("cycle"), "{err}");
+    }
+
+    #[test]
+    fn hand_back_output_replaces_existing_non_empty_directory_without_enotempty() {
+        let tmp = tempdir().unwrap();
+        let src_dir = tmp.path().join("work/build/parts");
+        let dst_dir = tmp.path().join("parent/build/parts");
+
+        write_file(&src_dir.join("new_part.parquet"), "new-bytes");
+        write_file(&src_dir.join("sub/nested.parquet"), "nested-new");
+        write_file(&dst_dir.join("old_part.parquet"), "old-bytes");
+        write_file(&dst_dir.join("old_sub/stale.parquet"), "old-nested");
+
+        hand_back_output_zero_copy(&src_dir, &dst_dir, true).unwrap();
+
+        assert_eq!(
+            fs::read_to_string(dst_dir.join("new_part.parquet")).unwrap(),
+            "new-bytes"
+        );
+        assert_eq!(
+            fs::read_to_string(dst_dir.join("sub/nested.parquet")).unwrap(),
+            "nested-new"
+        );
+        assert!(!dst_dir.join("old_part.parquet").exists());
+        assert!(!dst_dir.join("old_sub").exists());
+        assert!(!src_dir.exists());
+
+        // No leftover backup directories beside dst_dir.
+        let parent_entries: Vec<_> = fs::read_dir(dst_dir.parent().unwrap())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(parent_entries, vec!["parts"]);
+
+        // File hand-back creates missing parents and replaces an existing file cleanly.
+        let src_file = tmp.path().join("work/out.csv");
+        let dst_file = tmp.path().join("parent/new_nested/out.csv");
+        write_file(&src_file, "a,b\n1,2\n");
+        hand_back_output_zero_copy(&src_file, &dst_file, false).unwrap();
+        assert_eq!(fs::read_to_string(&dst_file).unwrap(), "a,b\n1,2\n");
+        assert!(!src_file.exists());
+
+        // Missing source fails without removing an existing destination directory.
+        let missing_src = tmp.path().join("work/does_not_exist");
+        assert!(hand_back_output_zero_copy(&missing_src, &dst_dir, true).is_err());
+        assert_eq!(
+            fs::read_to_string(dst_dir.join("new_part.parquet")).unwrap(),
+            "new-bytes"
+        );
+    }
+
+    #[test]
+    fn check_cycle_and_depth_detects_cycles_and_depth_cap_16() {
+        let (stack, depth) = check_cycle_and_depth(None, None, "A", "B").unwrap();
+        assert_eq!(stack, "A\x1fB");
+        assert_eq!(depth, 1);
+
+        let (stack2, depth2) = check_cycle_and_depth(Some(&stack), Some("1"), "B", "C").unwrap();
+        assert_eq!(stack2, "A\x1fB\x1fC");
+        assert_eq!(depth2, 2);
+
+        let err = check_cycle_and_depth(Some(&stack), Some("1"), "B", "A")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("A -> B -> A"), "{err}");
+
+        let self_err = check_cycle_and_depth(None, None, "A", "A")
+            .unwrap_err()
+            .to_string();
+        assert!(self_err.contains("A -> A"), "{self_err}");
+
+        // Depth 15 may spawn depth 16, whereas depth 16 refuses spawning depth 17.
+        let (_, depth_16) = check_cycle_and_depth(Some(&stack), Some("15"), "B", "C").unwrap();
+        assert_eq!(depth_16, 16);
+
+        let cap_err = check_cycle_and_depth(Some(&stack), Some("16"), "B", "C")
+            .unwrap_err()
+            .to_string();
+        assert!(cap_err.contains("16"), "{cap_err}");
+    }
+
+    #[test]
+    fn registry_resolver_returns_clear_not_enabled_error() {
+        let tmp = tempdir().unwrap();
+        let parsed = parse_protocol_ref("usitc/hts_outline@v1.0.0").unwrap();
+        let err = resolve_protocol(&parsed, tmp.path()).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("usitc/hts_outline@v1.0.0")
+                && (msg.contains("not") || msg.contains("enabled") || msg.contains("implemented")),
+            "{msg}"
+        );
+    }
+
+    #[test]
+    fn local_resolver_resolves_canonical_dir_and_hash() {
+        let tmp = tempdir().unwrap();
+        let caller = tmp.path().join("parent");
+        let child = tmp.path().join("child");
+        fs::create_dir_all(&caller).unwrap();
+        write_file(
+            &child.join("arcform.yaml"),
+            "name: child\nsteps:\n  - name: s\n    sql: models/s.sql\n",
+        );
+        write_file(&child.join("models/s.sql"), "SELECT 1;\n");
+
+        let parsed = parse_protocol_ref("../child").unwrap();
+        let resolved = resolve_protocol(&parsed, &caller).unwrap();
+        let canon_child = fs::canonicalize(&child).unwrap();
+        assert_eq!(resolved.source_dir, canon_child);
+        assert_eq!(resolved.canonical_id, canon_child.to_string_lossy());
+        assert_eq!(resolved.revision, None);
+        assert_eq!(resolved.source_hash.len(), 64);
+    }
+
+    #[test]
+    fn link_input_zero_copy_links_files_and_dirs_and_refuses_overlaps() {
+        let tmp = tempdir().unwrap();
+        let src_file = tmp.path().join("ext/data.csv");
+        let dst_file = tmp.path().join("proto/in/data.csv");
+        write_file(&src_file, "x,y\n1,2\n");
+
+        link_input_zero_copy(&src_file, &dst_file, false).unwrap();
+        assert_eq!(fs::read_to_string(&dst_file).unwrap(), "x,y\n1,2\n");
+        // Re-linking the same canonical path is a no-op.
+        link_input_zero_copy(&dst_file, &dst_file, false).unwrap();
+        assert_eq!(fs::read_to_string(&dst_file).unwrap(), "x,y\n1,2\n");
+
+        let src_dir = tmp.path().join("ext/parts");
+        let dst_dir = tmp.path().join("proto/in/parts");
+        write_file(&src_dir.join("p.parquet"), "bytes");
+        link_input_zero_copy(&src_dir, &dst_dir, true).unwrap();
+        assert!(
+            fs::symlink_metadata(&dst_dir)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(
+            fs::read_to_string(dst_dir.join("p.parquet")).unwrap(),
+            "bytes"
+        );
+
+        // Destination inside source must be refused.
+        let nested_dst = src_dir.join("loop");
+        assert!(link_input_zero_copy(&src_dir, &nested_dst, true).is_err());
+
+        // Source inside existing non-symlink destination must be refused without deleting data.
+        let real_dst = tmp.path().join("proto/real");
+        let inner_src = real_dst.join("sub");
+        write_file(&inner_src.join("keep.csv"), "keep");
+        assert!(link_input_zero_copy(&inner_src, &real_dst, true).is_err());
+        assert_eq!(
+            fs::read_to_string(inner_src.join("keep.csv")).unwrap(),
+            "keep"
+        );
+    }
+}
