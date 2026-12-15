@@ -88,18 +88,11 @@ pub(crate) fn stays_inside_by_name(rel: &Path) -> bool {
 /// ancestor of it that exists, canonicalised, must sit under the canonical
 /// `dir`, which catches a symbolic link that points out. Creates nothing.
 pub(crate) fn resolves_inside(dir: &Path, path: &Path) -> Result<bool> {
-    let root = fs::canonicalize(dir)?;
-    let mut probe = path;
-    let held = loop {
-        match fs::canonicalize(probe) {
-            Ok(held) => break held,
-            Err(_) => match probe.parent() {
-                Some(parent) => probe = parent,
-                None => return Ok(false),
-            },
-        }
-    };
-    Ok(held.starts_with(&root))
+    match crate::subflow::canonicalize_inside(dir, path) {
+        Ok(_) => Ok(true),
+        Err(Error::ManifestValidation(_)) => Ok(false),
+        Err(other) => Err(other),
+    }
 }
 
 /// Replace the file at `path` with `content`, keeping both the old and the new

@@ -264,7 +264,7 @@ fn resolve_local_dir_and_manifest(
         )));
     }
     let manifest_path = canon_dir.join(MANIFEST_FILENAME);
-    if !manifest_path.exists() {
+    if !manifest_path.is_file() {
         return Err(Error::ManifestNotFound);
     }
     let contents = std::fs::read_to_string(&manifest_path).map_err(|e| Error::FileRead {
@@ -395,7 +395,13 @@ pub(crate) fn excluded_db_paths(manifest: &Manifest) -> BTreeSet<String> {
     excluded
 }
 
-fn is_excluded_rel(rel: &str, excluded_dbs: &BTreeSet<String>) -> bool {
+#[derive(Debug, Clone)]
+struct ExclusionScope {
+    prefix: String,
+    excluded_dbs: BTreeSet<String>,
+}
+
+fn is_excluded_within_root(rel: &str, excluded_dbs: &BTreeSet<String>) -> bool {
     if rel == "build"
         || rel.starts_with("build/")
         || rel == ".git"
@@ -410,11 +416,97 @@ fn is_excluded_rel(rel: &str, excluded_dbs: &BTreeSet<String>) -> bool {
     excluded_dbs.contains(rel)
 }
 
+fn is_excluded_in_scopes(rel: &str, scopes: &[ExclusionScope]) -> bool {
+    for scope in scopes {
+        let local_rel = if scope.prefix.is_empty() {
+            Some(rel)
+        } else {
+            rel.strip_prefix(&scope.prefix)
+                .and_then(|rest| rest.strip_prefix('/'))
+        };
+        if let Some(local) = local_rel
+            && !local.is_empty()
+            && is_excluded_within_root(local, &scope.excluded_dbs)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Read declared `db:` / `targets.*.db` + `.wal` paths from a nested regular `arcform.yaml`,
+/// if present. Returns `Ok(None)` if no regular `arcform.yaml` exists in `dir`.
+fn read_nested_manifest_dbs(dir: &Path) -> Result<Option<BTreeSet<String>>> {
+    let manifest_path = dir.join(MANIFEST_FILENAME);
+    let meta = match std::fs::symlink_metadata(&manifest_path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(Error::Io(e)),
+    };
+    if !meta.file_type().is_file() {
+        return Ok(None);
+    }
+    let contents = std::fs::read_to_string(&manifest_path).map_err(|e| Error::FileRead {
+        path: manifest_path,
+        source: e,
+    })?;
+    let dbs = match serde_yaml::from_str::<Manifest>(&contents) {
+        Ok(nested) => excluded_db_paths(&nested),
+        Err(_) => BTreeSet::new(),
+    };
+    Ok(Some(dbs))
+}
+
+/// Check whether `canon_target` (already inside `canon_source`) hits an exclusion under `canon_source`
+/// or any nested Protocol ancestor directory between `canon_source` and `canon_target`.
+fn is_excluded_canonical_target(
+    canon_source: &Path,
+    top_excluded_dbs: &BTreeSet<String>,
+    canon_target: &Path,
+) -> Result<bool> {
+    let Ok(rel_from_source) = canon_target.strip_prefix(canon_source) else {
+        return Ok(false);
+    };
+    let top_rel = rel_from_source
+        .to_string_lossy()
+        .replace(std::path::MAIN_SEPARATOR, "/");
+    if top_rel.is_empty() {
+        return Ok(false);
+    }
+    if is_excluded_within_root(&top_rel, top_excluded_dbs) {
+        return Ok(true);
+    }
+
+    let components: Vec<_> = rel_from_source.components().collect();
+    let mut anc = canon_source.to_path_buf();
+    for (idx, comp) in components
+        .iter()
+        .enumerate()
+        .take(components.len().saturating_sub(1))
+    {
+        anc.push(comp.as_os_str());
+        if let Some(sub_dbs) = read_nested_manifest_dbs(&anc)? {
+            let sub_rel: PathBuf = components[idx + 1..].iter().collect();
+            let sub_rel_str = sub_rel
+                .to_string_lossy()
+                .replace(std::path::MAIN_SEPARATOR, "/");
+            if is_excluded_within_root(&sub_rel_str, &sub_dbs) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 fn collect_authored_files(
     canon_source: &Path,
     manifest: &Manifest,
 ) -> Result<Vec<(String, PathBuf)>> {
-    let excluded_dbs = excluded_db_paths(manifest);
+    let top_excluded_dbs = excluded_db_paths(manifest);
+    let mut scopes = vec![ExclusionScope {
+        prefix: String::new(),
+        excluded_dbs: top_excluded_dbs.clone(),
+    }];
     let mut active_dirs = BTreeSet::new();
     active_dirs.insert(canon_source.to_path_buf());
     let mut files = Vec::new();
@@ -422,7 +514,8 @@ fn collect_authored_files(
         canon_source,
         canon_source,
         "",
-        &excluded_dbs,
+        &top_excluded_dbs,
+        &mut scopes,
         &mut active_dirs,
         &mut files,
     )?;
@@ -434,7 +527,8 @@ fn walk_authored_dir(
     canon_source: &Path,
     dir: &Path,
     rel_prefix: &str,
-    excluded_dbs: &BTreeSet<String>,
+    top_excluded_dbs: &BTreeSet<String>,
+    scopes: &mut Vec<ExclusionScope>,
     active_dirs: &mut BTreeSet<PathBuf>,
     out: &mut Vec<(String, PathBuf)>,
 ) -> Result<()> {
@@ -449,25 +543,35 @@ fn walk_authored_dir(
         } else {
             format!("{rel_prefix}/{name}")
         };
-        if is_excluded_rel(&rel, excluded_dbs) {
+        if is_excluded_in_scopes(&rel, scopes) {
             continue;
         }
         let path = entry.path();
         let sym_meta = std::fs::symlink_metadata(&path)?;
         let effective_path = if sym_meta.file_type().is_symlink() {
-            let Ok(canon_target) = std::fs::canonicalize(&path) else {
-                continue;
-            };
+            let link_target = std::fs::read_link(&path)
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|_| "<unreadable>".to_string());
+            let canon_target = std::fs::canonicalize(&path).map_err(|e| {
+                Error::ManifestValidation(format!(
+                    "authored symlink '{}' -> '{}' cannot be resolved ({e}); \
+                     remove or fix the dangling symlink inside '{}'",
+                    path.display(),
+                    link_target,
+                    canon_source.display()
+                ))
+            })?;
             if !canon_target.starts_with(canon_source) {
-                continue;
+                return Err(Error::ManifestValidation(format!(
+                    "authored symlink '{}' -> '{}' resolves to '{}', outside '{}'",
+                    path.display(),
+                    link_target,
+                    canon_target.display(),
+                    canon_source.display()
+                )));
             }
-            if let Ok(target_rel) = canon_target.strip_prefix(canon_source) {
-                let target_rel_str = target_rel
-                    .to_string_lossy()
-                    .replace(std::path::MAIN_SEPARATOR, "/");
-                if !target_rel_str.is_empty() && is_excluded_rel(&target_rel_str, excluded_dbs) {
-                    continue;
-                }
+            if is_excluded_canonical_target(canon_source, top_excluded_dbs, &canon_target)? {
+                continue;
             }
             canon_target
         } else {
@@ -480,14 +584,31 @@ fn walk_authored_dir(
             if !canon_dir.starts_with(canon_source) || !active_dirs.insert(canon_dir.clone()) {
                 continue;
             }
+            if is_excluded_canonical_target(canon_source, top_excluded_dbs, &canon_dir)? {
+                active_dirs.remove(&canon_dir);
+                continue;
+            }
+            let pushed_scope = if let Some(sub_dbs) = read_nested_manifest_dbs(&canon_dir)? {
+                scopes.push(ExclusionScope {
+                    prefix: rel.clone(),
+                    excluded_dbs: sub_dbs,
+                });
+                true
+            } else {
+                false
+            };
             let res = walk_authored_dir(
                 canon_source,
                 &canon_dir,
                 &rel,
-                excluded_dbs,
+                top_excluded_dbs,
+                scopes,
                 active_dirs,
                 out,
             );
+            if pushed_scope {
+                scopes.pop();
+            }
             active_dirs.remove(&canon_dir);
             res?;
         } else if meta.is_file() {
@@ -558,7 +679,19 @@ pub(crate) fn sync_authored_files(
         };
         canonicalize_inside(&existing_root, work_dir)?
     };
-    if canon_source == canon_work || canon_source.starts_with(&canon_work) {
+    let top_excluded_dbs = excluded_db_paths(manifest);
+    let work_inside_excluded = canon_work != canon_source
+        && canon_work.starts_with(&canon_source)
+        && canon_work.strip_prefix(&canon_source).is_ok_and(|rel| {
+            let rel_str = rel
+                .to_string_lossy()
+                .replace(std::path::MAIN_SEPARATOR, "/");
+            is_excluded_within_root(&rel_str, &top_excluded_dbs)
+        });
+    if canon_source == canon_work
+        || canon_source.starts_with(&canon_work)
+        || (canon_work.starts_with(&canon_source) && !work_inside_excluded)
+    {
         return Err(Error::ManifestValidation(format!(
             "refusing to mirror '{}' into overlapping work directory '{}'",
             canon_source.display(),
@@ -618,7 +751,7 @@ pub(crate) fn sync_authored_files(
 fn is_run_protocol_step(step: &crate::manifest::Step) -> bool {
     step.op
         .as_deref()
-        .map(|s| s.split('@').next().unwrap_or(s).trim())
+        .map(|s| s.split_once('@').map_or(s, |(name, _)| name).trim())
         == Some("run_protocol")
 }
 
@@ -842,6 +975,60 @@ fn unique_sibling_path(dst: &Path, prefix: &str) -> Result<PathBuf> {
     )))
 }
 
+fn resolve_output_symlink(root_canon: &Path, from: &Path) -> Result<PathBuf> {
+    let link_target = std::fs::read_link(from)
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|_| "<unreadable>".to_string());
+    let canon = std::fs::canonicalize(from).map_err(|e| {
+        Error::ManifestValidation(format!(
+            "output directory '{}' contains unresolvable symbolic link '{}' -> '{}' ({e})",
+            root_canon.display(),
+            from.display(),
+            link_target
+        ))
+    })?;
+    if !canon.starts_with(root_canon) {
+        return Err(Error::ManifestValidation(format!(
+            "output directory '{}' contains escaping symbolic link '{}' -> '{}' (resolves to '{}')",
+            root_canon.display(),
+            from.display(),
+            link_target,
+            canon.display()
+        )));
+    }
+    Ok(canon)
+}
+
+fn validate_output_dir_symlinks(
+    root_canon: &Path,
+    dir: &Path,
+    active_dirs: &mut BTreeSet<PathBuf>,
+) -> Result<()> {
+    let mut entries: Vec<_> =
+        std::fs::read_dir(dir)?.collect::<std::result::Result<Vec<_>, _>>()?;
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
+        let from = entry.path();
+        let sym_meta = std::fs::symlink_metadata(&from)?;
+        let effective = if sym_meta.file_type().is_symlink() {
+            resolve_output_symlink(root_canon, &from)?
+        } else {
+            from
+        };
+        let meta = std::fs::metadata(&effective)?;
+        if meta.is_dir() {
+            let canon_dir = std::fs::canonicalize(&effective)?;
+            if !active_dirs.insert(canon_dir.clone()) {
+                continue;
+            }
+            let res = validate_output_dir_symlinks(root_canon, &canon_dir, active_dirs);
+            active_dirs.remove(&canon_dir);
+            res?;
+        }
+    }
+    Ok(())
+}
+
 fn copy_dir_recursive(
     root_canon: &Path,
     src: &Path,
@@ -857,18 +1044,7 @@ fn copy_dir_recursive(
         let to = dst.join(entry.file_name());
         let sym_meta = std::fs::symlink_metadata(&from)?;
         let effective = if sym_meta.file_type().is_symlink() {
-            let Ok(canon) = std::fs::canonicalize(&from) else {
-                continue;
-            };
-            if !canon.starts_with(root_canon) {
-                return Err(Error::ManifestValidation(format!(
-                    "output directory '{}' contains symbolic link '{}' escaping '{}'",
-                    root_canon.display(),
-                    from.display(),
-                    root_canon.display()
-                )));
-            }
-            canon
+            resolve_output_symlink(root_canon, &from)?
         } else {
             from
         };
@@ -941,8 +1117,21 @@ fn move_file_zero_copy(src: &Path, dst: &Path, src_sym_meta: &std::fs::Metadata)
 pub(crate) fn hand_back_output_zero_copy(src: &Path, dst: &Path, is_dir: bool) -> Result<()> {
     let src: PathBuf = src.components().collect();
     let dst: PathBuf = dst.components().collect();
-    let canon_src = std::fs::canonicalize(&src)?;
     let src_sym_meta = std::fs::symlink_metadata(&src)?;
+    let canon_src = std::fs::canonicalize(&src).map_err(|e| {
+        if src_sym_meta.file_type().is_symlink() {
+            let target = std::fs::read_link(&src)
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|_| "<unreadable>".to_string());
+            Error::ManifestValidation(format!(
+                "output symlink '{}' -> '{}' cannot be resolved ({e})",
+                src.display(),
+                target
+            ))
+        } else {
+            Error::Io(e)
+        }
+    })?;
     let src_meta = std::fs::metadata(&src)?;
     if is_dir && !src_meta.is_dir() {
         return Err(Error::ManifestValidation(format!(
@@ -955,6 +1144,11 @@ pub(crate) fn hand_back_output_zero_copy(src: &Path, dst: &Path, is_dir: bool) -
             "expected output file at '{}', found a directory",
             src.display()
         )));
+    }
+    if is_dir {
+        let mut active_dirs = BTreeSet::new();
+        active_dirs.insert(canon_src.clone());
+        validate_output_dir_symlinks(&canon_src, &canon_src, &mut active_dirs)?;
     }
     if let Ok(canon_dst) = std::fs::canonicalize(&dst)
         && canon_src == canon_dst
@@ -1307,8 +1501,6 @@ steps:
 
         #[cfg(unix)]
         {
-            std::os::unix::fs::symlink(outside.join("secret.txt"), src.join("escape_link.txt"))
-                .unwrap();
             std::os::unix::fs::symlink(src.join(".env"), src.join("env_alias.txt")).unwrap();
         }
 
@@ -1354,7 +1546,6 @@ steps:
             "local.duckdb.wal",
             "data/prod.duckdb",
             "data/prod.duckdb.wal",
-            "escape_link.txt",
             "env_alias.txt",
             "models/stale.sql",
             "old_dir",
@@ -1365,6 +1556,22 @@ steps:
             );
         }
 
+        // Overlapping work_dir cases: same dir, ancestor, and non-excluded subdir must fail;
+        // a work_dir under an excluded directory such as build/ is allowed.
+        assert!(sync_authored_files(&src, &src, &manifest).is_err());
+        assert!(sync_authored_files(&src, src.parent().unwrap(), &manifest).is_err());
+        assert!(sync_authored_files(&src, &src.join("models/work"), &manifest).is_err());
+        let inside_build_work = src.join("build/subflows/work");
+        sync_authored_files(&src, &inside_build_work, &manifest).unwrap();
+        assert_eq!(
+            fs::read_to_string(inside_build_work.join("models/model.sql")).unwrap(),
+            "SELECT 1 AS n;"
+        );
+        assert_eq!(
+            fs::read_to_string(src.join("build/src_artifact.parquet")).unwrap(),
+            "skip"
+        );
+
         // Escaping work_dir symlink must be refused.
         #[cfg(unix)]
         {
@@ -1372,6 +1579,161 @@ steps:
             std::os::unix::fs::symlink(&outside, &bad_work).unwrap();
             assert!(sync_authored_files(&src, &bad_work, &manifest).is_err());
         }
+    }
+
+    #[test]
+    fn sync_and_hash_exclude_nested_protocol_build_git_versions_and_dbs() {
+        let tmp = tempdir().unwrap();
+        let src = tmp.path().join("src");
+        let work_root = tmp.path().join("work_root");
+        let work = work_root.join("work");
+        fs::create_dir_all(&work_root).unwrap();
+
+        let parent_yaml = "\
+name: parent
+steps:
+  - name: step_a
+    sql: models/a.sql
+";
+        let nested_yaml = "\
+name: nested_sub
+db: local.duckdb
+targets:
+  prod:
+    db: data/prod.duckdb
+steps:
+  - name: sub_step
+    sql: models/sub.sql
+";
+        write_file(&src.join("arcform.yaml"), parent_yaml);
+        write_file(&src.join("models/a.sql"), "SELECT 1;\n");
+        write_file(&src.join("sub/arcform.yaml"), nested_yaml);
+        write_file(&src.join("sub/models/sub.sql"), "SELECT 10;\n");
+        write_file(&src.join("sub/build/out.parquet"), "nested-build-v1");
+        write_file(&src.join("sub/.git/HEAD"), "ref: refs/heads/main\n");
+        write_file(&src.join("sub/protocol-versions.jsonl"), "{\"v\":1}\n");
+        write_file(&src.join("sub/local.duckdb"), "nested-db-v1");
+        write_file(&src.join("sub/local.duckdb.wal"), "nested-wal-v1");
+        write_file(&src.join("sub/data/prod.duckdb"), "nested-prod-db-v1");
+        write_file(&src.join("sub/data/prod.duckdb.wal"), "nested-prod-wal-v1");
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(src.join("sub"), src.join("alias_sub")).unwrap();
+        }
+
+        let manifest: Manifest = serde_yaml::from_str(parent_yaml).unwrap();
+        sync_authored_files(&src, &work, &manifest).unwrap();
+
+        assert_eq!(
+            fs::read_to_string(work.join("sub/arcform.yaml")).unwrap(),
+            nested_yaml
+        );
+        assert_eq!(
+            fs::read_to_string(work.join("sub/models/sub.sql")).unwrap(),
+            "SELECT 10;\n"
+        );
+        for absent in [
+            "sub/build",
+            "sub/.git",
+            "sub/protocol-versions.jsonl",
+            "sub/local.duckdb",
+            "sub/local.duckdb.wal",
+            "sub/data/prod.duckdb",
+            "sub/data/prod.duckdb.wal",
+            "alias_sub/build",
+            "alias_sub/.git",
+            "alias_sub/protocol-versions.jsonl",
+            "alias_sub/local.duckdb",
+            "alias_sub/local.duckdb.wal",
+            "alias_sub/data/prod.duckdb",
+            "alias_sub/data/prod.duckdb.wal",
+        ] {
+            assert!(
+                fs::symlink_metadata(work.join(absent)).is_err(),
+                "expected nested excluded path '{absent}' to be absent from work_dir"
+            );
+        }
+
+        let mut active = BTreeSet::new();
+        let h1 = hash_authored_tree(&src, &manifest, &mut active, 0).unwrap();
+
+        write_file(&src.join("sub/build/out.parquet"), "nested-build-v2");
+        write_file(&src.join("sub/.git/HEAD"), "ref: refs/heads/dev\n");
+        write_file(&src.join("sub/protocol-versions.jsonl"), "{\"v\":2}\n");
+        write_file(&src.join("sub/local.duckdb"), "nested-db-v2");
+        write_file(&src.join("sub/local.duckdb.wal"), "nested-wal-v2");
+        write_file(&src.join("sub/data/prod.duckdb"), "nested-prod-db-v2");
+        write_file(&src.join("sub/data/prod.duckdb.wal"), "nested-prod-wal-v2");
+
+        let h2 = hash_authored_tree(&src, &manifest, &mut active, 0).unwrap();
+        assert_eq!(h1, h2);
+
+        write_file(&src.join("sub/models/sub.sql"), "SELECT 99;\n");
+        let h3 = hash_authored_tree(&src, &manifest, &mut active, 0).unwrap();
+        assert_ne!(h1, h3);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn walk_authored_dir_refuses_escaping_and_dangling_symlinks() {
+        let tmp = tempdir().unwrap();
+        let src = tmp.path().join("src");
+        let work_root = tmp.path().join("work_root");
+        let work = work_root.join("work");
+        let outside = tmp.path().join("outside");
+        fs::create_dir_all(&src).unwrap();
+        fs::create_dir_all(&work_root).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        let manifest_yaml = "\
+name: symlink_check
+steps:
+  - name: s
+    sql: models/s.sql
+";
+        write_file(&src.join("arcform.yaml"), manifest_yaml);
+        write_file(&src.join("models/s.sql"), "SELECT 1;\n");
+        write_file(&outside.join("secret.txt"), "secret");
+        let manifest: Manifest = serde_yaml::from_str(manifest_yaml).unwrap();
+
+        let escape_link = src.join("escape_link.txt");
+        std::os::unix::fs::symlink(outside.join("secret.txt"), &escape_link).unwrap();
+        let mut active = BTreeSet::new();
+        let sync_err = sync_authored_files(&src, &work, &manifest)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            sync_err.contains("escape_link.txt") && sync_err.contains("secret.txt"),
+            "{sync_err}"
+        );
+        let hash_err = hash_authored_tree(&src, &manifest, &mut active, 0)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            hash_err.contains("escape_link.txt") && hash_err.contains("secret.txt"),
+            "{hash_err}"
+        );
+        fs::remove_file(&escape_link).unwrap();
+
+        let broken_link = src.join("broken_link.sql");
+        std::os::unix::fs::symlink("missing_target.sql", &broken_link).unwrap();
+        let sync_dangling_err = sync_authored_files(&src, &work, &manifest)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            sync_dangling_err.contains("broken_link.sql")
+                && sync_dangling_err.contains("missing_target.sql"),
+            "{sync_dangling_err}"
+        );
+        let hash_dangling_err = hash_authored_tree(&src, &manifest, &mut active, 0)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            hash_dangling_err.contains("broken_link.sql")
+                && hash_dangling_err.contains("missing_target.sql"),
+            "{hash_dangling_err}"
+        );
     }
 
     #[test]
@@ -1689,5 +2051,68 @@ steps:
             fs::read_to_string(inner_src.join("keep.csv")).unwrap(),
             "keep"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hand_back_output_refuses_escaping_and_dangling_symlinks_consistently() {
+        let tmp = tempdir().unwrap();
+        let outside = tmp.path().join("outside");
+        let dst_dir = tmp.path().join("parent/build/parts");
+        write_file(&outside.join("secret.parquet"), "secret");
+        write_file(&dst_dir.join("existing.parquet"), "keep-existing");
+
+        // Directory output containing an escaping symlink must be refused before touching dst.
+        let src_escape = tmp.path().join("work/build/parts_escape");
+        write_file(&src_escape.join("ok.parquet"), "ok");
+        std::os::unix::fs::symlink(
+            outside.join("secret.parquet"),
+            src_escape.join("leak.parquet"),
+        )
+        .unwrap();
+        let escape_err = hand_back_output_zero_copy(&src_escape, &dst_dir, true)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            escape_err.contains("leak.parquet") && escape_err.contains("secret.parquet"),
+            "{escape_err}"
+        );
+        assert_eq!(
+            fs::read_to_string(dst_dir.join("existing.parquet")).unwrap(),
+            "keep-existing"
+        );
+
+        // Directory output containing a dangling symlink must also be refused before touching dst.
+        let src_dangling = tmp.path().join("work/build/parts_dangling");
+        write_file(&src_dangling.join("ok.parquet"), "ok");
+        std::os::unix::fs::symlink("missing_part.parquet", src_dangling.join("broken.parquet"))
+            .unwrap();
+        let dangling_err = hand_back_output_zero_copy(&src_dangling, &dst_dir, true)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            dangling_err.contains("broken.parquet")
+                && dangling_err.contains("missing_part.parquet"),
+            "{dangling_err}"
+        );
+        assert_eq!(
+            fs::read_to_string(dst_dir.join("existing.parquet")).unwrap(),
+            "keep-existing"
+        );
+
+        // File output that is a dangling symlink must also be refused cleanly.
+        let src_file_dangling = tmp.path().join("work/build/broken_file.parquet");
+        let dst_file = tmp.path().join("parent/build/out.parquet");
+        write_file(&dst_file, "keep-file");
+        fs::create_dir_all(src_file_dangling.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink("no_such_target.parquet", &src_file_dangling).unwrap();
+        let file_err = hand_back_output_zero_copy(&src_file_dangling, &dst_file, false)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            file_err.contains("broken_file.parquet") && file_err.contains("no_such_target.parquet"),
+            "{file_err}"
+        );
+        assert_eq!(fs::read_to_string(&dst_file).unwrap(), "keep-file");
     }
 }
