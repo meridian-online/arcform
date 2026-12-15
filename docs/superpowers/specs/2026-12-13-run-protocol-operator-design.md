@@ -72,13 +72,13 @@ outputs:
 
 Rules for `inputs:`:
 
-- **Slot names** match `[a-z][a-z0-9_]*` (same identifier discipline as step and parameter names) so they map cleanly to `ARC_INPUT_<UPPER>` environment variables and CLI flags.
+- **Slot names** match `[a-z][a-z0-9_]*` (same identifier discipline as Protocol names via `check_protocol_name`) so they map cleanly to `ARC_INPUT_<UPPER>` environment variables and CLI flags.
 - **`path`** is a relative path inside the Protocol folder. `Manifest::validate` applies the same safety rules as `outputs:`: refuse empty paths, absolute paths, `.` or `..` components, paths under `build/.arcform/`, and duplicate paths across `inputs:`.
 - **One writer per file:** `Manifest::validate` refuses an `inputs:` path that any step in the same manifest declares as a produced file (`step.produces:`, operator `OpAssets::produces`, or top-level `assets:`). An input slot is supplied from outside the Protocol.
 - **Optional `kind`:** defaults to `file`; `directory` may be declared when an input slot expects a folder.
 - **Standalone execution (`arc run --input NAME=PATH`):** `arc run` gains a repeatable `--input NAME=PATH` flag (parsed on the first `=`, like `--param`).
   - Refuse an `--input` whose `NAME` is not declared in `inputs:`.
-  - When `--input NAME=PATH` is supplied, arc verifies `PATH` exists (matching file vs directory kind), creates parent directories for `path` if needed, and links `PATH` into `<protocol_dir>/<path>` without copying bytes (hardlink for files on the same filesystem, symlink fallback across filesystems or for directories). Arc also sets `ARC_INPUT_<NAME_UPPER>` to the resolved path in step environments.
+  - When `--input NAME=PATH` is supplied, arc verifies `PATH` exists (matching file vs directory kind), creates parent directories for `path` if needed, and links `PATH` into `<protocol_dir>/<path>` without copying bytes (hardlink for files on the same filesystem, symlink fallback across filesystems or for directories). When `PATH` already resolves to `<protocol_dir>/<path>`, arc skips unlinking and re-linking so the file is never deleted in place. Arc also sets `ARC_INPUT_<NAME_UPPER>` to `<protocol_dir>/<path>` (the path inside the Protocol directory, never an external host path) in step environments.
   - When `--input` is omitted for a declared slot: if a file (or directory) already exists on disk at `<protocol_dir>/<path>` (for instance a checked-in sample or an `arc test` fixture), the run uses it; otherwise, if `required: true`, `arc run` refuses before any step runs, naming the missing input slot and its expected path.
 - **Lineage (`AssetGraph`):** Declared `inputs:` paths are recognised as external inputs (not missing upstream producers) and participate in `produced_artifact_hash` / external-read hashing so a step reading an input file re-runs whenever the supplied file's contents change.
 
@@ -109,7 +109,7 @@ Fields in `with:`:
 - **`protocol` (required string):** Target child Protocol. Either a local folder path starting with `./` or `../`, or a registry reference `<namespace>/<name>[@<revision>]` (see Section 3).
 - **`params` (optional map of string to string):** Parameters forwarded to the child as `--param=KEY=VALUE`.
 - **`inputs` (optional map of child input slot name to parent relative path):** Files or directories from the parent folder handed into the child's declared `inputs:` slots. Parent paths must be safe relative paths inside the parent folder (refuse absolute paths, `..`, and `build/.arcform/`).
-- **`outputs` (optional map of child declared output path to parent destination path):** Maps each needed path from the child's top-level `outputs:` list to a destination path inside the parent folder. May be empty or omitted (for example when calling a check-only Protocol such as `contracts/`). Parent destination paths must be safe relative paths inside the parent folder (refuse absolute paths, `..`, `build/.arcform/`, and duplicate destinations).
+- **`outputs` (optional map of child declared output path to parent destination path):** Maps each needed path from the child's top-level `outputs:` list to a destination path inside the parent folder. May be empty or omitted (for example when calling a check-only Protocol such as `contracts/`). Parent destination paths are validated with the same shared helper as top-level `outputs:` (`validate_outputs`: refuse empty paths, absolute paths, `.` or `..` segments, bare `build`, `build/.arcform/`, nested/overlapping destinations, and duplicates).
 - **`secrets` (optional list of strings):** Names of environment variables to forward from the parent into the child (names only, never values). Each name must be a valid environment variable identifier (`[A-Za-z_][A-Za-z0-9_]*`), must not start with `ARC_`, and must not name reserved runtime variables (`PATH`, `HOME`, `TMPDIR`, `LD_LIBRARY_PATH`, `DYLD_LIBRARY_PATH`, `DUCKDB_AGENT_MODE`).
 - **`allow_publish` (optional boolean, default `false`):** Controls whether the child's `publishes()` steps execute. Always forced `false` during `arc test`.
 
@@ -153,17 +153,17 @@ Implementations in this build:
 The child Protocol runs in an isolated per-step workspace inside the parent's `build/.arcform/` tree so the child's source directory (whether a sibling folder in git or a read-only registry cache) is never modified:
 
 - **Isolated execution workspace and zero-copy file exchange:** When resolving local relative `protocol:` paths inside a nested child Protocol `B` running in `work/`, resolve `./` and `../` against `B`'s original `source_dir` (passed via an internal `--source-dir` / `ARC_SUBFLOW_SOURCE_DIR` context) rather than `work/`, so multi-hop local subflows (`A -> B -> C`) and cycles (`A -> B -> A`) resolve accurately. Registry-cached children refuse `../` escapes out of their cached root.
-- **Workspace paths:**
-  - `build/.arcform/subflows/<step_name>/work/` (working directory for the child run)
-  - `build/.arcform/subflows/<step_name>/db/` (passed as `ARCFORM_DB_DIR` for children without explicit `db:`)
-- **Mirroring authored files into `work/`:** Before invoking the child, synchronise regular authored files from `source_dir` into `work/` (skipping `build/`, `.git/`, `protocol-versions.jsonl`, and `.env*`), preserving `work/build/` across runs so unchanged internal child steps (such as fetches) keep their incremental state unless `--force` is passed. Remove stale authored files in `work/` that were deleted from `source_dir`. When `--force` is active on the parent run, pass `--force` to the child.
-- **Zero-copy input linking:** For each `(slot, parent_rel)` in `with.inputs`, resolve and canonicalise `parent_dir.join(parent_rel)` (verifying it stays inside `parent_dir` and exists), then pass `--input <slot>=<canonical_parent_path>` to the child `arc run`. Inside `work/`, the child links `<work>/<child_input_path>` to `<canonical_parent_path>` without copying bytes (hardlink on the same filesystem for files, symlink fallback for cross-filesystem or directories). Before linking, unlink any previous link at `<work>/<child_input_path>` so prior targets are never mutated.
-- **Zero-copy output hand-back:** After the child exits 0, read the child's run log (`work/build/.arcform/runs/<child_run_id>.json`) and verify every requested output in `with.outputs` is present in `contract.outputs` and resolves inside `work/`. Hand each output to `parent_dir.join(parent_dest)` via atomic `rename` on the same filesystem (with parent directories created first, and copy-plus-unlink fallback only across filesystems). Moving the finished output out of `work/` is zero-copy and avoids any hazard of a future child run mutating a hardlinked parent file in place.
+- **Workspace paths:** Derive a safe per-step folder name `<step_key>` from `step.name` rather than interpolating raw `step.name` (sanitised lowercase `[a-z0-9_-]` slug suffixed with a 12-hex SHA-256 of the raw `step.name`, preventing path traversal and case-insensitive collisions). Canonicalise the existing prefix of both workspace directories against the canonicalised `build/.arcform/subflows/` root before creating, mirroring, or deleting files:
+  - `build/.arcform/subflows/<step_key>/work/` (working directory for the child run)
+  - `build/.arcform/subflows/<step_key>/db/` (database directory; the parent passes a hidden `--db <canonical_db_dir>/<child_name>.duckdb` override to the child `arc run` so both default databases and children with explicit `db:` or `targets.*.db` stay strictly isolated inside the subflow workspace)
+- **Mirroring authored files into `work/`:** Before invoking the child, synchronise regular authored files from `source_dir` into `work/`, skipping `build/`, `.git/`, `protocol-versions.jsonl`, `.env*`, and the child manifest's declared `db:` and `targets.*.db` paths (plus their `.wal` sidecars). Preserve `work/build/` and the isolated `db/` across runs so unchanged internal child steps (such as fetches) keep their incremental state unless `--force` is passed. Remove stale authored files in `work/` that were deleted from `source_dir`. When `--force` is active on the parent run, pass `--force` to the child.
+- **Zero-copy input linking:** For each `(slot, parent_rel)` in `with.inputs`, resolve and canonicalise `parent_dir.join(parent_rel)` (verifying it stays inside `parent_dir` and exists), then pass `--input <slot>=<canonical_parent_path>` to the child `arc run`. Inside `work/`, the child links `<work>/<child_input_path>` to `<canonical_parent_path>` without copying bytes (hardlink on the same filesystem for files, symlink fallback for cross-filesystem or directories), setting `ARC_INPUT_<SLOT_UPPER>` to `<work>/<child_input_path>`. Before linking, unlink any previous link at `<work>/<child_input_path>` (skipping when source and destination already resolve to the same file) so prior targets are never mutated.
+- **Zero-copy output hand-back:** After the child exits 0, read the child's run log (`work/build/.arcform/runs/<child_run_id>.json`) and verify every requested output in `with.outputs` is present in `contract.outputs` and resolves inside `work/`. Hand each output to `parent_dir.join(parent_dest)` via atomic `rename` on the same filesystem (with parent directories created first, and copy-plus-unlink fallback only across filesystems). When handing back a directory output onto an existing non-empty destination directory on re-run, move the existing destination to a sibling backup path first, move the new directory into place, and remove the backup on success (restoring it if the move fails) to avoid POSIX `ENOTEMPTY`. Moving the finished output out of `work/` is zero-copy and avoids any hazard of a future child run mutating a hardlinked parent file in place.
 
 ### 5. Subprocess execution, secrets, publishing, and cycle guard
 
 - **Subprocess binary:** Spawn `arc run` using the running executable (sharing the `arc_executable()` helper in `src/shell.rs` so both installed binaries and `cargo test` resolve the `arc` binary beside the harness). Apply remaining parent step timeout (`ctx.timeout`).
-- **Clean environment:** Start with `Command::env_clear()` and pass only the minimal runtime environment required for `arc` and its tools (`PATH`, `HOME`, `TMPDIR`, `ARC_DUCKDB_BIN`, `FINETYPE_BIN`, `ARCFORM_ASSETS_DIR`, `ARCFORM_DB_DIR`, `NO_COLOR`, `ARC_SUBFLOW_STACK`, `ARC_SUBFLOW_DEPTH`, plus `ARC_TEST_OFFLINE` when running inside `arc test`). Never pass the parent's `dotenv` map or unrelated parent process environment variables.
+- **Clean environment:** Start with `Command::env_clear()` and pass only the minimal runtime environment required for `arc` and its tools: `PATH`, `HOME`, `TMPDIR`, `LD_LIBRARY_PATH`, `DYLD_LIBRARY_PATH` (forwarded from the parent process environment for dynamically linked `libduckdb`, while still forbidden in `with.secrets`), `ARC_DUCKDB_BIN`, `FINETYPE_BIN`, `FINETYPE_DUCKDB_EXT`, `ARCFORM_ASSETS_DIR`, `ARCFORM_ASSETS_CATALOGUE`, `ARCFORM_FETCH_CACHE`, `ARCFORM_DB_DIR`, `ARCFORM_OFFLINE`, `NO_COLOR`, `ARC_SUBFLOW_STACK`, `ARC_SUBFLOW_DEPTH`, and `ARC_SUBFLOW_SOURCE_DIR` (also passed via `--source-dir`). Set `ARCFORM_OFFLINE=1` on the child whenever the parent ran with `--offline` or `--no-download-assets`, `ARCFORM_OFFLINE` is set, or inside `arc test`. Never pass the parent's `dotenv` map, `ARC_TEST_ERROR_FILE`, `ARC_MEASURE_HISTORY`, or unrelated parent process environment variables.
 - **Explicit secret forwarding (`with.secrets`):** For each name in `with.secrets`, look up the value in `ctx.dotenv` first, then the parent's process environment (`std::env::var`), matching arcform's credential precedence. If any listed variable is missing or empty, fail the step before spawning the child, naming only the variable name. Pass resolved `(name, value)` pairs into the child's environment, and register those values with the parent run's secret scrubber so `public_record` scrubs them from the parent's published run log as well.
 - **Publishing and notification control (`allow_publish`, child `notify:`):**
   - Add hidden internal flags `--no-publish` and `--no-notify` on `arc run`.
@@ -177,19 +177,25 @@ The child Protocol runs in an isolated per-step workspace inside the parent's `b
 Extend the `Operator` trait with two hooks:
 
 ```rust
+pub enum ExtraConfigHash {
+    None,
+    Digest(String),
+    AlwaysStale,
+}
+
 fn always_runs_for(&self, _with: &Value) -> bool {
     self.always_runs()
 }
 
-fn extra_config_hash(&self, _with: &Value, _dir: &Path) -> Option<String> {
-    None
+fn extra_config_hash(&self, _with: &Value, _source_dir: &Path) -> ExtraConfigHash {
+    ExtraConfigHash::None
 }
 ```
 
-Update `always_runs(step)` and `op_config_hash(step, dir)` in `src/runner.rs` to call `always_runs_for` and fold in `extra_config_hash` when present:
+Update `always_runs(step)` and `op_config_hash(step, source_dir)` in `src/runner.rs` (threading the Protocol's `source_dir`, defaulting to `dir` when not running inside a mirrored subflow workspace, from `--source-dir`/`ARC_SUBFLOW_SOURCE_DIR`) to call `always_runs_for` and fold in `extra_config_hash`:
 
 - **`always_runs_for` on `run_protocol@1`:** Returns `true` when `with.outputs` is empty (check-only Protocols such as `contracts/`, matching arcform's standing invariant that `check:` steps produce nothing a file hash can certify and run on every run without cascading staleness downstream) OR when `with.allow_publish` is `true` (matching `ducklake_write`/`ducklake_publish`, so a dry run followed by `arc run --publish` never silently skips live child publishing).
-- **Transitive authored-tree hashing (`extra_config_hash`):** For `run_protocol@1`, resolve the child Protocol and compute a deterministic SHA-256 over the child's authored file tree (all regular files under `source_dir` sorted by relative path, skipping `build/`, `.git/`, `protocol-versions.jsonl`, and `.env*`), plus recursively fold in the `extra_config_hash` of any nested local `run_protocol@1` steps declared in the child's manifest (with cycle protection and the nesting depth cap). Editing `C` in `A -> B -> C` therefore invalidates `A`.
+- **Transitive authored-tree hashing (`extra_config_hash`):** For `run_protocol@1`, resolve the child Protocol against `source_dir` (not `work/`, so nested `A -> B -> C` resolves `../C` against `B`'s original `source_dir`) and compute a deterministic SHA-256 over the child's authored file tree (all regular files under `source_dir` sorted by relative path, skipping `build/`, `.git/`, `protocol-versions.jsonl`, `.env*`, and the child manifest's declared `db:` / `targets.*.db` and their `.wal` files), plus recursively fold in the `extra_config_hash` of any nested local `run_protocol@1` steps declared in the child's manifest (with cycle protection and the nesting depth cap). If child resolution fails (missing directory, invalid manifest, or cycle), return `ExtraConfigHash::AlwaysStale` so the step is forced stale rather than hashing identically across runs. Editing `C` in `A -> B -> C` therefore invalidates both `A` and `B`.
 
 Combined with arcform's existing checks:
 
@@ -209,7 +215,7 @@ Combined with arcform's existing checks:
   "revision": null,
   "source_hash": "e3b0c442...",
   "run_id": "20261213-112000-abcd",
-  "log_path": "build/.arcform/subflows/run_contracts/work/build/.arcform/runs/20261213-112000-abcd.json",
+  "log_path": "build/.arcform/subflows/run_contracts-4f8c9a12b3e1/work/build/.arcform/runs/20261213-112000-abcd.json",
   "outcome": "error",
   "checks": { "passed": 9, "warned": 1, "failed": 1 },
   "flagged_checks": [
@@ -218,7 +224,7 @@ Combined with arcform's existing checks:
       "success": false,
       "severity": "error",
       "risk": "code list publishes duplicate codes",
-      "violation_count": 3,
+      "rows_returned": 3,
       "sample_columns": ["code"],
       "sample": [["111110"]],
       "error": null
@@ -229,20 +235,21 @@ Combined with arcform's existing checks:
 ```
 
 - **Check bubbling across all surfaces:**
-  - `child_run.flagged_checks` carries full `CheckSection`-compatible fields (`name`, `success`, `severity`, `risk`, `violation_count`, `sample_columns`, `sample`, `error`), so every reader sees the same structure as a top-level `check:` step.
-  - Fold every executed `run_protocol@1` step's `child_run.checks` counts into the parent run's `run.checks` summary.
+  - `child_run.flagged_checks` holds `Vec<CheckSection>` (`name`, `success`, `severity`, `risk`, `rows_returned`, `sample_columns`, `sample`, `error`), so every reader sees the exact same struct as a top-level `check:` step.
+  - Extract `flagged_checks` recursively from a child's contract by collecting both top-level `step.check` (where `!check.success`) and nested `step.child_run.flagged_checks` (with names prefixed `<child_step>/<nested_name>`), so `run.checks` counts and `flagged_checks` agree at arbitrary nesting depth (`A -> B -> C`).
+  - Fold every executed `run_protocol@1` step's `child_run.checks` counts (on both success and failure) into the parent run's `run.checks` summary.
   - Wire `child_run.flagged_checks` (with names prefixed `<parent_step>/<child_step>`) into every consumer of `run.checks` so no surface contradicts another: end-of-run terminal output, plain-text `arc runs show`, `notify::checks_json` (which drives `arc runs show --checks --json` and MCP `run_checks`), and `notify::payload`'s `failed_checks`.
-- **Failure reporting:** Even when the child exits non-zero, read its run log (if written), attach `child_run` to the failed `StepEntry` so the parent run log and `.jsonl` status stream agree on the failure, and build the `Error::StepFailed` message from the child's failing step name, risk line (if a check), error summary, and relative `log_path`. Fall back to the child process's exit code and stderr tail if no child run log was written.
-- **Scrubbing:** Ensure `public_record` scrubs `child_run` fields identically to top-level `StepEntry.check` (redacting `sample` and `sample_columns` when `check_samples: false`, replacing `error` with `PUBLISHED_CHECK_ERROR`, scrubbing forwarded secret values, and verifying `log_path` stays relative to the parent directory with no home-directory leakage).
+- **Failure reporting:** Add a dedicated `Error::ChildRunFailed { step, code, message, child_run: Option<Box<ChildRunInfo>>, retryable }` variant (exit code `2`) so the failure path carries `child_run` back into `runner.rs`. Even when the child exits non-zero, read its run log (if written), attach `child_run` to the failed `StepOutcome` / `StepEntry`, and fold its check counts into `parent.run.checks` so the parent run log and `.jsonl` status stream agree on the failure. Mark deterministic child check failures (`child_run.checks.failed > 0`) and boundary validation refusals as `retryable: false` (matching `Error::CheckFailed`, so `defaults.retry` does not replay them); mark transient subprocess failures without check failures as `retryable: true`. Build `message` from the child's failing step name, risk line (if a check), error summary, and relative `log_path`, falling back to the child's exit code and stderr tail if no child run log was written.
+- **Scrubbing:** Ensure `public_record` scrubs `child_run.flagged_checks` identically to top-level `StepEntry.check` (emptying `sample` while preserving `sample_columns` when `check_samples: false`, replacing non-null `error` with `PUBLISHED_CHECK_ERROR`, scrubbing forwarded secret values, and verifying `log_path` stays relative to the parent directory with no home-directory leakage).
 
 ### 8. `arc test` integration
 
-- **Standalone `arc test` on a Protocol that declares `inputs:`:** Extend `protocol_test::plan_test` so a key in `tests.yaml`'s `fixtures:` map may also target a declared `inputs:` slot name or its declared `path` (after step names and produced output paths). `plan_test` places the fixture at `<copy>/<input.path>` after `ProtocolCopy::make` strips `build/`, and applies any `break:` SQL mutations to it exactly as for step fixtures. This lets standalone child Protocols such as `hts_outline` and `contracts/` keep full `arc test` coverage with `break:` tests and no new `tests.yaml` top-level key.
+- **Standalone `arc test` on a Protocol that declares `inputs:`:** Extend `protocol_test::plan_test` so a key in `tests.yaml`'s `fixtures:` map may also target a declared `inputs:` slot name or its declared `path` (after step names and produced output paths). `plan_test` places the fixture at `<copy>/<input.path>` after `ProtocolCopy::make` strips `build/`, and applies any `break:` SQL mutations to it exactly as for step fixtures. Add Parquet round-trip support (`read_parquet` -> `COPY ... (FORMAT parquet)`) to `src/protocol_test/fixture.rs` alongside CSV/TSV/JSON/XLSX so standalone child Protocols consuming Parquet inputs (such as `contracts/`) get full `break:` test coverage with no new `tests.yaml` top-level key.
 - **Fixturing a `run_protocol@1` step in a parent's `tests.yaml`:** Because `Operator::assets` declares `with.outputs` as produced files, `protocol_test::plan_test` naturally allows a test in `tests.yaml` to fixture a `run_protocol@1` step (by step name when it has one output, or by output path when it has several), removing the step from the test copy and placing the fixture files directly.
 - **Running a child live in `arc test`:** When a `run_protocol@1` step is not fixtured:
-  - `plan_test` inspects local child manifests recursively (with cycle detection) and refuses the test if the child contains any unfixtured network ingress (`op.ingress()` or SQL remote URL reads), preserving `arc test`'s offline guarantee.
+  - `plan_test` inspects local child manifests recursively (with cycle detection) and enforces the same invariants as top-level Protocols: refuse unfixtured network ingress (`op.ingress()`), SQL remote URL reads and writes, `sql:` hooks with remote URLs or out-of-folder writes, and kept steps' `produces:` paths that leave the child workspace, preserving `arc test`'s offline and write-containment guarantees.
   - Because `arc test` copies the parent Protocol into a scratch folder beside the parent, relative `./` and `../` child paths in the parent copy resolve against the original parent directory (via the same `--source-dir` mechanism used for nested children) so local sibling paths keep resolving during tests, while enforcing that the child writes only inside the test copy's `build/.arcform/subflows/` workspace.
-  - Child publishing and child notifications are always disabled during `arc test` (`--no-publish` and `--no-notify`), even if `allow_publish: true` is written in the manifest.
+  - Child publishing and child notifications are always disabled during `arc test` (`--no-publish` and `--no-notify`, plus `ARCFORM_OFFLINE=1`), even if `allow_publish: true` is written in the manifest.
 
 ### 9. Downstream rollout order (separate repository)
 
@@ -264,9 +271,9 @@ Once this build lands in `arcform`, migrate shared files in `open-analytics` in 
 ## Calls made on Hugh's behalf
 
 - **Local vs registry disambiguation:** Local folder paths must start with `./` or `../`; anything else is parsed as a registry reference `<namespace>/<name>[@<revision>]`. This avoids filesystem-sniffing ambiguity (such as a local subfolder shadowing a registry namespace).
-- **Isolated workspace mirroring under `build/.arcform/subflows/<step>/work/`:** Mirroring the child's authored files into a persistent per-step workspace keeps the child's source directory completely untouched (working identically for sibling git folders and read-only registry caches) while letting internal child steps stay incremental across runs.
+- **Isolated workspace mirroring under `build/.arcform/subflows/<step_key>/work/`:** Mirroring the child's authored files into a persistent per-step workspace (using a sanitised slug plus 12-hex SHA-256 of `step.name` and isolating the child's database under `.../db/` via `--db`) keeps the child's source directory completely untouched (working identically for sibling git folders and read-only registry caches) while letting internal child steps stay incremental across runs.
 - **Atomic rename for outputs:** Moving finished declared outputs out of `work/` into the parent's destination paths is zero-copy on the same filesystem and avoids any hazard of a future child run modifying a hardlinked parent file in place.
-- **Whole authored-tree hashing for staleness (transitive):** Hashing every regular authored file in the child folder (excluding `build/`, `.git/`, `protocol-versions.jsonl`, and `.env*`), recursively across nested local `run_protocol@1` children, ensures edits to any child or grandchild SQL model or check file always rerun the parent step.
+- **Whole authored-tree hashing for staleness (transitive):** Hashing every regular authored file in the child folder (excluding `build/`, `.git/`, `protocol-versions.jsonl`, `.env*`, and the child manifest's declared `db:` / `targets.*.db` and `.wal` files), recursively across nested local `run_protocol@1` children against each child's `source_dir`, ensures edits to any child or grandchild SQL model or check file always rerun the parent step.
 - **Always-run rule for zero-output and publishing subflows:** `run_protocol@1` returns `always_runs_for == true` whenever `with.outputs` is empty (check-only Protocols like `contracts/`, matching `check:` steps so `run.checks`, `--fail-on-warn`, and `notify:` stay truthful on every run) or `with.allow_publish` is `true` (matching `ducklake_write`/`ducklake_publish` so toggling `--publish` never silently skips publishing).
 - **Consistent check bubbling across all surfaces:** `child_run.flagged_checks` carries full `CheckSection`-compatible fields (scrubbed identically by `public_record`) and flows into `notify::payload`, `arc runs show --checks --json`, MCP `run_checks`, and terminal output so no surface disagrees with `contract.run.checks`.
 - **Suppressing child `notify:` webhooks:** Child runs always pass `--no-notify` so calling a standalone notifying Protocol never produces missing-variable warnings or duplicate webhooks.
