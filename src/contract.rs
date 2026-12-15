@@ -1099,14 +1099,12 @@ pub(crate) fn write_contract_scrubbed(
     } else {
         let mut scrubbed = contract.clone();
         scrubber.scrub_contract(&mut scrubbed);
-        let rendered = serde_json::to_string_pretty(&scrubbed).map_err(std::io::Error::other)?;
-        serde_json::from_str::<Contract>(&rendered).map_err(|e| {
-            std::io::Error::other(format!(
-                "scrubbed run contract failed Contract deserialisation: {e}"
-            ))
-        })?;
-        rendered
+        serde_json::to_string_pretty(&scrubbed).map_err(std::io::Error::other)?
     };
+    debug_assert!(
+        serde_json::from_str::<Contract>(&json).is_ok(),
+        "written run contract must deserialise as Contract"
+    );
     std::fs::write(path, json)
 }
 
