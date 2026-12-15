@@ -2145,7 +2145,6 @@ fn enter_protocol_dir(dir: &Path) -> Result<()> {
         "ARCFORM_FETCH_CACHE",
         "FINETYPE_DUCKDB_EXT",
         "ARC_DUCKDB_BIN",
-        "ARC_SUBFLOW_SOURCE_DIR",
     ] {
         if let Some(value) = std::env::var_os(var)
             && let Some(absolute) = absolute_env_path(var, &value)?

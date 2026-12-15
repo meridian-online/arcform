@@ -21,9 +21,9 @@ use crate::manifest::{
     validate_relative_output_paths,
 };
 use crate::subflow::{
-    ProtocolRef, SUBFLOW_DEPTH_ENV, SUBFLOW_SOURCE_DIR_ENV, SUBFLOW_STACK_ENV, canonicalize_inside,
-    check_cycle_and_depth, hand_back_output_zero_copy, parse_protocol_ref, resolve_protocol,
-    step_workspace_key, sync_authored_files,
+    ProtocolRef, SUBFLOW_DEPTH_ENV, SUBFLOW_STACK_ENV, canonicalize_inside, check_cycle_and_depth,
+    hand_back_output_zero_copy, parse_protocol_ref, resolve_protocol, step_workspace_key,
+    sync_authored_files,
 };
 
 const NAME: &str = "run_protocol";
@@ -473,7 +473,6 @@ fn build_child_command(spec: ChildCommandSpec<'_>) -> Command {
     }
     cmd.env(SUBFLOW_STACK_ENV, spec.next_stack);
     cmd.env(SUBFLOW_DEPTH_ENV, spec.next_depth.to_string());
-    cmd.env(SUBFLOW_SOURCE_DIR_ENV, spec.source_dir);
 
     cmd
 }
@@ -1390,6 +1389,11 @@ allow_publish: false
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
         assert!(args.contains(&"--no-notify".to_string()), "{args:?}");
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["--source-dir", &source_dir.to_string_lossy()]),
+            "{args:?}"
+        );
         assert!(args.contains(&"--no-publish".to_string()), "{args:?}");
         assert!(!args.contains(&"--publish".to_string()), "{args:?}");
         assert!(args.contains(&"--force".to_string()), "{args:?}");
@@ -1418,9 +1422,9 @@ allow_publish: false
             Some(&Some("/a\x1f/b".to_string()))
         );
         assert_eq!(envs.get(SUBFLOW_DEPTH_ENV), Some(&Some("1".to_string())));
-        assert_eq!(
-            envs.get(SUBFLOW_SOURCE_DIR_ENV),
-            Some(&Some(source_dir.to_string_lossy().into_owned()))
+        assert!(
+            !envs.contains_key("ARC_SUBFLOW_SOURCE_DIR"),
+            "child source dir must travel only via --source-dir, not env: {envs:?}"
         );
         assert!(!envs.contains_key("ARC_PUBLISH"), "{envs:?}");
         assert!(!envs.contains_key("ARC_TEST_ERROR_FILE"), "{envs:?}");

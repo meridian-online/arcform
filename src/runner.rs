@@ -947,17 +947,14 @@ pub fn run_with_overrides(
     let resolved_params = resolve_params(&manifest.params, &dotenv_vars, cli_params)?;
     let mut env_map = resolved_params.clone();
 
-    // Plumbed here for the `run_protocol` operator, which passes `--source-dir` /
-    // `ARC_SUBFLOW_SOURCE_DIR` so nested child runs resolve relative paths against their
-    // original source directory rather than an isolated workspace copy.
+    // Plumbed here for the `run_protocol` operator, which passes `--source-dir` so
+    // nested child runs resolve relative paths against their original source directory
+    // rather than an isolated workspace copy. Never read from the environment so a
+    // child `command:` step or hook invoking `arc run` on another Protocol cannot
+    // inherit the parent's source directory.
     let effective_source_dir = overrides
         .source_dir
         .clone()
-        .or_else(|| {
-            std::env::var_os(crate::subflow::SUBFLOW_SOURCE_DIR_ENV)
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from)
-        })
         .unwrap_or_else(|| dir.to_path_buf());
 
     // Stage declared `inputs:` before initialising state or checking staleness so missing
@@ -1296,7 +1293,12 @@ pub fn run_with_overrides(
                 })?;
                 state::content_hash(&content)
             } else if step.op.is_some() {
-                op_config_hash(step, &effective_source_dir).unwrap_or_default()
+                staleness
+                    .op_config_hashes
+                    .get(&step.name)
+                    .cloned()
+                    .unwrap_or_else(|| op_config_hash(step, &effective_source_dir))
+                    .unwrap_or_default()
             } else if step.command.is_some() {
                 command_config_hash(step)
             } else {
@@ -2769,6 +2771,9 @@ struct Staleness {
     /// [`upstream_unchanged`]): the steps upstream that ran rewrote their files with the
     /// same bytes.
     propagated: HashMap<String, SkipReason>,
+    /// Cached `op_config_hash(step, source_dir)` computed during staleness evaluation so
+    /// the execution loop records `sql_hash` without re-walking child protocol trees.
+    op_config_hashes: std::collections::BTreeMap<String, Option<String>>,
 }
 
 /// Pick the typed skip reason for a step whose preconditions all evaluated fresh: a
@@ -2858,12 +2863,15 @@ fn compute_staleness(
             stale_reasons,
             undecided,
             propagated: HashMap::new(),
+            op_config_hashes: std::collections::BTreeMap::new(),
         });
     }
 
     // Phase 1: Check each step's own staleness, and note why a fresh step is skippable.
     // Reasons are provisional until downstream propagation settles (Phase 3).
     let mut reasons: HashMap<String, SkipReason> = HashMap::new();
+    let mut op_config_hashes: std::collections::BTreeMap<String, Option<String>> =
+        std::collections::BTreeMap::new();
     for step in &manifest.steps {
         // A `command:` step with no `preconditions:` has no skip path at all, so
         // there is nothing for a hash to decide. This is the one branch that reaches
@@ -2907,6 +2915,7 @@ fn compute_staleness(
             asset_graph,
             all_produced,
             env.is_some(),
+            Some(&mut op_config_hashes),
         )?;
         let mut param_undecided = false;
         // Config and outputs hold: a pack or referenced parameter may still have moved.
@@ -3076,6 +3085,7 @@ fn compute_staleness(
         stale_reasons,
         undecided,
         propagated,
+        op_config_hashes,
     })
 }
 
@@ -3781,6 +3791,7 @@ enum HashCheck {
 /// same outputs" — never "do the outputs still hold." An asset-centric engine has to
 /// ask the second question too, from the assets themselves, or a corrupted artifact
 /// with an unchanged SQL/op config looks identical to a genuinely fresh one.
+#[allow(clippy::too_many_arguments)]
 fn is_hash_stale(
     step: &crate::manifest::Step,
     dir: &Path,
@@ -3789,6 +3800,7 @@ fn is_hash_stale(
     asset_graph: &AssetGraph,
     all_produced: &std::collections::HashSet<String>,
     allow_network: bool,
+    op_config_hashes: Option<&mut std::collections::BTreeMap<String, Option<String>>>,
 ) -> Result<HashCheck> {
     let prior = state.get_step_state(&step.name)?;
 
@@ -3815,7 +3827,12 @@ fn is_hash_stale(
             let config_stale = if step.op.is_some() {
                 // Op step — config hash (operator ref + serialized `with:` + extra config hash).
                 // `None` (`AlwaysStale`) forces unconditional staleness.
-                op_config_hash(step, source_dir).is_none_or(|h| h != prior_state.sql_hash)
+                let hash = op_config_hash(step, source_dir);
+                let stale = hash.as_ref().is_none_or(|h| h != &prior_state.sql_hash);
+                if let Some(cache) = op_config_hashes {
+                    cache.insert(step.name.clone(), hash);
+                }
+                stale
             } else if step.command.is_some() {
                 // Command step — the command line itself. See `command_config_hash`
                 // for why the first run after this landed re-runs each one once.
@@ -14833,6 +14850,17 @@ steps:
             "ExtraConfigHash::AlwaysStale must force staleness even with matching prior state"
         );
 
+        assert_eq!(
+            staleness.op_config_hashes.get("registry_producer"),
+            Some(&None),
+            "compute_staleness must cache None for AlwaysStale op steps"
+        );
+        assert_eq!(
+            staleness.op_config_hashes.get("producer"),
+            Some(&op_config_hash(producer, &parent)),
+            "compute_staleness must cache Digest op_config_hash"
+        );
+
         // When dir != source_dir (isolated workspace mirror), is_hash_stale resolves child
         // against source_dir (`&parent`), not `dir`.
         let mirror_work = tmp.path().join("mirror/subflow/work");
@@ -14847,6 +14875,7 @@ steps:
                 &graph,
                 &all_produced,
                 true,
+                None,
             )
             .unwrap(),
             HashCheck::Fresh,
@@ -14864,6 +14893,7 @@ steps:
                 &graph,
                 &all_produced,
                 true,
+                None,
             )
             .unwrap(),
             HashCheck::Stale
@@ -15135,5 +15165,145 @@ steps:
             );
             assert_eq!(env.get("ARC_EXIT_CODE").map(String::as_str), Some("7"));
         }
+    }
+
+    #[test]
+    fn runner_ignores_arc_subflow_source_dir_env_and_reuses_cached_op_config_hash() {
+        static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        struct EnvGuard {
+            _lock: std::sync::MutexGuard<'static, ()>,
+        }
+        impl EnvGuard {
+            fn set(val: &Path) -> Self {
+                let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                // SAFETY: serialised by ENV_LOCK; no production code reads ARC_SUBFLOW_SOURCE_DIR.
+                unsafe { std::env::set_var("ARC_SUBFLOW_SOURCE_DIR", val) };
+                Self { _lock }
+            }
+        }
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                // SAFETY: serialised by ENV_LOCK; cleared before lock drops.
+                unsafe { std::env::remove_var("ARC_SUBFLOW_SOURCE_DIR") };
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let leaked_parent_src = tmp.path().join("leaked_parent_src");
+        fs::create_dir_all(&leaked_parent_src).unwrap();
+        let child = tmp.path().join("child");
+        fs::create_dir_all(&child).unwrap();
+        setup_project(
+            &child,
+            "name: child\noutputs:\n  - build/out.txt\nsteps:\n  - name: s\n    sql: models/s.sql\n",
+            &[("models/s.sql", "SELECT 1;\n")],
+        );
+        let parent = tmp.path().join("parent");
+        fs::create_dir_all(&parent).unwrap();
+        setup_project(
+            &parent,
+            "\
+name: parent
+db: build/parent.duckdb
+steps:
+  - name: step_one
+    op: run_protocol@1
+    with:
+      protocol: ../child
+      outputs:
+        build/out.txt: build/one.txt
+  - name: step_two
+    op: run_protocol@1
+    with:
+      protocol: ../child
+      outputs:
+        build/out.txt: build/two.txt
+",
+            &[("build/one.txt", "1"), ("build/two.txt", "2")],
+        );
+
+        let manifest = crate::manifest::Manifest::load(&parent).unwrap();
+        let graph = AssetGraph::build(&manifest, &parent);
+        let all_produced = all_produced_assets(&graph);
+        let state = MockStateBackend::new();
+
+        // Settle both steps, then delete step_two's output so compute_staleness hashes both
+        // steps during Phase 1 and marks step_two stale via produced_artifact_hash (not config).
+        let hash_before = op_config_hash(&manifest.steps[1], &parent).unwrap();
+        for step in &manifest.steps {
+            let artifact = produced_artifact_hash(
+                step,
+                &parent,
+                &graph,
+                &all_produced,
+                Unreadable::for_step(step),
+            )
+            .unwrap();
+            state
+                .record_step(
+                    &step.name,
+                    &op_config_hash(step, &parent).unwrap(),
+                    &artifact,
+                    "",
+                    "",
+                    "",
+                    "",
+                    StepStatus::Success,
+                )
+                .unwrap();
+        }
+        fs::remove_file(parent.join("build/two.txt")).unwrap();
+        // Also force step_one stale via output deletion so step_one executes first.
+        fs::remove_file(parent.join("build/one.txt")).unwrap();
+
+        let _env_guard = EnvGuard::set(&leaked_parent_src);
+        let child_sql = child.join("models/s.sql");
+        let expected_dir = parent.clone();
+        let leaked_expected = leaked_parent_src.clone();
+
+        let engine = MockEngine::new();
+        crate::operator::test_run_hook::with(
+            move |_with, ctx| {
+                assert_ne!(
+                    ctx.source_dir,
+                    leaked_expected.as_path(),
+                    "ARC_SUBFLOW_SOURCE_DIR env must be ignored when --source-dir is absent"
+                );
+                assert_eq!(ctx.source_dir, expected_dir.as_path());
+                if ctx.step_name == "step_one" {
+                    // Mutate child's SQL during step_one: if step_two re-hashed at sql_hash
+                    // capture instead of reusing compute_staleness's cache, step_two would
+                    // record the post-mutation hash instead of `hash_before`.
+                    fs::write(&child_sql, "SELECT 999;\n").unwrap();
+                }
+                Ok(crate::engine::StepOutput {
+                    stderr: String::new(),
+                    stdout: None,
+                    report: None,
+                    child_run: None,
+                })
+            },
+            || {
+                run_with_overrides(
+                    &parent,
+                    &engine,
+                    &state,
+                    false,
+                    &[],
+                    false,
+                    false,
+                    AssetRunOptions::default(),
+                    None,
+                    RunOverrides::default(),
+                )
+            },
+        )
+        .unwrap();
+
+        assert_eq!(
+            state.get_step_state("step_two").unwrap().unwrap().sql_hash,
+            hash_before,
+            "sql_hash capture must reuse compute_staleness's cached op_config_hash"
+        );
     }
 }

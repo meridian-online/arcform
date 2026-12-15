@@ -18,9 +18,6 @@ pub(crate) const SUBFLOW_STACK_ENV: &str = "ARC_SUBFLOW_STACK";
 /// Environment variable carrying the current subflow nesting depth.
 pub(crate) const SUBFLOW_DEPTH_ENV: &str = "ARC_SUBFLOW_DEPTH";
 
-/// Environment variable carrying the original source directory of a subflow invocation.
-pub(crate) const SUBFLOW_SOURCE_DIR_ENV: &str = "ARC_SUBFLOW_SOURCE_DIR";
-
 /// Parsed reference to a child protocol: either a relative local path or a registry entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProtocolRef {
