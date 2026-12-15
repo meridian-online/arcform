@@ -771,6 +771,16 @@ pub fn run_with_publish(
     )
 }
 
+/// Overrides for a pipeline run (`arc run --input`, plus internal child-run flags).
+#[derive(Debug, Clone, Default)]
+pub struct RunOverrides {
+    pub inputs: Vec<(String, PathBuf)>,
+    pub no_publish: bool,
+    pub no_notify: bool,
+    pub source_dir: Option<PathBuf>,
+    pub db_override: Option<PathBuf>,
+}
+
 /// Run a pipeline as `arc run` does: `publish` is `--publish`, and `fail_on_warn` is
 /// `--fail-on-warn`, under which a run whose checks warned fails with
 /// [`Error::ChecksWarned`] once everything else is done, its record still saying `success`.
@@ -789,9 +799,38 @@ pub fn run_with_options(
     assets: AssetRunOptions,
     target: Option<&str>,
 ) -> Result<()> {
+    run_with_overrides(
+        dir,
+        engine,
+        state,
+        force,
+        cli_params,
+        publish,
+        fail_on_warn,
+        assets,
+        target,
+        RunOverrides::default(),
+    )
+}
+
+/// Run a pipeline with explicit [`RunOverrides`] (declared inputs, `--no-publish`,
+/// `--no-notify`, `--source-dir`, and `--db`).
+#[allow(clippy::too_many_arguments)]
+pub fn run_with_overrides(
+    dir: &Path,
+    engine: &dyn Engine,
+    state: &dyn StateBackend,
+    force: bool,
+    cli_params: &[(String, String)],
+    publish: bool,
+    fail_on_warn: bool,
+    assets: AssetRunOptions,
+    target: Option<&str>,
+    overrides: RunOverrides,
+) -> Result<()> {
     let mut manifest = Manifest::load(dir)?;
     manifest.select_target(dir, target)?;
-    let publish = publish || manifest.publish_required();
+    let publish = !overrides.no_publish && (publish || manifest.publish_required());
 
     // Before anything else is checked, so a run refused below still names the file.
     let git = contract::git_info(dir);
@@ -908,12 +947,30 @@ pub fn run_with_options(
     let resolved_params = resolve_params(&manifest.params, &dotenv_vars, cli_params)?;
     let mut env_map = resolved_params.clone();
 
+    let _effective_source_dir = overrides
+        .source_dir
+        .clone()
+        .or_else(|| {
+            std::env::var_os("ARC_SUBFLOW_SOURCE_DIR")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        })
+        .unwrap_or_else(|| dir.to_path_buf());
+
+    // Stage declared `inputs:` before initialising state or checking staleness so missing
+    // or bad inputs fail cleanly before step 1 and staleness hashes the staged files.
+    stage_inputs(dir, &manifest.inputs, &overrides.inputs, &mut env_map)?;
+
     // Where the run's database is, resolved before anything is initialised. With no `db:`
     // it is in arc's data folder rather than beside the manifest, so the run says where
     // once; and every `command:` step and hook reads it from `ARC_DB_PATH`, so one that
     // runs the DuckDB CLI by hand opens the database the SQL steps ran on.
-    let db_path = manifest.db_path(dir)?;
-    if manifest.db.is_none() {
+    let db_path = match &overrides.db_override {
+        Some(p) if p.is_relative() => dir.join(p),
+        Some(p) => p.clone(),
+        None => manifest.db_path(dir)?,
+    };
+    if overrides.db_override.is_none() && manifest.db.is_none() {
         println!("{} {}", stdout_style.dimmed("database:"), db_path.display());
     }
     env_map.insert(
@@ -992,7 +1049,17 @@ pub fn run_with_options(
     // Every pack a step that will run needs, present and checked before the first step:
     // downloaded where the run may, refused by name where it may not. A step that is
     // skipped needs none of its packs.
-    if let Err(e) = pack_plan.ensure(&staleness.stale, assets) {
+    let pack_stale: std::collections::HashSet<String> = if overrides.no_publish {
+        manifest
+            .steps
+            .iter()
+            .filter(|s| staleness.stale.contains(&s.name) && !step_publishes(s))
+            .map(|s| s.name.clone())
+            .collect()
+    } else {
+        staleness.stale.clone()
+    };
+    if let Err(e) = pack_plan.ensure(&pack_stale, assets) {
         let _ = state.finish_run(&run_id, 0, "error", 0);
         return Err(e);
     }
@@ -1106,24 +1173,29 @@ pub fn run_with_options(
             return Err(e);
         }
         for step in &manifest.steps {
-            let mut is_stale = staleness.stale.contains(&step.name);
-            let mut skip_reason = staleness.skip_reasons.get(&step.name).copied();
-            // Stale only because a step upstream of it is: if the steps that ran left
-            // everything this one reads as it last read it, it is fresh after all.
-            if is_stale
-                && let Some(reason) = staleness.propagated.get(&step.name)
-                && upstream_unchanged(
-                    step,
-                    &manifest.steps,
-                    dir,
-                    state,
-                    &asset_graph,
-                    &all_produced,
-                )?
-            {
-                is_stale = false;
-                skip_reason = Some(*reason);
-            }
+            let (is_stale, skip_reason) = if overrides.no_publish && step_publishes(step) {
+                (false, Some(SkipReason::ChildPublishDisabled))
+            } else {
+                let mut is_stale = staleness.stale.contains(&step.name);
+                let mut skip_reason = staleness.skip_reasons.get(&step.name).copied();
+                // Stale only because a step upstream of it is: if the steps that ran left
+                // everything this one reads as it last read it, it is fresh after all.
+                if is_stale
+                    && let Some(reason) = staleness.propagated.get(&step.name)
+                    && upstream_unchanged(
+                        step,
+                        &manifest.steps,
+                        dir,
+                        state,
+                        &asset_graph,
+                        &all_produced,
+                    )?
+                {
+                    is_stale = false;
+                    skip_reason = Some(*reason);
+                }
+                (is_stale, skip_reason)
+            };
 
             if !is_stale {
                 // Fresh: report the typed reason (hash_clean / precondition_*) and record
@@ -2207,7 +2279,8 @@ pub fn run_with_options(
     // --- The webhook, last, so it reports the final outcome ---
     // Its delivery never changes the run's outcome; how it went is written to the record
     // on disk.
-    if let Some(notify) = &manifest.notify
+    if !overrides.no_notify
+        && let Some(notify) = &manifest.notify
         && notify.on.contains(&notify::status(
             &run_contract.run.outcome,
             &run_contract.run.checks,
@@ -3344,6 +3417,224 @@ pub(crate) fn parse_params(raw: &[String]) -> Result<Vec<(String, String)>> {
     Ok(parsed)
 }
 
+/// Parse `--input NAME=PATH` flags into `(name, path)` pairs.
+///
+/// Splits on the first `=` — input names cannot contain `=`, paths can.
+pub(crate) fn parse_inputs(raw: &[String]) -> Result<Vec<(String, PathBuf)>> {
+    let mut parsed = Vec::new();
+    for item in raw {
+        if let Some(pos) = item.find('=') {
+            let name = item[..pos].to_string();
+            let path = &item[pos + 1..];
+            if name.is_empty() {
+                return Err(Error::ManifestValidation(format!(
+                    "invalid --input '{item}': input name cannot be empty"
+                )));
+            }
+            if path.is_empty() {
+                return Err(Error::ManifestValidation(format!(
+                    "invalid --input '{item}': input path cannot be empty"
+                )));
+            }
+            parsed.push((name, PathBuf::from(path)));
+        } else {
+            return Err(Error::ManifestValidation(format!(
+                "invalid --input '{item}': expected NAME=PATH format"
+            )));
+        }
+    }
+    Ok(parsed)
+}
+
+/// Link an external file or directory input (`src`) into `dst` without copying bytes.
+///
+/// If `src` and `dst` already resolve to the same canonical path, returns `Ok(())`
+/// without unlinking `dst`. Otherwise creates parent directories, unlinks any existing
+/// `dst`, hardlinks files (falling back to a symlink on cross-device `EXDEV`), and
+/// symlinks directories.
+pub(crate) fn link_input_zero_copy(src: &Path, dst: &Path, is_dir: bool) -> Result<()> {
+    let canon_src = std::fs::canonicalize(src)?;
+    if let Ok(canon_dst) = std::fs::canonicalize(dst)
+        && canon_src == canon_dst
+    {
+        return Ok(());
+    }
+
+    if let Some(parent) = dst.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+
+    match std::fs::symlink_metadata(dst) {
+        Ok(meta) => {
+            if meta.file_type().is_dir() {
+                std::fs::remove_dir_all(dst)?;
+            } else {
+                std::fs::remove_file(dst)?;
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(Error::Io(e)),
+    }
+
+    if is_dir {
+        create_input_symlink(&canon_src, dst, true)?;
+    } else {
+        match std::fs::hard_link(&canon_src, dst) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => {
+                create_input_symlink(&canon_src, dst, false)?;
+            }
+            Err(e) => return Err(Error::Io(e)),
+        }
+    }
+    Ok(())
+}
+
+fn create_input_symlink(target: &Path, link: &Path, _is_dir: bool) -> Result<()> {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target, link).map_err(Error::Io)
+    }
+    #[cfg(windows)]
+    {
+        if _is_dir {
+            std::os::windows::fs::symlink_dir(target, link).map_err(Error::Io)
+        } else {
+            std::os::windows::fs::symlink_file(target, link).map_err(Error::Io)
+        }
+    }
+}
+
+fn check_input_kind(
+    slot: &str,
+    path_display: &str,
+    meta: &std::fs::Metadata,
+    kind: crate::manifest::InputKind,
+) -> Result<()> {
+    match kind {
+        crate::manifest::InputKind::File if !meta.is_file() => {
+            Err(Error::ManifestValidation(format!(
+                "inputs.{slot}: expected a file at '{path_display}', found {}",
+                if meta.is_dir() {
+                    "a directory"
+                } else {
+                    "another entry type"
+                }
+            )))
+        }
+        crate::manifest::InputKind::Directory if !meta.is_dir() => {
+            Err(Error::ManifestValidation(format!(
+                "inputs.{slot}: expected a directory at '{path_display}', found {}",
+                if meta.is_file() {
+                    "a file"
+                } else {
+                    "another entry type"
+                }
+            )))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Validate CLI `--input` slots, stage declared `manifest.inputs` into `dir` without
+/// copying, and populate `ARC_INPUT_<SLOT_UPPER>` in `env_map` for every present input.
+fn stage_inputs(
+    dir: &Path,
+    inputs_spec: &IndexMap<String, crate::manifest::InputSpec>,
+    cli_inputs: &[(String, PathBuf)],
+    env_map: &mut HashMap<String, String>,
+) -> Result<()> {
+    let mut supplied: std::collections::BTreeMap<String, PathBuf> =
+        std::collections::BTreeMap::new();
+    for (name, path) in cli_inputs {
+        if !inputs_spec.contains_key(name) {
+            let known = if inputs_spec.is_empty() {
+                "none".to_string()
+            } else {
+                inputs_spec
+                    .keys()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            return Err(Error::ManifestValidation(format!(
+                "unknown input '{name}': arcform.yaml declares inputs: {known}"
+            )));
+        }
+        let resolved = if path.is_relative() {
+            dir.join(path)
+        } else {
+            path.clone()
+        };
+        supplied.insert(name.clone(), resolved);
+    }
+
+    for (slot, spec) in inputs_spec {
+        let norm_rel = crate::manifest::normalize_declared_path(&spec.path);
+        let dest = dir.join(&norm_rel);
+
+        let dest_is_symlink =
+            std::fs::symlink_metadata(&dest).is_ok_and(|m| m.file_type().is_symlink());
+        let check_path = if supplied.contains_key(slot) && dest_is_symlink {
+            dest.parent().unwrap_or(dir)
+        } else {
+            dest.as_path()
+        };
+        if !crate::protocol_files::resolves_inside(dir, check_path)? {
+            return Err(Error::ManifestValidation(format!(
+                "inputs.{slot}: path '{}' escapes the Protocol directory via a symbolic link",
+                spec.path
+            )));
+        }
+
+        if let Some(src) = supplied.get(slot) {
+            let meta = std::fs::metadata(src).map_err(|e| {
+                Error::ManifestValidation(format!(
+                    "inputs.{slot}: cannot read supplied path '{}': {e}",
+                    src.display()
+                ))
+            })?;
+            check_input_kind(slot, &src.display().to_string(), &meta, spec.kind)?;
+            link_input_zero_copy(
+                src,
+                &dest,
+                spec.kind == crate::manifest::InputKind::Directory,
+            )?;
+            env_map.insert(
+                format!("ARC_INPUT_{}", slot.to_uppercase()),
+                dest.to_string_lossy().into_owned(),
+            );
+        } else {
+            match std::fs::metadata(&dest) {
+                Ok(meta) => {
+                    check_input_kind(slot, &spec.path, &meta, spec.kind)?;
+                    env_map.insert(
+                        format!("ARC_INPUT_{}", slot.to_uppercase()),
+                        dest.to_string_lossy().into_owned(),
+                    );
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    if spec.required {
+                        return Err(Error::ManifestValidation(format!(
+                            "missing required input '{slot}' at '{}': supply it with --input {slot}=<path>",
+                            spec.path
+                        )));
+                    }
+                }
+                Err(e) => {
+                    return Err(Error::ManifestValidation(format!(
+                        "inputs.{slot}: cannot read '{}': {e}",
+                        spec.path
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Outcome of checking a step's config hash, local artifacts and remote validators.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HashCheck {
@@ -3491,6 +3782,13 @@ fn always_runs(step: &crate::manifest::Step) -> bool {
     step.op
         .as_deref()
         .is_some_and(|op| operator::resolve(op).is_ok_and(|o| o.always_runs()))
+}
+
+/// Whether `step` is a publishing operator (`Operator::publishes`).
+fn step_publishes(step: &crate::manifest::Step) -> bool {
+    step.op
+        .as_deref()
+        .is_some_and(|op| operator::resolve(op).is_ok_and(|o| o.publishes()))
 }
 
 /// Every `produces:` name (raw, case-preserved) this step declares that cannot
@@ -13233,5 +13531,534 @@ steps:
                 .extensions_unreported
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn runner_stages_inputs_sets_env_handles_fallback_same_file_and_missing_required() {
+        // 1. Supplying --input raw=<src> links without copying, sets ARC_INPUT_RAW to
+        // <dir>/<input.path>, and directory inputs symlink and re-stage cleanly.
+        let src_dir = tempfile::tempdir().unwrap();
+        let src_file = src_dir.path().join("external_raw.csv");
+        fs::write(&src_file, "id,val\n1,a\n").unwrap();
+        let src_parts = src_dir.path().join("ext_parts");
+        fs::create_dir_all(&src_parts).unwrap();
+        fs::write(src_parts.join("p1.txt"), "part1").unwrap();
+
+        let proto = tempfile::tempdir().unwrap();
+        let yaml = "\
+name: child
+db: build/child.duckdb
+inputs:
+  raw:
+    path: build/raw.csv
+  parts:
+    path: build/parts
+    kind: directory
+    required: false
+steps:
+  - name: process
+    command: echo ok
+    depends_on: [build/raw.csv, build/parts]
+    produces: [build/out.txt]
+    preconditions:
+      - modified_after:
+          path: build/out.txt
+          period: 24h
+";
+        setup_project(proto.path(), yaml, &[]);
+
+        let engine = MockEngine::new();
+        engine.set_command_writes("echo ok", &proto.path().join("build/out.txt"), b"done");
+        let state = MockStateBackend::new();
+        run_with_overrides(
+            proto.path(),
+            &engine,
+            &state,
+            false,
+            &[],
+            false,
+            false,
+            AssetRunOptions::default(),
+            None,
+            RunOverrides {
+                inputs: vec![
+                    ("raw".to_string(), src_file.clone()),
+                    ("parts".to_string(), src_parts.clone()),
+                ],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let staged_file = proto.path().join("build/raw.csv");
+        let staged_parts = proto.path().join("build/parts");
+        assert_eq!(fs::read_to_string(&staged_file).unwrap(), "id,val\n1,a\n");
+        assert_eq!(
+            fs::read_to_string(staged_parts.join("p1.txt")).unwrap(),
+            "part1"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let src_meta = fs::metadata(&src_file).unwrap();
+            let dst_meta = fs::metadata(&staged_file).unwrap();
+            assert_eq!(
+                (src_meta.dev(), src_meta.ino()),
+                (dst_meta.dev(), dst_meta.ino()),
+                "file input should be hardlinked without copying bytes"
+            );
+            assert!(
+                fs::symlink_metadata(&staged_parts)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink(),
+                "directory input should be symlinked"
+            );
+        }
+
+        let calls = engine.calls.borrow();
+        let env = match &calls[0] {
+            MockCall::Command { env, .. } => env,
+            other => panic!("expected command call, got {other:?}"),
+        };
+        assert_eq!(
+            env.get("ARC_INPUT_RAW"),
+            Some(&staged_file.to_string_lossy().into_owned()),
+            "ARC_INPUT_RAW must point to <dir>/<input.path>, not the external path"
+        );
+        assert_eq!(
+            env.get("ARC_INPUT_PARTS"),
+            Some(&staged_parts.to_string_lossy().into_owned())
+        );
+        drop(calls);
+
+        // Unchanged re-run skips as fresh.
+        let engine_clean = MockEngine::new();
+        engine_clean.set_command_writes("echo ok", &proto.path().join("build/out.txt"), b"done");
+        run_with_overrides(
+            proto.path(),
+            &engine_clean,
+            &state,
+            false,
+            &[],
+            false,
+            false,
+            AssetRunOptions::default(),
+            None,
+            RunOverrides {
+                inputs: vec![
+                    ("raw".to_string(), src_file.clone()),
+                    ("parts".to_string(), src_parts.clone()),
+                ],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            engine_clean.calls.borrow().is_empty(),
+            "unchanged inputs must skip step as fresh"
+        );
+
+        // Re-running with a different directory input cleanly replaces the previous symlink
+        // and invalidates the step via Directory content hash.
+        let src_parts2 = src_dir.path().join("ext_parts_2");
+        fs::create_dir_all(&src_parts2).unwrap();
+        fs::write(src_parts2.join("p2.txt"), "part2").unwrap();
+        let engine2 = MockEngine::new();
+        engine2.set_command_writes("echo ok", &proto.path().join("build/out.txt"), b"done2");
+        run_with_overrides(
+            proto.path(),
+            &engine2,
+            &state,
+            false,
+            &[],
+            false,
+            false,
+            AssetRunOptions::default(),
+            None,
+            RunOverrides {
+                inputs: vec![
+                    ("raw".to_string(), src_file.clone()),
+                    ("parts".to_string(), src_parts2.clone()),
+                ],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            engine2.calls.borrow().len(),
+            1,
+            "changed dir input must trigger re-run"
+        );
+        assert_eq!(
+            fs::read_to_string(staged_parts.join("p2.txt")).unwrap(),
+            "part2"
+        );
+
+        // 2. Same-file --input raw=<dir>/<input.path> preserves contents without deleting.
+        let same_proto = tempfile::tempdir().unwrap();
+        setup_project(
+            same_proto.path(),
+            "name: same\ndb: build/s.duckdb\ninputs:\n  raw:\n    path: build/raw.csv\nsteps:\n  - name: s\n    command: echo ok\n",
+            &[("build/raw.csv", "keep,me\n1,2\n")],
+        );
+        let in_place = same_proto.path().join("build/raw.csv");
+        let engine = MockEngine::new();
+        let state = MockStateBackend::new();
+        run_with_overrides(
+            same_proto.path(),
+            &engine,
+            &state,
+            false,
+            &[],
+            false,
+            false,
+            AssetRunOptions::default(),
+            None,
+            RunOverrides {
+                inputs: vec![("raw".to_string(), in_place.clone())],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(fs::read_to_string(&in_place).unwrap(), "keep,me\n1,2\n");
+
+        // 3. Omitted --input uses existing file on disk and omits ARC_INPUT_* for absent optional.
+        let fallback_proto = tempfile::tempdir().unwrap();
+        setup_project(
+            fallback_proto.path(),
+            "name: fb\ndb: build/fb.duckdb\ninputs:\n  raw:\n    path: build/raw.csv\n  opt:\n    path: build/opt.csv\n    required: false\nsteps:\n  - name: s\n    command: echo ok\n",
+            &[("build/raw.csv", "already,here\n")],
+        );
+        let engine = MockEngine::new();
+        let state = MockStateBackend::new();
+        run_with_overrides(
+            fallback_proto.path(),
+            &engine,
+            &state,
+            false,
+            &[],
+            false,
+            false,
+            AssetRunOptions::default(),
+            None,
+            RunOverrides::default(),
+        )
+        .unwrap();
+        let calls = engine.calls.borrow();
+        let env = match &calls[0] {
+            MockCall::Command { env, .. } => env,
+            other => panic!("expected command call, got {other:?}"),
+        };
+        assert_eq!(
+            env.get("ARC_INPUT_RAW"),
+            Some(
+                &fallback_proto
+                    .path()
+                    .join("build/raw.csv")
+                    .to_string_lossy()
+                    .into_owned()
+            )
+        );
+        assert!(
+            !env.contains_key("ARC_INPUT_OPT"),
+            "absent optional input must not set ARC_INPUT_OPT"
+        );
+
+        // 4. Omitted required --input fails before step 1, naming slot and path.
+        let missing_proto = tempfile::tempdir().unwrap();
+        setup_project(
+            missing_proto.path(),
+            "name: miss\ndb: build/m.duckdb\ninputs:\n  raw:\n    path: build/raw.csv\nsteps:\n  - name: s\n    command: echo ok\n",
+            &[],
+        );
+        let engine = MockEngine::new();
+        let state = MockStateBackend::new();
+        let err = run_with_overrides(
+            missing_proto.path(),
+            &engine,
+            &state,
+            false,
+            &[],
+            false,
+            false,
+            AssetRunOptions::default(),
+            None,
+            RunOverrides::default(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("raw") && err.contains("build/raw.csv"),
+            "{err}"
+        );
+        assert!(engine.calls.borrow().is_empty(), "must fail before step 1");
+
+        // 5. Undeclared --input fails before step 1.
+        let engine = MockEngine::new();
+        let state = MockStateBackend::new();
+        let err = run_with_overrides(
+            fallback_proto.path(),
+            &engine,
+            &state,
+            false,
+            &[],
+            false,
+            false,
+            AssetRunOptions::default(),
+            None,
+            RunOverrides {
+                inputs: vec![("ghost".to_string(), src_file.clone())],
+                ..Default::default()
+            },
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("ghost"), "{err}");
+        assert!(engine.calls.borrow().is_empty(), "must fail before step 1");
+
+        // 6. Wrong file-vs-directory kind fails before step 1.
+        let engine = MockEngine::new();
+        let state = MockStateBackend::new();
+        let err = run_with_overrides(
+            missing_proto.path(),
+            &engine,
+            &state,
+            false,
+            &[],
+            false,
+            false,
+            AssetRunOptions::default(),
+            None,
+            RunOverrides {
+                inputs: vec![("raw".to_string(), src_parts.clone())],
+                ..Default::default()
+            },
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("raw"), "{err}");
+        assert!(engine.calls.borrow().is_empty(), "must fail before step 1");
+
+        // 7. Symlink escape on parent directory is refused before creating, unlinking, or linking.
+        #[cfg(unix)]
+        {
+            let outside = tempfile::tempdir().unwrap();
+            let esc_proto = tempfile::tempdir().unwrap();
+            setup_project(
+                esc_proto.path(),
+                "name: esc\ndb: build/e.duckdb\ninputs:\n  raw:\n    path: build/sub/raw.csv\nsteps:\n  - name: s\n    command: echo ok\n",
+                &[],
+            );
+            std::os::unix::fs::symlink(outside.path(), esc_proto.path().join("build")).unwrap();
+            let engine = MockEngine::new();
+            let state = MockStateBackend::new();
+            let err = run_with_overrides(
+                esc_proto.path(),
+                &engine,
+                &state,
+                false,
+                &[],
+                false,
+                false,
+                AssetRunOptions::default(),
+                None,
+                RunOverrides {
+                    inputs: vec![("raw".to_string(), src_file.clone())],
+                    ..Default::default()
+                },
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(err.contains("raw") || err.contains("escape"), "{err}");
+            assert!(!outside.path().join("sub").exists());
+        }
+    }
+
+    #[test]
+    fn runner_honours_no_publish_no_notify_and_db_override() {
+        // 1. --no-notify skips send_notify and leaves contract.run.notify None.
+        let notify_proto = tempfile::tempdir().unwrap();
+        setup_project(
+            notify_proto.path(),
+            "\
+name: ntest
+db: original.duckdb
+notify:
+  webhook: UNSET_TEST_WEBHOOK
+  on: [pass, warn, fail]
+steps:
+  - name: step1
+    sql: models/s1.sql
+",
+            &[("models/s1.sql", "CREATE TABLE items AS SELECT 42 AS n;\n")],
+        );
+        let override_db = notify_proto.path().join("isolated/child.duckdb");
+        let state = state::DuckDbStateBackend::new(&override_db);
+        run_with_overrides(
+            notify_proto.path(),
+            &crate::engine::DuckDbEngine,
+            &state,
+            false,
+            &[],
+            true,
+            false,
+            AssetRunOptions::default(),
+            None,
+            RunOverrides {
+                no_publish: true,
+                no_notify: true,
+                db_override: Some(override_db.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        assert!(
+            !notify_proto.path().join("original.duckdb").exists(),
+            "manifest.db must not be created when db_override is set"
+        );
+        assert!(override_db.is_file(), "isolated override db must exist");
+
+        let conn = crate::scratch_duckdb::open(&override_db).unwrap();
+        let val: i64 = conn
+            .query_row("SELECT n FROM items", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(val, 42);
+        let state_count: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM _arcform_state WHERE step_name = 'step1' AND status = 'success'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(state_count, 1);
+
+        let contract = only_contract(notify_proto.path());
+        assert!(
+            contract.run.notify.is_none(),
+            "no_notify must suppress webhook delivery"
+        );
+
+        // 1b. When manifest.db is unset, db_override writes nothing to ARCFORM_DB_DIR / ~/.arcform/db.
+        let unset_proto = tempfile::tempdir().unwrap();
+        setup_project(
+            unset_proto.path(),
+            "name: unset_child\nsteps:\n  - name: step1\n    sql: models/s1.sql\n",
+            &[("models/s1.sql", "CREATE TABLE items AS SELECT 7 AS n;\n")],
+        );
+        let unset_manifest = crate::manifest::Manifest::load(unset_proto.path()).unwrap();
+        let default_db =
+            crate::working_db::locate(&unset_manifest.working_db_name(), unset_proto.path())
+                .unwrap()
+                .path;
+        let _ = fs::remove_file(&default_db);
+        let isolated_unset_db = unset_proto.path().join("isolated/unset.duckdb");
+        let unset_state = state::DuckDbStateBackend::new(&isolated_unset_db);
+        run_with_overrides(
+            unset_proto.path(),
+            &crate::engine::DuckDbEngine,
+            &unset_state,
+            false,
+            &[],
+            false,
+            false,
+            AssetRunOptions::default(),
+            None,
+            RunOverrides {
+                db_override: Some(isolated_unset_db.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(isolated_unset_db.is_file());
+        assert!(
+            !default_db.exists(),
+            "db_override must not create a file in ARCFORM_DB_DIR / default db dir: {}",
+            default_db.display()
+        );
+
+        // 2. --no-publish skips publishing operators with SkipReason::ChildPublishDisabled
+        // and suppresses ARC_PUBLISH even when publish=true and target requires publish.
+        #[cfg(feature = "http-fetch")]
+        {
+            let pub_proto = tempfile::tempdir().unwrap();
+            let pub_yaml = "\
+name: pubchild
+db: original.duckdb
+targets:
+  prod:
+    db: prod.duckdb
+    publish: required
+steps:
+  - name: check_env
+    command: echo ok
+  - name: publish
+    op: ducklake_write@1
+    with:
+      public_base: https://lake.example/
+      catalog: catalog/t.ducklake
+      data_path: lake/
+      local_catalog: build/lake/t.ducklake
+      tables:
+        - table: demo.t
+          from: build/t.parquet
+          descriptor: t.datapackage.json
+      credential:
+        type: r2
+        bucket: test-bucket
+        env:
+          key_id: KID
+          secret: SEC
+          account_id: ACC
+";
+            setup_project(pub_proto.path(), pub_yaml, &[]);
+            let engine = MockEngine::new();
+            let pub_db = pub_proto.path().join("isolated/pub.duckdb");
+            let state = state::DuckDbStateBackend::new(&pub_db);
+            run_with_overrides(
+                pub_proto.path(),
+                &engine,
+                &state,
+                false,
+                &[],
+                true,
+                false,
+                AssetRunOptions::default(),
+                Some("prod"),
+                RunOverrides {
+                    no_publish: true,
+                    no_notify: true,
+                    db_override: Some(pub_db),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+            let calls = engine.calls.borrow();
+            assert_eq!(calls.len(), 1);
+            let env = match &calls[0] {
+                MockCall::Command { env, .. } => env,
+                other => panic!("expected command call, got {other:?}"),
+            };
+            assert!(
+                !env.contains_key(PUBLISH_ENV),
+                "no_publish must suppress ARC_PUBLISH even with publish=true and target publish: required"
+            );
+
+            let contract = only_contract(pub_proto.path());
+            let pub_step = contract
+                .steps
+                .iter()
+                .find(|s| s.name == "publish")
+                .expect("publish step in contract");
+            assert_eq!(pub_step.status.state, "skipped");
+            assert_eq!(
+                pub_step.status.skip_reason,
+                Some(SkipReason::ChildPublishDisabled)
+            );
+            assert!(!pub_proto.path().join("original.duckdb").exists());
+            assert!(!pub_proto.path().join("prod.duckdb").exists());
+        }
     }
 }

@@ -49,13 +49,15 @@ use std::path::{Path, PathBuf};
 
 /// Every type, constant and function `arcform::spec` re-exports, and the module that
 /// owns it. An `impl` on any of these names may only appear in its owning file.
-const EXPORTED: [(&str, &str); 81] = [
+const EXPORTED: [(&str, &str); 83] = [
     ("Manifest", "manifest.rs"),
     ("Step", "manifest.rs"),
     ("Severity", "manifest.rs"),
     ("MeasureHistory", "manifest.rs"),
     ("HistoryWindow", "manifest.rs"),
     ("Param", "manifest.rs"),
+    ("InputKind", "manifest.rs"),
+    ("InputSpec", "manifest.rs"),
     ("Defaults", "manifest.rs"),
     ("RetryPolicy", "manifest.rs"),
     ("RetryOn", "manifest.rs"),
@@ -329,7 +331,7 @@ const MODULE_FILES: [&str; 87] = [
 /// `src/spec.rs`: editing an existing spec goes through the write path, which splices
 /// original bytes and never re-serialises. This freeze keeps any change to that
 /// arrangement a deliberate, version-visible act instead of a silent drift.
-const FROZEN_DERIVES: [(&str, &str, &[&str]); 54] = [
+const FROZEN_DERIVES: [(&str, &str, &[&str]); 56] = [
     (
         "words.rs",
         "Alias",
@@ -492,6 +494,32 @@ const FROZEN_DERIVES: [(&str, &str, &[&str]); 54] = [
     (
         "manifest.rs",
         "PackPin",
+        &[
+            "Debug",
+            "Clone",
+            "PartialEq",
+            "Eq",
+            "Serialize",
+            "Deserialize",
+        ],
+    ),
+    (
+        "manifest.rs",
+        "InputKind",
+        &[
+            "Debug",
+            "Clone",
+            "Copy",
+            "PartialEq",
+            "Eq",
+            "Default",
+            "Serialize",
+            "Deserialize",
+        ],
+    ),
+    (
+        "manifest.rs",
+        "InputSpec",
         &[
             "Debug",
             "Clone",
@@ -1413,6 +1441,8 @@ fn exported_modules_declare_only_contracted_items() {
             "Hooks",
             "AssetOverride",
             "PackPin",
+            "InputKind",
+            "InputSpec",
             "Notify",
             "NotifyOn",
             "MANIFEST_FILENAME",

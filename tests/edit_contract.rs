@@ -760,6 +760,7 @@ fn create_spec_serialises_directly_and_the_result_runs() {
         packs: Default::default(),
         db: None,
         params: Default::default(),
+        inputs: Default::default(),
         dotenv: Vec::new(),
         timeout_sec: None,
         defaults: None,

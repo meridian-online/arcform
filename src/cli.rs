@@ -231,6 +231,26 @@ pub enum Commands {
         /// than checking each file's presence and length.
         #[arg(long)]
         verify_assets: bool,
+
+        /// Supply a declared input slot (repeatable). Format: NAME=PATH.
+        #[arg(long = "input", value_name = "NAME=PATH")]
+        inputs: Vec<String>,
+
+        /// Internal: skip publishing steps and suppress ARC_PUBLISH.
+        #[arg(long, hide = true)]
+        no_publish: bool,
+
+        /// Internal: skip end-of-run notify webhook delivery.
+        #[arg(long, hide = true)]
+        no_notify: bool,
+
+        /// Internal: resolve nested child protocol paths relative to this source directory.
+        #[arg(long, hide = true, value_name = "PATH")]
+        source_dir: Option<PathBuf>,
+
+        /// Internal: override the database path (used for isolated child runs).
+        #[arg(long, hide = true, value_name = "PATH")]
+        db: Option<PathBuf>,
     },
 
     /// Run the Protocol's tests in tests.yaml against their fixture files, in a temporary copy
@@ -2011,7 +2031,47 @@ fn print_preflight(
     Ok(())
 }
 
+/// Resolve `--input`, `--source-dir`, `--db`, `--no-publish`, and `--no-notify` relative
+/// to `base_dir` (startup cwd) before `enter_protocol_dir` changes the working directory.
+fn resolve_run_overrides_at(
+    base_dir: &Path,
+    raw_inputs: &[String],
+    no_publish: bool,
+    no_notify: bool,
+    source_dir: Option<PathBuf>,
+    db: Option<PathBuf>,
+) -> Result<crate::runner::RunOverrides> {
+    let absolutise = |p: PathBuf| {
+        if p.is_relative() { base_dir.join(p) } else { p }
+    };
+    let inputs = crate::runner::parse_inputs(raw_inputs)?
+        .into_iter()
+        .map(|(name, path)| (name, absolutise(path)))
+        .collect();
+    Ok(crate::runner::RunOverrides {
+        inputs,
+        no_publish,
+        no_notify,
+        source_dir: source_dir.map(absolutise),
+        db_override: db.map(absolutise),
+    })
+}
+
+/// Construct the state backend for `arc run`: an explicit `--db` override uses that single
+/// database directly without touching `manifest.db` or `ARCFORM_DB_DIR`.
+fn state_backend_for_run(
+    manifest: &Manifest,
+    dir: &Path,
+    db_override: Option<&Path>,
+) -> Result<DuckDbStateBackend> {
+    match db_override {
+        Some(db_path) => Ok(DuckDbStateBackend::new(db_path)),
+        None => DuckDbStateBackend::for_protocol(manifest, dir),
+    }
+}
+
 /// Execute the `arc run` command.
+#[allow(clippy::too_many_arguments)]
 pub fn run_pipeline(
     dir: &Path,
     force: bool,
@@ -2020,16 +2080,42 @@ pub fn run_pipeline(
     raw_params: &[String],
     assets: crate::runner::AssetRunOptions,
     target: Option<&str>,
+    raw_inputs: &[String],
+    mut overrides: crate::runner::RunOverrides,
 ) -> Result<()> {
     let cli_params = crate::runner::parse_params(raw_params)?;
+    let startup_cwd = std::env::current_dir()?;
+    let cli_overrides = resolve_run_overrides_at(
+        &startup_cwd,
+        raw_inputs,
+        overrides.no_publish,
+        overrides.no_notify,
+        overrides.source_dir.take(),
+        overrides.db_override.take(),
+    )?;
+    let mut resolved_inputs =
+        Vec::with_capacity(overrides.inputs.len() + cli_overrides.inputs.len());
+    for (name, path) in overrides.inputs {
+        let abs = if path.is_relative() {
+            startup_cwd.join(path)
+        } else {
+            path
+        };
+        resolved_inputs.push((name, abs));
+    }
+    resolved_inputs.extend(cli_overrides.inputs);
+    overrides.inputs = resolved_inputs;
+    overrides.source_dir = cli_overrides.source_dir;
+    overrides.db_override = cli_overrides.db_override;
+
     enter_protocol_dir(dir)?;
     let dir = std::env::current_dir()?;
     let dir = dir.as_path();
     let mut manifest = Manifest::load(dir)?;
     manifest.select_target(dir, target)?;
     let engine = DuckDbEngine;
-    let state = DuckDbStateBackend::for_protocol(&manifest, dir)?;
-    crate::runner::run_with_options(
+    let state = state_backend_for_run(&manifest, dir, overrides.db_override.as_deref())?;
+    crate::runner::run_with_overrides(
         dir,
         &engine,
         &state,
@@ -2039,6 +2125,7 @@ pub fn run_pipeline(
         fail_on_warn,
         assets,
         target,
+        overrides,
     )
 }
 
@@ -2057,6 +2144,7 @@ fn enter_protocol_dir(dir: &Path) -> Result<()> {
         "ARCFORM_FETCH_CACHE",
         "FINETYPE_DUCKDB_EXT",
         "ARC_DUCKDB_BIN",
+        "ARC_SUBFLOW_SOURCE_DIR",
     ] {
         if let Some(value) = std::env::var_os(var)
             && let Some(absolute) = absolute_env_path(var, &value)?
@@ -2333,6 +2421,11 @@ pub fn dispatch(cli: Cli) -> Result<()> {
             no_download_assets,
             offline,
             verify_assets,
+            inputs,
+            no_publish,
+            no_notify,
+            source_dir,
+            db,
         } => {
             if preflight_assets {
                 let cli_params = crate::runner::parse_params(&params)?;
@@ -2349,6 +2442,13 @@ pub fn dispatch(cli: Cli) -> Result<()> {
                     verify_assets,
                 };
                 let target = crate::manifest::chosen_target(target);
+                let overrides = crate::runner::RunOverrides {
+                    inputs: Vec::new(),
+                    no_publish,
+                    no_notify,
+                    source_dir,
+                    db_override: db,
+                };
                 run_pipeline(
                     &dir,
                     force,
@@ -2357,6 +2457,8 @@ pub fn dispatch(cli: Cli) -> Result<()> {
                     &params,
                     assets,
                     target.as_deref(),
+                    &inputs,
+                    overrides,
                 )
             }
         }
@@ -5216,5 +5318,84 @@ assets (2):
 warning: step 'load': unread statement
 "
         );
+    }
+
+    #[test]
+    fn run_cli_flags_resolve_overrides_before_chdir_and_db_override_shares_state_db() {
+        use crate::state::StateBackend;
+        use clap::Parser;
+
+        let cli = Cli::try_parse_from([
+            "arc",
+            "run",
+            "--dir",
+            "sub/proto",
+            "--input",
+            "raw=data/raw.csv",
+            "--input",
+            "parts=data/parts",
+            "--no-publish",
+            "--no-notify",
+            "--source-dir",
+            "src_proto",
+            "--db",
+            "tmp/isolated.duckdb",
+        ])
+        .unwrap();
+
+        let Commands::Run {
+            dir,
+            inputs,
+            no_publish,
+            no_notify,
+            source_dir,
+            db,
+            ..
+        } = cli.command
+        else {
+            panic!("expected Commands::Run");
+        };
+        assert_eq!(dir, PathBuf::from("sub/proto"));
+        assert!(no_publish);
+        assert!(no_notify);
+
+        let startup_cwd = tempfile::tempdir().unwrap();
+        let overrides = resolve_run_overrides_at(
+            startup_cwd.path(),
+            &inputs,
+            no_publish,
+            no_notify,
+            source_dir,
+            db,
+        )
+        .unwrap();
+        assert_eq!(
+            overrides.inputs,
+            vec![
+                ("raw".to_string(), startup_cwd.path().join("data/raw.csv")),
+                ("parts".to_string(), startup_cwd.path().join("data/parts")),
+            ]
+        );
+        assert_eq!(
+            overrides.source_dir,
+            Some(startup_cwd.path().join("src_proto"))
+        );
+        assert_eq!(
+            overrides.db_override,
+            Some(startup_cwd.path().join("tmp/isolated.duckdb"))
+        );
+
+        let proto = tempfile::tempdir().unwrap();
+        fs::write(
+            proto.path().join("arcform.yaml"),
+            "name: child\ndb: manifest.duckdb\nsteps:\n  - name: s\n    command: echo ok\n",
+        )
+        .unwrap();
+        let manifest = Manifest::load(proto.path()).unwrap();
+        let isolated_db = startup_cwd.path().join("isolated/child.duckdb");
+        let state = state_backend_for_run(&manifest, proto.path(), Some(&isolated_db)).unwrap();
+        state.init().unwrap();
+        assert!(isolated_db.is_file());
+        assert!(!proto.path().join("manifest.duckdb").exists());
     }
 }

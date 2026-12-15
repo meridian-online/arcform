@@ -193,6 +193,30 @@ impl AssetGraph {
         };
         let mut sql_steps = BTreeMap::new();
 
+        // Map declared top-level `inputs:` paths (normalised and lowercased) to their
+        // declared `AssetKind` so external input directories without a trailing slash keep
+        // `Directory` kind in `StepAssets::declared_kind`.
+        let declared_input_kinds: HashMap<String, AssetKind> = manifest
+            .inputs
+            .values()
+            .map(|spec| {
+                let key = crate::manifest::normalize_declared_path(&spec.path).to_lowercase();
+                let kind = match spec.kind {
+                    crate::manifest::InputKind::File => AssetKind::File,
+                    crate::manifest::InputKind::Directory => AssetKind::Directory,
+                };
+                (key, kind)
+            })
+            .collect();
+        let resolve_read_kind = |raw: &str, base_kind: AssetKind| -> AssetKind {
+            if base_kind == AssetKind::File {
+                let key = crate::manifest::normalize_declared_path(raw).to_lowercase();
+                declared_input_kinds.get(&key).copied().unwrap_or(base_kind)
+            } else {
+                base_kind
+            }
+        };
+
         // Each (step, table function) pair where a SQL step calls a function with
         // arguments arc does not read — warned about after Phase 3, once everything the
         // step declares is known.
@@ -254,11 +278,12 @@ impl AssetGraph {
                             {
                                 continue;
                             }
-                            let kind = sql_assets
+                            let base_kind = sql_assets
                                 .kinds
                                 .get(asset)
                                 .copied()
                                 .unwrap_or(AssetKind::Table);
+                            let kind = resolve_read_kind(asset, base_kind);
                             StepAssets::record(
                                 &mut step_assets.reads,
                                 &mut step_assets.declared_case,
@@ -309,11 +334,12 @@ impl AssetGraph {
                             step_assets.record_created(asset, kind);
                         }
                         for asset in &op_assets.reads {
-                            let kind = op_assets
+                            let base_kind = op_assets
                                 .kinds
                                 .get(asset)
                                 .copied()
                                 .unwrap_or_else(|| default_kind_for_declared_name(asset));
+                            let kind = resolve_read_kind(asset, base_kind);
                             StepAssets::record(
                                 &mut step_assets.reads,
                                 &mut step_assets.declared_case,
@@ -347,7 +373,7 @@ impl AssetGraph {
                     &mut step_assets.declared_case,
                     &mut step_assets.declared_kind,
                     asset,
-                    default_kind_for_declared_name(asset),
+                    resolve_read_kind(asset, default_kind_for_declared_name(asset)),
                 );
             }
 
@@ -367,7 +393,7 @@ impl AssetGraph {
                         &mut step_assets.declared_case,
                         &mut step_assets.declared_kind,
                         dep,
-                        default_kind_for_declared_name(dep),
+                        resolve_read_kind(dep, default_kind_for_declared_name(dep)),
                     );
                 }
             } else {
@@ -804,6 +830,7 @@ mod tests {
             packs: Default::default(),
             db: None,
             params: indexmap::IndexMap::new(),
+            inputs: indexmap::IndexMap::new(),
             dotenv: Vec::new(),
             timeout_sec: None,
             defaults: None,
@@ -1876,5 +1903,60 @@ mod tests {
                  of a documented re-sync (see SOURCE.md)"
             );
         }
+    }
+
+    #[test]
+    fn asset_graph_recognises_manifest_inputs_as_external_with_declared_kind() {
+        let dir = tempfile::tempdir().unwrap();
+        let sql_dir = dir.path().join("models");
+        fs::create_dir_all(&sql_dir).unwrap();
+        fs::write(
+            sql_dir.join("load.sql"),
+            "CREATE TABLE items AS SELECT * FROM read_parquet('build/parts');\n",
+        )
+        .unwrap();
+
+        let yaml = "\
+name: child
+inputs:
+  raw:
+    path: build/raw.csv
+  parts:
+    path: build/parts
+    kind: directory
+steps:
+  - name: prep
+    command: echo ok
+    depends_on: [build/raw.csv, build/parts]
+    produces: [build/prepped.parquet]
+  - name: load
+    sql: models/load.sql
+";
+        let manifest = Manifest::from_yaml_str(yaml).unwrap();
+        let graph = AssetGraph::build(&manifest, dir.path());
+
+        let prep = &graph.steps["prep"];
+        assert!(prep.reads.contains("build/raw.csv"));
+        assert!(prep.reads.contains("build/parts"));
+        assert_eq!(
+            prep.declared_kind.get("build/raw.csv"),
+            Some(&AssetKind::File)
+        );
+        assert_eq!(
+            prep.declared_kind.get("build/parts"),
+            Some(&AssetKind::Directory)
+        );
+
+        let load = &graph.steps["load"];
+        assert!(load.reads.contains("build/parts"));
+        assert_eq!(
+            load.declared_kind.get("build/parts"),
+            Some(&AssetKind::Directory)
+        );
+
+        let step_order: Vec<String> = manifest.steps.iter().map(|s| s.name.clone()).collect();
+        graph
+            .validate_order(&step_order)
+            .expect("manifest inputs must be accepted as external inputs");
     }
 }
