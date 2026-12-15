@@ -21,10 +21,10 @@ use crate::manifest::{
     validate_relative_output_paths,
 };
 use crate::subflow::{
-    ProtocolRef, SUBFLOW_DEPTH_ENV, SUBFLOW_STACK_ENV, StagedInputRecord, canonicalize_inside,
-    check_cycle_and_depth, hand_back_output_zero_copy, is_recorded_staged_symlink,
-    parse_protocol_ref, read_staged_inputs, resolve_protocol, step_workspace_key,
-    sync_authored_files_excluding,
+    MAX_SUBFLOW_DEPTH, ProtocolRef, SUBFLOW_DEPTH_ENV, SUBFLOW_STACK_ENV, StagedInputRecord,
+    canonicalize_inside, check_cycle_and_depth, hand_back_output_zero_copy,
+    is_recorded_staged_symlink, parse_protocol_ref, read_staged_inputs, resolve_protocol,
+    step_workspace_key, sync_authored_files_excluding,
 };
 
 const NAME: &str = "run_protocol";
@@ -199,7 +199,22 @@ impl Operator for RunProtocol {
         match proto_ref {
             ProtocolRef::Registry { .. } => ExtraConfigHash::AlwaysStale,
             ProtocolRef::Local(_) => match resolve_protocol(&proto_ref, source_dir) {
-                Ok(resolved) => ExtraConfigHash::Digest(resolved.source_hash),
+                Ok(resolved) => {
+                    let Ok(child_manifest) = Manifest::load(&resolved.source_dir) else {
+                        return ExtraConfigHash::AlwaysStale;
+                    };
+                    let mut active = BTreeSet::new();
+                    match child_has_external_freshness(
+                        &resolved.source_dir,
+                        &child_manifest,
+                        cfg.allow_publish,
+                        &mut active,
+                        0,
+                    ) {
+                        Ok(false) => ExtraConfigHash::Digest(resolved.source_hash),
+                        Ok(true) | Err(_) => ExtraConfigHash::AlwaysStale,
+                    }
+                }
                 Err(_) => ExtraConfigHash::AlwaysStale,
             },
         }
@@ -350,6 +365,164 @@ impl Operator for RunProtocol {
             &stderr_tail,
         )
     }
+}
+
+/// Check whether a local child Protocol (or any transitive local subflow it invokes) has
+/// steps whose freshness depends on state outside authored files and supplied `inputs:`
+/// (such as `command:` steps, `preconditions:`, ingress/remote reads, or non-publishing
+/// `always_runs` operators).
+fn child_has_external_freshness(
+    source_dir: &Path,
+    manifest: &Manifest,
+    allow_publish: bool,
+    active_path: &mut BTreeSet<PathBuf>,
+    depth: usize,
+) -> Result<bool> {
+    let canon_source = std::fs::canonicalize(source_dir)?;
+    if !active_path.insert(canon_source.clone()) {
+        return Err(Error::ManifestValidation(format!(
+            "subflow cycle detected at '{}'",
+            canon_source.display()
+        )));
+    }
+    let result = child_has_external_freshness_inner(
+        &canon_source,
+        manifest,
+        allow_publish,
+        active_path,
+        depth,
+    );
+    active_path.remove(&canon_source);
+    result
+}
+
+fn child_has_external_freshness_inner(
+    canon_source: &Path,
+    manifest: &Manifest,
+    allow_publish: bool,
+    active_path: &mut BTreeSet<PathBuf>,
+    depth: usize,
+) -> Result<bool> {
+    let mut skipped_publish_steps = BTreeSet::new();
+    for step in &manifest.steps {
+        if step.command.is_some() || !step.preconditions.is_empty() {
+            return Ok(true);
+        }
+        if let Some(op_ref) = step.op.as_deref() {
+            let op = crate::operator::resolve(op_ref)?;
+            let with = step.with.as_ref().unwrap_or(&Value::Null);
+            if op.name() == NAME {
+                let nested_cfg = RunProtocolConfig::parse(with)?;
+                let nested_ref = parse_protocol_ref(&nested_cfg.protocol)?;
+                match nested_ref {
+                    ProtocolRef::Registry { .. } => return Ok(true),
+                    ProtocolRef::Local(rel) => {
+                        if nested_cfg.outputs.is_empty()
+                            || (nested_cfg.allow_publish && allow_publish)
+                        {
+                            return Ok(true);
+                        }
+                        if depth >= MAX_SUBFLOW_DEPTH {
+                            return Err(Error::ManifestValidation(format!(
+                                "maximum subflow nesting depth ({MAX_SUBFLOW_DEPTH}) exceeded at step '{}'",
+                                step.name
+                            )));
+                        }
+                        let candidate = canon_source.join(&rel);
+                        let child_canon =
+                            std::fs::canonicalize(&candidate).map_err(|e| Error::FileRead {
+                                path: candidate,
+                                source: e,
+                            })?;
+                        if !child_canon.is_dir() {
+                            return Err(Error::ManifestValidation(format!(
+                                "subflow path '{}' is not a directory",
+                                child_canon.display()
+                            )));
+                        }
+                        if active_path.contains(&child_canon) {
+                            return Err(Error::ManifestValidation(format!(
+                                "subflow cycle detected: step '{}' in '{}' resolves to '{}', which is already active",
+                                step.name,
+                                canon_source.display(),
+                                child_canon.display()
+                            )));
+                        }
+                        let child_manifest = Manifest::load(&child_canon)?;
+                        let child_allow_publish = allow_publish && nested_cfg.allow_publish;
+                        if child_has_external_freshness(
+                            &child_canon,
+                            &child_manifest,
+                            child_allow_publish,
+                            active_path,
+                            depth + 1,
+                        )? {
+                            return Ok(true);
+                        }
+                    }
+                }
+            } else {
+                if op.publishes() && !allow_publish {
+                    skipped_publish_steps.insert(step.name.as_str());
+                    continue;
+                }
+                if op.ingress() || op.always_runs_for(with) {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+
+    let built = crate::asset::AssetGraph::build_with_sql(manifest, canon_source, None);
+    if !built.graph.unreadable.is_empty()
+        || !built.graph.passthrough_refusals.is_empty()
+        || manifest
+            .steps
+            .iter()
+            .any(|s| s.sql_file().is_some() && !built.sql_steps.contains_key(&s.name))
+    {
+        return Ok(true);
+    }
+
+    let remote_ducklake_catalogs: BTreeSet<String> = manifest
+        .connections
+        .values()
+        .filter(|conn| {
+            conn.r#type == crate::connection::ConnectionType::Ducklake
+                && conn
+                    .options
+                    .get("data_path")
+                    .is_some_and(|dp| !conn.r#type.is_local_file(Some(dp)))
+        })
+        .filter_map(|conn| {
+            conn.path
+                .as_deref()
+                .filter(|p| conn.r#type.is_local_file(Some(p)))
+                .map(|p| crate::connection::ducklake_catalogue(p).to_lowercase())
+        })
+        .collect();
+
+    for step in &manifest.steps {
+        if skipped_publish_steps.contains(step.name.as_str()) {
+            continue;
+        }
+        let Some(step_assets) = built.graph.steps.get(&step.name) else {
+            continue;
+        };
+        if step_assets
+            .reads
+            .iter()
+            .chain(&step_assets.produces)
+            .any(|asset| {
+                step_assets.declared_kind.get(asset) == Some(&AssetKind::Remote)
+                    || remote_ducklake_catalogs.contains(asset)
+            })
+        {
+            return Ok(true);
+        }
+    }
+
+    Ok(false)
 }
 
 fn validate_child_boundary(
@@ -1590,6 +1763,222 @@ outputs:
             other => panic!("expected Digest, got {other:?}"),
         };
         assert_ne!(h1, h2);
+    }
+
+    #[test]
+    fn extra_config_hash_returns_always_stale_for_external_freshness_and_digest_for_pure_children()
+    {
+        let tmp = tempdir().unwrap();
+        let parent = tmp.path().join("parent");
+        fs::create_dir_all(&parent).unwrap();
+
+        // 1. Pure local SQL + local-operator child (plus a publishing step when allow_publish=false)
+        //    still returns Digest.
+        let pure_child = tmp.path().join("pure_child");
+        write_file(
+            &pure_child.join("arcform.yaml"),
+            r#"
+name: pure_child
+outputs:
+  - build/out.parquet
+steps:
+  - name: build
+    sql: models/build.sql
+  - name: export
+    op: parquet_export@1
+    with:
+      input: items
+      dest: build/out.parquet
+  - name: publish
+    op: ducklake_write@1
+    with:
+      public_base: https://lake.example/
+      catalog: catalog/test.ducklake
+      data_path: lake/
+      local_catalog: build/lake/test.ducklake
+      tables:
+        - table: demo.items
+          from: build/out.parquet
+          descriptor: items.datapackage.json
+      credential:
+        type: r2
+        bucket: test-bucket
+        env:
+          key_id: ARC_TEST_K
+          secret: ARC_TEST_S
+          account_id: ARC_TEST_A
+"#,
+        );
+        write_file(
+            &pure_child.join("models/build.sql"),
+            "CREATE TABLE items AS SELECT 1 AS id;\n",
+        );
+        let pure_cfg =
+            yaml("protocol: ../pure_child\noutputs:\n  build/out.parquet: build/out.parquet\n");
+        assert!(matches!(
+            RunProtocol.extra_config_hash(&pure_cfg, &parent),
+            ExtraConfigHash::Digest(_)
+        ));
+        // When allow_publish: true, the child's publishing step is not excluded -> AlwaysStale.
+        let pub_cfg = yaml(
+            "protocol: ../pure_child\nallow_publish: true\noutputs:\n  build/out.parquet: build/out.parquet\n",
+        );
+        assert_eq!(
+            RunProtocol.extra_config_hash(&pub_cfg, &parent),
+            ExtraConfigHash::AlwaysStale
+        );
+
+        // 2. Child with a command: step (with or without preconditions) -> AlwaysStale.
+        let cmd_child = tmp.path().join("cmd_child");
+        write_file(
+            &cmd_child.join("arcform.yaml"),
+            "name: cmd_child\noutputs:\n  - build/out.txt\nsteps:\n  - name: c\n    command: echo hi > build/out.txt\n    produces: [build/out.txt]\n",
+        );
+        assert_eq!(
+            RunProtocol.extra_config_hash(
+                &yaml("protocol: ../cmd_child\noutputs:\n  build/out.txt: build/out.txt\n"),
+                &parent
+            ),
+            ExtraConfigHash::AlwaysStale
+        );
+
+        let cmd_prec_child = tmp.path().join("cmd_prec_child");
+        write_file(
+            &cmd_prec_child.join("arcform.yaml"),
+            "name: cmd_prec_child\noutputs:\n  - build/out.txt\nsteps:\n  - name: c\n    command: echo hi > build/out.txt\n    produces: [build/out.txt]\n    preconditions:\n      - command: test -f build/out.txt\n",
+        );
+        assert_eq!(
+            RunProtocol.extra_config_hash(
+                &yaml("protocol: ../cmd_prec_child\noutputs:\n  build/out.txt: build/out.txt\n"),
+                &parent
+            ),
+            ExtraConfigHash::AlwaysStale
+        );
+
+        // 3. Child with non-empty preconditions on a SQL step -> AlwaysStale.
+        let sql_prec_child = tmp.path().join("sql_prec_child");
+        write_file(
+            &sql_prec_child.join("arcform.yaml"),
+            "name: sql_prec_child\noutputs:\n  - build/out.parquet\nsteps:\n  - name: s\n    sql: models/s.sql\n    preconditions:\n      - command: test -f build/flag\n",
+        );
+        write_file(
+            &sql_prec_child.join("models/s.sql"),
+            "COPY (SELECT 1 AS n) TO 'build/out.parquet' (FORMAT parquet);\n",
+        );
+        assert_eq!(
+            RunProtocol.extra_config_hash(
+                &yaml(
+                    "protocol: ../sql_prec_child\noutputs:\n  build/out.parquet: build/out.parquet\n"
+                ),
+                &parent
+            ),
+            ExtraConfigHash::AlwaysStale
+        );
+
+        // 4. Child with an ingress operator (http_fetch) -> AlwaysStale.
+        let ingress_child = tmp.path().join("ingress_child");
+        write_file(
+            &ingress_child.join("arcform.yaml"),
+            "name: ingress_child\noutputs:\n  - build/raw.csv\nsteps:\n  - name: f\n    op: http_fetch@1\n    with:\n      url: https://example.com/a.csv\n      out: build/raw.csv\n",
+        );
+        assert_eq!(
+            RunProtocol.extra_config_hash(
+                &yaml("protocol: ../ingress_child\noutputs:\n  build/raw.csv: build/raw.csv\n"),
+                &parent
+            ),
+            ExtraConfigHash::AlwaysStale
+        );
+
+        // 5. Child with a non-publishing always_runs operator (lake_descriptor) -> AlwaysStale.
+        let always_child = tmp.path().join("always_child");
+        write_file(
+            &always_child.join("arcform.yaml"),
+            "name: always_child\noutputs:\n  - build/desc.json\nsteps:\n  - name: d\n    op: lake_descriptor@1\n    with:\n      catalog: https://lake.example/catalog/open.ducklake\n      table: demo.items\n      out: build/desc.json\n",
+        );
+        assert_eq!(
+            RunProtocol.extra_config_hash(
+                &yaml("protocol: ../always_child\noutputs:\n  build/desc.json: build/desc.json\n"),
+                &parent
+            ),
+            ExtraConfigHash::AlwaysStale
+        );
+
+        // 6. Child with SQL reading a remote URL (AssetKind::Remote) -> AlwaysStale.
+        let remote_sql_child = tmp.path().join("remote_sql_child");
+        write_file(
+            &remote_sql_child.join("arcform.yaml"),
+            "name: remote_sql_child\noutputs:\n  - build/out.parquet\nsteps:\n  - name: s\n    sql: models/s.sql\n",
+        );
+        write_file(
+            &remote_sql_child.join("models/s.sql"),
+            "COPY (SELECT * FROM read_csv('https://example.com/data.csv')) TO 'build/out.parquet' (FORMAT parquet);\n",
+        );
+        assert_eq!(
+            RunProtocol.extra_config_hash(
+                &yaml(
+                    "protocol: ../remote_sql_child\noutputs:\n  build/out.parquet: build/out.parquet\n"
+                ),
+                &parent
+            ),
+            ExtraConfigHash::AlwaysStale
+        );
+
+        // 7. Nested grandchild propagation:
+        //    (a) middle -> pure_child (with nested allow_publish: true while parent allow_publish: false) -> Digest.
+        let mid_pure = tmp.path().join("mid_pure");
+        write_file(
+            &mid_pure.join("arcform.yaml"),
+            "name: mid_pure\noutputs:\n  - build/mid.parquet\nsteps:\n  - name: call_leaf\n    op: run_protocol@1\n    with:\n      protocol: ../pure_child\n      allow_publish: true\n      outputs:\n        build/out.parquet: build/mid.parquet\n",
+        );
+        assert!(matches!(
+            RunProtocol.extra_config_hash(
+                &yaml("protocol: ../mid_pure\noutputs:\n  build/mid.parquet: build/mid.parquet\n"),
+                &parent
+            ),
+            ExtraConfigHash::Digest(_)
+        ));
+
+        //    (b) middle -> cmd_child -> AlwaysStale.
+        let mid_cmd = tmp.path().join("mid_cmd");
+        write_file(
+            &mid_cmd.join("arcform.yaml"),
+            "name: mid_cmd\noutputs:\n  - build/mid.txt\nsteps:\n  - name: call_leaf\n    op: run_protocol@1\n    with:\n      protocol: ../cmd_child\n      outputs:\n        build/out.txt: build/mid.txt\n",
+        );
+        assert_eq!(
+            RunProtocol.extra_config_hash(
+                &yaml("protocol: ../mid_cmd\noutputs:\n  build/mid.txt: build/mid.txt\n"),
+                &parent
+            ),
+            ExtraConfigHash::AlwaysStale
+        );
+
+        //    (c) middle -> check-only grandchild (empty outputs:) -> AlwaysStale.
+        let mid_check = tmp.path().join("mid_check");
+        write_file(
+            &mid_check.join("arcform.yaml"),
+            "name: mid_check\noutputs:\n  - build/mid.parquet\nsteps:\n  - name: call_leaf\n    op: run_protocol@1\n    with:\n      protocol: ../pure_child\n",
+        );
+        assert_eq!(
+            RunProtocol.extra_config_hash(
+                &yaml("protocol: ../mid_check\noutputs:\n  build/mid.parquet: build/mid.parquet\n"),
+                &parent
+            ),
+            ExtraConfigHash::AlwaysStale
+        );
+
+        //    (d) middle -> registry grandchild -> AlwaysStale.
+        let mid_reg = tmp.path().join("mid_reg");
+        write_file(
+            &mid_reg.join("arcform.yaml"),
+            "name: mid_reg\noutputs:\n  - build/mid.parquet\nsteps:\n  - name: call_leaf\n    op: run_protocol@1\n    with:\n      protocol: acme/leaf@v1.0.0\n      outputs:\n        build/out.parquet: build/mid.parquet\n",
+        );
+        assert_eq!(
+            RunProtocol.extra_config_hash(
+                &yaml("protocol: ../mid_reg\noutputs:\n  build/mid.parquet: build/mid.parquet\n"),
+                &parent
+            ),
+            ExtraConfigHash::AlwaysStale
+        );
     }
 
     #[test]

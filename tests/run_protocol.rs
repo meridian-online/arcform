@@ -2741,3 +2741,128 @@ steps:
         vec![vec!["60".to_string()]]
     );
 }
+
+#[test]
+fn child_with_command_step_reruns_and_advances_mapped_output_without_force() {
+    let root = tempfile::tempdir().unwrap();
+    let db_dir = root.path().join("arc-db");
+    let child = root.path().join("cmd_child");
+    let middle = root.path().join("mid_wrap");
+    let parent = root.path().join("parent_direct");
+    let nested_parent = root.path().join("parent_nested");
+
+    write_files(
+        &child,
+        &[(
+            "arcform.yaml",
+            "\
+name: cmd_child
+outputs:
+  - build/counter.txt
+steps:
+  - name: bump
+    command: \"count=$(( $(cat build/seq 2>/dev/null || echo 0) + 1 )); printf '%s' \\\"$count\\\" > build/seq; cp build/seq build/counter.txt\"
+    produces: [build/counter.txt]
+",
+        )],
+    );
+
+    write_files(
+        &parent,
+        &[(
+            "arcform.yaml",
+            "\
+name: parent_direct
+steps:
+  - name: call_child
+    op: run_protocol@1
+    with:
+      protocol: ../cmd_child
+      outputs:
+        build/counter.txt: build/counter.txt
+",
+        )],
+    );
+
+    // Run 1 without --force writes 1.
+    let (code1, stdout1, stderr1) = run_arc(&parent, &db_dir, &["run"], &[], &[]);
+    assert_eq!(code1, Some(0), "stdout:\n{stdout1}\nstderr:\n{stderr1}");
+    assert_eq!(common::step_outcome(&stdout1, "call_child"), "ran");
+    assert_eq!(
+        std::fs::read_to_string(parent.join("build/counter.txt")).unwrap(),
+        "1"
+    );
+
+    let work_dir = subflow_work_dir(&parent, "call_child");
+    assert_eq!(run_log_paths(&work_dir).len(), 1);
+
+    // Run 2 without --force MUST re-run the child because it contains a command: step.
+    let (code2, stdout2, stderr2) = run_arc(&parent, &db_dir, &["run"], &[], &[]);
+    assert_eq!(code2, Some(0), "stdout:\n{stdout2}\nstderr:\n{stderr2}");
+    assert_eq!(
+        common::step_outcome(&stdout2, "call_child"),
+        "ran",
+        "child containing command: step must not skip as hash_clean"
+    );
+    assert_eq!(
+        std::fs::read_to_string(parent.join("build/counter.txt")).unwrap(),
+        "2"
+    );
+    assert_eq!(run_log_paths(&work_dir).len(), 2);
+
+    // Nested grandchild check: parent_nested -> mid_wrap -> cmd_child also re-runs without --force.
+    write_files(
+        &middle,
+        &[(
+            "arcform.yaml",
+            "\
+name: mid_wrap
+outputs:
+  - build/mid_counter.txt
+steps:
+  - name: call_leaf
+    op: run_protocol@1
+    with:
+      protocol: ../cmd_child
+      outputs:
+        build/counter.txt: build/mid_counter.txt
+",
+        )],
+    );
+    write_files(
+        &nested_parent,
+        &[(
+            "arcform.yaml",
+            "\
+name: parent_nested
+steps:
+  - name: call_mid
+    op: run_protocol@1
+    with:
+      protocol: ../mid_wrap
+      outputs:
+        build/mid_counter.txt: build/final_counter.txt
+",
+        )],
+    );
+
+    let (ncode1, nstdout1, nstderr1) = run_arc(&nested_parent, &db_dir, &["run"], &[], &[]);
+    assert_eq!(ncode1, Some(0), "stdout:\n{nstdout1}\nstderr:\n{nstderr1}");
+    assert_eq!(common::step_outcome(&nstdout1, "call_mid"), "ran");
+    assert_eq!(
+        std::fs::read_to_string(nested_parent.join("build/final_counter.txt")).unwrap(),
+        "1"
+    );
+
+    let (ncode2, nstdout2, nstderr2) = run_arc(&nested_parent, &db_dir, &["run"], &[], &[]);
+    assert_eq!(ncode2, Some(0), "stdout:\n{nstdout2}\nstderr:\n{nstderr2}");
+    assert_eq!(
+        common::step_outcome(&nstdout2, "call_mid"),
+        "ran",
+        "parent calling pure-wrapper middle over command grandchild must re-run"
+    );
+    assert_eq!(
+        std::fs::read_to_string(nested_parent.join("build/final_counter.txt")).unwrap(),
+        "2"
+    );
+}

@@ -166,8 +166,8 @@ pub struct OpContext<'a> {
     pub publish: bool,
     /// Whether publishing is suppressed (`--no-publish`).
     pub no_publish: bool,
-    /// Whether offline mode is active (`--offline` or `ARCFORM_OFFLINE`, including inside
-    /// `arc test`). Distinct from `assets.no_download` (`--no-download-assets`, packs-only).
+    /// Whether offline mode is active (`--offline` or `ARCFORM_OFFLINE`). Distinct from
+    /// `assets.no_download` (`--no-download-assets`, packs-only).
     pub offline: bool,
     /// Local asset pack options for the run (`--download-assets`, `--no-download-assets`,
     /// `--offline`, `--verify-assets`).

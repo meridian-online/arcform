@@ -499,9 +499,12 @@ fn table_fixture_sql(schema: &[String], table: &str, dest: &str) -> String {
 }
 
 /// Build the `arc run --force --no-publish --no-notify --source-dir <protocol_dir>` command
-/// for `copy`, with `ARCFORM_OFFLINE=1`, `--param` overrides, `history`, and `error_file`.
-/// Its failure is the text of the file `ARC_TEST_ERROR_FILE` names, and its standard error
-/// is read only as the fallback for a child that wrote no such file.
+/// for `copy`, with `--param` overrides, `history`, and `error_file`. Without forcing
+/// `ARCFORM_OFFLINE`, declared vetted DuckDB extensions and asset packs install as in
+/// `arc run`, while `plan_test` enforces the offline data-fetch boundary statically and any
+/// outer `ARCFORM_OFFLINE` setting still inherits naturally. Its failure is the text of
+/// the file `ARC_TEST_ERROR_FILE` names, and its standard error is read only as the
+/// fallback for a child that wrote no such file.
 fn build_child_command(
     executable: &Path,
     copy: &Path,
@@ -528,7 +531,6 @@ fn build_child_command(
     command
         .current_dir(copy)
         .env("NO_COLOR", "1")
-        .env("ARCFORM_OFFLINE", "1")
         .env(ERROR_FILE_ENV, error_file)
         .env_remove(PUBLISH_ENV)
         .env_remove(crate::manifest::TARGET_ENV)
@@ -865,7 +867,7 @@ LINE 1: SELECT error('x')\n         ^\n";
     }
 
     #[test]
-    fn child_command_passes_source_dir_no_publish_no_notify_and_offline() {
+    fn child_command_passes_force_source_dir_no_publish_no_notify_without_forcing_offline() {
         let dir = tempfile::tempdir().unwrap();
         let copy = dir.path().join("copy");
         let protocol_dir = dir.path().join("protocol");
@@ -892,6 +894,7 @@ LINE 1: SELECT error('x')\n         ^\n";
             .get_args()
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
+        assert!(args.contains(&"--force".to_string()), "{args:?}");
         assert!(args.contains(&"--no-publish".to_string()), "{args:?}");
         assert!(args.contains(&"--no-notify".to_string()), "{args:?}");
         let pos = args
@@ -916,7 +919,20 @@ LINE 1: SELECT error('x')\n         ^\n";
             })
             .collect();
         assert!(
-            envs.contains(&("ARCFORM_OFFLINE".into(), Some("1".into()))),
+            !envs.iter().any(|(k, _)| k == "ARCFORM_OFFLINE"),
+            "arc test must not inject or strip ARCFORM_OFFLINE: {envs:?}"
+        );
+        assert!(
+            envs.contains(&("NO_COLOR".into(), Some("1".into()))),
+            "{envs:?}"
+        );
+        assert!(envs.contains(&(PUBLISH_ENV.into(), None)), "{envs:?}");
+        assert!(
+            envs.contains(&(crate::manifest::TARGET_ENV.into(), None)),
+            "{envs:?}"
+        );
+        assert!(
+            envs.contains(&(MEASURE_HISTORY_ENV.into(), None)),
             "{envs:?}"
         );
     }
