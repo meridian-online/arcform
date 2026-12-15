@@ -403,9 +403,29 @@ fn child_has_external_freshness_inner(
     active_path: &mut BTreeSet<PathBuf>,
     depth: usize,
 ) -> Result<bool> {
+    let remote_connection_names: BTreeSet<&str> = manifest
+        .connections
+        .iter()
+        .filter(|(_, conn)| {
+            !conn.r#type.is_local_file(conn.path.as_deref())
+                || (conn.r#type == crate::connection::ConnectionType::Ducklake
+                    && conn
+                        .options
+                        .get("data_path")
+                        .is_some_and(|dp| !conn.r#type.is_local_file(Some(dp))))
+        })
+        .map(|(name, _)| name.as_str())
+        .collect();
+
     let mut skipped_publish_steps = BTreeSet::new();
     for step in &manifest.steps {
-        if step.command.is_some() || !step.preconditions.is_empty() {
+        if step.command.is_some()
+            || !step.preconditions.is_empty()
+            || step
+                .connection
+                .as_deref()
+                .is_some_and(|name| remote_connection_names.contains(name))
+        {
             return Ok(true);
         }
         if let Some(op_ref) = step.op.as_deref() {
@@ -519,6 +539,50 @@ fn child_has_external_freshness_inner(
             })
         {
             return Ok(true);
+        }
+    }
+
+    let connections = crate::connection::connection_catalog(manifest);
+    for hook in [
+        &manifest.hooks.on_init,
+        &manifest.hooks.on_success,
+        &manifest.hooks.on_failure,
+        &manifest.hooks.on_exit,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if hook.command.is_some()
+            || hook
+                .connection
+                .as_deref()
+                .is_some_and(|name| remote_connection_names.contains(name))
+        {
+            return Ok(true);
+        }
+        if let Some(op_ref) = hook.op.as_deref() {
+            let op = crate::operator::resolve(op_ref)?;
+            let with = hook.with.as_ref().unwrap_or(&Value::Null);
+            if op.name() == NAME || op.ingress() || op.always_runs_for(with) {
+                return Ok(true);
+            }
+        }
+        if let Some(sql_path) = hook.sql.as_deref() {
+            let Ok(sql_content) = std::fs::read_to_string(canon_source.join(sql_path)) else {
+                return Ok(true);
+            };
+            let Ok(step_sql) =
+                crate::asset::read_step_sql(manifest, hook, &sql_content, None, &connections)
+            else {
+                return Ok(true);
+            };
+            let assets = step_sql.merged();
+            if assets.inputs.iter().chain(&assets.outputs).any(|asset| {
+                assets.kinds.get(asset) == Some(&AssetKind::Remote)
+                    || remote_ducklake_catalogs.contains(&asset.to_lowercase())
+            }) {
+                return Ok(true);
+            }
         }
     }
 
@@ -1979,6 +2043,73 @@ steps:
             ),
             ExtraConfigHash::AlwaysStale
         );
+
+        // 8. Child lifecycle hooks:
+        //    (a) on_init command: hook -> AlwaysStale.
+        let hook_cmd = tmp.path().join("hook_cmd");
+        write_file(
+            &hook_cmd.join("arcform.yaml"),
+            "name: hook_cmd\noutputs:\n  - build/out.parquet\nhooks:\n  on_init:\n    name: refresh\n    command: echo hi > build/raw.txt\nsteps:\n  - name: s\n    sql: models/s.sql\n",
+        );
+        write_file(
+            &hook_cmd.join("models/s.sql"),
+            "COPY (SELECT 1 AS n) TO 'build/out.parquet' (FORMAT parquet);\n",
+        );
+        assert_eq!(
+            RunProtocol.extra_config_hash(
+                &yaml("protocol: ../hook_cmd\noutputs:\n  build/out.parquet: build/out.parquet\n"),
+                &parent
+            ),
+            ExtraConfigHash::AlwaysStale
+        );
+
+        //    (b) on_init sql: hook reading a remote URL -> AlwaysStale.
+        let hook_remote_sql = tmp.path().join("hook_remote_sql");
+        write_file(
+            &hook_remote_sql.join("arcform.yaml"),
+            "name: hook_remote_sql\noutputs:\n  - build/out.parquet\nhooks:\n  on_init:\n    name: fetch_hook\n    sql: hooks/init.sql\nsteps:\n  - name: s\n    sql: models/s.sql\n",
+        );
+        write_file(
+            &hook_remote_sql.join("hooks/init.sql"),
+            "CREATE TABLE staged AS SELECT * FROM read_csv('https://example.com/feed.csv');\n",
+        );
+        write_file(
+            &hook_remote_sql.join("models/s.sql"),
+            "COPY (SELECT 1 AS n) TO 'build/out.parquet' (FORMAT parquet);\n",
+        );
+        assert_eq!(
+            RunProtocol.extra_config_hash(
+                &yaml(
+                    "protocol: ../hook_remote_sql\noutputs:\n  build/out.parquet: build/out.parquet\n"
+                ),
+                &parent
+            ),
+            ExtraConfigHash::AlwaysStale
+        );
+
+        //    (c) on_init local-only sql: hook -> still Digest.
+        let hook_local_sql = tmp.path().join("hook_local_sql");
+        write_file(
+            &hook_local_sql.join("arcform.yaml"),
+            "name: hook_local_sql\noutputs:\n  - build/out.parquet\nhooks:\n  on_init:\n    name: setup_hook\n    sql: hooks/init.sql\nsteps:\n  - name: s\n    sql: models/s.sql\n",
+        );
+        write_file(
+            &hook_local_sql.join("hooks/init.sql"),
+            "CREATE TABLE IF NOT EXISTS audit (n INTEGER);\n",
+        );
+        write_file(
+            &hook_local_sql.join("models/s.sql"),
+            "COPY (SELECT 1 AS n) TO 'build/out.parquet' (FORMAT parquet);\n",
+        );
+        assert!(matches!(
+            RunProtocol.extra_config_hash(
+                &yaml(
+                    "protocol: ../hook_local_sql\noutputs:\n  build/out.parquet: build/out.parquet\n"
+                ),
+                &parent
+            ),
+            ExtraConfigHash::Digest(_)
+        ));
     }
 
     #[test]
