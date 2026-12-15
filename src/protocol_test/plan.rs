@@ -2,15 +2,16 @@
 //! steps never run, and whether anything left would reach the network.
 
 use std::collections::BTreeSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use indexmap::IndexMap;
 
 use crate::asset::{AssetGraph, StepAssets};
 use crate::asset_kind::{AssetKind, is_remote};
-use crate::manifest::{Manifest, Step};
-use crate::operator::Operator;
+use crate::manifest::{InputKind, Manifest, Step, normalize_declared_path};
+use crate::operator::{Operator, RunProtocolConfig};
 use crate::record::leaves_the_folder;
+use crate::subflow::{MAX_SUBFLOW_DEPTH, ProtocolRef, parse_protocol_ref};
 
 use super::ProtocolTest;
 
@@ -64,16 +65,33 @@ pub(crate) struct Placement {
     pub statements: Option<String>,
 }
 
+/// What a `fixtures:` key resolved to.
+enum FixtureTarget<'a> {
+    Step {
+        step: &'a Step,
+        output: String,
+        dest: String,
+    },
+    Input {
+        slot: &'a str,
+        dest: String,
+    },
+}
+
 /// Work out what `test` replaces and removes in the Protocol whose manifest and graph
 /// are given, or the refusal that makes it a failing test.
 ///
 /// A fixture key is a step name first, then an output path (matched whatever its
-/// case). A step-name key needs a step that writes exactly one file; an output-path key
-/// needs a step that writes that file, and every file that step writes must then be
-/// keyed, since a fixtured step does not run. A fixture stands in for a file, so a step
-/// that makes a table cannot have one, and a publishing step never runs in a test, so
-/// it cannot have one either. What is left must not reach the network: a fetch step
-/// with no fixture, or a SQL step reading or writing a URL, refuses the test.
+/// case), and then a declared `inputs:` slot (by slot name or normalised path, matched
+/// case-insensitively). A step-name key needs a step that writes exactly one file; an
+/// output-path key needs a step that writes that file, and every file that step writes
+/// must then be keyed, since a fixtured step does not run. An input key places the
+/// fixture at that slot's declared path without removing any step. A fixture stands in for
+/// a file, so a step that makes a table, a directory input, and a publishing step (which
+/// never runs in a test) cannot have one. What is left must not reach the network: a fetch
+/// step with no fixture, a SQL step reading or writing a URL, or an unfixtured
+/// `run_protocol` step whose local child (recursively) fails those invariants or is a
+/// registry reference refuses the test.
 ///
 /// Nothing a fixture or a step arc runs writes may land outside the folder: a fixture
 /// whose output path, or a path a kept `sql:`, `check:`, `measure:` or `op:` step, a
@@ -91,15 +109,7 @@ pub(crate) fn plan_test(
     test: &ProtocolTest,
 ) -> std::result::Result<TestPlan, String> {
     let no_assets = StepAssets::default();
-    let assets = |step: &Step| graph.steps.get(&step.name).unwrap_or(&no_assets);
-    let declared = |step: &Step, lowered: &str| {
-        assets(step)
-            .declared_case
-            .get(lowered)
-            .and_then(|spellings| spellings.iter().next())
-            .cloned()
-            .unwrap_or_else(|| lowered.to_string())
-    };
+    let assets = |step: &Step| step_assets(graph, step, &no_assets);
     let file_outputs = |step: &Step| -> Vec<String> {
         let a = assets(step);
         a.produces
@@ -127,27 +137,32 @@ pub(crate) fn plan_test(
                 "fixture '{key}': step '{}' makes the table {}, and a fixture stands in for a \
                  file; give the fixture to the step that writes the file it reads",
                 step.name,
-                declared(step, table)
+                declared_case(a, table)
             ));
         }
         Ok(())
     };
 
-    // Each fixtured step, with the lowercased outputs its fixtures stand in for.
+    // Each fixtured step (with the lowercased outputs its fixtures stand in for) and each
+    // fixtured input slot.
     let mut keyed: IndexMap<&str, BTreeSet<String>> = IndexMap::new();
+    let mut keyed_inputs: BTreeSet<&str> = BTreeSet::new();
     let mut placements = Vec::new();
     for (key, fixture) in &test.fixtures {
-        let (step, output) = if let Some(step) = manifest.steps.iter().find(|s| s.name == *key) {
+        let target = if let Some(step) = manifest.steps.iter().find(|s| s.name == *key) {
             refuse_unfixturable(key, step)?;
-            match file_outputs(step).as_slice() {
-                [one] => (step, one.clone()),
+            let output = match file_outputs(step).as_slice() {
+                [one] => one.clone(),
                 [] => {
                     return Err(format!(
                         "fixture '{key}': step '{key}' writes no file for a fixture to stand in for"
                     ));
                 }
                 many => {
-                    let list: Vec<String> = many.iter().map(|p| declared(step, p)).collect();
+                    let list: Vec<String> = many
+                        .iter()
+                        .map(|p| declared_case(assets(step), p))
+                        .collect();
                     return Err(format!(
                         "fixture '{key}': step '{key}' writes {} files ({}); key a fixture by \
                          each output path instead",
@@ -155,38 +170,81 @@ pub(crate) fn plan_test(
                         list.join(", ")
                     ));
                 }
-            }
+            };
+            let dest = declared_case(assets(step), &output);
+            FixtureTarget::Step { step, output, dest }
         } else {
             let lowered = key.to_lowercase();
-            let Some(step) = manifest
+            if let Some(step) = manifest
                 .steps
                 .iter()
                 .find(|s| assets(s).produces.contains(&lowered))
-            else {
+            {
+                refuse_unfixturable(key, step)?;
+                let a = assets(step);
+                if a.declared_kind.get(&lowered) != Some(&AssetKind::File) {
+                    return Err(format!(
+                        "fixture '{key}': step '{}' does not write it as a single file, which is \
+                         what a fixture stands in for",
+                        step.name
+                    ));
+                }
+                let dest = declared_case(a, &lowered);
+                FixtureTarget::Step {
+                    step,
+                    output: lowered,
+                    dest,
+                }
+            } else if let Some((slot, spec)) =
+                manifest.inputs.get_key_value(key.as_str()).or_else(|| {
+                    let norm_key = normalize_declared_path(key);
+                    manifest.inputs.iter().find(|(_, spec)| {
+                        norm_key.eq_ignore_ascii_case(&normalize_declared_path(&spec.path))
+                    })
+                })
+            {
+                if spec.kind == InputKind::Directory {
+                    return Err(format!(
+                        "fixture '{key}': input '{slot}' is a directory, not a single file, which \
+                         is what a fixture stands in for"
+                    ));
+                }
+                FixtureTarget::Input {
+                    slot: slot.as_str(),
+                    dest: spec.path.clone(),
+                }
+            } else {
                 return Err(format!(
-                    "fixture '{key}' is neither a step nor a file a step writes"
-                ));
-            };
-            refuse_unfixturable(key, step)?;
-            if assets(step).declared_kind.get(&lowered) != Some(&AssetKind::File) {
-                return Err(format!(
-                    "fixture '{key}': step '{}' does not write it as a single file, which is \
-                     what a fixture stands in for",
-                    step.name
+                    "fixture '{key}' is neither a step nor a file a step writes or a declared input"
                 ));
             }
-            (step, lowered)
         };
-        let dest = declared(step, &output);
-        if leaves_the_folder(&dest) {
-            return Err(fixture_outside(key, &dest));
-        }
-        if !keyed.entry(&step.name).or_default().insert(output) {
-            return Err(format!(
-                "fixture '{key}': {dest} of step '{}' already has a fixture",
-                step.name
-            ));
-        }
+
+        let dest = match target {
+            FixtureTarget::Step { step, output, dest } => {
+                if leaves_the_folder(&dest) {
+                    return Err(fixture_outside(key, &dest));
+                }
+                if !keyed.entry(&step.name).or_default().insert(output) {
+                    return Err(format!(
+                        "fixture '{key}': {dest} of step '{}' already has a fixture",
+                        step.name
+                    ));
+                }
+                dest
+            }
+            FixtureTarget::Input { slot, dest } => {
+                if leaves_the_folder(&dest) {
+                    return Err(fixture_outside(key, &dest));
+                }
+                if !keyed_inputs.insert(slot) {
+                    return Err(format!(
+                        "fixture '{key}': {dest} of input '{slot}' already has a fixture"
+                    ));
+                }
+                dest
+            }
+        };
         placements.push(Placement {
             key: key.clone(),
             fixture: fixture.clone(),
@@ -200,10 +258,11 @@ pub(crate) fn plan_test(
         let Some(outputs) = keyed.get(step.name.as_str()) else {
             continue;
         };
+        let a = assets(step);
         let missing: Vec<String> = file_outputs(step)
             .iter()
             .filter(|p| !outputs.contains(*p))
-            .map(|p| declared(step, p))
+            .map(|p| declared_case(a, p))
             .collect();
         if !missing.is_empty() {
             return Err(format!(
@@ -217,10 +276,88 @@ pub(crate) fn plan_test(
 
     let mut removed_steps = Vec::new();
     let mut writes = Vec::new();
+    let mut active_path = BTreeSet::new();
+    if let Ok(canon_dir) = std::fs::canonicalize(dir) {
+        active_path.insert(canon_dir);
+    }
+    inspect_protocol(
+        manifest,
+        graph,
+        dir,
+        Some(RemovalTracker {
+            fixtured: &keyed,
+            removed_steps: &mut removed_steps,
+        }),
+        &mut writes,
+        &mut active_path,
+        0,
+    )?;
+
+    // A break is SQL the engine runs too, so it is read and refused the same way.
+    for (key, statements) in &test.breaks {
+        let read = crate::introspect::read_sql_for_engine(statements, &manifest.engine);
+        let assets = read.merged();
+        let who = format!("the break of {key}");
+        refuse_remote(
+            &who,
+            assets.inputs.into_iter(),
+            assets.outputs.iter().cloned(),
+        )?;
+        for path in assets
+            .outputs
+            .iter()
+            .filter(|p| is_path(assets.kinds.get(*p)))
+        {
+            keep_inside(&mut writes, &who, path.clone())?;
+        }
+    }
+
+    Ok(TestPlan {
+        removed_steps,
+        placements,
+        writes,
+    })
+}
+
+fn step_assets<'a>(graph: &'a AssetGraph, step: &Step, empty: &'a StepAssets) -> &'a StepAssets {
+    graph.steps.get(&step.name).unwrap_or(empty)
+}
+
+fn declared_case(assets: &StepAssets, lowered: &str) -> String {
+    assets
+        .declared_case
+        .get(lowered)
+        .and_then(|spellings| spellings.iter().next())
+        .cloned()
+        .unwrap_or_else(|| lowered.to_string())
+}
+
+struct RemovalTracker<'a> {
+    fixtured: &'a IndexMap<&'a str, BTreeSet<String>>,
+    removed_steps: &'a mut Vec<String>,
+}
+
+/// Inspect a Protocol's kept steps, `run_protocol` children (recursively), and `sql:` hooks
+/// for offline and write-containment invariants.
+fn inspect_protocol(
+    manifest: &Manifest,
+    graph: &AssetGraph,
+    dir: &Path,
+    mut removed: Option<RemovalTracker<'_>>,
+    writes: &mut Vec<Write>,
+    active_path: &mut BTreeSet<PathBuf>,
+    depth: usize,
+) -> std::result::Result<(), String> {
+    let empty_assets = StepAssets::default();
     for step in &manifest.steps {
         let op = operator(step);
-        if keyed.contains_key(step.name.as_str()) || op.is_some_and(|op| op.publishes()) {
-            removed_steps.push(step.name.clone());
+        let is_fixtured = removed
+            .as_ref()
+            .is_some_and(|tracker| tracker.fixtured.contains_key(step.name.as_str()));
+        if is_fixtured || op.is_some_and(|op| op.publishes()) {
+            if let Some(tracker) = removed.as_mut() {
+                tracker.removed_steps.push(step.name.clone());
+            }
             continue;
         }
         if let Some(op) = op.filter(|op| op.ingress()) {
@@ -234,25 +371,27 @@ pub(crate) fn plan_test(
         // A step DuckDB runs reads and writes what its SQL names; a URL there is the
         // network.
         let who = format!("step '{}'", step.name);
+        let a = step_assets(graph, step, &empty_assets);
         if step.sql.is_some() || step.is_check() || step.is_measure() {
-            let a = assets(step);
             refuse_remote(
                 &who,
-                a.reads.iter().map(|r| declared(step, r)),
-                a.produces.iter().map(|p| declared(step, p)),
+                a.reads.iter().map(|r| declared_case(a, r)),
+                a.produces.iter().map(|p| declared_case(a, p)),
             )?;
         }
         // A path a step arc runs writes must stay in the copy. A `command:` step's writes
         // are its own: arc cannot see them, so what it declares is not held to this.
         if step.sql.is_some() || step.is_check() || step.is_measure() || step.op.is_some() {
-            let a = assets(step);
             for path in a
                 .produces
                 .iter()
                 .filter(|p| is_path(a.declared_kind.get(*p)))
             {
-                keep_inside(&mut writes, &who, declared(step, path))?;
+                keep_inside(writes, &who, declared_case(a, path))?;
             }
+        }
+        if op.is_some_and(|op| op.name() == "run_protocol") {
+            inspect_live_child_step(step, dir, active_path, depth)?;
         }
     }
 
@@ -293,33 +432,103 @@ pub(crate) fn plan_test(
             .iter()
             .filter(|p| is_path(assets.kinds.get(*p)))
         {
-            keep_inside(&mut writes, &who, path.clone())?;
+            keep_inside(writes, &who, path.clone())?;
         }
     }
 
-    // A break is SQL the engine runs too, so it is read and refused the same way.
-    for (key, statements) in &test.breaks {
-        let read = crate::introspect::read_sql_for_engine(statements, &manifest.engine);
-        let assets = read.merged();
-        let who = format!("the break of {key}");
-        refuse_remote(
-            &who,
-            assets.inputs.into_iter(),
-            assets.outputs.iter().cloned(),
-        )?;
-        for path in assets
-            .outputs
-            .iter()
-            .filter(|p| is_path(assets.kinds.get(*p)))
-        {
-            keep_inside(&mut writes, &who, path.clone())?;
+    Ok(())
+}
+
+/// Recursively load and inspect the child Protocol of an unfixtured `run_protocol` step.
+fn inspect_live_child_step(
+    step: &Step,
+    dir: &Path,
+    active_path: &mut BTreeSet<PathBuf>,
+    depth: usize,
+) -> std::result::Result<(), String> {
+    let with = step.with.as_ref().unwrap_or(&serde_yaml::Value::Null);
+    let cfg = RunProtocolConfig::parse_and_validate(with)
+        .map_err(|e| format!("step '{}': {e}", step.name))?;
+    let proto_ref =
+        parse_protocol_ref(&cfg.protocol).map_err(|e| format!("step '{}': {e}", step.name))?;
+    let rel = match proto_ref {
+        ProtocolRef::Registry {
+            namespace,
+            name,
+            revision,
+        } => {
+            let display = match revision {
+                Some(rev) => format!("{namespace}/{name}@{rev}"),
+                None => format!("{namespace}/{name}"),
+            };
+            return Err(format!(
+                "step '{}': live registry child protocol '{display}' cannot run in offline \
+                 `arc test`; give this step a fixture under fixtures:",
+                step.name
+            ));
         }
+        ProtocolRef::Local(rel) => rel,
+    };
+
+    if depth >= MAX_SUBFLOW_DEPTH {
+        return Err(format!(
+            "step '{}': maximum subflow nesting depth ({MAX_SUBFLOW_DEPTH}) exceeded",
+            step.name
+        ));
     }
 
-    Ok(TestPlan {
-        removed_steps,
-        placements,
-        writes,
+    let candidate = dir.join(&rel);
+    let canon_child = std::fs::canonicalize(&candidate).map_err(|e| {
+        format!(
+            "step '{}' (subflow '{rel}'): cannot resolve {}: {e}",
+            step.name,
+            candidate.display()
+        )
+    })?;
+    if !canon_child.is_dir() {
+        return Err(format!(
+            "step '{}' (subflow '{rel}'): '{}' is not a directory",
+            step.name,
+            canon_child.display()
+        ));
+    }
+    if active_path.contains(&canon_child) {
+        return Err(format!(
+            "step '{}' (subflow '{rel}'): subflow cycle detected at '{}'",
+            step.name,
+            canon_child.display()
+        ));
+    }
+
+    let child_manifest = Manifest::load(&canon_child)
+        .map_err(|e| format!("step '{}' (subflow '{rel}'): {e}", step.name))?;
+    child_manifest
+        .refuse_engine_arc_cannot_run(false)
+        .map_err(|e| {
+            format!(
+                "step '{}' (child protocol '{}'): {e}",
+                step.name, child_manifest.name
+            )
+        })?;
+    let child_graph = AssetGraph::build(&child_manifest, &canon_child);
+
+    let mut child_writes = Vec::new();
+    active_path.insert(canon_child.clone());
+    let child_res = inspect_protocol(
+        &child_manifest,
+        &child_graph,
+        &canon_child,
+        None,
+        &mut child_writes,
+        active_path,
+        depth + 1,
+    );
+    active_path.remove(&canon_child);
+    child_res.map_err(|e| {
+        format!(
+            "step '{}' (child protocol '{}'): {e}",
+            step.name, child_manifest.name
+        )
     })
 }
 
@@ -749,5 +958,439 @@ mod tests {
                 Some("DELETE FROM fixture WHERE row = 1")
             )]
         );
+    }
+
+    #[test]
+    fn plan_test_fixtures_manifest_input_by_slot_name_or_path() {
+        let yaml = "\
+name: consumer
+inputs:
+  raw_orders:
+    path: build/in/Orders.csv
+  parts_dir:
+    path: build/parts
+    kind: directory
+steps:
+  - name: transform
+    command: \"true\"
+";
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = Manifest::from_yaml_str(yaml).unwrap();
+        let graph = AssetGraph::build(&manifest, dir.path());
+
+        // 1. Match by exact input slot name.
+        let by_slot = test_with(
+            &[("raw_orders", "testdata/orders.csv")],
+            &[("raw_orders", "DELETE FROM fixture WHERE id = 1;")],
+        );
+        let p = plan_test(&manifest, &graph, dir.path(), &by_slot).unwrap();
+        assert!(p.removed_steps.is_empty(), "{:?}", p.removed_steps);
+        assert_eq!(
+            p.placements,
+            [placement(
+                "raw_orders",
+                "testdata/orders.csv",
+                "build/in/Orders.csv",
+                Some("DELETE FROM fixture WHERE id = 1;")
+            )]
+        );
+
+        // 2. Match by case-insensitive normalised input path.
+        let by_path = test_with(&[("./build/in/orders.csv", "testdata/orders.csv")], &[]);
+        let p = plan_test(&manifest, &graph, dir.path(), &by_path).unwrap();
+        assert!(p.removed_steps.is_empty(), "{:?}", p.removed_steps);
+        assert_eq!(
+            p.placements,
+            [placement(
+                "./build/in/orders.csv",
+                "testdata/orders.csv",
+                "build/in/Orders.csv",
+                None
+            )]
+        );
+
+        // 3. Duplicate placement targeting the same input slot (slot name + path) is refused.
+        let dup = test_with(
+            &[
+                ("raw_orders", "testdata/a.csv"),
+                ("build/in/orders.csv", "testdata/b.csv"),
+            ],
+            &[],
+        );
+        let err = plan_test(&manifest, &graph, dir.path(), &dup).unwrap_err();
+        assert!(
+            err.contains("raw_orders") && err.contains("already has a fixture"),
+            "{err}"
+        );
+
+        // 4. Directory input slot is refused for file fixtures.
+        let dir_input = test_with(&[("parts_dir", "testdata/part.parquet")], &[]);
+        let err = plan_test(&manifest, &graph, dir.path(), &dir_input).unwrap_err();
+        assert!(
+            err.contains("parts_dir") && err.contains("directory"),
+            "{err}"
+        );
+    }
+
+    fn write_protocol(dir: &Path, yaml: &str, files: &[(&str, &str)]) {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join("arcform.yaml"), yaml).unwrap();
+        for (rel, body) in files {
+            let full = dir.join(rel);
+            std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+            std::fs::write(full, body).unwrap();
+        }
+    }
+
+    #[test]
+    fn plan_test_live_child_refuses_ingress_remote_sql_remote_hooks_and_escape_writes() {
+        use crate::duckdb_lineage::recorded_steps::{RANGE, URL_BARE, URL_COPY};
+        use crate::introspect::test_reading;
+
+        // 1. Child with op.ingress() is refused.
+        {
+            let root = tempfile::tempdir().unwrap();
+            let parent = root.path().join("parent");
+            let child = root.path().join("child");
+            write_protocol(
+                &parent,
+                "name: parent\nsteps:\n  - name: call_child\n    op: run_protocol@1\n    with:\n      protocol: ../child\n",
+                &[],
+            );
+            write_protocol(&child, &format!("name: child\nsteps:\n{FETCH}"), &[]);
+            let manifest = Manifest::load(&parent).unwrap();
+            let graph = AssetGraph::build(&manifest, &parent);
+            let err = plan_test(&manifest, &graph, &parent, &test_with(&[], &[])).unwrap_err();
+            assert!(
+                err.contains("call_child") && err.contains("http_fetch"),
+                "{err}"
+            );
+        }
+
+        // 2. Child SQL step reading remote URL is refused.
+        {
+            let root = tempfile::tempdir().unwrap();
+            let parent = root.path().join("parent");
+            let child = root.path().join("child");
+            write_protocol(
+                &parent,
+                "name: parent\nsteps:\n  - name: call_child\n    op: run_protocol@1\n    with:\n      protocol: ../child\n",
+                &[],
+            );
+            write_protocol(
+                &child,
+                "name: child\nsteps:\n  - name: load\n    sql: load.sql\n",
+                &[("load.sql", URL_BARE)],
+            );
+            let err = test_reading::with(test_reading::recorded, || {
+                let manifest = Manifest::load(&parent).unwrap();
+                let graph = AssetGraph::build(&manifest, &parent);
+                plan_test(&manifest, &graph, &parent, &test_with(&[], &[]))
+            })
+            .unwrap_err();
+            assert!(err.contains("https://x.org/a.csv"), "{err}");
+        }
+
+        // 3. Child SQL step writing remote URL is refused.
+        {
+            let root = tempfile::tempdir().unwrap();
+            let parent = root.path().join("parent");
+            let child = root.path().join("child");
+            write_protocol(
+                &parent,
+                "name: parent\nsteps:\n  - name: call_child\n    op: run_protocol@1\n    with:\n      protocol: ../child\n",
+                &[],
+            );
+            write_protocol(
+                &child,
+                "name: child\nsteps:\n  - name: export\n    sql: export.sql\n",
+                &[("export.sql", URL_COPY)],
+            );
+            let err = test_reading::with(test_reading::recorded, || {
+                let manifest = Manifest::load(&parent).unwrap();
+                let graph = AssetGraph::build(&manifest, &parent);
+                plan_test(&manifest, &graph, &parent, &test_with(&[], &[]))
+            })
+            .unwrap_err();
+            assert!(err.contains("s3://b/out.parquet"), "{err}");
+        }
+
+        // 4. Child sql: hook reading/writing remote URL is refused.
+        {
+            let root = tempfile::tempdir().unwrap();
+            let parent = root.path().join("parent");
+            let child = root.path().join("child");
+            write_protocol(
+                &parent,
+                "name: parent\nsteps:\n  - name: call_child\n    op: run_protocol@1\n    with:\n      protocol: ../child\n",
+                &[],
+            );
+            write_protocol(
+                &child,
+                "name: child\nhooks:\n  on_init:\n    name: setup\n    sql: hook.sql\nsteps:\n  - name: s\n    command: \"true\"\n",
+                &[("hook.sql", URL_BARE)],
+            );
+            let err = test_reading::with(test_reading::recorded, || {
+                let manifest = Manifest::load(&parent).unwrap();
+                let graph = AssetGraph::build(&manifest, &parent);
+                plan_test(&manifest, &graph, &parent, &test_with(&[], &[]))
+            })
+            .unwrap_err();
+            assert!(
+                err.contains("hook 'on_init'") && err.contains("https://x.org/a.csv"),
+                "{err}"
+            );
+        }
+
+        // 5. Child sql: hook writing outside child folder is refused.
+        {
+            let root = tempfile::tempdir().unwrap();
+            let parent = root.path().join("parent");
+            let child = root.path().join("child");
+            write_protocol(
+                &parent,
+                "name: parent\nsteps:\n  - name: call_child\n    op: run_protocol@1\n    with:\n      protocol: ../child\n",
+                &[],
+            );
+            write_protocol(
+                &child,
+                "name: child\nhooks:\n  on_exit:\n    name: dump\n    sql: hook.sql\nsteps:\n  - name: s\n    command: \"true\"\n",
+                &[("hook.sql", "COPY (SELECT 1 AS x) TO '../escape.csv';")],
+            );
+            let manifest = Manifest::load(&parent).unwrap();
+            let graph = AssetGraph::build(&manifest, &parent);
+            let err = plan_test(&manifest, &graph, &parent, &test_with(&[], &[])).unwrap_err();
+            assert!(
+                err.contains("hook 'on_exit'") && err.contains("../escape.csv"),
+                "{err}"
+            );
+        }
+
+        // 6. Child kept step produces: outside child folder is refused.
+        {
+            let root = tempfile::tempdir().unwrap();
+            let parent = root.path().join("parent");
+            let child = root.path().join("child");
+            write_protocol(
+                &parent,
+                "name: parent\nsteps:\n  - name: call_child\n    op: run_protocol@1\n    with:\n      protocol: ../child\n",
+                &[],
+            );
+            write_protocol(
+                &child,
+                "name: child\nsteps:\n  - name: export\n    op: parquet_export@1\n    with:\n      input: t\n      dest: ../escape.parquet\n",
+                &[],
+            );
+            let manifest = Manifest::load(&parent).unwrap();
+            let graph = AssetGraph::build(&manifest, &parent);
+            let err = plan_test(&manifest, &graph, &parent, &test_with(&[], &[])).unwrap_err();
+            assert!(
+                err.contains("step 'export'") && err.contains("../escape.parquet"),
+                "{err}"
+            );
+        }
+
+        // 7. Child non-DuckDB engine holding SQL is refused.
+        {
+            let root = tempfile::tempdir().unwrap();
+            let parent = root.path().join("parent");
+            let child = root.path().join("child");
+            write_protocol(
+                &parent,
+                "name: parent\nsteps:\n  - name: call_child\n    op: run_protocol@1\n    with:\n      protocol: ../child\n",
+                &[],
+            );
+            write_protocol(
+                &child,
+                "name: child\nengine: postgres\nsteps:\n  - name: m\n    sql: m.sql\n",
+                &[("m.sql", "CREATE TABLE t AS SELECT 1 AS k;")],
+            );
+            let manifest = Manifest::load(&parent).unwrap();
+            let graph = AssetGraph::build(&manifest, &parent);
+            let err = plan_test(&manifest, &graph, &parent, &test_with(&[], &[])).unwrap_err();
+            assert!(err.contains("postgres"), "{err}");
+        }
+
+        // 8. Cycle detection refuses A -> B -> A, while diamond calls to the same child succeed.
+        {
+            let root = tempfile::tempdir().unwrap();
+            let a = root.path().join("a");
+            let b = root.path().join("b");
+            write_protocol(
+                &a,
+                "name: a\nsteps:\n  - name: call_b\n    op: run_protocol@1\n    with:\n      protocol: ../b\n",
+                &[],
+            );
+            write_protocol(
+                &b,
+                "name: b\nsteps:\n  - name: call_a\n    op: run_protocol@1\n    with:\n      protocol: ../a\n",
+                &[],
+            );
+            let manifest = Manifest::load(&a).unwrap();
+            let graph = AssetGraph::build(&manifest, &a);
+            let err = plan_test(&manifest, &graph, &a, &test_with(&[], &[])).unwrap_err();
+            assert!(err.contains("cycle"), "{err}");
+        }
+        {
+            let root = tempfile::tempdir().unwrap();
+            let parent = root.path().join("parent");
+            let left = root.path().join("left");
+            let right = root.path().join("right");
+            let shared = root.path().join("shared");
+            write_protocol(
+                &parent,
+                "name: parent\nsteps:\n  - name: l\n    op: run_protocol@1\n    with:\n      protocol: ../left\n  - name: r\n    op: run_protocol@1\n    with:\n      protocol: ../right\n",
+                &[],
+            );
+            write_protocol(
+                &left,
+                "name: left\nsteps:\n  - name: s\n    op: run_protocol@1\n    with:\n      protocol: ../shared\n",
+                &[],
+            );
+            write_protocol(
+                &right,
+                "name: right\nsteps:\n  - name: s\n    op: run_protocol@1\n    with:\n      protocol: ../shared\n",
+                &[],
+            );
+            write_protocol(
+                &shared,
+                &format!("name: shared\nsteps:\n  - name: gen\n    sql: gen.sql\n{PUBLISH}"),
+                &[("gen.sql", RANGE)],
+            );
+            let plan = test_reading::with(test_reading::recorded, || {
+                let manifest = Manifest::load(&parent).unwrap();
+                let graph = AssetGraph::build(&manifest, &parent);
+                plan_test(&manifest, &graph, &parent, &test_with(&[], &[]))
+            })
+            .unwrap();
+            assert!(plan.removed_steps.is_empty());
+        }
+
+        // 9. Unfixtured registry ref is refused cleanly with suggestion to fixture the step.
+        {
+            let root = tempfile::tempdir().unwrap();
+            let parent = root.path().join("parent");
+            write_protocol(
+                &parent,
+                "name: parent\nsteps:\n  - name: reg\n    op: run_protocol@1\n    with:\n      protocol: org/child@v1\n",
+                &[],
+            );
+            let manifest = Manifest::load(&parent).unwrap();
+            let graph = AssetGraph::build(&manifest, &parent);
+            let err = plan_test(&manifest, &graph, &parent, &test_with(&[], &[])).unwrap_err();
+            assert!(err.contains("registry") && err.contains("fixture"), "{err}");
+        }
+
+        // 10. Nested child (A -> B -> C) recursively inspects C and refuses C's http_fetch.
+        {
+            let root = tempfile::tempdir().unwrap();
+            let a = root.path().join("a");
+            let b = root.path().join("b");
+            let c = root.path().join("c");
+            write_protocol(
+                &a,
+                "name: a\nsteps:\n  - name: call_b\n    op: run_protocol@1\n    with:\n      protocol: ../b\n",
+                &[],
+            );
+            write_protocol(
+                &b,
+                "name: b\nsteps:\n  - name: call_c\n    op: run_protocol@1\n    with:\n      protocol: ../c\n",
+                &[],
+            );
+            write_protocol(&c, &format!("name: c\nsteps:\n{FETCH}"), &[]);
+            let manifest = Manifest::load(&a).unwrap();
+            let graph = AssetGraph::build(&manifest, &a);
+            let err = plan_test(&manifest, &graph, &a, &test_with(&[], &[])).unwrap_err();
+            assert!(
+                err.contains("call_b") && err.contains("call_c") && err.contains("http_fetch"),
+                "{err}"
+            );
+        }
+    }
+
+    #[test]
+    fn plan_test_fixtured_run_protocol_step_removes_step_and_allows_ingress_in_child() {
+        let root = tempfile::tempdir().unwrap();
+        let parent = root.path().join("parent");
+        let child = root.path().join("child");
+        write_protocol(
+            &parent,
+            "\
+name: parent
+steps:
+  - name: sub
+    op: run_protocol@1
+    with:
+      protocol: ../child
+      outputs:
+        build/raw/a.csv: build/child_a.csv
+  - name: reg
+    op: run_protocol@1
+    with:
+      protocol: org/remote_child@v1
+      outputs:
+        build/a.csv: build/reg_a.csv
+",
+            &[],
+        );
+        // Child uses http_fetch@1, which would fail live child inspection if not fixtured.
+        write_protocol(
+            &child,
+            &format!("name: child\noutputs: [build/raw/a.csv]\nsteps:\n{FETCH}"),
+            &[],
+        );
+
+        let manifest = Manifest::load(&parent).unwrap();
+        let graph = AssetGraph::build(&manifest, &parent);
+        let test = test_with(
+            &[
+                ("sub", "testdata/child_a.csv"),
+                ("reg", "testdata/reg_a.csv"),
+            ],
+            &[],
+        );
+        let plan = plan_test(&manifest, &graph, &parent, &test).unwrap();
+        assert_eq!(plan.removed_steps, ["sub", "reg"]);
+        assert_eq!(
+            plan.placements,
+            [
+                placement("sub", "testdata/child_a.csv", "build/child_a.csv", None),
+                placement("reg", "testdata/reg_a.csv", "build/reg_a.csv", None),
+            ]
+        );
+
+        // Multi-output run_protocol@1 requires each output path keyed before skipping child.
+        let multi_parent = root.path().join("multi_parent");
+        write_protocol(
+            &multi_parent,
+            "\
+name: multi_parent
+steps:
+  - name: sub
+    op: run_protocol@1
+    with:
+      protocol: ../child
+      outputs:
+        build/a.csv: build/out_a.csv
+        build/b.csv: build/out_b.csv
+",
+            &[],
+        );
+        let multi_manifest = Manifest::load(&multi_parent).unwrap();
+        let multi_graph = AssetGraph::build(&multi_manifest, &multi_parent);
+        let partial = test_with(&[("build/out_a.csv", "testdata/a.csv")], &[]);
+        let err = plan_test(&multi_manifest, &multi_graph, &multi_parent, &partial).unwrap_err();
+        assert!(err.contains("build/out_b.csv"), "{err}");
+
+        let complete = test_with(
+            &[
+                ("build/out_a.csv", "testdata/a.csv"),
+                ("build/out_b.csv", "testdata/b.csv"),
+            ],
+            &[],
+        );
+        let multi_plan =
+            plan_test(&multi_manifest, &multi_graph, &multi_parent, &complete).unwrap();
+        assert_eq!(multi_plan.removed_steps, ["sub"]);
     }
 }

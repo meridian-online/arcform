@@ -38,6 +38,7 @@ mod pack_probe;
 #[cfg(test)]
 mod reference;
 mod run_protocol;
+pub(crate) use run_protocol::RunProtocolConfig;
 #[cfg(test)]
 pub(crate) use run_protocol::test_run_hook;
 

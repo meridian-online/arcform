@@ -760,3 +760,262 @@ fn a_write_whose_dotdot_stays_inside_the_protocol_runs() {
     assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
     assert!(has_passed(&stdout, "the codes load"), "{stdout}");
 }
+
+#[test]
+fn inputs_fixture_and_parquet_break_run_end_to_end() {
+    let root = tempfile::tempdir().unwrap();
+    let p = root.path().join("consumer");
+    std::fs::create_dir_all(p.join("testdata")).unwrap();
+    std::fs::create_dir_all(p.join("models")).unwrap();
+
+    // Generate a real Parquet fixture via DuckDB CLI.
+    let fixture_parquet = p.join("testdata/codes.parquet");
+    let status = Command::new("duckdb")
+        .args([
+            "-c",
+            &format!(
+                "COPY (SELECT * FROM (VALUES ('11', 'Management'), ('13', 'Business')) t(code, label)) TO '{}' (FORMAT parquet);",
+                fixture_parquet.display()
+            ),
+        ])
+        .status()
+        .expect("spawn duckdb");
+    assert!(status.success());
+
+    std::fs::write(
+        p.join("arcform.yaml"),
+        "\
+name: consumer
+inputs:
+  raw_codes:
+    path: build/in/codes.parquet
+steps:
+  - name: load
+    sql: models/load.sql
+",
+    )
+    .unwrap();
+    std::fs::write(
+        p.join("models/load.sql"),
+        "\
+CREATE OR REPLACE TABLE codes AS FROM read_parquet('build/in/codes.parquet');
+SELECT CASE WHEN count(*) = 0 THEN error('codes table is empty') END AS guard FROM codes;
+",
+    )
+    .unwrap();
+    std::fs::write(
+        p.join("tests.yaml"),
+        "\
+- name: input parquet loads cleanly
+  risk: input parquet rows are missing
+  fixtures:
+    raw_codes: testdata/codes.parquet
+  checks:
+    - SELECT count(*) AS n FROM codes HAVING count(*) <> 2
+
+- name: empty parquet input is refused
+  risk: empty input silently passes
+  fixtures:
+    build/in/codes.parquet: testdata/codes.parquet
+  break:
+    build/in/codes.parquet: DELETE FROM fixture
+  expect:
+    fails_with: codes table is empty
+",
+    )
+    .unwrap();
+
+    let out = Command::new(env!("CARGO_BIN_EXE_arc"))
+        .args(["test", "--dir"])
+        .arg(&p)
+        .env("ARCFORM_DB_DIR", root.path().join("arc-db"))
+        .output()
+        .expect("spawn arc test");
+    let stdout = common::strip_ansi(&String::from_utf8_lossy(&out.stdout));
+    let stderr = common::strip_ansi(&String::from_utf8_lossy(&out.stderr));
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        has_passed(&stdout, "input parquet loads cleanly"),
+        "{stdout}"
+    );
+    assert!(
+        has_passed(&stdout, "empty parquet input is refused"),
+        "{stdout}"
+    );
+}
+
+#[test]
+fn live_local_subflow_runs_with_source_dir_and_no_publish_and_fixtured_subflow_skips_fetch() {
+    let root = tempfile::tempdir().unwrap();
+    let child_live = root.path().join("child_live");
+    let child_fetch = root.path().join("child_fetch");
+    let parent = root.path().join("parent");
+    let child_lake = root.path().join("child_lake").join("test.ducklake");
+
+    // 1. Live local child with inputs:, SQL step, outputs:, and a publish step that must be skipped.
+    std::fs::create_dir_all(child_live.join("models")).unwrap();
+    std::fs::write(
+        child_live.join("arcform.yaml"),
+        format!(
+            "\
+name: child_live
+inputs:
+  src:
+    path: build/in/src.csv
+outputs: [build/out.csv]
+steps:
+  - name: transform
+    sql: models/transform.sql
+  - name: publish
+    op: ducklake_write@1
+    with:
+      public_base: https://lake.example/
+      catalog: catalog/test.ducklake
+      data_path: lake/
+      local_catalog: {}
+      tables:
+        - table: demo.t
+          from: build/out.csv
+          descriptor: out.datapackage.json
+      credential:
+        type: r2
+        bucket: test-bucket
+        env:
+          key_id: ARC_TEST_LAKE_KEY_ID
+          secret: ARC_TEST_LAKE_SECRET
+          account_id: ARC_TEST_LAKE_ACCOUNT_ID
+",
+            child_lake.display()
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        child_live.join("models/transform.sql"),
+        "COPY (SELECT code, upper(label) AS label FROM read_csv('build/in/src.csv', all_varchar = true)) TO 'build/out.csv' (HEADER true);\n",
+    )
+    .unwrap();
+    std::fs::write(
+        child_live.join("out.datapackage.json"),
+        "{\"name\": \"out\", \"resources\": []}\n",
+    )
+    .unwrap();
+
+    // 2. Fetch child with unreachable URL — must NEVER be contacted when parent fixtures the step.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let dead_url = format!("http://{}/never", listener.local_addr().unwrap());
+    std::fs::create_dir_all(&child_fetch).unwrap();
+    std::fs::write(
+        child_fetch.join("arcform.yaml"),
+        format!(
+            "\
+name: child_fetch
+outputs: [build/raw.csv]
+steps:
+  - name: fetch
+    op: http_fetch@1
+    with:
+      url: {dead_url}
+      out: build/raw.csv
+"
+        ),
+    )
+    .unwrap();
+
+    // 3. Parent calling both children.
+    std::fs::create_dir_all(parent.join("testdata")).unwrap();
+    std::fs::create_dir_all(parent.join("models")).unwrap();
+    std::fs::write(parent.join("testdata/in.csv"), "code,label\n11,alpha\n").unwrap();
+    std::fs::write(
+        parent.join("testdata/fetched.csv"),
+        "code,label\n11,ALPHA\n",
+    )
+    .unwrap();
+    std::fs::write(
+        parent.join("arcform.yaml"),
+        "\
+name: parent
+inputs:
+  seed:
+    path: build/seed.csv
+steps:
+  - name: run_live
+    op: run_protocol@1
+    with:
+      protocol: ../child_live
+      allow_publish: true
+      inputs:
+        src: build/seed.csv
+      outputs:
+        build/out.csv: build/live_out.csv
+  - name: run_fetch
+    op: run_protocol@1
+    with:
+      protocol: ../child_fetch
+      outputs:
+        build/raw.csv: build/fetched.csv
+  - name: check_join
+    sql: models/join.sql
+",
+    )
+    .unwrap();
+    std::fs::write(
+        parent.join("models/join.sql"),
+        "\
+CREATE OR REPLACE TABLE joined AS
+SELECT a.code, a.label AS live_label, b.label AS fetched_label
+FROM read_csv('build/live_out.csv', all_varchar = true) a
+JOIN read_csv('build/fetched.csv', all_varchar = true) b USING (code);
+",
+    )
+    .unwrap();
+    std::fs::write(
+        parent.join("tests.yaml"),
+        "\
+- name: live and fixtured subflows combine cleanly
+  risk: subflow resolution or fixture isolation breaks
+  fixtures:
+    seed: testdata/in.csv
+    run_fetch: testdata/fetched.csv
+  checks:
+    - SELECT * FROM joined WHERE live_label <> 'ALPHA' OR fetched_label <> 'ALPHA'
+    - SELECT count(*) AS n FROM joined HAVING count(*) <> 1
+",
+    )
+    .unwrap();
+
+    let out = Command::new(env!("CARGO_BIN_EXE_arc"))
+        .args(["test", "--dir"])
+        .arg(&parent)
+        .env("ARCFORM_DB_DIR", root.path().join("arc-db"))
+        .output()
+        .expect("spawn arc test");
+    let stdout = common::strip_ansi(&String::from_utf8_lossy(&out.stdout));
+    let stderr = common::strip_ansi(&String::from_utf8_lossy(&out.stderr));
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        has_passed(&stdout, "live and fixtured subflows combine cleanly"),
+        "{stdout}"
+    );
+    assert!(listener.accept().is_err(), "fetch child hit the network");
+    assert!(
+        !parent.join("build").exists(),
+        "test left build/ in parent source"
+    );
+    assert!(
+        !child_live.join("build").exists(),
+        "test left build/ in child source"
+    );
+    assert!(
+        !root.path().join("child_lake").exists(),
+        "child publish step ran despite arc test forcing --no-publish"
+    );
+}

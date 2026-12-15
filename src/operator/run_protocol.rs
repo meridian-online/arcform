@@ -38,6 +38,7 @@ const ALLOWED_ENV_VARS: &[&str] = &[
     "TMPDIR",
     "LD_LIBRARY_PATH",
     "DYLD_LIBRARY_PATH",
+    "DYLD_FALLBACK_LIBRARY_PATH",
     "ARC_DUCKDB_BIN",
     "FINETYPE_BIN",
     "FINETYPE_DUCKDB_EXT",
@@ -56,6 +57,7 @@ const RESERVED_SECRET_VARS: &[&str] = &[
     "TMPDIR",
     "LD_LIBRARY_PATH",
     "DYLD_LIBRARY_PATH",
+    "DYLD_FALLBACK_LIBRARY_PATH",
     "DUCKDB_AGENT_MODE",
 ];
 
@@ -1145,6 +1147,10 @@ outputs:
             (
                 "protocol: ./child\nsecrets: [DYLD_LIBRARY_PATH]",
                 "DYLD_LIBRARY_PATH",
+            ),
+            (
+                "protocol: ./child\nsecrets: [DYLD_FALLBACK_LIBRARY_PATH]",
+                "DYLD_FALLBACK_LIBRARY_PATH",
             ),
             (
                 "protocol: ./child\nsecrets: [DUCKDB_AGENT_MODE]",
