@@ -2646,7 +2646,22 @@ fn every_extension_on_the_page_is_one_arc_lets_a_step_install() {
 /// Each entry whose licence is not permissive, as a message naming the extension. A licence
 /// written as names joined by ` OR ` is permissive when each name is one of the permissive ones.
 fn licence_refusals(entries: &[(&str, &str)]) -> Vec<String> {
-    const PERMISSIVE: [&str; 5] = ["MIT", "Apache-2.0", "BSD-2-Clause", "BSD-3-Clause", "ISC"];
+    const PERMISSIVE: [&str; 14] = [
+        "MIT",
+        "Apache-2.0",
+        "BSD-2-Clause",
+        "BSD-3-Clause",
+        "BSL-1.0",
+        "Unlicense",
+        "ISC",
+        "Zlib",
+        "PSF-2.0",
+        "0BSD",
+        "MIT-0",
+        "CC0-1.0",
+        "Unicode-3.0",
+        "CDLA-Permissive-2.0",
+    ];
     entries
         .iter()
         .filter(|(_, licence)| !licence.split(" OR ").all(|name| PERMISSIVE.contains(&name)))
@@ -2673,6 +2688,14 @@ fn a_licence_of_names_joined_by_or_is_permissive_when_each_name_is() {
             ("dual", "MIT OR Apache-2.0"),
             ("swapped", "Apache-2.0 OR MIT"),
             ("plain", "BSD-3-Clause"),
+            ("boost", "BSL-1.0"),
+            ("zlib", "Zlib"),
+            ("psf", "PSF-2.0"),
+            ("zero_bsd", "0BSD"),
+            ("mit_0", "MIT-0"),
+            ("cc0", "CC0-1.0"),
+            ("unicode", "Unicode-3.0"),
+            ("cdla", "CDLA-Permissive-2.0"),
         ]),
         Vec::<String>::new()
     );
@@ -2680,11 +2703,13 @@ fn a_licence_of_names_joined_by_or_is_permissive_when_each_name_is() {
         licence_refusals(&[
             ("source_available", "BSL-1.1"),
             ("one_bad_name", "MIT OR BSL-1.1"),
+            ("copyleft", "GPL-3.0"),
             ("none_stated", ""),
         ]),
         vec![
             "source_available states BSL-1.1, which is not a permissive licence".to_string(),
             "one_bad_name states MIT OR BSL-1.1, which is not a permissive licence".to_string(),
+            "copyleft states GPL-3.0, which is not a permissive licence".to_string(),
             "none_stated states , which is not a permissive licence".to_string(),
         ]
     );

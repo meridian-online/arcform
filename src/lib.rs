@@ -129,6 +129,9 @@ pub fn cli_main() {
             Some(scrubber) => terminal::eprintln_error_scrubbed(&err.error, scrubber),
             None => terminal::eprintln_error(&err.error),
         }
-        std::process::exit(err.error.exit_code());
+        std::process::exit(
+            err.exit_code_override
+                .unwrap_or_else(|| err.error.exit_code()),
+        );
     }
 }

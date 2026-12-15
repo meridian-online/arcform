@@ -418,6 +418,42 @@ pub enum Commands {
         #[command(subcommand)]
         cmd: SecretsCmd,
     },
+
+    /// Validate, install, and pin-check DuckDB extensions outside step SQL.
+    Extensions {
+        #[command(subcommand)]
+        cmd: ExtensionsCmd,
+    },
+}
+
+/// The `arc extensions` verbs.
+#[derive(Subcommand)]
+pub enum ExtensionsCmd {
+    /// Ensure DuckDB extensions declared by a Protocol or named with `--ext` are vetted,
+    /// installed, and match any top-level `extensions:` SHA-256 pins in `arcform.yaml`.
+    ///
+    /// Never modifies `arcform.yaml` and never opens or creates a Protocol database.
+    /// Exits 0 when every requested extension is ready, 2 when an extension is unvetted
+    /// or fails a pin check, and 1 on offline, install, engine, or input failures.
+    Ensure {
+        /// Optional Protocol directory (where `arcform.yaml` lives). When omitted and no
+        /// `--ext` is given, defaults to the current directory.
+        #[arg(long, value_name = "DIR")]
+        dir: Option<PathBuf>,
+
+        /// Extension name to ensure (repeatable). When omitted, ensures every extension
+        /// declared under step or hook `extensions:` in `arcform.yaml`.
+        #[arg(long = "ext", value_name = "NAME")]
+        ext: Vec<String>,
+
+        /// Verify local readiness without touching the network (same as ARCFORM_OFFLINE=1).
+        #[arg(long)]
+        offline: bool,
+
+        /// Stream lifecycle events as newline-delimited JSON (NDJSON) on stdout.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 /// The `arc secrets` verbs.
@@ -2403,17 +2439,26 @@ pub(crate) fn declared_author() -> Option<&'static str> {
 pub(crate) struct CliError {
     pub(crate) error: Error,
     pub(crate) scrubber: Option<crate::secrets::SecretScrubber>,
+    pub(crate) exit_code_override: Option<i32>,
 }
 
 /// Dispatch CLI commands.
 pub(crate) fn dispatch(cli: Cli) -> std::result::Result<(), Box<CliError>> {
     let mut scrubber: Option<crate::secrets::SecretScrubber> = None;
-    dispatch_inner(cli, &mut scrubber).map_err(|error| Box::new(CliError { error, scrubber }))
+    let mut exit_code_override: Option<i32> = None;
+    dispatch_inner(cli, &mut scrubber, &mut exit_code_override).map_err(|error| {
+        Box::new(CliError {
+            error,
+            scrubber,
+            exit_code_override,
+        })
+    })
 }
 
 fn dispatch_inner(
     cli: Cli,
     scrubber_out: &mut Option<crate::secrets::SecretScrubber>,
+    exit_code_override: &mut Option<i32>,
 ) -> Result<()> {
     let verbose = cli.verbose || std::env::var_os(VERBOSE_ENV).is_some();
     let _ = DECLARED_AUTHOR.set(cli.author.clone());
@@ -2524,6 +2569,247 @@ fn dispatch_inner(
         Commands::Skills { cmd } => dispatch_skills(cmd, &mut std::io::stdout()),
         Commands::Assets { cmd } => dispatch_assets(cmd, &mut std::io::stdout()),
         Commands::Secrets { cmd } => dispatch_secrets(cmd, &mut std::io::stdout()),
+        Commands::Extensions { cmd } => {
+            dispatch_extensions(cmd, &mut std::io::stdout(), exit_code_override)
+        }
+    }
+}
+
+/// Execute an `arc extensions` verb.
+fn dispatch_extensions(
+    cmd: ExtensionsCmd,
+    out: &mut impl Write,
+    exit_code_override: &mut Option<i32>,
+) -> Result<()> {
+    match cmd {
+        ExtensionsCmd::Ensure {
+            dir,
+            ext,
+            offline,
+            json,
+        } => {
+            let result =
+                ensure_extensions_inner(dir.as_deref(), &ext, offline, json, &DuckDbEngine, out);
+            match result {
+                Ok(()) => {
+                    if json {
+                        emit_ensure_done(out, true);
+                    }
+                    Ok(())
+                }
+                Err(err) => {
+                    if json {
+                        emit_ensure_done(out, false);
+                    }
+                    *exit_code_override = Some(match &err {
+                        Error::ExtensionRefused { .. } | Error::ExtensionPinRefused { .. } => 2,
+                        _ => 1,
+                    });
+                    Err(err)
+                }
+            }
+        }
+    }
+}
+
+fn ensure_extensions_inner(
+    dir: Option<&Path>,
+    ext: &[String],
+    offline: bool,
+    json: bool,
+    engine: &dyn Engine,
+    out: &mut impl Write,
+) -> Result<()> {
+    let (manifest, requested) = if ext.is_empty() {
+        let target_dir = dir.unwrap_or_else(|| Path::new("."));
+        let manifest = Manifest::load(target_dir)?;
+        let declared = crate::manifest::protocol_declared_extensions(&manifest);
+        (Some(manifest), declared)
+    } else {
+        let manifest = match dir {
+            Some(target_dir) => {
+                if !target_dir.is_dir() {
+                    return Err(Error::FileRead {
+                        path: target_dir.to_path_buf(),
+                        source: std::io::Error::new(
+                            std::io::ErrorKind::NotFound,
+                            "protocol directory not found",
+                        ),
+                    });
+                }
+                match Manifest::load(target_dir) {
+                    Ok(m) => Some(m),
+                    Err(Error::ManifestNotFound) => None,
+                    Err(e) => return Err(e),
+                }
+            }
+            None => None,
+        };
+        (manifest, ext.to_vec())
+    };
+
+    if requested.is_empty() {
+        if !json {
+            writeln!(out, "No DuckDB extensions declared.")?;
+        }
+        return Ok(());
+    }
+
+    let info = engine.preflight()?;
+    let allow_untested = crate::engine::untested_engine_allowed();
+    let version_warnings = crate::runner::check_engine_version(
+        info.version.as_ref(),
+        manifest.as_ref().and_then(|m| m.engine_version.as_deref()),
+        allow_untested,
+    )?;
+    for warning in &version_warnings {
+        terminal::eprintln_warning(warning);
+    }
+
+    let empty_pins = crate::engine::ExtensionPins::new();
+    let pins = manifest
+        .as_ref()
+        .map(|m| &m.extensions)
+        .unwrap_or(&empty_pins);
+    let extensions_offline = offline || crate::local_assets::run_plan::offline_from_env();
+    let style = terminal::Style::stdout();
+    let mut attempted_third_party_install = false;
+
+    let ensured = crate::engine::ensure_declared_extensions(
+        engine,
+        &requested,
+        pins,
+        info.version.as_ref(),
+        extensions_offline,
+        |event| {
+            if let crate::engine::EnsureEvent::Installing { source, .. } = &event
+                && *source != crate::extension_meta::ExtensionSource::Core
+            {
+                attempted_third_party_install = true;
+            }
+            if let crate::engine::EnsureEvent::Ready(outcome) = &event {
+                for warning in &outcome.warnings {
+                    terminal::eprintln_warning(warning);
+                }
+            }
+            if json {
+                emit_ensure_event_json(out, &event);
+            } else {
+                emit_ensure_event_plain(out, style, &event);
+            }
+        },
+    );
+
+    if let Some(dev_build) = &info.dev_build
+        && attempted_third_party_install
+    {
+        terminal::eprintln_warning(format!(
+            "this DuckDB build ({dev_build}) cannot download community extensions, and \
+             DuckDB's own release build can. {}",
+            crate::engine::release_install_fix()
+        ));
+    }
+
+    let (_outcomes, _pinned, _warnings) = ensured?;
+    Ok(())
+}
+
+fn emit_ensure_event_json(out: &mut dyn Write, event: &crate::engine::EnsureEvent) {
+    let payload = match event {
+        crate::engine::EnsureEvent::Checking { extension, source } => serde_json::json!({
+            "event": "checking",
+            "extension": extension,
+            "source": source.alias(),
+        }),
+        crate::engine::EnsureEvent::Installing { extension, source } => serde_json::json!({
+            "event": "installing",
+            "extension": extension,
+            "source": source.alias(),
+        }),
+        crate::engine::EnsureEvent::Ready(outcome) => {
+            let status = match outcome.status {
+                crate::engine::ExtensionEnsureStatus::AlreadyInstalled => "already_installed",
+                crate::engine::ExtensionEnsureStatus::Installed => "installed",
+                crate::engine::ExtensionEnsureStatus::StaticallyLinked => "statically_linked",
+            };
+            let install_path = outcome
+                .install_path
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned());
+            serde_json::json!({
+                "event": "ready",
+                "extension": outcome.name,
+                "source": outcome.source.alias(),
+                "status": status,
+                "install_path": install_path,
+                "pinned": outcome.pinned,
+                "sha256": outcome.sha256,
+            })
+        }
+        crate::engine::EnsureEvent::Refused {
+            extension,
+            code,
+            message,
+        } => {
+            let code = match code {
+                crate::engine::EnsureRefusalCode::Unvetted => "unvetted",
+                crate::engine::EnsureRefusalCode::PinMismatch => "pin_mismatch",
+                crate::engine::EnsureRefusalCode::InstallFailed => "install_failed",
+                crate::engine::EnsureRefusalCode::OfflineMissing => "offline_missing",
+            };
+            serde_json::json!({
+                "event": "refused",
+                "extension": extension,
+                "code": code,
+                "message": message,
+            })
+        }
+    };
+    if let Ok(line) = serde_json::to_string(&payload) {
+        let _ = writeln!(out, "{line}");
+        let _ = out.flush();
+    }
+}
+
+fn emit_ensure_done(out: &mut dyn Write, ok: bool) {
+    let payload = serde_json::json!({
+        "event": "done",
+        "ok": ok,
+    });
+    if let Ok(line) = serde_json::to_string(&payload) {
+        let _ = writeln!(out, "{line}");
+        let _ = out.flush();
+    }
+}
+
+fn emit_ensure_event_plain(
+    out: &mut dyn Write,
+    style: terminal::Style,
+    event: &crate::engine::EnsureEvent,
+) {
+    if let crate::engine::EnsureEvent::Ready(outcome) = event {
+        let (tone, verb, status) = match outcome.status {
+            crate::engine::ExtensionEnsureStatus::StaticallyLinked => {
+                (VerbTone::Skipped, "Ready", "statically linked")
+            }
+            crate::engine::ExtensionEnsureStatus::AlreadyInstalled => {
+                (VerbTone::Skipped, "Ready", "already installed")
+            }
+            crate::engine::ExtensionEnsureStatus::Installed => {
+                (VerbTone::Done, "Installed", "installed")
+            }
+        };
+        let detail = if outcome.pinned {
+            format!("({status}, {}, pinned)", outcome.source.alias())
+        } else {
+            format!("({status}, {})", outcome.source.alias())
+        };
+        let _ = writeln!(
+            out,
+            "{}",
+            terminal::format_verb_line(style, tone, verb, &outcome.name, Some(&detail), None)
+        );
+        let _ = out.flush();
     }
 }
 
