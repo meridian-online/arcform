@@ -1,0 +1,1666 @@
+//! End-to-end integration tests for top-level `inputs:`, `arc run --input`,
+//! `op: run_protocol@1`, isolated workspaces, transitive staleness, check bubbling,
+//! clean environment/secrets, cycles/registry refusal, directory hand-back, and
+//! `arc test` subflow support against the real `arc` binary and DuckDB 2.0 CLI.
+
+#[allow(dead_code)]
+mod common;
+
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
+
+fn write_files(root: &Path, files: &[(&str, &str)]) {
+    for (rel, body) in files {
+        let full = root.join(rel);
+        if let Some(parent) = full.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(full, body).unwrap();
+    }
+}
+
+fn run_arc(
+    dir: &Path,
+    db_dir: &Path,
+    args: &[&str],
+    envs: &[(&str, &str)],
+    remove_envs: &[&str],
+) -> (Option<i32>, String, String) {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_arc"));
+    cmd.current_dir(dir)
+        .env("NO_COLOR", "1")
+        .env("ARCFORM_DB_DIR", db_dir)
+        .args(args);
+    for key in remove_envs {
+        cmd.env_remove(key);
+    }
+    for (key, val) in envs {
+        cmd.env(key, val);
+    }
+    let out = cmd.output().expect("spawn arc");
+    (
+        out.status.code(),
+        common::strip_ansi(&String::from_utf8_lossy(&out.stdout)),
+        common::strip_ansi(&String::from_utf8_lossy(&out.stderr)),
+    )
+}
+
+fn run_log_paths(protocol_dir: &Path) -> Vec<PathBuf> {
+    let runs_dir = protocol_dir.join("build/.arcform/runs");
+    let Ok(entries) = std::fs::read_dir(&runs_dir) else {
+        return Vec::new();
+    };
+    let mut paths: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("json"))
+        .collect();
+    paths.sort();
+    paths
+}
+
+fn read_run_logs(protocol_dir: &Path) -> Vec<serde_json::Value> {
+    run_log_paths(protocol_dir)
+        .into_iter()
+        .map(|p| {
+            let text = std::fs::read_to_string(&p).unwrap();
+            serde_json::from_str(&text).unwrap()
+        })
+        .collect()
+}
+
+fn step_entry<'a>(record: &'a serde_json::Value, name: &str) -> &'a serde_json::Value {
+    record["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["name"] == name)
+        .unwrap_or_else(|| panic!("missing step '{name}' in run log:\n{record}"))
+}
+
+fn subflow_work_dir(parent_dir: &Path, step_name: &str) -> PathBuf {
+    let subflows = parent_dir.join("build/.arcform/subflows");
+    let mut slug = String::new();
+    let mut prev_dash = false;
+    for ch in step_name.chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !slug.is_empty() && !prev_dash {
+            slug.push('-');
+            prev_dash = true;
+        }
+    }
+    let slug = slug.trim_matches('-');
+    let mut matches: Vec<PathBuf> = std::fs::read_dir(&subflows)
+        .unwrap_or_else(|e| panic!("cannot read {}: {e}", subflows.display()))
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_dir()
+                && p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with(&format!("{slug}-")))
+        })
+        .collect();
+    matches.sort();
+    assert_eq!(
+        matches.len(),
+        1,
+        "expected exactly 1 subflow workspace for '{step_name}' under {}, found {matches:?}",
+        subflows.display()
+    );
+    matches.pop().unwrap().join("work")
+}
+
+fn read_parquet_rows(path: &Path, sql_select: &str) -> Vec<Vec<String>> {
+    let conn = duckdb::Connection::open_in_memory().unwrap();
+    let escaped = path.to_string_lossy().replace('\'', "''");
+    let query = format!("SELECT {sql_select} FROM read_parquet('{escaped}')");
+    let mut stmt = conn.prepare(&query).unwrap();
+    let col_count = stmt.column_count();
+    let mut rows = stmt.query([]).unwrap();
+    let mut out = Vec::new();
+    while let Some(row) = rows.next().unwrap() {
+        let mut cells = Vec::with_capacity(col_count);
+        for idx in 0..col_count {
+            let val: duckdb::types::Value = row.get(idx).unwrap();
+            let text = match val {
+                duckdb::types::Value::Text(s) => s,
+                duckdb::types::Value::Int(n) => n.to_string(),
+                duckdb::types::Value::BigInt(n) => n.to_string(),
+                duckdb::types::Value::Double(f) => f.to_string(),
+                duckdb::types::Value::Boolean(b) => b.to_string(),
+                duckdb::types::Value::Null => "NULL".to_string(),
+                other => format!("{other:?}"),
+            };
+            cells.push(text);
+        }
+        out.push(cells);
+    }
+    out
+}
+
+#[test]
+fn standalone_input_flag_links_sets_env_falls_back_and_skips_same_file() {
+    let root = tempfile::tempdir().unwrap();
+    let db_dir = root.path().join("arc-db");
+    let proto = root.path().join("consumer");
+    let ext = root.path().join("external");
+    let ext_file = ext.join("raw.csv");
+    let ext_parts = ext.join("parts");
+
+    write_files(
+        &ext,
+        &[
+            ("raw.csv", "id,val\n1,one\n2,two\n"),
+            ("parts/a.txt", "part-a\n"),
+        ],
+    );
+
+    let manifest = "\
+name: consumer
+inputs:
+  raw:
+    path: build/raw.csv
+  notes:
+    path: data/notes.txt
+    required: false
+  parts:
+    path: build/parts/
+    required: false
+    kind: directory
+steps:
+  - name: load
+    sql: models/load.sql
+  - name: inspect_env
+    command: \"printf '%s|%s|%s' \\\"${ARC_INPUT_RAW:-}\\\" \\\"${ARC_INPUT_NOTES:-absent}\\\" \\\"${ARC_INPUT_PARTS:-absent}\\\" > build/env_seen.txt\"
+    depends_on: [build/raw.csv]
+    produces: [build/env_seen.txt]
+";
+    write_files(
+        &proto,
+        &[
+            ("arcform.yaml", manifest),
+            (
+                "models/load.sql",
+                "CREATE OR REPLACE TABLE loaded AS SELECT * FROM read_csv('build/raw.csv', all_varchar = true);\n\
+                 COPY (SELECT count(*) AS n FROM loaded) TO 'build/count.parquet' (FORMAT parquet);\n",
+            ),
+        ],
+    );
+
+    // 1. Supply --input for required file and optional directory; verify hardlink inode, symlink, and ARC_INPUT_*.
+    let raw_arg = format!("raw={}", ext_file.display());
+    let parts_arg = format!("parts={}", ext_parts.display());
+    let (code, stdout, stderr) = run_arc(
+        &proto,
+        &db_dir,
+        &["run", "--input", &raw_arg, "--input", &parts_arg],
+        &[],
+        &[],
+    );
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+
+    let staged_raw = proto.join("build/raw.csv");
+    let staged_parts = proto.join("build/parts");
+    assert!(staged_raw.is_file());
+    assert!(staged_parts.is_dir());
+
+    #[cfg(unix)]
+    {
+        let ext_meta = std::fs::metadata(&ext_file).unwrap();
+        let staged_meta = std::fs::metadata(&staged_raw).unwrap();
+        assert_eq!(
+            (ext_meta.dev(), ext_meta.ino()),
+            (staged_meta.dev(), staged_meta.ino()),
+            "expected hardlink sharing inode with external file"
+        );
+        let link_meta = std::fs::symlink_metadata(&staged_parts).unwrap();
+        assert!(link_meta.file_type().is_symlink());
+    }
+
+    let canon_proto = std::fs::canonicalize(&proto).unwrap();
+    let seen = std::fs::read_to_string(proto.join("build/env_seen.txt")).unwrap();
+    assert_eq!(
+        seen,
+        format!(
+            "{}|absent|{}",
+            canon_proto.join("build/raw.csv").display(),
+            canon_proto.join("build/parts").display()
+        )
+    );
+
+    // 2. Same-file --input raw=build/raw.csv preserves contents and inode without unlinking.
+    let same_proto = root.path().join("same_file");
+    write_files(
+        &same_proto,
+        &[
+            ("arcform.yaml", manifest),
+            (
+                "models/load.sql",
+                "CREATE OR REPLACE TABLE loaded AS SELECT * FROM read_csv('build/raw.csv', all_varchar = true);\n",
+            ),
+            ("build/raw.csv", "id,val\n42,keep_me\n"),
+        ],
+    );
+    let same_path = same_proto.join("build/raw.csv");
+    #[cfg(unix)]
+    let before_ino = std::fs::metadata(&same_path).unwrap().ino();
+
+    let (code, stdout, stderr) = run_arc(
+        &same_proto,
+        &db_dir,
+        &["run", "--input", "raw=build/raw.csv"],
+        &[],
+        &[],
+    );
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert_eq!(
+        std::fs::read_to_string(&same_path).unwrap(),
+        "id,val\n42,keep_me\n"
+    );
+    #[cfg(unix)]
+    assert_eq!(
+        std::fs::metadata(&same_path).unwrap().ino(),
+        before_ino,
+        "same-file --input must not unlink and re-link the file"
+    );
+
+    // 3. Omitting --input falls back to existing file at <dir>/<input.path> and sets ARC_INPUT_RAW.
+    let fallback_proto = root.path().join("fallback");
+    write_files(
+        &fallback_proto,
+        &[
+            ("arcform.yaml", manifest),
+            (
+                "models/load.sql",
+                "CREATE OR REPLACE TABLE loaded AS SELECT * FROM read_csv('build/raw.csv', all_varchar = true);\n",
+            ),
+            ("build/raw.csv", "id,val\n99,existing\n"),
+        ],
+    );
+    let (code, stdout, stderr) = run_arc(&fallback_proto, &db_dir, &["run"], &[], &[]);
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let canon_fallback = std::fs::canonicalize(&fallback_proto).unwrap();
+    let seen_fb = std::fs::read_to_string(fallback_proto.join("build/env_seen.txt")).unwrap();
+    assert_eq!(
+        seen_fb,
+        format!(
+            "{}|absent|absent",
+            canon_fallback.join("build/raw.csv").display()
+        )
+    );
+
+    // 4. Missing required input fails before any step runs, leaving no run log.
+    let missing_proto = root.path().join("missing_req");
+    write_files(
+        &missing_proto,
+        &[
+            ("arcform.yaml", manifest),
+            (
+                "models/load.sql",
+                "CREATE OR REPLACE TABLE loaded AS SELECT * FROM read_csv('build/raw.csv', all_varchar = true);\n",
+            ),
+        ],
+    );
+    let (code, stdout, stderr) = run_arc(&missing_proto, &db_dir, &["run"], &[], &[]);
+    assert_ne!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(
+        stderr.contains("raw") && stderr.contains("build/raw.csv"),
+        "expected missing slot and path in stderr:\n{stderr}"
+    );
+    assert!(run_log_paths(&missing_proto).is_empty());
+
+    // 5. Undeclared --input slot fails cleanly before any step runs.
+    let bad_arg = format!("bogus={}", ext_file.display());
+    let (code, stdout, stderr) = run_arc(
+        &missing_proto,
+        &db_dir,
+        &["run", "--input", &bad_arg],
+        &[],
+        &[],
+    );
+    assert_ne!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(
+        stderr.contains("bogus"),
+        "expected undeclared input name in stderr:\n{stderr}"
+    );
+    assert!(run_log_paths(&missing_proto).is_empty());
+}
+
+#[test]
+fn local_subflow_exchanges_files_is_incremental_and_leaves_source_untouched() {
+    let root = tempfile::tempdir().unwrap();
+    let db_dir = root.path().join("arc-db");
+    let child = root.path().join("child");
+    let parent = root.path().join("parent");
+
+    write_files(
+        &child,
+        &[
+            (
+                "arcform.yaml",
+                "\
+name: child_transform
+params:
+  tag:
+    default: v0
+inputs:
+  src_csv:
+    path: build/in.csv
+outputs:
+  - build/out.parquet
+steps:
+  - name: load_src
+    sql: models/load_src.sql
+  - name: export_out
+    sql: models/export_out.sql
+",
+            ),
+            (
+                "models/load_src.sql",
+                "CREATE OR REPLACE TABLE src_tbl AS SELECT id, val FROM read_csv('build/in.csv', all_varchar = true);\n",
+            ),
+            (
+                "models/export_out.sql",
+                "COPY (SELECT id, getenv('ARC_PARAM_TAG') || ':' || val AS labeled FROM src_tbl ORDER BY id) TO 'build/out.parquet' (FORMAT parquet);\n",
+            ),
+        ],
+    );
+
+    write_files(
+        &parent,
+        &[
+            (
+                "arcform.yaml",
+                "\
+name: parent_pipeline
+steps:
+  - name: run_child
+    op: run_protocol@1
+    with:
+      protocol: ../child
+      params:
+        tag: alpha
+      inputs:
+        src_csv: data/parent_in.csv
+      outputs:
+        build/out.parquet: build/parent_out.parquet
+  - name: downstream
+    sql: models/downstream.sql
+",
+            ),
+            ("data/parent_in.csv", "id,val\n1,one\n2,two\n"),
+            (
+                "models/downstream.sql",
+                "CREATE OR REPLACE TABLE final_tbl AS SELECT * FROM read_parquet('build/parent_out.parquet');\n",
+            ),
+        ],
+    );
+
+    // Run 1: executes child, exchanges files zero-copy, and leaves child source untouched.
+    let (code, stdout1, stderr1) = run_arc(&parent, &db_dir, &["run"], &[], &[]);
+    assert_eq!(code, Some(0), "stdout:\n{stdout1}\nstderr:\n{stderr1}");
+    assert_eq!(common::step_outcome(&stdout1, "run_child"), "ran");
+
+    let parent_out = parent.join("build/parent_out.parquet");
+    assert!(parent_out.is_file());
+    assert_eq!(
+        read_parquet_rows(&parent_out, "id, labeled"),
+        vec![
+            vec!["1".to_string(), "alpha:one".to_string()],
+            vec!["2".to_string(), "alpha:two".to_string()],
+        ]
+    );
+    assert!(
+        !child.join("build").exists(),
+        "child source_dir must not get a build/ directory"
+    );
+    let child_entries: BTreeSet<String> = std::fs::read_dir(&child)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(
+        child_entries,
+        BTreeSet::from(["arcform.yaml".to_string(), "models".to_string()])
+    );
+
+    let work_dir = subflow_work_dir(&parent, "run_child");
+    assert!(
+        !work_dir.join("build/out.parquet").exists(),
+        "zero-copy hand-back moves output out of work/"
+    );
+    #[cfg(unix)]
+    {
+        let src_meta = std::fs::metadata(parent.join("data/parent_in.csv")).unwrap();
+        let child_in_meta = std::fs::metadata(work_dir.join("build/in.csv")).unwrap();
+        assert_eq!(
+            (src_meta.dev(), src_meta.ino()),
+            (child_in_meta.dev(), child_in_meta.ino()),
+            "expected zero-copy hardlink into child work directory"
+        );
+    }
+
+    let parent_logs = read_run_logs(&parent);
+    assert_eq!(parent_logs.len(), 1);
+    let child_run = &step_entry(&parent_logs[0], "run_child")["child_run"];
+    assert_eq!(child_run["protocol"], "../child");
+    assert_eq!(child_run["protocol_name"], "child_transform");
+    assert_eq!(child_run["outcome"], "success");
+    assert_eq!(run_log_paths(&work_dir).len(), 1);
+
+    // Run 2: unchanged re-run skips run_child as hash_clean without spawning child.
+    let (code, stdout2, stderr2) = run_arc(&parent, &db_dir, &["run"], &[], &[]);
+    assert_eq!(code, Some(0), "stdout:\n{stdout2}\nstderr:\n{stderr2}");
+    assert_eq!(
+        common::step_outcome(&stdout2, "run_child"),
+        "skip: hash_clean"
+    );
+    assert_eq!(run_log_paths(&work_dir).len(), 1);
+
+    // Run 3: edit child SQL without --force -> invalidates parent step and incrementally skips unchanged child step.
+    std::fs::write(
+        child.join("models/export_out.sql"),
+        "COPY (SELECT id, getenv('ARC_PARAM_TAG') || '/' || val AS labeled FROM src_tbl ORDER BY id) TO 'build/out.parquet' (FORMAT parquet);\n",
+    )
+    .unwrap();
+    let (code, stdout3, stderr3) = run_arc(&parent, &db_dir, &["run"], &[], &[]);
+    assert_eq!(code, Some(0), "stdout:\n{stdout3}\nstderr:\n{stderr3}");
+    assert_eq!(common::step_outcome(&stdout3, "run_child"), "ran");
+    assert_eq!(
+        read_parquet_rows(&parent_out, "id, labeled"),
+        vec![
+            vec!["1".to_string(), "alpha/one".to_string()],
+            vec!["2".to_string(), "alpha/two".to_string()],
+        ]
+    );
+    let child_logs = read_run_logs(&work_dir);
+    assert_eq!(child_logs.len(), 2);
+    assert_eq!(
+        step_entry(&child_logs[1], "load_src")["status"]["state"],
+        "skipped"
+    );
+    assert_eq!(
+        step_entry(&child_logs[1], "export_out")["status"]["state"],
+        "success"
+    );
+
+    // Run 4: --force propagates to child, forcing load_src as well as export_out.
+    let (code, stdout4, stderr4) = run_arc(&parent, &db_dir, &["run", "--force"], &[], &[]);
+    assert_eq!(code, Some(0), "stdout:\n{stdout4}\nstderr:\n{stderr4}");
+    assert_eq!(common::step_outcome(&stdout4, "run_child"), "ran");
+    let child_logs = read_run_logs(&work_dir);
+    assert_eq!(child_logs.len(), 3);
+    assert_eq!(
+        step_entry(&child_logs[2], "load_src")["status"]["state"],
+        "success"
+    );
+    assert_eq!(
+        step_entry(&child_logs[2], "export_out")["status"]["state"],
+        "success"
+    );
+}
+
+#[test]
+fn three_level_nested_subflow_invalidates_both_parent_and_middle_on_leaf_edit() {
+    let root = tempfile::tempdir().unwrap();
+    let db_dir = root.path().join("arc-db");
+    let dir_a = root.path().join("a");
+    let dir_b = dir_a.join("b");
+    let dir_c = dir_a.join("c");
+
+    write_files(
+        &dir_c,
+        &[
+            (
+                "arcform.yaml",
+                "\
+name: leaf_c
+outputs:
+  - build/c.parquet
+steps:
+  - name: emit_c
+    sql: models/emit_c.sql
+",
+            ),
+            (
+                "models/emit_c.sql",
+                "COPY (SELECT 'v1' AS ver) TO 'build/c.parquet' (FORMAT parquet);\n",
+            ),
+        ],
+    );
+
+    write_files(
+        &dir_b,
+        &[
+            (
+                "arcform.yaml",
+                "\
+name: middle_b
+outputs:
+  - build/b.parquet
+steps:
+  - name: call_c
+    op: run_protocol@1
+    with:
+      protocol: ../c
+      outputs:
+        build/c.parquet: build/from_c.parquet
+  - name: wrap_b
+    sql: models/wrap_b.sql
+",
+            ),
+            (
+                "models/wrap_b.sql",
+                "COPY (SELECT 'b:' || ver AS ver FROM read_parquet('build/from_c.parquet')) TO 'build/b.parquet' (FORMAT parquet);\n",
+            ),
+        ],
+    );
+
+    write_files(
+        &dir_a,
+        &[(
+            "arcform.yaml",
+            "\
+name: top_a
+outputs:
+  - build/a.parquet
+steps:
+  - name: call_b
+    op: run_protocol@1
+    with:
+      protocol: ./b
+      outputs:
+        build/b.parquet: build/a.parquet
+",
+        )],
+    );
+
+    // Run 1: A -> B -> C resolves ../c from B's --source-dir and returns b:v1.
+    let (code, stdout1, stderr1) = run_arc(&dir_a, &db_dir, &["run"], &[], &[]);
+    assert_eq!(code, Some(0), "stdout:\n{stdout1}\nstderr:\n{stderr1}");
+    assert_eq!(
+        read_parquet_rows(&dir_a.join("build/a.parquet"), "ver"),
+        vec![vec!["b:v1".to_string()]]
+    );
+
+    let b_work = subflow_work_dir(&dir_a, "call_b");
+    let c_work = subflow_work_dir(&b_work, "call_c");
+    assert_eq!(run_log_paths(&b_work).len(), 1);
+    assert_eq!(run_log_paths(&c_work).len(), 1);
+
+    // Run 2: unchanged re-run skips call_b without running B or C.
+    let (code, stdout2, stderr2) = run_arc(&dir_a, &db_dir, &["run"], &[], &[]);
+    assert_eq!(code, Some(0), "stdout:\n{stdout2}\nstderr:\n{stderr2}");
+    assert_eq!(common::step_outcome(&stdout2, "call_b"), "skip: hash_clean");
+    assert_eq!(run_log_paths(&b_work).len(), 1);
+
+    // Edit C's SQL and re-run A WITHOUT --force: both A's call_b and B's call_c must invalidate.
+    std::fs::write(
+        dir_c.join("models/emit_c.sql"),
+        "COPY (SELECT 'v2' AS ver) TO 'build/c.parquet' (FORMAT parquet);\n",
+    )
+    .unwrap();
+    let (code, stdout3, stderr3) = run_arc(&dir_a, &db_dir, &["run"], &[], &[]);
+    assert_eq!(code, Some(0), "stdout:\n{stdout3}\nstderr:\n{stderr3}");
+    assert_eq!(common::step_outcome(&stdout3, "call_b"), "ran");
+    assert_eq!(
+        read_parquet_rows(&dir_a.join("build/a.parquet"), "ver"),
+        vec![vec!["b:v2".to_string()]]
+    );
+
+    let b_logs = read_run_logs(&b_work);
+    assert_eq!(b_logs.len(), 2);
+    assert_eq!(
+        step_entry(&b_logs[1], "call_c")["status"]["state"],
+        "success"
+    );
+    assert_eq!(
+        step_entry(&b_logs[1], "wrap_b")["status"]["state"],
+        "success"
+    );
+    assert_eq!(run_log_paths(&c_work).len(), 2);
+    assert!(!dir_b.join("build").exists());
+    assert!(!dir_c.join("build").exists());
+}
+
+#[test]
+fn explicit_child_db_stays_isolated_and_incremental_across_reruns() {
+    let root = tempfile::tempdir().unwrap();
+    let db_dir = root.path().join("arc-db");
+    let child = root.path().join("child");
+    let parent = root.path().join("parent");
+
+    write_files(
+        &child,
+        &[
+            (
+                "arcform.yaml",
+                "\
+name: db_child
+db: local.duckdb
+outputs:
+  - build/out.parquet
+steps:
+  - name: seed_tbl
+    sql: models/seed_tbl.sql
+  - name: emit_out
+    sql: models/emit_out.sql
+",
+            ),
+            (
+                "models/seed_tbl.sql",
+                "CREATE OR REPLACE TABLE base_vals AS SELECT 10 AS n;\n",
+            ),
+            (
+                "models/emit_out.sql",
+                "COPY (SELECT n AS val FROM base_vals) TO 'build/out.parquet' (FORMAT parquet);\n",
+            ),
+            ("local.duckdb", "sentinel-source-db-do-not-touch"),
+            ("local.duckdb.wal", "sentinel-source-wal"),
+        ],
+    );
+
+    write_files(
+        &parent,
+        &[(
+            "arcform.yaml",
+            "\
+name: parent
+steps:
+  - name: sub
+    op: run_protocol@1
+    with:
+      protocol: ../child
+      outputs:
+        build/out.parquet: build/out.parquet
+",
+        )],
+    );
+
+    // Run 1: DB is isolated under parent/build/.arcform/subflows/<key>/db/db_child.duckdb.
+    let (code, stdout1, stderr1) = run_arc(&parent, &db_dir, &["run"], &[], &[]);
+    assert_eq!(code, Some(0), "stdout:\n{stdout1}\nstderr:\n{stderr1}");
+    assert_eq!(
+        read_parquet_rows(&parent.join("build/out.parquet"), "val"),
+        vec![vec!["10".to_string()]]
+    );
+
+    let work_dir = subflow_work_dir(&parent, "sub");
+    let isolated_db = work_dir.parent().unwrap().join("db/db_child.duckdb");
+    assert!(
+        isolated_db.is_file(),
+        "expected isolated child DB at {}",
+        isolated_db.display()
+    );
+    assert_eq!(
+        std::fs::read_to_string(child.join("local.duckdb")).unwrap(),
+        "sentinel-source-db-do-not-touch"
+    );
+    assert_eq!(
+        std::fs::read_to_string(child.join("local.duckdb.wal")).unwrap(),
+        "sentinel-source-wal"
+    );
+    assert!(!work_dir.join("local.duckdb").exists());
+    assert!(!work_dir.join("local.duckdb.wal").exists());
+    let db_dir_entries: Vec<_> = std::fs::read_dir(&db_dir)
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().contains("db_child"))
+        .collect();
+    assert!(
+        db_dir_entries.is_empty(),
+        "child DB must not land in ARCFORM_DB_DIR: {db_dir_entries:?}"
+    );
+
+    // Editing child's excluded source local.duckdb does NOT invalidate parent.
+    std::fs::write(child.join("local.duckdb"), "sentinel-source-db-modified").unwrap();
+    let (code_skip, stdout_skip, stderr_skip) = run_arc(&parent, &db_dir, &["run"], &[], &[]);
+    assert_eq!(
+        code_skip,
+        Some(0),
+        "stdout:\n{stdout_skip}\nstderr:\n{stderr_skip}"
+    );
+    assert_eq!(
+        common::step_outcome(&stdout_skip, "sub"),
+        "skip: hash_clean"
+    );
+
+    // Run 2 after editing emit_out only: seed_tbl skips cleanly and emit_out reads base_vals from the persisted isolated DB.
+    std::fs::write(
+        child.join("models/emit_out.sql"),
+        "COPY (SELECT n * 2 AS val FROM base_vals) TO 'build/out.parquet' (FORMAT parquet);\n",
+    )
+    .unwrap();
+    let (code, stdout2, stderr2) = run_arc(&parent, &db_dir, &["run"], &[], &[]);
+    assert_eq!(code, Some(0), "stdout:\n{stdout2}\nstderr:\n{stderr2}");
+    assert_eq!(
+        read_parquet_rows(&parent.join("build/out.parquet"), "val"),
+        vec![vec!["20".to_string()]]
+    );
+
+    let child_logs = read_run_logs(&work_dir);
+    assert_eq!(child_logs.len(), 2);
+    assert_eq!(
+        step_entry(&child_logs[1], "seed_tbl")["status"]["state"],
+        "skipped"
+    );
+    assert_eq!(
+        step_entry(&child_logs[1], "emit_out")["status"]["state"],
+        "success"
+    );
+    assert_eq!(
+        std::fs::read_to_string(child.join("local.duckdb")).unwrap(),
+        "sentinel-source-db-modified"
+    );
+    assert!(!work_dir.join("local.duckdb").exists());
+}
+
+#[test]
+fn check_only_subflow_always_runs_bubbles_checks_across_all_surfaces_and_halts_without_retry() {
+    let root = tempfile::tempdir().unwrap();
+    let db_dir = root.path().join("arc-db");
+    let contracts = root.path().join("contracts");
+    let parent = root.path().join("parent");
+
+    write_files(
+        &contracts,
+        &[
+            (
+                "arcform.yaml",
+                "\
+name: shared_contracts
+inputs:
+  data:
+    path: build/data.parquet
+steps:
+  - name: pass_chk
+    check: checks/pass_chk.sql
+    risk: negative ids present
+  - name: warn_chk
+    check: checks/warn_chk.sql
+    risk: optional note is missing
+    severity: warn
+  - name: err_chk
+    check: checks/err_chk.sql
+    risk: duplicate codes published
+",
+            ),
+            (
+                "checks/pass_chk.sql",
+                "SELECT code FROM read_parquet('build/data.parquet') WHERE code = 'NEVER';\n",
+            ),
+            (
+                "checks/warn_chk.sql",
+                "SELECT code, note FROM read_parquet('build/data.parquet') WHERE note = 'warn' ORDER BY code;\n",
+            ),
+            (
+                "checks/err_chk.sql",
+                "SELECT code, count(*) AS copies FROM read_parquet('build/data.parquet') GROUP BY code HAVING count(*) > 1 ORDER BY code;\n",
+            ),
+        ],
+    );
+
+    write_files(
+        &parent,
+        &[
+            (
+                "arcform.yaml",
+                "\
+name: parent_checked
+defaults:
+  retry:
+    max_attempts: 3
+    backoff_sec: 0
+steps:
+  - name: build_data
+    sql: models/build_data.sql
+  - name: verify
+    op: run_protocol@1
+    with:
+      protocol: ../contracts
+      inputs:
+        data: build/data.parquet
+  - name: after
+    command: \"touch build/after_ran\"
+",
+            ),
+            (
+                "models/build_data.sql",
+                "COPY (SELECT * FROM (VALUES ('c1', 'ok'), ('c2', 'warn')) t(code, note)) TO 'build/data.parquet' (FORMAT parquet);\n",
+            ),
+        ],
+    );
+
+    // Run 1 & Run 2: check-only subflow always runs even when nothing changed, and bubbles warn checks.
+    let (code1, stdout1, stderr1) = run_arc(&parent, &db_dir, &["run"], &[], &[]);
+    assert_eq!(code1, Some(0), "stdout:\n{stdout1}\nstderr:\n{stderr1}");
+    assert_eq!(common::step_outcome(&stdout1, "verify"), "ran");
+
+    let (code2, stdout2, stderr2) = run_arc(&parent, &db_dir, &["run"], &[], &[]);
+    assert_eq!(code2, Some(0), "stdout:\n{stdout2}\nstderr:\n{stderr2}");
+    assert_eq!(
+        common::step_outcome(&stdout2, "verify"),
+        "ran",
+        "check-only subflow must always run on unchanged re-run"
+    );
+
+    // Run 3: fail error check inside child -> halts immediately without retry, bubbles counts and samples everywhere.
+    std::fs::write(
+        parent.join("models/build_data.sql"),
+        "COPY (SELECT * FROM (VALUES ('c1', 'warn'), ('dup_a', 'ok'), ('dup_a', 'ok'), ('dup_b', 'ok'), ('dup_b', 'ok')) t(code, note)) TO 'build/data.parquet' (FORMAT parquet);\n",
+    )
+    .unwrap();
+    let _ = std::fs::remove_file(parent.join("build/after_ran"));
+
+    let (code3, stdout3, stderr3) = run_arc(&parent, &db_dir, &["run"], &[], &[]);
+    assert_eq!(code3, Some(2), "stdout:\n{stdout3}\nstderr:\n{stderr3}");
+    assert!(
+        !parent.join("build/after_ran").exists(),
+        "step after failed child check must not execute"
+    );
+
+    // 1. Terminal stdout & stderr surface check counts, prefixed names, risk, and child log path.
+    assert!(
+        stdout3.contains("Checks: 1 passed, 1 warned, 1 failed"),
+        "stdout:\n{stdout3}"
+    );
+    assert!(
+        stdout3.contains("verify/warn_chk (warn): warned, 1 row"),
+        "stdout:\n{stdout3}"
+    );
+    assert!(
+        stdout3.contains("verify/err_chk (error): failed, 2 rows"),
+        "stdout:\n{stdout3}"
+    );
+    assert!(
+        stdout3.contains("duplicate codes published"),
+        "stdout:\n{stdout3}"
+    );
+    assert!(
+        stderr3.contains("shared_contracts")
+            && stderr3.contains("err_chk")
+            && stderr3.contains("duplicate codes published")
+            && stderr3.contains("build/.arcform/subflows/"),
+        "stderr:\n{stderr3}"
+    );
+
+    // 2. Parent run log records 1 attempt (not retried), step.child_run, and folded run.checks.
+    let logs = read_run_logs(&parent);
+    let latest = logs.last().unwrap();
+    let run_id = latest["run"]["run_id"].as_str().unwrap();
+    assert_eq!(latest["run"]["outcome"], "partial", "{latest}");
+    assert_eq!(
+        latest["run"]["checks"],
+        serde_json::json!({"passed": 1, "warned": 1, "failed": 1}),
+        "{latest}"
+    );
+    let verify_step = step_entry(latest, "verify");
+    assert_eq!(verify_step["status"]["state"], "failed", "{verify_step}");
+    assert_eq!(
+        verify_step["attempts"], 1,
+        "child check failure must not retry under defaults.retry: {verify_step}"
+    );
+    let child_run = &verify_step["child_run"];
+    assert_eq!(child_run["failed_step"], "err_chk", "{child_run}");
+    assert_eq!(
+        child_run["checks"],
+        serde_json::json!({"passed": 1, "warned": 1, "failed": 1}),
+        "{child_run}"
+    );
+    let flagged = child_run["flagged_checks"].as_array().unwrap();
+    assert_eq!(flagged.len(), 2, "{child_run}");
+    assert_eq!(flagged[0]["name"], "warn_chk");
+    assert_eq!(flagged[1]["name"], "err_chk");
+
+    // 3. `arc runs show` and `arc runs show --checks` agree.
+    let (brief_code, brief_text, brief_err) =
+        run_arc(&parent, &db_dir, &["runs", "show"], &[], &[]);
+    assert_eq!(brief_code, Some(0), "{brief_err}");
+    assert!(
+        brief_text.contains(&format!("run       {run_id}")),
+        "{brief_text}"
+    );
+    assert!(
+        brief_text.contains("outcome   partial (failed)"),
+        "{brief_text}"
+    );
+    assert!(
+        brief_text.contains("checks    1 passed, 1 warned, 1 failed"),
+        "{brief_text}"
+    );
+
+    let (show_code, show_text, show_err) = run_arc(
+        &parent,
+        &db_dir,
+        &["runs", "show", run_id, "--checks"],
+        &[],
+        &[],
+    );
+    assert_eq!(show_code, Some(0), "{show_err}");
+    assert!(
+        show_text.contains("checks    1 passed, 1 warned, 1 failed"),
+        "{show_text}"
+    );
+    assert!(
+        show_text.contains("verify/warn_chk (warn): warned, 1 row"),
+        "{show_text}"
+    );
+    assert!(
+        show_text.contains("verify/err_chk (error): failed, 2 rows"),
+        "{show_text}"
+    );
+
+    // 4. `arc runs show --checks --json` agrees on counts and prefixed checks.
+    let (json_code, show_json_str, json_err) = run_arc(
+        &parent,
+        &db_dir,
+        &["runs", "show", "--checks", "--json"],
+        &[],
+        &[],
+    );
+    assert_eq!(json_code, Some(0), "{json_err}");
+    let show_json: serde_json::Value = serde_json::from_str(&show_json_str).unwrap();
+    assert_eq!(show_json["run_id"], run_id);
+    assert_eq!(
+        show_json["checks_summary"],
+        serde_json::json!({"passed": 1, "warned": 1, "failed": 1})
+    );
+    let json_checks = show_json["checks"].as_array().unwrap();
+    let names: Vec<&str> = json_checks
+        .iter()
+        .map(|c| c["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, vec!["verify/warn_chk", "verify/err_chk"]);
+
+    // 5. `arc mcp` `run_checks` agrees identically with `arc runs show --checks --json`.
+    #[cfg(feature = "mcp")]
+    {
+        let lines = common::mcp_session_env(
+            &parent,
+            &[
+                serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "0"}}}),
+                serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "run_checks", "arguments": {"dir": parent}}}),
+            ],
+            &[("ARCFORM_DB_DIR", db_dir.as_path())],
+        );
+        let reply: serde_json::Value = lines
+            .iter()
+            .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+            .find(|m| m["id"] == 2)
+            .expect("reply to run_checks");
+        assert_eq!(reply["result"]["isError"], false, "{reply}");
+        assert_eq!(reply["result"]["structuredContent"], show_json);
+    }
+}
+
+#[test]
+fn allow_publish_controls_child_publishing_and_suppresses_child_notify() {
+    let root = tempfile::tempdir().unwrap();
+    let db_dir = root.path().join("arc-db");
+    let child = root.path().join("child");
+    let parent = root.path().join("parent");
+    let local_catalog = root.path().join("child_lake/catalog.ducklake");
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let webhook_url = format!("http://{}/child-hook", listener.local_addr().unwrap());
+
+    write_files(
+        &child,
+        &[
+            (
+                "arcform.yaml",
+                &format!(
+                    "\
+name: child_pub
+outputs:
+  - build/items.parquet
+notify:
+  webhook: CHILD_WEBHOOK_URL
+  on: [pass, warn, fail]
+steps:
+  - name: build
+    sql: models/build.sql
+  - name: publish
+    op: ducklake_write@1
+    with:
+      public_base: https://lake.example/
+      catalog: catalog/test.ducklake
+      data_path: lake/
+      local_catalog: {}
+      tables:
+        - table: demo.items
+          from: build/items.parquet
+          descriptor: items.datapackage.json
+      credential:
+        type: r2
+        bucket: test-bucket
+        env:
+          key_id: ARC_TEST_CHILD_KEY_ID
+          secret: ARC_TEST_CHILD_SECRET
+          account_id: ARC_TEST_CHILD_ACCOUNT
+",
+                    local_catalog.display()
+                ),
+            ),
+            (
+                "models/build.sql",
+                "COPY (SELECT 1 AS id, 'one' AS name) TO 'build/items.parquet' (FORMAT parquet);\n",
+            ),
+            (
+                "items.datapackage.json",
+                "{\"name\": \"items\", \"resources\": [{\"name\": \"items\", \"path\": \"build/items.parquet\", \"format\": \"parquet\", \"schema\": {\"fields\": [{\"name\": \"id\", \"type\": \"integer\", \"description\": \"ID.\"}, {\"name\": \"name\", \"type\": \"string\", \"description\": \"Name.\"}], \"primaryKey\": [\"id\"]}}]}\n",
+            ),
+        ],
+    );
+
+    let parent_manifest = |allow_publish: bool| {
+        format!(
+            "\
+name: parent_pub
+steps:
+  - name: call_child
+    op: run_protocol@1
+    with:
+      protocol: ../child
+      allow_publish: {allow_publish}
+      secrets:
+        - CHILD_WEBHOOK_URL
+      outputs:
+        build/items.parquet: build/items.parquet
+"
+        )
+    };
+    write_files(&parent, &[("arcform.yaml", &parent_manifest(false))]);
+
+    let remove_creds = [
+        "ARC_TEST_CHILD_KEY_ID",
+        "ARC_TEST_CHILD_SECRET",
+        "ARC_TEST_CHILD_ACCOUNT",
+    ];
+
+    // 1. allow_publish: false with `arc run --publish` skips child publish (`child_publish_disabled`) and suppresses child notify.
+    let (code, stdout, stderr) = run_arc(
+        &parent,
+        &db_dir,
+        &["run", "--publish"],
+        &[("CHILD_WEBHOOK_URL", &webhook_url)],
+        &remove_creds,
+    );
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(
+        !local_catalog.exists(),
+        "local catalog must not be written when allow_publish is false"
+    );
+
+    let work_dir = subflow_work_dir(&parent, "call_child");
+    let logs = read_run_logs(&work_dir);
+    assert_eq!(logs.len(), 1);
+    let pub_step = step_entry(&logs[0], "publish");
+    assert_eq!(pub_step["status"]["state"], "skipped", "{pub_step}");
+    assert_eq!(
+        pub_step["status"]["skip_reason"], "child_publish_disabled",
+        "{pub_step}"
+    );
+    assert!(
+        logs[0]["run"].get("notify").is_none(),
+        "child notify must be suppressed"
+    );
+    assert!(
+        listener.accept().is_err(),
+        "child notify webhook must not fire"
+    );
+
+    // 2. allow_publish: true with plain `arc run` executes child publish to local_catalog, runs every time, and suppresses notify.
+    std::fs::write(parent.join("arcform.yaml"), parent_manifest(true)).unwrap();
+    let (code, stdout2, stderr2) = run_arc(
+        &parent,
+        &db_dir,
+        &["run"],
+        &[("CHILD_WEBHOOK_URL", &webhook_url)],
+        &remove_creds,
+    );
+    assert_eq!(code, Some(0), "stdout:\n{stdout2}\nstderr:\n{stderr2}");
+    assert!(
+        local_catalog.exists(),
+        "local catalog must be created when allow_publish is true"
+    );
+    let logs = read_run_logs(&work_dir);
+    assert_eq!(logs.len(), 2);
+    let pub_step2 = step_entry(&logs[1], "publish");
+    assert_eq!(pub_step2["status"]["state"], "success", "{pub_step2}");
+    assert_eq!(pub_step2["report"]["committed"], true, "{pub_step2}");
+    assert!(logs[1]["run"].get("notify").is_none());
+    assert!(listener.accept().is_err());
+
+    // Re-running plain `arc run` unchanged must still invoke child because allow_publish: true sets always_runs_for.
+    let (code, stdout3, stderr3) = run_arc(
+        &parent,
+        &db_dir,
+        &["run"],
+        &[("CHILD_WEBHOOK_URL", &webhook_url)],
+        &remove_creds,
+    );
+    assert_eq!(code, Some(0), "stdout:\n{stdout3}\nstderr:\n{stderr3}");
+    assert_eq!(common::step_outcome(&stdout3, "call_child"), "ran");
+    assert_eq!(run_log_paths(&work_dir).len(), 3);
+
+    // 3. allow_publish: true with `arc run --publish` forwards `--publish` to child, failing on missing live credentials.
+    let (code4, stdout4, stderr4) = run_arc(
+        &parent,
+        &db_dir,
+        &["run", "--publish"],
+        &[("CHILD_WEBHOOK_URL", &webhook_url)],
+        &remove_creds,
+    );
+    assert_ne!(code4, Some(0), "stdout:\n{stdout4}\nstderr:\n{stderr4}");
+    assert!(
+        stderr4.contains("ARC_TEST_CHILD_KEY_ID"),
+        "expected forwarded --publish to trigger child missing credential failure:\n{stderr4}"
+    );
+    assert!(listener.accept().is_err());
+}
+
+#[test]
+fn clean_env_blocks_parent_dotenv_and_forwards_explicit_secrets_only() {
+    let root = tempfile::tempdir().unwrap();
+    let db_dir = root.path().join("arc-db");
+    let child = root.path().join("child");
+    let parent = root.path().join("parent");
+
+    write_files(
+        &child,
+        &[
+            (
+                "arcform.yaml",
+                "\
+name: child_env
+outputs:
+  - build/env_dump.txt
+steps:
+  - name: dump
+    command: \"printf '%s|%s|%s|%s' \\\"${PARENT_DOTENV_SECRET:-unset}\\\" \\\"${UNLISTED_PROC_VAR:-unset}\\\" \\\"${FWD_DOTENV_SECRET:-unset}\\\" \\\"${FWD_PROC_SECRET:-unset}\\\" > build/env_dump.txt\"
+    produces: [build/env_dump.txt]
+",
+            ),
+        ],
+    );
+
+    let parent_manifest = |secrets: &str| {
+        format!(
+            "\
+name: parent_env
+dotenv: [.env]
+steps:
+  - name: call_child
+    op: run_protocol@1
+    with:
+      protocol: ../child
+      secrets:
+{secrets}
+      outputs:
+        build/env_dump.txt: build/env_dump.txt
+"
+        )
+    };
+    write_files(
+        &parent,
+        &[
+            (
+                "arcform.yaml",
+                &parent_manifest("        - FWD_DOTENV_SECRET\n        - FWD_PROC_SECRET"),
+            ),
+            (
+                ".env",
+                "PARENT_DOTENV_SECRET=secret_from_parent_dotenv_do_not_leak\nFWD_DOTENV_SECRET=dotenv_val_ok\n",
+            ),
+        ],
+    );
+
+    let (code, stdout, stderr) = run_arc(
+        &parent,
+        &db_dir,
+        &["run"],
+        &[
+            ("UNLISTED_PROC_VAR", "proc_secret_do_not_leak"),
+            ("FWD_PROC_SECRET", "proc_val_ok"),
+        ],
+        &[],
+    );
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let dumped = std::fs::read_to_string(parent.join("build/env_dump.txt")).unwrap();
+    assert_eq!(dumped, "unset|unset|dotenv_val_ok|proc_val_ok");
+
+    // Missing listed secret fails before spawning child, naming only the variable name.
+    let work_dir = subflow_work_dir(&parent, "call_child");
+    let logs_before = run_log_paths(&work_dir).len();
+    std::fs::write(
+        parent.join("arcform.yaml"),
+        parent_manifest(
+            "        - FWD_DOTENV_SECRET\n        - FWD_PROC_SECRET\n        - MISSING_SECRET_XYZ",
+        ),
+    )
+    .unwrap();
+    let (code, stdout, stderr) = run_arc(
+        &parent,
+        &db_dir,
+        &["run"],
+        &[("FWD_PROC_SECRET", "proc_val_ok")],
+        &["MISSING_SECRET_XYZ"],
+    );
+    assert_ne!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(stderr.contains("MISSING_SECRET_XYZ"), "stderr:\n{stderr}");
+    assert!(
+        !stderr.contains("dotenv_val_ok") && !stderr.contains("proc_val_ok"),
+        "secret values must never appear in error output:\n{stderr}"
+    );
+    assert_eq!(
+        run_log_paths(&work_dir).len(),
+        logs_before,
+        "child must not be spawned when a required secret is missing"
+    );
+}
+
+#[test]
+fn cycle_detection_and_registry_ref_refusal() {
+    let root = tempfile::tempdir().unwrap();
+    let db_dir = root.path().join("arc-db");
+    let dir_a = root.path().join("a");
+    let dir_b = root.path().join("b");
+    let dir_reg = root.path().join("reg_caller");
+
+    write_files(
+        &dir_a,
+        &[(
+            "arcform.yaml",
+            "\
+name: cycle_a
+steps:
+  - name: to_b
+    op: run_protocol@1
+    with:
+      protocol: ../b
+",
+        )],
+    );
+    write_files(
+        &dir_b,
+        &[(
+            "arcform.yaml",
+            "\
+name: cycle_b
+steps:
+  - name: to_a
+    op: run_protocol@1
+    with:
+      protocol: ../a
+",
+        )],
+    );
+
+    let (code, stdout, stderr) = run_arc(&dir_a, &db_dir, &["run"], &[], &[]);
+    assert_eq!(code, Some(1), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(
+        stderr.contains("subflow cycle detected"),
+        "expected cycle diagnostic in stderr:\n{stderr}"
+    );
+    let canon_a = std::fs::canonicalize(&dir_a).unwrap();
+    let canon_b = std::fs::canonicalize(&dir_b).unwrap();
+    assert!(
+        stderr.contains(&*canon_a.to_string_lossy())
+            && stderr.contains(&*canon_b.to_string_lossy()),
+        "expected A and B canonical paths in cycle diagnostic:\n{stderr}"
+    );
+
+    // Registry ref parses cleanly and fails with structured not-enabled error.
+    write_files(
+        &dir_reg,
+        &[(
+            "arcform.yaml",
+            "\
+name: reg_caller
+steps:
+  - name: call_reg
+    op: run_protocol@1
+    with:
+      protocol: acme/shared_checks@latest
+",
+        )],
+    );
+    let (code, stdout, stderr) = run_arc(&dir_reg, &db_dir, &["run"], &[], &[]);
+    assert_ne!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(
+        stderr.contains("acme/shared_checks@latest") && stderr.contains("not yet enabled"),
+        "expected structured registry refusal in stderr:\n{stderr}"
+    );
+}
+
+#[test]
+fn directory_output_hand_back_replaces_existing_non_empty_directory_on_rerun() {
+    let root = tempfile::tempdir().unwrap();
+    let db_dir = root.path().join("arc-db");
+    let child = root.path().join("child_dir");
+    let parent = root.path().join("parent_dir");
+
+    write_files(
+        &child,
+        &[
+            (
+                "arcform.yaml",
+                "\
+name: dir_producer
+params:
+  ver:
+    default: v1
+outputs:
+  - build/out_dir/
+steps:
+  - name: emit_dir
+    command: \"if [ \\\"$ARC_PARAM_VER\\\" = v1 ]; then mkdir -p build/out_dir/sub && printf 'v1-a' > build/out_dir/a.txt && printf 'v1-sub' > build/out_dir/sub/nested.txt; else mkdir -p build/out_dir && printf 'v2-a' > build/out_dir/a.txt && printf 'v2-b' > build/out_dir/b.txt; fi\"
+    produces: [build/out_dir/]
+",
+            ),
+        ],
+    );
+
+    write_files(
+        &parent,
+        &[(
+            "arcform.yaml",
+            "\
+name: parent_dir_consumer
+params:
+  ver:
+    default: v1
+steps:
+  - name: make_dir
+    op: run_protocol@1
+    with:
+      protocol: ../child_dir
+      params:
+        ver: v1
+      outputs:
+        build/out_dir/: build/out_dir/
+",
+        )],
+    );
+
+    // Run 1 produces non-empty directory build/out_dir/ with nested file.
+    let (code, stdout1, stderr1) = run_arc(&parent, &db_dir, &["run"], &[], &[]);
+    assert_eq!(code, Some(0), "stdout:\n{stdout1}\nstderr:\n{stderr1}");
+    assert_eq!(
+        std::fs::read_to_string(parent.join("build/out_dir/a.txt")).unwrap(),
+        "v1-a"
+    );
+    assert_eq!(
+        std::fs::read_to_string(parent.join("build/out_dir/sub/nested.txt")).unwrap(),
+        "v1-sub"
+    );
+
+    // Run 2 switches to v2 and re-runs with --force over the non-empty existing directory.
+    let v2_manifest = std::fs::read_to_string(parent.join("arcform.yaml"))
+        .unwrap()
+        .replace("ver: v1", "ver: v2");
+    std::fs::write(parent.join("arcform.yaml"), v2_manifest).unwrap();
+
+    let (code, stdout2, stderr2) = run_arc(&parent, &db_dir, &["run", "--force"], &[], &[]);
+    assert_eq!(code, Some(0), "stdout:\n{stdout2}\nstderr:\n{stderr2}");
+    assert_eq!(
+        std::fs::read_to_string(parent.join("build/out_dir/a.txt")).unwrap(),
+        "v2-a"
+    );
+    assert_eq!(
+        std::fs::read_to_string(parent.join("build/out_dir/b.txt")).unwrap(),
+        "v2-b"
+    );
+    assert!(
+        !parent.join("build/out_dir/sub").exists(),
+        "stale nested directory must be removed when directory output is replaced"
+    );
+}
+
+#[test]
+fn arc_test_supports_inputs_parquet_break_fixtured_subflow_and_live_subflow() {
+    let root = tempfile::tempdir().unwrap();
+    let db_dir = root.path().join("arc-db");
+
+    // Part A: standalone child with inputs: + Parquet break: test.
+    let standalone = root.path().join("standalone_child");
+    std::fs::create_dir_all(standalone.join("testdata")).unwrap();
+    let parquet_path = standalone.join("testdata/items.parquet");
+    {
+        let conn = duckdb::Connection::open_in_memory().unwrap();
+        let escaped = parquet_path.to_string_lossy().replace('\'', "''");
+        conn.execute_batch(&format!(
+            "COPY (SELECT * FROM (VALUES ('k1', 10), ('k2', 20)) t(code, qty)) TO '{escaped}' (FORMAT parquet);"
+        ))
+        .unwrap();
+    }
+    write_files(
+        &standalone,
+        &[
+            (
+                "arcform.yaml",
+                "\
+name: standalone_child
+inputs:
+  items:
+    path: build/in/items.parquet
+outputs:
+  - build/summary.parquet
+steps:
+  - name: check_and_sum
+    sql: models/sum.sql
+",
+            ),
+            (
+                "models/sum.sql",
+                "CREATE OR REPLACE TABLE items_tbl AS FROM read_parquet('build/in/items.parquet');\n\
+                 SELECT CASE WHEN count(*) = 0 THEN error('empty parquet input') END AS guard FROM items_tbl;\n\
+                 COPY (SELECT count(*) AS n, sum(qty) AS total FROM items_tbl) TO 'build/summary.parquet' (FORMAT parquet);\n",
+            ),
+            (
+                "tests.yaml",
+                "\
+- name: parquet input loads and sums
+  risk: input rows drop silently
+  fixtures:
+    items: testdata/items.parquet
+  checks:
+    - SELECT total FROM read_parquet('build/summary.parquet') WHERE total <> 30
+
+- name: empty parquet input is refused
+  risk: empty parquet passes silently
+  fixtures:
+    build/in/items.parquet: testdata/items.parquet
+  break:
+    build/in/items.parquet: DELETE FROM fixture
+  expect:
+    fails_with: empty parquet input
+",
+            ),
+        ],
+    );
+
+    let (code, stdout, stderr) = run_arc(&standalone, &db_dir, &["test"], &[], &[]);
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(
+        stdout.contains("Passed parquet input loads and sums in "),
+        "stdout:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("Passed empty parquet input is refused in "),
+        "stdout:\n{stdout}"
+    );
+
+    // Part B: parent with fixtured http-fetch child and live child declaring allow_publish: true.
+    let fetch_child = root.path().join("fetch_child");
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let dead_url = format!("http://{}/never", listener.local_addr().unwrap());
+    write_files(
+        &fetch_child,
+        &[(
+            "arcform.yaml",
+            &format!(
+                "\
+name: fetch_child
+outputs:
+  - build/fetched.parquet
+steps:
+  - name: fetch
+    op: http_fetch@1
+    with:
+      url: {dead_url}
+      out: build/fetched.parquet
+"
+            ),
+        )],
+    );
+
+    let live_child = root.path().join("live_child");
+    let child_lake = root.path().join("live_child_lake/test.ducklake");
+    write_files(
+        &live_child,
+        &[
+            (
+                "arcform.yaml",
+                &format!(
+                    "\
+name: live_child
+inputs:
+  raw:
+    path: build/in/raw.parquet
+outputs:
+  - build/norm.parquet
+steps:
+  - name: norm
+    sql: models/norm.sql
+  - name: publish
+    op: ducklake_write@1
+    with:
+      public_base: https://lake.example/
+      catalog: catalog/test.ducklake
+      data_path: lake/
+      local_catalog: {}
+      tables:
+        - table: demo.norm
+          from: build/norm.parquet
+          descriptor: norm.datapackage.json
+      credential:
+        type: r2
+        bucket: test-bucket
+        env:
+          key_id: ARC_TEST_LAKE_KEY_ID
+          secret: ARC_TEST_LAKE_SECRET
+          account_id: ARC_TEST_LAKE_ACCOUNT_ID
+",
+                    child_lake.display()
+                ),
+            ),
+            (
+                "models/norm.sql",
+                "COPY (SELECT upper(code) AS code, qty FROM read_parquet('build/in/raw.parquet')) TO 'build/norm.parquet' (FORMAT parquet);\n",
+            ),
+            (
+                "norm.datapackage.json",
+                "{\"name\": \"norm\", \"resources\": [{\"name\": \"norm\", \"path\": \"build/norm.parquet\", \"format\": \"parquet\", \"schema\": {\"fields\": [{\"name\": \"code\", \"type\": \"string\", \"description\": \"Code.\"}, {\"name\": \"qty\", \"type\": \"integer\", \"description\": \"Quantity.\"}], \"primaryKey\": [\"code\"]}}]}\n",
+            ),
+        ],
+    );
+
+    let parent = root.path().join("parent_suite");
+    std::fs::create_dir_all(parent.join("testdata")).unwrap();
+    {
+        let conn = duckdb::Connection::open_in_memory().unwrap();
+        let raw_p = parent.join("testdata/raw.parquet");
+        let fetched_p = parent.join("testdata/fetched.parquet");
+        conn.execute_batch(&format!(
+            "COPY (SELECT 'ab' AS code, 5 AS qty) TO '{}' (FORMAT parquet);\n\
+             COPY (SELECT 'AB' AS code, 2 AS mult) TO '{}' (FORMAT parquet);",
+            raw_p.to_string_lossy().replace('\'', "''"),
+            fetched_p.to_string_lossy().replace('\'', "''")
+        ))
+        .unwrap();
+    }
+    write_files(
+        &parent,
+        &[
+            (
+                "arcform.yaml",
+                "\
+name: parent_suite
+inputs:
+  seed:
+    path: build/seed.parquet
+steps:
+  - name: run_live
+    op: run_protocol@1
+    with:
+      protocol: ../live_child
+      allow_publish: true
+      inputs:
+        raw: build/seed.parquet
+      outputs:
+        build/norm.parquet: build/live_norm.parquet
+  - name: run_fetch
+    op: run_protocol@1
+    with:
+      protocol: ../fetch_child
+      outputs:
+        build/fetched.parquet: build/fetched.parquet
+  - name: combine
+    sql: models/combine.sql
+",
+            ),
+            (
+                "models/combine.sql",
+                "CREATE OR REPLACE TABLE combined AS\n\
+                 SELECT l.code, l.qty * f.mult AS score\n\
+                 FROM read_parquet('build/live_norm.parquet') l\n\
+                 JOIN read_parquet('build/fetched.parquet') f USING (code);\n",
+            ),
+            (
+                "tests.yaml",
+                "\
+- name: live child resolves from test copy without publishing while fixtured child skips fetch
+  risk: sibling subflows break or publish during arc test
+  fixtures:
+    seed: testdata/raw.parquet
+    run_fetch: testdata/fetched.parquet
+  checks:
+    - SELECT score FROM combined WHERE score <> 10
+    - SELECT count(*) AS n FROM combined HAVING count(*) <> 1
+",
+            ),
+        ],
+    );
+
+    let (code, stdout, stderr) = run_arc(&parent, &db_dir, &["test"], &[], &[]);
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(
+        stdout.contains(
+            "Passed live child resolves from test copy without publishing while fixtured child skips fetch in "
+        ),
+        "stdout:\n{stdout}"
+    );
+    assert!(
+        listener.accept().is_err(),
+        "fixtured fetch child must never contact the network"
+    );
+    assert!(
+        !child_lake.exists(),
+        "arc test must force --no-publish over allow_publish: true"
+    );
+    assert!(!live_child.join("build").exists());
+    assert!(!parent.join("build").exists());
+}
