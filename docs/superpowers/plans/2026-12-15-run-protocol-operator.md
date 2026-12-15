@@ -86,7 +86,7 @@ Add tests pinning:
 - `inputs_validation_refuses_bad_slot_name_bad_path_duplicates_and_producer_collision` (`src/manifest.rs`: rejects `BadName`, `../x`, `/abs`, `build`, `build/.arcform/x`, duplicate paths across two slots, and collision with a step's `produces:` / `op` produces / `assets:`)
 - `asset_graph_recognises_manifest_inputs_as_external_with_declared_kind` (`src/asset.rs`: verifies `AssetKind::File` and `AssetKind::Directory` for declared `inputs:`)
 - `runner_stages_inputs_sets_env_handles_fallback_same_file_and_missing_required` (`src/runner.rs`: covers `--input raw=<src>` linking without copying, `ARC_INPUT_RAW` pointing to `<dir>/<input.path>` not external path, same-file `--input raw=<dir>/<input.path>` preserving contents without deleting, omitted `--input` using existing file on disk, omitted required `--input` failing before step 1, undeclared `--input` failing before step 1, wrong file-vs-dir kind failing before step 1)
-- `runner_honours_no_publish_no_notify_and_db_override` (`src/runner.rs`: verifies `--no-publish` skips a publishing op with `SkipReason::ChildPublishDisabled` and does not set `ARC_PUBLISH`; `--db` overrides explicit `manifest.db`)
+- `runner_honours_no_publish_no_notify_and_db_override` (`src/runner.rs` / `src/cli.rs`: verifies `--no-publish` skips a publishing op with `SkipReason::ChildPublishDisabled` and does not set `ARC_PUBLISH`; `--db` overrides explicit `manifest.db` for BOTH `DuckDbEngine` tables AND `DuckDbStateBackend` run state, leaving no database file at `manifest.db` or in `ARCFORM_DB_DIR`)
 
 - [ ] **Step 2: Run targeted tests to confirm they fail**
 
@@ -107,14 +107,14 @@ Expected: FAIL (missing `InputSpec` / `Manifest::inputs`).
 
 - [ ] **Step 5: Implement CLI flags in `src/cli.rs` and `RunOverrides` + staging in `src/runner.rs`**
 
-- In `src/cli.rs`: add `--input NAME=PATH` (`Vec<String>`), plus `#[arg(long, hide = true)]` `no_publish: bool`, `no_notify: bool`, `source_dir: Option<PathBuf>`, `db: Option<PathBuf>`. Parse `--input` on the first `=` (matching `--param`), resolving relative CLI input paths, `--source-dir`, and `--db` against startup cwd BEFORE `enter_protocol_dir` changes cwd.
+- In `src/cli.rs`: add `--input NAME=PATH` (`Vec<String>`), plus `#[arg(long, hide = true)]` `no_publish: bool`, `no_notify: bool`, `source_dir: Option<PathBuf>`, `db: Option<PathBuf>`. Parse `--input` on the first `=` (matching `--param`), resolving relative CLI input paths, `--source-dir`, and `--db` against startup cwd BEFORE `enter_protocol_dir` changes cwd. When `overrides.db_override` is `Some(db_path)`, `run_pipeline` MUST construct the state backend via `DuckDbStateBackend::new(db_path)` instead of `DuckDbStateBackend::for_protocol(&manifest, dir)` so tables and `_arcform_state` share the single isolated database file (and no DB file is created at `manifest.db` or under `ARCFORM_DB_DIR`).
 - In `src/runner.rs`:
   - Add `RunOverrides` and `run_with_overrides`; delegate `run_with_options` to `run_with_overrides`.
   - Resolve `effective_db_path = overrides.db_override.clone().unwrap_or(manifest.db_path(dir)?)`.
   - Resolve `effective_source_dir = overrides.source_dir.clone().or_else(|| std::env::var_os("ARC_SUBFLOW_SOURCE_DIR").map(PathBuf::from)).unwrap_or_else(|| dir.to_path_buf())`.
-  - Stage declared `manifest.inputs` before opening/running steps:
+  - Stage declared `manifest.inputs` before opening/running steps using a helper `link_input_zero_copy(src: &Path, dst: &Path, is_dir: bool) -> Result<()>` (defined in `src/runner.rs` in Task 1 and moved to `src/subflow.rs` in Task 2):
     - Refuse any `--input` name not in `manifest.inputs`.
-    - For each `(slot, spec)` in `&manifest.inputs`: compute `dest = dir.join(&spec.path)` and verify `dest` stays inside canonicalised `dir`. If supplied via `--input`, verify source exists and matches `spec.kind` (file vs dir); if `src` and `dest` already canonicalise to the same path, skip unlink+link; otherwise create parent dirs, unlink any existing `dest`, hardlink for files with symlink fallback on cross-device error (`EXDEV`) or symlink for directories. If omitted, verify existing `dest` matches `spec.kind`, else if `spec.required` return `Error::ManifestValidation` (or clear input error) naming slot and expected path.
+    - For each `(slot, spec)` in `&manifest.inputs`: compute `dest = dir.join(&spec.path)` and verify `dest` stays inside canonicalised `dir`. If supplied via `--input`, verify source exists and matches `spec.kind` (file vs dir); if `src` and `dest` already canonicalise to the same path, skip unlink+link; otherwise create parent dirs, unlink any existing `dest`, hardlink for files with symlink fallback on cross-device error (`EXDEV`) or symlink for directories. If omitted, verify existing `dest` matches `spec.kind`, else if `spec.required` return `Error::ManifestValidation` naming slot and expected path.
     - Insert `ARC_INPUT_<SLOT_UPPER>` = `dest.to_string_lossy()` into `env_map` (only when file/dir is present).
   - When `overrides.no_publish` is true: suppress `ARC_PUBLISH` (even if `publish` was passed) and skip any step whose resolved operator returns `op.publishes() == true`, recording `SkipReason::ChildPublishDisabled` and `StepOutcome { state: "skipped", skip_reason: Some(SkipReason::ChildPublishDisabled), ... }`.
   - When `overrides.no_notify` is true: skip `send_notify`.
@@ -155,7 +155,7 @@ git commit -m "Add top-level Protocol inputs, --input flag, and internal run ove
   - `pub(crate) fn canonicalize_inside(root: &Path, path: &Path) -> Result<PathBuf>`
   - `pub(crate) fn excluded_db_paths(manifest: &Manifest) -> BTreeSet<String>`
   - `pub(crate) fn sync_authored_files(source_dir: &Path, work_dir: &Path, manifest: &Manifest) -> Result<()>`
-  - `pub(crate) fn hash_authored_tree(source_dir: &Path, manifest: &Manifest, visited: &mut BTreeSet<PathBuf>, depth: usize) -> Result<String>`
+  - `pub(crate) fn hash_authored_tree(source_dir: &Path, manifest: &Manifest, active_path: &mut BTreeSet<PathBuf>, depth: usize) -> Result<String>`
   - `pub(crate) fn link_input_zero_copy(src: &Path, dst: &Path, is_dir: bool) -> Result<()>`
   - `pub(crate) fn hand_back_output_zero_copy(src: &Path, dst: &Path, is_dir: bool) -> Result<()>`
   - `pub(crate) fn check_cycle_and_depth(stack_env: Option<&str>, depth_env: Option<&str>, caller_canonical_id: &str, child_canonical_id: &str) -> Result<(String, usize)>`
@@ -172,8 +172,10 @@ Pin every rule and edge case:
 - `canonicalize_inside_refuses_symlink_escape`
 - `sync_authored_files_mirrors_removes_stale_and_preserves_build_and_excludes_db`:
   - Copies regular files, skips `build/`, `.git/`, `protocol-versions.jsonl`, `.env`, `.env.local`, `manifest.db` + `.wal`, `targets.*.db` + `.wal`; deletes stale authored files in `work/`; preserves `work/build/`.
-- `hash_authored_tree_is_deterministic_transitive_and_cycle_safe`:
-  - 3-level `A -> B -> C`: editing a SQL file in `C` changes `A`'s hash; editing `B/local.duckdb` (declared `db:`) does NOT change `A`'s hash; cycle `A -> B -> A` returns an error rather than recursing forever.
+- `hash_authored_tree_is_deterministic_transitive_diamond_safe_and_cycle_safe`:
+  - 3-level `A -> B -> C`: editing a SQL file in `C` changes `A`'s hash; editing `B/local.duckdb` (declared `db:`) does NOT change `A`'s hash.
+  - Repeated sibling / diamond (`A -> B -> D` and `A -> C -> D`, plus one manifest calling the same child in two steps): hashes deterministically and returns `Ok(digest)` (NOT a false cycle).
+  - True back-edge cycle (`A -> B -> A`): returns an error rather than recursing forever.
 - `hand_back_output_replaces_existing_non_empty_directory_without_enotempty`
 - `check_cycle_and_depth_detects_cycles_and_depth_cap_16`
 - `registry_resolver_returns_clear_not_enabled_error`
@@ -188,10 +190,10 @@ Expected: FAIL (unimplemented stubs).
 - `parse_protocol_ref`: starts with `./` or `../` -> `Local` (refuse empty remainder or NUL); starts with `/` -> refuse as non-portable absolute path; otherwise split on optional `@`, split left on `/` (must be exactly two parts validated via `check_protocol_name`), validate revision (non-empty, reject 7..=39 ASCII hex chars, allow 40 lowercase hex chars or `latest` or safe git ref chars without `..`/whitespace/control/leading `-`).
 - `canonicalize_inside`: canonicalise `root`, walk up `path` to deepest existing ancestor, canonicalise that ancestor, append remaining lexical components (refusing `ParentDir` / `RootDir` / `Prefix`), assert `starts_with(&canonical_root)`.
 - `sync_authored_files`: verify `work_dir` is canonicalised inside its root, walk `source_dir` in sorted order (skipping symlinks escaping `source_dir`, excluded top-level dirs/files, `.env*`, and `excluded_db_paths(manifest)`), copy changed regular files, then walk `work_dir` (skipping `build/`) and remove any file/empty-dir not present in the synced set.
-- `hash_authored_tree`: walk `source_dir` in sorted relative-path order with the exact same skip rules as `sync_authored_files`, hash `<rel_path>\x00<file_sha256>\n`, then for every step in `manifest.steps` where `step.op` resolves to `run_protocol` and `with.protocol` parses as `ProtocolRef::Local`, recursively resolve against `source_dir`, check `depth < MAX_SUBFLOW_DEPTH` and `!visited.contains(&child_canonical)`, and hash `<step.name>\x00<child_hash>\n`.
+- `hash_authored_tree`: walk `source_dir` in sorted relative-path order with the exact same skip rules as `sync_authored_files`, hash `<rel_path>\x00<file_sha256>\n`, then for every step in `manifest.steps` where `step.op` resolves to `run_protocol` and `with.protocol` parses as `ProtocolRef::Local`, recursively resolve against `source_dir`, check `depth < MAX_SUBFLOW_DEPTH` and `!active_path.contains(&child_canonical)`, insert `child_canonical` into `active_path` before recursing and remove it when the branch returns (tracking only the active ancestor path so repeated sibling calls and diamonds `A -> B -> D`, `A -> C -> D` hash cleanly without false cycle errors), and hash `<step.name>\x00<child_hash>\n`.
 - `hand_back_output_zero_copy`: create parent dirs; if `is_dir` and `dst` exists, rename `dst` to a unique sibling backup `.arc-subflow-bak-<pid>-<nanos>`, rename `src` to `dst` (with recursive copy+remove fallback on `EXDEV`), remove backup on success or restore backup on failure; for files, rename `src` to `dst` (with temp-file copy+rename+unlink fallback on `EXDEV`).
 - `check_cycle_and_depth`: use `\x1f` (ASCII unit separator) in `ARC_SUBFLOW_STACK`; check `depth >= MAX_SUBFLOW_DEPTH` and membership in stack (formatting `A -> B -> A` on cycle).
-- Reuse `link_input_zero_copy` from `src/runner.rs` (Task 1) to avoid duplicating the linking logic.
+- Move `link_input_zero_copy` from `src/runner.rs` (Task 1) into `src/subflow.rs` beside `hand_back_output_zero_copy` and update `src/runner.rs` to call `crate::subflow::link_input_zero_copy` so one shared helper owns zero-copy linking.
 
 - [ ] **Step 4: Run tests and commit**
 
@@ -299,9 +301,10 @@ git commit -m "Add run_protocol@1 operator, Operator staleness hooks, and ChildR
 **Interfaces:**
 - Consumes: Task 3 (`ChildRunInfo`, `Error::ChildRunFailed`, `ExtraConfigHash`, `Operator::always_runs_for`, `Operator::extra_config_hash`, extended `OpContext`)
 - Produces in `src/contract.rs`:
-  - `pub(crate) fn all_checks(contract: &Contract) -> Vec<CheckSection>` (returns top-level `step.check` plus each executed `step.child_run.flagged_checks` entry with `name` prefixed `<step.name>/<check.name>`)
+  - `pub(crate) fn all_checks(contract: &Contract) -> Vec<CheckSection>` (returns every top-level `step.check` plus each executed `step.child_run.flagged_checks` entry with `name` prefixed `<step.name>/<check.name>`; passed child checks stay in the child's run log referenced by `child_run.log_path` while their counts are folded into `child_run.checks` and `parent.run.checks`)
 - Updates `src/notify.rs`:
-  - `write_flagged`, `write_run`, `checks_json`, `payload` all read `contract::all_checks` (and `payload` uses owned `String` or lifetime-compatible `FlaggedCheck` so prefixed names work cleanly with zero allocations leaked).
+  - `write_flagged` and `payload` (`failed_checks`) filter `!check.success` over `contract::all_checks(contract)` (preserving the exact invariant that passed parent checks never appear in `write_flagged` or webhook `failed_checks`).
+  - `write_run(..., true)` and `checks_json` emit `contract::all_checks(contract)` (all top-level checks plus all flagged child checks prefixed `<step>/<check>`, alongside `checks_summary` carrying full folded passed/warned/failed counts).
 
 - [ ] **Step 1: Write failing unit tests in `src/contract.rs`, `src/notify.rs`, and `src/runner.rs`**
 
@@ -324,13 +327,16 @@ Expected: FAIL.
   - In `build_step`: populate `child_run: outcome.and_then(|o| o.child_run.clone())`.
   - Implement `pub(crate) fn all_checks(contract: &Contract) -> Vec<CheckSection>`.
 - In `src/notify.rs`:
-  - Update `write_flagged`, `write_run`, `checks_json`, and `payload` to use `contract::all_checks(contract)`. (Change `FlaggedCheck` to hold `pub name: String` or `Cow<'a, str>` so prefixed names serialise identically to `&'a str`.)
+  - Update `write_flagged` and `payload` (`failed_checks`) to iterate `contract::all_checks(contract)` filtered by `!check.success` (so passed parent checks never appear in `write_flagged` or webhook `failed_checks`).
+  - Update `write_run(..., true)` and `checks_json` to iterate `contract::all_checks(contract)` (top-level checks plus flagged child checks prefixed `<step>/<check>`, with `checks_summary` carrying full folded counts; change `FlaggedCheck` to hold `pub name: String` so prefixed names serialise identically).
 - In `src/runner.rs`:
   - Update `always_runs(step)` to pass `&step.with.clone().unwrap_or(serde_yaml::Value::Null)` to `o.always_runs_for(&with)`.
   - Update `op_config_hash(step, source_dir) -> Option<String>`: resolve operator, call `o.extra_config_hash(&with, source_dir)`:
-    - `ExtraConfigHash::AlwaysStale` -> `None` (which `is_hash_stale` treats as unconditionally stale, and post-run state recording skips storing a clean config hash or stores empty? Wait: after a successful run, `extra_config_hash` for a valid local child returns `Digest(h)`, so it records the real hash!).
-    - `ExtraConfigHash::Digest(d)` -> fold `d` into the hashed string.
-    - `ExtraConfigHash::None` -> unchanged hash.
+    - `ExtraConfigHash::AlwaysStale` -> `None`.
+    - `ExtraConfigHash::Digest(d)` -> `Some(state::content_hash(format!("{op}\n{with}\n{d}").as_bytes()))`.
+    - `ExtraConfigHash::None` -> `Some(state::content_hash(format!("{op}\n{with}").as_bytes()))`.
+  - In `is_hash_stale`: when `op_config_hash(step, source_dir)` returns `None`, treat the step as unconditionally stale (`Stale`).
+  - At the pre-run hash capture site (`runner.rs` where `sql_hash` is computed before step execution): store `op_config_hash(step, source_dir).unwrap_or_default()` (empty string on `None`), so an `AlwaysStale` step cannot match any valid stored hash on the next run either.
   - Hold `forwarded_secrets: std::sync::Mutex<Vec<String>>` across the run, pass `&forwarded_secrets` + real `step_name`, `source_dir`, `force`, `publish`, `no_publish`, `offline` (`assets.no_download || local_assets::run_plan::offline_from_env()`) into `OpContext`.
   - On `Ok(output)`: attach `child_run: output.child_run` to `StepOutcome`.
   - On `Err(Error::ChildRunFailed { code, message, child_run, retryable, .. })`:
@@ -417,7 +423,7 @@ Include real end-to-end tests using `env!("CARGO_BIN_EXE_arc")` and `DuckDB` (ne
 1. `standalone_input_flag_links_sets_env_falls_back_and_skips_same_file`
 2. `local_subflow_exchanges_files_is_incremental_and_leaves_source_untouched`
 3. `three_level_nested_subflow_invalidates_both_parent_and_middle_on_leaf_edit`
-4. `explicit_child_db_stays_isolated_and_incremental_across_reruns`
+4. `explicit_child_db_stays_isolated_and_incremental_across_reruns` (asserting no DB file is created at the child's declared `db:` path in `source_dir` or `work/`, nor in `ARCFORM_DB_DIR`)
 5. `check_only_subflow_always_runs_bubbles_checks_across_all_surfaces_and_halts_without_retry` (verifies terminal output, parent `<run_id>.json`, `arc runs show`, `arc runs show --checks --json`, and when `#[cfg(feature = "mcp")]` `arc mcp` `run_checks`)
 6. `allow_publish_controls_child_publishing_and_suppresses_child_notify`
 7. `clean_env_blocks_parent_dotenv_and_forwards_explicit_secrets_only`
