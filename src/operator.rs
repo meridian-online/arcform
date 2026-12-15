@@ -7252,14 +7252,14 @@ impl OpendalCredential {
                         | "password"
                 );
                 let required = match self.kind {
-                    OpendalCredentialKind::S3 => matches!(slot.as_str(), "key_id" | "secret"),
+                    OpendalCredentialKind::S3 => match slot.as_str() {
+                        "key_id" | "secret" => true,
+                        "region" => self.region.is_none(),
+                        _ => false,
+                    },
                     OpendalCredentialKind::R2 => match slot.as_str() {
                         "key_id" | "secret" => true,
-                        "account_id" => {
-                            self.account_id.is_none()
-                                && self.endpoint.is_none()
-                                && !self.env.contains_key("endpoint")
-                        }
+                        "account_id" => self.account_id.is_none() && self.endpoint.is_none(),
                         "endpoint" => {
                             self.account_id.is_none()
                                 && self.endpoint.is_none()
@@ -7322,6 +7322,32 @@ impl OpendalFetchConfig {
         validate_headers_and_env("opendal_fetch", &cfg.headers, &cfg.headers_env)?;
         if let Some(ref cred) = cfg.credential {
             cred.validate()?;
+        }
+        if let Some((scheme, _)) = cfg.from.split_once("://") {
+            if !cfg.headers_env.is_empty() && !matches!(scheme, "http" | "https") {
+                return Err(Error::ManifestValidation(format!(
+                    "opendal_fetch: `headers_env` is only supported for http/https URLs, not '{scheme}://'"
+                )));
+            }
+            if let Some(ref cred) = cfg.credential {
+                let scheme_ok = match cred.kind {
+                    OpendalCredentialKind::S3 => scheme == "s3",
+                    OpendalCredentialKind::R2 => matches!(scheme, "s3" | "r2"),
+                    OpendalCredentialKind::Gcs => matches!(scheme, "gcs" | "gs"),
+                    OpendalCredentialKind::Azure => matches!(scheme, "azblob" | "az" | "azure"),
+                    OpendalCredentialKind::Http => matches!(scheme, "http" | "https"),
+                };
+                if !scheme_ok {
+                    return Err(Error::ManifestValidation(format!(
+                        "opendal_fetch: `credential.type: {}` does not match URL scheme '{scheme}://'",
+                        cred.kind.as_str()
+                    )));
+                }
+            } else if scheme == "r2" {
+                return Err(Error::ManifestValidation(
+                    "opendal_fetch: `r2://` URLs require a `credential:` block".to_string(),
+                ));
+            }
         }
         Ok(cfg)
     }
@@ -7399,27 +7425,6 @@ impl Operator for OpendalFetch {
         })?;
         // authority = host or bucket/container; path = the object key relative to backend root.
         let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
-
-        if !cfg.headers_env.is_empty() && !matches!(scheme, "http" | "https") {
-            return Err(Error::ManifestValidation(format!(
-                "opendal_fetch: `headers_env` is only supported for http/https URLs, not '{scheme}://'"
-            )));
-        }
-        if let Some(ref cred) = cfg.credential {
-            let scheme_ok = match cred.kind {
-                OpendalCredentialKind::S3 => scheme == "s3",
-                OpendalCredentialKind::R2 => matches!(scheme, "s3" | "r2"),
-                OpendalCredentialKind::Gcs => matches!(scheme, "gcs" | "gs"),
-                OpendalCredentialKind::Azure => matches!(scheme, "azblob" | "az" | "azure"),
-                OpendalCredentialKind::Http => matches!(scheme, "http" | "https"),
-            };
-            if !scheme_ok {
-                return Err(Error::ManifestValidation(format!(
-                    "opendal_fetch: `credential.type: {}` does not match URL scheme '{scheme}://'",
-                    cred.kind.as_str()
-                )));
-            }
-        }
 
         let op = match scheme {
             "http" | "https" => {
@@ -7527,18 +7532,16 @@ impl Operator for OpendalFetch {
                             }
                         });
                     if cred.kind == OpendalCredentialKind::R2 && endpoint.is_none() {
-                        return Err(fetch_failed(
-                            "opendal_fetch: r2 credential missing endpoint or account_id"
-                                .to_string(),
-                        ));
+                        return Err(Error::StepExecution {
+                            step: "opendal_fetch".to_string(),
+                            source: std::io::Error::other(
+                                "opendal_fetch: r2 credential missing endpoint or account_id",
+                            ),
+                        });
                     }
                     if let Some(ref ep) = endpoint {
                         builder = builder.endpoint(ep);
                     }
-                } else if scheme == "r2" {
-                    return Err(Error::ManifestValidation(
-                        "opendal_fetch: `r2://` URLs require a `credential:` block".to_string(),
-                    ));
                 }
                 DalOperator::new(builder)
                     .map_err(|e| fetch_failed(format!("opendal_fetch: s3 backend: {}", e)))?

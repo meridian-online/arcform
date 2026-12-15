@@ -805,6 +805,19 @@ steps:
     assert!(err.contains("headers_env"), "{err}");
     assert!(!err.contains("literal-secret-123"), "{err}");
 
+    // Mismatched scheme/credential, headers_env on non-http, and r2:// without credential
+    // are refused at manifest load in every build (with or without `opendal`).
+    for bad_manifest in [
+        "name: bad_scheme\nengine: duckdb\ndb: build/a.db\nsteps:\n  - name: f\n    op: opendal_fetch@1\n    with:\n      from: s3://b/k\n      to: build/a.bin\n      credential:\n        type: gcs\n        env: { token: TOK }\n",
+        "name: bad_hdr_env\nengine: duckdb\ndb: build/a.db\nsteps:\n  - name: f\n    op: opendal_fetch@1\n    with:\n      from: s3://b/k\n      to: build/a.bin\n      headers_env: { X-API-Key: KEY }\n",
+        "name: bad_r2\nengine: duckdb\ndb: build/a.db\nsteps:\n  - name: f\n    op: opendal_fetch@1\n    with:\n      from: r2://b/k\n      to: build/a.bin\n",
+    ] {
+        assert!(
+            Manifest::from_yaml_str(bad_manifest).is_err(),
+            "expected manifest validation refusal for:\n{bad_manifest}"
+        );
+    }
+
     // Under `--features opendal`, verify live HTTP fetch sends resolved `headers_env`.
     #[cfg(feature = "opendal")]
     {
