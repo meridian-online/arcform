@@ -617,6 +617,122 @@ class RestFetchE2E(unittest.TestCase):
         self.assertEqual(len(foreign_headers), 1)
         self.assertNotIn("authorization", foreign_headers[0])
 
+    def test_query_api_key_stripped_on_foreign_next_page_and_redirect_and_redacted_in_errors(self) -> None:
+        # 1. Foreign-origin next page echoing `apikey=` in its URL must NOT receive `apikey`.
+        foreign_queries: list[str] = []
+
+        class ForeignQueryHandler(BaseHTTPRequestHandler):
+            def do_GET(self):  # noqa: N802
+                foreign_queries.append(urlsplit(self.path).query)
+                payload = json.dumps({
+                    "data": RECORDS[2:4],
+                    "links": {"next": None},
+                    "meta": {"pagination": {"total": 4}},
+                }).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def log_message(self, *args):
+                pass
+
+        foreign_srv = ThreadingHTTPServer(("127.0.0.1", 0), ForeignQueryHandler)
+        self.addCleanup(foreign_srv.server_close)
+        self.addCleanup(foreign_srv.shutdown)
+        threading.Thread(target=foreign_srv.serve_forever, daemon=True).start()
+        foreign_next = f"http://127.0.0.1:{foreign_srv.server_address[1]}/page2?cursor=2&apikey=q-secret-val"
+
+        origin_queries: list[str] = []
+        redirect_queries: list[str] = []
+
+        class OriginQueryHandler(BaseHTTPRequestHandler):
+            def do_GET(self):  # noqa: N802
+                parts = urlsplit(self.path)
+                if parts.path == "/items":
+                    origin_queries.append(parts.query)
+                    payload = json.dumps({
+                        "data": RECORDS[:2],
+                        "links": {"next": foreign_next},
+                        "meta": {"pagination": {"total": 4}},
+                    }).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                    self.wfile.write(payload)
+                elif parts.path == "/redir":
+                    self.send_response(302)
+                    self.send_header("Location", "/redir-target?page=1&apikey=q-secret-val")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                elif parts.path == "/redir-target":
+                    redirect_queries.append(parts.query)
+                    payload = json.dumps({"data": RECORDS[:1], "links": {"next": None}}).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                    self.wfile.write(payload)
+                elif parts.path == "/unauthorized":
+                    self.send_response(401)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+
+            def log_message(self, *args):
+                pass
+
+        origin_srv = ThreadingHTTPServer(("127.0.0.1", 0), OriginQueryHandler)
+        self.addCleanup(origin_srv.server_close)
+        self.addCleanup(origin_srv.shutdown)
+        threading.Thread(target=origin_srv.serve_forever, daemon=True).start()
+        origin_base = f"http://127.0.0.1:{origin_srv.server_address[1]}"
+
+        auth_file = self.dir / "query_key.json"
+        auth_file.write_text(
+            json.dumps({"type": "api_key", "name": "apikey", "api_key": "q-secret-val", "location": "query"}),
+            encoding="utf-8",
+        )
+        src = {
+            "client": {
+                "base_url": origin_base + "/",
+                "paginator": {"type": "json_link", "next_url_path": "links.next"},
+            },
+            "resources": [{"name": "items", "endpoint": {"path": "items", "data_selector": "data"}}],
+        }
+        r = self.run_op(src, "--auth-file", str(auth_file))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("apikey=q-secret-val", origin_queries[0])
+        self.assertNotIn("apikey=", foreign_queries[0])
+        self.assertIn("cursor=2", foreign_queries[0])
+
+        # 2. Same-origin 302 redirect echoing `apikey=` in Location must also strip `apikey`.
+        src_redir = {
+            "client": {"base_url": origin_base + "/"},
+            "resources": [{"name": "redir", "endpoint": {"path": "redir", "data_selector": "data"}}],
+        }
+        r_redir = self.run_op(src_redir, "--auth-file", str(auth_file))
+        self.assertEqual(r_redir.returncode, 0, r_redir.stderr)
+        self.assertNotIn("apikey=", redirect_queries[0])
+        self.assertIn("page=1", redirect_queries[0])
+
+        # 3. Percent-encoded query api_key (`a+b/c=` -> `a%2Bb%2Fc%3D`) must never appear in 401 stderr.
+        enc_auth_file = self.dir / "query_key_enc.json"
+        enc_auth_file.write_text(
+            json.dumps({"type": "api_key", "name": "apikey", "api_key": "a+b/c=", "location": "query"}),
+            encoding="utf-8",
+        )
+        src_401 = {
+            "client": {"base_url": origin_base + "/"},
+            "resources": [{"name": "unauth", "endpoint": {"path": "unauthorized", "data_selector": "data"}}],
+        }
+        r_401 = self.run_op(src_401, "--auth-file", str(enc_auth_file))
+        self.assertNotEqual(r_401.returncode, 0)
+        self.assertNotIn("a+b/c=", r_401.stderr)
+        self.assertNotIn("a%2Bb%2Fc%3D", r_401.stderr)
+        self.assertNotIn("a%2bb%2fc%3d", r_401.stderr.lower())
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

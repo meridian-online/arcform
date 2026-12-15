@@ -1619,8 +1619,8 @@ impl SecretScrubber {
 
     /// Build the central scrubber for one run by collecting:
     /// - every resolved `sensitive: true` secret declared anywhere in `manifest` (including
-    ///   top-level `secrets:`, step/hook `secrets:`, operator `required_secrets`, legacy
-    ///   `ducklake_write`/`ducklake_publish` sensitive slots, `connections:`, and `notify:`)
+    ///   top-level `secrets:`, step/hook `secrets:`, operator `required_secrets` such as
+    ///   `ducklake_write`/`ducklake_publish`, `connections:`, and `notify:`)
     /// - derived sensitive strings from top-level `manifest.secrets` (such as Base64-encoded
     ///   HTTP Basic credentials and synthesised Azure connection strings)
     /// - connection prelude and ambient connection secrets (such as `PGPASSWORD`)

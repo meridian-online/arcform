@@ -60,7 +60,7 @@ import math
 import os
 import sys
 import time
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, quote, quote_plus, urlencode, urlsplit, urlunsplit
 
 # Keys whose contents are what a request carries, not dlt configuration: a query
 # parameter called `auth` is the API's business, not a credential block.
@@ -303,6 +303,39 @@ def _strip_request_credentials(prepared_request, auth_config: dict) -> None:
             )
 
 
+def _redact_url(url: str, auth_config: dict | None) -> str:
+    """Replace any query-string api_key parameter in `url` with `[redacted]`."""
+    if not auth_config or auth_config.get("type") != "api_key" or auth_config.get("location") != "query":
+        return url
+    key_name = auth_config["name"]
+    parts = urlsplit(url)
+    if not parts.query:
+        return url
+    redacted = [
+        (k, "[redacted]" if k == key_name else v)
+        for k, v in parse_qsl(parts.query, keep_blank_values=True)
+    ]
+    return urlunsplit(
+        (parts.scheme, parts.netloc, parts.path, urlencode(redacted, doseq=True), parts.fragment)
+    )
+
+
+def _redact_text(text: str, auth_config: dict | None) -> str:
+    """Scrub raw and URL-encoded query api_key values (plus other auth secrets) from error text."""
+    if not auth_config:
+        return text
+    secrets: list[str] = []
+    for field in ("token", "api_key", "password", "client_secret"):
+        val = auth_config.get(field)
+        if isinstance(val, str) and val:
+            secrets.append(val)
+            secrets.append(quote(val, safe=""))
+            secrets.append(quote_plus(val))
+    for secret in sorted(set(secrets), key=len, reverse=True):
+        text = text.replace(secret, "[redacted]")
+    return text
+
+
 class PagingLoop(Exception):
     """The API's next page is a request this run has already made."""
 
@@ -351,13 +384,15 @@ def fetch(
         # at the end, once the body has been read and every check has passed.
         is_get = response.request.method == "GET"
         if is_get and response.url in pages_read:
+            safe_url = _redact_url(response.url, auth_config)
             raise PagingLoop(
-                f"the API's next page repeats an earlier request ({response.url}); "
+                f"the API's next page repeats an earlier request ({safe_url}); "
                 "refusing to page in a loop"
             )
         body = response.json()
         if selector and not jsonpath.find_values(selector, body):
-            raise ValueError(f"data_selector {selector!r} matches nothing in the response from {response.url}")
+            safe_url = _redact_url(response.url, auth_config)
+            raise ValueError(f"data_selector {selector!r} matches nothing in the response from {safe_url}")
         if state["first"]:
             if expect_total_path:
                 state["total"] = _as_count(dotted_get(body, expect_total_path), expect_total_path)
@@ -474,9 +509,9 @@ def main() -> None:
         _remove(part)
         root = _innermost(exc)
         if isinstance(root, PagingLoop):
-            print(f"error: {root}", file=sys.stderr)
+            print(f"error: {_redact_text(str(root), auth_config)}", file=sys.stderr)
         else:
-            print(f"error: fetch failed: {_one_line(exc)}", file=sys.stderr)
+            print(f"error: fetch failed: {_redact_text(_one_line(exc), auth_config)}", file=sys.stderr)
         sys.exit(1)
 
     if args.expect_total_path is not None:

@@ -24,10 +24,10 @@ Copies one object from a storage backend, such as S3 or HTTPS, to a file.
 
 | Key | Type | Required | Default | Description |
 |---|---|---|---|---|
-| `credential` | mapping | no | none | Optional explicit storage or HTTP credential referencing environment-variable names. Omitted on `s3://`, keeps the ambient AWS environment fallback. |
+| `credential` | mapping | no | none | Optional explicit storage or HTTP credential referencing environment-variable names. Omitted on `s3://`, keeps the ambient AWS environment fallback. Credentialed http/https fetches refuse redirects and fail on 3xx responses. |
 | `from` | string | yes | none | Scheme-dispatched source: https://host/key, s3://bucket/key, r2://bucket/key, gcs://bucket/key, azblob://container/key. |
 | `headers` | mapping | no | none | Extra non-secret request headers (a default User-Agent is set unless overridden). Literal Authorization and Cookie headers are refused; use `headers_env` instead. |
-| `headers_env` | mapping | no | none | Secret-backed request headers. Each value is an environment-variable name (`[A-Za-z_][A-Za-z0-9_]*`) or `{ env, prefix?, suffix? }`. Resolved values bypass the shared fetch cache and are stripped on HTTP redirects. |
+| `headers_env` | mapping | no | none | Secret-backed request headers (http/https only). Each value is an environment-variable name (`[A-Za-z_][A-Za-z0-9_]*`) or `{ env, prefix?, suffix? }`. Credentialed http/https fetches refuse redirects and fail on 3xx responses. |
 
 ### Example step
 

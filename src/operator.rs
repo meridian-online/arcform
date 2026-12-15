@@ -464,9 +464,23 @@ pub(crate) fn with_schema(op_name: &str) -> Option<serde_json::Value> {
         "description": "Extra non-secret request headers (a default User-Agent is set unless overridden). Literal Authorization and Cookie headers are refused; use `headers_env` instead.",
         "additionalProperties": { "type": "string" }
     });
-    let header_env_secrets = json!({
+    let header_env_secrets_http_fetch = json!({
         "type": "object",
         "description": "Secret-backed request headers. Each value is an environment-variable name (`[A-Za-z_][A-Za-z0-9_]*`) or `{ env, prefix?, suffix? }`. Resolved values bypass the shared fetch cache and are stripped on HTTP redirects.",
+        "additionalProperties": {
+            "description": "An environment-variable name string or an object `{ env, prefix?, suffix? }`."
+        }
+    });
+    let header_env_secrets_discover = json!({
+        "type": "object",
+        "description": "Secret-backed request headers. Each value is an environment-variable name (`[A-Za-z_][A-Za-z0-9_]*`) or `{ env, prefix?, suffix? }`. Resolved values are stripped on HTTP redirects.",
+        "additionalProperties": {
+            "description": "An environment-variable name string or an object `{ env, prefix?, suffix? }`."
+        }
+    });
+    let header_env_secrets_opendal = json!({
+        "type": "object",
+        "description": "Secret-backed request headers (http/https only). Each value is an environment-variable name (`[A-Za-z_][A-Za-z0-9_]*`) or `{ env, prefix?, suffix? }`. Credentialed http/https fetches refuse redirects and fail on 3xx responses.",
         "additionalProperties": {
             "description": "An environment-variable name string or an object `{ env, prefix?, suffix? }`."
         }
@@ -497,7 +511,7 @@ pub(crate) fn with_schema(op_name: &str) -> Option<serde_json::Value> {
                 "url": { "type": "string", "description": "Source URL (http/https)." },
                 "out": { "type": "string", "description": "Destination path, relative to the protocol directory. Written atomically." },
                 "headers": str_headers,
-                "headers_env": header_env_secrets,
+                "headers_env": header_env_secrets_http_fetch,
                 "sha256": { "type": "string", "pattern": "^[0-9a-fA-F]{64}$", "description": "Pin the artifact's SHA-256. Pinned bytes are taken from the shared fetch cache without asking the origin, and a transfer that does not match is refused." }
             }),
             &["url", "out"],
@@ -507,10 +521,10 @@ pub(crate) fn with_schema(op_name: &str) -> Option<serde_json::Value> {
                 "from": { "type": "string", "description": "Scheme-dispatched source: https://host/key, s3://bucket/key, r2://bucket/key, gcs://bucket/key, azblob://container/key." },
                 "to": { "type": "string", "description": "Destination path, relative to the protocol directory. Written atomically." },
                 "headers": str_headers,
-                "headers_env": header_env_secrets,
+                "headers_env": header_env_secrets_opendal,
                 "credential": {
                     "type": "object",
-                    "description": "Optional explicit storage or HTTP credential referencing environment-variable names. Omitted on `s3://`, keeps the ambient AWS environment fallback.",
+                    "description": "Optional explicit storage or HTTP credential referencing environment-variable names. Omitted on `s3://`, keeps the ambient AWS environment fallback. Credentialed http/https fetches refuse redirects and fail on 3xx responses.",
                     "oneOf": [
                         {
                             "type": "object",
@@ -626,7 +640,7 @@ pub(crate) fn with_schema(op_name: &str) -> Option<serde_json::Value> {
                 "pattern": { "type": "string", "description": "Regex tested (unanchored) against each raw href; matches are kept." },
                 "out": { "type": "string", "description": "Destination URL-list path (newline-delimited), relative to the protocol dir." },
                 "headers": str_headers,
-                "headers_env": header_env_secrets
+                "headers_env": header_env_secrets_discover
             }),
             &["url", "pattern", "out"],
         ),
@@ -9284,6 +9298,13 @@ impl Operator for HtmlLinkDiscover {
                 _ => break resp,
             }
         };
+        if !(200..300).contains(&resp.status()) {
+            return Err(fetch_failed(format!(
+                "html_link_discover: GET {}: unexpected status {} (missing Location on redirect)",
+                cfg.url,
+                resp.status()
+            )));
+        }
         let body = resp
             .into_string()
             .map_err(|e| fetch_failed(format!("html_link_discover: read {}: {}", cfg.url, e)))?;
@@ -17161,6 +17182,109 @@ out: build/records.jsonl
         assert!(head.contains("authorization: bearer hunter2"), "{head}");
         assert!(head.contains("x-probe: probe"), "{head}");
         assert!(head.contains("user-agent: arcform"), "{head}");
+    }
+
+    // `html_link_discover` drops secret-backed `headers_env` headers when following a 302
+    // redirect, resolves links from the final page, and refuses redirect chains past
+    // `MAX_REDIRECTS` as well as a 3xx without a `Location` header.
+    #[cfg(feature = "http-fetch")]
+    #[test]
+    fn html_link_discover_strips_credentials_on_redirect_and_enforces_redirect_limits() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+        use std::sync::{Arc, Mutex};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+        let seen_bg = Arc::clone(&seen);
+        let handle = std::thread::spawn(move || {
+            // 2 requests for the 302 -> final page check, 1 for 302 without Location,
+            // and MAX_REDIRECTS + 1 for the redirect-loop check.
+            let total = 2 + 1 + (MAX_REDIRECTS as usize + 1);
+            for _ in 0..total {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut req_line = String::new();
+                let _ = reader.read_line(&mut req_line);
+                let path = req_line
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or("/")
+                    .to_string();
+                let mut headers_raw = String::new();
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).is_err() || line.trim().is_empty() {
+                        break;
+                    }
+                    headers_raw.push_str(&line);
+                }
+                seen_bg.lock().unwrap().push((path.clone(), headers_raw));
+                let resp = match path.as_str() {
+                    "/start" => "HTTP/1.1 302 Found\r\nLocation: /final\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
+                    "/final" => {
+                        let body = "<a href=\"/data/report.csv\">csv</a>";
+                        format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
+                    }
+                    "/no-location" => "HTTP/1.1 302 Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
+                    _ => "HTTP/1.1 302 Found\r\nLocation: /loop\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
+                };
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let env = HashMap::new();
+        let secrets = ResolvedStepSecrets::new(BTreeMap::from([
+            ("TEST_TOK".to_string(), "hunter2".to_string()),
+            ("TEST_KEY".to_string(), "k-secret".to_string()),
+        ]));
+
+        // 1. 302 redirect drops Authorization & X-API-Key and writes final page links.
+        let with: Value = serde_yaml::from_str(&format!(
+            "url: http://{addr}/start\npattern: '\\.csv$'\nout: links.txt\nheaders_env:\n  Authorization:\n    env: TEST_TOK\n    prefix: 'Bearer '\n  X-API-Key: TEST_KEY"
+        ))
+        .unwrap();
+        let mut ctx = test_ctx(dir.path(), &env);
+        ctx.secrets = &secrets;
+        HtmlLinkDiscover.run(&with, &ctx).unwrap();
+        let links = std::fs::read_to_string(dir.path().join("links.txt")).unwrap();
+        assert_eq!(links.trim(), format!("http://{addr}/data/report.csv"));
+
+        // 2. 302 without Location fails instead of succeeding with empty body.
+        let no_loc: Value = serde_yaml::from_str(&format!(
+            "url: http://{addr}/no-location\npattern: '\\.csv$'\nout: noloc.txt"
+        ))
+        .unwrap();
+        let err = HtmlLinkDiscover
+            .run(&no_loc, &ctx)
+            .expect_err("302 without Location must fail")
+            .to_string();
+        assert!(err.contains("302"), "{err}");
+
+        // 3. Chain exceeding MAX_REDIRECTS fails cleanly.
+        let loop_with: Value = serde_yaml::from_str(&format!(
+            "url: http://{addr}/loop\npattern: '\\.csv$'\nout: loop.txt"
+        ))
+        .unwrap();
+        let err = HtmlLinkDiscover
+            .run(&loop_with, &ctx)
+            .expect_err("redirect loop must fail")
+            .to_string();
+        assert!(err.contains("redirects"), "{err}");
+
+        let _ = handle.join();
+        let recorded = seen.lock().unwrap();
+        let hop0 = recorded[0].1.to_ascii_lowercase();
+        let hop1 = recorded[1].1.to_ascii_lowercase();
+        assert!(hop0.contains("authorization: bearer hunter2"), "{hop0}");
+        assert!(hop0.contains("x-api-key: k-secret"), "{hop0}");
+        assert!(!hop1.contains("authorization"), "{hop1}");
+        assert!(!hop1.contains("x-api-key"), "{hop1}");
     }
 
     // `opendal_fetch` sends the Protocol's headers with its requests to an http(s)
