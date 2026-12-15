@@ -244,7 +244,8 @@ pub enum Commands {
         #[arg(long, hide = true)]
         no_notify: bool,
 
-        /// Internal: resolve nested child protocol paths relative to this source directory.
+        /// Internal: source directory override plumbed here for the `run_protocol` operator
+        /// (passes the original child source directory so nested child runs resolve relative paths).
         #[arg(long, hide = true, value_name = "PATH")]
         source_dir: Option<PathBuf>,
 

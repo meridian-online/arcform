@@ -947,6 +947,9 @@ pub fn run_with_overrides(
     let resolved_params = resolve_params(&manifest.params, &dotenv_vars, cli_params)?;
     let mut env_map = resolved_params.clone();
 
+    // Plumbed here for the `run_protocol` operator, which passes `--source-dir` /
+    // `ARC_SUBFLOW_SOURCE_DIR` so nested child runs resolve relative paths against their
+    // original source directory rather than an isolated workspace copy.
     let _effective_source_dir = overrides
         .source_dir
         .clone()
@@ -3538,6 +3541,59 @@ fn check_input_kind(
     }
 }
 
+const STAGED_INPUTS_REL_PATH: &str = "build/.arcform/staged-inputs.json";
+
+fn read_staged_inputs(dir: &Path) -> std::collections::BTreeMap<String, String> {
+    let path = dir.join(STAGED_INPUTS_REL_PATH);
+    let is_regular = std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_file());
+    if !is_regular || !crate::protocol_files::resolves_inside(dir, &path).unwrap_or(false) {
+        return std::collections::BTreeMap::new();
+    }
+    std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
+}
+
+fn write_staged_inputs(dir: &Path, map: &std::collections::BTreeMap<String, String>) -> Result<()> {
+    let path = dir.join(STAGED_INPUTS_REL_PATH);
+    if !crate::protocol_files::resolves_inside(dir, &path)? {
+        return Err(Error::ManifestValidation(
+            "build/.arcform/staged-inputs.json escapes the Protocol directory via a symbolic link"
+                .to_string(),
+        ));
+    }
+    if map.is_empty() {
+        if std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_file()) {
+            std::fs::remove_file(&path)?;
+        }
+        return Ok(());
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let body =
+        serde_json::to_string_pretty(map).map_err(|e| Error::Io(std::io::Error::other(e)))?;
+    let tmp = path.with_file_name(format!(".staged-inputs.tmp.{}", std::process::id()));
+    std::fs::write(&tmp, body)?;
+    std::fs::rename(&tmp, &path)?;
+    Ok(())
+}
+
+fn is_recorded_staged_symlink(
+    staged_map: &std::collections::BTreeMap<String, String>,
+    slot: &str,
+    dest: &Path,
+) -> bool {
+    let Some(recorded) = staged_map.get(slot) else {
+        return false;
+    };
+    let Ok(link_target) = std::fs::read_link(dest) else {
+        return false;
+    };
+    Path::new(recorded) == link_target.as_path()
+}
+
 /// Validate CLI `--input` slots, stage declared `manifest.inputs` into `dir` without
 /// copying, and populate `ARC_INPUT_<SLOT_UPPER>` in `env_map` for every present input.
 fn stage_inputs(
@@ -3546,6 +3602,10 @@ fn stage_inputs(
     cli_inputs: &[(String, PathBuf)],
     env_map: &mut HashMap<String, String>,
 ) -> Result<()> {
+    if inputs_spec.is_empty() && cli_inputs.is_empty() {
+        return Ok(());
+    }
+
     let mut supplied: std::collections::BTreeMap<String, PathBuf> =
         std::collections::BTreeMap::new();
     for (name, path) in cli_inputs {
@@ -3571,18 +3631,43 @@ fn stage_inputs(
         supplied.insert(name.clone(), resolved);
     }
 
+    let mut staged_map = read_staged_inputs(dir);
+    let mut staged_dirty = false;
+    let result = stage_inputs_inner(
+        dir,
+        inputs_spec,
+        &supplied,
+        &mut staged_map,
+        &mut staged_dirty,
+        env_map,
+    );
+    if staged_dirty {
+        match result {
+            Ok(()) => write_staged_inputs(dir, &staged_map)?,
+            Err(e) => {
+                let _ = write_staged_inputs(dir, &staged_map);
+                return Err(e);
+            }
+        }
+    }
+    result
+}
+
+fn stage_inputs_inner(
+    dir: &Path,
+    inputs_spec: &IndexMap<String, crate::manifest::InputSpec>,
+    supplied: &std::collections::BTreeMap<String, PathBuf>,
+    staged_map: &mut std::collections::BTreeMap<String, String>,
+    staged_dirty: &mut bool,
+    env_map: &mut HashMap<String, String>,
+) -> Result<()> {
     for (slot, spec) in inputs_spec {
         let norm_rel = crate::manifest::normalize_declared_path(&spec.path);
         let dest = dir.join(&norm_rel);
 
         let dest_is_symlink =
             std::fs::symlink_metadata(&dest).is_ok_and(|m| m.file_type().is_symlink());
-        let check_path = if supplied.contains_key(slot) && dest_is_symlink {
-            dest.parent().unwrap_or(dir)
-        } else {
-            dest.as_path()
-        };
-        if !crate::protocol_files::resolves_inside(dir, check_path)? {
+        if !crate::protocol_files::resolves_inside(dir, dest.parent().unwrap_or(dir))? {
             return Err(Error::ManifestValidation(format!(
                 "inputs.{slot}: path '{}' escapes the Protocol directory via a symbolic link",
                 spec.path
@@ -3590,6 +3675,12 @@ fn stage_inputs(
         }
 
         if let Some(src) = supplied.get(slot) {
+            if !dest_is_symlink && !crate::protocol_files::resolves_inside(dir, &dest)? {
+                return Err(Error::ManifestValidation(format!(
+                    "inputs.{slot}: path '{}' escapes the Protocol directory via a symbolic link",
+                    spec.path
+                )));
+            }
             let meta = std::fs::metadata(src).map_err(|e| {
                 Error::ManifestValidation(format!(
                     "inputs.{slot}: cannot read supplied path '{}': {e}",
@@ -3602,33 +3693,55 @@ fn stage_inputs(
                 &dest,
                 spec.kind == crate::manifest::InputKind::Directory,
             )?;
+            if std::fs::symlink_metadata(&dest).is_ok_and(|m| m.file_type().is_symlink()) {
+                let target_str = std::fs::read_link(&dest)?.to_string_lossy().into_owned();
+                if staged_map.get(slot) != Some(&target_str) {
+                    staged_map.insert(slot.clone(), target_str);
+                    *staged_dirty = true;
+                }
+            } else if staged_map.remove(slot).is_some() {
+                *staged_dirty = true;
+            }
             env_map.insert(
                 format!("ARC_INPUT_{}", slot.to_uppercase()),
                 dest.to_string_lossy().into_owned(),
             );
-        } else {
-            match std::fs::metadata(&dest) {
-                Ok(meta) => {
-                    check_input_kind(slot, &spec.path, &meta, spec.kind)?;
-                    env_map.insert(
-                        format!("ARC_INPUT_{}", slot.to_uppercase()),
-                        dest.to_string_lossy().into_owned(),
-                    );
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    if spec.required {
-                        return Err(Error::ManifestValidation(format!(
-                            "missing required input '{slot}' at '{}': supply it with --input {slot}=<path>",
-                            spec.path
-                        )));
-                    }
-                }
-                Err(e) => {
+            continue;
+        }
+
+        let dest_resolves_inside = crate::protocol_files::resolves_inside(dir, &dest)?;
+        let allowed_symlink =
+            dest_is_symlink && is_recorded_staged_symlink(staged_map, slot, &dest);
+        if !dest_resolves_inside && !allowed_symlink {
+            return Err(Error::ManifestValidation(format!(
+                "inputs.{slot}: path '{}' escapes the Protocol directory via a symbolic link",
+                spec.path
+            )));
+        }
+        if !dest_is_symlink && staged_map.remove(slot).is_some() {
+            *staged_dirty = true;
+        }
+        match std::fs::metadata(&dest) {
+            Ok(meta) => {
+                check_input_kind(slot, &spec.path, &meta, spec.kind)?;
+                env_map.insert(
+                    format!("ARC_INPUT_{}", slot.to_uppercase()),
+                    dest.to_string_lossy().into_owned(),
+                );
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if spec.required {
                     return Err(Error::ManifestValidation(format!(
-                        "inputs.{slot}: cannot read '{}': {e}",
+                        "missing required input '{slot}' at '{}': supply it with --input {slot}=<path>",
                         spec.path
                     )));
                 }
+            }
+            Err(e) => {
+                return Err(Error::ManifestValidation(format!(
+                    "inputs.{slot}: cannot read '{}': {e}",
+                    spec.path
+                )));
             }
         }
     }
@@ -14060,5 +14173,157 @@ steps:
             assert!(!pub_proto.path().join("original.duckdb").exists());
             assert!(!pub_proto.path().join("prod.duckdb").exists());
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn runner_accepts_omitted_input_for_arc_staged_symlink_and_refuses_planted_external_symlink() {
+        // (a) Stage a directory input via --input, then re-run omitting --input: arc recognises
+        // the symlink it recorded in build/.arcform/staged-inputs.json and sets ARC_INPUT_PARTS
+        // to <dir>/<input.path>.
+        let ext = tempfile::tempdir().unwrap();
+        let ext_parts = ext.path().join("ext_parts");
+        fs::create_dir_all(&ext_parts).unwrap();
+        fs::write(ext_parts.join("part.txt"), "hello").unwrap();
+
+        let proto = tempfile::tempdir().unwrap();
+        setup_project(
+            proto.path(),
+            "\
+name: child
+db: build/child.duckdb
+inputs:
+  parts:
+    path: build/parts
+    kind: directory
+steps:
+  - name: work
+    command: echo ok
+    depends_on: [build/parts]
+",
+            &[],
+        );
+
+        let engine1 = MockEngine::new();
+        let state = MockStateBackend::new();
+        run_with_overrides(
+            proto.path(),
+            &engine1,
+            &state,
+            false,
+            &[],
+            false,
+            false,
+            AssetRunOptions::default(),
+            None,
+            RunOverrides {
+                inputs: vec![("parts".to_string(), ext_parts.clone())],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let staged_parts = proto.path().join("build/parts");
+        assert!(
+            fs::symlink_metadata(&staged_parts)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(
+            proto
+                .path()
+                .join("build/.arcform/staged-inputs.json")
+                .is_file(),
+            "arc must record staged symlink in build/.arcform/staged-inputs.json"
+        );
+
+        let engine2 = MockEngine::new();
+        run_with_overrides(
+            proto.path(),
+            &engine2,
+            &state,
+            false,
+            &[],
+            false,
+            false,
+            AssetRunOptions::default(),
+            None,
+            RunOverrides::default(),
+        )
+        .unwrap();
+        let calls = engine2.calls.borrow();
+        assert_eq!(calls.len(), 1);
+        let env = match &calls[0] {
+            MockCall::Command { env, .. } => env,
+            other => panic!("expected command call, got {other:?}"),
+        };
+        assert_eq!(
+            env.get("ARC_INPUT_PARTS"),
+            Some(&staged_parts.to_string_lossy().into_owned())
+        );
+
+        // Also verify replacing the arc-staged symlink on disk with an unrecorded symlink target
+        // is refused when --input is omitted.
+        let rogue_ext = tempfile::tempdir().unwrap();
+        let rogue_dir = rogue_ext.path().join("rogue");
+        fs::create_dir_all(&rogue_dir).unwrap();
+        fs::remove_file(&staged_parts).unwrap();
+        std::os::unix::fs::symlink(&rogue_dir, &staged_parts).unwrap();
+        let engine_tampered = MockEngine::new();
+        let err = run_with_overrides(
+            proto.path(),
+            &engine_tampered,
+            &state,
+            false,
+            &[],
+            false,
+            false,
+            AssetRunOptions::default(),
+            None,
+            RunOverrides::default(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("parts") || err.contains("escape"), "{err}");
+        assert!(engine_tampered.calls.borrow().is_empty());
+
+        // (b) A manually planted external symlink at <dir>/<input.path> with no --input is refused.
+        let planted_proto = tempfile::tempdir().unwrap();
+        setup_project(
+            planted_proto.path(),
+            "\
+name: planted
+db: build/p.duckdb
+inputs:
+  parts:
+    path: build/parts
+    kind: directory
+steps:
+  - name: work
+    command: echo ok
+",
+            &[],
+        );
+        fs::create_dir_all(planted_proto.path().join("build")).unwrap();
+        std::os::unix::fs::symlink(&ext_parts, planted_proto.path().join("build/parts")).unwrap();
+        let engine3 = MockEngine::new();
+        let state3 = MockStateBackend::new();
+        let err = run_with_overrides(
+            planted_proto.path(),
+            &engine3,
+            &state3,
+            false,
+            &[],
+            false,
+            false,
+            AssetRunOptions::default(),
+            None,
+            RunOverrides::default(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("parts") || err.contains("escape"), "{err}");
+        assert!(engine3.calls.borrow().is_empty());
     }
 }

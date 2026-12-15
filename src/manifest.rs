@@ -805,7 +805,7 @@ pub(crate) fn validate_relative_output_paths(paths: &[String], label: &str) -> R
     } else {
         ("an output", "output")
     };
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = std::collections::BTreeSet::new();
     for raw in paths {
         let refuse = |why: &str| Err(Error::ManifestValidation(format!("{label}: '{raw}' {why}")));
         if raw.trim() != raw {
@@ -1471,12 +1471,20 @@ impl Manifest {
 
         for (slot, spec) in &self.inputs {
             let norm = normalize_declared_path(&spec.path);
-            if let Some(writers) = declared_writers.get(&norm) {
-                return Err(Error::ManifestValidation(format!(
-                    "inputs.{slot}: path '{norm}' is also declared as written by step {} \
-                     (an input comes from outside the Protocol)",
-                    writers.join(", ")
-                )));
+            let input_prefix = format!("{norm}/");
+            for (writer_path, writers) in &declared_writers {
+                let writer_prefix = format!("{writer_path}/");
+                if writer_path == &norm
+                    || writer_path.starts_with(&input_prefix)
+                    || norm.starts_with(&writer_prefix)
+                {
+                    return Err(Error::ManifestValidation(format!(
+                        "inputs.{slot}: path '{norm}' conflicts with written path \
+                         '{writer_path}' declared by step {} (an input comes from outside \
+                         the Protocol)",
+                        writers.join(", ")
+                    )));
+                }
             }
         }
 
@@ -2836,6 +2844,222 @@ steps:
         assert!(timeout.retries(None, ""));
         assert!(!timeout.retries(Some(1), "IO Error: x"));
     }
+
+    #[test]
+    fn inputs_validation_accepts_file_and_directory_and_defaults_required_true() {
+        let yaml = "\
+name: child
+inputs:
+  raw:
+    path: build/raw.csv
+  parts:
+    path: build/parts
+    required: false
+    kind: directory
+";
+        let manifest = Manifest::from_yaml_str(yaml).expect("valid inputs must load");
+        assert_eq!(manifest.inputs.len(), 2);
+        let raw = &manifest.inputs["raw"];
+        assert_eq!(raw.path, "build/raw.csv");
+        assert!(raw.required, "required defaults to true");
+        assert_eq!(raw.kind, InputKind::File, "kind defaults to file");
+
+        let parts = &manifest.inputs["parts"];
+        assert_eq!(parts.path, "build/parts");
+        assert!(!parts.required);
+        assert_eq!(parts.kind, InputKind::Directory);
+
+        let empty = Manifest::from_yaml_str("name: plain\n").unwrap();
+        assert!(empty.inputs.is_empty());
+        assert!(
+            !serde_yaml::to_string(&empty).unwrap().contains("inputs"),
+            "empty inputs map must be omitted when serialising"
+        );
+    }
+
+    #[test]
+    fn inputs_validation_refuses_bad_slot_name_bad_path_duplicates_and_producer_collision() {
+        for (bad_slot, yaml) in [
+            (
+                "BadName",
+                "name: child\ninputs:\n  BadName:\n    path: build/raw.csv\n",
+            ),
+            (
+                "1bad",
+                "name: child\ninputs:\n  1bad:\n    path: build/raw.csv\n",
+            ),
+        ] {
+            let err = Manifest::from_yaml_str(yaml)
+                .expect_err(&format!("slot {bad_slot} must be refused"))
+                .to_string();
+            assert!(err.contains(bad_slot), "{err}");
+        }
+
+        for bad_path in [
+            "",
+            "../x",
+            "/abs",
+            "./build/x.csv",
+            "build",
+            "build/.arcform/x",
+        ] {
+            let yaml = format!("name: child\ninputs:\n  raw:\n    path: '{bad_path}'\n");
+            assert!(
+                Manifest::from_yaml_str(&yaml).is_err(),
+                "path '{bad_path}' must be refused"
+            );
+        }
+
+        let dup_paths = "\
+name: child
+inputs:
+  first:
+    path: build/raw.csv
+  second:
+    path: build/raw.csv/
+";
+        assert!(
+            Manifest::from_yaml_str(dup_paths).is_err(),
+            "duplicate input paths across slots must be refused"
+        );
+
+        let nested_paths = "\
+name: child
+inputs:
+  dir_in:
+    path: build/dir
+    kind: directory
+  file_in:
+    path: build/dir/a.csv
+";
+        assert!(
+            Manifest::from_yaml_str(nested_paths).is_err(),
+            "nested input paths across slots must be refused"
+        );
+
+        let cmd_collision = "\
+name: child
+inputs:
+  raw:
+    path: build/raw.csv
+steps:
+  - name: fetch
+    command: echo ok
+    produces: [build/raw.csv]
+";
+        let err = Manifest::from_yaml_str(cmd_collision)
+            .expect_err("input colliding with step produces: must be refused")
+            .to_string();
+        assert!(
+            err.contains("build/raw.csv") && err.contains("fetch"),
+            "{err}"
+        );
+
+        let op_collision = "\
+name: child
+inputs:
+  raw:
+    path: build/out.parquet
+steps:
+  - name: export
+    op: parquet_export@1
+    with:
+      input: t
+      dest: build/out.parquet
+";
+        let err = Manifest::from_yaml_str(op_collision)
+            .expect_err("input colliding with op produces must be refused")
+            .to_string();
+        assert!(
+            err.contains("build/out.parquet") && err.contains("export"),
+            "{err}"
+        );
+
+        let assets_collision = "\
+name: child
+inputs:
+  raw:
+    path: build/override.csv
+steps:
+  - name: gen
+    command: echo ok
+assets:
+  build/override.csv:
+    produced_by: gen
+";
+        let err = Manifest::from_yaml_str(assets_collision)
+            .expect_err("input colliding with assets: override must be refused")
+            .to_string();
+        assert!(
+            err.contains("build/override.csv") && err.contains("gen"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn inputs_validation_refuses_nested_writer_collisions_and_allows_nested_reads() {
+        // Step writing inside an input directory must be refused.
+        let write_inside_input_dir = "\
+name: child
+inputs:
+  parts:
+    path: build/parts
+    kind: directory
+steps:
+  - name: summarise
+    command: echo ok
+    produces: [build/parts/summary.csv]
+";
+        let err = Manifest::from_yaml_str(write_inside_input_dir)
+            .expect_err("step writing inside an input directory must be refused")
+            .to_string();
+        assert!(
+            err.contains("build/parts")
+                && err.contains("build/parts/summary.csv")
+                && err.contains("summarise"),
+            "{err}"
+        );
+
+        // Step owning a parent directory containing an input file must be refused.
+        let write_parent_of_input_file = "\
+name: child
+inputs:
+  part_a:
+    path: build/parts/a.csv
+steps:
+  - name: unpack
+    op: archive_extract@1
+    with:
+      archive: build/src.zip
+      pattern: \".*\\\\.csv$\"
+      dest: build/parts
+";
+        let err = Manifest::from_yaml_str(write_parent_of_input_file)
+            .expect_err("step writing parent directory containing an input file must be refused")
+            .to_string();
+        assert!(
+            err.contains("build/parts/a.csv")
+                && err.contains("build/parts")
+                && err.contains("unpack"),
+            "{err}"
+        );
+
+        // Reading a file under an input directory stays allowed.
+        let read_inside_input_dir = "\
+name: child
+inputs:
+  parts:
+    path: build/parts
+    kind: directory
+steps:
+  - name: process
+    command: echo ok
+    depends_on: [build/parts/a.csv]
+    produces: [build/out.csv]
+";
+        Manifest::from_yaml_str(read_inside_input_dir)
+            .expect("reading a file under a directory input must remain valid");
+    }
 }
 
 #[cfg(test)]
@@ -3490,157 +3714,6 @@ assets:
 ";
         Manifest::from_yaml_str(unknown_override_producer).expect(
             "override referencing a nonexistent step must not masquerade as a second writer",
-        );
-    }
-
-    #[test]
-    fn inputs_validation_accepts_file_and_directory_and_defaults_required_true() {
-        let yaml = "\
-name: child
-inputs:
-  raw:
-    path: build/raw.csv
-  parts:
-    path: build/parts
-    required: false
-    kind: directory
-";
-        let manifest = Manifest::from_yaml_str(yaml).expect("valid inputs must load");
-        assert_eq!(manifest.inputs.len(), 2);
-        let raw = &manifest.inputs["raw"];
-        assert_eq!(raw.path, "build/raw.csv");
-        assert!(raw.required, "required defaults to true");
-        assert_eq!(raw.kind, InputKind::File, "kind defaults to file");
-
-        let parts = &manifest.inputs["parts"];
-        assert_eq!(parts.path, "build/parts");
-        assert!(!parts.required);
-        assert_eq!(parts.kind, InputKind::Directory);
-
-        let empty = Manifest::from_yaml_str("name: plain\n").unwrap();
-        assert!(empty.inputs.is_empty());
-        assert!(
-            !serde_yaml::to_string(&empty).unwrap().contains("inputs"),
-            "empty inputs map must be omitted when serialising"
-        );
-    }
-
-    #[test]
-    fn inputs_validation_refuses_bad_slot_name_bad_path_duplicates_and_producer_collision() {
-        for (bad_slot, yaml) in [
-            (
-                "BadName",
-                "name: child\ninputs:\n  BadName:\n    path: build/raw.csv\n",
-            ),
-            (
-                "1bad",
-                "name: child\ninputs:\n  1bad:\n    path: build/raw.csv\n",
-            ),
-        ] {
-            let err = Manifest::from_yaml_str(yaml)
-                .expect_err(&format!("slot {bad_slot} must be refused"))
-                .to_string();
-            assert!(err.contains(bad_slot), "{err}");
-        }
-
-        for bad_path in [
-            "",
-            "../x",
-            "/abs",
-            "./build/x.csv",
-            "build",
-            "build/.arcform/x",
-        ] {
-            let yaml = format!("name: child\ninputs:\n  raw:\n    path: '{bad_path}'\n");
-            assert!(
-                Manifest::from_yaml_str(&yaml).is_err(),
-                "path '{bad_path}' must be refused"
-            );
-        }
-
-        let dup_paths = "\
-name: child
-inputs:
-  first:
-    path: build/raw.csv
-  second:
-    path: build/raw.csv/
-";
-        assert!(
-            Manifest::from_yaml_str(dup_paths).is_err(),
-            "duplicate input paths across slots must be refused"
-        );
-
-        let nested_paths = "\
-name: child
-inputs:
-  dir_in:
-    path: build/dir
-    kind: directory
-  file_in:
-    path: build/dir/a.csv
-";
-        assert!(
-            Manifest::from_yaml_str(nested_paths).is_err(),
-            "nested input paths across slots must be refused"
-        );
-
-        let cmd_collision = "\
-name: child
-inputs:
-  raw:
-    path: build/raw.csv
-steps:
-  - name: fetch
-    command: echo ok
-    produces: [build/raw.csv]
-";
-        let err = Manifest::from_yaml_str(cmd_collision)
-            .expect_err("input colliding with step produces: must be refused")
-            .to_string();
-        assert!(
-            err.contains("build/raw.csv") && err.contains("fetch"),
-            "{err}"
-        );
-
-        let op_collision = "\
-name: child
-inputs:
-  raw:
-    path: build/out.parquet
-steps:
-  - name: export
-    op: parquet_export@1
-    with:
-      input: t
-      dest: build/out.parquet
-";
-        let err = Manifest::from_yaml_str(op_collision)
-            .expect_err("input colliding with op produces must be refused")
-            .to_string();
-        assert!(
-            err.contains("build/out.parquet") && err.contains("export"),
-            "{err}"
-        );
-
-        let assets_collision = "\
-name: child
-inputs:
-  raw:
-    path: build/override.csv
-steps:
-  - name: gen
-    command: echo ok
-assets:
-  build/override.csv:
-    produced_by: gen
-";
-        let err = Manifest::from_yaml_str(assets_collision)
-            .expect_err("input colliding with assets: override must be refused")
-            .to_string();
-        assert!(
-            err.contains("build/override.csv") && err.contains("gen"),
-            "{err}"
         );
     }
 }
