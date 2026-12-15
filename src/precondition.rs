@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -157,11 +157,23 @@ impl Precondition {
     ///
     /// For `ModifiedWithin`: file issues return Ok(false) — stale, not error.
     /// For `Command`: execution errors return Err — pipeline halts.
+    #[cfg(test)]
     pub(crate) fn evaluate(
         &self,
         manifest_dir: &Path,
         step_name: &str,
         env: &HashMap<String, String>,
+    ) -> Result<bool> {
+        self.evaluate_isolated(manifest_dir, step_name, env, &BTreeSet::new(), &[])
+    }
+
+    pub(crate) fn evaluate_isolated(
+        &self,
+        manifest_dir: &Path,
+        step_name: &str,
+        env: &HashMap<String, String>,
+        strip_env: &BTreeSet<String>,
+        readonly_vars: &[String],
     ) -> Result<bool> {
         match self {
             Precondition::ModifiedAfter { modified_after } => {
@@ -222,6 +234,11 @@ impl Precondition {
                         "User-Agent",
                         &crate::user_agent::naming_caller(crate::ingress_meta::DEFAULT_UA),
                     );
+                    // Replay only non-secret literal headers recorded in `.arcmeta`.
+                    // `headers_env` values are deliberately omitted from sidecars and
+                    // unauthenticated HEAD probes so secrets never touch disk or follow
+                    // HEAD redirects; a 401 probe falls back safely to stale and lets
+                    // `http_fetch` run its authenticated conditional GET.
                     for (k, v) in &meta.request_headers {
                         req = req.set(k, v);
                     }
@@ -260,10 +277,9 @@ impl Precondition {
                 }
             }
             Precondition::Command { command: cmd } => {
-                let output = crate::shell::command(cmd)
-                    .current_dir(manifest_dir)
-                    .envs(env)
-                    .output();
+                let mut command = crate::shell::command_with_readonly(cmd, readonly_vars);
+                crate::secrets::strip_secret_vars(&mut command, strip_env);
+                let output = command.current_dir(manifest_dir).envs(env).output();
 
                 match output {
                     Ok(o) => Ok(o.status.success()),
@@ -278,7 +294,7 @@ impl Precondition {
                 // Observe first: an unidentifiable tool is an error whatever is on
                 // record, so a stamped step cannot outlive the thing it was stamped
                 // against.
-                let observed = tool.observe(manifest_dir, step_name, env)?;
+                let observed = tool.observe(manifest_dir, step_name, env, strip_env)?;
                 let recorded = recorded_identity(manifest_dir, step_name, &tool.stamp_key());
                 Ok(recorded.as_deref() == Some(observed.as_str()))
             }
@@ -484,6 +500,7 @@ impl ToolConfig {
         manifest_dir: &Path,
         step_name: &str,
         env: &HashMap<String, String>,
+        strip_env: &BTreeSet<String>,
     ) -> Result<String> {
         let resolved = self
             .resolve(manifest_dir, env)
@@ -500,7 +517,9 @@ impl ToolConfig {
         }
 
         let command = non_empty(&self.version).unwrap_or_default();
-        let output = crate::shell::command(command)
+        let mut cmd = crate::shell::command_with_readonly(command, ["ARC_TOOL"]);
+        crate::secrets::strip_secret_vars(&mut cmd, strip_env);
+        let output = cmd
             .current_dir(manifest_dir)
             .envs(env)
             .env("ARC_TOOL", &resolved)
@@ -624,6 +643,8 @@ pub(crate) fn record_all(
     manifest_dir: &Path,
     step_name: &str,
     env: &HashMap<String, String>,
+    strip_env: &BTreeSet<String>,
+    scrubber: Option<&crate::secrets::SecretScrubber>,
 ) {
     let tools: Vec<&ToolConfig> = preconditions
         .iter()
@@ -640,16 +661,21 @@ pub(crate) fn record_all(
     {
         let step_stamps = stamps.entry(step_name.to_string()).or_default();
         for tool in tools {
-            match tool.observe(manifest_dir, step_name, env) {
+            match tool.observe(manifest_dir, step_name, env, strip_env) {
                 Ok(identity) => {
                     step_stamps.insert(tool.stamp_key(), identity);
                 }
                 Err(e) => {
                     step_stamps.remove(&tool.stamp_key());
-                    terminal::eprintln_warning(format!(
+                    let msg = format!(
                         "{e} — the step ran, but its tool identity was not recorded, so it \
                          will run again"
-                    ));
+                    );
+                    if let Some(scrubber) = scrubber {
+                        terminal::eprintln_warning_scrubbed(msg, scrubber);
+                    } else {
+                        terminal::eprintln_warning(msg);
+                    }
                 }
             }
         }
@@ -733,6 +759,26 @@ fn discard_sidecar(file_path: &Path) -> String {
     }
 }
 
+impl ToolConfig {
+    /// Trimmed, non-empty `env:` variable name declared by this tool precondition, if any.
+    pub(crate) fn trimmed_env(&self) -> Option<&str> {
+        non_empty(&self.env)
+    }
+
+    /// Collect the trimmed, non-empty `tool: { env: ... }` variable names across a step's
+    /// preconditions so static allow-list checking and runtime read-only enforcement share
+    /// a single derivation.
+    pub(crate) fn env_vars_for(preconditions: &[Precondition]) -> Vec<String> {
+        preconditions
+            .iter()
+            .filter_map(|p| match p {
+                Precondition::Tool { tool } => tool.trimmed_env().map(str::to_string),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
 /// Evaluate all preconditions for a step. Returns Ok(true) if ALL pass (step is fresh).
 /// Returns Ok(false) if any precondition says stale.
 /// Returns Err if a command precondition fails to execute.
@@ -741,9 +787,11 @@ pub(crate) fn evaluate_all(
     manifest_dir: &Path,
     step_name: &str,
     env: &HashMap<String, String>,
+    strip_env: &BTreeSet<String>,
 ) -> Result<bool> {
+    let readonly_vars = ToolConfig::env_vars_for(preconditions);
     for p in preconditions {
-        if !p.evaluate(manifest_dir, step_name, env)? {
+        if !p.evaluate_isolated(manifest_dir, step_name, env, strip_env, &readonly_vars)? {
             return Ok(false);
         }
     }
@@ -907,7 +955,17 @@ mod tests {
         fs::write(dir.path().join("b.json"), "{}").unwrap();
 
         let preconditions = vec![ma("a.json", "1h"), ma("b.json", "1h")];
-        assert!(evaluate_all(&preconditions, dir.path(), "test-step", &empty_env()).unwrap());
+        let no_strip = BTreeSet::new();
+        assert!(
+            evaluate_all(
+                &preconditions,
+                dir.path(),
+                "test-step",
+                &empty_env(),
+                &no_strip
+            )
+            .unwrap()
+        );
     }
 
     // AND semantics — one stale makes all stale.
@@ -917,7 +975,17 @@ mod tests {
         fs::write(dir.path().join("fresh.json"), "{}").unwrap();
 
         let preconditions = vec![ma("fresh.json", "1h"), ma("stale.json", "1h")];
-        assert!(!evaluate_all(&preconditions, dir.path(), "test-step", &empty_env()).unwrap());
+        let no_strip = BTreeSet::new();
+        assert!(
+            !evaluate_all(
+                &preconditions,
+                dir.path(),
+                "test-step",
+                &empty_env(),
+                &no_strip
+            )
+            .unwrap()
+        );
     }
 
     // command non-zero exit = stale (not error).
@@ -1229,6 +1297,9 @@ mod tests {
                     no_publish: false,
                     offline: false,
                     forwarded_secrets: &std::sync::Mutex::new(Vec::new()),
+                    secrets: crate::operator::ResolvedStepSecrets::empty(),
+                    strip_env: crate::operator::no_strip_env(),
+                    scrubber: crate::operator::no_scrubber(),
                 },
             )
             .expect("the fetch succeeds");
@@ -1566,7 +1637,14 @@ mod tests {
     // Stand in for the runner: the step ran and succeeded, so its tool identities are
     // recorded. Every fresh verdict in the tests below is reached through this.
     fn step_ran(p: &Precondition, dir: &Path, step: &str, env: &HashMap<String, String>) {
-        record_all(std::slice::from_ref(p), dir, step, env);
+        record_all(
+            std::slice::from_ref(p),
+            dir,
+            step,
+            env,
+            &BTreeSet::new(),
+            None,
+        );
     }
 
     // A manifest step accepts the kind, and both halves of the declaration are required
@@ -1916,12 +1994,13 @@ mod tests {
         let beta = versioned("bin/beta");
         let both = vec![alpha.clone(), beta.clone()];
 
-        record_all(&both, dir.path(), "describe", &empty_env());
-        assert!(evaluate_all(&both, dir.path(), "describe", &empty_env()).unwrap());
+        let no_strip = BTreeSet::new();
+        record_all(&both, dir.path(), "describe", &empty_env(), &no_strip, None);
+        assert!(evaluate_all(&both, dir.path(), "describe", &empty_env(), &no_strip).unwrap());
 
         write_tool(&dir.path().join("bin/beta"), &banner("2.0.1"));
         assert!(
-            !evaluate_all(&both, dir.path(), "describe", &empty_env()).unwrap(),
+            !evaluate_all(&both, dir.path(), "describe", &empty_env(), &no_strip).unwrap(),
             "one moved tool is enough to make the step stale"
         );
         assert!(

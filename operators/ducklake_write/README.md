@@ -29,7 +29,7 @@ Publishes tables into a DuckLake catalogue on object storage, as one snapshot, u
 | Key | Type | Required | Default | Description |
 |---|---|---|---|---|
 | `catalog` | string | yes | none | The catalogue's key under `public_base`, e.g. `catalog/open.ducklake`. Its immutable pinned copies go beside it, as `catalog/open-<sha16>.ducklake`. Relative, without `..`. |
-| `credential` | mapping | yes | none | The write credential, its values read from the environment: the manifest's dotenv files, then the process environment. With any variable unset the step publishes into `local_catalog` and succeeds, unless the run is `arc run --publish`. |
+| `credential` | mapping | yes | none | The write credential, its values read from the environment: process environment, explicit --secrets-stdin/--secrets-file, then the manifest's dotenv files. With any variable unset the step publishes into `local_catalog` and succeeds, unless the run is `arc run --publish`. |
 | `data_path` | string | yes | none | The key prefix DuckLake writes the lake's data files under, e.g. `lake/`; the catalogue's persisted data path is `public_base` followed by it. Relative, without `..`. |
 | `files` | list of mapping | no | none | Extra files uploaded as they are, once the catalogue holds the snapshot. |
 | `local_catalog` | string | yes | none | The catalogue a run without the write credential publishes into instead, relative to the protocol directory, e.g. `build/lake/open.ducklake`. Its data goes in the folder beside it, `<local_catalog>.files/`, so the local lake attaches and reads back offline. |

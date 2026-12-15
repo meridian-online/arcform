@@ -1,6 +1,6 @@
 //! What an application that opens a Protocol written by someone else needs to read from
 //! it, with arc's own rules: where its database is, which tables its newest run made and
-//! what they held, which run its report names, and the versions its log records.
+//! what they held, which run a legacy report names, and the versions its log records.
 //!
 //! Each function reads the filesystem and writes nothing.
 
@@ -11,8 +11,9 @@ use std::path::{Path, PathBuf};
 use crate::contract::load_contract;
 use crate::error::{Error, Result};
 use crate::history::{VersionLine, parse_version_line};
-use crate::manifest::Manifest;
+use crate::manifest::{MANIFEST_FILENAME, Manifest};
 use crate::report::{REPORT_FILENAME, RUN_LINE_PREFIX};
+use crate::report_parse::report_path;
 
 /// Where the Protocol in `dir` keeps the working database a run on no target uses: the
 /// `db:` its manifest names, else a file in arc's data folder. The file may not exist yet.
@@ -56,10 +57,29 @@ pub fn run_tables(dir: &Path, run_id: Option<&str>) -> Result<RunTables> {
     })
 }
 
-/// The run id the `report.md` in `dir` names in its Run section, or `None` when there
-/// is no report or it names no run.
+/// The run id a legacy snapshot report in `dir` (`report.md`, or the path in
+/// `arcform.yaml`'s `report:` field) names in its `## Run` section (`- Run: \`<id>\``),
+/// or `None` when there is no report, the configured report file does not exist, or the
+/// report names no run.
+///
+/// Bound reports written by `arc report write` carry no static `## Run` section because
+/// they resolve live against the latest run via [`resolve_report`](crate::spec::resolve_report),
+/// so this function returns `Ok(None)` for them.
 pub fn report_run(dir: &Path) -> Result<Option<String>> {
-    let path = dir.join(REPORT_FILENAME);
+    let path = if dir.join(MANIFEST_FILENAME).is_file() {
+        match report_path(dir) {
+            Ok(Some(rel)) => dir.join(rel),
+            Ok(None) => return Ok(None),
+            Err(Error::FileRead { source, .. })
+                if source.kind() == std::io::ErrorKind::NotFound =>
+            {
+                return Ok(None);
+            }
+            Err(e) => return Err(e),
+        }
+    } else {
+        dir.join(REPORT_FILENAME)
+    };
     let text = match fs::read_to_string(&path) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),

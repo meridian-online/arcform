@@ -4231,6 +4231,24 @@ mod mcp {
             by_agent, by_terminal,
             "`on` beside an empty `reads` left other bytes than `on` from the terminal"
         );
+
+        let cli_json = Protocol::new();
+        let json_out = cli_json.arc(&[
+            "operation",
+            "record",
+            "filter-rows",
+            "--on",
+            "orders",
+            "--name",
+            "big_orders",
+            "--arg",
+            "where=amount > 100",
+            "--json",
+        ]);
+        ok(&json_out, "arc operation record --json");
+        let parsed: Value = serde_json::from_slice(&json_out.stdout)
+            .expect("arc operation record --json emits valid JSON");
+        assert_eq!(parsed, result["structuredContent"]);
     }
 
     #[test]

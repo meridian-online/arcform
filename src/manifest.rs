@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
 use crate::precondition::Precondition;
+use crate::secrets::ServiceSecret;
 
 /// The manifest filename `arc` looks for in a protocol directory.
 ///
@@ -207,6 +208,13 @@ pub struct Manifest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub db: Option<String>,
 
+    /// Named service credential declarations for DuckDB `CREATE TEMP SECRET` prelude
+    /// generation (`arcform::spec::build_secret_prelude`). Holds only logical
+    /// environment-variable names and non-secret metadata, never secret values. Insertion
+    /// order is preserved for deterministic prelude generation.
+    #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
+    pub secrets: IndexMap<String, ServiceSecret>,
+
     /// Named runtime parameters with optional defaults.
     /// Insertion order is preserved for deterministic merge semantics.
     #[serde(default)]
@@ -276,10 +284,24 @@ pub struct Manifest {
     #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
     pub targets: IndexMap<String, TargetConfig>,
 
+    /// Path to the Protocol's bound Markdown report, relative to the manifest directory.
+    /// When unset, [`crate::spec::report_path`] looks for `report.md` in that directory.
+    /// Left out of a manifest serialised from this struct when unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report: Option<String>,
+
     /// The target `Manifest::select_target` applied, if any. Never read from or written
     /// to `arcform.yaml`.
     #[serde(skip)]
     pub selected_target: Option<String>,
+
+    /// Named connections to databases other than the Protocol's own, by name, in
+    /// declaration order. A step names one with `connection:`; a SQL step can also read an
+    /// attached connection as `<name>.<table>`. A connection holds no secret, only the
+    /// names of the environment variables that do. Left out of a manifest serialised from
+    /// this struct when empty.
+    #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
+    pub connections: IndexMap<String, crate::connection::Connection>,
 }
 
 /// One entry of `targets:`: dotenv files, values for declared parameters, a database
@@ -676,6 +698,38 @@ pub struct Step {
     /// `error` (the default) or `warn`. Only a check takes one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub severity: Option<Severity>,
+
+    /// The connection a `sql:`, `check:` or `measure:` step runs its query on, in that
+    /// connection's own SQL, by the name it has under `connections:`. Unset: the step
+    /// runs on the Protocol's own DuckDB database.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connection: Option<String>,
+
+    /// DuckDB extensions declared for this SQL step or SQL hook (plain lowercase names, e.g.
+    /// `fts`, `webbed`, `textplot`). Valid only on SQL steps (`sql:`, `check:`, `measure:`)
+    /// and SQL hooks; refused on `command:` and `op:` steps. Omitted when serialised if empty.
+    ///
+    /// Manifest loading validates shape, identifier syntax (`[a-z][a-z0-9_]*`), and per-step
+    /// uniqueness offline without querying DuckDB or the vetted extension list; callers that
+    /// install or load declared extensions must check each name against
+    /// [`crate::spec::vetted_extensions`] and their DuckDB engine catalog.
+    #[serde(
+        default,
+        deserialize_with = "null_as_empty",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub extensions: Vec<String>,
+
+    /// Secrets declared for this step: top-level `secrets:` keys for `sql:`/`check:`/`measure:`
+    /// steps, or logical environment-variable names for `command:` and `op: uv@1` steps.
+    /// Refused on other `op:` steps (which declare secrets in `with:`). Validated at load and
+    /// discovered by `arcform::spec::required_secrets`.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "null_as_empty"
+    )]
+    pub secrets: Vec<String>,
 }
 
 /// Lifecycle hooks for pipeline setup, teardown, and notification.
@@ -768,6 +822,9 @@ impl Step {
             measure: None,
             risk: None,
             severity: None,
+            connection: None,
+            extensions: Vec::new(),
+            secrets: Vec::new(),
         }
     }
 
@@ -919,6 +976,71 @@ fn is_bare_sql_table_name(step: &Step, raw: &str) -> bool {
     step.sql.is_some() && !raw.contains(['/', '\\', '.'])
 }
 
+/// Whether `name` is a valid plain DuckDB extension identifier (`[a-z][a-z0-9_]*`).
+fn is_valid_extension_name(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    bytes.next().is_some_and(|b| b.is_ascii_lowercase())
+        && bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+}
+
+/// Validate a step's or hook's `extensions:` list: allowed only on SQL steps/hooks,
+/// plain lowercase identifiers matching `[a-z][a-z0-9_]*`, and free of duplicates.
+pub(crate) fn validate_step_extensions(
+    context: &str,
+    is_sql: bool,
+    extensions: &[String],
+) -> Result<()> {
+    if extensions.is_empty() {
+        return Ok(());
+    }
+    if !is_sql {
+        return Err(Error::ManifestValidation(format!(
+            "{context}: extensions: applies only to SQL steps and SQL hooks"
+        )));
+    }
+    let mut seen = std::collections::HashSet::new();
+    for ext in extensions {
+        if !is_valid_extension_name(ext) {
+            return Err(Error::ManifestValidation(format!(
+                "{context}: invalid extension name '{ext}': use a plain lowercase identifier matching [a-z][a-z0-9_]*"
+            )));
+        }
+        if !seen.insert(ext.as_str()) {
+            return Err(Error::ManifestValidation(format!(
+                "{context}: duplicate extension '{ext}' in extensions:"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Every DuckDB extension declared on a Protocol's steps and hooks, deduplicated in
+/// first-seen order (steps in manifest order, then `on_init`, `on_success`, `on_failure`,
+/// `on_exit`).
+///
+/// This helper returns raw manifest declarations only; manifest validation does not check
+/// names against the vetted extension list or DuckDB's core extensions, so callers must
+/// verify each name against [`crate::spec::vetted_extensions`] and their DuckDB catalog
+/// before installing or loading it.
+pub fn protocol_declared_extensions(manifest: &Manifest) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let hooks = [
+        manifest.hooks.on_init.as_ref(),
+        manifest.hooks.on_success.as_ref(),
+        manifest.hooks.on_failure.as_ref(),
+        manifest.hooks.on_exit.as_ref(),
+    ];
+    for step in manifest.steps.iter().chain(hooks.into_iter().flatten()) {
+        for ext in &step.extensions {
+            if seen.insert(ext.as_str()) {
+                out.push(ext.clone());
+            }
+        }
+    }
+    out
+}
+
 /// Validate a retry policy's fields.
 fn validate_retry_policy(policy: &RetryPolicy, context: &str) -> Result<()> {
     if let Some(max) = policy.max_backoff_sec
@@ -954,8 +1076,98 @@ fn validate_retry_policy(policy: &RetryPolicy, context: &str) -> Result<()> {
     Ok(())
 }
 
+/// Validate and lexically normalise a manifest `report:` path so it stays a
+/// non-empty relative file path inside the Protocol directory (no leading `/`, `\`,
+/// `..`, empty-file `.`, or trailing `/`).
+pub(crate) fn normalise_report_path(raw: &str) -> Result<PathBuf> {
+    use std::path::Component;
+
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(Error::ManifestValidation(
+            "report: path cannot be empty".to_string(),
+        ));
+    }
+    if raw != trimmed {
+        return Err(Error::ManifestValidation(format!(
+            "report: '{raw}' cannot have leading or trailing whitespace"
+        )));
+    }
+    if raw.ends_with('/') || raw.ends_with('\\') {
+        return Err(Error::ManifestValidation(format!(
+            "report: '{raw}' must name a file, not a directory"
+        )));
+    }
+    if raw.contains('\\') || raw.contains('\0') {
+        return Err(Error::ManifestValidation(format!(
+            "report: '{raw}' is not a valid relative file path"
+        )));
+    }
+    let mut out = PathBuf::new();
+    for component in Path::new(raw).components() {
+        match component {
+            Component::Normal(part) => out.push(part),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                return Err(Error::ManifestValidation(format!(
+                    "report: '{raw}' has a '..' component: a report stays inside the Protocol's folder"
+                )));
+            }
+            Component::RootDir | Component::Prefix(_) => {
+                return Err(Error::ManifestValidation(format!(
+                    "report: '{raw}' is absolute: a report is a path relative to the Protocol's folder"
+                )));
+            }
+        }
+    }
+    if out.as_os_str().is_empty() {
+        return Err(Error::ManifestValidation(format!(
+            "report: '{raw}' does not name a file inside the Protocol's folder"
+        )));
+    }
+    Ok(out)
+}
+
+/// Whether `rel` (already lexically normalised inside `dir`) stays inside `dir` on disk,
+/// catching both escaping ancestor/target symlinks and dangling symlinks pointing outside.
+pub(crate) fn report_resolves_inside(dir: &Path, rel: &Path) -> Result<bool> {
+    let target = dir.join(rel);
+    if !crate::protocol_files::resolves_inside(dir, &target)? {
+        return Ok(false);
+    }
+    let root = std::fs::canonicalize(dir)?;
+    let mut probe = root.join(rel);
+    for _ in 0..32 {
+        let Ok(meta) = std::fs::symlink_metadata(&probe) else {
+            return Ok(true);
+        };
+        if !meta.file_type().is_symlink() {
+            return Ok(true);
+        }
+        let dest = std::fs::read_link(&probe)?;
+        probe = if dest.is_absolute() {
+            dest
+        } else {
+            let parent_canon = probe
+                .parent()
+                .map(canonical_beyond_existing)
+                .unwrap_or_else(|| root.clone());
+            parent_canon.join(dest)
+        };
+        if !canonical_beyond_existing(&probe).starts_with(&root) {
+            return Ok(false);
+        }
+    }
+    // Fail closed if the symlink chain exceeds 32 hops (including symlink loops).
+    Ok(false)
+}
+
 impl Manifest {
     /// Load and validate `arcform.yaml` from the given directory.
+    ///
+    /// Runs [`Manifest::from_yaml_str`] and, when `report:` is set, checks on disk that
+    /// the configured path resolves inside the Protocol folder (rejecting escaping or
+    /// looping symbolic links).
     ///
     /// Errors: [`Error::ManifestNotFound`] if the file is absent, [`Error::FileRead`]
     /// if it cannot be read, [`Error::ManifestParse`] if it is not YAML in the shape of
@@ -970,7 +1182,16 @@ impl Manifest {
             path: path.clone(),
             source: e,
         })?;
-        Self::from_yaml_str(&contents)
+        let manifest = Self::from_yaml_str(&contents)?;
+        if let Some(ref report) = manifest.report {
+            let rel = normalise_report_path(report)?;
+            if !report_resolves_inside(dir, &rel)? {
+                return Err(Error::ManifestValidation(format!(
+                    "report: '{report}' resolves outside the Protocol's folder"
+                )));
+            }
+        }
+        Ok(manifest)
     }
 
     /// [`Manifest::load`], pointed at `target` by [`Manifest::select_target`] when one is
@@ -988,20 +1209,25 @@ impl Manifest {
 
     /// Parse and validate manifest YAML that is not (yet) on disk.
     ///
-    /// The same parse and the same checks [`Manifest::load`] performs, minus the file
-    /// read — so a caller holding candidate bytes can ask whether `arc` would accept
-    /// them before those bytes become a file. Parsing here is a gate: the returned
-    /// [`Manifest`] is a by-product, and a caller that only wants the verdict should
-    /// discard it and write the bytes it already has. Nothing here re-serialises, so
-    /// the comments, key order and formatting in those bytes survive untouched.
+    /// Runs the same parse and in-memory validation as [`Manifest::load`] — minus reading
+    /// `arcform.yaml` and checking on disk that a configured `report:` path resolves
+    /// inside the Protocol folder (this method validates `report:` lexically only) — so a
+    /// caller holding candidate bytes can ask whether `arc` would accept them before those
+    /// bytes become a file. Parsing here is a gate: the returned [`Manifest`] is a
+    /// by-product, and a caller that only wants the verdict should discard it and write
+    /// the bytes it already has. Nothing here re-serialises, so the comments, key order
+    /// and formatting in those bytes survive untouched.
     ///
-    /// Checks the manifest in isolation: names non-empty, unique and free of `:`, exactly
-    /// one of `sql`/`command`/`op`/`check`/`measure` per step, a `risk:` on each check and
-    /// none on any other step, no `produces:`/`output:`/`preconditions:` on a check or measure, `op:` steps resolvable against the operator
-    /// catalog with a `with:` block that deserialises, well-formed preconditions,
-    /// retry policies and `engine_version` constraint, and the hook restrictions. It
-    /// does not touch the filesystem — referenced SQL files, dotenv files and fetched
-    /// artifacts are the runner's preflight, not this.
+    /// Checks the manifest in isolation: names non-empty, unique and free of `:`, a
+    /// `report:` path lexically relative and inside the Protocol folder, exactly one of
+    /// `sql`/`command`/`op`/`check`/`measure` per step, a `risk:` on each check and none
+    /// on any other step, no `produces:`/`output:`/`preconditions:` on a check or measure,
+    /// `op:` steps resolvable against the operator catalog with a `with:` block that
+    /// deserialises, `extensions:` only on SQL steps and SQL hooks with valid lowercase
+    /// unique names, well-formed preconditions, retry policies and `engine_version`
+    /// constraint, and the hook restrictions. It does not touch the filesystem —
+    /// referenced SQL files, dotenv files, fetched artifacts, and `report:` symlink
+    /// targets on disk are checked on load or preflight, not here.
     pub fn from_yaml_str(yaml: &str) -> Result<Self> {
         let manifest: Manifest = serde_yaml::from_str(yaml)?;
         manifest.validate()?;
@@ -1153,6 +1379,10 @@ impl Manifest {
         let input_paths: Vec<String> = self.inputs.values().map(|s| s.path.clone()).collect();
         validate_relative_output_paths(&input_paths, "inputs")?;
 
+        if let Some(ref report) = self.report {
+            normalise_report_path(report)?;
+        }
+
         for (name, target) in &self.targets {
             if !is_target_name(name) {
                 return Err(Error::ManifestValidation(format!(
@@ -1185,9 +1415,25 @@ impl Manifest {
             }
         }
 
+        for (name, secret) in &self.secrets {
+            crate::secrets::validate_service_secret(name, secret)?;
+            if let Some(conn_name) = self
+                .connections
+                .keys()
+                .find(|conn| conn.eq_ignore_ascii_case(name))
+            {
+                return Err(Error::ManifestValidation(format!(
+                    "secrets.{name}: collides with connections.{conn_name}; give each top-level \
+                     secret and connection a distinct name"
+                )));
+            }
+        }
+
         if let Some(notify) = &self.notify {
             notify.validate()?;
         }
+
+        crate::connection::validate_connections(self)?;
 
         // Validate defaults.retry if present.
         if let Some(ref defaults) = self.defaults
@@ -1415,10 +1661,24 @@ impl Manifest {
                 )));
             }
 
+            // Validate step-level extensions (SQL steps only, valid names, no duplicates).
+            validate_step_extensions(
+                &format!("step '{}'", step.name),
+                step.sql_file().is_some(),
+                &step.extensions,
+            )?;
+
             // Validate step-level retry policy if present.
             if let Some(ref retry) = step.retry {
                 validate_retry_policy(retry, &format!("step '{}'", step.name))?;
             }
+
+            // Validate step-level secret opt-in after op resolution.
+            crate::secrets::validate_step_secrets(
+                &format!("step '{}'", step.name),
+                step,
+                &self.secrets,
+            )?;
         }
 
         // Top-level `assets:` overrides can also declare which step produces a path.
@@ -1594,6 +1854,13 @@ impl Manifest {
                         label
                     )));
                 }
+
+                // Hook extensions: SQL hooks only, valid names, no duplicates.
+                validate_step_extensions(label, hook.sql.is_some(), &hook.extensions)?;
+
+                // Validate hook-level secrets (service secret names for SQL hooks,
+                // environment-variable names for command hooks).
+                crate::secrets::validate_step_secrets(label, hook, &self.secrets)?;
             }
         }
 
@@ -1667,6 +1934,7 @@ impl Manifest {
             extensions: BTreeMap::new(),
             packs: BTreeMap::new(),
             db: None,
+            secrets: IndexMap::new(),
             params: IndexMap::new(),
             inputs: IndexMap::new(),
             dotenv: Vec::new(),
@@ -1680,7 +1948,9 @@ impl Manifest {
             check_samples: true,
             notify: None,
             targets: Default::default(),
+            report: None,
             selected_target: None,
+            connections: Default::default(),
         }
     }
 
@@ -1695,24 +1965,6 @@ impl Manifest {
         .iter()
         .any(|h| h.as_ref().is_some_and(|s| s.sql_file().is_some()));
         self.steps.iter().any(|s| s.sql_file().is_some()) || hook_has_sql
-    }
-
-    /// Refuse to run a Protocol that holds SQL and whose `engine:` is not DuckDB. arc runs
-    /// every SQL step, hook, check and measure on DuckDB, and reads another engine's SQL in
-    /// that engine's dialect: run on DuckDB, such SQL would do what arc did not read, so the
-    /// refusals of a remote read and the remote asset freshness checks could both miss it.
-    /// `also_sql` is whether there is SQL to run beyond the manifest's own, as a test's
-    /// breaks and inline checks are.
-    pub(crate) fn refuse_engine_arc_cannot_run(&self, also_sql: bool) -> Result<()> {
-        if crate::introspect::engine_is_duckdb(&self.engine) || !(self.has_sql_steps() || also_sql)
-        {
-            return Ok(());
-        }
-        Err(Error::ManifestValidation(format!(
-            "engine '{}': arc runs SQL on DuckDB only. It reads this Protocol's SQL in that \
-             engine's dialect and does not run it",
-            self.engine.trim()
-        )))
     }
 }
 
@@ -1833,6 +2085,9 @@ mod tests {
             measure: None,
             risk: None,
             severity: None,
+            connection: None,
+            extensions: vec![],
+            secrets: vec![],
         }
     }
 
@@ -1855,6 +2110,9 @@ mod tests {
             measure: None,
             risk: None,
             severity: None,
+            connection: None,
+            extensions: vec![],
+            secrets: vec![],
         }
     }
 
@@ -1867,6 +2125,7 @@ mod tests {
             extensions: BTreeMap::new(),
             packs: BTreeMap::new(),
             db: None,
+            secrets: IndexMap::new(),
             params: IndexMap::new(),
             inputs: IndexMap::new(),
             dotenv: Vec::new(),
@@ -1880,7 +2139,9 @@ mod tests {
             check_samples: true,
             notify: None,
             targets: Default::default(),
+            report: None,
             selected_target: None,
+            connections: Default::default(),
         }
     }
 
@@ -1962,6 +2223,9 @@ mod tests {
                 measure: None,
                 risk: None,
                 severity: None,
+                connection: None,
+                extensions: vec![],
+                secrets: vec![],
             }],
         );
         let err = m.validate().unwrap_err();
@@ -1990,6 +2254,9 @@ mod tests {
                 measure: None,
                 risk: None,
                 severity: None,
+                connection: None,
+                extensions: vec![],
+                secrets: vec![],
             }],
         );
         let err = m.validate().unwrap_err();
@@ -3714,6 +3981,198 @@ assets:
 ";
         Manifest::from_yaml_str(unknown_override_producer).expect(
             "override referencing a nonexistent step must not masquerade as a second writer",
+        );
+    }
+
+    #[test]
+    fn extensions_accepted_on_sql_steps_and_hooks_and_omitted_when_empty() {
+        let yaml = "\
+name: demo
+hooks:
+  on_init:
+    name: init_ext
+    sql: hooks/init.sql
+    extensions: [spatial]
+steps:
+  - name: parse_xml
+    sql: models/01_parse.sql
+    extensions: [fts, webbed]
+  - name: plain
+    sql: models/02_plain.sql
+  - name: check_xml
+    check: checks/xml.sql
+    risk: xml rows are malformed
+    extensions: [webbed]
+  - name: measure_xml
+    measure: measures/xml.sql
+    extensions: [fts]
+";
+        let manifest = Manifest::from_yaml_str(yaml).expect("valid SQL extensions must load");
+        assert_eq!(manifest.steps[0].extensions, vec!["fts", "webbed"]);
+        assert!(manifest.steps[1].extensions.is_empty());
+        assert_eq!(manifest.steps[2].extensions, vec!["webbed"]);
+        assert_eq!(manifest.steps[3].extensions, vec!["fts"]);
+        assert_eq!(
+            manifest.hooks.on_init.as_ref().unwrap().extensions,
+            vec!["spatial"]
+        );
+
+        let serialised_plain = serde_yaml::to_string(&manifest.steps[1]).unwrap();
+        assert!(
+            !serialised_plain.contains("extensions"),
+            "empty step.extensions must be omitted when serialising: {serialised_plain}"
+        );
+        let serialised_ext = serde_yaml::to_string(&manifest.steps[0]).unwrap();
+        assert!(
+            serialised_ext.contains("extensions:"),
+            "non-empty step.extensions must serialise: {serialised_ext}"
+        );
+    }
+
+    #[test]
+    fn extensions_refused_on_command_and_op_steps_and_command_hooks() {
+        let cmd_step = "\
+name: demo
+steps:
+  - name: fetch_data
+    command: echo hi
+    extensions: [fts]
+";
+        let err = Manifest::from_yaml_str(cmd_step)
+            .expect_err("command step with extensions must be refused")
+            .to_string();
+        assert!(err.contains("fetch_data"), "{err}");
+        assert!(err.contains("SQL"), "{err}");
+
+        let op_step = "\
+name: demo
+steps:
+  - name: export_rows
+    op: parquet_export@1
+    with:
+      input: t
+      dest: build/out.parquet
+    extensions: [fts]
+";
+        let err = Manifest::from_yaml_str(op_step)
+            .expect_err("op step with extensions must be refused")
+            .to_string();
+        assert!(err.contains("export_rows"), "{err}");
+        assert!(err.contains("SQL"), "{err}");
+
+        let cmd_hook = "\
+name: demo
+hooks:
+  on_init:
+    name: init_cmd
+    command: echo hi
+    extensions: [fts]
+steps: []
+";
+        let err = Manifest::from_yaml_str(cmd_hook)
+            .expect_err("command hook with extensions must be refused")
+            .to_string();
+        assert!(err.contains("hooks.on_init"), "{err}");
+        assert!(err.contains("SQL"), "{err}");
+    }
+
+    #[test]
+    fn extensions_refused_for_invalid_names_and_duplicates() {
+        for bad in [
+            "Webbed",
+            "community:webbed",
+            "/tmp/a.ext",
+            "",
+            "a-b",
+            "1abc",
+            "fts ",
+        ] {
+            let yaml = format!(
+                "\
+name: demo
+steps:
+  - name: bad_step
+    sql: models/01.sql
+    extensions: [{bad:?}]
+"
+            );
+            let err = Manifest::from_yaml_str(&yaml)
+                .expect_err(&format!("invalid extension {bad:?} must be refused"))
+                .to_string();
+            assert!(err.contains("bad_step"), "[{bad:?}] {err}");
+            assert!(err.contains(bad), "[{bad:?}] {err}");
+        }
+
+        let dup_yaml = "\
+name: demo
+steps:
+  - name: dup_step
+    sql: models/01.sql
+    extensions: [fts, webbed, fts]
+";
+        let err = Manifest::from_yaml_str(dup_yaml)
+            .expect_err("duplicate extension in step must be refused")
+            .to_string();
+        assert!(err.contains("dup_step"), "{err}");
+        assert!(err.contains("fts"), "{err}");
+
+        let hook_dup_yaml = "\
+name: demo
+hooks:
+  on_exit:
+    name: cleanup
+    sql: hooks/exit.sql
+    extensions: [fts, fts]
+steps: []
+";
+        let err = Manifest::from_yaml_str(hook_dup_yaml)
+            .expect_err("duplicate extension in hook must be refused")
+            .to_string();
+        assert!(err.contains("hooks.on_exit"), "{err}");
+        assert!(err.contains("fts"), "{err}");
+    }
+
+    #[test]
+    fn extensions_protocol_declared_deduplicates_in_first_seen_order() {
+        let yaml = "\
+name: demo
+hooks:
+  on_init:
+    name: h_init
+    sql: hooks/init.sql
+    extensions: [spatial, fts]
+  on_success:
+    name: h_ok
+    sql: hooks/ok.sql
+    extensions: [textplot]
+  on_failure:
+    name: h_fail
+    sql: hooks/fail.sql
+    extensions: [webbed, h3]
+  on_exit:
+    name: h_exit
+    sql: hooks/exit.sql
+    extensions: [zipfs, textplot]
+steps:
+  - name: s1
+    sql: models/01.sql
+    extensions: [fts, webbed]
+  - name: s2
+    sql: models/02.sql
+    extensions: [webbed, rapidfuzz]
+";
+        let manifest = Manifest::from_yaml_str(yaml).unwrap();
+        assert_eq!(
+            protocol_declared_extensions(&manifest),
+            vec![
+                "fts",
+                "webbed",
+                "rapidfuzz",
+                "spatial",
+                "textplot",
+                "h3",
+                "zipfs"
+            ]
         );
     }
 }

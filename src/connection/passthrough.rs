@@ -1,0 +1,885 @@
+//! Passthrough SQL: a step on a connection holds one query written in that connection's
+//! own dialect, and arc runs it there and lands the result as a table in the Protocol's
+//! own DuckDB database.
+//!
+//! [`extract_passthrough_query`] reads the step's file and finds the query and the local
+//! table it lands in; [`render_passthrough_sql`] and [`render_check_passthrough_expr`]
+//! write the DuckDB SQL that runs it. The query is cut from the file's own bytes, never
+//! written back out from a parse, so vendor syntax the parser reads loosely reaches the
+//! remote engine exactly as its author wrote it. Pure: no database, no filesystem.
+
+use std::ops::ControlFlow;
+
+use sqlparser::ast::{Query, SetExpr, Statement, Visit, Visitor};
+use sqlparser::keywords::Keyword;
+use sqlparser::parser::Parser;
+use sqlparser::tokenizer::{Location, Token, TokenWithSpan, Tokenizer};
+
+use super::ConnectionType;
+use crate::error::{Error, Result};
+use crate::introspect::dialect_for_engine;
+
+/// What a passthrough step runs remotely, and the local table its result lands in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PassthroughQuery {
+    /// The table created in the Protocol's DuckDB database: the step's name for a bare
+    /// query, or the last part of a `CREATE TABLE ... AS` target, its case as written.
+    pub target_table: String,
+    /// The query, cut verbatim from the file: no leading or trailing comments, whitespace
+    /// or `;`.
+    pub remote_sql: String,
+}
+
+/// What every refusal says a passthrough step may hold.
+const HOLDS: &str = "a step on a connection holds one SELECT or CREATE TABLE ... AS SELECT \
+                     query, which runs on the connection and lands as a table in the \
+                     Protocol's own DuckDB database";
+
+/// What every refusal says to do instead of writing to the remote database.
+const INSTEAD: &str = "to write to a remote database, use a publish step, or a DuckDB SQL \
+                       step on a connection set read_only: false";
+
+fn refuse(step_name: &str, found: &str) -> Error {
+    Error::SqlReader(format!(
+        "step '{step_name}': {HOLDS}, and its SQL {found}; {INSTEAD}"
+    ))
+}
+
+/// Read a passthrough step's SQL in `conn_type`'s dialect and return the one query it
+/// sends to the connection and the local table that query's result lands in.
+///
+/// Accepted: one `SELECT` (or `WITH ... SELECT`), landing as `step_name`; or one
+/// `CREATE [OR REPLACE] TABLE <target> AS <query>`, landing as `<target>`'s last part.
+/// Refused: no statement, more than one, any other kind of statement, a `SELECT ... INTO`,
+/// and a `CREATE TABLE` whose meaning a local `CREATE OR REPLACE TABLE` would change
+/// (`TEMP`, `IF NOT EXISTS`, a column list, no query).
+pub(crate) fn extract_passthrough_query(
+    sql: &str,
+    step_name: &str,
+    conn_type: ConnectionType,
+) -> Result<PassthroughQuery> {
+    let dialect = dialect_for_engine(conn_type.passthrough_dialect());
+    let unreadable = |e: &dyn std::fmt::Display| {
+        refuse(
+            step_name,
+            &format!(
+                "could not be read as {} SQL: {e}",
+                conn_type.canonical_name()
+            ),
+        )
+    };
+    let statements = Parser::parse_sql(dialect.as_ref(), sql).map_err(|e| unreadable(&e))?;
+    let tokens = Tokenizer::new(dialect.as_ref(), sql)
+        .tokenize_with_location()
+        .map_err(|e| unreadable(&e))?;
+    // The statement's own tokens: no whitespace or comments, and no `;` before or after it.
+    let mut code: Vec<&TokenWithSpan> = tokens
+        .iter()
+        .filter(|t| !matches!(t.token, Token::Whitespace(_) | Token::EOF))
+        .skip_while(|t| t.token == Token::SemiColon)
+        .collect();
+    while code.last().is_some_and(|t| t.token == Token::SemiColon) {
+        code.pop();
+    }
+
+    let statement = match statements.as_slice() {
+        [] => return Err(refuse(step_name, "holds no statement")),
+        [one] => one,
+        many => {
+            return Err(refuse(
+                step_name,
+                &format!("holds {} statements", many.len()),
+            ));
+        }
+    };
+    let (Some(first), Some(last)) = (code.first(), code.last()) else {
+        return Err(refuse(step_name, "holds no statement"));
+    };
+    let end = byte_offset(sql, last.span.end);
+
+    match statement {
+        Statement::Query(query) => {
+            refuse_writes(step_name, query)?;
+            Ok(PassthroughQuery {
+                target_table: step_name.to_string(),
+                remote_sql: sql[byte_offset(sql, first.span.start)..end].to_string(),
+            })
+        }
+        Statement::CreateTable(ct) => {
+            let Some(query) = &ct.query else {
+                return Err(refuse(
+                    step_name,
+                    "is a CREATE TABLE with no query, which creates an empty table on the \
+                     connection",
+                ));
+            };
+            let changed = if ct.temporary || ct.global.is_some() {
+                Some("TEMP, and a temporary table would not outlive the step")
+            } else if ct.if_not_exists {
+                Some("IF NOT EXISTS, and arc always replaces the table")
+            } else if !ct.columns.is_empty() || !ct.constraints.is_empty() {
+                Some("a column list, which arc would not apply to the table it creates")
+            } else if ct.external || ct.dynamic {
+                Some("EXTERNAL or DYNAMIC, which a table landing in DuckDB cannot be")
+            } else {
+                None
+            };
+            if let Some(changed) = changed {
+                return Err(refuse(
+                    step_name,
+                    &format!("is a CREATE TABLE ... AS with {changed}"),
+                ));
+            }
+            refuse_writes(step_name, query)?;
+            let Some(target) = ct.name.0.last().and_then(|part| part.as_ident()) else {
+                return Err(refuse(
+                    step_name,
+                    "is a CREATE TABLE ... AS whose table name arc cannot read",
+                ));
+            };
+            let start = query_start(sql, &code).filter(|&start| {
+                // The cut must read back as the very query the parser found.
+                Parser::parse_sql(dialect.as_ref(), &sql[start..end])
+                    .ok()
+                    .is_some_and(|parsed| match parsed.as_slice() {
+                        [Statement::Query(cut)] => cut.to_string() == query.to_string(),
+                        _ => false,
+                    })
+            });
+            let Some(start) = start else {
+                return Err(refuse(
+                    step_name,
+                    "is a CREATE TABLE ... AS whose query arc could not find in the file",
+                ));
+            };
+            Ok(PassthroughQuery {
+                target_table: target.value.clone(),
+                remote_sql: sql[start..end].to_string(),
+            })
+        }
+        other => Err(refuse(
+            step_name,
+            &format!("is {} statement", with_article(&statement_kind(other))),
+        )),
+    }
+}
+
+/// Refuse `query` when it writes anywhere inside it: an `INSERT`, `UPDATE`, `DELETE` or
+/// `MERGE` as its body (`WITH x AS (...) DELETE FROM t` parses as a query), the same in
+/// any CTE or subquery at any depth (`WITH d AS (DELETE ... RETURNING *) SELECT ...`), or
+/// a `SELECT ... INTO`, which creates a table on the connection.
+fn refuse_writes(step_name: &str, query: &Query) -> Result<()> {
+    match query.visit(&mut FindWrite) {
+        ControlFlow::Continue(()) => Ok(()),
+        ControlFlow::Break(found) => Err(refuse(step_name, &found)),
+    }
+}
+
+/// Visits every query and statement inside a query, and stops at the first that writes.
+struct FindWrite;
+
+impl Visitor for FindWrite {
+    type Break = String;
+
+    fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<String> {
+        if selects_into(&query.body) {
+            return ControlFlow::Break(
+                "is a SELECT ... INTO, which creates a table on the connection".into(),
+            );
+        }
+        ControlFlow::Continue(())
+    }
+
+    // A statement inside a query is only ever the write of a body such as
+    // `SetExpr::Insert`; the visitor reaches every one, in CTEs and subqueries too.
+    fn pre_visit_statement(&mut self, statement: &Statement) -> ControlFlow<String> {
+        ControlFlow::Break(format!(
+            "holds a query that writes, with {}, on the connection",
+            with_article(&statement_kind(statement))
+        ))
+    }
+}
+
+/// Whether `body` is, or holds through a set operation, a `SELECT ... INTO`.
+fn selects_into(body: &SetExpr) -> bool {
+    match body {
+        SetExpr::Select(select) => select.into.is_some(),
+        SetExpr::SetOperation { left, right, .. } => selects_into(left) || selects_into(right),
+        _ => false,
+    }
+}
+
+/// `kind` with `a` or `an` before it.
+fn with_article(kind: &str) -> String {
+    let article = if kind.starts_with(['A', 'E', 'I', 'O', 'U']) {
+        "an"
+    } else {
+        "a"
+    };
+    format!("{article} {kind}")
+}
+
+/// The byte offset in `sql` where the query of a `CREATE TABLE ... AS <query>` starts: the
+/// first token after the first unquoted `AS` outside any parentheses, which is the one
+/// before the query whatever column list or options precede it.
+fn query_start(sql: &str, code: &[&TokenWithSpan]) -> Option<usize> {
+    let mut depth = 0usize;
+    for (i, t) in code.iter().enumerate() {
+        match &t.token {
+            Token::LParen => depth += 1,
+            Token::RParen => depth = depth.saturating_sub(1),
+            Token::Word(w) if depth == 0 && w.quote_style.is_none() && w.keyword == Keyword::AS => {
+                return code
+                    .get(i + 1)
+                    .map(|next| byte_offset(sql, next.span.start));
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The byte offset in `sql` of a tokenizer location. The tokenizer counts lines from 1,
+/// starting one after each `\n`, and columns from 1 in characters, a `\r` among them, so
+/// the offset is found by walking characters, never by adding the column to a byte count.
+fn byte_offset(sql: &str, at: Location) -> usize {
+    let mut line = 1u64;
+    let mut col = 1u64;
+    for (offset, c) in sql.char_indices() {
+        if line == at.line && col == at.column {
+            return offset;
+        }
+        if c == '\n' {
+            line += 1;
+            col = 1;
+        } else {
+            col += 1;
+        }
+    }
+    sql.len()
+}
+
+/// The kind of `statement` in SQL's words, from its variant's name: `CreateView` is
+/// `CREATE VIEW`.
+fn statement_kind(statement: &Statement) -> String {
+    let debug = format!("{statement:?}");
+    let variant: String = debug
+        .chars()
+        .take_while(char::is_ascii_alphanumeric)
+        .collect();
+    let mut kind = String::new();
+    for c in variant.chars() {
+        if c.is_ascii_uppercase() && !kind.is_empty() {
+            kind.push(' ');
+        }
+        kind.push(c.to_ascii_uppercase());
+    }
+    kind
+}
+
+/// `value` as a DuckDB string literal: the one escape is a doubled `'`. Dollar signs,
+/// backslashes, comments and semicolons inside are text to DuckDB and go through as they are.
+fn sql_string(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "''"))
+}
+
+/// `value` as a DuckDB quoted identifier, any `"` in it doubled.
+fn sql_ident(value: &str) -> String {
+    format!("\"{}\"", value.replace('"', "\"\""))
+}
+
+/// The table function that runs a query on a connection of `conn_type` and returns its
+/// rows, called on `remote_sql`; `None` for the types DuckDB reads itself.
+fn passthrough_call(
+    conn_alias: &str,
+    conn_type: ConnectionType,
+    remote_sql: &str,
+) -> Option<String> {
+    let alias = sql_string(conn_alias);
+    let sql = sql_string(remote_sql);
+    Some(match conn_type {
+        ConnectionType::Postgres => format!("postgres_query({alias}, {sql})"),
+        ConnectionType::Mysql => format!("mysql_query({alias}, {sql})"),
+        ConnectionType::Bigquery => format!("bigquery_query({alias}, {sql})"),
+        // The snowflake extension takes the query first and names the secret, not the
+        // attached database; the prelude names each connection's secret `__arc_conn_<name>`.
+        ConnectionType::Snowflake => format!(
+            "snowflake_query({sql}, {})",
+            sql_string(&format!("__arc_conn_{conn_alias}"))
+        ),
+        ConnectionType::Athena => format!("athena_query({alias}, {sql})"),
+        ConnectionType::Redshift => format!("redshift_query({alias}, {sql})"),
+        ConnectionType::Sqlite
+        | ConnectionType::Duckdb
+        | ConnectionType::Ducklake
+        | ConnectionType::Motherduck => return None,
+    })
+}
+
+/// The DuckDB catalogue `local_catalog` names, quoted, which a connection of a type DuckDB
+/// runs itself needs so its result lands in the Protocol's own database.
+fn local_catalog_for(
+    conn_alias: &str,
+    conn_type: ConnectionType,
+    local_catalog: Option<&str>,
+) -> Result<String> {
+    local_catalog.map(sql_ident).ok_or_else(|| {
+        Error::SqlReader(format!(
+            "connection '{conn_alias}': a {} query runs in DuckDB itself, and arc was not \
+             given the Protocol's own database to land its result in; this is a fault in \
+             arc, so report it",
+            conn_type.canonical_name()
+        ))
+    })
+}
+
+/// The DuckDB SQL that runs `query` on the connection `conn_alias` (attached by the
+/// session prelude under that name) and lands its rows as `query.target_table` in the
+/// Protocol's own database.
+///
+/// A type with a passthrough function wraps the query in it:
+/// `CREATE OR REPLACE TABLE "<target>" AS SELECT * FROM postgres_query('<conn>', '<sql>');`,
+/// run with the Protocol's database as the session's default. The types DuckDB runs itself
+/// (`sqlite`, `duckdb`, `ducklake`, `motherduck`) run the query with the connection as the
+/// default database, so its bare names resolve there, and land it in `local_catalog`,
+/// which they need (an error without it): `USE "<conn>"; CREATE OR REPLACE TABLE
+/// "<local>".main."<target>" AS <sql>; USE "<local>";`. The closing `USE` gives the
+/// session back its default, for what runs after it.
+pub(crate) fn render_passthrough_sql(
+    conn_alias: &str,
+    conn_type: ConnectionType,
+    query: &PassthroughQuery,
+    local_catalog: Option<&str>,
+) -> Result<String> {
+    let target = sql_ident(&query.target_table);
+    Ok(
+        match passthrough_call(conn_alias, conn_type, &query.remote_sql) {
+            Some(call) => format!("CREATE OR REPLACE TABLE {target} AS SELECT * FROM {call};"),
+            None => {
+                let local = local_catalog_for(conn_alias, conn_type, local_catalog)?;
+                format!(
+                    "USE {}; CREATE OR REPLACE TABLE {local}.main.{target} AS {}; USE {local};",
+                    sql_ident(conn_alias),
+                    query.remote_sql
+                )
+            }
+        },
+    )
+}
+
+/// What a check or measure on a connection runs: `before`, then a statement that selects
+/// from `expr`, then `after`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CheckPassthrough {
+    /// SQL to run first: empty, or `USE "<conn>";` for a type DuckDB runs itself.
+    pub before: String,
+    /// The table expression to select from: `postgres_query('<conn>', '<sql>')` and its
+    /// kin, or the query in parentheses, the `)` on its own line, for a type DuckDB runs
+    /// itself.
+    pub expr: String,
+    /// SQL to run last: empty, or `USE "<local_catalog>";` to give the session back its
+    /// default database.
+    pub after: String,
+}
+
+/// The SQL a check or measure on the connection `conn_alias` selects its rows through.
+/// For the types DuckDB runs itself the query runs with the connection as the session's
+/// default database, between the `USE` statements in `before` and `after`, as
+/// [`render_passthrough_sql`] does; `local_catalog` is then required.
+pub(crate) fn render_check_passthrough_expr(
+    conn_alias: &str,
+    conn_type: ConnectionType,
+    remote_sql: &str,
+    local_catalog: Option<&str>,
+) -> Result<CheckPassthrough> {
+    Ok(match passthrough_call(conn_alias, conn_type, remote_sql) {
+        Some(expr) => CheckPassthrough {
+            before: String::new(),
+            expr,
+            after: String::new(),
+        },
+        None => CheckPassthrough {
+            before: format!("USE {};", sql_ident(conn_alias)),
+            // The `)` on a line of its own: a query ending in a `--` comment would
+            // otherwise swallow it.
+            expr: format!("({remote_sql}\n)"),
+            after: format!(
+                "USE {};",
+                local_catalog_for(conn_alias, conn_type, local_catalog)?
+            ),
+        },
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sqlparser::ast::{Expr, FunctionArg, FunctionArgExpr, TableFactor, Value};
+    use sqlparser::dialect::DuckDbDialect;
+
+    fn extract(sql: &str, kind: ConnectionType) -> PassthroughQuery {
+        extract_passthrough_query(sql, "recent_orders", kind)
+            .unwrap_or_else(|e| panic!("{sql:?} should be accepted: {e}"))
+    }
+
+    fn refusal(sql: &str, kind: ConnectionType) -> String {
+        extract_passthrough_query(sql, "recent_orders", kind)
+            .expect_err("passthrough SQL should be refused")
+            .to_string()
+    }
+
+    /// The string arguments of the table function the one `SELECT * FROM f(...)` in
+    /// `sql` calls, read back by a SQL parser in DuckDB's dialect: what DuckDB hands the
+    /// remote engine.
+    fn call_strings(sql: &str) -> Vec<String> {
+        let statements = Parser::parse_sql(&DuckDbDialect {}, sql)
+            .unwrap_or_else(|e| panic!("{sql:?} should parse as DuckDB SQL: {e}"));
+        let query = statements
+            .iter()
+            .find_map(|statement| match statement {
+                Statement::CreateTable(ct) => ct.query.clone(),
+                Statement::Query(q) => Some(q.clone()),
+                _ => None,
+            })
+            .expect("a query");
+        let SetExpr::Select(select) = *query.body else {
+            panic!("a SELECT")
+        };
+        let TableFactor::Table {
+            args: Some(call), ..
+        } = &select.from[0].relation
+        else {
+            panic!("a table function call, got {:?}", select.from[0].relation)
+        };
+        call.args
+            .iter()
+            .map(|arg| match arg {
+                FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Value(v))) => match &v.value {
+                    Value::SingleQuotedString(s) => s.clone(),
+                    other => panic!("a string argument, got {other:?}"),
+                },
+                other => panic!("a string argument, got {other:?}"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn passthrough_bare_select_targets_step_name() {
+        let query = extract("SELECT id FROM orders;", ConnectionType::Postgres);
+        assert_eq!(
+            query,
+            PassthroughQuery {
+                target_table: "recent_orders".into(),
+                remote_sql: "SELECT id FROM orders".into(),
+            }
+        );
+        // A CTE query lands under the step's name too, and leading comments and blank
+        // lines are not sent.
+        let query = extract(
+            "-- recent orders\n\n  WITH o AS (SELECT id FROM orders) SELECT * FROM o ;;\n",
+            ConnectionType::Mysql,
+        );
+        assert_eq!(query.target_table, "recent_orders");
+        assert_eq!(
+            query.remote_sql,
+            "WITH o AS (SELECT id FROM orders) SELECT * FROM o"
+        );
+    }
+
+    #[test]
+    fn passthrough_escapes_quotes_dollars_and_trailing_semicolons() {
+        let sql = "SELECT $tag$O'Brien$tag$, name FROM orders WHERE status = 'paid' AND note LIKE '%O''Brien%';\n";
+        let query = extract(sql, ConnectionType::Postgres);
+        assert_eq!(
+            query.remote_sql,
+            "SELECT $tag$O'Brien$tag$, name FROM orders WHERE status = 'paid' AND note LIKE '%O''Brien%'"
+        );
+        let rendered =
+            render_passthrough_sql("app_db", ConnectionType::Postgres, &query, None).unwrap();
+        assert_eq!(
+            rendered,
+            "CREATE OR REPLACE TABLE \"recent_orders\" AS SELECT * FROM postgres_query('app_db', \
+             'SELECT $tag$O''Brien$tag$, name FROM orders WHERE status = ''paid'' AND note LIKE \
+             ''%O''''Brien%''');"
+        );
+        // Read back as DuckDB reads it, the string argument is the query exactly.
+        assert_eq!(
+            call_strings(&rendered),
+            vec!["app_db".to_string(), query.remote_sql.clone()]
+        );
+
+        // Semicolons, backslashes, dollar signs and comments inside the query are sent as
+        // they are; only the trailing `;` goes.
+        let sql =
+            "SELECT 'a;b' AS s, 'c\\d' AS t, $$x'y$$ AS u /* it's */ FROM t -- it's\nWHERE 1 = 1;";
+        let query = extract(sql, ConnectionType::Postgres);
+        assert_eq!(query.remote_sql, &sql[..sql.len() - 1]);
+        let rendered =
+            render_passthrough_sql("app_db", ConnectionType::Postgres, &query, None).unwrap();
+        assert_eq!(call_strings(&rendered)[1], query.remote_sql);
+    }
+
+    #[test]
+    fn passthrough_ctas_preserves_comments_cte_and_vendor_sql() {
+        let sql = "-- pull\nCREATE OR REPLACE TABLE analytics.recent_orders AS WITH base AS (SELECT SAFE_DIVIDE(a, b) AS r FROM raw.t) SELECT * FROM base;";
+        let query = extract_passthrough_query(sql, "pull_step", ConnectionType::Bigquery).unwrap();
+        assert_eq!(query.target_table, "recent_orders");
+        assert_eq!(
+            query.remote_sql,
+            "WITH base AS (SELECT SAFE_DIVIDE(a, b) AS r FROM raw.t) SELECT * FROM base"
+        );
+
+        // The target keeps its last identifier's case as written, quoted or not, and a plain
+        // CREATE TABLE ... AS is taken as a replace.
+        let query = extract(
+            "CREATE TABLE Analytics.RecentOrders AS SELECT 1 AS n",
+            ConnectionType::Snowflake,
+        );
+        assert_eq!(query.target_table, "RecentOrders");
+        assert_eq!(query.remote_sql, "SELECT 1 AS n");
+        let query = extract(
+            "CREATE TABLE \"we\"\"ird\" AS SELECT 1 AS n",
+            ConnectionType::Postgres,
+        );
+        assert_eq!(query.target_table, "we\"ird");
+        assert!(
+            render_passthrough_sql("app_db", ConnectionType::Postgres, &query, None)
+                .unwrap()
+                .starts_with(
+                    "CREATE OR REPLACE TABLE \"we\"\"ird\" AS SELECT * FROM postgres_query("
+                )
+        );
+
+        // A parenthesised query, and storage options before AS, which mean nothing to a
+        // table landing in DuckDB.
+        let query = extract(
+            "CREATE TABLE t AS (SELECT 1 AS n);",
+            ConnectionType::Postgres,
+        );
+        assert_eq!(query.remote_sql, "(SELECT 1 AS n)");
+        let query = extract(
+            "CREATE TABLE ds.t OPTIONS(description=\"as of today\") AS SELECT x FROM ds.src",
+            ConnectionType::Bigquery,
+        );
+        assert_eq!(query.target_table, "t");
+        assert_eq!(query.remote_sql, "SELECT x FROM ds.src");
+    }
+
+    #[test]
+    fn passthrough_slices_are_byte_exact_for_multibyte_text_and_crlf_lines() {
+        let sql = "-- café ☕ pull\r\nCREATE TABLE analytics.\"Ünïcode\" AS\r\nSELECT 'ñ☕' AS x,\r\n  名前\r\nFROM t; -- done ☕\r\n";
+        let query = extract(sql, ConnectionType::Postgres);
+        assert_eq!(query.target_table, "Ünïcode");
+        assert_eq!(query.remote_sql, "SELECT 'ñ☕' AS x,\r\n  名前\r\nFROM t");
+
+        // Multi-byte text earlier on the line the query starts and ends on.
+        let sql = "/* ☕ */ CREATE TABLE \"Ünï\" AS SELECT 'ñ☕' AS x FROM t ; -- ☕\r\n";
+        let query = extract(sql, ConnectionType::Postgres);
+        assert_eq!(query.target_table, "Ünï");
+        assert_eq!(query.remote_sql, "SELECT 'ñ☕' AS x FROM t");
+        let query = extract("/* ☕ */ SELECT 'ñ' AS x ;", ConnectionType::Postgres);
+        assert_eq!(query.remote_sql, "SELECT 'ñ' AS x");
+
+        let sql = "SELECT 'é' AS a,\r\n       'ü' AS b\r\nFROM t\r\n;\r\n";
+        let query = extract(sql, ConnectionType::Mysql);
+        assert_eq!(
+            query.remote_sql,
+            "SELECT 'é' AS a,\r\n       'ü' AS b\r\nFROM t"
+        );
+    }
+
+    #[test]
+    fn passthrough_trailing_line_comment_does_not_swallow_the_wrapper() {
+        for sql in [
+            "SELECT id FROM orders -- the last line",
+            "SELECT id FROM orders -- the last line\n",
+            "SELECT id FROM orders /* note */;\n-- trailing\n",
+            "SELECT id FROM orders\n;\n-- trailing",
+        ] {
+            let query = extract(sql, ConnectionType::Postgres);
+            assert_eq!(query.remote_sql, "SELECT id FROM orders", "{sql:?}");
+            let rendered =
+                render_passthrough_sql("app_db", ConnectionType::Postgres, &query, None).unwrap();
+            assert!(rendered.ends_with("FROM orders');"), "{rendered}");
+            let direct =
+                render_passthrough_sql("crm", ConnectionType::Sqlite, &query, Some("shop"))
+                    .unwrap();
+            assert!(direct.contains("FROM orders;"), "{direct}");
+        }
+        // A comment inside the query keeps its line break, so what follows it still runs.
+        let sql = "SELECT id -- the key\nFROM orders";
+        let query = extract(sql, ConnectionType::Postgres);
+        assert_eq!(query.remote_sql, sql);
+    }
+
+    #[test]
+    fn passthrough_refuses_mutating_dml_ddl_and_multi_statement() {
+        for (sql, kind) in [
+            ("INSERT INTO orders VALUES (1);", ConnectionType::Postgres),
+            ("UPDATE orders SET id = 2;", ConnectionType::Postgres),
+            ("DELETE FROM orders;", ConnectionType::Postgres),
+            ("DROP TABLE orders;", ConnectionType::Postgres),
+            (
+                "ALTER TABLE orders ADD COLUMN x int;",
+                ConnectionType::Postgres,
+            ),
+            (
+                "MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN DELETE;",
+                ConnectionType::Snowflake,
+            ),
+            ("CREATE VIEW v AS SELECT 1;", ConnectionType::Postgres),
+            ("COPY orders TO '/tmp/x.csv';", ConnectionType::Postgres),
+            ("CALL refresh_orders();", ConnectionType::Postgres),
+            ("SET search_path = analytics;", ConnectionType::Postgres),
+            ("CREATE TABLE t (a int);", ConnectionType::Postgres),
+            (
+                "SELECT id INTO new_orders FROM orders;",
+                ConnectionType::Postgres,
+            ),
+            ("", ConnectionType::Postgres),
+            ("  -- nothing but a comment\n", ConnectionType::Postgres),
+            ("SELECT 1; SELECT 2;", ConnectionType::Postgres),
+            ("SELECT 1; INSERT INTO t VALUES (1);", ConnectionType::Mysql),
+            // Writes that parse as a query: a CTE before a write, and a write inside a CTE,
+            // a set operation or a subquery, and a CREATE TABLE ... AS wrapping one.
+            (
+                "WITH x AS (SELECT 1) DELETE FROM orders",
+                ConnectionType::Postgres,
+            ),
+            (
+                "WITH x AS (SELECT 1) INSERT INTO orders SELECT * FROM x",
+                ConnectionType::Postgres,
+            ),
+            (
+                "WITH x AS (SELECT 1) UPDATE orders SET id = 2",
+                ConnectionType::Postgres,
+            ),
+            (
+                "WITH x AS (SELECT 1) MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN DELETE",
+                ConnectionType::Postgres,
+            ),
+            (
+                "WITH d AS (DELETE FROM orders RETURNING *) SELECT * FROM d",
+                ConnectionType::Postgres,
+            ),
+            (
+                "SELECT * FROM (WITH d AS (DELETE FROM orders RETURNING *) SELECT * FROM d) AS s",
+                ConnectionType::Postgres,
+            ),
+            (
+                "SELECT 1 UNION ALL (WITH d AS (DELETE FROM orders RETURNING id) SELECT id FROM d)",
+                ConnectionType::Postgres,
+            ),
+            (
+                "CREATE TABLE t AS WITH d AS (DELETE FROM orders RETURNING *) SELECT * FROM d",
+                ConnectionType::Postgres,
+            ),
+        ] {
+            let message = refusal(sql, kind);
+            assert!(
+                message.contains("step 'recent_orders'")
+                    && message.contains("one SELECT or CREATE TABLE ... AS SELECT"),
+                "{sql:?}: {message}"
+            );
+        }
+        // A write inside a query is refused as a write, not as SQL the parser could not read.
+        for sql in [
+            "WITH x AS (SELECT 1) DELETE FROM orders",
+            "WITH x AS (SELECT 1) INSERT INTO orders SELECT * FROM x",
+            "WITH x AS (SELECT 1) UPDATE orders SET id = 2",
+            "WITH x AS (SELECT 1) MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN DELETE",
+            "SELECT * FROM (WITH d AS (DELETE FROM orders RETURNING *) SELECT * FROM d) AS s",
+            "SELECT 1 UNION ALL (WITH d AS (DELETE FROM orders RETURNING id) SELECT id FROM d)",
+            "CREATE TABLE t AS WITH d AS (DELETE FROM orders RETURNING *) SELECT * FROM d",
+        ] {
+            let message = refusal(sql, ConnectionType::Postgres);
+            assert!(
+                message.contains("a query that writes"),
+                "{sql:?}: {message}"
+            );
+        }
+        // Each refusal says what it found.
+        assert!(refusal("SELECT 1; SELECT 2;", ConnectionType::Postgres).contains("2 statements"));
+        assert!(refusal("", ConnectionType::Postgres).contains("no statement"));
+        assert!(
+            refusal("INSERT INTO t VALUES (1)", ConnectionType::Postgres)
+                .contains("is an INSERT statement")
+        );
+        assert!(
+            refusal("CREATE VIEW v AS SELECT 1", ConnectionType::Postgres)
+                .contains("is a CREATE VIEW statement")
+        );
+        assert!(refusal("CREATE TABLE t (a int)", ConnectionType::Postgres).contains("no query"));
+        assert!(
+            refusal(
+                "WITH d AS (DELETE FROM orders RETURNING *) SELECT * FROM d",
+                ConnectionType::Postgres
+            )
+            .contains("writes, with a DELETE")
+        );
+        // SQL that does not parse is refused with the parser's reason.
+        assert!(refusal("SELEC 1", ConnectionType::Postgres).contains("could not be read"));
+    }
+
+    #[test]
+    fn passthrough_drops_leading_semicolons() {
+        let query = extract(";SELECT 1", ConnectionType::Postgres);
+        assert_eq!(query.remote_sql, "SELECT 1");
+        let query = extract(" ; ;\n-- x\nSELECT 1 ;", ConnectionType::Mysql);
+        assert_eq!(query.remote_sql, "SELECT 1");
+    }
+
+    #[test]
+    fn passthrough_on_a_type_duckdb_runs_itself_is_read_as_duckdb() {
+        for kind in [
+            ConnectionType::Sqlite,
+            ConnectionType::Duckdb,
+            ConnectionType::Ducklake,
+            ConnectionType::Motherduck,
+        ] {
+            assert_eq!(kind.passthrough_dialect(), "duckdb");
+            // DuckDB's own syntax, which DuckDB runs over the attached database.
+            let query = extract("SELECT * EXCLUDE (secret) FROM customers;", kind);
+            assert_eq!(query.remote_sql, "SELECT * EXCLUDE (secret) FROM customers");
+            // A `;` inside DuckDB's list brackets is no part of one query.
+            assert!(
+                extract_passthrough_query("SELECT [a;DROP TABLE x] FROM t", "s", kind).is_err()
+            );
+        }
+        assert_eq!(ConnectionType::Postgres.passthrough_dialect(), "postgres");
+        assert_eq!(ConnectionType::Athena.passthrough_dialect(), "generic");
+    }
+
+    #[test]
+    fn passthrough_refuses_create_table_forms_a_replace_would_change() {
+        for (sql, needle) in [
+            ("CREATE TEMP TABLE t AS SELECT 1", "TEMP"),
+            ("CREATE TEMPORARY TABLE t AS SELECT 1", "TEMP"),
+            ("CREATE TABLE IF NOT EXISTS t AS SELECT 1", "IF NOT EXISTS"),
+            ("CREATE TABLE t (a int) AS SELECT 1", "column list"),
+        ] {
+            let message = refusal(sql, ConnectionType::Postgres);
+            assert!(message.contains(needle), "{sql:?}: {message}");
+        }
+    }
+
+    #[test]
+    fn passthrough_renders_snowflake_and_sqlite_signatures() {
+        let query = PassthroughQuery {
+            target_table: "recent_orders".into(),
+            remote_sql: "SELECT id FROM orders WHERE s = 'x'".into(),
+        };
+        let escaped = "SELECT id FROM orders WHERE s = ''x''";
+        let table = "CREATE OR REPLACE TABLE \"recent_orders\" AS SELECT * FROM";
+        for (kind, alias, call) in [
+            (
+                ConnectionType::Postgres,
+                "app_db",
+                format!("postgres_query('app_db', '{escaped}')"),
+            ),
+            (
+                ConnectionType::Mysql,
+                "shop",
+                format!("mysql_query('shop', '{escaped}')"),
+            ),
+            (
+                ConnectionType::Bigquery,
+                "wh",
+                format!("bigquery_query('wh', '{escaped}')"),
+            ),
+            (
+                ConnectionType::Snowflake,
+                "sf",
+                format!("snowflake_query('{escaped}', '__arc_conn_sf')"),
+            ),
+            (
+                ConnectionType::Athena,
+                "lake",
+                format!("athena_query('lake', '{escaped}')"),
+            ),
+            (
+                ConnectionType::Redshift,
+                "rs",
+                format!("redshift_query('rs', '{escaped}')"),
+            ),
+        ] {
+            assert_eq!(
+                render_passthrough_sql(alias, kind, &query, Some("shop_db")).unwrap(),
+                format!("{table} {call};"),
+                "{kind:?}"
+            );
+            assert_eq!(
+                render_check_passthrough_expr(alias, kind, &query.remote_sql, None).unwrap(),
+                CheckPassthrough {
+                    before: String::new(),
+                    expr: call,
+                    after: String::new(),
+                },
+                "{kind:?}"
+            );
+        }
+
+        // DuckDB reads these itself: the query runs with the connection as the default
+        // database, the table lands in the local one, and the local one is the default
+        // again afterwards.
+        for kind in [
+            ConnectionType::Sqlite,
+            ConnectionType::Duckdb,
+            ConnectionType::Ducklake,
+            ConnectionType::Motherduck,
+        ] {
+            assert_eq!(
+                render_passthrough_sql("local_crm", kind, &query, Some("shop_db")).unwrap(),
+                "USE \"local_crm\"; CREATE OR REPLACE TABLE \"shop_db\".main.\"recent_orders\" AS \
+                 SELECT id FROM orders WHERE s = 'x'; USE \"shop_db\";",
+                "{kind:?}"
+            );
+            assert_eq!(
+                render_check_passthrough_expr(
+                    "local_crm",
+                    kind,
+                    &query.remote_sql,
+                    Some("shop_db")
+                )
+                .unwrap(),
+                CheckPassthrough {
+                    before: "USE \"local_crm\";".into(),
+                    expr: "(SELECT id FROM orders WHERE s = 'x'\n)".into(),
+                    after: "USE \"shop_db\";".into(),
+                },
+                "{kind:?}"
+            );
+            // Without the local catalogue there is nowhere to land the rows: an error,
+            // never SQL that writes somewhere else.
+            for message in [
+                render_passthrough_sql("local_crm", kind, &query, None)
+                    .unwrap_err()
+                    .to_string(),
+                render_check_passthrough_expr("local_crm", kind, &query.remote_sql, None)
+                    .unwrap_err()
+                    .to_string(),
+            ] {
+                assert!(
+                    message.contains("connection 'local_crm'")
+                        && message.contains("the Protocol's own database"),
+                    "{message}"
+                );
+            }
+        }
+    }
+
+    // A step's query ending in a `--` comment keeps the `;` and `USE` after it: the
+    // comment is not part of the query sent on, so it swallows nothing.
+    #[test]
+    fn a_step_query_ending_in_a_comment_leaves_the_closing_use_whole() {
+        let query = extract_passthrough_query(
+            "SELECT id FROM orders\nWHERE id > 0  -- recent only",
+            "recent_orders",
+            ConnectionType::Sqlite,
+        )
+        .unwrap();
+        assert_eq!(query.remote_sql, "SELECT id FROM orders\nWHERE id > 0");
+        let sql = render_passthrough_sql("crm", ConnectionType::Sqlite, &query, Some("t")).unwrap();
+        assert!(sql.ends_with("WHERE id > 0; USE \"t\";"), "{sql}");
+    }
+}

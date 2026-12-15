@@ -61,6 +61,7 @@ Recording writes the step into `arcform.yaml` (and a model under `models/`) and 
 | --- | --- | --- |
 | Run the Protocol and get its run log | `arc run --param <key>=<value> --dir <dir>` | `protocol_run` with `dir`, `params` |
 | Re-run every step, fresh or not (offer it; do not default to it) | `arc run --force --dir <dir>` | `protocol_run` with `dir`, `force` |
+| Check whether declared secret environment variables are set (never prints values) | `arc secrets check --dir <dir>` (optional `--runnable`, `--target <name>`, `--publish`, `--json`) | None: secrets are checked and injected on the command line or in Brightfield |
 | List the recorded versions of the spec, or of one file | `arc history list --json --file <file> --dir <dir>` | `history_list` with `file`, `dir` |
 | Print the bytes one version recorded | `arc history show <id> --file <file> --dir <dir>` | None: no tool prints a version |
 | Roll the spec, or one file, back to a version | `arc history restore <id> --file <file> --dir <dir>` | `history_restore` with `id`, `file`, `dir`. Over MCP you cannot read a version first, so choose the id by its place in the history list (oldest first, newest last), its at time and its bytes; a wrong choice is undone by restoring the checkpoint the restore itself made |
@@ -73,5 +74,5 @@ Recording writes the step into `arcform.yaml` (and a model under `models/`) and 
 | Write a dashboard that arranges charts | `arc protocol write-file dashboards/<name>.yaml --dir <dir> < dashboard.yaml` | `protocol_write_file` with `path`, `content`, `dir` |
 | Report each chart or dashboard that names a table, column or chart the Protocol does not make | `arc chart check --dir <dir>` | `chart_check` with `dir` |
 | Move the files of an older Protocol's `panels/` folder to `dashboards/` | `arc chart move-panels --dir <dir>` | `chart_move_panels` with `dir` |
-| Write `report.md` from your prose and the newest run | `arc report write --dir <dir> < prose.md` | `report_write` with `prose`, `dir` |
-| Write the report of an earlier run | `arc report write --run <run-id> --dir <dir> < prose.md` | `report_write` with `prose`, `run`, `dir` |
+| Validate and write the bound report (`report.md`, or `report:` in `arcform.yaml`) | `arc report write --dir <dir> < report.md` (or `--file <path>`, `--prose "<text>"`, `--target <name>`) | `report_write` with `prose`, `dir`, `target` |
+| Validate the saved bound report against the latest run, database and charts | `arc report check --dir <dir>` (optional `--target <name>`) | `report_check` with `dir`, `target` |

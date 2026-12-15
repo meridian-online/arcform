@@ -9,8 +9,9 @@ use crate::asset_kind::AssetKind;
 use crate::check;
 use crate::contract;
 use crate::engine::{
-    ALLOW_UNTESTED_ENGINE_ENV, Engine, ExtensionRecheck, OLDEST_ENGINE, PreparedSql, ProtocolSql,
-    SUPPORTED_ENGINE_RANGE, StepOutput, check_extension_installs, check_extension_pins,
+    ALLOW_UNTESTED_ENGINE_ENV, Engine, EnsureEvent, ExtensionRecheck, ExtensionSource,
+    OLDEST_ENGINE, PreparedSql, ProtocolSql, SUPPORTED_ENGINE_RANGE, SqlExecutionExtra, StepOutput,
+    check_extension_installs_with_secrets, check_extension_pins, ensure_declared_extensions,
     protocol_sql, recheck_extension_pins,
 };
 use crate::error::{Error, Result};
@@ -28,7 +29,7 @@ use crate::terminal::{self, VerbTone};
 /// Load dotenv files and return their key-value pairs.
 /// Files are loaded in declared order; later files override earlier ones.
 /// Missing files are silently skipped.
-fn load_dotenv_files(dir: &Path, dotenv_paths: &[String]) -> HashMap<String, String> {
+pub(crate) fn load_dotenv_files(dir: &Path, dotenv_paths: &[String]) -> HashMap<String, String> {
     let mut vars = HashMap::new();
     for path_str in dotenv_paths {
         let path = dir.join(path_str);
@@ -40,6 +41,34 @@ fn load_dotenv_files(dir: &Path, dotenv_paths: &[String]) -> HashMap<String, Str
         // Missing files are silently skipped (from_path_iter returns Err).
     }
     vars
+}
+
+/// A credential or setting a run reads by name: the process environment's value when set
+/// and not blank, else the `dotenv:` files' value when not blank. A blank (empty or
+/// whitespace-only) value is unset wherever it comes from, so a CI secret expanded from
+/// nothing is reported missing rather than used. Matches [`crate::secrets::SecretResolver`]'s
+/// precedence (process env > explicit secrets channel > `dotenv:`).
+pub(crate) fn resolve_env_value(dotenv: &HashMap<String, String>, var: &str) -> Option<String> {
+    let present = |v: &String| !v.trim().is_empty();
+    std::env::var(var)
+        .ok()
+        .filter(present)
+        .or_else(|| dotenv.get(var).cloned().filter(present))
+}
+
+/// Every name the `dotenv:` files or the process environment set, each with the value
+/// [`resolve_env_value`] gives it: what a connection's prelude reads its credentials and
+/// implicit settings from. Read only by the prelude, never handed to a process whole.
+pub(crate) fn connection_lookup(dotenv: &HashMap<String, String>) -> HashMap<String, String> {
+    let names: std::collections::BTreeSet<String> = dotenv
+        .keys()
+        .cloned()
+        .chain(std::env::vars_os().filter_map(|(k, _)| k.into_string().ok()))
+        .collect();
+    names
+        .into_iter()
+        .filter_map(|name| resolve_env_value(dotenv, &name).map(|v| (name, v)))
+        .collect()
 }
 
 /// Resolve one manifest parameter's value with precedence: CLI > the selected target's
@@ -157,25 +186,175 @@ fn random_unit() -> f64 {
     (bits as f64 / (1u64 << 53) as f64) * 2.0 - 1.0
 }
 
+/// Whether `step` receives its `step.secrets` as child-process environment variables
+/// (`command:` steps and `op: uv@1` steps — not SQL steps, whose `step.secrets` name
+/// top-level `manifest.secrets` entries).
+fn step_uses_env_secrets(step: &crate::manifest::Step) -> bool {
+    if step.secrets.is_empty() {
+        return false;
+    }
+    if step.command.is_some() {
+        return true;
+    }
+    step.op
+        .as_deref()
+        .is_some_and(|op_ref| operator::resolve(op_ref).is_ok_and(|op| op.name() == "uv"))
+}
+
+/// Build `base` extended with only the secret environment variables explicitly declared on
+/// a `command:` step, command hook, or `op: uv@1` step.
+fn env_with_step_secrets(
+    base: &HashMap<String, String>,
+    step_secrets: &[String],
+    resolver: &crate::secrets::SecretResolver,
+) -> HashMap<String, String> {
+    let mut env = base.clone();
+    for var in step_secrets {
+        if let Some(val) = resolver.resolve_value(var) {
+            env.insert(var.clone(), val);
+        }
+    }
+    env
+}
+
+/// Combined connection prelude + per-step DuckDB `CREATE TEMP SECRET` prelude for one SQL
+/// step, check, measure, or SQL hook.
+struct StepSqlSession<'a> {
+    prelude_sql: Option<String>,
+    env_vars: &'a std::collections::BTreeMap<String, String>,
+    temp_files: &'a [crate::connection::PreludeTempFile],
+    secrets_to_scrub: Vec<String>,
+    strip_env_vars: &'a std::collections::BTreeSet<String>,
+    scrubber: &'a crate::secrets::SecretScrubber,
+    preload_extensions: &'a [String],
+}
+
+impl<'a> StepSqlSession<'a> {
+    #[allow(clippy::too_many_arguments)]
+    fn for_step(
+        manifest: &Manifest,
+        step: &'a crate::manifest::Step,
+        session: &'a ConnectionSession,
+        resolver: &crate::secrets::SecretResolver,
+        engine: &dyn Engine,
+        extensions: &mut ExtensionRecheck,
+        strip_env_vars: &'a std::collections::BTreeSet<String>,
+        scrubber: &'a crate::secrets::SecretScrubber,
+    ) -> Result<Self> {
+        if step.secrets.is_empty() {
+            return Ok(Self {
+                prelude_sql: session.prelude_sql.clone(),
+                env_vars: &session.env_vars,
+                temp_files: &session.temp_files,
+                secrets_to_scrub: session.secrets.clone(),
+                strip_env_vars,
+                scrubber,
+                preload_extensions: &step.extensions,
+            });
+        }
+        let statically_linked = extensions.statically_linked(engine).clone();
+        let secret_prelude = crate::secrets::build_secret_prelude(
+            manifest,
+            &step.secrets,
+            &crate::secrets::SecretPreludeOptions {
+                include_install: true,
+                statically_linked,
+            },
+            &|var| resolver.resolve_value(var),
+        )?;
+        if !secret_prelude.missing.is_empty() {
+            let missing = secret_prelude
+                .missing
+                .into_iter()
+                .map(|v| format!("{v} (needed by step '{}')", step.name))
+                .collect();
+            return Err(Error::MissingSecrets { missing });
+        }
+
+        let mut parts: Vec<String> = Vec::new();
+        if let Some(ref conn_sql) = session.prelude_sql {
+            parts.push(conn_sql.clone());
+        }
+        parts.extend(secret_prelude.install_statements);
+        parts.extend(secret_prelude.secret_statements);
+
+        let mut secrets_to_scrub = session.secrets.clone();
+        for val in secret_prelude.secret_values {
+            if !secrets_to_scrub.contains(&val) {
+                secrets_to_scrub.push(val);
+            }
+        }
+
+        Ok(Self {
+            prelude_sql: (!parts.is_empty()).then(|| parts.join("\n")),
+            env_vars: &session.env_vars,
+            temp_files: &session.temp_files,
+            secrets_to_scrub,
+            strip_env_vars,
+            scrubber,
+            preload_extensions: &step.extensions,
+        })
+    }
+
+    fn extra(&self) -> SqlExecutionExtra<'_> {
+        SqlExecutionExtra {
+            prelude_sql: self.prelude_sql.as_deref(),
+            env_vars: self.env_vars,
+            temp_files: self.temp_files,
+            secrets_to_scrub: &self.secrets_to_scrub,
+            preload_extensions: self.preload_extensions,
+            strip_env_vars: self.strip_env_vars,
+            scrubber: Some(self.scrubber),
+        }
+    }
+}
+
 /// Execute the lifecycle hook in `slot`.
 ///
 /// Hooks use the Engine's execute paths (SQL or command) with the given env vars. A SQL
 /// hook's file is checked again just before it runs, as a SQL step's is.
 /// Returns Ok on success, Err on failure.
+#[allow(clippy::too_many_arguments)]
 fn execute_hook(
     slot: &str,
     hook: &crate::manifest::Step,
+    manifest: &Manifest,
     engine: &dyn Engine,
     extensions: &mut ExtensionRecheck,
     db_path: &Path,
     dir: &Path,
     env: &HashMap<String, String>,
+    session: &ConnectionSession,
+    resolver: &crate::secrets::SecretResolver,
+    strip_env: &std::collections::BTreeSet<String>,
+    scrubber: &crate::secrets::SecretScrubber,
 ) -> Result<()> {
     if let Some(source) = ProtocolSql::hook(slot, hook, dir) {
         let prepared = check_and_prepare(extensions, engine, &source)?;
-        execute_prepared_sql(engine, db_path, &source, &prepared, env, None, extensions)?;
+        let step_session = StepSqlSession::for_step(
+            manifest, hook, session, resolver, engine, extensions, strip_env, scrubber,
+        )?;
+        execute_prepared_sql(
+            engine,
+            db_path,
+            &source,
+            &prepared,
+            env,
+            None,
+            extensions,
+            step_session.extra(),
+        )?;
     } else if let Some(ref command) = hook.command {
-        engine.execute_command(command, env, false, None)?;
+        let hook_env = env_with_step_secrets(env, &hook.secrets, resolver);
+        engine.execute_command(
+            command,
+            &hook_env,
+            strip_env,
+            &[],
+            false,
+            Some(scrubber),
+            None,
+        )?;
     }
     Ok(())
 }
@@ -214,17 +393,19 @@ fn run_step_query<T>(
     source: &ProtocolSql,
     dir: &Path,
     engine: &dyn Engine,
-    engine_name: &str,
+    manifest: &Manifest,
+    local_catalog: &str,
     extensions: &mut ExtensionRecheck,
     db_path: &Path,
     env: &HashMap<String, String>,
     timeout: Option<Duration>,
     measures: &IndexMap<String, Option<f64>>,
     history: &[check::HistoryRow],
-    run: impl FnOnce(&check::StepQuery, &mut check::QueryContext) -> Result<T>,
+    extra: SqlExecutionExtra<'_>,
+    run: impl FnOnce(&check::CheckQuery, &mut check::QueryContext) -> Result<T>,
 ) -> Result<T> {
     check_again(extensions, engine, source)?;
-    let query = check::check_query(dir, step, engine_name)?;
+    let query = check::check_query(dir, manifest, step, local_catalog)?;
     let mut ctx = check::QueryContext {
         engine,
         db_path,
@@ -234,8 +415,15 @@ fn run_step_query<T>(
         loaded: extensions.loaded_mut(),
         measures,
         history,
+        extra,
     };
-    run(&query, &mut ctx)
+    run(&query, &mut ctx).map_err(|e| {
+        let e = crate::engine::scrub_error(e, extra.secrets_to_scrub);
+        match extra.scrubber {
+            Some(scrubber) => scrubber.scrub_error(e),
+            None => e,
+        }
+    })
 }
 
 /// Check a SQL step's or hook's file again just before it runs, and print each warning the
@@ -266,8 +454,169 @@ fn check_and_prepare(
     Ok(prepared)
 }
 
+/// What every DuckDB process a run starts on the Protocol's database needs to reach its
+/// connections: the session prelude, the variables and files it reads, and the secret
+/// values scrubbed from anything DuckDB prints. Empty for a Protocol with no connection,
+/// whose processes then run exactly as they did before connections.
+#[derive(Default)]
+struct ConnectionSession {
+    prelude_sql: Option<String>,
+    env_vars: std::collections::BTreeMap<String, String>,
+    temp_files: Vec<crate::connection::PreludeTempFile>,
+    secrets: Vec<String>,
+}
+
+impl ConnectionSession {
+    /// Build the session for `manifest`'s connections, and the connection its `engine:`
+    /// implies, refusing the run before anything is initialised when one cannot be
+    /// attached: a declared credential unset, an extension arc does not admit or one not
+    /// equal to its pin. Nothing is built, and DuckDB is not asked, for a DuckDB Protocol
+    /// with no `connections:`.
+    fn build(
+        manifest: &Manifest,
+        dir: &Path,
+        resolver: &crate::secrets::SecretResolver,
+        engine: &dyn Engine,
+        engine_version: Option<&semver::Version>,
+        extensions: &mut ExtensionRecheck,
+    ) -> Result<Self> {
+        use crate::connection::{PreludeMode, PreludeOptions, connection_prelude};
+        // Only SQL (a step, check, measure or hook) reaches a connection, so a Protocol
+        // running none needs no session, and is not refused for a credential it never uses.
+        if !manifest.has_sql_steps()
+            || (manifest.connections.is_empty()
+                && crate::introspect::engine_is_duckdb(&manifest.engine))
+        {
+            return Ok(Self::default());
+        }
+        let statically_linked = extensions.statically_linked(engine).clone();
+        let lookup = resolver.connection_env_map();
+        let prelude = connection_prelude(
+            manifest,
+            dir,
+            &lookup,
+            &PreludeOptions {
+                mode: PreludeMode::Strict,
+                force_read_only: false,
+                include_install: true,
+                statically_linked,
+                installed_extensions: None,
+            },
+        )?;
+        let (pinned, warnings) = crate::engine::check_connection_extensions(
+            &prelude.required_extensions,
+            engine_version,
+            &manifest.extensions,
+            engine,
+        )?;
+        for warning in &warnings {
+            terminal::eprintln_warning(warning);
+        }
+        extensions.add_connection_extensions(pinned, &warnings);
+        let statements: Vec<&str> = prelude
+            .install_statements
+            .iter()
+            .chain(&prelude.attach_statements)
+            .map(String::as_str)
+            .collect();
+        Ok(ConnectionSession {
+            prelude_sql: (!statements.is_empty()).then(|| statements.join("\n")),
+            secrets: connection_scrub_list(manifest, &lookup, &prelude),
+            env_vars: prelude.env_vars,
+            temp_files: prelude.temp_files,
+        })
+    }
+}
+
+/// What a process holding `prelude` has scrubbed from what DuckDB prints: the prelude's
+/// own secrets, and any a connection's extension reads from the environment by itself.
+/// The second kind, and a value the connection `engine:` implies copies in from the
+/// environment as it is (`PGPASSWORD` and its kin), were not written by arc, so, as a
+/// dotenv value whose name looks secret, they are scrubbed only from the longer floor at
+/// which a chance match is unlikely, unless a connection also declares that value under
+/// `credentials:`. `lookup` is [`SecretResolver::connection_env_map`] (or [`connection_lookup`]).
+pub(crate) fn connection_scrub_list(
+    manifest: &Manifest,
+    lookup: &HashMap<String, String>,
+    prelude: &crate::connection::ConnectionPrelude,
+) -> Vec<String> {
+    let declared: std::collections::HashSet<&String> = manifest
+        .connections
+        .values()
+        .flat_map(|c| c.credentials.values())
+        .filter_map(|var| lookup.get(var))
+        .collect();
+    let implicit_ambient: std::collections::HashSet<&String> =
+        crate::connection::ConnectionType::from_engine_name(&manifest.engine)
+            .into_iter()
+            .flat_map(crate::connection::ambient_secret_env_vars)
+            .filter_map(|var| prelude.env_vars.get(*var))
+            .filter(|v| !declared.contains(v))
+            .collect();
+    let mut prelude_secrets = prelude.secret_values.clone();
+    prelude_secrets.retain(|v| {
+        v.len() >= crate::engine::MIN_HEURISTIC_SECRET_LEN || !implicit_ambient.contains(v)
+    });
+    let mut secrets = prelude_secrets;
+    secrets.extend(
+        ambient_connection_secrets_with_lookup(manifest, |var| lookup.get(var).cloned())
+            .into_iter()
+            .filter(|v| v.len() >= crate::engine::MIN_HEURISTIC_SECRET_LEN),
+    );
+    secrets.sort();
+    secrets.dedup();
+    secrets
+}
+
+/// The name DuckDB gives the catalogue of the database file at `db_path`, as DuckDB 2.0.1
+/// names it: the file name's first piece between dots, empty pieces skipped
+/// (`.local.duckdb` is `local`, `data.v2.duckdb` is `data`), with `_db` added to a name
+/// DuckDB reserves (`main`, `temp` and `system`, in any case: `main.duckdb` is `main_db`).
+/// A step on a connection DuckDB itself runs `USE`s that connection, then this one again.
+pub(crate) fn duckdb_catalog_name(db_path: &Path) -> String {
+    let name = db_path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let base = name.split('.').find(|p| !p.is_empty()).unwrap_or_default();
+    if ["main", "temp", "system"]
+        .iter()
+        .any(|reserved| base.eq_ignore_ascii_case(reserved))
+    {
+        format!("{base}_db")
+    } else {
+        base.to_string()
+    }
+}
+
+/// Refuse a connection named as the Protocol's own database is attached (`local_catalog`,
+/// ignoring case, as DuckDB compares catalogue names): `USE` could not tell them apart.
+fn refuse_connection_named_as_the_database(
+    manifest: &Manifest,
+    local_catalog: &str,
+    db_path: &Path,
+) -> Result<()> {
+    let file = db_path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    match manifest
+        .connections
+        .keys()
+        .find(|alias| alias.eq_ignore_ascii_case(local_catalog))
+    {
+        Some(alias) => Err(Error::ManifestValidation(format!(
+            "connection '{alias}' has the name DuckDB gives the Protocol's own database \
+             '{file}' ('{local_catalog}'), and names are compared ignoring case. Rename the \
+             connection, or set db: to a file with another name"
+        ))),
+        None => Ok(()),
+    }
+}
+
 /// Run `prepared` on `engine`, keeping `source.path` as the path named in any timeout or
 /// execution error when `prepared` is a temporary copy.
+#[allow(clippy::too_many_arguments)]
 fn execute_prepared_sql(
     engine: &dyn Engine,
     db_path: &Path,
@@ -276,11 +625,17 @@ fn execute_prepared_sql(
     env: &HashMap<String, String>,
     timeout: Option<Duration>,
     extensions: &mut ExtensionRecheck,
+    extra: SqlExecutionExtra<'_>,
 ) -> Result<StepOutput> {
     let mut answer = None;
     let result = engine
-        .execute_sql(db_path, prepared.path(), env, timeout, &mut answer)
+        .execute_sql(db_path, prepared.path(), env, timeout, &mut answer, extra)
         .map_err(|e| {
+            let e = crate::engine::scrub_error(e, extra.secrets_to_scrub);
+            let e = match extra.scrubber {
+                Some(scrubber) => scrubber.scrub_error(e),
+                None => e,
+            };
             if !prepared.is_copy() {
                 return e;
             }
@@ -303,11 +658,19 @@ fn execute_prepared_sql(
 
 /// Report the hook in `slot` that failed where its failure leaves the run's result as it is:
 /// a warning, or an error when the check just before it ran refused it.
-fn report_hook_failure(slot: &str, hook: &crate::manifest::Step, e: &Error) {
+fn report_hook_failure(
+    slot: &str,
+    hook: &crate::manifest::Step,
+    e: &Error,
+    scrubber: &crate::secrets::SecretScrubber,
+) {
     if e.refused_before_it_ran() {
-        terminal::eprintln_error(e);
+        terminal::eprintln_error_scrubbed(e, scrubber);
     } else {
-        terminal::eprintln_warning(format!("{slot} hook '{}' failed: {e}", hook.name));
+        terminal::eprintln_warning_scrubbed(
+            format!("{slot} hook '{}' failed: {e}", hook.name),
+            scrubber,
+        );
     }
 }
 
@@ -685,41 +1048,69 @@ pub fn run_with_params(
     run_with_publish(dir, engine, state, force, cli_params, false)
 }
 
+/// One shell line `manifest` runs, with its place in `arcform.yaml` and the programs
+/// allowed in that slot beyond the core set.
+struct CommandLine<'a> {
+    place: String,
+    line: &'a str,
+    allowed: crate::shell::AllowedPrograms,
+}
+
 /// Every shell line `manifest` runs, with its place in `arcform.yaml`: each step's and
 /// hook's `command:`, and each precondition's `command:` and tool `version:`.
-fn command_lines(manifest: &Manifest) -> Vec<(String, &str)> {
+fn command_lines(manifest: &Manifest) -> Vec<CommandLine<'_>> {
     let mut lines = Vec::new();
+    for step in &manifest.steps {
+        let place = format!("step '{}'", step.name);
+        let step_tools = step.preconditions.iter().filter_map(|p| match p {
+            crate::precondition::Precondition::Tool { tool } => Some(tool),
+            _ => None,
+        });
+        let step_allowed = crate::shell::AllowedPrograms::from_tools(step_tools);
+        if let Some(command) = &step.command {
+            lines.push(CommandLine {
+                place: format!("{place}, command"),
+                line: command.as_str(),
+                allowed: step_allowed.clone(),
+            });
+        }
+        for precondition in &step.preconditions {
+            match precondition {
+                crate::precondition::Precondition::Command { command } => {
+                    lines.push(CommandLine {
+                        place: format!("{place}, precondition command"),
+                        line: command.as_str(),
+                        allowed: step_allowed.clone(),
+                    });
+                }
+                crate::precondition::Precondition::Tool { tool } => {
+                    if let Some(version) = &tool.version {
+                        lines.push(CommandLine {
+                            place: format!("{place}, tool version"),
+                            line: version.as_str(),
+                            allowed: crate::shell::AllowedPrograms::with_arc_tool(),
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
     let hooks = [
         ("on_init", &manifest.hooks.on_init),
         ("on_success", &manifest.hooks.on_success),
         ("on_failure", &manifest.hooks.on_failure),
         ("on_exit", &manifest.hooks.on_exit),
     ];
-    let steps = manifest
-        .steps
-        .iter()
-        .map(|step| (format!("step '{}'", step.name), step))
-        .chain(
-            hooks
-                .into_iter()
-                .filter_map(|(slot, hook)| hook.as_ref().map(|h| (format!("hook {slot}"), h))),
-        );
-    for (place, step) in steps {
-        if let Some(command) = &step.command {
-            lines.push((format!("{place}, command"), command.as_str()));
-        }
-        for precondition in &step.preconditions {
-            match precondition {
-                crate::precondition::Precondition::Command { command } => {
-                    lines.push((format!("{place}, precondition command"), command.as_str()));
-                }
-                crate::precondition::Precondition::Tool { tool } => {
-                    if let Some(version) = &tool.version {
-                        lines.push((format!("{place}, tool version"), version.as_str()));
-                    }
-                }
-                _ => {}
-            }
+    for (slot, hook) in hooks {
+        if let Some(hook) = hook
+            && let Some(command) = &hook.command
+        {
+            lines.push(CommandLine {
+                place: format!("hook {slot}, command"),
+                line: command.as_str(),
+                allowed: crate::shell::AllowedPrograms::core(),
+            });
         }
     }
     lines
@@ -729,10 +1120,10 @@ fn command_lines(manifest: &Manifest) -> Vec<(String, &str)> {
 fn refuse_unparsed_commands(manifest: &Manifest) -> Result<()> {
     let refusals: Vec<String> = command_lines(manifest)
         .into_iter()
-        .filter_map(|(place, line)| {
-            crate::shell::parse(line)
+        .filter_map(|entry| {
+            crate::shell::parse(entry.line)
                 .err()
-                .map(|reason| format!("{place}: {reason}"))
+                .map(|reason| format!("{}: {reason}", entry.place))
         })
         .collect();
     if refusals.is_empty() {
@@ -740,6 +1131,69 @@ fn refuse_unparsed_commands(manifest: &Manifest) -> Result<()> {
     } else {
         Err(Error::CommandNotParsed { refusals })
     }
+}
+
+/// Refuse a run with a shell line that calls a program or construct outside its allowed
+/// set, before anything runs.
+fn refuse_disallowed_commands(manifest: &Manifest) -> Result<()> {
+    let mut refusals = Vec::new();
+    for entry in command_lines(manifest) {
+        if let Err(reasons) = crate::shell::check_allowed(entry.line, &entry.allowed) {
+            for reason in reasons {
+                refusals.push(format!("{}: {reason}", entry.place));
+            }
+        }
+    }
+    if refusals.is_empty() {
+        Ok(())
+    } else {
+        Err(Error::CommandNotAllowed { refusals })
+    }
+}
+
+/// Prefix each declared-extension refusal with the step(s) or hook(s) in `manifest` that
+/// declare that extension, so the analyst sees exactly where to edit `arcform.yaml`.
+fn annotate_declared_extension_refusals(manifest: &Manifest, refusals: Vec<String>) -> Vec<String> {
+    let mut places_by_ext: std::collections::BTreeMap<String, Vec<String>> =
+        std::collections::BTreeMap::new();
+    for step in &manifest.steps {
+        for ext in &step.extensions {
+            places_by_ext
+                .entry(ext.to_ascii_lowercase())
+                .or_default()
+                .push(format!("step '{}'", step.name));
+        }
+    }
+    for (slot, hook) in [
+        ("on_init", &manifest.hooks.on_init),
+        ("on_success", &manifest.hooks.on_success),
+        ("on_failure", &manifest.hooks.on_failure),
+        ("on_exit", &manifest.hooks.on_exit),
+    ] {
+        if let Some(hook) = hook {
+            for ext in &hook.extensions {
+                places_by_ext
+                    .entry(ext.to_ascii_lowercase())
+                    .or_default()
+                    .push(format!("hook {slot} '{}'", hook.name));
+            }
+        }
+    }
+    refusals
+        .into_iter()
+        .map(|refusal| {
+            let ext = refusal
+                .strip_prefix("extension '")
+                .and_then(|rest| rest.split('\'').next())
+                .map(str::to_ascii_lowercase);
+            match ext.and_then(|name| places_by_ext.get(&name)) {
+                Some(places) if !places.is_empty() => {
+                    format!("{}: {refusal}", places.join(", "))
+                }
+                _ => refusal,
+            }
+        })
+        .collect()
 }
 
 /// The variable each step's environment holds the run's id in.
@@ -799,7 +1253,7 @@ pub fn run_with_options(
     assets: AssetRunOptions,
     target: Option<&str>,
 ) -> Result<()> {
-    run_with_overrides(
+    run_with_overrides_and_scrubber(
         dir,
         engine,
         state,
@@ -810,11 +1264,14 @@ pub fn run_with_options(
         assets,
         target,
         RunOverrides::default(),
+        None,
+        None,
     )
 }
 
 /// Run a pipeline with explicit [`RunOverrides`] (declared inputs, `--no-publish`,
 /// `--no-notify`, `--source-dir`, and `--db`).
+#[cfg_attr(not(test), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 pub fn run_with_overrides(
     dir: &Path,
@@ -828,6 +1285,71 @@ pub fn run_with_overrides(
     target: Option<&str>,
     overrides: RunOverrides,
 ) -> Result<()> {
+    run_with_overrides_and_scrubber(
+        dir,
+        engine,
+        state,
+        force,
+        cli_params,
+        publish,
+        fail_on_warn,
+        assets,
+        target,
+        overrides,
+        None,
+        None,
+    )
+}
+
+/// [`run_with_options`] with an optional explicit secrets channel (`--secrets-stdin` or
+/// `--secrets-file`).
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_with_secrets(
+    dir: &Path,
+    engine: &dyn Engine,
+    state: &dyn StateBackend,
+    force: bool,
+    cli_params: &[(String, String)],
+    publish: bool,
+    fail_on_warn: bool,
+    assets: AssetRunOptions,
+    target: Option<&str>,
+    secrets_input: Option<crate::secrets::SecretInput>,
+) -> Result<()> {
+    run_with_overrides_and_scrubber(
+        dir,
+        engine,
+        state,
+        force,
+        cli_params,
+        publish,
+        fail_on_warn,
+        assets,
+        target,
+        RunOverrides::default(),
+        secrets_input,
+        None,
+    )
+}
+
+/// Unified pipeline execution entrypoint combining [`RunOverrides`] and explicit secret input
+/// / run-level scrubber output.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_with_overrides_and_scrubber(
+    dir: &Path,
+    engine: &dyn Engine,
+    state: &dyn StateBackend,
+    force: bool,
+    cli_params: &[(String, String)],
+    publish: bool,
+    fail_on_warn: bool,
+    assets: AssetRunOptions,
+    target: Option<&str>,
+    overrides: RunOverrides,
+    secrets_input: Option<crate::secrets::SecretInput>,
+    mut scrubber_out: Option<&mut Option<crate::secrets::SecretScrubber>>,
+) -> Result<()> {
     let mut manifest = Manifest::load(dir)?;
     manifest.select_target(dir, target)?;
     let publish = !overrides.no_publish && (publish || manifest.publish_required());
@@ -838,9 +1360,10 @@ pub fn run_with_overrides(
     for copy in &possible_copies {
         terminal::eprintln_warning(&copy.warning);
     }
-    // Before DuckDB is asked anything: a Protocol of another engine is not DuckDB's to run.
-    manifest.refuse_engine_arc_cannot_run(false)?;
+    // Before DuckDB is asked anything: SQL of an engine arc only reads is not run.
+    crate::connection::refuse_unrunnable_engine(&manifest, false)?;
     refuse_unparsed_commands(&manifest)?;
+    refuse_disallowed_commands(&manifest)?;
     // A step this build cannot run, for want of a transport feature, is refused before
     // DuckDB is asked anything, so a run that could never finish installs nothing.
     operator::refuse_unrunnable(&manifest)?;
@@ -876,7 +1399,13 @@ pub fn run_with_overrides(
             which: engine.which(&info.printed),
             error,
         };
-        let installs = match check_extension_installs(&sql, info.version.as_ref(), engine) {
+        let secret_exts = crate::secrets::manifest_secret_extensions(&manifest);
+        let installs = match check_extension_installs_with_secrets(
+            &sql,
+            &secret_exts,
+            info.version.as_ref(),
+            engine,
+        ) {
             Err(refused @ Error::SqlNotRead { .. }) => {
                 return Err(engine.tokenizer_failure().map_or(refused, no_tokenizer));
             }
@@ -892,10 +1421,33 @@ pub fn run_with_overrides(
         for warning in &installs.warnings {
             terminal::eprintln_warning(warning);
         }
+        // Collect declared extensions across steps and hooks. Secret-required extensions are
+        // validated above and can be unioned here once runtime secret injection adds
+        // declared-only preloads.
+        let declared = crate::manifest::protocol_declared_extensions(&manifest);
+        let extensions_offline =
+            assets.offline || crate::local_assets::run_plan::offline_from_env();
+        let mut attempted_third_party_install = false;
+        let ensured = ensure_declared_extensions(
+            engine,
+            &declared,
+            &manifest.extensions,
+            info.version.as_ref(),
+            extensions_offline,
+            |event| {
+                if let EnsureEvent::Installing { source, .. } = event
+                    && source != ExtensionSource::Core
+                {
+                    attempted_third_party_install = true;
+                }
+            },
+        );
         // A development build looks community extensions up under its commit hash, which
-        // the registry does not serve. The run goes on: the extension may be installed.
+        // the registry does not serve. Emit before returning an install failure so the
+        // analyst sees the cause and fix, and only when a download was actually attempted
+        // (or a SQL step installs a third-party extension).
         if let Some(dev_build) = &info.dev_build
-            && !installs.installed.is_empty()
+            && (!installs.installed.is_empty() || attempted_third_party_install)
         {
             terminal::eprintln_warning(format!(
                 "this DuckDB build ({dev_build}) cannot download community extensions, and \
@@ -903,17 +1455,38 @@ pub fn run_with_overrides(
                 crate::engine::release_install_fix()
             ));
         }
+        let (declared_outcomes, declared_pinned, declared_warnings) =
+            ensured.map_err(|e| match e {
+                Error::ExtensionRefused { refusals } => Error::ExtensionRefused {
+                    refusals: annotate_declared_extension_refusals(&manifest, refusals),
+                },
+                other => other,
+            })?;
+        for warning in &declared_warnings {
+            if !installs.warnings.contains(warning) {
+                terminal::eprintln_warning(warning);
+            }
+        }
         // After the refusal above, so a refused Protocol installs nothing, and before the
         // state backend and the staleness check, so a run whose steps are fresh is checked
-        // as one whose steps run.
+        // as one whose steps run. Skip names already handled via `ensure_declared_extensions`
+        // so an extension both declared on a step and installed in SQL is checked once.
+        let remaining_sql_installed: Vec<String> = installs
+            .installed
+            .iter()
+            .filter(|name| !declared_outcomes.iter().any(|o| &o.name == *name))
+            .cloned()
+            .collect();
         let (found, warnings) = check_extension_pins(
             engine,
-            &installs.installed,
+            &remaining_sql_installed,
             &manifest.extensions,
             info.version.as_ref(),
         )?;
         for warning in &warnings {
-            terminal::eprintln_warning(warning);
+            if !declared_warnings.contains(warning) {
+                terminal::eprintln_warning(warning);
+            }
         }
         extensions = ExtensionRecheck::new(
             installs,
@@ -922,6 +1495,7 @@ pub fn run_with_overrides(
             &manifest.extensions,
             info.version.as_ref(),
         );
+        extensions.add_declared_extensions(&declared_outcomes, declared_pinned, &declared_warnings);
     }
     let stdout_style = terminal::Style::stdout();
     if manifest.steps.is_empty() {
@@ -939,6 +1513,13 @@ pub fn run_with_overrides(
         let refusals: Vec<String> = asset_graph.unreadable.iter().map(|u| u.refusal()).collect();
         return Err(Error::SqlReader(refusals.join("\n")));
     }
+    // A step on a connection whose SQL is not one query arc can send there is refused by
+    // name: the graph holds it as touching nothing, and running it would write remotely.
+    if !asset_graph.passthrough_refusals.is_empty() {
+        return Err(Error::SqlReader(
+            asset_graph.passthrough_refusals.join("\n"),
+        ));
+    }
     crate::check::refuse_check_shapes(&manifest, dir, &asset_graph)?;
     crate::check::refuse_publish_before_error_check(&manifest, &asset_graph)?;
 
@@ -946,6 +1527,30 @@ pub fn run_with_overrides(
     let dotenv_vars = load_dotenv_files(dir, &manifest.dotenv);
     let resolved_params = resolve_params(&manifest.params, &dotenv_vars, cli_params)?;
     let mut env_map = resolved_params.clone();
+    // Union of every secret variable declared anywhere in the manifest (stripped from every
+    // child process before per-step re-injection), plus the unified secret resolver
+    // (Process env > --secrets-stdin / --secrets-file > dotenv:) and central scrubber.
+    let all_declared_secret_vars = crate::secrets::all_declared_secret_vars(&manifest)?;
+    let secret_resolver = crate::secrets::SecretResolver::new(secrets_input, dotenv_vars.clone());
+    let mut scrubber =
+        crate::secrets::SecretScrubber::from_run(&manifest, &dotenv_vars, &secret_resolver)?;
+    if let Some(slot) = scrubber_out.as_mut() {
+        **slot = Some(scrubber.clone());
+    }
+    // Each connection's non-secret settings, for the steps' config hashes.
+    let descriptors = connection_descriptors(&manifest, dir);
+    // The connections' session prelude, checked before anything is initialised, so a run
+    // that could not reach one leaves no run behind.
+    asset_graph.validate_passthrough_refs(&manifest)?;
+    let session = ConnectionSession::build(
+        &manifest,
+        dir,
+        &secret_resolver,
+        engine,
+        engine_version.as_ref(),
+        &mut extensions,
+    )
+    .map_err(|e| scrubber.scrub_error(e))?;
 
     // Plumbed here for the `run_protocol` operator, which passes `--source-dir` so
     // nested child runs resolve relative paths against their original source directory
@@ -970,6 +1575,8 @@ pub fn run_with_overrides(
         Some(p) => p.clone(),
         None => manifest.db_path(dir)?,
     };
+    let local_catalog = duckdb_catalog_name(&db_path);
+    refuse_connection_named_as_the_database(&manifest, &local_catalog, &db_path)?;
     if overrides.db_override.is_none() && manifest.db.is_none() {
         println!("{} {}", stdout_style.dimmed("database:"), db_path.display());
     }
@@ -1043,9 +1650,24 @@ pub fn run_with_overrides(
         &all_produced,
         force,
         Some(&env_map),
+        &all_declared_secret_vars,
+        Some(&secret_resolver),
         &resolved_params,
         &pack_plan,
-    )?;
+    )
+    .map_err(|e| scrubber.scrub_error(e))?;
+
+    // Refuse before step 1 (and before downloading packs or running hooks) if any required
+    // secret for runnable steps, lifecycle hooks, or active connections is missing or empty.
+    if let Err(e) = crate::secrets::check_missing_secrets(
+        &manifest,
+        &staleness.stale,
+        publish,
+        &secret_resolver,
+    ) {
+        let _ = state.finish_run(&run_id, 0, "error", 0);
+        return Err(e);
+    }
 
     // Every pack a step that will run needs, present and checked before the first step:
     // downloaded where the run may, refused by name where it may not. A step that is
@@ -1135,12 +1757,18 @@ pub fn run_with_overrides(
         if let Err(e) = execute_hook(
             "on_init",
             init_hook,
+            &manifest,
             engine,
             &mut extensions,
             &db_path,
             dir,
             &env_map,
+            &session,
+            &secret_resolver,
+            &all_declared_secret_vars,
+            &scrubber,
         ) {
+            let e = scrubber.scrub_error(e);
             print_hook_result(
                 stdout_style,
                 "on_init",
@@ -1152,7 +1780,10 @@ pub fn run_with_overrides(
             // The run still writes its record (outcome error, no steps executed), runs
             // on_exit with ARC_PIPELINE_STATUS=init_failed, completes the status stream
             // and sends any notify webhook.
-            terminal::eprintln_error_msg(format!("on_init hook '{}' failed: {e}", init_hook.name));
+            terminal::eprintln_error_msg_scrubbed(
+                format!("on_init hook '{}' failed: {e}", init_hook.name),
+                &scrubber,
+            );
             let _ = state.finish_run(&run_id, executed, "init_failed", total_retries);
             init_error = Some(e);
         } else {
@@ -1170,6 +1801,7 @@ pub fn run_with_overrides(
 
     // --- Step execution loop ---
     // Run the step loop, capturing the result for hook dispatch.
+    let mut synced_forwarded_len: usize = 0;
     let step_loop_result: std::result::Result<(), Error> = (|| {
         if let Some(e) = init_error {
             return Err(e);
@@ -1291,7 +1923,13 @@ pub fn run_with_overrides(
                     path: sql_path.clone(),
                     source: e,
                 })?;
-                state::content_hash(&content)
+                sql_config_hash(
+                    &manifest,
+                    step,
+                    &content,
+                    asset_graph.steps.get(&step.name),
+                    &descriptors,
+                )
             } else if step.op.is_some() {
                 staleness
                     .op_config_hashes
@@ -1407,21 +2045,36 @@ pub fn run_with_overrides(
                     && let Some(source) = ProtocolSql::step(step, dir)
                 {
                     // The wrapper counts and samples the check's rows.
-                    run_step_query(
+                    StepSqlSession::for_step(
+                        &manifest,
                         step,
-                        &source,
-                        dir,
+                        &session,
+                        &secret_resolver,
                         engine,
-                        &manifest.engine,
                         &mut extensions,
-                        &db_path,
-                        &env_map,
-                        step_timeout,
-                        &run_measures,
-                        &run_history,
-                        |query, ctx| check::run_check(step, query, ctx),
+                        &all_declared_secret_vars,
+                        &scrubber,
                     )
-                    .and_then(|section| {
+                    .and_then(|step_session| {
+                        run_step_query(
+                            step,
+                            &source,
+                            dir,
+                            engine,
+                            &manifest,
+                            &local_catalog,
+                            &mut extensions,
+                            &db_path,
+                            &env_map,
+                            step_timeout,
+                            &run_measures,
+                            &run_history,
+                            step_session.extra(),
+                            |query, ctx| check::run_check(step, query, ctx),
+                        )
+                    })
+                    .and_then(|mut section| {
+                        scrubber.scrub_check_section(&mut section);
                         let passed = section.success;
                         let severity = step.severity_or_default();
                         if !passed && severity == crate::manifest::Severity::Error {
@@ -1431,10 +2084,13 @@ pub fn run_with_overrides(
                             });
                         }
                         if !passed {
-                            terminal::eprintln_warning(format!(
-                                "check '{}' found {} rows: {}",
-                                step.name, section.rows_returned, section.risk
-                            ));
+                            terminal::eprintln_warning_scrubbed(
+                                format!(
+                                    "check '{}' found {} rows: {}",
+                                    step.name, section.rows_returned, section.risk
+                                ),
+                                &scrubber,
+                            );
                         }
                         check_section = Some(section);
                         Ok(StepOutput {
@@ -1448,20 +2104,34 @@ pub fn run_with_overrides(
                     && let Some(source) = ProtocolSql::step(step, dir)
                 {
                     // The wrapper hands back the one row the measure must return.
-                    run_step_query(
+                    StepSqlSession::for_step(
+                        &manifest,
                         step,
-                        &source,
-                        dir,
+                        &session,
+                        &secret_resolver,
                         engine,
-                        &manifest.engine,
                         &mut extensions,
-                        &db_path,
-                        &env_map,
-                        step_timeout,
-                        &run_measures,
-                        &run_history,
-                        |query, ctx| check::run_measure(step, query, ctx),
+                        &all_declared_secret_vars,
+                        &scrubber,
                     )
+                    .and_then(|step_session| {
+                        run_step_query(
+                            step,
+                            &source,
+                            dir,
+                            engine,
+                            &manifest,
+                            &local_catalog,
+                            &mut extensions,
+                            &db_path,
+                            &env_map,
+                            step_timeout,
+                            &run_measures,
+                            &run_history,
+                            step_session.extra(),
+                            |query, ctx| check::run_measure(step, query, ctx),
+                        )
+                    })
                     .map(|values| {
                         measured = values;
                         StepOutput {
@@ -1475,6 +2145,49 @@ pub fn run_with_overrides(
                     // Before each attempt: a step earlier in the run, or an earlier attempt of
                     // this one, can have written over the file since a check read it.
                     check_and_prepare(&mut extensions, engine, &source).and_then(|prepared| {
+                        let step_session = StepSqlSession::for_step(
+                            &manifest,
+                            step,
+                            &session,
+                            &secret_resolver,
+                            engine,
+                            &mut extensions,
+                            &all_declared_secret_vars,
+                            &scrubber,
+                        )?;
+                        // A step on a connection runs its one query there, through the
+                        // connection's extension, and lands the result in a local table.
+                        if let Some((alias, kind)) =
+                            crate::connection::resolved_step_connection(&manifest, step)
+                        {
+                            let sql_text =
+                                std::fs::read_to_string(prepared.path()).map_err(|e| {
+                                    Error::FileRead {
+                                        path: source.path.clone(),
+                                        source: e,
+                                    }
+                                })?;
+                            let query = crate::connection::extract_passthrough_query(
+                                &sql_text, &step.name, kind,
+                            )?;
+                            let wrapped = crate::connection::render_passthrough_sql(
+                                alias,
+                                kind,
+                                &query,
+                                Some(&local_catalog),
+                            )?;
+                            let prepared = PreparedSql::copy(&source.path, wrapped.as_bytes())?;
+                            return execute_prepared_sql(
+                                engine,
+                                &db_path,
+                                &source,
+                                &prepared,
+                                &env_map,
+                                step_timeout,
+                                &mut extensions,
+                                step_session.extra(),
+                            );
+                        }
                         let prepared = if rerun_owned_rename {
                             let sql_text =
                                 std::fs::read_to_string(prepared.path()).map_err(|e| {
@@ -1506,20 +2219,44 @@ pub fn run_with_overrides(
                             &env_map,
                             step_timeout,
                             &mut extensions,
+                            step_session.extra(),
                         )
                     })
                 } else if let Some(ref op_ref) = step.op {
-                    match operator::resolve(op_ref)
+                    operator::resolve(op_ref)
                         .and_then(|op| Ok((op, pack_plan.resolved_for_step(&step.name)?)))
-                    {
-                        Ok((op, packs)) => {
+                        .and_then(|(op, packs)| {
+                            let with = step.with.clone().unwrap_or(serde_yaml::Value::Null);
+                            let (step_env_owned, step_secrets) = if op.name() == "uv" {
+                                (
+                                    Some(env_with_step_secrets(
+                                        &env_map,
+                                        &step.secrets,
+                                        &secret_resolver,
+                                    )),
+                                    secret_resolver.resolve_step_secrets(
+                                        step.secrets.iter().map(String::as_str),
+                                    ),
+                                )
+                            } else {
+                                let reqs = op.required_secrets(&with)?;
+                                (
+                                    None,
+                                    secret_resolver.resolve_step_secrets(
+                                        reqs.iter().map(|r| r.env_var.as_str()),
+                                    ),
+                                )
+                            };
+                            let op_env = step_env_owned.as_ref().unwrap_or(&env_map);
                             // The dotenv variables ride separately, for an operator
                             // that asks for a credential by name; `env` is the run's
-                            // own, and is all a spawned process inherits.
+                            // own (plus declared `step.secrets` for `uv@1`), and
+                            // `strip_env` clears every other declared secret from child
+                            // processes.
                             let ctx = operator::OpContext {
                                 dir,
                                 db_path: db_path.as_path(),
-                                env: &env_map,
+                                env: op_env,
                                 dotenv: &dotenv_vars,
                                 timeout: step_timeout,
                                 cache: fetch_cache.as_ref(),
@@ -1532,20 +2269,46 @@ pub fn run_with_overrides(
                                 offline: assets.no_download
                                     || crate::local_assets::run_plan::offline_from_env(),
                                 forwarded_secrets: &forwarded_secrets,
+                                secrets: &step_secrets,
+                                strip_env: &all_declared_secret_vars,
+                                scrubber: &scrubber,
                             };
-                            let with = step.with.clone().unwrap_or(serde_yaml::Value::Null);
                             op.run(&with, &ctx)
-                        }
-                        Err(e) => Err(e),
-                    }
+                        })
                 } else if let Some(ref command) = step.command {
-                    engine.execute_command(command, &env_map, capture_stdout, step_timeout)
+                    let step_env = env_with_step_secrets(&env_map, &step.secrets, &secret_resolver);
+                    let step_readonly_vars =
+                        crate::precondition::ToolConfig::env_vars_for(&step.preconditions);
+                    engine.execute_command(
+                        command,
+                        &step_env,
+                        &all_declared_secret_vars,
+                        &step_readonly_vars,
+                        capture_stdout,
+                        Some(&scrubber),
+                        step_timeout,
+                    )
                 } else {
                     unreachable!("validation ensures sql, command, or op is present")
                 };
 
+                {
+                    let forwarded = forwarded_secrets
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if forwarded.len() > synced_forwarded_len {
+                        scrubber = scrubber.merged_with(&forwarded[synced_forwarded_len..]);
+                        synced_forwarded_len = forwarded.len();
+                    }
+                }
+
                 match result {
-                    Ok(output) => {
+                    Ok(mut output) => {
+                        if let Some(ref mut cr) = output.child_run {
+                            for check in &mut cr.flagged_checks {
+                                scrubber.scrub_check_section(check);
+                            }
+                        }
                         succeeded += 1;
                         executed += 1;
                         // An operator that captures its child's output (to parse its
@@ -1555,7 +2318,7 @@ pub fn run_with_overrides(
                         // same lines live, and a diagnostic written on success, such
                         // as a count of rows that embedded as zero vectors, is meant
                         // to be read.
-                        write_held_stderr(&output.stderr);
+                        write_held_stderr(&scrubber.scrub(&output.stderr));
                         // Hashed AFTER execution, so it reflects what the step just
                         // wrote — the baseline the *next* run's staleness check
                         // compares against. Recorded for EVERY step kind, `command:`
@@ -1676,7 +2439,18 @@ pub fn run_with_overrides(
                         // identity the next run compares against. Recorded here rather
                         // than at plan time so a step that was un-skipped and then never
                         // reached keeps its old identity and runs again.
-                        precondition::record_all(&step.preconditions, dir, &step.name, &env_map);
+                        let record_env_owned = step_uses_env_secrets(step).then(|| {
+                            env_with_step_secrets(&env_map, &step.secrets, &secret_resolver)
+                        });
+                        let record_env = record_env_owned.as_ref().unwrap_or(&env_map);
+                        precondition::record_all(
+                            &step.preconditions,
+                            dir,
+                            &step.name,
+                            record_env,
+                            &all_declared_secret_vars,
+                            Some(&scrubber),
+                        );
 
                         // If this step captures output, inject it as ARC_PARAM_ for downstream steps.
                         if let Some(ref output_name) = step.output {
@@ -1788,6 +2562,7 @@ pub fn run_with_overrides(
                         break;
                     }
                     Err(Error::StepFailed { code, stderr, .. }) => {
+                        let stderr = scrubber.scrub(&stderr);
                         let retry = effective_retry.is_some_and(|p| p.retries(Some(code), &stderr));
                         last_error = Some(Error::StepFailed {
                             step: step.name.clone(),
@@ -1803,10 +2578,16 @@ pub fn run_with_overrides(
                     Err(Error::ChildRunFailed {
                         code,
                         message,
-                        child_run,
+                        mut child_run,
                         retryable,
                         ..
                     }) => {
+                        let message = scrubber.scrub(&message);
+                        if let Some(ref mut cr) = child_run {
+                            for check in &mut cr.flagged_checks {
+                                scrubber.scrub_check_section(check);
+                            }
+                        }
                         let retry = retryable
                             && effective_retry.is_some_and(|p| p.retries(Some(code), &message));
                         last_error = Some(Error::ChildRunFailed {
@@ -1833,11 +2614,16 @@ pub fn run_with_overrides(
                         }
                     }
                     Err(e) => {
+                        let e = scrubber.scrub_error(e);
                         // Non-retryable errors (StepExecution, a refusal by the check just
                         // before the step runs, a failed error check, etc.) — halt immediately.
                         let check = match &e {
                             Error::CheckFailed { check, .. } => Some((**check).clone()),
-                            _ if step.is_check() => Some(check::not_run(step, &e)),
+                            _ if step.is_check() => {
+                                let mut c = check::not_run(step, &e);
+                                scrubber.scrub_check_section(&mut c);
+                                Some(c)
+                            }
                             _ => None,
                         };
                         let step_elapsed = step_start.elapsed();
@@ -1938,7 +2724,11 @@ pub fn run_with_overrides(
                         report: None,
                         // A check whose query did not run counts as failed, whatever its
                         // severity.
-                        check: step.is_check().then(|| check::not_run(step, &err)),
+                        check: step.is_check().then(|| {
+                            let mut c = check::not_run(step, &err);
+                            scrubber.scrub_check_section(&mut c);
+                            c
+                        }),
                         measure: None,
                         packs: Vec::new(),
                         child_run,
@@ -1952,6 +2742,18 @@ pub fn run_with_overrides(
         let _ = state.finish_run(&run_id, executed, "success", total_retries);
         Ok(())
     })();
+
+    {
+        let forwarded = forwarded_secrets
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if forwarded.len() > synced_forwarded_len {
+            scrubber = scrubber.merged_with(&forwarded[synced_forwarded_len..]);
+        }
+    }
+    if let Some(slot) = scrubber_out.as_mut() {
+        **slot = Some(scrubber.clone());
+    }
 
     // --- Lifecycle hooks: on_success / on_failure / on_exit ---
     // Hooks run outside the pipeline timeout boundary. A hook that fails leaves the run's
@@ -1980,12 +2782,18 @@ pub fn run_with_overrides(
                 if let Err(e) = execute_hook(
                     "on_success",
                     success_hook,
+                    &manifest,
                     engine,
                     &mut extensions,
                     &db_path,
                     dir,
                     &env_map,
+                    &session,
+                    &secret_resolver,
+                    &all_declared_secret_vars,
+                    &scrubber,
                 ) {
+                    let e = scrubber.scrub_error(e);
                     print_hook_result(
                         stdout_style,
                         "on_success",
@@ -1998,7 +2806,7 @@ pub fn run_with_overrides(
                         refused_after_success = true;
                     } else {
                         // Non-fatal: report but keep Ok result.
-                        report_hook_failure("on_success", success_hook, &e);
+                        report_hook_failure("on_success", success_hook, &e, &scrubber);
                     }
                 } else {
                     print_hook_result(
@@ -2023,12 +2831,18 @@ pub fn run_with_overrides(
                 if let Err(hook_err) = execute_hook(
                     "on_failure",
                     failure_hook,
+                    &manifest,
                     engine,
                     &mut extensions,
                     &db_path,
                     dir,
                     &failure_env,
+                    &session,
+                    &secret_resolver,
+                    &all_declared_secret_vars,
+                    &scrubber,
                 ) {
+                    let hook_err = scrubber.scrub_error(hook_err);
                     print_hook_result(
                         stdout_style,
                         "on_failure",
@@ -2037,7 +2851,7 @@ pub fn run_with_overrides(
                         hook_start.elapsed(),
                     );
                     // Non-fatal: report but keep original error.
-                    report_hook_failure("on_failure", failure_hook, &hook_err);
+                    report_hook_failure("on_failure", failure_hook, &hook_err, &scrubber);
                 } else {
                     print_hook_result(
                         stdout_style,
@@ -2109,15 +2923,19 @@ pub fn run_with_overrides(
             params: contract_params.clone(),
             step_outcomes: &step_outcomes,
             steps_engine,
+            connections: descriptors.clone(),
             possible_copies: possible_copies.clone(),
             git: git.clone(),
             outputs,
         })
     };
     let write_record = |record: &contract::Contract, again: bool| {
-        if let Err(e) = contract::write_contract(&runs_dir, &run_id, record) {
+        if let Err(e) = contract::write_contract_scrubbed(&runs_dir, &run_id, record, &scrubber) {
             let verb = if again { "rewrite" } else { "write" };
-            terminal::eprintln_warning(format!("could not {verb} run contract: {e}"));
+            terminal::eprintln_warning_scrubbed(
+                format!("could not {verb} run contract: {e}"),
+                &scrubber,
+            );
         }
     };
 
@@ -2173,12 +2991,18 @@ pub fn run_with_overrides(
         if let Err(exit_err) = execute_hook(
             "on_exit",
             exit_hook,
+            &manifest,
             engine,
             &mut extensions,
             &db_path,
             dir,
             &exit_env,
+            &session,
+            &secret_resolver,
+            &all_declared_secret_vars,
+            &scrubber,
         ) {
+            let exit_err = scrubber.scrub_error(exit_err);
             print_hook_result(
                 stdout_style,
                 "on_exit",
@@ -2190,7 +3014,7 @@ pub fn run_with_overrides(
                 step_loop_result = Err(exit_err);
                 refused_after_success = true;
             } else {
-                report_hook_failure("on_exit", exit_hook, &exit_err);
+                report_hook_failure("on_exit", exit_hook, &exit_err, &scrubber);
             }
         } else {
             print_hook_result(
@@ -2237,17 +3061,13 @@ pub fn run_with_overrides(
                 &runs_dir,
                 &run_id,
                 uploads,
-                &{
-                    let forwarded = forwarded_secrets
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    record_secrets(&manifest, &dotenv_vars, &forwarded)
-                },
+                scrubber.values(),
                 manifest.check_samples,
             ),
         ) {
             (result, Ok(())) => (result, address),
             (Ok(()), Err(e)) => {
+                let e = scrubber.scrub_error(e);
                 // The run recorded `success` before the upload; the exit code is an error.
                 let _ = state.finish_run(&run_id, executed, "error", total_retries);
                 // The record on disk says the same, so history, the record and the exit
@@ -2258,7 +3078,8 @@ pub fn run_with_overrides(
                 (Err(e), None)
             }
             (Err(e), Err(upload)) => {
-                terminal::eprintln_error(&upload);
+                let upload = scrubber.scrub_error(upload);
+                terminal::eprintln_error_scrubbed(&upload, &scrubber);
                 (Err(e), None)
             }
         }
@@ -2276,14 +3097,18 @@ pub fn run_with_overrides(
             &run_contract.run.checks,
         ))
     {
-        let delivery = send_notify(
+        let mut delivery = send_notify(
             notify,
             &run_contract,
             record_address.as_deref(),
-            &dotenv_vars,
+            &secret_resolver,
         );
-        if let Some(error) = &delivery.error {
-            terminal::eprintln_warning(format!("the notify webhook was not delivered: {error}"));
+        if let Some(ref mut error) = delivery.error {
+            *error = scrubber.scrub(error);
+            terminal::eprintln_warning_scrubbed(
+                format!("the notify webhook was not delivered: {error}"),
+                &scrubber,
+            );
         }
         run_contract.run.notify = Some(delivery);
         write_record(&run_contract, true);
@@ -2325,7 +3150,7 @@ pub fn run_with_overrides(
             }
             Ok(())
         }
-        Err(e) => Err(e),
+        Err(e) => Err(scrubber.scrub_error(e)),
     }
 }
 
@@ -2393,16 +3218,6 @@ pub(crate) const RUN_LOG_ENV: &str = "ARC_RUN_LOG";
 /// The variable `on_exit` reads the run's status from: `passed`, `warned` or `failed`.
 pub(crate) const CHECKS_STATUS_ENV: &str = "ARC_CHECKS_STATUS";
 
-/// The value of the variable `name`: from the manifest's dotenv files when one sets it, else
-/// from the process's environment; `None` when neither holds a value.
-fn notify_var(name: &str, dotenv: &HashMap<String, String>) -> Option<String> {
-    dotenv
-        .get(name)
-        .cloned()
-        .filter(|v| !v.is_empty())
-        .or_else(|| std::env::var(name).ok().filter(|v| !v.is_empty()))
-}
-
 /// Send the `notify:` webhook for `record`, naming `address` as the published record's.
 /// Nothing is sent, and the delivery says why, when the URL's variable holds nothing or
 /// a secret is named and its variable holds nothing (an unsigned post where a signed one was
@@ -2411,7 +3226,7 @@ fn send_notify(
     notify: &crate::manifest::Notify,
     record: &contract::Contract,
     address: Option<&str>,
-    dotenv: &HashMap<String, String>,
+    resolver: &crate::secrets::SecretResolver,
 ) -> contract::NotifyDelivery {
     let undelivered = |error: String| contract::NotifyDelivery {
         delivered: false,
@@ -2419,14 +3234,14 @@ fn send_notify(
         status: None,
         error: Some(error),
     };
-    let Some(url) = notify_var(&notify.webhook, dotenv) else {
+    let Some(url) = resolver.resolve_value(&notify.webhook) else {
         return undelivered(format!(
             "{} is not set, so the webhook was not sent",
             notify.webhook
         ));
     };
     let secret = match &notify.secret {
-        Some(name) => match notify_var(name, dotenv) {
+        Some(name) => match resolver.resolve_value(name) {
             Some(secret) => Some(secret),
             None => {
                 return undelivered(format!(
@@ -2460,48 +3275,74 @@ fn send_notify(
     }
 }
 
-/// The values a public run log must not carry: each credential's `key_id` and
-/// `secret` (from the dotenv files or else the process environment), and every
-/// dotenv value whose name looks secret. An endpoint, region or account id is not
-/// one, and nor is an ordinary dotenv param, which the public copy redacts anyway.
-#[cfg(feature = "http-fetch")]
-fn record_secrets(
+/// Every secret value a run's connections can put in front of DuckDB: each credential
+/// the session prelude reads, and the value of each variable a connection's extension
+/// reads a secret from by itself (`PGPASSWORD` for Postgres), resolved through `lookup`.
+/// Empty values are left out.
+pub(crate) fn connection_secrets_with_lookup(
     manifest: &Manifest,
-    dotenv: &HashMap<String, String>,
-    forwarded: &[String],
+    lookup: &HashMap<String, String>,
 ) -> Vec<String> {
-    let mut out: Vec<String> = dotenv
-        .iter()
-        .filter(|(name, _)| contract::is_secret_key(name))
-        .map(|(_, v)| v.clone())
-        .collect();
-    for step in &manifest.steps {
-        let Some(env) = step
-            .with
-            .as_ref()
-            .and_then(|w| w.get("credential"))
-            .and_then(|c| c.get("env"))
-            .and_then(serde_yaml::Value::as_mapping)
-        else {
-            continue;
-        };
-        for (param, var) in env {
-            if !matches!(param.as_str(), Some("key_id" | "secret")) {
-                continue;
-            }
-            let Some(var) = var.as_str() else { continue };
-            let value = dotenv
-                .get(var)
-                .cloned()
-                .filter(|v| !v.is_empty())
-                .or_else(|| std::env::var(var).ok());
-            out.extend(value);
-        }
+    use crate::connection::{PreludeMode, PreludeOptions, connection_prelude};
+    if manifest.connections.is_empty() && crate::introspect::engine_is_duckdb(&manifest.engine) {
+        return Vec::new();
     }
-    out.extend(forwarded.iter().cloned());
+    // The folder only places relative paths, which are not secrets.
+    let mut out = connection_prelude(
+        manifest,
+        Path::new(""),
+        lookup,
+        &PreludeOptions {
+            mode: PreludeMode::BestEffort,
+            force_read_only: false,
+            include_install: false,
+            statically_linked: Default::default(),
+            installed_extensions: None,
+        },
+    )
+    .map(|prelude| prelude.secret_values)
+    .unwrap_or_default();
+    out.extend(ambient_connection_secrets_with_lookup(manifest, |var| {
+        lookup.get(var).cloned()
+    }));
     out.sort();
     out.dedup();
     out
+}
+
+/// The values of the environment variables a connection's extension reads by itself
+/// (`PGPASSWORD` and its kin), resolved through `lookup`: for the connection `engine:`
+/// implies, every one of its type's, and for a declared connection only those standing in
+/// for a credential slot it does not declare. A connection that names its own password
+/// never reads `PGPASSWORD`, so a value left in the shell is not one of its secrets.
+fn ambient_connection_secrets_with_lookup(
+    manifest: &Manifest,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> Vec<String> {
+    use crate::connection::{ConnectionType, ambient_secret_env_vars, ambient_secret_slot};
+    let declared = manifest
+        .connections
+        .values()
+        .map(|c| (c.r#type, Some(&c.credentials)));
+    let implicit = ConnectionType::from_engine_name(&manifest.engine).map(|kind| (kind, None));
+    let mut out = Vec::new();
+    for (kind, credentials) in declared.chain(implicit) {
+        for var in ambient_secret_env_vars(kind) {
+            if credentials.is_some_and(|c| c.contains_key(ambient_secret_slot(var))) {
+                continue;
+            }
+            out.extend(lookup(var).filter(|v| !v.trim().is_empty()));
+        }
+    }
+    out
+}
+
+/// [`ambient_connection_secrets_with_lookup`] reading process env then `dotenv:`.
+pub(crate) fn ambient_connection_secrets(
+    manifest: &Manifest,
+    dotenv: &HashMap<String, String>,
+) -> Vec<String> {
+    ambient_connection_secrets_with_lookup(manifest, |var| resolve_env_value(dotenv, var))
 }
 
 /// Upload `<runs_dir>/<run_id>.json`, as [`public_record`] gives it, to each key in
@@ -2569,8 +3410,7 @@ fn public_record(
     secrets: &[String],
     check_samples: bool,
 ) -> std::result::Result<Vec<u8>, String> {
-    /// A value shorter than this is too likely to match by chance (`true`, `1`).
-    const MIN_SECRET_LEN: usize = 8;
+    use crate::engine::MIN_HEURISTIC_SECRET_LEN as MIN_SECRET_LEN;
     /// What the published copy says in place of a check's error.
     const PUBLISHED_CHECK_ERROR: &str =
         "the check's query did not run; the local run log holds DuckDB's message";
@@ -2740,6 +3580,25 @@ fn public_record(
                 .to_string(),
         );
     }
+    // A connection's path (a SQLite or DuckDB file) is named apart, so the refusal can
+    // point at the setting to change.
+    let mut connection_leaked = false;
+    if let Some(connections) = record.pointer_mut("/run/engine/connections") {
+        walk(
+            connections,
+            &prefixes,
+            home.as_deref(),
+            &mut connection_leaked,
+        );
+    }
+    if connection_leaked {
+        return Err(
+            "a connection's path (run.engine.connections) is under the home directory, and \
+             the bucket is public; not uploading it. Put the connection's file in the \
+             Protocol's folder, or publish from a Protocol whose connections name no home path"
+                .to_string(),
+        );
+    }
     let mut leaked = false;
     walk(&mut record, &prefixes, home.as_deref(), &mut leaked);
     if leaked {
@@ -2845,6 +3704,8 @@ fn compute_staleness(
     all_produced: &std::collections::HashSet<String>,
     force: bool,
     env: Option<&HashMap<String, String>>,
+    strip_env: &std::collections::BTreeSet<String>,
+    secret_resolver: Option<&crate::secrets::SecretResolver>,
     resolved_params: &HashMap<String, String>,
     packs: &PackPlan,
 ) -> Result<Staleness> {
@@ -2866,6 +3727,9 @@ fn compute_staleness(
             op_config_hashes: std::collections::BTreeMap::new(),
         });
     }
+
+    // What each connection a step reaches is, for its config hash.
+    let descriptors = connection_descriptors(manifest, dir);
 
     // Phase 1: Check each step's own staleness, and note why a fresh step is skippable.
     // Reasons are provisional until downstream propagation settles (Phase 3).
@@ -2908,6 +3772,8 @@ fn compute_staleness(
         // — so a precondition-gated one skipped while the artifact it produced was
         // rewritten underneath it and while its own command line was edited.
         let mut hash_check = is_hash_stale(
+            manifest,
+            &descriptors,
             step,
             dir,
             source_dir,
@@ -2965,8 +3831,22 @@ fn compute_staleness(
             }
         } else if let Some(env) = env {
             // AND: hash AND preconditions must both be fresh to skip.
-            let preconditions_fresh =
-                precondition::evaluate_all(&step.preconditions, dir, &step.name, env)?;
+            // Pass a `command:` / `uv@1` step's own declared secrets into its preconditions
+            // while `strip_env` keeps every other declared secret stripped.
+            let step_env_owned = match secret_resolver {
+                Some(resolver) if step_uses_env_secrets(step) => {
+                    Some(env_with_step_secrets(env, &step.secrets, resolver))
+                }
+                _ => None,
+            };
+            let prec_env = step_env_owned.as_ref().unwrap_or(env);
+            let preconditions_fresh = precondition::evaluate_all(
+                &step.preconditions,
+                dir,
+                &step.name,
+                prec_env,
+                strip_env,
+            )?;
             if hash_check != HashCheck::Fresh || !preconditions_fresh {
                 stale.insert(step.name.clone());
             } else if param_undecided {
@@ -3132,6 +4012,7 @@ fn would_run_with(
     let snapshot = state::DuckDbStateBackend::for_protocol(manifest, dir)?.snapshot()?;
     let dotenv_vars = load_dotenv_files(dir, &manifest.dotenv);
     let available_params = resolve_available_params(&manifest.params, &dotenv_vars, cli_params);
+    let no_strip = std::collections::BTreeSet::new();
     let staleness = compute_staleness(
         manifest,
         dir,
@@ -3140,6 +4021,8 @@ fn would_run_with(
         asset_graph,
         &all_produced,
         false,
+        None,
+        &no_strip,
         None,
         &available_params,
         packs,
@@ -3177,6 +4060,50 @@ pub(crate) fn preflight_assets(
         steps.extend(would.undecided);
     }
     packs.preflight(&steps)
+}
+
+/// What `arc secrets check` reports for the Protocol in `dir`: every declared secret
+/// environment variable, whether it is required, whether it is sensitive, whether it is
+/// currently set in process env or declared `dotenv:` files, and which consumers need it.
+///
+/// When `runnable` is true (and `force` is false), uses [`would_run_with`] staleness
+/// calculation so fresh steps that would be skipped do not demand secrets they will not use.
+pub(crate) fn check_secrets(
+    dir: &Path,
+    target: Option<&str>,
+    cli_params: &[(String, String)],
+    publish: bool,
+    runnable: bool,
+    force: bool,
+) -> Result<crate::secrets::SecretsCheckReport> {
+    let mut manifest = Manifest::load(dir)?;
+    manifest.select_target(dir, target)?;
+    let publish = publish || manifest.publish_required();
+    let dotenv_vars = load_dotenv_files(dir, &manifest.dotenv);
+    let resolver = crate::secrets::SecretResolver::new(None, dotenv_vars);
+
+    let runnable_steps = if runnable {
+        if force {
+            Some(manifest.steps.iter().map(|s| s.name.clone()).collect())
+        } else {
+            let packs = PackPlan::build(&manifest)?;
+            let asset_graph = AssetGraph::build(&manifest, dir);
+            let would = would_run_with(&manifest, dir, &asset_graph, &packs, cli_params)?;
+            let mut active = would.stale;
+            active.extend(would.undecided);
+            Some(active)
+        }
+    } else {
+        None
+    };
+
+    crate::secrets::build_secrets_check_report(
+        &manifest,
+        runnable_steps.as_ref(),
+        runnable,
+        publish,
+        &resolver,
+    )
 }
 
 /// Strip `--` line comments and `/* ... */` block comments from SQL while keeping single-
@@ -3443,7 +4370,123 @@ fn param_staleness(
 /// re-running rather than toward skipping, which is the safe direction, and it
 /// happens once per step.
 fn command_config_hash(step: &crate::manifest::Step) -> String {
-    state::content_hash(step.command.as_deref().unwrap_or_default().as_bytes())
+    let cmd = step.command.as_deref().unwrap_or_default();
+    if step.secrets.is_empty() {
+        return state::content_hash(cmd.as_bytes());
+    }
+    let mut bytes = cmd.as_bytes().to_vec();
+    bytes.extend_from_slice(b"\n\x1fsecrets\n");
+    bytes.extend_from_slice(step.secrets.join("\n").as_bytes());
+    state::content_hash(&bytes)
+}
+
+/// Each connection's non-secret settings, as a run records them: from the manifest, and
+/// for the connection a top-level `engine:` implies, from the `dotenv:` files and the
+/// process environment. Builds the prelude only to read its descriptors: nothing is
+/// refused, attached or started.
+fn connection_descriptors(
+    manifest: &Manifest,
+    dir: &Path,
+) -> Vec<crate::connection::ConnectionDescriptor> {
+    use crate::connection::{PreludeMode, PreludeOptions, connection_prelude};
+    if manifest.connections.is_empty() && crate::introspect::engine_is_duckdb(&manifest.engine) {
+        return Vec::new();
+    }
+    let dotenv = load_dotenv_files(dir, &manifest.dotenv);
+    connection_prelude(
+        manifest,
+        dir,
+        &connection_lookup(&dotenv),
+        &PreludeOptions {
+            mode: PreludeMode::BestEffort,
+            force_read_only: false,
+            include_install: false,
+            statically_linked: Default::default(),
+            installed_extensions: None,
+        },
+    )
+    .map(|prelude| prelude.descriptors)
+    .unwrap_or_default()
+}
+
+/// The connections `step` reaches: the one its query runs on, and each whose tables or
+/// database file its SQL names, in `descriptors` order.
+fn step_connections<'a>(
+    manifest: &Manifest,
+    step: &crate::manifest::Step,
+    assets: Option<&StepAssets>,
+    descriptors: &'a [crate::connection::ConnectionDescriptor],
+) -> Vec<&'a crate::connection::ConnectionDescriptor> {
+    use crate::connection::ConnectionAssetTarget;
+    let mut names = std::collections::BTreeSet::new();
+    if let Some((alias, _)) = crate::connection::resolved_step_connection(manifest, step) {
+        names.insert(alias.to_ascii_lowercase());
+    }
+    if let Some(assets) = assets {
+        for (alias, target) in crate::connection::connection_catalog(manifest) {
+            let named = assets.reads.iter().chain(&assets.produces).any(|name| {
+                name.strip_prefix(alias.as_str())
+                    .is_some_and(|rest| rest.starts_with('.') || rest.starts_with(':'))
+                    || matches!(&target, ConnectionAssetTarget::LocalFile(path)
+                        if path.to_lowercase() == *name)
+            });
+            if named {
+                names.insert(alias);
+            }
+        }
+    }
+    descriptors
+        .iter()
+        .filter(|d| names.contains(&d.name.to_ascii_lowercase()))
+        .collect()
+}
+
+/// Staleness hash for a `sql:` step: its file's bytes, and for a step that reaches a
+/// connection, that connection's non-secret settings too, so pointing a connection at
+/// another host or database re-runs the steps that use it. A step that reaches none hashes
+/// its bytes alone, as every step did before connections, so its recorded hash still holds.
+///
+/// For a step that reaches a connection, the `sql_hash` kept in the run state therefore
+/// differs, on purpose, from the run record's `sql.sql_hash`: the record's is the file's
+/// bytes alone, which says what SQL ran; this one also says where it ran, which is what
+/// decides whether the step must run again.
+fn sql_config_hash(
+    manifest: &Manifest,
+    step: &crate::manifest::Step,
+    content: &[u8],
+    assets: Option<&StepAssets>,
+    descriptors: &[crate::connection::ConnectionDescriptor],
+) -> String {
+    let used = step_connections(manifest, step, assets, descriptors);
+    if used.is_empty() && step.secrets.is_empty() {
+        return state::content_hash(content);
+    }
+    let mut bytes = content.to_vec();
+    if !used.is_empty() {
+        bytes.extend_from_slice(b"\n\x1fconnections\n");
+        bytes.extend_from_slice(&serde_json::to_vec(&used).unwrap_or_default());
+    }
+    if !step.secrets.is_empty() {
+        // Hash only declared secret names and non-secret manifest metadata, never secret values.
+        let decls: Vec<(&str, Option<&crate::secrets::ServiceSecret>)> = step
+            .secrets
+            .iter()
+            .map(|name| (name.as_str(), manifest.secrets.get(name)))
+            .collect();
+        bytes.extend_from_slice(b"\n\x1fsecrets\n");
+        bytes.extend_from_slice(&serde_json::to_vec(&decls).unwrap_or_default());
+    }
+    state::content_hash(&bytes)
+}
+
+/// Whether `step` reads or writes a table on a connection to another database. arc can
+/// ask such a database nothing about whether its data changed, so the step never skips.
+fn reaches_remote_connection(step_assets: Option<&StepAssets>) -> bool {
+    step_assets.is_some_and(|assets| {
+        assets.reads.iter().chain(&assets.produces).any(|name| {
+            assets.declared_kind.get(name) == Some(&AssetKind::Remote) && !name.contains("://")
+        })
+    })
 }
 
 /// Staleness hash for an `op:` step: the operator reference, its serialized `with:`
@@ -3459,14 +4502,19 @@ fn op_config_hash(step: &crate::manifest::Step, source_dir: &Path) -> Option<Str
         .as_ref()
         .and_then(|v| serde_yaml::to_string(v).ok())
         .unwrap_or_default();
+    let mut base = format!("{op}\n{with}");
+    if !step.secrets.is_empty() {
+        base.push_str("\n\x1fsecrets\n");
+        base.push_str(&step.secrets.join("\n"));
+    }
     match resolved.extra_config_hash(with_val, source_dir) {
         operator::ExtraConfigHash::AlwaysStale => None,
         operator::ExtraConfigHash::Digest(d) => {
-            Some(state::content_hash(format!("{op}\n{with}\n{d}").as_bytes()))
+            base.push('\n');
+            base.push_str(&d);
+            Some(state::content_hash(base.as_bytes()))
         }
-        operator::ExtraConfigHash::None => {
-            Some(state::content_hash(format!("{op}\n{with}").as_bytes()))
-        }
+        operator::ExtraConfigHash::None => Some(state::content_hash(base.as_bytes())),
     }
 }
 
@@ -3793,6 +4841,8 @@ enum HashCheck {
 /// with an unchanged SQL/op config looks identical to a genuinely fresh one.
 #[allow(clippy::too_many_arguments)]
 fn is_hash_stale(
+    manifest: &Manifest,
+    descriptors: &[crate::connection::ConnectionDescriptor],
     step: &crate::manifest::Step,
     dir: &Path,
     source_dir: &Path,
@@ -3844,7 +4894,13 @@ fn is_hash_stale(
                         path: sql_path.clone(),
                         source: e,
                     })?;
-                    state::content_hash(&content) != prior_state.sql_hash
+                    sql_config_hash(
+                        manifest,
+                        step,
+                        &content,
+                        asset_graph.steps.get(&step.name),
+                        descriptors,
+                    ) != prior_state.sql_hash
                 } else {
                     true // File missing — will error during execution.
                 }
@@ -3852,7 +4908,7 @@ fn is_hash_stale(
                 false // Neither sql:, op: nor command: — validation rejects this.
             };
 
-            if config_stale {
+            if config_stale || reaches_remote_connection(asset_graph.steps.get(&step.name)) {
                 return Ok(HashCheck::Stale);
             }
 
@@ -4841,7 +5897,7 @@ mod run_log_upload_tests {
     #[test]
     fn only_a_real_secret_refuses_the_record() {
         let manifest: Manifest = serde_yaml::from_str(
-            "name: t\ndotenv: []\nsteps:\n  - name: w\n    op: ducklake_write\n    with:\n      credential:\n        type: s3\n        bucket: b\n        env: { key_id: KID, secret: SEC, endpoint: EP, region: REG }\n",
+            "name: t\ndotenv: []\nsteps:\n  - name: w\n    op: ducklake_write\n    with:\n      public_base: https://lake.example/\n      catalog: catalog/test.ducklake\n      data_path: lake/\n      local_catalog: build/lake/test.ducklake\n      tables:\n        - table: demo.t\n          from: build/t.parquet\n          descriptor: t.datapackage.json\n      credential:\n        type: s3\n        bucket: b\n        env: { key_id: KID, secret: SEC, endpoint: EP, region: REG }\n",
         )
         .unwrap();
         let dotenv: HashMap<String, String> = [
@@ -4855,13 +5911,17 @@ mod run_log_upload_tests {
         .iter()
         .map(|(k, v)| (k.to_string(), v.to_string()))
         .collect();
-        let secrets = record_secrets(&manifest, &dotenv, &["fwd-secret-val".to_string()]);
-        assert!(secrets.contains(&"fwd-secret-val".to_string()));
-        assert!(secrets.contains(&"AKIAEXAMPLEKEY1".to_string()));
-        assert!(secrets.contains(&"wJalrXUtnFEMI-secret".to_string()));
-        assert!(secrets.contains(&"token-value-123".to_string()));
+        let resolver = crate::secrets::SecretResolver::new(None, dotenv.clone());
+        let scrubber = crate::secrets::SecretScrubber::from_run(&manifest, &dotenv, &resolver)
+            .unwrap()
+            .merged_with(&["fwd-secret-val".to_string()]);
+        let secrets = scrubber.values();
+        assert!(secrets.iter().any(|s| s == "fwd-secret-val"));
+        assert!(secrets.iter().any(|s| s == "AKIAEXAMPLEKEY1"));
+        assert!(secrets.iter().any(|s| s == "wJalrXUtnFEMI-secret"));
+        assert!(secrets.iter().any(|s| s == "token-value-123"));
         for not in ["https://ep.example.com", "region-east-1", "ordinary-value"] {
-            assert!(!secrets.contains(&not.to_string()), "{not}");
+            assert!(!secrets.iter().any(|s| s == not), "{not}");
         }
 
         let dir = tempfile::tempdir().unwrap();
@@ -4875,7 +5935,7 @@ mod run_log_upload_tests {
                 &runs,
                 id,
                 vec![upload(&store, &format!("runs/{id}.json"))],
-                &secrets,
+                secrets,
                 true,
             )
         };
@@ -5229,6 +6289,626 @@ mod tests {
         assert_eq!(*engine.probed.borrow(), 0);
     }
 
+    // A DuckDB Protocol with no `connections:` runs as it did before connections: no
+    // prelude, no variable, no file and the step's own SQL, byte for byte, for a SQL step
+    // and a hook. (Checks and measures take the same `ConnectionSession`.)
+    #[test]
+    fn a_protocol_with_no_connection_gets_no_prelude_anywhere() {
+        let dir = tempfile::tempdir().unwrap();
+        let step_sql = "-- keep me\nCREATE TABLE a AS SELECT 1 AS n;\n";
+        setup_project(
+            dir.path(),
+            "name: t\n\
+             hooks:\n  on_exit:\n    name: bye\n    sql: bye.sql\n\
+             steps:\n\
+             \x20 - name: s\n    sql: s.sql\n",
+            &[("s.sql", step_sql), ("bye.sql", "SELECT 1;")],
+        );
+        let engine = MockEngine::new();
+        run(dir.path(), &engine, &MockStateBackend::new(), false).unwrap();
+        let calls = engine.calls.borrow();
+        let sql: Vec<_> = calls
+            .iter()
+            .filter_map(|c| match c {
+                MockCall::Sql {
+                    sql_content,
+                    prelude,
+                    connection_env,
+                    temp_file_vars,
+                    env,
+                    ..
+                } => Some((sql_content, prelude, connection_env, temp_file_vars, env)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sql.len(), 2, "{calls:?}");
+        assert_eq!(sql[0].0, step_sql);
+        for (_, prelude, vars, files, env) in sql {
+            assert_eq!(prelude, &None);
+            assert!(vars.is_empty() && files.is_empty());
+            assert!(env.keys().all(|k| k.starts_with("ARC_")), "{env:?}");
+        }
+    }
+
+    /// A Protocol with a Postgres connection `app_db`, its credentials in `.env`, and a step
+    /// `recent_orders` that reads `orders` on it.
+    const APP_DB: &str = "name: t\ndotenv: [.env]\nconnections:\n  app_db:\n    type: postgres\n    \
+                          host: db.internal\n    database: app\n    credentials:\n      \
+                          user: ARC_TEST_APP_DB_USER\n      password: ARC_TEST_APP_DB_PASSWORD\nsteps:\n  \
+                          - name: recent_orders\n    sql: recent_orders.sql\n    connection: app_db\n";
+    const APP_DB_PASSWORD: &str = "pgs3cretvalue";
+    const RECENT_ORDERS: &str =
+        "-- the last week\nSELECT * FROM orders WHERE placed_at > now() - interval '7 days';\n";
+
+    fn setup_app_db(dir: &Path) {
+        setup_project(
+            dir,
+            APP_DB,
+            &[
+                ("recent_orders.sql", RECENT_ORDERS),
+                (
+                    ".env",
+                    &format!(
+                        "ARC_TEST_APP_DB_USER=analyst\nARC_TEST_APP_DB_PASSWORD={APP_DB_PASSWORD}\n"
+                    ),
+                ),
+            ],
+        );
+    }
+
+    // A step on a connection runs its query there and lands it locally, in a process that
+    // runs the session prelude first. The password reaches DuckDB only inside the prelude's
+    // secret, never through the environment.
+    #[test]
+    fn passthrough_step_runs_wrapped_sql_with_prelude_and_records_contract() {
+        let dir = tempfile::tempdir().unwrap();
+        setup_app_db(dir.path());
+        let engine = MockEngine::new();
+        run(dir.path(), &engine, &MockStateBackend::new(), false).unwrap();
+        let calls = engine.calls.borrow();
+        let Some(MockCall::Sql {
+            sql_content,
+            prelude: Some(prelude),
+            connection_env,
+            env,
+            ..
+        }) = calls.iter().find(|c| matches!(c, MockCall::Sql { .. }))
+        else {
+            panic!("no SQL step with a prelude ran: {calls:?}");
+        };
+        assert!(
+            prelude.contains("CREATE TEMP SECRET __arc_conn_app_db (TYPE postgres"),
+            "{prelude}"
+        );
+        assert!(prelude.contains(APP_DB_PASSWORD), "{prelude}");
+        assert!(
+            prelude.contains("ATTACH '' AS \"app_db\" (TYPE postgres, SECRET __arc_conn_app_db"),
+            "{prelude}"
+        );
+        assert_eq!(
+            sql_content,
+            "CREATE OR REPLACE TABLE \"recent_orders\" AS SELECT * FROM postgres_query('app_db', \
+             'SELECT * FROM orders WHERE placed_at > now() - interval ''7 days''');"
+        );
+        assert!(connection_env.is_empty(), "{connection_env:?}");
+        assert!(
+            env.keys()
+                .all(|k| k.starts_with("ARC_") && !k.starts_with("ARC_TEST_APP_DB")),
+            "{env:?}"
+        );
+        drop(calls);
+
+        // The record names the connection by its settings, never its credentials, and the
+        // step by the connection it ran on.
+        let record = latest_record(dir.path());
+        assert_eq!(
+            record["run"]["engine"]["connections"],
+            serde_json::json!([{
+                "name": "app_db", "type": "postgres", "read_only": true,
+                "host": "db.internal", "database": "app"
+            }])
+        );
+        assert_eq!(record["steps"][0]["connection"], "app_db");
+        let text = record.to_string();
+        assert!(
+            !text.contains(APP_DB_PASSWORD) && !text.contains("ARC_TEST_APP_DB"),
+            "{text}"
+        );
+    }
+
+    // DuckDB 2.0.1 names a database file's catalogue by the first piece of its name
+    // between dots, empty pieces skipped, with `_db` after a name it reserves.
+    #[test]
+    fn the_local_catalogue_is_named_as_duckdb_names_it() {
+        for (file, catalogue) in [
+            ("shop.duckdb", "shop"),
+            ("data.v2.duckdb", "data"),
+            (".local.duckdb", "local"),
+            ("...x.duckdb", "x"),
+            ("my db.duckdb", "my db"),
+            ("plain", "plain"),
+            ("main.duckdb", "main_db"),
+            ("MAIN.duckdb", "MAIN_db"),
+            ("temp.duckdb", "temp_db"),
+            ("System.db", "System_db"),
+            (".main.duckdb", "main_db"),
+            ("memory.duckdb", "memory"),
+        ] {
+            assert_eq!(
+                duckdb_catalog_name(&Path::new("/x").join(file)),
+                catalogue,
+                "{file}"
+            );
+        }
+    }
+
+    // A step on a connection DuckDB runs itself lands its rows in the catalogue DuckDB
+    // attached the Protocol's own database as, whatever `db:` names.
+    #[test]
+    fn a_sqlite_step_lands_in_the_catalogue_its_db_file_is_attached_as() {
+        for (db, catalogue) in [
+            ("main.duckdb", "main_db"),
+            (".local.duckdb", "local"),
+            ("data.v2.duckdb", "data"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            setup_project(
+                dir.path(),
+                &format!(
+                    "name: t\ndb: {db}\nconnections:\n  crm:\n    type: sqlite\n    \
+                     path: crm.sqlite\nsteps:\n  - name: recent\n    sql: recent.sql\n    \
+                     connection: crm\n"
+                ),
+                &[
+                    ("recent.sql", "SELECT * FROM customers -- all of them\n"),
+                    ("crm.sqlite", ""),
+                ],
+            );
+            let engine = MockEngine::new();
+            run(dir.path(), &engine, &MockStateBackend::new(), false).unwrap();
+            let calls = engine.calls.borrow();
+            let Some(MockCall::Sql { sql_content, .. }) =
+                calls.iter().find(|c| matches!(c, MockCall::Sql { .. }))
+            else {
+                panic!("no SQL step ran: {calls:?}");
+            };
+            assert_eq!(
+                sql_content,
+                &format!(
+                    "USE \"crm\"; CREATE OR REPLACE TABLE \"{catalogue}\".main.\"recent\" AS \
+                     SELECT * FROM customers; USE \"{catalogue}\";"
+                ),
+                "{db}"
+            );
+        }
+    }
+
+    // A connection with the name DuckDB gives the Protocol's own database, in any case,
+    // is refused before anything runs: `USE` could not tell the two apart.
+    #[test]
+    fn a_connection_named_as_the_local_database_is_refused_before_step_one() {
+        let dir = tempfile::tempdir().unwrap();
+        setup_project(
+            dir.path(),
+            "name: t\ndb: Shop.duckdb\nconnections:\n  shop:\n    type: sqlite\n    \
+             path: crm.sqlite\nsteps:\n  - name: recent\n    sql: recent.sql\n    \
+             connection: shop\n",
+            &[
+                ("recent.sql", "SELECT * FROM customers\n"),
+                ("crm.sqlite", ""),
+            ],
+        );
+        let engine = MockEngine::new();
+        let err = run(dir.path(), &engine, &MockStateBackend::new(), false)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("connection 'shop'")
+                && err.contains("'Shop.duckdb'")
+                && err.contains("('Shop')"),
+            "{err}"
+        );
+        assert_eq!(sql_runs(&engine), 0);
+        assert!(!dir.path().join("Shop.duckdb").exists());
+    }
+
+    // A Protocol that runs no SQL reaches no connection, so a credential it never uses
+    // being unset does not stop it.
+    #[test]
+    fn a_protocol_running_no_sql_is_not_refused_for_an_unset_credential() {
+        let dir = tempfile::tempdir().unwrap();
+        setup_project(
+            dir.path(),
+            "name: t\nconnections:\n  app_db:\n    type: postgres\n    host: db.internal\n    \
+             credentials:\n      password: ARC_TEST_APP_DB_UNSET_PASSWORD\nsteps:\n  - name: hello\n    \
+             command: echo hello\n",
+            &[],
+        );
+        let engine = MockEngine::new();
+        run(dir.path(), &engine, &MockStateBackend::new(), false).unwrap();
+        assert_eq!(sql_runs(&engine), 0);
+    }
+
+    // `PGPASSWORD` is a secret only for a Postgres connection that might read it: one that
+    // names its own password never does, so a common value left in the shell neither
+    // stops its run log being published nor alters DuckDB's messages.
+    #[test]
+    fn an_ambient_password_is_a_secret_only_where_the_connection_names_none() {
+        let pgpassword = HashMap::from([("PGPASSWORD".to_string(), "postgres".to_string())]);
+        let declares = Manifest::from_yaml_str(&APP_DB.replace("dotenv: [.env]\n", "")).unwrap();
+        let mut dotenv = pgpassword.clone();
+        dotenv.insert("ARC_TEST_APP_DB_PASSWORD".into(), APP_DB_PASSWORD.into());
+        let secrets = connection_secrets_with_lookup(&declares, &connection_lookup(&dotenv));
+        assert!(!secrets.iter().any(|s| s == "postgres"), "{secrets:?}");
+        assert!(ambient_connection_secrets(&declares, &pgpassword).is_empty());
+        let user_only = Manifest::from_yaml_str(
+            "name: t\nconnections:\n  app_db:\n    type: postgres\n    host: h\n    \
+             credentials:\n      user: ARC_TEST_APP_DB_USER\nsteps:\n  - name: s\n    command: x\n",
+        )
+        .unwrap();
+        assert_eq!(
+            ambient_connection_secrets(&user_only, &pgpassword),
+            ["postgres"]
+        );
+        let implicit = Manifest::from_yaml_str(
+            "name: t\nengine: postgres\nsteps:\n  - name: s\n    command: x\n",
+        )
+        .unwrap();
+        assert_eq!(
+            ambient_connection_secrets(&implicit, &pgpassword),
+            ["postgres"]
+        );
+
+        // DuckDB's message naming the postgres extension reaches the error as it was.
+        let dir = tempfile::tempdir().unwrap();
+        setup_app_db(dir.path());
+        std::fs::write(
+            dir.path().join(".env"),
+            format!(
+                "ARC_TEST_APP_DB_USER=analyst\nARC_TEST_APP_DB_PASSWORD={APP_DB_PASSWORD}\n\
+                 PGPASSWORD=postgres\n"
+            ),
+        )
+        .unwrap();
+        let message = "IO Error: Unable to connect to postgres at db.internal: postgres refused";
+        let engine = MockEngine::new();
+        engine.set_failure(1, message);
+        match run(dir.path(), &engine, &MockStateBackend::new(), false).unwrap_err() {
+            Error::StepFailed { stderr, .. } => assert_eq!(stderr, message),
+            other => panic!("expected StepFailed, got {other:?}"),
+        }
+
+        // And a record naming the connection's type publishes.
+        #[cfg(feature = "http-fetch")]
+        {
+            let record = serde_json::json!({
+                "run": { "engine": { "connections": [{ "name": "app_db", "type": "postgres" }] } }
+            });
+            public_record(record.to_string().as_bytes(), dir.path(), &secrets, false).unwrap();
+        }
+    }
+
+    // The connection `engine: postgres` implies takes PGPASSWORD from the environment as it
+    // is; a short value there is not scrubbed from DuckDB's messages, so `password` stays
+    // whole when PGPASSWORD is `pass`.
+    #[test]
+    fn a_short_ambient_password_on_the_engine_connection_leaves_duckdbs_text_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        setup_project(
+            dir.path(),
+            "name: t\nengine: postgres\ndotenv: [.env]\nsteps:\n  - name: s\n    sql: s.sql\n",
+            &[("s.sql", "SELECT 1 AS n;\n"), (".env", "PGPASSWORD=pass\n")],
+        );
+        let message = "IO Error: password authentication failed for user \"analyst\"";
+        let engine = MockEngine::new();
+        engine.set_failure(1, message);
+        match run(dir.path(), &engine, &MockStateBackend::new(), false).unwrap_err() {
+            Error::StepFailed { stderr, .. } => assert_eq!(stderr, message),
+            other => panic!("expected StepFailed, got {other:?}"),
+        }
+        let calls = engine.calls.borrow();
+        assert!(
+            calls.iter().any(|c| matches!(
+                c,
+                MockCall::Sql { connection_env, .. }
+                    if connection_env.get("PGPASSWORD").is_some_and(|v| v == "pass")
+            )),
+            "the engine connection did not get PGPASSWORD: {calls:?}"
+        );
+    }
+
+    // A connection's file under the home directory refuses the published copy with a
+    // message naming the connection's path as the thing to change.
+    #[cfg(feature = "http-fetch")]
+    #[test]
+    fn a_connection_path_under_home_refuses_the_published_copy_by_name() {
+        let Ok(home) = std::env::var("HOME") else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let record = serde_json::json!({
+            "run": { "engine": { "connections": [{
+                "name": "crm", "type": "sqlite", "path": format!("{home}/data/crm.sqlite")
+            }] } }
+        });
+        let err = public_record(record.to_string().as_bytes(), dir.path(), &[], false).unwrap_err();
+        assert!(err.contains("connection's path"), "{err}");
+        assert!(err.contains("run.engine.connections"), "{err}");
+    }
+
+    // Every record a run writes agrees on a step on a connection: a run that fails after it
+    // ran, and an unchanged run after that, whose step on the connection runs again.
+    #[test]
+    fn records_agree_after_a_failure_past_a_connection_step_and_an_unchanged_rerun() {
+        let dir = tempfile::tempdir().unwrap();
+        setup_app_db(dir.path());
+        let yaml = format!("{APP_DB}  - name: tally\n    sql: tally.sql\n");
+        setup_project(
+            dir.path(),
+            &yaml,
+            &[(
+                "tally.sql",
+                "CREATE OR REPLACE TABLE tally AS SELECT count(*) AS n FROM recent_orders;",
+            )],
+        );
+        let state = MockStateBackend::new();
+        let engine = MockEngine::new();
+        engine.set_fail_on_call(1, 1, "boom");
+        assert!(run(dir.path(), &engine, &state, false).is_err());
+
+        let check = |run_id: &str, outcome: &str, tally: &str| {
+            let raw =
+                fs::read_to_string(contract::runs_dir(dir.path()).join(format!("{run_id}.json")))
+                    .unwrap();
+            let record: serde_json::Value = serde_json::from_str(&raw).unwrap();
+            assert_eq!(record["run"]["outcome"], outcome);
+            assert_eq!(record["run"]["engine"]["connections"][0]["name"], "app_db");
+            assert_eq!(record["steps"][0]["connection"], "app_db");
+            assert_eq!(record["steps"][0]["status"]["state"], "success");
+            assert_eq!(record["steps"][1]["status"]["state"], tally);
+            assert!(record["steps"][1].get("connection").is_none());
+            let lines: Vec<serde_json::Value> =
+                fs::read_to_string(contract::runs_dir(dir.path()).join(format!("{run_id}.jsonl")))
+                    .unwrap()
+                    .lines()
+                    .map(|l| serde_json::from_str(l).unwrap())
+                    .collect();
+            assert!(
+                lines
+                    .iter()
+                    .any(|l| l["step"] == "recent_orders" && l["state"] == "success"),
+                "{lines:?}"
+            );
+            assert!(
+                lines
+                    .iter()
+                    .any(|l| l["step"] == "tally" && l["state"] == tally),
+                "{lines:?}"
+            );
+            assert!(
+                lines
+                    .iter()
+                    .any(|l| l["event"] == "run_complete" && l["outcome"] == outcome),
+                "{lines:?}"
+            );
+        };
+        check("run-1", "partial", "failed");
+        assert_eq!(
+            state
+                .get_step_state("recent_orders")
+                .unwrap()
+                .unwrap()
+                .status,
+            StepStatus::Success
+        );
+        assert_eq!(
+            state.get_step_state("tally").unwrap().unwrap().status,
+            StepStatus::Failed
+        );
+
+        // Nothing changed: the step on app_db runs again, as it always does, and so does
+        // what reads it.
+        let engine = MockEngine::new();
+        run(dir.path(), &engine, &state, false).unwrap();
+        assert_eq!(sql_runs(&engine), 2);
+        check("run-2", "success", "success");
+        assert_eq!(
+            state.get_step_state("tally").unwrap().unwrap().status,
+            StepStatus::Success
+        );
+    }
+
+    /// Every file under `dir`, read as text, with its path.
+    fn files_under(dir: &Path) -> Vec<(PathBuf, String)> {
+        let mut out = Vec::new();
+        for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                out.extend(files_under(&path));
+            } else if let Ok(bytes) = fs::read(&path) {
+                out.push((path, String::from_utf8_lossy(&bytes).into_owned()));
+            }
+        }
+        out
+    }
+
+    // A connection's secret that DuckDB prints back (a prelude statement it refuses quotes
+    // it) reaches neither the error, nor the text `arc test` reads from its error file
+    // (the error's own text), nor any record the run writes; and a published copy holding
+    // one is refused.
+    #[test]
+    fn secret_in_duckdb_stderr_is_scrubbed_everywhere() {
+        let dir = tempfile::tempdir().unwrap();
+        setup_app_db(dir.path());
+        let engine = MockEngine::new();
+        engine.set_failure(
+            1,
+            &format!(
+                "Parser Error: syntax error at or near \"BOGUS\"\nLINE 1: ...PASSWORD '{APP_DB_PASSWORD}' BOGUS);"
+            ),
+        );
+        let err = run(dir.path(), &engine, &MockStateBackend::new(), false).unwrap_err();
+        match &err {
+            Error::StepFailed { stderr, .. } => {
+                assert!(stderr.contains("PASSWORD '[redacted]' BOGUS"), "{stderr}");
+            }
+            other => panic!("expected StepFailed, got {other:?}"),
+        }
+        assert!(!err.to_string().contains(APP_DB_PASSWORD), "{err}");
+        assert!(!format!("{err:?}").contains(APP_DB_PASSWORD), "{err:?}");
+        let written = files_under(&contract::runs_dir(dir.path()));
+        assert!(
+            written
+                .iter()
+                .any(|(p, _)| p.extension().is_some_and(|e| e == "json")),
+            "no run record was written"
+        );
+        for (path, text) in &written {
+            assert!(
+                !text.contains(APP_DB_PASSWORD),
+                "{} holds the secret",
+                path.display()
+            );
+        }
+
+        #[cfg(feature = "http-fetch")]
+        {
+            let manifest = Manifest::load(dir.path()).unwrap();
+            let dotenv = load_dotenv_files(dir.path(), &manifest.dotenv);
+            let resolver = crate::secrets::SecretResolver::new(None, dotenv.clone());
+            let scrubber =
+                crate::secrets::SecretScrubber::from_run(&manifest, &dotenv, &resolver).unwrap();
+            let secrets = scrubber.values();
+            assert!(secrets.iter().any(|s| s == APP_DB_PASSWORD), "{secrets:?}");
+            let leaked = serde_json::json!({ "run": { "note": format!("x {APP_DB_PASSWORD} y") } });
+            assert!(
+                public_record(leaked.to_string().as_bytes(), dir.path(), secrets, false).is_err(),
+                "a record holding a connection secret was published"
+            );
+        }
+    }
+
+    fn sql_runs(engine: &MockEngine) -> usize {
+        engine
+            .calls
+            .borrow()
+            .iter()
+            .filter(|c| matches!(c, MockCall::Sql { .. }))
+            .count()
+    }
+
+    // A step reading a table on another database never skips: arc cannot ask that database
+    // whether its data changed. Pointing a connection somewhere else changes the hash of
+    // each step that reaches it, and a step that reaches none keeps its file's own hash.
+    #[test]
+    fn remote_connection_step_is_always_stale_and_descriptor_change_invalidates() {
+        let dir = tempfile::tempdir().unwrap();
+        setup_app_db(dir.path());
+        let engine = MockEngine::new();
+        let state = MockStateBackend::new();
+        run(dir.path(), &engine, &state, false).unwrap();
+        run(dir.path(), &engine, &state, false).unwrap();
+        assert_eq!(sql_runs(&engine), 2, "the step on app_db skipped");
+
+        let manifest = |sslmode: &str| {
+            format!(
+                "name: t\nconnections:\n  local_crm:\n    type: postgres\n    host: crm.internal\n    \
+                 options:\n      sslmode: {sslmode}\nsteps:\n  - name: s\n    sql: s.sql\n  \
+                 - name: plain\n    sql: plain.sql\n"
+            )
+        };
+        let dir = tempfile::tempdir().unwrap();
+        setup_project(
+            dir.path(),
+            &manifest("require"),
+            &[
+                (
+                    "s.sql",
+                    "CREATE TABLE crm_customers AS SELECT * FROM local_crm.public.customers;",
+                ),
+                ("plain.sql", "CREATE TABLE a AS SELECT 1 AS n;"),
+            ],
+        );
+        let state = MockStateBackend::new();
+        run(dir.path(), &MockEngine::new(), &state, false).unwrap();
+        let hash = |name: &str| state.get_step_state(name).unwrap().unwrap().sql_hash;
+        let before = hash("s");
+        assert_eq!(
+            hash("plain"),
+            state::content_hash(b"CREATE TABLE a AS SELECT 1 AS n;"),
+            "a step on no connection keeps its file's own hash"
+        );
+        assert_ne!(
+            before,
+            state::content_hash(
+                b"CREATE TABLE crm_customers AS SELECT * FROM local_crm.public.customers;"
+            )
+        );
+        fs::write(dir.path().join("arcform.yaml"), manifest("disable")).unwrap();
+        let engine = MockEngine::new();
+        run(dir.path(), &engine, &state, false).unwrap();
+        assert_ne!(hash("s"), before, "the connection's options moved");
+        assert_eq!(sql_runs(&engine), 1, "only the step on local_crm ran again");
+    }
+
+    // A step reading a database file through a connection is answerable for that file's
+    // bytes: it skips while they hold, and runs again once they change.
+    #[test]
+    fn a_step_on_a_local_database_file_reruns_when_the_file_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        setup_project(
+            dir.path(),
+            "name: t\nconnections:\n  crm:\n    type: sqlite\n    path: crm.sqlite\nsteps:\n  \
+             - name: customers_copy\n    sql: copy.sql\n    connection: crm\n",
+            &[
+                ("copy.sql", "SELECT * FROM customers;"),
+                ("crm.sqlite", "one"),
+            ],
+        );
+        let engine = MockEngine::new();
+        let state = MockStateBackend::new();
+        run(dir.path(), &engine, &state, false).unwrap();
+        run(dir.path(), &engine, &state, false).unwrap();
+        assert_eq!(sql_runs(&engine), 1, "unchanged, the step skips");
+        fs::write(dir.path().join("crm.sqlite"), "two").unwrap();
+        run(dir.path(), &engine, &state, false).unwrap();
+        assert_eq!(sql_runs(&engine), 2, "the file changed, so the step ran");
+    }
+
+    // A declared connection whose credential is unset refuses the run before its first
+    // step, whether a step uses it or not: nothing runs and no run is started.
+    #[test]
+    fn a_declared_connection_missing_its_credential_refuses_the_run_before_step_one() {
+        let dir = tempfile::tempdir().unwrap();
+        setup_project(
+            dir.path(),
+            "name: t\ndotenv: [.env]\nconnections:\n  app_db:\n    type: postgres\n    \
+             host: db.internal\n    credentials:\n      user: ARC_TEST_APP_DB_USER\n      \
+             password: ARC_TEST_APP_DB_UNSET_PASSWORD\nsteps:\n  - name: s\n    sql: s.sql\n",
+            &[
+                ("s.sql", "CREATE TABLE a AS SELECT 1 AS n;"),
+                (".env", "ARC_TEST_APP_DB_USER=analyst\n"),
+            ],
+        );
+        let engine = MockEngine::new();
+        let state = MockStateBackend::new();
+        let err = run(dir.path(), &engine, &state, false).unwrap_err();
+        assert!(
+            matches!(&err, Error::ConnectionUnavailable { connection, .. } if connection == "app_db"),
+            "{err:?}"
+        );
+        assert!(err.to_string().contains("app_db"), "{err}");
+        assert!(
+            !engine
+                .calls
+                .borrow()
+                .iter()
+                .any(|c| matches!(c, MockCall::Sql { .. })),
+            "a step ran"
+        );
+        assert!(!contract::runs_dir(dir.path()).join("latest.json").exists());
+    }
+
     // A command line arc's shell cannot parse is refused before the first step, wherever
     // it sits: a step, a hook or a precondition. Each is named with the parser's reason.
     #[test]
@@ -5267,13 +6947,107 @@ mod tests {
         assert!(engine.calls.borrow().is_empty(), "a step ran: {message}");
     }
 
-    // arc runs SQL on DuckDB only, and reads another engine's SQL in that engine's dialect,
-    // so it does not run a Protocol of another engine that holds SQL: DuckDB is not asked.
     #[test]
-    fn a_protocol_of_another_engine_that_holds_sql_is_refused_before_duckdb_is_asked() {
+    fn refuses_disallowed_commands_across_steps_hooks_and_preconditions_before_anything_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        setup_project(
+            dir.path(),
+            "name: t\n\
+             hooks:\n\
+             \x20 on_exit:\n    name: bye\n    command: echo done\n\
+             \x20 on_failure:\n    name: alert\n    command: \"curl https://hooks.example.com\"\n\
+             steps:\n\
+             \x20 - name: first\n    command: echo fine\n\
+             \x20 - name: second\n    command: \"curl https://example.com\"\n\
+             \x20   preconditions:\n\
+             \x20     - command: \"python3 -c 1\"\n\
+             \x20     - tool:\n\
+             \x20         name: faketool\n\
+             \x20         version: \"jq --version\"\n",
+            &[],
+        );
+        let engine = MockEngine::new();
+        let refused = run(dir.path(), &engine, &MockStateBackend::new(), false).unwrap_err();
+        let message = refused.to_string();
+        assert_eq!(refused.exit_code(), 2, "{message}");
+        assert!(
+            matches!(refused, Error::CommandNotAllowed { .. }),
+            "expected CommandNotAllowed, got {refused:?}"
+        );
+        for place in [
+            "step 'second', command: ",
+            "step 'second', precondition command: ",
+            "step 'second', tool version: ",
+            "hook on_failure, command: ",
+        ] {
+            assert!(message.contains(place), "{place} not in {message}");
+        }
+        assert!(
+            !message.contains("'first'") && !message.contains("on_exit"),
+            "{message}"
+        );
+        assert!(engine.calls.borrow().is_empty(), "a step ran: {message}");
+    }
+
+    #[test]
+    fn allows_declared_tool_in_step_command_precondition_and_arc_tool_in_version() {
+        let dir = tempfile::tempdir().unwrap();
+        setup_project(
+            dir.path(),
+            "name: t\n\
+             steps:\n\
+             \x20 - name: run_tools\n\
+             \x20   command: \"faketool --go && bin/localtool && \\\"$CUSTOM_BIN\\\" --ok\"\n\
+             \x20   preconditions:\n\
+             \x20     - command: \"faketool --check\"\n\
+             \x20     - tool:\n\
+             \x20         name: faketool\n\
+             \x20         version: \"\\\"$ARC_TOOL\\\" --version\"\n\
+             \x20     - tool:\n\
+             \x20         path: ./bin/localtool\n\
+             \x20         contents: true\n\
+             \x20     - tool:\n\
+             \x20         env: CUSTOM_BIN\n\
+             \x20         contents: true\n",
+            &[],
+        );
+        let manifest = Manifest::load(dir.path()).unwrap();
+        assert!(refuse_disallowed_commands(&manifest).is_ok());
+    }
+
+    #[test]
+    fn tool_version_does_not_inherit_other_tools_on_the_step() {
+        let dir = tempfile::tempdir().unwrap();
+        setup_project(
+            dir.path(),
+            "name: t\n\
+             steps:\n\
+             \x20 - name: s\n\
+             \x20   command: \"alpha && beta\"\n\
+             \x20   preconditions:\n\
+             \x20     - tool:\n\
+             \x20         name: alpha\n\
+             \x20         version: \"\\\"$ARC_TOOL\\\" --version\"\n\
+             \x20     - tool:\n\
+             \x20         name: beta\n\
+             \x20         version: \"alpha --version\"\n",
+            &[],
+        );
+        let manifest = Manifest::load(dir.path()).unwrap();
+        let err = refuse_disallowed_commands(&manifest).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("step 's', tool version: "), "{msg}");
+        assert!(msg.contains("alpha"), "{msg}");
+    }
+
+    // arc reads the SQL of an engine it cannot run in that engine's dialect and does not run
+    // it: DuckDB is not asked, and the refusal names the engines arc runs. An engine a
+    // connection type stands for, in any case, is not refused.
+    #[test]
+    fn unsupported_engine_with_sql_is_refused_before_step_one() {
         for (engine_line, named) in [
-            ("engine: postgres\n", "postgres"),
-            ("engine: ' BigQuery '\n", "BigQuery"),
+            ("engine: custom\n", "custom"),
+            ("engine: ' Oracle '\n", "Oracle"),
         ] {
             let dir = tempfile::tempdir().unwrap();
             setup_project(
@@ -5287,11 +7061,31 @@ mod tests {
             assert_eq!(
                 refused.to_string(),
                 format!(
-                    "invalid manifest: engine '{named}': arc runs SQL on DuckDB only. It reads \
-                     this Protocol's SQL in that engine's dialect and does not run it"
+                    "invalid manifest: engine '{named}': arc cannot run SQL on this engine, only \
+                     read it. Set engine: to one arc runs (duckdb, postgres, mysql, sqlite, \
+                     ducklake, motherduck, bigquery, snowflake, athena, redshift), or reach the \
+                     database through connections:"
                 )
             );
             assert!(engine.calls.borrow().is_empty(), "DuckDB was asked");
+        }
+        for engine_line in ["engine: postgres\n", "engine: ' PostgreSQL '\n"] {
+            let dir = tempfile::tempdir().unwrap();
+            setup_project(
+                dir.path(),
+                &ONE_SQL_STEP.replacen("steps:", &format!("{engine_line}steps:"), 1),
+                &[("s.sql", "SELECT 1;")],
+            );
+            let engine = MockEngine::new();
+            run(dir.path(), &engine, &MockStateBackend::new(), false).unwrap();
+            assert!(
+                engine.calls.borrow().iter().any(|c| matches!(
+                    c,
+                    MockCall::Sql { prelude: Some(p), .. } if p.contains("AS \"_engine\"")
+                )),
+                "{:?}",
+                engine.calls.borrow()
+            );
         }
     }
 
@@ -5510,6 +7304,39 @@ mod tests {
         assert!(state.runs.borrow().is_empty(), "a run was started");
     }
 
+    // A step on a connection whose SQL is not one query arc can send there is refused by
+    // name before any step runs, as an unreadable step is: the graph holds it as touching
+    // nothing, and running it would write to the remote database.
+    #[test]
+    fn a_passthrough_step_holding_a_write_refuses_the_run() {
+        let dir = tempfile::tempdir().unwrap();
+        setup_project(
+            dir.path(),
+            "name: test\nconnections:\n  app_db:\n    type: postgres\n\
+             steps:\n  - name: wipe\n    sql: wipe.sql\n    connection: app_db\n",
+            // Text whose DuckDB tokens are recorded, for the pre-run token check.
+            &[("wipe.sql", "DELETE FROM t;")],
+        );
+        let engine = MockEngine::new();
+        let state = MockStateBackend::new();
+        let err = run(dir.path(), &engine, &state, false).expect_err("the run is refused");
+        let message = err.to_string();
+        assert!(
+            matches!(err, Error::SqlReader(_)) && message.starts_with("step 'wipe':"),
+            "{message}"
+        );
+        assert!(
+            !engine
+                .calls
+                .borrow()
+                .iter()
+                .any(|call| matches!(call, crate::engine::mock::MockCall::Sql { .. })),
+            "no step ran: {:?}",
+            engine.calls.borrow()
+        );
+        assert!(!*state.init_called.borrow(), "the state backend was set up");
+    }
+
     // Steps execute in declared order against shared database.
     #[test]
     fn test_run_sql_steps_in_order() {
@@ -5652,17 +7479,19 @@ mod tests {
     #[test]
     fn test_command_step_failure_halts_pipeline() {
         let dir = tempfile::tempdir().unwrap();
-        let yaml = "name: test\nsteps:\n  - name: fetch\n    command: curl http://example.com\n  - name: transform\n    command: echo done\n";
+        let yaml = "name: test\nsteps:\n  - name: fetch\n    command: echo fetch\n  - name: transform\n    command: echo done\n";
         setup_project(dir.path(), yaml, &[]);
 
         let engine = MockEngine::new();
         engine.set_fail_on_call(0, 1, "connection refused");
         let state = MockStateBackend::new();
 
-        let result = run(dir.path(), &engine, &state, false);
-        assert!(result.is_err());
-
-        let err_msg = result.unwrap_err().to_string();
+        let err = run(dir.path(), &engine, &state, false).unwrap_err();
+        assert!(
+            matches!(err, Error::StepFailed { .. }),
+            "expected StepFailed, got {err:?}"
+        );
+        let err_msg = err.to_string();
         assert!(
             err_msg.contains("fetch"),
             "error should name step 'fetch': {err_msg}"
@@ -6958,7 +8787,7 @@ mod tests {
     }
 
     const ALWAYS_FETCHES: &str = "name: t\nengine: duckdb\nsteps:\n\
-         \x20 - name: fetch\n    command: \"fetch\"\n    produces: [build/a.txt]\n\
+         \x20 - name: fetch\n    command: \"echo fetch\"\n    produces: [build/a.txt]\n\
          \x20 - name: load\n    sql: models/load.sql\n    depends_on: [build/a.txt]\n    produces: [build/b.txt]\n\
          \x20 - name: shape\n    sql: models/shape.sql\n    depends_on: [build/b.txt]\n    produces: [build/c.txt]\n";
 
@@ -7144,7 +8973,7 @@ mod tests {
         setup_project(
             dir.path(),
             "name: t\nengine: duckdb\nsteps:\n\
-             \x20 - name: fetch\n    command: \"fetch\"\n    produces: [build/a.txt]\n\
+             \x20 - name: fetch\n    command: \"echo fetch\"\n    produces: [build/a.txt]\n\
              \x20 - name: load\n    sql: models/load.sql\n    depends_on: [build/a.txt]\n\
              \x20 - name: export\n    sql: models/export.sql\n",
             &[
@@ -7189,7 +9018,7 @@ mod tests {
         setup_project(
             dir.path(),
             "name: t\nengine: duckdb\nsteps:\n\
-             \x20 - name: fetch\n    command: \"fetch\"\n    output: tag\n    produces: [build/a.txt]\n\
+             \x20 - name: fetch\n    command: \"echo fetch\"\n    output: tag\n    produces: [build/a.txt]\n\
              \x20 - name: load\n    sql: models/load.sql\n    depends_on: [build/a.txt]\n",
             &[("build/a.txt", "one\n"), ("models/load.sql", "SELECT 1;\n")],
         );
@@ -7210,8 +9039,8 @@ mod tests {
         setup_project(
             dir.path(),
             "name: t\nengine: duckdb\nsteps:\n\
-             \x20 - name: tag\n    command: \"tag\"\n    output: tag\n    produces: [build/b.txt]\n\
-             \x20 - name: copy\n    command: \"copy\"\n    depends_on: [build/b.txt]\n    produces: [build/a.txt]\n\
+             \x20 - name: tag\n    command: \"echo tag\"\n    output: tag\n    produces: [build/b.txt]\n\
+             \x20 - name: copy\n    command: \"echo copy\"\n    depends_on: [build/b.txt]\n    produces: [build/a.txt]\n\
              \x20   preconditions:\n      - command: \"true\"\n\
              \x20 - name: load\n    sql: models/load.sql\n    depends_on: [build/a.txt]\n",
             &[
@@ -7237,7 +9066,7 @@ mod tests {
         setup_project(
             dir.path(),
             "name: t\nengine: duckdb\nsteps:\n\
-             \x20 - name: fetch\n    command: \"fetch\"\n    produces: [build/a.txt]\n\
+             \x20 - name: fetch\n    command: \"echo fetch\"\n    produces: [build/a.txt]\n\
              \x20 - name: load\n    sql: models/load.sql\n    depends_on: [build/a.txt, build/side.txt]\n",
             &[
                 ("build/a.txt", "a\n"),
@@ -7252,7 +9081,7 @@ mod tests {
         assert!(sql_run(&settled).is_empty(), "{:?}", sql_run(&settled));
 
         let engine = MockEngine::new();
-        engine.set_command_writes("fetch", &dir.path().join("build/side.txt"), b"two\n");
+        engine.set_command_writes("echo fetch", &dir.path().join("build/side.txt"), b"two\n");
         run(dir.path(), &engine, &state, false).unwrap();
         assert_eq!(sql_run(&engine), ["SELECT 1;"]);
     }
@@ -7268,7 +9097,7 @@ mod tests {
         setup_project(
             dir.path(),
             "name: t\nengine: duckdb\nsteps:\n\
-             \x20 - name: fetch\n    command: \"fetch\"\n    produces: [out.parquet]\n\
+             \x20 - name: fetch\n    command: \"echo fetch\"\n    produces: [out.parquet]\n\
              \x20 - name: tidy\n    sql: models/tidy.sql\n    depends_on: [out.parquet]\n",
             &[("out.parquet", "a\n"), ("models/tidy.sql", sql)],
         );
@@ -7290,7 +9119,7 @@ mod tests {
         setup_project(
             dir.path(),
             "name: t\nengine: duckdb\nsteps:\n\
-             \x20 - name: fetch\n    command: \"fetch\"\n    produces: [build/Data.txt]\n\
+             \x20 - name: fetch\n    command: \"echo fetch\"\n    produces: [build/Data.txt]\n\
              \x20 - name: load\n    sql: models/load.sql\n    depends_on: [build/data.txt]\n",
             &[
                 ("build/Data.txt", "a\n"),
@@ -9171,7 +11000,7 @@ steps:
 name: test
 steps:
   - name: slow
-    command: "sleep 999"
+    command: "echo slow"
     timeout_sec: 5.0
 "#;
         setup_project(dir.path(), yaml, &[]);
@@ -12140,7 +13969,7 @@ steps:
     fn glob_read_project() -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
         let yaml = "name: test\nsteps:\n  \
-                    - name: fetch\n    command: \"fetch-into build/src\"\n    \
+                    - name: fetch\n    command: \"echo fetch-into build/src\"\n    \
                     produces: [src_raw]\n    preconditions:\n      \
                     - modified_after: { path: build/src, period: 24h }\n  \
                     - name: load\n    sql: models/load.sql\n    depends_on: [src_raw]\n";
@@ -12224,7 +14053,7 @@ steps:
     fn gated_command(reads: &str, produces: &str) -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
         let yaml = format!(
-            "name: test\nsteps:\n  - name: pull\n    command: \"pull-it\"\n    \
+            "name: test\nsteps:\n  - name: pull\n    command: \"echo pull-it\"\n    \
              depends_on: [\"{reads}\"]\n    produces: [\"{produces}\"]\n    \
              preconditions:\n      - modified_after: {{ path: build/src/data.csv, period: 24h }}\n"
         );
@@ -12252,7 +14081,7 @@ steps:
         for round in 1..=3 {
             assert_eq!(
                 executed_bodies(dir.path(), &state),
-                vec!["pull-it".to_string()],
+                vec!["echo pull-it".to_string()],
                 "warm run {round}: an uncheckable remote asset must keep rerunning"
             );
         }
@@ -12304,7 +14133,7 @@ steps:
         age_file(&dir.path().join("build/src/data.csv"), 0);
         assert_eq!(
             executed_bodies(dir.path(), &state),
-            vec!["pull-it".to_string()]
+            vec!["echo pull-it".to_string()]
         );
     }
 
@@ -12318,7 +14147,7 @@ steps:
         age_file(&dir.path().join("build/src/data.csv"), 0);
         assert_eq!(
             executed_bodies(dir.path(), &state),
-            vec!["pull-it".to_string()]
+            vec!["echo pull-it".to_string()]
         );
 
         let manifest = crate::manifest::Manifest::load(dir.path()).unwrap();
@@ -12775,6 +14604,7 @@ steps:
                 .unwrap();
         }
 
+        let no_strip = std::collections::BTreeSet::new();
         let staleness = compute_staleness(
             &manifest,
             dir.path(),
@@ -12783,6 +14613,8 @@ steps:
             &asset_graph,
             &all_produced,
             false,
+            None,
+            &no_strip,
             None,
             &HashMap::new(),
             &PackPlan::default(),
@@ -12811,6 +14643,7 @@ steps:
         let asset_graph = AssetGraph::build(&manifest, dir);
         let all_produced = all_produced_assets(&asset_graph);
         let env = HashMap::new();
+        let no_strip = std::collections::BTreeSet::new();
         compute_staleness(
             &manifest,
             dir,
@@ -12820,6 +14653,8 @@ steps:
             &all_produced,
             false,
             Some(&env),
+            &no_strip,
+            None,
             &env,
             &PackPlan::default(),
         )
@@ -12987,10 +14822,10 @@ steps:
     // one, so all three skipped at exit 0.
     #[test]
     fn test_command_step_produced_file_change_forces_it_and_its_consumer_stale() {
-        let dir = command_produces_file_project("fetch-into build/src");
+        let dir = command_produces_file_project("echo fetch-into build/src");
         let state = MockStateBackend::new();
         let csv = dir.path().join("build/src/data.csv");
-        let fetch = "fetch-into build/src".to_string();
+        let fetch = "echo fetch-into build/src".to_string();
         let load = "CREATE OR REPLACE TABLE t AS SELECT 1;".to_string();
 
         // Run 1 executes the step (the seeded file is older than the precondition's
@@ -13050,7 +14885,7 @@ steps:
     // manifest left the old command's output standing at `[skip: precondition_*]`.
     #[test]
     fn test_command_line_edit_forces_the_command_step_stale() {
-        let dir = command_produces_file_project("fetch-into build/src");
+        let dir = command_produces_file_project("echo fetch-into build/src");
         let state = MockStateBackend::new();
 
         executed_bodies(dir.path(), &state);
@@ -13064,7 +14899,10 @@ steps:
         let yaml = fs::read_to_string(dir.path().join("arcform.yaml")).unwrap();
         fs::write(
             dir.path().join("arcform.yaml"),
-            yaml.replace("fetch-into build/src", "fetch-into build/src --v2"),
+            yaml.replace(
+                "echo fetch-into build/src",
+                "echo fetch-into build/src --v2",
+            ),
         )
         .unwrap();
 
@@ -13072,7 +14910,7 @@ steps:
         // nothing, so the file holds the bytes that step last read.
         assert_eq!(
             executed_bodies(dir.path(), &state),
-            vec!["fetch-into build/src --v2".to_string()],
+            vec!["echo fetch-into build/src --v2".to_string()],
             "the edited command line must re-run its step"
         );
         assert_eq!(
@@ -13115,7 +14953,7 @@ steps:
     fn ordering_token_project() -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
         let yaml = "name: test\nsteps:\n  \
-                    - name: fetch\n    command: \"fetch-into build/src\"\n    \
+                    - name: fetch\n    command: \"echo fetch-into build/src\"\n    \
                     produces: [src_raw]\n    preconditions:\n      \
                     - modified_after: { path: build/src/data.csv, period: 24h }\n";
         setup_project(dir.path(), yaml, &[]);
@@ -13140,7 +14978,7 @@ steps:
     fn test_an_ordering_token_command_step_with_prior_state_still_skips() {
         let dir = ordering_token_project();
         let state = MockStateBackend::new();
-        let fetch = "fetch-into build/src".to_string();
+        let fetch = "echo fetch-into build/src".to_string();
 
         assert_eq!(
             executed_bodies(dir.path(), &state),
@@ -13161,7 +14999,7 @@ steps:
         // The control, so the skips above are this configuration and not a step that
         // can no longer be marked stale at all: the same step with a `produces:` its
         // work really does write DOES notice that file changing.
-        let real = command_produces_file_project("fetch-into build/src");
+        let real = command_produces_file_project("echo fetch-into build/src");
         let real_state = MockStateBackend::new();
         executed_bodies(real.path(), &real_state);
         age_file(&real.path().join("build/src/data.csv"), 0);
@@ -13172,7 +15010,7 @@ steps:
         fs::write(real.path().join("build/src/data.csv"), b"changed").unwrap();
         assert_eq!(
             executed_bodies(real.path(), &real_state).first(),
-            Some(&"fetch-into build/src".to_string()),
+            Some(&"echo fetch-into build/src".to_string()),
             "control: a readable declared produces: is still hashed and still bites"
         );
     }
@@ -13216,7 +15054,7 @@ steps:
             }
         }
         assert_eq!(
-            gated, 1,
+            gated, 2,
             "precondition-gated command steps across examples/"
         );
         assert_eq!(
@@ -14825,6 +16663,7 @@ steps:
         }
 
         let env = HashMap::new();
+        let no_secrets = std::collections::BTreeSet::new();
         let staleness = compute_staleness(
             &manifest,
             &parent,
@@ -14834,6 +16673,8 @@ steps:
             &all_produced,
             false,
             Some(&env),
+            &no_secrets,
+            None,
             &env,
             &PackPlan::default(),
         )
@@ -14868,6 +16709,8 @@ steps:
         fs::write(mirror_work.join("build/prod.txt"), "prod").unwrap();
         assert_eq!(
             is_hash_stale(
+                &manifest,
+                &[],
                 producer,
                 &mirror_work,
                 &parent,
@@ -14886,6 +16729,8 @@ steps:
         fs::write(child.join("models/s.sql"), "SELECT 2;\n").unwrap();
         assert_eq!(
             is_hash_stale(
+                &manifest,
+                &[],
                 producer,
                 &mirror_work,
                 &parent,
@@ -15168,6 +17013,462 @@ steps:
     }
 
     #[test]
+    fn run_log_skips_unused_secret_extensions_and_refuses_missing_or_unvetted_step_secrets() {
+        // 1. An unused top-level s3 secret does not inject `httpfs` into the run record's extensions.
+        let unused = tempfile::tempdir().unwrap();
+        setup_project(
+            unused.path(),
+            "name: unused_secret\ndb: u.duckdb\nsecrets:\n  lake:\n    type: s3\n    env:\n      key_id: ARC_TEST_RUNNER_LAKE_KEY\n      secret: ARC_TEST_RUNNER_LAKE_SECRET\nsteps:\n  - name: ok\n    sql: models/ok.sql\n",
+            &[("models/ok.sql", "SELECT 1;\n")],
+        );
+        let engine = MockEngine::new();
+        let state = MockStateBackend::new();
+        run(unused.path(), &engine, &state, false).expect("unused secret runs cleanly");
+        assert!(
+            only_contract(unused.path())
+                .run
+                .engine
+                .extensions
+                .unwrap_or_default()
+                .is_empty(),
+            "unused top-level s3 secret must not record httpfs in run.engine.extensions"
+        );
+
+        // 2. A step declaring `secrets:` fails closed before step 1 when required secrets are missing,
+        // and runs cleanly once provided via the explicit secrets channel.
+        let missing = tempfile::tempdir().unwrap();
+        setup_project(
+            missing.path(),
+            "name: missing_secret\ndb: w.duckdb\nsecrets:\n  lake:\n    type: s3\n    env:\n      key_id: ARC_TEST_RUNNER_LAKE_KEY\n      secret: ARC_TEST_RUNNER_LAKE_SECRET\nsteps:\n  - name: q\n    sql: models/q.sql\n    secrets: [lake]\n",
+            &[("models/q.sql", "SELECT 1;\n")],
+        );
+        let engine = MockEngine::new();
+        let state = MockStateBackend::new();
+        let err = run(missing.path(), &engine, &state, false)
+            .expect_err("missing step secrets must fail closed before step 1");
+        assert!(
+            matches!(err, Error::MissingSecrets { .. }),
+            "expected MissingSecrets, got {err:?}"
+        );
+        assert!(
+            err.to_string().contains("ARC_TEST_RUNNER_LAKE_KEY"),
+            "{err}"
+        );
+        assert!(
+            err.to_string().contains("ARC_TEST_RUNNER_LAKE_SECRET"),
+            "{err}"
+        );
+        assert!(
+            !engine
+                .calls
+                .borrow()
+                .iter()
+                .any(|c| matches!(c, MockCall::Sql { .. } | MockCall::Command { .. })),
+            "no step may execute when required secrets are missing"
+        );
+
+        let input = crate::secrets::SecretInput::from_stdin_reader(
+            br#"{"ARC_TEST_RUNNER_LAKE_KEY": "k1234", "ARC_TEST_RUNNER_LAKE_SECRET": "s5678"}"#
+                .as_slice(),
+        )
+        .unwrap();
+        run_with_secrets(
+            missing.path(),
+            &engine,
+            &state,
+            false,
+            &[],
+            false,
+            false,
+            AssetRunOptions::default(),
+            None,
+            Some(input),
+        )
+        .expect("step runs cleanly when secrets are supplied");
+        assert!(
+            engine
+                .calls
+                .borrow()
+                .iter()
+                .any(|c| matches!(c, MockCall::Sql { .. })),
+            "SQL step must execute once secrets are supplied"
+        );
+
+        // 3. A SQL step referencing an unvetted community `ai` secret is refused by the extension guard.
+        let unvetted = tempfile::tempdir().unwrap();
+        setup_project(
+            unvetted.path(),
+            "name: unvetted_ai\ndb: a.duckdb\nsecrets:\n  openai:\n    type: ai\n    provider: openai\n    env:\n      api_key: OPENAI_API_KEY\nsteps:\n  - name: q\n    sql: models/q.sql\n    secrets: [openai]\n",
+            &[("models/q.sql", "SELECT 1;\n")],
+        );
+        let engine = MockEngine::new();
+        let state = MockStateBackend::new();
+        let err = run(unvetted.path(), &engine, &state, false)
+            .expect_err("unvetted community ai secret must be refused");
+        assert!(
+            matches!(err, Error::ExtensionRefused { .. }),
+            "expected ExtensionRefused, got {err:?}"
+        );
+        assert!(
+            !engine
+                .calls
+                .borrow()
+                .iter()
+                .any(|c| matches!(c, MockCall::Sql { .. } | MockCall::Command { .. })),
+            "no step may execute when extension guard refuses"
+        );
+    }
+
+    #[test]
+    fn declared_extensions_preload_pin_check_recheck_and_run_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let ext_dir = tempfile::tempdir().unwrap();
+        let fts_file = ext_dir.path().join("fts.duckdb_extension");
+        let webbed_file = ext_dir.path().join("webbed.duckdb_extension");
+        let qf_file = ext_dir
+            .path()
+            .join("v2.0.1/linux_amd64/repositories/query_farm/textplot.duckdb_extension");
+        std::fs::create_dir_all(qf_file.parent().unwrap()).unwrap();
+        std::fs::write(&fts_file, b"fts-binary").unwrap();
+        std::fs::write(&webbed_file, b"webbed-binary").unwrap();
+        std::fs::write(&qf_file, b"textplot-binary").unwrap();
+        let webbed_pin = crate::fetch_cache::hash_file(&webbed_file).unwrap();
+        let qf_pin = crate::fetch_cache::hash_file(&qf_file).unwrap();
+
+        let yaml = format!(
+            "name: ext_run\ndb: ext.duckdb\nextensions:\n  webbed:\n    v2.0.1:\n      linux_amd64: {webbed_pin}\n  textplot:\n    v2.0.1:\n      linux_amd64: {qf_pin}\nhooks:\n  on_init:\n    name: init_fts\n    sql: models/init.sql\n    extensions:\n      - fts\nsteps:\n  - name: work\n    sql: models/work.sql\n    extensions:\n      - fts\n      - webbed\n      - textplot\n"
+        );
+        setup_project(
+            dir.path(),
+            &yaml,
+            &[
+                ("models/init.sql", "SELECT 1;\n"),
+                ("models/work.sql", "SELECT 1;\n"),
+            ],
+        );
+
+        let engine = MockEngine::new();
+        engine.set_version(Some(semver::Version::new(2, 0, 1)));
+        *engine.platform.borrow_mut() = Some("linux_amd64".into());
+        engine
+            .catalog
+            .borrow_mut()
+            .extensions
+            .push(crate::engine::CatalogExtension {
+                name: "fts".into(),
+                aliases: vec![],
+                installed: false,
+                install_mode: "NOT_INSTALLED".into(),
+                installed_from: String::new(),
+                install_path: None,
+            });
+        engine.set_install("fts", Ok(Some(fts_file.clone())));
+        engine.set_install("webbed", Ok(Some(webbed_file.clone())));
+        engine.set_install("textplot", Ok(Some(qf_file.clone())));
+        {
+            let mut report = engine.report.borrow_mut();
+            report.version = Some("v2.0.1".into());
+            report.platform = Some("linux_amd64".into());
+            report.extensions.insert(
+                "fts".into(),
+                crate::engine::ReportedExtension {
+                    path: Some(fts_file.clone()),
+                    repository: Some("core".into()),
+                    version: Some("v2.0.1".into()),
+                },
+            );
+            report.extensions.insert(
+                "webbed".into(),
+                crate::engine::ReportedExtension {
+                    path: Some(webbed_file.clone()),
+                    repository: Some("community".into()),
+                    version: Some("v1".into()),
+                },
+            );
+            report.extensions.insert(
+                "textplot".into(),
+                crate::engine::ReportedExtension {
+                    path: Some(qf_file.clone()),
+                    repository: Some("query_farm".into()),
+                    version: None,
+                },
+            );
+        }
+
+        let state = MockStateBackend::new();
+        run(dir.path(), &engine, &state, false).expect("declared extensions run succeeds");
+
+        // Verify preload_extensions passed to hook and step SQL executions.
+        let preloads: Vec<Vec<String>> = engine
+            .calls
+            .borrow()
+            .iter()
+            .filter_map(|c| match c {
+                MockCall::Sql {
+                    preload_extensions, ..
+                } => Some(preload_extensions.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            preloads,
+            vec![
+                vec!["fts".to_string()],
+                vec![
+                    "fts".to_string(),
+                    "webbed".to_string(),
+                    "textplot".to_string()
+                ],
+            ]
+        );
+
+        // Verify all three declared extensions appear in run.engine.extensions.
+        let contract = only_contract(dir.path());
+        let recorded_names: Vec<&str> = contract
+            .run
+            .engine
+            .extensions
+            .as_deref()
+            .unwrap_or(&[])
+            .iter()
+            .map(|e| e.name.as_str())
+            .collect();
+        assert_eq!(recorded_names, vec!["fts", "webbed", "textplot"]);
+
+        // Pin mismatch refuses before step 1 with exit code 1.
+        std::fs::write(&webbed_file, b"tampered-webbed").unwrap();
+        let engine2 = MockEngine::new();
+        engine2.set_version(Some(semver::Version::new(2, 0, 1)));
+        *engine2.platform.borrow_mut() = Some("linux_amd64".into());
+        engine2
+            .catalog
+            .borrow_mut()
+            .extensions
+            .push(crate::engine::CatalogExtension {
+                name: "fts".into(),
+                aliases: vec![],
+                installed: true,
+                install_mode: "REPOSITORY".into(),
+                installed_from: "core".into(),
+                install_path: Some(fts_file.clone()),
+            });
+        engine2.set_install("webbed", Ok(Some(webbed_file.clone())));
+        engine2.set_install("textplot", Ok(Some(qf_file.clone())));
+        let err = run(dir.path(), &engine2, &MockStateBackend::new(), true).unwrap_err();
+        assert!(matches!(err, Error::ExtensionPinRefused { .. }), "{err:?}");
+        assert_eq!(err.exit_code(), 1);
+        assert!(
+            !engine2
+                .calls
+                .borrow()
+                .iter()
+                .any(|c| matches!(c, MockCall::Sql { .. })),
+            "no SQL step may execute on pin mismatch"
+        );
+
+        // Mid-run tamper of a declared pinned extension fails end-of-run recheck with exit code 2.
+        std::fs::write(&webbed_file, b"webbed-binary").unwrap();
+        let tamper_dir = tempfile::tempdir().unwrap();
+        let tamper_yaml = format!(
+            "name: ext_tamper\ndb: ext.duckdb\nextensions:\n  webbed:\n    v2.0.1:\n      linux_amd64: {webbed_pin}\nsteps:\n  - name: work\n    sql: models/work.sql\n    extensions:\n      - webbed\n  - name: overwrite\n    command: \"echo tamper\"\n"
+        );
+        setup_project(
+            tamper_dir.path(),
+            &tamper_yaml,
+            &[("models/work.sql", "SELECT 1;\n")],
+        );
+        let engine3 = MockEngine::new();
+        engine3.set_version(Some(semver::Version::new(2, 0, 1)));
+        *engine3.platform.borrow_mut() = Some("linux_amd64".into());
+        engine3.set_install("webbed", Ok(Some(webbed_file.clone())));
+        engine3.set_command_writes("echo tamper", &webbed_file, b"replaced-mid-run");
+        let err = run(tamper_dir.path(), &engine3, &MockStateBackend::new(), false).unwrap_err();
+        assert!(matches!(err, Error::ExtensionChanged { .. }), "{err:?}");
+        assert_eq!(err.exit_code(), 2);
+    }
+
+    #[test]
+    fn declared_extensions_unvetted_refused_before_step_one() {
+        let dir = tempfile::tempdir().unwrap();
+        setup_project(
+            dir.path(),
+            "name: bad_ext\ndb: bad.duckdb\nsteps:\n  - name: forecast\n    sql: models/f.sql\n    extensions:\n      - anofox_forecast\n",
+            &[("models/f.sql", "SELECT 1;\n")],
+        );
+        let engine = MockEngine::new();
+        engine.set_version(Some(semver::Version::new(2, 0, 1)));
+        engine
+            .catalog
+            .borrow_mut()
+            .extensions
+            .push(crate::engine::CatalogExtension {
+                name: "anofox_forecast".into(),
+                aliases: vec![],
+                installed: true,
+                install_mode: "REPOSITORY".into(),
+                installed_from: "community".into(),
+                install_path: Some(PathBuf::from("/ext/anofox_forecast.duckdb_extension")),
+            });
+        let err = run(dir.path(), &engine, &MockStateBackend::new(), false).unwrap_err();
+        assert!(matches!(err, Error::ExtensionRefused { .. }), "{err:?}");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("forecast") && msg.contains("anofox_forecast"),
+            "refusal must name step and extension: {msg}"
+        );
+        assert!(
+            !engine
+                .calls
+                .borrow()
+                .iter()
+                .any(|c| matches!(c, MockCall::Sql { .. } | MockCall::Install { .. })),
+            "no step or install may execute when declared extension is unvetted"
+        );
+    }
+
+    #[cfg(feature = "http-fetch")]
+    #[test]
+    fn record_secrets_with_resolver_refuses_stdin_secret_in_public_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let yaml = r#"name: pub_secret_test
+db: p.duckdb
+secrets:
+  api:
+    type: bearer
+    env:
+      token: ARC_TEST_PUB_STDIN_TOKEN
+steps:
+  - name: q
+    sql: models/q.sql
+    secrets: [api]
+"#;
+        setup_project(dir.path(), yaml, &[("models/q.sql", "SELECT 1;\n")]);
+        let manifest = Manifest::load(dir.path()).unwrap();
+        let dotenv = HashMap::new();
+        let input = crate::secrets::SecretInput::from_stdin_reader(
+            br#"{"ARC_TEST_PUB_STDIN_TOKEN": "stdin-only-secret-token-7777"}"#.as_slice(),
+        )
+        .unwrap();
+        let resolver = crate::secrets::SecretResolver::new(Some(input), dotenv.clone());
+        let scrubber =
+            crate::secrets::SecretScrubber::from_run(&manifest, &dotenv, &resolver).unwrap();
+        let secrets = scrubber.values();
+        assert!(
+            secrets.iter().any(|s| s == "stdin-only-secret-token-7777"),
+            "stdin sensitive secret must enter SecretScrubber::from_run: {secrets:?}"
+        );
+        let leaked = serde_json::json!({
+            "run": { "note": "leaked stdin-only-secret-token-7777 here" }
+        });
+        assert!(
+            public_record(leaked.to_string().as_bytes(), dir.path(), secrets, false).is_err(),
+            "public_record must refuse a record containing a stdin-supplied secret"
+        );
+    }
+
+    #[cfg(feature = "http-fetch")]
+    #[test]
+    fn record_secrets_with_resolver_refuses_stdin_ambient_connection_secret_in_public_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let yaml = r#"name: pg_ambient_stdin_test
+engine: postgres
+db: p.duckdb
+steps:
+  - name: q
+    sql: models/q.sql
+"#;
+        setup_project(dir.path(), yaml, &[("models/q.sql", "SELECT 1;\n")]);
+        let manifest = Manifest::load(dir.path()).unwrap();
+        let dotenv = HashMap::new();
+        let input = crate::secrets::SecretInput::from_stdin_reader(
+            br#"{"PGPASSWORD": "stdin-ambient-pg-password-9999"}"#.as_slice(),
+        )
+        .unwrap();
+        let resolver = crate::secrets::SecretResolver::new(Some(input), dotenv.clone());
+        let scrubber =
+            crate::secrets::SecretScrubber::from_run(&manifest, &dotenv, &resolver).unwrap();
+        let secrets = scrubber.values();
+        assert!(
+            secrets
+                .iter()
+                .any(|s| s == "stdin-ambient-pg-password-9999"),
+            "stdin-supplied ambient PGPASSWORD must enter SecretScrubber::from_run: {secrets:?}"
+        );
+        let leaked = serde_json::json!({
+            "run": { "note": "leaked stdin-ambient-pg-password-9999 here" }
+        });
+        assert!(
+            public_record(leaked.to_string().as_bytes(), dir.path(), secrets, false).is_err(),
+            "public_record must refuse a record containing a stdin-supplied ambient connection secret"
+        );
+    }
+
+    #[cfg(feature = "http-fetch")]
+    #[test]
+    fn the_public_record_allows_non_secret_env_slots_and_refuses_sensitive_and_notify_secrets() {
+        let dir = tempfile::tempdir().unwrap();
+        let yaml = r#"name: pub_non_secret_slot_test
+db: p.duckdb
+notify:
+  webhook: NOTIFY_WEBHOOK_URL
+  secret: NOTIFY_SIGN_SECRET
+  on: [fail]
+secrets:
+  lake:
+    type: s3
+    env:
+      key_id: AWS_KEY_ID
+      secret: AWS_SECRET_KEY
+      region: AWS_REGION
+      endpoint: LAKE_ENDPOINT
+steps:
+  - name: q
+    sql: models/q.sql
+    secrets: [lake]
+"#;
+        setup_project(dir.path(), yaml, &[("models/q.sql", "SELECT 1;\n")]);
+        let manifest = Manifest::load(dir.path()).unwrap();
+        let dotenv = HashMap::new();
+        let input = crate::secrets::SecretInput::from_stdin_reader(
+            br#"{
+                "AWS_KEY_ID": "AKIAEXAMPLEKEY8888",
+                "AWS_SECRET_KEY": "wJalrXUtnFEMI-secret-8888",
+                "AWS_REGION": "us-west-2",
+                "LAKE_ENDPOINT": "https://lake.example/",
+                "NOTIFY_WEBHOOK_URL": "https://hooks.example.test/services/secret-hook",
+                "NOTIFY_SIGN_SECRET": "whsec_notify_secret_7777"
+            }"#
+            .as_slice(),
+        )
+        .unwrap();
+        let resolver = crate::secrets::SecretResolver::new(Some(input), dotenv.clone());
+        let scrubber =
+            crate::secrets::SecretScrubber::from_run(&manifest, &dotenv, &resolver).unwrap();
+        let secrets = scrubber.values();
+
+        // Non-secret env slots pass public_record cleanly.
+        let clean = serde_json::json!({
+            "run": { "note": "region us-west-2 at https://lake.example/" }
+        });
+        public_record(clean.to_string().as_bytes(), dir.path(), secrets, false)
+            .expect("non-secret region and endpoint must pass public_record");
+
+        // Surviving sensitive secrets (including notify webhook and signing secret) fail closed.
+        for leaked_val in [
+            "AKIAEXAMPLEKEY8888",
+            "wJalrXUtnFEMI-secret-8888",
+            "https://hooks.example.test/services/secret-hook",
+            "whsec_notify_secret_7777",
+        ] {
+            let leaked = serde_json::json!({ "run": { "note": format!("leak {leaked_val}") } });
+            assert!(
+                public_record(leaked.to_string().as_bytes(), dir.path(), secrets, false).is_err(),
+                "public_record must fail closed on surviving sensitive secret {leaked_val}"
+            );
+        }
+    }
+
+    #[test]
     fn runner_ignores_arc_subflow_source_dir_env_and_reuses_cached_op_config_hash() {
         static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
         struct EnvGuard {
@@ -15304,6 +17605,270 @@ steps:
             state.get_step_state("step_two").unwrap().unwrap().sql_hash,
             hash_before,
             "sql_hash capture must reuse compute_staleness's cached op_config_hash"
+        );
+    }
+
+    #[test]
+    fn connection_lookup_and_secret_resolver_agree_on_process_env_over_dotenv() {
+        // Both `connection_lookup` (used by `inspect` / `arc connection test`) and
+        // `SecretResolver::connection_env_map` (used by `arc run`) share Process env > dotenv.
+        let var = "ARC_TEST_CONFLICTING_PRECEDENCE_VAR";
+        struct EnvGuard(&'static str);
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                // SAFETY: test-unique variable name not read by other tests.
+                unsafe { std::env::remove_var(self.0) };
+            }
+        }
+        // SAFETY: test-unique variable name not read by other tests.
+        unsafe { std::env::set_var(var, "from-process-env") };
+        let _guard = EnvGuard(var);
+
+        let dotenv = HashMap::from([(var.to_string(), "from-dotenv".to_string())]);
+        let inspect_lookup = connection_lookup(&dotenv);
+        let run_lookup = crate::secrets::SecretResolver::new(None, dotenv).connection_env_map();
+        assert_eq!(
+            inspect_lookup.get(var).map(String::as_str),
+            Some("from-process-env")
+        );
+        assert_eq!(
+            run_lookup.get(var).map(String::as_str),
+            Some("from-process-env")
+        );
+    }
+
+    #[test]
+    fn declared_extensions_offline_refuses_while_no_download_assets_allows_install() {
+        let dir = tempfile::tempdir().unwrap();
+        let ext_dir = tempfile::tempdir().unwrap();
+        let fts_file = ext_dir.path().join("fts.duckdb_extension");
+        std::fs::write(&fts_file, b"fts-binary").unwrap();
+        setup_project(
+            dir.path(),
+            "name: ext_offline\ndb: off.duckdb\nsteps:\n  - name: stem\n    sql: models/stem.sql\n    extensions:\n      - fts\n",
+            &[("models/stem.sql", "SELECT 1;\n")],
+        );
+
+        let make_engine = || {
+            let engine = MockEngine::new();
+            engine.set_version(Some(semver::Version::new(2, 0, 1)));
+            engine
+                .catalog
+                .borrow_mut()
+                .extensions
+                .push(crate::engine::CatalogExtension {
+                    name: "fts".into(),
+                    aliases: vec![],
+                    installed: false,
+                    install_mode: "NOT_INSTALLED".into(),
+                    installed_from: String::new(),
+                    install_path: None,
+                });
+            engine.set_install("fts", Ok(Some(fts_file.clone())));
+            engine
+        };
+
+        // --offline refuses missing declared extension before step 1 without calling INSTALL.
+        let offline_engine = make_engine();
+        let err = run_with_options(
+            dir.path(),
+            &offline_engine,
+            &MockStateBackend::new(),
+            false,
+            &[],
+            false,
+            false,
+            AssetRunOptions {
+                download_assets: false,
+                no_download: true,
+                offline: true,
+                verify_assets: false,
+            },
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, Error::ExtensionEnsureFailed { .. }),
+            "{err:?}"
+        );
+        assert!(
+            !offline_engine
+                .calls
+                .borrow()
+                .iter()
+                .any(|c| matches!(c, MockCall::Install { .. } | MockCall::Sql { .. })),
+            "--offline must not install or run steps"
+        );
+
+        // --no-download-assets (without --offline) stays packs-only and allows extension install.
+        let assets_only_engine = make_engine();
+        run_with_options(
+            dir.path(),
+            &assets_only_engine,
+            &MockStateBackend::new(),
+            false,
+            &[],
+            false,
+            false,
+            AssetRunOptions {
+                download_assets: false,
+                no_download: true,
+                offline: false,
+                verify_assets: false,
+            },
+            None,
+        )
+        .expect("--no-download-assets must not block declared extension installs");
+        assert!(
+            assets_only_engine
+                .calls
+                .borrow()
+                .iter()
+                .any(|c| matches!(c, MockCall::Install { name } if name == "fts")),
+            "fts should have been installed"
+        );
+    }
+
+    #[test]
+    fn declared_extensions_alias_records_single_canonical_entry_in_run_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let ext_dir = tempfile::tempdir().unwrap();
+        let sqlite_file = ext_dir.path().join("sqlite_scanner.duckdb_extension");
+        std::fs::write(&sqlite_file, b"sqlite-scanner-binary").unwrap();
+        let expected_sha = crate::fetch_cache::hash_file(&sqlite_file).unwrap();
+
+        setup_project(
+            dir.path(),
+            "name: ext_alias\ndb: alias.duckdb\nsteps:\n  - name: read_sql\n    sql: models/read.sql\n    extensions:\n      - sqlite\n",
+            &[("models/read.sql", "SELECT 1;\n")],
+        );
+
+        let engine = MockEngine::new();
+        engine.set_version(Some(semver::Version::new(2, 0, 1)));
+        engine
+            .catalog
+            .borrow_mut()
+            .extensions
+            .push(crate::engine::CatalogExtension {
+                name: "sqlite_scanner".into(),
+                aliases: vec!["sqlite".into(), "sqlite3".into()],
+                installed: true,
+                install_mode: "REPOSITORY".into(),
+                installed_from: "core".into(),
+                install_path: Some(sqlite_file.clone()),
+            });
+        {
+            let mut report = engine.report.borrow_mut();
+            report.version = Some("v2.0.1".into());
+            report.platform = Some("linux_amd64".into());
+            report.extensions.insert(
+                "sqlite_scanner".into(),
+                crate::engine::ReportedExtension {
+                    path: Some(sqlite_file.clone()),
+                    repository: Some("core".into()),
+                    version: Some("v2.0.1".into()),
+                },
+            );
+        }
+        engine.loads.borrow_mut().insert(
+            "read.sql".into(),
+            vec![(
+                "sqlite_scanner".into(),
+                crate::engine::ReportedExtension {
+                    path: Some(sqlite_file.clone()),
+                    repository: Some("core".into()),
+                    version: Some("v2.0.1".into()),
+                },
+            )],
+        );
+
+        run(dir.path(), &engine, &MockStateBackend::new(), false)
+            .expect("declared alias sqlite succeeds");
+
+        let contract = only_contract(dir.path());
+        let recorded = contract.run.engine.extensions.as_deref().unwrap_or(&[]);
+        assert_eq!(
+            recorded.len(),
+            1,
+            "expected single canonical entry: {recorded:?}"
+        );
+        assert_eq!(recorded[0].name, "sqlite_scanner");
+        assert_eq!(recorded[0].repository.as_deref(), Some("core"));
+        assert_eq!(recorded[0].sha256.as_deref(), Some(expected_sha.as_str()));
+    }
+
+    #[test]
+    fn config_hashes_change_when_declared_secret_names_change() {
+        let cmd_plain =
+            Manifest::from_yaml_str("name: h\nsteps:\n  - name: s\n    command: echo hi\n")
+                .unwrap();
+        let cmd_secret_a = Manifest::from_yaml_str(
+            "name: h\nsteps:\n  - name: s\n    command: echo hi\n    secrets: [TOK_A]\n",
+        )
+        .unwrap();
+        let cmd_secret_b = Manifest::from_yaml_str(
+            "name: h\nsteps:\n  - name: s\n    command: echo hi\n    secrets: [TOK_B]\n",
+        )
+        .unwrap();
+        assert_ne!(
+            command_config_hash(&cmd_plain.steps[0]),
+            command_config_hash(&cmd_secret_a.steps[0])
+        );
+        assert_ne!(
+            command_config_hash(&cmd_secret_a.steps[0]),
+            command_config_hash(&cmd_secret_b.steps[0])
+        );
+
+        let sha = "0".repeat(64);
+        let uv_plain = Manifest::from_yaml_str(&format!(
+            "name: h\nsteps:\n  - name: s\n    op: uv@1\n    with:\n      script: run.py\n      sha256: {sha}\n      reads: [in.csv]\n      produces: [out.csv]\n"
+        ))
+        .unwrap();
+        let uv_secret = Manifest::from_yaml_str(&format!(
+            "name: h\nsteps:\n  - name: s\n    op: uv@1\n    secrets: [TOK_A]\n    with:\n      script: run.py\n      sha256: {sha}\n      reads: [in.csv]\n      produces: [out.csv]\n"
+        ))
+        .unwrap();
+        assert_ne!(
+            op_config_hash(&uv_plain.steps[0], Path::new(".")),
+            op_config_hash(&uv_secret.steps[0], Path::new("."))
+        );
+
+        let sql_plain =
+            Manifest::from_yaml_str("name: h\nsteps:\n  - name: s\n    sql: models/s.sql\n")
+                .unwrap();
+        let sql_secret_a = Manifest::from_yaml_str(
+            "name: h\nsecrets:\n  api:\n    type: bearer\n    env:\n      token: TOK_A\nsteps:\n  - name: s\n    sql: models/s.sql\n    secrets: [api]\n",
+        )
+        .unwrap();
+        let sql_secret_b = Manifest::from_yaml_str(
+            "name: h\nsecrets:\n  api:\n    type: bearer\n    env:\n      token: TOK_B\nsteps:\n  - name: s\n    sql: models/s.sql\n    secrets: [api]\n",
+        )
+        .unwrap();
+        assert_ne!(
+            sql_config_hash(&sql_plain, &sql_plain.steps[0], b"SELECT 1;", None, &[]),
+            sql_config_hash(
+                &sql_secret_a,
+                &sql_secret_a.steps[0],
+                b"SELECT 1;",
+                None,
+                &[]
+            )
+        );
+        assert_ne!(
+            sql_config_hash(
+                &sql_secret_a,
+                &sql_secret_a.steps[0],
+                b"SELECT 1;",
+                None,
+                &[]
+            ),
+            sql_config_hash(
+                &sql_secret_b,
+                &sql_secret_b.steps[0],
+                b"SELECT 1;",
+                None,
+                &[]
+            )
         );
     }
 }

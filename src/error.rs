@@ -25,6 +25,26 @@ pub enum Error {
     #[error("invalid manifest: {0}")]
     ManifestValidation(String),
 
+    /// A bound report could not be parsed.
+    #[error("report parse error at line {line}: {detail}")]
+    ReportParse { line: usize, detail: String },
+
+    /// The latest Protocol run did not succeed, so a bound report cannot resolve.
+    #[error("report: latest run did not succeed (outcome: {outcome}){detail}")]
+    ReportRunNotGreen { outcome: String, detail: String },
+
+    /// A manifest or SQL step file changed after the latest run started.
+    #[error("report: '{file}' was modified after the latest run ({detail})")]
+    ReportStale { file: String, detail: String },
+
+    /// One or more bound report references could not be resolved.
+    #[error(
+        "report: could not resolve {}:\n{}",
+        if errors.len() == 1 { "binding" } else { "bindings" },
+        indented(errors)
+    )]
+    ReportResolve { errors: Vec<String> },
+
     /// A Protocol's `tests.yaml` is missing, unreadable or refused. `reason` is the
     /// whole message and starts with `tests.yaml`.
     #[error("{reason}")]
@@ -186,6 +206,15 @@ pub enum Error {
     )]
     ExtensionPinRefused { refusals: Vec<String> },
 
+    // A declared DuckDB extension could not be prepared before any step ran: it was missing
+    // locally while running offline (`--offline` or `ARCFORM_OFFLINE=1`), or DuckDB could not
+    // install it from its repository. Nothing ran; exits 1.
+    #[error(
+        "arc could not prepare each DuckDB extension this Protocol declares, so no step or hook was run:\n{}",
+        indented(refusals)
+    )]
+    ExtensionEnsureFailed { refusals: Vec<String> },
+
     // A step's or hook's SQL file, read again just before it ran, installs a DuckDB extension
     // from somewhere arc has not vetted: a step earlier in the run wrote over the file after
     // the check before the run read it, or wrote it where there was none. A step refused here
@@ -288,6 +317,22 @@ pub enum Error {
     )]
     CommandNotParsed { refusals: Vec<String> },
 
+    // A `command:` line (step, hook, command precondition or tool version) that calls a
+    // program or construct outside its allowed set. Checked before the first step runs;
+    // each entry names the line's place in arcform.yaml and the offending call.
+    #[error(
+        "{} in arcform.yaml {} outside the allowed set, so nothing ran:\n{}\n\
+         Declare external programs in the step's `preconditions:` with a `tool:` entry \
+         (note: a `tool:` precondition lets the step skip when unchanged; pair with \
+         `- command: \"false\"`, `modified_after:` or `fresh:` if it must run every time), \
+         or move the work to a `sql:` or `op:` step. Hooks may call only shell builtins, \
+         `arc run` and the core file utilities.",
+        if refusals.len() == 1 { "a command line" } else { "these command lines" },
+        if refusals.len() == 1 { "calls a program" } else { "call programs" },
+        indented(refusals)
+    )]
+    CommandNotAllowed { refusals: Vec<String> },
+
     // DuckDB's answer for a SQL step could not be read, so `arc run` cannot take what the
     // step reads and produces from DuckDB's parse. The message names each such step and why.
     #[error("{0}")]
@@ -365,10 +410,34 @@ pub enum Error {
     #[error("missing required parameter '{name}' (no default, not in dotenv or CLI)")]
     MissingParam { name: String },
 
+    /// A connection under `connections:`, or the one a top-level `engine:` stands for,
+    /// cannot be attached: a declared credential is unset, its extension is not
+    /// installed, or a setting it needs is missing. Names the connection and the
+    /// environment variable or extension at fault; never carries a secret value.
+    #[error("connection '{connection}' cannot be attached: {reason}")]
+    ConnectionUnavailable { connection: String, reason: String },
+
     /// An operator asked `OpContext::pack` for a local asset pack that was not resolved
     /// into the step's execution context.
     #[error("local asset pack '{pack_id}' is not available in this run context")]
     LocalAssetNotResolved { pack_id: String },
+
+    #[error("missing required secret environment variable '{env_var}'")]
+    MissingSecret { env_var: String },
+
+    /// One or more required secret environment variables are missing before step 1
+    /// (or reported missing by `arc secrets check`). Exits 1.
+    #[error(
+        "missing required {}:\n{}",
+        if missing.len() == 1 { "secret" } else { "secrets" },
+        indented(missing)
+    )]
+    MissingSecrets { missing: Vec<String> },
+
+    /// `--secrets-stdin` or `--secrets-file` input could not be read, had unsafe
+    /// permissions, or could not be parsed. Never echoes secret values. Exits 1.
+    #[error("invalid secrets input: {0}")]
+    InvalidSecretsInput(String),
 
     #[error(
         "local assets: no store root (set ARCFORM_ASSETS_DIR to a writable directory, \
@@ -599,6 +668,7 @@ impl Error {
             | Error::SqlNotRead { .. }
             | Error::NoTokenizer { .. }
             | Error::CommandNotParsed { .. }
+            | Error::CommandNotAllowed { .. }
             | Error::ProtocolCheckFault(_)
             | Error::ObjectCheckFault(_)
             | Error::LakeCheckFault(_) => 2,
@@ -640,6 +710,34 @@ impl Error {
             Error::ManifestValidation(msg) => {
                 Diagnostic::new("invalid manifest").with_cause(msg.clone())
             }
+            Error::ReportParse { line, detail } => {
+                Diagnostic::new(format!("report parse error at line {line}"))
+                    .with_cause(detail.clone())
+            }
+            Error::ReportRunNotGreen { outcome, detail } => {
+                let mut diag = Diagnostic::new(format!(
+                    "report: latest run did not succeed (outcome: {outcome})"
+                ));
+                let trimmed = detail.trim_start_matches(": ").trim();
+                if !trimmed.is_empty() {
+                    diag = diag.with_cause(trimmed);
+                }
+                diag.with_hint("Run the Protocol cleanly (`arc run`) before rendering its report.")
+            }
+            Error::ReportStale { file, detail } => Diagnostic::new(format!(
+                "report: '{file}' was modified after the latest run"
+            ))
+            .with_cause(detail.clone())
+            .with_hint("Re-run the Protocol (`arc run`) so the report reads fresh tables."),
+            Error::ReportResolve { errors } => Diagnostic::new(format!(
+                "report: could not resolve {}",
+                if errors.len() == 1 {
+                    "binding"
+                } else {
+                    "bindings"
+                }
+            ))
+            .with_causes(errors.iter().cloned()),
             Error::EditTarget { path, detail } => {
                 Diagnostic::new(format!("edit: {path}")).with_cause(detail.clone())
             }
@@ -772,6 +870,10 @@ impl Error {
                 "A pin sits under the extensions: key of arcform.yaml (or run `arc upgrade <name>`). See {}",
                 crate::engine::VETTED_EXTENSIONS_DOC
             )),
+            Error::ExtensionEnsureFailed { refusals } => Diagnostic::new(
+                "arc could not prepare each DuckDB extension this Protocol declares, so no step or hook was run",
+            )
+            .with_causes(refusals.iter().cloned()),
             Error::ExtensionRefusedBeforeItRan {
                 place, refusals, ..
             } => Diagnostic::new(format!(
@@ -842,6 +944,27 @@ impl Error {
             ))
             .with_causes(refusals.iter().cloned())
             .with_hint("Run `arc shell -c '<line>'` to test a line on the same shell."),
+            Error::CommandNotAllowed { refusals } => Diagnostic::new(format!(
+                "{} in arcform.yaml {} outside the allowed set, so nothing ran",
+                if refusals.len() == 1 {
+                    "a command line"
+                } else {
+                    "these command lines"
+                },
+                if refusals.len() == 1 {
+                    "calls a program"
+                } else {
+                    "call programs"
+                }
+            ))
+            .with_causes(refusals.iter().cloned())
+            .with_hint(
+                "Declare external programs in the step's `preconditions:` with a `tool:` entry \
+                 (a `tool:` precondition lets the step skip when unchanged; pair with \
+                 `- command: \"false\"`, `modified_after:` or `fresh:` if it must run every time), \
+                 or move the work to a `sql:` or `op:` step. Hooks may call only shell builtins, \
+                 `arc run` and the core file utilities.",
+            ),
             Error::OutputMissing { path, why } => {
                 Diagnostic::new(format!("declared output '{path}' cannot be recorded"))
                     .with_cause(why.clone())
@@ -934,9 +1057,34 @@ impl Error {
                         "Pass `--param {name}=<value>` on the command line or add `{name}` to your dotenv file."
                     ))
             }
+            Error::ConnectionUnavailable { connection, reason } => {
+                Diagnostic::new(format!("connection '{connection}' cannot be attached"))
+                    .with_cause(reason.clone())
+            }
             Error::LocalAssetNotResolved { pack_id } => Diagnostic::new(format!(
                 "local asset pack '{pack_id}' is not available in this run context"
             )),
+            Error::MissingSecret { env_var } => Diagnostic::new(format!(
+                "missing required secret environment variable '{env_var}'"
+            ))
+            .with_hint(
+                "Set it in the environment or a declared dotenv file before running.",
+            ),
+            Error::MissingSecrets { missing } => Diagnostic::new(format!(
+                "missing required {}",
+                if missing.len() == 1 {
+                    "secret"
+                } else {
+                    "secrets"
+                }
+            ))
+            .with_causes(missing.iter().cloned())
+            .with_hint(
+                "Set in environment, .env, or pass via `arc run --secrets-file` / Brightfield Credentials (`arc secrets check` checks environment and declared dotenv files).",
+            ),
+            Error::InvalidSecretsInput(detail) => {
+                Diagnostic::new("invalid secrets input").with_cause(detail.clone())
+            }
             Error::LocalAssetRootMissing => Diagnostic::new("local assets: no store root")
                 .with_hint(
                     "Set ARCFORM_ASSETS_DIR to a writable directory, or ensure a home directory exists.",
@@ -1348,6 +1496,10 @@ mod exit_code_tests {
                 path: PathBuf::from("missing.sql"),
             },
             Error::MissingParam { name: "p".into() },
+            Error::ConnectionUnavailable {
+                connection: "app_db".into(),
+                reason: "credentials.password names PG_PASSWORD, which is unset".into(),
+            },
             Error::EngineNotFound {
                 engine: "duckdb".into(),
             },
@@ -1373,6 +1525,9 @@ mod exit_code_tests {
             Error::StateBackend("locked".into()),
             Error::ExtensionPinRefused {
                 refusals: vec!["mlpack".into()],
+            },
+            Error::ExtensionEnsureFailed {
+                refusals: vec!["fts is missing offline".into()],
             },
         ] {
             assert_eq!(e.exit_code(), 1, "expected 'cannot run' (1) for {e:?}");
@@ -1440,6 +1595,11 @@ mod exit_code_tests {
                 place: "hook on_success 'h'".into(),
                 step: None,
                 refusals: vec!["mlpack".into()],
+            },
+            Error::CommandNotAllowed {
+                refusals: vec![
+                    "step 's', command: program 'curl' is not in the allowed set".into(),
+                ],
             },
         ] {
             assert_eq!(e.exit_code(), 2, "expected 'found a problem' (2) for {e:?}");
@@ -1679,6 +1839,256 @@ mod diagnostic_tests {
                 "\nhint: Inspect the child run log at build/.arcform/subflows/sub/work/build/.arcform/runs/r1.json."
             ),
             "{rendered}"
+        );
+    }
+
+    #[test]
+    fn command_not_allowed_lists_causes_and_tool_hint() {
+        let one = Error::CommandNotAllowed {
+            refusals: vec![
+                "step 'fetch', command: program 'curl' is not in the allowed set".into(),
+            ],
+        };
+        let rendered_one = render(&one);
+        assert!(
+            rendered_one.contains("error: a command line in arcform.yaml calls a program outside the allowed set, so nothing ran\n"),
+            "{rendered_one}"
+        );
+        assert!(
+            rendered_one.contains(
+                "  cause: step 'fetch', command: program 'curl' is not in the allowed set\n"
+            ),
+            "{rendered_one}"
+        );
+        assert!(rendered_one.contains("\nhint: "), "{rendered_one}");
+        assert!(rendered_one.contains("tool:"), "{rendered_one}");
+        assert!(
+            rendered_one.contains("command: \"false\""),
+            "hint should explain how to keep a tool-gated step always running: {rendered_one}"
+        );
+        assert!(
+            one.to_string().starts_with(
+                "a command line in arcform.yaml calls a program outside the allowed set"
+            ),
+            "{one}"
+        );
+        assert!(
+            one.to_string().contains("command: \"false\""),
+            "display text should note the always-run opt-out: {one}"
+        );
+
+        let many = Error::CommandNotAllowed {
+            refusals: vec![
+                "step 'fetch', command: program 'curl' is not in the allowed set".into(),
+                "hook on_exit, command: program 'python3' is not in the allowed set".into(),
+            ],
+        };
+        let rendered_many = render(&many);
+        assert!(
+            rendered_many.contains("error: these command lines in arcform.yaml call programs outside the allowed set, so nothing ran\n"),
+            "{rendered_many}"
+        );
+        assert!(
+            many.to_string().starts_with(
+                "these command lines in arcform.yaml call programs outside the allowed set"
+            ),
+            "{many}"
+        );
+    }
+
+    #[test]
+    fn extension_ensure_failed_diagnostic_lists_each_refusal_as_a_cause() {
+        let rendered = render(&Error::ExtensionEnsureFailed {
+            refusals: vec!["fts is not installed locally and this run is offline".into()],
+        });
+        assert!(
+            rendered.contains(
+                "error: arc could not prepare each DuckDB extension this Protocol declares, so no step or hook was run\n"
+            ),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("  cause: fts is not installed locally and this run is offline\n"),
+            "{rendered}"
+        );
+    }
+
+    #[test]
+    fn report_errors_format_display_and_diagnostics() {
+        let parse = Error::ReportParse {
+            line: 7,
+            detail: "unclosed '{{'".into(),
+        };
+        assert_eq!(
+            parse.to_string(),
+            "report parse error at line 7: unclosed '{{'"
+        );
+        let rendered_parse = render(&parse);
+        assert!(
+            rendered_parse.contains("error: report parse error at line 7\n"),
+            "{rendered_parse}"
+        );
+        assert!(
+            rendered_parse.contains("  cause: unclosed '{{'\n"),
+            "{rendered_parse}"
+        );
+
+        let not_green = Error::ReportRunNotGreen {
+            outcome: "error".into(),
+            detail: ": step 'load' failed".into(),
+        };
+        assert_eq!(
+            not_green.to_string(),
+            "report: latest run did not succeed (outcome: error): step 'load' failed"
+        );
+        let rendered_not_green = render(&not_green);
+        assert!(
+            rendered_not_green
+                .contains("error: report: latest run did not succeed (outcome: error)\n"),
+            "{rendered_not_green}"
+        );
+        assert!(
+            rendered_not_green.contains("  cause: step 'load' failed\n"),
+            "{rendered_not_green}"
+        );
+        assert!(
+            rendered_not_green.contains("\nhint: Run the Protocol cleanly (`arc run`)"),
+            "{rendered_not_green}"
+        );
+
+        let not_green_bare = Error::ReportRunNotGreen {
+            outcome: "partial".into(),
+            detail: String::new(),
+        };
+        let rendered_bare = render(&not_green_bare);
+        assert!(
+            rendered_bare
+                .contains("error: report: latest run did not succeed (outcome: partial)\n"),
+            "{rendered_bare}"
+        );
+        assert!(!rendered_bare.contains("  cause:"), "{rendered_bare}");
+
+        let stale = Error::ReportStale {
+            file: "models/summary.sql".into(),
+            detail: "modified after run".into(),
+        };
+        assert_eq!(
+            stale.to_string(),
+            "report: 'models/summary.sql' was modified after the latest run (modified after run)"
+        );
+        let rendered_stale = render(&stale);
+        assert!(
+            rendered_stale.contains(
+                "error: report: 'models/summary.sql' was modified after the latest run\n"
+            ),
+            "{rendered_stale}"
+        );
+        assert!(
+            rendered_stale.contains("  cause: modified after run\n"),
+            "{rendered_stale}"
+        );
+        assert!(
+            rendered_stale.contains("\nhint: Re-run the Protocol (`arc run`)"),
+            "{rendered_stale}"
+        );
+
+        let single = Error::ReportResolve {
+            errors: vec!["line 3: missing table 't'".into()],
+        };
+        assert_eq!(
+            single.to_string(),
+            "report: could not resolve binding:\n  line 3: missing table 't'"
+        );
+        let rendered_single = render(&single);
+        assert!(
+            rendered_single.contains("error: report: could not resolve binding\n"),
+            "{rendered_single}"
+        );
+        assert!(
+            rendered_single.contains("  cause: line 3: missing table 't'\n"),
+            "{rendered_single}"
+        );
+
+        let plural = Error::ReportResolve {
+            errors: vec![
+                "line 3: missing table 't'".into(),
+                "line 5: missing column 'c'".into(),
+            ],
+        };
+        assert_eq!(
+            plural.to_string(),
+            "report: could not resolve bindings:\n  line 3: missing table 't'\n  line 5: missing column 'c'"
+        );
+        let rendered_plural = render(&plural);
+        assert!(
+            rendered_plural.contains("error: report: could not resolve bindings\n"),
+            "{rendered_plural}"
+        );
+        assert!(
+            rendered_plural.contains("  cause: line 5: missing column 'c'\n"),
+            "{rendered_plural}"
+        );
+    }
+
+    #[test]
+    fn missing_secrets_and_invalid_secrets_input_display_and_diagnostics() {
+        let single = Error::MissingSecrets {
+            missing: vec!["API_KEY (needed by step 'fetch')".into()],
+        };
+        assert_eq!(single.exit_code(), 1);
+        assert_eq!(
+            single.to_string(),
+            "missing required secret:\n  API_KEY (needed by step 'fetch')"
+        );
+        let rendered_single = render(&single);
+        assert!(
+            rendered_single.contains("error: missing required secret\n"),
+            "{rendered_single}"
+        );
+        assert!(
+            rendered_single.contains("  cause: API_KEY (needed by step 'fetch')\n"),
+            "{rendered_single}"
+        );
+        assert!(
+            rendered_single.contains("\nhint: Set in environment"),
+            "{rendered_single}"
+        );
+
+        let plural = Error::MissingSecrets {
+            missing: vec![
+                "KEY_A (needed by step 'a')".into(),
+                "KEY_B (needed by step 'b')".into(),
+            ],
+        };
+        assert_eq!(plural.exit_code(), 1);
+        assert_eq!(
+            plural.to_string(),
+            "missing required secrets:\n  KEY_A (needed by step 'a')\n  KEY_B (needed by step 'b')"
+        );
+        let rendered_plural = render(&plural);
+        assert!(
+            rendered_plural.contains("error: missing required secrets\n"),
+            "{rendered_plural}"
+        );
+        assert!(
+            rendered_plural.contains("  cause: KEY_B (needed by step 'b')\n"),
+            "{rendered_plural}"
+        );
+
+        let invalid = Error::InvalidSecretsInput("mode 0644 refused".into());
+        assert_eq!(invalid.exit_code(), 1);
+        assert_eq!(
+            invalid.to_string(),
+            "invalid secrets input: mode 0644 refused"
+        );
+        let rendered_invalid = render(&invalid);
+        assert!(
+            rendered_invalid.contains("error: invalid secrets input\n"),
+            "{rendered_invalid}"
+        );
+        assert!(
+            rendered_invalid.contains("  cause: mode 0644 refused\n"),
+            "{rendered_invalid}"
         );
     }
 }

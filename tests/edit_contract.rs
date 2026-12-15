@@ -759,6 +759,7 @@ fn create_spec_serialises_directly_and_the_result_runs() {
         extensions: Default::default(),
         packs: Default::default(),
         db: None,
+        secrets: Default::default(),
         params: Default::default(),
         inputs: Default::default(),
         dotenv: Vec::new(),
@@ -772,7 +773,9 @@ fn create_spec_serialises_directly_and_the_result_runs() {
         check_samples: true,
         notify: None,
         targets: Default::default(),
+        report: None,
         selected_target: None,
+        connections: Default::default(),
     };
     manifest.steps.push(Step {
         name: "hello".into(),
@@ -791,6 +794,9 @@ fn create_spec_serialises_directly_and_the_result_runs() {
         measure: None,
         risk: None,
         severity: None,
+        connection: None,
+        extensions: Vec::new(),
+        secrets: Vec::new(),
     });
 
     let out = create_spec(&project, &manifest).expect("create succeeds");

@@ -112,6 +112,8 @@ pub(super) const FIND_SIMILAR_OP: Operation = Operation {
     checks: Some(find_similar_checks),
     reads_checks: Some(find_similar_reads_checks),
     notes: None,
+    extensions: None,
+    extension_hint: None,
 };
 
 pub(super) const FIND_OUTLIERS_OP: Operation = Operation {
@@ -145,6 +147,8 @@ pub(super) const FIND_OUTLIERS_OP: Operation = Operation {
     checks: Some(find_outliers_checks),
     reads_checks: None,
     notes: None,
+    extensions: None,
+    extension_hint: None,
 };
 
 pub(super) const FIND_ITEMSETS_OP: Operation = Operation {
@@ -178,6 +182,8 @@ pub(super) const FIND_ITEMSETS_OP: Operation = Operation {
     checks: Some(find_itemsets_checks),
     reads_checks: None,
     notes: None,
+    extensions: None,
+    extension_hint: None,
 };
 
 pub(super) const EVALUATE_MODEL_OP: Operation = Operation {
@@ -211,6 +217,8 @@ pub(super) const EVALUATE_MODEL_OP: Operation = Operation {
     checks: Some(evaluate_model_checks),
     reads_checks: None,
     notes: None,
+    extensions: None,
+    extension_hint: None,
 };
 
 pub(super) const BUILD_FEATURES_OP: Operation = Operation {
@@ -244,6 +252,8 @@ pub(super) const BUILD_FEATURES_OP: Operation = Operation {
     checks: Some(build_features_checks),
     reads_checks: None,
     notes: None,
+    extensions: None,
+    extension_hint: None,
 };
 
 pub(super) const WALK_GRAPH_OP: Operation = Operation {
@@ -277,6 +287,8 @@ pub(super) const WALK_GRAPH_OP: Operation = Operation {
     checks: Some(walk_graph_checks),
     reads_checks: None,
     notes: None,
+    extensions: None,
+    extension_hint: None,
 };
 
 pub(super) const FIT_REGRESSION_OP: Operation = Operation {
@@ -310,6 +322,8 @@ pub(super) const FIT_REGRESSION_OP: Operation = Operation {
     checks: Some(fit_regression_checks),
     reads_checks: None,
     notes: None,
+    extensions: None,
+    extension_hint: None,
 };
 
 pub(super) const CLASSIFY_NEIGHBOURS_OP: Operation = Operation {
@@ -352,6 +366,8 @@ pub(super) const CLASSIFY_NEIGHBOURS_OP: Operation = Operation {
     checks: Some(classify_neighbours_checks),
     reads_checks: Some(classify_neighbours_reads_checks),
     notes: None,
+    extensions: None,
+    extension_hint: None,
 };
 
 pub(super) const RESAMPLE_SERIES_OP: Operation = Operation {
@@ -385,6 +401,8 @@ pub(super) const RESAMPLE_SERIES_OP: Operation = Operation {
     checks: Some(resample_series_checks),
     reads_checks: None,
     notes: None,
+    extensions: None,
+    extension_hint: None,
 };
 
 // ------------------------------------------------------------------ helpers

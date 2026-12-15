@@ -170,6 +170,10 @@ pub enum Commands {
         /// The command line to run.
         #[arg(short = 'c', value_name = "LINE")]
         command: String,
+
+        /// Internal: shell variables to mark read-only before executing `command`.
+        #[arg(long = "readonly-var", value_name = "NAME", hide = true)]
+        readonly_vars: Vec<String>,
     },
 
     /// Run the pipeline defined in arcform.yaml.
@@ -222,7 +226,7 @@ pub enum Commands {
         #[arg(long)]
         no_download_assets: bool,
 
-        /// Touch no network for packs; the same as --no-download-assets (or
+        /// Touch no network for packs or declared DuckDB extensions (the same as
         /// ARCFORM_OFFLINE=1).
         #[arg(long)]
         offline: bool,
@@ -252,6 +256,16 @@ pub enum Commands {
         /// Internal: override the database path (used for isolated child runs).
         #[arg(long, hide = true, value_name = "PATH")]
         db: Option<PathBuf>,
+
+        /// Read a JSON object of secret environment variables (UTF-8, max 1 MiB) from stdin
+        /// before running. Mutually exclusive with --secrets-file.
+        #[arg(long, conflicts_with = "secrets_file")]
+        secrets_stdin: bool,
+
+        /// Read secret environment variables from a JSON or dotenv file (must be mode 0600
+        /// or stricter on Unix). Mutually exclusive with --secrets-stdin.
+        #[arg(long, value_name = "PATH", conflicts_with = "secrets_stdin")]
+        secrets_file: Option<PathBuf>,
     },
 
     /// Run the Protocol's tests in tests.yaml against their fixture files, in a temporary copy
@@ -368,12 +382,13 @@ pub enum Commands {
     /// schema, chart, dashboard or README file), `chart_check` (find charts and
     /// dashboards that name a table, column or chart the Protocol does not make),
     /// `chart_move_panels` (move the files of an old `panels/` folder to
-    /// `dashboards/`), `report_write` (write the report of a
-    /// run), `table_describe` (what a table in a Protocol's database holds,
-    /// read-only), `table_profile` (a table's column types, or a JSON Schema, from
-    /// FineType), `table_validate` (check a table against a schema file with
-    /// FineType's DuckDB extension) and `sql_query` (run read-only SELECTs against a
-    /// Protocol's database).
+    /// `dashboards/`), `report_write` (validate and write a Protocol's bound
+    /// Markdown report), `report_check` (validate a Protocol's bound Markdown
+    /// report against its run, database and charts), `table_describe` (what a table
+    /// in a Protocol's database holds, read-only), `table_profile` (a table's column
+    /// types, or a JSON Schema, from FineType), `table_validate` (check a table
+    /// against a schema file with FineType's DuckDB extension) and `sql_query` (run
+    /// read-only SELECTs against a Protocol's database).
     #[cfg(feature = "mcp")]
     Mcp,
 
@@ -393,7 +408,7 @@ pub enum Commands {
         cmd: ChartCmd,
     },
 
-    /// Write the report of the protocol's newest run.
+    /// Write or check the protocol's bound Markdown report.
     Report {
         #[command(subcommand)]
         cmd: ReportCmd,
@@ -417,6 +432,89 @@ pub enum Commands {
     Assets {
         #[command(subcommand)]
         cmd: AssetsCmd,
+    },
+
+    /// Inspect declared secret environment variables for a Protocol.
+    Secrets {
+        #[command(subcommand)]
+        cmd: SecretsCmd,
+    },
+
+    /// Validate, install, and pin-check DuckDB extensions outside step SQL.
+    Extensions {
+        #[command(subcommand)]
+        cmd: ExtensionsCmd,
+    },
+}
+
+/// The `arc extensions` verbs.
+#[derive(Subcommand)]
+pub enum ExtensionsCmd {
+    /// Ensure DuckDB extensions declared by a Protocol or named with `--ext` are vetted,
+    /// installed, and match any top-level `extensions:` SHA-256 pins in `arcform.yaml`.
+    ///
+    /// Never modifies `arcform.yaml` and never opens or creates a Protocol database.
+    /// Exits 0 when every requested extension is ready, 2 when an extension is unvetted
+    /// or fails a pin check, and 1 on offline, install, engine, or input failures.
+    Ensure {
+        /// Optional Protocol directory (where `arcform.yaml` lives). When omitted and no
+        /// `--ext` is given, defaults to the current directory.
+        #[arg(long, value_name = "DIR")]
+        dir: Option<PathBuf>,
+
+        /// Extension name to ensure (repeatable). When omitted, ensures every extension
+        /// declared under step or hook `extensions:` in `arcform.yaml`.
+        #[arg(long = "ext", value_name = "NAME")]
+        ext: Vec<String>,
+
+        /// Verify local readiness without touching the network (same as ARCFORM_OFFLINE=1).
+        #[arg(long)]
+        offline: bool,
+
+        /// Stream lifecycle events as newline-delimited JSON (NDJSON) on stdout.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+/// The `arc secrets` verbs.
+#[derive(Subcommand)]
+pub enum SecretsCmd {
+    /// Check whether secret environment variables declared in arcform.yaml are set in
+    /// the environment or declared dotenv files. Never prints secret values. Exits 0
+    /// when every required secret is present, 1 when any required secret is missing.
+    Check {
+        /// Protocol directory (where arcform.yaml lives).
+        #[arg(long, default_value = ".")]
+        dir: PathBuf,
+
+        /// Evaluate for a named target declared in arcform.yaml's `targets:`.
+        /// Default: ARC_TARGET when set, else no target.
+        #[arg(long, value_name = "NAME")]
+        target: Option<String>,
+
+        /// Set a runtime parameter (repeatable). Format: KEY=VALUE.
+        /// Used with --runnable when evaluating step staleness.
+        #[arg(long = "param", value_name = "KEY=VALUE")]
+        params: Vec<String>,
+
+        /// Require publish steps to publish live (as `arc run --publish`), marking
+        /// publish credentials as required.
+        #[arg(long)]
+        publish: bool,
+
+        /// Check only secrets needed by steps that would run (skipping fresh steps,
+        /// matching `arc run --preflight-assets`).
+        #[arg(long)]
+        runnable: bool,
+
+        /// Treat all steps as runnable (as `arc run --force`), overriding --runnable staleness.
+        #[arg(long)]
+        force: bool,
+
+        /// Print the report as JSON.
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -695,24 +793,46 @@ pub enum ProtocolCmd {
 /// The `arc report` verbs.
 #[derive(Subcommand)]
 pub enum ReportCmd {
-    /// Write report.md beside the protocol: the prose on standard input (the
-    /// answer, its caveats and the next steps), then what arc knows from the run
-    /// contract: how the answer was derived, the charts, and the run. Replaces a
-    /// report already there, keeping both in its history. A protocol that has not
-    /// run is refused, with nothing written.
+    /// Write the protocol's bound Markdown report (`report.md`, or the path in
+    /// `arcform.yaml`'s `report:` field) from `--file`, `--prose`, or standard
+    /// input. Validates syntax, value bindings, table directives, chart embeds,
+    /// and guards against the latest green run and database before writing;
+    /// refuses errors with nothing written and keeps replaced versions in local
+    /// history. Failing `severity: warn` guards write the report and surface a
+    /// warning.
     Write {
-        /// The run whose contract to use; the newest run when left out.
-        #[arg(long)]
-        run: Option<String>,
-
         /// Protocol directory (where arcform.yaml lives).
         #[arg(long, default_value = ".")]
         dir: PathBuf,
 
-        /// Only a run on this target, as `arc run --target` names one: the newest run on
-        /// it, and a run id of another target's run is refused. Default: ARC_TARGET when
-        /// set, else a run on any target. The charts are checked against the database of
-        /// the target the reported run ran on.
+        /// Read the Markdown report from this file instead of standard input.
+        #[arg(long, value_name = "PATH", conflicts_with = "prose")]
+        file: Option<PathBuf>,
+
+        /// Inline Markdown report text instead of reading standard input.
+        #[arg(
+            long,
+            value_name = "TEXT",
+            conflicts_with = "file",
+            allow_hyphen_values = true
+        )]
+        prose: Option<String>,
+
+        /// Validate against this target's database and newest run, as `arc run --target`
+        /// names one. Default: ARC_TARGET when set, else the newest run.
+        #[arg(long, value_name = "NAME")]
+        target: Option<String>,
+    },
+    /// Validate the protocol's bound Markdown report (`report.md`, or the path in
+    /// `arcform.yaml`'s `report:` field) against its run, database, and charts.
+    /// Exits 0 when valid with no failed guards, or non-zero otherwise.
+    Check {
+        /// Protocol directory (where arcform.yaml lives).
+        #[arg(long, default_value = ".")]
+        dir: PathBuf,
+
+        /// Validate against this target's database and newest run, as `arc run --target`
+        /// names one. Default: ARC_TARGET when set, else the newest run.
         #[arg(long, value_name = "NAME")]
         target: Option<String>,
     },
@@ -902,16 +1022,21 @@ pub enum SqlCmd {
     },
     /// Rewrite the model of an existing SQL step in place from new SQL: the step
     /// keeps its name, its place in arcform.yaml and its file. A statement `arc
-    /// sql recognise` reads as an operation is written as that operation's
-    /// generated model, header and operation record included. Any other
-    /// statement, an edit past what the step's operation covers among them, makes
-    /// the file your own SQL with no `-- generated:` line: a `SELECT`
-    /// behind `CREATE OR REPLACE TABLE "<step>" AS`, anything else as typed. A
-    /// script of several statements is written as typed. The SQL may be the
-    /// model's current text, edited: arc's header and its `CREATE OR REPLACE
-    /// TABLE` line are read off first. DuckDB parses the SQL before anything is
-    /// written; the file is replaced atomically and the text it held is kept in
-    /// its history. Runs nothing; `arc run` runs the step.
+    /// sql recognise` reads as an operation (including one preceded by leading
+    /// `LOAD` lines matching the operation's own extensions) is written as that
+    /// operation's generated model, header and operation record included, and
+    /// syncs the operation's own `extensions:` on the step in arcform.yaml while
+    /// keeping any user-declared extensions. Any other statement, an edit past
+    /// what the step's operation covers among them, makes the file your own SQL
+    /// with no `-- generated:` line: a `SELECT` behind `CREATE OR REPLACE TABLE
+    /// "<step>" AS`, anything else as typed, leaving `step.extensions` intact.
+    /// Any other script of several statements (including one with unrelated
+    /// leading `LOAD` lines) is written as typed. The SQL may be the model's
+    /// current text, edited: arc's header, its operation-emitted `LOAD` lines
+    /// and its `CREATE OR REPLACE TABLE` line are read off first. DuckDB parses
+    /// the SQL before anything is written; the file is replaced atomically and
+    /// the text it held is kept in its history. Runs nothing; `arc run` runs the
+    /// step.
     Rewrite {
         /// The new SQL: one statement or a script of several, as typed.
         #[arg(allow_hyphen_values = true)]
@@ -1023,6 +1148,11 @@ pub enum OperationCmd {
         /// Protocol directory (where arcform.yaml lives).
         #[arg(long, default_value = ".")]
         dir: PathBuf,
+
+        /// Print the recorded step (`step`, `model`, `notes`, and `extensions`
+        /// when non-empty) as JSON instead of text.
+        #[arg(long)]
+        json: bool,
     },
     /// Print what a step was recorded as, as JSON: the operation, the tables it
     /// reads and the arguments it was recorded with, read from the record its
@@ -2073,7 +2203,7 @@ fn state_backend_for_run(
 
 /// Execute the `arc run` command.
 #[allow(clippy::too_many_arguments)]
-pub fn run_pipeline(
+fn run_pipeline_with_scrubber(
     dir: &Path,
     force: bool,
     publish: bool,
@@ -2083,6 +2213,8 @@ pub fn run_pipeline(
     target: Option<&str>,
     raw_inputs: &[String],
     mut overrides: crate::runner::RunOverrides,
+    secrets_input: Option<crate::secrets::SecretInput>,
+    scrubber_out: Option<&mut Option<crate::secrets::SecretScrubber>>,
 ) -> Result<()> {
     let cli_params = crate::runner::parse_params(raw_params)?;
     let startup_cwd = std::env::current_dir()?;
@@ -2116,7 +2248,7 @@ pub fn run_pipeline(
     manifest.select_target(dir, target)?;
     let engine = DuckDbEngine;
     let state = state_backend_for_run(&manifest, dir, overrides.db_override.as_deref())?;
-    crate::runner::run_with_overrides(
+    crate::runner::run_with_overrides_and_scrubber(
         dir,
         &engine,
         &state,
@@ -2127,6 +2259,8 @@ pub fn run_pipeline(
         assets,
         target,
         overrides,
+        secrets_input,
+        scrubber_out,
     )
 }
 
@@ -2387,12 +2521,39 @@ pub(crate) fn declared_author() -> Option<&'static str> {
     DECLARED_AUTHOR.get().and_then(Option::as_deref)
 }
 
+/// CLI dispatch failure carrying an optional [`crate::secrets::SecretScrubber`] so
+/// `cli_main` can scrub final terminal diagnostics and `ARC_ERROR_FILE`.
+pub(crate) struct CliError {
+    pub(crate) error: Error,
+    pub(crate) scrubber: Option<crate::secrets::SecretScrubber>,
+    pub(crate) exit_code_override: Option<i32>,
+}
+
 /// Dispatch CLI commands.
-pub fn dispatch(cli: Cli) -> Result<()> {
+pub(crate) fn dispatch(cli: Cli) -> std::result::Result<(), Box<CliError>> {
+    let mut scrubber: Option<crate::secrets::SecretScrubber> = None;
+    let mut exit_code_override: Option<i32> = None;
+    dispatch_inner(cli, &mut scrubber, &mut exit_code_override).map_err(|error| {
+        Box::new(CliError {
+            error,
+            scrubber,
+            exit_code_override,
+        })
+    })
+}
+
+fn dispatch_inner(
+    cli: Cli,
+    scrubber_out: &mut Option<crate::secrets::SecretScrubber>,
+    exit_code_override: &mut Option<i32>,
+) -> Result<()> {
     let verbose = cli.verbose || std::env::var_os(VERBOSE_ENV).is_some();
     let _ = DECLARED_AUTHOR.set(cli.author.clone());
     match cli.command {
-        Commands::Shell { command } => std::process::exit(crate::shell::run(&command)),
+        Commands::Shell {
+            command,
+            readonly_vars,
+        } => std::process::exit(crate::shell::run(&command, &readonly_vars)),
         Commands::Init {
             name,
             from_descriptor,
@@ -2426,6 +2587,8 @@ pub fn dispatch(cli: Cli) -> Result<()> {
             no_notify,
             source_dir,
             db,
+            secrets_stdin,
+            secrets_file,
         } => {
             if preflight_assets {
                 let cli_params = crate::runner::parse_params(&params)?;
@@ -2436,9 +2599,22 @@ pub fn dispatch(cli: Cli) -> Result<()> {
                     crate::runner::preflight_assets(&dir, force, &cli_params, target.as_deref())?;
                 print_preflight(&report, json, &mut std::io::stdout())
             } else {
+                // Read explicit secrets BEFORE `enter_protocol_dir` changes cwd, so a relative
+                // `--secrets-file` path resolves from the caller's working directory.
+                let secrets_input = if secrets_stdin {
+                    Some(crate::secrets::SecretInput::from_stdin()?)
+                } else if let Some(ref path) = secrets_file {
+                    Some(crate::secrets::SecretInput::from_file(path)?)
+                } else {
+                    None
+                };
+                if let Some(ref input) = secrets_input {
+                    *scrubber_out = Some(crate::secrets::SecretScrubber::from_secret_input(input));
+                }
                 let assets = crate::runner::AssetRunOptions {
                     download_assets,
                     no_download: no_download_assets || offline,
+                    offline,
                     verify_assets,
                 };
                 let target = crate::manifest::chosen_target(target);
@@ -2449,7 +2625,7 @@ pub fn dispatch(cli: Cli) -> Result<()> {
                     source_dir,
                     db_override: db,
                 };
-                run_pipeline(
+                run_pipeline_with_scrubber(
                     &dir,
                     force,
                     publish,
@@ -2459,6 +2635,8 @@ pub fn dispatch(cli: Cli) -> Result<()> {
                     target.as_deref(),
                     &inputs,
                     overrides,
+                    secrets_input,
+                    Some(scrubber_out),
                 )
             }
         }
@@ -2491,6 +2669,330 @@ pub fn dispatch(cli: Cli) -> Result<()> {
         Commands::Table { cmd } => dispatch_table(cmd, &mut std::io::stdout()),
         Commands::Skills { cmd } => dispatch_skills(cmd, &mut std::io::stdout()),
         Commands::Assets { cmd } => dispatch_assets(cmd, &mut std::io::stdout()),
+        Commands::Secrets { cmd } => dispatch_secrets(cmd, &mut std::io::stdout()),
+        Commands::Extensions { cmd } => {
+            dispatch_extensions(cmd, &mut std::io::stdout(), exit_code_override)
+        }
+    }
+}
+
+/// Execute an `arc extensions` verb.
+fn dispatch_extensions(
+    cmd: ExtensionsCmd,
+    out: &mut impl Write,
+    exit_code_override: &mut Option<i32>,
+) -> Result<()> {
+    match cmd {
+        ExtensionsCmd::Ensure {
+            dir,
+            ext,
+            offline,
+            json,
+        } => {
+            let result =
+                ensure_extensions_inner(dir.as_deref(), &ext, offline, json, &DuckDbEngine, out);
+            match result {
+                Ok(()) => {
+                    if json {
+                        emit_ensure_done(out, true);
+                    }
+                    Ok(())
+                }
+                Err(err) => {
+                    if json {
+                        emit_ensure_done(out, false);
+                    }
+                    *exit_code_override = Some(match &err {
+                        Error::ExtensionRefused { .. } | Error::ExtensionPinRefused { .. } => 2,
+                        _ => 1,
+                    });
+                    Err(err)
+                }
+            }
+        }
+    }
+}
+
+fn ensure_extensions_inner(
+    dir: Option<&Path>,
+    ext: &[String],
+    offline: bool,
+    json: bool,
+    engine: &dyn Engine,
+    out: &mut impl Write,
+) -> Result<()> {
+    let (manifest, requested) = if ext.is_empty() {
+        let target_dir = dir.unwrap_or_else(|| Path::new("."));
+        let manifest = Manifest::load(target_dir)?;
+        let declared = crate::manifest::protocol_declared_extensions(&manifest);
+        (Some(manifest), declared)
+    } else {
+        let manifest = match dir {
+            Some(target_dir) => {
+                if !target_dir.is_dir() {
+                    return Err(Error::FileRead {
+                        path: target_dir.to_path_buf(),
+                        source: std::io::Error::new(
+                            std::io::ErrorKind::NotFound,
+                            "protocol directory not found",
+                        ),
+                    });
+                }
+                match Manifest::load(target_dir) {
+                    Ok(m) => Some(m),
+                    Err(Error::ManifestNotFound) => None,
+                    Err(e) => return Err(e),
+                }
+            }
+            None => None,
+        };
+        (manifest, ext.to_vec())
+    };
+
+    if requested.is_empty() {
+        if !json {
+            writeln!(out, "No DuckDB extensions declared.")?;
+        }
+        return Ok(());
+    }
+
+    let info = engine.preflight()?;
+    let allow_untested = crate::engine::untested_engine_allowed();
+    let version_warnings = crate::runner::check_engine_version(
+        info.version.as_ref(),
+        manifest.as_ref().and_then(|m| m.engine_version.as_deref()),
+        allow_untested,
+    )?;
+    for warning in &version_warnings {
+        terminal::eprintln_warning(warning);
+    }
+
+    let empty_pins = crate::engine::ExtensionPins::new();
+    let pins = manifest
+        .as_ref()
+        .map(|m| &m.extensions)
+        .unwrap_or(&empty_pins);
+    let extensions_offline = offline || crate::local_assets::run_plan::offline_from_env();
+    let style = terminal::Style::stdout();
+    let mut attempted_third_party_install = false;
+
+    let ensured = crate::engine::ensure_declared_extensions(
+        engine,
+        &requested,
+        pins,
+        info.version.as_ref(),
+        extensions_offline,
+        |event| {
+            if let crate::engine::EnsureEvent::Installing { source, .. } = &event
+                && *source != crate::extension_meta::ExtensionSource::Core
+            {
+                attempted_third_party_install = true;
+            }
+            if let crate::engine::EnsureEvent::Ready(outcome) = &event {
+                for warning in &outcome.warnings {
+                    terminal::eprintln_warning(warning);
+                }
+            }
+            if json {
+                emit_ensure_event_json(out, &event);
+            } else {
+                emit_ensure_event_plain(out, style, &event);
+            }
+        },
+    );
+
+    if let Some(dev_build) = &info.dev_build
+        && attempted_third_party_install
+    {
+        terminal::eprintln_warning(format!(
+            "this DuckDB build ({dev_build}) cannot download community extensions, and \
+             DuckDB's own release build can. {}",
+            crate::engine::release_install_fix()
+        ));
+    }
+
+    let (_outcomes, _pinned, _warnings) = ensured?;
+    Ok(())
+}
+
+fn emit_ensure_event_json(out: &mut dyn Write, event: &crate::engine::EnsureEvent) {
+    let payload = match event {
+        crate::engine::EnsureEvent::Checking { extension, source } => serde_json::json!({
+            "event": "checking",
+            "extension": extension,
+            "source": source.alias(),
+        }),
+        crate::engine::EnsureEvent::Installing { extension, source } => serde_json::json!({
+            "event": "installing",
+            "extension": extension,
+            "source": source.alias(),
+        }),
+        crate::engine::EnsureEvent::Ready(outcome) => {
+            let status = match outcome.status {
+                crate::engine::ExtensionEnsureStatus::AlreadyInstalled => "already_installed",
+                crate::engine::ExtensionEnsureStatus::Installed => "installed",
+                crate::engine::ExtensionEnsureStatus::StaticallyLinked => "statically_linked",
+            };
+            let install_path = outcome
+                .install_path
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned());
+            serde_json::json!({
+                "event": "ready",
+                "extension": outcome.name,
+                "source": outcome.source.alias(),
+                "status": status,
+                "install_path": install_path,
+                "pinned": outcome.pinned,
+                "sha256": outcome.sha256,
+            })
+        }
+        crate::engine::EnsureEvent::Refused {
+            extension,
+            code,
+            message,
+        } => {
+            let code = match code {
+                crate::engine::EnsureRefusalCode::Unvetted => "unvetted",
+                crate::engine::EnsureRefusalCode::PinMismatch => "pin_mismatch",
+                crate::engine::EnsureRefusalCode::InstallFailed => "install_failed",
+                crate::engine::EnsureRefusalCode::OfflineMissing => "offline_missing",
+            };
+            serde_json::json!({
+                "event": "refused",
+                "extension": extension,
+                "code": code,
+                "message": message,
+            })
+        }
+    };
+    if let Ok(line) = serde_json::to_string(&payload) {
+        let _ = writeln!(out, "{line}");
+        let _ = out.flush();
+    }
+}
+
+fn emit_ensure_done(out: &mut dyn Write, ok: bool) {
+    let payload = serde_json::json!({
+        "event": "done",
+        "ok": ok,
+    });
+    if let Ok(line) = serde_json::to_string(&payload) {
+        let _ = writeln!(out, "{line}");
+        let _ = out.flush();
+    }
+}
+
+fn emit_ensure_event_plain(
+    out: &mut dyn Write,
+    style: terminal::Style,
+    event: &crate::engine::EnsureEvent,
+) {
+    if let crate::engine::EnsureEvent::Ready(outcome) = event {
+        let (tone, verb, status) = match outcome.status {
+            crate::engine::ExtensionEnsureStatus::StaticallyLinked => {
+                (VerbTone::Skipped, "Ready", "statically linked")
+            }
+            crate::engine::ExtensionEnsureStatus::AlreadyInstalled => {
+                (VerbTone::Skipped, "Ready", "already installed")
+            }
+            crate::engine::ExtensionEnsureStatus::Installed => {
+                (VerbTone::Done, "Installed", "installed")
+            }
+        };
+        let detail = if outcome.pinned {
+            format!("({status}, {}, pinned)", outcome.source.alias())
+        } else {
+            format!("({status}, {})", outcome.source.alias())
+        };
+        let _ = writeln!(
+            out,
+            "{}",
+            terminal::format_verb_line(style, tone, verb, &outcome.name, Some(&detail), None)
+        );
+        let _ = out.flush();
+    }
+}
+
+/// Execute an `arc secrets` verb.
+fn dispatch_secrets(cmd: SecretsCmd, out: &mut impl Write) -> Result<()> {
+    match cmd {
+        SecretsCmd::Check {
+            dir,
+            target,
+            params,
+            publish,
+            runnable,
+            force,
+            json,
+        } => {
+            let cli_params = crate::runner::parse_params(&params)?;
+            let target = crate::manifest::chosen_target(target);
+            enter_protocol_dir(&dir)?;
+            let dir = std::env::current_dir()?;
+            let report = crate::runner::check_secrets(
+                &dir,
+                target.as_deref(),
+                &cli_params,
+                publish,
+                runnable,
+                force,
+            )?;
+            if json {
+                let encoded =
+                    serde_json::to_string_pretty(&report).map_err(std::io::Error::other)?;
+                writeln!(out, "{encoded}")?;
+            } else if report.secrets.is_empty() {
+                writeln!(out, "No secrets declared in arcform.yaml.")?;
+            } else {
+                for entry in &report.secrets {
+                    let status = if entry.present {
+                        let source = match entry.source {
+                            Some(crate::secrets::SecretSourceKind::ProcessEnv) => "process_env",
+                            Some(crate::secrets::SecretSourceKind::SecretsStdin) => "secrets_stdin",
+                            Some(crate::secrets::SecretSourceKind::SecretsFile) => "secrets_file",
+                            Some(crate::secrets::SecretSourceKind::Dotenv) => "dotenv",
+                            None => "set",
+                        };
+                        format!("ok ({source})")
+                    } else if entry.required {
+                        "MISSING (required)".to_string()
+                    } else {
+                        "unset (optional)".to_string()
+                    };
+                    let where_list: Vec<&str> = entry
+                        .consumers
+                        .iter()
+                        .map(|c| c.where_used.as_str())
+                        .collect();
+                    writeln!(
+                        out,
+                        "  {}  {}  [{}]",
+                        entry.env_var,
+                        status,
+                        where_list.join(", ")
+                    )?;
+                }
+            }
+            if !report.missing_required.is_empty() {
+                let missing = report
+                    .secrets
+                    .iter()
+                    .filter(|s| s.required && !s.present)
+                    .map(|s| {
+                        let consumers: Vec<&str> =
+                            s.consumers.iter().map(|c| c.where_used.as_str()).collect();
+                        if consumers.is_empty() {
+                            s.env_var.clone()
+                        } else {
+                            format!("{} (needed by {})", s.env_var, consumers.join(", "))
+                        }
+                    })
+                    .collect();
+                return Err(Error::MissingSecrets { missing });
+            }
+            Ok(())
+        }
     }
 }
 
@@ -3373,6 +3875,9 @@ fn format_protocol_reading_summary(reading: &crate::protocol_reading::ProtocolRe
         if let Some(op) = &step.operator {
             details.push(format!("{}@{}", op.name, op.version));
         }
+        if let Some(connection) = &step.connection {
+            details.push(format!("on {connection}"));
+        }
         if !step.statements.is_empty() {
             let suffix = if step.statements.len() == 1 { "" } else { "s" };
             details.push(format!("{} statement{suffix}", step.statements.len()));
@@ -3396,6 +3901,22 @@ fn format_protocol_reading_summary(reading: &crate::protocol_reading::ProtocolRe
             let _ = writeln!(out, "  {} [{}]", step.name, kind);
         } else {
             let _ = writeln!(out, "  {} [{}]: {}", step.name, kind, details.join("; "));
+        }
+    }
+    if !reading.connections.is_empty() {
+        let _ = writeln!(out, "connections ({}):", reading.connections.len());
+        for connection in &reading.connections {
+            let access = if connection.read_only {
+                "read-only"
+            } else {
+                "read-write"
+            };
+            let _ = writeln!(
+                out,
+                "  {} ({}, {access})",
+                connection.name,
+                connection.r#type.canonical_name()
+            );
         }
     }
     if !reading.assets.is_empty() {
@@ -3427,27 +3948,98 @@ fn format_protocol_reading_summary(reading: &crate::protocol_reading::ProtocolRe
     out
 }
 
-/// Execute an `arc report` verb: the prose is read from `input` whole, and a
-/// refusal is the error with nothing written.
+/// Execute an `arc report` verb: `write` reads bound Markdown from `--file`,
+/// `--prose`, or `input` whole, validates it, and writes it with nothing
+/// appended; `check` validates the configured report on disk.
 fn dispatch_report(
     cmd: ReportCmd,
     input: &mut impl std::io::Read,
     out: &mut impl Write,
 ) -> Result<()> {
     match cmd {
-        ReportCmd::Write { run, dir, target } => {
+        ReportCmd::Write {
+            dir,
+            file,
+            prose,
+            target,
+        } => {
             let target = crate::manifest::chosen_target(target);
-            let mut prose = String::new();
-            input.read_to_string(&mut prose)?;
-            let path = crate::report::write_report(
-                &dir,
-                &prose,
-                run.as_deref(),
-                target.as_deref(),
-                &open_history()?,
-            )?;
-            writeln!(out, "wrote {} in {}", path.display(), dir.display())?;
+            let markdown = if let Some(path) = file {
+                fs::read_to_string(&path).map_err(|e| Error::FileRead { path, source: e })?
+            } else if let Some(text) = prose {
+                text
+            } else {
+                let mut buf = String::new();
+                input.read_to_string(&mut buf)?;
+                buf
+            };
+            let written =
+                crate::report::write_report(&dir, &markdown, target.as_deref(), &open_history()?)?;
+            writeln!(out, "wrote {} in {}", written.path.display(), dir.display())?;
+            for warning in &written.warnings {
+                writeln!(out, "warning: {warning}")?;
+            }
             Ok(())
+        }
+        ReportCmd::Check { dir, target } => {
+            let target = crate::manifest::chosen_target(target);
+            let result = crate::report_resolve::check_report_for_target(&dir, target.as_deref())?;
+            let noun = |n: usize, one: &str, many: &str| {
+                if n == 1 {
+                    format!("{n} {one}")
+                } else {
+                    format!("{n} {many}")
+                }
+            };
+            writeln!(
+                out,
+                "checked {}, {}, {}",
+                noun(result.bindings_checked, "binding", "bindings"),
+                noun(result.charts_checked, "chart", "charts"),
+                noun(result.guards_checked, "guard", "guards"),
+            )?;
+            for diag in &result.diagnostics {
+                let label = match diag.severity {
+                    crate::report_resolve::DiagnosticSeverity::Error => "error",
+                    crate::report_resolve::DiagnosticSeverity::Warning => "warning",
+                };
+                writeln!(out, "{label}: {}", crate::report::format_diagnostic(diag))?;
+            }
+            if !result.has_errors() {
+                return Ok(());
+            }
+            let error_count = result
+                .diagnostics
+                .iter()
+                .filter(|d| d.severity == crate::report_resolve::DiagnosticSeverity::Error)
+                .count();
+            let guard_names: Vec<&str> = result
+                .failed_guards
+                .iter()
+                .filter_map(|g| match g {
+                    crate::report_resolve::GuardStatus::Passed => None,
+                    crate::report_resolve::GuardStatus::Failed { name, .. }
+                    | crate::report_resolve::GuardStatus::NotRun { name } => Some(name.as_str()),
+                })
+                .collect();
+            if !guard_names.is_empty() {
+                writeln!(out, "failed guards: {}", guard_names.join(", "))?;
+            }
+            let mut parts = Vec::new();
+            if error_count > 0 {
+                parts.push(noun(error_count, "error", "errors"));
+            }
+            if !guard_names.is_empty() {
+                parts.push(format!(
+                    "{} ({})",
+                    noun(guard_names.len(), "failed guard", "failed guards"),
+                    guard_names.join(", ")
+                ));
+            }
+            Err(Error::Io(std::io::Error::other(format!(
+                "report check failed: {}",
+                parts.join(" and ")
+            ))))
         }
     }
 }
@@ -3518,6 +4110,7 @@ fn dispatch_operation(cmd: OperationCmd, out: &mut impl Write) -> Result<()> {
             args,
             description,
             dir,
+            json,
         } => {
             // `--arg` gives strings; an argument the operation types `integer`
             // is turned into one here, as `arc mcp`'s JSON gives it. `--read`
@@ -3535,7 +4128,7 @@ fn dispatch_operation(cmd: OperationCmd, out: &mut impl Write) -> Result<()> {
                 arguments: &arguments,
                 description: description.as_deref(),
             };
-            operation_record(&dir, &request, &history, out)
+            operation_record(&dir, &request, &history, json, out)
         }
         OperationCmd::Read { step, dir } => {
             let answer = crate::record::read_step(&dir, &step)?;
@@ -3790,9 +4383,14 @@ fn operation_record(
     dir: &Path,
     request: &crate::record::OperationRequest,
     history: &LocalHistory,
+    json: bool,
     out: &mut impl Write,
 ) -> Result<()> {
     let recorded = crate::record::record_operation(dir, request, history)?;
+    if json {
+        writeln!(out, "{:#}", recorded.to_json(request.name))?;
+        return Ok(());
+    }
     writeln!(
         out,
         "recorded step {} as {} in {} — `arc run` runs it",
@@ -5082,7 +5680,8 @@ mod tests {
             arguments: &arguments,
             description: None,
         };
-        let err = operation_record(&dir, &request, &history, &mut FailingWriter).unwrap_err();
+        let err =
+            operation_record(&dir, &request, &history, false, &mut FailingWriter).unwrap_err();
         assert!(err.to_string().contains("stdout is closed"), "{err}");
     }
 
@@ -5160,6 +5759,54 @@ mod tests {
         }
     }
 
+    // A step on a connection says so, and the Protocol's connections are listed by name,
+    // type and access.
+    #[test]
+    fn protocol_reading_summary_names_connections() {
+        use crate::connection::{ConnectionDescriptor, ConnectionType};
+        use crate::protocol_reading::{Declared, ProtocolReading, StepKind, StepReading};
+
+        let descriptor = |name: &str, r#type, read_only| ConnectionDescriptor {
+            name: name.to_string(),
+            r#type,
+            read_only,
+            host: None,
+            port: None,
+            database: None,
+            schema: None,
+            path: None,
+            options: Default::default(),
+        };
+        let reading = ProtocolReading {
+            name: "shop".to_string(),
+            steps: vec![StepReading {
+                name: "recent".to_string(),
+                kind: StepKind::Sql,
+                operator: None,
+                statements: Vec::new(),
+                reads: vec!["app_db.orders".to_string()],
+                creates: vec!["recent".to_string()],
+                changes: Vec::new(),
+                sources: Vec::new(),
+                depends_on: Declared::Absent,
+                produces: Declared::Absent,
+                connection: Some("app_db".to_string()),
+            }],
+            assets: Vec::new(),
+            warnings: Vec::new(),
+            connections: vec![
+                descriptor("app_db", ConnectionType::Postgres, true),
+                descriptor("crm", ConnectionType::Sqlite, false),
+            ],
+        };
+        assert_eq!(
+            format_protocol_reading_summary(&reading),
+            "protocol: shop\nsteps (1):\n  \
+             recent [sql]: on app_db; reads app_db.orders; creates recent\n\
+             connections (2):\n  app_db (postgres, read-only)\n  crm (sqlite, read-write)\n"
+        );
+    }
+
     #[test]
     fn write_protocol_reading_summary_renders_all_step_kinds_assets_and_warnings() {
         use crate::protocol_reading::{
@@ -5172,6 +5819,7 @@ mod tests {
             steps: Vec::new(),
             assets: Vec::new(),
             warnings: Vec::new(),
+            connections: Vec::new(),
         };
         assert_eq!(
             format_protocol_reading_summary(&empty),
@@ -5203,6 +5851,7 @@ mod tests {
                     sources: Vec::new(),
                     depends_on: Declared::Absent,
                     produces: Declared::Absent,
+                    connection: None,
                 },
                 StepReading {
                     name: "load".to_string(),
@@ -5215,6 +5864,7 @@ mod tests {
                     sources: Vec::new(),
                     depends_on: Declared::Absent,
                     produces: Declared::Absent,
+                    connection: None,
                 },
                 StepReading {
                     name: "patch".to_string(),
@@ -5230,6 +5880,7 @@ mod tests {
                         "items".to_string(),
                     ]),
                     produces: Declared::Empty,
+                    connection: None,
                 },
                 StepReading {
                     name: "export".to_string(),
@@ -5246,6 +5897,7 @@ mod tests {
                     sources: Vec::new(),
                     depends_on: Declared::Absent,
                     produces: Declared::Names(vec!["orders.parquet".to_string()]),
+                    connection: None,
                 },
                 StepReading {
                     name: "note".to_string(),
@@ -5258,6 +5910,7 @@ mod tests {
                     sources: Vec::new(),
                     depends_on: Declared::Empty,
                     produces: Declared::Absent,
+                    connection: None,
                 },
                 StepReading {
                     name: "verify".to_string(),
@@ -5270,6 +5923,7 @@ mod tests {
                     sources: Vec::new(),
                     depends_on: Declared::Absent,
                     produces: Declared::Absent,
+                    connection: None,
                 },
                 StepReading {
                     name: "count".to_string(),
@@ -5282,6 +5936,7 @@ mod tests {
                     sources: Vec::new(),
                     depends_on: Declared::Absent,
                     produces: Declared::Absent,
+                    connection: None,
                 },
             ],
             assets: vec![
@@ -5299,6 +5954,7 @@ mod tests {
                 },
             ],
             warnings: vec!["step 'load': unread statement".to_string()],
+            connections: Vec::new(),
         };
         assert_eq!(
             format_protocol_reading_summary(&full),
@@ -5397,5 +6053,77 @@ warning: step 'load': unread statement
         state.init().unwrap();
         assert!(isolated_db.is_file());
         assert!(!proto.path().join("manifest.duckdb").exists());
+    }
+
+    #[test]
+    fn test_report_subcommands_parse_and_reject_removed_run_flag() {
+        let cli = Cli::try_parse_from(["arc", "report", "write"]).unwrap();
+        match cli.command {
+            Commands::Report {
+                cmd:
+                    ReportCmd::Write {
+                        dir,
+                        file,
+                        prose,
+                        target,
+                    },
+            } => {
+                assert_eq!(dir, PathBuf::from("."));
+                assert_eq!(file, None);
+                assert_eq!(prose, None);
+                assert_eq!(target, None);
+            }
+            _ => panic!("expected Report/Write"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "arc", "report", "write", "--dir", "p", "--file", "draft.md", "--target", "prod",
+        ])
+        .unwrap();
+        match cli.command {
+            Commands::Report {
+                cmd:
+                    ReportCmd::Write {
+                        dir,
+                        file,
+                        prose,
+                        target,
+                    },
+            } => {
+                assert_eq!(dir, PathBuf::from("p"));
+                assert_eq!(file, Some(PathBuf::from("draft.md")));
+                assert_eq!(prose, None);
+                assert_eq!(target.as_deref(), Some("prod"));
+            }
+            _ => panic!("expected Report/Write"),
+        }
+
+        assert!(
+            Cli::try_parse_from([
+                "arc",
+                "report",
+                "write",
+                "--prose",
+                "---\ntitle: Brief\n---\nBody\n"
+            ])
+            .is_ok()
+        );
+        assert!(
+            Cli::try_parse_from(["arc", "report", "write", "--file", "a.md", "--prose", "b"])
+                .is_err()
+        );
+        assert!(Cli::try_parse_from(["arc", "report", "write", "--run", "r1"]).is_err());
+
+        let cli = Cli::try_parse_from(["arc", "report", "check", "--dir", "p", "--target", "prod"])
+            .unwrap();
+        match cli.command {
+            Commands::Report {
+                cmd: ReportCmd::Check { dir, target },
+            } => {
+                assert_eq!(dir, PathBuf::from("p"));
+                assert_eq!(target.as_deref(), Some("prod"));
+            }
+            _ => panic!("expected Report/Check"),
+        }
     }
 }

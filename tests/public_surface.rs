@@ -49,7 +49,7 @@ use std::path::{Path, PathBuf};
 
 /// Every type, constant and function `arcform::spec` re-exports, and the module that
 /// owns it. An `impl` on any of these names may only appear in its owning file.
-const EXPORTED: [(&str, &str); 83] = [
+const EXPORTED: [(&str, &str); 143] = [
     ("Manifest", "manifest.rs"),
     ("Step", "manifest.rs"),
     ("Severity", "manifest.rs"),
@@ -70,6 +70,26 @@ const EXPORTED: [(&str, &str); 83] = [
     ("AssetOverride", "manifest.rs"),
     ("PackPin", "manifest.rs"),
     ("MANIFEST_FILENAME", "manifest.rs"),
+    ("protocol_declared_extensions", "manifest.rs"),
+    // Read-only vetted DuckDB extension metadata and Query.Farm pinned key fingerprints.
+    ("ExtensionSource", "extension_meta.rs"),
+    ("VettedExtensionInfo", "extension_meta.rs"),
+    ("vetted_extensions", "extension_meta.rs"),
+    ("QUERY_FARM_PREFIX", "extension_meta.rs"),
+    ("QUERY_FARM_KEY_FINGERPRINTS", "extension_meta.rs"),
+    // Named connections to databases other than the Protocol's own.
+    ("Connection", "connection.rs"),
+    ("ConnectionType", "connection.rs"),
+    // The pure session prelude that attaches those connections in a DuckDB process.
+    ("connection_prelude", "connection/prelude.rs"),
+    ("PreludeMode", "connection/prelude.rs"),
+    ("PreludeOptions", "connection/prelude.rs"),
+    ("ConnectionPrelude", "connection/prelude.rs"),
+    ("PreludeTempFile", "connection/prelude.rs"),
+    ("RequiredExtension", "connection/prelude.rs"),
+    ("SkippedConnection", "connection/prelude.rs"),
+    ("ConnectionDescriptor", "connection/prelude.rs"),
+    ("IMPLICIT_ENGINE_ALIAS", "connection/prelude.rs"),
     ("Precondition", "precondition.rs"),
     ("ModifiedAfterConfig", "precondition.rs"),
     ("FreshConfig", "precondition.rs"),
@@ -150,6 +170,52 @@ const EXPORTED: [(&str, &str); 83] = [
     ("StatementReading", "protocol_reading.rs"),
     ("Declared", "protocol_reading.rs"),
     ("AssetReading", "protocol_reading.rs"),
+    // Parsing a Protocol-bound Markdown report and extracting its dependencies.
+    ("DEFAULT_REPORT_FILENAME", "report_parse.rs"),
+    ("report_path", "report_parse.rs"),
+    ("ReportFrontmatter", "report_parse.rs"),
+    ("ValueRef", "report_parse.rs"),
+    ("LookupLiteral", "report_parse.rs"),
+    ("RunField", "report_parse.rs"),
+    ("ValueFormat", "report_parse.rs"),
+    ("ValueBinding", "report_parse.rs"),
+    ("TableDirective", "report_parse.rs"),
+    ("ChartEmbed", "report_parse.rs"),
+    ("ReportNode", "report_parse.rs"),
+    ("ParsedReport", "report_parse.rs"),
+    ("ReportDependencies", "report_parse.rs"),
+    ("parse_report", "report_parse.rs"),
+    ("report_dependencies", "report_parse.rs"),
+    // Validating and resolving a Protocol-bound Markdown report.
+    ("SummaryStep", "report_resolve.rs"),
+    ("SummaryAsset", "report_resolve.rs"),
+    ("SummaryCheck", "report_resolve.rs"),
+    ("RunSummary", "report_resolve.rs"),
+    ("run_summary", "report_resolve.rs"),
+    ("TableSource", "report_resolve.rs"),
+    ("GuardStatus", "report_resolve.rs"),
+    ("ResolvedTable", "report_resolve.rs"),
+    ("ResolvedChart", "report_resolve.rs"),
+    ("ResolvedBlock", "report_resolve.rs"),
+    ("ResolvedReport", "report_resolve.rs"),
+    ("DiagnosticSeverity", "report_resolve.rs"),
+    ("ReportDiagnostic", "report_resolve.rs"),
+    ("ReportCheckResult", "report_resolve.rs"),
+    ("check_report", "report_resolve.rs"),
+    ("check_report_markdown", "report_resolve.rs"),
+    ("resolve_report", "report_resolve.rs"),
+    // Local secrets management: manifest service secrets, discovery, and DuckDB prelude builder.
+    ("ServiceSecret", "secrets.rs"),
+    ("ServiceSecretType", "secrets.rs"),
+    ("SecretRequirement", "secrets.rs"),
+    ("SecretConsumer", "secrets.rs"),
+    ("DeclaredSecret", "secrets.rs"),
+    ("SecretSourceKind", "secrets.rs"),
+    ("RequiredSecretExtension", "secrets.rs"),
+    ("SecretPreludeOptions", "secrets.rs"),
+    ("SecretPrelude", "secrets.rs"),
+    ("required_secrets", "secrets.rs"),
+    ("build_secret_prelude", "secrets.rs"),
     ("Error", "error.rs"),
     ("Result", "error.rs"),
 ];
@@ -169,7 +235,7 @@ const WORDS_EXPORTED: [(&str, &str); 7] = [
 
 /// Every module file in the crate. Frozen so a new one cannot be added without
 /// passing under the checks below.
-const MODULE_FILES: [&str; 89] = [
+const MODULE_FILES: [&str; 96] = [
     "asset.rs",
     "asset_kind.rs",
     // Who made a version, and the configuration file that names the explorer.
@@ -179,6 +245,14 @@ const MODULE_FILES: [&str; 89] = [
     // Reads a check or measure step's file as one query. Private to the crate.
     "check.rs",
     "cli.rs",
+    // The `connections:` schema and its validation: named databases a Protocol reads
+    // from, holding the names of credential variables and never their values.
+    "connection.rs",
+    // Reads a passthrough step's query in its connection's dialect and writes the DuckDB
+    // SQL that runs it there. Private to the crate.
+    "connection/passthrough.rs",
+    // The pure session prelude that attaches those connections in a DuckDB process.
+    "connection/prelude.rs",
     "contract.rs",
     // Reads a DuckDB SQL step from DuckDB 2.0's own parse of it. Private to the crate.
     "duckdb_lineage.rs",
@@ -188,6 +262,8 @@ const MODULE_FILES: [&str; 89] = [
     "edit.rs",
     "engine.rs",
     "error.rs",
+    // Read-only vetted DuckDB extension metadata and Query.Farm pinned key fingerprints.
+    "extension_meta.rs",
     // The shared fetch cache: one transfer per URL however many Protocols want it.
     // Private to the crate — a store is a run-time facility, not a schema.
     "fetch_cache.rs",
@@ -291,10 +367,17 @@ const MODULE_FILES: [&str; 89] = [
     "remote_freshness.rs",
     // The report `arc report write` writes beside a Protocol. Private to the crate.
     "report.rs",
+    // Parser and dependency extraction for Protocol-bound Markdown reports.
+    "report_parse.rs",
+    // Validator, offline RunSummary, and resolver for Protocol-bound Markdown reports.
+    "report_resolve.rs",
     "runner.rs",
     // The in-memory DuckDB the DuckLake code opens, with scan read-ahead off.
     // Private to the crate.
     "scratch_duckdb.rs",
+    // Local secrets management: service secret declarations, discovery, and DuckDB
+    // CREATE TEMP SECRET prelude builder. Private runtime helpers stay pub(crate).
+    "secrets.rs",
     // The shell every `command:` runs on (brush, pinned) and `arc shell`. Private to
     // the crate.
     "shell.rs",
@@ -337,7 +420,7 @@ const MODULE_FILES: [&str; 89] = [
 /// `src/spec.rs`: editing an existing spec goes through the write path, which splices
 /// original bytes and never re-serialises. This freeze keeps any change to that
 /// arrangement a deliberate, version-visible act instead of a silent drift.
-const FROZEN_DERIVES: [(&str, &str, &[&str]); 56] = [
+const FROZEN_DERIVES: [(&str, &str, &[&str]); 100] = [
     (
         "words.rs",
         "Alias",
@@ -558,6 +641,77 @@ const FROZEN_DERIVES: [(&str, &str, &[&str]); 56] = [
         "Precondition",
         &["Debug", "Clone", "Serialize", "Deserialize"],
     ),
+    (
+        "connection.rs",
+        "ConnectionType",
+        &[
+            "Debug",
+            "Clone",
+            "Copy",
+            "PartialEq",
+            "Eq",
+            "Serialize",
+            "Deserialize",
+        ],
+    ),
+    (
+        "connection.rs",
+        "Connection",
+        &[
+            "Debug",
+            "Clone",
+            "PartialEq",
+            "Eq",
+            "Serialize",
+            "Deserialize",
+        ],
+    ),
+    // The prelude's values are plain data a caller builds, inspects and runs. Only the
+    // descriptor is serde: it is what a run records of a connection.
+    (
+        "connection/prelude.rs",
+        "PreludeMode",
+        &["Debug", "Clone", "Copy", "PartialEq", "Eq"],
+    ),
+    (
+        "connection/prelude.rs",
+        "PreludeOptions",
+        &["Debug", "Clone", "PartialEq", "Eq"],
+    ),
+    (
+        "connection/prelude.rs",
+        "RequiredExtension",
+        &["Debug", "Clone", "PartialEq", "Eq"],
+    ),
+    (
+        "connection/prelude.rs",
+        "ConnectionDescriptor",
+        &[
+            "Debug",
+            "Clone",
+            "PartialEq",
+            "Eq",
+            "Serialize",
+            "Deserialize",
+        ],
+    ),
+    // `PreludeTempFile` and `ConnectionPrelude` implement `Debug` by hand, so it never
+    // prints a credential they carry.
+    (
+        "connection/prelude.rs",
+        "PreludeTempFile",
+        &["Clone", "PartialEq", "Eq"],
+    ),
+    (
+        "connection/prelude.rs",
+        "SkippedConnection",
+        &["Debug", "Clone", "PartialEq", "Eq"],
+    ),
+    (
+        "connection/prelude.rs",
+        "ConnectionPrelude",
+        &["Clone", "PartialEq", "Eq"],
+    ),
     // The edit values are plain data — comparable and cloneable so a caller can
     // build, inspect and log a proposed edit. Deliberately NOT serde types: an
     // edit travels inside a process, not over a wire, and keeping serde off the
@@ -681,7 +835,235 @@ const FROZEN_DERIVES: [(&str, &str, &[&str]); 56] = [
         "AssetReading",
         &["Debug", "Clone", "PartialEq", "Eq", "Serialize"],
     ),
+    (
+        "report_parse.rs",
+        "ReportFrontmatter",
+        &["Debug", "Clone", "PartialEq", "Eq"],
+    ),
+    (
+        "report_parse.rs",
+        "ValueRef",
+        &["Debug", "Clone", "PartialEq", "Eq"],
+    ),
+    (
+        "report_parse.rs",
+        "LookupLiteral",
+        &["Debug", "Clone", "PartialEq", "Eq"],
+    ),
+    (
+        "report_parse.rs",
+        "RunField",
+        &["Debug", "Clone", "Copy", "PartialEq", "Eq"],
+    ),
+    (
+        "report_parse.rs",
+        "ValueFormat",
+        &["Debug", "Clone", "Copy", "PartialEq", "Eq"],
+    ),
+    (
+        "report_parse.rs",
+        "ValueBinding",
+        &["Debug", "Clone", "PartialEq", "Eq"],
+    ),
+    (
+        "report_parse.rs",
+        "TableDirective",
+        &["Debug", "Clone", "PartialEq", "Eq"],
+    ),
+    (
+        "report_parse.rs",
+        "ChartEmbed",
+        &["Debug", "Clone", "PartialEq", "Eq"],
+    ),
+    (
+        "report_parse.rs",
+        "ReportNode",
+        &["Debug", "Clone", "PartialEq", "Eq"],
+    ),
+    (
+        "report_parse.rs",
+        "ParsedReport",
+        &["Debug", "Clone", "PartialEq", "Eq"],
+    ),
+    (
+        "report_parse.rs",
+        "ReportDependencies",
+        &["Debug", "Clone", "PartialEq", "Eq", "Default"],
+    ),
+    (
+        "report_resolve.rs",
+        "SummaryStep",
+        &["Debug", "Clone", "PartialEq", "Serialize", "Deserialize"],
+    ),
+    (
+        "report_resolve.rs",
+        "SummaryAsset",
+        &["Debug", "Clone", "PartialEq", "Serialize", "Deserialize"],
+    ),
+    (
+        "report_resolve.rs",
+        "SummaryCheck",
+        &["Debug", "Clone", "PartialEq", "Serialize", "Deserialize"],
+    ),
+    (
+        "report_resolve.rs",
+        "RunSummary",
+        &["Debug", "Clone", "PartialEq", "Serialize", "Deserialize"],
+    ),
+    (
+        "report_resolve.rs",
+        "TableSource",
+        &["Debug", "Clone", "PartialEq"],
+    ),
+    (
+        "report_resolve.rs",
+        "GuardStatus",
+        &["Debug", "Clone", "PartialEq", "Eq"],
+    ),
+    (
+        "report_resolve.rs",
+        "ResolvedTable",
+        &["Debug", "Clone", "PartialEq", "Eq"],
+    ),
+    (
+        "report_resolve.rs",
+        "ResolvedChart",
+        &["Debug", "Clone", "PartialEq", "Eq"],
+    ),
+    (
+        "report_resolve.rs",
+        "ResolvedBlock",
+        &["Debug", "Clone", "PartialEq", "Eq"],
+    ),
+    (
+        "report_resolve.rs",
+        "ResolvedReport",
+        &["Debug", "Clone", "PartialEq"],
+    ),
+    (
+        "report_resolve.rs",
+        "DiagnosticSeverity",
+        &["Debug", "Clone", "Copy", "PartialEq", "Eq"],
+    ),
+    (
+        "report_resolve.rs",
+        "ReportDiagnostic",
+        &["Debug", "Clone", "PartialEq", "Eq"],
+    ),
+    (
+        "report_resolve.rs",
+        "ReportCheckResult",
+        &["Debug", "Clone", "PartialEq", "Eq"],
+    ),
+    (
+        "secrets.rs",
+        "ServiceSecretType",
+        &[
+            "Debug",
+            "Clone",
+            "Copy",
+            "PartialEq",
+            "Eq",
+            "Hash",
+            "Serialize",
+            "Deserialize",
+        ],
+    ),
+    (
+        "secrets.rs",
+        "ServiceSecret",
+        &[
+            "Debug",
+            "Clone",
+            "PartialEq",
+            "Eq",
+            "Serialize",
+            "Deserialize",
+        ],
+    ),
+    (
+        "secrets.rs",
+        "SecretRequirement",
+        &[
+            "Debug",
+            "Clone",
+            "PartialEq",
+            "Eq",
+            "Serialize",
+            "Deserialize",
+        ],
+    ),
+    (
+        "secrets.rs",
+        "SecretConsumer",
+        &[
+            "Debug",
+            "Clone",
+            "PartialEq",
+            "Eq",
+            "Serialize",
+            "Deserialize",
+        ],
+    ),
+    (
+        "secrets.rs",
+        "DeclaredSecret",
+        &[
+            "Debug",
+            "Clone",
+            "PartialEq",
+            "Eq",
+            "Serialize",
+            "Deserialize",
+        ],
+    ),
+    (
+        "secrets.rs",
+        "SecretSourceKind",
+        &[
+            "Debug",
+            "Clone",
+            "Copy",
+            "PartialEq",
+            "Eq",
+            "Hash",
+            "Serialize",
+            "Deserialize",
+        ],
+    ),
+    (
+        "secrets.rs",
+        "RequiredSecretExtension",
+        &[
+            "Debug",
+            "Clone",
+            "PartialEq",
+            "Eq",
+            "Serialize",
+            "Deserialize",
+        ],
+    ),
+    (
+        "secrets.rs",
+        "SecretPreludeOptions",
+        &["Debug", "Clone", "Default", "PartialEq", "Eq"],
+    ),
+    (
+        "secrets.rs",
+        "SecretPrelude",
+        &["Debug", "Clone", "Default", "PartialEq", "Eq"],
+    ),
     ("error.rs", "Error", &["Debug", "thiserror::Error"]),
+    (
+        "extension_meta.rs",
+        "ExtensionSource",
+        &["Debug", "Clone", "Copy", "PartialEq", "Eq", "Hash"],
+    ),
+    (
+        "extension_meta.rs",
+        "VettedExtensionInfo",
+        &["Debug", "Clone", "Copy", "PartialEq", "Eq"],
+    ),
 ];
 
 // ------------------------------------------------------------------- reading
@@ -1452,6 +1834,7 @@ fn exported_modules_declare_only_contracted_items() {
             "Notify",
             "NotifyOn",
             "MANIFEST_FILENAME",
+            "protocol_declared_extensions",
             // Re-exported entry points. Everything else on these types —
             // `new_project`, `has_sql_steps`, `Step::new`, `Step::is_sql` —
             // is `pub(crate)` on purpose: authoring and execution are not the contract.
@@ -1463,6 +1846,42 @@ fn exported_modules_declare_only_contracted_items() {
         ]),
         "a `pub` item in `manifest.rs` is public API once its type is re-exported; \
          use `pub(crate)` unless you mean to promise it"
+    );
+
+    assert_eq!(
+        pub_items(&src("connection.rs")),
+        frozen(&[
+            // Re-exported types.
+            "ConnectionType",
+            "Connection",
+            // `ConnectionType`'s reading of an `engine:` name and its three answers:
+            // the name it is written as, the dialect its SQL is read in, and whether a
+            // path it is given is a file on this machine. Validation is `pub(crate)`.
+            "from_engine_name",
+            "canonical_name",
+            "dialect_name",
+            "is_local_file",
+        ]),
+        "a `pub` item in `connection.rs` is public API once its types are re-exported; \
+         use `pub(crate)` unless you mean to promise it"
+    );
+
+    assert_eq!(
+        pub_items(&src("connection/prelude.rs")),
+        frozen(&[
+            // The session prelude: its builder, its options and what it returns.
+            "connection_prelude",
+            "PreludeMode",
+            "PreludeOptions",
+            "ConnectionPrelude",
+            "PreludeTempFile",
+            "RequiredExtension",
+            "SkippedConnection",
+            "ConnectionDescriptor",
+            "IMPLICIT_ENGINE_ALIAS",
+        ]),
+        "a `pub` item in `connection/prelude.rs` is public API once its types are \
+         re-exported; use `pub(crate)` unless you mean to promise it"
     );
 
     assert_eq!(
@@ -1483,6 +1902,19 @@ fn exported_modules_declare_only_contracted_items() {
         pub_items(&src("error.rs")),
         frozen(&["Error", "Result"]),
         "`error.rs` contributes exactly the error type and its alias"
+    );
+
+    assert_eq!(
+        pub_items(&src("extension_meta.rs")),
+        frozen(&[
+            "ExtensionSource",
+            "VettedExtensionInfo",
+            "vetted_extensions",
+            "QUERY_FARM_PREFIX",
+            "QUERY_FARM_KEY_FINGERPRINTS",
+        ]),
+        "a `pub` item in `extension_meta.rs` is public API once re-exported; \
+         use `pub(crate)` unless you mean to promise it"
     );
 
     assert_eq!(
@@ -1668,6 +2100,74 @@ fn exported_modules_declare_only_contracted_items() {
         "a `pub` item in `record.rs` is public API once its type is re-exported; \
          use `pub(crate)` unless you mean to promise it"
     );
+
+    assert_eq!(
+        pub_items(&src("report_parse.rs")),
+        frozen(&[
+            "DEFAULT_REPORT_FILENAME",
+            "report_path",
+            "ReportFrontmatter",
+            "ValueRef",
+            "LookupLiteral",
+            "RunField",
+            "ValueFormat",
+            "ValueBinding",
+            "TableDirective",
+            "ChartEmbed",
+            "ReportNode",
+            "ParsedReport",
+            "ReportDependencies",
+            "parse_report",
+            "report_dependencies",
+        ]),
+        "a `pub` item in `report_parse.rs` is public API once its types are re-exported; \
+         use `pub(crate)` unless you mean to promise it"
+    );
+
+    assert_eq!(
+        pub_items(&src("report_resolve.rs")),
+        frozen(&[
+            "SummaryStep",
+            "SummaryAsset",
+            "SummaryCheck",
+            "RunSummary",
+            "run_summary",
+            "TableSource",
+            "GuardStatus",
+            "ResolvedTable",
+            "ResolvedChart",
+            "ResolvedBlock",
+            "ResolvedReport",
+            "DiagnosticSeverity",
+            "ReportDiagnostic",
+            "ReportCheckResult",
+            "has_errors",
+            "check_report",
+            "check_report_markdown",
+            "resolve_report",
+        ]),
+        "a `pub` item in `report_resolve.rs` is public API once its types are re-exported; \
+         use `pub(crate)` unless you mean to promise it"
+    );
+
+    assert_eq!(
+        pub_items(&src("secrets.rs")),
+        frozen(&[
+            "ServiceSecretType",
+            "ServiceSecret",
+            "SecretRequirement",
+            "SecretConsumer",
+            "DeclaredSecret",
+            "SecretSourceKind",
+            "RequiredSecretExtension",
+            "SecretPreludeOptions",
+            "SecretPrelude",
+            "required_secrets",
+            "build_secret_prelude",
+        ]),
+        "a `pub` item in `secrets.rs` is public API once its types are re-exported; \
+         use `pub(crate)` unless you mean to promise it"
+    );
 }
 
 /// A derive on an exported type is part of the surface. Freeze the lists so neither
@@ -1678,6 +2178,8 @@ fn exported_modules_declare_only_contracted_items() {
 fn the_schema_types_derive_exactly_what_is_recorded() {
     for owner in [
         "manifest.rs",
+        "connection.rs",
+        "connection/prelude.rs",
         "precondition.rs",
         "edit.rs",
         "record.rs",
@@ -1685,7 +2187,11 @@ fn the_schema_types_derive_exactly_what_is_recorded() {
         "chart_check.rs",
         "protocol_read.rs",
         "protocol_reading.rs",
+        "report_parse.rs",
+        "report_resolve.rs",
+        "secrets.rs",
         "error.rs",
+        "extension_meta.rs",
         "words.rs",
     ] {
         let found = pub_type_derives(&src(owner));

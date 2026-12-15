@@ -44,12 +44,14 @@ mod chart_check;
 mod check;
 #[cfg(feature = "cli")]
 mod cli;
+mod connection;
 mod contract;
 mod duckdb_lineage;
 mod duckdb_tokens;
 mod edit;
 mod engine;
 mod error;
+mod extension_meta;
 mod fetch_cache;
 mod finetype_cli;
 mod history;
@@ -76,8 +78,11 @@ mod record;
 mod registry;
 mod remote_freshness;
 mod report;
+mod report_parse;
+mod report_resolve;
 mod runner;
 mod scratch_duckdb;
+mod secrets;
 mod shell;
 mod skills;
 mod state;
@@ -112,12 +117,22 @@ pub fn cli_main() {
     let cli = cli::Cli::parse();
     terminal::set_color_choice(cli.color.into());
 
-    if let Err(e) = cli::dispatch(cli) {
+    if let Err(err) = cli::dispatch(cli) {
+        let rendered = match &err.scrubber {
+            Some(scrubber) => scrubber.scrub(&err.error.to_string()),
+            None => err.error.to_string(),
+        };
         // `arc test` reads a child run's error from this file, not from its standard error.
         if let Some(path) = std::env::var_os(check::ERROR_FILE_ENV) {
-            let _ = std::fs::write(path, e.to_string());
+            let _ = std::fs::write(path, rendered);
         }
-        terminal::eprintln_error(&e);
-        std::process::exit(e.exit_code());
+        match &err.scrubber {
+            Some(scrubber) => terminal::eprintln_error_scrubbed(&err.error, scrubber),
+            None => terminal::eprintln_error(&err.error),
+        }
+        std::process::exit(
+            err.exit_code_override
+                .unwrap_or_else(|| err.error.exit_code()),
+        );
     }
 }

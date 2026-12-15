@@ -711,6 +711,7 @@ mod tests {
             check,
             measure: None,
             packs: Vec::new(),
+            connection: None,
             child_run,
         };
 
@@ -755,6 +756,7 @@ mod tests {
                     extensions: None,
                     skipped_installs: Vec::new(),
                     extensions_unreported: Vec::new(),
+                    connections: Vec::new(),
                 },
                 params: Vec::new(),
                 target: None,

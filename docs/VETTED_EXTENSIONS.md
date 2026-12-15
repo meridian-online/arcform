@@ -1,6 +1,6 @@
 # Vetted extensions
 
-A Protocol's SQL may install a third-party DuckDB extension when the extension is on this list and is installed from its listed source repository (`FROM community`, or `FROM query_farm` with Query.Farm's pinned public keys). `arc run` reads the SQL of every step and hook before the first one runs, and refuses the Protocol when a statement installs or loads an extension that is not on the list, registers an unvetted or unpinned repository, or names a setting that moves where DuckDB installs or trusts extensions. It reads each step's and hook's SQL file again just before that step or hook runs, and refuses the step or hook there when the file has changed since and holds what it refuses: see [Each file, read again](#each-file-read-again). The list says which extensions a Protocol may install, and a Protocol's own `arcform.yaml` pins which build of each: see [The build each extension is](#the-build-each-extension-is).
+A Protocol may declare required DuckDB extensions under a SQL step's or SQL hook's `extensions:` list, or install a third-party extension in SQL when the extension is on this list and is installed from its listed source repository (`FROM community`, or `FROM query_farm` with Query.Farm's pinned public keys). `arc run` validates every declared extension and reads the SQL of every step and hook before the first one runs, refusing the Protocol when a declaration or statement names an extension that is not on the list, registers an unvetted or unpinned repository, or names a setting that moves where DuckDB installs or trusts extensions. It reads each step's and hook's SQL file again just before that step or hook runs, and refuses the step or hook there when the file has changed since and holds what it refuses: see [Each file, read again](#each-file-read-again). The list says which extensions a Protocol may install, a Protocol's own `arcform.yaml` pins which build of each under top-level `extensions:` (see [The build each extension is](#the-build-each-extension-is)), and `arc extensions ensure` runs the same validation, installation and pin-check pass outside a run (see [Preparing extensions outside a run](#preparing-extensions-outside-a-run)).
 
 The list arc enforces is `src/vetted_extensions.json`, compiled into the `arc` binary. This page shows the same list, and a test fails when the two differ.
 
@@ -38,6 +38,67 @@ INSTALL textplot FROM query_farm;
 LOAD textplot FROM query_farm;
 ```
 
+### Pinned repositories
+
+arc admits an extension repository other than DuckDB's own (`core`) and the community registry only through its table of pinned repositories, `PINNED_REPOSITORIES` in `src/engine.rs`. Each entry holds the repository's alias, its `WITH PREFIX` URL, every one of its full public keys and the oldest DuckDB release that installs from it, and arc registers it only under that alias with those keys, as above for Query.Farm, which is the table's one entry today. A repository is never registered by host name, which DuckDB 2.0.1 answers by fetching and trusting whatever keys that host serves.
+
+## Declaring extensions on a step or hook
+
+A SQL step (`sql:`, `check:`, or `measure:`) or SQL hook (`on_init`, `on_success`, `on_failure`, or `on_exit`) may declare the DuckDB extensions it needs under its own `extensions:` key in `arcform.yaml`:
+
+```yaml
+steps:
+  - name: parse_xml
+    sql: models/02_parse_xml.sql
+    extensions:
+      - webbed
+```
+
+- **Plain lowercase names only.** Each entry must match `[a-z][a-z0-9_]*` with no quotes, path separators, or repository prefixes (write `webbed` or `textplot`, never `community:webbed` or `query_farm:textplot`). Duplicates within a single step's or hook's list are refused when the manifest loads, and `extensions:` is refused on `command:` steps, command hooks, and `op:` steps.
+- **Authoritative source classification.** `arc` resolves every declared name through one unified classifier: vetted third-party entries come from `src/vetted_extensions.json` (`community` or `query_farm`), known DuckDB core extensions come from DuckDB's static core set and `duckdb_extensions()` (`STATICALLY_LINKED`, `installed = false`, or `installed_from = 'core'`), and any other name is refused before step 1 even if an unvetted file was installed manually on disk.
+- **Generated SQL stays `LOAD`-only.** Catalogue operations that require non-static extensions record `extensions:` on the step in `arcform.yaml` and emit `LOAD <name>;` (for `core` and `community`) or `LOAD <name> FROM query_farm;` (for `query_farm`) in the generated `.sql` file, with no `INSTALL`, `SET allow_extension_repositories`, or `CREATE EXTENSION REPOSITORY`. That keeps each `.sql` file runnable directly in `duckdb -f` once the extension is installed while letting `arc run` handle installation, Query.Farm pinned-key registration, static-link skipping, pin verification, and `-cmd` preloading outside step SQL.
+- **Statically linked builds.** Before branching on source, `arc` checks `duckdb_extensions()` for `STATICALLY_LINKED` extensions. Any statically linked extension skips `INSTALL` without touching the network or disk. When a statically linked vetted third-party extension (such as `finetype` in a managed DuckDB build) also carries a top-level SHA-256 pin in `arcform.yaml`, `arc` warns once that no `.duckdb_extension` file exists on disk to hash and runs the compiled-in build rather than refusing.
+- **Offline runs.** `arc run --offline` and `ARCFORM_OFFLINE=1` refuse any declared extension that is not already installed locally (or any `query_farm` extension whose repository definition is missing or does not match both pinned public keys) before step 1 without touching the network. `--no-download-assets` stays scoped to operator asset packs and does not block extension installation.
+
+## Extensions a connection needs
+
+A Protocol's `connections:` (see `docs/ARCHITECTURE.md`, "Connections to other databases") attach through DuckDB extensions, and each extension a connection needs goes through the same checks as an `INSTALL` in a step's SQL, before any step runs:
+
+| connection type | extension | from | what `arc run` does today |
+|---|---|---|---|
+| `postgres` | `postgres` | `core` | installs and loads it |
+| `mysql` | `mysql` | `core` | installs and loads it |
+| `sqlite` | `sqlite` (`path:` is always a local file; a URL is refused) | `core` | installs and loads it |
+| `ducklake` | `ducklake` (and `httpfs` when the catalogue path or `options.data_path` is an `s3://` or `http(s)://` URL, or when the connection declares `credentials:`) | `core` | installs and loads them |
+| `motherduck` | `motherduck` | `core` | installs and loads it; refuses a connection with no token |
+| `duckdb` | none (`httpfs` when `path:` is an `s3://` or `http(s)://` URL) | `core` | attaches the file, loading `httpfs` for a URL |
+| `bigquery` | `bigquery` | `community` | refuses: not on the list |
+| `snowflake` | `snowflake` | `community` | refuses: not on the list |
+| `athena` | `athena` | AWS's extension repository | refuses: no key pinned |
+| `redshift` | `redshift` | AWS's extension repository | refuses: no key pinned |
+
+A `community` connection extension joins the list as any other does (below). Once it is on the list, a pin under `extensions:` is checked as for any vetted extension, and a missing pin only warns. While it is not on the list, the run is refused naming it:
+
+```
+connection 'wh' needs the bigquery extension from community, and bigquery is not on the vetted list as a community extension
+```
+
+`athena` and `redshift` come from AWS's own signed repository, which needs DuckDB 2.0.1 or later and an entry in the pinned repository table. arc has pinned no key for it yet, so a connection of either type is refused on every DuckDB version. On DuckDB 2.0.0 the refusal names the version:
+
+```
+connection 'wh' needs the athena extension from the AWS extension repository, which needs DuckDB >=2.0.1, and this engine is DuckDB 2.0.0
+```
+
+and on 2.0.1 or later, the key:
+
+```
+connection 'wh' needs the athena extension, and arc has pinned no public key for the AWS extension repository yet, so it cannot install from it
+```
+
+The repository joins the table, and the two types become runnable, once its keys are pinned in full and an extension from it has been run on data as the list's entries were.
+
+The session prelude's `INSTALL` is skipped for an extension the DuckDB command line has linked in, and is not listed under `skipped_installs`, which records only statements in the Protocol's own files. What the prelude loads is listed under `extensions` in the run log like any other loaded extension. `arc sql query` and `arc table describe` install nothing: they load a connection's extension only when it is already installed and `arc run` would admit it, and otherwise leave that connection unattached with the reason.
+
 ## What `arc run` refuses
 
 - `INSTALL <name> FROM community` or `LOAD <name> FROM community`, when `<name>` is not on the list with source `community`.
@@ -51,7 +112,7 @@ LOAD textplot FROM query_farm;
 - A statement that names the setting `extension_directory`, `extension_directories`, `extension_repository_directory` or `home_directory`, in any form DuckDB takes, `SET`, `SET GLOBAL` and `PRAGMA` among them. Each moves where DuckDB keeps and finds the extensions it installs or the trusted extension repository definitions it verifies them against, `home_directory` because DuckDB keeps both under it when none of the others is set, so a step that sets one installs a file where the check of each pinned extension does not read it, or redirects a custom repository away from its pinned keys. A test asks the DuckDB CLI it runs for each setting whose name holds `extension_` and `director`, or is `home_directory`, and fails naming each one arc does not refuse.
 - A statement that names `allow_parser_override_extension` or `current_dialect`, in any form and whatever value it sets, and a string that names either. Each hands the SQL after it to a parser other than DuckDB's own, which an extension supplies: once `allow_parser_override_extension` is `'fallback'` or `'strict'`, an extension that registers a parser override reads each batch of SQL, and `current_dialect` selects a dialect an extension registers, with a tokenizer of its own that can read comments and strings by other rules. arc reads SQL as DuckDB's own parser does, so it refuses the switch rather than read the SQL after it by the wrong rules. DuckDB v2.0.0 ships no extension that registers either. A string is refused as well because a step can write the SQL a string holds to a file DuckDB runs later, such as `~/.duckdbrc`. DuckDB 2.0 removed `enable_peg_parser()`, the switch to 1.5's second parser, and arc no longer looks for it.
 
-`FORCE INSTALL` is checked as `INSTALL` is, in any letter case, and so is an `INSTALL` that follows `EXPLAIN ANALYZE`, which DuckDB runs. A step whose SQL arc cannot otherwise parse is checked too.
+`FORCE INSTALL`, `INSTALL AND LOAD`, and `FORCE INSTALL AND LOAD` are checked as `INSTALL` is, in any letter case (including inline comments between keywords, path installs, and `FROM <repository>` clauses), and so is an `INSTALL` that follows `EXPLAIN ANALYZE`, which DuckDB runs. A step whose SQL arc cannot otherwise parse is checked too.
 
 arc reads a SQL file as the DuckDB CLI reads a file given with `-f` with its own parser, which is how `arc run` runs a step. A statement that names a switch to another parser is refused (above). What the CLI does to the file before its parser sees it is arc's own reading, copied from DuckDB v2.0.0's source (`tools/shell/shell.cpp` and `src/parser/parser.cpp`); the tokens are DuckDB's own:
 
@@ -107,16 +168,16 @@ extensions:
 
 A manifest whose pin is not 64 lower-case hex digits is refused when it loads, and the message names the pin's place, such as `extensions.zipfs.v2.0.0.linux_amd64`.
 
-- **Before any step or hook runs**, `arc run` installs each vetted extension that a step's or hook's SQL installs `FROM community`, or installs or loads `FROM query_farm`, and that has a pin for the engine's DuckDB version and platform. It runs `INSTALL <name> FROM community` (or, for `query_farm`, `SET allow_extension_repositories = 'allowed'`, `CREATE OR REPLACE EXTENSION REPOSITORY query_farm` with both pinned public keys, and `INSTALL <name> FROM query_farm`) on the DuckDB the steps run on, with no Protocol database and no `LOAD`, so the extension's code does not run in the check; on a machine that does not hold the extension yet, the install fetches it. arc then hashes the installed file (`install_path` in `duckdb_extensions()`, or `<extension_directory>/<version>/<platform>/repositories/query_farm/<name>.duckdb_extension` for `query_farm`), and refuses the run with exit 1 when that hash differs from the pin, when the install fails, or when no installed file is found. The refusal names the extension, the DuckDB version, the platform, the pin, the hash found and the file, and for a hash that differs names `arc upgrade <name>`; a refusal because the install failed or named no file says so and does not say the file differs. The check runs whether or not the steps are fresh, and under `--force`.
+- **Before any step or hook runs**, `arc run` validates every extension declared under a step's or hook's `extensions:` list (classifying each against the vetted list and DuckDB's core/statically linked catalog, and refusing unvetted names even if installed locally) alongside every vetted extension that a step's or hook's SQL installs `FROM community`, or installs or loads `FROM query_farm`. Statically linked extensions skip `INSTALL` (warning once when a statically linked third-party extension carries a top-level pin whose file cannot be hashed). For every remaining declared extension, `arc run` installs it outside step SQL when not already present locally (registering `query_farm` with both pinned public keys whenever needed), refusing with exit 1 without touching the network when `--offline` or `ARCFORM_OFFLINE=1` is set (`--no-download-assets` stays scoped to operator asset packs). For every vetted third-party extension that has a pin for the engine's DuckDB version and platform (whether declared under `extensions:` or installed in SQL), `arc run` ensures it is installed on the DuckDB the steps run on with no Protocol database and no `LOAD`, hashes the installed file (`install_path` in `duckdb_extensions()`, or `<extension_directory>/<version>/<platform>/repositories/query_farm/<name>.duckdb_extension` for `query_farm`), and refuses the run with exit 1 when that hash differs from the pin, when the install fails, or when no installed file is found. The refusal names the extension, the DuckDB version, the platform, the pin, the hash found and the file, and for a hash that differs names `arc upgrade <name>`; a refusal because the install failed or named no file says so and does not say the file differs. Before each SQL step or SQL hook runs, `arc run` preloads that step's or hook's declared `extensions:` via `-cmd "LOAD <name>;"` (or `-cmd "LOAD <name> FROM query_farm;"`) ahead of `-f <sql_path>`. The check runs whether or not the steps are fresh, and under `--force`.
 - **Just before a step or hook runs**, an extension on the list that its file, read again, installs `FROM community` or installs or loads `FROM query_farm`, and that no check in the run has found, is checked as above: installed and compared when it has a pin, with the step or hook refused with exit 2 when the hash differs, as [Each file, read again](#each-file-read-again) says.
-- **An extension with no pin** for the engine's DuckDB version and platform draws one warning naming the extension, the `extensions:` key of `arcform.yaml` and `arc upgrade <name>`, and the run goes ahead with whichever build DuckDB installs, and its run log names that build's hash, as [What a run records](#what-a-run-records) says. A pin for another DuckDB version or another platform alone is no pin for this one. When arc cannot read the engine's version it cannot choose a pin, and each extension is unpinned. A pin for an extension the Protocol's SQL does not install is neither installed nor compared.
+- **An extension with no pin** for the engine's DuckDB version and platform draws one warning naming the extension, the `extensions:` key of `arcform.yaml` and `arc upgrade <name>`, and the run goes ahead with whichever build DuckDB installs, and its run log names that build's hash, as [What a run records](#what-a-run-records) says. A pin for another DuckDB version or another platform alone is no pin for this one. When arc cannot read the engine's version it cannot choose a pin, and each extension is unpinned. A pin for an extension that the Protocol neither declares under step or hook `extensions:` nor installs in SQL is neither installed nor compared.
 - **`arc run` does not write a pin**, and does not write `arcform.yaml`; `arc upgrade <name>` does, as [Writing a pin](#writing-a-pin) says. A run log holds the SHA-256 of the manifest it ran from, and so of its pins, and the hash of each extension the run's SQL installs, as [What a run records](#what-a-run-records) says.
 - **When the run ends**, after the last step and the `on_exit` hook, and after a failed `on_init`, arc hashes each file it checked before the run, or just before a step or hook ran, again, and fails the run with exit 2 when one differs from its pin, naming the extension, the pin and the hash found; the run log gives an outcome other than `success`, and a run that failed already keeps its own error and prints this one beside it. A step can replace a pinned file during the run with `FORCE INSTALL <name> FROM community`, with `UPDATE EXTENSIONS`, or with a `command:` that writes to it. arc finds the change when the run ends, and the steps after the one that replaced the file may have loaded it by then.
 - **An arc older than this change runs a pinned Protocol without checking it.** It reads a manifest holding `extensions:` and ignores the key.
 
 ## What a run records
 
-A run log is the JSON file `arc run` writes under `build/.arcform/runs/`. When the last step and hook have run, and after the pinned files are hashed again, `arc run` asks the DuckDB the steps ran on once, with no Protocol database, for its version, its platform, and what `duckdb_extensions()` gives for each extension the Protocol's SQL installs by name, from DuckDB's own repository or `FROM community`. The question installs and loads nothing.
+A run log is the JSON file `arc run` writes under `build/.arcform/runs/`. When the last step and hook have run, and after the pinned files are hashed again, `arc run` asks the DuckDB the steps ran on once, with no Protocol database, for its version, its platform, and what `duckdb_extensions()` gives for each extension declared under step or hook `extensions:` or installed by name in the Protocol's SQL, from DuckDB's own repository, `FROM community`, or `FROM query_farm`. The question installs and loads nothing.
 
 `arc run` also asks DuckDB, in each SQL step's and SQL hook's own process, which extensions it loaded. After the step's file has run, the same `duckdb` process lists the extensions `duckdb_extensions()` gives as loaded, with what it reports of each and a completion marker, into a file in a freshly created directory of arc's own under the system's temporary directory (named with a random nonce and retrying past any stale directory already on disk), which arc reads and removes when the step ends; nothing is written in the Protocol's directory. The DuckDB CLI runs the question only after a file that passes, so a step that fails gives no answer.
 
@@ -124,9 +185,9 @@ The record's `run.engine` gives:
 
 - **`duckdb_cli`**, the version that DuckDB reports for itself (`SELECT version()`): the DuckDB the steps ran on, which `ARC_DUCKDB_BIN` or the search path chose.
 - **`platform`**, the platform it reports (`PRAGMA platform`): `linux_amd64`.
-- **`extensions`**, one entry for each extension the SQL installs by name (or loads `FROM query_farm`), in the order the run first found it, as DuckDB reports it when the run ends; then one entry for each other extension DuckDB reported loaded in a SQL step's or hook's process, in the order the run first found it, as the process that first reported it gave it. An extension DuckDB loaded on its own, when a query called for one, is named as one a `LOAD` named is. Each entry gives its `name`, the `repository` it was installed from (`core`, `community`, `query_farm`), the `version` DuckDB reports for it (`extension_version`), and the `sha256` of the installed file (`install_path`, or `<extension_directory>/<version>/<platform>/repositories/query_farm/<name>.duckdb_extension` for `query_farm`), hashed by arc when the run ends.
+- **`extensions`**, one entry for each extension declared under step or hook `extensions:`, installed by name in SQL, or loaded `FROM query_farm`, in the order the run first found it, as DuckDB reports it when the run ends; then one entry for each other extension DuckDB reported loaded in a SQL step's or hook's process, in the order the run first found it, as the process that first reported it gave it. An extension DuckDB loaded on its own, when a query called for one, is named as one a `LOAD` named is. Each entry gives its `name`, the `repository` it was installed from (`core`, `community`, `query_farm`), the `version` DuckDB reports for it (`extension_version`), and the `sha256` of the installed file (`install_path`, or `<extension_directory>/<version>/<platform>/repositories/query_farm/<name>.duckdb_extension` for `query_farm`), hashed by arc when the run ends.
 - **`extensions_unreported`**, present only when one or more SQL steps or SQL hooks ran and gave no answer when asked which extensions their process loaded. Each entry records `place` (`step '<name>'` or `hook <slot> '<name>'`), `step` (`null` for a hook) and `file`, in the order the run executed them. Absent when every SQL step and hook that ran answered, so a record where a step loaded nothing can be told apart from one where a step gave no answer.
-- **`skipped_installs`**, present only when arc skipped one or more `INSTALL` statements before running a SQL step or hook. When a step or hook holds a standalone `INSTALL <name>` or `INSTALL <name> FROM core` for an extension the DuckDB CLI reports statically linked (`install_mode = 'STATICALLY_LINKED'` in `duckdb_extensions()`, matching extension names and aliases), arc runs a temporary copy of the file with that statement blanked out (preserving line numbers) and leaves the Protocol's file unchanged. Each entry records `place`, `step` (`null` for a hook), `file`, `extension`, `statement`, `line` and `byte_range`. `FORCE INSTALL`, installs from any repository other than `core`, versioned installs, non-statically-linked extensions and installs inside SQL built at run time are not skipped.
+- **`skipped_installs`**, present only when arc skipped one or more `INSTALL` statements before running a SQL step or hook. When a step or hook holds a standalone `INSTALL <name>`, `INSTALL <name> FROM core`, `INSTALL AND LOAD <name>`, or `INSTALL AND LOAD <name> FROM core` for an extension the DuckDB CLI reports statically linked (`install_mode = 'STATICALLY_LINKED'` in `duckdb_extensions()`, matching extension names and aliases), arc runs a temporary copy of the file with that statement's install span blanked out to ASCII spaces (for `INSTALL AND LOAD`, only the `INSTALL ... AND ` prefix is blanked so `LOAD <name> [FROM core];` stays intact; line numbers are always preserved) and leaves the Protocol's file unchanged. Each entry records `place`, `step` (`null` for a hook), `file`, `extension`, `statement`, `line` and `byte_range`. `FORCE INSTALL`, `FORCE INSTALL AND LOAD`, installs from any repository other than `core`, versioned installs, non-statically-linked extensions and installs inside SQL built at run time are not skipped.
 - **`duckdb`**, as before: the version of the DuckDB library `arc` itself is linked with, which reads the run's database to measure its tables. It is not the DuckDB the steps ran on, and the two differ when `ARC_DUCKDB_BIN` or the search path gives the steps another version.
 
 ```json
@@ -168,6 +229,22 @@ It refuses with exit 1, and leaves `arcform.yaml` as it was, when arc cannot rea
 
 A `~/.duckdbrc` that sets `extension_directory`, `extension_directories`, `extension_repository_directory` or `home_directory` lies outside the Protocol. The check starts DuckDB as a step's DuckDB is started, so that file moves the directory the check reads and the directory a step installs to together.
 
+## Preparing extensions outside a run
+
+`arc extensions ensure [--dir <DIR>] [--ext <NAME>...] [--offline] [--json]` runs the exact same unified classifier, vetted-list check, static-link fast path, Query.Farm pinned-key repository registration, `INSTALL`, and top-level SHA-256 pin verification as `arc run` without executing steps, mutating `arcform.yaml`, or opening a Protocol database.
+
+- **Selecting extensions:** pass one or more `--ext <NAME>` flags to ensure explicit extension names, or omit `--ext` to ensure every extension declared under step and hook `extensions:` in `<DIR>/arcform.yaml` (`--dir` defaults to `.` when both `--dir` and `--ext` are omitted). When `--dir` is passed alongside `--ext`, `arc` loads `arcform.yaml` if present so top-level `extensions:` SHA-256 pins are checked.
+- **Offline verification:** `--offline` (or `ARCFORM_OFFLINE=1`) checks local presence, Query.Farm's pinned repository fingerprints, and manifest pins without attempting any network `INSTALL`.
+- **Output modes:** without `--json`, `arc` prints one readable status line per ready extension and writes warnings or refusals to stderr. With `--json`, `arc` streams flushed newline-delimited JSON (NDJSON) events on stdout (`checking`, `installing` only when an install actually runs, `ready` with `status` of `already_installed`, `installed`, or `statically_linked`, `refused` with `code` of `unvetted`, `pin_mismatch`, `install_failed`, or `offline_missing`, and a closing `{"event":"done","ok":true|false}`).
+- **Exit codes:** `0` when every requested extension is ready; `2` when an extension is unvetted or fails a manifest SHA-256 pin check; `1` on offline-missing, install, engine, or input failures.
+
 ## Adding an extension
 
-An extension joins the list with a permissive licence, a build the registry serves for the DuckDB version the entry names on both platforms above, and a statement run on data whose result was checked. Add the entry to `src/vetted_extensions.json` and the row to this page in the same change.
+An extension joins the list by passing four checks:
+
+1. **Permissive licence.** The extension's licence at the commit its build reports, together with the licences of any libraries it bundles, must be permissive: `MIT`, `Apache-2.0`, `BSD-2-Clause`, `BSD-3-Clause`, `Boost Software License 1.0` (`BSL-1.0`), `Unlicense`, `ISC`, `Zlib`, `PSF-2.0`, `0BSD`, `MIT-0`, `CC0-1.0`, `Unicode-3.0`, or `CDLA-Permissive-2.0` (or a dual `OR` licence whose options are all on this list). Where an extension's repository holds no licence file at the probed ref, a permissive licence declared in its registry descriptor stands as the verdict.
+2. **Dual-platform builds.** Its listed source (`community` or `query_farm`) serves builds for both `linux_amd64` and `osx_arm64` on every DuckDB version the entry names.
+3. **Passing proof.** A statement runs the extension on data and checks the result on each platform and DuckDB version.
+4. **Signed installation and hash verification.** The extension installs through DuckDB's own signed `INSTALL` from `community` or from a pinned-key repository (`query_farm`), with the installed file's SHA-256 recorded and checked on each run.
+
+Add the entry to `src/vetted_extensions.json` and the matching row to [The list](#the-list) on this page in the same change.

@@ -11,9 +11,13 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 
 use crate::asset_kind::{AssetKind, default_kind_for_declared_name};
+use crate::connection::{
+    ConnectionAssetTarget, ConnectionCatalog, IMPLICIT_ENGINE_ALIAS, connection_catalog,
+    engine_is_runnable, extract_passthrough_query, resolved_step_connection,
+};
 use crate::error::{Error, Result};
 use crate::introspect;
-use crate::manifest::Manifest;
+use crate::manifest::{Manifest, Step};
 
 /// The assets associated with a single step.
 #[derive(Debug, Clone, Default)]
@@ -64,6 +68,10 @@ pub struct StepAssets {
     /// `produced_artifact_hash` reads to decide HOW to hash a produced asset, not
     /// WHETHER to hash it at all.
     pub declared_kind: BTreeMap<String, AssetKind>,
+    /// For a step whose query runs on a connection, the connection and each table the
+    /// query names there, lowercased and as written without the connection's alias
+    /// (`orders`, `public.orders`): what [`AssetGraph::validate_passthrough_refs`] checks.
+    pub(crate) connection_reads: Option<(String, BTreeSet<String>)>,
 }
 
 impl StepAssets {
@@ -128,6 +136,58 @@ pub(crate) struct BuiltAssetGraph {
     pub(crate) sql_steps: BTreeMap<String, introspect::StepSql>,
 }
 
+/// Read one step's SQL file, `sql`, the way the step runs.
+///
+/// - A step whose query runs on a connection (its own `connection:`, or a `sql:` step
+///   under a runnable non-DuckDB `engine:`) is read by sqlparser-rs in that connection's
+///   passthrough dialect, without DuckDB, and its tables are placed on the connection
+///   (see [`introspect::read_sql_on_connection`]). A `sql:` step's result lands as the
+///   table [`extract_passthrough_query`] finds, and SQL that is not one query it can send
+///   is refused, naming the step.
+/// - Any other step of a runnable Protocol is DuckDB SQL: read as DuckDB reads it, with
+///   `connections` naming the tables on attached connections. A check or measure is
+///   DuckDB SQL whatever the `engine:`, as it runs on the Protocol's own database.
+/// - A Protocol whose `engine:` arc cannot run is read as it always was: in its engine's
+///   dialect, without DuckDB, and without its connections.
+pub(crate) fn read_step_sql(
+    manifest: &Manifest,
+    step: &Step,
+    sql: &str,
+    duckdb: Option<&Path>,
+    connections: &ConnectionCatalog,
+) -> Result<introspect::StepSql> {
+    if !engine_is_runnable(&manifest.engine) {
+        return Ok(introspect::read_sql_for_engine_with(
+            sql,
+            &manifest.engine,
+            duckdb,
+        ));
+    }
+    if let Some((alias, kind)) = resolved_step_connection(manifest, step) {
+        let lands_as = match step.sql {
+            Some(_) => Some(extract_passthrough_query(sql, &step.name, kind)?.target_table),
+            None => None,
+        };
+        let target = connections
+            .get(&alias.to_ascii_lowercase())
+            .cloned()
+            .unwrap_or(ConnectionAssetTarget::Remote);
+        return Ok(introspect::read_sql_on_connection(
+            sql,
+            kind.passthrough_dialect(),
+            alias,
+            &target,
+            lands_as.as_deref(),
+        ));
+    }
+    Ok(introspect::read_sql_with_connections(
+        sql,
+        "duckdb",
+        duckdb,
+        connections,
+    ))
+}
+
 /// The complete asset graph for a pipeline.
 #[derive(Debug)]
 pub struct AssetGraph {
@@ -141,6 +201,10 @@ pub struct AssetGraph {
     /// Each SQL step a DuckDB 2 answered for with an answer arc could not read, which
     /// sqlparser-rs read instead: `arc run` refuses it, and any other command warns.
     pub unreadable: Vec<UnreadableStep>,
+    /// Each step on a connection whose SQL is not one query arc can send there, with why
+    /// (naming the step), in manifest order. Such a step is graphed as reading and
+    /// producing nothing from its SQL, so every command that runs it refuses it first.
+    pub passthrough_refusals: Vec<String>,
 }
 
 /// A SQL step DuckDB's answer could not be read for.
@@ -162,6 +226,21 @@ impl UnreadableStep {
     pub fn refusal(&self) -> String {
         introspect::unreadable_refusal(&self.step, &self.file, &self.reason)
     }
+}
+
+/// The tables a query on connection `alias` names there, without the alias: the remote
+/// tables it reads, or the tables it reads in a local connection's database file.
+fn tables_on(alias: &str, assets: &introspect::SqlAssets) -> BTreeSet<String> {
+    let prefix = format!("{}.", alias.to_lowercase());
+    let remote = assets
+        .inputs
+        .iter()
+        .filter(|name| assets.kinds.get(*name) == Some(&AssetKind::Remote));
+    let local = assets.through_connections.values().flatten();
+    remote
+        .chain(local)
+        .filter_map(|name| name.strip_prefix(&prefix).map(str::to_string))
+        .collect()
 }
 
 impl AssetGraph {
@@ -190,8 +269,10 @@ impl AssetGraph {
             step_order: manifest.steps.iter().map(|s| s.name.clone()).collect(),
             warnings: Vec::new(),
             unreadable: Vec::new(),
+            passthrough_refusals: Vec::new(),
         };
         let mut sql_steps = BTreeMap::new();
+        let connections = connection_catalog(manifest);
 
         // Map declared top-level `inputs:` paths (normalised and lowercased) to their
         // declared `AssetKind` so external input directories without a trailing slash keep
@@ -234,12 +315,16 @@ impl AssetGraph {
             if let Some(sql_path) = step.sql_file() {
                 let full_path = manifest_dir.join(sql_path);
                 match std::fs::read_to_string(&full_path) {
-                    Ok(sql_content) => {
-                        let step_sql = introspect::read_sql_for_engine_with(
-                            &sql_content,
-                            &manifest.engine,
-                            duckdb,
-                        );
+                    Ok(sql_content) => 'read: {
+                        let step_sql =
+                            match read_step_sql(manifest, step, &sql_content, duckdb, &connections)
+                            {
+                                Ok(step_sql) => step_sql,
+                                Err(refused) => {
+                                    graph.passthrough_refusals.push(refused.to_string());
+                                    break 'read;
+                                }
+                            };
                         if let Some(reason) = &step_sql.unreadable {
                             graph.unreadable.push(UnreadableStep {
                                 step: step.name.clone(),
@@ -254,6 +339,10 @@ impl AssetGraph {
                                 .push(introspect::unread_warning(&step.name, sql_path, unread));
                         }
                         let sql_assets = step_sql.merged();
+                        if let Some((alias, _)) = resolved_step_connection(manifest, step) {
+                            step_assets.connection_reads =
+                                Some((alias.to_string(), tables_on(alias, &sql_assets)));
+                        }
                         for asset in &sql_assets.creates {
                             let kind = sql_assets
                                 .kinds
@@ -429,6 +518,58 @@ impl AssetGraph {
         }
 
         BuiltAssetGraph { graph, sql_steps }
+    }
+
+    /// Refuse a step whose query runs on a connection and names, unqualified, a table an
+    /// earlier step lands in the Protocol's own DuckDB database. The query runs on the
+    /// connection and cannot see local tables, so the name is ambiguous: it may mean the
+    /// connection's own table of that name, or the local one by mistake. A qualified name
+    /// (`public.orders`) is not refused. Table names are matched in any case, as DuckDB
+    /// resolves them.
+    pub(crate) fn validate_passthrough_refs(&self, manifest: &Manifest) -> Result<()> {
+        // Each local table made so far, lowercased, and the first step that made it.
+        let mut local_tables: BTreeMap<String, &str> = BTreeMap::new();
+        for step in &manifest.steps {
+            let Some(assets) = self.steps.get(&step.name) else {
+                continue;
+            };
+            if let Some((alias, tables)) = &assets.connection_reads
+                && let Some((table, producer)) = tables.iter().find_map(|table| {
+                    local_tables
+                        .get(&table.to_lowercase())
+                        .map(|producer| (table, *producer))
+                })
+            {
+                // No connection can be declared as the implicit alias, so its advice names
+                // the connection the engine would be declared as.
+                let read_as = match resolved_step_connection(manifest, step) {
+                    Some((IMPLICIT_ENGINE_ALIAS, kind)) => format!(
+                        "with the connection declared under connections: (for example \
+                         connections.{name}), which reads its tables as {name}.<table>",
+                        name = kind.canonical_name()
+                    ),
+                    _ => format!(
+                        "with the connection under connections:, which reads its tables as \
+                         {alias}.<table>"
+                    ),
+                };
+                return Err(Error::ManifestValidation(format!(
+                    "step '{}' runs its query on connection '{alias}' and names the table \
+                     '{table}', which step '{producer}' lands in the Protocol's own DuckDB \
+                     database; a step on a connection runs there and cannot see local tables. \
+                     If you mean the connection's own table, qualify it (for example \
+                     public.{table}) or rename the landing step; if you mean the local table, \
+                     read it from a DuckDB SQL step under engine: duckdb {read_as}",
+                    step.name
+                )));
+            }
+            for produced in &assets.produces {
+                if assets.declared_kind.get(produced) == Some(&AssetKind::Table) {
+                    local_tables.entry(produced.clone()).or_insert(&step.name);
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Refuse a manifest where two declarations collapse onto the same graph node
@@ -722,6 +863,9 @@ mod tests {
             measure: None,
             risk: None,
             severity: None,
+            connection: None,
+            extensions: vec![],
+            secrets: vec![],
         }
     }
 
@@ -749,6 +893,9 @@ mod tests {
             measure: None,
             risk: None,
             severity: None,
+            connection: None,
+            extensions: vec![],
+            secrets: vec![],
         }
     }
 
@@ -771,6 +918,9 @@ mod tests {
             measure: None,
             risk: None,
             severity: None,
+            connection: None,
+            extensions: vec![],
+            secrets: vec![],
         }
     }
 
@@ -793,6 +943,9 @@ mod tests {
             measure: None,
             risk: None,
             severity: None,
+            connection: None,
+            extensions: vec![],
+            secrets: vec![],
         }
     }
 
@@ -829,6 +982,7 @@ mod tests {
             extensions: Default::default(),
             packs: Default::default(),
             db: None,
+            secrets: indexmap::IndexMap::new(),
             params: indexmap::IndexMap::new(),
             inputs: indexmap::IndexMap::new(),
             dotenv: Vec::new(),
@@ -842,22 +996,26 @@ mod tests {
             check_samples: true,
             notify: None,
             targets: Default::default(),
+            report: None,
             selected_target: None,
+            connections: Default::default(),
         };
 
         AssetGraph::build(&manifest, dir)
     }
 
-    // A Protocol of another engine is read in that engine's dialect, by sqlparser-rs alone:
-    // DuckDB is not asked, and the graph still joins the steps on what they read and produce.
+    // A Protocol of an engine arc cannot run is read in that engine's dialect, by
+    // sqlparser-rs alone: DuckDB is not asked, and the graph still joins the steps on what
+    // they read and produce. (Before arc ran other engines this was any non-DuckDB engine;
+    // a runnable one's `sql:` steps now run on its connection, read below.)
     #[test]
-    fn a_non_duckdb_manifest_is_read_in_its_engines_dialect_without_duckdb() {
+    fn an_unrunnable_engines_manifest_is_read_in_its_engines_dialect_without_duckdb() {
         let dir = tempfile::tempdir().unwrap();
         let graph = introspect::test_reading::with(
-            |_| panic!("a step of another engine must not be read by DuckDB"),
+            |_| panic!("a step of an engine arc cannot run must not be read by DuckDB"),
             || {
                 build_graph_for_engine(
-                    "postgres",
+                    "custom",
                     dir.path(),
                     vec![
                         sql_step("latest", "models/latest.sql"),
@@ -868,12 +1026,11 @@ mod tests {
                         (
                             "models/latest.sql",
                             "CREATE TABLE latest AS\n\
-                             SELECT DISTINCT ON (k) k, v::text FROM raw_events;\n",
+                             SELECT DISTINCT k, CAST(v AS TEXT) AS v FROM raw_events;\n",
                         ),
                         (
                             "models/paths.sql",
-                            "CREATE TABLE paths AS\n\
-                             SELECT data\n#>> '{a,b}' AS p FROM latest;\n",
+                            "CREATE TABLE paths AS\nSELECT data AS p FROM latest;\n",
                         ),
                     ],
                 )
@@ -897,6 +1054,56 @@ mod tests {
             graph.steps["paths"].reads,
             BTreeSet::from(["latest".to_string()])
         );
+    }
+
+    // A runnable non-DuckDB engine's `sql:` steps run on its connection: each is read in
+    // that engine's dialect without DuckDB, its tables are the connection's, and a step
+    // reading a table an earlier step landed locally is refused.
+    #[test]
+    fn a_runnable_engines_sql_steps_are_read_in_its_dialect_on_its_connection() {
+        let (_dir, manifest, built) = introspect::test_reading::with(
+            |_| panic!("a passthrough step must not be read by DuckDB"),
+            || {
+                built_graph(
+                    "name: t\nengine: postgres\nsteps:\n  \
+                     - name: latest\n    sql: models/latest.sql\n  \
+                     - name: paths\n    sql: models/paths.sql\n",
+                    &[
+                        (
+                            "models/latest.sql",
+                            "CREATE TABLE latest AS\n\
+                             SELECT DISTINCT ON (k) k, v::text FROM raw_events;\n",
+                        ),
+                        (
+                            "models/paths.sql",
+                            "CREATE TABLE paths AS\n\
+                             SELECT data\n#>> '{a,b}' AS p FROM latest;\n",
+                        ),
+                    ],
+                )
+            },
+        );
+        let graph = &built.graph;
+        assert_eq!(built.graph.passthrough_refusals, Vec::<String>::new());
+        assert_eq!(graph.steps["latest"].produces, names(&["latest"]));
+        assert_eq!(graph.steps["latest"].reads, names(&["_engine.raw_events"]));
+        assert_eq!(
+            graph.steps["latest"].declared_kind["_engine.raw_events"],
+            AssetKind::Remote
+        );
+        assert_eq!(
+            graph.steps["latest"].declared_kind["latest"],
+            AssetKind::Table
+        );
+        assert_eq!(graph.steps["paths"].reads, names(&["_engine.latest"]));
+
+        let refused = graph
+            .validate_passthrough_refs(&manifest)
+            .unwrap_err()
+            .to_string();
+        for named in ["'paths'", "'latest'", "engine: duckdb", "connections:"] {
+            assert!(refused.contains(named), "{named} missing: {refused}");
+        }
     }
 
     // The tables arc keeps its measures in are not graph assets for a check or a measure,
@@ -1510,6 +1717,7 @@ mod tests {
             step_order: vec![],
             warnings: vec![],
             unreadable: vec![],
+            passthrough_refusals: vec![],
         };
         let step = |produces: &[&str], reads: &[&str]| StepAssets {
             produces: set(produces),
@@ -1958,5 +2166,368 @@ steps:
         graph
             .validate_order(&step_order)
             .expect("manifest inputs must be accepted as external inputs");
+    }
+
+    /// The set of `names`, as a step's assets hold them.
+    fn names(names: &[&str]) -> BTreeSet<String> {
+        names.iter().map(|name| name.to_string()).collect()
+    }
+
+    /// Write `files` and the manifest `yaml` into a new folder, and build its graph.
+    fn built_graph(
+        yaml: &str,
+        files: &[(&str, &str)],
+    ) -> (tempfile::TempDir, Manifest, BuiltAssetGraph) {
+        let dir = tempfile::tempdir().unwrap();
+        for (path, content) in files {
+            let full = dir.path().join(path);
+            fs::create_dir_all(full.parent().unwrap()).unwrap();
+            fs::write(full, content).unwrap();
+        }
+        let manifest = Manifest::from_yaml_str(yaml).unwrap();
+        let built = AssetGraph::build_with_sql(&manifest, dir.path(), None);
+        (dir, manifest, built)
+    }
+
+    const TWO_REMOTES: &str = "connections:\n  \
+         app_db:\n    type: postgres\n    host: db.example.com\n  \
+         warehouse:\n    type: bigquery\n    database: analytics\n";
+
+    // A DuckDB step joining one bare table name on the Protocol's database and on two
+    // attached connections keeps the three apart: two remote assets and one local table,
+    // with no case collision and no false dependency.
+    #[test]
+    fn same_bare_table_name_across_local_and_two_remote_connections() {
+        let yaml = format!(
+            "name: shop\n{TWO_REMOTES}steps:\n  \
+             - name: load\n    sql: load.sql\n  \
+             - name: joined\n    sql: joined.sql\n"
+        );
+        let (_dir, _, built) = built_graph(
+            &yaml,
+            &[
+                ("load.sql", "CREATE TABLE orders AS SELECT 1 AS id;\n"),
+                (
+                    "joined.sql",
+                    "CREATE TABLE joined AS SELECT * FROM App_Db.public.orders \
+                     JOIN warehouse.raw.orders USING (id) JOIN orders USING (id);\n",
+                ),
+            ],
+        );
+        let graph = &built.graph;
+        let joined = &graph.steps["joined"];
+        assert_eq!(
+            joined.reads,
+            names(&["app_db.public.orders", "orders", "warehouse.raw.orders"])
+        );
+        assert_eq!(
+            joined.declared_kind["app_db.public.orders"],
+            AssetKind::Remote
+        );
+        assert_eq!(
+            joined.declared_kind["warehouse.raw.orders"],
+            AssetKind::Remote
+        );
+        assert_eq!(joined.declared_kind["orders"], AssetKind::Table);
+        graph.validate_no_case_collisions().unwrap();
+        let order: Vec<String> = vec!["load".into(), "joined".into()];
+        graph.validate_order(&order).unwrap();
+        // The local `orders` is the only edge: reordering the steps is refused on it.
+        let reversed: Vec<String> = vec!["joined".into(), "load".into()];
+        let refused = graph.validate_order(&reversed).unwrap_err().to_string();
+        assert!(refused.contains("'orders'"), "{refused}");
+    }
+
+    // A DuckDB step writing to a read-write connection keeps the connection in the name
+    // and records a remote asset, while what it reads locally stays a local table.
+    #[test]
+    fn remote_write_on_attached_catalog_preserves_qualifier_and_remote_kind() {
+        let (_dir, _, built) = built_graph(
+            "name: shop\nconnections:\n  app_db:\n    type: postgres\n    \
+             read_only: false\nsteps:\n  - name: push\n    sql: push.sql\n",
+            &[(
+                "push.sql",
+                "CREATE TABLE app_db.summary AS SELECT * FROM local_t;\n",
+            )],
+        );
+        let push = &built.graph.steps["push"];
+        assert_eq!(push.creates, names(&["app_db.summary"]));
+        assert_eq!(push.declared_kind["app_db.summary"], AssetKind::Remote);
+        assert_eq!(push.reads, names(&["local_t"]));
+        assert_eq!(push.declared_kind["local_t"], AssetKind::Table);
+    }
+
+    // A table read through a local SQLite connection is that database file in the graph,
+    // so the step that writes the file comes first and its rerun reaches the reader; the
+    // statement still names the table it read.
+    #[test]
+    fn local_sqlite_connection_maps_read_to_file_asset_and_wires_upstream() {
+        let (_dir, _, built) = built_graph(
+            "name: shop\nconnections:\n  local_crm:\n    type: sqlite\n    \
+             path: data/crm.sqlite\nsteps:\n  \
+             - name: fetch\n    command: \"true\"\n    produces: [data/crm.sqlite]\n  \
+             - name: load\n    sql: load.sql\n",
+            &[(
+                "load.sql",
+                "CREATE TABLE customers AS SELECT * FROM local_crm.customers;\n",
+            )],
+        );
+        let graph = &built.graph;
+        let load = &graph.steps["load"];
+        assert_eq!(load.reads, names(&["data/crm.sqlite"]));
+        assert_eq!(load.declared_kind["data/crm.sqlite"], AssetKind::File);
+        assert_eq!(load.creates, names(&["customers"]));
+        assert_eq!(graph.downstream_steps(&["fetch".to_string()]), vec!["load"]);
+        let refused = graph
+            .validate_order(&["load".to_string(), "fetch".to_string()])
+            .unwrap_err()
+            .to_string();
+        assert!(refused.contains("data/crm.sqlite"), "{refused}");
+        let statement = &built.sql_steps["load"].statements[0];
+        assert_eq!(
+            statement.through_connections["data/crm.sqlite"],
+            names(&["local_crm.customers"])
+        );
+    }
+
+    // A DuckDB step calling a connection's passthrough function reads that connection,
+    // and the call is not reported as a table function arc cannot read.
+    #[test]
+    fn direct_postgres_query_call_records_remote_asset_without_unread_warning() {
+        let yaml = format!(
+            "name: shop\n{TWO_REMOTES}  wh:\n    type: snowflake\n    host: acct\nsteps:\n  \
+             - name: t\n    sql: t.sql\n  - name: s\n    sql: s.sql\n  - name: u\n    sql: u.sql\n"
+        );
+        let (_dir, _, built) = built_graph(
+            &yaml,
+            &[
+                (
+                    "t.sql",
+                    "CREATE TABLE t AS SELECT * FROM postgres_query('app_db', 'SELECT 1');\n",
+                ),
+                (
+                    "s.sql",
+                    "CREATE TABLE s AS SELECT * FROM \
+                     snowflake_query('SELECT 1', '__arc_conn_wh');\n",
+                ),
+                (
+                    "u.sql",
+                    "CREATE TABLE u AS SELECT * FROM postgres_query('elsewhere', 'SELECT 1');\n",
+                ),
+            ],
+        );
+        let graph = &built.graph;
+        assert_eq!(graph.steps["t"].reads, names(&["app_db:"]));
+        assert_eq!(graph.steps["t"].declared_kind["app_db:"], AssetKind::Remote);
+        assert_eq!(graph.steps["s"].reads, names(&["wh:"]));
+        // A connection the Protocol does not declare is still a call arc cannot read.
+        assert!(graph.steps["u"].reads.is_empty());
+        let unread: Vec<&String> = graph
+            .warnings
+            .iter()
+            .filter(|w| w.contains("calls the table function"))
+            .collect();
+        assert_eq!(unread.len(), 1, "{:?}", graph.warnings);
+        assert!(unread[0].contains("step 'u'"), "{unread:?}");
+    }
+
+    // A step on a connection lands its query's result as a local table: the step's name
+    // for a bare query, the CREATE TABLE target otherwise. What it reads is on the
+    // connection, and a query naming no table still reads the connection.
+    #[test]
+    fn passthrough_step_graph_outputs_local_table_and_prefixed_remote_reads() {
+        let yaml = format!(
+            "name: shop\n{TWO_REMOTES}  local_crm:\n    type: sqlite\n    path: data/crm.sqlite\n\
+             steps:\n  \
+             - name: recent_orders\n    sql: recent.sql\n    connection: app_db\n  \
+             - name: one\n    sql: one.sql\n    connection: app_db\n  \
+             - name: copied\n    sql: copied.sql\n    connection: app_db\n  \
+             - name: crm\n    sql: crm.sql\n    connection: local_crm\n"
+        );
+        let (_dir, _, built) = introspect::test_reading::with(
+            |_| panic!("a passthrough step must not be read by DuckDB"),
+            || {
+                built_graph(
+                    &yaml,
+                    &[
+                        ("recent.sql", "SELECT * FROM orders;\n"),
+                        ("one.sql", "SELECT 1\n"),
+                        (
+                            "copied.sql",
+                            "-- comment\nCREATE OR REPLACE TABLE analytics.Recent_Copy AS \
+                             WITH base AS (SELECT * FROM public.orders) SELECT * FROM base;\n",
+                        ),
+                        ("crm.sql", "SELECT * FROM customers;\n"),
+                    ],
+                )
+            },
+        );
+        assert_eq!(built.graph.passthrough_refusals, Vec::<String>::new());
+        let graph = &built.graph;
+        let recent = &graph.steps["recent_orders"];
+        assert_eq!(recent.produces, names(&["recent_orders"]));
+        assert_eq!(recent.declared_kind["recent_orders"], AssetKind::Table);
+        assert_eq!(recent.reads, names(&["app_db.orders"]));
+        assert_eq!(recent.declared_kind["app_db.orders"], AssetKind::Remote);
+
+        assert_eq!(graph.steps["one"].produces, names(&["one"]));
+        assert_eq!(graph.steps["one"].reads, names(&["app_db:"]));
+        assert_eq!(
+            graph.steps["one"].declared_kind["app_db:"],
+            AssetKind::Remote
+        );
+
+        let copied = &graph.steps["copied"];
+        assert_eq!(copied.produces, names(&["recent_copy"]));
+        assert_eq!(copied.declared_case["recent_copy"], names(&["Recent_Copy"]));
+        assert_eq!(copied.reads, names(&["app_db.public.orders"]));
+
+        let crm = &graph.steps["crm"];
+        assert_eq!(crm.reads, names(&["data/crm.sqlite"]));
+        assert_eq!(crm.declared_kind["data/crm.sqlite"], AssetKind::File);
+        assert_eq!(
+            built.sql_steps["crm"].statements[0].through_connections["data/crm.sqlite"],
+            names(&["local_crm.customers"])
+        );
+    }
+
+    // A step on a connection whose SQL is not one query arc can send there is refused by
+    // name when the graph is built, not graphed as reading nothing.
+    #[test]
+    fn a_passthrough_step_holding_a_write_is_refused_by_name() {
+        let yaml = format!(
+            "name: shop\n{TWO_REMOTES}steps:\n  \
+             - name: wipe\n    sql: wipe.sql\n    connection: app_db\n"
+        );
+        let (dir, manifest, built) = built_graph(&yaml, &[("wipe.sql", "DELETE FROM orders;\n")]);
+        assert!(!built.sql_steps.contains_key("wipe"));
+        // Every command builds the graph through `build`, and the refusal travels with it.
+        let graph = AssetGraph::build(&manifest, dir.path());
+        assert_eq!(graph.passthrough_refusals.len(), 1);
+        assert!(
+            graph.passthrough_refusals[0].starts_with("step 'wipe':"),
+            "{:?}",
+            graph.passthrough_refusals
+        );
+        assert!(graph.steps["wipe"].produces.is_empty());
+    }
+
+    // Under a top-level non-DuckDB engine, a later step reading a table an earlier step
+    // landed locally is refused, whatever its case: it runs on the remote engine, where
+    // that table does not exist.
+    #[test]
+    fn top_level_non_duckdb_multi_step_referencing_local_table_is_refused() {
+        let (_dir, manifest, built) = built_graph(
+            "name: shop\nengine: postgres\nsteps:\n  \
+             - name: raw_orders\n    sql: raw.sql\n  \
+             - name: totals\n    sql: totals.sql\n",
+            &[
+                ("raw.sql", "SELECT * FROM orders;\n"),
+                ("totals.sql", "SELECT count(*) FROM RAW_ORDERS;\n"),
+            ],
+        );
+        let refused = built
+            .graph
+            .validate_passthrough_refs(&manifest)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            refused,
+            "invalid manifest: step 'totals' runs its query on connection '_engine' and \
+             names the table 'raw_orders', which step 'raw_orders' lands in the Protocol's \
+             own DuckDB database; a step on a connection runs there and cannot see local \
+             tables. If you mean the connection's own table, qualify it (for example \
+             public.raw_orders) or rename the landing step; if you mean the local table, \
+             read it from a DuckDB SQL step under engine: duckdb with the connection \
+             declared under connections: (for example connections.postgres), which reads \
+             its tables as postgres.<table>"
+        );
+    }
+
+    // On a declared connection the advice names that connection; a schema-qualified name
+    // is the connection's own table and passes where the bare name is refused.
+    #[test]
+    fn a_bare_name_is_refused_on_a_declared_connection_and_a_qualified_one_passes() {
+        let yaml = format!(
+            "name: shop\n{TWO_REMOTES}steps:\n  \
+             - name: orders\n    sql: orders.sql\n    connection: app_db\n  \
+             - name: totals\n    sql: totals.sql\n    connection: app_db\n"
+        );
+        let guard = |totals: &str| {
+            let (_dir, manifest, built) = built_graph(
+                &yaml,
+                &[
+                    ("orders.sql", "SELECT * FROM orders;\n"),
+                    ("totals.sql", totals),
+                ],
+            );
+            built.graph.validate_passthrough_refs(&manifest)
+        };
+        let refused = guard("SELECT count(*) FROM orders;\n")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            refused.ends_with(
+                "with the connection under connections:, which reads its tables as \
+                 app_db.<table>"
+            ),
+            "{refused}"
+        );
+        assert!(refused.contains("step 'totals'") && refused.contains("step 'orders'"));
+        guard("SELECT count(*) FROM public.orders;\n").unwrap();
+    }
+
+    // Independent extracts pass the guard, and so does a DuckDB step reading what a step
+    // on a connection landed: only a query sent to a connection is held to it.
+    #[test]
+    fn independent_extracts_and_local_transforms_pass_the_passthrough_guard() {
+        let yaml = format!(
+            "name: shop\n{TWO_REMOTES}steps:\n  \
+             - name: raw_orders\n    sql: raw.sql\n    connection: app_db\n  \
+             - name: raw_items\n    sql: items.sql\n    connection: app_db\n  \
+             - name: totals\n    sql: totals.sql\n"
+        );
+        let (_dir, manifest, built) = built_graph(
+            &yaml,
+            &[
+                ("raw.sql", "SELECT * FROM orders;\n"),
+                ("items.sql", "SELECT * FROM public.raw_orders;\n"),
+                (
+                    "totals.sql",
+                    "CREATE TABLE totals AS SELECT count(*) FROM raw_orders;\n",
+                ),
+            ],
+        );
+        built.graph.validate_passthrough_refs(&manifest).unwrap();
+        assert_eq!(built.graph.steps["totals"].reads, names(&["raw_orders"]));
+    }
+
+    // A check or measure is DuckDB SQL on a runnable Protocol, whatever its engine, so it
+    // is read by DuckDB; on an engine arc cannot run it keeps that engine's dialect.
+    #[test]
+    fn a_check_is_read_as_duckdb_sql_on_a_runnable_engine_only() {
+        let yaml = |engine: &str| {
+            format!(
+                "name: shop\nengine: {engine}\nsteps:\n  \
+                 - name: c\n    check: c.sql\n    risk: none missing\n"
+            )
+        };
+        let files = [("c.sql", "SELECT * FROM orders WHERE id IS NULL;\n")];
+        let asked = std::rc::Rc::new(std::cell::Cell::new(0));
+        let seen = asked.clone();
+        introspect::test_reading::with(
+            move |_| {
+                seen.set(seen.get() + 1);
+                Err(crate::duckdb_lineage::Refusal::Unreadable("asked".into()))
+            },
+            || {
+                let (_dir, _, built) = built_graph(&yaml("postgres"), &files);
+                assert_eq!(built.graph.unreadable.len(), 1, "DuckDB was not asked");
+                let (_dir, _, built) = built_graph(&yaml("custom"), &files);
+                assert!(built.graph.unreadable.is_empty());
+                assert_eq!(built.graph.steps["c"].reads, names(&["orders"]));
+            },
+        );
+        assert_eq!(asked.get(), 1);
     }
 }

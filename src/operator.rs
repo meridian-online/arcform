@@ -102,6 +102,37 @@ pub(crate) struct ResolvedPack {
     pub data_dir: PathBuf,
 }
 
+/// Resolved secret environment-variable values declared for a single operator step.
+///
+/// Holds only the secrets that step declared, never another step's secrets or ambient
+/// process environment variables.
+#[derive(Debug, Clone, Default)]
+pub struct ResolvedStepSecrets {
+    values: BTreeMap<String, String>,
+}
+
+impl ResolvedStepSecrets {
+    /// Build a step-scoped secret map from resolved env-var pairs.
+    #[allow(dead_code)]
+    pub(crate) fn new(values: BTreeMap<String, String>) -> Self {
+        Self { values }
+    }
+
+    /// An empty step-scoped secret map for steps or contexts with no declared secrets.
+    #[cfg(test)]
+    pub(crate) fn empty() -> &'static Self {
+        static EMPTY: std::sync::OnceLock<ResolvedStepSecrets> = std::sync::OnceLock::new();
+        EMPTY.get_or_init(ResolvedStepSecrets::default)
+    }
+
+    pub(crate) fn get(&self, env_var: &str) -> Option<&str> {
+        self.values
+            .get(env_var)
+            .map(String::as_str)
+            .filter(|v| !v.trim().is_empty())
+    }
+}
+
 /// Execution context handed to an operator's [`Operator::run`].
 pub struct OpContext<'a> {
     /// Manifest directory — resolve relative paths (`dest`, `out`) against this.
@@ -112,8 +143,8 @@ pub struct OpContext<'a> {
     /// `ARC_RUN_ID`, `ARC_PUBLISH`), passed through to subprocess operators.
     pub env: &'a HashMap<String, String>,
     /// The variables of the manifest's `dotenv:` files. Not passed to any subprocess:
-    /// an operator that reads a credential looks here, then in the process
-    /// environment.
+    /// credential lookups read `secrets` (process env > explicit `--secrets-stdin` /
+    /// `--secrets-file` > `dotenv:`), falling back to process env then `dotenv:` in tests.
     pub dotenv: &'a HashMap<String, String>,
     /// Step timeout, if any — enforced by `run_process` (Inherit mode).
     pub timeout: Option<Duration>,
@@ -139,6 +170,14 @@ pub struct OpContext<'a> {
     pub offline: bool,
     /// Secret values forwarded by `run_protocol` so `public_record` scrubs them.
     pub forwarded_secrets: &'a std::sync::Mutex<Vec<String>>,
+    /// Resolved secrets declared for this step (never another step's secrets).
+    #[allow(dead_code)]
+    pub secrets: &'a ResolvedStepSecrets,
+    /// Every declared secret variable across the manifest, stripped from any child process
+    /// spawned by [`run_process`] before `env` is applied.
+    pub strip_env: &'a std::collections::BTreeSet<String>,
+    /// Central run-level secret scrubber applied to child stdout/stderr in [`run_process`].
+    pub scrubber: &'a crate::secrets::SecretScrubber,
 }
 
 /// Additional staleness digest beyond an operator's reference and serialized `with:`.
@@ -160,6 +199,22 @@ impl<'a> OpContext<'a> {
                 pack_id: pack_id.to_string(),
             })
     }
+
+    /// Look up a required secret declared by this step. Fails cleanly if absent or empty.
+    #[allow(dead_code)]
+    pub fn secret(&self, env_var: &str) -> Result<&str> {
+        self.secrets
+            .get(env_var)
+            .ok_or_else(|| Error::MissingSecret {
+                env_var: env_var.to_string(),
+            })
+    }
+
+    /// Look up an optional secret declared by this step.
+    #[allow(dead_code)]
+    pub fn optional_secret(&self, env_var: &str) -> Option<&str> {
+        self.secrets.get(env_var)
+    }
 }
 
 /// An empty `dotenv:` map, for a context built outside a run.
@@ -167,6 +222,21 @@ impl<'a> OpContext<'a> {
 pub(crate) fn no_dotenv() -> &'static HashMap<String, String> {
     static EMPTY: std::sync::OnceLock<HashMap<String, String>> = std::sync::OnceLock::new();
     EMPTY.get_or_init(HashMap::new)
+}
+
+/// An empty stripped-secret set, for a context built outside a run.
+#[cfg(test)]
+pub(crate) fn no_strip_env() -> &'static std::collections::BTreeSet<String> {
+    static EMPTY: std::sync::OnceLock<std::collections::BTreeSet<String>> =
+        std::sync::OnceLock::new();
+    EMPTY.get_or_init(std::collections::BTreeSet::new)
+}
+
+/// An empty secret scrubber, for a context built outside a run.
+#[cfg(test)]
+pub(crate) fn no_scrubber() -> &'static crate::secrets::SecretScrubber {
+    static EMPTY: std::sync::OnceLock<crate::secrets::SecretScrubber> = std::sync::OnceLock::new();
+    EMPTY.get_or_init(crate::secrets::SecretScrubber::default)
 }
 
 /// A first-class typed operator. Registered in the [`catalog`], addressed by
@@ -228,6 +298,12 @@ pub trait Operator: Sync {
     /// Local asset packs this step requires at run time. Returns an empty list for
     /// operators that need no downloaded pack; revision pins come from top-level `packs:`.
     fn required_packs(&self, _with: &Value) -> Result<Vec<PackRequirement>> {
+        Ok(Vec::new())
+    }
+
+    /// Environment-variable secrets and credential config this step reads at run time.
+    /// Returns an empty list for operators that need no secrets.
+    fn required_secrets(&self, _with: &Value) -> Result<Vec<crate::secrets::SecretRequirement>> {
         Ok(Vec::new())
     }
 }
@@ -374,6 +450,14 @@ pub(crate) fn required_packs_for(
     resolve(op_ref)?.required_packs(with.unwrap_or(&Value::Null))
 }
 
+/// Resolve an operator step and return the environment-variable secrets it requires.
+pub(crate) fn required_secrets_for(
+    op_ref: &str,
+    with: Option<&Value>,
+) -> Result<Vec<crate::secrets::SecretRequirement>> {
+    resolve(op_ref)?.required_secrets(with.unwrap_or(&Value::Null))
+}
+
 /// Every operator in the built-in [`catalog`], by name, in catalog order.
 ///
 /// Every build lists every operator, including one it cannot run for want of a
@@ -415,8 +499,29 @@ pub(crate) fn with_schema(op_name: &str) -> Option<serde_json::Value> {
     }
     let str_headers = json!({
         "type": "object",
-        "description": "Extra request headers (a default User-Agent is set unless overridden).",
+        "description": "Extra non-secret request headers (a default User-Agent is set unless overridden). Literal Authorization and Cookie headers are refused; use `headers_env` instead.",
         "additionalProperties": { "type": "string" }
+    });
+    let header_env_secrets_http_fetch = json!({
+        "type": "object",
+        "description": "Secret-backed request headers. Each value is an environment-variable name (`[A-Za-z_][A-Za-z0-9_]*`) or `{ env, prefix?, suffix? }`. Resolved values bypass the shared fetch cache and are stripped on HTTP redirects.",
+        "additionalProperties": {
+            "description": "An environment-variable name string or an object `{ env, prefix?, suffix? }`."
+        }
+    });
+    let header_env_secrets_discover = json!({
+        "type": "object",
+        "description": "Secret-backed request headers. Each value is an environment-variable name (`[A-Za-z_][A-Za-z0-9_]*`) or `{ env, prefix?, suffix? }`. Resolved values are stripped on HTTP redirects.",
+        "additionalProperties": {
+            "description": "An environment-variable name string or an object `{ env, prefix?, suffix? }`."
+        }
+    });
+    let header_env_secrets_opendal = json!({
+        "type": "object",
+        "description": "Secret-backed request headers (http/https only). Each value is an environment-variable name (`[A-Za-z_][A-Za-z0-9_]*`) or `{ env, prefix?, suffix? }`. Credentialed http/https fetches refuse redirects and fail on 3xx responses.",
+        "additionalProperties": {
+            "description": "An environment-variable name string or an object `{ env, prefix?, suffix? }`."
+        }
     });
 
     let schema = match op_name {
@@ -444,15 +549,126 @@ pub(crate) fn with_schema(op_name: &str) -> Option<serde_json::Value> {
                 "url": { "type": "string", "description": "Source URL (http/https)." },
                 "out": { "type": "string", "description": "Destination path, relative to the protocol directory. Written atomically." },
                 "headers": str_headers,
+                "headers_env": header_env_secrets_http_fetch,
                 "sha256": { "type": "string", "pattern": "^[0-9a-fA-F]{64}$", "description": "Pin the artifact's SHA-256. Pinned bytes are taken from the shared fetch cache without asking the origin, and a transfer that does not match is refused." }
             }),
             &["url", "out"],
         ),
         "opendal_fetch" => object(
             json!({
-                "from": { "type": "string", "description": "Scheme-dispatched source: https://host/key, s3://bucket/key, …" },
+                "from": { "type": "string", "description": "Scheme-dispatched source: https://host/key, s3://bucket/key, r2://bucket/key, gcs://bucket/key, azblob://container/key." },
                 "to": { "type": "string", "description": "Destination path, relative to the protocol directory. Written atomically." },
-                "headers": str_headers
+                "headers": str_headers,
+                "headers_env": header_env_secrets_opendal,
+                "credential": {
+                    "type": "object",
+                    "description": "Explicit storage or HTTP credential referencing environment-variable names. Required at manifest load for `r2://` and `azblob://` / `az://` / `azure://` URLs; optional on `s3://` (keeps the ambient AWS environment fallback), `gcs://` / `gs://`, and `http://` / `https://`. Credentialed http/https fetches refuse redirects and fail on 3xx responses.",
+                    "oneOf": [
+                        {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "properties": {
+                                "type": { "type": "string", "enum": ["s3"] },
+                                "region": { "type": "string" },
+                                "endpoint": { "type": "string" },
+                                "env": {
+                                    "type": "object",
+                                    "additionalProperties": false,
+                                    "properties": {
+                                        "key_id": { "type": "string" },
+                                        "secret": { "type": "string" },
+                                        "session_token": { "type": "string" },
+                                        "region": { "type": "string" },
+                                        "endpoint": { "type": "string" }
+                                    },
+                                    "required": ["key_id", "secret"]
+                                }
+                            },
+                            "required": ["type", "env"]
+                        },
+                        {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "properties": {
+                                "type": { "type": "string", "enum": ["r2"] },
+                                "region": { "type": "string" },
+                                "endpoint": { "type": "string" },
+                                "account_id": { "type": "string" },
+                                "env": {
+                                    "type": "object",
+                                    "additionalProperties": false,
+                                    "properties": {
+                                        "key_id": { "type": "string" },
+                                        "secret": { "type": "string" },
+                                        "account_id": { "type": "string" },
+                                        "endpoint": { "type": "string" },
+                                        "region": { "type": "string" }
+                                    },
+                                    "required": ["key_id", "secret"]
+                                }
+                            },
+                            "required": ["type", "env"]
+                        },
+                        {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "properties": {
+                                "type": { "type": "string", "enum": ["gcs"] },
+                                "endpoint": { "type": "string" },
+                                "env": {
+                                    "type": "object",
+                                    "additionalProperties": false,
+                                    "properties": {
+                                        "credential": { "type": "string" },
+                                        "credential_path": { "type": "string" },
+                                        "token": { "type": "string" },
+                                        "endpoint": { "type": "string" }
+                                    }
+                                }
+                            },
+                            "required": ["type", "env"]
+                        },
+                        {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "properties": {
+                                "type": { "type": "string", "enum": ["azure"] },
+                                "endpoint": { "type": "string" },
+                                "account_name": { "type": "string" },
+                                "env": {
+                                    "type": "object",
+                                    "additionalProperties": false,
+                                    "properties": {
+                                        "connection_string": { "type": "string" },
+                                        "account_name": { "type": "string" },
+                                        "account_key": { "type": "string" },
+                                        "sas_token": { "type": "string" },
+                                        "endpoint": { "type": "string" }
+                                    }
+                                }
+                            },
+                            "required": ["type", "env"]
+                        },
+                        {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "properties": {
+                                "type": { "type": "string", "enum": ["http"] },
+                                "endpoint": { "type": "string" },
+                                "env": {
+                                    "type": "object",
+                                    "additionalProperties": false,
+                                    "properties": {
+                                        "token": { "type": "string" },
+                                        "username": { "type": "string" },
+                                        "password": { "type": "string" }
+                                    }
+                                }
+                            },
+                            "required": ["type", "env"]
+                        }
+                    ]
+                }
             }),
             &["from", "to"],
         ),
@@ -461,7 +677,8 @@ pub(crate) fn with_schema(op_name: &str) -> Option<serde_json::Value> {
                 "url": { "type": "string", "description": "Index page to fetch (http/https)." },
                 "pattern": { "type": "string", "description": "Regex tested (unanchored) against each raw href; matches are kept." },
                 "out": { "type": "string", "description": "Destination URL-list path (newline-delimited), relative to the protocol dir." },
-                "headers": str_headers
+                "headers": str_headers,
+                "headers_env": header_env_secrets_discover
             }),
             &["url", "pattern", "out"],
         ),
@@ -547,7 +764,55 @@ pub(crate) fn with_schema(op_name: &str) -> Option<serde_json::Value> {
         }
         "dlt" => object(
             json!({
-                "source": { "type": "object", "description": "dlt's own `rest_api` source configuration, as dlt's documentation describes it: the client's base URL, headers and paginator, and exactly one resource with its endpoint, query parameters and data selector. Passed to dlt as JSON, so a bracketed query key stays as written and an integer stays an integer. Refused, before any request: no `client.base_url`; other than one resource; a key named `incremental`, `auth` or `processing_steps` anywhere except inside a request's own `params`, `headers`, `json` or `data`, where such a name is the API's business; a parameter of `type: resolve` or `type: incremental`; a `write_disposition` other than `replace`." },
+                "source": { "type": "object", "description": "dlt's own `rest_api` source configuration, as dlt's documentation describes it: the client's base URL, headers and paginator, and exactly one resource with its endpoint, query parameters and data selector. Passed to dlt as JSON, so a bracketed query key stays as written and an integer stays an integer. Refused, before any request: no `client.base_url`; other than one resource; a key named `incremental`, `auth` or `processing_steps` anywhere except inside a request's own `params`, `headers`, `json` or `data`, where such a name is the API's business; a literal `Authorization` or `Cookie` header under `headers:` (declare credentials under `with.auth:` instead); a parameter of `type: resolve` or `type: incremental`; a `write_disposition` other than `replace`." },
+                "auth": {
+                    "type": "object",
+                    "description": "Optional authentication configuration (`bearer`, `api_key`, `http_basic`, or `oauth2_client_credentials`). Secret fields name environment variables (`[A-Za-z_][A-Za-z0-9_]*`), never literal values; resolved credentials are passed to dlt via a mode-0600 temporary file (`--auth-file`), never in argv.",
+                    "oneOf": [
+                        {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "properties": {
+                                "type": { "type": "string", "enum": ["bearer"] },
+                                "token_env": { "type": "string" }
+                            },
+                            "required": ["type", "token_env"]
+                        },
+                        {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "properties": {
+                                "type": { "type": "string", "enum": ["api_key"] },
+                                "api_key_env": { "type": "string" },
+                                "name": { "type": "string" },
+                                "location": { "type": "string", "enum": ["header", "query"], "default": "header" }
+                            },
+                            "required": ["type", "api_key_env", "name"]
+                        },
+                        {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "properties": {
+                                "type": { "type": "string", "enum": ["http_basic"] },
+                                "username_env": { "type": "string" },
+                                "password_env": { "type": "string" }
+                            },
+                            "required": ["type", "username_env", "password_env"]
+                        },
+                        {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "properties": {
+                                "type": { "type": "string", "enum": ["oauth2_client_credentials"] },
+                                "access_token_url": { "type": "string" },
+                                "client_id_env": { "type": "string" },
+                                "client_secret_env": { "type": "string" },
+                                "scope": { "type": "string" }
+                            },
+                            "required": ["type", "access_token_url", "client_id_env", "client_secret_env"]
+                        }
+                    ]
+                },
                 "expect_total": {
                     "type": "object",
                     "additionalProperties": false,
@@ -670,7 +935,7 @@ pub(crate) fn with_schema(op_name: &str) -> Option<serde_json::Value> {
                 "credential": {
                     "type": "object",
                     "additionalProperties": false,
-                    "description": "The write credential, its values read from the environment: the manifest's dotenv files, then the process environment. With any variable unset the step publishes into `local_catalog` and succeeds, unless the run is `arc run --publish`.",
+                    "description": "The write credential, its values read from the environment: process environment, explicit --secrets-stdin/--secrets-file, then the manifest's dotenv files. With any variable unset the step publishes into `local_catalog` and succeeds, unless the run is `arc run --publish`.",
                     "properties": {
                         "type": { "type": "string", "enum": ["r2", "s3"], "description": "`r2` for Cloudflare R2, `s3` for another S3-compatible store." },
                         "bucket": { "type": "string", "description": "The bucket the lake lives in." },
@@ -784,6 +1049,7 @@ const READ_KEYWORDS: &[&str] = &[
     "minimum",
     "exclusiveMaximum",
     "pattern",
+    "oneOf",
 ];
 #[cfg(test)]
 const IGNORED_KEYWORDS: &[&str] = &[
@@ -900,6 +1166,40 @@ fn check_against(schema: &Json, value: &Json, at: &str, faults: &mut Vec<String>
                     Some(extra @ Json::Object(_)) => check_against(extra, member, &here, faults),
                     _ => {}
                 },
+            }
+        }
+    }
+    if let Some(branches) = schema.get("oneOf").and_then(Json::as_array) {
+        // When the value is an object carrying a `type` discriminator that matches a single
+        // branch's `properties.type.enum`, validate directly against that branch for clear
+        // field-level faults; otherwise require exactly one branch to accept it.
+        let matched_branch = value
+            .as_object()
+            .and_then(|m| m.get("type"))
+            .and_then(|ty| {
+                let hits: Vec<&Json> = branches
+                    .iter()
+                    .filter(|b| {
+                        b["properties"]["type"]["enum"]
+                            .as_array()
+                            .is_some_and(|e| e.contains(ty))
+                    })
+                    .collect();
+                (hits.len() == 1).then(|| hits[0])
+            });
+        if let Some(branch) = matched_branch {
+            check_against(branch, value, at, faults);
+        } else {
+            let valid_count = branches
+                .iter()
+                .filter(|b| {
+                    let mut sub = Vec::new();
+                    check_against(b, value, at, &mut sub);
+                    sub.is_empty()
+                })
+                .count();
+            if valid_count != 1 {
+                faults.push(format!("`{at}` does not match any supported variant"));
             }
         }
     }
@@ -1835,6 +2135,11 @@ mod with_schema_tests {
                 keywords_in(inner, found);
             }
         }
+        if let Some(branches) = map.get("oneOf").and_then(|b| b.as_array()) {
+            for branch in branches {
+                keywords_in(branch, found);
+            }
+        }
     }
 
     #[test]
@@ -2121,8 +2426,17 @@ mod with_schema_tests {
 
         fn deserialize_any<V: Visitor<'de>>(
             self,
-            _: V,
+            visitor: V,
         ) -> std::result::Result<V::Value, Self::Error> {
+            // Internally tagged enums (`dlt`'s `auth`) buffer via `deserialize_any`.
+            // Feed a minimal valid variant map so `DltConfig` finishes deserializing;
+            // each `oneOf` variant's keys and closure are verified below against `admits`.
+            if self.path == "auth" {
+                let mut map = BTreeMap::new();
+                map.insert("type", "bearer");
+                map.insert("token_env", "");
+                return visitor.visit_map(serde::de::value::MapDeserializer::new(map.into_iter()));
+            }
             Err(serde::de::Error::custom(format!(
                 "`{}` has a type the field recorder has no placeholder for",
                 self.path
@@ -2313,6 +2627,12 @@ mod with_schema_tests {
     /// name (`credential.type`, `table`) admit. A string with a `pattern` takes the
     /// first candidate the pattern matches.
     fn probe(key: &str, prop: &Json) -> Json {
+        if let Some(branches) = prop["oneOf"].as_array() {
+            return probe(
+                key,
+                branches.first().expect("an empty oneOf admits nothing"),
+            );
+        }
         if let Some(values) = prop["enum"].as_array() {
             return values
                 .last()
@@ -2450,12 +2770,27 @@ mod with_schema_tests {
         for op in catalog_names() {
             let schema = with_schema(op).expect("every catalogue operator has a schema");
             let objects = schema_objects(&schema);
+            let mut one_of_unions: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+            for (path, object) in &objects {
+                for (key, prop) in properties(object) {
+                    if let Some(branches) = prop.get("oneOf").and_then(Json::as_array) {
+                        let mut union = BTreeSet::new();
+                        for branch in branches {
+                            for (bk, _) in properties(branch) {
+                                union.insert(bk.clone());
+                            }
+                        }
+                        one_of_unions.insert(joined(path, key), union);
+                    }
+                }
+            }
             let fields = configuration_fields_of(op);
             let paths: BTreeSet<&String> = objects.keys().chain(fields.keys()).collect();
             for path in paths {
                 let named: BTreeSet<String> = objects
                     .get(path)
                     .map(|o| properties(o).into_iter().map(|(k, _)| k.clone()).collect())
+                    .or_else(|| one_of_unions.get(path).cloned())
                     .unwrap_or_default();
                 let read = fields.get(path).cloned().unwrap_or_default();
                 for key in named.difference(&read) {
@@ -3064,7 +3399,11 @@ mod with_schema_tests {
                 cfg.validate()?;
                 splink_invocation(&cfg, dir)
             }
-            "dlt" => dlt_invocation(&DltConfig::parse(with)?, dir),
+            "dlt" => {
+                let cfg = DltConfig::parse(with)?;
+                let auth_file = cfg.auth.as_ref().map(|_| dir.join("probe_auth.json"));
+                dlt_invocation(&cfg, dir, auth_file.as_deref())
+            }
             "umap_project" => {
                 let cfg = UmapProjectConfig::parse(with)?;
                 cfg.validate()?;
@@ -3408,6 +3747,12 @@ mod with_schema_tests {
             let Some(value) = value_at_key(full, &key) else {
                 continue;
             };
+            // `dlt`'s `auth` intentionally never puts its fields or resolved secrets in argv;
+            // it hands the script a mode-0600 file via `--auth-file`.
+            if key == "auth" && call.passed.contains_key("--auth-file") {
+                key_of.insert("--auth-file".to_string(), key.clone());
+                continue;
+            }
             let values = rendered(value);
             if values.is_empty() || !values.iter().all(|v| seen.insert(v.clone())) {
                 faults.push(format!(
@@ -4704,20 +5049,54 @@ ap.add_argument("--nowhere", default=NOWHERE)
             }
             "http_fetch" => {
                 let cfg = HttpFetchConfig::parse(&with).map_err(refused)?;
+                let secret_headers: Vec<(String, String)> = cfg
+                    .headers_env
+                    .iter()
+                    .map(|(k, s)| (k.clone(), s.format_value(s.env_var())))
+                    .collect();
                 json!({
-                    "headers": request_headers(&cfg.headers, true),
-                    "headers_after_a_redirect": request_headers(&cfg.headers, false),
+                    "headers": request_headers(&cfg.headers, &[], true),
+                    "headers_env": secret_headers,
+                    "headers_after_a_redirect": request_headers(&cfg.headers, &secret_headers, false),
                     "pin": cfg.pinned_digest().map_err(refused)?,
                 })
             }
             "opendal_fetch" => {
                 let cfg = OpendalFetchConfig::parse(&with).map_err(refused)?;
-                json!({ "headers": cfg.request_headers() })
+                let secret_headers: Vec<(String, String)> = cfg
+                    .headers_env
+                    .iter()
+                    .map(|(k, s)| (k.clone(), s.format_value(s.env_var())))
+                    .collect();
+                let credential = cfg.credential.as_ref().map(|c| {
+                    json!({
+                        "type": c.kind.as_str(),
+                        "region": c.region,
+                        "endpoint": c.endpoint,
+                        "account_id": c.account_id,
+                        "account_name": c.account_name,
+                        "env": c.env,
+                    })
+                });
+                json!({
+                    "headers": cfg.request_headers(),
+                    "headers_env": secret_headers,
+                    "credential": credential,
+                })
             }
             "html_link_discover" => {
                 let cfg = HtmlLinkDiscoverConfig::parse(&with).map_err(refused)?;
                 cfg.compiled_pattern().map_err(refused)?;
-                json!({ "headers": request_headers(&cfg.headers, true) })
+                let secret_headers: Vec<(String, String)> = cfg
+                    .headers_env
+                    .iter()
+                    .map(|(k, s)| (k.clone(), s.format_value(s.env_var())))
+                    .collect();
+                json!({
+                    "headers": request_headers(&cfg.headers, &[], true),
+                    "headers_env": secret_headers,
+                    "headers_after_a_redirect": request_headers(&cfg.headers, &secret_headers, false),
+                })
             }
             "archive_extract" => {
                 let plan = ArchiveExtractConfig::parse(&with)
@@ -5134,25 +5513,49 @@ fn run_process(
     use std::process::{Command, Stdio};
 
     let mut cmd = Command::new(program);
+    crate::secrets::strip_secret_vars(&mut cmd, ctx.strip_env);
     cmd.args(args).current_dir(ctx.dir).envs(ctx.env);
 
     match mode {
         OutputMode::Inherit => {
-            // Stderr streams to the terminal through arc, which keeps its last lines for
-            // the error of a process that fails, as a `command:` step's are.
-            cmd.stdout(Stdio::inherit()).stderr(Stdio::piped());
+            // Stderr streams to the terminal through arc, which scrubs any sensitive values
+            // and keeps its last lines for the error of a process that fails, as a `command:`
+            // step's are. Whenever the run carries sensitive secrets, stdout also streams
+            // through a line-buffered scrubbing pipe.
+            let active_scrubber = (!ctx.scrubber.is_empty()).then_some(ctx.scrubber);
+            let pipe_scrubbed_stdout = active_scrubber.is_some();
+            if pipe_scrubbed_stdout
+                && !ctx.env.contains_key("PYTHONUNBUFFERED")
+                && std::env::var_os("PYTHONUNBUFFERED").is_none()
+            {
+                cmd.env("PYTHONUNBUFFERED", "1");
+            }
+            cmd.stdout(if pipe_scrubbed_stdout {
+                Stdio::piped()
+            } else {
+                Stdio::inherit()
+            })
+            .stderr(Stdio::piped());
             let mut child = cmd.spawn().map_err(|e| Error::StepExecution {
                 step: name.to_string(),
                 source: e,
             })?;
-            let stderr = crate::engine::StderrTail::start(&mut child);
+            let scrubbed_stdout = active_scrubber
+                .map(|s| crate::secrets::ScrubbedStdout::start(&mut child, s.clone()));
+            let stderr = crate::engine::StderrTail::start_scrubbed(&mut child, active_scrubber);
             let status = crate::engine::wait_with_timeout(&mut child, ctx.timeout, name)?;
             if !status.success() {
+                if let Some(out) = scrubbed_stdout {
+                    out.wait(crate::engine::STDERR_GRACE);
+                }
                 return Err(Error::StepFailed {
                     step: String::new(), // runner rewrites with the step name
                     code: status.code().unwrap_or(1),
                     stderr: stderr.finish(),
                 });
+            }
+            if let Some(out) = scrubbed_stdout {
+                out.wait(crate::engine::STDERR_SETTLE);
             }
             stderr.settle();
             Ok(StepOutput {
@@ -5167,7 +5570,7 @@ fn run_process(
                 step: name.to_string(),
                 source: e,
             })?;
-            let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+            let stderr = ctx.scrubber.scrub(&String::from_utf8_lossy(&out.stderr));
             if !out.status.success() {
                 return Err(Error::StepFailed {
                     step: String::new(),
@@ -5951,6 +6354,148 @@ impl Operator for ParquetExport {
 // which is a separate, larger surface — out of scope here.)
 // ─────────────────────────────────────────────────────────────────────────────
 
+/// One secret-backed HTTP header declaration under `headers_env:`.
+///
+/// Either a bare environment-variable name (`X-API-Key: MY_KEY`) or a mapping with optional
+/// header-safe ASCII prefix/suffix (`Authorization: { env: API_TOK, prefix: "Bearer " }`).
+#[derive(Deserialize)]
+#[cfg_attr(test, derive(Debug, Clone, PartialEq, Eq))]
+#[serde(untagged)]
+enum HeaderSecret {
+    Bare(String),
+    Detailed(HeaderSecretDetail),
+}
+
+#[derive(Deserialize)]
+#[cfg_attr(test, derive(Debug, Clone, PartialEq, Eq))]
+#[serde(deny_unknown_fields)]
+struct HeaderSecretDetail {
+    env: String,
+    #[serde(default)]
+    prefix: Option<String>,
+    #[serde(default)]
+    suffix: Option<String>,
+}
+
+impl HeaderSecret {
+    fn env_var(&self) -> &str {
+        match self {
+            HeaderSecret::Bare(var) => var.as_str(),
+            HeaderSecret::Detailed(d) => d.env.as_str(),
+        }
+    }
+
+    #[cfg(any(feature = "http-fetch", feature = "opendal", test))]
+    fn format_value(&self, resolved: &str) -> String {
+        match self {
+            HeaderSecret::Bare(_) => resolved.to_string(),
+            HeaderSecret::Detailed(d) => format!(
+                "{}{}{}",
+                d.prefix.as_deref().unwrap_or(""),
+                resolved,
+                d.suffix.as_deref().unwrap_or("")
+            ),
+        }
+    }
+
+    fn validate(&self, op: &str, header_name: &str) -> Result<()> {
+        if !crate::secrets::is_env_var_name(self.env_var()) {
+            // Never echo the rejected value: authors occasionally paste a live token here.
+            return Err(Error::ManifestValidation(format!(
+                "{op}: `headers_env.{header_name}` must reference an environment-variable name \
+                 matching [A-Za-z_][A-Za-z0-9_]*"
+            )));
+        }
+        if let HeaderSecret::Detailed(d) = self {
+            for (field, val) in [("prefix", &d.prefix), ("suffix", &d.suffix)] {
+                if let Some(text) = val {
+                    let safe = !text.is_empty()
+                        && text
+                            .bytes()
+                            .all(|b| b == b'\t' || (0x20..=0x7E).contains(&b));
+                    if !safe {
+                        return Err(Error::ManifestValidation(format!(
+                            "{op}: `headers_env.{header_name}.{field}` must be non-empty ASCII \
+                             header-safe text"
+                        )));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Validate `headers:` and `headers_env:` on an HTTP ingress operator:
+/// - refuses literal `Authorization` and `Cookie` in `headers:` (directing to `headers_env:`),
+/// - refuses case-insensitive duplicate header names across `headers:` and `headers_env:`,
+/// - validates every `headers_env:` name and env-var reference without echoing secret values.
+fn validate_headers_and_env(
+    op: &str,
+    headers: &BTreeMap<String, String>,
+    headers_env: &BTreeMap<String, HeaderSecret>,
+) -> Result<()> {
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for k in headers.keys() {
+        if k.eq_ignore_ascii_case("authorization") || k.eq_ignore_ascii_case("cookie") {
+            return Err(Error::ManifestValidation(format!(
+                "{op}: literal `{k}` header is refused in `headers:`; declare it under \
+                 `headers_env:` referencing an environment variable instead"
+            )));
+        }
+        let lower = k.to_ascii_lowercase();
+        if !seen.insert(lower) {
+            return Err(Error::ManifestValidation(format!(
+                "{op}: duplicate header `{k}` (header names are case-insensitive)"
+            )));
+        }
+    }
+    for (k, secret) in headers_env {
+        if !crate::secrets::is_http_header_name(k) {
+            return Err(Error::ManifestValidation(format!(
+                "{op}: `headers_env` key `{k}` is not a valid HTTP header name"
+            )));
+        }
+        let lower = k.to_ascii_lowercase();
+        if !seen.insert(lower) {
+            return Err(Error::ManifestValidation(format!(
+                "{op}: duplicate header `{k}` across `headers:` and `headers_env:` \
+                 (header names are case-insensitive)"
+            )));
+        }
+        secret.validate(op, k)?;
+    }
+    Ok(())
+}
+
+fn headers_env_requirements(
+    headers_env: &BTreeMap<String, HeaderSecret>,
+) -> Vec<crate::secrets::SecretRequirement> {
+    headers_env
+        .iter()
+        .map(|(header, secret)| crate::secrets::SecretRequirement {
+            env_var: secret.env_var().to_string(),
+            slot: format!("header:{}", header.to_ascii_lowercase()),
+            group_kind: None,
+            required: true,
+            sensitive: true,
+        })
+        .collect()
+}
+
+#[cfg(any(feature = "http-fetch", feature = "opendal", test))]
+fn resolve_headers_env(
+    headers_env: &BTreeMap<String, HeaderSecret>,
+    ctx: &OpContext,
+) -> Result<Vec<(String, String)>> {
+    let mut resolved = Vec::with_capacity(headers_env.len());
+    for (header, secret) in headers_env {
+        let val = ctx.secret(secret.env_var())?;
+        resolved.push((header.clone(), secret.format_value(val)));
+    }
+    Ok(resolved)
+}
+
 struct HttpFetch;
 
 #[derive(Deserialize)]
@@ -5961,9 +6506,12 @@ struct HttpFetchConfig {
     url: String,
     /// Destination path, relative to the manifest directory. Written atomically.
     out: String,
-    /// Extra request headers. A default `User-Agent` is set unless overridden here.
+    /// Extra non-secret request headers. A default `User-Agent` is set unless overridden here.
     #[serde(default)]
     headers: BTreeMap<String, String>,
+    /// Secret-backed request headers resolved at run time from declared environment variables.
+    #[serde(default)]
+    headers_env: BTreeMap<String, HeaderSecret>,
     /// The artifact's SHA-256, pinned by the Protocol. Naming the bytes is the one
     /// thing that lets the fetch skip revalidation: a run cannot disagree with an
     /// origin it never asks, and the manifest has said which bytes it wants.
@@ -5973,9 +6521,11 @@ struct HttpFetchConfig {
 
 impl HttpFetchConfig {
     fn parse(with: &Value) -> Result<Self> {
-        serde_yaml::from_value(with.clone()).map_err(|e| {
+        let cfg: Self = serde_yaml::from_value(with.clone()).map_err(|e| {
             Error::ManifestValidation(format!("http_fetch: invalid `with:` config: {}", e))
-        })
+        })?;
+        validate_headers_and_env("http_fetch", &cfg.headers, &cfg.headers_env)?;
+        Ok(cfg)
     }
 
     /// The pinned digest, normalised, or a manifest error naming the bad value — a
@@ -5996,21 +6546,26 @@ impl HttpFetchConfig {
 
     /// Whether the request carries a credential. The shared cache is keyed by URL, so
     /// it cannot tell one credential's bytes from another's — a credentialed fetch
-    /// therefore neither reads from it nor writes to it. Same two headers ureq drops
-    /// across a redirect, and for the same reason.
+    /// therefore neither reads from it nor writes to it. Literal `Authorization` and
+    /// `Cookie` headers are refused at parse time, so any `headers_env` entry marks
+    /// the fetch credentialed.
     fn is_credentialed(&self) -> bool {
-        self.headers
-            .keys()
-            .any(|k| k.eq_ignore_ascii_case("authorization") || k.eq_ignore_ascii_case("cookie"))
+        !self.headers_env.is_empty()
     }
 }
 
 /// The headers a request from `http_fetch` or `html_link_discover` carries, in the
-/// order they are set: arc's User-Agent first, then the Protocol's `headers`, so a
-/// `User-Agent` key there wins. With `credentials` false, `Authorization` and
-/// `Cookie` are left out, as a request following a redirect must leave them.
+/// order they are set: arc's User-Agent first, then the Protocol's literal `headers`,
+/// then (when `credentials` is true) every secret-backed `headers_env` header. With
+/// `credentials` false — on any HTTP redirect hop — every secret-backed header (as well
+/// as `Authorization` and `Cookie` defensively) is left out so credentials never leak
+/// across a redirect.
 #[cfg(any(feature = "http-fetch", test))]
-fn request_headers(headers: &BTreeMap<String, String>, credentials: bool) -> Vec<(String, String)> {
+fn request_headers(
+    headers: &BTreeMap<String, String>,
+    secret_headers: &[(String, String)],
+    credentials: bool,
+) -> Vec<(String, String)> {
     let user_agent = crate::user_agent::naming_caller(crate::ingress_meta::DEFAULT_UA);
     let mut out = vec![("User-Agent".to_string(), user_agent)];
     for (k, v) in headers {
@@ -6020,6 +6575,11 @@ fn request_headers(headers: &BTreeMap<String, String>, credentials: bool) -> Vec
             continue;
         }
         out.push((k.clone(), v.clone()));
+    }
+    if credentials {
+        for (k, v) in secret_headers {
+            out.push((k.clone(), v.clone()));
+        }
     }
     out
 }
@@ -6265,6 +6825,11 @@ impl Operator for HttpFetch {
         Ok(assets)
     }
 
+    fn required_secrets(&self, with: &Value) -> Result<Vec<crate::secrets::SecretRequirement>> {
+        let cfg = HttpFetchConfig::parse(with)?;
+        Ok(headers_env_requirements(&cfg.headers_env))
+    }
+
     #[cfg(not(feature = "http-fetch"))]
     fn missing_feature(&self) -> Option<&'static str> {
         Some("http-fetch")
@@ -6285,6 +6850,7 @@ impl Operator for HttpFetch {
 
         let cfg = HttpFetchConfig::parse(with)?;
         let pin = cfg.pinned_digest()?;
+        let secret_headers = resolve_headers_env(&cfg.headers_env, ctx)?;
         let out = ctx.dir.join(&cfg.out);
         if let Some(parent) = out.parent() {
             let _ = std::fs::create_dir_all(parent);
@@ -6363,11 +6929,11 @@ impl Operator for HttpFetch {
         let mut identity = RemoteIdentity::default();
 
         let resp = loop {
-            // ureq drops `Authorization` and `Cookie` when it follows a redirect;
-            // following by hand has to drop them too, or a Protocol's credential
-            // reaches whichever host the origin points at.
+            // Drop every secret-backed header (and `Authorization`/`Cookie`) on redirect
+            // hops so a Protocol's credential never reaches whichever host the origin
+            // points at.
             let mut req = agent.get(&url);
-            for (k, v) in request_headers(&cfg.headers, hop == 0) {
+            for (k, v) in request_headers(&cfg.headers, &secret_headers, hop == 0) {
                 req = req.set(&k, &v);
             }
             // The freshness contract: where this artifact has been fetched before —
@@ -6570,29 +7136,349 @@ struct OpendalFetch;
 
 // Without `opendal` only `to` is read, for the asset it declares; the rest is still
 // deserialized, so a manifest is validated alike in every build.
+#[derive(Deserialize, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(test, derive(Debug))]
+#[serde(rename_all = "lowercase")]
+enum OpendalCredentialKind {
+    S3,
+    R2,
+    Gcs,
+    Azure,
+    Http,
+}
+
+impl OpendalCredentialKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            OpendalCredentialKind::S3 => "s3",
+            OpendalCredentialKind::R2 => "r2",
+            OpendalCredentialKind::Gcs => "gcs",
+            OpendalCredentialKind::Azure => "azure",
+            OpendalCredentialKind::Http => "http",
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[cfg_attr(test, derive(Debug))]
+#[cfg_attr(not(feature = "opendal"), allow(dead_code))]
+#[serde(deny_unknown_fields)]
+struct OpendalCredential {
+    #[serde(rename = "type")]
+    kind: OpendalCredentialKind,
+    /// Optional non-secret region (`s3`, `r2`).
+    #[serde(default)]
+    region: Option<String>,
+    /// Optional non-secret endpoint URL.
+    #[serde(default)]
+    endpoint: Option<String>,
+    /// Optional non-secret Cloudflare R2 account identifier (`r2`).
+    #[serde(default)]
+    account_id: Option<String>,
+    /// Optional non-secret Azure Storage account name (`azure`).
+    #[serde(default)]
+    account_name: Option<String>,
+    /// Logical credential slot -> environment-variable name (`[A-Za-z_][A-Za-z0-9_]*`).
+    #[serde(default)]
+    env: BTreeMap<String, String>,
+}
+
+impl OpendalCredential {
+    fn check_non_secret(field: &str, value: &str) -> Result<()> {
+        if value.trim().is_empty() {
+            return Err(Error::ManifestValidation(format!(
+                "opendal_fetch: `credential.{field}` cannot be empty"
+            )));
+        }
+        if value.bytes().any(|b| b == 0 || b == b'\r' || b == b'\n') {
+            return Err(Error::ManifestValidation(format!(
+                "opendal_fetch: `credential.{field}` cannot contain control characters"
+            )));
+        }
+        if crate::connection::holds_inline_secret(value) {
+            return Err(Error::ManifestValidation(format!(
+                "opendal_fetch: `credential.{field}` appears to carry inline credentials; \
+                 declare environment variables under `credential.env:` instead"
+            )));
+        }
+        Ok(())
+    }
+
+    fn validate(&self) -> Result<()> {
+        if let Some(ref region) = self.region {
+            if !matches!(
+                self.kind,
+                OpendalCredentialKind::S3 | OpendalCredentialKind::R2
+            ) {
+                return Err(Error::ManifestValidation(format!(
+                    "opendal_fetch: `credential.region` is not supported for type `{}`",
+                    self.kind.as_str()
+                )));
+            }
+            Self::check_non_secret("region", region)?;
+        }
+        if let Some(ref endpoint) = self.endpoint {
+            Self::check_non_secret("endpoint", endpoint)?;
+        }
+        if let Some(ref account_id) = self.account_id {
+            if self.kind != OpendalCredentialKind::R2 {
+                return Err(Error::ManifestValidation(format!(
+                    "opendal_fetch: `credential.account_id` is only supported for type `r2`, not `{}`",
+                    self.kind.as_str()
+                )));
+            }
+            Self::check_non_secret("account_id", account_id)?;
+        }
+        if let Some(ref account_name) = self.account_name {
+            if self.kind != OpendalCredentialKind::Azure {
+                return Err(Error::ManifestValidation(format!(
+                    "opendal_fetch: `credential.account_name` is only supported for type `azure`, not `{}`",
+                    self.kind.as_str()
+                )));
+            }
+            Self::check_non_secret("account_name", account_name)?;
+        }
+
+        let allowed: &[&str] = match self.kind {
+            OpendalCredentialKind::S3 => {
+                &["key_id", "secret", "session_token", "region", "endpoint"]
+            }
+            OpendalCredentialKind::R2 => &["key_id", "secret", "account_id", "endpoint", "region"],
+            OpendalCredentialKind::Gcs => &["credential", "credential_path", "token", "endpoint"],
+            OpendalCredentialKind::Azure => &[
+                "connection_string",
+                "account_name",
+                "account_key",
+                "sas_token",
+                "endpoint",
+            ],
+            OpendalCredentialKind::Http => &["token", "username", "password"],
+        };
+        for (slot, env_var) in &self.env {
+            if !allowed.contains(&slot.as_str()) {
+                return Err(Error::ManifestValidation(format!(
+                    "opendal_fetch: unknown `credential.env.{slot}` slot for type `{}` (allowed: {})",
+                    self.kind.as_str(),
+                    allowed.join(", ")
+                )));
+            }
+            if !crate::secrets::is_env_var_name(env_var) {
+                return Err(Error::ManifestValidation(format!(
+                    "opendal_fetch: `credential.env.{slot}` must reference an environment-variable \
+                     name matching [A-Za-z_][A-Za-z0-9_]*"
+                )));
+            }
+        }
+
+        match self.kind {
+            OpendalCredentialKind::S3 => {
+                if !self.env.contains_key("key_id") || !self.env.contains_key("secret") {
+                    return Err(Error::ManifestValidation(
+                        "opendal_fetch: `credential` of type `s3` requires `env.key_id` and `env.secret`"
+                            .to_string(),
+                    ));
+                }
+            }
+            OpendalCredentialKind::R2 => {
+                if !self.env.contains_key("key_id") || !self.env.contains_key("secret") {
+                    return Err(Error::ManifestValidation(
+                        "opendal_fetch: `credential` of type `r2` requires `env.key_id` and `env.secret`"
+                            .to_string(),
+                    ));
+                }
+                if self.account_id.is_none()
+                    && !self.env.contains_key("account_id")
+                    && self.endpoint.is_none()
+                    && !self.env.contains_key("endpoint")
+                {
+                    return Err(Error::ManifestValidation(
+                        "opendal_fetch: `credential` of type `r2` requires `account_id` or `endpoint` \
+                         (literal or under `env:`)"
+                            .to_string(),
+                    ));
+                }
+            }
+            OpendalCredentialKind::Gcs => {
+                if !self.env.contains_key("credential")
+                    && !self.env.contains_key("credential_path")
+                    && !self.env.contains_key("token")
+                {
+                    return Err(Error::ManifestValidation(
+                        "opendal_fetch: `credential` of type `gcs` requires `env.credential`, \
+                         `env.credential_path`, or `env.token`"
+                            .to_string(),
+                    ));
+                }
+            }
+            OpendalCredentialKind::Azure => {
+                let has_conn = self.env.contains_key("connection_string");
+                let has_acct = self.account_name.is_some() || self.env.contains_key("account_name");
+                let has_auth =
+                    self.env.contains_key("account_key") || self.env.contains_key("sas_token");
+                if !(has_conn || (has_acct && has_auth)) {
+                    return Err(Error::ManifestValidation(
+                        "opendal_fetch: `credential` of type `azure` requires `env.connection_string`, \
+                         or `account_name` with `env.account_key` or `env.sas_token`"
+                            .to_string(),
+                    ));
+                }
+            }
+            OpendalCredentialKind::Http => {
+                let has_tok = self.env.contains_key("token");
+                let has_basic =
+                    self.env.contains_key("username") && self.env.contains_key("password");
+                let partial_basic =
+                    self.env.contains_key("username") ^ self.env.contains_key("password");
+                if partial_basic || (!has_tok && !has_basic) {
+                    return Err(Error::ManifestValidation(
+                        "opendal_fetch: `credential` of type `http` requires `env.token` or both \
+                         `env.username` and `env.password`"
+                            .to_string(),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn group_kind(&self) -> &'static str {
+        match self.kind {
+            OpendalCredentialKind::S3 | OpendalCredentialKind::R2 => "s3_r2",
+            OpendalCredentialKind::Gcs => "gcs",
+            OpendalCredentialKind::Azure => "azure",
+            OpendalCredentialKind::Http => {
+                if self.env.contains_key("username") || self.env.contains_key("password") {
+                    "http_basic"
+                } else {
+                    "single"
+                }
+            }
+        }
+    }
+
+    fn requirements(&self) -> Vec<crate::secrets::SecretRequirement> {
+        let group = Some(self.group_kind().to_string());
+        self.env
+            .iter()
+            .map(|(slot, env_var)| {
+                let sensitive = matches!(
+                    slot.as_str(),
+                    "key_id"
+                        | "secret"
+                        | "session_token"
+                        | "credential"
+                        | "token"
+                        | "connection_string"
+                        | "account_key"
+                        | "sas_token"
+                        | "password"
+                );
+                let required = match self.kind {
+                    OpendalCredentialKind::S3 => match slot.as_str() {
+                        "key_id" | "secret" => true,
+                        "region" => self.region.is_none(),
+                        _ => false,
+                    },
+                    OpendalCredentialKind::R2 => match slot.as_str() {
+                        "key_id" | "secret" => true,
+                        "account_id" => self.account_id.is_none() && self.endpoint.is_none(),
+                        "endpoint" => {
+                            self.account_id.is_none()
+                                && self.endpoint.is_none()
+                                && !self.env.contains_key("account_id")
+                        }
+                        _ => false,
+                    },
+                    OpendalCredentialKind::Gcs => {
+                        matches!(slot.as_str(), "credential" | "credential_path" | "token")
+                    }
+                    OpendalCredentialKind::Azure => match slot.as_str() {
+                        "connection_string" | "account_key" | "sas_token" => true,
+                        "account_name" => {
+                            self.account_name.is_none()
+                                && !self.env.contains_key("connection_string")
+                        }
+                        _ => false,
+                    },
+                    OpendalCredentialKind::Http => {
+                        matches!(slot.as_str(), "token" | "username" | "password")
+                    }
+                };
+                crate::secrets::SecretRequirement {
+                    env_var: env_var.clone(),
+                    slot: slot.clone(),
+                    group_kind: group.clone(),
+                    required,
+                    sensitive,
+                }
+            })
+            .collect()
+    }
+}
+
 #[derive(Deserialize)]
 #[cfg_attr(test, derive(Debug))]
 #[cfg_attr(not(feature = "opendal"), allow(dead_code))]
 #[serde(deny_unknown_fields)]
 struct OpendalFetchConfig {
-    /// Scheme-dispatched source: `https://host/key`, `s3://bucket/key`, …
+    /// Scheme-dispatched source: `https://host/key`, `s3://bucket/key`, `r2://…`, `gcs://…`, `azblob://…`
     from: String,
     /// Destination path, relative to the manifest directory. Written atomically.
     to: String,
-    /// Extra request headers. Rejected on the http(s) backend (see above).
+    /// Extra non-secret request headers (http/https only).
     #[serde(default)]
     headers: BTreeMap<String, String>,
+    /// Secret-backed request headers resolved from declared environment variables (http/https only).
+    #[serde(default)]
+    headers_env: BTreeMap<String, HeaderSecret>,
+    /// Optional explicit credential referencing environment-variable names.
+    #[serde(default)]
+    credential: Option<OpendalCredential>,
 }
 
 impl OpendalFetchConfig {
     fn parse(with: &Value) -> Result<Self> {
-        serde_yaml::from_value(with.clone()).map_err(|e| {
+        let cfg: Self = serde_yaml::from_value(with.clone()).map_err(|e| {
             Error::ManifestValidation(format!("opendal_fetch: invalid `with:` config: {}", e))
-        })
+        })?;
+        validate_headers_and_env("opendal_fetch", &cfg.headers, &cfg.headers_env)?;
+        if let Some(ref cred) = cfg.credential {
+            cred.validate()?;
+        }
+        if let Some((scheme, _)) = cfg.from.split_once("://") {
+            if !cfg.headers_env.is_empty() && !matches!(scheme, "http" | "https") {
+                return Err(Error::ManifestValidation(format!(
+                    "opendal_fetch: `headers_env` is only supported for http/https URLs, not '{scheme}://'"
+                )));
+            }
+            if let Some(ref cred) = cfg.credential {
+                let scheme_ok = match cred.kind {
+                    OpendalCredentialKind::S3 => scheme == "s3",
+                    OpendalCredentialKind::R2 => matches!(scheme, "s3" | "r2"),
+                    OpendalCredentialKind::Gcs => matches!(scheme, "gcs" | "gs"),
+                    OpendalCredentialKind::Azure => matches!(scheme, "azblob" | "az" | "azure"),
+                    OpendalCredentialKind::Http => matches!(scheme, "http" | "https"),
+                };
+                if !scheme_ok {
+                    return Err(Error::ManifestValidation(format!(
+                        "opendal_fetch: `credential.type: {}` does not match URL scheme '{scheme}://'",
+                        cred.kind.as_str()
+                    )));
+                }
+            } else if scheme == "r2" {
+                return Err(Error::ManifestValidation(
+                    "opendal_fetch: `r2://` URLs require a `credential:` block".to_string(),
+                ));
+            } else if matches!(scheme, "azblob" | "az" | "azure") {
+                return Err(Error::ManifestValidation(format!(
+                    "opendal_fetch: `{scheme}://` URLs require a `credential:` block (type `azure`)"
+                )));
+            }
+        }
+        Ok(cfg)
     }
 
-    /// The headers the http(s) backend's client sends with every request: the
-    /// Protocol's `headers`, and nothing of its own.
+    /// The non-secret headers the http(s) backend's client sends with every request.
     #[cfg(any(feature = "opendal", test))]
     fn request_headers(&self) -> Vec<(String, String)> {
         self.headers
@@ -6622,6 +7508,16 @@ impl Operator for OpendalFetch {
         Ok(assets)
     }
 
+    fn required_secrets(&self, with: &Value) -> Result<Vec<crate::secrets::SecretRequirement>> {
+        let cfg = OpendalFetchConfig::parse(with)?;
+        let mut reqs = Vec::new();
+        if let Some(ref cred) = cfg.credential {
+            reqs.extend(cred.requirements());
+        }
+        reqs.extend(headers_env_requirements(&cfg.headers_env));
+        Ok(reqs)
+    }
+
     #[cfg(not(feature = "opendal"))]
     fn missing_feature(&self) -> Option<&'static str> {
         Some("opendal")
@@ -6649,48 +7545,63 @@ impl Operator for OpendalFetch {
 
         let (scheme, rest) = cfg.from.split_once("://").ok_or_else(|| {
             Error::ManifestValidation(format!(
-                "opendal_fetch: `from` must be a scheme URL (https://… or s3://…), got '{}'",
+                "opendal_fetch: `from` must be a scheme URL (https://…, s3://…, r2://…, gcs://…, azblob://…), got '{}'",
                 cfg.from
             ))
         })?;
-        // authority = host or bucket; path = the object key relative to backend root.
+        // authority = host or bucket/container; path = the object key relative to backend root.
         let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
 
         let op = match scheme {
             "http" | "https" => {
-                let endpoint = format!("{}://{}", scheme, authority);
-                let builder = services::Http::default().endpoint(&endpoint);
+                let endpoint = cfg
+                    .credential
+                    .as_ref()
+                    .and_then(|c| c.endpoint.as_deref())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("{}://{}", scheme, authority));
+                let mut builder = services::Http::default().endpoint(&endpoint);
+                if let Some(ref cred) = cfg.credential {
+                    if let Some(var) = cred.env.get("token") {
+                        builder = builder.token(ctx.secret(var)?);
+                    }
+                    if let Some(var) = cred.env.get("username") {
+                        builder = builder.username(ctx.secret(var)?);
+                    }
+                    if let Some(var) = cred.env.get("password") {
+                        builder = builder.password(ctx.secret(var)?);
+                    }
+                }
                 let mut dal = DalOperator::new(builder)
                     .map_err(|e| fetch_failed(format!("opendal_fetch: http backend: {}", e)))?;
-                // OpenDAL's Http builder has no header setter (only basic-auth /
-                // bearer). To carry request headers — e.g. the SEC User-Agent —
-                // inject a reqwest client with `default_headers` through a custom
-                // ReqwestTransport. More plumbing (+2 deps) than ureq's `.set()`,
-                // but it works: proven on the live SEC fetch.
-                if !cfg.headers.is_empty() {
+                let secret_headers = resolve_headers_env(&cfg.headers_env, ctx)?;
+                let credentialed = !secret_headers.is_empty() || cfg.credential.is_some();
+                if !cfg.headers.is_empty() || credentialed {
                     use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
                     let mut hm = HeaderMap::new();
-                    for (k, v) in &cfg.request_headers() {
+                    for (k, v) in cfg.request_headers().into_iter().chain(secret_headers) {
                         let name = HeaderName::from_bytes(k.as_bytes()).map_err(|e| {
                             Error::ManifestValidation(format!(
                                 "opendal_fetch: bad header name '{}': {}",
                                 k, e
                             ))
                         })?;
-                        let val = HeaderValue::from_str(v).map_err(|e| {
+                        let val = HeaderValue::from_str(&v).map_err(|_| {
                             Error::ManifestValidation(format!(
-                                "opendal_fetch: bad header value for '{}': {}",
-                                k, e
+                                "opendal_fetch: invalid header value for '{}'",
+                                k
                             ))
                         })?;
                         hm.insert(name, val);
                     }
-                    let client = reqwest::Client::builder()
-                        .default_headers(hm)
-                        .build()
-                        .map_err(|e| {
-                            fetch_failed(format!("opendal_fetch: build http client: {}", e))
-                        })?;
+                    let mut client_builder = reqwest::Client::builder().default_headers(hm);
+                    if credentialed {
+                        // Never follow redirects while carrying credentials or secret headers.
+                        client_builder = client_builder.redirect(reqwest::redirect::Policy::none());
+                    }
+                    let client = client_builder.build().map_err(|e| {
+                        fetch_failed(format!("opendal_fetch: build http client: {}", e))
+                    })?;
                     let transport = opendal_http_transport_reqwest::ReqwestTransport::new(client);
                     dal = dal.with_context(
                         opendal::OperationContext::new()
@@ -6699,17 +7610,149 @@ impl Operator for OpendalFetch {
                 }
                 dal
             }
-            "s3" => {
-                // Credentials/region from the standard AWS_* environment — the
-                // securelake path. Constructed + retry-wrapped here; exercised
-                // when securelake creds are present (not in this spike's run).
-                let builder = services::S3::default().bucket(authority);
+            "s3" | "r2" => {
+                let mut builder = services::S3::default().bucket(authority);
+                if let Some(ref cred) = cfg.credential {
+                    builder = builder.disable_config_load();
+                    let key_id = ctx.secret(&cred.env["key_id"])?;
+                    let secret = ctx.secret(&cred.env["secret"])?;
+                    builder = builder.access_key_id(key_id).secret_access_key(secret);
+                    if let Some(var) = cred.env.get("session_token")
+                        && let Some(tok) = ctx.optional_secret(var)
+                    {
+                        builder = builder.session_token(tok);
+                    }
+                    let region = cred
+                        .region
+                        .as_deref()
+                        .or_else(|| cred.env.get("region").and_then(|v| ctx.optional_secret(v)))
+                        .or(if cred.kind == OpendalCredentialKind::R2 {
+                            Some("auto")
+                        } else {
+                            None
+                        });
+                    if let Some(region) = region {
+                        builder = builder.region(region);
+                    }
+                    let endpoint = cred
+                        .endpoint
+                        .clone()
+                        .or_else(|| {
+                            cred.env
+                                .get("endpoint")
+                                .and_then(|v| ctx.optional_secret(v))
+                                .map(str::to_string)
+                        })
+                        .or_else(|| {
+                            if cred.kind == OpendalCredentialKind::R2 {
+                                cred.account_id
+                                    .as_deref()
+                                    .or_else(|| {
+                                        cred.env
+                                            .get("account_id")
+                                            .and_then(|v| ctx.optional_secret(v))
+                                    })
+                                    .map(|acct| format!("https://{acct}.r2.cloudflarestorage.com"))
+                            } else {
+                                None
+                            }
+                        });
+                    if cred.kind == OpendalCredentialKind::R2 && endpoint.is_none() {
+                        return Err(Error::StepExecution {
+                            step: "opendal_fetch".to_string(),
+                            source: std::io::Error::other(
+                                "opendal_fetch: r2 credential missing endpoint or account_id",
+                            ),
+                        });
+                    }
+                    if let Some(ref ep) = endpoint {
+                        builder = builder.endpoint(ep);
+                    }
+                }
                 DalOperator::new(builder)
                     .map_err(|e| fetch_failed(format!("opendal_fetch: s3 backend: {}", e)))?
             }
+            "gcs" | "gs" => {
+                let mut builder = services::Gcs::default().bucket(authority);
+                if let Some(ref cred) = cfg.credential {
+                    builder = builder.disable_config_load().disable_vm_metadata();
+                    if let Some(var) = cred.env.get("credential") {
+                        builder = builder.credential(ctx.secret(var)?);
+                    }
+                    if let Some(var) = cred.env.get("credential_path") {
+                        builder = builder.credential_path(ctx.secret(var)?);
+                    }
+                    if let Some(var) = cred.env.get("token") {
+                        builder = builder.token(ctx.secret(var)?.to_string());
+                    }
+                    let endpoint = cred.endpoint.as_deref().or_else(|| {
+                        cred.env
+                            .get("endpoint")
+                            .and_then(|v| ctx.optional_secret(v))
+                    });
+                    if let Some(ep) = endpoint {
+                        builder = builder.endpoint(ep);
+                    }
+                }
+                DalOperator::new(builder)
+                    .map_err(|e| fetch_failed(format!("opendal_fetch: gcs backend: {}", e)))?
+            }
+            "azblob" | "az" | "azure" => {
+                let mut builder = if let Some(ref cred) = cfg.credential
+                    && let Some(var) = cred.env.get("connection_string")
+                {
+                    services::Azblob::from_connection_string(ctx.secret(var)?)
+                        .map_err(|_| {
+                            fetch_failed(
+                                "opendal_fetch: invalid azure connection string in `credential.env.connection_string` (expected semicolon-separated `Key=Value` pairs)".to_string(),
+                            )
+                        })?
+                        .container(authority)
+                } else {
+                    services::Azblob::default().container(authority)
+                };
+                if let Some(ref cred) = cfg.credential
+                    && !cred.env.contains_key("connection_string")
+                {
+                    let account_name = if let Some(ref acct) = cred.account_name {
+                        Some(acct.as_str())
+                    } else if let Some(var) = cred.env.get("account_name") {
+                        Some(ctx.secret(var)?)
+                    } else {
+                        None
+                    };
+                    if let Some(acct) = account_name {
+                        builder = builder.account_name(acct);
+                    }
+                    let endpoint = cred
+                        .endpoint
+                        .as_deref()
+                        .map(str::to_string)
+                        .or_else(|| {
+                            cred.env
+                                .get("endpoint")
+                                .and_then(|v| ctx.optional_secret(v))
+                                .map(str::to_string)
+                        })
+                        .or_else(|| {
+                            account_name.map(|acct| format!("https://{acct}.blob.core.windows.net"))
+                        });
+                    if let Some(ref ep) = endpoint {
+                        builder = builder.endpoint(ep);
+                    }
+                    if let Some(var) = cred.env.get("account_key") {
+                        builder = builder.account_key(ctx.secret(var)?);
+                    }
+                    if let Some(var) = cred.env.get("sas_token") {
+                        builder = builder.sas_token(ctx.secret(var)?);
+                    }
+                }
+                DalOperator::new(builder)
+                    .map_err(|e| fetch_failed(format!("opendal_fetch: azure backend: {}", e)))?
+            }
             other => {
                 return Err(Error::ManifestValidation(format!(
-                    "opendal_fetch: unsupported scheme '{}' (http, https, s3)",
+                    "opendal_fetch: unsupported scheme '{}' (http, https, s3, r2, gcs, azblob)",
                     other
                 )));
             }
@@ -8157,16 +9200,21 @@ struct HtmlLinkDiscoverConfig {
     pattern: String,
     /// Destination URL-list path (newline-delimited), relative to the manifest dir.
     out: String,
-    /// Extra request headers. A default `User-Agent` is set unless overridden here.
+    /// Extra non-secret request headers. A default `User-Agent` is set unless overridden here.
     #[serde(default)]
     headers: BTreeMap<String, String>,
+    /// Secret-backed request headers resolved at run time from declared environment variables.
+    #[serde(default)]
+    headers_env: BTreeMap<String, HeaderSecret>,
 }
 
 impl HtmlLinkDiscoverConfig {
     fn parse(with: &Value) -> Result<Self> {
-        serde_yaml::from_value(with.clone()).map_err(|e| {
+        let cfg: Self = serde_yaml::from_value(with.clone()).map_err(|e| {
             Error::ManifestValidation(format!("html_link_discover: invalid `with:` config: {}", e))
-        })
+        })?;
+        validate_headers_and_env("html_link_discover", &cfg.headers, &cfg.headers_env)?;
+        Ok(cfg)
     }
 
     /// Compile `pattern`, mapping a bad regex to a load-time validation error.
@@ -8306,6 +9354,11 @@ impl Operator for HtmlLinkDiscover {
         Ok(assets)
     }
 
+    fn required_secrets(&self, with: &Value) -> Result<Vec<crate::secrets::SecretRequirement>> {
+        let cfg = HtmlLinkDiscoverConfig::parse(with)?;
+        Ok(headers_env_requirements(&cfg.headers_env))
+    }
+
     #[cfg(not(feature = "http-fetch"))]
     fn missing_feature(&self) -> Option<&'static str> {
         Some("http-fetch")
@@ -8324,23 +9377,56 @@ impl Operator for HtmlLinkDiscover {
     fn run(&self, with: &Value, ctx: &OpContext) -> Result<StepOutput> {
         let cfg = HtmlLinkDiscoverConfig::parse(with)?;
         let pattern = cfg.compiled_pattern()?;
+        let secret_headers = resolve_headers_env(&cfg.headers_env, ctx)?;
         let out = ctx.dir.join(&cfg.out);
         if let Some(parent) = out.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
 
-        let mut req = ureq::get(&cfg.url);
-        for (k, v) in request_headers(&cfg.headers, true) {
-            req = req.set(&k, &v);
+        // Follow redirects manually so every secret-backed header is dropped on hop > 0.
+        let agent = ureq::builder().redirects(0).build();
+        let mut url = cfg.url.clone();
+        let mut hop = 0u32;
+        let resp = loop {
+            let mut req = agent.get(&url);
+            for (k, v) in request_headers(&cfg.headers, &secret_headers, hop == 0) {
+                req = req.set(&k, &v);
+            }
+            let resp = req
+                .call()
+                .map_err(|e| fetch_failed(format!("html_link_discover: GET {}: {}", cfg.url, e)))?;
+            let location = resp.header("Location").map(str::to_string);
+            match location {
+                Some(loc) if (300..400).contains(&resp.status()) => {
+                    hop += 1;
+                    if hop > MAX_REDIRECTS {
+                        return Err(fetch_failed(format!(
+                            "html_link_discover: GET {}: more than {} redirects",
+                            cfg.url, MAX_REDIRECTS
+                        )));
+                    }
+                    url = join_location(&url, &loc).ok_or_else(|| {
+                        fetch_failed(format!(
+                            "html_link_discover: GET {}: unresolvable redirect to {}",
+                            cfg.url, loc
+                        ))
+                    })?;
+                }
+                _ => break resp,
+            }
+        };
+        if !(200..300).contains(&resp.status()) {
+            return Err(fetch_failed(format!(
+                "html_link_discover: GET {}: unexpected status {} (missing Location on redirect)",
+                cfg.url,
+                resp.status()
+            )));
         }
-        let resp = req
-            .call()
-            .map_err(|e| fetch_failed(format!("html_link_discover: GET {}: {}", cfg.url, e)))?;
         let body = resp
             .into_string()
             .map_err(|e| fetch_failed(format!("html_link_discover: read {}: {}", cfg.url, e)))?;
 
-        let links = discover_links(&body, &cfg.url, &pattern, None);
+        let links = discover_links(&body, &url, &pattern, None);
         let mut payload = String::new();
         for l in &links {
             payload.push_str(l);
@@ -9146,12 +10232,235 @@ struct ExpectTotal {
     tolerance: u64,
 }
 
+#[derive(Deserialize, Default, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(test, derive(Debug))]
+#[serde(rename_all = "snake_case")]
+enum DltApiKeyLocation {
+    #[default]
+    Header,
+    Query,
+}
+
+impl DltApiKeyLocation {
+    fn as_str(self) -> &'static str {
+        match self {
+            DltApiKeyLocation::Header => "header",
+            DltApiKeyLocation::Query => "query",
+        }
+    }
+}
+
+/// Typed authentication configuration for `dlt@1`, referencing environment-variable names
+/// only. Resolved values are written to a mode-0600 file inside an `AnswerDir` and passed
+/// to `rest_fetch.py` via `--auth-file` (never in argv).
+#[derive(Deserialize)]
+#[cfg_attr(test, derive(Debug, Clone, PartialEq, Eq))]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+enum DltAuth {
+    Bearer {
+        token_env: String,
+    },
+    ApiKey {
+        api_key_env: String,
+        name: String,
+        #[serde(default)]
+        location: DltApiKeyLocation,
+    },
+    HttpBasic {
+        username_env: String,
+        password_env: String,
+    },
+    Oauth2ClientCredentials {
+        access_token_url: String,
+        client_id_env: String,
+        client_secret_env: String,
+        #[serde(default)]
+        scope: Option<String>,
+    },
+}
+
+impl DltAuth {
+    fn check_env(field: &str, var: &str) -> Result<()> {
+        if !crate::secrets::is_env_var_name(var) {
+            return Err(Error::ManifestValidation(format!(
+                "dlt: `auth.{field}` must reference an environment-variable name matching \
+                 [A-Za-z_][A-Za-z0-9_]*"
+            )));
+        }
+        Ok(())
+    }
+
+    fn validate(&self) -> Result<()> {
+        match self {
+            DltAuth::Bearer { token_env } => Self::check_env("token_env", token_env),
+            DltAuth::ApiKey {
+                api_key_env, name, ..
+            } => {
+                Self::check_env("api_key_env", api_key_env)?;
+                if name.trim().is_empty() {
+                    return Err(Error::ManifestValidation(
+                        "dlt: `auth.name` must be non-empty".to_string(),
+                    ));
+                }
+                Ok(())
+            }
+            DltAuth::HttpBasic {
+                username_env,
+                password_env,
+            } => {
+                Self::check_env("username_env", username_env)?;
+                Self::check_env("password_env", password_env)
+            }
+            DltAuth::Oauth2ClientCredentials {
+                access_token_url,
+                client_id_env,
+                client_secret_env,
+                scope,
+            } => {
+                let parsed = url::Url::parse(access_token_url).map_err(|_| {
+                    Error::ManifestValidation(
+                        "dlt: `auth.access_token_url` must be a valid http/https URL".to_string(),
+                    )
+                })?;
+                if !matches!(parsed.scheme(), "http" | "https")
+                    || !parsed.username().is_empty()
+                    || parsed.password().is_some()
+                {
+                    return Err(Error::ManifestValidation(
+                        "dlt: `auth.access_token_url` must be an http/https URL without embedded credentials"
+                            .to_string(),
+                    ));
+                }
+                Self::check_env("client_id_env", client_id_env)?;
+                Self::check_env("client_secret_env", client_secret_env)?;
+                if let Some(s) = scope
+                    && s.trim().is_empty()
+                {
+                    return Err(Error::ManifestValidation(
+                        "dlt: `auth.scope` must be non-empty when set".to_string(),
+                    ));
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn requirements(&self) -> Vec<crate::secrets::SecretRequirement> {
+        match self {
+            DltAuth::Bearer { token_env } => vec![crate::secrets::SecretRequirement {
+                env_var: token_env.clone(),
+                slot: "token".to_string(),
+                group_kind: Some("bearer".to_string()),
+                required: true,
+                sensitive: true,
+            }],
+            DltAuth::ApiKey { api_key_env, .. } => vec![crate::secrets::SecretRequirement {
+                env_var: api_key_env.clone(),
+                slot: "api_key".to_string(),
+                group_kind: Some("api_key".to_string()),
+                required: true,
+                sensitive: true,
+            }],
+            DltAuth::HttpBasic {
+                username_env,
+                password_env,
+            } => vec![
+                crate::secrets::SecretRequirement {
+                    env_var: username_env.clone(),
+                    slot: "username".to_string(),
+                    group_kind: Some("http_basic".to_string()),
+                    required: true,
+                    sensitive: false,
+                },
+                crate::secrets::SecretRequirement {
+                    env_var: password_env.clone(),
+                    slot: "password".to_string(),
+                    group_kind: Some("http_basic".to_string()),
+                    required: true,
+                    sensitive: true,
+                },
+            ],
+            DltAuth::Oauth2ClientCredentials {
+                client_id_env,
+                client_secret_env,
+                ..
+            } => vec![
+                crate::secrets::SecretRequirement {
+                    env_var: client_id_env.clone(),
+                    slot: "client_id".to_string(),
+                    group_kind: Some("oauth2_client_credentials".to_string()),
+                    required: true,
+                    sensitive: false,
+                },
+                crate::secrets::SecretRequirement {
+                    env_var: client_secret_env.clone(),
+                    slot: "client_secret".to_string(),
+                    group_kind: Some("oauth2_client_credentials".to_string()),
+                    required: true,
+                    sensitive: true,
+                },
+            ],
+        }
+    }
+
+    fn resolved_json(&self, ctx: &OpContext) -> Result<Vec<u8>> {
+        let payload = match self {
+            DltAuth::Bearer { token_env } => serde_json::json!({
+                "type": "bearer",
+                "token": ctx.secret(token_env)?,
+            }),
+            DltAuth::ApiKey {
+                api_key_env,
+                name,
+                location,
+            } => serde_json::json!({
+                "type": "api_key",
+                "api_key": ctx.secret(api_key_env)?,
+                "name": name,
+                "location": location.as_str(),
+            }),
+            DltAuth::HttpBasic {
+                username_env,
+                password_env,
+            } => serde_json::json!({
+                "type": "http_basic",
+                "username": ctx.secret(username_env)?,
+                "password": ctx.secret(password_env)?,
+            }),
+            DltAuth::Oauth2ClientCredentials {
+                access_token_url,
+                client_id_env,
+                client_secret_env,
+                scope,
+            } => {
+                let mut obj = serde_json::json!({
+                    "type": "oauth2_client_credentials",
+                    "access_token_url": access_token_url,
+                    "client_id": ctx.secret(client_id_env)?,
+                    "client_secret": ctx.secret(client_secret_env)?,
+                });
+                if let Some(scope) = scope {
+                    obj["scope"] = serde_json::json!(scope);
+                }
+                obj
+            }
+        };
+        serde_json::to_vec(&payload).map_err(|e| Error::StepExecution {
+            step: "dlt".to_string(),
+            source: std::io::Error::other(format!("dlt: serialize auth file: {e}")),
+        })
+    }
+}
+
 #[derive(Deserialize)]
 #[cfg_attr(test, derive(Debug))]
 #[serde(deny_unknown_fields)]
 struct DltConfig {
     /// dlt's `rest_api` configuration, passed to the script as JSON.
     source: serde_yaml::Mapping,
+    /// Optional secret-backed authentication block passed via `--auth-file`.
+    #[serde(default)]
+    auth: Option<DltAuth>,
     #[serde(default)]
     expect_total: Option<ExpectTotal>,
     /// Seconds to pause between requests. Omitted from the argv when unset.
@@ -9203,7 +10512,52 @@ impl DltConfig {
                 d
             )));
         }
+        if let Some(ref auth) = cfg.auth {
+            auth.validate()?;
+        }
+        Self::refuse_literal_credential_headers(&Value::Mapping(cfg.source.clone()), "source")?;
         Ok(cfg)
+    }
+
+    /// Refuse literal `Authorization` or `Cookie` headers anywhere under `headers:` inside
+    /// `source:` (such as `source.client.headers`, `source.resource_defaults.endpoint.headers`,
+    /// or `source.resources[*].endpoint.headers`) so secret headers never enter `--source-json`.
+    fn refuse_literal_credential_headers(value: &Value, at: &str) -> Result<()> {
+        match value {
+            Value::Mapping(map) => {
+                for (k, v) in map {
+                    let Some(key) = k.as_str() else { continue };
+                    let here = format!("{at}.{key}");
+                    if key == "headers"
+                        && let Some(headers) = v.as_mapping()
+                    {
+                        for (hk, _) in headers {
+                            if let Some(hdr) = hk.as_str()
+                                && (hdr.eq_ignore_ascii_case("authorization")
+                                    || hdr.eq_ignore_ascii_case("cookie"))
+                            {
+                                return Err(Error::ManifestValidation(format!(
+                                    "dlt: literal `{hdr}` header in `{here}` is refused; \
+                                     declare credentials under `with.auth:` referencing environment variables instead"
+                                )));
+                            }
+                        }
+                        continue;
+                    }
+                    if matches!(key, "params" | "json" | "data") {
+                        continue;
+                    }
+                    Self::refuse_literal_credential_headers(v, &here)?;
+                }
+            }
+            Value::Sequence(items) => {
+                for (i, item) in items.iter().enumerate() {
+                    Self::refuse_literal_credential_headers(item, &format!("{at}[{i}]"))?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
     }
 
     /// `source` as the JSON the script reads. A value JSON would alter on the way is
@@ -9266,10 +10620,35 @@ impl Operator for Dlt {
         Ok(assets)
     }
 
+    fn required_secrets(&self, with: &Value) -> Result<Vec<crate::secrets::SecretRequirement>> {
+        let cfg = DltConfig::parse(with)?;
+        Ok(cfg
+            .auth
+            .as_ref()
+            .map(DltAuth::requirements)
+            .unwrap_or_default())
+    }
+
     fn run(&self, with: &Value, ctx: &OpContext) -> Result<StepOutput> {
         let cfg = DltConfig::parse(with)?;
+        let (_answer_dir, auth_file) = if let Some(ref auth) = cfg.auth {
+            let bytes = auth.resolved_json(ctx)?;
+            let dir = crate::engine::AnswerDir::new().ok_or_else(|| Error::StepExecution {
+                step: "dlt".to_string(),
+                source: std::io::Error::other("dlt: could not create private temporary directory"),
+            })?;
+            let path = dir
+                .write_private_file("auth.json", &bytes)
+                .map_err(|source| Error::StepExecution {
+                    step: "dlt".to_string(),
+                    source,
+                })?;
+            (Some(dir), Some(path))
+        } else {
+            (None, None)
+        };
         // Built before `out`'s parent, so a refused source creates nothing.
-        let args = dlt_invocation(&cfg, ctx.dir)?;
+        let args = dlt_invocation(&cfg, ctx.dir, auth_file.as_deref())?;
         let out = ctx.dir.join(&cfg.out);
         if let Some(parent) = out.parent() {
             let _ = std::fs::create_dir_all(parent);
@@ -9281,8 +10660,9 @@ impl Operator for Dlt {
 /// The full argv `run` hands `uv`: materialise the frozen script and build its
 /// arguments. The source as one JSON argument, then the output, then each option the
 /// step sets. `expect_total` passes its tolerance whenever it is set, the default 0
-/// included.
-fn dlt_invocation(cfg: &DltConfig, dir: &Path) -> Result<Vec<String>> {
+/// included. Resolved credentials never enter argv; when `auth_file` is `Some`, only
+/// its mode-0600 path is passed via `--auth-file`.
+fn dlt_invocation(cfg: &DltConfig, dir: &Path, auth_file: Option<&Path>) -> Result<Vec<String>> {
     let source = cfg.source_json()?;
     let script = materialize_frozen_script_as("dlt", "1.0.0", DLT_SCRIPT_FILE, DLT_PY)?;
     let mut extra = vec![
@@ -9300,6 +10680,10 @@ fn dlt_invocation(cfg: &DltConfig, dir: &Path) -> Result<Vec<String>> {
     if let Some(d) = cfg.page_delay_seconds {
         extra.push("--page-delay-seconds".to_string());
         extra.push(d.to_string());
+    }
+    if let Some(auth_path) = auth_file {
+        extra.push("--auth-file".to_string());
+        extra.push(auth_path.display().to_string());
     }
     Ok(uv_run_args(&script.to_string_lossy(), &extra))
 }
@@ -10574,6 +11958,9 @@ mod tests {
             no_publish: false,
             offline: false,
             forwarded_secrets: EMPTY_SECRETS.get_or_init(|| std::sync::Mutex::new(Vec::new())),
+            secrets: ResolvedStepSecrets::empty(),
+            strip_env: no_strip_env(),
+            scrubber: no_scrubber(),
         }
     }
 
@@ -11061,6 +12448,88 @@ mod tests {
     }
 
     #[test]
+    fn run_process_capture_and_inherit_scrub_secrets() {
+        let dir = std::env::temp_dir();
+        let secret = "op-secret-value-887766";
+        let env = HashMap::from([("OP_SECRET".to_string(), secret.to_string())]);
+        let scrubber = crate::secrets::SecretScrubber::new(vec![secret.to_string()]);
+        let step_secrets = ResolvedStepSecrets::new(std::collections::BTreeMap::from([(
+            "OP_SECRET".to_string(),
+            secret.to_string(),
+        )]));
+        let ctx = OpContext {
+            dir: &dir,
+            db_path: &dir,
+            env: &env,
+            dotenv: no_dotenv(),
+            timeout: None,
+            cache: None,
+            packs: HashMap::new(),
+            step_name: "t",
+            source_dir: &dir,
+            force: false,
+            publish: false,
+            no_publish: false,
+            offline: false,
+            forwarded_secrets: &std::sync::Mutex::new(Vec::new()),
+            secrets: &step_secrets,
+            strip_env: no_strip_env(),
+            scrubber: &scrubber,
+        };
+
+        // Capture success: stderr is scrubbed while structured stdout stays intact for the operator.
+        let ok = run_process(
+            "sh",
+            &[
+                "-c".to_string(),
+                "printf 'out=ok'; printf 'err=%s' \"$OP_SECRET\" >&2".to_string(),
+            ],
+            &ctx,
+            OutputMode::Capture,
+            "t",
+        )
+        .unwrap();
+        assert_eq!(ok.stdout.as_deref(), Some("out=ok"));
+        assert_eq!(ok.stderr, "err=***REDACTED***");
+
+        // Capture failure: StepFailed.stderr is scrubbed.
+        match run_process(
+            "sh",
+            &[
+                "-c".to_string(),
+                "printf 'boom=%s' \"$OP_SECRET\" >&2; exit 3".to_string(),
+            ],
+            &ctx,
+            OutputMode::Capture,
+            "t",
+        ) {
+            Err(Error::StepFailed { code, stderr, .. }) => {
+                assert_eq!(code, 3);
+                assert_eq!(stderr, "boom=***REDACTED***");
+            }
+            other => panic!("expected StepFailed, got {:?}", other.map(|_| ())),
+        }
+
+        // Inherit failure: StepFailed.stderr is scrubbed.
+        match run_process(
+            "sh",
+            &[
+                "-c".to_string(),
+                "printf 'inh=%s\\n' \"$OP_SECRET\" >&2; exit 4".to_string(),
+            ],
+            &ctx,
+            OutputMode::Inherit,
+            "t",
+        ) {
+            Err(Error::StepFailed { code, stderr, .. }) => {
+                assert_eq!(code, 4);
+                assert_eq!(stderr, "inh=***REDACTED***");
+            }
+            other => panic!("expected StepFailed, got {:?}", other.map(|_| ())),
+        }
+    }
+
+    #[test]
     fn a_failed_process_keeps_the_end_of_its_stderr_in_its_error() {
         let dir = std::env::temp_dir();
         let env = HashMap::new();
@@ -11292,6 +12761,9 @@ mod tests {
             no_publish: false,
             offline: false,
             forwarded_secrets: &std::sync::Mutex::new(Vec::new()),
+            secrets: ResolvedStepSecrets::empty(),
+            strip_env: no_strip_env(),
+            scrubber: no_scrubber(),
         };
         ParquetExport.run(&with, &ctx).unwrap();
         let dest: String = serde_yaml::from_value::<ParquetExportConfig>(with)
@@ -11509,6 +12981,9 @@ mod tests {
             no_publish: false,
             offline: false,
             forwarded_secrets: &std::sync::Mutex::new(Vec::new()),
+            secrets: ResolvedStepSecrets::empty(),
+            strip_env: no_strip_env(),
+            scrubber: no_scrubber(),
         };
         ParquetExport.run(&with, &ctx)
     }
@@ -12000,7 +13475,7 @@ out: build/records.jsonl
 
     fn dlt_argv(yaml: &str, dir: &Path) -> Vec<String> {
         let with: Value = serde_yaml::from_str(yaml).unwrap();
-        dlt_invocation(&DltConfig::parse(&with).unwrap(), dir).unwrap()
+        dlt_invocation(&DltConfig::parse(&with).unwrap(), dir, None).unwrap()
     }
 
     /// The value the argv passes after `flag`, if it passes `flag`.
@@ -12036,6 +13511,9 @@ out: build/records.jsonl
             no_publish: false,
             offline: false,
             forwarded_secrets: &std::sync::Mutex::new(Vec::new()),
+            secrets: ResolvedStepSecrets::empty(),
+            strip_env: no_strip_env(),
+            scrubber: no_scrubber(),
         };
         match Dlt.run(&with, &ctx) {
             Err(Error::ManifestValidation(m)) => assert_eq!(m, at_load),
@@ -14668,6 +16146,9 @@ out: build/records.jsonl
                     no_publish: false,
                     offline: false,
                     forwarded_secrets: &std::sync::Mutex::new(Vec::new()),
+                    secrets: ResolvedStepSecrets::empty(),
+                    strip_env: no_strip_env(),
+                    scrubber: no_scrubber(),
                 };
                 let err = op.run(&with, &ctx).expect_err(name).to_string();
                 assert!(
@@ -15810,20 +17291,26 @@ out: build/records.jsonl
         assert_eq!(server.bytes_served(), origin::PAYLOAD.len() * 2);
     }
 
-    // A credential the Protocol set reaches the origin and stops there — the
-    // policy ureq applies when it follows a redirect itself.
+    // A credential the Protocol set via `headers_env` reaches the origin and stops
+    // there — every secret-backed header is dropped across a redirect.
     #[cfg(feature = "http-fetch")]
     #[test]
     fn credentials_are_not_forwarded_to_the_redirect_target() {
         let server = origin::Origin::start(origin::Spec::linked_unconditional("\"opaque\""));
         let dir = tempfile::tempdir().unwrap();
         let env = HashMap::new();
+        let secrets = ResolvedStepSecrets::new(BTreeMap::from([
+            ("TEST_TOK".to_string(), "hunter2".to_string()),
+            ("TEST_COOKIE".to_string(), "session=abc".to_string()),
+        ]));
         let with: Value = serde_yaml::from_str(&format!(
-            "url: {}\nout: build/artifact.bin\nheaders:\n  Authorization: 'Bearer hunter2'\n  Cookie: 'session=abc'",
+            "url: {}\nout: build/artifact.bin\nheaders_env:\n  Authorization:\n    env: TEST_TOK\n    prefix: 'Bearer '\n  Cookie: TEST_COOKIE",
             server.url("/file")
         ))
         .unwrap();
-        HttpFetch.run(&with, &test_ctx(dir.path(), &env)).unwrap();
+        let mut ctx = test_ctx(dir.path(), &env);
+        ctx.secrets = &secrets;
+        HttpFetch.run(&with, &ctx).unwrap();
 
         let heads = server.heads();
         let to_origin = heads.first().unwrap().to_ascii_lowercase();
@@ -15834,26 +17321,133 @@ out: build/records.jsonl
         assert!(!to_target.contains("cookie:"), "{}", to_target);
     }
 
-    // `html_link_discover` sends the Protocol's headers, a credential among them,
-    // with its request, after arc's own User-Agent.
+    // `html_link_discover` sends the Protocol's headers, including secret-backed
+    // `headers_env` credentials, with its request, after arc's own User-Agent.
     #[cfg(feature = "http-fetch")]
     #[test]
     fn html_link_discover_sends_the_protocols_headers() {
         let server = origin::Origin::start(origin::Spec::default());
         let dir = tempfile::tempdir().unwrap();
         let env = HashMap::new();
+        let secrets = ResolvedStepSecrets::new(BTreeMap::from([(
+            "TEST_TOK".to_string(),
+            "hunter2".to_string(),
+        )]));
         let with: Value = serde_yaml::from_str(&format!(
-            "url: {}\npattern: x\nout: links.txt\nheaders:\n  Authorization: 'Bearer hunter2'\n  X-Probe: probe",
+            "url: {}\npattern: x\nout: links.txt\nheaders:\n  X-Probe: probe\nheaders_env:\n  Authorization:\n    env: TEST_TOK\n    prefix: 'Bearer '",
             server.url("/blob")
         ))
         .unwrap();
-        HtmlLinkDiscover
-            .run(&with, &test_ctx(dir.path(), &env))
-            .unwrap();
+        let mut ctx = test_ctx(dir.path(), &env);
+        ctx.secrets = &secrets;
+        HtmlLinkDiscover.run(&with, &ctx).unwrap();
         let head = server.heads().first().unwrap().to_ascii_lowercase();
         assert!(head.contains("authorization: bearer hunter2"), "{head}");
         assert!(head.contains("x-probe: probe"), "{head}");
         assert!(head.contains("user-agent: arcform"), "{head}");
+    }
+
+    // `html_link_discover` drops secret-backed `headers_env` headers when following a 302
+    // redirect, resolves links from the final page, and refuses redirect chains past
+    // `MAX_REDIRECTS` as well as a 3xx without a `Location` header.
+    #[cfg(feature = "http-fetch")]
+    #[test]
+    fn html_link_discover_strips_credentials_on_redirect_and_enforces_redirect_limits() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+        use std::sync::{Arc, Mutex};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+        let seen_bg = Arc::clone(&seen);
+        let handle = std::thread::spawn(move || {
+            // 2 requests for the 302 -> final page check, 1 for 302 without Location,
+            // and MAX_REDIRECTS + 1 for the redirect-loop check.
+            let total = 2 + 1 + (MAX_REDIRECTS as usize + 1);
+            for _ in 0..total {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut req_line = String::new();
+                let _ = reader.read_line(&mut req_line);
+                let path = req_line
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or("/")
+                    .to_string();
+                let mut headers_raw = String::new();
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).is_err() || line.trim().is_empty() {
+                        break;
+                    }
+                    headers_raw.push_str(&line);
+                }
+                seen_bg.lock().unwrap().push((path.clone(), headers_raw));
+                let resp = match path.as_str() {
+                    "/start" => "HTTP/1.1 302 Found\r\nLocation: /dir/index.html\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
+                    "/dir/index.html" => {
+                        let body = "<a href=\"report.csv\">csv</a>";
+                        format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
+                    }
+                    "/no-location" => "HTTP/1.1 302 Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
+                    _ => "HTTP/1.1 302 Found\r\nLocation: /loop\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
+                };
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let env = HashMap::new();
+        let secrets = ResolvedStepSecrets::new(BTreeMap::from([
+            ("TEST_TOK".to_string(), "hunter2".to_string()),
+            ("TEST_KEY".to_string(), "k-secret".to_string()),
+        ]));
+
+        // 1. 302 redirect drops Authorization & X-API-Key and writes final page links.
+        let with: Value = serde_yaml::from_str(&format!(
+            "url: http://{addr}/start\npattern: '\\.csv$'\nout: links.txt\nheaders_env:\n  Authorization:\n    env: TEST_TOK\n    prefix: 'Bearer '\n  X-API-Key: TEST_KEY"
+        ))
+        .unwrap();
+        let mut ctx = test_ctx(dir.path(), &env);
+        ctx.secrets = &secrets;
+        HtmlLinkDiscover.run(&with, &ctx).unwrap();
+        let links = std::fs::read_to_string(dir.path().join("links.txt")).unwrap();
+        assert_eq!(links.trim(), format!("http://{addr}/dir/report.csv"));
+
+        // 2. 302 without Location fails instead of succeeding with empty body.
+        let no_loc: Value = serde_yaml::from_str(&format!(
+            "url: http://{addr}/no-location\npattern: '\\.csv$'\nout: noloc.txt"
+        ))
+        .unwrap();
+        let err = HtmlLinkDiscover
+            .run(&no_loc, &ctx)
+            .expect_err("302 without Location must fail")
+            .to_string();
+        assert!(err.contains("302"), "{err}");
+
+        // 3. Chain exceeding MAX_REDIRECTS fails cleanly.
+        let loop_with: Value = serde_yaml::from_str(&format!(
+            "url: http://{addr}/loop\npattern: '\\.csv$'\nout: loop.txt"
+        ))
+        .unwrap();
+        let err = HtmlLinkDiscover
+            .run(&loop_with, &ctx)
+            .expect_err("redirect loop must fail")
+            .to_string();
+        assert!(err.contains("redirects"), "{err}");
+
+        let _ = handle.join();
+        let recorded = seen.lock().unwrap();
+        let hop0 = recorded[0].1.to_ascii_lowercase();
+        let hop1 = recorded[1].1.to_ascii_lowercase();
+        assert!(hop0.contains("authorization: bearer hunter2"), "{hop0}");
+        assert!(hop0.contains("x-api-key: k-secret"), "{hop0}");
+        assert!(!hop1.contains("authorization"), "{hop1}");
+        assert!(!hop1.contains("x-api-key"), "{hop1}");
     }
 
     // `opendal_fetch` sends the Protocol's headers with its requests to an http(s)
@@ -15932,6 +17526,9 @@ out: build/records.jsonl
                 no_publish: false,
                 offline: false,
                 forwarded_secrets: &std::sync::Mutex::new(Vec::new()),
+                secrets: ResolvedStepSecrets::empty(),
+                strip_env: no_strip_env(),
+                scrubber: no_scrubber(),
             },
         )
     }
@@ -16321,14 +17918,39 @@ out: build/records.jsonl
         let url = server.url("/file");
         let (_store, cache) = shared_cache();
         let dir = tempfile::tempdir().unwrap();
-
-        fetch_with(
-            dir.path(),
-            &url,
-            Some(&cache),
-            "headers:\n  Authorization: 'Bearer hunter2'\n",
-        )
+        let env = HashMap::new();
+        let secrets = ResolvedStepSecrets::new(BTreeMap::from([(
+            "TEST_TOK".to_string(),
+            "hunter2".to_string(),
+        )]));
+        let with: Value = serde_yaml::from_str(&format!(
+            "url: {url}\nout: build/artifact.bin\nheaders_env:\n  Authorization:\n    env: TEST_TOK\n    prefix: 'Bearer '\n"
+        ))
         .unwrap();
+        HttpFetch
+            .run(
+                &with,
+                &OpContext {
+                    dir: dir.path(),
+                    db_path: dir.path(),
+                    env: &env,
+                    dotenv: no_dotenv(),
+                    timeout: None,
+                    cache: Some(&cache),
+                    packs: HashMap::new(),
+                    step_name: "fetch",
+                    source_dir: dir.path(),
+                    force: false,
+                    publish: false,
+                    no_publish: false,
+                    offline: false,
+                    forwarded_secrets: &std::sync::Mutex::new(Vec::new()),
+                    secrets: &secrets,
+                    strip_env: no_strip_env(),
+                    scrubber: no_scrubber(),
+                },
+            )
+            .unwrap();
 
         assert_eq!(
             std::fs::read(artifact(dir.path())).unwrap(),
@@ -17036,6 +18658,7 @@ out: build/records.jsonl
             url: "https://example.invalid/file".to_string(),
             out: "build/artifact.bin".to_string(),
             headers: BTreeMap::new(),
+            headers_env: BTreeMap::new(),
             sha256: Some(want.clone()),
         };
         let prior = crate::ingress_meta::FetchMeta {
@@ -17566,5 +19189,425 @@ produces: ["build/out.json"]
         assert_eq!(assets.kinds["build/parts/"], AssetKind::Directory);
         assert_eq!(assets.kinds["build/shards/*.parquet"], AssetKind::Pattern);
         assert_eq!(assets.kinds["build/out.json"], AssetKind::File);
+    }
+
+    #[test]
+    fn op_context_secret_and_optional_secret_respect_step_scope() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = HashMap::new();
+        let secrets = ResolvedStepSecrets::new(BTreeMap::from([
+            ("API_KEY".to_string(), "tok_12345678".to_string()),
+            ("EMPTY_KEY".to_string(), String::new()),
+        ]));
+        let ctx = OpContext {
+            dir: dir.path(),
+            db_path: dir.path(),
+            env: &env,
+            dotenv: no_dotenv(),
+            timeout: None,
+            cache: None,
+            packs: HashMap::new(),
+            step_name: "test",
+            source_dir: dir.path(),
+            force: false,
+            publish: false,
+            no_publish: false,
+            offline: false,
+            forwarded_secrets: &std::sync::Mutex::new(Vec::new()),
+            secrets: &secrets,
+            strip_env: no_strip_env(),
+            scrubber: no_scrubber(),
+        };
+
+        assert_eq!(ctx.secret("API_KEY").unwrap(), "tok_12345678");
+        assert_eq!(ctx.optional_secret("API_KEY"), Some("tok_12345678"));
+        // Empty string counts as unset.
+        assert_eq!(ctx.optional_secret("EMPTY_KEY"), None);
+        assert!(matches!(
+            ctx.secret("EMPTY_KEY"),
+            Err(Error::MissingSecret { env_var }) if env_var == "EMPTY_KEY"
+        ));
+        assert!(matches!(
+            ctx.secret("OTHER_STEP_KEY"),
+            Err(Error::MissingSecret { env_var }) if env_var == "OTHER_STEP_KEY"
+        ));
+        assert_eq!(ctx.optional_secret("OTHER_STEP_KEY"), None);
+
+        // Default Operator::required_secrets returns empty.
+        assert!(
+            required_secrets_for("parquet_export@1", None)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn opendal_credential_kind_as_str_plan_schema_and_requirements() {
+        assert_eq!(OpendalCredentialKind::S3.as_str(), "s3");
+        assert_eq!(OpendalCredentialKind::R2.as_str(), "r2");
+        assert_eq!(OpendalCredentialKind::Gcs.as_str(), "gcs");
+        assert_eq!(OpendalCredentialKind::Azure.as_str(), "azure");
+        assert_eq!(OpendalCredentialKind::Http.as_str(), "http");
+
+        // `OpendalFetchConfig::parse` parses valid `s3` credential with `as_str() == "s3"`.
+        let s3_with: Value = serde_yaml::from_str(
+            r#"
+from: s3://bucket/data.csv
+to: data.csv
+credential:
+  type: s3
+  region: ap-southeast-2
+  env:
+    key_id: AWS_KEY_ID
+    secret: AWS_SECRET_KEY
+"#,
+        )
+        .unwrap();
+        let cfg = OpendalFetchConfig::parse(&s3_with).unwrap();
+        assert_eq!(cfg.credential.as_ref().unwrap().kind.as_str(), "s3");
+
+        // Validation errors name the credential type via `as_str()`.
+        let bad_slot: Value = serde_yaml::from_str(
+            r#"
+from: r2://bucket/data.csv
+to: data.csv
+credential:
+  type: r2
+  account_id: acct123
+  env:
+    key_id: K
+    secret: S
+    bogus: X
+"#,
+        )
+        .unwrap();
+        let err = OpendalFetchConfig::parse(&bad_slot)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("`r2`"), "names kind in error: {err}");
+
+        // `check_non_secret` rejects empty, control characters, and inline secrets.
+        for bad in ["   ", "ap-south\neast-2", "https://user:pass@example.com"] {
+            assert!(
+                OpendalCredential::check_non_secret("endpoint", bad).is_err(),
+                "must refuse {bad:?}"
+            );
+        }
+
+        // `with_schema` `oneOf` + `additionalProperties: false` via `check_against`.
+        let schema = with_schema("opendal_fetch").unwrap();
+        let mut faults = Vec::new();
+        check_against(
+            &schema,
+            &serde_json::json!({
+                "from": "s3://b/k.csv",
+                "to": "k.csv",
+                "credential": {
+                    "type": "s3",
+                    "env": { "key_id": "K", "secret": "S" },
+                    "unexpected_field": "nope"
+                }
+            }),
+            "with",
+            &mut faults,
+        );
+        assert!(
+            faults.iter().any(|f| f.contains("unexpected_field")),
+            "expected specific branch fault for unknown field, got: {faults:?}"
+        );
+        let mut unknown_type_faults = Vec::new();
+        check_against(
+            &schema,
+            &serde_json::json!({
+                "from": "s3://b/k.csv",
+                "to": "k.csv",
+                "credential": {
+                    "type": "unknown_backend",
+                    "env": { "key_id": "K", "secret": "S" }
+                }
+            }),
+            "with",
+            &mut unknown_type_faults,
+        );
+        assert!(
+            unknown_type_faults
+                .iter()
+                .any(|f| f.contains("does not match any supported variant")),
+            "expected variant refusal without panic, got: {unknown_type_faults:?}"
+        );
+
+        // `group_kind`, `requirements`, and `required_secrets` across all credential kinds.
+        let cases = [
+            (
+                "from: s3://b/k\nto: k\ncredential:\n  type: s3\n  env:\n    key_id: S3_K\n    secret: S3_S\n    region: S3_R\n",
+                "s3_r2",
+                vec![
+                    ("S3_K", true, true),
+                    ("S3_R", true, false),
+                    ("S3_S", true, true),
+                ],
+            ),
+            (
+                "from: gcs://b/k\nto: k\ncredential:\n  type: gcs\n  env:\n    credential: GCS_JSON\n",
+                "gcs",
+                vec![("GCS_JSON", true, true)],
+            ),
+            (
+                "from: azblob://c/k\nto: k\ncredential:\n  type: azure\n  env:\n    connection_string: AZ_CONN\n",
+                "azure",
+                vec![("AZ_CONN", true, true)],
+            ),
+            (
+                "from: https://example.com/k\nto: k\ncredential:\n  type: http\n  env:\n    username: HTTP_U\n    password: HTTP_P\n",
+                "http_basic",
+                vec![("HTTP_P", true, true), ("HTTP_U", true, false)],
+            ),
+            (
+                "from: https://example.com/k\nto: k\ncredential:\n  type: http\n  env:\n    token: HTTP_TOK\n",
+                "single",
+                vec![("HTTP_TOK", true, true)],
+            ),
+        ];
+        for (yaml, want_group, want_reqs) in cases {
+            let with: Value = serde_yaml::from_str(yaml).unwrap();
+            let reqs = OpendalFetch.required_secrets(&with).unwrap();
+            assert_eq!(reqs.len(), want_reqs.len(), "{yaml}");
+            for req in &reqs {
+                assert_eq!(req.group_kind.as_deref(), Some(want_group), "{yaml}");
+            }
+            let got: Vec<(&str, bool, bool)> = reqs
+                .iter()
+                .map(|r| (r.env_var.as_str(), r.required, r.sensitive))
+                .collect();
+            assert_eq!(got, want_reqs, "{yaml}");
+        }
+    }
+
+    #[test]
+    fn headers_env_validation_requirements_and_missing_secret_refusal() {
+        let with: Value = serde_yaml::from_str(
+            r#"
+url: https://example.com/data.csv
+out: data.csv
+headers_env:
+  Authorization:
+    env: API_TOKEN
+    prefix: "Bearer "
+  X-Api-Key: EXTRA_KEY
+"#,
+        )
+        .unwrap();
+        let reqs = HttpFetch.required_secrets(&with).unwrap();
+        assert_eq!(reqs.len(), 2);
+        assert!(reqs.iter().all(|r| r.required && r.sensitive));
+        let vars: Vec<&str> = reqs.iter().map(|r| r.env_var.as_str()).collect();
+        assert_eq!(vars, vec!["API_TOKEN", "EXTRA_KEY"]);
+
+        // Bare and detailed validation errors.
+        let bad_env: Value = serde_yaml::from_str(
+            "url: https://example.com/a\nout: a\nheaders_env:\n  Authorization: not-valid-var\n",
+        )
+        .unwrap();
+        assert!(HttpFetchConfig::parse(&bad_env).is_err());
+
+        let bad_prefix: Value = serde_yaml::from_str(
+            "url: https://example.com/a\nout: a\nheaders_env:\n  Authorization:\n    env: API_TOKEN\n    prefix: \"Bearer\\r\\n\"\n",
+        )
+        .unwrap();
+        assert!(HttpFetchConfig::parse(&bad_prefix).is_err());
+
+        let literal_cookie: Value = serde_yaml::from_str(
+            "url: https://example.com/a\nout: a\nheaders:\n  Cookie: sid=123\n",
+        )
+        .unwrap();
+        assert!(HttpFetchConfig::parse(&literal_cookie).is_err());
+
+        // `HttpFetch::run` / `OpendalFetch::run` fail immediately when a declared secret is missing.
+        #[cfg(any(feature = "http-fetch", feature = "opendal"))]
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let env = HashMap::new();
+            let ctx = OpContext {
+                dir: dir.path(),
+                db_path: dir.path(),
+                env: &env,
+                dotenv: no_dotenv(),
+                timeout: None,
+                cache: None,
+                packs: HashMap::new(),
+                step_name: "test",
+                source_dir: dir.path(),
+                force: false,
+                publish: false,
+                no_publish: false,
+                offline: false,
+                forwarded_secrets: &std::sync::Mutex::new(Vec::new()),
+                secrets: ResolvedStepSecrets::empty(),
+                strip_env: no_strip_env(),
+                scrubber: no_scrubber(),
+            };
+
+            #[cfg(feature = "http-fetch")]
+            {
+                let err = HttpFetch.run(&with, &ctx).unwrap_err();
+                assert!(
+                    matches!(err, Error::MissingSecret { ref env_var } if env_var == "API_TOKEN"),
+                    "expected MissingSecret for API_TOKEN, got: {err:?}"
+                );
+            }
+
+            #[cfg(feature = "opendal")]
+            {
+                let od_with: Value = serde_yaml::from_str(
+                    r#"
+from: https://example.com/data.csv
+to: data.csv
+credential:
+  type: http
+  env:
+    token: OD_HTTP_TOKEN
+"#,
+                )
+                .unwrap();
+                let err = OpendalFetch.run(&od_with, &ctx).unwrap_err();
+                assert!(
+                    matches!(err, Error::MissingSecret { ref env_var } if env_var == "OD_HTTP_TOKEN"),
+                    "expected MissingSecret for OD_HTTP_TOKEN, got: {err:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn dlt_auth_validation_resolved_json_invocation_and_literal_header_refusal() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = HashMap::new();
+        let secrets = ResolvedStepSecrets::new(BTreeMap::from([
+            ("DLT_TOK".to_string(), "tok_secret".to_string()),
+            ("DLT_KEY".to_string(), "key_secret".to_string()),
+            ("DLT_USER".to_string(), "alice".to_string()),
+            ("DLT_PASS".to_string(), "pw_secret".to_string()),
+            ("OAUTH_ID".to_string(), "cid".to_string()),
+            ("OAUTH_SEC".to_string(), "csec".to_string()),
+        ]));
+        let ctx = OpContext {
+            dir: dir.path(),
+            db_path: dir.path(),
+            env: &env,
+            dotenv: no_dotenv(),
+            timeout: None,
+            cache: None,
+            packs: HashMap::new(),
+            step_name: "dlt",
+            source_dir: dir.path(),
+            force: false,
+            publish: false,
+            no_publish: false,
+            offline: false,
+            forwarded_secrets: &std::sync::Mutex::new(Vec::new()),
+            secrets: &secrets,
+            strip_env: no_strip_env(),
+            scrubber: no_scrubber(),
+        };
+
+        let bearer = DltAuth::Bearer {
+            token_env: "DLT_TOK".to_string(),
+        };
+        let parsed: serde_json::Value =
+            serde_json::from_slice(&bearer.resolved_json(&ctx).unwrap()).unwrap();
+        assert_eq!(
+            parsed,
+            serde_json::json!({"type": "bearer", "token": "tok_secret"})
+        );
+
+        let missing_bearer = DltAuth::Bearer {
+            token_env: "DLT_MISSING".to_string(),
+        };
+        assert!(matches!(
+            missing_bearer.resolved_json(&ctx),
+            Err(Error::MissingSecret { env_var }) if env_var == "DLT_MISSING"
+        ));
+
+        let api_key = DltAuth::ApiKey {
+            name: "X-Key".to_string(),
+            location: DltApiKeyLocation::Header,
+            api_key_env: "DLT_KEY".to_string(),
+        };
+        let parsed: serde_json::Value =
+            serde_json::from_slice(&api_key.resolved_json(&ctx).unwrap()).unwrap();
+        assert_eq!(parsed["location"], "header");
+        assert_eq!(parsed["api_key"], "key_secret");
+
+        let basic = DltAuth::HttpBasic {
+            username_env: "DLT_USER".to_string(),
+            password_env: "DLT_PASS".to_string(),
+        };
+        let parsed: serde_json::Value =
+            serde_json::from_slice(&basic.resolved_json(&ctx).unwrap()).unwrap();
+        assert_eq!(parsed["username"], "alice");
+        assert_eq!(parsed["password"], "pw_secret");
+
+        let oauth = DltAuth::Oauth2ClientCredentials {
+            access_token_url: "https://auth.example.com/token".to_string(),
+            client_id_env: "OAUTH_ID".to_string(),
+            client_secret_env: "OAUTH_SEC".to_string(),
+            scope: Some("read:data".to_string()),
+        };
+        let parsed: serde_json::Value =
+            serde_json::from_slice(&oauth.resolved_json(&ctx).unwrap()).unwrap();
+        assert_eq!(parsed["client_id"], "cid");
+        assert_eq!(parsed["scope"], "read:data");
+
+        // Invalid env var name is refused.
+        assert!(
+            DltAuth::Bearer {
+                token_env: "bad-var".to_string()
+            }
+            .validate()
+            .is_err()
+        );
+
+        // Literal `Authorization` in `source.client.headers` is refused.
+        let lit_hdr: Value = serde_yaml::from_str(
+            r#"
+source:
+  client:
+    base_url: https://api.example.com/
+    headers:
+      Authorization: "Bearer literal"
+  resources:
+    - items
+out: items.parquet
+"#,
+        )
+        .unwrap();
+        assert!(DltConfig::parse(&lit_hdr).is_err());
+
+        // `dlt_invocation` passes `--auth-file <path>` when provided.
+        let ok_dlt: Value = serde_yaml::from_str(
+            r#"
+source:
+  client:
+    base_url: https://api.example.com/
+  resources:
+    - items
+out: items.parquet
+auth:
+  type: bearer
+  token_env: DLT_TOK
+"#,
+        )
+        .unwrap();
+        let cfg = DltConfig::parse(&ok_dlt).unwrap();
+        let reqs = Dlt.required_secrets(&ok_dlt).unwrap();
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs[0].env_var, "DLT_TOK");
+        let auth_path = dir.path().join("auth.json");
+        let args = dlt_invocation(&cfg, dir.path(), Some(&auth_path)).unwrap();
+        let pos = args
+            .iter()
+            .position(|a| a == "--auth-file")
+            .expect("--auth-file present");
+        assert_eq!(args[pos + 1], auth_path.display().to_string());
     }
 }

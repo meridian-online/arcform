@@ -25,6 +25,7 @@ A folder holding `arcform.yaml`, which lists the steps in order, and `models/`, 
 - **Versions name who made them.** Through MCP, arc names your versions with your client's name. From a shell, pass `--author <your name>` to each `arc` command that records (for example `--author claude-code`), or your versions are recorded under the user's name.
 - **A run keeps no versions.** History does not cover what a run writes: a run replaces its tables, and the files an export step writes, with no earlier version kept. Before re-running, say which tables and files it will overwrite.
 - **Looking is read-only.** `table_describe`, `sql_query`, `table_profile` and `table_validate` never write the database.
+- **Secrets stay out of `arcform.yaml`.** Declare only environment-variable names (under top-level `secrets:`, step `secrets:`, or an operator's `headers_env:`, `auth:`, or `credential:` block), never literal keys or tokens. Check availability with `arc secrets check --dir <dir>` and pass values through the environment, `.env`, `--secrets-file`, `--secrets-stdin`, or Brightfield's Credentials panel.
 
 | Step | CLI | MCP |
 | --- | --- | --- |

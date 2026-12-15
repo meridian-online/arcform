@@ -8,8 +8,9 @@
 //!
 //! # Live or local
 //!
-//! The write credential comes from the step's environment: the manifest's `dotenv:`
-//! files, then the process environment. With every variable set, the step publishes
+//! The write credential comes from the run's secret resolution order: process
+//! environment, explicit `--secrets-stdin`/`--secrets-file`, then the manifest's `dotenv:`
+//! files. With every variable set, the step publishes
 //! into the live lake. With any unset, it publishes into a lake of its own at
 //! `local_catalog`, whose data sits beside it, and the run stays green, saying which
 //! variables the live lake needs. `arc run --publish` (which sets
@@ -511,15 +512,30 @@ impl CredentialConfig {
             ],
         };
         for (param, var) in needs {
-            if var.as_deref().is_none_or(str::is_empty) {
+            let Some(var) = var.as_deref().filter(|s| !s.is_empty()) else {
                 return Err(invalid(format!(
                     "`credential.env.{param}` must name a variable for a credential of type `{}`",
                     self.kind.scheme()
+                )));
+            };
+            if !crate::secrets::is_env_var_name(var) {
+                return Err(invalid(format!(
+                    "`credential.env.{param}` must be an environment-variable name matching [A-Za-z_][A-Za-z0-9_]*"
                 )));
             }
         }
         if self.env.key_id.is_empty() || self.env.secret.is_empty() {
             return Err(invalid("`credential.env` names an empty variable"));
+        }
+        if !crate::secrets::is_env_var_name(&self.env.key_id) {
+            return Err(invalid(
+                "`credential.env.key_id` must be an environment-variable name matching [A-Za-z_][A-Za-z0-9_]*",
+            ));
+        }
+        if !crate::secrets::is_env_var_name(&self.env.secret) {
+            return Err(invalid(
+                "`credential.env.secret` must be an environment-variable name matching [A-Za-z_][A-Za-z0-9_]*",
+            ));
         }
         Ok(())
     }
@@ -1126,6 +1142,61 @@ impl Operator for DucklakeWrite {
         Ok(assets)
     }
 
+    fn required_secrets(&self, with: &Value) -> Result<Vec<crate::secrets::SecretRequirement>> {
+        let cfg = DucklakeWriteConfig::parse(with)?;
+        let group = Some("s3_r2".to_string());
+        let mut reqs = vec![
+            crate::secrets::SecretRequirement {
+                env_var: cfg.credential.env.key_id.clone(),
+                slot: "key_id".to_string(),
+                group_kind: group.clone(),
+                required: false,
+                sensitive: true,
+            },
+            crate::secrets::SecretRequirement {
+                env_var: cfg.credential.env.secret.clone(),
+                slot: "secret".to_string(),
+                group_kind: group.clone(),
+                required: false,
+                sensitive: true,
+            },
+        ];
+        match cfg.credential.kind {
+            CredentialKind::R2 => {
+                if let Some(ref account_id) = cfg.credential.env.account_id {
+                    reqs.push(crate::secrets::SecretRequirement {
+                        env_var: account_id.clone(),
+                        slot: "account_id".to_string(),
+                        group_kind: group,
+                        required: false,
+                        sensitive: false,
+                    });
+                }
+            }
+            CredentialKind::S3 => {
+                if let Some(ref endpoint) = cfg.credential.env.endpoint {
+                    reqs.push(crate::secrets::SecretRequirement {
+                        env_var: endpoint.clone(),
+                        slot: "endpoint".to_string(),
+                        group_kind: group.clone(),
+                        required: false,
+                        sensitive: false,
+                    });
+                }
+                if let Some(ref region) = cfg.credential.env.region {
+                    reqs.push(crate::secrets::SecretRequirement {
+                        env_var: region.clone(),
+                        slot: "region".to_string(),
+                        group_kind: group,
+                        required: false,
+                        sensitive: false,
+                    });
+                }
+            }
+        }
+        Ok(reqs)
+    }
+
     #[cfg(not(feature = "http-fetch"))]
     fn missing_feature(&self) -> Option<&'static str> {
         Some("http-fetch")
@@ -1156,14 +1227,13 @@ impl Operator for DucklakeWrite {
                 )));
             }
         }
-        // The manifest's dotenv files, then the process environment. Never `ctx.env`:
-        // that is the run's own `ARC_*` variables.
+        // Unified secret resolution: step-scoped resolved secrets (process env >
+        // --secrets-stdin / --secrets-file > dotenv:), falling back to process env > dotenv
+        // when invoked directly in unit tests. Never `ctx.env`: that is the run's own `ARC_*`.
         let lookup = |var: &str| {
-            ctx.dotenv
-                .get(var)
-                .cloned()
-                .filter(|v| !v.is_empty())
-                .or_else(|| std::env::var(var).ok())
+            ctx.optional_secret(var)
+                .map(str::to_string)
+                .or_else(|| crate::runner::resolve_env_value(ctx.dotenv, var))
         };
         let credential = cfg.credential.resolve(lookup);
         // Before anything is read: a required publish that cannot go live fails here,
@@ -2102,6 +2172,9 @@ credential:
             no_publish: false,
             offline: false,
             forwarded_secrets: &std::sync::Mutex::new(Vec::new()),
+            secrets: crate::operator::ResolvedStepSecrets::empty(),
+            strip_env: crate::operator::no_strip_env(),
+            scrubber: crate::operator::no_scrubber(),
         };
         let out = DucklakeWrite.run(&with(&yaml), &ctx).unwrap();
         let report = out.report.unwrap();
@@ -2162,6 +2235,9 @@ credential:
             no_publish: false,
             offline: false,
             forwarded_secrets: &std::sync::Mutex::new(Vec::new()),
+            secrets: crate::operator::ResolvedStepSecrets::empty(),
+            strip_env: crate::operator::no_strip_env(),
+            scrubber: crate::operator::no_scrubber(),
         };
         let e = DucklakeWrite
             .run(&with(&yaml), &ctx)
@@ -2193,6 +2269,9 @@ credential:
             no_publish: false,
             offline: false,
             forwarded_secrets: &std::sync::Mutex::new(Vec::new()),
+            secrets: crate::operator::ResolvedStepSecrets::empty(),
+            strip_env: crate::operator::no_strip_env(),
+            scrubber: crate::operator::no_scrubber(),
         };
         let e = DucklakeWrite
             .run(&with(BASE), &ctx)
@@ -2227,6 +2306,9 @@ credential:
             no_publish: false,
             offline: false,
             forwarded_secrets: &std::sync::Mutex::new(Vec::new()),
+            secrets: crate::operator::ResolvedStepSecrets::empty(),
+            strip_env: crate::operator::no_strip_env(),
+            scrubber: crate::operator::no_scrubber(),
         };
         let e = DucklakeWrite
             .run(&with(BASE), &ctx)
@@ -2234,5 +2316,35 @@ credential:
             .to_string();
         assert!(e.contains("K, S are unset"), "{e}");
         assert!(!e.contains("account-value"), "{e}");
+    }
+
+    #[test]
+    fn required_secrets_and_env_name_validation() {
+        let reqs = DucklakeWrite.required_secrets(&with(BASE)).unwrap();
+        let got: Vec<(&str, bool, bool)> = reqs
+            .iter()
+            .map(|r| (r.env_var.as_str(), r.required, r.sensitive))
+            .collect();
+        assert_eq!(
+            got,
+            vec![("K", false, true), ("S", false, true), ("A", false, false)]
+        );
+        assert!(
+            reqs.iter()
+                .all(|r| r.group_kind.as_deref() == Some("s3_r2"))
+        );
+
+        // Invalid env var name in `account_id` or `key_id` is refused without echoing the value.
+        let bad_acct = BASE.replace("account_id: A", "account_id: not-a-var");
+        let err = DucklakeWriteConfig::parse(&with(&bad_acct))
+            .unwrap_err()
+            .to_string();
+        assert!(!err.contains("not-a-var"), "{err}");
+
+        let bad_key = BASE.replace("key_id: K", "key_id: 9BAD_KEY");
+        let err = DucklakeWriteConfig::parse(&with(&bad_key))
+            .unwrap_err()
+            .to_string();
+        assert!(!err.contains("9BAD_KEY"), "{err}");
     }
 }

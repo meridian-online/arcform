@@ -50,9 +50,9 @@ Every dashboard rests on the grid of its table, so the user can answer their row
 
 ## The claim and the credit, in a drawn title
 
-A concat dashboard's (`hconcat` or `vconcat`) top-level `title` is not drawn: not in the chart document, not in the tiles, not in `export-png`. The report uses it as a caption, both arc's `report_write` and Brightfield's PDF. In a single-`plot` file the top-level title is the plot's own title. A title that is drawn is a plot's own `title`, so:
+A concat dashboard's (`hconcat` or `vconcat`) top-level `title` is not drawn: not in the chart document, not in the tiles, not in `export-png`. When a report embeds the dashboard without alt text (`![](dashboards/<name>.yaml)`), it falls back to that `title` as its caption, both in arc's `report_write` / `report_check` and Brightfield's PDF. In a single-`plot` file the top-level title is the plot's own title. A title that is drawn is a plot's own `title`, so:
 
-- Keep the claim in the top-level `title`, for Mosaic and for the report's caption.
+- Keep the claim in the top-level `title`, for Mosaic and as the report's fallback caption.
 - Put the claim as the focal plot's `title` as well, so the person looking at the dashboard, or at its exported picture, reads it.
 - When the data's licence asks for credit (CC BY, for one), append the credit line to the focal plot's `title` ("Notable AI models over time. Data: Epoch AI, CC BY 4.0"). Only a drawn title reaches an exported picture, so a credit anywhere else is lost there. Brightfield draws no `subtitle`, and a `meta.credit` key is not drawn either.
 

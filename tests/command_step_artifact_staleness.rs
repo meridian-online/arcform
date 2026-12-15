@@ -282,6 +282,8 @@ steps:
     depends_on: [src_raw]
   - name: peek
     command: "duckdb build/glob_read.db -noheader -list -c 'SELECT count(*) FROM t' > peek.txt"
+    preconditions:
+      - tool: { name: duckdb, contents: true }
   - name: told
     command: "printf '%s' \"$ARC_DB_PATH\" > told.txt"
 "#;

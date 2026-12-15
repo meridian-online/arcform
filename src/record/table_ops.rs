@@ -63,6 +63,8 @@ pub(super) const PIVOT_TABLE_OP: Operation = Operation {
     checks: Some(pivot_table_checks),
     reads_checks: None,
     notes: None,
+    extensions: None,
+    extension_hint: None,
 };
 
 pub(super) const UNPIVOT_TABLE_OP: Operation = Operation {
@@ -96,6 +98,8 @@ pub(super) const UNPIVOT_TABLE_OP: Operation = Operation {
     checks: Some(unpivot_table_checks),
     reads_checks: None,
     notes: None,
+    extensions: None,
+    extension_hint: None,
 };
 
 pub(super) const TRANSPOSE_TABLE_OP: Operation = Operation {
@@ -129,6 +133,8 @@ pub(super) const TRANSPOSE_TABLE_OP: Operation = Operation {
     checks: Some(transpose_table_checks),
     reads_checks: None,
     notes: None,
+    extensions: None,
+    extension_hint: None,
 };
 
 pub(super) const ROLLUP_ROWS_OP: Operation = Operation {
@@ -162,6 +168,8 @@ pub(super) const ROLLUP_ROWS_OP: Operation = Operation {
     checks: Some(rollup_rows_checks),
     reads_checks: None,
     notes: None,
+    extensions: None,
+    extension_hint: None,
 };
 
 pub(super) const WINDOW_COLUMN_OP: Operation = Operation {
@@ -195,6 +203,8 @@ pub(super) const WINDOW_COLUMN_OP: Operation = Operation {
     checks: Some(window_column_checks),
     reads_checks: None,
     notes: None,
+    extensions: None,
+    extension_hint: None,
 };
 
 pub(super) const NORMALISE_TABLE_OP: Operation = Operation {
@@ -228,6 +238,8 @@ pub(super) const NORMALISE_TABLE_OP: Operation = Operation {
     checks: Some(normalise_table_checks),
     reads_checks: None,
     notes: None,
+    extensions: None,
+    extension_hint: None,
 };
 
 pub(super) const SPLIT_TABLE_OP: Operation = Operation {
@@ -261,6 +273,8 @@ pub(super) const SPLIT_TABLE_OP: Operation = Operation {
     checks: Some(split_table_checks),
     reads_checks: None,
     notes: None,
+    extensions: None,
+    extension_hint: None,
 };
 
 pub(super) const CORRELATE_COLUMNS_OP: Operation = Operation {
@@ -294,6 +308,8 @@ pub(super) const CORRELATE_COLUMNS_OP: Operation = Operation {
     checks: Some(correlate_columns_checks),
     reads_checks: None,
     notes: None,
+    extensions: None,
+    extension_hint: None,
 };
 
 // ------------------------------------------------------------------ helpers

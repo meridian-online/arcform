@@ -81,9 +81,10 @@ cargo fmt --all --check
 ```bash
 DUCKDB_LIB_DIR=/opt/homebrew/lib cargo build --features mcp
 ARC=target/debug/arc eval/analyst-workflow/preflight.sh
+TASKS=eval/analyst-workflow/dashboard-tasks.yaml ARC=target/debug/arc eval/analyst-workflow/preflight.sh
 ```
 
-Once it passes, run the tasks by `eval/analyst-workflow/README.md` and fill a copy of `eval/analyst-workflow/score.md` outside the repository: one row per task and agent, the failure clusters and the pass bar's verdict. Its results go in the pull request's description (below), not in a commit. When a cluster needs a skill edit, make it on this branch and add it to `CHANGELOG.md`; then rebuild arc with the MCP feature (`skills/` is embedded in the binary, so the old binary would reinstall the old skills), run the preflight again, reinstall the skills in each agent with the rebuilt binary the second preflight passed (`target/debug/arc skills install ...`, not an `arc` found on `PATH`, which may be older; copy it over `run/bin/arc` again for a headless rerun; for the desktop client, zip and upload each skill folder again), and only then rerun the failing tasks.
+Once both preflights pass, run the explorer tasks (`tasks.yaml`) and the dashboard tasks (`dashboard-tasks.yaml`) by `eval/analyst-workflow/README.md`, and fill copies of `eval/analyst-workflow/score.md` and `eval/analyst-workflow/score-dashboard.md` outside the repository: one row per task and agent, the failure clusters and both pass-bar verdicts. Their results go in the pull request's description (below), not in a commit. When a cluster needs a skill edit, make it on this branch and add it to `CHANGELOG.md`; then rebuild arc with the MCP feature (`skills/` is embedded in the binary, so the old binary would reinstall the old skills), run both preflights again, reinstall the skills in each agent with the rebuilt binary the second preflight passed (`target/debug/arc skills install ...`, not an `arc` found on `PATH`, which may be older; copy it over `run/bin/arc` again for a headless rerun; for the desktop client, zip and upload each skill folder again), and only then rerun the failing tasks.
 
 Then commit these files by name and open the pull request:
 
@@ -95,7 +96,7 @@ gh pr create --title "Release X.Y.Z" --body "<the summary from the changelog sec
 gh pr checks --watch
 ```
 
-The eval's scored results in the body are the filled `score.md`: its results table, the pass bar's verdict, each failure cluster with the edit made, and the reruns. If the pass bar is not met, say so at the top of the body; the release waits for Hugh's decision on it.
+The eval's scored results in the body are the filled `score.md` and `score-dashboard.md`: both results tables, both pass-bar verdicts, each failure cluster with the edit made, and the reruns. If either pass bar is not met, say so at the top of the body; the release waits for Hugh's decision on it.
 
 A check still pending is pending, not green. If CI fails, fix it on the branch and wait again.
 

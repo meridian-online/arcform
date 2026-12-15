@@ -204,6 +204,21 @@ impl Operator for RunProtocol {
         }
     }
 
+    fn required_secrets(&self, with: &Value) -> Result<Vec<crate::secrets::SecretRequirement>> {
+        let cfg = RunProtocolConfig::parse_and_validate(with)?;
+        Ok(cfg
+            .secrets
+            .into_iter()
+            .map(|env_var| crate::secrets::SecretRequirement {
+                slot: env_var.clone(),
+                env_var,
+                group_kind: Some("single".to_string()),
+                required: true,
+                sensitive: true,
+            })
+            .collect())
+    }
+
     fn run(&self, with: &Value, ctx: &OpContext) -> Result<StepOutput> {
         #[cfg(test)]
         if test_run_hook::is_set() {
@@ -239,15 +254,21 @@ impl Operator for RunProtocol {
         validate_child_boundary(&cfg, &child_manifest, ctx.step_name)?;
 
         let resolved_secrets = resolve_secrets(&cfg.secrets, ctx)?;
-        if !resolved_secrets.is_empty() {
+        let forwarded_values: Vec<String> = if resolved_secrets.is_empty() {
+            Vec::new()
+        } else {
             let mut forwarded = ctx
                 .forwarded_secrets
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut vals = Vec::with_capacity(resolved_secrets.len());
             for (_, value) in &resolved_secrets {
                 forwarded.push(value.clone());
+                vals.push(value.clone());
             }
-        }
+            vals
+        };
+        let child_scrubber = ctx.scrubber.merged_with(&forwarded_values);
 
         let resolved_inputs = resolve_parent_inputs(&cfg, &child_manifest, ctx)?;
 
@@ -286,8 +307,9 @@ impl Operator for RunProtocol {
 
         let (status, stderr_tail) = execute_child_command(&mut cmd, ctx.timeout, ctx.step_name)?;
 
-        finalize_child_run(
+        finalize_child_run_with_scrubber(
             ctx,
+            &child_scrubber,
             &cfg,
             &child_manifest.name,
             resolved.revision.as_deref(),
@@ -355,10 +377,10 @@ fn resolve_secrets(names: &[String], ctx: &OpContext) -> Result<Vec<(String, Str
     let mut missing = Vec::new();
     for name in names {
         let value = ctx
-            .dotenv
-            .get(name)
-            .cloned()
+            .optional_secret(name)
+            .map(str::to_string)
             .filter(|v| !v.is_empty())
+            .or_else(|| ctx.dotenv.get(name).cloned().filter(|v| !v.is_empty()))
             .or_else(|| std::env::var(name).ok().filter(|v| !v.is_empty()));
         match value {
             Some(v) => resolved.push((name.clone(), v)),
@@ -687,6 +709,7 @@ fn format_child_failure_message(
     }
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn finalize_child_run(
     ctx: &OpContext,
@@ -700,6 +723,37 @@ fn finalize_child_run(
     status: ExitStatus,
     stderr_tail: &str,
 ) -> Result<StepOutput> {
+    finalize_child_run_with_scrubber(
+        ctx,
+        ctx.scrubber,
+        cfg,
+        child_protocol_name,
+        revision,
+        source_hash,
+        step_key,
+        canon_work_dir,
+        existing_logs,
+        status,
+        stderr_tail,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finalize_child_run_with_scrubber(
+    ctx: &OpContext,
+    scrubber: &crate::secrets::SecretScrubber,
+    cfg: &RunProtocolConfig,
+    child_protocol_name: &str,
+    revision: Option<&str>,
+    source_hash: &str,
+    step_key: &str,
+    canon_work_dir: &Path,
+    existing_logs: &BTreeSet<std::ffi::OsString>,
+    status: ExitStatus,
+    stderr_tail: &str,
+) -> Result<StepOutput> {
+    let scrubbed_stderr_tail = scrubber.scrub(stderr_tail);
+    let stderr_tail = scrubbed_stderr_tail.as_str();
     let child_runs_dir = contract::runs_dir(canon_work_dir);
     let new_log = find_new_run_log(&child_runs_dir, existing_logs);
 
@@ -715,7 +769,7 @@ fn finalize_child_run(
 
     if !status.success() {
         let code = status.code().unwrap_or(1);
-        let (child_run, log_read_error) = match parsed_log {
+        let (mut child_run, log_read_error) = match parsed_log {
             Some((file_name, Ok(child_contract))) => (
                 Some(build_child_run_info(
                     &cfg.protocol,
@@ -731,8 +785,13 @@ fn finalize_child_run(
             Some((file_name, Err(detail))) => (None, Some((file_name, detail))),
             None => (None, None),
         };
+        if let Some(ref mut cr) = child_run {
+            for check in &mut cr.flagged_checks {
+                scrubber.scrub_check_section(check);
+            }
+        }
         let retryable = child_run.as_ref().is_none_or(|c| c.checks.failed == 0);
-        let message = if let Some((file_name, detail)) = log_read_error {
+        let raw_message = if let Some((file_name, detail)) = log_read_error {
             let rel_log =
                 format!("build/.arcform/subflows/{step_key}/work/build/.arcform/runs/{file_name}");
             let stderr_trimmed = stderr_tail.trim();
@@ -751,7 +810,7 @@ fn finalize_child_run(
         return Err(Error::ChildRunFailed {
             step: ctx.step_name.to_string(),
             code,
-            message,
+            message: scrubber.scrub(&raw_message),
             child_run: child_run.map(Box::new),
             retryable,
         });
@@ -763,9 +822,9 @@ fn finalize_child_run(
             return Err(Error::ChildRunFailed {
                 step: ctx.step_name.to_string(),
                 code: 2,
-                message: format!(
+                message: scrubber.scrub(&format!(
                     "child protocol '{child_protocol_name}' exited 0 but its run log could not be read: {detail}"
-                ),
+                )),
                 child_run: None,
                 retryable: false,
             });
@@ -783,7 +842,7 @@ fn finalize_child_run(
         }
     };
 
-    let info = build_child_run_info(
+    let mut info = build_child_run_info(
         &cfg.protocol,
         child_protocol_name,
         revision,
@@ -792,6 +851,9 @@ fn finalize_child_run(
         &file_name,
         &child_contract,
     );
+    for check in &mut info.flagged_checks {
+        scrubber.scrub_check_section(check);
+    }
 
     hand_back_requested_outputs(
         ctx,
@@ -992,6 +1054,9 @@ mod tests {
             no_publish: false,
             offline: false,
             forwarded_secrets,
+            secrets: crate::operator::ResolvedStepSecrets::empty(),
+            strip_env: crate::operator::no_strip_env(),
+            scrubber: crate::operator::no_scrubber(),
         }
     }
 
@@ -1030,6 +1095,7 @@ mod tests {
                     extensions: None,
                     skipped_installs: Vec::new(),
                     extensions_unreported: Vec::new(),
+                    connections: Vec::new(),
                 },
                 params: Vec::new(),
                 target: None,
@@ -1481,7 +1547,13 @@ allow_publish: false
             Vec::new(),
             ChecksSummary::default(),
         );
-        contract::write_contract(&runs_dir, "20260101-000000-stale", &stale_contract).unwrap();
+        contract::write_contract_scrubbed(
+            &runs_dir,
+            "20260101-000000-stale",
+            &stale_contract,
+            &crate::secrets::SecretScrubber::default(),
+        )
+        .unwrap();
         let existing_logs = snapshot_run_log_names(&runs_dir);
         let env = HashMap::new();
         let dotenv = HashMap::new();
@@ -1554,6 +1626,7 @@ allow_publish: false
             }),
             measure: None,
             packs: Vec::new(),
+            connection: None,
             child_run: None,
         };
         let fail_contract = sample_contract(
@@ -1567,7 +1640,13 @@ allow_publish: false
                 failed: 1,
             },
         );
-        contract::write_contract(&runs_dir, "20260101-000001-fail", &fail_contract).unwrap();
+        contract::write_contract_scrubbed(
+            &runs_dir,
+            "20260101-000001-fail",
+            &fail_contract,
+            &crate::secrets::SecretScrubber::default(),
+        )
+        .unwrap();
         let err = finalize_child_run(
             &ctx,
             &cfg,
@@ -1622,7 +1701,13 @@ allow_publish: false
                 failed: 0,
             },
         );
-        contract::write_contract(&runs_dir, "20260101-000002-ok", &ok_contract).unwrap();
+        contract::write_contract_scrubbed(
+            &runs_dir,
+            "20260101-000002-ok",
+            &ok_contract,
+            &crate::secrets::SecretScrubber::default(),
+        )
+        .unwrap();
         let out = finalize_child_run(
             &ctx,
             &cfg,
@@ -1697,6 +1782,7 @@ allow_publish: false
             }),
             measure: None,
             packs: Vec::new(),
+            connection: None,
             child_run: None,
         };
         let export_step = StepEntry {
@@ -1721,6 +1807,7 @@ allow_publish: false
             check: None,
             measure: None,
             packs: Vec::new(),
+            connection: None,
             child_run: None,
         };
         let fail_contract = sample_contract(
@@ -1734,7 +1821,13 @@ allow_publish: false
                 failed: 0,
             },
         );
-        contract::write_contract(&runs_dir, "20260101-000010-export-fail", &fail_contract).unwrap();
+        contract::write_contract_scrubbed(
+            &runs_dir,
+            "20260101-000010-export-fail",
+            &fail_contract,
+            &crate::secrets::SecretScrubber::default(),
+        )
+        .unwrap();
 
         let err = finalize_child_run(
             &ctx,

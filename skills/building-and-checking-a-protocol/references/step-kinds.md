@@ -52,7 +52,7 @@ Use an operator for work that is not a query over tables already in the database
 
 | Purpose | Operators |
 | --- | --- |
-| Fetching | `http_fetch` (one file at an address), `html_link_discover` (the links on an index page), `archive_extract` (members of a zip), `dlt` (one resource of a paginated REST API, configured by dlt's `rest_api` source in `with: source:`) |
+| Fetching | `http_fetch` (one file at an address; use `headers_env:` for secret headers), `html_link_discover` (the links on an index page; use `headers_env:` for secret headers), `archive_extract` (members of a zip), `dlt` (one resource of a paginated REST API, configured by dlt's `rest_api` source in `with: source:` and optional env-backed `with: auth:`) |
 | Entity resolution | `splink` (scores record pairs with a Splink model the Protocol supplies, for any dataset) |
 | Embedding and projection | `text_embed`, `umap_project` |
 | Export and description | `parquet_export`, `datapackage_describe`, `finetype_validate`, `frictionless_validate`, `lake_descriptor` (a table's finished descriptor, or every table's, from a lake, for `parquet_export`'s `carry_created_from`; a table the lake lacks is a first publish) |
@@ -105,8 +105,8 @@ Only when no operation, SQL step or operator can do the work: a tool arc has no 
 | --- | --- | --- |
 | Append a command step | `arc edit-protocol --dir <dir> append steps '<item>'` | `protocol_edit` with `edit`, `path`, `item`, `dir` |
 
-Give it a `description:`, and declare what it reads (`depends_on:`) and writes (`produces:`), because arc cannot see either. Without a precondition a command step runs on every run. Keep the command to one short line. It runs on arc's own shell, a bash-compatible shell built into arc, not the machine's `sh`, so it behaves the same wherever the Protocol runs, though the programs it calls still come from `PATH`; `arc run` refuses the run before its first step if the line does not parse. Try the line first with `arc shell -c '<line>'`, which runs it exactly as the step will.
+Give it a `description:`, and declare what it reads (`depends_on:`) and writes (`produces:`), because arc cannot see either. Keep the command to one short line. It runs on arc's own shell, a bash-compatible shell built into arc, not the machine's `sh`, so it behaves the same wherever the Protocol runs. Before step 1, `arc run` refuses any line that does not parse or that calls a program outside the core set (allowed shell builtins, `arc run`, and the 11 file/path utilities `basename`, `cat`, `cp`, `dirname`, `head`, `ln`, `mkdir`, `mv`, `rm`, `tail`, `touch`) unless the step declares that binary in a `tool:` precondition; lifecycle hooks may call only the core set. Without a precondition a command step runs on every run; adding a `tool:` precondition lets the step skip when its command, outputs and tool identity are unchanged, so pair it with `- command: "false"` when the step must run on every run. Try the line first with `arc shell -c '<line>'`, which runs it on the same shell without manifest restrictions.
 
 ```json tool=protocol_edit
-{"edit": "append", "path": "steps", "item": "  - name: bundle_outputs\n    description: Zip the exported file for the user to send\n    command: zip -qj build/outputs.zip build/sales.parquet\n    depends_on: [build/sales.parquet]\n    produces: [build/outputs.zip]\n", "dir": "/Users/me/work/monthly_sales"}
+{"edit": "append", "path": "steps", "item": "  - name: bundle_outputs\n    description: Zip the exported file for the user to send\n    command: zip -qj build/outputs.zip build/sales.parquet\n    depends_on: [build/sales.parquet]\n    produces: [build/outputs.zip]\n    preconditions:\n      - tool: { name: zip, contents: true }\n", "dir": "/Users/me/work/monthly_sales"}
 ```

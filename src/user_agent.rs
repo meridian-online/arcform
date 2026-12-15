@@ -99,6 +99,14 @@ pub(crate) fn sql_may_reach_network(sql: &str) -> bool {
     sql.contains("://") || sql.to_ascii_lowercase().contains("httpfs")
 }
 
+/// Whether a connection prelude attaches something over HTTP or an object store. The
+/// prelude loads httpfs for exactly those (an `s3://` or `http(s)://` path, an S3 secret);
+/// a `postgresql://` address or a local file in it reaches no such place, so its `://`
+/// says nothing.
+pub(crate) fn prelude_may_reach_network(prelude: &str) -> bool {
+    prelude.to_ascii_lowercase().contains("httpfs")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -163,6 +171,16 @@ mod tests {
         assert!(sql_may_reach_network("LOAD HTTPFS;"));
         assert!(!sql_may_reach_network(
             "CREATE TABLE t AS SELECT * FROM 'data/a.csv'"
+        ));
+    }
+
+    #[test]
+    fn only_a_prelude_loading_httpfs_may_reach_the_network() {
+        assert!(prelude_may_reach_network(
+            "LOAD httpfs;\nATTACH 'ducklake:x' AS lake (DATA_PATH 's3://bucket/lake/');"
+        ));
+        assert!(!prelude_may_reach_network(
+            "LOAD postgres;\nATTACH 'postgresql://db.example/app' AS app (TYPE postgres);"
         ));
     }
 

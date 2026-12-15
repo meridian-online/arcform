@@ -414,6 +414,21 @@ impl Diagnostic {
         }
         self
     }
+
+    /// Replace any sensitive secret values in `message`, `causes`, and `hints` with the
+    /// central redaction placeholder.
+    pub(crate) fn scrub(&mut self, scrubber: &crate::secrets::SecretScrubber) {
+        if scrubber.is_empty() {
+            return;
+        }
+        self.message = scrubber.scrub(&self.message);
+        for cause in &mut self.causes {
+            *cause = scrubber.scrub(cause);
+        }
+        for hint in &mut self.hints {
+            *hint = scrubber.scrub(hint);
+        }
+    }
 }
 
 /// Render a structured diagnostic (`error:` / `warning:`, indented `  cause:` chain, and
@@ -477,11 +492,26 @@ pub(crate) fn eprintln_warning(message: impl fmt::Display) {
     let _ = write_diagnostic(&mut stderr, style, "warning", AnsiColors::Yellow, &diag);
 }
 
-/// Print a plain error message to stderr with stream-aware styling (for secondary errors
-/// that do not carry an [`crate::error::Error`] value).
-pub(crate) fn eprintln_error_msg(message: impl fmt::Display) {
+/// Print a warning to stderr after scrubbing any sensitive values held by `scrubber`.
+pub(crate) fn eprintln_warning_scrubbed(
+    message: impl fmt::Display,
+    scrubber: &crate::secrets::SecretScrubber,
+) {
     let style = Style::stderr();
-    let diag = Diagnostic::new(message.to_string());
+    let mut diag = Diagnostic::new(message.to_string());
+    diag.scrub(scrubber);
+    let mut stderr = std::io::stderr().lock();
+    let _ = write_diagnostic(&mut stderr, style, "warning", AnsiColors::Yellow, &diag);
+}
+
+/// Print a plain error message to stderr after scrubbing any sensitive values in `scrubber`.
+pub(crate) fn eprintln_error_msg_scrubbed(
+    message: impl fmt::Display,
+    scrubber: &crate::secrets::SecretScrubber,
+) {
+    let style = Style::stderr();
+    let mut diag = Diagnostic::new(message.to_string());
+    diag.scrub(scrubber);
     let mut stderr = std::io::stderr().lock();
     let _ = write_diagnostic(&mut stderr, style, "error", AnsiColors::Red, &diag);
 }
@@ -491,6 +521,19 @@ pub(crate) fn eprintln_error_msg(message: impl fmt::Display) {
 pub(crate) fn eprintln_error(err: &crate::error::Error) {
     let style = Style::stderr();
     let diag = err.diagnostic();
+    let mut stderr = std::io::stderr().lock();
+    let _ = write_diagnostic(&mut stderr, style, "error", AnsiColors::Red, &diag);
+}
+
+/// Print a structured [`crate::error::Error`] diagnostic to stderr after scrubbing any
+/// sensitive values held by `scrubber`.
+pub(crate) fn eprintln_error_scrubbed(
+    err: &crate::error::Error,
+    scrubber: &crate::secrets::SecretScrubber,
+) {
+    let style = Style::stderr();
+    let mut diag = err.diagnostic();
+    diag.scrub(scrubber);
     let mut stderr = std::io::stderr().lock();
     let _ = write_diagnostic(&mut stderr, style, "error", AnsiColors::Red, &diag);
 }

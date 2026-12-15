@@ -68,6 +68,8 @@
 //! - [`Notify`], [`NotifyOn`]: the end-of-run webhook block and the outcomes it sends on
 //! - [`AssetOverride`] — an entry in the top-level `assets:` block
 //! - [`PackPin`] — an entry in the top-level `packs:` block
+//! - [`Connection`], [`ConnectionType`]: an entry in the top-level `connections:` block and the
+//!   kind of database it reaches
 //! - [`Precondition`], [`ModifiedAfterConfig`], [`FreshConfig`], [`ToolConfig`] — step
 //!   freshness checks
 //!
@@ -75,8 +77,30 @@
 //!
 //! - [`Manifest::load`] — read and validate `arcform.yaml` from a directory
 //! - [`Manifest::from_yaml_str`] — validate YAML text that is not (yet) on disk
+//! - [`protocol_declared_extensions`] — deduplicated DuckDB extensions declared on steps and hooks
 //! - [`Precondition::validate`] — the well-formedness check `load` applies per step
 //! - [`MANIFEST_FILENAME`] — the filename [`Manifest::load`] looks for
+//!
+//! Reaching a Protocol's connections (pure: the caller resolves the environment and
+//! passes it in, and runs what comes back):
+//!
+//! - [`connection_prelude`]: the `INSTALL`, `LOAD`, `CREATE TEMP SECRET` and `ATTACH`
+//!   statements, environment variables and temp-file contents a DuckDB process needs
+//!   first to reach the declared connections, with every secret value it embeds listed
+//! - [`PreludeOptions`], [`PreludeMode`]: how it is built, and whether a connection it
+//!   cannot attach fails the call or is skipped
+//! - [`ConnectionPrelude`], [`PreludeTempFile`], [`RequiredExtension`],
+//!   [`SkippedConnection`], [`ConnectionDescriptor`]: what it returns, the descriptor
+//!   being the non-secret record of a connection a run keeps
+//! - [`IMPLICIT_ENGINE_ALIAS`]: the name a top-level non-DuckDB `engine:` is attached
+//!   under when no connection is named after it
+//!
+//! Vetted DuckDB extension metadata (read-only, compiled into the crate):
+//!
+//! - [`ExtensionSource`], [`VettedExtensionInfo`], [`vetted_extensions`] — the repository
+//!   each extension installs from and the vetted third-party list
+//! - [`QUERY_FARM_PREFIX`], [`QUERY_FARM_KEY_FINGERPRINTS`] — Query.Farm's repository
+//!   prefix and pinned signing-key SHA-256 fingerprints
 //!
 //! The write path (see the discussion above):
 //!
@@ -142,7 +166,8 @@
 //!   held to the database a run on no target, or on a target, uses
 //! - [`run_tables`], [`RunTables`] — the tables a run made, with their content hashes,
 //!   from the run's contract (sources it only read are not included)
-//! - [`report_run`] — the run `report.md` names
+//! - [`report_run`] — the run id a legacy snapshot report names (`None` for bound
+//!   reports, which resolve live against the latest run via [`resolve_report`])
 //! - [`read_versions`] — the lines of the log, in file order
 //!
 //! Reading a Protocol without running it (the `protocol_reading` module's docs
@@ -156,6 +181,47 @@
 //! - [`operator_roles`], [`OperatorRoles`], [`OperatorRole`]: what each
 //!   described operator reads, writes, and fetches from by `with:` role,
 //!   including operators gated behind optional runtime features
+//!
+//! Parsing a Protocol-bound Markdown report (the `report_parse` module's docs
+//! carry the detail; reads the manifest/filesystem only in [`report_path`]):
+//!
+//! - [`DEFAULT_REPORT_FILENAME`], [`report_path`]: discover the report path
+//!   configured by `report:` or defaulting to `report.md`, confined inside the
+//!   Protocol folder
+//! - [`parse_report`], [`ParsedReport`], [`ReportFrontmatter`], [`ReportNode`],
+//!   [`ValueBinding`], [`ValueRef`], [`LookupLiteral`], [`RunField`],
+//!   [`ValueFormat`], [`TableDirective`], [`ChartEmbed`]: parse frontmatter, value
+//!   bindings, table directives, chart embeds, and nested narrative guards
+//! - [`report_dependencies`], [`ReportDependencies`]: collect referenced tables,
+//!   measures, checks, and charts across a parsed report
+//!
+//! Validating and resolving a Protocol-bound Markdown report (the `report_resolve`
+//! module's docs carry the detail; opens DuckDB read-only or reads `.results/` Parquet
+//! without executing SQL from the report or Protocol):
+//!
+//! - [`RunSummary`], [`SummaryStep`], [`SummaryAsset`], [`SummaryCheck`],
+//!   [`run_summary`]: host-path-free run provenance and metrics/checks summary
+//! - [`TableSource`], [`GuardStatus`], [`ResolvedTable`], [`ResolvedChart`],
+//!   [`ResolvedBlock`], [`ResolvedReport`], [`resolve_report`]: resolve values,
+//!   inline tables, charts, and narrative guards against a green run
+//! - [`DiagnosticSeverity`], [`ReportDiagnostic`], [`ReportCheckResult`],
+//!   [`check_report`], [`check_report_markdown`]: validate report syntax,
+//!   bindings, charts, and guards with line-numbered diagnostics
+//!
+//! Local secrets management (the `secrets` module's docs carry the detail; pure
+//! manifest discovery and DuckDB `CREATE TEMP SECRET` prelude generation with no
+//! OS keychain or filesystem I/O):
+//!
+//! - [`ServiceSecret`], [`ServiceSecretType`]: top-level `secrets:` service
+//!   credential declarations in `arcform.yaml` (names and non-secret metadata only;
+//!   `ai` maps to the community `ai` extension, refused before a run while unvetted)
+//! - [`SecretRequirement`], [`SecretConsumer`], [`DeclaredSecret`],
+//!   [`SecretSourceKind`], [`required_secrets`]: deduplicated secret discovery across
+//!   top-level `secrets:`, step and hook `secrets:`, operators,
+//!   `connections.<name>.credentials`, and `notify:`, plus the resolution source tag
+//! - [`RequiredSecretExtension`], [`SecretPreludeOptions`], [`SecretPrelude`],
+//!   [`build_secret_prelude`]: pure DuckDB `INSTALL`/`LOAD`/`CREATE TEMP SECRET`
+//!   prelude builder
 //!
 //! Exported error types:
 //!
@@ -256,8 +322,11 @@
 //! }
 //! let newest = run_tables(dir, None)?;
 //! println!("{} made {} tables", newest.run_id, newest.tables.len());
-//! // The report is current when it names the newest run.
-//! println!("{}", report_run(dir)?.as_deref() == Some(newest.run_id.as_str()));
+//! // Bound reports written by `arc report write` resolve live against the latest run
+//! // via `resolve_report` and return `None` here; legacy snapshot reports carry `- Run: `<id>``.
+//! if let Some(legacy_run) = report_run(dir)? {
+//!     println!("legacy report run: {legacy_run}");
+//! }
 //! # Ok(())
 //! # }
 //! ```
@@ -287,11 +356,20 @@ pub use crate::author::{
 pub use crate::chart_check::{
     ChartFinding, CheckedCharts, check_chart, check_charts, check_charts_for_target,
 };
+pub use crate::connection::{
+    Connection, ConnectionDescriptor, ConnectionPrelude, ConnectionType, IMPLICIT_ENGINE_ALIAS,
+    PreludeMode, PreludeOptions, PreludeTempFile, RequiredExtension, SkippedConnection,
+    connection_prelude,
+};
 pub use crate::edit::{
     Landing, PathPart, SpecEdit, ValidatedSpec, apply_edits, apply_yaml_edits, create_spec,
     edit_spec,
 };
 pub use crate::error::{Error, Result};
+pub use crate::extension_meta::{
+    ExtensionSource, QUERY_FARM_KEY_FINGERPRINTS, QUERY_FARM_PREFIX, VettedExtensionInfo,
+    vetted_extensions,
+};
 pub use crate::history::{
     HISTORY_MAX_ENTRIES, HISTORY_MERGE_WINDOW, HISTORY_WAY_ENV, HistoryEntry, HistoryKind,
     HistoryWay, LocalHistory, VERSIONS_FILENAME, VersionLine, edit_spec_with_history,
@@ -300,7 +378,7 @@ pub use crate::history::{
 pub use crate::manifest::{
     AssetOverride, Defaults, HistoryWindow, Hooks, InputKind, InputSpec, MANIFEST_FILENAME,
     Manifest, MeasureHistory, Notify, NotifyOn, PackPin, Param, PublishMode, RetryClass, RetryOn,
-    RetryPolicy, Severity, Step, TargetConfig,
+    RetryPolicy, Severity, Step, TargetConfig, protocol_declared_extensions,
 };
 pub use crate::precondition::{FreshConfig, ModifiedAfterConfig, Precondition, ToolConfig};
 pub use crate::protocol_read::{
@@ -313,4 +391,19 @@ pub use crate::protocol_reading::{
 pub use crate::record::{
     GENERATED_MARKER, OperationModel, OperationRequest, RecordedStep, amend_step_sql,
     operation_model, record_step, sql_is_generated,
+};
+pub use crate::report_parse::{
+    ChartEmbed, DEFAULT_REPORT_FILENAME, LookupLiteral, ParsedReport, ReportDependencies,
+    ReportFrontmatter, ReportNode, RunField, TableDirective, ValueBinding, ValueFormat, ValueRef,
+    parse_report, report_dependencies, report_path,
+};
+pub use crate::report_resolve::{
+    DiagnosticSeverity, GuardStatus, ReportCheckResult, ReportDiagnostic, ResolvedBlock,
+    ResolvedChart, ResolvedReport, ResolvedTable, RunSummary, SummaryAsset, SummaryCheck,
+    SummaryStep, TableSource, check_report, check_report_markdown, resolve_report, run_summary,
+};
+pub use crate::secrets::{
+    DeclaredSecret, RequiredSecretExtension, SecretConsumer, SecretPrelude, SecretPreludeOptions,
+    SecretRequirement, SecretSourceKind, ServiceSecret, ServiceSecretType, build_secret_prelude,
+    required_secrets,
 };

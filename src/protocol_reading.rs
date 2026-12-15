@@ -11,6 +11,9 @@ use serde::Serialize;
 
 use crate::asset::{AssetGraph, StepAssets};
 use crate::asset_kind::{AssetKind, default_kind_for_declared_name};
+use crate::connection::{
+    ConnectionDescriptor, PreludeMode, PreludeOptions, connection_prelude, resolved_step_connection,
+};
 use crate::error::{Error, Result};
 use crate::introspect::{ReadBy, StepSql, UnreadStatement, unread_warning};
 use crate::manifest::{MANIFEST_FILENAME, Manifest, Step};
@@ -36,6 +39,11 @@ pub struct ProtocolReading {
     pub assets: Vec<AssetReading>,
     /// Warnings emitted while building the asset graph.
     pub warnings: Vec<String>,
+    /// The Protocol's connections, by their non-secret settings, as a run records them:
+    /// each declared one in manifest order, then the implicit one a top-level
+    /// non-DuckDB `engine:` stands for, when a step runs on it.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub connections: Vec<ConnectionDescriptor>,
 }
 
 /// Arc's reading of a single step (or lifecycle hook) in a Protocol.
@@ -61,6 +69,10 @@ pub struct StepReading {
     pub depends_on: Declared,
     /// Raw `produces:` declaration as written in `arcform.yaml`.
     pub produces: Declared,
+    /// The connection the step's query runs on: its own `connection:`, or, for a `sql:`
+    /// step under a non-DuckDB `engine:`, the connection that engine stands for.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub connection: Option<String>,
 }
 
 /// The kind of step as arc classifies it.
@@ -209,9 +221,11 @@ pub struct AssetReading {
 /// running: missing or invalid `arcform.yaml`, unknown operators,
 /// unreadable DuckDB parses, invalid check/measure shapes or
 /// publish-before-check order, case collisions, and dependency order violations.
-/// It does not refuse a Protocol whose `engine:` is not `duckdb`, which `arc run` and
-/// `arc test` refuse when it holds SQL: such a Protocol is read in its engine's dialect,
-/// and arc cannot run it.
+/// A step whose query runs on a connection is read in that connection's dialect, and a
+/// check or measure of a runnable Protocol as DuckDB SQL; a Protocol whose `engine:` arc
+/// cannot run is read in its engine's dialect. It also refuses a step on a connection
+/// whose SQL is not one query arc can send there. Connections are listed by their
+/// non-secret settings, without credentials or a database.
 pub fn read_protocol(dir: &Path, options: &ReadOptions) -> Result<ProtocolReading> {
     let path = dir.join(MANIFEST_FILENAME);
     if !path.exists() {
@@ -235,6 +249,9 @@ pub fn read_protocol(dir: &Path, options: &ReadOptions) -> Result<ProtocolReadin
         let refusals: Vec<String> = graph.unreadable.iter().map(|u| u.refusal()).collect();
         return Err(Error::SqlReader(refusals.join("\n")));
     }
+    if !graph.passthrough_refusals.is_empty() {
+        return Err(Error::SqlReader(graph.passthrough_refusals.join("\n")));
+    }
     crate::check::refuse_check_shapes_with_sql(&manifest, dir, &graph, Some(&built.sql_steps))?;
     crate::check::refuse_publish_before_error_check(&manifest, &graph)?;
     graph.validate_no_case_collisions()?;
@@ -249,7 +266,10 @@ pub fn read_protocol(dir: &Path, options: &ReadOptions) -> Result<ProtocolReadin
         let raw_step = raw_steps.and_then(|seq| seq.get(idx));
         let step_sql = built.sql_steps.get(&step.name);
         let step_assets = graph.steps.get(&step.name);
-        steps.push(build_step_reading(step, raw_step, step_sql, step_assets));
+        let mut reading = build_step_reading(step, raw_step, step_sql, step_assets);
+        reading.connection =
+            resolved_step_connection(&manifest, step).map(|(alias, _)| alias.to_string());
+        steps.push(reading);
     }
     for hook in [
         &manifest.hooks.on_success,
@@ -263,13 +283,30 @@ pub fn read_protocol(dir: &Path, options: &ReadOptions) -> Result<ProtocolReadin
     }
 
     let assets = build_asset_readings(&manifest, &graph);
+    let connections = connection_descriptors(&manifest, dir)?;
 
     Ok(ProtocolReading {
         name: manifest.name,
         steps,
         assets,
         warnings: graph.warnings,
+        connections,
     })
+}
+
+/// Every connection's non-secret descriptor. Built from the prelude with no environment
+/// and nothing installed, so it needs no credential, database or network, and lists each
+/// connection whether or not it could be attached.
+fn connection_descriptors(manifest: &Manifest, dir: &Path) -> Result<Vec<ConnectionDescriptor>> {
+    let options = PreludeOptions {
+        mode: PreludeMode::BestEffort,
+        force_read_only: false,
+        include_install: false,
+        statically_linked: BTreeSet::new(),
+        installed_extensions: None,
+    };
+    let prelude = connection_prelude(manifest, dir, &std::collections::HashMap::new(), &options)?;
+    Ok(prelude.descriptors)
 }
 
 fn hook_reading(hook: &Step) -> StepReading {
@@ -284,6 +321,7 @@ fn hook_reading(hook: &Step) -> StepReading {
         sources: Vec::new(),
         depends_on: Declared::Absent,
         produces: Declared::Absent,
+        connection: None,
     }
 }
 
@@ -336,6 +374,7 @@ fn build_step_reading(
         sources,
         depends_on: declared_field(raw_step, "depends_on"),
         produces: declared_field(raw_step, "produces"),
+        connection: None,
     }
 }
 
@@ -387,22 +426,39 @@ fn build_statement_readings(step: &Step, step_sql: &StepSql) -> Vec<StatementRea
             let reads = assets
                 .inputs
                 .iter()
-                .filter(|name| !(filter_reserved && crate::check::is_reserved_table(name)))
-                .cloned()
-                .collect();
+                .filter(|name| !(filter_reserved && crate::check::is_reserved_table(name)));
             StatementReading {
                 index,
                 line,
                 byte_range,
-                reads,
-                creates: assets.creates.iter().cloned().collect(),
-                changes: assets.changes.iter().cloned().collect(),
+                reads: through_tables(assets, reads),
+                creates: through_tables(assets, &assets.creates),
+                changes: through_tables(assets, &assets.changes),
                 internal: assets.internal.iter().cloned().collect(),
                 read_by: read_by_kind.as_str().to_string(),
                 unread,
             }
         })
         .collect()
+}
+
+/// `names` with each local connection's database file replaced by the tables the
+/// statement names in it (`local_crm.customers`), so a statement keeps its table-level
+/// reading while the graph tracks the file.
+fn through_tables<'a>(
+    assets: &'a crate::introspect::SqlAssets,
+    names: impl IntoIterator<Item = &'a String>,
+) -> Vec<String> {
+    let mut out = BTreeSet::new();
+    for name in names {
+        match assets.through_connections.get(name) {
+            Some(tables) => out.extend(tables.iter().cloned()),
+            None => {
+                out.insert(name.clone());
+            }
+        }
+    }
+    out.into_iter().collect()
 }
 
 fn declared_field(raw_step: Option<&serde_yaml::Value>, key: &str) -> Declared {
@@ -499,4 +555,172 @@ fn build_asset_readings(manifest: &Manifest, graph: &AssetGraph) -> Vec<AssetRea
             }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use super::*;
+    use crate::connection::ConnectionType;
+    use crate::duckdb_lineage::{self, Form, Relation, Statement, TableName};
+    use crate::introspect::test_reading;
+
+    fn write(dir: &Path, yaml: &str, files: &[(&str, &str)]) {
+        std::fs::write(dir.join(MANIFEST_FILENAME), yaml).unwrap();
+        for (path, content) in files {
+            std::fs::write(dir.join(path), content).unwrap();
+        }
+    }
+
+    /// DuckDB's reading of a query reading `table`, as a DuckDB 2 would give it.
+    fn duckdb_reads(sql: &str, table: &str) -> duckdb_lineage::StepReading {
+        duckdb_lineage::StepReading {
+            duckdb_version: "v2.0.1".to_string(),
+            statements: vec![Statement {
+                text: sql.trim().trim_end_matches(';').to_string(),
+                line: 1,
+                byte_range: Some((0, sql.trim_end().len())),
+                form: Form::Query,
+                reads: vec![Relation::Table(TableName {
+                    catalog: None,
+                    schema: None,
+                    name: table.to_string(),
+                })],
+                produces: Vec::new(),
+                destroys: Vec::new(),
+                calls: Vec::new(),
+                with: Vec::new(),
+                options: Vec::new(),
+            }],
+        }
+    }
+
+    // `arc protocol read` lists the Protocol's connections and the one each step runs
+    // on, without credentials. On a runnable engine a check is DuckDB SQL, read by DuckDB
+    // as `arc run` runs it; a step on a connection is read in that connection's dialect.
+    #[test]
+    fn read_protocol_exposes_connections_and_runnable_check_dialect_parity() {
+        let dir = tempfile::tempdir().unwrap();
+        let check = "SELECT * FROM recent WHERE id IS NULL;\n";
+        write(
+            dir.path(),
+            "name: shop\nengine: postgres\nconnections:\n  app_db:\n    type: postgres\n    \
+             host: db.example.com\n    credentials:\n      password: PG_PASSWORD\n\
+             steps:\n  \
+             - name: recent\n    sql: recent.sql\n    connection: app_db\n  \
+             - name: c\n    check: c.sql\n    risk: an order has no id\n  \
+             - name: m\n    measure: m.sql\n    connection: app_db\n",
+            &[
+                (
+                    "recent.sql",
+                    "SELECT DISTINCT ON (id) id, placed::date FROM orders;\n",
+                ),
+                ("c.sql", check),
+                ("m.sql", "SELECT count(*) AS n FROM public.orders;\n"),
+            ],
+        );
+        let asked = Rc::new(RefCell::new(Vec::new()));
+        let seen = asked.clone();
+        let reading = test_reading::with(
+            move |sql| {
+                seen.borrow_mut().push(sql.to_string());
+                Ok(duckdb_reads(sql, "recent"))
+            },
+            || read_protocol(dir.path(), &ReadOptions::default()),
+        )
+        .unwrap();
+
+        assert_eq!(asked.borrow().as_slice(), [check.to_string()]);
+        assert_eq!(reading.connections.len(), 1);
+        let app_db = &reading.connections[0];
+        assert_eq!(app_db.name, "app_db");
+        assert_eq!(app_db.r#type, ConnectionType::Postgres);
+        assert_eq!(app_db.host.as_deref(), Some("db.example.com"));
+        assert!(app_db.read_only);
+
+        let step = |name: &str| reading.steps.iter().find(|s| s.name == name).unwrap();
+        assert_eq!(step("recent").connection.as_deref(), Some("app_db"));
+        assert_eq!(step("recent").reads, ["app_db.orders"]);
+        assert_eq!(step("recent").creates, ["recent"]);
+        assert_eq!(step("c").connection, None);
+        assert_eq!(step("c").reads, ["recent"]);
+        assert_eq!(step("c").statements[0].read_by, "duckdb");
+        assert_eq!(step("m").connection.as_deref(), Some("app_db"));
+        assert_eq!(step("m").reads, ["app_db.public.orders"]);
+    }
+
+    // On an engine arc cannot run, every step keeps that engine's dialect and DuckDB is not
+    // asked, as before arc ran other engines.
+    #[test]
+    fn an_unrunnable_engines_check_keeps_its_dialect() {
+        let dir = tempfile::tempdir().unwrap();
+        write(
+            dir.path(),
+            "name: shop\nengine: custom\nsteps:\n  \
+             - name: load\n    sql: load.sql\n  \
+             - name: c\n    check: c.sql\n    risk: an order has no id\n",
+            &[
+                ("load.sql", "CREATE TABLE recent AS SELECT * FROM orders;\n"),
+                ("c.sql", "SELECT * FROM recent WHERE id IS NULL;\n"),
+            ],
+        );
+        let reading = test_reading::with(
+            |_| panic!("a step of an engine arc cannot run must not be read by DuckDB"),
+            || read_protocol(dir.path(), &ReadOptions::default()),
+        )
+        .unwrap();
+        assert!(reading.connections.is_empty());
+        let check = reading.steps.iter().find(|s| s.name == "c").unwrap();
+        assert_eq!(check.connection, None);
+        assert_eq!(check.reads, ["recent"]);
+        assert_eq!(check.statements[0].read_by, "sqlparser");
+    }
+
+    // A statement reading a table through a local database file's connection keeps the
+    // table, while the step's reads, which the graph tracks, hold the file.
+    #[test]
+    fn a_statement_keeps_the_table_a_local_connection_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        write(
+            dir.path(),
+            "name: shop\nconnections:\n  local_crm:\n    type: sqlite\n    path: data/crm.sqlite\n\
+             steps:\n  - name: load\n    sql: load.sql\n",
+            &[(
+                "load.sql",
+                "CREATE TABLE customers AS SELECT * FROM local_crm.customers;\n",
+            )],
+        );
+        let reading = read_protocol(dir.path(), &ReadOptions::default()).unwrap();
+        let load = &reading.steps[0];
+        assert_eq!(load.reads, ["data/crm.sqlite"]);
+        assert_eq!(load.statements[0].reads, ["local_crm.customers"]);
+        assert_eq!(
+            reading.connections[0].path.as_deref(),
+            Some("data/crm.sqlite")
+        );
+        let file = reading
+            .assets
+            .iter()
+            .find(|a| a.name == "data/crm.sqlite")
+            .unwrap();
+        assert_eq!(file.kind, "file");
+    }
+
+    // A step on a connection holding SQL arc cannot send there is refused by name.
+    #[test]
+    fn read_protocol_refuses_a_passthrough_step_holding_a_write() {
+        let dir = tempfile::tempdir().unwrap();
+        write(
+            dir.path(),
+            "name: shop\nconnections:\n  app_db:\n    type: postgres\n\
+             steps:\n  - name: wipe\n    sql: wipe.sql\n    connection: app_db\n",
+            &[("wipe.sql", "DELETE FROM orders;\n")],
+        );
+        let refused = read_protocol(dir.path(), &ReadOptions::default())
+            .unwrap_err()
+            .to_string();
+        assert!(refused.starts_with("step 'wipe':"), "{refused}");
+    }
 }

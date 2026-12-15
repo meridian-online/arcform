@@ -58,8 +58,11 @@ pub(crate) fn offline_from_env() -> bool {
 pub struct AssetRunOptions {
     /// `--download-assets`: consent to packs at or above the threshold without a prompt.
     pub download_assets: bool,
-    /// `--no-download-assets`, `--offline` or `ARCFORM_OFFLINE=1`: never download.
+    /// `--no-download-assets`, `--offline` or `ARCFORM_OFFLINE=1`: never download packs.
     pub no_download: bool,
+    /// `--offline`: never touch the network for packs or declared DuckDB extensions.
+    /// Distinct from `no_download` (`--no-download-assets`), which stays packs-only.
+    pub offline: bool,
     /// `--verify-assets`: re-hash every byte of each pack the run loads.
     pub verify_assets: bool,
 }

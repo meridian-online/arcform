@@ -309,6 +309,9 @@ mod tests {
             no_publish: false,
             offline: false,
             forwarded_secrets: &std::sync::Mutex::new(Vec::new()),
+            secrets: super::super::ResolvedStepSecrets::empty(),
+            strip_env: super::super::no_strip_env(),
+            scrubber: super::super::no_scrubber(),
         };
         LakeDescriptor.run(&with(yaml), &ctx)
     }
