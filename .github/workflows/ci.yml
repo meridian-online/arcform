@@ -713,7 +713,7 @@ jobs:
   # evidence of safety.
   mutation-coverage:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       # Full history: the gate diffs against the merge base with the target
       # branch, and a shallow clone has no merge base to find.
