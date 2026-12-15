@@ -95,6 +95,22 @@ pub(crate) fn resolves_inside(dir: &Path, path: &Path) -> Result<bool> {
     }
 }
 
+/// Whether `path` may be atomically replaced inside `dir`: allows [`resolves_inside`],
+/// plus a dangling symbolic link at the leaf `path` itself when its parent resolves
+/// inside `dir` (an atomic rename replaces the link without writing to its target).
+pub(crate) fn resolves_inside_for_replace(dir: &Path, path: &Path) -> Result<bool> {
+    if resolves_inside(dir, path)? {
+        return Ok(true);
+    }
+    let is_dangling_leaf = fs::symlink_metadata(path)
+        .is_ok_and(|meta| meta.file_type().is_symlink())
+        && fs::canonicalize(path).is_err();
+    if is_dangling_leaf && let Some(parent) = path.parent() {
+        return resolves_inside(dir, parent);
+    }
+    Ok(false)
+}
+
 /// Replace the file at `path` with `content`, keeping both the old and the new
 /// state in the file's history.
 ///
@@ -196,7 +212,7 @@ pub(crate) fn write_protocol_file(
         ProtocolFileKind::Readme | ProtocolFileKind::Report => {}
     }
     let path = dir.join(rel);
-    if !resolves_inside(dir, &path)? {
+    if !resolves_inside_for_replace(dir, &path)? {
         return Err(refuse(format!(
             "{} is outside the Protocol folder {}; name a file inside it",
             rel.display(),
@@ -260,7 +276,9 @@ pub(crate) fn move_panels(dir: &Path, history: &LocalHistory) -> Result<Vec<(Pat
                 to.display()
             )));
         }
-        if !resolves_inside(dir, &dir.join(from))? || !resolves_inside(dir, &dir.join(to))? {
+        if !resolves_inside(dir, &dir.join(from))?
+            || !resolves_inside_for_replace(dir, &dir.join(to))?
+        {
             return Err(refuse(format!(
                 "{} or {} is outside the Protocol folder {}; nothing was moved",
                 from.display(),

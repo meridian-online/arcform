@@ -80,7 +80,7 @@ pub(crate) fn write_report(
     run_section(&mut text, &contract);
 
     let path = dir.join(REPORT_FILENAME);
-    if !crate::protocol_files::resolves_inside(dir, &path)? {
+    if !crate::protocol_files::resolves_inside_for_replace(dir, &path)? {
         return Err(refuse(format!(
             "{REPORT_FILENAME} is outside the Protocol folder {}",
             dir.display()
