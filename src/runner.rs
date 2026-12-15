@@ -3449,12 +3449,24 @@ pub(crate) fn parse_inputs(raw: &[String]) -> Result<Vec<(String, PathBuf)>> {
     Ok(parsed)
 }
 
+fn deepest_existing_canonical(path: &Path) -> Option<PathBuf> {
+    for ancestor in path.ancestors() {
+        if ancestor.as_os_str().is_empty() {
+            continue;
+        }
+        if let Ok(canon) = std::fs::canonicalize(ancestor) {
+            return Some(canon);
+        }
+    }
+    None
+}
+
 /// Link an external file or directory input (`src`) into `dst` without copying bytes.
 ///
 /// If `src` and `dst` already resolve to the same canonical path, returns `Ok(())`
-/// without unlinking `dst`. Otherwise creates parent directories, unlinks any existing
-/// `dst`, hardlinks files (falling back to a symlink on cross-device `EXDEV`), and
-/// symlinks directories.
+/// without unlinking `dst`. Refuses ancestor/descendant overlaps between `src` and `dst`
+/// before creating parent directories or unlinking `dst`, then hardlinks files (falling
+/// back to a symlink on cross-device `EXDEV`) and symlinks directories.
 pub(crate) fn link_input_zero_copy(src: &Path, dst: &Path, is_dir: bool) -> Result<()> {
     let canon_src = std::fs::canonicalize(src)?;
     if let Ok(canon_dst) = std::fs::canonicalize(dst)
@@ -3463,22 +3475,61 @@ pub(crate) fn link_input_zero_copy(src: &Path, dst: &Path, is_dir: bool) -> Resu
         return Ok(());
     }
 
+    let parent_to_check = match dst.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    if let Some(canon_parent) = deepest_existing_canonical(parent_to_check)
+        && canon_parent.starts_with(&canon_src)
+    {
+        return Err(Error::ManifestValidation(format!(
+            "cannot stage input '{}' into '{}': destination sits inside the source directory, \
+             which would create a symlink loop",
+            src.display(),
+            dst.display()
+        )));
+    }
+
+    let existing_meta = match std::fs::symlink_metadata(dst) {
+        Ok(meta) => {
+            if !meta.file_type().is_symlink()
+                && let Ok(canon_dst) = std::fs::canonicalize(dst)
+            {
+                if canon_src.starts_with(&canon_dst) {
+                    return Err(Error::ManifestValidation(format!(
+                        "cannot stage input '{}' into '{}': source sits inside the existing \
+                         destination path that would be removed",
+                        src.display(),
+                        dst.display()
+                    )));
+                }
+                if canon_dst.starts_with(&canon_src) {
+                    return Err(Error::ManifestValidation(format!(
+                        "cannot stage input '{}' into '{}': destination sits inside the source \
+                         directory, which would create a symlink loop",
+                        src.display(),
+                        dst.display()
+                    )));
+                }
+            }
+            Some(meta)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(Error::Io(e)),
+    };
+
+    if let Some(meta) = existing_meta {
+        if meta.file_type().is_dir() {
+            std::fs::remove_dir_all(dst)?;
+        } else {
+            std::fs::remove_file(dst)?;
+        }
+    }
+
     if let Some(parent) = dst.parent()
         && !parent.as_os_str().is_empty()
     {
         std::fs::create_dir_all(parent)?;
-    }
-
-    match std::fs::symlink_metadata(dst) {
-        Ok(meta) => {
-            if meta.file_type().is_dir() {
-                std::fs::remove_dir_all(dst)?;
-            } else {
-                std::fs::remove_file(dst)?;
-            }
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(Error::Io(e)),
     }
 
     if is_dir {
@@ -14325,5 +14376,109 @@ steps:
         .to_string();
         assert!(err.contains("parts") || err.contains("escape"), "{err}");
         assert!(engine3.calls.borrow().is_empty());
+    }
+
+    #[test]
+    fn runner_refuses_overlapping_ancestor_or_descendant_input_without_destroying_data() {
+        // 1. Supplying a subdirectory of an existing real destination directory
+        // (--input parts=build/parts/2024 when build/parts/2024/data.csv exists) must error
+        // and leave build/parts/2024/data.csv untouched.
+        let proto = tempfile::tempdir().unwrap();
+        setup_project(
+            proto.path(),
+            "\
+name: overlap
+db: build/o.duckdb
+inputs:
+  parts:
+    path: build/parts
+    kind: directory
+steps:
+  - name: work
+    command: echo ok
+",
+            &[("build/parts/2024/data.csv", "a,b\n1,2\n")],
+        );
+        let sub_src = proto.path().join("build/parts/2024");
+        let data_file = sub_src.join("data.csv");
+        let engine = MockEngine::new();
+        let state = MockStateBackend::new();
+        let err = run_with_overrides(
+            proto.path(),
+            &engine,
+            &state,
+            false,
+            &[],
+            false,
+            false,
+            AssetRunOptions::default(),
+            None,
+            RunOverrides {
+                inputs: vec![("parts".to_string(), sub_src.clone())],
+                ..Default::default()
+            },
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("2024") && err.contains("parts"),
+            "error should name src and dst: {err}"
+        );
+        assert!(
+            data_file.is_file(),
+            "build/parts/2024/data.csv must still exist"
+        );
+        assert_eq!(fs::read_to_string(&data_file).unwrap(), "a,b\n1,2\n");
+        assert!(engine.calls.borrow().is_empty());
+
+        // 2. Supplying an ancestor directory of dst (--input parts=build when dst is build/parts)
+        // must error without creating a self-referencing cyclic symlink.
+        let anc_proto = tempfile::tempdir().unwrap();
+        setup_project(
+            anc_proto.path(),
+            "\
+name: ancestor
+db: build/a.duckdb
+inputs:
+  parts:
+    path: build/parts
+    kind: directory
+steps:
+  - name: work
+    command: echo ok
+",
+            &[],
+        );
+        let build_dir = anc_proto.path().join("build");
+        fs::create_dir_all(&build_dir).unwrap();
+        let dst_parts = build_dir.join("parts");
+        let engine2 = MockEngine::new();
+        let state2 = MockStateBackend::new();
+        let err = run_with_overrides(
+            anc_proto.path(),
+            &engine2,
+            &state2,
+            false,
+            &[],
+            false,
+            false,
+            AssetRunOptions::default(),
+            None,
+            RunOverrides {
+                inputs: vec![("parts".to_string(), build_dir.clone())],
+                ..Default::default()
+            },
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("build") && err.contains("parts"),
+            "error should name src and dst: {err}"
+        );
+        assert!(
+            fs::symlink_metadata(&dst_parts).is_err(),
+            "must not create a cyclic symlink at build/parts"
+        );
+        assert!(engine2.calls.borrow().is_empty());
     }
 }
