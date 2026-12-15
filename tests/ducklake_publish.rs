@@ -227,11 +227,8 @@ fn a_publish_without_its_credential_refuses_naming_the_step_and_the_variable() {
 
     let (code, stdout, stderr) = arc(p, &[], &[("ARC_TEST_PUBLISH_KEY_ID", "id")]);
     assert_ne!(code, Some(0), "{stdout}\n{stderr}");
-    assert!(stderr.contains("step 'publish' failed"), "{stderr}");
-    assert!(
-        stderr.contains("no credential available — `credential.env` names ARC_TEST_PUBLISH_SECRET"),
-        "{stderr}"
-    );
+    assert!(stderr.contains("step 'publish'"), "{stderr}");
+    assert!(stderr.contains("ARC_TEST_PUBLISH_SECRET"), "{stderr}");
     assert!(
         !p.join("build/lake.ducklake").exists(),
         "nothing was attached"

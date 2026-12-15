@@ -111,7 +111,7 @@ zip = { version = "6", default-features = false, features = ["deflate-flate2"] }
 # tower, reqwest, rustls) that the ureq http_fetch path needs none of. Feature-
 # gated OFF by default so the flagship single binary stays lean; build with
 # `--features opendal` to include it.
-opendal = { version = "0.58", features = ["services-http", "services-s3", "blocking"], optional = true }
+opendal = { version = "0.58", features = ["services-http", "services-s3", "services-gcs", "services-azblob", "blocking"], optional = true }
 # Custom HTTP transport so opendal_fetch can carry request headers (User-Agent) —
 # OpenDAL's Http builder has no header setter; you inject a reqwest client via a
 # ReqwestTransport. reqwest 0.13 is version-matched to OpenDAL's transport.

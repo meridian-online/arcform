@@ -542,7 +542,7 @@ fn is_ai_provider_name(name: &str) -> bool {
 }
 
 /// Whether `name` is a valid HTTP header name token (RFC 9110 tchar subset).
-fn is_http_header_name(name: &str) -> bool {
+pub(crate) fn is_http_header_name(name: &str) -> bool {
     !name.is_empty()
         && name.bytes().all(|b| {
             b.is_ascii_alphanumeric()
@@ -943,10 +943,20 @@ pub(crate) fn validate_step_secrets(
 /// When multiple consumers reference the same variable, `required` and `sensitive` are
 /// combined conservatively (`true` if any consumer sets `true`).
 pub fn required_secrets(manifest: &Manifest) -> Result<Vec<DeclaredSecret>> {
-    collect_required_secrets(manifest, crate::operator::required_secrets_for)
+    collect_secrets(manifest, None, false, crate::operator::required_secrets_for)
 }
 
-fn collect_required_secrets<F>(manifest: &Manifest, op_secrets: F) -> Result<Vec<DeclaredSecret>>
+/// Unified secret collector parameterised by an optional runnable-step filter, a `publish`
+/// flag (which marks `ducklake_write@1` credential slots required), and an operator secret
+/// lookup closure. Shared by [`required_secrets`], [`all_declared_secret_vars`],
+/// [`collect_secrets_for_run`], [`check_missing_secrets`], and [`build_secrets_check_report`]
+/// so every surface walks the manifest identically.
+fn collect_secrets<F>(
+    manifest: &Manifest,
+    runnable_steps: Option<&HashSet<String>>,
+    publish: bool,
+    op_secrets: F,
+) -> Result<Vec<DeclaredSecret>>
 where
     F: Fn(&str, Option<&serde_yaml::Value>) -> Result<Vec<SecretRequirement>>,
 {
@@ -970,8 +980,13 @@ where
             }
         };
 
-    // 1. Pipeline steps in manifest order.
+    // 1. Pipeline steps in manifest order (filtered by `runnable_steps` when provided).
     for step in &manifest.steps {
+        if let Some(active) = runnable_steps
+            && !active.contains(&step.name)
+        {
+            continue;
+        }
         if step.sql_file().is_some() {
             for secret_name in &step.secrets {
                 referenced_service_secrets.insert(secret_name.clone());
@@ -1020,10 +1035,13 @@ where
                     },
                 );
             }
+            let is_ducklake_write =
+                crate::operator::resolve(op_ref).is_ok_and(|o| o.name() == "ducklake_write");
             for req in op_secrets(op_ref, step.with.as_ref())? {
+                let required = req.required || (publish && is_ducklake_write);
                 record(
                     req.env_var,
-                    req.required,
+                    required,
                     req.sensitive,
                     SecretConsumer {
                         step_name: step.name.clone(),
@@ -1082,53 +1100,60 @@ where
         }
     }
 
-    // 3. Top-level `connections.<name>.credentials` declarations in manifest order.
-    for (conn_name, conn) in &manifest.connections {
-        let group_hint = match conn.r#type {
-            crate::connection::ConnectionType::Postgres => "postgres",
-            crate::connection::ConnectionType::Mysql => "mysql",
-            crate::connection::ConnectionType::Snowflake => "snowflake",
-            crate::connection::ConnectionType::Bigquery => "bigquery",
-            crate::connection::ConnectionType::Ducklake
-            | crate::connection::ConnectionType::Athena
-            | crate::connection::ConnectionType::Redshift => "s3_r2",
-            crate::connection::ConnectionType::Motherduck
-            | crate::connection::ConnectionType::Sqlite
-            | crate::connection::ConnectionType::Duckdb => "single",
-        };
-        for (slot, env_var) in &conn.credentials {
-            let sensitive = !matches!(slot.as_str(), "user" | "service_account_path");
-            record(
-                env_var.clone(),
-                true,
-                sensitive,
-                SecretConsumer {
-                    step_name: format!("connections.{conn_name}"),
-                    kind: "connection".to_string(),
-                    slot: slot.clone(),
-                    group_hint: Some(group_hint.to_string()),
-                },
-            );
+    // 3. Top-level `connections.<name>.credentials` declarations in manifest order
+    //    (attached whenever SQL steps exist, or unconditionally for full-manifest discovery).
+    let include_connections = runnable_steps.is_none() || manifest.has_sql_steps();
+    if include_connections {
+        for (conn_name, conn) in &manifest.connections {
+            let group_hint = match conn.r#type {
+                crate::connection::ConnectionType::Postgres => "postgres",
+                crate::connection::ConnectionType::Mysql => "mysql",
+                crate::connection::ConnectionType::Snowflake => "snowflake",
+                crate::connection::ConnectionType::Bigquery => "bigquery",
+                crate::connection::ConnectionType::Ducklake
+                | crate::connection::ConnectionType::Athena
+                | crate::connection::ConnectionType::Redshift => "s3_r2",
+                crate::connection::ConnectionType::Motherduck
+                | crate::connection::ConnectionType::Sqlite
+                | crate::connection::ConnectionType::Duckdb => "single",
+            };
+            for (slot, env_var) in &conn.credentials {
+                let sensitive = !matches!(slot.as_str(), "user" | "service_account_path");
+                record(
+                    env_var.clone(),
+                    true,
+                    sensitive,
+                    SecretConsumer {
+                        step_name: format!("connections.{conn_name}"),
+                        kind: "connection".to_string(),
+                        slot: slot.clone(),
+                        group_hint: Some(group_hint.to_string()),
+                    },
+                );
+            }
         }
     }
 
-    // 4. Any top-level `secrets:` declaration not yet referenced by a step or hook.
-    for (name, service) in &manifest.secrets {
-        if referenced_service_secrets.contains(name) {
-            continue;
-        }
-        for req in service.slot_requirements() {
-            record(
-                req.env_var,
-                false,
-                req.sensitive,
-                SecretConsumer {
-                    step_name: format!("secrets.{name}"),
-                    kind: "service_secret".to_string(),
-                    slot: req.slot,
-                    group_hint: req.group_kind,
-                },
-            );
+    // 4. Any top-level `secrets:` declaration not yet referenced by a step or hook
+    //    (included only when reporting the full manifest).
+    if runnable_steps.is_none() {
+        for (name, service) in &manifest.secrets {
+            if referenced_service_secrets.contains(name) {
+                continue;
+            }
+            for req in service.slot_requirements() {
+                record(
+                    req.env_var,
+                    false,
+                    req.sensitive,
+                    SecretConsumer {
+                        step_name: format!("secrets.{name}"),
+                        kind: "service_secret".to_string(),
+                        slot: req.slot,
+                        group_hint: req.group_kind,
+                    },
+                );
+            }
         }
     }
 
@@ -1594,8 +1619,8 @@ impl SecretScrubber {
 
     /// Build the central scrubber for one run by collecting:
     /// - every resolved `sensitive: true` secret declared anywhere in `manifest` (including
-    ///   top-level `secrets:`, step/hook `secrets:`, operator `required_secrets`, legacy
-    ///   `ducklake_write`/`ducklake_publish` sensitive slots, `connections:`, and `notify:`)
+    ///   top-level `secrets:`, step/hook `secrets:`, operator `required_secrets` such as
+    ///   `ducklake_write`/`ducklake_publish`, `connections:`, and `notify:`)
     /// - derived sensitive strings from top-level `manifest.secrets` (such as Base64-encoded
     ///   HTTP Basic credentials and synthesised Azure connection strings)
     /// - connection prelude and ambient connection secrets (such as `PGPASSWORD`)
@@ -2013,82 +2038,13 @@ pub(crate) fn strip_secret_vars(cmd: &mut std::process::Command, vars: &BTreeSet
     }
 }
 
-/// Extract legacy `ducklake_write` / `ducklake_publish` `with.credential.env` slots until
-/// those operators migrate onto `Operator::required_secrets`.
-pub(crate) fn legacy_ducklake_credential_slots(
-    step: &Step,
-    publish_required: bool,
-) -> Vec<SecretRequirement> {
-    let Some(op_ref) = step.op.as_deref() else {
-        return Vec::new();
-    };
-    let op_name = crate::operator::resolve(op_ref)
-        .map(|op| op.name())
-        .unwrap_or(op_ref);
-    if op_name != "ducklake_write" && op_name != "ducklake_publish" {
-        return Vec::new();
-    }
-    let Some(cred) = step.with.as_ref().and_then(|w| w.get("credential")) else {
-        return Vec::new();
-    };
-    let Some(env_map) = cred.get("env").and_then(serde_yaml::Value::as_mapping) else {
-        return Vec::new();
-    };
-    let cred_type = cred
-        .get("type")
-        .and_then(serde_yaml::Value::as_str)
-        .unwrap_or("s3");
-    let group_kind = match cred_type {
-        "r2" | "s3" => Some("s3_r2".to_string()),
-        other => Some(other.to_string()),
-    };
-    let mut out = Vec::new();
-    for (k, v) in env_map {
-        let (Some(slot), Some(env_var)) = (k.as_str(), v.as_str()) else {
-            continue;
-        };
-        let sensitive = is_secret_key(slot)
-            || matches!(
-                slot,
-                "key_id" | "secret" | "token" | "password" | "account_key" | "session_token"
-            );
-        let required = if op_name == "ducklake_write" {
-            publish_required
-                && match cred_type {
-                    "r2" => matches!(slot, "key_id" | "secret" | "account_id"),
-                    "s3" => matches!(slot, "key_id" | "secret" | "endpoint" | "region"),
-                    _ => true,
-                }
-        } else {
-            // `ducklake_publish@1` migrates onto `Operator::required_secrets` in the
-            // operator-auth pass; keep its legacy step-level refusal intact until then
-            // while still stripping its env vars from other steps' child processes.
-            false
-        };
-        out.push(SecretRequirement {
-            env_var: env_var.to_string(),
-            slot: slot.to_string(),
-            group_kind: group_kind.clone(),
-            required,
-            sensitive,
-        });
-    }
-    out
-}
-
 /// Union of every secret environment-variable name referenced anywhere in `manifest`,
 /// stripped from every child process spawned during a run before per-step re-injection.
 pub(crate) fn all_declared_secret_vars(manifest: &Manifest) -> Result<BTreeSet<String>> {
-    let mut vars: BTreeSet<String> = required_secrets(manifest)?
+    Ok(required_secrets(manifest)?
         .into_iter()
         .map(|d| d.env_var)
-        .collect();
-    for step in &manifest.steps {
-        for req in legacy_ducklake_credential_slots(step, false) {
-            vars.insert(req.env_var);
-        }
-    }
-    Ok(vars)
+        .collect())
 }
 
 /// One missing required secret and the consumers that need it.
@@ -2193,247 +2149,12 @@ pub(crate) fn collect_secrets_for_run(
     runnable_steps: Option<&HashSet<String>>,
     publish: bool,
 ) -> Result<Vec<DeclaredSecret>> {
-    let mut found: IndexMap<String, DeclaredSecret> = IndexMap::new();
-    let mut referenced_service_secrets: BTreeSet<String> = BTreeSet::new();
-
-    let mut record =
-        |env_var: String, required: bool, sensitive: bool, consumer: SecretConsumer| {
-            let entry = found
-                .entry(env_var.clone())
-                .or_insert_with(|| DeclaredSecret {
-                    env_var,
-                    required: false,
-                    sensitive: false,
-                    consumers: Vec::new(),
-                });
-            entry.required |= required;
-            entry.sensitive |= sensitive;
-            if !entry.consumers.contains(&consumer) {
-                entry.consumers.push(consumer);
-            }
-        };
-
-    // 1. Pipeline steps (filtered by `runnable_steps` when provided).
-    for step in &manifest.steps {
-        if let Some(active) = runnable_steps
-            && !active.contains(&step.name)
-        {
-            continue;
-        }
-        if step.sql_file().is_some() {
-            for secret_name in &step.secrets {
-                referenced_service_secrets.insert(secret_name.clone());
-                let Some(service) = manifest.secrets.get(secret_name) else {
-                    continue;
-                };
-                for req in service.slot_requirements() {
-                    record(
-                        req.env_var,
-                        req.required,
-                        req.sensitive,
-                        SecretConsumer {
-                            step_name: step.name.clone(),
-                            kind: "step".to_string(),
-                            slot: req.slot,
-                            group_hint: req.group_kind,
-                        },
-                    );
-                }
-            }
-        } else if step.command.is_some() {
-            for env_var in &step.secrets {
-                record(
-                    env_var.clone(),
-                    true,
-                    true,
-                    SecretConsumer {
-                        step_name: step.name.clone(),
-                        kind: "step".to_string(),
-                        slot: "env".to_string(),
-                        group_hint: Some("single".to_string()),
-                    },
-                );
-            }
-        } else if let Some(ref op_ref) = step.op {
-            for env_var in &step.secrets {
-                record(
-                    env_var.clone(),
-                    true,
-                    true,
-                    SecretConsumer {
-                        step_name: step.name.clone(),
-                        kind: "step".to_string(),
-                        slot: "env".to_string(),
-                        group_hint: Some("single".to_string()),
-                    },
-                );
-            }
-            let op_reqs = crate::operator::required_secrets_for(op_ref, step.with.as_ref())?;
-            let has_op_reqs = !op_reqs.is_empty();
-            for req in op_reqs {
-                let is_ducklake_write =
-                    crate::operator::resolve(op_ref).is_ok_and(|o| o.name() == "ducklake_write");
-                let required = req.required || (publish && is_ducklake_write);
-                record(
-                    req.env_var,
-                    required,
-                    req.sensitive,
-                    SecretConsumer {
-                        step_name: step.name.clone(),
-                        kind: "operator".to_string(),
-                        slot: req.slot,
-                        group_hint: req.group_kind.or_else(|| Some("single".to_string())),
-                    },
-                );
-            }
-            if !has_op_reqs {
-                for req in legacy_ducklake_credential_slots(step, publish) {
-                    record(
-                        req.env_var,
-                        req.required,
-                        req.sensitive,
-                        SecretConsumer {
-                            step_name: step.name.clone(),
-                            kind: "operator".to_string(),
-                            slot: req.slot,
-                            group_hint: req.group_kind.or_else(|| Some("single".to_string())),
-                        },
-                    );
-                }
-            }
-        }
-    }
-
-    // 2. Lifecycle hooks (always eligible to run during `arc run`).
-    let hooks: [(&str, Option<&Step>); 4] = [
-        ("hooks.on_init", manifest.hooks.on_init.as_ref()),
-        ("hooks.on_success", manifest.hooks.on_success.as_ref()),
-        ("hooks.on_failure", manifest.hooks.on_failure.as_ref()),
-        ("hooks.on_exit", manifest.hooks.on_exit.as_ref()),
-    ];
-    for (label, hook_opt) in hooks {
-        let Some(hook) = hook_opt else { continue };
-        if hook.sql_file().is_some() {
-            for secret_name in &hook.secrets {
-                referenced_service_secrets.insert(secret_name.clone());
-                let Some(service) = manifest.secrets.get(secret_name) else {
-                    continue;
-                };
-                for req in service.slot_requirements() {
-                    record(
-                        req.env_var,
-                        req.required,
-                        req.sensitive,
-                        SecretConsumer {
-                            step_name: label.to_string(),
-                            kind: "hook".to_string(),
-                            slot: req.slot,
-                            group_hint: req.group_kind,
-                        },
-                    );
-                }
-            }
-        } else if hook.command.is_some() {
-            for env_var in &hook.secrets {
-                record(
-                    env_var.clone(),
-                    true,
-                    true,
-                    SecretConsumer {
-                        step_name: label.to_string(),
-                        kind: "hook".to_string(),
-                        slot: "env".to_string(),
-                        group_hint: Some("single".to_string()),
-                    },
-                );
-            }
-        }
-    }
-
-    // 3. Top-level `connections.<name>.credentials` (attached whenever SQL steps exist).
-    let include_connections = runnable_steps.is_none() || manifest.has_sql_steps();
-    if include_connections {
-        for (conn_name, conn) in &manifest.connections {
-            let group_hint = match conn.r#type {
-                crate::connection::ConnectionType::Postgres => "postgres",
-                crate::connection::ConnectionType::Mysql => "mysql",
-                crate::connection::ConnectionType::Snowflake => "snowflake",
-                crate::connection::ConnectionType::Bigquery => "bigquery",
-                crate::connection::ConnectionType::Ducklake
-                | crate::connection::ConnectionType::Athena
-                | crate::connection::ConnectionType::Redshift => "s3_r2",
-                crate::connection::ConnectionType::Motherduck
-                | crate::connection::ConnectionType::Sqlite
-                | crate::connection::ConnectionType::Duckdb => "single",
-            };
-            for (slot, env_var) in &conn.credentials {
-                let sensitive = !matches!(slot.as_str(), "user" | "service_account_path");
-                record(
-                    env_var.clone(),
-                    true,
-                    sensitive,
-                    SecretConsumer {
-                        step_name: format!("connections.{conn_name}"),
-                        kind: "connection".to_string(),
-                        slot: slot.clone(),
-                        group_hint: Some(group_hint.to_string()),
-                    },
-                );
-            }
-        }
-    }
-
-    // 4. Unreferenced top-level `secrets:` (only when reporting the full manifest).
-    if runnable_steps.is_none() {
-        for (name, service) in &manifest.secrets {
-            if referenced_service_secrets.contains(name) {
-                continue;
-            }
-            for req in service.slot_requirements() {
-                record(
-                    req.env_var,
-                    false,
-                    req.sensitive,
-                    SecretConsumer {
-                        step_name: format!("secrets.{name}"),
-                        kind: "service_secret".to_string(),
-                        slot: req.slot,
-                        group_hint: req.group_kind,
-                    },
-                );
-            }
-        }
-    }
-
-    // 5. Optional `notify:` webhook URL and signing secret.
-    if let Some(ref notify) = manifest.notify {
-        record(
-            notify.webhook.clone(),
-            false,
-            true,
-            SecretConsumer {
-                step_name: "notify".to_string(),
-                kind: "notify".to_string(),
-                slot: "webhook".to_string(),
-                group_hint: Some("single".to_string()),
-            },
-        );
-        if let Some(ref secret) = notify.secret {
-            record(
-                secret.clone(),
-                false,
-                true,
-                SecretConsumer {
-                    step_name: "notify".to_string(),
-                    kind: "notify".to_string(),
-                    slot: "secret".to_string(),
-                    group_hint: Some("single".to_string()),
-                },
-            );
-        }
-    }
-
-    Ok(found.into_values().collect())
+    collect_secrets(
+        manifest,
+        runnable_steps,
+        publish,
+        crate::operator::required_secrets_for,
+    )
 }
 
 /// Fail fast before step 1 with [`Error::MissingSecrets`] if any required secret for
@@ -3527,7 +3248,7 @@ steps:
       dest: build/t.parquet
 "#;
         let manifest = Manifest::from_yaml_str(yaml).expect("valid manifest");
-        let discovered = collect_required_secrets(&manifest, |op_ref, _| {
+        let discovered = collect_secrets(&manifest, None, false, |op_ref, _| {
             assert_eq!(op_ref, "parquet_export@1");
             Ok(vec![
                 // Non-sensitive endpoint + shared key (marked non-required here, must stay required
@@ -4209,5 +3930,85 @@ steps:
             |chunk| chunks.push(String::from_utf8_lossy(chunk).into_owned()),
         );
         assert_eq!(chunks, vec!["10%\r", "50% tok=***REDACTED***\r", "100%\n"]);
+    }
+
+    #[test]
+    fn required_secrets_and_all_declared_secret_vars_handle_publish_and_errors() {
+        let manifest: Manifest = serde_yaml::from_str(
+            r#"
+name: demo
+engine: duckdb
+db: demo.duckdb
+steps:
+  - name: fetch
+    op: http_fetch@1
+    with:
+      url: https://example.com/data.csv
+      out: data.csv
+      headers_env:
+        Authorization: API_TOK
+  - name: pub_lake
+    op: ducklake_write@1
+    with:
+      public_base: https://lake.example/
+      catalog: catalog/test.ducklake
+      data_path: lake/
+      local_catalog: build/lake/test.ducklake
+      tables:
+        - table: demo.codes
+          from: data/codes.parquet
+          descriptor: codes.datapackage.json
+          readable_copy: demo/codes.parquet
+      credential:
+        type: r2
+        bucket: test-bucket
+        env:
+          key_id: R2_KEY
+          secret: R2_SEC
+          account_id: R2_ACCT
+"#,
+        )
+        .unwrap();
+
+        // Default `required_secrets` (`publish = false`) keeps `ducklake_write` slots optional
+        // while keeping `http_fetch` slots required.
+        let default_reqs = required_secrets(&manifest).unwrap();
+        let by_var: BTreeMap<&str, bool> = default_reqs
+            .iter()
+            .map(|d| (d.env_var.as_str(), d.required))
+            .collect();
+        assert_eq!(by_var.get("API_TOK"), Some(&true));
+        assert_eq!(by_var.get("R2_KEY"), Some(&false));
+        assert_eq!(by_var.get("R2_SEC"), Some(&false));
+        assert_eq!(by_var.get("R2_ACCT"), Some(&false));
+
+        // With `publish = true`, `ducklake_write` credential slots become required.
+        let publish_reqs = collect_secrets_for_run(&manifest, None, true).unwrap();
+        let pub_by_var: BTreeMap<&str, bool> = publish_reqs
+            .iter()
+            .map(|s| (s.env_var.as_str(), s.required))
+            .collect();
+        assert_eq!(pub_by_var.get("R2_KEY"), Some(&true));
+        assert_eq!(pub_by_var.get("R2_SEC"), Some(&true));
+        assert_eq!(pub_by_var.get("R2_ACCT"), Some(&true));
+
+        // `all_declared_secret_vars` propagates operator validation errors.
+        let bad_manifest: Manifest = serde_yaml::from_str(
+            r#"
+name: bad
+engine: duckdb
+db: bad.duckdb
+steps:
+  - name: bad_fetch
+    op: http_fetch@1
+    with:
+      url: https://example.com/a
+      out: a
+      headers:
+        Authorization: "Bearer literal"
+"#,
+        )
+        .unwrap();
+        assert!(all_declared_secret_vars(&bad_manifest).is_err());
     }
 }
