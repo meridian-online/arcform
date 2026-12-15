@@ -3624,4 +3624,25 @@ steps:
             "postgres"
         );
     }
+
+    #[test]
+    fn run_stream_set_scrubber_redacts_subsequent_events() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut stream = RunStream::create(dir.path(), "run_stream_scrub_test").with_scrubber(
+            crate::secrets::SecretScrubber::new(vec!["initial_secret_12345".to_string()]),
+        );
+        stream.step("step_initial_secret_12345_late_secret_67890", "failed");
+        stream.set_scrubber(crate::secrets::SecretScrubber::new(vec![
+            "initial_secret_12345".to_string(),
+            "late_secret_67890".to_string(),
+        ]));
+        stream.step("step_late_secret_67890", "failed");
+        let path = dir.path().join("run_stream_scrub_test.jsonl");
+        let content = std::fs::read_to_string(&path).unwrap();
+        let lines: Vec<&str> = content.lines().collect();
+        assert!(!lines[0].contains("initial_secret_12345"), "{}", lines[0]);
+        assert!(lines[0].contains("late_secret_67890"), "{}", lines[0]);
+        assert!(!lines[1].contains("late_secret_67890"), "{}", lines[1]);
+        assert!(lines[1].contains("***REDACTED***"), "{}", lines[1]);
+    }
 }

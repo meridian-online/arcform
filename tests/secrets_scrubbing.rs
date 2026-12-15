@@ -973,3 +973,33 @@ steps:
     let child_jsonl_text = std::fs::read_to_string(child_log_path.with_extension("jsonl")).unwrap();
     assert!(!child_jsonl_text.contains(secret), "{child_jsonl_text}");
 }
+
+#[test]
+fn early_cli_failure_scrubs_forwarded_stdin_secret_in_stderr() {
+    let tmp = tempfile::tempdir().unwrap();
+    let secret = "early_forwarded_val_55443322";
+    let missing_dir = tmp.path().join(format!("missing_{secret}"));
+    let missing_dir_str = missing_dir.to_string_lossy().into_owned();
+    let (code, _stdout, stderr) = run_arc(
+        tmp.path(),
+        &[
+            "run",
+            "--dir",
+            &missing_dir_str,
+            "--secrets-stdin",
+            "--forwarded-secret",
+            "CUSTOM_HANDLE",
+        ],
+        &[],
+        Some(format!(r#"{{"CUSTOM_HANDLE": "{secret}"}}"#).as_bytes()),
+    );
+    assert_ne!(code, Some(0), "expected failure on missing dir");
+    assert!(
+        !stderr.contains(secret),
+        "early CLI error leaked forwarded stdin secret:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("***REDACTED***"),
+        "early CLI error must redact forwarded stdin secret:\n{stderr}"
+    );
+}

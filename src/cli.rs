@@ -2209,6 +2209,17 @@ fn state_backend_for_run(
     }
 }
 
+/// Build the early-failure scrubber for `arc run` from an explicit `--secrets-stdin`
+/// or `--secrets-file` payload plus any non-secret-named `--forwarded-secret` keys.
+fn early_scrubber_for_run(
+    input: &crate::secrets::SecretInput,
+    forwarded_secrets: &[String],
+) -> crate::secrets::SecretScrubber {
+    let early = crate::secrets::SecretScrubber::from_secret_input(input);
+    let extra = input.values_for(forwarded_secrets);
+    early.merged_with(&extra)
+}
+
 /// Execute the `arc run` command.
 #[allow(clippy::too_many_arguments)]
 fn run_pipeline_with_scrubber(
@@ -2620,12 +2631,7 @@ fn dispatch_inner(
                     None
                 };
                 if let Some(ref input) = secrets_input {
-                    let mut early = crate::secrets::SecretScrubber::from_secret_input(input);
-                    let extra = input.values_for(&forwarded_secrets);
-                    if !extra.is_empty() {
-                        early = early.merged_with(&extra);
-                    }
-                    *scrubber_out = Some(early);
+                    *scrubber_out = Some(early_scrubber_for_run(input, &forwarded_secrets));
                 }
                 let assets = crate::runner::AssetRunOptions {
                     download_assets,
@@ -6158,5 +6164,29 @@ warning: step 'load': unread statement
             }
             _ => panic!("expected Report/Check"),
         }
+    }
+
+    #[test]
+    fn early_scrubber_for_run_scrubs_non_secret_named_forwarded_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let secrets_path = dir.path().join("secrets.json");
+        fs::write(
+            &secrets_path,
+            r#"{"API_TOKEN":"tok_secret_value_12345","CUSTOM_HANDLE":"forwarded_handle_98765","PLAIN_LABEL":"plain_unforwarded_99999"}"#,
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&secrets_path, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let input = crate::secrets::SecretInput::from_file(&secrets_path).unwrap();
+        let scrubber = early_scrubber_for_run(&input, &["CUSTOM_HANDLE".to_string()]);
+        let scrubbed = scrubber.scrub(
+            "api=tok_secret_value_12345 custom=forwarded_handle_98765 plain=plain_unforwarded_99999",
+        );
+        assert!(!scrubbed.contains("tok_secret_value_12345"), "{scrubbed}");
+        assert!(!scrubbed.contains("forwarded_handle_98765"), "{scrubbed}");
+        assert!(scrubbed.contains("plain_unforwarded_99999"), "{scrubbed}");
     }
 }
