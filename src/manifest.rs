@@ -795,12 +795,12 @@ impl Step {
     }
 }
 
-/// Refuse a relative path list (`outputs:`, `inputs:`, or `with.outputs`) that could name
-/// something outside the Protocol, that names arc's own run state, that nests one path
+/// Refuse a relative path list (`outputs:`, `inputs:`, `with.inputs`, or `with.outputs`) that
+/// could name something outside the Protocol, that names arc's own run state, that nests one path
 /// inside another, or that repeats another entry once a trailing `/` is dropped.
 pub(crate) fn validate_relative_output_paths(paths: &[String], label: &str) -> Result<()> {
     use std::path::Component;
-    let (noun, declared_noun) = if label == "inputs" {
+    let (noun, declared_noun) = if label == "inputs" || label.ends_with(".inputs") {
         ("an input", "input")
     } else {
         ("an output", "output")

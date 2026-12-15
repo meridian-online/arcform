@@ -631,8 +631,7 @@ fn format_child_failure_message(
     let failed_check = cr
         .flagged_checks
         .iter()
-        .find(|c| !c.success && (c.error.is_some() || c.severity != "warn"))
-        .or_else(|| cr.flagged_checks.iter().find(|c| !c.success));
+        .find(|c| !c.success && (c.error.is_some() || c.severity != "warn"));
 
     if let Some(check) = failed_check {
         let step_label = match &cr.failed_step {
@@ -711,25 +710,39 @@ fn finalize_child_run(
 
     if !status.success() {
         let code = status.code().unwrap_or(1);
-        let child_run = match parsed_log {
-            Some((file_name, Ok(child_contract))) => Some(build_child_run_info(
-                &cfg.protocol,
-                child_protocol_name,
-                revision,
-                source_hash,
-                step_key,
-                &file_name,
-                &child_contract,
-            )),
-            _ => None,
+        let (child_run, log_read_error) = match parsed_log {
+            Some((file_name, Ok(child_contract))) => (
+                Some(build_child_run_info(
+                    &cfg.protocol,
+                    child_protocol_name,
+                    revision,
+                    source_hash,
+                    step_key,
+                    &file_name,
+                    &child_contract,
+                )),
+                None,
+            ),
+            Some((file_name, Err(detail))) => (None, Some((file_name, detail))),
+            None => (None, None),
         };
         let retryable = child_run.as_ref().is_none_or(|c| c.checks.failed == 0);
-        let message = format_child_failure_message(
-            child_protocol_name,
-            code,
-            child_run.as_ref(),
-            stderr_tail,
-        );
+        let message = if let Some((file_name, detail)) = log_read_error {
+            let rel_log =
+                format!("build/.arcform/subflows/{step_key}/work/build/.arcform/runs/{file_name}");
+            let stderr_trimmed = stderr_tail.trim();
+            if stderr_trimmed.is_empty() {
+                format!(
+                    "child protocol '{child_protocol_name}' failed (exit code {code}) and its run log at {rel_log} could not be read: {detail}"
+                )
+            } else {
+                format!(
+                    "child protocol '{child_protocol_name}' failed (exit code {code}) and its run log at {rel_log} could not be read: {detail}:\n{stderr_trimmed}"
+                )
+            }
+        } else {
+            format_child_failure_message(child_protocol_name, code, child_run.as_ref(), stderr_tail)
+        };
         return Err(Error::ChildRunFailed {
             step: ctx.step_name.to_string(),
             code,
@@ -1039,7 +1052,7 @@ outputs:
             ),
             (
                 "protocol: ./child\ninputs:\n  slot: /abs/file.parquet",
-                "absolute",
+                "an input",
             ),
             (
                 "protocol: ./child\ninputs:\n  slot: build/.arcform/state.duckdb",
@@ -1571,6 +1584,152 @@ allow_publish: false
             cr.log_path,
             "build/.arcform/subflows/run_child-123/work/build/.arcform/runs/20260101-000002-ok.json"
         );
+    }
+
+    #[test]
+    fn finalize_child_run_blames_failed_step_not_prior_warn_check_and_reports_corrupt_logs() {
+        let tmp = tempdir().unwrap();
+        let parent_dir = tmp.path().join("parent");
+        let work_dir = parent_dir.join("build/.arcform/subflows/sub-123/work");
+        let runs_dir = contract::runs_dir(&work_dir);
+        fs::create_dir_all(&parent_dir).unwrap();
+        fs::create_dir_all(&runs_dir).unwrap();
+
+        let existing_logs = snapshot_run_log_names(&runs_dir);
+        let env = HashMap::new();
+        let dotenv = HashMap::new();
+        let forwarded = Mutex::new(Vec::new());
+        let ctx = test_ctx(&parent_dir, &parent_dir, &env, &dotenv, &forwarded);
+        let cfg = RunProtocolConfig::parse_and_validate(&yaml("protocol: ../child\n")).unwrap();
+
+        // Child has a prior warn-severity check followed by a downstream SQL/op step failure.
+        let warn_step = StepEntry {
+            name: "warn_check".to_string(),
+            kind: StepKind::Check,
+            op_ref: None,
+            resolved_with: None,
+            sql: None,
+            status: StatusInfo {
+                state: "success".to_string(),
+                skip_reason: None,
+            },
+            attempts: 1,
+            start_sec: Some(0.0),
+            duration_sec: Some(0.1),
+            retry: None,
+            timeout_sec: None,
+            io: IoInfo::default(),
+            ingress_meta: None,
+            report: None,
+            narrative: Narrative::default(),
+            check: Some(CheckSection {
+                name: "warn_check".to_string(),
+                risk: "advisory warning".to_string(),
+                severity: "warn".to_string(),
+                success: false,
+                rows_returned: 4,
+                sample: Vec::new(),
+                sample_columns: Vec::new(),
+                error: None,
+            }),
+            measure: None,
+            packs: Vec::new(),
+            child_run: None,
+        };
+        let export_step = StepEntry {
+            name: "export".to_string(),
+            kind: StepKind::Op,
+            op_ref: None,
+            resolved_with: None,
+            sql: None,
+            status: StatusInfo {
+                state: "failed".to_string(),
+                skip_reason: None,
+            },
+            attempts: 1,
+            start_sec: Some(0.1),
+            duration_sec: Some(0.2),
+            retry: None,
+            timeout_sec: None,
+            io: IoInfo::default(),
+            ingress_meta: None,
+            report: None,
+            narrative: Narrative::default(),
+            check: None,
+            measure: None,
+            packs: Vec::new(),
+            child_run: None,
+        };
+        let fail_contract = sample_contract(
+            "20260101-000010-export-fail",
+            "partial",
+            vec![warn_step, export_step],
+            Vec::new(),
+            ChecksSummary {
+                passed: 0,
+                warned: 1,
+                failed: 0,
+            },
+        );
+        contract::write_contract(&runs_dir, "20260101-000010-export-fail", &fail_contract).unwrap();
+
+        let err = finalize_child_run(
+            &ctx,
+            &cfg,
+            "child",
+            None,
+            "hash",
+            "sub-123",
+            &work_dir,
+            &existing_logs,
+            exit_status_with(2),
+            "sql syntax error near FROM",
+        )
+        .unwrap_err();
+        match err {
+            Error::ChildRunFailed {
+                message, retryable, ..
+            } => {
+                assert!(retryable);
+                assert!(message.contains("export"), "{message}");
+                assert!(message.contains("sql syntax error near FROM"), "{message}");
+                assert!(!message.contains("advisory warning"), "{message}");
+                assert!(!message.contains("warn_check"), "{message}");
+            }
+            other => panic!("expected ChildRunFailed, got {other:?}"),
+        }
+
+        // Unreadable/corrupt new run log on non-zero exit must report the corrupt log + detail.
+        let existing_after_warn = snapshot_run_log_names(&runs_dir);
+        fs::write(runs_dir.join("20260101-000011-corrupt.json"), "{not json").unwrap();
+        let corrupt_err = finalize_child_run(
+            &ctx,
+            &cfg,
+            "child",
+            None,
+            "hash",
+            "sub-123",
+            &work_dir,
+            &existing_after_warn,
+            exit_status_with(2),
+            "process aborted cleanly",
+        )
+        .unwrap_err();
+        match corrupt_err {
+            Error::ChildRunFailed {
+                message, retryable, ..
+            } => {
+                assert!(retryable);
+                assert!(
+                    message.contains("20260101-000011-corrupt.json"),
+                    "{message}"
+                );
+                assert!(message.contains("could not be read"), "{message}");
+                assert!(!message.contains("before writing a run log"), "{message}");
+                assert!(message.contains("process aborted cleanly"), "{message}");
+            }
+            other => panic!("expected ChildRunFailed, got {other:?}"),
+        }
     }
 
     #[cfg(unix)]
