@@ -52,6 +52,8 @@ class Api:
         self.fail_times = fail_times  # None: fail every time
         self.with_total = with_total
         self.requests: list[tuple[float, str]] = []
+        self.headers_seen: list[dict[str, str]] = []
+        self.token_requests: list[bytes] = []
         self.redirects = 0
         self.truncate_first = 0  # times to cut the first page's body short
         self.redirect_body = b""
@@ -83,8 +85,27 @@ class Api:
 
 def serve(api: Api):
     class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):  # noqa: N802
+            parts = urlsplit(self.path)
+            length = int(self.headers.get("Content-Length", "0"))
+            body = self.rfile.read(length)
+            if parts.path == "/oauth/token":
+                with api.lock:
+                    api.token_requests.append(body)
+                payload = json.dumps({"access_token": "minted-oauth2-token", "expires_in": 3600}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+                return
+            self.send_response(404)
+            self.end_headers()
+
         def do_GET(self):  # noqa: N802
             parts = urlsplit(self.path)
+            with api.lock:
+                api.headers_seen.append({k.lower(): v for k, v in self.headers.items()})
             if parts.path.startswith("/moved2/"):
                 # The first hop of a two-hop chain: on to the /moved/ redirect.
                 api.redirects += 1
@@ -353,6 +374,74 @@ class RestFetchE2E(unittest.TestCase):
         r = self.run_op(self.source(api, incremental={"cursor_path": "id"}))
         self.assertEqual(r.returncode, 2, r.stderr)
         self.assertEqual(api.requests, [])
+
+    def test_auth_file_supports_bearer_api_key_basic_and_oauth2(self) -> None:
+        import base64
+
+        # 1. Bearer
+        api = self.start(Api([RECORDS[:2]]))
+        auth_file = self.dir / "bearer.json"
+        auth_file.write_text(json.dumps({"type": "bearer", "token": "tok-123"}), encoding="utf-8")
+        r = self.run_op(self.source(api), "--auth-file", str(auth_file))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(api.headers_seen[0].get("authorization"), "Bearer tok-123")
+
+        # 2. API Key (header)
+        api = self.start(Api([RECORDS[:2]]))
+        auth_file = self.dir / "apikey_hdr.json"
+        auth_file.write_text(
+            json.dumps({"type": "api_key", "name": "X-API-Key", "api_key": "key-456", "location": "header"}),
+            encoding="utf-8",
+        )
+        r = self.run_op(self.source(api), "--auth-file", str(auth_file))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(api.headers_seen[0].get("x-api-key"), "key-456")
+
+        # 3. API Key (query)
+        api = self.start(Api([RECORDS[:2]]))
+        auth_file = self.dir / "apikey_query.json"
+        auth_file.write_text(
+            json.dumps({"type": "api_key", "name": "apikey", "api_key": "qkey-789", "location": "query"}),
+            encoding="utf-8",
+        )
+        r = self.run_op(self.source(api), "--auth-file", str(auth_file))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("apikey=qkey-789", api.requests[0][1])
+
+        # 4. HTTP Basic
+        api = self.start(Api([RECORDS[:2]]))
+        auth_file = self.dir / "basic.json"
+        auth_file.write_text(
+            json.dumps({"type": "http_basic", "username": "alice", "password": "secret-pw"}),
+            encoding="utf-8",
+        )
+        r = self.run_op(self.source(api), "--auth-file", str(auth_file))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        expected_basic = "Basic " + base64.b64encode(b"alice:secret-pw").decode()
+        self.assertEqual(api.headers_seen[0].get("authorization"), expected_basic)
+
+        # 5. OAuth2 client credentials
+        api = self.start(Api([RECORDS[:2]]))
+        auth_file = self.dir / "oauth2.json"
+        auth_file.write_text(
+            json.dumps({
+                "type": "oauth2_client_credentials",
+                "access_token_url": api.base + "/oauth/token",
+                "client_id": "cid-1",
+                "client_secret": "csec-2",
+                "scope": "read:items",
+            }),
+            encoding="utf-8",
+        )
+        r = self.run_op(self.source(api), "--auth-file", str(auth_file))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(len(api.token_requests), 1)
+        token_form = api.token_requests[0].decode()
+        self.assertIn("client_id=cid-1", token_form)
+        self.assertIn("client_secret=csec-2", token_form)
+        self.assertIn("grant_type=client_credentials", token_form)
+        self.assertIn("scope=read%3Aitems", token_form)
+        self.assertEqual(api.headers_seen[0].get("authorization"), "Bearer minted-oauth2-token")
 
 
 if __name__ == "__main__":

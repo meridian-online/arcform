@@ -717,6 +717,20 @@ impl AnswerDir {
     pub(crate) fn path(&self) -> &Path {
         &self.0
     }
+
+    /// Tighten this directory to owner-only (`0700` on Unix) and create a new file
+    /// `name` inside it with mode `0600` (failing if it already exists).
+    pub(crate) fn write_private_file(
+        &self,
+        name: &str,
+        contents: &[u8],
+    ) -> std::io::Result<PathBuf> {
+        #[cfg(unix)]
+        std::fs::set_permissions(&self.0, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
+        let path = self.0.join(name);
+        write_private(&path, contents)?;
+        Ok(path)
+    }
 }
 
 impl Drop for AnswerDir {

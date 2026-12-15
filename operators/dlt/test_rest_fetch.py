@@ -281,6 +281,38 @@ class MainRefusesBeforeAnyRequestTest(unittest.TestCase):
         self.assertEqual(r.returncode, 2, r.stderr)
         self.assertIn("expect_total", r.stderr)
 
+    def test_invalid_auth_file_is_refused_without_echoing_secrets(self) -> None:
+        bad = Path(self._tmp.name) / "bad_auth.json"
+        bad.write_text('{"type": "bearer", "token": ""}', encoding="utf-8")
+        r = self.run_op(GLEIF, "--auth-file", str(bad))
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertIn("--auth-file", r.stderr)
+
+        malformed = Path(self._tmp.name) / "malformed.json"
+        malformed.write_text('{"secret_leak_xyz": ', encoding="utf-8")
+        r = self.run_op(GLEIF, "--auth-file", str(malformed))
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertNotIn("secret_leak_xyz", r.stderr)
+
+    def test_load_auth_file_validates_all_four_variants(self) -> None:
+        cases = [
+            {"type": "bearer", "token": "tok"},
+            {"type": "api_key", "api_key": "k", "name": "X-API-Key", "location": "header"},
+            {"type": "api_key", "api_key": "k", "name": "api_key", "location": "query"},
+            {"type": "http_basic", "username": "u", "password": "p"},
+            {
+                "type": "oauth2_client_credentials",
+                "access_token_url": "https://auth.example/token",
+                "client_id": "cid",
+                "client_secret": "csec",
+                "scope": "read:all",
+            },
+        ]
+        for i, cfg in enumerate(cases):
+            p = Path(self._tmp.name) / f"auth_{i}.json"
+            p.write_text(json.dumps(cfg), encoding="utf-8")
+            self.assertEqual(op.load_auth_file(str(p)), cfg)
+
 
 if __name__ == "__main__":
     unittest.main()

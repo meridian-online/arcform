@@ -255,6 +255,13 @@ impl CredentialConfig {
                 "`credential.env` key `{param}` is not a secret parameter name"
             )));
         }
+        for (param, var) in &self.env {
+            if !crate::secrets::is_env_var_name(var) {
+                return Err(invalid(format!(
+                    "`credential.env.{param}` must be an environment-variable name matching [A-Za-z_][A-Za-z0-9_]*"
+                )));
+            }
+        }
         Ok(())
     }
 
@@ -556,6 +563,41 @@ impl Operator for DucklakePublish {
         let mut assets = OpAssets::default();
         assets.record_reads(cfg.file.clone(), crate::asset_kind::AssetKind::File);
         Ok(assets)
+    }
+
+    fn required_secrets(&self, with: &Value) -> Result<Vec<crate::secrets::SecretRequirement>> {
+        let cfg = DucklakePublishConfig::parse(with)?;
+        let Some(ref cred) = cfg.credential else {
+            return Ok(Vec::new());
+        };
+        let group_kind = match cred.kind.as_str() {
+            "r2" | "s3" => Some("s3_r2".to_string()),
+            other => Some(other.to_string()),
+        };
+        let reqs = cred
+            .env
+            .iter()
+            .map(|(slot, env_var)| {
+                let sensitive = crate::contract::is_secret_key(slot)
+                    || matches!(
+                        slot.as_str(),
+                        "key_id"
+                            | "secret"
+                            | "token"
+                            | "password"
+                            | "account_key"
+                            | "session_token"
+                    );
+                crate::secrets::SecretRequirement {
+                    env_var: env_var.clone(),
+                    slot: slot.clone(),
+                    group_kind: group_kind.clone(),
+                    required: true,
+                    sensitive,
+                }
+            })
+            .collect();
+        Ok(reqs)
     }
 
     fn run(&self, with: &Value, ctx: &OpContext) -> Result<StepOutput> {

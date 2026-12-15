@@ -63,7 +63,7 @@ import time
 REQUEST_CONTENT = frozenset({"params", "headers", "json", "data"})
 REFUSED_KEYS = {
     "incremental": "incremental loading keeps state between runs; dlt@1 fetches everything every run",
-    "auth": "credentials do not belong in a manifest; dlt@1 fetches public APIs only",
+    "auth": "credentials do not belong in source; declare with.auth referencing environment variables instead",
     "processing_steps": "records are reshaped in a later SQL step, where the change is visible",
 }
 
@@ -161,11 +161,93 @@ def _as_count(value: object, path: str) -> int:
     raise ValueError(f"{path} is {value!r}, not a record count")
 
 
+def load_auth_file(path: str | None) -> dict | None:
+    """Read and validate resolved auth JSON from a 0600 file without echoing secret values."""
+    if path is None:
+        return None
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+    except OSError as exc:
+        raise ValueError(f"--auth-file could not be read: {exc.strerror or type(exc).__name__}")
+    except json.JSONDecodeError:
+        raise ValueError("--auth-file is not valid JSON")
+    if not isinstance(data, dict):
+        raise ValueError("--auth-file must contain a JSON object")
+    kind = data.get("type")
+    if kind == "bearer":
+        if not isinstance(data.get("token"), str) or not data["token"]:
+            raise ValueError("--auth-file bearer auth requires a non-empty 'token'")
+    elif kind == "api_key":
+        if not isinstance(data.get("api_key"), str) or not data["api_key"]:
+            raise ValueError("--auth-file api_key auth requires a non-empty 'api_key'")
+        if not isinstance(data.get("name"), str) or not data["name"]:
+            raise ValueError("--auth-file api_key auth requires a non-empty 'name'")
+        loc = data.get("location", "header")
+        if loc not in ("header", "query"):
+            raise ValueError("--auth-file api_key location must be 'header' or 'query'")
+    elif kind == "http_basic":
+        if not isinstance(data.get("username"), str) or not data["username"]:
+            raise ValueError("--auth-file http_basic auth requires a non-empty 'username'")
+        if not isinstance(data.get("password"), str) or not data["password"]:
+            raise ValueError("--auth-file http_basic auth requires a non-empty 'password'")
+    elif kind == "oauth2_client_credentials":
+        for field in ("access_token_url", "client_id", "client_secret"):
+            if not isinstance(data.get(field), str) or not data[field]:
+                raise ValueError(f"--auth-file oauth2_client_credentials requires a non-empty '{field}'")
+        scope = data.get("scope")
+        if scope is not None and (not isinstance(scope, str) or not scope):
+            raise ValueError("--auth-file oauth2_client_credentials 'scope' must be a non-empty string")
+    else:
+        raise ValueError(
+            "--auth-file 'type' must be one of bearer, api_key, http_basic, oauth2_client_credentials"
+        )
+    return data
+
+
+def _build_dlt_auth(auth_cfg: dict) -> object:
+    from dlt.sources.helpers.rest_client.auth import (
+        APIKeyAuth,
+        BearerTokenAuth,
+        HttpBasicAuth,
+        OAuth2ClientCredentials,
+    )
+
+    kind = auth_cfg["type"]
+    if kind == "bearer":
+        return BearerTokenAuth(token=auth_cfg["token"])
+    if kind == "api_key":
+        return APIKeyAuth(
+            name=auth_cfg["name"],
+            api_key=auth_cfg["api_key"],
+            location=auth_cfg.get("location", "header"),
+        )
+    if kind == "http_basic":
+        return HttpBasicAuth(
+            username=auth_cfg["username"],
+            password=auth_cfg["password"],
+        )
+    if kind == "oauth2_client_credentials":
+        req_data = {"scope": auth_cfg["scope"]} if auth_cfg.get("scope") else None
+        return OAuth2ClientCredentials(
+            access_token_url=auth_cfg["access_token_url"],
+            client_id=auth_cfg["client_id"],
+            client_secret=auth_cfg["client_secret"],
+            access_token_request_data=req_data,
+        )
+    raise ValueError(f"unsupported auth type: {kind}")
+
+
 class PagingLoop(Exception):
     """The API's next page is a request this run has already made."""
 
 
-def fetch(source: dict, expect_total_path: str | None, page_delay_seconds: float) -> tuple[list, int | None]:
+def fetch(
+    source: dict,
+    expect_total_path: str | None,
+    page_delay_seconds: float,
+    auth_config: dict | None = None,
+) -> tuple[list, int | None]:
     """Page the source's one resource; return its records and the first response's total."""
     from dlt.common import jsonpath
     from dlt.sources.helpers.requests.retry import Client
@@ -235,6 +317,8 @@ def fetch(source: dict, expect_total_path: str | None, page_delay_seconds: float
 
     session.send = paced_send
     source["client"]["session"] = session
+    if auth_config is not None:
+        source["client"]["auth"] = _build_dlt_auth(auth_config)
 
     (only,) = rest_api_resources(source)
     records = list(only)
@@ -278,6 +362,7 @@ def main() -> None:
     ap.add_argument("--expect-total-path", default=None)
     ap.add_argument("--expect-total-tolerance", type=int, default=None)
     ap.add_argument("--page-delay-seconds", type=float, default=0.0)
+    ap.add_argument("--auth-file", default=None, help="JSON file holding resolved auth config")
     args = ap.parse_args()
 
     try:
@@ -296,12 +381,17 @@ def main() -> None:
     delay = args.page_delay_seconds
     if not math.isfinite(delay) or delay < 0:
         problems.append(f"page_delay_seconds is {delay}; it must be a finite number, 0 or more")
+    auth_config: dict | None = None
+    try:
+        auth_config = load_auth_file(args.auth_file)
+    except ValueError as exc:
+        problems.append(str(exc))
     if problems:
         _refuse(problems)
 
     part = args.out + ".part"
     try:
-        records, total = fetch(source, args.expect_total_path, delay)
+        records, total = fetch(source, args.expect_total_path, delay, auth_config=auth_config)
     except Exception as exc:  # one line, not dlt's nested traceback
         _remove(part)
         root = _innermost(exc)

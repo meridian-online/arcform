@@ -24,7 +24,8 @@ Downloads the file at one HTTP or HTTPS address.
 
 | Key | Type | Required | Default | Description |
 |---|---|---|---|---|
-| `headers` | mapping | no | none | Extra request headers (a default User-Agent is set unless overridden). |
+| `headers` | mapping | no | none | Extra non-secret request headers (a default User-Agent is set unless overridden). Literal Authorization and Cookie headers are refused; use `headers_env` instead. |
+| `headers_env` | mapping | no | none | Secret-backed request headers. Each value is an environment-variable name (`[A-Za-z_][A-Za-z0-9_]*`) or `{ env, prefix?, suffix? }`. Resolved values bypass the shared fetch cache and are stripped on HTTP redirects. |
 | `sha256` | string | no | none | Pin the artifact's SHA-256. Pinned bytes are taken from the shared fetch cache without asking the origin, and a transfer that does not match is refused. |
 | `url` | string | yes | none | Source URL (http/https). |
 

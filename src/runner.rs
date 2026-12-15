@@ -2149,15 +2149,10 @@ pub(crate) fn run_with_secrets_scrubber(
                                 )
                             } else {
                                 let reqs = op.required_secrets(&with)?;
-                                let effective_reqs = if reqs.is_empty() {
-                                    crate::secrets::legacy_ducklake_credential_slots(step, publish)
-                                } else {
-                                    reqs
-                                };
                                 (
                                     None,
                                     secret_resolver.resolve_step_secrets(
-                                        effective_reqs.iter().map(|r| r.env_var.as_str()),
+                                        reqs.iter().map(|r| r.env_var.as_str()),
                                     ),
                                 )
                             };
