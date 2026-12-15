@@ -2866,3 +2866,199 @@ steps:
         "2"
     );
 }
+
+#[test]
+fn unsupplied_optional_staged_input_in_build_is_cleaned_before_child_runs() {
+    let root = tempfile::tempdir().unwrap();
+    let db_dir = root.path().join("arc-db");
+    let child = root.path().join("opt_child");
+    let parent = root.path().join("opt_parent");
+
+    write_files(
+        &child,
+        &[(
+            "arcform.yaml",
+            "\
+name: opt_child
+inputs:
+  lookup:
+    path: build/lookup.csv
+    required: false
+outputs:
+  - build/seen.txt
+steps:
+  - name: inspect
+    command: \"printf '%s|%s' \\\"${ARC_INPUT_LOOKUP:-absent}\\\" \\\"$(test -e build/lookup.csv && echo present || echo absent)\\\" > build/seen.txt\"
+    produces: [build/seen.txt]
+",
+        )],
+    );
+
+    let parent_with_input = "\
+name: opt_parent
+steps:
+  - name: call_child
+    op: run_protocol@1
+    with:
+      protocol: ../opt_child
+      inputs:
+        lookup: data/lookup.csv
+      outputs:
+        build/seen.txt: build/seen.txt
+";
+    write_files(
+        &parent,
+        &[
+            ("arcform.yaml", parent_with_input),
+            ("data/lookup.csv", "k,v\n1,a\n"),
+        ],
+    );
+
+    // Run 1: parent supplies the optional build/lookup.csv input.
+    let (code1, stdout1, stderr1) = run_arc(&parent, &db_dir, &["run"], &[], &[]);
+    assert_eq!(code1, Some(0), "stdout:\n{stdout1}\nstderr:\n{stderr1}");
+    assert_eq!(common::step_outcome(&stdout1, "call_child"), "ran");
+
+    let work_dir = subflow_work_dir(&parent, "call_child");
+    let canon_work = std::fs::canonicalize(&work_dir).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(parent.join("build/seen.txt")).unwrap(),
+        format!("{}|present", canon_work.join("build/lookup.csv").display())
+    );
+    assert!(work_dir.join("build/.arcform/staged-inputs.json").is_file());
+
+    // Run 2: parent removes `lookup` from `with.inputs`. The previously staged file in
+    // work/build/lookup.csv and its staged-inputs.json entry must be cleaned before spawning.
+    let parent_without_input = "\
+name: opt_parent
+steps:
+  - name: call_child
+    op: run_protocol@1
+    with:
+      protocol: ../opt_child
+      outputs:
+        build/seen.txt: build/seen.txt
+";
+    write_files(&parent, &[("arcform.yaml", parent_without_input)]);
+
+    let (code2, stdout2, stderr2) = run_arc(&parent, &db_dir, &["run"], &[], &[]);
+    assert_eq!(code2, Some(0), "stdout:\n{stdout2}\nstderr:\n{stderr2}");
+    assert_eq!(common::step_outcome(&stdout2, "call_child"), "ran");
+    assert_eq!(
+        std::fs::read_to_string(parent.join("build/seen.txt")).unwrap(),
+        "absent|absent"
+    );
+    assert!(
+        std::fs::symlink_metadata(work_dir.join("build/lookup.csv")).is_err(),
+        "stale staged build/lookup.csv must be unlinked from child work dir"
+    );
+    assert!(
+        !work_dir.join("build/.arcform/staged-inputs.json").exists(),
+        "empty staged-inputs.json should be cleaned up"
+    );
+}
+
+#[test]
+fn pure_child_with_warned_check_reruns_and_preserves_fail_on_warn_on_unchanged_rerun() {
+    let root = tempfile::tempdir().unwrap();
+    let db_dir = root.path().join("arc-db");
+    let child = root.path().join("warn_child");
+    let parent = root.path().join("warn_parent");
+
+    write_files(
+        &child,
+        &[
+            (
+                "arcform.yaml",
+                "\
+name: warn_child
+outputs:
+  - build/out.parquet
+steps:
+  - name: build
+    sql: models/build.sql
+  - name: warn_chk
+    check: checks/warn_chk.sql
+    risk: negative values present
+    severity: warn
+",
+            ),
+            (
+                "models/build.sql",
+                "COPY (SELECT -1 AS val) TO 'build/out.parquet' (FORMAT parquet);\n",
+            ),
+            (
+                "checks/warn_chk.sql",
+                "SELECT val FROM read_parquet('build/out.parquet') WHERE val < 0;\n",
+            ),
+        ],
+    );
+
+    write_files(
+        &parent,
+        &[(
+            "arcform.yaml",
+            "\
+name: warn_parent
+steps:
+  - name: call_child
+    op: run_protocol@1
+    with:
+      protocol: ../warn_child
+      outputs:
+        build/out.parquet: build/out.parquet
+",
+        )],
+    );
+
+    // Run 1 with --fail-on-warn must exit 2 and record warned == 1.
+    let (code1, stdout1, stderr1) = run_arc(&parent, &db_dir, &["run", "--fail-on-warn"], &[], &[]);
+    assert_eq!(code1, Some(2), "stdout:\n{stdout1}\nstderr:\n{stderr1}");
+    assert_eq!(common::step_outcome(&stdout1, "call_child"), "ran");
+
+    // Run 2 (unchanged) with --fail-on-warn must NOT skip as hash_clean: must still exit 2.
+    let (code2, stdout2, stderr2) = run_arc(&parent, &db_dir, &["run", "--fail-on-warn"], &[], &[]);
+    assert_eq!(code2, Some(2), "stdout:\n{stdout2}\nstderr:\n{stderr2}");
+    assert_eq!(
+        common::step_outcome(&stdout2, "call_child"),
+        "ran",
+        "pure child with warned check must re-run so --fail-on-warn stays consistent"
+    );
+
+    let logs = read_run_logs(&parent);
+    assert_eq!(logs.len(), 2, "expected 2 parent run logs");
+    for log in &logs {
+        assert_eq!(
+            log["run"]["checks"],
+            serde_json::json!({"passed": 0, "warned": 1, "failed": 0}),
+            "{log}"
+        );
+        let step = step_entry(log, "call_child");
+        let flagged = step["child_run"]["flagged_checks"].as_array().unwrap();
+        assert_eq!(flagged.len(), 1, "{step}");
+        assert_eq!(flagged[0]["name"], "warn_chk", "{step}");
+
+        let run_id = log["run"]["run_id"].as_str().unwrap();
+        let (show_code, show_json_str, show_err) = run_arc(
+            &parent,
+            &db_dir,
+            &["runs", "show", run_id, "--checks", "--json"],
+            &[],
+            &[],
+        );
+        assert_eq!(show_code, Some(0), "{show_err}");
+        let show_json: serde_json::Value = serde_json::from_str(&show_json_str).unwrap();
+        assert_eq!(
+            show_json["checks_summary"],
+            serde_json::json!({"passed": 0, "warned": 1, "failed": 0}),
+            "{show_json}"
+        );
+        let checks = show_json["checks"].as_array().unwrap();
+        assert_eq!(checks.len(), 1, "{show_json}");
+        assert_eq!(checks[0]["name"], "call_child/warn_chk", "{show_json}");
+        assert_eq!(checks[0]["severity"], "warn", "{show_json}");
+    }
+
+    let work_dir = subflow_work_dir(&parent, "call_child");
+    assert_eq!(run_log_paths(&work_dir).len(), 2);
+}

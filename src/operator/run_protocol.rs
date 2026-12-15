@@ -23,8 +23,9 @@ use crate::manifest::{
 use crate::subflow::{
     MAX_SUBFLOW_DEPTH, ProtocolRef, SUBFLOW_DEPTH_ENV, SUBFLOW_STACK_ENV, StagedInputRecord,
     canonicalize_inside, check_cycle_and_depth, hand_back_output_zero_copy,
-    is_recorded_staged_symlink, parse_protocol_ref, read_staged_inputs, resolve_protocol,
-    step_workspace_key, sync_authored_files_excluding,
+    is_recorded_staged_entry, is_recorded_staged_symlink, parse_protocol_ref, read_staged_inputs,
+    remove_staged_path, resolve_protocol, step_workspace_key, sync_authored_files_excluding,
+    write_staged_inputs,
 };
 
 const NAME: &str = "run_protocol";
@@ -297,6 +298,28 @@ impl Operator for RunProtocol {
         let canon_work_dir = canonicalize_inside(ctx.dir, &work_dir_raw)?;
         let canon_db_dir = canonicalize_inside(ctx.dir, &db_dir_raw)?;
         std::fs::create_dir_all(&canon_db_dir)?;
+        let mut staged_map = read_staged_inputs(&canon_work_dir);
+        let mut staged_dirty = false;
+        for (slot, spec) in &child_manifest.inputs {
+            if cfg.inputs.contains_key(slot) || !staged_map.contains_key(slot) {
+                continue;
+            }
+            let norm_rel = normalize_declared_path(&spec.path);
+            if !norm_rel.is_empty() && norm_rel != "." {
+                let work_slot = canon_work_dir.join(&norm_rel);
+                let parent = work_slot.parent().unwrap_or(&canon_work_dir);
+                if crate::protocol_files::resolves_inside(&canon_work_dir, parent)?
+                    && is_recorded_staged_entry(&staged_map, slot, &work_slot)
+                {
+                    remove_staged_path(&work_slot)?;
+                }
+            }
+            staged_map.remove(slot);
+            staged_dirty = true;
+        }
+        if staged_dirty {
+            write_staged_inputs(&canon_work_dir, &staged_map)?;
+        }
         let supplied_child_input_paths: BTreeSet<String> = cfg
             .inputs
             .keys()
@@ -646,6 +669,36 @@ fn validate_child_containment(
     child_source_dir: &Path,
     step_name: &str,
 ) -> Result<()> {
+    for (conn_name, conn) in &child.connections {
+        if conn.r#type.is_local_file(conn.path.as_deref())
+            && let Some(path) = conn.path.as_deref()
+        {
+            let local_path = if conn.r#type == crate::connection::ConnectionType::Ducklake {
+                crate::connection::ducklake_catalogue(path)
+            } else {
+                path.trim()
+            };
+            if crate::record::leaves_the_folder(local_path) {
+                return Err(Error::ManifestValidation(format!(
+                    "{NAME}: step '{step_name}': child protocol '{}' connection '{conn_name}' uses path '{path}', \
+                     which leaves the child protocol's folder; external files must cross via `inputs:`",
+                    child.name
+                )));
+            }
+        }
+        if conn.r#type == crate::connection::ConnectionType::Ducklake
+            && let Some(dp) = conn.options.get("data_path")
+            && conn.r#type.is_local_file(Some(dp))
+            && crate::record::leaves_the_folder(dp.trim())
+        {
+            return Err(Error::ManifestValidation(format!(
+                "{NAME}: step '{step_name}': child protocol '{}' connection '{conn_name}' uses data_path '{dp}', \
+                 which leaves the child protocol's folder; external files must cross via `inputs:`",
+                child.name
+            )));
+        }
+    }
+
     for step in &child.steps {
         if let Some(sql_path) = step.sql_file()
             && crate::record::leaves_the_folder(sql_path)
@@ -2110,6 +2163,82 @@ steps:
             ),
             ExtraConfigHash::Digest(_)
         ));
+
+        // 9. Child connections:
+        //    (a) step with connection: naming type: postgres -> AlwaysStale.
+        let conn_pg = tmp.path().join("conn_pg");
+        write_file(
+            &conn_pg.join("arcform.yaml"),
+            "name: conn_pg\nconnections:\n  pg:\n    type: postgres\n    host: db.example\n    database: app\n    credentials:\n      user: PG_USER\n      password: PG_PASS\noutputs:\n  - build/out.parquet\nsteps:\n  - name: pull\n    sql: models/pull.sql\n    connection: pg\n  - name: export\n    sql: models/export.sql\n",
+        );
+        write_file(
+            &conn_pg.join("models/pull.sql"),
+            "CREATE TABLE raw AS SELECT 1 AS id;\n",
+        );
+        write_file(
+            &conn_pg.join("models/export.sql"),
+            "COPY (SELECT * FROM raw) TO 'build/out.parquet' (FORMAT parquet);\n",
+        );
+        Manifest::load(&conn_pg).unwrap();
+        assert_eq!(
+            RunProtocol.extra_config_hash(
+                &yaml("protocol: ../conn_pg\noutputs:\n  build/out.parquet: build/out.parquet\n"),
+                &parent
+            ),
+            ExtraConfigHash::AlwaysStale
+        );
+
+        //    (b) on_init hook SQL reading a DuckLake connection whose path is local but
+        //        options.data_path is s3://bucket/lake/ -> AlwaysStale.
+        let conn_hook_lake = tmp.path().join("conn_hook_lake");
+        write_file(
+            &conn_hook_lake.join("arcform.yaml"),
+            "name: conn_hook_lake\nconnections:\n  lake:\n    type: ducklake\n    path: lake/meta.ducklake\n    options:\n      data_path: s3://bucket/lake/\noutputs:\n  - build/out.parquet\nhooks:\n  on_init:\n    name: warm_lake\n    sql: hooks/init.sql\nsteps:\n  - name: s\n    sql: models/s.sql\n",
+        );
+        write_file(
+            &conn_hook_lake.join("hooks/init.sql"),
+            "CREATE TABLE raw AS SELECT * FROM lake.items;\n",
+        );
+        write_file(
+            &conn_hook_lake.join("models/s.sql"),
+            "COPY (SELECT * FROM raw) TO 'build/out.parquet' (FORMAT parquet);\n",
+        );
+        Manifest::load(&conn_hook_lake).unwrap();
+        assert_eq!(
+            RunProtocol.extra_config_hash(
+                &yaml(
+                    "protocol: ../conn_hook_lake\noutputs:\n  build/out.parquet: build/out.parquet\n"
+                ),
+                &parent
+            ),
+            ExtraConfigHash::AlwaysStale
+        );
+
+        //    (c) step on a local type: duckdb file connection (data/ref.duckdb) -> Digest.
+        let conn_local_duckdb = tmp.path().join("conn_local_duckdb");
+        write_file(
+            &conn_local_duckdb.join("arcform.yaml"),
+            "name: conn_local_duckdb\nconnections:\n  ref_db:\n    type: duckdb\n    path: data/ref.duckdb\noutputs:\n  - build/out.parquet\nsteps:\n  - name: pull\n    sql: models/pull.sql\n    connection: ref_db\n  - name: export\n    sql: models/export.sql\n",
+        );
+        write_file(&conn_local_duckdb.join("data/ref.duckdb"), "placeholder");
+        write_file(
+            &conn_local_duckdb.join("models/pull.sql"),
+            "CREATE TABLE raw AS SELECT 1 AS id;\n",
+        );
+        write_file(
+            &conn_local_duckdb.join("models/export.sql"),
+            "COPY (SELECT * FROM raw) TO 'build/out.parquet' (FORMAT parquet);\n",
+        );
+        Manifest::load(&conn_local_duckdb).unwrap();
+        assert!(matches!(
+            RunProtocol.extra_config_hash(
+                &yaml(
+                    "protocol: ../conn_local_duckdb\noutputs:\n  build/out.parquet: build/out.parquet\n"
+                ),
+                &parent
+            ),
+            ExtraConfigHash::Digest(_)
+        ));
     }
 
     #[test]
@@ -3393,5 +3522,79 @@ steps:
                 && err.contains("inputs.parts"),
             "{err}"
         );
+
+        // 7. Out-of-folder local connections are refused; in-folder local and remote connections are allowed.
+        let conn_escape_dir = tmp.path().join("conn_escape");
+        let conn_escape_yaml = "\
+name: child_conn_escape
+connections:
+  ref_db:
+    type: duckdb
+    path: ../shared/ref.duckdb
+steps:
+  - name: ok
+    command: echo ok
+";
+        write_file(&conn_escape_dir.join("arcform.yaml"), conn_escape_yaml);
+        let conn_escape_m = Manifest::from_yaml_str(conn_escape_yaml).unwrap();
+        let err = validate_child_containment(&conn_escape_m, &conn_escape_dir, "call_child")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("child_conn_escape")
+                && err.contains("ref_db")
+                && err.contains("../shared/ref.duckdb")
+                && err.contains("inputs:"),
+            "{err}"
+        );
+
+        let conn_lake_escape_dir = tmp.path().join("conn_lake_escape");
+        let conn_lake_escape_yaml = "\
+name: child_lake_escape
+connections:
+  lake:
+    type: ducklake
+    path: lake/meta.ducklake
+    options:
+      data_path: ../shared/lake/
+steps:
+  - name: ok
+    command: echo ok
+";
+        write_file(
+            &conn_lake_escape_dir.join("arcform.yaml"),
+            conn_lake_escape_yaml,
+        );
+        let conn_lake_escape_m = Manifest::from_yaml_str(conn_lake_escape_yaml).unwrap();
+        let err =
+            validate_child_containment(&conn_lake_escape_m, &conn_lake_escape_dir, "call_child")
+                .unwrap_err()
+                .to_string();
+        assert!(
+            err.contains("child_lake_escape")
+                && err.contains("lake")
+                && err.contains("../shared/lake/")
+                && err.contains("inputs:"),
+            "{err}"
+        );
+
+        let conn_ok_dir = tmp.path().join("conn_ok");
+        let conn_ok_yaml = "\
+name: child_conn_ok
+connections:
+  local_db:
+    type: duckdb
+    path: data/ref.duckdb
+  pg:
+    type: postgres
+    host: db.example
+    database: app
+steps:
+  - name: ok
+    command: echo ok
+";
+        write_file(&conn_ok_dir.join("arcform.yaml"), conn_ok_yaml);
+        let conn_ok_m = Manifest::from_yaml_str(conn_ok_yaml).unwrap();
+        validate_child_containment(&conn_ok_m, &conn_ok_dir, "call_child").unwrap();
     }
 }

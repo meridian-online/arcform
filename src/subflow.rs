@@ -1106,14 +1106,55 @@ fn create_input_symlink(target: &Path, link: &Path, _is_dir: bool) -> Result<()>
     }
 }
 
+/// Remove a staged file or symbolic link at `path` without following symlinks.
+pub(crate) fn remove_staged_path(path: &Path) -> Result<()> {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(Error::Io(e)),
+    };
+    if meta.file_type().is_dir() {
+        return Ok(());
+    }
+    #[cfg(windows)]
+    if meta.file_type().is_symlink() {
+        return match std::fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(_) => std::fs::remove_dir(path).map_err(Error::Io),
+        };
+    }
+    std::fs::remove_file(path).map_err(Error::Io)
+}
+
+fn should_fallback_to_symlink(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::CrossesDevices
+            | std::io::ErrorKind::PermissionDenied
+            | std::io::ErrorKind::Unsupported
+            | std::io::ErrorKind::TooManyLinks
+    )
+}
+
+fn link_file_with_fallback<F>(canon_src: &Path, dst: &Path, hard_link_fn: F) -> Result<()>
+where
+    F: FnOnce(&Path, &Path) -> std::io::Result<()>,
+{
+    match hard_link_fn(canon_src, dst) {
+        Ok(()) => Ok(()),
+        Err(e) if should_fallback_to_symlink(&e) => create_input_symlink(canon_src, dst, false),
+        Err(e) => Err(Error::Io(e)),
+    }
+}
+
 /// Link an external file or directory input (`src`) into `dst` without copying bytes.
 ///
 /// If `src` and `dst` already resolve to the same canonical path, returns `Ok(())`
 /// without unlinking `dst`. Refuses ancestor/descendant overlaps between `src` and `dst`
 /// before creating parent directories or unlinking `dst`. When `dst` already exists,
 /// removes and replaces it only if `replace_existing` is true; otherwise refuses without
-/// touching `dst`. Hardlinks files (falling back to a symlink on cross-device `EXDEV`)
-/// and symlinks directories.
+/// touching `dst`. Hardlinks files (falling back to a symlink when hardlinking is
+/// cross-device, unsupported, or disallowed) and symlinks directories.
 pub(crate) fn link_input_zero_copy(
     src: &Path,
     dst: &Path,
@@ -1182,13 +1223,9 @@ pub(crate) fn link_input_zero_copy(
     if is_dir {
         create_input_symlink(&canon_src, dst, true)?;
     } else {
-        match std::fs::hard_link(&canon_src, dst) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => {
-                create_input_symlink(&canon_src, dst, false)?;
-            }
-            Err(e) => return Err(Error::Io(e)),
-        }
+        link_file_with_fallback(&canon_src, dst, |src_p, dst_p| {
+            std::fs::hard_link(src_p, dst_p)
+        })?;
     }
     Ok(())
 }
@@ -2489,6 +2526,67 @@ steps:
             fs::read_to_string(inner_src.join("keep.csv")).unwrap(),
             "keep"
         );
+    }
+
+    #[test]
+    fn should_fallback_to_symlink_and_link_file_with_fallback_handle_non_exdev_errors() {
+        for kind in [
+            std::io::ErrorKind::CrossesDevices,
+            std::io::ErrorKind::PermissionDenied,
+            std::io::ErrorKind::Unsupported,
+            std::io::ErrorKind::TooManyLinks,
+        ] {
+            let err = std::io::Error::new(kind, "hardlink rejected");
+            assert!(
+                should_fallback_to_symlink(&err),
+                "expected fallback for {kind:?}"
+            );
+        }
+        for kind in [
+            std::io::ErrorKind::NotFound,
+            std::io::ErrorKind::AlreadyExists,
+            std::io::ErrorKind::InvalidInput,
+        ] {
+            let err = std::io::Error::new(kind, "other error");
+            assert!(
+                !should_fallback_to_symlink(&err),
+                "unexpected fallback for {kind:?}"
+            );
+        }
+
+        let tmp = tempdir().unwrap();
+        let src = tmp.path().join("ext/data.csv");
+        write_file(&src, "id\n1\n");
+        let canon_src = fs::canonicalize(&src).unwrap();
+
+        for (label, kind) in [
+            ("eperm", std::io::ErrorKind::PermissionDenied),
+            ("enotsup", std::io::ErrorKind::Unsupported),
+            ("emlink", std::io::ErrorKind::TooManyLinks),
+        ] {
+            let dst = tmp.path().join(format!("proto/in/{label}.csv"));
+            fs::create_dir_all(dst.parent().unwrap()).unwrap();
+            link_file_with_fallback(&canon_src, &dst, |_, _| {
+                Err(std::io::Error::new(kind, "hardlink rejected"))
+            })
+            .unwrap();
+            assert!(
+                fs::symlink_metadata(&dst).unwrap().file_type().is_symlink(),
+                "{label} should stage a symlink"
+            );
+            assert_eq!(fs::read_to_string(&dst).unwrap(), "id\n1\n");
+        }
+
+        let err_dst = tmp.path().join("proto/in/not_found.csv");
+        let err = link_file_with_fallback(&canon_src, &err_dst, |_, _| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "missing parent",
+            ))
+        })
+        .unwrap_err();
+        assert!(matches!(err, Error::Io(ref io) if io.kind() == std::io::ErrorKind::NotFound));
+        assert!(fs::symlink_metadata(&err_dst).is_err());
     }
 
     #[test]

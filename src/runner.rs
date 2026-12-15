@@ -2441,9 +2441,22 @@ pub(crate) fn run_with_overrides_and_scrubber(
                         } else {
                             String::new()
                         };
+                        // If a child run flagged any checks (warned or failed), withhold the
+                        // config hash (`""`) so unchanged re-runs re-execute the child and surface
+                        // identical `run.checks`, `flagged_checks`, `notify`, and `--fail-on-warn`
+                        // behaviour instead of skipping as `hash_clean`.
+                        let recorded_sql_hash = if output
+                            .child_run
+                            .as_ref()
+                            .is_some_and(|c| c.checks.warned > 0 || c.checks.failed > 0)
+                        {
+                            ""
+                        } else {
+                            &sql_hash
+                        };
                         let _ = state.record_step(
                             &step.name,
-                            &sql_hash,
+                            recorded_sql_hash,
                             &artifact_hash,
                             &pack_hash,
                             &param_hash,
