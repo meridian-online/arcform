@@ -234,6 +234,11 @@ impl Precondition {
                         "User-Agent",
                         &crate::user_agent::naming_caller(crate::ingress_meta::DEFAULT_UA),
                     );
+                    // Replay only non-secret literal headers recorded in `.arcmeta`.
+                    // `headers_env` values are deliberately omitted from sidecars and
+                    // unauthenticated HEAD probes so secrets never touch disk or follow
+                    // HEAD redirects; a 401 probe falls back safely to stale and lets
+                    // `http_fetch` run its authenticated conditional GET.
                     for (k, v) in &meta.request_headers {
                         req = req.set(k, v);
                     }
