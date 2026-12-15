@@ -2551,3 +2551,193 @@ steps:
         vec![vec!["35".to_string()]]
     );
 }
+
+#[test]
+fn sql_hook_write_into_input_directory_is_refused_before_staging_and_in_subflow() {
+    let root = tempfile::tempdir().unwrap();
+    let db_dir = root.path().join("arc-db");
+    let ext_parts = root.path().join("ext_parts");
+    let child = root.path().join("child_hook_write");
+    let parent = root.path().join("parent_caller");
+
+    write_files(&ext_parts, &[("a.csv", "id\n1\n")]);
+    write_files(
+        &child,
+        &[
+            (
+                "arcform.yaml",
+                "\
+name: child_hook_write
+inputs:
+  parts:
+    path: build/parts
+    kind: directory
+hooks:
+  on_success:
+    name: export_summary
+    sql: hooks/export_summary.sql
+steps:
+  - name: step_one
+    command: \"touch build/step_one_ran\"
+    produces: [build/step_one_ran]
+",
+            ),
+            (
+                "hooks/export_summary.sql",
+                "COPY (SELECT 1 AS x) TO 'build/parts/summary.csv';\n",
+            ),
+        ],
+    );
+
+    // 1. Standalone run with --input staging from ext_parts refuses before stage_inputs or step 1.
+    let input_arg = format!("parts={}", ext_parts.display());
+    let (code, stdout, stderr) =
+        run_arc(&child, &db_dir, &["run", "--input", &input_arg], &[], &[]);
+    assert_eq!(code, Some(1), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(
+        stderr.contains("on_success")
+            && stderr.contains("export_summary")
+            && stderr.contains("build/parts/summary.csv")
+            && stderr.contains("inputs.parts"),
+        "expected hook, written path, and input slot in stderr:\n{stderr}"
+    );
+    assert!(
+        !child.join("build/step_one_ran").exists(),
+        "step 1 must not run when SQL hook writes into an input"
+    );
+    assert!(
+        !child.join("build/parts").exists(),
+        "stage_inputs must not symlink input directory when refused"
+    );
+    assert!(
+        !child.join("build/.arcform/staged-inputs.json").exists(),
+        "staged-inputs.json must not be created when refused"
+    );
+    assert!(run_log_paths(&child).is_empty());
+    assert!(
+        !ext_parts.join("summary.csv").exists(),
+        "external directory must remain completely untouched"
+    );
+    assert_eq!(
+        std::fs::read_to_string(ext_parts.join("a.csv")).unwrap(),
+        "id\n1\n"
+    );
+
+    // 2. Invoking the same Protocol via run_protocol@1 is refused before syncing or spawning child.
+    write_files(
+        &parent,
+        &[
+            (
+                "arcform.yaml",
+                "\
+name: parent_caller
+steps:
+  - name: call_child
+    op: run_protocol@1
+    with:
+      protocol: ../child_hook_write
+      inputs:
+        parts: data/parts/
+",
+            ),
+            ("data/parts/a.csv", "id\n1\n"),
+        ],
+    );
+    let (code_p, stdout_p, stderr_p) = run_arc(&parent, &db_dir, &["run"], &[], &[]);
+    assert_eq!(code_p, Some(1), "stdout:\n{stdout_p}\nstderr:\n{stderr_p}");
+    assert!(
+        stderr_p.contains("on_success")
+            && stderr_p.contains("export_summary")
+            && stderr_p.contains("build/parts/summary.csv")
+            && stderr_p.contains("inputs.parts"),
+        "expected child SQL hook input-write refusal in stderr:\n{stderr_p}"
+    );
+    assert!(
+        !parent.join("build/.arcform/subflows").exists(),
+        "child boundary check must refuse before syncing or spawning child workspace"
+    );
+    assert!(!parent.join("data/parts/summary.csv").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn forwarding_file_and_subdir_inside_recorded_staged_directory_input_succeeds() {
+    let root = tempfile::tempdir().unwrap();
+    let db_dir = root.path().join("arc-db");
+    let ext_parts = root.path().join("ext_parts");
+    let child = root.path().join("child");
+    let parent = root.path().join("parent");
+
+    write_files(
+        &ext_parts,
+        &[
+            ("2024.csv", "v\n10\n"),
+            ("2024/a.csv", "v\n20\n"),
+            ("2024/b.csv", "v\n30\n"),
+        ],
+    );
+    write_files(
+        &child,
+        &[
+            (
+                "arcform.yaml",
+                "\
+name: child_nested_parts
+inputs:
+  year:
+    path: data/year.csv
+  sub:
+    path: data/sub/
+    kind: directory
+outputs:
+  - build/total.parquet
+steps:
+  - name: sum_nested
+    sql: models/sum.sql
+",
+            ),
+            (
+                "models/sum.sql",
+                "COPY (\
+                    SELECT (\
+                        (SELECT sum(CAST(v AS BIGINT)) FROM read_csv('data/year.csv', header = true)) + \
+                        (SELECT sum(CAST(v AS BIGINT)) FROM read_csv('data/sub/*.csv', header = true))\
+                    ) AS total\
+                ) TO 'build/total.parquet' (FORMAT parquet);\n",
+            ),
+        ],
+    );
+    write_files(
+        &parent,
+        &[(
+            "arcform.yaml",
+            "\
+name: parent_forward_nested
+inputs:
+  parts:
+    path: data/parts/
+    kind: directory
+outputs:
+  - build/out.parquet
+steps:
+  - name: call_child
+    op: run_protocol@1
+    with:
+      protocol: ../child
+      inputs:
+        year: data/parts/2024.csv
+        sub: data/parts/2024/
+      outputs:
+        build/total.parquet: build/out.parquet
+",
+        )],
+    );
+
+    let arg = format!("parts={}", ext_parts.display());
+    let (code, stdout, stderr) = run_arc(&parent, &db_dir, &["run", "--input", &arg], &[], &[]);
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert_eq!(
+        read_parquet_rows(&parent.join("build/out.parquet"), "total"),
+        vec![vec!["60".to_string()]]
+    );
+}

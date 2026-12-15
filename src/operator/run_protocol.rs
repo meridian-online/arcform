@@ -463,7 +463,7 @@ fn validate_child_containment(
 
     let child_graph = crate::asset::AssetGraph::build(child, child_source_dir);
     child_graph
-        .validate_no_input_writes(child)
+        .validate_no_input_writes(child, child_source_dir, None)
         .map_err(|e| match e {
             Error::ManifestValidation(msg) => Error::ManifestValidation(format!(
                 "{NAME}: step '{step_name}': child protocol '{}': {msg}",
@@ -533,40 +533,54 @@ fn resolve_recorded_staged_parent_input(
     child_slot: &str,
     parent_rel: &str,
     norm_rel: &str,
-    joined: &Path,
     staged_map: &mut Option<BTreeMap<String, StagedInputRecord>>,
     orig_err: Error,
 ) -> Result<PathBuf> {
     if norm_rel.is_empty() || norm_rel == "." {
         return Err(orig_err);
     }
-    let Ok(sym_meta) = std::fs::symlink_metadata(joined) else {
+    let Some((parent_slot, slot_norm)) = ctx.parent_inputs.iter().find_map(|(slot, spec)| {
+        let slot_norm = normalize_declared_path(&spec.path);
+        if slot_norm.is_empty() || slot_norm == "." {
+            return None;
+        }
+        if slot_norm == norm_rel
+            || (spec.kind == InputKind::Directory && norm_rel.starts_with(&format!("{slot_norm}/")))
+        {
+            Some((slot, slot_norm))
+        } else {
+            None
+        }
+    }) else {
         return Err(orig_err);
     };
-    if !sym_meta.file_type().is_symlink() {
+    let slot_path = ctx.dir.join(&slot_norm);
+    let slot_parent = slot_path.parent().unwrap_or(ctx.dir);
+    if !crate::protocol_files::resolves_inside(ctx.dir, slot_parent)? {
         return Err(orig_err);
     }
-    let parent = joined.parent().unwrap_or(ctx.dir);
-    if !crate::protocol_files::resolves_inside(ctx.dir, parent)? {
-        return Err(orig_err);
-    }
-    let Some((parent_slot, _)) = ctx
-        .parent_inputs
-        .iter()
-        .find(|(_, spec)| normalize_declared_path(&spec.path) == norm_rel)
-    else {
-        return Err(orig_err);
-    };
     let map = staged_map.get_or_insert_with(|| read_staged_inputs(ctx.dir));
-    if !is_recorded_staged_symlink(map, parent_slot, joined) {
+    if !is_recorded_staged_symlink(map, parent_slot, &slot_path) {
         return Err(orig_err);
     }
-    std::fs::canonicalize(joined).map_err(|e| {
+    let slot_target = std::fs::canonicalize(&slot_path).map_err(|e| {
         Error::ManifestValidation(format!(
             "{NAME}: step '{}' input '{child_slot}' at '{parent_rel}' cannot be read: {e}",
             ctx.step_name
         ))
-    })
+    })?;
+    if norm_rel == slot_norm {
+        return Ok(slot_target);
+    }
+    let rel_tail = &norm_rel[slot_norm.len() + 1..];
+    let resolved = canonicalize_inside(&slot_target, &slot_target.join(rel_tail))?;
+    std::fs::metadata(&resolved).map_err(|e| {
+        Error::ManifestValidation(format!(
+            "{NAME}: step '{}' input '{child_slot}' at '{parent_rel}' cannot be read: {e}",
+            ctx.step_name
+        ))
+    })?;
+    Ok(resolved)
 }
 
 fn resolve_parent_inputs(
@@ -586,7 +600,6 @@ fn resolve_parent_inputs(
                 slot,
                 parent_rel,
                 &norm_rel,
-                &joined,
                 &mut staged_map,
                 orig_err,
             )?,
@@ -1733,8 +1746,12 @@ steps:
         let ext = tmp.path().join("ext");
         let rogue = tmp.path().join("rogue");
         write_file(&ext.join("parts/a.csv"), "id\n1\n");
+        write_file(&ext.join("parts/2024.csv"), "id\n2024\n");
+        write_file(&ext.join("parts/2024/sub.csv"), "id\n202401\n");
         write_file(&ext.join("cross.csv"), "id\n2\n");
         write_file(&rogue.join("bad.csv"), "id\n9\n");
+        std::os::unix::fs::symlink(rogue.join("bad.csv"), ext.join("parts/escape.csv")).unwrap();
+        std::os::unix::fs::symlink(&rogue, ext.join("parts/escape_dir")).unwrap();
 
         let parent_manifest = Manifest::from_yaml_str(
             "\
@@ -1807,6 +1824,63 @@ steps:
             ]
         );
 
+        // Forwarding a file and a subdirectory inside a recorded staged directory input succeeds.
+        let sub_child_manifest = Manifest::from_yaml_str(
+            "\
+name: sub_child
+inputs:
+  sub:
+    path: in/sub/
+    kind: directory
+  year:
+    path: in/year.csv
+steps:
+  - name: s
+    command: echo ok
+",
+        )
+        .unwrap();
+        let nested_cfg = RunProtocolConfig::parse_and_validate(&yaml(
+            "protocol: ../sub_child\ninputs:\n  sub: data/parts/2024/\n  year: data/parts/2024.csv\n",
+        ))
+        .unwrap();
+        let nested_resolved =
+            resolve_parent_inputs(&nested_cfg, &sub_child_manifest, &ctx).unwrap();
+        assert_eq!(
+            nested_resolved,
+            vec![
+                (
+                    "sub".to_string(),
+                    fs::canonicalize(ext.join("parts/2024")).unwrap()
+                ),
+                (
+                    "year".to_string(),
+                    fs::canonicalize(ext.join("parts/2024.csv")).unwrap()
+                ),
+            ]
+        );
+
+        // Missing file inside a recorded staged directory input is refused.
+        let missing_nested_cfg = RunProtocolConfig::parse_and_validate(&yaml(
+            "protocol: ../sub_child\ninputs:\n  sub: data/parts/2024/\n  year: data/parts/missing.csv\n",
+        ))
+        .unwrap();
+        assert!(resolve_parent_inputs(&missing_nested_cfg, &sub_child_manifest, &ctx).is_err());
+
+        // Internal symlink inside the staged directory pointing outside slot_target is refused
+        // for both file and directory forwarding.
+        let escape_file_cfg = RunProtocolConfig::parse_and_validate(&yaml(
+            "protocol: ../sub_child\ninputs:\n  sub: data/parts/2024/\n  year: data/parts/escape.csv\n",
+        ))
+        .unwrap();
+        assert!(resolve_parent_inputs(&escape_file_cfg, &sub_child_manifest, &ctx).is_err());
+
+        let escape_dir_cfg = RunProtocolConfig::parse_and_validate(&yaml(
+            "protocol: ../sub_child\ninputs:\n  sub: data/parts/escape_dir/\n  year: data/parts/2024.csv\n",
+        ))
+        .unwrap();
+        assert!(resolve_parent_inputs(&escape_dir_cfg, &sub_child_manifest, &ctx).is_err());
+
         // User-planted external symlink on an undeclared path is still refused.
         std::os::unix::fs::symlink(&rogue, parent.join("data/planted")).unwrap();
         let planted_cfg = RunProtocolConfig::parse_and_validate(&yaml(
@@ -1815,10 +1889,16 @@ steps:
         .unwrap();
         assert!(resolve_parent_inputs(&planted_cfg, &child_manifest, &ctx).is_err());
 
-        // Tampering a recorded staged symlink target without updating staged-inputs.json is refused.
+        // Tampering a recorded staged symlink target without updating staged-inputs.json is refused
+        // both directly and when forwarding a nested path under it.
         fs::remove_file(parent.join("data/parts")).unwrap();
         std::os::unix::fs::symlink(&rogue, parent.join("data/parts")).unwrap();
         assert!(resolve_parent_inputs(&cfg, &child_manifest, &ctx).is_err());
+        let tampered_nested_cfg = RunProtocolConfig::parse_and_validate(&yaml(
+            "protocol: ../sub_child\ninputs:\n  sub: data/parts/\n  year: data/parts/bad.csv\n",
+        ))
+        .unwrap();
+        assert!(resolve_parent_inputs(&tampered_nested_cfg, &sub_child_manifest, &ctx).is_err());
     }
 
     #[test]
@@ -2755,6 +2835,40 @@ steps:
         assert!(
             err.contains("child_input_write")
                 && err.contains("overwrite")
+                && err.contains("build/parts/summary.csv")
+                && err.contains("inputs.parts"),
+            "{err}"
+        );
+
+        // 6. Child SQL hook writing into child's own declared inputs: is refused before spawning.
+        let hook_in_dir = tmp.path().join("hook_input_write");
+        let hook_in_yaml = "\
+name: child_hook_input_write
+inputs:
+  parts:
+    path: build/parts
+    kind: directory
+hooks:
+  on_success:
+    name: hook_overwrite
+    sql: hooks/overwrite.sql
+steps:
+  - name: ok
+    command: echo ok
+";
+        write_file(&hook_in_dir.join("arcform.yaml"), hook_in_yaml);
+        write_file(
+            &hook_in_dir.join("hooks/overwrite.sql"),
+            "COPY (SELECT 1 AS x) TO 'build/parts/summary.csv';\n",
+        );
+        let hook_in_m = Manifest::from_yaml_str(hook_in_yaml).unwrap();
+        let err = validate_child_containment(&hook_in_m, &hook_in_dir, "call_child")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("child_hook_input_write")
+                && err.contains("on_success")
+                && err.contains("hook_overwrite")
                 && err.contains("build/parts/summary.csv")
                 && err.contains("inputs.parts"),
             "{err}"

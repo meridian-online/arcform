@@ -254,7 +254,7 @@ pub fn read_protocol(dir: &Path, options: &ReadOptions) -> Result<ProtocolReadin
     }
     crate::check::refuse_check_shapes_with_sql(&manifest, dir, &graph, Some(&built.sql_steps))?;
     crate::check::refuse_publish_before_error_check(&manifest, &graph)?;
-    graph.validate_no_input_writes(&manifest)?;
+    graph.validate_no_input_writes(&manifest, dir, options.duckdb.as_deref())?;
     graph.validate_no_case_collisions()?;
     let step_order: Vec<String> = manifest.steps.iter().map(|s| s.name.clone()).collect();
     graph.validate_order(&step_order)?;
@@ -742,6 +742,39 @@ mod tests {
             .to_string();
         assert!(
             refused.contains("overwrite")
+                && refused.contains("build/parts/summary.csv")
+                && refused.contains("inputs.parts"),
+            "{refused}"
+        );
+
+        let hook_dir = tempfile::tempdir().unwrap();
+        write(
+            hook_dir.path(),
+            "\
+name: shop_hook
+inputs:
+  parts:
+    path: build/parts/
+    kind: directory
+hooks:
+  on_success:
+    name: hook_write
+    sql: hook_write.sql
+steps:
+  - name: ok
+    command: echo ok
+",
+            &[(
+                "hook_write.sql",
+                "COPY (SELECT 1 AS x) TO 'build/parts/summary.csv';\n",
+            )],
+        );
+        let refused = read_protocol(hook_dir.path(), &ReadOptions::default())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            refused.contains("on_success")
+                && refused.contains("hook_write")
                 && refused.contains("build/parts/summary.csv")
                 && refused.contains("inputs.parts"),
             "{refused}"
