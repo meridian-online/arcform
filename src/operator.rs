@@ -10375,7 +10375,49 @@ impl DltConfig {
         if let Some(ref auth) = cfg.auth {
             auth.validate()?;
         }
+        Self::refuse_literal_credential_headers(&Value::Mapping(cfg.source.clone()), "source")?;
         Ok(cfg)
+    }
+
+    /// Refuse literal `Authorization` or `Cookie` headers anywhere under `headers:` inside
+    /// `source:` (such as `source.client.headers`, `source.resource_defaults.endpoint.headers`,
+    /// or `source.resources[*].endpoint.headers`) so secret headers never enter `--source-json`.
+    fn refuse_literal_credential_headers(value: &Value, at: &str) -> Result<()> {
+        match value {
+            Value::Mapping(map) => {
+                for (k, v) in map {
+                    let Some(key) = k.as_str() else { continue };
+                    let here = format!("{at}.{key}");
+                    if key == "headers"
+                        && let Some(headers) = v.as_mapping()
+                    {
+                        for (hk, _) in headers {
+                            if let Some(hdr) = hk.as_str()
+                                && (hdr.eq_ignore_ascii_case("authorization")
+                                    || hdr.eq_ignore_ascii_case("cookie"))
+                            {
+                                return Err(Error::ManifestValidation(format!(
+                                    "dlt: literal `{hdr}` header in `{here}` is refused; \
+                                     declare credentials under `with.auth:` referencing environment variables instead"
+                                )));
+                            }
+                        }
+                        continue;
+                    }
+                    if matches!(key, "params" | "json" | "data") {
+                        continue;
+                    }
+                    Self::refuse_literal_credential_headers(v, &here)?;
+                }
+            }
+            Value::Sequence(items) => {
+                for (i, item) in items.iter().enumerate() {
+                    Self::refuse_literal_credential_headers(item, &format!("{at}[{i}]"))?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
     }
 
     /// `source` as the JSON the script reads. A value JSON would alter on the way is

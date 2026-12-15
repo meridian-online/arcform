@@ -95,6 +95,14 @@ def _walk(node: object, path: str, problems: list[str]) -> None:
                             "one resource with no state"
                         )
                 continue
+            if key == "headers" and isinstance(value, dict):
+                for hdr_name in value:
+                    if isinstance(hdr_name, str) and hdr_name.lower() in ("authorization", "cookie"):
+                        problems.append(
+                            f"source: {here}.{hdr_name} is refused: literal credential headers do "
+                            "not belong in source; declare with.auth referencing environment variables instead"
+                        )
+                continue
             if key in REQUEST_CONTENT:
                 continue
             _walk(value, here, problems)
@@ -228,12 +236,28 @@ def _build_dlt_auth(auth_cfg: dict) -> object:
             password=auth_cfg["password"],
         )
     if kind == "oauth2_client_credentials":
+        from dlt.sources.helpers.requests.retry import Client
+
+        token_session = Client(raise_for_status=False).session
+        orig_token_send = token_session.send
+
+        def no_redirect_token_send(request, **kwargs):
+            kwargs["allow_redirects"] = False
+            resp = orig_token_send(request, **kwargs)
+            if resp.is_redirect:
+                raise ValueError(
+                    "OAuth2 token endpoint returned a redirect; refusing to follow redirect carrying client credentials"
+                )
+            return resp
+
+        token_session.send = no_redirect_token_send
         req_data = {"scope": auth_cfg["scope"]} if auth_cfg.get("scope") else None
         return OAuth2ClientCredentials(
             access_token_url=auth_cfg["access_token_url"],
             client_id=auth_cfg["client_id"],
             client_secret=auth_cfg["client_secret"],
             access_token_request_data=req_data,
+            session=token_session,
         )
     raise ValueError(f"unsupported auth type: {kind}")
 

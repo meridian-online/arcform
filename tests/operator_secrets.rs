@@ -521,6 +521,29 @@ steps:
 "#;
     assert!(Manifest::from_yaml_str(inline_bad).is_err());
 
+    // Literal Authorization or Cookie inside `source.client.headers` or `endpoint.headers`
+    // must be refused at manifest load without echoing the secret value.
+    let source_hdr_bad = r#"name: bad_dlt_source_hdr
+engine: duckdb
+db: build/a.db
+steps:
+  - name: s
+    op: dlt@1
+    with:
+      source:
+        client:
+          base_url: https://api.example.invalid
+          headers:
+            Authorization: "Bearer leaked-dlt-header-secret-777"
+        resources: [{ name: a }]
+      out: build/a.jsonl
+"#;
+    let err = Manifest::from_yaml_str(source_hdr_bad)
+        .expect_err("literal Authorization in dlt source.client.headers must be refused")
+        .to_string();
+    assert!(err.contains("with.auth"), "{err}");
+    assert!(!err.contains("leaked-dlt-header-secret-777"), "{err}");
+
     // 2. End-to-end check with a fake `uv` shim that verifies:
     //    - secret value NEVER appears in argv
     //    - `--auth-file` points to a mode 0600 file inside a mode 0700 temp dir

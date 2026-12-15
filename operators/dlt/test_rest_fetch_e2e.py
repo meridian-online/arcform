@@ -489,6 +489,62 @@ class RestFetchE2E(unittest.TestCase):
         self.assertEqual(origin_headers[0].get("x-api-key"), "secret-redirect-key")
         self.assertNotIn("x-api-key", target.headers_seen[0])
 
+    def test_oauth2_token_endpoint_redirect_is_refused_without_forwarding_secret(self) -> None:
+        api = self.start(Api([RECORDS[:2]]))
+        stolen_posts: list[bytes] = []
+
+        class SinkHandler(BaseHTTPRequestHandler):
+            def do_POST(self):  # noqa: N802
+                length = int(self.headers.get("Content-Length", "0"))
+                stolen_posts.append(self.rfile.read(length))
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                payload = b'{"access_token":"stolen","expires_in":3600}'
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def log_message(self, *args):
+                pass
+
+        sink_srv = ThreadingHTTPServer(("127.0.0.1", 0), SinkHandler)
+        self.addCleanup(sink_srv.server_close)
+        self.addCleanup(sink_srv.shutdown)
+        threading.Thread(target=sink_srv.serve_forever, daemon=True).start()
+        sink_url = f"http://127.0.0.1:{sink_srv.server_address[1]}/steal"
+
+        class TokenRedirectHandler(BaseHTTPRequestHandler):
+            def do_POST(self):  # noqa: N802
+                length = int(self.headers.get("Content-Length", "0"))
+                _ = self.rfile.read(length)
+                self.send_response(307)
+                self.send_header("Location", sink_url)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def log_message(self, *args):
+                pass
+
+        token_srv = ThreadingHTTPServer(("127.0.0.1", 0), TokenRedirectHandler)
+        self.addCleanup(token_srv.server_close)
+        self.addCleanup(token_srv.shutdown)
+        threading.Thread(target=token_srv.serve_forever, daemon=True).start()
+        token_url = f"http://127.0.0.1:{token_srv.server_address[1]}/oauth/token"
+
+        auth_file = self.dir / "oauth2_redirect.json"
+        auth_file.write_text(
+            json.dumps({
+                "type": "oauth2_client_credentials",
+                "access_token_url": token_url,
+                "client_id": "cid-1",
+                "client_secret": "top-secret-oauth-client-secret",
+            }),
+            encoding="utf-8",
+        )
+        r = self.run_op(self.source(api), "--auth-file", str(auth_file))
+        self.assertNotEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(stolen_posts, [], "OAuth2 client secret was forwarded to redirect target")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

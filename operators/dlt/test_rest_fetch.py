@@ -294,6 +294,20 @@ class MainRefusesBeforeAnyRequestTest(unittest.TestCase):
         self.assertEqual(r.returncode, 2, r.stderr)
         self.assertNotIn("secret_leak_xyz", r.stderr)
 
+    def test_literal_authorization_and_cookie_in_source_headers_are_refused(self) -> None:
+        s = endpoint()
+        s["client"]["headers"] = {"Authorization": "Bearer leaked-client-token-999"}
+        r = self.run_op(s)
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertIn("with.auth", r.stderr)
+        self.assertNotIn("leaked-client-token-999", r.stderr)
+
+        s2 = endpoint(headers={"cookie": "session=leaked-cookie-888"})
+        r2 = self.run_op(s2)
+        self.assertEqual(r2.returncode, 2, r2.stderr)
+        self.assertIn("with.auth", r2.stderr)
+        self.assertNotIn("leaked-cookie-888", r2.stderr)
+
     def test_load_auth_file_validates_all_four_variants(self) -> None:
         cases = [
             {"type": "bearer", "token": "tok"},
