@@ -503,7 +503,8 @@ steps:
     assert!(find("DLT_CLIENT_ID").required && !find("DLT_CLIENT_ID").sensitive);
     assert!(find("DLT_CLIENT_SECRET").required && find("DLT_CLIENT_SECRET").sensitive);
 
-    // Inline secret field on auth must be refused (deny_unknown_fields).
+    // Inline secret field on auth must be refused (deny_unknown_fields), even when the
+    // required `token_env` field is also present.
     let inline_bad = r#"name: bad_dlt_auth
 engine: duckdb
 db: build/a.db
@@ -516,10 +517,18 @@ steps:
         resources: [{ name: a }]
       auth:
         type: bearer
+        token_env: DLT_TOKEN
         token: "sk-inline-leaked-secret"
       out: build/a.jsonl
 "#;
-    assert!(Manifest::from_yaml_str(inline_bad).is_err());
+    let inline_err = Manifest::from_yaml_str(inline_bad)
+        .expect_err("inline token field on dlt auth must be refused by deny_unknown_fields")
+        .to_string();
+    assert!(inline_err.contains("token"), "{inline_err}");
+    assert!(
+        !inline_err.contains("sk-inline-leaked-secret"),
+        "refusal must not echo inline secret value: {inline_err}"
+    );
 
     // Literal Authorization or Cookie inside `source.client.headers` or `endpoint.headers`
     // must be refused at manifest load without echoing the secret value.
@@ -946,6 +955,49 @@ steps:
         assert!(
             target_srv.captured().is_empty(),
             "redirect target must not receive any request"
+        );
+
+        // Malformed Azure connection string must fail with a static error naming
+        // `credential.env.connection_string` and never echo any malformed segment.
+        let dir_az = tempfile::tempdir().unwrap();
+        let az_manifest = r#"name: opendal_az_malformed
+engine: duckdb
+db: build/a.db
+steps:
+  - name: fetch
+    op: opendal_fetch@1
+    with:
+      from: azblob://mycontainer/data.parquet
+      to: build/out.parquet
+      credential:
+        type: azure
+        env:
+          connection_string: AZ_MALFORMED_CONN
+"#;
+        std::fs::write(dir_az.path().join("arcform.yaml"), az_manifest).unwrap();
+        let leaked_segment = "malformed-secret-segment-99999";
+        let conn_val = format!("AccountName=myacct;{leaked_segment};AccountKey=abc123456789");
+        let az_stdin = serde_json::json!({ "AZ_MALFORMED_CONN": conn_val }).to_string();
+        let (code, stdout, stderr) = run_arc(
+            dir_az.path(),
+            &["run", "--secrets-stdin"],
+            &[],
+            &["AZ_MALFORMED_CONN"],
+            Some(&az_stdin),
+        );
+        assert_ne!(
+            code,
+            Some(0),
+            "malformed azure connection string must fail:\n{stdout}\n{stderr}"
+        );
+        let az_combined = format!("{stdout}\n{stderr}");
+        assert!(
+            az_combined.contains("credential.env.connection_string"),
+            "expected static message naming credential.env.connection_string:\n{az_combined}"
+        );
+        assert!(
+            !az_combined.contains(leaked_segment),
+            "malformed azure connection string segment must never be echoed:\n{az_combined}"
         );
     }
 }

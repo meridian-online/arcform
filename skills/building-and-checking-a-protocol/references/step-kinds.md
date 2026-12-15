@@ -52,7 +52,7 @@ Use an operator for work that is not a query over tables already in the database
 
 | Purpose | Operators |
 | --- | --- |
-| Fetching | `http_fetch` (one file at an address), `html_link_discover` (the links on an index page), `archive_extract` (members of a zip), `dlt` (one resource of a paginated REST API, configured by dlt's `rest_api` source in `with: source:`) |
+| Fetching | `http_fetch` (one file at an address; use `headers_env:` for secret headers), `html_link_discover` (the links on an index page; use `headers_env:` for secret headers), `archive_extract` (members of a zip), `dlt` (one resource of a paginated REST API, configured by dlt's `rest_api` source in `with: source:` and optional env-backed `with: auth:`) |
 | Entity resolution | `splink` (scores record pairs with a Splink model the Protocol supplies, for any dataset) |
 | Embedding and projection | `text_embed`, `umap_project` |
 | Export and description | `parquet_export`, `datapackage_describe`, `finetype_validate`, `frictionless_validate`, `lake_descriptor` (a table's finished descriptor, or every table's, from a lake, for `parquet_export`'s `carry_created_from`; a table the lake lacks is a first publish) |

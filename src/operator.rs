@@ -524,7 +524,7 @@ pub(crate) fn with_schema(op_name: &str) -> Option<serde_json::Value> {
                 "headers_env": header_env_secrets_opendal,
                 "credential": {
                     "type": "object",
-                    "description": "Optional explicit storage or HTTP credential referencing environment-variable names. Omitted on `s3://`, keeps the ambient AWS environment fallback. Credentialed http/https fetches refuse redirects and fail on 3xx responses.",
+                    "description": "Explicit storage or HTTP credential referencing environment-variable names. Required at manifest load for `r2://` and `azblob://` / `az://` / `azure://` URLs; optional on `s3://` (keeps the ambient AWS environment fallback), `gcs://` / `gs://`, and `http://` / `https://`. Credentialed http/https fetches refuse redirects and fail on 3xx responses.",
                     "oneOf": [
                         {
                             "type": "object",
@@ -7592,8 +7592,10 @@ impl Operator for OpendalFetch {
                     && let Some(var) = cred.env.get("connection_string")
                 {
                     services::Azblob::from_connection_string(ctx.secret(var)?)
-                        .map_err(|e| {
-                            fetch_failed(format!("opendal_fetch: azure connection string: {}", e))
+                        .map_err(|_| {
+                            fetch_failed(
+                                "opendal_fetch: invalid azure connection string in `credential.env.connection_string` (expected semicolon-separated `Key=Value` pairs)".to_string(),
+                            )
                         })?
                         .container(authority)
                 } else {
