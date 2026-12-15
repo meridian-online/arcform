@@ -29,6 +29,7 @@ const TEST_ENV_VARS: &[&str] = &[
     "ARC_TARGET",
     "ARC_PUBLISH",
     "ARC_DUCKDB_BIN",
+    "PGPASSWORD",
 ];
 
 fn run_arc(
@@ -623,5 +624,70 @@ steps:
     assert!(
         stdout.contains("***REDACTED***"),
         "SQL step stdout should contain redacted placeholder:\n{stdout}"
+    );
+}
+
+#[test]
+fn postgres_connection_with_pgpassword_postgres_keeps_run_log_readable() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+
+    std::fs::create_dir_all(p.join("build")).unwrap();
+    std::fs::write(p.join(".env"), "PGPASSWORD=postgres\n").unwrap();
+    std::fs::write(
+        p.join("arcform.yaml"),
+        r#"name: postgres_protocol
+db: build/postgres.duckdb
+dotenv: [.env]
+params:
+  note:
+    type: string
+    default: "none"
+connections:
+  pg:
+    type: postgres
+    host: 127.0.0.1
+    port: 5432
+    database: postgres
+steps:
+  - name: postgres_step
+    command: printf 'ok\n'
+"#,
+    )
+    .unwrap();
+
+    let (code, stdout, stderr) = run_arc(
+        p,
+        &["run", "--force", "--param", "note=leaked-postgres-secret"],
+        &[],
+        None,
+    );
+    assert_eq!(code, Some(0), "run failed:\n{stdout}\n{stderr}");
+
+    let run_logs = read_all_run_logs(p);
+    assert_eq!(run_logs.len(), 1, "expected one local run log");
+    let (_, text) = &run_logs[0];
+    let parsed: serde_json::Value = serde_json::from_str(text).expect("run log must be valid JSON");
+    assert_eq!(
+        parsed["run"]["engine"]["connections"][0]["type"], "postgres",
+        "ConnectionType enum must stay intact:\n{text}"
+    );
+    assert_eq!(
+        parsed["run"]["engine"]["connections"][0]["database"], "postgres",
+        "connection database identifier must stay intact:\n{text}"
+    );
+    assert_eq!(parsed["run"]["protocol"]["name"], "postgres_protocol");
+    assert_eq!(parsed["steps"][0]["name"], "postgres_step");
+    assert_eq!(
+        parsed["run"]["params"][0]["value"], "leaked-***REDACTED***-secret",
+        "free-text param value must still scrub the secret:\n{text}"
+    );
+
+    // `arc runs show` deserialises the local run log through `load_contract` -> `Contract`.
+    let (show_code, show_stdout, show_stderr) = run_arc(p, &["runs", "show"], &[], None);
+    assert_eq!(
+        show_code,
+        Some(0),
+        "arc runs show must deserialise the scrubbed run log cleanly:\n{show_stdout}\n{show_stderr}"
     );
 }

@@ -1712,29 +1712,64 @@ impl SecretScrubber {
         out
     }
 
-    /// Recursively scrub every JSON string value and object key in place.
-    pub(crate) fn scrub_json(&self, value: &mut serde_json::Value) {
-        if self.forms.is_empty() {
-            return;
-        }
+    /// Recursively scrub JSON string values in place while leaving object keys untouched.
+    pub(crate) fn scrub_json_values(&self, value: &mut serde_json::Value) {
         match value {
             serde_json::Value::String(s) => {
                 *s = self.scrub(s);
             }
             serde_json::Value::Array(items) => {
                 for item in items {
-                    self.scrub_json(item);
+                    self.scrub_json_values(item);
                 }
             }
             serde_json::Value::Object(map) => {
-                let entries = std::mem::take(map);
-                for (key, mut item) in entries {
-                    let scrubbed_key = self.scrub(&key);
-                    self.scrub_json(&mut item);
-                    map.insert(scrubbed_key, item);
+                for item in map.values_mut() {
+                    self.scrub_json_values(item);
                 }
             }
             _ => {}
+        }
+    }
+
+    /// Scrub sensitive values from free-text and user-value fields of a
+    /// [`crate::contract::Contract`] in place, leaving enum-typed fields, identifiers,
+    /// paths, hashes, and object keys untouched so the serialised run log always
+    /// deserialises cleanly as `Contract`.
+    pub(crate) fn scrub_contract(&self, contract: &mut crate::contract::Contract) {
+        for copy in &mut contract.run.protocol.possible_copies {
+            copy.warning = self.scrub(&copy.warning);
+        }
+        for param in &mut contract.run.params {
+            param.value = self.scrub(&param.value);
+        }
+        if let Some(ref mut notify) = contract.run.notify
+            && let Some(ref mut err) = notify.error
+        {
+            *err = self.scrub(err);
+        }
+        for step in &mut contract.steps {
+            if let Some(ref mut with) = step.resolved_with {
+                self.scrub_json_values(with);
+            }
+            if let Some(ref mut meta) = step.ingress_meta {
+                meta.url = self.scrub(&meta.url);
+                for value in meta.request_headers.values_mut() {
+                    *value = self.scrub(value);
+                }
+            }
+            if let Some(ref mut label) = step.narrative.label {
+                *label = self.scrub(label);
+            }
+            if let Some(ref mut stage) = step.narrative.stage {
+                *stage = self.scrub(stage);
+            }
+            if let Some(ref mut doc) = step.narrative.doc {
+                *doc = self.scrub(doc);
+            }
+            if let Some(ref mut check) = step.check {
+                self.scrub_check_section(check);
+            }
         }
     }
 
@@ -3738,19 +3773,22 @@ secrets:
     }
 
     #[test]
-    fn secret_scrubber_scrub_json_replaces_strings_and_keys() {
+    fn secret_scrubber_scrub_json_values_leaves_object_keys_intact() {
         let scrubber = SecretScrubber::new(vec!["top-secret-token-999".to_string()]);
         let mut value = serde_json::json!({
             "top-secret-token-999": "nested top-secret-token-999 value",
             "list": ["clean", "has top-secret-token-999 inside"],
+            "nested": { "inner_key": "carries top-secret-token-999" },
             "count": 42
         });
-        scrubber.scrub_json(&mut value);
-        let rendered = serde_json::to_string(&value).unwrap();
-        assert!(!rendered.contains("top-secret-token-999"), "{rendered}");
-        assert!(rendered.contains("***REDACTED***"), "{rendered}");
-        assert_eq!(value["***REDACTED***"], "nested ***REDACTED*** value");
+        scrubber.scrub_json_values(&mut value);
+        assert_eq!(
+            value["top-secret-token-999"], "nested ***REDACTED*** value",
+            "object keys must remain untouched while string values are scrubbed"
+        );
         assert_eq!(value["list"][1], "has ***REDACTED*** inside");
+        assert_eq!(value["nested"]["inner_key"], "carries ***REDACTED***");
+        assert_eq!(value["count"], 42);
     }
 
     #[test]

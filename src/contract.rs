@@ -65,7 +65,7 @@ fn parse_build_commit(raw: &str) -> Option<GitInfo> {
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// The full per-run contract, serialized to `<run_id>.json`.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Contract {
     /// Opaque schema-shape version tag.
     pub contract_version: String,
@@ -106,7 +106,7 @@ pub struct OutputFile {
 }
 
 /// Run-level metadata.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RunInfo {
     pub run_id: String,
     /// The attempt within the run. Equal to `run_id` in this phase (no re-attempts yet).
@@ -203,7 +203,7 @@ pub struct MeasureSection {
 }
 
 /// Which protocol ran, and the exact manifest bytes it ran from.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProtocolInfo {
     pub name: String,
     /// SHA-256 of the `arcform.yaml` bytes — pins the exact manifest this run used.
@@ -248,7 +248,7 @@ pub struct PossibleCopy {
 /// when the run ends, and are `null` for a Protocol with no SQL step or hook, which asks it
 /// nothing. They were added under `b4/1` rather than a new tag, and a record written before
 /// them reads with each absent.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EngineInfo {
     /// `arc` binary version.
     pub arc: String,
@@ -350,7 +350,7 @@ pub struct ParamEntry {
 }
 
 /// A data asset — a table (or source, or file) produced and/or consumed by steps.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AssetEntry {
     /// Dotted id, e.g. `"table:customers"` / `"file:build/out.parquet"`.
     pub id: String,
@@ -390,7 +390,7 @@ pub enum StepKind {
 }
 
 /// A declared step and how it fared.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StepEntry {
     pub name: String,
     pub kind: StepKind,
@@ -445,7 +445,7 @@ pub struct StepEntry {
 }
 
 /// A resolved `op:` reference.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OpRef {
     pub name: String,
     /// The `@<semver-req>` constraint the manifest pinned, if any.
@@ -455,7 +455,7 @@ pub struct OpRef {
 }
 
 /// SQL step detail: the model file, its text + hash, and per-statement lineage.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SqlInfo {
     pub model_path: String,
     pub sql_text: String,
@@ -464,7 +464,7 @@ pub struct SqlInfo {
 }
 
 /// Lineage of a single SQL statement.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StatementInfo {
     pub produces: Vec<String>,
     pub reads: Vec<String>,
@@ -480,7 +480,7 @@ pub struct StatementInfo {
 }
 
 /// A step's terminal status.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StatusInfo {
     /// `"success"`, `"failed"`, or `"skipped"`.
     pub state: String,
@@ -489,21 +489,21 @@ pub struct StatusInfo {
 }
 
 /// The effective retry policy for a step.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RetryInfo {
     pub max_attempts: u32,
     pub backoff_sec: f64,
 }
 
 /// Captured stdout/stderr paths — deferred (`null`) in this phase.
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct IoInfo {
     pub stdout_path: Option<String>,
     pub stderr_path: Option<String>,
 }
 
 /// Human-facing framing for a step — deferred (all `null`) in this phase.
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Narrative {
     pub label: Option<String>,
     pub stage: Option<String>,
@@ -1083,8 +1083,10 @@ pub fn newest_contract_with_engine(runs_dir: &Path) -> Option<Contract> {
     })
 }
 
-/// Write the contract to `<runs_dir>/<run_id>.json` (pretty-printed) after scrubbing every
-/// sensitive value held by `scrubber` from all JSON strings and keys.
+/// Write the contract to `<runs_dir>/<run_id>.json` (pretty-printed) after scrubbing
+/// sensitive values held by `scrubber` from free-text and user-value fields only, leaving
+/// enum-typed fields, identifiers, paths, hashes, and object keys intact so the written
+/// record still deserialises as [`Contract`].
 pub(crate) fn write_contract_scrubbed(
     runs_dir: &Path,
     run_id: &str,
@@ -1095,10 +1097,14 @@ pub(crate) fn write_contract_scrubbed(
     let json = if scrubber.is_empty() {
         serde_json::to_string_pretty(contract).map_err(std::io::Error::other)?
     } else {
-        let mut value = serde_json::to_value(contract).map_err(std::io::Error::other)?;
-        scrubber.scrub_json(&mut value);
-        serde_json::to_string_pretty(&value).map_err(std::io::Error::other)?
+        let mut scrubbed = contract.clone();
+        scrubber.scrub_contract(&mut scrubbed);
+        serde_json::to_string_pretty(&scrubbed).map_err(std::io::Error::other)?
     };
+    debug_assert!(
+        serde_json::from_str::<Contract>(&json).is_ok(),
+        "written run contract must deserialise as Contract"
+    );
     std::fs::write(path, json)
 }
 
@@ -2720,6 +2726,389 @@ steps:
                 version: Some("32f0ce80ee".into()),
                 sha256: Some(hash),
             }]
+        );
+    }
+
+    #[test]
+    fn write_contract_scrubbed_preserves_structured_fields_and_scrubs_free_text() {
+        use crate::connection::{ConnectionDescriptor, ConnectionType};
+        use crate::secrets::SecretScrubber;
+
+        let dir = tempfile::tempdir().unwrap();
+        let runs = dir.path();
+        let secret = "real-secret-token-999";
+        let scrubber = SecretScrubber::new(vec!["postgres".to_string(), secret.to_string()]);
+
+        let sql_text = "CREATE TABLE postgres_orders AS SELECT 1 AS ok;".to_string();
+        let stmt_len = sql_text.len();
+        let contract = Contract {
+            contract_version: CONTRACT_VERSION.to_string(),
+            run: RunInfo {
+                run_id: "20261215-010203-postgres".to_string(),
+                attempt_id: "20261215-010203-postgres".to_string(),
+                protocol: ProtocolInfo {
+                    name: "postgres_protocol".to_string(),
+                    manifest_sha256: Some("a".repeat(64)),
+                    dir: "/tmp/postgres_dir".to_string(),
+                    possible_copies: vec![PossibleCopy {
+                        file: "arcform-postgres.yaml".to_string(),
+                        warning: format!("copy warning mentioning {secret} and postgres"),
+                    }],
+                    git: None,
+                },
+                engine: EngineInfo {
+                    arc: "0.3.0".to_string(),
+                    arc_git: None,
+                    duckdb: Some("v2.0.1".to_string()),
+                    duckdb_cli: Some("v2.0.1".to_string()),
+                    platform: Some("osx_arm64".to_string()),
+                    extensions: Some(vec![ExtensionEntry {
+                        name: "postgres".to_string(),
+                        repository: Some("core".to_string()),
+                        version: Some("v2.0.1".to_string()),
+                        sha256: None,
+                    }]),
+                    skipped_installs: Vec::new(),
+                    extensions_unreported: Vec::new(),
+                    connections: vec![ConnectionDescriptor {
+                        name: "pg".to_string(),
+                        r#type: ConnectionType::Postgres,
+                        read_only: true,
+                        host: Some("postgres.internal".to_string()),
+                        port: Some(5432),
+                        database: Some("postgres".to_string()),
+                        schema: Some("public".to_string()),
+                        path: None,
+                        options: BTreeMap::from([("sslmode".to_string(), "require".to_string())]),
+                    }],
+                },
+                params: vec![ParamEntry {
+                    key: "postgres_param".to_string(),
+                    value: format!("carries {secret} and postgres"),
+                    source: "cli".to_string(),
+                }],
+                target: Some("postgres".to_string()),
+                started_at: Some("2026-12-15T01:02:03Z".to_string()),
+                finished_at: Some("2026-12-15T01:02:04Z".to_string()),
+                outcome: "success".to_string(),
+                checks: ChecksSummary::default(),
+                notify: Some(NotifyDelivery {
+                    delivered: false,
+                    attempts: 1,
+                    status: Some(500),
+                    error: Some(format!("webhook failed with {secret} on postgres")),
+                }),
+            },
+            assets: vec![AssetEntry {
+                id: "table:postgres_orders".to_string(),
+                kind: "table".to_string(),
+                name: "postgres_orders".to_string(),
+                path: None,
+                bytes: Some(1024),
+                row_count: Some(1),
+                content_hash: None,
+                produced_by: Some("postgres_step".to_string()),
+                consumed_by: Vec::new(),
+            }],
+            steps: vec![
+                StepEntry {
+                    name: "postgres_step".to_string(),
+                    kind: StepKind::Sql,
+                    op_ref: None,
+                    resolved_with: None,
+                    sql: Some(SqlInfo {
+                        model_path: "models/postgres_orders.sql".to_string(),
+                        sql_text: sql_text.clone(),
+                        sql_hash: "b".repeat(64),
+                        statements: vec![StatementInfo {
+                            produces: vec!["postgres_orders".to_string()],
+                            reads: Vec::new(),
+                            byte_range: Some([0, stmt_len]),
+                            read_by: Some("duckdb".to_string()),
+                        }],
+                    }),
+                    status: StatusInfo {
+                        state: "success".to_string(),
+                        skip_reason: None,
+                    },
+                    attempts: 1,
+                    start_sec: Some(0.0),
+                    duration_sec: Some(0.1),
+                    retry: None,
+                    timeout_sec: None,
+                    io: IoInfo::default(),
+                    ingress_meta: None,
+                    report: Some(serde_json::json!({
+                        "action": "registered",
+                        "table": "main.postgres_orders"
+                    })),
+                    narrative: Narrative::default(),
+                    check: None,
+                    measure: None,
+                    packs: Vec::new(),
+                    connection: Some("pg".to_string()),
+                },
+                StepEntry {
+                    name: "postgres_check".to_string(),
+                    kind: StepKind::Check,
+                    op_ref: None,
+                    resolved_with: None,
+                    sql: None,
+                    status: StatusInfo {
+                        state: "failed".to_string(),
+                        skip_reason: None,
+                    },
+                    attempts: 1,
+                    start_sec: Some(0.1),
+                    duration_sec: Some(0.1),
+                    retry: None,
+                    timeout_sec: None,
+                    io: IoInfo::default(),
+                    ingress_meta: None,
+                    report: None,
+                    narrative: Narrative::default(),
+                    check: Some(CheckSection {
+                        name: "postgres_check".to_string(),
+                        risk: format!("risk citing {secret} and postgres"),
+                        severity: "error".to_string(),
+                        success: false,
+                        rows_returned: 1,
+                        sample: vec![vec![Some(format!("cell-{secret}-postgres")), None]],
+                        sample_columns: vec!["postgres_col".to_string(), "other".to_string()],
+                        error: Some(format!("duckdb error quoting {secret} and postgres")),
+                    }),
+                    measure: None,
+                    packs: Vec::new(),
+                    connection: None,
+                },
+                StepEntry {
+                    name: "fetch_op".to_string(),
+                    kind: StepKind::Op,
+                    op_ref: Some(OpRef {
+                        name: "http_fetch".to_string(),
+                        constraint: None,
+                        version_resolved: "1.0.0".to_string(),
+                    }),
+                    resolved_with: Some(serde_json::json!({
+                        "postgres": format!("https://example.test/?k={secret}"),
+                        "nested": { "items": [format!("uses {secret}")] }
+                    })),
+                    sql: None,
+                    status: StatusInfo {
+                        state: "success".to_string(),
+                        skip_reason: None,
+                    },
+                    attempts: 1,
+                    start_sec: Some(0.2),
+                    duration_sec: Some(0.1),
+                    retry: None,
+                    timeout_sec: None,
+                    io: IoInfo::default(),
+                    ingress_meta: Some(FetchMeta {
+                        url: format!("https://example.test/data?k={secret}"),
+                        request_headers: BTreeMap::from([(
+                            "X-Postgres-Auth".to_string(),
+                            format!("Bearer {secret}"),
+                        )]),
+                        etag: Some("\"v1\"".to_string()),
+                        last_modified: None,
+                        sha256: "c".repeat(64),
+                        content_sha256: None,
+                        fetched_unix: Some(1_700_000_000),
+                    }),
+                    report: None,
+                    narrative: Narrative {
+                        label: Some(format!("label {secret}")),
+                        stage: Some(format!("stage {secret}")),
+                        doc: Some(format!("doc {secret}")),
+                    },
+                    check: None,
+                    measure: None,
+                    packs: Vec::new(),
+                    connection: None,
+                },
+            ],
+            outputs: Vec::new(),
+        };
+
+        write_contract_scrubbed(runs, "20261215-010203-postgres", &contract, &scrubber)
+            .expect("write_contract_scrubbed must succeed");
+
+        let raw = std::fs::read_to_string(runs.join("20261215-010203-postgres.json")).unwrap();
+        assert!(
+            !raw.contains(secret),
+            "real secret must not appear anywhere in the local run log:\n{raw}"
+        );
+        let raw_json: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(
+            raw_json["run"]["engine"]["connections"][0]["type"],
+            "postgres"
+        );
+
+        // Readers such as `newest_contract_with_engine` still deserialise the record cleanly.
+        let loaded = newest_contract_with_engine(runs)
+            .expect("newest_contract_with_engine must read the scrubbed contract back");
+        assert_eq!(
+            loaded.run.engine.connections[0].r#type,
+            ConnectionType::Postgres
+        );
+        assert_eq!(
+            loaded.run.engine.connections[0].database.as_deref(),
+            Some("postgres")
+        );
+        assert_eq!(
+            loaded.run.engine.extensions.as_ref().unwrap()[0].name,
+            "postgres"
+        );
+        assert_eq!(loaded.run.protocol.name, "postgres_protocol");
+        assert_eq!(
+            loaded.run.protocol.possible_copies[0].file,
+            "arcform-postgres.yaml"
+        );
+        assert_eq!(
+            loaded.run.protocol.possible_copies[0].warning,
+            "copy warning mentioning ***REDACTED*** and ***REDACTED***"
+        );
+        assert_eq!(loaded.run.params[0].key, "postgres_param");
+        assert_eq!(
+            loaded.run.params[0].value,
+            "carries ***REDACTED*** and ***REDACTED***"
+        );
+        assert_eq!(
+            loaded.run.notify.as_ref().unwrap().error.as_deref(),
+            Some("webhook failed with ***REDACTED*** on ***REDACTED***")
+        );
+        assert_eq!(loaded.assets[0].name, "postgres_orders");
+        assert_eq!(loaded.steps[0].name, "postgres_step");
+        assert_eq!(
+            loaded.steps[0].sql.as_ref().unwrap().sql_text,
+            sql_text,
+            "SQL source text and byte_range stay intact"
+        );
+        assert_eq!(
+            loaded.steps[0].report.as_ref().unwrap()["table"],
+            "main.postgres_orders"
+        );
+
+        let check = loaded.steps[1].check.as_ref().unwrap();
+        assert_eq!(check.name, "postgres_check");
+        assert_eq!(check.severity, "error");
+        assert_eq!(check.sample_columns, vec!["postgres_col", "other"]);
+        assert_eq!(check.risk, "risk citing ***REDACTED*** and ***REDACTED***");
+        assert_eq!(
+            check.error.as_deref(),
+            Some("duckdb error quoting ***REDACTED*** and ***REDACTED***")
+        );
+        assert_eq!(
+            check.sample[0][0].as_deref(),
+            Some("cell-***REDACTED***-***REDACTED***")
+        );
+
+        let resolved_with = loaded.steps[2].resolved_with.as_ref().unwrap();
+        assert_eq!(
+            resolved_with["postgres"],
+            "https://example.test/?k=***REDACTED***"
+        );
+        assert_eq!(resolved_with["nested"]["items"][0], "uses ***REDACTED***");
+
+        let meta = loaded.steps[2].ingress_meta.as_ref().unwrap();
+        assert_eq!(meta.url, "https://example.test/data?k=***REDACTED***");
+        assert_eq!(
+            meta.request_headers
+                .get("X-Postgres-Auth")
+                .map(String::as_str),
+            Some("Bearer ***REDACTED***")
+        );
+
+        assert_eq!(
+            loaded.steps[2].narrative.label.as_deref(),
+            Some("label ***REDACTED***")
+        );
+        assert_eq!(
+            loaded.steps[2].narrative.stage.as_deref(),
+            Some("stage ***REDACTED***")
+        );
+        assert_eq!(
+            loaded.steps[2].narrative.doc.as_deref(),
+            Some("doc ***REDACTED***")
+        );
+    }
+
+    #[test]
+    fn postgres_connection_with_pgpassword_postgres_remains_readable_by_newest_contract_with_engine()
+     {
+        use crate::connection::ConnectionType;
+
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path();
+        std::fs::create_dir_all(p.join("build")).unwrap();
+        std::fs::create_dir_all(p.join("models")).unwrap();
+        std::fs::write(p.join(".env"), "PGPASSWORD=postgres\n").unwrap();
+        std::fs::write(
+            p.join("models/postgres_items.sql"),
+            "CREATE TABLE a AS SELECT 1 AS n;",
+        )
+        .unwrap();
+        std::fs::write(
+            p.join("arcform.yaml"),
+            r#"name: postgres_protocol
+db: build/postgres.duckdb
+dotenv: [.env]
+params:
+  note:
+    type: string
+    default: "none"
+connections:
+  pg:
+    type: postgres
+    host: 127.0.0.1
+    port: 5432
+    database: postgres
+steps:
+  - name: postgres_step
+    sql: models/postgres_items.sql
+"#,
+        )
+        .unwrap();
+
+        let engine = crate::engine::mock::MockEngine::new();
+        {
+            let mut report = engine.report.borrow_mut();
+            report.version = Some("v2.0.1".to_string());
+            report.platform = Some("osx_arm64".to_string());
+        }
+        let state = crate::state::mock::MockStateBackend::new();
+        crate::runner::run_with_params(
+            p,
+            &engine,
+            &state,
+            true,
+            &[("note".to_string(), "leaked-postgres-secret".to_string())],
+        )
+        .expect("run with PGPASSWORD=postgres should succeed");
+
+        let runs = runs_dir(p);
+        let contract = newest_contract_with_engine(&runs)
+            .expect("newest_contract_with_engine must read the run record back");
+        assert_eq!(contract.run.engine.connections.len(), 1);
+        assert_eq!(
+            contract.run.engine.connections[0].r#type,
+            ConnectionType::Postgres
+        );
+        assert_eq!(
+            contract.run.engine.connections[0].database.as_deref(),
+            Some("postgres")
+        );
+        assert_eq!(contract.run.engine.duckdb_cli.as_deref(), Some("v2.0.1"));
+        assert_eq!(contract.run.protocol.name, "postgres_protocol");
+        assert_eq!(contract.steps[0].name, "postgres_step");
+        assert_eq!(contract.run.params[0].value, "leaked-***REDACTED***-secret");
+
+        let raw = std::fs::read_to_string(newest_contract(&runs).unwrap()).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(
+            parsed["run"]["engine"]["connections"][0]["type"],
+            "postgres"
         );
     }
 }
