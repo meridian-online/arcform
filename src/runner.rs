@@ -1233,6 +1233,7 @@ pub struct RunOverrides {
     pub no_notify: bool,
     pub source_dir: Option<PathBuf>,
     pub db_override: Option<PathBuf>,
+    pub forwarded_secret_names: Vec<String>,
 }
 
 /// Run a pipeline as `arc run` does: `publish` is `--publish`, and `fail_on_warn` is
@@ -1528,12 +1529,22 @@ pub(crate) fn run_with_overrides_and_scrubber(
     let resolved_params = resolve_params(&manifest.params, &dotenv_vars, cli_params)?;
     let mut env_map = resolved_params.clone();
     // Union of every secret variable declared anywhere in the manifest (stripped from every
-    // child process before per-step re-injection), plus the unified secret resolver
-    // (Process env > --secrets-stdin / --secrets-file > dotenv:) and central scrubber.
-    let all_declared_secret_vars = crate::secrets::all_declared_secret_vars(&manifest)?;
+    // child process before per-step re-injection), plus any `--forwarded-secret` names from
+    // a parent `run_protocol` step, the unified secret resolver (Process env >
+    // --secrets-stdin / --secrets-file > dotenv:), and central scrubber.
+    let mut all_declared_secret_vars = crate::secrets::all_declared_secret_vars(&manifest)?;
+    for name in &overrides.forwarded_secret_names {
+        if crate::secrets::is_env_var_name(name) && !name.starts_with("ARC_") {
+            all_declared_secret_vars.insert(name.clone());
+        }
+    }
     let secret_resolver = crate::secrets::SecretResolver::new(secrets_input, dotenv_vars.clone());
-    let mut scrubber =
-        crate::secrets::SecretScrubber::from_run(&manifest, &dotenv_vars, &secret_resolver)?;
+    let mut scrubber = crate::secrets::SecretScrubber::from_run_with_forwarded(
+        &manifest,
+        &dotenv_vars,
+        &secret_resolver,
+        &overrides.forwarded_secret_names,
+    )?;
     if let Some(slot) = scrubber_out.as_mut() {
         **slot = Some(scrubber.clone());
     }
@@ -1666,7 +1677,7 @@ pub(crate) fn run_with_overrides_and_scrubber(
         &secret_resolver,
     ) {
         let _ = state.finish_run(&run_id, 0, "error", 0);
-        return Err(e);
+        return Err(scrubber.scrub_error(e));
     }
 
     // Every pack a step that will run needs, present and checked before the first step:
@@ -1684,7 +1695,7 @@ pub(crate) fn run_with_overrides_and_scrubber(
     };
     if let Err(e) = pack_plan.ensure(&pack_stale, assets) {
         let _ = state.finish_run(&run_id, 0, "error", 0);
-        return Err(e);
+        return Err(scrubber.scrub_error(e));
     }
 
     // The shared fetch cache, resolved once for the run and handed to every operator
@@ -1722,7 +1733,8 @@ pub(crate) fn run_with_overrides_and_scrubber(
     let runs_dir = contract::runs_dir(dir);
     let _ = std::fs::create_dir_all(&runs_dir);
     let mut stream = contract::RunStream::create(&runs_dir, &run_id)
-        .with_target(manifest.selected_target.clone());
+        .with_target(manifest.selected_target.clone())
+        .with_scrubber(scrubber.clone());
     let mut step_outcomes: HashMap<String, contract::StepOutcome> = HashMap::new();
     let contract_params = contract::param_entries(&manifest.params, &dotenv_vars, cli_params);
     // Every measure this run has taken so far, in run order: what a check reads as `measures`.
@@ -2300,6 +2312,7 @@ pub(crate) fn run_with_overrides_and_scrubber(
                     if forwarded.len() > synced_forwarded_len {
                         scrubber = scrubber.merged_with(&forwarded[synced_forwarded_len..]);
                         synced_forwarded_len = forwarded.len();
+                        stream.set_scrubber(scrubber.clone());
                     }
                 }
 
@@ -2750,6 +2763,7 @@ pub(crate) fn run_with_overrides_and_scrubber(
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if forwarded.len() > synced_forwarded_len {
             scrubber = scrubber.merged_with(&forwarded[synced_forwarded_len..]);
+            stream.set_scrubber(scrubber.clone());
         }
     }
     if let Some(slot) = scrubber_out.as_mut() {
@@ -4610,7 +4624,64 @@ fn check_input_kind(
 
 const STAGED_INPUTS_REL_PATH: &str = "build/.arcform/staged-inputs.json";
 
-fn read_staged_inputs(dir: &Path) -> std::collections::BTreeMap<String, String> {
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum StagedInputRecord {
+    Symlink {
+        target: String,
+    },
+    #[cfg(unix)]
+    Hardlink {
+        dev: u64,
+        ino: u64,
+    },
+    #[cfg(not(unix))]
+    Hardlink {
+        len: u64,
+    },
+}
+
+impl<'de> serde::Deserialize<'de> for StagedInputRecord {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(serde::Deserialize)]
+        #[serde(tag = "kind", rename_all = "snake_case")]
+        enum Tagged {
+            Symlink {
+                target: String,
+            },
+            #[cfg(unix)]
+            Hardlink {
+                dev: u64,
+                ino: u64,
+            },
+            #[cfg(not(unix))]
+            Hardlink {
+                len: u64,
+            },
+        }
+
+        #[derive(serde::Deserialize)]
+        #[serde(untagged)]
+        enum AnyRecord {
+            LegacySymlink(String),
+            Tagged(Tagged),
+        }
+
+        match AnyRecord::deserialize(deserializer)? {
+            AnyRecord::LegacySymlink(target) => Ok(Self::Symlink { target }),
+            AnyRecord::Tagged(Tagged::Symlink { target }) => Ok(Self::Symlink { target }),
+            #[cfg(unix)]
+            AnyRecord::Tagged(Tagged::Hardlink { dev, ino }) => Ok(Self::Hardlink { dev, ino }),
+            #[cfg(not(unix))]
+            AnyRecord::Tagged(Tagged::Hardlink { len }) => Ok(Self::Hardlink { len }),
+        }
+    }
+}
+
+fn read_staged_inputs(dir: &Path) -> std::collections::BTreeMap<String, StagedInputRecord> {
     let path = dir.join(STAGED_INPUTS_REL_PATH);
     let is_regular = std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_file());
     if !is_regular || !crate::protocol_files::resolves_inside(dir, &path).unwrap_or(false) {
@@ -4622,7 +4693,10 @@ fn read_staged_inputs(dir: &Path) -> std::collections::BTreeMap<String, String> 
         .unwrap_or_default()
 }
 
-fn write_staged_inputs(dir: &Path, map: &std::collections::BTreeMap<String, String>) -> Result<()> {
+fn write_staged_inputs(
+    dir: &Path,
+    map: &std::collections::BTreeMap<String, StagedInputRecord>,
+) -> Result<()> {
     let path = dir.join(STAGED_INPUTS_REL_PATH);
     if !crate::protocol_files::resolves_inside(dir, &path)? {
         return Err(Error::ManifestValidation(
@@ -4647,18 +4721,51 @@ fn write_staged_inputs(dir: &Path, map: &std::collections::BTreeMap<String, Stri
     Ok(())
 }
 
-fn is_recorded_staged_symlink(
-    staged_map: &std::collections::BTreeMap<String, String>,
+fn record_staged_entry(dest: &Path) -> Result<StagedInputRecord> {
+    let meta = std::fs::symlink_metadata(dest)?;
+    if meta.file_type().is_symlink() {
+        let target = std::fs::read_link(dest)?.to_string_lossy().into_owned();
+        return Ok(StagedInputRecord::Symlink { target });
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Ok(StagedInputRecord::Hardlink {
+            dev: meta.dev(),
+            ino: meta.ino(),
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(StagedInputRecord::Hardlink { len: meta.len() })
+    }
+}
+
+fn is_recorded_staged_entry(
+    staged_map: &std::collections::BTreeMap<String, StagedInputRecord>,
     slot: &str,
     dest: &Path,
 ) -> bool {
     let Some(recorded) = staged_map.get(slot) else {
         return false;
     };
-    let Ok(link_target) = std::fs::read_link(dest) else {
+    let Ok(meta) = std::fs::symlink_metadata(dest) else {
         return false;
     };
-    Path::new(recorded) == link_target.as_path()
+    match recorded {
+        StagedInputRecord::Symlink { target } => {
+            meta.file_type().is_symlink()
+                && std::fs::read_link(dest)
+                    .is_ok_and(|link_target| Path::new(target) == link_target.as_path())
+        }
+        #[cfg(unix)]
+        StagedInputRecord::Hardlink { dev, ino } => {
+            use std::os::unix::fs::MetadataExt;
+            meta.file_type().is_file() && meta.dev() == *dev && meta.ino() == *ino
+        }
+        #[cfg(not(unix))]
+        StagedInputRecord::Hardlink { len } => meta.file_type().is_file() && meta.len() == *len,
+    }
 }
 
 /// Validate CLI `--input` slots, stage declared `manifest.inputs` into `dir` without
@@ -4724,7 +4831,7 @@ fn stage_inputs_inner(
     dir: &Path,
     inputs_spec: &IndexMap<String, crate::manifest::InputSpec>,
     supplied: &std::collections::BTreeMap<String, PathBuf>,
-    staged_map: &mut std::collections::BTreeMap<String, String>,
+    staged_map: &mut std::collections::BTreeMap<String, StagedInputRecord>,
     staged_dirty: &mut bool,
     env_map: &mut HashMap<String, String>,
 ) -> Result<()> {
@@ -4732,8 +4839,15 @@ fn stage_inputs_inner(
         let norm_rel = crate::manifest::normalize_declared_path(&spec.path);
         let dest = dir.join(&norm_rel);
 
-        let dest_is_symlink =
-            std::fs::symlink_metadata(&dest).is_ok_and(|m| m.file_type().is_symlink());
+        let dest_sym_meta = match std::fs::symlink_metadata(&dest) {
+            Ok(m) => Some(m),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(Error::Io(e)),
+        };
+        let dest_exists = dest_sym_meta.is_some();
+        let dest_is_symlink = dest_sym_meta
+            .as_ref()
+            .is_some_and(|m| m.file_type().is_symlink());
         if !crate::protocol_files::resolves_inside(dir, dest.parent().unwrap_or(dir))? {
             return Err(Error::ManifestValidation(format!(
                 "inputs.{slot}: path '{}' escapes the Protocol directory via a symbolic link",
@@ -4755,19 +4869,29 @@ fn stage_inputs_inner(
                 ))
             })?;
             check_input_kind(slot, &src.display().to_string(), &meta, spec.kind)?;
+            let same_canonical = std::fs::canonicalize(src)
+                .ok()
+                .zip(std::fs::canonicalize(&dest).ok())
+                .is_some_and(|(s, d)| s == d);
+            let was_recorded = is_recorded_staged_entry(staged_map, slot, &dest);
             crate::subflow::link_input_zero_copy(
                 src,
                 &dest,
                 spec.kind == crate::manifest::InputKind::Directory,
-            )?;
-            if std::fs::symlink_metadata(&dest).is_ok_and(|m| m.file_type().is_symlink()) {
-                let target_str = std::fs::read_link(&dest)?.to_string_lossy().into_owned();
-                if staged_map.get(slot) != Some(&target_str) {
-                    staged_map.insert(slot.clone(), target_str);
+                dest_exists && was_recorded,
+            )
+            .map_err(|e| match e {
+                Error::ManifestValidation(msg) => {
+                    Error::ManifestValidation(format!("inputs.{slot}: {msg}"))
+                }
+                other => other,
+            })?;
+            if !same_canonical || was_recorded {
+                let record = record_staged_entry(&dest)?;
+                if staged_map.get(slot) != Some(&record) {
+                    staged_map.insert(slot.clone(), record);
                     *staged_dirty = true;
                 }
-            } else if staged_map.remove(slot).is_some() {
-                *staged_dirty = true;
             }
             env_map.insert(
                 format!("ARC_INPUT_{}", slot.to_uppercase()),
@@ -4777,15 +4901,14 @@ fn stage_inputs_inner(
         }
 
         let dest_resolves_inside = crate::protocol_files::resolves_inside(dir, &dest)?;
-        let allowed_symlink =
-            dest_is_symlink && is_recorded_staged_symlink(staged_map, slot, &dest);
+        let allowed_symlink = dest_is_symlink && is_recorded_staged_entry(staged_map, slot, &dest);
         if !dest_resolves_inside && !allowed_symlink {
             return Err(Error::ManifestValidation(format!(
                 "inputs.{slot}: path '{}' escapes the Protocol directory via a symbolic link",
                 spec.path
             )));
         }
-        if !dest_is_symlink && staged_map.remove(slot).is_some() {
+        if !is_recorded_staged_entry(staged_map, slot, &dest) && staged_map.remove(slot).is_some() {
             *staged_dirty = true;
         }
         match std::fs::metadata(&dest) {
@@ -16312,6 +16435,280 @@ steps:
     }
 
     #[test]
+    fn runner_refuses_overwriting_preexisting_user_inputs_and_allows_restaging_arc_staged_inputs() {
+        let ext = tempfile::tempdir().unwrap();
+        let ext_file1 = ext.path().join("notes_1.csv");
+        let ext_file2 = ext.path().join("notes_2.csv");
+        let ext_parts1 = ext.path().join("parts_1");
+        let ext_parts2 = ext.path().join("parts_2");
+        fs::write(&ext_file1, "ext-1\n").unwrap();
+        fs::write(&ext_file2, "ext-2\n").unwrap();
+        fs::create_dir_all(&ext_parts1).unwrap();
+        fs::write(ext_parts1.join("p.txt"), "p1\n").unwrap();
+        fs::create_dir_all(&ext_parts2).unwrap();
+        fs::write(ext_parts2.join("p.txt"), "p2\n").unwrap();
+
+        // 1. Pre-existing user-authored directory AND file at input paths must be refused and kept intact.
+        let user_proto = tempfile::tempdir().unwrap();
+        setup_project(
+            user_proto.path(),
+            "\
+name: protect_user
+db: build/p.duckdb
+inputs:
+  notes:
+    path: data/notes.csv
+  parts:
+    path: data/parts/
+    kind: directory
+steps:
+  - name: s
+    command: echo ok
+",
+            &[
+                ("data/notes.csv", "user-notes-keep\n"),
+                ("data/parts/keep.txt", "user-dir-keep\n"),
+            ],
+        );
+        let engine = MockEngine::new();
+        let state = MockStateBackend::new();
+        let err_file = run_with_overrides(
+            user_proto.path(),
+            &engine,
+            &state,
+            false,
+            &[],
+            false,
+            false,
+            AssetRunOptions::default(),
+            None,
+            RunOverrides {
+                inputs: vec![
+                    ("notes".to_string(), ext_file1.clone()),
+                    ("parts".to_string(), ext_parts1.clone()),
+                ],
+                ..Default::default()
+            },
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err_file.contains("notes.csv"), "{err_file}");
+        assert!(engine.calls.borrow().is_empty());
+        assert_eq!(
+            fs::read_to_string(user_proto.path().join("data/notes.csv")).unwrap(),
+            "user-notes-keep\n"
+        );
+        assert_eq!(
+            fs::read_to_string(user_proto.path().join("data/parts/keep.txt")).unwrap(),
+            "user-dir-keep\n"
+        );
+
+        // If notes is supplied with same canonical path (not recorded in staged-inputs.json),
+        // parts alone still refuses and leaves data/parts/keep.txt untouched.
+        let err_dir = run_with_overrides(
+            user_proto.path(),
+            &engine,
+            &state,
+            false,
+            &[],
+            false,
+            false,
+            AssetRunOptions::default(),
+            None,
+            RunOverrides {
+                inputs: vec![
+                    (
+                        "notes".to_string(),
+                        user_proto.path().join("data/notes.csv"),
+                    ),
+                    ("parts".to_string(), ext_parts1.clone()),
+                ],
+                ..Default::default()
+            },
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err_dir.contains("parts"), "{err_dir}");
+        assert_eq!(
+            fs::read_to_string(user_proto.path().join("data/parts/keep.txt")).unwrap(),
+            "user-dir-keep\n"
+        );
+        // Same-canonical user file must NOT have been recorded into staged-inputs.json, so
+        // removing data/parts and passing --input notes=<ext> next still protects data/notes.csv.
+        fs::remove_dir_all(user_proto.path().join("data/parts")).unwrap();
+        let err_still_protected = run_with_overrides(
+            user_proto.path(),
+            &engine,
+            &state,
+            false,
+            &[],
+            false,
+            false,
+            AssetRunOptions::default(),
+            None,
+            RunOverrides {
+                inputs: vec![
+                    ("notes".to_string(), ext_file1.clone()),
+                    ("parts".to_string(), ext_parts1.clone()),
+                ],
+                ..Default::default()
+            },
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err_still_protected.contains("notes.csv"),
+            "{err_still_protected}"
+        );
+        assert_eq!(
+            fs::read_to_string(user_proto.path().join("data/notes.csv")).unwrap(),
+            "user-notes-keep\n"
+        );
+
+        // 2. Arc-staged hardlink and symlink CAN be re-staged on a second run, and legacy string
+        //    entries in staged-inputs.json still read cleanly.
+        let staged_proto = tempfile::tempdir().unwrap();
+        setup_project(
+            staged_proto.path(),
+            "\
+name: restage
+db: build/r.duckdb
+inputs:
+  notes:
+    path: data/notes.csv
+  parts:
+    path: data/parts/
+    kind: directory
+steps:
+  - name: s
+    command: echo ok
+",
+            &[],
+        );
+        let engine_s = MockEngine::new();
+        let state_s = MockStateBackend::new();
+        run_with_overrides(
+            staged_proto.path(),
+            &engine_s,
+            &state_s,
+            false,
+            &[],
+            false,
+            false,
+            AssetRunOptions::default(),
+            None,
+            RunOverrides {
+                inputs: vec![
+                    ("notes".to_string(), ext_file1.clone()),
+                    ("parts".to_string(), ext_parts1.clone()),
+                ],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read_to_string(staged_proto.path().join("data/notes.csv")).unwrap(),
+            "ext-1\n"
+        );
+        assert_eq!(
+            fs::read_to_string(staged_proto.path().join("data/parts/p.txt")).unwrap(),
+            "p1\n"
+        );
+        let staged_map = read_staged_inputs(staged_proto.path());
+        assert!(matches!(
+            staged_map.get("notes"),
+            Some(StagedInputRecord::Hardlink { .. })
+        ));
+        assert!(matches!(
+            staged_map.get("parts"),
+            Some(StagedInputRecord::Symlink { .. })
+        ));
+
+        // Omitted --input on an intermediate run keeps staged-inputs.json entries intact.
+        run_with_overrides(
+            staged_proto.path(),
+            &engine_s,
+            &state_s,
+            false,
+            &[],
+            false,
+            false,
+            AssetRunOptions::default(),
+            None,
+            RunOverrides::default(),
+        )
+        .unwrap();
+
+        // Second run with new --input targets replaces both hardlinked file and symlinked dir.
+        run_with_overrides(
+            staged_proto.path(),
+            &engine_s,
+            &state_s,
+            false,
+            &[],
+            false,
+            false,
+            AssetRunOptions::default(),
+            None,
+            RunOverrides {
+                inputs: vec![
+                    ("notes".to_string(), ext_file2.clone()),
+                    ("parts".to_string(), ext_parts2.clone()),
+                ],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read_to_string(staged_proto.path().join("data/notes.csv")).unwrap(),
+            "ext-2\n"
+        );
+        assert_eq!(
+            fs::read_to_string(staged_proto.path().join("data/parts/p.txt")).unwrap(),
+            "p2\n"
+        );
+        // Original ext_file1 untouched.
+        assert_eq!(fs::read_to_string(&ext_file1).unwrap(), "ext-1\n");
+
+        // Replacing the staged hardlink manually with a user-authored file refuses on next --input.
+        let staged_notes = staged_proto.path().join("data/notes.csv");
+        fs::remove_file(&staged_notes).unwrap();
+        fs::write(&staged_notes, "user-replacement-contents\n").unwrap();
+        let err_replaced = run_with_overrides(
+            staged_proto.path(),
+            &engine_s,
+            &state_s,
+            false,
+            &[],
+            false,
+            false,
+            AssetRunOptions::default(),
+            None,
+            RunOverrides {
+                inputs: vec![("notes".to_string(), ext_file1.clone())],
+                ..Default::default()
+            },
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err_replaced.contains("notes.csv"), "{err_replaced}");
+        assert_eq!(
+            fs::read_to_string(&staged_notes).unwrap(),
+            "user-replacement-contents\n"
+        );
+
+        // Legacy bare-string entry in staged-inputs.json deserialises as Symlink.
+        let legacy: std::collections::BTreeMap<String, StagedInputRecord> =
+            serde_json::from_str(r#"{"parts": "/tmp/old_parts"}"#).unwrap();
+        assert_eq!(
+            legacy.get("parts"),
+            Some(&StagedInputRecord::Symlink {
+                target: "/tmp/old_parts".to_string()
+            })
+        );
+    }
+
+    #[test]
     fn runner_refuses_overlapping_ancestor_or_descendant_input_without_destroying_data() {
         // 1. Supplying a subdirectory of an existing real destination directory
         // (--input parts=build/parts/2024 when build/parts/2024/data.csv exists) must error
@@ -17481,6 +17878,101 @@ steps:
                 "public_record must fail closed on surviving sensitive secret {leaked_val}"
             );
         }
+    }
+
+    #[cfg(feature = "http-fetch")]
+    #[test]
+    fn forwarded_secret_names_scrub_undeclared_stdin_secrets_across_contract_stream_and_public_record()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let secret = "non-secret-named-forwarded-val-1234";
+        setup_project(
+            dir.path(),
+            "\
+name: fwd_child
+db: build/c.duckdb
+params:
+  note:
+    type: string
+    default: none
+steps:
+  - name: cmd_step
+    command: echo ok
+",
+            &[],
+        );
+        let input = crate::secrets::SecretInput::from_stdin_reader(
+            format!(r#"{{"CUSTOM_FWD_SETTING": "{secret}"}}"#).as_bytes(),
+        )
+        .unwrap();
+        let engine = MockEngine::new();
+        let state = MockStateBackend::new();
+        let mut scrubber_slot = None;
+        run_with_overrides_and_scrubber(
+            dir.path(),
+            &engine,
+            &state,
+            true,
+            &[("note".to_string(), format!("carries-{secret}-inline"))],
+            false,
+            false,
+            AssetRunOptions::default(),
+            None,
+            RunOverrides {
+                forwarded_secret_names: vec!["CUSTOM_FWD_SETTING".to_string()],
+                ..Default::default()
+            },
+            Some(input),
+            Some(&mut scrubber_slot),
+        )
+        .unwrap();
+
+        let scrubber = scrubber_slot.expect("scrubber populated");
+        assert!(
+            scrubber.values().iter().any(|v| v == secret),
+            "forwarded secret must enter child scrubber even when undeclared: {:?}",
+            scrubber.values()
+        );
+
+        let calls = engine.calls.borrow();
+        let cmd_env = match &calls[0] {
+            MockCall::Command { env, .. } => env,
+            other => panic!("expected command call, got {other:?}"),
+        };
+        assert!(
+            !cmd_env.contains_key("CUSTOM_FWD_SETTING"),
+            "unrelated command step must not receive forwarded secret in env"
+        );
+
+        let run_log =
+            fs::read_to_string(dir.path().join("build/.arcform/runs/run-1.json")).unwrap();
+        assert!(
+            !run_log.contains(secret),
+            "run log leaked secret:\n{run_log}"
+        );
+        assert!(
+            run_log.contains("carries-***REDACTED***-inline"),
+            "run log should redact forwarded secret:\n{run_log}"
+        );
+
+        let stream_log =
+            fs::read_to_string(dir.path().join("build/.arcform/runs/run-1.jsonl")).unwrap();
+        assert!(
+            !stream_log.contains(secret),
+            "jsonl stream leaked secret:\n{stream_log}"
+        );
+
+        let leaked = serde_json::json!({ "run": { "note": format!("leak {secret}") } });
+        assert!(
+            public_record(
+                leaked.to_string().as_bytes(),
+                dir.path(),
+                scrubber.values(),
+                false
+            )
+            .is_err(),
+            "public_record must fail closed on undeclared forwarded secret"
+        );
     }
 
     #[test]

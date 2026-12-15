@@ -570,6 +570,7 @@ pub struct RunStream {
     file: Option<std::fs::File>,
     /// The run's target, named on the `run_complete` line when there is one.
     target: Option<String>,
+    scrubber: Option<crate::secrets::SecretScrubber>,
 }
 
 impl RunStream {
@@ -581,7 +582,11 @@ impl RunStream {
             .append(true)
             .open(path)
             .ok();
-        RunStream { file, target: None }
+        RunStream {
+            file,
+            target: None,
+            scrubber: None,
+        }
     }
 
     /// Name `target` on the stream's `run_complete` line.
@@ -590,9 +595,20 @@ impl RunStream {
         self
     }
 
+    /// Attach a [`crate::secrets::SecretScrubber`] so every written JSONL line is scrubbed.
+    pub(crate) fn with_scrubber(mut self, scrubber: crate::secrets::SecretScrubber) -> Self {
+        self.scrubber = Some(scrubber);
+        self
+    }
+
+    /// Update the [`crate::secrets::SecretScrubber`] applied to subsequent JSONL lines.
+    pub(crate) fn set_scrubber(&mut self, scrubber: crate::secrets::SecretScrubber) {
+        self.scrubber = Some(scrubber);
+    }
+
     /// Record that `step` finished in `state` (`"success"`/`"failed"`/`"skipped"`).
     pub fn step(&mut self, step: &str, state: &str) {
-        self.write_line(&serde_json::json!({
+        self.write_line(serde_json::json!({
             "step": step,
             "state": state,
             "ts": now_iso(),
@@ -609,10 +625,13 @@ impl RunStream {
         if let Some(target) = &self.target {
             line["target"] = serde_json::json!(target);
         }
-        self.write_line(&line);
+        self.write_line(line);
     }
 
-    fn write_line(&mut self, value: &serde_json::Value) {
+    fn write_line(&mut self, mut value: serde_json::Value) {
+        if let Some(ref scrubber) = self.scrubber {
+            scrubber.scrub_json_values(&mut value);
+        }
         if let Some(file) = self.file.as_mut() {
             let _ = writeln!(file, "{value}");
             let _ = file.flush();

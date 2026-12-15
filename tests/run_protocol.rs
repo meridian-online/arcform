@@ -334,6 +334,213 @@ steps:
 }
 
 #[test]
+fn standalone_input_protects_user_files_allows_restaging_and_subflow_overrides_sample_inputs() {
+    let root = tempfile::tempdir().unwrap();
+    let db_dir = root.path().join("arc-db");
+    let ext = root.path().join("ext");
+    write_files(
+        &ext,
+        &[
+            ("notes_1.csv", "id,note\n1,ext1\n"),
+            ("notes_2.csv", "id,note\n2,ext2\n"),
+            ("parts_1/p.txt", "ext-part-1\n"),
+            ("parts_2/p.txt", "ext-part-2\n"),
+        ],
+    );
+
+    // 1. Pre-existing real directory (data/parts/keep.txt) AND pre-existing real file (data/notes.csv)
+    //    cause `arc run --input` to REFUSE and leave both untouched on disk.
+    let user_proto = root.path().join("user_proto");
+    write_files(
+        &user_proto,
+        &[
+            (
+                "arcform.yaml",
+                "\
+name: user_proto
+inputs:
+  notes:
+    path: data/notes.csv
+  parts:
+    path: data/parts/
+    kind: directory
+steps:
+  - name: s
+    command: echo ran > build/ran.txt
+    produces: [build/ran.txt]
+",
+            ),
+            ("data/notes.csv", "id,note\n0,user-keep\n"),
+            ("data/parts/keep.txt", "user-dir-keep\n"),
+        ],
+    );
+    let notes_arg = format!("notes={}", ext.join("notes_1.csv").display());
+    let parts_arg = format!("parts={}", ext.join("parts_1").display());
+    let (code, stdout, stderr) = run_arc(
+        &user_proto,
+        &db_dir,
+        &["run", "--input", &notes_arg, "--input", &parts_arg],
+        &[],
+        &[],
+    );
+    assert_ne!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(stderr.contains("notes.csv"), "stderr:\n{stderr}");
+    assert!(!user_proto.join("build/ran.txt").exists());
+    assert_eq!(
+        std::fs::read_to_string(user_proto.join("data/notes.csv")).unwrap(),
+        "id,note\n0,user-keep\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(user_proto.join("data/parts/keep.txt")).unwrap(),
+        "user-dir-keep\n"
+    );
+
+    // Even when `notes` matches its own in-place path, `parts` still refuses and leaves `data/parts/keep.txt` intact.
+    let (code, stdout, stderr) = run_arc(
+        &user_proto,
+        &db_dir,
+        &[
+            "run",
+            "--input",
+            "notes=data/notes.csv",
+            "--input",
+            &parts_arg,
+        ],
+        &[],
+        &[],
+    );
+    assert_ne!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(stderr.contains("data/parts"), "stderr:\n{stderr}");
+    assert_eq!(
+        std::fs::read_to_string(user_proto.join("data/parts/keep.txt")).unwrap(),
+        "user-dir-keep\n"
+    );
+
+    // 2. Previously arc-staged file (hardlink) AND directory (symlink) CAN be re-staged on a second run.
+    let staged_proto = root.path().join("staged_proto");
+    write_files(
+        &staged_proto,
+        &[(
+            "arcform.yaml",
+            "\
+name: staged_proto
+inputs:
+  notes:
+    path: data/notes.csv
+  parts:
+    path: data/parts/
+    kind: directory
+steps:
+  - name: s
+    command: \"cat data/notes.csv data/parts/p.txt > build/seen.txt\"
+    depends_on: [data/notes.csv, data/parts/]
+    produces: [build/seen.txt]
+",
+        )],
+    );
+    let (code, stdout, stderr) = run_arc(
+        &staged_proto,
+        &db_dir,
+        &["run", "--input", &notes_arg, "--input", &parts_arg],
+        &[],
+        &[],
+    );
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert_eq!(
+        std::fs::read_to_string(staged_proto.join("build/seen.txt")).unwrap(),
+        "id,note\n1,ext1\next-part-1\n"
+    );
+
+    let notes_arg2 = format!("notes={}", ext.join("notes_2.csv").display());
+    let parts_arg2 = format!("parts={}", ext.join("parts_2").display());
+    let (code, stdout, stderr) = run_arc(
+        &staged_proto,
+        &db_dir,
+        &["run", "--input", &notes_arg2, "--input", &parts_arg2],
+        &[],
+        &[],
+    );
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert_eq!(
+        std::fs::read_to_string(staged_proto.join("build/seen.txt")).unwrap(),
+        "id,note\n2,ext2\next-part-2\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(ext.join("notes_1.csv")).unwrap(),
+        "id,note\n1,ext1\n"
+    );
+
+    // 3. `run_protocol@1` overriding a child that keeps checked-in sample file & dir at its
+    //    `inputs:` paths succeeds, feeds the parent's data, and leaves child source_dir untouched.
+    let child = root.path().join("child_with_samples");
+    let parent = root.path().join("parent_overriding_samples");
+    write_files(
+        &child,
+        &[
+            (
+                "arcform.yaml",
+                "\
+name: child_with_samples
+inputs:
+  raw:
+    path: data/raw.csv
+  parts:
+    path: data/parts/
+    kind: directory
+    required: false
+outputs:
+  - build/child_seen.txt
+steps:
+  - name: read_inputs
+    command: \"cat data/raw.csv > build/child_seen.txt; if [ -f data/parts/p.txt ]; then cat data/parts/p.txt >> build/child_seen.txt; fi\"
+    depends_on: [data/raw.csv, data/parts/]
+    produces: [build/child_seen.txt]
+",
+            ),
+            ("data/raw.csv", "child-sample-csv\n"),
+            ("data/parts/sample.txt", "child-sample-dir\n"),
+        ],
+    );
+    write_files(
+        &parent,
+        &[
+            (
+                "arcform.yaml",
+                "\
+name: parent_overriding_samples
+steps:
+  - name: call_child
+    op: run_protocol@1
+    with:
+      protocol: ../child_with_samples
+      inputs:
+        raw: data/parent_raw.csv
+        parts: data/parent_parts/
+      outputs:
+        build/child_seen.txt: build/parent_seen.txt
+",
+            ),
+            ("data/parent_raw.csv", "parent-real-csv\n"),
+            ("data/parent_parts/p.txt", "parent-real-dir\n"),
+        ],
+    );
+    let (code, stdout, stderr) = run_arc(&parent, &db_dir, &["run"], &[], &[]);
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert_eq!(
+        std::fs::read_to_string(parent.join("build/parent_seen.txt")).unwrap(),
+        "parent-real-csv\nparent-real-dir\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(child.join("data/raw.csv")).unwrap(),
+        "child-sample-csv\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(child.join("data/parts/sample.txt")).unwrap(),
+        "child-sample-dir\n"
+    );
+}
+
+#[test]
 fn local_subflow_exchanges_files_is_incremental_and_leaves_source_untouched() {
     let root = tempfile::tempdir().unwrap();
     let db_dir = root.path().join("arc-db");
@@ -1188,13 +1395,31 @@ fn clean_env_blocks_parent_dotenv_and_forwards_explicit_secrets_only() {
                 "arcform.yaml",
                 "\
 name: child_env
+secrets:
+  api:
+    type: bearer
+    env:
+      token: FWD_PROC_SECRET
 outputs:
+  - build/unrequested_dump.txt
   - build/env_dump.txt
+  - build/sql_secret_count.txt
 steps:
-  - name: dump
+  - name: dump_unrequested
+    command: \"printf '%s|%s|%s|%s' \\\"${PARENT_DOTENV_SECRET:-unset}\\\" \\\"${UNLISTED_PROC_VAR:-unset}\\\" \\\"${FWD_DOTENV_SECRET:-unset}\\\" \\\"${FWD_PROC_SECRET:-unset}\\\" > build/unrequested_dump.txt\"
+    produces: [build/unrequested_dump.txt]
+  - name: dump_requested
     command: \"printf '%s|%s|%s|%s' \\\"${PARENT_DOTENV_SECRET:-unset}\\\" \\\"${UNLISTED_PROC_VAR:-unset}\\\" \\\"${FWD_DOTENV_SECRET:-unset}\\\" \\\"${FWD_PROC_SECRET:-unset}\\\" > build/env_dump.txt\"
+    secrets: [FWD_DOTENV_SECRET, FWD_PROC_SECRET]
     produces: [build/env_dump.txt]
+  - name: check_sql_secret
+    sql: models/check_secret.sql
+    secrets: [api]
 ",
+            ),
+            (
+                "models/check_secret.sql",
+                "COPY (SELECT count(*) AS n FROM duckdb_secrets() WHERE name = 'api') TO 'build/sql_secret_count.txt' (FORMAT csv, HEADER false);\n",
             ),
         ],
     );
@@ -1212,7 +1437,9 @@ steps:
       secrets:
 {secrets}
       outputs:
+        build/unrequested_dump.txt: build/unrequested_dump.txt
         build/env_dump.txt: build/env_dump.txt
+        build/sql_secret_count.txt: build/sql_secret_count.txt
 "
         )
     };
@@ -1241,11 +1468,32 @@ steps:
         &[],
     );
     assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    // Unrelated command step does NOT see parent dotenv, unlisted process vars, or forwarded secrets.
+    let unrequested = std::fs::read_to_string(parent.join("build/unrequested_dump.txt")).unwrap();
+    assert_eq!(unrequested, "unset|unset|unset|unset");
+    // Step explicitly declaring secrets receives forwarded secrets from --secrets-stdin, never parent dotenv/unlisted vars.
     let dumped = std::fs::read_to_string(parent.join("build/env_dump.txt")).unwrap();
     assert_eq!(dumped, "unset|unset|dotenv_val_ok|proc_val_ok");
+    // DuckDB SQL step declaring secrets: [api] materialises TEMP SECRET from --secrets-stdin.
+    let sql_cnt = std::fs::read_to_string(parent.join("build/sql_secret_count.txt")).unwrap();
+    assert_eq!(sql_cnt.trim(), "1");
+
+    // Child's own run log and .jsonl stream never leak forwarded secrets.
+    let work_dir = subflow_work_dir(&parent, "call_child");
+    let child_logs = run_log_paths(&work_dir);
+    assert_eq!(child_logs.len(), 1);
+    let child_json = std::fs::read_to_string(&child_logs[0]).unwrap();
+    assert!(
+        !child_json.contains("dotenv_val_ok") && !child_json.contains("proc_val_ok"),
+        "child run log leaked secret:\n{child_json}"
+    );
+    let child_jsonl = std::fs::read_to_string(child_logs[0].with_extension("jsonl")).unwrap();
+    assert!(
+        !child_jsonl.contains("dotenv_val_ok") && !child_jsonl.contains("proc_val_ok"),
+        "child .jsonl stream leaked secret:\n{child_jsonl}"
+    );
 
     // Missing listed secret fails before spawning child, naming only the variable name.
-    let work_dir = subflow_work_dir(&parent, "call_child");
     let logs_before = run_log_paths(&work_dir).len();
     std::fs::write(
         parent.join("arcform.yaml"),

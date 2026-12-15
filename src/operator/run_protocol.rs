@@ -23,7 +23,7 @@ use crate::manifest::{
 use crate::subflow::{
     ProtocolRef, SUBFLOW_DEPTH_ENV, SUBFLOW_STACK_ENV, canonicalize_inside, check_cycle_and_depth,
     hand_back_output_zero_copy, parse_protocol_ref, resolve_protocol, step_workspace_key,
-    sync_authored_files,
+    sync_authored_files_excluding,
 };
 
 const NAME: &str = "run_protocol";
@@ -281,13 +281,39 @@ impl Operator for RunProtocol {
         let canon_work_dir = canonicalize_inside(ctx.dir, &work_dir_raw)?;
         let canon_db_dir = canonicalize_inside(ctx.dir, &db_dir_raw)?;
         std::fs::create_dir_all(&canon_db_dir)?;
-        sync_authored_files(&resolved.source_dir, &canon_work_dir, &child_manifest)?;
+        let supplied_child_input_paths: BTreeSet<String> = cfg
+            .inputs
+            .keys()
+            .filter_map(|slot| {
+                child_manifest
+                    .inputs
+                    .get(slot)
+                    .map(|spec| normalize_declared_path(&spec.path))
+            })
+            .filter(|p| !p.is_empty() && p != ".")
+            .collect();
+        sync_authored_files_excluding(
+            &resolved.source_dir,
+            &canon_work_dir,
+            &child_manifest,
+            &supplied_child_input_paths,
+        )?;
         let canon_work_dir = canonicalize_inside(ctx.dir, &work_dir_raw)?;
         let canon_db_dir = canonicalize_inside(ctx.dir, &db_dir_raw)?;
         let child_db_path = canon_db_dir.join(format!("{}.duckdb", child_manifest.name));
 
         let child_runs_dir = contract::runs_dir(&canon_work_dir);
         let existing_logs = snapshot_run_log_names(&child_runs_dir);
+
+        let forwarded_secret_names: Vec<String> = {
+            let mut seen = BTreeSet::new();
+            resolved_secrets
+                .iter()
+                .filter(|(name, _)| seen.insert(name.as_str()))
+                .map(|(name, _)| name.clone())
+                .collect()
+        };
+        let stdin_payload = build_secrets_stdin_payload(&resolved_secrets)?;
 
         let mut cmd = build_child_command(ChildCommandSpec {
             executable: &crate::shell::arc_executable(),
@@ -296,7 +322,7 @@ impl Operator for RunProtocol {
             source_dir: &resolved.source_dir,
             cfg: &cfg,
             resolved_inputs: &resolved_inputs,
-            resolved_secrets: &resolved_secrets,
+            forwarded_secret_names: &forwarded_secret_names,
             next_stack: &next_stack,
             next_depth,
             force: ctx.force,
@@ -306,7 +332,8 @@ impl Operator for RunProtocol {
             assets: ctx.assets,
         });
 
-        let (status, stderr_tail) = execute_child_command(&mut cmd, ctx.timeout, ctx.step_name)?;
+        let (status, stderr_tail) =
+            execute_child_command(&mut cmd, stdin_payload, ctx.timeout, ctx.step_name)?;
 
         finalize_child_run_with_scrubber(
             ctx,
@@ -539,7 +566,7 @@ struct ChildCommandSpec<'a> {
     source_dir: &'a Path,
     cfg: &'a RunProtocolConfig,
     resolved_inputs: &'a [(String, PathBuf)],
-    resolved_secrets: &'a [(String, String)],
+    forwarded_secret_names: &'a [String],
     next_stack: &'a str,
     next_depth: usize,
     force: bool,
@@ -547,6 +574,25 @@ struct ChildCommandSpec<'a> {
     no_publish: bool,
     offline: bool,
     assets: crate::local_assets::run_plan::AssetRunOptions,
+}
+
+fn build_secrets_stdin_payload(resolved_secrets: &[(String, String)]) -> Result<Option<Vec<u8>>> {
+    if resolved_secrets.is_empty() {
+        return Ok(None);
+    }
+    let map: BTreeMap<&str, &str> = resolved_secrets
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    let bytes = serde_json::to_vec(&map).map_err(|_| {
+        Error::InvalidSecretsInput("failed to serialise forwarded secrets payload".to_string())
+    })?;
+    if bytes.len() > crate::secrets::MAX_SECRETS_INPUT_BYTES {
+        return Err(Error::InvalidSecretsInput(
+            "forwarded secrets payload exceeds the 1 MiB limit".to_string(),
+        ));
+    }
+    Ok(Some(bytes))
 }
 
 fn build_child_command(spec: ChildCommandSpec<'_>) -> Command {
@@ -590,15 +636,18 @@ fn build_child_command(spec: ChildCommandSpec<'_>) -> Command {
     for (slot, path) in spec.resolved_inputs {
         cmd.arg(format!("--input={slot}={}", path.display()));
     }
+    if !spec.forwarded_secret_names.is_empty() {
+        cmd.arg("--secrets-stdin");
+        for name in spec.forwarded_secret_names {
+            cmd.arg(format!("--forwarded-secret={name}"));
+        }
+    }
 
     cmd.env_clear();
     for var in ALLOWED_ENV_VARS {
         if let Some(val) = std::env::var_os(var) {
             cmd.env(var, val);
         }
-    }
-    for (name, val) in spec.resolved_secrets {
-        cmd.env(name, val);
     }
     if offline {
         cmd.env("ARCFORM_OFFLINE", "1");
@@ -613,17 +662,32 @@ fn build_child_command(spec: ChildCommandSpec<'_>) -> Command {
 
 fn execute_child_command(
     cmd: &mut Command,
+    stdin_payload: Option<Vec<u8>>,
     timeout: Option<Duration>,
     step_name: &str,
 ) -> Result<(ExitStatus, String)> {
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped());
+    if stdin_payload.is_some() {
+        cmd.stdin(Stdio::piped());
+    } else {
+        cmd.stdin(Stdio::null());
+    }
+    cmd.stdout(Stdio::null()).stderr(Stdio::piped());
 
     let mut child = cmd.spawn().map_err(|e| Error::StepExecution {
         step: step_name.to_string(),
         source: e,
     })?;
+
+    let stdin_writer = if let (Some(payload), Some(mut pipe)) = (stdin_payload, child.stdin.take())
+    {
+        Some(std::thread::spawn(move || {
+            use std::io::Write;
+            let _ = pipe.write_all(&payload);
+            drop(pipe);
+        }))
+    } else {
+        None
+    };
 
     let tail = Arc::new(Mutex::new(std::collections::VecDeque::<u8>::with_capacity(
         STDERR_TAIL_BYTES,
@@ -653,6 +717,9 @@ fn execute_child_command(
     }
 
     let status = crate::engine::wait_with_timeout(&mut child, timeout, step_name)?;
+    if let Some(writer) = stdin_writer {
+        let _ = writer.join();
+    }
 
     let deadline = Instant::now() + STDERR_GRACE;
     let remaining = deadline.saturating_duration_since(Instant::now());
@@ -1584,6 +1651,7 @@ allow_publish: false
         ))
         .unwrap();
 
+        let forwarded_names = vec!["MY_API_KEY".to_string()];
         let cmd = build_child_command(ChildCommandSpec {
             executable: Path::new("/bin/arc"),
             work_dir: &work_dir,
@@ -1591,7 +1659,7 @@ allow_publish: false
             source_dir: &source_dir,
             cfg: &cfg,
             resolved_inputs: &[("hts_json".to_string(), input_path.clone())],
-            resolved_secrets: &[("MY_API_KEY".to_string(), "secret_xyz".to_string())],
+            forwarded_secret_names: &forwarded_names,
             next_stack: "/a\x1f/b",
             next_depth: 1,
             force: true,
@@ -1631,6 +1699,24 @@ allow_publish: false
             args.contains(&format!("--input=hts_json={}", input_path.display())),
             "{args:?}"
         );
+        assert!(args.contains(&"--secrets-stdin".to_string()), "{args:?}");
+        assert!(
+            args.contains(&"--forwarded-secret=MY_API_KEY".to_string()),
+            "{args:?}"
+        );
+
+        let payload =
+            build_secrets_stdin_payload(&[("MY_API_KEY".to_string(), "secret_xyz".to_string())])
+                .unwrap()
+                .expect("non-empty secrets payload");
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&payload).unwrap(),
+            serde_json::json!({"MY_API_KEY": "secret_xyz"})
+        );
+        assert!(
+            build_secrets_stdin_payload(&[]).unwrap().is_none(),
+            "empty secrets must produce no stdin payload"
+        );
 
         let envs: BTreeMap<String, Option<String>> = cmd
             .get_envs()
@@ -1641,9 +1727,13 @@ allow_publish: false
                 )
             })
             .collect();
-        assert_eq!(
-            envs.get("MY_API_KEY"),
-            Some(&Some("secret_xyz".to_string()))
+        assert!(
+            !envs.contains_key("MY_API_KEY"),
+            "forwarded secret must never enter child cmd env: {envs:?}"
+        );
+        assert!(
+            !args.iter().any(|a| a.contains("secret_xyz")),
+            "forwarded secret value must never appear in cmd args: {args:?}"
         );
         assert_eq!(envs.get("ARCFORM_OFFLINE"), Some(&Some("1".to_string())));
         assert_eq!(
@@ -1669,7 +1759,7 @@ allow_publish: false
             source_dir: &source_dir,
             cfg: &pub_cfg,
             resolved_inputs: &[],
-            resolved_secrets: &[],
+            forwarded_secret_names: &[],
             next_stack: "/a\x1f/b",
             next_depth: 1,
             force: false,
@@ -1719,7 +1809,7 @@ allow_publish: false
             source_dir: &source_dir,
             cfg: &cfg,
             resolved_inputs: &[],
-            resolved_secrets: &[],
+            forwarded_secret_names: &[],
             next_stack: "/a",
             next_depth: 1,
             force: false,
@@ -1767,7 +1857,7 @@ allow_publish: false
             source_dir: &source_dir,
             cfg: &cfg,
             resolved_inputs: &[],
-            resolved_secrets: &[],
+            forwarded_secret_names: &[],
             next_stack: "/a",
             next_depth: 1,
             force: false,
@@ -1791,6 +1881,10 @@ allow_publish: false
                 "{default_args:?}"
             );
         }
+        assert!(
+            !default_args.contains(&"--secrets-stdin".to_string()),
+            "{default_args:?}"
+        );
         assert!(
             !default_cmd
                 .get_envs()
@@ -2163,6 +2257,7 @@ allow_publish: false
         sleep_cmd.arg("-c").arg("sleep 5");
         let err = execute_child_command(
             &mut sleep_cmd,
+            None,
             Some(Duration::from_millis(100)),
             "slow_subflow",
         )
@@ -2173,10 +2268,22 @@ allow_publish: false
         noisy_cmd
             .arg("-c")
             .arg("head -c 8192 /dev/zero | tr '\\0' 'x' >&2; printf 'TAIL_MARKER\\n' >&2; exit 3");
-        let (status, tail) = execute_child_command(&mut noisy_cmd, None, "noisy").unwrap();
+        let (status, tail) = execute_child_command(&mut noisy_cmd, None, None, "noisy").unwrap();
         assert_eq!(status.code(), Some(3));
         assert!(tail.len() <= STDERR_TAIL_BYTES, "len={}", tail.len());
         assert!(tail.ends_with("TAIL_MARKER\n"), "{tail}");
+
+        let mut stdin_cmd = Command::new("sh");
+        stdin_cmd.arg("-c").arg("cat >&2");
+        let (status, echoed) = execute_child_command(
+            &mut stdin_cmd,
+            Some(br#"{"TOKEN":"abc12345"}"#.to_vec()),
+            None,
+            "stdin_pipe",
+        )
+        .unwrap();
+        assert!(status.success());
+        assert_eq!(echoed, r#"{"TOKEN":"abc12345"}"#);
     }
 
     #[test]

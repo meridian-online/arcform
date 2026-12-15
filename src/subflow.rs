@@ -385,9 +385,14 @@ pub(crate) fn excluded_db_paths(manifest: &Manifest) -> BTreeSet<String> {
 struct ExclusionScope {
     prefix: String,
     excluded_dbs: BTreeSet<String>,
+    extra_excluded: BTreeSet<String>,
 }
 
-fn is_excluded_within_root(rel: &str, excluded_dbs: &BTreeSet<String>) -> bool {
+fn is_excluded_within_root(
+    rel: &str,
+    excluded_dbs: &BTreeSet<String>,
+    extra_excluded: &BTreeSet<String>,
+) -> bool {
     if rel == "build"
         || rel.starts_with("build/")
         || rel == ".git"
@@ -399,7 +404,15 @@ fn is_excluded_within_root(rel: &str, excluded_dbs: &BTreeSet<String>) -> bool {
     if rel.split('/').any(|seg| seg.starts_with(".env")) {
         return true;
     }
-    excluded_dbs.contains(rel)
+    if excluded_dbs.contains(rel) {
+        return true;
+    }
+    extra_excluded.iter().any(|p| {
+        rel == p
+            || (rel.len() > p.len()
+                && rel.starts_with(p.as_str())
+                && rel.as_bytes()[p.len()] == b'/')
+    })
 }
 
 fn is_excluded_in_scopes(rel: &str, scopes: &[ExclusionScope]) -> bool {
@@ -412,7 +425,7 @@ fn is_excluded_in_scopes(rel: &str, scopes: &[ExclusionScope]) -> bool {
         };
         if let Some(local) = local_rel
             && !local.is_empty()
-            && is_excluded_within_root(local, &scope.excluded_dbs)
+            && is_excluded_within_root(local, &scope.excluded_dbs, &scope.extra_excluded)
         {
             return true;
         }
@@ -448,6 +461,7 @@ fn read_nested_manifest_dbs(dir: &Path) -> Result<Option<BTreeSet<String>>> {
 fn is_excluded_canonical_target(
     canon_source: &Path,
     top_excluded_dbs: &BTreeSet<String>,
+    top_extra_excluded: &BTreeSet<String>,
     canon_target: &Path,
 ) -> Result<bool> {
     let Ok(rel_from_source) = canon_target.strip_prefix(canon_source) else {
@@ -459,12 +473,13 @@ fn is_excluded_canonical_target(
     if top_rel.is_empty() {
         return Ok(false);
     }
-    if is_excluded_within_root(&top_rel, top_excluded_dbs) {
+    if is_excluded_within_root(&top_rel, top_excluded_dbs, top_extra_excluded) {
         return Ok(true);
     }
 
     let components: Vec<_> = rel_from_source.components().collect();
     let mut anc = canon_source.to_path_buf();
+    let empty_extra = BTreeSet::new();
     for (idx, comp) in components
         .iter()
         .enumerate()
@@ -476,7 +491,7 @@ fn is_excluded_canonical_target(
             let sub_rel_str = sub_rel
                 .to_string_lossy()
                 .replace(std::path::MAIN_SEPARATOR, "/");
-            if is_excluded_within_root(&sub_rel_str, &sub_dbs) {
+            if is_excluded_within_root(&sub_rel_str, &sub_dbs, &empty_extra) {
                 return Ok(true);
             }
         }
@@ -487,11 +502,13 @@ fn is_excluded_canonical_target(
 fn collect_authored_files(
     canon_source: &Path,
     manifest: &Manifest,
+    extra_excluded: &BTreeSet<String>,
 ) -> Result<Vec<(String, PathBuf)>> {
     let top_excluded_dbs = excluded_db_paths(manifest);
     let mut scopes = vec![ExclusionScope {
         prefix: String::new(),
         excluded_dbs: top_excluded_dbs.clone(),
+        extra_excluded: extra_excluded.clone(),
     }];
     let mut active_dirs = BTreeSet::new();
     active_dirs.insert(canon_source.to_path_buf());
@@ -501,6 +518,7 @@ fn collect_authored_files(
         canon_source,
         "",
         &top_excluded_dbs,
+        extra_excluded,
         &mut scopes,
         &mut active_dirs,
         &mut files,
@@ -509,11 +527,13 @@ fn collect_authored_files(
     Ok(files)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn walk_authored_dir(
     canon_source: &Path,
     dir: &Path,
     rel_prefix: &str,
     top_excluded_dbs: &BTreeSet<String>,
+    top_extra_excluded: &BTreeSet<String>,
     scopes: &mut Vec<ExclusionScope>,
     active_dirs: &mut BTreeSet<PathBuf>,
     out: &mut Vec<(String, PathBuf)>,
@@ -556,7 +576,12 @@ fn walk_authored_dir(
                     canon_source.display()
                 )));
             }
-            if is_excluded_canonical_target(canon_source, top_excluded_dbs, &canon_target)? {
+            if is_excluded_canonical_target(
+                canon_source,
+                top_excluded_dbs,
+                top_extra_excluded,
+                &canon_target,
+            )? {
                 continue;
             }
             canon_target
@@ -574,6 +599,7 @@ fn walk_authored_dir(
                 scopes.push(ExclusionScope {
                     prefix: rel.clone(),
                     excluded_dbs: sub_dbs,
+                    extra_excluded: BTreeSet::new(),
                 });
                 true
             } else {
@@ -584,6 +610,7 @@ fn walk_authored_dir(
                 &canon_dir,
                 &rel,
                 top_excluded_dbs,
+                top_extra_excluded,
                 scopes,
                 active_dirs,
                 out,
@@ -639,10 +666,23 @@ fn clean_work_dir(
 
 /// Mirror authored files from `source_dir` into `work_dir`, deleting stale authored entries while
 /// preserving `work_dir/build/`.
+#[cfg(test)]
 pub(crate) fn sync_authored_files(
     source_dir: &Path,
     work_dir: &Path,
     manifest: &Manifest,
+) -> Result<()> {
+    sync_authored_files_excluding(source_dir, work_dir, manifest, &BTreeSet::new())
+}
+
+/// Mirror authored files from `source_dir` into `work_dir`, skipping any normalized top-level
+/// relative paths in `extra_excluded` (such as child `inputs:` paths supplied by a parent
+/// `run_protocol` step) and deleting stale authored entries while preserving `work_dir/build/`.
+pub(crate) fn sync_authored_files_excluding(
+    source_dir: &Path,
+    work_dir: &Path,
+    manifest: &Manifest,
+    extra_excluded: &BTreeSet<String>,
 ) -> Result<()> {
     let canon_source = std::fs::canonicalize(source_dir)?;
     let work_parent = match work_dir.parent() {
@@ -661,13 +701,14 @@ pub(crate) fn sync_authored_files(
         canonicalize_inside(&existing_root, work_dir)?
     };
     let top_excluded_dbs = excluded_db_paths(manifest);
+    let empty_extra = BTreeSet::new();
     let work_inside_excluded = canon_work != canon_source
         && canon_work.starts_with(&canon_source)
         && canon_work.strip_prefix(&canon_source).is_ok_and(|rel| {
             let rel_str = rel
                 .to_string_lossy()
                 .replace(std::path::MAIN_SEPARATOR, "/");
-            is_excluded_within_root(&rel_str, &top_excluded_dbs)
+            is_excluded_within_root(&rel_str, &top_excluded_dbs, &empty_extra)
         });
     if canon_source == canon_work
         || canon_source.starts_with(&canon_work)
@@ -689,7 +730,12 @@ pub(crate) fn sync_authored_files(
     }
     std::fs::create_dir_all(&canon_work)?;
 
-    let files = collect_authored_files(&canon_source, manifest)?;
+    let norm_extra: BTreeSet<String> = extra_excluded
+        .iter()
+        .map(|p| normalize_declared_path(p))
+        .filter(|p| !p.is_empty() && p != ".")
+        .collect();
+    let files = collect_authored_files(&canon_source, manifest, &norm_extra)?;
     let mut synced_files = BTreeSet::new();
     let mut needed_dirs = BTreeSet::new();
     for (rel, _) in &files {
@@ -761,7 +807,7 @@ fn hash_authored_tree_inner(
     active_path: &mut BTreeSet<PathBuf>,
     depth: usize,
 ) -> Result<String> {
-    let files = collect_authored_files(canon_source, manifest)?;
+    let files = collect_authored_files(canon_source, manifest, &BTreeSet::new())?;
     let mut hasher = Sha256::new();
     for (rel, path) in &files {
         let bytes = std::fs::read(path).map_err(|e| Error::FileRead {
@@ -856,9 +902,16 @@ fn create_input_symlink(target: &Path, link: &Path, _is_dir: bool) -> Result<()>
 ///
 /// If `src` and `dst` already resolve to the same canonical path, returns `Ok(())`
 /// without unlinking `dst`. Refuses ancestor/descendant overlaps between `src` and `dst`
-/// before creating parent directories or unlinking `dst`, then hardlinks files (falling
-/// back to a symlink on cross-device `EXDEV`) and symlinks directories.
-pub(crate) fn link_input_zero_copy(src: &Path, dst: &Path, is_dir: bool) -> Result<()> {
+/// before creating parent directories or unlinking `dst`. When `dst` already exists,
+/// removes and replaces it only if `replace_existing` is true; otherwise refuses without
+/// touching `dst`. Hardlinks files (falling back to a symlink on cross-device `EXDEV`)
+/// and symlinks directories.
+pub(crate) fn link_input_zero_copy(
+    src: &Path,
+    dst: &Path,
+    is_dir: bool,
+    replace_existing: bool,
+) -> Result<()> {
     let canon_src = std::fs::canonicalize(src)?;
     if let Ok(canon_dst) = std::fs::canonicalize(dst)
         && canon_src == canon_dst
@@ -890,6 +943,14 @@ pub(crate) fn link_input_zero_copy(src: &Path, dst: &Path, is_dir: bool) -> Resu
                 return Err(Error::ManifestValidation(format!(
                     "cannot stage input '{}' into '{}': source sits inside the existing \
                      destination path that would be removed",
+                    src.display(),
+                    dst.display()
+                )));
+            }
+            if !replace_existing {
+                return Err(Error::ManifestValidation(format!(
+                    "cannot stage input '{}' into '{}': destination already exists and was not \
+                     staged by arc; move or remove the existing path before overriding it with --input",
                     src.display(),
                     dst.display()
                 )));
@@ -2027,16 +2088,32 @@ steps:
         let dst_file = tmp.path().join("proto/in/data.csv");
         write_file(&src_file, "x,y\n1,2\n");
 
-        link_input_zero_copy(&src_file, &dst_file, false).unwrap();
+        link_input_zero_copy(&src_file, &dst_file, false, false).unwrap();
         assert_eq!(fs::read_to_string(&dst_file).unwrap(), "x,y\n1,2\n");
         // Re-linking the same canonical path is a no-op.
-        link_input_zero_copy(&dst_file, &dst_file, false).unwrap();
+        link_input_zero_copy(&dst_file, &dst_file, false, false).unwrap();
         assert_eq!(fs::read_to_string(&dst_file).unwrap(), "x,y\n1,2\n");
+
+        // Pre-existing file or directory is refused when replace_existing is false.
+        let other_file = tmp.path().join("ext/other.csv");
+        write_file(&other_file, "x,y\n9,9\n");
+        let err_file = link_input_zero_copy(&other_file, &dst_file, false, false)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err_file.contains(&*dst_file.to_string_lossy()),
+            "{err_file}"
+        );
+        assert_eq!(fs::read_to_string(&dst_file).unwrap(), "x,y\n1,2\n");
+        // With replace_existing = true, replaces cleanly without touching src_file.
+        link_input_zero_copy(&other_file, &dst_file, false, true).unwrap();
+        assert_eq!(fs::read_to_string(&dst_file).unwrap(), "x,y\n9,9\n");
+        assert_eq!(fs::read_to_string(&src_file).unwrap(), "x,y\n1,2\n");
 
         let src_dir = tmp.path().join("ext/parts");
         let dst_dir = tmp.path().join("proto/in/parts");
         write_file(&src_dir.join("p.parquet"), "bytes");
-        link_input_zero_copy(&src_dir, &dst_dir, true).unwrap();
+        link_input_zero_copy(&src_dir, &dst_dir, true, false).unwrap();
         assert!(
             fs::symlink_metadata(&dst_dir)
                 .unwrap()
@@ -2048,18 +2125,75 @@ steps:
             "bytes"
         );
 
+        let user_dir = tmp.path().join("proto/user_parts");
+        write_file(&user_dir.join("keep.txt"), "user-data");
+        let err_dir = link_input_zero_copy(&src_dir, &user_dir, true, false)
+            .unwrap_err()
+            .to_string();
+        assert!(err_dir.contains(&*user_dir.to_string_lossy()), "{err_dir}");
+        assert_eq!(
+            fs::read_to_string(user_dir.join("keep.txt")).unwrap(),
+            "user-data"
+        );
+
         // Destination inside source must be refused.
         let nested_dst = src_dir.join("loop");
-        assert!(link_input_zero_copy(&src_dir, &nested_dst, true).is_err());
+        assert!(link_input_zero_copy(&src_dir, &nested_dst, true, false).is_err());
 
         // Source inside existing non-symlink destination must be refused without deleting data.
         let real_dst = tmp.path().join("proto/real");
         let inner_src = real_dst.join("sub");
         write_file(&inner_src.join("keep.csv"), "keep");
-        assert!(link_input_zero_copy(&inner_src, &real_dst, true).is_err());
+        assert!(link_input_zero_copy(&inner_src, &real_dst, true, true).is_err());
         assert_eq!(
             fs::read_to_string(inner_src.join("keep.csv")).unwrap(),
             "keep"
+        );
+    }
+
+    #[test]
+    fn sync_authored_files_excluding_skips_overridden_inputs_and_cleans_stale_mirrors() {
+        let tmp = tempdir().unwrap();
+        let src = tmp.path().join("src");
+        let work = tmp.path().join("work");
+        let manifest_yaml = "\
+name: child
+inputs:
+  raw:
+    path: data/raw.csv
+  parts:
+    path: data/parts/
+    kind: directory
+steps:
+  - name: s
+    command: echo ok
+";
+        write_file(&src.join("arcform.yaml"), manifest_yaml);
+        write_file(&src.join("data/raw.csv"), "sample");
+        write_file(&src.join("data/parts/sample.txt"), "sample-part");
+        write_file(&src.join("data/keep.txt"), "keep-me");
+        // Pre-populate stale mirrored files in work_dir from an un-overridden run.
+        write_file(&work.join("data/raw.csv"), "stale-sample");
+        write_file(&work.join("data/parts/stale.txt"), "stale-part");
+
+        let manifest: Manifest = serde_yaml::from_str(manifest_yaml).unwrap();
+        let extra = BTreeSet::from(["data/raw.csv".to_string(), "data/parts".to_string()]);
+        sync_authored_files_excluding(&src, &work, &manifest, &extra).unwrap();
+
+        assert!(!work.join("data/raw.csv").exists());
+        assert!(!work.join("data/parts").exists());
+        assert_eq!(
+            fs::read_to_string(work.join("data/keep.txt")).unwrap(),
+            "keep-me"
+        );
+        // source_dir samples remain completely untouched.
+        assert_eq!(
+            fs::read_to_string(src.join("data/raw.csv")).unwrap(),
+            "sample"
+        );
+        assert_eq!(
+            fs::read_to_string(src.join("data/parts/sample.txt")).unwrap(),
+            "sample-part"
         );
     }
 

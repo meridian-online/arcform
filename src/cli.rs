@@ -266,6 +266,11 @@ pub enum Commands {
         /// or stricter on Unix). Mutually exclusive with --secrets-stdin.
         #[arg(long, value_name = "PATH", conflicts_with = "secrets_stdin")]
         secrets_file: Option<PathBuf>,
+
+        /// Internal: names of secrets forwarded by a parent `run_protocol` step via
+        /// `--secrets-stdin` (carries only variable names, never values).
+        #[arg(long = "forwarded-secret", hide = true, value_name = "NAME")]
+        forwarded_secrets: Vec<String>,
     },
 
     /// Run the Protocol's tests in tests.yaml against their fixture files, in a temporary copy
@@ -2162,8 +2167,9 @@ fn print_preflight(
     Ok(())
 }
 
-/// Resolve `--input`, `--source-dir`, `--db`, `--no-publish`, and `--no-notify` relative
-/// to `base_dir` (startup cwd) before `enter_protocol_dir` changes the working directory.
+/// Resolve `--input`, `--source-dir`, `--db`, `--no-publish`, `--no-notify`, and
+/// `--forwarded-secret` relative to `base_dir` (startup cwd) before `enter_protocol_dir`
+/// changes the working directory.
 fn resolve_run_overrides_at(
     base_dir: &Path,
     raw_inputs: &[String],
@@ -2171,6 +2177,7 @@ fn resolve_run_overrides_at(
     no_notify: bool,
     source_dir: Option<PathBuf>,
     db: Option<PathBuf>,
+    forwarded_secret_names: Vec<String>,
 ) -> Result<crate::runner::RunOverrides> {
     let absolutise = |p: PathBuf| {
         if p.is_relative() { base_dir.join(p) } else { p }
@@ -2185,6 +2192,7 @@ fn resolve_run_overrides_at(
         no_notify,
         source_dir: source_dir.map(absolutise),
         db_override: db.map(absolutise),
+        forwarded_secret_names,
     })
 }
 
@@ -2225,6 +2233,7 @@ fn run_pipeline_with_scrubber(
         overrides.no_notify,
         overrides.source_dir.take(),
         overrides.db_override.take(),
+        std::mem::take(&mut overrides.forwarded_secret_names),
     )?;
     let mut resolved_inputs =
         Vec::with_capacity(overrides.inputs.len() + cli_overrides.inputs.len());
@@ -2240,6 +2249,7 @@ fn run_pipeline_with_scrubber(
     overrides.inputs = resolved_inputs;
     overrides.source_dir = cli_overrides.source_dir;
     overrides.db_override = cli_overrides.db_override;
+    overrides.forwarded_secret_names = cli_overrides.forwarded_secret_names;
 
     enter_protocol_dir(dir)?;
     let dir = std::env::current_dir()?;
@@ -2589,6 +2599,7 @@ fn dispatch_inner(
             db,
             secrets_stdin,
             secrets_file,
+            forwarded_secrets,
         } => {
             if preflight_assets {
                 let cli_params = crate::runner::parse_params(&params)?;
@@ -2609,7 +2620,12 @@ fn dispatch_inner(
                     None
                 };
                 if let Some(ref input) = secrets_input {
-                    *scrubber_out = Some(crate::secrets::SecretScrubber::from_secret_input(input));
+                    let mut early = crate::secrets::SecretScrubber::from_secret_input(input);
+                    let extra = input.values_for(&forwarded_secrets);
+                    if !extra.is_empty() {
+                        early = early.merged_with(&extra);
+                    }
+                    *scrubber_out = Some(early);
                 }
                 let assets = crate::runner::AssetRunOptions {
                     download_assets,
@@ -2624,6 +2640,7 @@ fn dispatch_inner(
                     no_notify,
                     source_dir,
                     db_override: db,
+                    forwarded_secret_names: forwarded_secrets,
                 };
                 run_pipeline_with_scrubber(
                     &dir,
@@ -5996,6 +6013,10 @@ warning: step 'load': unread statement
             "src_proto",
             "--db",
             "tmp/isolated.duckdb",
+            "--secrets-stdin",
+            "--forwarded-secret",
+            "MY_API_KEY",
+            "--forwarded-secret=SECOND_VAL",
         ])
         .unwrap();
 
@@ -6006,6 +6027,8 @@ warning: step 'load': unread statement
             no_notify,
             source_dir,
             db,
+            secrets_stdin,
+            forwarded_secrets,
             ..
         } = cli.command
         else {
@@ -6014,6 +6037,11 @@ warning: step 'load': unread statement
         assert_eq!(dir, PathBuf::from("sub/proto"));
         assert!(no_publish);
         assert!(no_notify);
+        assert!(secrets_stdin);
+        assert_eq!(
+            forwarded_secrets,
+            vec!["MY_API_KEY".to_string(), "SECOND_VAL".to_string()]
+        );
 
         let startup_cwd = tempfile::tempdir().unwrap();
         let overrides = resolve_run_overrides_at(
@@ -6023,8 +6051,13 @@ warning: step 'load': unread statement
             no_notify,
             source_dir,
             db,
+            forwarded_secrets,
         )
         .unwrap();
+        assert_eq!(
+            overrides.forwarded_secret_names,
+            vec!["MY_API_KEY".to_string(), "SECOND_VAL".to_string()]
+        );
         assert_eq!(
             overrides.inputs,
             vec![
