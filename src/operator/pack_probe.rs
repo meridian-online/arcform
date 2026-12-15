@@ -91,6 +91,7 @@ impl Operator for PackProbe {
             stderr: String::new(),
             stdout: None,
             report: None,
+            child_run: None,
         })
     }
 

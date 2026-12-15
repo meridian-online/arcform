@@ -696,6 +696,7 @@ impl Operator for DucklakePublish {
             stderr: String::new(),
             stdout: None,
             report: Some(serde_json::to_value(&report).expect("a report serializes")),
+            child_run: None,
         })
     }
 }
@@ -749,9 +750,18 @@ mod tests {
             timeout: None,
             cache: None,
             packs: HashMap::new(),
+            step_name: "publish",
+            source_dir: dir,
+            force: false,
+            publish: false,
+            no_publish: false,
+            offline: false,
+            assets: crate::local_assets::run_plan::AssetRunOptions::default(),
+            forwarded_secrets: &std::sync::Mutex::new(Vec::new()),
             secrets: super::super::ResolvedStepSecrets::empty(),
             strip_env: super::super::no_strip_env(),
             scrubber: super::super::no_scrubber(),
+            parent_inputs: super::super::no_parent_inputs(),
         };
         DucklakePublish
             .run(&with(yaml), &ctx)
@@ -1294,9 +1304,18 @@ mod tests {
             timeout: None,
             cache: None,
             packs: HashMap::new(),
+            step_name: "publish",
+            source_dir: dir.path(),
+            force: false,
+            publish: false,
+            no_publish: false,
+            offline: false,
+            assets: crate::local_assets::run_plan::AssetRunOptions::default(),
+            forwarded_secrets: &std::sync::Mutex::new(Vec::new()),
             secrets: &step_secrets,
             strip_env: super::super::no_strip_env(),
             scrubber: super::super::no_scrubber(),
+            parent_inputs: super::super::no_parent_inputs(),
         };
         let report = DucklakePublish
             .run(&with(&yaml), &ctx)

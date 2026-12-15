@@ -67,6 +67,7 @@ enum Format {
     Xlsx,
     Csv,
     Json,
+    Parquet,
 }
 
 /// The format of `fixture`, from its extension in any case, or `None` when arc cannot
@@ -80,6 +81,7 @@ fn format_of(fixture: &str) -> Option<Format> {
         "xlsx" => Some(Format::Xlsx),
         "csv" | "tsv" => Some(Format::Csv),
         "json" | "jsonl" | "ndjson" => Some(Format::Json),
+        "parquet" => Some(Format::Parquet),
         _ => None,
     }
 }
@@ -95,8 +97,8 @@ fn rewrite(
     let cannot = |reason: String| format!("the break of {fixture} cannot be applied: {reason}");
     let format = format_of(fixture).ok_or_else(|| {
         cannot(
-            "arc rewrites only .xlsx, .csv, .tsv, .json, .jsonl and .ndjson files; check in a \
-             second fixture with the change made instead"
+            "arc rewrites only .xlsx, .csv, .tsv, .json, .jsonl, .ndjson and .parquet files; \
+             check in a second fixture with the change made instead"
                 .to_string(),
         )
     })?;
@@ -120,6 +122,7 @@ fn rewrite(
                 .is_some_and(|byte| *byte == b'[');
             json_sql(&dest, &temp, array, statements)
         }
+        Format::Parquet => parquet_sql(&dest, &temp, statements),
     };
 
     let work = std::path::absolute(copy.join(WORK_DIR)).map_err(|e| cannot(e.to_string()))?;
@@ -304,6 +307,19 @@ fn json_sql(dest: &Path, temp: &Path, array: bool, statements: &str) -> String {
          dateformat = '%%', timestampformat = '%%');\n\
          {}\
          COPY fixture TO {temp} (FORMAT json, ARRAY {array});\n",
+        body(statements)
+    )
+}
+
+/// The SQL that reads the Parquet file `dest`, runs `statements`, and writes it back to
+/// `temp` as Parquet.
+fn parquet_sql(dest: &Path, temp: &Path, statements: &str) -> String {
+    let dest = path_literal(dest);
+    let temp = path_literal(temp);
+    format!(
+        "CREATE TABLE fixture AS FROM read_parquet({dest});\n\
+         {}\
+         COPY fixture TO {temp} (FORMAT parquet);\n",
         body(statements)
     )
 }
@@ -933,5 +949,53 @@ mod tests {
         // Ruling 9: cell types are not kept. The number comes back as the text "12".
         assert!(sheet(&written).contains("inlineStr"), "{}", sheet(&written));
         assert_eq!(cells(&written, "B1"), cells(&fixture, "B1"));
+    }
+
+    #[test]
+    fn fixture_parquet_round_trip_and_break_mutates_rows() {
+        let root = tempfile::tempdir().unwrap();
+        let protocol = root.path().join("protocol");
+        let copy = root.path().join("copy");
+        std::fs::create_dir_all(protocol.join("testdata")).unwrap();
+        std::fs::create_dir_all(&copy).unwrap();
+        let fixture = protocol.join("testdata/codes.parquet");
+        query(&format!(
+            "COPY (SELECT * FROM (VALUES (1, 'Alpha'), (2, 'Beta'), (3, 'Gamma')) t(id, name)) \
+             TO {} (FORMAT parquet);",
+            path_literal(&fixture)
+        ));
+        let orig_bytes = std::fs::read(&fixture).unwrap();
+
+        let control = placement("codes.parquet", "build/raw/codes.parquet", None);
+        place(
+            &copy,
+            &control,
+            &protocol,
+            &DuckDbEngine,
+            RoundTrip::Control,
+        )
+        .unwrap();
+        let control_rows = query(&format!(
+            "SELECT id, name FROM read_parquet({}) ORDER BY id;",
+            path_literal(&copy.join("build/raw/codes.parquet"))
+        ));
+        assert_eq!(control_rows, "id,name\n1,Alpha\n2,Beta\n3,Gamma\n");
+
+        let broken = placement(
+            "codes.parquet",
+            "build/raw/codes.parquet",
+            Some(
+                "DELETE FROM fixture WHERE id = 2;\nUPDATE fixture SET name = 'Changed' WHERE id = 3;",
+            ),
+        );
+        place(&copy, &broken, &protocol, &DuckDbEngine, RoundTrip::Break).unwrap();
+        let written = copy.join("build/raw/codes.parquet");
+        let after_bytes = std::fs::read(&written).unwrap();
+        assert_ne!(after_bytes, orig_bytes);
+        let mutated_rows = query(&format!(
+            "SELECT id, name FROM read_parquet({}) ORDER BY id;",
+            path_literal(&written)
+        ));
+        assert_eq!(mutated_rows, "id,name\n1,Alpha\n3,Changed\n");
     }
 }

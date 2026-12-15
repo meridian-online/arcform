@@ -58,6 +58,7 @@
 //! - [`Manifest`] — the top-level `arcform.yaml`
 //! - [`Step`] — one pipeline step
 //! - [`Param`] — a declared runtime parameter
+//! - [`InputSpec`], [`InputKind`] — an entry in the top-level `inputs:` block
 //! - [`Defaults`] — manifest-level step defaults
 //! - [`RetryPolicy`] — retry/backoff configuration, with [`RetryOn`] and [`RetryClass`]
 //!   naming the failures `retry.on` retries
@@ -375,9 +376,9 @@ pub use crate::history::{
     record_step_with_history,
 };
 pub use crate::manifest::{
-    AssetOverride, Defaults, HistoryWindow, Hooks, MANIFEST_FILENAME, Manifest, MeasureHistory,
-    Notify, NotifyOn, PackPin, Param, PublishMode, RetryClass, RetryOn, RetryPolicy, Severity,
-    Step, TargetConfig, protocol_declared_extensions,
+    AssetOverride, Defaults, HistoryWindow, Hooks, InputKind, InputSpec, MANIFEST_FILENAME,
+    Manifest, MeasureHistory, Notify, NotifyOn, PackPin, Param, PublishMode, RetryClass, RetryOn,
+    RetryPolicy, Severity, Step, TargetConfig, protocol_declared_extensions,
 };
 pub use crate::precondition::{FreshConfig, ModifiedAfterConfig, Precondition, ToolConfig};
 pub use crate::protocol_read::{

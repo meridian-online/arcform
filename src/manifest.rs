@@ -220,6 +220,12 @@ pub struct Manifest {
     #[serde(default)]
     pub params: IndexMap<String, Param>,
 
+    /// Named input files or directories supplied to the Protocol from outside, keyed by
+    /// slot name (`[a-z][a-z0-9_]*`). Left out of a manifest serialised from this struct
+    /// when empty.
+    #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
+    pub inputs: IndexMap<String, InputSpec>,
+
     /// Paths to dotenv files, loaded in declared order (later overrides earlier).
     /// Missing files are silently skipped.
     #[serde(default)]
@@ -771,6 +777,29 @@ pub struct PackPin {
     pub sha256: String,
 }
 
+/// What kind of filesystem entry a declared `inputs:` slot expects.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum InputKind {
+    #[default]
+    File,
+    Directory,
+}
+
+/// One declared input slot in top-level `inputs:` of `arcform.yaml`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InputSpec {
+    /// Path relative to the Protocol directory where the input is expected or staged.
+    pub path: String,
+    /// Whether a run fails if no input is supplied and nothing exists at `path` (default true).
+    #[serde(default = "default_true")]
+    pub required: bool,
+    /// Expected entry kind (`file` by default, or `directory`).
+    #[serde(default)]
+    pub kind: InputKind,
+}
+
 impl Step {
     /// A bare step with just a name — every other field at its empty default.
     /// Callers set `sql`/`command`/`op` and any deps they need. Used by the
@@ -823,16 +852,27 @@ impl Step {
     }
 }
 
-/// Refuse an `outputs:` entry that could name something outside the Protocol, that names
-/// arc's own run state, or that repeats another entry once a trailing `/` is dropped.
-fn validate_outputs(outputs: &[String]) -> Result<()> {
+/// Refuse a relative path list (`outputs:`, `inputs:`, `with.inputs`, or `with.outputs`) that
+/// could name something outside the Protocol, that names arc's own run state, that nests one path
+/// inside another, or that repeats another entry once a trailing `/` is dropped.
+pub(crate) fn validate_relative_output_paths(paths: &[String], label: &str) -> Result<()> {
     use std::path::Component;
-    let mut seen = std::collections::HashSet::new();
-    for raw in outputs {
-        let refuse = |why: &str| Err(Error::ManifestValidation(format!("outputs: '{raw}' {why}")));
+    let (noun, declared_noun) = if label == "inputs" || label.ends_with(".inputs") {
+        ("an input", "input")
+    } else {
+        ("an output", "output")
+    };
+    let mut seen = std::collections::BTreeSet::new();
+    for raw in paths {
+        let refuse = |why: &str| Err(Error::ManifestValidation(format!("{label}: '{raw}' {why}")));
+        if raw.trim() != raw {
+            return refuse("has leading or trailing whitespace: write the path plainly");
+        }
         let trimmed = raw.trim_end_matches('/');
         if trimmed.is_empty() {
-            return refuse("is empty: an output is a path relative to the Protocol's folder");
+            return refuse(&format!(
+                "is empty: {noun} is a path relative to the Protocol's folder"
+            ));
         }
         let path = Path::new(trimmed);
         let mut parts = Vec::new();
@@ -840,17 +880,17 @@ fn validate_outputs(outputs: &[String]) -> Result<()> {
             match component {
                 Component::Normal(part) => parts.push(part.to_string_lossy().into_owned()),
                 Component::ParentDir => {
-                    return refuse(
-                        "has a '..' component: an output stays inside the Protocol's folder",
-                    );
+                    return refuse(&format!(
+                        "has a '..' component: {noun} stays inside the Protocol's folder"
+                    ));
                 }
                 Component::CurDir => {
                     return refuse("has a '.' or empty component: write the path plainly");
                 }
                 Component::RootDir | Component::Prefix(_) => {
-                    return refuse(
-                        "is absolute: an output is a path relative to the Protocol's folder",
-                    );
+                    return refuse(&format!(
+                        "is absolute: {noun} is a path relative to the Protocol's folder"
+                    ));
                 }
             }
         }
@@ -860,17 +900,17 @@ fn validate_outputs(outputs: &[String]) -> Result<()> {
             return refuse("has a '.' or empty component: write the path plainly");
         }
         if parts.len() >= 2 && parts[0] == "build" && parts[1] == ".arcform" || parts == ["build"] {
-            return refuse(
-                "is or holds arc's run state under build/.arcform/, which is not an output",
-            );
+            return refuse(&format!(
+                "is or holds arc's run state under build/.arcform/, which is not {noun}"
+            ));
         }
         let joined = parts.join("/");
-        // An output inside another would have its files recorded, and uploaded, twice.
+        // An entry inside another would collide or have its files recorded twice.
         if let Some(other) = seen.iter().find(|other: &&String| {
             joined.starts_with(&format!("{other}/")) || other.starts_with(&format!("{joined}/"))
         }) {
             return refuse(&format!(
-                "is inside, or holds, the declared output '{other}': declare one of them"
+                "is inside, or holds, the declared {declared_noun} '{other}': declare one of them"
             ));
         }
         if !seen.insert(joined) {
@@ -878,6 +918,12 @@ fn validate_outputs(outputs: &[String]) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Refuse an `outputs:` entry that could name something outside the Protocol, that names
+/// arc's own run state, or that repeats another entry once a trailing `/` is dropped.
+fn validate_outputs(outputs: &[String]) -> Result<()> {
+    validate_relative_output_paths(outputs, "outputs")
 }
 
 /// Lexically normalise a manifest-declared file or directory path so equivalent
@@ -914,6 +960,12 @@ pub(crate) fn normalize_declared_path(raw: &str) -> String {
     } else {
         joined
     }
+}
+
+/// Whether two lexically normalised relative paths name the same path or one nests
+/// inside the other.
+pub(crate) fn normalized_paths_overlap(a: &str, b: &str) -> bool {
+    a == b || a.starts_with(&format!("{b}/")) || b.starts_with(&format!("{a}/"))
 }
 
 /// Whether a `produces:` entry on a `sql:` step is a bare table name (no path
@@ -1322,6 +1374,17 @@ impl Manifest {
     fn validate(&self) -> Result<()> {
         check_protocol_name(&self.name)?;
 
+        for slot in self.inputs.keys() {
+            check_protocol_name(slot).map_err(|e| match e {
+                Error::ManifestValidation(msg) => {
+                    Error::ManifestValidation(format!("inputs.{slot}: {msg}"))
+                }
+                other => other,
+            })?;
+        }
+        let input_paths: Vec<String> = self.inputs.values().map(|s| s.path.clone()).collect();
+        validate_relative_output_paths(&input_paths, "inputs")?;
+
         if let Some(ref report) = self.report {
             normalise_report_path(report)?;
         }
@@ -1672,6 +1735,20 @@ impl Manifest {
             )));
         }
 
+        for (slot, spec) in &self.inputs {
+            let norm = normalize_declared_path(&spec.path);
+            for (writer_path, writers) in &declared_writers {
+                if normalized_paths_overlap(&norm, writer_path) {
+                    return Err(Error::ManifestValidation(format!(
+                        "inputs.{slot}: path '{norm}' conflicts with written path \
+                         '{writer_path}' declared by step {} (an input comes from outside \
+                         the Protocol)",
+                        writers.join(", ")
+                    )));
+                }
+            }
+        }
+
         validate_outputs(&self.outputs)?;
 
         // Validate lifecycle hooks.
@@ -1860,6 +1937,7 @@ impl Manifest {
             db: None,
             secrets: IndexMap::new(),
             params: IndexMap::new(),
+            inputs: IndexMap::new(),
             dotenv: Vec::new(),
             timeout_sec: None,
             defaults: None,
@@ -2050,6 +2128,7 @@ mod tests {
             db: None,
             secrets: IndexMap::new(),
             params: IndexMap::new(),
+            inputs: IndexMap::new(),
             dotenv: Vec::new(),
             timeout_sec: None,
             defaults: None,
@@ -3032,6 +3111,222 @@ steps:
         let timeout = policy(vec![RetryOn::Class(RetryClass::Timeout)]);
         assert!(timeout.retries(None, ""));
         assert!(!timeout.retries(Some(1), "IO Error: x"));
+    }
+
+    #[test]
+    fn inputs_validation_accepts_file_and_directory_and_defaults_required_true() {
+        let yaml = "\
+name: child
+inputs:
+  raw:
+    path: build/raw.csv
+  parts:
+    path: build/parts
+    required: false
+    kind: directory
+";
+        let manifest = Manifest::from_yaml_str(yaml).expect("valid inputs must load");
+        assert_eq!(manifest.inputs.len(), 2);
+        let raw = &manifest.inputs["raw"];
+        assert_eq!(raw.path, "build/raw.csv");
+        assert!(raw.required, "required defaults to true");
+        assert_eq!(raw.kind, InputKind::File, "kind defaults to file");
+
+        let parts = &manifest.inputs["parts"];
+        assert_eq!(parts.path, "build/parts");
+        assert!(!parts.required);
+        assert_eq!(parts.kind, InputKind::Directory);
+
+        let empty = Manifest::from_yaml_str("name: plain\n").unwrap();
+        assert!(empty.inputs.is_empty());
+        assert!(
+            !serde_yaml::to_string(&empty).unwrap().contains("inputs"),
+            "empty inputs map must be omitted when serialising"
+        );
+    }
+
+    #[test]
+    fn inputs_validation_refuses_bad_slot_name_bad_path_duplicates_and_producer_collision() {
+        for (bad_slot, yaml) in [
+            (
+                "BadName",
+                "name: child\ninputs:\n  BadName:\n    path: build/raw.csv\n",
+            ),
+            (
+                "1bad",
+                "name: child\ninputs:\n  1bad:\n    path: build/raw.csv\n",
+            ),
+        ] {
+            let err = Manifest::from_yaml_str(yaml)
+                .expect_err(&format!("slot {bad_slot} must be refused"))
+                .to_string();
+            assert!(err.contains(bad_slot), "{err}");
+        }
+
+        for bad_path in [
+            "",
+            "../x",
+            "/abs",
+            "./build/x.csv",
+            "build",
+            "build/.arcform/x",
+        ] {
+            let yaml = format!("name: child\ninputs:\n  raw:\n    path: '{bad_path}'\n");
+            assert!(
+                Manifest::from_yaml_str(&yaml).is_err(),
+                "path '{bad_path}' must be refused"
+            );
+        }
+
+        let dup_paths = "\
+name: child
+inputs:
+  first:
+    path: build/raw.csv
+  second:
+    path: build/raw.csv/
+";
+        assert!(
+            Manifest::from_yaml_str(dup_paths).is_err(),
+            "duplicate input paths across slots must be refused"
+        );
+
+        let nested_paths = "\
+name: child
+inputs:
+  dir_in:
+    path: build/dir
+    kind: directory
+  file_in:
+    path: build/dir/a.csv
+";
+        assert!(
+            Manifest::from_yaml_str(nested_paths).is_err(),
+            "nested input paths across slots must be refused"
+        );
+
+        let cmd_collision = "\
+name: child
+inputs:
+  raw:
+    path: build/raw.csv
+steps:
+  - name: fetch
+    command: echo ok
+    produces: [build/raw.csv]
+";
+        let err = Manifest::from_yaml_str(cmd_collision)
+            .expect_err("input colliding with step produces: must be refused")
+            .to_string();
+        assert!(
+            err.contains("build/raw.csv") && err.contains("fetch"),
+            "{err}"
+        );
+
+        let op_collision = "\
+name: child
+inputs:
+  raw:
+    path: build/out.parquet
+steps:
+  - name: export
+    op: parquet_export@1
+    with:
+      input: t
+      dest: build/out.parquet
+";
+        let err = Manifest::from_yaml_str(op_collision)
+            .expect_err("input colliding with op produces must be refused")
+            .to_string();
+        assert!(
+            err.contains("build/out.parquet") && err.contains("export"),
+            "{err}"
+        );
+
+        let assets_collision = "\
+name: child
+inputs:
+  raw:
+    path: build/override.csv
+steps:
+  - name: gen
+    command: echo ok
+assets:
+  build/override.csv:
+    produced_by: gen
+";
+        let err = Manifest::from_yaml_str(assets_collision)
+            .expect_err("input colliding with assets: override must be refused")
+            .to_string();
+        assert!(
+            err.contains("build/override.csv") && err.contains("gen"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn inputs_validation_refuses_nested_writer_collisions_and_allows_nested_reads() {
+        // Step writing inside an input directory must be refused.
+        let write_inside_input_dir = "\
+name: child
+inputs:
+  parts:
+    path: build/parts
+    kind: directory
+steps:
+  - name: summarise
+    command: echo ok
+    produces: [build/parts/summary.csv]
+";
+        let err = Manifest::from_yaml_str(write_inside_input_dir)
+            .expect_err("step writing inside an input directory must be refused")
+            .to_string();
+        assert!(
+            err.contains("build/parts")
+                && err.contains("build/parts/summary.csv")
+                && err.contains("summarise"),
+            "{err}"
+        );
+
+        // Step owning a parent directory containing an input file must be refused.
+        let write_parent_of_input_file = "\
+name: child
+inputs:
+  part_a:
+    path: build/parts/a.csv
+steps:
+  - name: unpack
+    op: archive_extract@1
+    with:
+      archive: build/src.zip
+      pattern: \".*\\\\.csv$\"
+      dest: build/parts
+";
+        let err = Manifest::from_yaml_str(write_parent_of_input_file)
+            .expect_err("step writing parent directory containing an input file must be refused")
+            .to_string();
+        assert!(
+            err.contains("build/parts/a.csv")
+                && err.contains("build/parts")
+                && err.contains("unpack"),
+            "{err}"
+        );
+
+        // Reading a file under an input directory stays allowed.
+        let read_inside_input_dir = "\
+name: child
+inputs:
+  parts:
+    path: build/parts
+    kind: directory
+steps:
+  - name: process
+    command: echo ok
+    depends_on: [build/parts/a.csv]
+    produces: [build/out.csv]
+";
+        Manifest::from_yaml_str(read_inside_input_dir)
+            .expect("reading a file under a directory input must remain valid");
     }
 }
 

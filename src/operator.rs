@@ -37,6 +37,10 @@ mod pack_probe;
 // Only its test reads it: the generated README sections are checked, not built.
 #[cfg(test)]
 mod reference;
+mod run_protocol;
+pub(crate) use run_protocol::RunProtocolConfig;
+#[cfg(test)]
+pub(crate) use run_protocol::test_run_hook;
 
 /// Assets an operator step reads and produces — merged into the [`crate::asset::AssetGraph`]
 /// exactly as SQL introspection and command `produces`/`depends_on` are.
@@ -152,6 +156,24 @@ pub struct OpContext<'a> {
     /// Resolved local asset packs available to this step, keyed by pack id.
     #[allow(dead_code)]
     pub packs: HashMap<String, ResolvedPack>,
+    /// Name of the executing step (used for error reporting and subflow workspace keying).
+    pub step_name: &'a str,
+    /// Original source directory of the executing Protocol.
+    pub source_dir: &'a Path,
+    /// Whether `--force` was passed to the run.
+    pub force: bool,
+    /// Whether `--publish` (or target `publish: required`) is active on the run.
+    pub publish: bool,
+    /// Whether publishing is suppressed (`--no-publish`).
+    pub no_publish: bool,
+    /// Whether offline mode is active (`--offline` or `ARCFORM_OFFLINE`). Distinct from
+    /// `assets.no_download` (`--no-download-assets`, packs-only).
+    pub offline: bool,
+    /// Local asset pack options for the run (`--download-assets`, `--no-download-assets`,
+    /// `--offline`, `--verify-assets`).
+    pub assets: crate::local_assets::run_plan::AssetRunOptions,
+    /// Secret values forwarded by `run_protocol` so `public_record` scrubs them.
+    pub forwarded_secrets: &'a std::sync::Mutex<Vec<String>>,
     /// Resolved secrets declared for this step (never another step's secrets).
     #[allow(dead_code)]
     pub secrets: &'a ResolvedStepSecrets,
@@ -160,6 +182,16 @@ pub struct OpContext<'a> {
     pub strip_env: &'a std::collections::BTreeSet<String>,
     /// Central run-level secret scrubber applied to child stdout/stderr in [`run_process`].
     pub scrubber: &'a crate::secrets::SecretScrubber,
+    /// Declared `inputs:` of the executing Protocol's manifest (empty outside a run).
+    pub parent_inputs: &'a indexmap::IndexMap<String, crate::manifest::InputSpec>,
+}
+
+/// Additional staleness digest beyond an operator's reference and serialized `with:`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExtraConfigHash {
+    None,
+    Digest(String),
+    AlwaysStale,
 }
 
 impl<'a> OpContext<'a> {
@@ -213,6 +245,15 @@ pub(crate) fn no_scrubber() -> &'static crate::secrets::SecretScrubber {
     EMPTY.get_or_init(crate::secrets::SecretScrubber::default)
 }
 
+/// An empty parent `inputs:` map, for a context built outside a run.
+#[cfg(test)]
+pub(crate) fn no_parent_inputs() -> &'static indexmap::IndexMap<String, crate::manifest::InputSpec>
+{
+    static EMPTY: std::sync::OnceLock<indexmap::IndexMap<String, crate::manifest::InputSpec>> =
+        std::sync::OnceLock::new();
+    EMPTY.get_or_init(indexmap::IndexMap::new)
+}
+
 /// A first-class typed operator. Registered in the [`catalog`], addressed by
 /// `op: <name>@<semver>`.
 pub trait Operator: Sync {
@@ -236,6 +277,16 @@ pub trait Operator: Sync {
     /// tell whether the last run's effect is the one this run wants.
     fn always_runs(&self) -> bool {
         false
+    }
+
+    /// Whether the step runs on every run for the given `with:` configuration.
+    fn always_runs_for(&self, _with: &Value) -> bool {
+        self.always_runs()
+    }
+
+    /// Additional staleness digest beyond `op` and serialized `with:`, resolved against `source_dir`.
+    fn extra_config_hash(&self, _with: &Value, _source_dir: &Path) -> ExtraConfigHash {
+        ExtraConfigHash::None
     }
 
     /// Whether the step publishes what it reads to somewhere other people read it, so a
@@ -288,6 +339,7 @@ static DUCKLAKE_PUBLISH: ducklake_publish::DucklakePublish = ducklake_publish::D
 static DUCKLAKE_WRITE: ducklake_write::DucklakeWrite = ducklake_write::DucklakeWrite;
 static LAKE_DESCRIPTOR: lake_descriptor::LakeDescriptor = lake_descriptor::LakeDescriptor;
 static OPENDAL_FETCH: OpendalFetch = OpendalFetch;
+static RUN_PROTOCOL: run_protocol::RunProtocol = run_protocol::RunProtocol;
 
 /// The built-in operator catalog: every operator, in every build.
 ///
@@ -319,6 +371,7 @@ fn catalog() -> Vec<&'static dyn Operator> {
         &DUCKLAKE_WRITE,
         &LAKE_DESCRIPTOR,
         &OPENDAL_FETCH,
+        &RUN_PROTOCOL,
     ];
     // A test-only operator that requires the packs its `with:` names, so the run's pack
     // handling can be tested end to end before a shipped operator needs a pack. Present
@@ -926,6 +979,41 @@ pub(crate) fn with_schema(op_name: &str) -> Option<serde_json::Value> {
                 "tables",
                 "credential",
             ],
+        ),
+        "run_protocol" => object(
+            json!({
+                "protocol": {
+                    "type": "string",
+                    "pattern": "^(\\.\\.?/\\S.*|[a-z][a-z0-9_]*/[a-z][a-z0-9_]*(@.+)?)$",
+                    "description": "Child Protocol reference: a relative path (`./sub/` or `../other/`) or a registry identifier (`namespace/name` or `namespace/name@revision`)."
+                },
+                "params": {
+                    "type": "object",
+                    "additionalProperties": { "type": "string" },
+                    "description": "Parameters passed to the child Protocol via `--param=key=value`. Each key must be declared in the child's `params:` block."
+                },
+                "inputs": {
+                    "type": "object",
+                    "additionalProperties": { "type": "string" },
+                    "description": "Mapping from child `inputs:` slot names to relative paths in the parent workspace (with trailing `/` for directory slots)."
+                },
+                "outputs": {
+                    "type": "object",
+                    "additionalProperties": { "type": "string" },
+                    "description": "Mapping from child `outputs:` paths to destination relative paths in the parent workspace (with trailing `/` for directories). Omitted, the step runs every time."
+                },
+                "secrets": {
+                    "type": "array",
+                    "items": { "type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_]*$" },
+                    "description": "Secret names resolved from the parent's environment, forwarded secrets, or `dotenv:` files and delivered to the child over `--secrets-stdin` (never as child process environment variables). Values are available only to child steps, connections, or preludes that declare or request those secrets, and are scrubbed from the child's run records. Names starting with `ARC_` or reserved runtime variables are refused, and missing or empty values fail before spawning."
+                },
+                "allow_publish": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "Allow publish steps inside the child Protocol when the parent runs with `--publish`. When false, the child runs with `--no-publish`. Setting true makes the step run every time."
+                }
+            }),
+            &["protocol"],
         ),
         _ => return None,
     };
@@ -1818,6 +1906,33 @@ const DESCRIBED: &[Described] = &[
         ],
         sources: &["catalog"],
     },
+    Described {
+        name: "run_protocol",
+        summary: "Runs another Protocol in an isolated workspace and takes back its declared outputs and check outcomes.",
+        wraps: &[],
+        example: r#"- name: subflow
+  op: run_protocol@1
+  with:
+    protocol: ./subflow
+    params:
+      year: "2026"
+    inputs:
+      raw_data: data/raw.csv
+    outputs:
+      build/clean.parquet: build/clean.parquet
+"#,
+        reads: &[role(
+            "inputs",
+            "any",
+            "Parent workspace paths passed into the child Protocol's declared `inputs:` slots, each name's kind read from whether it ends with `/`.",
+        )],
+        writes: &[role(
+            "outputs",
+            "any",
+            "Child declared `outputs:` paths handed back into the parent workspace, each destination's kind read from whether it ends with `/`.",
+        )],
+        sources: &[],
+    },
 ];
 
 /// The summary and the roles of the operator called `op_name`, or `None` for a name
@@ -2300,6 +2415,7 @@ mod with_schema_tests {
             "ducklake_publish" => configuration_fields::<ducklake_publish::DucklakePublishConfig>(),
             "ducklake_write" => configuration_fields::<ducklake_write::DucklakeWriteConfig>(),
             "lake_descriptor" => configuration_fields::<lake_descriptor::LakeDescriptorConfig>(),
+            "run_protocol" => configuration_fields::<run_protocol::RunProtocolConfig>(),
             other => panic!(
                 "operator `{other}` is in the catalogue, but configuration_fields_of does \
                  not name its configuration struct — add it there"
@@ -2547,6 +2663,7 @@ mod with_schema_tests {
                     format!("probe_{key}==1.0"),
                     "https://probe.example/".to_string(),
                     format!("probe.{key}"),
+                    format!("./probe_{key}"),
                 ];
                 let Some(pattern) = prop["pattern"].as_str() else {
                     return json!(candidates[0]);
@@ -3135,6 +3252,7 @@ mod with_schema_tests {
                                         )))
                             }
                             Json::Array(values) => kind_holds && values.iter().any(|v| v == name),
+                            Json::Object(map) => kind_holds && map.values().any(|v| v == name),
                             _ => false,
                         })
                     };
@@ -4815,6 +4933,7 @@ ap.add_argument("--nowhere", default=NOWHERE)
             "ducklake_publish" => read_as::<ducklake_publish::DucklakePublishConfig>(with),
             "ducklake_write" => read_as::<ducklake_write::DucklakeWriteConfig>(with),
             "lake_descriptor" => read_as::<lake_descriptor::LakeDescriptorConfig>(with),
+            "run_protocol" => read_as::<run_protocol::RunProtocolConfig>(with),
             other => panic!(
                 "operator `{other}` is in the catalogue, but configured does not name its \
                  configuration struct — add it there"
@@ -5035,6 +5154,7 @@ ap.add_argument("--nowhere", default=NOWHERE)
                     .map_err(refused)?
             }
             "lake_descriptor" => lake_descriptor::plan(&with, dir).map_err(refused)?,
+            "run_protocol" => run_protocol::plan(&with, dir).map_err(refused)?,
             other => panic!(
                 "operator `{other}` is in the catalogue, but plan_of does not build its plan \
                  — add it there"
@@ -5457,6 +5577,7 @@ fn run_process(
                 stderr: String::new(),
                 stdout: None,
                 report: None,
+                child_run: None,
             })
         }
         OutputMode::Capture => {
@@ -5476,6 +5597,7 @@ fn run_process(
                 stderr,
                 stdout: Some(String::from_utf8_lossy(&out.stdout).to_string()),
                 report: None,
+                child_run: None,
             })
         }
     }
@@ -6206,6 +6328,7 @@ impl Operator for ParquetExport {
             stderr: said,
             stdout: None,
             report: None,
+            child_run: None,
         })
     }
 }
@@ -6542,6 +6665,7 @@ fn unchanged() -> StepOutput {
         stderr: String::new(),
         stdout: None,
         report: None,
+        child_run: None,
     }
 }
 
@@ -7000,6 +7124,7 @@ impl Operator for HttpFetch {
             stderr: String::new(),
             stdout: None,
             report: None,
+            child_run: None,
         })
     }
 }
@@ -7672,6 +7797,7 @@ impl Operator for OpendalFetch {
             stderr: String::new(),
             stdout: None,
             report: None,
+            child_run: None,
         })
     }
 }
@@ -8537,6 +8663,7 @@ impl Operator for DatapackageDescribe {
             stderr: String::new(),
             stdout: None,
             report: None,
+            child_run: None,
         })
     }
 }
@@ -8721,6 +8848,7 @@ impl Operator for FinetypeValidate {
             stderr: String::new(),
             stdout: None,
             report: None,
+            child_run: None,
         })
     }
 }
@@ -9344,6 +9472,7 @@ impl Operator for HtmlLinkDiscover {
             stderr: String::new(),
             stdout: None,
             report: None,
+            child_run: None,
         })
     }
 }
@@ -9899,6 +10028,7 @@ impl Operator for ArchiveExtract {
             stderr: String::new(),
             stdout: None,
             report: None,
+            child_run: None,
         })
     }
 }
@@ -11826,6 +11956,8 @@ mod tests {
     use super::*;
 
     fn test_ctx<'a>(dir: &'a Path, env: &'a HashMap<String, String>) -> OpContext<'a> {
+        static EMPTY_SECRETS: std::sync::OnceLock<std::sync::Mutex<Vec<String>>> =
+            std::sync::OnceLock::new();
         OpContext {
             dir,
             db_path: dir,
@@ -11834,9 +11966,18 @@ mod tests {
             timeout: None,
             cache: None,
             packs: HashMap::new(),
+            step_name: "test",
+            source_dir: dir,
+            force: false,
+            publish: false,
+            no_publish: false,
+            offline: false,
+            assets: crate::local_assets::run_plan::AssetRunOptions::default(),
+            forwarded_secrets: EMPTY_SECRETS.get_or_init(|| std::sync::Mutex::new(Vec::new())),
             secrets: ResolvedStepSecrets::empty(),
             strip_env: no_strip_env(),
             scrubber: no_scrubber(),
+            parent_inputs: no_parent_inputs(),
         }
     }
 
@@ -12341,9 +12482,18 @@ mod tests {
             timeout: None,
             cache: None,
             packs: HashMap::new(),
+            step_name: "t",
+            source_dir: &dir,
+            force: false,
+            publish: false,
+            no_publish: false,
+            offline: false,
+            assets: crate::local_assets::run_plan::AssetRunOptions::default(),
+            forwarded_secrets: &std::sync::Mutex::new(Vec::new()),
             secrets: &step_secrets,
             strip_env: no_strip_env(),
             scrubber: &scrubber,
+            parent_inputs: no_parent_inputs(),
         };
 
         // Capture success: stderr is scrubbed while structured stdout stays intact for the operator.
@@ -12623,9 +12773,18 @@ mod tests {
             timeout: None,
             cache: None,
             packs: HashMap::new(),
+            step_name: "export",
+            source_dir: dir,
+            force: false,
+            publish: false,
+            no_publish: false,
+            offline: false,
+            assets: crate::local_assets::run_plan::AssetRunOptions::default(),
+            forwarded_secrets: &std::sync::Mutex::new(Vec::new()),
             secrets: ResolvedStepSecrets::empty(),
             strip_env: no_strip_env(),
             scrubber: no_scrubber(),
+            parent_inputs: no_parent_inputs(),
         };
         ParquetExport.run(&with, &ctx).unwrap();
         let dest: String = serde_yaml::from_value::<ParquetExportConfig>(with)
@@ -12836,9 +12995,18 @@ mod tests {
             timeout: None,
             cache: None,
             packs: HashMap::new(),
+            step_name: "export",
+            source_dir: dir,
+            force: false,
+            publish: false,
+            no_publish: false,
+            offline: false,
+            assets: crate::local_assets::run_plan::AssetRunOptions::default(),
+            forwarded_secrets: &std::sync::Mutex::new(Vec::new()),
             secrets: ResolvedStepSecrets::empty(),
             strip_env: no_strip_env(),
             scrubber: no_scrubber(),
+            parent_inputs: no_parent_inputs(),
         };
         ParquetExport.run(&with, &ctx)
     }
@@ -13359,9 +13527,18 @@ out: build/records.jsonl
             timeout: None,
             cache: None,
             packs: HashMap::new(),
+            step_name: "dlt",
+            source_dir: dir.path(),
+            force: false,
+            publish: false,
+            no_publish: false,
+            offline: false,
+            assets: crate::local_assets::run_plan::AssetRunOptions::default(),
+            forwarded_secrets: &std::sync::Mutex::new(Vec::new()),
             secrets: ResolvedStepSecrets::empty(),
             strip_env: no_strip_env(),
             scrubber: no_scrubber(),
+            parent_inputs: no_parent_inputs(),
         };
         match Dlt.run(&with, &ctx) {
             Err(Error::ManifestValidation(m)) => assert_eq!(m, at_load),
@@ -15987,9 +16164,18 @@ out: build/records.jsonl
                     timeout: None,
                     cache: None,
                     packs: HashMap::new(),
+                    step_name: name,
+                    source_dir: dir.path(),
+                    force: false,
+                    publish: false,
+                    no_publish: false,
+                    offline: false,
+                    assets: crate::local_assets::run_plan::AssetRunOptions::default(),
+                    forwarded_secrets: &std::sync::Mutex::new(Vec::new()),
                     secrets: ResolvedStepSecrets::empty(),
                     strip_env: no_strip_env(),
                     scrubber: no_scrubber(),
+                    parent_inputs: no_parent_inputs(),
                 };
                 let err = op.run(&with, &ctx).expect_err(name).to_string();
                 assert!(
@@ -17360,9 +17546,18 @@ out: build/records.jsonl
                 timeout: None,
                 cache,
                 packs: HashMap::new(),
+                step_name: "fetch",
+                source_dir: dir,
+                force: false,
+                publish: false,
+                no_publish: false,
+                offline: false,
+                assets: crate::local_assets::run_plan::AssetRunOptions::default(),
+                forwarded_secrets: &std::sync::Mutex::new(Vec::new()),
                 secrets: ResolvedStepSecrets::empty(),
                 strip_env: no_strip_env(),
                 scrubber: no_scrubber(),
+                parent_inputs: no_parent_inputs(),
             },
         )
     }
@@ -17772,9 +17967,18 @@ out: build/records.jsonl
                     timeout: None,
                     cache: Some(&cache),
                     packs: HashMap::new(),
+                    step_name: "fetch",
+                    source_dir: dir.path(),
+                    force: false,
+                    publish: false,
+                    no_publish: false,
+                    offline: false,
+                    assets: crate::local_assets::run_plan::AssetRunOptions::default(),
+                    forwarded_secrets: &std::sync::Mutex::new(Vec::new()),
                     secrets: &secrets,
                     strip_env: no_strip_env(),
                     scrubber: no_scrubber(),
+                    parent_inputs: no_parent_inputs(),
                 },
             )
             .unwrap();
@@ -19034,9 +19238,18 @@ produces: ["build/out.json"]
             timeout: None,
             cache: None,
             packs: HashMap::new(),
+            step_name: "test",
+            source_dir: dir.path(),
+            force: false,
+            publish: false,
+            no_publish: false,
+            offline: false,
+            assets: crate::local_assets::run_plan::AssetRunOptions::default(),
+            forwarded_secrets: &std::sync::Mutex::new(Vec::new()),
             secrets: &secrets,
             strip_env: no_strip_env(),
             scrubber: no_scrubber(),
+            parent_inputs: no_parent_inputs(),
         };
 
         assert_eq!(ctx.secret("API_KEY").unwrap(), "tok_12345678");
@@ -19255,9 +19468,18 @@ headers_env:
                 timeout: None,
                 cache: None,
                 packs: HashMap::new(),
+                step_name: "test",
+                source_dir: dir.path(),
+                force: false,
+                publish: false,
+                no_publish: false,
+                offline: false,
+                assets: crate::local_assets::run_plan::AssetRunOptions::default(),
+                forwarded_secrets: &std::sync::Mutex::new(Vec::new()),
                 secrets: ResolvedStepSecrets::empty(),
                 strip_env: no_strip_env(),
                 scrubber: no_scrubber(),
+                parent_inputs: no_parent_inputs(),
             };
 
             #[cfg(feature = "http-fetch")]
@@ -19311,9 +19533,18 @@ credential:
             timeout: None,
             cache: None,
             packs: HashMap::new(),
+            step_name: "dlt",
+            source_dir: dir.path(),
+            force: false,
+            publish: false,
+            no_publish: false,
+            offline: false,
+            assets: crate::local_assets::run_plan::AssetRunOptions::default(),
+            forwarded_secrets: &std::sync::Mutex::new(Vec::new()),
             secrets: &secrets,
             strip_env: no_strip_env(),
             scrubber: no_scrubber(),
+            parent_inputs: no_parent_inputs(),
         };
 
         let bearer = DltAuth::Bearer {

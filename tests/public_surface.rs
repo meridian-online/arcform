@@ -49,13 +49,15 @@ use std::path::{Path, PathBuf};
 
 /// Every type, constant and function `arcform::spec` re-exports, and the module that
 /// owns it. An `impl` on any of these names may only appear in its owning file.
-const EXPORTED: [(&str, &str); 141] = [
+const EXPORTED: [(&str, &str); 143] = [
     ("Manifest", "manifest.rs"),
     ("Step", "manifest.rs"),
     ("Severity", "manifest.rs"),
     ("MeasureHistory", "manifest.rs"),
     ("HistoryWindow", "manifest.rs"),
     ("Param", "manifest.rs"),
+    ("InputKind", "manifest.rs"),
+    ("InputSpec", "manifest.rs"),
     ("Defaults", "manifest.rs"),
     ("RetryPolicy", "manifest.rs"),
     ("RetryOn", "manifest.rs"),
@@ -233,7 +235,7 @@ const WORDS_EXPORTED: [(&str, &str); 7] = [
 
 /// Every module file in the crate. Frozen so a new one cannot be added without
 /// passing under the checks below.
-const MODULE_FILES: [&str; 94] = [
+const MODULE_FILES: [&str; 96] = [
     "asset.rs",
     "asset_kind.rs",
     // Who made a version, and the configuration file that names the explorer.
@@ -332,6 +334,9 @@ const MODULE_FILES: [&str; 94] = [
     // The generated Reference section of each operator's README, and the test that
     // holds the READMEs to it. Compiled only for tests; it exports nothing.
     "operator/reference.rs",
+    // `run_protocol`, subflow execution step in a file of its own. Private to the crate:
+    // it exports nothing.
+    "operator/run_protocol.rs",
     "precondition.rs",
     "protocol_files.rs",
     // What an application reads from a Protocol it did not write.
@@ -384,6 +389,9 @@ const MODULE_FILES: [&str; 94] = [
     // What a step an operator makes is given: `arc step describe`. Private to the
     // crate, and compiled only with the CLI.
     "step_describe.rs",
+    // Subflow protocol resolution, workspace mirroring, transitive hashing, and zero-copy file exchange.
+    // Private to the crate.
+    "subflow.rs",
     // Stream-aware terminal output formatting, colour gating, and structured diagnostics.
     // Private to the crate.
     "terminal.rs",
@@ -412,7 +420,7 @@ const MODULE_FILES: [&str; 94] = [
 /// `src/spec.rs`: editing an existing spec goes through the write path, which splices
 /// original bytes and never re-serialises. This freeze keeps any change to that
 /// arrangement a deliberate, version-visible act instead of a silent drift.
-const FROZEN_DERIVES: [(&str, &str, &[&str]); 98] = [
+const FROZEN_DERIVES: [(&str, &str, &[&str]); 100] = [
     (
         "words.rs",
         "Alias",
@@ -575,6 +583,32 @@ const FROZEN_DERIVES: [(&str, &str, &[&str]); 98] = [
     (
         "manifest.rs",
         "PackPin",
+        &[
+            "Debug",
+            "Clone",
+            "PartialEq",
+            "Eq",
+            "Serialize",
+            "Deserialize",
+        ],
+    ),
+    (
+        "manifest.rs",
+        "InputKind",
+        &[
+            "Debug",
+            "Clone",
+            "Copy",
+            "PartialEq",
+            "Eq",
+            "Default",
+            "Serialize",
+            "Deserialize",
+        ],
+    ),
+    (
+        "manifest.rs",
+        "InputSpec",
         &[
             "Debug",
             "Clone",
@@ -1795,6 +1829,8 @@ fn exported_modules_declare_only_contracted_items() {
             "Hooks",
             "AssetOverride",
             "PackPin",
+            "InputKind",
+            "InputSpec",
             "Notify",
             "NotifyOn",
             "MANIFEST_FILENAME",

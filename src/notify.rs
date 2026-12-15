@@ -43,11 +43,9 @@ pub(crate) fn status(outcome: &str, checks: &ChecksSummary) -> NotifyOn {
 }
 
 /// The checks that warned or failed, in step order.
-pub(crate) fn flagged_checks(contract: &Contract) -> Vec<&CheckSection> {
-    contract
-        .steps
-        .iter()
-        .filter_map(|step| step.check.as_ref())
+pub(crate) fn flagged_checks(contract: &Contract) -> Vec<CheckSection> {
+    crate::contract::all_checks(contract)
+        .into_iter()
         .filter(|check| !check.success)
         .collect()
 }
@@ -65,7 +63,7 @@ pub(crate) fn write_flagged(out: &mut impl Write, contract: &Contract) -> std::i
         "\nChecks: {} passed, {} warned, {} failed",
         summary.passed, summary.warned, summary.failed
     )?;
-    for check in flagged {
+    for check in &flagged {
         write_check(out, check, PRINTED_SAMPLE_ROWS)?;
     }
     Ok(())
@@ -119,11 +117,7 @@ pub(crate) fn write_check(
 /// give them: the run, its outcome and check counts, every check with its sample, every
 /// measure under the step that took it, and how the webhook went.
 pub(crate) fn checks_json(contract: &Contract) -> serde_json::Value {
-    let checks: Vec<&CheckSection> = contract
-        .steps
-        .iter()
-        .filter_map(|step| step.check.as_ref())
-        .collect();
+    let checks = crate::contract::all_checks(contract);
     let measures: serde_json::Map<String, serde_json::Value> = contract
         .steps
         .iter()
@@ -200,14 +194,10 @@ pub(crate) fn write_run(
     if !checks {
         return Ok(());
     }
-    let sections: Vec<&CheckSection> = contract
-        .steps
-        .iter()
-        .filter_map(|step| step.check.as_ref())
-        .collect();
+    let sections = crate::contract::all_checks(contract);
     if !sections.is_empty() {
         writeln!(out, "\nChecks:")?;
-        for check in sections {
+        for check in &sections {
             write_check(out, check, usize::MAX)?;
         }
     }
@@ -238,7 +228,7 @@ pub(crate) struct Payload<'a> {
     pub protocol: &'a str,
     pub outcome: &'a str,
     pub checks: ChecksSummary,
-    pub failed_checks: Vec<FlaggedCheck<'a>>,
+    pub failed_checks: Vec<FlaggedCheck>,
     /// The published run log's address, when the run published one.
     pub log: Option<&'a str>,
     /// The target the run was on; left out for a run on none, so its body is unchanged.
@@ -248,10 +238,10 @@ pub(crate) struct Payload<'a> {
 
 /// A check that warned or failed, as the payload names it.
 #[derive(Debug, Serialize)]
-pub(crate) struct FlaggedCheck<'a> {
-    pub name: &'a str,
-    pub severity: &'a str,
-    pub risk: &'a str,
+pub(crate) struct FlaggedCheck {
+    pub name: String,
+    pub severity: String,
+    pub risk: String,
     pub rows_returned: u64,
 }
 
@@ -266,9 +256,9 @@ pub(crate) fn payload<'a>(contract: &'a Contract, log: Option<&'a str>) -> Paylo
         failed_checks: flagged_checks(contract)
             .into_iter()
             .map(|check| FlaggedCheck {
-                name: &check.name,
-                severity: &check.severity,
-                risk: &check.risk,
+                name: check.name,
+                severity: check.severity,
+                risk: check.risk,
                 rows_returned: check.rows_returned,
             })
             .collect(),
@@ -667,6 +657,277 @@ mod tests {
                 "{ip} should be allowed"
             );
         }
+    }
+
+    #[test]
+    fn notify_surfaces_child_flagged_checks_with_step_prefix_everywhere() {
+        use crate::contract::{
+            CONTRACT_VERSION, ChildRunInfo, EngineInfo, IoInfo, Narrative, ProtocolInfo, RunInfo,
+            StatusInfo, StepEntry, StepKind,
+        };
+
+        let make_check =
+            |name: &str, success: bool, severity: &str, risk: &str, rows: u64| CheckSection {
+                name: name.to_string(),
+                risk: risk.to_string(),
+                severity: severity.to_string(),
+                success,
+                rows_returned: rows,
+                sample: if success {
+                    Vec::new()
+                } else {
+                    vec![vec![Some("bad_val".to_string())]]
+                },
+                sample_columns: if success {
+                    Vec::new()
+                } else {
+                    vec!["col".to_string()]
+                },
+                error: None,
+            };
+        let make_step = |name: &str,
+                         kind: StepKind,
+                         state: &str,
+                         check: Option<CheckSection>,
+                         child_run: Option<ChildRunInfo>| StepEntry {
+            name: name.to_string(),
+            kind,
+            op_ref: None,
+            resolved_with: None,
+            sql: None,
+            status: StatusInfo {
+                state: state.to_string(),
+                skip_reason: None,
+            },
+            attempts: if state == "skipped" { 0 } else { 1 },
+            start_sec: None,
+            duration_sec: None,
+            retry: None,
+            timeout_sec: None,
+            io: IoInfo::default(),
+            ingress_meta: None,
+            report: None,
+            narrative: Narrative::default(),
+            check,
+            measure: None,
+            packs: Vec::new(),
+            connection: None,
+            child_run,
+        };
+
+        let child_warn = make_check("warn_dates", false, "warn", "stale child dates", 3);
+        let child_fail = make_check("fail_keys", false, "error", "duplicate child keys", 7);
+        let child_info = ChildRunInfo {
+            protocol: "../child".to_string(),
+            protocol_name: "child".to_string(),
+            revision: None,
+            source_hash: "h".to_string(),
+            run_id: "r_child".to_string(),
+            log_path: "build/.arcform/subflows/sub-1/work/build/.arcform/runs/r_child.json"
+                .to_string(),
+            outcome: "error".to_string(),
+            checks: ChecksSummary {
+                passed: 1,
+                warned: 1,
+                failed: 1,
+            },
+            flagged_checks: vec![child_warn, child_fail],
+            failed_step: Some("fail_keys".to_string()),
+        };
+
+        let contract = Contract {
+            contract_version: CONTRACT_VERSION.to_string(),
+            run: RunInfo {
+                run_id: "r_parent".to_string(),
+                attempt_id: "r_parent".to_string(),
+                protocol: ProtocolInfo {
+                    name: "parent".to_string(),
+                    manifest_sha256: None,
+                    dir: ".".to_string(),
+                    possible_copies: Vec::new(),
+                    git: None,
+                },
+                engine: EngineInfo {
+                    arc: "0.3.0".to_string(),
+                    arc_git: None,
+                    duckdb: None,
+                    duckdb_cli: None,
+                    platform: None,
+                    extensions: None,
+                    skipped_installs: Vec::new(),
+                    extensions_unreported: Vec::new(),
+                    connections: Vec::new(),
+                },
+                params: Vec::new(),
+                target: None,
+                started_at: Some("2026-12-15T00:00:00Z".to_string()),
+                finished_at: Some("2026-12-15T00:00:05Z".to_string()),
+                outcome: "partial".to_string(),
+                checks: ChecksSummary {
+                    passed: 2,
+                    warned: 2,
+                    failed: 1,
+                },
+                notify: None,
+            },
+            assets: Vec::new(),
+            steps: vec![
+                make_step(
+                    "parent_pass",
+                    StepKind::Check,
+                    "success",
+                    Some(make_check("parent_pass", true, "error", "pass risk", 0)),
+                    None,
+                ),
+                make_step(
+                    "parent_warn",
+                    StepKind::Check,
+                    "success",
+                    Some(make_check(
+                        "parent_warn",
+                        false,
+                        "warn",
+                        "parent warn risk",
+                        5,
+                    )),
+                    None,
+                ),
+                make_step("sub_step", StepKind::Op, "failed", None, Some(child_info)),
+                make_step("skipped_sub", StepKind::Op, "skipped", None, None),
+            ],
+            outputs: Vec::new(),
+        };
+
+        // 1. write_flagged includes parent_warn and prefixed child checks, never parent_pass.
+        let mut flagged_buf = Vec::new();
+        write_flagged(&mut flagged_buf, &contract).unwrap();
+        let flagged_text = String::from_utf8(flagged_buf).unwrap();
+        assert!(
+            flagged_text.contains("Checks: 2 passed, 2 warned, 1 failed"),
+            "{flagged_text}"
+        );
+        assert!(!flagged_text.contains("parent_pass"), "{flagged_text}");
+        for expected in [
+            "parent_warn (warn): warned, 5 rows",
+            "risk: parent warn risk",
+            "sub_step/warn_dates (warn): warned, 3 rows",
+            "risk: stale child dates",
+            "sub_step/fail_keys (error): failed, 7 rows",
+            "risk: duplicate child keys",
+        ] {
+            assert!(
+                flagged_text.contains(expected),
+                "missing '{expected}' in write_flagged:\n{flagged_text}"
+            );
+        }
+
+        // 2. write_run(..., true) prints folded summary and all top-level + flagged child checks.
+        let mut run_buf = Vec::new();
+        write_run(&mut run_buf, &contract, true).unwrap();
+        let run_text = String::from_utf8(run_buf).unwrap();
+        assert!(
+            run_text.contains("checks    2 passed, 2 warned, 1 failed"),
+            "{run_text}"
+        );
+        for expected in [
+            "parent_pass (error): passed",
+            "parent_warn (warn): warned, 5 rows",
+            "sub_step/warn_dates (warn): warned, 3 rows",
+            "risk: stale child dates",
+            "sub_step/fail_keys (error): failed, 7 rows",
+            "risk: duplicate child keys",
+        ] {
+            assert!(
+                run_text.contains(expected),
+                "missing '{expected}' in write_run:\n{run_text}"
+            );
+        }
+
+        // 3. checks_json includes checks_summary, top-level checks, and prefixed child flagged checks.
+        let json = checks_json(&contract);
+        assert_eq!(
+            json["checks_summary"],
+            serde_json::json!({"passed": 2, "warned": 2, "failed": 1})
+        );
+        let json_checks = json["checks"].as_array().expect("checks array");
+        let names: Vec<&str> = json_checks
+            .iter()
+            .map(|c| c["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "parent_pass",
+                "parent_warn",
+                "sub_step/warn_dates",
+                "sub_step/fail_keys"
+            ]
+        );
+        assert_eq!(json_checks[2]["rows_returned"], 3);
+        assert_eq!(json_checks[2]["severity"], "warn");
+        assert_eq!(json_checks[2]["risk"], "stale child dates");
+        assert_eq!(json_checks[3]["rows_returned"], 7);
+        assert_eq!(json_checks[3]["severity"], "error");
+        assert_eq!(json_checks[3]["risk"], "duplicate child keys");
+
+        // 4. webhook payload carries folded checks and failed_checks (never passed checks).
+        let body = serde_json::to_value(payload(&contract, Some("https://lake/r.json"))).unwrap();
+        assert_eq!(
+            body["checks"],
+            serde_json::json!({"passed": 2, "warned": 2, "failed": 1})
+        );
+        assert_eq!(
+            body["failed_checks"],
+            serde_json::json!([
+                {
+                    "name": "parent_warn",
+                    "severity": "warn",
+                    "risk": "parent warn risk",
+                    "rows_returned": 5,
+                },
+                {
+                    "name": "sub_step/warn_dates",
+                    "severity": "warn",
+                    "risk": "stale child dates",
+                    "rows_returned": 3,
+                },
+                {
+                    "name": "sub_step/fail_keys",
+                    "severity": "error",
+                    "risk": "duplicate child keys",
+                    "rows_returned": 7,
+                },
+            ])
+        );
+
+        // 5. Passing checks alone (even with folded child passed counts) emit nothing in
+        //    write_flagged and keep webhook failed_checks empty.
+        let mut passing_only = contract;
+        passing_only
+            .steps
+            .retain(|s| s.name == "parent_pass" || s.name == "sub_step");
+        if let Some(cr) = &mut passing_only.steps[1].child_run {
+            cr.checks = ChecksSummary {
+                passed: 2,
+                warned: 0,
+                failed: 0,
+            };
+            cr.flagged_checks.clear();
+        }
+        passing_only.run.outcome = "success".to_string();
+        passing_only.run.checks = ChecksSummary {
+            passed: 3,
+            warned: 0,
+            failed: 0,
+        };
+        let mut empty_buf = Vec::new();
+        write_flagged(&mut empty_buf, &passing_only).unwrap();
+        assert!(
+            empty_buf.is_empty(),
+            "{}",
+            String::from_utf8_lossy(&empty_buf)
+        );
+        assert!(payload(&passing_only, None).failed_checks.is_empty());
     }
 
     #[cfg(feature = "http-fetch")]

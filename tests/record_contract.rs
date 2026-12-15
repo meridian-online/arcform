@@ -631,6 +631,7 @@ fn a_spec_grown_by_recording_runs_under_the_bare_binary() {
         db: None,
         secrets: Default::default(),
         params: Default::default(),
+        inputs: Default::default(),
         dotenv: Vec::new(),
         timeout_sec: None,
         defaults: None,

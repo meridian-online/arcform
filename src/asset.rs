@@ -274,6 +274,30 @@ impl AssetGraph {
         let mut sql_steps = BTreeMap::new();
         let connections = connection_catalog(manifest);
 
+        // Map declared top-level `inputs:` paths (normalised and lowercased) to their
+        // declared `AssetKind` so external input directories without a trailing slash keep
+        // `Directory` kind in `StepAssets::declared_kind`.
+        let declared_input_kinds: HashMap<String, AssetKind> = manifest
+            .inputs
+            .values()
+            .map(|spec| {
+                let key = crate::manifest::normalize_declared_path(&spec.path).to_lowercase();
+                let kind = match spec.kind {
+                    crate::manifest::InputKind::File => AssetKind::File,
+                    crate::manifest::InputKind::Directory => AssetKind::Directory,
+                };
+                (key, kind)
+            })
+            .collect();
+        let resolve_read_kind = |raw: &str, base_kind: AssetKind| -> AssetKind {
+            if base_kind == AssetKind::File {
+                let key = crate::manifest::normalize_declared_path(raw).to_lowercase();
+                declared_input_kinds.get(&key).copied().unwrap_or(base_kind)
+            } else {
+                base_kind
+            }
+        };
+
         // Each (step, table function) pair where a SQL step calls a function with
         // arguments arc does not read — warned about after Phase 3, once everything the
         // step declares is known.
@@ -343,11 +367,12 @@ impl AssetGraph {
                             {
                                 continue;
                             }
-                            let kind = sql_assets
+                            let base_kind = sql_assets
                                 .kinds
                                 .get(asset)
                                 .copied()
                                 .unwrap_or(AssetKind::Table);
+                            let kind = resolve_read_kind(asset, base_kind);
                             StepAssets::record(
                                 &mut step_assets.reads,
                                 &mut step_assets.declared_case,
@@ -398,11 +423,12 @@ impl AssetGraph {
                             step_assets.record_created(asset, kind);
                         }
                         for asset in &op_assets.reads {
-                            let kind = op_assets
+                            let base_kind = op_assets
                                 .kinds
                                 .get(asset)
                                 .copied()
                                 .unwrap_or_else(|| default_kind_for_declared_name(asset));
+                            let kind = resolve_read_kind(asset, base_kind);
                             StepAssets::record(
                                 &mut step_assets.reads,
                                 &mut step_assets.declared_case,
@@ -436,7 +462,7 @@ impl AssetGraph {
                     &mut step_assets.declared_case,
                     &mut step_assets.declared_kind,
                     asset,
-                    default_kind_for_declared_name(asset),
+                    resolve_read_kind(asset, default_kind_for_declared_name(asset)),
                 );
             }
 
@@ -456,7 +482,7 @@ impl AssetGraph {
                         &mut step_assets.declared_case,
                         &mut step_assets.declared_kind,
                         dep,
-                        default_kind_for_declared_name(dep),
+                        resolve_read_kind(dep, default_kind_for_declared_name(dep)),
                     );
                 }
             } else {
@@ -544,6 +570,51 @@ impl AssetGraph {
             }
         }
         Ok(())
+    }
+
+    /// Refuse any step or SQL lifecycle hook whose written file, directory, or pattern
+    /// overlaps a declared top-level `inputs:` path (reads under an input remain allowed).
+    pub(crate) fn validate_no_input_writes(
+        &self,
+        manifest: &Manifest,
+        dir: &Path,
+        duckdb: Option<&Path>,
+    ) -> Result<()> {
+        if manifest.inputs.is_empty() {
+            return Ok(());
+        }
+        let normalized_inputs: Vec<(&str, String)> = manifest
+            .inputs
+            .iter()
+            .map(|(slot, spec)| {
+                (
+                    slot.as_str(),
+                    crate::manifest::normalize_declared_path(&spec.path),
+                )
+            })
+            .collect();
+
+        for step in &manifest.steps {
+            let Some(step_assets) = self.steps.get(&step.name) else {
+                continue;
+            };
+            let who = format!("step '{}'", step.name);
+            for asset in &step_assets.produces {
+                let Some(kind) = step_assets.declared_kind.get(asset).copied() else {
+                    continue;
+                };
+                let raw_paths: Vec<&str> = step_assets
+                    .declared_case
+                    .get(asset)
+                    .map(|raws| raws.iter().map(String::as_str).collect())
+                    .unwrap_or_else(|| vec![asset.as_str()]);
+                for raw in raw_paths {
+                    check_written_path_against_inputs(&who, raw, kind, &normalized_inputs)?;
+                }
+            }
+        }
+
+        validate_hook_input_writes(manifest, dir, duckdb, &normalized_inputs)
     }
 
     /// Refuse a manifest where two declarations collapse onto the same graph node
@@ -812,6 +883,115 @@ impl AssetGraph {
     }
 }
 
+/// Whether a normalised written path `norm` of `kind` overlaps a declared normalised input path.
+///
+/// For `Pattern` writes, the static directory prefix is taken at the last `/` before the first
+/// glob metacharacter (`*`, `?`, `[`) so a glob in the middle of a segment (such as
+/// `build/part*/summary.csv`) checks its parent directory (`build`) rather than a truncated
+/// segment (`build/part`). A pattern with no `/` before its first glob character (such as
+/// `*.csv` or `part*/x`) has the Protocol root as its prefix and overlaps every relative input.
+fn written_path_overlaps_input(norm: &str, kind: AssetKind, input_norm: &str) -> bool {
+    if crate::manifest::normalized_paths_overlap(norm, input_norm) {
+        return true;
+    }
+    if kind != AssetKind::Pattern {
+        return false;
+    }
+    let Some(glob_idx) = norm.find(['*', '?', '[']) else {
+        return false;
+    };
+    let before_glob = &norm[..glob_idx];
+    match before_glob.rfind('/') {
+        Some(0) => input_norm.starts_with('/'),
+        Some(last_slash) => {
+            crate::manifest::normalized_paths_overlap(&before_glob[..last_slash], input_norm)
+        }
+        None => !input_norm.starts_with('/'),
+    }
+}
+
+fn check_written_path_against_inputs(
+    who: &str,
+    raw: &str,
+    kind: AssetKind,
+    normalized_inputs: &[(&str, String)],
+) -> Result<()> {
+    if !matches!(
+        kind,
+        AssetKind::File | AssetKind::Directory | AssetKind::Pattern
+    ) {
+        return Ok(());
+    }
+    let norm = crate::manifest::normalize_declared_path(raw);
+    for (slot, input_norm) in normalized_inputs {
+        if written_path_overlaps_input(&norm, kind, input_norm) {
+            return Err(Error::ManifestValidation(format!(
+                "{who}: written path '{raw}' conflicts with declared input \
+                 inputs.{slot} ('{input_norm}') (an input comes from outside \
+                 the Protocol)"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Refuse any `sql:` lifecycle hook (`on_init`, `on_success`, `on_failure`, `on_exit`) whose
+/// written file, directory, or pattern overlaps a declared top-level `inputs:` path.
+fn validate_hook_input_writes(
+    manifest: &Manifest,
+    dir: &Path,
+    duckdb: Option<&Path>,
+    normalized_inputs: &[(&str, String)],
+) -> Result<()> {
+    let hooks = [
+        ("on_init", &manifest.hooks.on_init),
+        ("on_success", &manifest.hooks.on_success),
+        ("on_failure", &manifest.hooks.on_failure),
+        ("on_exit", &manifest.hooks.on_exit),
+    ];
+    let mut connections: Option<ConnectionCatalog> = None;
+
+    for (slot, hook_opt) in hooks {
+        let Some(hook) = hook_opt else {
+            continue;
+        };
+        let Some(sql_path) = hook.sql.as_deref() else {
+            continue;
+        };
+        let Ok(sql_content) = std::fs::read_to_string(dir.join(sql_path)) else {
+            continue;
+        };
+        let catalog = connections.get_or_insert_with(|| connection_catalog(manifest));
+        // Lifecycle hooks run on the Protocol's own DuckDB database even when `engine:` is a
+        // non-DuckDB runnable engine; keep `read_step_sql` only if an unvalidated manifest sets
+        // `hook.connection`.
+        let step_sql = if hook.connection.is_some() {
+            match read_step_sql(manifest, hook, &sql_content, duckdb, catalog) {
+                Ok(step_sql) => step_sql,
+                Err(_) => continue,
+            }
+        } else if engine_is_runnable(&manifest.engine) {
+            introspect::read_sql_with_connections(&sql_content, "duckdb", duckdb, catalog)
+        } else {
+            introspect::read_sql_for_engine_with(&sql_content, &manifest.engine, duckdb)
+        };
+        let assets = step_sql.merged();
+        let written: BTreeSet<&str> = assets
+            .outputs
+            .iter()
+            .chain(&assets.creates)
+            .chain(&assets.changes)
+            .map(String::as_str)
+            .collect();
+        let who = format!("hook {slot} '{}'", hook.name);
+        for raw in written {
+            let kind = assets.kinds.get(raw).copied().unwrap_or(AssetKind::Table);
+            check_written_path_against_inputs(&who, raw, kind, normalized_inputs)?;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -958,6 +1138,7 @@ mod tests {
             db: None,
             secrets: indexmap::IndexMap::new(),
             params: indexmap::IndexMap::new(),
+            inputs: indexmap::IndexMap::new(),
             dotenv: Vec::new(),
             timeout_sec: None,
             defaults: None,
@@ -2086,6 +2267,61 @@ mod tests {
         }
     }
 
+    #[test]
+    fn asset_graph_recognises_manifest_inputs_as_external_with_declared_kind() {
+        let dir = tempfile::tempdir().unwrap();
+        let sql_dir = dir.path().join("models");
+        fs::create_dir_all(&sql_dir).unwrap();
+        fs::write(
+            sql_dir.join("load.sql"),
+            "CREATE TABLE items AS SELECT * FROM read_parquet('build/parts');\n",
+        )
+        .unwrap();
+
+        let yaml = "\
+name: child
+inputs:
+  raw:
+    path: build/raw.csv
+  parts:
+    path: build/parts
+    kind: directory
+steps:
+  - name: prep
+    command: echo ok
+    depends_on: [build/raw.csv, build/parts]
+    produces: [build/prepped.parquet]
+  - name: load
+    sql: models/load.sql
+";
+        let manifest = Manifest::from_yaml_str(yaml).unwrap();
+        let graph = AssetGraph::build(&manifest, dir.path());
+
+        let prep = &graph.steps["prep"];
+        assert!(prep.reads.contains("build/raw.csv"));
+        assert!(prep.reads.contains("build/parts"));
+        assert_eq!(
+            prep.declared_kind.get("build/raw.csv"),
+            Some(&AssetKind::File)
+        );
+        assert_eq!(
+            prep.declared_kind.get("build/parts"),
+            Some(&AssetKind::Directory)
+        );
+
+        let load = &graph.steps["load"];
+        assert!(load.reads.contains("build/parts"));
+        assert_eq!(
+            load.declared_kind.get("build/parts"),
+            Some(&AssetKind::Directory)
+        );
+
+        let step_order: Vec<String> = manifest.steps.iter().map(|s| s.name.clone()).collect();
+        graph
+            .validate_order(&step_order)
+            .expect("manifest inputs must be accepted as external inputs");
+    }
+
     /// The set of `names`, as a step's assets hold them.
     fn names(names: &[&str]) -> BTreeSet<String> {
         names.iter().map(|name| name.to_string()).collect()
@@ -2447,5 +2683,239 @@ mod tests {
             },
         );
         assert_eq!(asked.get(), 1);
+    }
+
+    #[test]
+    fn validate_no_input_writes_refuses_sql_and_pattern_overlaps_but_allows_reads_and_tables() {
+        // 1. SQL COPY writing a file inside a directory input is refused.
+        let (dir, manifest, built) = built_graph(
+            "name: sql_dir_write\ninputs:\n  parts:\n    path: build/parts\n    kind: directory\nsteps:\n  - name: write_inside\n    sql: models/write.sql\n",
+            &[(
+                "models/write.sql",
+                "COPY (SELECT 1 AS x) TO 'build/parts/summary.csv';\n",
+            )],
+        );
+        let err = built
+            .graph
+            .validate_no_input_writes(&manifest, dir.path(), None)
+            .expect_err("SQL COPY into input directory must be refused");
+        assert!(
+            matches!(err, Error::ManifestValidation(_)),
+            "expected ManifestValidation, got {err:?}"
+        );
+        let msg = err.to_string();
+        assert!(
+            msg.contains("write_inside")
+                && msg.contains("build/parts/summary.csv")
+                && msg.contains("inputs.parts"),
+            "{msg}"
+        );
+
+        // 2. SQL partitioned directory write targeting the exact input directory is refused.
+        let (dir, manifest, built) = introspect::test_reading::with(
+            introspect::test_reading::recorded,
+            || {
+                built_graph(
+                    "name: sql_partition_write\ninputs:\n  orders:\n    path: build/orders/\n    kind: directory\nsteps:\n  - name: write_dir\n    sql: models/write.sql\n",
+                    &[(
+                        "models/write.sql",
+                        "COPY orders TO 'build/orders' (FORMAT parquet, PARTITION_BY (year));",
+                    )],
+                )
+            },
+        );
+        assert_eq!(
+            built.graph.steps["write_dir"]
+                .declared_kind
+                .get("build/orders"),
+            Some(&AssetKind::Directory)
+        );
+        let msg = built
+            .graph
+            .validate_no_input_writes(&manifest, dir.path(), None)
+            .expect_err("SQL PARTITION_BY onto input directory must be refused")
+            .to_string();
+        assert!(
+            msg.contains("write_dir")
+                && msg.contains("build/orders")
+                && msg.contains("inputs.orders"),
+            "{msg}"
+        );
+
+        // 2b. Non-normalised SQL write path (./ and ..) overlapping an input is refused.
+        let (dir, manifest, built) = built_graph(
+            "name: sql_unnorm_write\ninputs:\n  parts:\n    path: build/parts\n    kind: directory\nsteps:\n  - name: write_unnorm\n    sql: models/write.sql\n",
+            &[(
+                "models/write.sql",
+                "COPY (SELECT 1 AS x) TO './build/parts/sub/../summary.csv';\n",
+            )],
+        );
+        let msg = built
+            .graph
+            .validate_no_input_writes(&manifest, dir.path(), None)
+            .expect_err("unnormalised SQL write into input directory must be refused")
+            .to_string();
+        assert!(
+            msg.contains("write_unnorm")
+                && msg.contains("./build/parts/sub/../summary.csv")
+                && msg.contains("inputs.parts"),
+            "{msg}"
+        );
+
+        // 3. Pattern produces overlapping a directory input or a file inside its static prefix is refused.
+        let (dir, manifest, built) = built_graph(
+            "name: pattern_write\ninputs:\n  part_a:\n    path: build/parts/a.csv\nsteps:\n  - name: emit_glob\n    command: echo ok\n    produces: [build/parts/*.csv]\n",
+            &[],
+        );
+        let msg = built
+            .graph
+            .validate_no_input_writes(&manifest, dir.path(), None)
+            .expect_err("pattern write whose static prefix covers an input file must be refused")
+            .to_string();
+        assert!(
+            msg.contains("emit_glob")
+                && msg.contains("build/parts/*.csv")
+                && msg.contains("inputs.part_a"),
+            "{msg}"
+        );
+
+        // 3b. Pattern with glob mid-segment cuts prefix at the preceding '/' so `build/part*/summary.csv`
+        // conflicts with `build/parts`, while an unrelated prefix (`build/other/*.csv`) stays allowed.
+        let (dir, manifest, built) = built_graph(
+            "name: pattern_mid_segment\ninputs:\n  parts:\n    path: build/parts\n    kind: directory\nsteps:\n  - name: emit_mid_glob\n    command: echo ok\n    produces: [build/part*/summary.csv]\n",
+            &[],
+        );
+        let msg = built
+            .graph
+            .validate_no_input_writes(&manifest, dir.path(), None)
+            .expect_err("pattern mid-segment prefix must conflict with build/parts")
+            .to_string();
+        assert!(
+            msg.contains("emit_mid_glob")
+                && msg.contains("build/part*/summary.csv")
+                && msg.contains("inputs.parts"),
+            "{msg}"
+        );
+
+        let (dir, manifest, built) = built_graph(
+            "name: pattern_root_glob\ninputs:\n  raw:\n    path: data.csv\nsteps:\n  - name: emit_root_glob\n    command: echo ok\n    produces: ['*.csv']\n",
+            &[],
+        );
+        let msg = built
+            .graph
+            .validate_no_input_writes(&manifest, dir.path(), None)
+            .expect_err("root-level glob pattern must conflict with root-level input")
+            .to_string();
+        assert!(
+            msg.contains("emit_root_glob") && msg.contains("*.csv") && msg.contains("inputs.raw"),
+            "{msg}"
+        );
+
+        let (dir, manifest, built) = built_graph(
+            "name: pattern_first_seg_glob\ninputs:\n  raw:\n    path: data.csv\nsteps:\n  - name: emit_first_seg_glob\n    command: echo ok\n    produces: ['part*/x.csv']\n",
+            &[],
+        );
+        let msg = built
+            .graph
+            .validate_no_input_writes(&manifest, dir.path(), None)
+            .expect_err("first-segment glob pattern must conflict with relative input")
+            .to_string();
+        assert!(
+            msg.contains("emit_first_seg_glob")
+                && msg.contains("part*/x.csv")
+                && msg.contains("inputs.raw"),
+            "{msg}"
+        );
+
+        let (dir, manifest, built) = built_graph(
+            "name: pattern_disjoint\ninputs:\n  parts:\n    path: build/parts\n    kind: directory\nsteps:\n  - name: emit_other\n    command: echo ok\n    produces: [build/other/*.csv]\n",
+            &[],
+        );
+        built
+            .graph
+            .validate_no_input_writes(&manifest, dir.path(), None)
+            .expect("disjoint pattern write must be allowed");
+
+        // 4. SQL reading from an input directory (and writing elsewhere) and SQL tables stay allowed.
+        let (dir, manifest, built) = built_graph(
+            "name: allowed_reads\ninputs:\n  parts:\n    path: build/parts/\n    kind: directory\nsteps:\n  - name: read_and_export\n    sql: models/read.sql\n",
+            &[(
+                "models/read.sql",
+                "CREATE OR REPLACE TABLE parts AS SELECT * FROM read_csv('build/parts/*.csv');\n\
+                 COPY (SELECT * FROM parts) TO 'build/out.parquet' (FORMAT parquet);\n",
+            )],
+        );
+        built
+            .graph
+            .validate_no_input_writes(&manifest, dir.path(), None)
+            .expect("reading under an input directory and writing elsewhere must be allowed");
+    }
+
+    #[test]
+    fn validate_no_input_writes_checks_sql_lifecycle_hooks_and_allows_hook_reads() {
+        for slot in ["on_init", "on_success", "on_failure", "on_exit"] {
+            let yaml = format!(
+                "\
+name: hook_write_{slot}
+inputs:
+  parts:
+    path: build/parts
+    kind: directory
+hooks:
+  {slot}:
+    name: hook_step
+    sql: hooks/write.sql
+steps:
+  - name: ok
+    command: echo ok
+"
+            );
+            let (dir, manifest, built) = built_graph(
+                &yaml,
+                &[(
+                    "hooks/write.sql",
+                    "COPY (SELECT 1 AS x) TO 'build/parts/summary.csv';\n",
+                )],
+            );
+            let msg = built
+                .graph
+                .validate_no_input_writes(&manifest, dir.path(), None)
+                .expect_err("SQL hook writing into input directory must be refused")
+                .to_string();
+            assert!(
+                msg.contains(slot)
+                    && msg.contains("hook_step")
+                    && msg.contains("build/parts/summary.csv")
+                    && msg.contains("inputs.parts"),
+                "{msg}"
+            );
+        }
+
+        // Hook reading under an input directory and writing elsewhere stays allowed.
+        let (dir, manifest, built) = built_graph(
+            "\
+name: hook_read_ok
+inputs:
+  parts:
+    path: build/parts/
+    kind: directory
+hooks:
+  on_success:
+    name: summarize
+    sql: hooks/summarize.sql
+steps:
+  - name: ok
+    command: echo ok
+",
+            &[(
+                "hooks/summarize.sql",
+                "CREATE OR REPLACE TABLE seen AS SELECT * FROM read_csv('build/parts/*.csv');\n\
+                 COPY (SELECT count(*) AS n FROM seen) TO 'build/summary.parquet' (FORMAT parquet);\n",
+            )],
+        );
+        built
+            .graph
+            .validate_no_input_writes(&manifest, dir.path(), None)
+            .expect("SQL hook reading under an input and writing elsewhere must be allowed");
     }
 }

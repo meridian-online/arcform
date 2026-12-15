@@ -790,6 +790,265 @@ fn a_write_whose_dotdot_stays_inside_the_protocol_runs() {
     assert!(has_passed(&stdout, "the codes load"), "{stdout}");
 }
 
+#[test]
+fn inputs_fixture_and_parquet_break_run_end_to_end() {
+    let root = tempfile::tempdir().unwrap();
+    let p = root.path().join("consumer");
+    std::fs::create_dir_all(p.join("testdata")).unwrap();
+    std::fs::create_dir_all(p.join("models")).unwrap();
+
+    // Generate a real Parquet fixture via DuckDB CLI.
+    let fixture_parquet = p.join("testdata/codes.parquet");
+    let status = Command::new("duckdb")
+        .args([
+            "-c",
+            &format!(
+                "COPY (SELECT * FROM (VALUES ('11', 'Management'), ('13', 'Business')) t(code, label)) TO '{}' (FORMAT parquet);",
+                fixture_parquet.display()
+            ),
+        ])
+        .status()
+        .expect("spawn duckdb");
+    assert!(status.success());
+
+    std::fs::write(
+        p.join("arcform.yaml"),
+        "\
+name: consumer
+inputs:
+  raw_codes:
+    path: build/in/codes.parquet
+steps:
+  - name: load
+    sql: models/load.sql
+",
+    )
+    .unwrap();
+    std::fs::write(
+        p.join("models/load.sql"),
+        "\
+CREATE OR REPLACE TABLE codes AS FROM read_parquet('build/in/codes.parquet');
+SELECT CASE WHEN count(*) = 0 THEN error('codes table is empty') END AS guard FROM codes;
+",
+    )
+    .unwrap();
+    std::fs::write(
+        p.join("tests.yaml"),
+        "\
+- name: input parquet loads cleanly
+  risk: input parquet rows are missing
+  fixtures:
+    raw_codes: testdata/codes.parquet
+  checks:
+    - SELECT count(*) AS n FROM codes HAVING count(*) <> 2
+
+- name: empty parquet input is refused
+  risk: empty input silently passes
+  fixtures:
+    build/in/codes.parquet: testdata/codes.parquet
+  break:
+    build/in/codes.parquet: DELETE FROM fixture
+  expect:
+    fails_with: codes table is empty
+",
+    )
+    .unwrap();
+
+    let out = Command::new(env!("CARGO_BIN_EXE_arc"))
+        .args(["test", "--dir"])
+        .arg(&p)
+        .env("ARCFORM_DB_DIR", root.path().join("arc-db"))
+        .output()
+        .expect("spawn arc test");
+    let stdout = common::strip_ansi(&String::from_utf8_lossy(&out.stdout));
+    let stderr = common::strip_ansi(&String::from_utf8_lossy(&out.stderr));
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        has_passed(&stdout, "input parquet loads cleanly"),
+        "{stdout}"
+    );
+    assert!(
+        has_passed(&stdout, "empty parquet input is refused"),
+        "{stdout}"
+    );
+}
+
+#[test]
+fn live_local_subflow_runs_with_source_dir_and_no_publish_and_fixtured_subflow_skips_fetch() {
+    let root = tempfile::tempdir().unwrap();
+    let child_live = root.path().join("child_live");
+    let child_fetch = root.path().join("child_fetch");
+    let parent = root.path().join("parent");
+    let child_lake = root.path().join("child_lake").join("test.ducklake");
+
+    // 1. Live local child with inputs:, SQL step, outputs:, and a publish step that must be skipped.
+    std::fs::create_dir_all(child_live.join("models")).unwrap();
+    std::fs::write(
+        child_live.join("arcform.yaml"),
+        format!(
+            "\
+name: child_live
+inputs:
+  src:
+    path: build/in/src.csv
+outputs: [build/out.csv]
+steps:
+  - name: transform
+    sql: models/transform.sql
+  - name: publish
+    op: ducklake_write@1
+    with:
+      public_base: https://lake.example/
+      catalog: catalog/test.ducklake
+      data_path: lake/
+      local_catalog: {}
+      tables:
+        - table: demo.t
+          from: build/out.csv
+          descriptor: out.datapackage.json
+      credential:
+        type: r2
+        bucket: test-bucket
+        env:
+          key_id: ARC_TEST_LAKE_KEY_ID
+          secret: ARC_TEST_LAKE_SECRET
+          account_id: ARC_TEST_LAKE_ACCOUNT_ID
+",
+            child_lake.display()
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        child_live.join("models/transform.sql"),
+        "COPY (SELECT code, upper(label) AS label FROM read_csv('build/in/src.csv', all_varchar = true)) TO 'build/out.csv' (HEADER true);\n",
+    )
+    .unwrap();
+    std::fs::write(
+        child_live.join("out.datapackage.json"),
+        "{\"name\": \"out\", \"resources\": []}\n",
+    )
+    .unwrap();
+
+    // 2. Fetch child with unreachable URL — must NEVER be contacted when parent fixtures the step.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let dead_url = format!("http://{}/never", listener.local_addr().unwrap());
+    std::fs::create_dir_all(&child_fetch).unwrap();
+    std::fs::write(
+        child_fetch.join("arcform.yaml"),
+        format!(
+            "\
+name: child_fetch
+outputs: [build/raw.csv]
+steps:
+  - name: fetch
+    op: http_fetch@1
+    with:
+      url: {dead_url}
+      out: build/raw.csv
+"
+        ),
+    )
+    .unwrap();
+
+    // 3. Parent calling both children.
+    std::fs::create_dir_all(parent.join("testdata")).unwrap();
+    std::fs::create_dir_all(parent.join("models")).unwrap();
+    std::fs::write(parent.join("testdata/in.csv"), "code,label\n11,alpha\n").unwrap();
+    std::fs::write(
+        parent.join("testdata/fetched.csv"),
+        "code,label\n11,ALPHA\n",
+    )
+    .unwrap();
+    std::fs::write(
+        parent.join("arcform.yaml"),
+        "\
+name: parent
+inputs:
+  seed:
+    path: build/seed.csv
+steps:
+  - name: run_live
+    op: run_protocol@1
+    with:
+      protocol: ../child_live
+      allow_publish: true
+      inputs:
+        src: build/seed.csv
+      outputs:
+        build/out.csv: build/live_out.csv
+  - name: run_fetch
+    op: run_protocol@1
+    with:
+      protocol: ../child_fetch
+      outputs:
+        build/raw.csv: build/fetched.csv
+  - name: check_join
+    sql: models/join.sql
+",
+    )
+    .unwrap();
+    std::fs::write(
+        parent.join("models/join.sql"),
+        "\
+CREATE OR REPLACE TABLE joined AS
+SELECT a.code, a.label AS live_label, b.label AS fetched_label
+FROM read_csv('build/live_out.csv', all_varchar = true) a
+JOIN read_csv('build/fetched.csv', all_varchar = true) b USING (code);
+",
+    )
+    .unwrap();
+    std::fs::write(
+        parent.join("tests.yaml"),
+        "\
+- name: live and fixtured subflows combine cleanly
+  risk: subflow resolution or fixture isolation breaks
+  fixtures:
+    seed: testdata/in.csv
+    run_fetch: testdata/fetched.csv
+  checks:
+    - SELECT * FROM joined WHERE live_label <> 'ALPHA' OR fetched_label <> 'ALPHA'
+    - SELECT count(*) AS n FROM joined HAVING count(*) <> 1
+",
+    )
+    .unwrap();
+
+    let out = Command::new(env!("CARGO_BIN_EXE_arc"))
+        .args(["test", "--dir"])
+        .arg(&parent)
+        .env("ARCFORM_DB_DIR", root.path().join("arc-db"))
+        .output()
+        .expect("spawn arc test");
+    let stdout = common::strip_ansi(&String::from_utf8_lossy(&out.stdout));
+    let stderr = common::strip_ansi(&String::from_utf8_lossy(&out.stderr));
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        has_passed(&stdout, "live and fixtured subflows combine cleanly"),
+        "{stdout}"
+    );
+    assert!(listener.accept().is_err(), "fetch child hit the network");
+    assert!(
+        !parent.join("build").exists(),
+        "test left build/ in parent source"
+    );
+    assert!(
+        !child_live.join("build").exists(),
+        "test left build/ in child source"
+    );
+    assert!(
+        !root.path().join("child_lake").exists(),
+        "child publish step ran despite arc test forcing --no-publish"
+    );
+}
+
 /// A `duckdb` in `dir` that appends each call's arguments to `dir/calls.log`, with a line
 /// for every argument that is a file holding `ATTACH` (a step's SQL with a connection
 /// prelude in front of it), then runs the real one. Returns the program and the log.
@@ -1149,4 +1408,188 @@ fn a_table_fixture_loads_into_the_schema_its_step_made() {
         "the test connected to the database"
     );
     assert!(!calls(&log).contains("ATTACH"), "{}", calls(&log));
+}
+
+#[cfg(unix)]
+#[test]
+fn arc_test_skips_arc_staged_inputs_and_refuses_planted_external_symlink() {
+    let root = tempfile::tempdir().unwrap();
+    let db_dir = root.path().join("arc-db");
+    let ext = root.path().join("external");
+    let proto = root.path().join("proto");
+
+    std::fs::create_dir_all(ext.join("parts")).unwrap();
+    std::fs::write(ext.join("parts/p.csv"), "code\nEXT\n").unwrap();
+    std::fs::write(ext.join("notes.csv"), "code,label\nEXT,External\n").unwrap();
+
+    std::fs::create_dir_all(proto.join("models")).unwrap();
+    std::fs::create_dir_all(proto.join("testdata")).unwrap();
+    std::fs::write(
+        proto.join("testdata/notes_fixture.csv"),
+        "code,label\nFIX,Fixed\n",
+    )
+    .unwrap();
+    std::fs::write(
+        proto.join("models/out.sql"),
+        "COPY (SELECT code, label FROM read_csv('data/notes.csv', all_varchar = true)) TO 'build/out.parquet' (FORMAT parquet);\n",
+    )
+    .unwrap();
+
+    let make_manifest = |notes_required: bool| {
+        format!(
+            "\
+name: staged_test
+inputs:
+  parts:
+    path: data/parts/
+    kind: directory
+    required: false
+  notes:
+    path: data/notes.csv
+    required: {notes_required}
+steps:
+  - name: out
+    sql: models/out.sql
+"
+        )
+    };
+    std::fs::write(proto.join("arcform.yaml"), make_manifest(true)).unwrap();
+    std::fs::write(
+        proto.join("tests.yaml"),
+        "\
+- name: fixtured file input passes after standalone staged run
+  risk: staged symlink or hardlink leaks into test copy
+  fixtures:
+    notes: testdata/notes_fixture.csv
+  checks:
+    - SELECT * FROM read_parquet('build/out.parquet') WHERE code <> 'FIX' OR label <> 'Fixed'
+",
+    )
+    .unwrap();
+
+    // 1. Run standalone with --input for both optional directory slot and file slot.
+    let run_out = Command::new(env!("CARGO_BIN_EXE_arc"))
+        .args([
+            "run",
+            "--dir",
+            &proto.to_string_lossy(),
+            "--input",
+            &format!("parts={}", ext.join("parts").display()),
+            "--input",
+            &format!("notes={}", ext.join("notes.csv").display()),
+        ])
+        .env("NO_COLOR", "1")
+        .env("ARCFORM_DB_DIR", &db_dir)
+        .output()
+        .expect("spawn arc run");
+    assert_eq!(
+        run_out.status.code(),
+        Some(0),
+        "stdout:\n{}\nstderr:\n{}",
+        common::strip_ansi(&String::from_utf8_lossy(&run_out.stdout)),
+        common::strip_ansi(&String::from_utf8_lossy(&run_out.stderr)),
+    );
+    assert!(
+        std::fs::symlink_metadata(proto.join("data/parts"))
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert!(proto.join("data/notes.csv").is_file());
+    assert!(proto.join("build/.arcform/staged-inputs.json").is_file());
+
+    // 2. `arc test` on the same Protocol directory passes cleanly.
+    let test_out = Command::new(env!("CARGO_BIN_EXE_arc"))
+        .args(["test", "--dir"])
+        .arg(&proto)
+        .env("NO_COLOR", "1")
+        .env("ARCFORM_DB_DIR", &db_dir)
+        .output()
+        .expect("spawn arc test");
+    let test_stdout = common::strip_ansi(&String::from_utf8_lossy(&test_out.stdout));
+    let test_stderr = common::strip_ansi(&String::from_utf8_lossy(&test_out.stderr));
+    assert_eq!(
+        test_out.status.code(),
+        Some(0),
+        "stdout:\n{test_stdout}\nstderr:\n{test_stderr}"
+    );
+    assert!(
+        has_passed(
+            &test_stdout,
+            "fixtured file input passes after standalone staged run"
+        ),
+        "{test_stdout}"
+    );
+
+    // 3. Also test a staged symlink file input (e.g. cross-device fallback): still skips cleanly and
+    //    omitting a fixture for a required staged input reports the missing required input error.
+    let symlink_notes = root.path().join("symlink_notes_proto");
+    std::fs::create_dir_all(symlink_notes.join("models")).unwrap();
+    std::fs::create_dir_all(symlink_notes.join("data")).unwrap();
+    std::fs::create_dir_all(symlink_notes.join("build/.arcform")).unwrap();
+    std::fs::write(symlink_notes.join("arcform.yaml"), make_manifest(true)).unwrap();
+    std::fs::write(
+        symlink_notes.join("models/out.sql"),
+        "COPY (SELECT code, label FROM read_csv('data/notes.csv', all_varchar = true)) TO 'build/out.parquet' (FORMAT parquet);\n",
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(ext.join("notes.csv"), symlink_notes.join("data/notes.csv"))
+        .unwrap();
+    std::fs::write(
+        symlink_notes.join("build/.arcform/staged-inputs.json"),
+        serde_json::json!({
+            "notes": {
+                "kind": "symlink",
+                "target": ext.join("notes.csv").to_string_lossy()
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        symlink_notes.join("tests.yaml"),
+        "\
+- name: missing required staged input fails clearly
+  risk: test relies on unfixtured staged input
+",
+    )
+    .unwrap();
+    let missing_out = Command::new(env!("CARGO_BIN_EXE_arc"))
+        .args(["test", "--dir"])
+        .arg(&symlink_notes)
+        .env("NO_COLOR", "1")
+        .env("ARCFORM_DB_DIR", &db_dir)
+        .output()
+        .expect("spawn arc test");
+    let missing_stdout = common::strip_ansi(&String::from_utf8_lossy(&missing_out.stdout));
+    assert_eq!(missing_out.status.code(), Some(1), "{missing_stdout}");
+    assert!(
+        missing_stdout.contains("missing required input 'notes'"),
+        "expected missing required input diagnostic:\n{missing_stdout}"
+    );
+
+    // 4. A user-planted external symlink at data/parts (not recorded in staged-inputs.json) is still refused.
+    let rogue_dir = root.path().join("rogue");
+    std::fs::create_dir_all(&rogue_dir).unwrap();
+    std::fs::write(rogue_dir.join("leak.txt"), "leak").unwrap();
+    std::fs::remove_file(proto.join("data/parts")).unwrap();
+    std::os::unix::fs::symlink(&rogue_dir, proto.join("data/parts")).unwrap();
+
+    let planted_out = Command::new(env!("CARGO_BIN_EXE_arc"))
+        .args(["test", "--dir"])
+        .arg(&proto)
+        .env("NO_COLOR", "1")
+        .env("ARCFORM_DB_DIR", &db_dir)
+        .output()
+        .expect("spawn arc test");
+    let planted_stdout = common::strip_ansi(&String::from_utf8_lossy(&planted_out.stdout));
+    assert_eq!(
+        planted_out.status.code(),
+        Some(1),
+        "expected planted external symlink to fail arc test:\n{planted_stdout}"
+    );
+    assert!(
+        planted_stdout.contains("parts") && planted_stdout.contains("escape"),
+        "expected symlink escape refusal:\n{planted_stdout}"
+    );
 }

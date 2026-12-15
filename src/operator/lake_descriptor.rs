@@ -237,6 +237,7 @@ impl Operator for LakeDescriptor {
             stderr,
             stdout: None,
             report: Some(serde_json::Value::Object(report)),
+            child_run: None,
         })
     }
 
@@ -301,9 +302,18 @@ mod tests {
             timeout: None,
             cache: None,
             packs: HashMap::new(),
+            step_name: "lake_descriptor",
+            source_dir: dir,
+            force: false,
+            publish: false,
+            no_publish: false,
+            offline: false,
+            assets: crate::local_assets::run_plan::AssetRunOptions::default(),
+            forwarded_secrets: &std::sync::Mutex::new(Vec::new()),
             secrets: super::super::ResolvedStepSecrets::empty(),
             strip_env: super::super::no_strip_env(),
             scrubber: super::super::no_scrubber(),
+            parent_inputs: super::super::no_parent_inputs(),
         };
         LakeDescriptor.run(&with(yaml), &ctx)
     }

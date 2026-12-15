@@ -1290,6 +1290,7 @@ impl Operator for DucklakeWrite {
             stderr: String::new(),
             stdout: None,
             report: Some(serde_json::to_value(&report).expect("a report serializes")),
+            child_run: None,
         })
     }
 }
@@ -2164,9 +2165,18 @@ credential:
             timeout: None,
             cache: None,
             packs: HashMap::new(),
+            step_name: "publish",
+            source_dir: p,
+            force: false,
+            publish: false,
+            no_publish: false,
+            offline: false,
+            assets: crate::local_assets::run_plan::AssetRunOptions::default(),
+            forwarded_secrets: &std::sync::Mutex::new(Vec::new()),
             secrets: crate::operator::ResolvedStepSecrets::empty(),
             strip_env: crate::operator::no_strip_env(),
             scrubber: crate::operator::no_scrubber(),
+            parent_inputs: crate::operator::no_parent_inputs(),
         };
         let out = DucklakeWrite.run(&with(&yaml), &ctx).unwrap();
         let report = out.report.unwrap();
@@ -2220,9 +2230,18 @@ credential:
             timeout: None,
             cache: None,
             packs: HashMap::new(),
+            step_name: "publish",
+            source_dir: p,
+            force: false,
+            publish: false,
+            no_publish: false,
+            offline: false,
+            assets: crate::local_assets::run_plan::AssetRunOptions::default(),
+            forwarded_secrets: &std::sync::Mutex::new(Vec::new()),
             secrets: crate::operator::ResolvedStepSecrets::empty(),
             strip_env: crate::operator::no_strip_env(),
             scrubber: crate::operator::no_scrubber(),
+            parent_inputs: crate::operator::no_parent_inputs(),
         };
         let e = DucklakeWrite
             .run(&with(&yaml), &ctx)
@@ -2247,9 +2266,18 @@ credential:
             timeout: None,
             cache: None,
             packs: HashMap::new(),
+            step_name: "publish",
+            source_dir: p,
+            force: false,
+            publish: false,
+            no_publish: false,
+            offline: false,
+            assets: crate::local_assets::run_plan::AssetRunOptions::default(),
+            forwarded_secrets: &std::sync::Mutex::new(Vec::new()),
             secrets: crate::operator::ResolvedStepSecrets::empty(),
             strip_env: crate::operator::no_strip_env(),
             scrubber: crate::operator::no_scrubber(),
+            parent_inputs: crate::operator::no_parent_inputs(),
         };
         let e = DucklakeWrite
             .run(&with(BASE), &ctx)
@@ -2277,9 +2305,18 @@ credential:
             timeout: None,
             cache: None,
             packs: HashMap::new(),
+            step_name: "publish",
+            source_dir: dir.path(),
+            force: false,
+            publish: false,
+            no_publish: false,
+            offline: false,
+            assets: crate::local_assets::run_plan::AssetRunOptions::default(),
+            forwarded_secrets: &std::sync::Mutex::new(Vec::new()),
             secrets: crate::operator::ResolvedStepSecrets::empty(),
             strip_env: crate::operator::no_strip_env(),
             scrubber: crate::operator::no_scrubber(),
+            parent_inputs: crate::operator::no_parent_inputs(),
         };
         let e = DucklakeWrite
             .run(&with(BASE), &ctx)

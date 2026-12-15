@@ -1364,6 +1364,19 @@ impl SecretInput {
             .map(|(_, v)| v.clone())
             .collect()
     }
+
+    /// Extract values for specific variable names from this explicit channel input, used so
+    /// `--forwarded-secret <NAME>` values enter the early scrubber even when `<NAME>` does
+    /// not match `is_secret_key`.
+    #[cfg(feature = "cli")]
+    pub(crate) fn values_for(&self, names: &[String]) -> Vec<String> {
+        names
+            .iter()
+            .filter_map(|name| self.values.get(name))
+            .filter(|v| !v.trim().is_empty())
+            .cloned()
+            .collect()
+    }
 }
 
 fn read_bounded<R: Read>(reader: R, label: &str) -> Result<Vec<u8>> {
@@ -1629,10 +1642,24 @@ impl SecretScrubber {
     ///
     /// Propagates errors from secret discovery so publishing and execution fail closed rather
     /// than continuing with a partial scrub list.
+    #[cfg(test)]
     pub(crate) fn from_run(
         manifest: &Manifest,
         dotenv: &HashMap<String, String>,
         resolver: &SecretResolver,
+    ) -> Result<Self> {
+        Self::from_run_with_forwarded(manifest, dotenv, resolver, &[])
+    }
+
+    /// Like [`Self::from_run`], additionally collecting every resolved value for
+    /// `forwarded_secret_names` (passed by a parent `run_protocol` step via
+    /// `--forwarded-secret`) regardless of whether `manifest` declares those names or
+    /// whether their names match `contract::is_secret_key`.
+    pub(crate) fn from_run_with_forwarded(
+        manifest: &Manifest,
+        dotenv: &HashMap<String, String>,
+        resolver: &SecretResolver,
+        forwarded_secret_names: &[String],
     ) -> Result<Self> {
         let declared = collect_secrets_for_run(manifest, None, false)?;
         let mut non_sensitive_declared: HashSet<&str> = HashSet::new();
@@ -1672,6 +1699,12 @@ impl SecretScrubber {
             }
         }
 
+        for name in forwarded_secret_names {
+            if let Some(val) = resolver.resolve_value(name) {
+                collected.push(val);
+            }
+        }
+
         Ok(Self::new(collected))
     }
 
@@ -1680,6 +1713,13 @@ impl SecretScrubber {
     #[cfg(feature = "cli")]
     pub(crate) fn from_secret_input(input: &SecretInput) -> Self {
         Self::new(input.secret_named_values())
+    }
+
+    /// Build a new scrubber combining this scrubber's values with additional sensitive values.
+    pub(crate) fn merged_with(&self, extra: &[String]) -> Self {
+        let mut combined = self.values.clone();
+        combined.extend(extra.iter().cloned());
+        Self::new(combined)
     }
 
     /// Whether this scrubber holds zero sensitive patterns.
@@ -1770,6 +1810,11 @@ impl SecretScrubber {
             if let Some(ref mut check) = step.check {
                 self.scrub_check_section(check);
             }
+            if let Some(ref mut child_run) = step.child_run {
+                for check in &mut child_run.flagged_checks {
+                    self.scrub_check_section(check);
+                }
+            }
         }
     }
 
@@ -1810,6 +1855,26 @@ impl SecretScrubber {
                 code,
                 stderr: self.scrub(&stderr),
             },
+            Error::ChildRunFailed {
+                step,
+                code,
+                message,
+                mut child_run,
+                retryable,
+            } => {
+                if let Some(ref mut cr) = child_run {
+                    for check in &mut cr.flagged_checks {
+                        self.scrub_check_section(check);
+                    }
+                }
+                Error::ChildRunFailed {
+                    step,
+                    code,
+                    message: self.scrub(&message),
+                    child_run,
+                    retryable,
+                }
+            }
             Error::StepExecution { step, source } => Error::StepExecution {
                 step,
                 source: scrub_io(source),
@@ -3888,6 +3953,35 @@ steps:
         assert!(
             err.to_string().contains("nonexistent_operator"),
             "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn secret_scrubber_from_run_with_forwarded_scrubs_undeclared_and_non_secret_named_vars() {
+        let yaml = r#"
+name: undeclared_fwd_scrub
+steps:
+  - name: s
+    command: echo ok
+"#;
+        let manifest: Manifest = serde_yaml::from_str(yaml).unwrap();
+        let dotenv = HashMap::new();
+        let stdin_input = SecretInput::from_stdin_reader(
+            br#"{"CUSTOM_FWD_VAL": "forwarded-non-secret-name-9988"}"#.as_slice(),
+        )
+        .unwrap();
+        let resolver =
+            SecretResolver::with_process_env(BTreeMap::new(), Some(stdin_input), dotenv.clone());
+        let scrubber = SecretScrubber::from_run_with_forwarded(
+            &manifest,
+            &dotenv,
+            &resolver,
+            &["CUSTOM_FWD_VAL".to_string()],
+        )
+        .unwrap();
+        assert_eq!(
+            scrubber.scrub("leaked=forwarded-non-secret-name-9988"),
+            "leaked=***REDACTED***"
         );
     }
 

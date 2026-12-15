@@ -194,6 +194,51 @@ pub struct CheckSection {
     pub error: Option<String>,
 }
 
+/// Summary of a child Protocol run executed by a `run_protocol` step.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ChildRunInfo {
+    pub protocol: String,
+    pub protocol_name: String,
+    pub revision: Option<String>,
+    pub source_hash: String,
+    pub run_id: String,
+    pub log_path: String,
+    pub outcome: String,
+    pub checks: ChecksSummary,
+    #[serde(default)]
+    pub flagged_checks: Vec<CheckSection>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed_step: Option<String>,
+}
+
+/// Every check recorded on `contract`: each top-level `step.check`, plus each flagged check
+/// from an executed `step.child_run.flagged_checks` prefixed with `<step.name>/<check.name>`.
+pub(crate) fn all_checks(contract: &Contract) -> Vec<CheckSection> {
+    let mut out = Vec::new();
+    for step in &contract.steps {
+        if let Some(check) = &step.check {
+            out.push(check.clone());
+        }
+        if let Some(child_run) = &step.child_run {
+            for check in &child_run.flagged_checks {
+                let mut prefixed = check.clone();
+                prefixed.name = format!("{}/{}", step.name, check.name);
+                out.push(prefixed);
+            }
+        }
+    }
+    out
+}
+
+/// Extract every flagged (`!success`) check from `contract`, recursing into nested
+/// `step.child_run.flagged_checks` and prefixing nested names with `<step>/<name>`.
+pub(crate) fn extract_flagged_checks(contract: &Contract) -> Vec<CheckSection> {
+    all_checks(contract)
+        .into_iter()
+        .filter(|check| !check.success)
+        .collect()
+}
+
 /// What a step measured: a `measure:` step's columns, named `<step>.<column>` in query
 /// order, then `table:<t>.row_count` and `table:<t>.bytes` for each table the step
 /// produced, in name order. A SQL `NULL` is JSON `null`.
@@ -437,6 +482,9 @@ pub struct StepEntry {
     /// none, so a reader that does not know the field reads the record as before.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub packs: Vec<PackUsage>,
+    /// Summary of the child Protocol execution for a `run_protocol` step. Added under `b5/1`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child_run: Option<ChildRunInfo>,
     /// The connection the step's query ran on, by its name in `run.engine.connections`:
     /// its own `connection:`, or the one a top-level `engine:` implies. Absent for a step
     /// that ran on the Protocol's own database.
@@ -522,6 +570,7 @@ pub struct RunStream {
     file: Option<std::fs::File>,
     /// The run's target, named on the `run_complete` line when there is one.
     target: Option<String>,
+    scrubber: Option<crate::secrets::SecretScrubber>,
 }
 
 impl RunStream {
@@ -533,7 +582,11 @@ impl RunStream {
             .append(true)
             .open(path)
             .ok();
-        RunStream { file, target: None }
+        RunStream {
+            file,
+            target: None,
+            scrubber: None,
+        }
     }
 
     /// Name `target` on the stream's `run_complete` line.
@@ -542,9 +595,20 @@ impl RunStream {
         self
     }
 
+    /// Attach a [`crate::secrets::SecretScrubber`] so every written JSONL line is scrubbed.
+    pub(crate) fn with_scrubber(mut self, scrubber: crate::secrets::SecretScrubber) -> Self {
+        self.scrubber = Some(scrubber);
+        self
+    }
+
+    /// Update the [`crate::secrets::SecretScrubber`] applied to subsequent JSONL lines.
+    pub(crate) fn set_scrubber(&mut self, scrubber: crate::secrets::SecretScrubber) {
+        self.scrubber = Some(scrubber);
+    }
+
     /// Record that `step` finished in `state` (`"success"`/`"failed"`/`"skipped"`).
     pub fn step(&mut self, step: &str, state: &str) {
-        self.write_line(&serde_json::json!({
+        self.write_line(serde_json::json!({
             "step": step,
             "state": state,
             "ts": now_iso(),
@@ -561,10 +625,13 @@ impl RunStream {
         if let Some(target) = &self.target {
             line["target"] = serde_json::json!(target);
         }
-        self.write_line(&line);
+        self.write_line(line);
     }
 
-    fn write_line(&mut self, value: &serde_json::Value) {
+    fn write_line(&mut self, mut value: serde_json::Value) {
+        if let Some(ref scrubber) = self.scrubber {
+            scrubber.scrub_json_values(&mut value);
+        }
         if let Some(file) = self.file.as_mut() {
             let _ = writeln!(file, "{value}");
             let _ = file.flush();
@@ -764,6 +831,8 @@ pub struct StepOutcome {
     pub measure: Option<MeasureSection>,
     /// The local asset packs the step ran with; empty when it used none or did not run.
     pub packs: Vec<PackUsage>,
+    /// Child Protocol run summary captured from a `run_protocol` step, if any.
+    pub child_run: Option<ChildRunInfo>,
 }
 
 /// What a run records of the DuckDB its SQL steps ran on: [`EngineInfo`]'s `duckdb_cli`,
@@ -917,9 +986,21 @@ pub fn build_contract(inp: ContractInputs) -> Contract {
             started_at: Some(inp.started_at.to_string()),
             finished_at: Some(inp.finished_at.to_string()),
             outcome: inp.outcome.to_string(),
-            checks: ChecksSummary::count(
-                inp.step_outcomes.values().filter_map(|o| o.check.as_ref()),
-            ),
+            checks: {
+                let mut checks = ChecksSummary::count(
+                    inp.step_outcomes.values().filter_map(|o| o.check.as_ref()),
+                );
+                for child_run in inp
+                    .step_outcomes
+                    .values()
+                    .filter_map(|o| o.child_run.as_ref())
+                {
+                    checks.passed += child_run.checks.passed;
+                    checks.warned += child_run.checks.warned;
+                    checks.failed += child_run.checks.failed;
+                }
+                checks
+            },
             notify: None,
         },
         assets,
@@ -1439,6 +1520,7 @@ fn build_step(
         check: None,
         measure: None,
         packs: Vec::new(),
+        child_run: None,
     });
 
     // Effective retry policy: a step override wins, else the manifest default.
@@ -1480,6 +1562,7 @@ fn build_step(
         check: outcome.check,
         measure: outcome.measure,
         packs: outcome.packs,
+        child_run: outcome.child_run,
         connection: crate::connection::resolved_step_connection(manifest, step)
             .map(|(name, _)| name.to_string()),
     }
@@ -1882,6 +1965,7 @@ steps:
             check: None,
             measure: None,
             packs,
+            child_run: None,
         };
 
         let with = HashMap::from([("export".to_string(), outcome(vec![usage.clone()]))]);
@@ -2730,6 +2814,176 @@ steps:
     }
 
     #[test]
+    fn extract_flagged_checks_recurses_three_levels_deep_with_prefixed_names() {
+        let make_check = |name: &str, success: bool, severity: &str, risk: &str| CheckSection {
+            name: name.to_string(),
+            risk: risk.to_string(),
+            severity: severity.to_string(),
+            success,
+            rows_returned: if success { 0 } else { 2 },
+            sample: Vec::new(),
+            sample_columns: Vec::new(),
+            error: None,
+        };
+        let make_step =
+            |name: &str, check: Option<CheckSection>, child_run: Option<ChildRunInfo>| StepEntry {
+                name: name.to_string(),
+                kind: if check.is_some() {
+                    StepKind::Check
+                } else {
+                    StepKind::Op
+                },
+                op_ref: None,
+                resolved_with: None,
+                sql: None,
+                status: StatusInfo {
+                    state: "success".to_string(),
+                    skip_reason: None,
+                },
+                attempts: 1,
+                start_sec: Some(0.0),
+                duration_sec: Some(0.1),
+                retry: None,
+                timeout_sec: None,
+                io: IoInfo::default(),
+                ingress_meta: None,
+                report: None,
+                narrative: Narrative::default(),
+                check,
+                measure: None,
+                packs: Vec::new(),
+                child_run,
+                connection: None,
+            };
+        let make_contract = |proto: &str, steps: Vec<StepEntry>| Contract {
+            contract_version: CONTRACT_VERSION.to_string(),
+            run: RunInfo {
+                run_id: "r1".to_string(),
+                attempt_id: "r1".to_string(),
+                protocol: ProtocolInfo {
+                    name: proto.to_string(),
+                    manifest_sha256: None,
+                    dir: ".".to_string(),
+                    possible_copies: Vec::new(),
+                    git: None,
+                },
+                engine: EngineInfo {
+                    arc: "0.3.0".to_string(),
+                    arc_git: None,
+                    duckdb: None,
+                    duckdb_cli: None,
+                    platform: None,
+                    extensions: None,
+                    skipped_installs: Vec::new(),
+                    extensions_unreported: Vec::new(),
+                    connections: Vec::new(),
+                },
+                params: Vec::new(),
+                target: None,
+                started_at: None,
+                finished_at: None,
+                outcome: "error".to_string(),
+                checks: ChecksSummary::default(),
+                notify: None,
+            },
+            assets: Vec::new(),
+            steps,
+            outputs: Vec::new(),
+        };
+
+        let contract_c = make_contract(
+            "leaf_c",
+            vec![
+                make_step(
+                    "c_pass",
+                    Some(make_check("c_pass", true, "error", "pass risk")),
+                    None,
+                ),
+                make_step(
+                    "c_warn",
+                    Some(make_check("c_warn", false, "warn", "warn risk")),
+                    None,
+                ),
+                make_step(
+                    "c_fail",
+                    Some(make_check("c_fail", false, "error", "fail risk")),
+                    None,
+                ),
+            ],
+        );
+        let flagged_c = extract_flagged_checks(&contract_c);
+        assert_eq!(
+            flagged_c
+                .iter()
+                .map(|c| c.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["c_warn", "c_fail"]
+        );
+
+        let child_c_info = ChildRunInfo {
+            protocol: "../c".to_string(),
+            protocol_name: "leaf_c".to_string(),
+            revision: None,
+            source_hash: "h_c".to_string(),
+            run_id: "rc".to_string(),
+            log_path: "build/.arcform/subflows/c/work/build/.arcform/runs/rc.json".to_string(),
+            outcome: "error".to_string(),
+            checks: ChecksSummary {
+                passed: 1,
+                warned: 1,
+                failed: 1,
+            },
+            flagged_checks: flagged_c,
+            failed_step: Some("c_fail".to_string()),
+        };
+        let contract_b = make_contract(
+            "mid_b",
+            vec![
+                make_step("run_c", None, Some(child_c_info)),
+                make_step(
+                    "b_fail",
+                    Some(make_check("b_fail", false, "error", "b risk")),
+                    None,
+                ),
+            ],
+        );
+        let flagged_b = extract_flagged_checks(&contract_b);
+        assert_eq!(
+            flagged_b
+                .iter()
+                .map(|c| c.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["run_c/c_warn", "run_c/c_fail", "b_fail"]
+        );
+
+        let child_b_info = ChildRunInfo {
+            protocol: "../b".to_string(),
+            protocol_name: "mid_b".to_string(),
+            revision: None,
+            source_hash: "h_b".to_string(),
+            run_id: "rb".to_string(),
+            log_path: "build/.arcform/subflows/b/work/build/.arcform/runs/rb.json".to_string(),
+            outcome: "error".to_string(),
+            checks: ChecksSummary {
+                passed: 1,
+                warned: 1,
+                failed: 2,
+            },
+            flagged_checks: flagged_b,
+            failed_step: Some("b_fail".to_string()),
+        };
+        let contract_a = make_contract("top_a", vec![make_step("run_b", None, Some(child_b_info))]);
+        let flagged_a = extract_flagged_checks(&contract_a);
+        assert_eq!(
+            flagged_a
+                .iter()
+                .map(|c| c.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["run_b/run_c/c_warn", "run_b/run_c/c_fail", "run_b/b_fail"]
+        );
+    }
+
+    #[test]
     fn write_contract_scrubbed_preserves_structured_fields_and_scrubs_free_text() {
         use crate::connection::{ConnectionDescriptor, ConnectionType};
         use crate::secrets::SecretScrubber;
@@ -2846,6 +3100,7 @@ steps:
                     check: None,
                     measure: None,
                     packs: Vec::new(),
+                    child_run: None,
                     connection: Some("pg".to_string()),
                 },
                 StepEntry {
@@ -2879,6 +3134,7 @@ steps:
                     }),
                     measure: None,
                     packs: Vec::new(),
+                    child_run: None,
                     connection: None,
                 },
                 StepEntry {
@@ -2925,6 +3181,7 @@ steps:
                     check: None,
                     measure: None,
                     packs: Vec::new(),
+                    child_run: None,
                     connection: None,
                 },
             ],
@@ -3035,6 +3292,262 @@ steps:
     }
 
     #[test]
+    fn step_entry_without_child_run_deserialises_compatibly_on_b5_1() {
+        assert_eq!(CONTRACT_VERSION, "b5/1");
+        let dir = tempfile::tempdir().unwrap();
+        let manifest =
+            Manifest::from_yaml_str("name: test\nsteps:\n  - name: s\n    command: echo ok\n")
+                .unwrap();
+        let graph = AssetGraph::build(&manifest, dir.path());
+        let entry = build_step(
+            &manifest.steps[0],
+            dir.path(),
+            &graph,
+            &manifest,
+            &HashMap::new(),
+        );
+        let json = serde_json::to_value(&entry).unwrap();
+        assert!(json.get("child_run").is_none(), "{json}");
+        let parsed: StepEntry = serde_json::from_value(json).unwrap();
+        assert_eq!(parsed.child_run, None);
+    }
+
+    #[test]
+    fn build_contract_folds_child_run_checks_into_run_summary_on_success_and_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let child_dir = dir.path().join("child");
+        std::fs::create_dir_all(&child_dir).unwrap();
+        std::fs::write(
+            child_dir.join("arcform.yaml"),
+            "name: child\nsteps:\n  - name: c\n    command: echo ok\n",
+        )
+        .unwrap();
+        let parent_dir = dir.path().join("parent");
+        std::fs::create_dir_all(&parent_dir).unwrap();
+        let yaml = "\
+name: parent
+steps:
+  - name: top_pass
+    check: models/top_pass.sql
+    risk: top check risk
+  - name: run_sub
+    op: run_protocol@1
+    with:
+      protocol: ../child
+  - name: skipped_sub
+    op: run_protocol@1
+    with:
+      protocol: ../child
+";
+        std::fs::write(parent_dir.join("arcform.yaml"), yaml).unwrap();
+        std::fs::create_dir_all(parent_dir.join("models")).unwrap();
+        std::fs::write(
+            parent_dir.join("models/top_pass.sql"),
+            "SELECT 1 WHERE FALSE;\n",
+        )
+        .unwrap();
+
+        let manifest = Manifest::load(&parent_dir).unwrap();
+        let graph = AssetGraph::build(&manifest, &parent_dir);
+
+        let top_pass_check = CheckSection {
+            name: "top_pass".to_string(),
+            risk: "top check risk".to_string(),
+            severity: "error".to_string(),
+            success: true,
+            rows_returned: 0,
+            sample: Vec::new(),
+            sample_columns: Vec::new(),
+            error: None,
+        };
+        let child_warn = CheckSection {
+            name: "child_warn".to_string(),
+            risk: "child warn risk".to_string(),
+            severity: "warn".to_string(),
+            success: false,
+            rows_returned: 4,
+            sample: vec![vec![Some("a".to_string())]],
+            sample_columns: vec!["col".to_string()],
+            error: None,
+        };
+        let success_child = ChildRunInfo {
+            protocol: "../child".to_string(),
+            protocol_name: "child".to_string(),
+            revision: None,
+            source_hash: "h1".to_string(),
+            run_id: "r_child_ok".to_string(),
+            log_path: "build/.arcform/subflows/run_sub-1/work/build/.arcform/runs/r_child_ok.json"
+                .to_string(),
+            outcome: "success".to_string(),
+            checks: ChecksSummary {
+                passed: 2,
+                warned: 1,
+                failed: 0,
+            },
+            flagged_checks: vec![child_warn.clone()],
+            failed_step: None,
+        };
+
+        let mut success_outcomes = HashMap::new();
+        success_outcomes.insert(
+            "top_pass".to_string(),
+            StepOutcome {
+                state: "success".to_string(),
+                attempts: 1,
+                skip_reason: None,
+                start_sec: Some(0.0),
+                duration_sec: Some(0.1),
+                report: None,
+                check: Some(top_pass_check),
+                measure: None,
+                packs: Vec::new(),
+                child_run: None,
+            },
+        );
+        success_outcomes.insert(
+            "run_sub".to_string(),
+            StepOutcome {
+                state: "success".to_string(),
+                attempts: 1,
+                skip_reason: None,
+                start_sec: Some(0.1),
+                duration_sec: Some(0.2),
+                report: None,
+                check: None,
+                measure: None,
+                packs: Vec::new(),
+                child_run: Some(success_child.clone()),
+            },
+        );
+        success_outcomes.insert(
+            "skipped_sub".to_string(),
+            StepOutcome {
+                state: "skipped".to_string(),
+                attempts: 0,
+                skip_reason: Some(crate::state::SkipReason::HashClean),
+                start_sec: None,
+                duration_sec: None,
+                report: None,
+                check: None,
+                measure: None,
+                packs: Vec::new(),
+                child_run: None,
+            },
+        );
+
+        let success_contract = build_contract(ContractInputs {
+            manifest: &manifest,
+            dir: &parent_dir,
+            db_path: &parent_dir.join("missing.duckdb"),
+            graph: &graph,
+            run_id: "r_parent_ok",
+            started_at: "2026-12-15T00:00:00Z",
+            finished_at: "2026-12-15T00:00:01Z",
+            outcome: "success",
+            params: Vec::new(),
+            step_outcomes: &success_outcomes,
+            steps_engine: None,
+            connections: Vec::new(),
+            possible_copies: Vec::new(),
+            git: None,
+            outputs: Vec::new(),
+        });
+        assert_eq!(
+            success_contract.run.checks,
+            ChecksSummary {
+                passed: 3,
+                warned: 1,
+                failed: 0,
+            }
+        );
+        assert_eq!(
+            success_contract.steps[1].child_run.as_ref(),
+            Some(&success_child)
+        );
+        assert_eq!(success_contract.steps[2].child_run, None);
+
+        let all = all_checks(&success_contract);
+        assert_eq!(
+            all.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
+            vec!["top_pass", "run_sub/child_warn"]
+        );
+
+        let child_fail = CheckSection {
+            name: "child_fail".to_string(),
+            risk: "child fail risk".to_string(),
+            severity: "error".to_string(),
+            success: false,
+            rows_returned: 2,
+            sample: Vec::new(),
+            sample_columns: Vec::new(),
+            error: None,
+        };
+        let failed_child = ChildRunInfo {
+            protocol: "../child".to_string(),
+            protocol_name: "child".to_string(),
+            revision: None,
+            source_hash: "h2".to_string(),
+            run_id: "r_child_err".to_string(),
+            log_path: "build/.arcform/subflows/run_sub-1/work/build/.arcform/runs/r_child_err.json"
+                .to_string(),
+            outcome: "error".to_string(),
+            checks: ChecksSummary {
+                passed: 1,
+                warned: 1,
+                failed: 1,
+            },
+            flagged_checks: vec![child_warn, child_fail],
+            failed_step: Some("child_fail".to_string()),
+        };
+        let mut fail_outcomes = HashMap::new();
+        fail_outcomes.insert(
+            "run_sub".to_string(),
+            StepOutcome {
+                state: "failed".to_string(),
+                attempts: 1,
+                skip_reason: None,
+                start_sec: Some(0.0),
+                duration_sec: Some(0.2),
+                report: None,
+                check: None,
+                measure: None,
+                packs: Vec::new(),
+                child_run: Some(failed_child.clone()),
+            },
+        );
+        let fail_contract = build_contract(ContractInputs {
+            manifest: &manifest,
+            dir: &parent_dir,
+            db_path: &parent_dir.join("missing.duckdb"),
+            graph: &graph,
+            run_id: "r_parent_err",
+            started_at: "2026-12-15T00:00:00Z",
+            finished_at: "2026-12-15T00:00:01Z",
+            outcome: "error",
+            params: Vec::new(),
+            step_outcomes: &fail_outcomes,
+            steps_engine: None,
+            connections: Vec::new(),
+            possible_copies: Vec::new(),
+            git: None,
+            outputs: Vec::new(),
+        });
+        assert_eq!(
+            fail_contract.run.checks,
+            ChecksSummary {
+                passed: 1,
+                warned: 1,
+                failed: 1,
+            }
+        );
+        assert_eq!(
+            fail_contract.steps[1].child_run.as_ref(),
+            Some(&failed_child)
+        );
+        assert_eq!(fail_contract.steps[2].child_run, None);
+    }
+
+    #[test]
     fn postgres_connection_with_pgpassword_postgres_remains_readable_by_newest_contract_with_engine()
      {
         use crate::connection::ConnectionType;
@@ -3110,5 +3623,26 @@ steps:
             parsed["run"]["engine"]["connections"][0]["type"],
             "postgres"
         );
+    }
+
+    #[test]
+    fn run_stream_set_scrubber_redacts_subsequent_events() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut stream = RunStream::create(dir.path(), "run_stream_scrub_test").with_scrubber(
+            crate::secrets::SecretScrubber::new(vec!["initial_secret_12345".to_string()]),
+        );
+        stream.step("step_initial_secret_12345_late_secret_67890", "failed");
+        stream.set_scrubber(crate::secrets::SecretScrubber::new(vec![
+            "initial_secret_12345".to_string(),
+            "late_secret_67890".to_string(),
+        ]));
+        stream.step("step_late_secret_67890", "failed");
+        let path = dir.path().join("run_stream_scrub_test.jsonl");
+        let content = std::fs::read_to_string(&path).unwrap();
+        let lines: Vec<&str> = content.lines().collect();
+        assert!(!lines[0].contains("initial_secret_12345"), "{}", lines[0]);
+        assert!(lines[0].contains("late_secret_67890"), "{}", lines[0]);
+        assert!(!lines[1].contains("late_secret_67890"), "{}", lines[1]);
+        assert!(lines[1].contains("***REDACTED***"), "{}", lines[1]);
     }
 }

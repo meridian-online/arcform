@@ -30,6 +30,8 @@ const TEST_ENV_VARS: &[&str] = &[
     "ARC_PUBLISH",
     "ARC_DUCKDB_BIN",
     "PGPASSWORD",
+    "CHILD_API_TOKEN",
+    "CHILD_FORWARDED_VALUE",
 ];
 
 fn run_arc(
@@ -689,5 +691,315 @@ steps:
         show_code,
         Some(0),
         "arc runs show must deserialise the scrubbed run log cleanly:\n{show_stdout}\n{show_stderr}"
+    );
+}
+
+#[test]
+fn run_protocol_forwards_stdin_secrets_reports_secrets_check_and_scrubs_child_checks() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let child = root.join("child");
+    let parent = root.join("parent");
+    let secret = "subflow-forwarded-secret-778899";
+
+    std::fs::create_dir_all(child.join("checks")).unwrap();
+    std::fs::create_dir_all(parent.join("build")).unwrap();
+
+    // Child does not declare CHILD_API_TOKEN in its own manifest; an unrelated command step
+    // must not inherit it in its process environment, and child's own run log / .jsonl stream
+    // must still scrub the forwarded value via --forwarded-secret.
+    std::fs::write(
+        child.join("arcform.yaml"),
+        r#"name: child_secret_check
+params:
+  leak:
+    type: string
+    default: none
+steps:
+  - name: check_clean_env
+    command: |
+      printf '%s' "${CHILD_API_TOKEN:-unset}" > build/env_seen.txt
+    produces: [build/env_seen.txt]
+  - name: warn_with_secret
+    check: checks/warn_secret.sql
+    risk: "warn row leaked secret"
+    severity: warn
+  - name: fail_with_secret
+    check: checks/fail_secret.sql
+    risk: "cast failure leaked secret"
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        child.join("checks/warn_secret.sql"),
+        "SELECT getenv('ARC_PARAM_LEAK') AS tok;\n",
+    )
+    .unwrap();
+    std::fs::write(
+        child.join("checks/fail_secret.sql"),
+        "SELECT CAST(getenv('ARC_PARAM_LEAK') AS INTEGER) AS bad;\n",
+    )
+    .unwrap();
+
+    std::fs::write(
+        parent.join("arcform.yaml"),
+        format!(
+            r#"name: parent_subflow_scrub
+db: build/parent.duckdb
+steps:
+  - name: call_child
+    op: run_protocol@1
+    with:
+      protocol: ../child
+      params:
+        leak: {secret}
+      secrets: [CHILD_API_TOKEN]
+"#
+        ),
+    )
+    .unwrap();
+
+    // 1. `arc secrets check --json` reports `with.secrets` as required + sensitive on call_child.
+    let (check_code, check_stdout, check_stderr) =
+        run_arc(&parent, &["secrets", "check", "--json"], &[], None);
+    assert_eq!(
+        check_code,
+        Some(1),
+        "missing CHILD_API_TOKEN should exit 1 in secrets check:\n{check_stdout}\n{check_stderr}"
+    );
+    let check_json: serde_json::Value =
+        serde_json::from_str(&check_stdout).expect("secrets check JSON");
+    assert_eq!(
+        check_json["missing_required"],
+        serde_json::json!(["CHILD_API_TOKEN"])
+    );
+    let entry = check_json["secrets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["env_var"] == "CHILD_API_TOKEN")
+        .expect("CHILD_API_TOKEN listed by secrets check");
+    assert_eq!(entry["required"], true);
+    assert_eq!(entry["sensitive"], true);
+    assert_eq!(entry["consumers"][0]["where"], "step:call_child");
+    assert_eq!(entry["consumers"][0]["slot"], "CHILD_API_TOKEN");
+
+    // 2. Supply CHILD_API_TOKEN only via --secrets-stdin; child fails check and leaks value in
+    //    both warn sample and error check message, which must be scrubbed everywhere on BOTH child and parent.
+    let (code, stdout, stderr) = run_arc(
+        &parent,
+        &["run", "--secrets-stdin"],
+        &[],
+        Some(format!(r#"{{"CHILD_API_TOKEN": "{secret}"}}"#).as_bytes()),
+    );
+    assert_eq!(
+        code,
+        Some(2),
+        "failing child check should exit 2:\n{stdout}\n{stderr}"
+    );
+    assert!(!stdout.contains(secret), "stdout leaked secret:\n{stdout}");
+    assert!(!stderr.contains(secret), "stderr leaked secret:\n{stderr}");
+    assert!(
+        stdout.contains("***REDACTED***"),
+        "Checks output should show ***REDACTED*** in bubbled warn sample / error:\n{stdout}"
+    );
+    assert!(
+        stderr.contains("***REDACTED***"),
+        "ChildRunFailed diagnostic stderr should hold ***REDACTED***:\n{stderr}"
+    );
+
+    let run_logs = read_all_run_logs(&parent);
+    assert_eq!(run_logs.len(), 1, "expected one parent run log");
+    let (_, log_text) = &run_logs[0];
+    assert!(
+        !log_text.contains(secret),
+        "parent local run log leaked secret:\n{log_text}"
+    );
+    assert!(
+        log_text.contains("***REDACTED***"),
+        "parent local run log should hold ***REDACTED*** in child_run.flagged_checks:\n{log_text}"
+    );
+    let parsed: serde_json::Value = serde_json::from_str(log_text).unwrap();
+    let flagged = parsed["steps"][0]["child_run"]["flagged_checks"]
+        .as_array()
+        .expect("flagged_checks array");
+    assert_eq!(flagged.len(), 2, "{parsed}");
+    assert_eq!(flagged[0]["sample"][0][0], "***REDACTED***");
+    assert!(
+        flagged[1]["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("***REDACTED***") && !e.contains(secret)),
+        "flagged_checks[1].error must scrub secret:\n{}",
+        flagged[1]
+    );
+
+    // 3. Inspect child's isolated work/ directory: unrelated command step saw unset,
+    //    and child's own run log and .jsonl stream hold ZERO occurrences of secret.
+    let child_rel_log = parsed["steps"][0]["child_run"]["log_path"]
+        .as_str()
+        .expect("child_run.log_path");
+    let child_log_path = parent.join(child_rel_log);
+    let child_work = child_log_path
+        .parent()
+        .and_then(|p| p.parent())
+        .and_then(|p| p.parent())
+        .and_then(|p| p.parent())
+        .expect("work dir ancestor");
+    assert_eq!(
+        std::fs::read_to_string(child_work.join("build/env_seen.txt")).unwrap(),
+        "unset",
+        "unrelated command step in child must not inherit forwarded secret in env"
+    );
+    let child_log_text = std::fs::read_to_string(&child_log_path).unwrap();
+    assert!(
+        !child_log_text.contains(secret),
+        "child run log leaked forwarded secret:\n{child_log_text}"
+    );
+    assert!(
+        child_log_text.contains("***REDACTED***"),
+        "child run log should redact undeclared forwarded secret:\n{child_log_text}"
+    );
+    let child_parsed: serde_json::Value = serde_json::from_str(&child_log_text).unwrap();
+    assert_eq!(child_parsed["run"]["params"][0]["value"], "***REDACTED***");
+    assert_eq!(
+        child_parsed["steps"][1]["check"]["sample"][0][0],
+        "***REDACTED***"
+    );
+    assert!(
+        child_parsed["steps"][2]["check"]["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("***REDACTED***") && !e.contains(secret)),
+        "child check error must redact forwarded secret:\n{child_parsed}"
+    );
+    let child_jsonl_text = std::fs::read_to_string(child_log_path.with_extension("jsonl")).unwrap();
+    assert!(
+        !child_jsonl_text.contains(secret),
+        "child .jsonl stream leaked forwarded secret:\n{child_jsonl_text}"
+    );
+}
+
+#[test]
+fn run_protocol_scrubs_non_secret_named_forwarded_secret_in_child_and_parent() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let child = root.join("child_non_secret_name");
+    let parent = root.join("parent_non_secret_name");
+    let secret = "undeclared-non-secret-key-val-334455";
+
+    std::fs::create_dir_all(child.join("checks")).unwrap();
+    std::fs::create_dir_all(parent.join("build")).unwrap();
+
+    std::fs::write(
+        child.join("arcform.yaml"),
+        r#"name: child_non_secret_name
+params:
+  note:
+    type: string
+    default: none
+steps:
+  - name: check_env
+    command: "printf '%s' \"${CHILD_FORWARDED_VALUE:-unset}\" > build/env_seen.txt"
+    produces: [build/env_seen.txt]
+  - name: warn_note
+    check: checks/warn_note.sql
+    risk: "warn leaked forwarded value"
+    severity: warn
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        child.join("checks/warn_note.sql"),
+        "SELECT getenv('ARC_PARAM_NOTE') AS note;\n",
+    )
+    .unwrap();
+
+    std::fs::write(
+        parent.join("arcform.yaml"),
+        format!(
+            r#"name: parent_non_secret_name
+db: build/parent.duckdb
+steps:
+  - name: call_child
+    op: run_protocol@1
+    with:
+      protocol: ../child_non_secret_name
+      params:
+        note: {secret}
+      secrets: [CHILD_FORWARDED_VALUE]
+"#
+        ),
+    )
+    .unwrap();
+
+    let (code, stdout, stderr) = run_arc(
+        &parent,
+        &["run", "--secrets-stdin"],
+        &[],
+        Some(format!(r#"{{"CHILD_FORWARDED_VALUE": "{secret}"}}"#).as_bytes()),
+    );
+    assert_eq!(code, Some(0), "run failed:\n{stdout}\n{stderr}");
+    assert!(!stdout.contains(secret), "stdout leaked:\n{stdout}");
+    assert!(!stderr.contains(secret), "stderr leaked:\n{stderr}");
+
+    let parent_logs = read_all_run_logs(&parent);
+    assert_eq!(parent_logs.len(), 1);
+    let (_, parent_log_text) = &parent_logs[0];
+    assert!(!parent_log_text.contains(secret), "{parent_log_text}");
+    let parsed: serde_json::Value = serde_json::from_str(parent_log_text).unwrap();
+    let child_log_path = parent.join(
+        parsed["steps"][0]["child_run"]["log_path"]
+            .as_str()
+            .unwrap(),
+    );
+    let child_work = child_log_path
+        .parent()
+        .and_then(|p| p.parent())
+        .and_then(|p| p.parent())
+        .and_then(|p| p.parent())
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(child_work.join("build/env_seen.txt")).unwrap(),
+        "unset"
+    );
+    let child_log_text = std::fs::read_to_string(&child_log_path).unwrap();
+    assert!(
+        !child_log_text.contains(secret),
+        "child run log leaked non-secret-named forwarded secret:\n{child_log_text}"
+    );
+    assert!(
+        child_log_text.contains("***REDACTED***"),
+        "child run log must redact non-secret-named forwarded secret:\n{child_log_text}"
+    );
+    let child_jsonl_text = std::fs::read_to_string(child_log_path.with_extension("jsonl")).unwrap();
+    assert!(!child_jsonl_text.contains(secret), "{child_jsonl_text}");
+}
+
+#[test]
+fn early_cli_failure_scrubs_forwarded_stdin_secret_in_stderr() {
+    let tmp = tempfile::tempdir().unwrap();
+    let secret = "early_forwarded_val_55443322";
+    let missing_dir = tmp.path().join(format!("missing_{secret}"));
+    let missing_dir_str = missing_dir.to_string_lossy().into_owned();
+    let (code, _stdout, stderr) = run_arc(
+        tmp.path(),
+        &[
+            "run",
+            "--dir",
+            &missing_dir_str,
+            "--secrets-stdin",
+            "--forwarded-secret",
+            "CUSTOM_HANDLE",
+        ],
+        &[],
+        Some(format!(r#"{{"CUSTOM_HANDLE": "{secret}"}}"#).as_bytes()),
+    );
+    assert_ne!(code, Some(0), "expected failure on missing dir");
+    assert!(
+        !stderr.contains(secret),
+        "early CLI error leaked forwarded stdin secret:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("***REDACTED***"),
+        "early CLI error must redact forwarded stdin secret:\n{stderr}"
     );
 }

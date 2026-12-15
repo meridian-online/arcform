@@ -102,6 +102,8 @@ pub enum SkipReason {
     /// still identical to what it was when the step last ran. Distinct from
     /// `hash_clean`, which is silent about anything the step did not produce.
     PreconditionTool,
+    /// A publishing operator step was skipped because `--no-publish` disabled publishing.
+    ChildPublishDisabled,
 }
 
 impl SkipReason {
@@ -111,7 +113,14 @@ impl SkipReason {
             SkipReason::PreconditionFresh => "precondition_fresh",
             SkipReason::PreconditionModifiedAfter => "precondition_modified_after",
             SkipReason::PreconditionTool => "precondition_tool",
+            SkipReason::ChildPublishDisabled => "child_publish_disabled",
         }
+    }
+}
+
+impl std::fmt::Display for SkipReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
     }
 }
 

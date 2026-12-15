@@ -192,7 +192,7 @@ fn run_in_copy(
         place(copy.path(), placement, &dir, engine, round_trip)?;
     }
     let history = test.measure_history.as_ref().map(|h| dir.join(h));
-    let failure = run_child(copy.path(), test, history.as_deref())?;
+    let failure = run_child(copy.path(), &dir, test, history.as_deref())?;
     Ok(ChildOutcome {
         failure,
         failed_check: failed_test_check(copy.path()),
@@ -235,18 +235,28 @@ impl ProtocolCopy {
         };
         let mut skip = vec![PathBuf::from("build")];
         // Every database the manifest names, its targets' included: a test runs on its own.
-        let dbs: Vec<String> = Manifest::load(dir)
-            .map(|m| {
-                m.db.into_iter()
-                    .chain(m.targets.into_values().filter_map(|t| t.db))
-                    .collect()
-            })
-            .unwrap_or_default();
-        for db in dbs.iter().filter_map(|db| normalise(Path::new(db))) {
-            let mut wal = db.clone().into_os_string();
-            wal.push(".wal");
-            skip.push(PathBuf::from(wal));
-            skip.push(db);
+        // Also leave out arc-staged input entries recorded by prior `arc run --input` runs
+        // (their metadata in `build/` is excluded too, so copying them would leave unrecorded
+        // symlinks or stale external files inside the test copy).
+        if let Ok(m) = Manifest::load(dir) {
+            let dbs =
+                m.db.iter()
+                    .chain(m.targets.values().filter_map(|t| t.db.as_ref()));
+            for db in dbs.filter_map(|db| normalise(Path::new(db))) {
+                let mut wal = db.clone().into_os_string();
+                wal.push(".wal");
+                skip.push(PathBuf::from(wal));
+                skip.push(db);
+            }
+            let staged = crate::subflow::recorded_staged_input_paths(dir, &m).map_err(|e| {
+                format!(
+                    "a copy of the Protocol could not be made beside {}: {e}",
+                    dir.display()
+                )
+            })?;
+            for rel in staged.into_iter().filter_map(|p| normalise(Path::new(&p))) {
+                skip.push(rel);
+            }
         }
         copy_tree(dir, copy.path(), Path::new(""), &skip).map_err(cannot)?;
         Ok(copy)
@@ -488,35 +498,40 @@ fn table_fixture_sql(schema: &[String], table: &str, dest: &str) -> String {
     sql
 }
 
-/// Run `arc run --force` on `copy` from this executable, one `--param` per test parameter,
-/// with standard input closed and standard output dropped. Its failure is the text of the
-/// file `ARC_TEST_ERROR_FILE` names, and its standard error is read only as the fallback
-/// for a child that wrote no such file. The child gets `history` as its measure history and
-/// never publishes. `Ok(None)` when it succeeded, `Ok(Some(message))` when it failed, `Err`
-/// when it could not start.
-fn run_child(
+/// Build the `arc run --force --no-publish --no-notify --source-dir <protocol_dir>` command
+/// for `copy`, with `--param` overrides, `history`, and `error_file`. Without forcing
+/// `ARCFORM_OFFLINE`, declared vetted DuckDB extensions and asset packs install as in
+/// `arc run`, while `plan_test` enforces the offline data-fetch boundary statically and any
+/// outer `ARCFORM_OFFLINE` setting still inherits naturally. Its failure is the text of
+/// the file `ARC_TEST_ERROR_FILE` names, and its standard error is read only as the
+/// fallback for a child that wrote no such file.
+fn build_child_command(
+    executable: &Path,
     copy: &Path,
+    protocol_dir: &Path,
     test: &ProtocolTest,
     history: Option<&Path>,
-) -> std::result::Result<Option<String>, String> {
-    use std::io::Read;
+    error_file: &Path,
+) -> std::process::Command {
     use std::process::{Command, Stdio};
 
-    let cannot = |e: std::io::Error| format!("arc run could not start: {e}");
-    let mut command = Command::new(std::env::current_exe().map_err(cannot)?);
-    command.args(["run", "--force"]);
+    let mut command = Command::new(executable);
+    command
+        .args([
+            "run",
+            "--force",
+            "--no-publish",
+            "--no-notify",
+            "--source-dir",
+        ])
+        .arg(protocol_dir);
     for (key, value) in &test.params {
         command.arg(format!("--param={key}={value}"));
     }
-    let error_file = copy.join(ERROR_FILE);
-    if let Some(parent) = error_file.parent() {
-        std::fs::create_dir_all(parent).map_err(cannot)?;
-    }
-    let _ = std::fs::remove_file(&error_file);
     command
         .current_dir(copy)
         .env("NO_COLOR", "1")
-        .env(ERROR_FILE_ENV, &error_file)
+        .env(ERROR_FILE_ENV, error_file)
         .env_remove(PUBLISH_ENV)
         .env_remove(crate::manifest::TARGET_ENV)
         .env_remove(MEASURE_HISTORY_ENV)
@@ -526,6 +541,29 @@ fn run_child(
     if let Some(history) = history {
         command.env(MEASURE_HISTORY_ENV, history);
     }
+    command
+}
+
+/// Spawn `arc run` on `copy` and report its failure from `ARC_TEST_ERROR_FILE` (falling back
+/// to `error:` on stderr when that file is missing). Returns `Ok(None)` on exit 0,
+/// `Ok(Some(message))` on non-zero exit, and `Err` when the child process could not start.
+fn run_child(
+    copy: &Path,
+    protocol_dir: &Path,
+    test: &ProtocolTest,
+    history: Option<&Path>,
+) -> std::result::Result<Option<String>, String> {
+    use std::io::Read;
+
+    let cannot = |e: std::io::Error| format!("arc run could not start: {e}");
+    let error_file = copy.join(ERROR_FILE);
+    if let Some(parent) = error_file.parent() {
+        std::fs::create_dir_all(parent).map_err(cannot)?;
+    }
+    let _ = std::fs::remove_file(&error_file);
+    let executable = std::env::current_exe().map_err(cannot)?;
+    let mut command =
+        build_child_command(&executable, copy, protocol_dir, test, history, &error_file);
     let mut child = command.spawn().map_err(cannot)?;
 
     // A process the run left behind, such as a step's `sleep 30 &`, inherits the pipe and
@@ -827,6 +865,78 @@ LINE 1: SELECT error('x')\n         ^\n";
             "SELECT 1"
         );
     }
+
+    #[test]
+    fn child_command_passes_force_source_dir_no_publish_no_notify_without_forcing_offline() {
+        let dir = tempfile::tempdir().unwrap();
+        let copy = dir.path().join("copy");
+        let protocol_dir = dir.path().join("protocol");
+        let error_file = copy.join(ERROR_FILE);
+        let test = ProtocolTest {
+            name: "n".into(),
+            risk: "r".into(),
+            fixtures: Default::default(),
+            breaks: Default::default(),
+            expect: None,
+            checks: Vec::new(),
+            params: [("release".into(), "2026".into())].into_iter().collect(),
+            measure_history: None,
+        };
+        let cmd = build_child_command(
+            Path::new("/usr/local/bin/arc"),
+            &copy,
+            &protocol_dir,
+            &test,
+            None,
+            &error_file,
+        );
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(args.contains(&"--force".to_string()), "{args:?}");
+        assert!(args.contains(&"--no-publish".to_string()), "{args:?}");
+        assert!(args.contains(&"--no-notify".to_string()), "{args:?}");
+        let pos = args
+            .iter()
+            .position(|a| a == "--source-dir")
+            .unwrap_or_else(|| panic!("missing --source-dir in {args:?}"));
+        assert_eq!(
+            args.get(pos + 1).map(String::as_str),
+            Some(protocol_dir.to_string_lossy().as_ref())
+        );
+        assert!(
+            args.contains(&"--param=release=2026".to_string()),
+            "{args:?}"
+        );
+        let envs: Vec<(String, Option<String>)> = cmd
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|s| s.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        assert!(
+            !envs.iter().any(|(k, _)| k == "ARCFORM_OFFLINE"),
+            "arc test must not inject or strip ARCFORM_OFFLINE: {envs:?}"
+        );
+        assert!(
+            envs.contains(&("NO_COLOR".into(), Some("1".into()))),
+            "{envs:?}"
+        );
+        assert!(envs.contains(&(PUBLISH_ENV.into(), None)), "{envs:?}");
+        assert!(
+            envs.contains(&(crate::manifest::TARGET_ENV.into(), None)),
+            "{envs:?}"
+        );
+        assert!(
+            envs.contains(&(MEASURE_HISTORY_ENV.into(), None)),
+            "{envs:?}"
+        );
+    }
+
     fn plain_test(checks: Vec<String>) -> ProtocolTest {
         ProtocolTest {
             name: "n".into(),

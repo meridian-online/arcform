@@ -50,6 +50,8 @@ pub struct StepOutput {
     /// verbatim, so the record of a Run carries what the step did and not only that it
     /// succeeded. `None` for SQL and command steps and for operators that report nothing.
     pub report: Option<serde_json::Value>,
+    /// Summary of a child protocol execution for a `run_protocol` step, if any.
+    pub child_run: Option<crate::contract::ChildRunInfo>,
 }
 
 /// Read stderr from a child process, streaming it to the terminal in real-time
@@ -1468,6 +1470,7 @@ impl Engine for DuckDbEngine {
             stderr: String::new(),
             stdout: None,
             report: None,
+            child_run: None,
         })
     }
 
@@ -1554,6 +1557,7 @@ impl Engine for DuckDbEngine {
             stderr: String::new(),
             stdout: captured_stdout,
             report: None,
+            child_run: None,
         })
     }
 
@@ -5291,6 +5295,7 @@ pub mod mock {
                 stderr: String::new(),
                 stdout: None,
                 report: None,
+                child_run: None,
             })
         }
 
@@ -5348,6 +5353,7 @@ pub mod mock {
                 stderr: String::new(),
                 stdout,
                 report: None,
+                child_run: None,
             })
         }
 

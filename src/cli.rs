@@ -236,6 +236,27 @@ pub enum Commands {
         #[arg(long)]
         verify_assets: bool,
 
+        /// Supply a declared input slot (repeatable). Format: NAME=PATH.
+        #[arg(long = "input", value_name = "NAME=PATH")]
+        inputs: Vec<String>,
+
+        /// Internal: skip publishing steps and suppress ARC_PUBLISH.
+        #[arg(long, hide = true)]
+        no_publish: bool,
+
+        /// Internal: skip end-of-run notify webhook delivery.
+        #[arg(long, hide = true)]
+        no_notify: bool,
+
+        /// Internal: source directory override plumbed here for the `run_protocol` operator
+        /// (passes the original child source directory so nested child runs resolve relative paths).
+        #[arg(long, hide = true, value_name = "PATH")]
+        source_dir: Option<PathBuf>,
+
+        /// Internal: override the database path (used for isolated child runs).
+        #[arg(long, hide = true, value_name = "PATH")]
+        db: Option<PathBuf>,
+
         /// Read a JSON object of secret environment variables (UTF-8, max 1 MiB) from stdin
         /// before running. Mutually exclusive with --secrets-file.
         #[arg(long, conflicts_with = "secrets_file")]
@@ -245,6 +266,11 @@ pub enum Commands {
         /// or stricter on Unix). Mutually exclusive with --secrets-stdin.
         #[arg(long, value_name = "PATH", conflicts_with = "secrets_stdin")]
         secrets_file: Option<PathBuf>,
+
+        /// Internal: names of secrets forwarded by a parent `run_protocol` step via
+        /// `--secrets-stdin` (carries only variable names, never values).
+        #[arg(long = "forwarded-secret", hide = true, value_name = "NAME")]
+        forwarded_secrets: Vec<String>,
     },
 
     /// Run the Protocol's tests in tests.yaml against their fixture files, in a temporary copy
@@ -2141,6 +2167,59 @@ fn print_preflight(
     Ok(())
 }
 
+/// Resolve `--input`, `--source-dir`, `--db`, `--no-publish`, `--no-notify`, and
+/// `--forwarded-secret` relative to `base_dir` (startup cwd) before `enter_protocol_dir`
+/// changes the working directory.
+fn resolve_run_overrides_at(
+    base_dir: &Path,
+    raw_inputs: &[String],
+    no_publish: bool,
+    no_notify: bool,
+    source_dir: Option<PathBuf>,
+    db: Option<PathBuf>,
+    forwarded_secret_names: Vec<String>,
+) -> Result<crate::runner::RunOverrides> {
+    let absolutise = |p: PathBuf| {
+        if p.is_relative() { base_dir.join(p) } else { p }
+    };
+    let inputs = crate::runner::parse_inputs(raw_inputs)?
+        .into_iter()
+        .map(|(name, path)| (name, absolutise(path)))
+        .collect();
+    Ok(crate::runner::RunOverrides {
+        inputs,
+        no_publish,
+        no_notify,
+        source_dir: source_dir.map(absolutise),
+        db_override: db.map(absolutise),
+        forwarded_secret_names,
+    })
+}
+
+/// Construct the state backend for `arc run`: an explicit `--db` override uses that single
+/// database directly without touching `manifest.db` or `ARCFORM_DB_DIR`.
+fn state_backend_for_run(
+    manifest: &Manifest,
+    dir: &Path,
+    db_override: Option<&Path>,
+) -> Result<DuckDbStateBackend> {
+    match db_override {
+        Some(db_path) => Ok(DuckDbStateBackend::new(db_path)),
+        None => DuckDbStateBackend::for_protocol(manifest, dir),
+    }
+}
+
+/// Build the early-failure scrubber for `arc run` from an explicit `--secrets-stdin`
+/// or `--secrets-file` payload plus any non-secret-named `--forwarded-secret` keys.
+fn early_scrubber_for_run(
+    input: &crate::secrets::SecretInput,
+    forwarded_secrets: &[String],
+) -> crate::secrets::SecretScrubber {
+    let early = crate::secrets::SecretScrubber::from_secret_input(input);
+    let extra = input.values_for(forwarded_secrets);
+    early.merged_with(&extra)
+}
+
 /// Execute the `arc run` command.
 #[allow(clippy::too_many_arguments)]
 fn run_pipeline_with_scrubber(
@@ -2151,18 +2230,46 @@ fn run_pipeline_with_scrubber(
     raw_params: &[String],
     assets: crate::runner::AssetRunOptions,
     target: Option<&str>,
+    raw_inputs: &[String],
+    mut overrides: crate::runner::RunOverrides,
     secrets_input: Option<crate::secrets::SecretInput>,
     scrubber_out: Option<&mut Option<crate::secrets::SecretScrubber>>,
 ) -> Result<()> {
     let cli_params = crate::runner::parse_params(raw_params)?;
+    let startup_cwd = std::env::current_dir()?;
+    let cli_overrides = resolve_run_overrides_at(
+        &startup_cwd,
+        raw_inputs,
+        overrides.no_publish,
+        overrides.no_notify,
+        overrides.source_dir.take(),
+        overrides.db_override.take(),
+        std::mem::take(&mut overrides.forwarded_secret_names),
+    )?;
+    let mut resolved_inputs =
+        Vec::with_capacity(overrides.inputs.len() + cli_overrides.inputs.len());
+    for (name, path) in overrides.inputs {
+        let abs = if path.is_relative() {
+            startup_cwd.join(path)
+        } else {
+            path
+        };
+        resolved_inputs.push((name, abs));
+    }
+    resolved_inputs.extend(cli_overrides.inputs);
+    overrides.inputs = resolved_inputs;
+    overrides.source_dir = cli_overrides.source_dir;
+    overrides.db_override = cli_overrides.db_override;
+    overrides.forwarded_secret_names = cli_overrides.forwarded_secret_names;
+
     enter_protocol_dir(dir)?;
     let dir = std::env::current_dir()?;
     let dir = dir.as_path();
     let mut manifest = Manifest::load(dir)?;
     manifest.select_target(dir, target)?;
     let engine = DuckDbEngine;
-    let state = DuckDbStateBackend::for_protocol(&manifest, dir)?;
-    crate::runner::run_with_secrets_scrubber(
+    let state = state_backend_for_run(&manifest, dir, overrides.db_override.as_deref())?;
+    crate::runner::run_with_overrides_and_scrubber(
         dir,
         &engine,
         &state,
@@ -2172,6 +2279,7 @@ fn run_pipeline_with_scrubber(
         fail_on_warn,
         assets,
         target,
+        overrides,
         secrets_input,
         scrubber_out,
     )
@@ -2495,8 +2603,14 @@ fn dispatch_inner(
             no_download_assets,
             offline,
             verify_assets,
+            inputs,
+            no_publish,
+            no_notify,
+            source_dir,
+            db,
             secrets_stdin,
             secrets_file,
+            forwarded_secrets,
         } => {
             if preflight_assets {
                 let cli_params = crate::runner::parse_params(&params)?;
@@ -2517,7 +2631,7 @@ fn dispatch_inner(
                     None
                 };
                 if let Some(ref input) = secrets_input {
-                    *scrubber_out = Some(crate::secrets::SecretScrubber::from_secret_input(input));
+                    *scrubber_out = Some(early_scrubber_for_run(input, &forwarded_secrets));
                 }
                 let assets = crate::runner::AssetRunOptions {
                     download_assets,
@@ -2526,6 +2640,14 @@ fn dispatch_inner(
                     verify_assets,
                 };
                 let target = crate::manifest::chosen_target(target);
+                let overrides = crate::runner::RunOverrides {
+                    inputs: Vec::new(),
+                    no_publish,
+                    no_notify,
+                    source_dir,
+                    db_override: db,
+                    forwarded_secret_names: forwarded_secrets,
+                };
                 run_pipeline_with_scrubber(
                     &dir,
                     force,
@@ -2534,6 +2656,8 @@ fn dispatch_inner(
                     &params,
                     assets,
                     target.as_deref(),
+                    &inputs,
+                    overrides,
                     secrets_input,
                     Some(scrubber_out),
                 )
@@ -5876,6 +6000,101 @@ warning: step 'load': unread statement
     }
 
     #[test]
+    fn run_cli_flags_resolve_overrides_before_chdir_and_db_override_shares_state_db() {
+        use crate::state::StateBackend;
+        use clap::Parser;
+
+        let cli = Cli::try_parse_from([
+            "arc",
+            "run",
+            "--dir",
+            "sub/proto",
+            "--input",
+            "raw=data/raw.csv",
+            "--input",
+            "parts=data/parts",
+            "--no-publish",
+            "--no-notify",
+            "--source-dir",
+            "src_proto",
+            "--db",
+            "tmp/isolated.duckdb",
+            "--secrets-stdin",
+            "--forwarded-secret",
+            "MY_API_KEY",
+            "--forwarded-secret=SECOND_VAL",
+        ])
+        .unwrap();
+
+        let Commands::Run {
+            dir,
+            inputs,
+            no_publish,
+            no_notify,
+            source_dir,
+            db,
+            secrets_stdin,
+            forwarded_secrets,
+            ..
+        } = cli.command
+        else {
+            panic!("expected Commands::Run");
+        };
+        assert_eq!(dir, PathBuf::from("sub/proto"));
+        assert!(no_publish);
+        assert!(no_notify);
+        assert!(secrets_stdin);
+        assert_eq!(
+            forwarded_secrets,
+            vec!["MY_API_KEY".to_string(), "SECOND_VAL".to_string()]
+        );
+
+        let startup_cwd = tempfile::tempdir().unwrap();
+        let overrides = resolve_run_overrides_at(
+            startup_cwd.path(),
+            &inputs,
+            no_publish,
+            no_notify,
+            source_dir,
+            db,
+            forwarded_secrets,
+        )
+        .unwrap();
+        assert_eq!(
+            overrides.forwarded_secret_names,
+            vec!["MY_API_KEY".to_string(), "SECOND_VAL".to_string()]
+        );
+        assert_eq!(
+            overrides.inputs,
+            vec![
+                ("raw".to_string(), startup_cwd.path().join("data/raw.csv")),
+                ("parts".to_string(), startup_cwd.path().join("data/parts")),
+            ]
+        );
+        assert_eq!(
+            overrides.source_dir,
+            Some(startup_cwd.path().join("src_proto"))
+        );
+        assert_eq!(
+            overrides.db_override,
+            Some(startup_cwd.path().join("tmp/isolated.duckdb"))
+        );
+
+        let proto = tempfile::tempdir().unwrap();
+        fs::write(
+            proto.path().join("arcform.yaml"),
+            "name: child\ndb: manifest.duckdb\nsteps:\n  - name: s\n    command: echo ok\n",
+        )
+        .unwrap();
+        let manifest = Manifest::load(proto.path()).unwrap();
+        let isolated_db = startup_cwd.path().join("isolated/child.duckdb");
+        let state = state_backend_for_run(&manifest, proto.path(), Some(&isolated_db)).unwrap();
+        state.init().unwrap();
+        assert!(isolated_db.is_file());
+        assert!(!proto.path().join("manifest.duckdb").exists());
+    }
+
+    #[test]
     fn test_report_subcommands_parse_and_reject_removed_run_flag() {
         let cli = Cli::try_parse_from(["arc", "report", "write"]).unwrap();
         match cli.command {
@@ -5945,5 +6164,29 @@ warning: step 'load': unread statement
             }
             _ => panic!("expected Report/Check"),
         }
+    }
+
+    #[test]
+    fn early_scrubber_for_run_scrubs_non_secret_named_forwarded_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let secrets_path = dir.path().join("secrets.json");
+        fs::write(
+            &secrets_path,
+            r#"{"API_TOKEN":"tok_secret_value_12345","CUSTOM_HANDLE":"forwarded_handle_98765","PLAIN_LABEL":"plain_unforwarded_99999"}"#,
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&secrets_path, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let input = crate::secrets::SecretInput::from_file(&secrets_path).unwrap();
+        let scrubber = early_scrubber_for_run(&input, &["CUSTOM_HANDLE".to_string()]);
+        let scrubbed = scrubber.scrub(
+            "api=tok_secret_value_12345 custom=forwarded_handle_98765 plain=plain_unforwarded_99999",
+        );
+        assert!(!scrubbed.contains("tok_secret_value_12345"), "{scrubbed}");
+        assert!(!scrubbed.contains("forwarded_handle_98765"), "{scrubbed}");
+        assert!(scrubbed.contains("plain_unforwarded_99999"), "{scrubbed}");
     }
 }
