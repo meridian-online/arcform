@@ -461,7 +461,6 @@ pub(crate) struct ExtensionEnsureOutcome {
 /// Lifecycle event emitted while [`ensure_declared_extensions`] validates, installs, and
 /// verifies extensions.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[allow(dead_code)]
 pub(crate) enum EnsureEvent {
     Checking {
         extension: String,
