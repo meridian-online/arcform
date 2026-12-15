@@ -834,6 +834,7 @@ steps:
         "name: bad_scheme\nengine: duckdb\ndb: build/a.db\nsteps:\n  - name: f\n    op: opendal_fetch@1\n    with:\n      from: s3://b/k\n      to: build/a.bin\n      credential:\n        type: gcs\n        env: { token: TOK }\n",
         "name: bad_hdr_env\nengine: duckdb\ndb: build/a.db\nsteps:\n  - name: f\n    op: opendal_fetch@1\n    with:\n      from: s3://b/k\n      to: build/a.bin\n      headers_env: { X-API-Key: KEY }\n",
         "name: bad_r2\nengine: duckdb\ndb: build/a.db\nsteps:\n  - name: f\n    op: opendal_fetch@1\n    with:\n      from: r2://b/k\n      to: build/a.bin\n",
+        "name: bad_az\nengine: duckdb\ndb: build/a.db\nsteps:\n  - name: f\n    op: opendal_fetch@1\n    with:\n      from: azblob://c/k\n      to: build/a.bin\n",
     ] {
         assert!(
             Manifest::from_yaml_str(bad_manifest).is_err(),
@@ -895,6 +896,56 @@ steps:
                 .any(|(k, v)| k == "x-api-key" && v == "od-key-secret-111")),
             "expected X-API-Key header: {:?}",
             reqs.iter().map(|r| &r.headers).collect::<Vec<_>>()
+        );
+
+        // Credentialed opendal_fetch HTTP must refuse 302 redirects and never contact the target.
+        let target_srv = StubHttpServer::start(1, |_path, _headers| {
+            (200, Vec::new(), b"should-never-reach".to_vec())
+        });
+        let target_url = target_srv.url("/secret-leak");
+        let redirect_srv = StubHttpServer::start(4, move |_path, _headers| {
+            (
+                302,
+                vec![("Location".to_string(), target_url.clone())],
+                Vec::new(),
+            )
+        });
+        let dir_redir = tempfile::tempdir().unwrap();
+        let redir_manifest = format!(
+            r#"name: opendal_http_redir
+engine: duckdb
+db: build/a.db
+steps:
+  - name: fetch
+    op: opendal_fetch@1
+    with:
+      from: {url}
+      to: build/out.bin
+      headers_env:
+        X-API-Key: OPENDAL_KEY
+"#,
+            url = redirect_srv.url("/start")
+        );
+        std::fs::write(dir_redir.path().join("arcform.yaml"), &redir_manifest).unwrap();
+        let (code, stdout, stderr) = run_arc(
+            dir_redir.path(),
+            &["run", "--secrets-stdin"],
+            &[],
+            &["OPENDAL_KEY"],
+            Some(r#"{"OPENDAL_KEY":"od-redirect-secret-333"}"#),
+        );
+        assert_ne!(
+            code,
+            Some(0),
+            "credentialed opendal_fetch HTTP must refuse 302:\n{stdout}\n{stderr}"
+        );
+        assert!(
+            !dir_redir.path().join("build/out.bin").exists(),
+            "output must not be written on refused redirect"
+        );
+        assert!(
+            target_srv.captured().is_empty(),
+            "redirect target must not receive any request"
         );
     }
 }

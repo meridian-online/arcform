@@ -5433,7 +5433,7 @@ mod run_log_upload_tests {
     #[test]
     fn only_a_real_secret_refuses_the_record() {
         let manifest: Manifest = serde_yaml::from_str(
-            "name: t\ndotenv: []\nsteps:\n  - name: w\n    op: ducklake_write\n    with:\n      credential:\n        type: s3\n        bucket: b\n        env: { key_id: KID, secret: SEC, endpoint: EP, region: REG }\n",
+            "name: t\ndotenv: []\nsteps:\n  - name: w\n    op: ducklake_write\n    with:\n      public_base: https://lake.example/\n      catalog: catalog/test.ducklake\n      data_path: lake/\n      local_catalog: build/lake/test.ducklake\n      tables:\n        - table: demo.t\n          from: build/t.parquet\n          descriptor: t.datapackage.json\n      credential:\n        type: s3\n        bucket: b\n        env: { key_id: KID, secret: SEC, endpoint: EP, region: REG }\n",
         )
         .unwrap();
         let dotenv: HashMap<String, String> = [

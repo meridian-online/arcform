@@ -7361,6 +7361,10 @@ impl OpendalFetchConfig {
                 return Err(Error::ManifestValidation(
                     "opendal_fetch: `r2://` URLs require a `credential:` block".to_string(),
                 ));
+            } else if matches!(scheme, "azblob" | "az" | "azure") {
+                return Err(Error::ManifestValidation(format!(
+                    "opendal_fetch: `{scheme}://` URLs require a `credential:` block (type `azure`)"
+                )));
             }
         }
         Ok(cfg)
@@ -9309,7 +9313,7 @@ impl Operator for HtmlLinkDiscover {
             .into_string()
             .map_err(|e| fetch_failed(format!("html_link_discover: read {}: {}", cfg.url, e)))?;
 
-        let links = discover_links(&body, &cfg.url, &pattern, None);
+        let links = discover_links(&body, &url, &pattern, None);
         let mut payload = String::new();
         for l in &links {
             payload.push_str(l);
@@ -17224,9 +17228,9 @@ out: build/records.jsonl
                 }
                 seen_bg.lock().unwrap().push((path.clone(), headers_raw));
                 let resp = match path.as_str() {
-                    "/start" => "HTTP/1.1 302 Found\r\nLocation: /final\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
-                    "/final" => {
-                        let body = "<a href=\"/data/report.csv\">csv</a>";
+                    "/start" => "HTTP/1.1 302 Found\r\nLocation: /dir/index.html\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
+                    "/dir/index.html" => {
+                        let body = "<a href=\"report.csv\">csv</a>";
                         format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
                     }
                     "/no-location" => "HTTP/1.1 302 Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
@@ -17253,7 +17257,7 @@ out: build/records.jsonl
         ctx.secrets = &secrets;
         HtmlLinkDiscover.run(&with, &ctx).unwrap();
         let links = std::fs::read_to_string(dir.path().join("links.txt")).unwrap();
-        assert_eq!(links.trim(), format!("http://{addr}/data/report.csv"));
+        assert_eq!(links.trim(), format!("http://{addr}/dir/report.csv"));
 
         // 2. 302 without Location fails instead of succeeding with empty body.
         let no_loc: Value = serde_yaml::from_str(&format!(
