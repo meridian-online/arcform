@@ -10,8 +10,8 @@ use crate::duckdb_lineage::Refusal;
 use crate::duckdb_tokens::{BatchTokens, FileTokens, Token, TokenCache, to_tok};
 use crate::error::{Error, Result};
 pub(crate) use crate::extension_meta::{
-    ExtensionSource, QUERY_FARM_ALIAS, QUERY_FARM_PREFIX, QUERY_FARM_PUBLIC_KEYS,
-    VettedExtensionInfo, vetted_entry, vetted_extensions,
+    ExtensionSource, QUERY_FARM_ALIAS, QUERY_FARM_KEY_FINGERPRINTS, QUERY_FARM_PREFIX,
+    QUERY_FARM_PUBLIC_KEYS, VettedExtensionInfo, vetted_entry, vetted_extensions,
 };
 use crate::manifest::{Manifest, Step};
 
@@ -286,6 +286,11 @@ pub trait Engine {
     /// arc skips an `INSTALL` only when the engine confirms the extension is compiled in.
     fn statically_linked_extensions(&self) -> BTreeSet<String>;
 
+    /// Snapshot of DuckDB's extension catalog (`duckdb_extensions()`), registered extension
+    /// repositories (`duckdb_extension_repositories()`), and extension search roots, queried
+    /// without installing or loading anything.
+    fn extension_catalog(&self) -> Result<ExtensionCatalog>;
+
     /// The tokens the DuckDB the steps run on reads in the SQL file holding `file`, as
     /// [`crate::duckdb_tokens::tokenize_file`] asks for them. The refusals read a SQL file
     /// from these alone, so a failure here refuses the file.
@@ -328,6 +333,151 @@ pub struct ReportedExtension {
 /// The `install_path` `duckdb_extensions()` gives an extension linked into DuckDB that no
 /// `INSTALL` has fetched a file for.
 pub const BUILT_IN: &str = "(BUILT-IN)";
+
+/// One row from DuckDB's `duckdb_extensions()` table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CatalogExtension {
+    pub(crate) name: String,
+    pub(crate) aliases: Vec<String>,
+    pub(crate) installed: bool,
+    pub(crate) install_mode: String,
+    pub(crate) installed_from: String,
+    pub(crate) install_path: Option<PathBuf>,
+}
+
+/// One row from DuckDB's `duckdb_extension_repositories()` table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ExtensionRepository {
+    pub(crate) name: String,
+    pub(crate) prefix: String,
+    pub(crate) key_fingerprints: Vec<String>,
+}
+
+/// Extension search roots reported by DuckDB, used to resolve custom-repository extension
+/// files (`<root>/<version>/<platform>/repositories/<alias>/<name>.duckdb_extension`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ExtensionRepoPaths {
+    pub(crate) version: String,
+    pub(crate) platform: String,
+    pub(crate) roots: Vec<PathBuf>,
+}
+
+/// Snapshot of DuckDB's extension catalog and registered repositories, queried without
+/// installing or loading anything.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct ExtensionCatalog {
+    pub(crate) extensions: Vec<CatalogExtension>,
+    pub(crate) repositories: Vec<ExtensionRepository>,
+    pub(crate) repo_paths: Option<ExtensionRepoPaths>,
+}
+
+impl ExtensionCatalog {
+    /// Look up an extension row by `extension_name` or any entry in `aliases`, ignoring ASCII
+    /// case.
+    pub(crate) fn find_extension(&self, name: &str) -> Option<&CatalogExtension> {
+        self.extensions.iter().find(|ext| {
+            ext.name.eq_ignore_ascii_case(name)
+                || ext.aliases.iter().any(|a| a.eq_ignore_ascii_case(name))
+        })
+    }
+
+    /// Whether the catalog reports `name` (or an alias of it) as statically linked.
+    pub(crate) fn is_statically_linked(&self, name: &str) -> bool {
+        self.find_extension(name)
+            .is_some_and(|ext| ext.install_mode.eq_ignore_ascii_case("STATICALLY_LINKED"))
+    }
+
+    /// Whether `duckdb_extension_repositories()` registers `query_farm` with the exact pinned
+    /// prefix and the exact pinned key-fingerprint set (order-independent, no missing or extra
+    /// keys).
+    pub(crate) fn query_farm_repo_valid(&self) -> bool {
+        let expected_keys: BTreeSet<&str> = QUERY_FARM_KEY_FINGERPRINTS.iter().copied().collect();
+        self.repositories.iter().any(|repo| {
+            if !repo.name.eq_ignore_ascii_case(QUERY_FARM_ALIAS) || repo.prefix != QUERY_FARM_PREFIX
+            {
+                return false;
+            }
+            let actual_keys: BTreeSet<&str> = repo
+                .key_fingerprints
+                .iter()
+                .map(String::as_str)
+                .filter(|k| !k.is_empty())
+                .collect();
+            actual_keys == expected_keys
+        })
+    }
+
+    /// Resolve `<root>/<version>/<platform>/repositories/<repo_alias>/<name>.duckdb_extension`
+    /// on disk, returning the first matching file if present.
+    pub(crate) fn repo_extension_path(&self, repo_alias: &str, name: &str) -> Option<PathBuf> {
+        let paths = self.repo_paths.as_ref()?;
+        let file_name = format!("{name}.duckdb_extension");
+        paths
+            .roots
+            .iter()
+            .map(|root| {
+                root.join(&paths.version)
+                    .join(&paths.platform)
+                    .join("repositories")
+                    .join(repo_alias)
+                    .join(&file_name)
+            })
+            .find(|candidate| candidate.is_file())
+    }
+}
+
+/// Readiness status of a single ensured DuckDB extension.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ExtensionEnsureStatus {
+    StaticallyLinked,
+    AlreadyInstalled,
+    Installed,
+}
+
+/// Structured refusal category for [`EnsureEvent::Refused`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EnsureRefusalCode {
+    Unvetted,
+    PinMismatch,
+    InstallFailed,
+    OfflineMissing,
+}
+
+/// Outcome of ensuring one declared DuckDB extension.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ExtensionEnsureOutcome {
+    pub(crate) name: String,
+    /// Canonical `extension_name` reported by DuckDB's catalog (for example `"sqlite_scanner"`
+    /// when a step declares its alias `"sqlite"`), used when recording `run.engine.extensions`.
+    pub(crate) canonical_name: String,
+    pub(crate) source: ExtensionSource,
+    pub(crate) status: ExtensionEnsureStatus,
+    pub(crate) install_path: Option<PathBuf>,
+    pub(crate) pinned: bool,
+    pub(crate) sha256: Option<String>,
+    pub(crate) warnings: Vec<String>,
+}
+
+/// Lifecycle event emitted while [`ensure_declared_extensions`] validates, installs, and
+/// verifies extensions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)]
+pub(crate) enum EnsureEvent {
+    Checking {
+        extension: String,
+        source: ExtensionSource,
+    },
+    Installing {
+        extension: String,
+        source: ExtensionSource,
+    },
+    Ready(ExtensionEnsureOutcome),
+    Refused {
+        extension: String,
+        code: EnsureRefusalCode,
+        message: String,
+    },
+}
 
 /// Each extension DuckDB reported loaded in the process of a SQL step or hook that passed,
 /// once, in the order the run first found it, with what that process reported of it; and each
@@ -590,6 +740,8 @@ pub(crate) struct SqlExecutionExtra<'a> {
     pub temp_files: &'a [crate::connection::PreludeTempFile],
     /// Values replaced by `[redacted]` in anything the process prints that arc keeps.
     pub secrets_to_scrub: &'a [String],
+    /// Declared extensions to preload via `-cmd` before `-f <sql_path>`.
+    pub preload_extensions: &'a [String],
     /// Declared secret environment variables stripped from the DuckDB child process before
     /// `env` and `env_vars` are applied.
     pub strip_env_vars: &'a BTreeSet<String>,
@@ -608,6 +760,7 @@ impl SqlExecutionExtra<'static> {
             env_vars: &NO_VARS,
             temp_files: &[],
             secrets_to_scrub: &[],
+            preload_extensions: &[],
             strip_env_vars: &NO_STRIP,
             scrubber: None,
         }
@@ -1221,6 +1374,7 @@ impl Engine for DuckDbEngine {
             })
             .map(|caller| vec!["-cmd".to_string(), crate::user_agent::duckdb_sql(&caller)])
             .unwrap_or_default();
+        let preload = preload_cmd_args(extra.preload_extensions)?;
         let prelude_forms = secret_forms(extra.secrets_to_scrub);
         let active_scrubber = extra.scrubber.filter(|s| !s.is_empty());
         let pipe_scrubbed_stdout = !prelude_forms.is_empty() || active_scrubber.is_some();
@@ -1229,6 +1383,7 @@ impl Engine for DuckDbEngine {
         let mut child = cmd
             .arg(db_path)
             .args(caller)
+            .args(preload)
             .arg("-f")
             .arg(&run_path)
             .args(question)
@@ -1546,6 +1701,11 @@ impl Engine for DuckDbEngine {
             .unwrap_or_default()
     }
 
+    fn extension_catalog(&self) -> Result<ExtensionCatalog> {
+        let program = duckdb_program()?;
+        extension_catalog_of(&program)
+    }
+
     fn tokenize(&self, file: &[u8]) -> std::result::Result<FileTokens, Refusal> {
         match duckdb_program() {
             // The asset graph reads the same answer for the same bytes.
@@ -1589,7 +1749,9 @@ fn install_and_name(name: &str, install: &str, what: &str) -> Result<Option<Path
         });
     }
     let sql = format!(
-        "{install} SELECT '{ANSWER_MARK}' || install_path FROM duckdb_extensions() WHERE extension_name = '{name}' AND installed;"
+        "{install} SELECT '{ANSWER_MARK}' || install_path FROM system.main.duckdb_extensions() \
+         WHERE (lower(extension_name) = lower('{name}') OR list_contains(aliases, lower('{name}'))) \
+         AND installed;"
     );
     Ok(ask_duckdb(&sql, what)?
         .into_iter()
@@ -1650,18 +1812,133 @@ fn expand_home_dir(dir: &str, home: Option<&str>) -> PathBuf {
     PathBuf::from(dir)
 }
 
-/// Resolve the on-disk `.duckdb_extension` file for an extension installed from a custom
-/// repository `repo_alias`, from the tagged `arc-answer:` lines DuckDB printed.
-///
-/// Follows DuckDB v2.0.0's extension directory precedence (`extension_directories`, then
-/// deprecated `extension_directory`, then `<home_directory>/.duckdb/extensions`, then
-/// `<HOME>/.duckdb/extensions`) and checks
-/// `<root>/<version>/<platform>/repositories/<repo_alias>/<name>.duckdb_extension`.
-fn resolve_repo_extension_path(
-    answers: &[String],
-    repo_alias: &str,
-    name: &str,
-) -> Option<PathBuf> {
+/// Build `-cmd` arguments that preload each declared step/hook extension before `-f <sql_path>`.
+fn preload_cmd_args(preload_extensions: &[String]) -> Result<Vec<String>> {
+    if preload_extensions.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut refs = Vec::with_capacity(preload_extensions.len());
+    for ext in preload_extensions {
+        if !is_plain_extension_name(ext) {
+            return Err(Error::EngineQuery {
+                what: format!("preload extension {ext}"),
+                reason: "arc preloads an extension by a plain name alone".to_string(),
+            });
+        }
+        refs.push(ext.as_str());
+    }
+    let sql = crate::record::load_extensions_sql(&refs);
+    let trimmed = sql.trim();
+    if trimmed.is_empty() {
+        Ok(Vec::new())
+    } else {
+        Ok(vec!["-cmd".to_string(), trimmed.to_string()])
+    }
+}
+
+/// Query `program` once for `duckdb_extensions()`, `duckdb_extension_repositories()`, and
+/// extension search roots without installing or loading any extension.
+fn extension_catalog_of(program: &DuckDbProgram) -> Result<ExtensionCatalog> {
+    let sql = format!(
+        "SELECT '{ANSWER_MARK}ext' || chr(9) || extension_name || chr(9) || installed::VARCHAR \
+         || chr(9) || coalesce(install_mode, '') || chr(9) || coalesce(installed_from, '') \
+         || chr(9) || coalesce(install_path, '') || chr(9) || \
+         array_to_string(coalesce(aliases, []::VARCHAR[]), ',') \
+         FROM system.main.duckdb_extensions(); \
+         SELECT '{ANSWER_MARK}repo' || chr(9) || repository_name || chr(9) || coalesce(prefix, '') \
+         || chr(9) || array_to_string(coalesce(key_fingerprints, []::VARCHAR[]), ',') \
+         FROM system.main.duckdb_extension_repositories(); \
+         SELECT '{ANSWER_MARK}version' || chr(9) || version(); \
+         SELECT '{ANSWER_MARK}platform' || chr(9) || platform FROM pragma_platform(); \
+         {}",
+        extension_dir_queries()
+    );
+    let answers = ask_duckdb_with(
+        program,
+        &sql,
+        "read its extension catalog and registered repositories",
+    )?;
+    Ok(parse_extension_catalog(&answers))
+}
+
+/// Parse tagged `arc-answer:` lines from [`extension_catalog_of`] into an [`ExtensionCatalog`].
+fn parse_extension_catalog(answers: &[String]) -> ExtensionCatalog {
+    let mut extensions = Vec::new();
+    let mut repositories = Vec::new();
+    for answer in answers {
+        let mut fields = answer.split('\t');
+        match fields.next() {
+            Some("ext") => {
+                let (
+                    Some(name),
+                    Some(installed),
+                    Some(install_mode),
+                    Some(installed_from),
+                    Some(install_path),
+                    Some(aliases_raw),
+                ) = (
+                    fields.next(),
+                    fields.next(),
+                    fields.next(),
+                    fields.next(),
+                    fields.next(),
+                    fields.next(),
+                )
+                else {
+                    continue;
+                };
+                if name.is_empty() {
+                    continue;
+                }
+                let aliases = aliases_raw
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|a| !a.is_empty())
+                    .map(str::to_string)
+                    .collect();
+                extensions.push(CatalogExtension {
+                    name: name.to_string(),
+                    aliases,
+                    installed: installed.eq_ignore_ascii_case("true"),
+                    install_mode: install_mode.to_string(),
+                    installed_from: installed_from.to_string(),
+                    install_path: given(install_path).map(PathBuf::from),
+                });
+            }
+            Some("repo") => {
+                let (Some(name), Some(prefix), Some(keys_raw)) =
+                    (fields.next(), fields.next(), fields.next())
+                else {
+                    continue;
+                };
+                if name.is_empty() {
+                    continue;
+                }
+                let key_fingerprints = keys_raw
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|k| !k.is_empty() && !k.eq_ignore_ascii_case("null"))
+                    .map(str::to_string)
+                    .collect();
+                repositories.push(ExtensionRepository {
+                    name: name.to_string(),
+                    prefix: prefix.to_string(),
+                    key_fingerprints,
+                });
+            }
+            _ => {}
+        }
+    }
+    let repo_paths = parse_repo_paths(answers);
+    ExtensionCatalog {
+        extensions,
+        repositories,
+        repo_paths,
+    }
+}
+
+/// Parse DuckDB version, platform, and extension directory roots from `arc-answer:` lines.
+fn parse_repo_paths(answers: &[String]) -> Option<ExtensionRepoPaths> {
     let mut version: Option<String> = None;
     let mut platform: Option<String> = None;
     let mut ext_dirs: Vec<String> = Vec::new();
@@ -1694,12 +1971,33 @@ fn resolve_repo_extension_path(
     } else {
         return None;
     };
+    Some(ExtensionRepoPaths {
+        version,
+        platform,
+        roots,
+    })
+}
+
+/// Resolve the on-disk `.duckdb_extension` file for an extension installed from a custom
+/// repository `repo_alias`, from the tagged `arc-answer:` lines DuckDB printed.
+///
+/// Follows DuckDB v2.0.0's extension directory precedence (`extension_directories`, then
+/// deprecated `extension_directory`, then `<home_directory>/.duckdb/extensions`, then
+/// `<HOME>/.duckdb/extensions`) and checks
+/// `<root>/<version>/<platform>/repositories/<repo_alias>/<name>.duckdb_extension`.
+fn resolve_repo_extension_path(
+    answers: &[String],
+    repo_alias: &str,
+    name: &str,
+) -> Option<PathBuf> {
+    let paths = parse_repo_paths(answers)?;
     let file_name = format!("{name}.duckdb_extension");
-    roots
+    paths
+        .roots
         .into_iter()
         .map(|root| {
-            root.join(&version)
-                .join(&platform)
+            root.join(&paths.version)
+                .join(&paths.platform)
                 .join("repositories")
                 .join(repo_alias)
                 .join(&file_name)
@@ -3868,6 +4166,37 @@ impl ExtensionRecheck {
         self.warned.extend(warnings.iter().cloned());
     }
 
+    /// Fold what [`ensure_declared_extensions`] validated and ensured before the run into
+    /// this recheck state: canonical extension names join `recorded` (for
+    /// `run.engine.extensions`, avoiding duplicate or null-provenance entries when a step
+    /// declares an alias such as `sqlite`), third-party names join `installed` (so per-step
+    /// SQL rechecks do not duplicate work), pinned extensions join `pinned` (for end-of-run
+    /// tamper recheck), and warnings are remembered so they are not printed twice.
+    pub(crate) fn add_declared_extensions(
+        &mut self,
+        outcomes: &[ExtensionEnsureOutcome],
+        pinned: Vec<PinnedExtension>,
+        warnings: &[String],
+    ) {
+        add_new(
+            &mut self.recorded,
+            outcomes.iter().map(|o| o.canonical_name.clone()),
+        );
+        for outcome in outcomes {
+            if outcome.source != ExtensionSource::Core
+                && !self.installed.iter().any(|seen| seen == &outcome.name)
+            {
+                self.installed.push(outcome.name.clone());
+            }
+        }
+        for found in pinned {
+            if !self.pinned.contains(&found) {
+                self.pinned.push(found);
+            }
+        }
+        self.warned.extend(warnings.iter().cloned());
+    }
+
     /// Just before the step or hook `source` names runs: read its file again, refuse it on
     /// what [`check_extension_installs`] refuses in a file, and check each vetted community
     /// extension it installs that no check has found against its pin, as
@@ -4235,6 +4564,450 @@ pub(crate) fn admit_connection_extensions(
     Ok(vetted)
 }
 
+/// Compile-time static core extensions built into every standard DuckDB release.
+const STATIC_CORE_EXTENSIONS: &[&str] = &[
+    "core_functions",
+    "icu",
+    "json",
+    "parquet",
+    "autocomplete",
+    "shell",
+];
+
+/// Unified classifier for a declared DuckDB extension name:
+///
+/// 1. If `name` is in `vetted_extensions.json`, returns its vetted source (`Community` or `QueryFarm`).
+/// 2. Otherwise, if `name` is in [`STATIC_CORE_EXTENSIONS`] or reported by `catalog`
+///    (`duckdb_extensions()`, matching `extension_name` or `aliases`, case-insensitively) with
+///    `install_mode = 'STATICALLY_LINKED'`, `installed = false`, or `installed_from = 'core'`,
+///    returns [`ExtensionSource::Core`].
+/// 3. Otherwise (including an unvetted third-party extension manually installed on disk with
+///    `installed_from = 'community'` or `install_mode = 'UNKNOWN'`), returns an error naming the
+///    extension.
+pub(crate) fn classify_extension(
+    name: &str,
+    catalog: &ExtensionCatalog,
+) -> std::result::Result<ExtensionSource, String> {
+    let lower = name.to_ascii_lowercase();
+    if !is_plain_extension_name(&lower) {
+        return Err(format!(
+            "extension '{name}' is not a plain extension name and is not on the vetted list"
+        ));
+    }
+    if let Some(entry) = vetted_entry(&lower) {
+        return Ok(entry.source);
+    }
+    if STATIC_CORE_EXTENSIONS.contains(&lower.as_str()) {
+        return Ok(ExtensionSource::Core);
+    }
+    if let Some(ext) = catalog.find_extension(&lower)
+        && (ext.install_mode.eq_ignore_ascii_case("STATICALLY_LINKED")
+            || !ext.installed
+            || ext.installed_from.eq_ignore_ascii_case("core"))
+    {
+        return Ok(ExtensionSource::Core);
+    }
+    Err(format!(
+        "extension '{name}' is not a DuckDB core extension and is not on the vetted list"
+    ))
+}
+
+/// Validate, install, pin-check, and report readiness for every declared DuckDB extension
+/// outside step SQL.
+///
+/// Used by `arc run` preflight:
+/// - Classifies every declared extension before running any `INSTALL`, refusing unvetted
+///   extensions (including locally installed unvetted community extensions) with
+///   [`Error::ExtensionRefused`].
+/// - Checks `engine.statically_linked_extensions()` first so statically linked extensions
+///   (including a compiled-in vetted extension such as `finetype` carrying a top-level pin)
+///   skip `INSTALL`, emit one warning when pinned, and succeed without touching disk or network.
+/// - Respects `offline`: refuses missing local extensions (or a missing/unpinned `query_farm`
+///   repository definition) with [`Error::ExtensionEnsureFailed`] without calling `INSTALL`.
+/// - Verifies SHA-256 pins for pinned third-party extensions, returning [`PinnedExtension`]s
+///   for end-of-run tamper rechecks and refusing mismatches with [`Error::ExtensionPinRefused`].
+pub(crate) fn ensure_declared_extensions(
+    engine: &dyn Engine,
+    declared: &[String],
+    pins: &ExtensionPins,
+    engine_version: Option<&semver::Version>,
+    offline: bool,
+    mut on_event: impl FnMut(EnsureEvent),
+) -> Result<(
+    Vec<ExtensionEnsureOutcome>,
+    Vec<PinnedExtension>,
+    Vec<String>,
+)> {
+    if declared.is_empty() {
+        return Ok((Vec::new(), Vec::new(), Vec::new()));
+    }
+
+    let mut unique: Vec<String> = Vec::with_capacity(declared.len());
+    for raw in declared {
+        let lower = raw.to_ascii_lowercase();
+        if !unique.iter().any(|seen| seen == &lower) {
+            unique.push(lower);
+        }
+    }
+
+    let catalog = engine.extension_catalog()?;
+
+    // Phase 1: Classify every declared extension before installing anything.
+    let mut classified: Vec<(String, ExtensionSource)> = Vec::with_capacity(unique.len());
+    let mut unvetted_refusals: Vec<String> = Vec::new();
+    for name in &unique {
+        match classify_extension(name, &catalog) {
+            Ok(source) => classified.push((name.clone(), source)),
+            Err(message) => {
+                on_event(EnsureEvent::Refused {
+                    extension: name.clone(),
+                    code: EnsureRefusalCode::Unvetted,
+                    message: message.clone(),
+                });
+                unvetted_refusals.push(message);
+            }
+        }
+    }
+    if !unvetted_refusals.is_empty() {
+        return Err(Error::ExtensionRefused {
+            refusals: unvetted_refusals,
+        });
+    }
+
+    let version = engine_version.map(|v| format!("v{v}"));
+    let for_version = |name: &str| {
+        version
+            .as_ref()
+            .and_then(|v| pins.get(name)?.get(v))
+            .filter(|platforms| !platforms.is_empty())
+    };
+
+    // Resolve platform lazily only when at least one declared third-party extension carries a
+    // pin for the active DuckDB version.
+    let needs_platform = classified
+        .iter()
+        .any(|(name, source)| *source != ExtensionSource::Core && for_version(name).is_some());
+    let platform_result: Option<Result<String>> =
+        needs_platform.then(|| engine.extension_platform());
+    if let Some(Err(ref e)) = platform_result {
+        let mut refusals = Vec::new();
+        for (name, source) in &classified {
+            let is_static = catalog.is_statically_linked(name);
+            if *source != ExtensionSource::Core && !is_static && for_version(name).is_some() {
+                let msg = format!(
+                    "{name} has a pin for DuckDB {}, and arc could not choose it: {e}",
+                    version.as_deref().unwrap_or_default()
+                );
+                on_event(EnsureEvent::Refused {
+                    extension: name.clone(),
+                    code: EnsureRefusalCode::PinMismatch,
+                    message: msg.clone(),
+                });
+                refusals.push(msg);
+            }
+        }
+        if !refusals.is_empty() {
+            return Err(Error::ExtensionPinRefused { refusals });
+        }
+    }
+    let platform = platform_result.and_then(Result::ok);
+
+    // Phase 2: Check static-link skip, local readiness, install if online, and verify pins.
+    let mut outcomes = Vec::with_capacity(classified.len());
+    let mut pinned_list = Vec::new();
+    let mut all_warnings = Vec::new();
+    let mut pin_refusals = Vec::new();
+    let mut ensure_refusals = Vec::new();
+
+    for (name, source) in classified {
+        on_event(EnsureEvent::Checking {
+            extension: name.clone(),
+            source,
+        });
+        let canonical_name = if source == ExtensionSource::Core {
+            catalog
+                .find_extension(&name)
+                .map(|ext| ext.name.to_ascii_lowercase())
+                .unwrap_or_else(|| name.clone())
+        } else {
+            name.clone()
+        };
+        let mut ext_warnings = Vec::new();
+        if source != ExtensionSource::Core
+            && let Some(entry) = vetted_entry(&name)
+            && let Some(w) = unvetted_version_warning(entry, engine_version)
+        {
+            ext_warnings.push(w);
+        }
+
+        // Statically linked fast path (checked before source-specific install/pin branches so
+        // compiled-in vetted third-party extensions such as `finetype` on Store succeed cleanly).
+        if catalog.is_statically_linked(&name) {
+            if source != ExtensionSource::Core {
+                let has_pin = match (&version, &platform) {
+                    (Some(_), Some(plat)) => {
+                        for_version(&name).is_some_and(|plats| plats.contains_key(plat))
+                    }
+                    (Some(_), None) => for_version(&name).is_some(),
+                    _ => false,
+                };
+                if has_pin {
+                    ext_warnings.push(format!(
+                        "{name} is statically linked into this DuckDB build, so its manifest file pin cannot be checked; running the built-in build"
+                    ));
+                }
+            }
+            all_warnings.extend(ext_warnings.iter().cloned());
+            let outcome = ExtensionEnsureOutcome {
+                name,
+                canonical_name,
+                source,
+                status: ExtensionEnsureStatus::StaticallyLinked,
+                install_path: Some(PathBuf::from(BUILT_IN)),
+                pinned: false,
+                sha256: None,
+                warnings: ext_warnings,
+            };
+            on_event(EnsureEvent::Ready(outcome.clone()));
+            outcomes.push(outcome);
+            continue;
+        }
+
+        match source {
+            ExtensionSource::Core => {
+                let local_core = catalog
+                    .find_extension(&name)
+                    .filter(|ext| ext.installed && ext.installed_from.eq_ignore_ascii_case("core"));
+                let (status, install_path) = if let Some(ext) = local_core {
+                    (
+                        ExtensionEnsureStatus::AlreadyInstalled,
+                        ext.install_path.clone(),
+                    )
+                } else if offline {
+                    let message = format!(
+                        "{name} is not installed locally and this run is offline (--offline or {}); run without --offline (and unset {}) so arc can install it",
+                        crate::local_assets::run_plan::OFFLINE_ENV,
+                        crate::local_assets::run_plan::OFFLINE_ENV
+                    );
+                    on_event(EnsureEvent::Refused {
+                        extension: name.clone(),
+                        code: EnsureRefusalCode::OfflineMissing,
+                        message: message.clone(),
+                    });
+                    ensure_refusals.push(message);
+                    continue;
+                } else {
+                    on_event(EnsureEvent::Installing {
+                        extension: name.clone(),
+                        source,
+                    });
+                    match engine.install_vetted_extension(&name, ExtensionSource::Core) {
+                        Ok(path) => (ExtensionEnsureStatus::Installed, path),
+                        Err(e) => {
+                            let message =
+                                format!("arc could not install core extension {name}: {e}");
+                            on_event(EnsureEvent::Refused {
+                                extension: name.clone(),
+                                code: EnsureRefusalCode::InstallFailed,
+                                message: message.clone(),
+                            });
+                            ensure_refusals.push(message);
+                            continue;
+                        }
+                    }
+                };
+                let sha256 = install_path
+                    .as_deref()
+                    .and_then(|p| crate::fetch_cache::hash_file(p).ok());
+                all_warnings.extend(ext_warnings.iter().cloned());
+                let outcome = ExtensionEnsureOutcome {
+                    name,
+                    canonical_name,
+                    source,
+                    status,
+                    install_path,
+                    pinned: false,
+                    sha256,
+                    warnings: ext_warnings,
+                };
+                on_event(EnsureEvent::Ready(outcome.clone()));
+                outcomes.push(outcome);
+            }
+            ExtensionSource::Community | ExtensionSource::QueryFarm => {
+                let served_by = source.description();
+                let pin = for_version(&name)
+                    .zip(platform.as_ref())
+                    .and_then(|(platforms, plat)| platforms.get(plat));
+                if pin.is_none() {
+                    let place = match (&version, &platform) {
+                        (None, _) => {
+                            "arc could not read this engine's DuckDB version to choose one"
+                                .to_string()
+                        }
+                        (Some(v), None) => format!("for DuckDB {v}"),
+                        (Some(v), Some(p)) => format!("for DuckDB {v} on {p}"),
+                    };
+                    ext_warnings.push(format!(
+                        "{name} has no pin under the extensions: key of arcform.yaml ({place}), so arc runs whichever build DuckDB installs; `arc upgrade {name}` pins the build {served_by} serves ({VETTED_EXTENSIONS_DOC})"
+                    ));
+                }
+
+                let local_ready = match source {
+                    ExtensionSource::Community => catalog
+                        .find_extension(&name)
+                        .filter(|ext| {
+                            ext.installed && ext.installed_from.eq_ignore_ascii_case("community")
+                        })
+                        .and_then(|ext| ext.install_path.clone()),
+                    ExtensionSource::QueryFarm => {
+                        if catalog.query_farm_repo_valid() {
+                            catalog.repo_extension_path(QUERY_FARM_ALIAS, &name)
+                        } else {
+                            None
+                        }
+                    }
+                    ExtensionSource::Core => unreachable!(),
+                };
+
+                let (status, path) = if let Some(path) = local_ready {
+                    (ExtensionEnsureStatus::AlreadyInstalled, path)
+                } else if offline {
+                    let message = if source == ExtensionSource::QueryFarm
+                        && !catalog.query_farm_repo_valid()
+                        && catalog
+                            .repo_extension_path(QUERY_FARM_ALIAS, &name)
+                            .is_some()
+                    {
+                        format!(
+                            "{name} needs the pinned query_farm repository definition to be registered, and this run is offline (--offline or {}); run without --offline (and unset {}) so arc can register it",
+                            crate::local_assets::run_plan::OFFLINE_ENV,
+                            crate::local_assets::run_plan::OFFLINE_ENV
+                        )
+                    } else {
+                        format!(
+                            "{name} is not installed locally and this run is offline (--offline or {}); run without --offline (and unset {}) so arc can install it",
+                            crate::local_assets::run_plan::OFFLINE_ENV,
+                            crate::local_assets::run_plan::OFFLINE_ENV
+                        )
+                    };
+                    on_event(EnsureEvent::Refused {
+                        extension: name.clone(),
+                        code: EnsureRefusalCode::OfflineMissing,
+                        message: message.clone(),
+                    });
+                    ensure_refusals.push(message);
+                    continue;
+                } else {
+                    on_event(EnsureEvent::Installing {
+                        extension: name.clone(),
+                        source,
+                    });
+                    match engine.install_vetted_extension(&name, source) {
+                        Ok(Some(path)) => (ExtensionEnsureStatus::Installed, path),
+                        Ok(None) => {
+                            let message = format!(
+                                "DuckDB named no installed file for {name} after installing it"
+                            );
+                            on_event(EnsureEvent::Refused {
+                                extension: name.clone(),
+                                code: EnsureRefusalCode::InstallFailed,
+                                message: message.clone(),
+                            });
+                            ensure_refusals.push(message);
+                            continue;
+                        }
+                        Err(e) => {
+                            let message =
+                                format!("arc could not install {name} from {served_by}: {e}");
+                            on_event(EnsureEvent::Refused {
+                                extension: name.clone(),
+                                code: EnsureRefusalCode::InstallFailed,
+                                message: message.clone(),
+                            });
+                            ensure_refusals.push(message);
+                            continue;
+                        }
+                    }
+                };
+
+                let (is_pinned, sha256) = if let (Some(ver), Some(plat), Some(expected_pin)) =
+                    (&version, &platform, pin)
+                {
+                    let at = format!("{name} on DuckDB {ver}, {plat}");
+                    match crate::fetch_cache::hash_file(&path) {
+                        Ok(found) if found == *expected_pin => {
+                            pinned_list.push(PinnedExtension {
+                                name: name.clone(),
+                                version: ver.clone(),
+                                platform: plat.clone(),
+                                pin: expected_pin.clone(),
+                                path: path.clone(),
+                            });
+                            (true, Some(found))
+                        }
+                        Ok(found) => {
+                            let message = format!(
+                                "{at}: pinned {expected_pin}, and the installed file {} hashes to {found}; `arc upgrade {name}` installs the build {served_by} serves and pins it",
+                                path.display()
+                            );
+                            on_event(EnsureEvent::Refused {
+                                extension: name.clone(),
+                                code: EnsureRefusalCode::PinMismatch,
+                                message: message.clone(),
+                            });
+                            pin_refusals.push(message);
+                            continue;
+                        }
+                        Err(e) => {
+                            let message = format!(
+                                "{at}: arc could not read the installed file {}: {e}",
+                                path.display()
+                            );
+                            on_event(EnsureEvent::Refused {
+                                extension: name.clone(),
+                                code: EnsureRefusalCode::PinMismatch,
+                                message: message.clone(),
+                            });
+                            pin_refusals.push(message);
+                            continue;
+                        }
+                    }
+                } else {
+                    (false, crate::fetch_cache::hash_file(&path).ok())
+                };
+
+                all_warnings.extend(ext_warnings.iter().cloned());
+                let outcome = ExtensionEnsureOutcome {
+                    name,
+                    canonical_name,
+                    source,
+                    status,
+                    install_path: Some(path),
+                    pinned: is_pinned,
+                    sha256,
+                    warnings: ext_warnings,
+                };
+                on_event(EnsureEvent::Ready(outcome.clone()));
+                outcomes.push(outcome);
+            }
+        }
+    }
+
+    if !pin_refusals.is_empty() {
+        pin_refusals.extend(ensure_refusals);
+        return Err(Error::ExtensionPinRefused {
+            refusals: pin_refusals,
+        });
+    }
+    if !ensure_refusals.is_empty() {
+        return Err(Error::ExtensionEnsureFailed {
+            refusals: ensure_refusals,
+        });
+    }
+
+    Ok((outcomes, pinned_list, all_warnings))
+}
+
 /// When the run ends: hash each file [`check_extension_pins`] found equal to its pin
 /// again, and fail the run when one differs, because a step replaced it.
 pub(crate) fn recheck_extension_pins(pinned: &[PinnedExtension]) -> Result<()> {
@@ -4320,6 +5093,9 @@ pub mod mock {
         pub statically_linked: RefCell<BTreeSet<String>>,
         /// How many times `statically_linked_extensions` was asked.
         pub statically_linked_asks: RefCell<usize>,
+        /// Snapshot returned by `extension_catalog()`. Entries in `statically_linked` not
+        /// already listed here are mirrored automatically as `STATICALLY_LINKED`.
+        pub catalog: RefCell<ExtensionCatalog>,
         /// Files each command line writes when it runs, as a real command would.
         pub command_writes: RefCell<HashMap<String, Vec<CommandWrite>>>,
     }
@@ -4339,6 +5115,8 @@ pub mod mock {
             connection_env: BTreeMap<String, String>,
             /// The variables bound to the prelude's temporary files.
             temp_file_vars: Vec<String>,
+            /// Declared step/hook extensions preloaded via `-cmd`.
+            preload_extensions: Vec<String>,
         },
         Command {
             command: String,
@@ -4375,6 +5153,7 @@ pub mod mock {
                 probed: RefCell::new(0),
                 statically_linked: RefCell::new(BTreeSet::new()),
                 statically_linked_asks: RefCell::new(0),
+                catalog: RefCell::new(ExtensionCatalog::default()),
                 command_writes: RefCell::new(HashMap::new()),
             }
         }
@@ -4467,6 +5246,7 @@ pub mod mock {
                 prelude: extra.prelude_sql.map(str::to_string),
                 connection_env: extra.env_vars.clone(),
                 temp_file_vars: extra.temp_files.iter().map(|f| f.env_var.clone()).collect(),
+                preload_extensions: extra.preload_extensions.to_vec(),
             });
 
             // Simulate timeout if configured and a timeout was provided.
@@ -4640,6 +5420,23 @@ pub mod mock {
         fn statically_linked_extensions(&self) -> BTreeSet<String> {
             *self.statically_linked_asks.borrow_mut() += 1;
             self.statically_linked.borrow().clone()
+        }
+
+        fn extension_catalog(&self) -> Result<ExtensionCatalog> {
+            let mut catalog = self.catalog.borrow().clone();
+            for name in self.statically_linked.borrow().iter() {
+                if catalog.find_extension(name).is_none() {
+                    catalog.extensions.push(CatalogExtension {
+                        name: name.clone(),
+                        aliases: Vec::new(),
+                        installed: true,
+                        install_mode: "STATICALLY_LINKED".to_string(),
+                        installed_from: String::new(),
+                        install_path: Some(PathBuf::from(BUILT_IN)),
+                    });
+                }
+            }
+            Ok(catalog)
         }
     }
 }
@@ -5319,6 +6116,386 @@ mod tests {
                 "[{label}] must not match as candidate: {candidates:?}"
             );
         }
+    }
+
+    #[test]
+    fn declared_extensions_unified_classifier_and_unvetted_installed_refusal() {
+        let catalog = ExtensionCatalog {
+            extensions: vec![
+                CatalogExtension {
+                    name: "fts".into(),
+                    aliases: vec![],
+                    installed: false,
+                    install_mode: "NOT_INSTALLED".into(),
+                    installed_from: String::new(),
+                    install_path: None,
+                },
+                CatalogExtension {
+                    name: "spatial".into(),
+                    aliases: vec![],
+                    installed: true,
+                    install_mode: "REPOSITORY".into(),
+                    installed_from: "core".into(),
+                    install_path: Some(PathBuf::from("/ext/spatial.duckdb_extension")),
+                },
+                CatalogExtension {
+                    name: "sqlite_scanner".into(),
+                    aliases: vec!["sqlite".into(), "sqlite3".into()],
+                    installed: false,
+                    install_mode: "NOT_INSTALLED".into(),
+                    installed_from: String::new(),
+                    install_path: None,
+                },
+                CatalogExtension {
+                    name: "anofox_forecast".into(),
+                    aliases: vec![],
+                    installed: true,
+                    install_mode: "REPOSITORY".into(),
+                    installed_from: "community".into(),
+                    install_path: Some(PathBuf::from("/ext/anofox_forecast.duckdb_extension")),
+                },
+                CatalogExtension {
+                    name: "dropped_local".into(),
+                    aliases: vec![],
+                    installed: true,
+                    install_mode: "UNKNOWN".into(),
+                    installed_from: String::new(),
+                    install_path: Some(PathBuf::from("/ext/dropped_local.duckdb_extension")),
+                },
+            ],
+            repositories: vec![],
+            repo_paths: None,
+        };
+
+        assert_eq!(
+            classify_extension("fts", &catalog),
+            Ok(ExtensionSource::Core)
+        );
+        assert_eq!(
+            classify_extension("spatial", &catalog),
+            Ok(ExtensionSource::Core)
+        );
+        assert_eq!(
+            classify_extension("sqlite", &catalog),
+            Ok(ExtensionSource::Core)
+        );
+        assert_eq!(
+            classify_extension("json", &catalog),
+            Ok(ExtensionSource::Core)
+        );
+        assert_eq!(
+            classify_extension("webbed", &catalog),
+            Ok(ExtensionSource::Community)
+        );
+        assert_eq!(
+            classify_extension("textplot", &catalog),
+            Ok(ExtensionSource::QueryFarm)
+        );
+        for unvetted in [
+            "anofox_forecast",
+            "dropped_local",
+            "shellfs",
+            "http_client",
+            "/tmp/x.duckdb_extension",
+        ] {
+            assert!(
+                classify_extension(unvetted, &catalog).is_err(),
+                "{unvetted} must be refused"
+            );
+        }
+    }
+
+    #[test]
+    fn declared_extensions_statically_linked_skips_install_and_warns_once_for_pinned_finetype() {
+        let engine = mock::MockEngine::new();
+        engine.set_version(Some(semver::Version::new(2, 0, 1)));
+        *engine.platform.borrow_mut() = Some("osx_arm64".into());
+        {
+            let mut sl = engine.statically_linked.borrow_mut();
+            sl.insert("spatial".into());
+            sl.insert("finetype".into());
+        }
+        let mut pins = ExtensionPins::new();
+        pins.entry("finetype".into())
+            .or_default()
+            .entry("v2.0.1".into())
+            .or_default()
+            .insert("osx_arm64".into(), "a".repeat(64));
+
+        let mut events = Vec::new();
+        let (outcomes, pinned, warnings) = ensure_declared_extensions(
+            &engine,
+            &["spatial".into(), "finetype".into()],
+            &pins,
+            Some(&semver::Version::new(2, 0, 1)),
+            false,
+            |event| events.push(event),
+        )
+        .expect("statically linked spatial and pinned finetype succeed");
+
+        assert_eq!(outcomes.len(), 2);
+        assert_eq!(outcomes[0].name, "spatial");
+        assert_eq!(outcomes[0].source, ExtensionSource::Core);
+        assert_eq!(outcomes[0].status, ExtensionEnsureStatus::StaticallyLinked);
+        assert_eq!(outcomes[0].install_path, Some(PathBuf::from(BUILT_IN)));
+        assert!(!outcomes[0].pinned);
+        assert!(outcomes[0].warnings.is_empty());
+
+        assert_eq!(outcomes[1].name, "finetype");
+        assert_eq!(outcomes[1].source, ExtensionSource::Community);
+        assert_eq!(outcomes[1].status, ExtensionEnsureStatus::StaticallyLinked);
+        assert_eq!(outcomes[1].install_path, Some(PathBuf::from(BUILT_IN)));
+        assert!(!outcomes[1].pinned);
+        assert_eq!(
+            warnings,
+            vec![
+                "finetype is statically linked into this DuckDB build, so its manifest file pin cannot be checked; running the built-in build"
+            ]
+        );
+        assert!(pinned.is_empty());
+        assert!(
+            !engine
+                .calls
+                .borrow()
+                .iter()
+                .any(|c| matches!(c, mock::MockCall::Install { .. })),
+            "statically linked extensions must not trigger INSTALL"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, EnsureEvent::Installing { .. })),
+            "statically linked extensions must not emit Installing"
+        );
+    }
+
+    #[test]
+    fn declared_extensions_ensure_installs_pins_offline_and_query_farm_repo() {
+        let dir = tempfile::tempdir().unwrap();
+        let version = semver::Version::new(2, 0, 1);
+
+        // 1. Unvetted locally installed community extension refuses before installing anything.
+        let engine = mock::MockEngine::new();
+        engine.set_version(Some(version.clone()));
+        engine.catalog.borrow_mut().extensions.extend([
+            CatalogExtension {
+                name: "fts".into(),
+                aliases: vec![],
+                installed: false,
+                install_mode: "NOT_INSTALLED".into(),
+                installed_from: String::new(),
+                install_path: None,
+            },
+            CatalogExtension {
+                name: "anofox_forecast".into(),
+                aliases: vec![],
+                installed: true,
+                install_mode: "REPOSITORY".into(),
+                installed_from: "community".into(),
+                install_path: Some(dir.path().join("anofox_forecast.duckdb_extension")),
+            },
+        ]);
+        let mut events = Vec::new();
+        let err = ensure_declared_extensions(
+            &engine,
+            &["fts".into(), "anofox_forecast".into()],
+            &ExtensionPins::new(),
+            Some(&version),
+            false,
+            |e| events.push(e),
+        )
+        .unwrap_err();
+        assert!(matches!(err, Error::ExtensionRefused { .. }), "{err:?}");
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                EnsureEvent::Refused {
+                    extension,
+                    code: EnsureRefusalCode::Unvetted,
+                    ..
+                } if extension == "anofox_forecast"
+            )),
+            "{events:?}"
+        );
+        assert!(
+            !engine
+                .calls
+                .borrow()
+                .iter()
+                .any(|c| matches!(c, mock::MockCall::Install { .. })),
+            "must refuse unvetted before installing fts"
+        );
+
+        // 2. Offline refuses missing core extension without calling INSTALL.
+        let mut events = Vec::new();
+        let err = ensure_declared_extensions(
+            &engine,
+            &["fts".into()],
+            &ExtensionPins::new(),
+            Some(&version),
+            true,
+            |e| events.push(e),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, Error::ExtensionEnsureFailed { .. }),
+            "{err:?}"
+        );
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                EnsureEvent::Refused {
+                    extension,
+                    code: EnsureRefusalCode::OfflineMissing,
+                    ..
+                } if extension == "fts"
+            )),
+            "{events:?}"
+        );
+
+        // 3. Query.Farm: valid pinned repo + file on disk succeeds offline as AlreadyInstalled;
+        //    mismatched key fingerprint refuses offline and heals via install when online.
+        let qf_file = dir
+            .path()
+            .join("v2.0.1/linux_amd64/repositories/query_farm/textplot.duckdb_extension");
+        std::fs::create_dir_all(qf_file.parent().unwrap()).unwrap();
+        std::fs::write(&qf_file, b"textplot-v1").unwrap();
+        let qf_hash = crate::fetch_cache::hash_file(&qf_file).unwrap();
+        let mut pins = ExtensionPins::new();
+        pins.entry("textplot".into())
+            .or_default()
+            .entry("v2.0.1".into())
+            .or_default()
+            .insert("linux_amd64".into(), qf_hash.clone());
+
+        let engine = mock::MockEngine::new();
+        engine.set_version(Some(version.clone()));
+        *engine.platform.borrow_mut() = Some("linux_amd64".into());
+        engine.catalog.borrow_mut().repo_paths = Some(ExtensionRepoPaths {
+            version: "v2.0.1".into(),
+            platform: "linux_amd64".into(),
+            roots: vec![dir.path().to_path_buf()],
+        });
+        engine
+            .catalog
+            .borrow_mut()
+            .repositories
+            .push(ExtensionRepository {
+                name: QUERY_FARM_ALIAS.into(),
+                prefix: QUERY_FARM_PREFIX.into(),
+                key_fingerprints: vec![
+                    crate::extension_meta::QUERY_FARM_KEY_FINGERPRINTS[1].into(),
+                    crate::extension_meta::QUERY_FARM_KEY_FINGERPRINTS[0].into(),
+                ],
+            });
+        let (outcomes, pinned, warnings) = ensure_declared_extensions(
+            &engine,
+            &["textplot".into()],
+            &pins,
+            Some(&version),
+            true,
+            |_| {},
+        )
+        .expect("valid pinned query_farm repo + file succeeds offline");
+        assert_eq!(outcomes.len(), 1);
+        assert_eq!(outcomes[0].status, ExtensionEnsureStatus::AlreadyInstalled);
+        assert!(outcomes[0].pinned);
+        assert_eq!(outcomes[0].sha256.as_deref(), Some(qf_hash.as_str()));
+        assert_eq!(pinned.len(), 1);
+        assert!(warnings.is_empty());
+
+        // Tamper the registered repository key fingerprints -> offline refuses; online heals.
+        engine.catalog.borrow_mut().repositories[0].key_fingerprints = vec!["sha256:0000".into()];
+        let err = ensure_declared_extensions(
+            &engine,
+            &["textplot".into()],
+            &pins,
+            Some(&version),
+            true,
+            |_| {},
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, Error::ExtensionEnsureFailed { .. }),
+            "{err:?}"
+        );
+
+        engine.set_install("textplot", Ok(Some(qf_file.clone())));
+        let mut events = Vec::new();
+        let (outcomes, pinned, _) = ensure_declared_extensions(
+            &engine,
+            &["textplot".into()],
+            &pins,
+            Some(&version),
+            false,
+            |e| events.push(e),
+        )
+        .expect("online heals mismatched query_farm repo");
+        assert_eq!(outcomes[0].status, ExtensionEnsureStatus::Installed);
+        assert_eq!(pinned.len(), 1);
+        assert!(events.iter().any(|e| matches!(
+            e,
+            EnsureEvent::Installing {
+                extension,
+                source: ExtensionSource::QueryFarm
+            } if extension == "textplot"
+        )));
+    }
+
+    #[test]
+    fn declared_extensions_preload_cmd_args_and_catalog_parser() {
+        assert_eq!(preload_cmd_args(&[]).unwrap(), Vec::<String>::new());
+        assert_eq!(
+            preload_cmd_args(&["fts".into(), "webbed".into(), "textplot".into()]).unwrap(),
+            vec![
+                "-cmd".to_string(),
+                "LOAD fts;\nLOAD webbed;\nLOAD textplot FROM query_farm;".to_string(),
+            ]
+        );
+        assert!(preload_cmd_args(&["fts; DROP TABLE x".into()]).is_err());
+        let dir = tempfile::tempdir().unwrap();
+        let sql_path = dir.path().join("s.sql");
+        std::fs::write(&sql_path, "SELECT 1;\n").unwrap();
+        let bad_preload = vec!["fts; DROP TABLE x".to_string()];
+        let mut loaded = None;
+        let err = DuckDbEngine
+            .execute_sql(
+                &dir.path().join("db.duckdb"),
+                &sql_path,
+                &HashMap::new(),
+                None,
+                &mut loaded,
+                SqlExecutionExtra {
+                    preload_extensions: &bad_preload,
+                    ..SqlExecutionExtra::none()
+                },
+            )
+            .unwrap_err();
+        assert!(matches!(err, Error::EngineQuery { .. }), "{err:?}");
+
+        let answers = vec![
+            "ext\tjson\ttrue\tSTATICALLY_LINKED\t\t(BUILT-IN)\t".to_string(),
+            "ext\tsqlite_scanner\tfalse\tNOT_INSTALLED\t\t\tsqlite,sqlite3".to_string(),
+            format!(
+                "repo\t{QUERY_FARM_ALIAS}\t{QUERY_FARM_PREFIX}\t{},{}",
+                QUERY_FARM_KEY_FINGERPRINTS[0], QUERY_FARM_KEY_FINGERPRINTS[1]
+            ),
+            "version\tv2.0.1".to_string(),
+            "platform\tlinux_amd64".to_string(),
+            "home_dir\t/tmp/fake-home".to_string(),
+        ];
+        let catalog = parse_extension_catalog(&answers);
+        assert!(catalog.is_statically_linked("json"));
+        assert!(!catalog.is_statically_linked("sqlite"));
+        assert_eq!(
+            catalog.find_extension("sqlite").map(|e| e.name.as_str()),
+            Some("sqlite_scanner")
+        );
+        assert!(catalog.query_farm_repo_valid());
+        assert_eq!(
+            catalog.repo_paths.as_ref().map(|p| p.roots.clone()),
+            Some(vec![PathBuf::from("/tmp/fake-home/.duckdb/extensions")])
+        );
     }
 }
 
@@ -6915,6 +8092,7 @@ mod extension_tests {
                 env_vars: vars,
                 temp_files,
                 secrets_to_scrub: secrets,
+                preload_extensions: &[],
                 strip_env_vars: &no_strip,
                 scrubber: None,
             },
@@ -8133,6 +9311,40 @@ mod extension_tests {
         assert!(
             !set.contains("httpfs"),
             "httpfs is not statically linked on release: {set:?}"
+        );
+    }
+
+    #[test]
+    #[ignore = "starts the DuckDB 2.0 build ARC_DUCKDB_RECORD_BIN names; ci.yml's build job runs it"]
+    fn real_duckdb_extension_catalog_and_classifier() {
+        let catalog = extension_catalog_of(&record_program()).expect("read DuckDB catalog");
+        assert_eq!(
+            classify_extension("fts", &catalog),
+            Ok(ExtensionSource::Core)
+        );
+        assert_eq!(
+            classify_extension("json", &catalog),
+            Ok(ExtensionSource::Core)
+        );
+        assert_eq!(
+            classify_extension("sqlite", &catalog),
+            Ok(ExtensionSource::Core)
+        );
+        assert_eq!(
+            classify_extension("webbed", &catalog),
+            Ok(ExtensionSource::Community)
+        );
+        assert_eq!(
+            classify_extension("textplot", &catalog),
+            Ok(ExtensionSource::QueryFarm)
+        );
+        assert!(
+            classify_extension("anofox_forecast", &catalog).is_err(),
+            "anofox_forecast must be refused even if installed locally"
+        );
+        assert!(
+            classify_extension("shellfs", &catalog).is_err(),
+            "shellfs must be refused"
         );
     }
 

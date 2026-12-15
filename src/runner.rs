@@ -9,9 +9,10 @@ use crate::asset_kind::AssetKind;
 use crate::check;
 use crate::contract;
 use crate::engine::{
-    ALLOW_UNTESTED_ENGINE_ENV, Engine, ExtensionRecheck, OLDEST_ENGINE, PreparedSql, ProtocolSql,
-    SUPPORTED_ENGINE_RANGE, SqlExecutionExtra, StepOutput, check_extension_installs_with_secrets,
-    check_extension_pins, protocol_sql, recheck_extension_pins,
+    ALLOW_UNTESTED_ENGINE_ENV, Engine, EnsureEvent, ExtensionRecheck, ExtensionSource,
+    OLDEST_ENGINE, PreparedSql, ProtocolSql, SUPPORTED_ENGINE_RANGE, SqlExecutionExtra, StepOutput,
+    check_extension_installs_with_secrets, check_extension_pins, ensure_declared_extensions,
+    protocol_sql, recheck_extension_pins,
 };
 use crate::error::{Error, Result};
 pub use crate::local_assets::run_plan::AssetRunOptions;
@@ -225,13 +226,14 @@ struct StepSqlSession<'a> {
     secrets_to_scrub: Vec<String>,
     strip_env_vars: &'a std::collections::BTreeSet<String>,
     scrubber: &'a crate::secrets::SecretScrubber,
+    preload_extensions: &'a [String],
 }
 
 impl<'a> StepSqlSession<'a> {
     #[allow(clippy::too_many_arguments)]
     fn for_step(
         manifest: &Manifest,
-        step: &crate::manifest::Step,
+        step: &'a crate::manifest::Step,
         session: &'a ConnectionSession,
         resolver: &crate::secrets::SecretResolver,
         engine: &dyn Engine,
@@ -247,6 +249,7 @@ impl<'a> StepSqlSession<'a> {
                 secrets_to_scrub: session.secrets.clone(),
                 strip_env_vars,
                 scrubber,
+                preload_extensions: &step.extensions,
             });
         }
         let statically_linked = extensions.statically_linked(engine).clone();
@@ -289,6 +292,7 @@ impl<'a> StepSqlSession<'a> {
             secrets_to_scrub,
             strip_env_vars,
             scrubber,
+            preload_extensions: &step.extensions,
         })
     }
 
@@ -298,6 +302,7 @@ impl<'a> StepSqlSession<'a> {
             env_vars: self.env_vars,
             temp_files: self.temp_files,
             secrets_to_scrub: &self.secrets_to_scrub,
+            preload_extensions: self.preload_extensions,
             strip_env_vars: self.strip_env_vars,
             scrubber: Some(self.scrubber),
         }
@@ -1146,6 +1151,51 @@ fn refuse_disallowed_commands(manifest: &Manifest) -> Result<()> {
     }
 }
 
+/// Prefix each declared-extension refusal with the step(s) or hook(s) in `manifest` that
+/// declare that extension, so the analyst sees exactly where to edit `arcform.yaml`.
+fn annotate_declared_extension_refusals(manifest: &Manifest, refusals: Vec<String>) -> Vec<String> {
+    let mut places_by_ext: std::collections::BTreeMap<String, Vec<String>> =
+        std::collections::BTreeMap::new();
+    for step in &manifest.steps {
+        for ext in &step.extensions {
+            places_by_ext
+                .entry(ext.to_ascii_lowercase())
+                .or_default()
+                .push(format!("step '{}'", step.name));
+        }
+    }
+    for (slot, hook) in [
+        ("on_init", &manifest.hooks.on_init),
+        ("on_success", &manifest.hooks.on_success),
+        ("on_failure", &manifest.hooks.on_failure),
+        ("on_exit", &manifest.hooks.on_exit),
+    ] {
+        if let Some(hook) = hook {
+            for ext in &hook.extensions {
+                places_by_ext
+                    .entry(ext.to_ascii_lowercase())
+                    .or_default()
+                    .push(format!("hook {slot} '{}'", hook.name));
+            }
+        }
+    }
+    refusals
+        .into_iter()
+        .map(|refusal| {
+            let ext = refusal
+                .strip_prefix("extension '")
+                .and_then(|rest| rest.split('\'').next())
+                .map(str::to_ascii_lowercase);
+            match ext.and_then(|name| places_by_ext.get(&name)) {
+                Some(places) if !places.is_empty() => {
+                    format!("{}: {refusal}", places.join(", "))
+                }
+                _ => refusal,
+            }
+        })
+        .collect()
+}
+
 /// The variable each step's environment holds the run's id in.
 pub(crate) const RUN_ID_ENV: &str = "ARC_RUN_ID";
 /// The variable `arc run --publish` sets to `required` in each step's environment: a
@@ -1324,10 +1374,33 @@ pub(crate) fn run_with_secrets_scrubber(
         for warning in &installs.warnings {
             terminal::eprintln_warning(warning);
         }
+        // Collect declared extensions across steps and hooks. Secret-required extensions are
+        // validated above and can be unioned here once runtime secret injection adds
+        // declared-only preloads.
+        let declared = crate::manifest::protocol_declared_extensions(&manifest);
+        let extensions_offline =
+            assets.offline || crate::local_assets::run_plan::offline_from_env();
+        let mut attempted_third_party_install = false;
+        let ensured = ensure_declared_extensions(
+            engine,
+            &declared,
+            &manifest.extensions,
+            info.version.as_ref(),
+            extensions_offline,
+            |event| {
+                if let EnsureEvent::Installing { source, .. } = event
+                    && source != ExtensionSource::Core
+                {
+                    attempted_third_party_install = true;
+                }
+            },
+        );
         // A development build looks community extensions up under its commit hash, which
-        // the registry does not serve. The run goes on: the extension may be installed.
+        // the registry does not serve. Emit before returning an install failure so the
+        // analyst sees the cause and fix, and only when a download was actually attempted
+        // (or a SQL step installs a third-party extension).
         if let Some(dev_build) = &info.dev_build
-            && !installs.installed.is_empty()
+            && (!installs.installed.is_empty() || attempted_third_party_install)
         {
             terminal::eprintln_warning(format!(
                 "this DuckDB build ({dev_build}) cannot download community extensions, and \
@@ -1335,17 +1408,38 @@ pub(crate) fn run_with_secrets_scrubber(
                 crate::engine::release_install_fix()
             ));
         }
+        let (declared_outcomes, declared_pinned, declared_warnings) =
+            ensured.map_err(|e| match e {
+                Error::ExtensionRefused { refusals } => Error::ExtensionRefused {
+                    refusals: annotate_declared_extension_refusals(&manifest, refusals),
+                },
+                other => other,
+            })?;
+        for warning in &declared_warnings {
+            if !installs.warnings.contains(warning) {
+                terminal::eprintln_warning(warning);
+            }
+        }
         // After the refusal above, so a refused Protocol installs nothing, and before the
         // state backend and the staleness check, so a run whose steps are fresh is checked
-        // as one whose steps run.
+        // as one whose steps run. Skip names already handled via `ensure_declared_extensions`
+        // so an extension both declared on a step and installed in SQL is checked once.
+        let remaining_sql_installed: Vec<String> = installs
+            .installed
+            .iter()
+            .filter(|name| !declared_outcomes.iter().any(|o| &o.name == *name))
+            .cloned()
+            .collect();
         let (found, warnings) = check_extension_pins(
             engine,
-            &installs.installed,
+            &remaining_sql_installed,
             &manifest.extensions,
             info.version.as_ref(),
         )?;
         for warning in &warnings {
-            terminal::eprintln_warning(warning);
+            if !declared_warnings.contains(warning) {
+                terminal::eprintln_warning(warning);
+            }
         }
         extensions = ExtensionRecheck::new(
             installs,
@@ -1354,6 +1448,7 @@ pub(crate) fn run_with_secrets_scrubber(
             &manifest.extensions,
             info.version.as_ref(),
         );
+        extensions.add_declared_extensions(&declared_outcomes, declared_pinned, &declared_warnings);
     }
     let stdout_style = terminal::Style::stdout();
     if manifest.steps.is_empty() {
@@ -15064,6 +15159,213 @@ steps:
         );
     }
 
+    #[test]
+    fn declared_extensions_preload_pin_check_recheck_and_run_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let ext_dir = tempfile::tempdir().unwrap();
+        let fts_file = ext_dir.path().join("fts.duckdb_extension");
+        let webbed_file = ext_dir.path().join("webbed.duckdb_extension");
+        let qf_file = ext_dir
+            .path()
+            .join("v2.0.1/linux_amd64/repositories/query_farm/textplot.duckdb_extension");
+        std::fs::create_dir_all(qf_file.parent().unwrap()).unwrap();
+        std::fs::write(&fts_file, b"fts-binary").unwrap();
+        std::fs::write(&webbed_file, b"webbed-binary").unwrap();
+        std::fs::write(&qf_file, b"textplot-binary").unwrap();
+        let webbed_pin = crate::fetch_cache::hash_file(&webbed_file).unwrap();
+        let qf_pin = crate::fetch_cache::hash_file(&qf_file).unwrap();
+
+        let yaml = format!(
+            "name: ext_run\ndb: ext.duckdb\nextensions:\n  webbed:\n    v2.0.1:\n      linux_amd64: {webbed_pin}\n  textplot:\n    v2.0.1:\n      linux_amd64: {qf_pin}\nhooks:\n  on_init:\n    name: init_fts\n    sql: models/init.sql\n    extensions:\n      - fts\nsteps:\n  - name: work\n    sql: models/work.sql\n    extensions:\n      - fts\n      - webbed\n      - textplot\n"
+        );
+        setup_project(
+            dir.path(),
+            &yaml,
+            &[
+                ("models/init.sql", "SELECT 1;\n"),
+                ("models/work.sql", "SELECT 1;\n"),
+            ],
+        );
+
+        let engine = MockEngine::new();
+        engine.set_version(Some(semver::Version::new(2, 0, 1)));
+        *engine.platform.borrow_mut() = Some("linux_amd64".into());
+        engine
+            .catalog
+            .borrow_mut()
+            .extensions
+            .push(crate::engine::CatalogExtension {
+                name: "fts".into(),
+                aliases: vec![],
+                installed: false,
+                install_mode: "NOT_INSTALLED".into(),
+                installed_from: String::new(),
+                install_path: None,
+            });
+        engine.set_install("fts", Ok(Some(fts_file.clone())));
+        engine.set_install("webbed", Ok(Some(webbed_file.clone())));
+        engine.set_install("textplot", Ok(Some(qf_file.clone())));
+        {
+            let mut report = engine.report.borrow_mut();
+            report.version = Some("v2.0.1".into());
+            report.platform = Some("linux_amd64".into());
+            report.extensions.insert(
+                "fts".into(),
+                crate::engine::ReportedExtension {
+                    path: Some(fts_file.clone()),
+                    repository: Some("core".into()),
+                    version: Some("v2.0.1".into()),
+                },
+            );
+            report.extensions.insert(
+                "webbed".into(),
+                crate::engine::ReportedExtension {
+                    path: Some(webbed_file.clone()),
+                    repository: Some("community".into()),
+                    version: Some("v1".into()),
+                },
+            );
+            report.extensions.insert(
+                "textplot".into(),
+                crate::engine::ReportedExtension {
+                    path: Some(qf_file.clone()),
+                    repository: Some("query_farm".into()),
+                    version: None,
+                },
+            );
+        }
+
+        let state = MockStateBackend::new();
+        run(dir.path(), &engine, &state, false).expect("declared extensions run succeeds");
+
+        // Verify preload_extensions passed to hook and step SQL executions.
+        let preloads: Vec<Vec<String>> = engine
+            .calls
+            .borrow()
+            .iter()
+            .filter_map(|c| match c {
+                MockCall::Sql {
+                    preload_extensions, ..
+                } => Some(preload_extensions.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            preloads,
+            vec![
+                vec!["fts".to_string()],
+                vec![
+                    "fts".to_string(),
+                    "webbed".to_string(),
+                    "textplot".to_string()
+                ],
+            ]
+        );
+
+        // Verify all three declared extensions appear in run.engine.extensions.
+        let contract = only_contract(dir.path());
+        let recorded_names: Vec<&str> = contract
+            .run
+            .engine
+            .extensions
+            .as_deref()
+            .unwrap_or(&[])
+            .iter()
+            .map(|e| e.name.as_str())
+            .collect();
+        assert_eq!(recorded_names, vec!["fts", "webbed", "textplot"]);
+
+        // Pin mismatch refuses before step 1 with exit code 1.
+        std::fs::write(&webbed_file, b"tampered-webbed").unwrap();
+        let engine2 = MockEngine::new();
+        engine2.set_version(Some(semver::Version::new(2, 0, 1)));
+        *engine2.platform.borrow_mut() = Some("linux_amd64".into());
+        engine2
+            .catalog
+            .borrow_mut()
+            .extensions
+            .push(crate::engine::CatalogExtension {
+                name: "fts".into(),
+                aliases: vec![],
+                installed: true,
+                install_mode: "REPOSITORY".into(),
+                installed_from: "core".into(),
+                install_path: Some(fts_file.clone()),
+            });
+        engine2.set_install("webbed", Ok(Some(webbed_file.clone())));
+        engine2.set_install("textplot", Ok(Some(qf_file.clone())));
+        let err = run(dir.path(), &engine2, &MockStateBackend::new(), true).unwrap_err();
+        assert!(matches!(err, Error::ExtensionPinRefused { .. }), "{err:?}");
+        assert_eq!(err.exit_code(), 1);
+        assert!(
+            !engine2
+                .calls
+                .borrow()
+                .iter()
+                .any(|c| matches!(c, MockCall::Sql { .. })),
+            "no SQL step may execute on pin mismatch"
+        );
+
+        // Mid-run tamper of a declared pinned extension fails end-of-run recheck with exit code 2.
+        std::fs::write(&webbed_file, b"webbed-binary").unwrap();
+        let tamper_dir = tempfile::tempdir().unwrap();
+        let tamper_yaml = format!(
+            "name: ext_tamper\ndb: ext.duckdb\nextensions:\n  webbed:\n    v2.0.1:\n      linux_amd64: {webbed_pin}\nsteps:\n  - name: work\n    sql: models/work.sql\n    extensions:\n      - webbed\n  - name: overwrite\n    command: \"echo tamper\"\n"
+        );
+        setup_project(
+            tamper_dir.path(),
+            &tamper_yaml,
+            &[("models/work.sql", "SELECT 1;\n")],
+        );
+        let engine3 = MockEngine::new();
+        engine3.set_version(Some(semver::Version::new(2, 0, 1)));
+        *engine3.platform.borrow_mut() = Some("linux_amd64".into());
+        engine3.set_install("webbed", Ok(Some(webbed_file.clone())));
+        engine3.set_command_writes("echo tamper", &webbed_file, b"replaced-mid-run");
+        let err = run(tamper_dir.path(), &engine3, &MockStateBackend::new(), false).unwrap_err();
+        assert!(matches!(err, Error::ExtensionChanged { .. }), "{err:?}");
+        assert_eq!(err.exit_code(), 2);
+    }
+
+    #[test]
+    fn declared_extensions_unvetted_refused_before_step_one() {
+        let dir = tempfile::tempdir().unwrap();
+        setup_project(
+            dir.path(),
+            "name: bad_ext\ndb: bad.duckdb\nsteps:\n  - name: forecast\n    sql: models/f.sql\n    extensions:\n      - anofox_forecast\n",
+            &[("models/f.sql", "SELECT 1;\n")],
+        );
+        let engine = MockEngine::new();
+        engine.set_version(Some(semver::Version::new(2, 0, 1)));
+        engine
+            .catalog
+            .borrow_mut()
+            .extensions
+            .push(crate::engine::CatalogExtension {
+                name: "anofox_forecast".into(),
+                aliases: vec![],
+                installed: true,
+                install_mode: "REPOSITORY".into(),
+                installed_from: "community".into(),
+                install_path: Some(PathBuf::from("/ext/anofox_forecast.duckdb_extension")),
+            });
+        let err = run(dir.path(), &engine, &MockStateBackend::new(), false).unwrap_err();
+        assert!(matches!(err, Error::ExtensionRefused { .. }), "{err:?}");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("forecast") && msg.contains("anofox_forecast"),
+            "refusal must name step and extension: {msg}"
+        );
+        assert!(
+            !engine
+                .calls
+                .borrow()
+                .iter()
+                .any(|c| matches!(c, MockCall::Sql { .. } | MockCall::Install { .. })),
+            "no step or install may execute when declared extension is unvetted"
+        );
+    }
+
     #[cfg(feature = "http-fetch")]
     #[test]
     fn record_secrets_with_resolver_refuses_stdin_secret_in_public_record() {
@@ -15233,6 +15535,166 @@ steps:
             run_lookup.get(var).map(String::as_str),
             Some("from-process-env")
         );
+    }
+
+    #[test]
+    fn declared_extensions_offline_refuses_while_no_download_assets_allows_install() {
+        let dir = tempfile::tempdir().unwrap();
+        let ext_dir = tempfile::tempdir().unwrap();
+        let fts_file = ext_dir.path().join("fts.duckdb_extension");
+        std::fs::write(&fts_file, b"fts-binary").unwrap();
+        setup_project(
+            dir.path(),
+            "name: ext_offline\ndb: off.duckdb\nsteps:\n  - name: stem\n    sql: models/stem.sql\n    extensions:\n      - fts\n",
+            &[("models/stem.sql", "SELECT 1;\n")],
+        );
+
+        let make_engine = || {
+            let engine = MockEngine::new();
+            engine.set_version(Some(semver::Version::new(2, 0, 1)));
+            engine
+                .catalog
+                .borrow_mut()
+                .extensions
+                .push(crate::engine::CatalogExtension {
+                    name: "fts".into(),
+                    aliases: vec![],
+                    installed: false,
+                    install_mode: "NOT_INSTALLED".into(),
+                    installed_from: String::new(),
+                    install_path: None,
+                });
+            engine.set_install("fts", Ok(Some(fts_file.clone())));
+            engine
+        };
+
+        // --offline refuses missing declared extension before step 1 without calling INSTALL.
+        let offline_engine = make_engine();
+        let err = run_with_options(
+            dir.path(),
+            &offline_engine,
+            &MockStateBackend::new(),
+            false,
+            &[],
+            false,
+            false,
+            AssetRunOptions {
+                download_assets: false,
+                no_download: true,
+                offline: true,
+                verify_assets: false,
+            },
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, Error::ExtensionEnsureFailed { .. }),
+            "{err:?}"
+        );
+        assert!(
+            !offline_engine
+                .calls
+                .borrow()
+                .iter()
+                .any(|c| matches!(c, MockCall::Install { .. } | MockCall::Sql { .. })),
+            "--offline must not install or run steps"
+        );
+
+        // --no-download-assets (without --offline) stays packs-only and allows extension install.
+        let assets_only_engine = make_engine();
+        run_with_options(
+            dir.path(),
+            &assets_only_engine,
+            &MockStateBackend::new(),
+            false,
+            &[],
+            false,
+            false,
+            AssetRunOptions {
+                download_assets: false,
+                no_download: true,
+                offline: false,
+                verify_assets: false,
+            },
+            None,
+        )
+        .expect("--no-download-assets must not block declared extension installs");
+        assert!(
+            assets_only_engine
+                .calls
+                .borrow()
+                .iter()
+                .any(|c| matches!(c, MockCall::Install { name } if name == "fts")),
+            "fts should have been installed"
+        );
+    }
+
+    #[test]
+    fn declared_extensions_alias_records_single_canonical_entry_in_run_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let ext_dir = tempfile::tempdir().unwrap();
+        let sqlite_file = ext_dir.path().join("sqlite_scanner.duckdb_extension");
+        std::fs::write(&sqlite_file, b"sqlite-scanner-binary").unwrap();
+        let expected_sha = crate::fetch_cache::hash_file(&sqlite_file).unwrap();
+
+        setup_project(
+            dir.path(),
+            "name: ext_alias\ndb: alias.duckdb\nsteps:\n  - name: read_sql\n    sql: models/read.sql\n    extensions:\n      - sqlite\n",
+            &[("models/read.sql", "SELECT 1;\n")],
+        );
+
+        let engine = MockEngine::new();
+        engine.set_version(Some(semver::Version::new(2, 0, 1)));
+        engine
+            .catalog
+            .borrow_mut()
+            .extensions
+            .push(crate::engine::CatalogExtension {
+                name: "sqlite_scanner".into(),
+                aliases: vec!["sqlite".into(), "sqlite3".into()],
+                installed: true,
+                install_mode: "REPOSITORY".into(),
+                installed_from: "core".into(),
+                install_path: Some(sqlite_file.clone()),
+            });
+        {
+            let mut report = engine.report.borrow_mut();
+            report.version = Some("v2.0.1".into());
+            report.platform = Some("linux_amd64".into());
+            report.extensions.insert(
+                "sqlite_scanner".into(),
+                crate::engine::ReportedExtension {
+                    path: Some(sqlite_file.clone()),
+                    repository: Some("core".into()),
+                    version: Some("v2.0.1".into()),
+                },
+            );
+        }
+        engine.loads.borrow_mut().insert(
+            "read.sql".into(),
+            vec![(
+                "sqlite_scanner".into(),
+                crate::engine::ReportedExtension {
+                    path: Some(sqlite_file.clone()),
+                    repository: Some("core".into()),
+                    version: Some("v2.0.1".into()),
+                },
+            )],
+        );
+
+        run(dir.path(), &engine, &MockStateBackend::new(), false)
+            .expect("declared alias sqlite succeeds");
+
+        let contract = only_contract(dir.path());
+        let recorded = contract.run.engine.extensions.as_deref().unwrap_or(&[]);
+        assert_eq!(
+            recorded.len(),
+            1,
+            "expected single canonical entry: {recorded:?}"
+        );
+        assert_eq!(recorded[0].name, "sqlite_scanner");
+        assert_eq!(recorded[0].repository.as_deref(), Some("core"));
+        assert_eq!(recorded[0].sha256.as_deref(), Some(expected_sha.as_str()));
     }
 
     #[test]

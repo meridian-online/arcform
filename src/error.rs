@@ -206,6 +206,15 @@ pub enum Error {
     )]
     ExtensionPinRefused { refusals: Vec<String> },
 
+    // A declared DuckDB extension could not be prepared before any step ran: it was missing
+    // locally while running offline (`--offline` or `ARCFORM_OFFLINE=1`), or DuckDB could not
+    // install it from its repository. Nothing ran; exits 1.
+    #[error(
+        "arc could not prepare each DuckDB extension this Protocol declares, so no step or hook was run:\n{}",
+        indented(refusals)
+    )]
+    ExtensionEnsureFailed { refusals: Vec<String> },
+
     // A step's or hook's SQL file, read again just before it ran, installs a DuckDB extension
     // from somewhere arc has not vetted: a step earlier in the run wrote over the file after
     // the check before the run read it, or wrote it where there was none. A step refused here
@@ -851,6 +860,10 @@ impl Error {
                 "A pin sits under the extensions: key of arcform.yaml (or run `arc upgrade <name>`). See {}",
                 crate::engine::VETTED_EXTENSIONS_DOC
             )),
+            Error::ExtensionEnsureFailed { refusals } => Diagnostic::new(
+                "arc could not prepare each DuckDB extension this Protocol declares, so no step or hook was run",
+            )
+            .with_causes(refusals.iter().cloned()),
             Error::ExtensionRefusedBeforeItRan {
                 place, refusals, ..
             } => Diagnostic::new(format!(
@@ -1486,6 +1499,9 @@ mod exit_code_tests {
             Error::ExtensionPinRefused {
                 refusals: vec!["mlpack".into()],
             },
+            Error::ExtensionEnsureFailed {
+                refusals: vec!["fts is missing offline".into()],
+            },
         ] {
             assert_eq!(e.exit_code(), 1, "expected 'cannot run' (1) for {e:?}");
         }
@@ -1801,6 +1817,23 @@ mod diagnostic_tests {
                 "these command lines in arcform.yaml call programs outside the allowed set"
             ),
             "{many}"
+        );
+    }
+
+    #[test]
+    fn extension_ensure_failed_diagnostic_lists_each_refusal_as_a_cause() {
+        let rendered = render(&Error::ExtensionEnsureFailed {
+            refusals: vec!["fts is not installed locally and this run is offline".into()],
+        });
+        assert!(
+            rendered.contains(
+                "error: arc could not prepare each DuckDB extension this Protocol declares, so no step or hook was run\n"
+            ),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("  cause: fts is not installed locally and this run is offline\n"),
+            "{rendered}"
         );
     }
 
