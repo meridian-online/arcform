@@ -2288,4 +2288,34 @@ credential:
         assert!(e.contains("K, S are unset"), "{e}");
         assert!(!e.contains("account-value"), "{e}");
     }
+
+    #[test]
+    fn required_secrets_and_env_name_validation() {
+        let reqs = DucklakeWrite.required_secrets(&with(BASE)).unwrap();
+        let got: Vec<(&str, bool, bool)> = reqs
+            .iter()
+            .map(|r| (r.env_var.as_str(), r.required, r.sensitive))
+            .collect();
+        assert_eq!(
+            got,
+            vec![("K", false, true), ("S", false, true), ("A", false, false)]
+        );
+        assert!(
+            reqs.iter()
+                .all(|r| r.group_kind.as_deref() == Some("s3_r2"))
+        );
+
+        // Invalid env var name in `account_id` or `key_id` is refused without echoing the value.
+        let bad_acct = BASE.replace("account_id: A", "account_id: not-a-var");
+        let err = DucklakeWriteConfig::parse(&with(&bad_acct))
+            .unwrap_err()
+            .to_string();
+        assert!(!err.contains("not-a-var"), "{err}");
+
+        let bad_key = BASE.replace("key_id: K", "key_id: 9BAD_KEY");
+        let err = DucklakeWriteConfig::parse(&with(&bad_key))
+            .unwrap_err()
+            .to_string();
+        assert!(!err.contains("9BAD_KEY"), "{err}");
+    }
 }

@@ -1305,4 +1305,37 @@ mod tests {
             .unwrap();
         assert_eq!(report["action"], "registered");
     }
+
+    #[test]
+    fn required_secrets_and_env_name_validation() {
+        let yaml = format!(
+            "{PUBLISH}credential:\n  type: r2\n  env:\n    key_id: R2_KEY\n    secret: R2_SEC\n    account_id: R2_ACCT\n"
+        );
+        let reqs = DucklakePublish.required_secrets(&with(&yaml)).unwrap();
+        let got: Vec<(&str, bool, bool, Option<&str>)> = reqs
+            .iter()
+            .map(|r| {
+                (
+                    r.env_var.as_str(),
+                    r.required,
+                    r.sensitive,
+                    r.group_kind.as_deref(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                ("R2_ACCT", true, false, Some("s3_r2")),
+                ("R2_KEY", true, true, Some("s3_r2")),
+                ("R2_SEC", true, true, Some("s3_r2")),
+            ]
+        );
+
+        let bad = format!("{PUBLISH}credential:\n  type: s3\n  env:\n    key_id: bad-var-value\n");
+        let err = DucklakePublishConfig::parse(&with(&bad))
+            .unwrap_err()
+            .to_string();
+        assert!(!err.contains("bad-var-value"), "{err}");
+    }
 }

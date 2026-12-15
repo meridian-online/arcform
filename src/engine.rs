@@ -9632,4 +9632,28 @@ mod extension_tests {
         assert_eq!(installs.installed, vec!["zipfs"]);
         assert_eq!(installs.recorded, vec!["zipfs"]);
     }
+
+    #[test]
+    fn answer_dir_write_private_file_sets_modes_and_refuses_overwrite_or_missing_dir() {
+        let dir = AnswerDir::new().unwrap();
+        let path = dir
+            .write_private_file("auth.json", b"{\"ok\":true}")
+            .unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"{\"ok\":true}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir_mode = std::fs::metadata(dir.path()).unwrap().permissions().mode() & 0o777;
+            let file_mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(dir_mode, 0o700);
+            assert_eq!(file_mode, 0o600);
+        }
+        // Refuses overwriting an existing file (`create_new`).
+        assert!(dir.write_private_file("auth.json", b"second").is_err());
+
+        // Refuses when the directory has been removed (`set_permissions` error propagates).
+        let gone = AnswerDir::new().unwrap();
+        std::fs::remove_dir_all(gone.path()).unwrap();
+        assert!(gone.write_private_file("auth.json", b"nope").is_err());
+    }
 }

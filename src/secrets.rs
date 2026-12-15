@@ -3931,4 +3931,84 @@ steps:
         );
         assert_eq!(chunks, vec!["10%\r", "50% tok=***REDACTED***\r", "100%\n"]);
     }
+
+    #[test]
+    fn required_secrets_and_all_declared_secret_vars_handle_publish_and_errors() {
+        let manifest: Manifest = serde_yaml::from_str(
+            r#"
+name: demo
+engine: duckdb
+db: demo.duckdb
+steps:
+  - name: fetch
+    op: http_fetch@1
+    with:
+      url: https://example.com/data.csv
+      out: data.csv
+      headers_env:
+        Authorization: API_TOK
+  - name: pub_lake
+    op: ducklake_write@1
+    with:
+      public_base: https://lake.example/
+      catalog: catalog/test.ducklake
+      data_path: lake/
+      local_catalog: build/lake/test.ducklake
+      tables:
+        - table: demo.codes
+          from: data/codes.parquet
+          descriptor: codes.datapackage.json
+          readable_copy: demo/codes.parquet
+      credential:
+        type: r2
+        bucket: test-bucket
+        env:
+          key_id: R2_KEY
+          secret: R2_SEC
+          account_id: R2_ACCT
+"#,
+        )
+        .unwrap();
+
+        // Default `required_secrets` (`publish = false`) keeps `ducklake_write` slots optional
+        // while keeping `http_fetch` slots required.
+        let default_reqs = required_secrets(&manifest).unwrap();
+        let by_var: BTreeMap<&str, bool> = default_reqs
+            .iter()
+            .map(|d| (d.env_var.as_str(), d.required))
+            .collect();
+        assert_eq!(by_var.get("API_TOK"), Some(&true));
+        assert_eq!(by_var.get("R2_KEY"), Some(&false));
+        assert_eq!(by_var.get("R2_SEC"), Some(&false));
+        assert_eq!(by_var.get("R2_ACCT"), Some(&false));
+
+        // With `publish = true`, `ducklake_write` credential slots become required.
+        let publish_reqs = collect_secrets_for_run(&manifest, None, true).unwrap();
+        let pub_by_var: BTreeMap<&str, bool> = publish_reqs
+            .iter()
+            .map(|s| (s.env_var.as_str(), s.required))
+            .collect();
+        assert_eq!(pub_by_var.get("R2_KEY"), Some(&true));
+        assert_eq!(pub_by_var.get("R2_SEC"), Some(&true));
+        assert_eq!(pub_by_var.get("R2_ACCT"), Some(&true));
+
+        // `all_declared_secret_vars` propagates operator validation errors.
+        let bad_manifest: Manifest = serde_yaml::from_str(
+            r#"
+name: bad
+engine: duckdb
+db: bad.duckdb
+steps:
+  - name: bad_fetch
+    op: http_fetch@1
+    with:
+      url: https://example.com/a
+      out: a
+      headers:
+        Authorization: "Bearer literal"
+"#,
+        )
+        .unwrap();
+        assert!(all_declared_secret_vars(&bad_manifest).is_err());
+    }
 }
