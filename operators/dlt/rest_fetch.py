@@ -11,10 +11,13 @@ reproducible file needs and dlt does not give:
 
   REFUSALS, before any request (exit 2, one line each). One resource; no key named `incremental`,
     `auth` or `processing_steps` anywhere except inside a request's own `params`,
-    `headers`, `json` or `data`; no parameter of `type: resolve` or `type: incremental`;
-    no `write_disposition` other than `replace`. Each of those either carries state between runs, carries a
-    secret into a manifest, reshapes records out of sight, or fans one fetch out into
-    many — none of which a stateless, frozen ingress step can stand behind.
+    `headers`, `json` or `data`; no literal `Authorization` or `Cookie` header under `headers`;
+    no parameter of `type: resolve` or `type: incremental`; no `write_disposition` other than
+    `replace`. Credentials are supplied separately via `--auth-file` (resolved from `with.auth`
+    environment variables), never inside `source` or argv, and are never sent across redirects
+    or to origins other than `client.base_url`. Each refusal guards against hidden cross-run
+    state, plaintext secrets in manifests, out-of-sight record reshaping, or multi-resource
+    fan-out.
 
   CANONICAL OUTPUT. Each record serialised with sorted keys, no whitespace and UTF-8
     kept as UTF-8, one per line, lines sorted by their bytes. Page order from an API is
@@ -57,6 +60,7 @@ import math
 import os
 import sys
 import time
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 # Keys whose contents are what a request carries, not dlt configuration: a query
 # parameter called `auth` is the API's business, not a credential block.
@@ -262,6 +266,43 @@ def _build_dlt_auth(auth_cfg: dict) -> object:
     raise ValueError(f"unsupported auth type: {kind}")
 
 
+def _url_origin(url: str) -> tuple[str, str, int | None]:
+    parts = urlsplit(url)
+    scheme = parts.scheme.lower()
+    host = (parts.hostname or "").lower()
+    port = parts.port
+    if port is None:
+        if scheme == "http":
+            port = 80
+        elif scheme == "https":
+            port = 443
+    return (scheme, host, port)
+
+
+def _strip_request_credentials(prepared_request, auth_config: dict) -> None:
+    """Remove credential headers (and query api_key if configured) from a prepared request."""
+    for hdr in list(prepared_request.headers):
+        if hdr.lower() in ("authorization", "cookie"):
+            prepared_request.headers.pop(hdr, None)
+    if auth_config.get("type") == "api_key":
+        loc = auth_config.get("location", "header")
+        if loc == "header":
+            key_name = auth_config["name"].lower()
+            for hdr in list(prepared_request.headers):
+                if hdr.lower() == key_name:
+                    prepared_request.headers.pop(hdr, None)
+        elif loc == "query" and getattr(prepared_request, "url", None):
+            parts = urlsplit(prepared_request.url)
+            kept = [
+                (k, v)
+                for k, v in parse_qsl(parts.query, keep_blank_values=True)
+                if k != auth_config["name"]
+            ]
+            prepared_request.url = urlunsplit(
+                (parts.scheme, parts.netloc, parts.path, urlencode(kept, doseq=True), parts.fragment)
+            )
+
+
 class PagingLoop(Exception):
     """The API's next page is a request this run has already made."""
 
@@ -332,11 +373,16 @@ def fetch(
     session = Client(raise_for_status=False).session  # what RESTClient builds by default
     send = session.send  # already wrapped in dlt's retries; pacing sits outside them
     sent = [0]
+    base_origin = _url_origin(source["client"]["base_url"])
 
     def paced_send(request, **kwargs):
         if sent[0] and page_delay_seconds:
             time.sleep(page_delay_seconds)
         sent[0] += 1
+        if auth_config is not None and _url_origin(request.url) != base_origin:
+            # Never send credentials to a host other than `client.base_url` (for example via
+            # a paginator next-page link pointing at a foreign origin).
+            _strip_request_credentials(request, auth_config)
         return send(request, **kwargs)
 
     session.send = paced_send
@@ -346,17 +392,7 @@ def fetch(
         def strip_credentials_on_redirect(prepared_request, response):
             orig_rebuild_auth(prepared_request, response)
             # Never carry credentials across any HTTP redirect (same-host or cross-host).
-            for hdr in list(prepared_request.headers):
-                if hdr.lower() in ("authorization", "cookie"):
-                    prepared_request.headers.pop(hdr, None)
-            if (
-                auth_config.get("type") == "api_key"
-                and auth_config.get("location", "header") == "header"
-            ):
-                key_name = auth_config["name"].lower()
-                for hdr in list(prepared_request.headers):
-                    if hdr.lower() == key_name:
-                        prepared_request.headers.pop(hdr, None)
+            _strip_request_credentials(prepared_request, auth_config)
 
         session.rebuild_auth = strip_credentials_on_redirect
         source["client"]["auth"] = _build_dlt_auth(auth_config)

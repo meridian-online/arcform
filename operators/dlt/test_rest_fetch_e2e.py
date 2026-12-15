@@ -545,6 +545,78 @@ class RestFetchE2E(unittest.TestCase):
         self.assertNotEqual(r.returncode, 0, r.stderr)
         self.assertEqual(stolen_posts, [], "OAuth2 client secret was forwarded to redirect target")
 
+    def test_next_page_on_foreign_origin_receives_no_credentials(self) -> None:
+        foreign_headers: list[dict[str, str]] = []
+
+        class ForeignPageHandler(BaseHTTPRequestHandler):
+            def do_GET(self):  # noqa: N802
+                foreign_headers.append({k.lower(): v for k, v in self.headers.items()})
+                payload = json.dumps({
+                    "data": RECORDS[2:4],
+                    "links": {"next": None},
+                    "meta": {"pagination": {"total": 4}},
+                }).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def log_message(self, *args):
+                pass
+
+        foreign_srv = ThreadingHTTPServer(("127.0.0.1", 0), ForeignPageHandler)
+        self.addCleanup(foreign_srv.server_close)
+        self.addCleanup(foreign_srv.shutdown)
+        threading.Thread(target=foreign_srv.serve_forever, daemon=True).start()
+        foreign_next = f"http://127.0.0.1:{foreign_srv.server_address[1]}/page2"
+
+        origin_headers: list[dict[str, str]] = []
+
+        class OriginPageHandler(BaseHTTPRequestHandler):
+            def do_GET(self):  # noqa: N802
+                origin_headers.append({k.lower(): v for k, v in self.headers.items()})
+                payload = json.dumps({
+                    "data": RECORDS[:2],
+                    "links": {"next": foreign_next},
+                    "meta": {"pagination": {"total": 4}},
+                }).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def log_message(self, *args):
+                pass
+
+        origin_srv = ThreadingHTTPServer(("127.0.0.1", 0), OriginPageHandler)
+        self.addCleanup(origin_srv.server_close)
+        self.addCleanup(origin_srv.shutdown)
+        threading.Thread(target=origin_srv.serve_forever, daemon=True).start()
+        origin_base = f"http://127.0.0.1:{origin_srv.server_address[1]}"
+
+        src = {
+            "client": {
+                "base_url": origin_base + "/",
+                "paginator": {"type": "json_link", "next_url_path": "links.next"},
+            },
+            "resources": [{
+                "name": "items",
+                "endpoint": {"path": "items", "data_selector": "data"},
+            }],
+        }
+        auth_file = self.dir / "foreign_next_bearer.json"
+        auth_file.write_text(
+            json.dumps({"type": "bearer", "token": "secret-origin-only-token"}),
+            encoding="utf-8",
+        )
+        r = self.run_op(src, "--auth-file", str(auth_file))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(origin_headers[0].get("authorization"), "Bearer secret-origin-only-token")
+        self.assertEqual(len(foreign_headers), 1)
+        self.assertNotIn("authorization", foreign_headers[0])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
