@@ -405,19 +405,8 @@ fn rewrite_manifest(
     std::fs::write(&path, text).map_err(|e| cannot(e.to_string()))
 }
 
-/// Run `arc run --force` on `copy` from this executable, one `--param` per test parameter,
-/// with standard input closed and standard output dropped. Its failure is the text of the
-/// file `ARC_TEST_ERROR_FILE` names, and its standard error is read only as the fallback
-/// for a child that wrote no such file. The child gets `history` as its measure history and
-/// never publishes. `Ok(None)` when it succeeded, `Ok(Some(message))` when it failed, `Err`
-/// when it could not start.
-/// Run `arc run --force --no-publish --no-notify --source-dir <protocol_dir>` on `copy`
-/// from this executable, one `--param` per test parameter, with `ARCFORM_OFFLINE=1`,
-/// standard input closed and standard output dropped. Its failure is the text of the
-/// file `ARC_TEST_ERROR_FILE` names, and its standard error is read only as the fallback
-/// for a child that wrote no such file. The child gets `history` as its measure history and
-/// never publishes. `Ok(None)` when it succeeded, `Ok(Some(message))` when it failed, `Err`
-/// when it could not start.
+/// Build the `arc run --force --no-publish --no-notify --source-dir <protocol_dir>` command
+/// for `copy`, with `ARCFORM_OFFLINE=1`, `--param` overrides, `history`, and `error_file`.
 fn build_child_command(
     executable: &Path,
     copy: &Path,
@@ -458,6 +447,9 @@ fn build_child_command(
     command
 }
 
+/// Spawn `arc run` on `copy` and report its failure from `ARC_TEST_ERROR_FILE` (falling back
+/// to `error:` on stderr when that file is missing). Returns `Ok(None)` on exit 0,
+/// `Ok(Some(message))` on non-zero exit, and `Err` when the child process could not start.
 fn run_child(
     copy: &Path,
     protocol_dir: &Path,

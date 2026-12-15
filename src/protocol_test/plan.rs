@@ -175,11 +175,12 @@ pub(crate) fn plan_test(
             FixtureTarget::Step { step, output, dest }
         } else {
             let lowered = key.to_lowercase();
-            if let Some(step) = manifest
-                .steps
-                .iter()
-                .find(|s| assets(s).produces.contains(&lowered))
-            {
+            let non_table_step = manifest.steps.iter().find(|s| {
+                let a = assets(s);
+                a.produces.contains(&lowered)
+                    && a.declared_kind.get(&lowered) != Some(&AssetKind::Table)
+            });
+            if let Some(step) = non_table_step {
                 refuse_unfixturable(key, step)?;
                 let a = assets(step);
                 if a.declared_kind.get(&lowered) != Some(&AssetKind::File) {
@@ -211,8 +212,20 @@ pub(crate) fn plan_test(
                 }
                 FixtureTarget::Input {
                     slot: slot.as_str(),
-                    dest: spec.path.clone(),
+                    dest: normalize_declared_path(&spec.path),
                 }
+            } else if let Some(step) = manifest
+                .steps
+                .iter()
+                .find(|s| assets(s).produces.contains(&lowered))
+            {
+                refuse_unfixturable(key, step)?;
+                return Err(format!(
+                    "fixture '{key}': step '{}' makes the table {}, and a fixture stands in for a \
+                     file; give the fixture to the step that writes the file it reads",
+                    step.name,
+                    declared_case(assets(step), &lowered)
+                ));
             } else {
                 return Err(format!(
                     "fixture '{key}' is neither a step nor a file a step writes or a declared input"
@@ -1392,5 +1405,80 @@ steps:
         let multi_plan =
             plan_test(&multi_manifest, &multi_graph, &multi_parent, &complete).unwrap();
         assert_eq!(multi_plan.removed_steps, ["sub"]);
+    }
+
+    #[test]
+    fn plan_test_input_slot_is_not_shadowed_by_table_of_same_name() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("load.sql"),
+            "CREATE TABLE codes AS SELECT * FROM read_csv('build/in/codes.csv');\n",
+        )
+        .unwrap();
+        let manifest = Manifest::from_yaml_str(
+            "\
+name: consumer
+inputs:
+  codes:
+    path: build/in/codes.csv
+steps:
+  - name: load
+    sql: load.sql
+",
+        )
+        .unwrap();
+        let graph = AssetGraph::build(&manifest, dir.path());
+        let test = test_with(&[("codes", "fixtures/codes.csv")], &[]);
+        let p = plan_test(&manifest, &graph, dir.path(), &test).unwrap();
+        assert!(p.removed_steps.is_empty(), "{:?}", p.removed_steps);
+        assert_eq!(
+            p.placements,
+            [placement(
+                "codes",
+                "fixtures/codes.csv",
+                "build/in/codes.csv",
+                None
+            )]
+        );
+    }
+
+    #[test]
+    fn plan_test_live_child_refuses_exceeding_max_subflow_depth() {
+        let root = tempfile::tempdir().unwrap();
+        // Build a chain p0 -> p1 -> ... -> p17 (17 nested hops exceeds MAX_SUBFLOW_DEPTH = 16).
+        let total_hops = MAX_SUBFLOW_DEPTH + 1;
+        for i in 0..total_hops {
+            let dir = root.path().join(format!("p{i}"));
+            let next = format!("../p{}", i + 1);
+            write_protocol(
+                &dir,
+                &format!(
+                    "name: p{i}\nsteps:\n  - name: next\n    op: run_protocol@1\n    with:\n      protocol: {next}\n"
+                ),
+                &[],
+            );
+        }
+        let leaf = root.path().join(format!("p{total_hops}"));
+        write_protocol(
+            &leaf,
+            &format!("name: p{total_hops}\nsteps:\n  - name: ok\n    command: \"true\"\n"),
+            &[],
+        );
+
+        let p0 = root.path().join("p0");
+        let manifest = Manifest::load(&p0).unwrap();
+        let graph = AssetGraph::build(&manifest, &p0);
+        let err = plan_test(&manifest, &graph, &p0, &test_with(&[], &[])).unwrap_err();
+        assert!(
+            err.contains("maximum subflow nesting depth") && err.contains("16"),
+            "{err}"
+        );
+
+        // Starting from p1 (16 hops to p17) stays within MAX_SUBFLOW_DEPTH and succeeds.
+        let p1 = root.path().join("p1");
+        let m1 = Manifest::load(&p1).unwrap();
+        let g1 = AssetGraph::build(&m1, &p1);
+        let ok_plan = plan_test(&m1, &g1, &p1, &test_with(&[], &[])).unwrap();
+        assert!(ok_plan.removed_steps.is_empty());
     }
 }
