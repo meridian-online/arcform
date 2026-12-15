@@ -254,6 +254,7 @@ pub fn read_protocol(dir: &Path, options: &ReadOptions) -> Result<ProtocolReadin
     }
     crate::check::refuse_check_shapes_with_sql(&manifest, dir, &graph, Some(&built.sql_steps))?;
     crate::check::refuse_publish_before_error_check(&manifest, &graph)?;
+    graph.validate_no_input_writes(&manifest)?;
     graph.validate_no_case_collisions()?;
     let step_order: Vec<String> = manifest.steps.iter().map(|s| s.name.clone()).collect();
     graph.validate_order(&step_order)?;
@@ -722,5 +723,28 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(refused.starts_with("step 'wipe':"), "{refused}");
+    }
+
+    #[test]
+    fn read_protocol_refuses_sql_writes_into_declared_inputs() {
+        let dir = tempfile::tempdir().unwrap();
+        write(
+            dir.path(),
+            "name: shop\ninputs:\n  parts:\n    path: build/parts/\n    kind: directory\n\
+             steps:\n  - name: overwrite\n    sql: overwrite.sql\n",
+            &[(
+                "overwrite.sql",
+                "COPY (SELECT 1 AS x) TO 'build/parts/summary.csv';\n",
+            )],
+        );
+        let refused = read_protocol(dir.path(), &ReadOptions::default())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            refused.contains("overwrite")
+                && refused.contains("build/parts/summary.csv")
+                && refused.contains("inputs.parts"),
+            "{refused}"
+        );
     }
 }

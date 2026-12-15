@@ -572,6 +572,70 @@ impl AssetGraph {
         Ok(())
     }
 
+    /// Refuse any step whose graph-recorded `produces` writes a file, directory, or pattern
+    /// overlapping a declared top-level `inputs:` path (reads under an input remain allowed).
+    pub(crate) fn validate_no_input_writes(&self, manifest: &Manifest) -> Result<()> {
+        if manifest.inputs.is_empty() {
+            return Ok(());
+        }
+        let normalized_inputs: Vec<(&str, String)> = manifest
+            .inputs
+            .iter()
+            .map(|(slot, spec)| {
+                (
+                    slot.as_str(),
+                    crate::manifest::normalize_declared_path(&spec.path),
+                )
+            })
+            .collect();
+
+        for step in &manifest.steps {
+            let Some(step_assets) = self.steps.get(&step.name) else {
+                continue;
+            };
+            for asset in &step_assets.produces {
+                let kind = step_assets.declared_kind.get(asset).copied();
+                if !matches!(
+                    kind,
+                    Some(AssetKind::File | AssetKind::Directory | AssetKind::Pattern)
+                ) {
+                    continue;
+                }
+                let raw_paths: Vec<&str> = step_assets
+                    .declared_case
+                    .get(asset)
+                    .map(|raws| raws.iter().map(String::as_str).collect())
+                    .unwrap_or_else(|| vec![asset.as_str()]);
+                for raw in raw_paths {
+                    let norm = crate::manifest::normalize_declared_path(raw);
+                    let pattern_prefix = if kind == Some(AssetKind::Pattern) {
+                        norm.split(['*', '?', '['])
+                            .next()
+                            .map(|prefix| prefix.trim_end_matches('/'))
+                            .filter(|prefix| !prefix.is_empty() && *prefix != ".")
+                    } else {
+                        None
+                    };
+                    for (slot, input_norm) in &normalized_inputs {
+                        let overlaps = crate::manifest::normalized_paths_overlap(&norm, input_norm)
+                            || pattern_prefix.is_some_and(|prefix| {
+                                crate::manifest::normalized_paths_overlap(prefix, input_norm)
+                            });
+                        if overlaps {
+                            return Err(Error::ManifestValidation(format!(
+                                "step '{}': written path '{raw}' conflicts with declared input \
+                                 inputs.{slot} ('{input_norm}') (an input comes from outside \
+                                 the Protocol)",
+                                step.name
+                            )));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Refuse a manifest where two declarations collapse onto the same graph node
     /// purely because they differ only by case, **and there is no single producer to
     /// arbitrate between them**. `asset.rs`'s lowercasing is what makes that collapse
@@ -2529,5 +2593,114 @@ steps:
             },
         );
         assert_eq!(asked.get(), 1);
+    }
+
+    #[test]
+    fn validate_no_input_writes_refuses_sql_and_pattern_overlaps_but_allows_reads_and_tables() {
+        // 1. SQL COPY writing a file inside a directory input is refused.
+        let (_dir, manifest, built) = built_graph(
+            "name: sql_dir_write\ninputs:\n  parts:\n    path: build/parts\n    kind: directory\nsteps:\n  - name: write_inside\n    sql: models/write.sql\n",
+            &[(
+                "models/write.sql",
+                "COPY (SELECT 1 AS x) TO 'build/parts/summary.csv';\n",
+            )],
+        );
+        let err = built
+            .graph
+            .validate_no_input_writes(&manifest)
+            .expect_err("SQL COPY into input directory must be refused");
+        assert!(
+            matches!(err, Error::ManifestValidation(_)),
+            "expected ManifestValidation, got {err:?}"
+        );
+        let msg = err.to_string();
+        assert!(
+            msg.contains("write_inside")
+                && msg.contains("build/parts/summary.csv")
+                && msg.contains("inputs.parts"),
+            "{msg}"
+        );
+
+        // 2. SQL partitioned directory write targeting the exact input directory is refused.
+        let (_dir, manifest, built) = introspect::test_reading::with(
+            introspect::test_reading::recorded,
+            || {
+                built_graph(
+                    "name: sql_partition_write\ninputs:\n  orders:\n    path: build/orders/\n    kind: directory\nsteps:\n  - name: write_dir\n    sql: models/write.sql\n",
+                    &[(
+                        "models/write.sql",
+                        "COPY orders TO 'build/orders' (FORMAT parquet, PARTITION_BY (year));",
+                    )],
+                )
+            },
+        );
+        assert_eq!(
+            built.graph.steps["write_dir"]
+                .declared_kind
+                .get("build/orders"),
+            Some(&AssetKind::Directory)
+        );
+        let msg = built
+            .graph
+            .validate_no_input_writes(&manifest)
+            .expect_err("SQL PARTITION_BY onto input directory must be refused")
+            .to_string();
+        assert!(
+            msg.contains("write_dir")
+                && msg.contains("build/orders")
+                && msg.contains("inputs.orders"),
+            "{msg}"
+        );
+
+        // 2b. Non-normalised SQL write path (./ and ..) overlapping an input is refused.
+        let (_dir, manifest, built) = built_graph(
+            "name: sql_unnorm_write\ninputs:\n  parts:\n    path: build/parts\n    kind: directory\nsteps:\n  - name: write_unnorm\n    sql: models/write.sql\n",
+            &[(
+                "models/write.sql",
+                "COPY (SELECT 1 AS x) TO './build/parts/sub/../summary.csv';\n",
+            )],
+        );
+        let msg = built
+            .graph
+            .validate_no_input_writes(&manifest)
+            .expect_err("unnormalised SQL write into input directory must be refused")
+            .to_string();
+        assert!(
+            msg.contains("write_unnorm")
+                && msg.contains("./build/parts/sub/../summary.csv")
+                && msg.contains("inputs.parts"),
+            "{msg}"
+        );
+
+        // 3. Pattern produces overlapping a directory input or a file inside its static prefix is refused.
+        let (_dir, manifest, built) = built_graph(
+            "name: pattern_write\ninputs:\n  part_a:\n    path: build/parts/a.csv\nsteps:\n  - name: emit_glob\n    command: echo ok\n    produces: [build/parts/*.csv]\n",
+            &[],
+        );
+        let msg = built
+            .graph
+            .validate_no_input_writes(&manifest)
+            .expect_err("pattern write whose static prefix covers an input file must be refused")
+            .to_string();
+        assert!(
+            msg.contains("emit_glob")
+                && msg.contains("build/parts/*.csv")
+                && msg.contains("inputs.part_a"),
+            "{msg}"
+        );
+
+        // 4. SQL reading from an input directory (and writing elsewhere) and SQL tables stay allowed.
+        let (_dir, manifest, built) = built_graph(
+            "name: allowed_reads\ninputs:\n  parts:\n    path: build/parts/\n    kind: directory\nsteps:\n  - name: read_and_export\n    sql: models/read.sql\n",
+            &[(
+                "models/read.sql",
+                "CREATE OR REPLACE TABLE parts AS SELECT * FROM read_csv('build/parts/*.csv');\n\
+                 COPY (SELECT * FROM parts) TO 'build/out.parquet' (FORMAT parquet);\n",
+            )],
+        );
+        built
+            .graph
+            .validate_no_input_writes(&manifest)
+            .expect("reading under an input directory and writing elsewhere must be allowed");
     }
 }

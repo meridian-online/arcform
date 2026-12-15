@@ -2318,3 +2318,236 @@ steps:
         "expected unrecorded symlink refusal:\n{stderr_bad}"
     );
 }
+
+#[test]
+fn sql_write_into_input_directory_is_refused_before_staging_and_in_subflow() {
+    let root = tempfile::tempdir().unwrap();
+    let db_dir = root.path().join("arc-db");
+    let ext_parts = root.path().join("ext_parts");
+    let child = root.path().join("child_sql_write");
+    let parent = root.path().join("parent_caller");
+
+    write_files(&ext_parts, &[("a.csv", "id\n1\n")]);
+    write_files(
+        &child,
+        &[
+            (
+                "arcform.yaml",
+                "\
+name: child_sql_write
+inputs:
+  parts:
+    path: build/parts
+    kind: directory
+steps:
+  - name: step_one
+    command: \"touch build/step_one_ran\"
+    produces: [build/step_one_ran]
+  - name: write_inside
+    sql: models/write_inside.sql
+",
+            ),
+            (
+                "models/write_inside.sql",
+                "COPY (SELECT 1 AS x) TO 'build/parts/summary.csv';\n",
+            ),
+        ],
+    );
+
+    // 1. Standalone run with --input staging from ext_parts refuses before stage_inputs or step 1.
+    let input_arg = format!("parts={}", ext_parts.display());
+    let (code, stdout, stderr) =
+        run_arc(&child, &db_dir, &["run", "--input", &input_arg], &[], &[]);
+    assert_eq!(code, Some(1), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(
+        stderr.contains("write_inside")
+            && stderr.contains("build/parts/summary.csv")
+            && stderr.contains("inputs.parts"),
+        "expected step, written path, and input slot in stderr:\n{stderr}"
+    );
+    assert!(
+        !child.join("build/step_one_ran").exists(),
+        "step 1 must not run when SQL writes into an input"
+    );
+    assert!(
+        !child.join("build/parts").exists(),
+        "stage_inputs must not symlink input directory when refused"
+    );
+    assert!(
+        !child.join("build/.arcform/staged-inputs.json").exists(),
+        "staged-inputs.json must not be created when refused"
+    );
+    assert!(run_log_paths(&child).is_empty());
+    assert!(
+        !ext_parts.join("summary.csv").exists(),
+        "external directory must remain completely untouched"
+    );
+    assert_eq!(
+        std::fs::read_to_string(ext_parts.join("a.csv")).unwrap(),
+        "id\n1\n"
+    );
+
+    // 2. Invoking the same Protocol via run_protocol@1 is refused before syncing or spawning child.
+    write_files(
+        &parent,
+        &[
+            (
+                "arcform.yaml",
+                "\
+name: parent_caller
+steps:
+  - name: call_child
+    op: run_protocol@1
+    with:
+      protocol: ../child_sql_write
+      inputs:
+        parts: data/parts/
+",
+            ),
+            ("data/parts/a.csv", "id\n1\n"),
+        ],
+    );
+    let (code_p, stdout_p, stderr_p) = run_arc(&parent, &db_dir, &["run"], &[], &[]);
+    assert_eq!(code_p, Some(1), "stdout:\n{stdout_p}\nstderr:\n{stderr_p}");
+    assert!(
+        stderr_p.contains("write_inside")
+            && stderr_p.contains("build/parts/summary.csv")
+            && stderr_p.contains("inputs.parts"),
+        "expected child SQL input-write refusal in stderr:\n{stderr_p}"
+    );
+    assert!(
+        !parent.join("build/.arcform/subflows").exists(),
+        "child boundary check must refuse before syncing or spawning child workspace"
+    );
+    assert!(!parent.join("data/parts/summary.csv").exists());
+}
+
+#[test]
+fn directory_with_inputs_requires_trailing_slash_and_skips_unchanged_when_present() {
+    let root = tempfile::tempdir().unwrap();
+    let db_dir = root.path().join("arc-db");
+    let child = root.path().join("child_dir_input");
+    let parent_bad = root.path().join("parent_slashless");
+    let parent_ok = root.path().join("parent_trailing_slash");
+
+    write_files(
+        &child,
+        &[
+            (
+                "arcform.yaml",
+                "\
+name: child_dir_input
+inputs:
+  parts:
+    path: data/parts/
+    kind: directory
+    required: true
+outputs:
+  - build/sum.parquet
+steps:
+  - name: sum_parts
+    sql: models/sum.sql
+",
+            ),
+            (
+                "models/sum.sql",
+                "COPY (SELECT sum(CAST(v AS BIGINT)) AS total FROM read_csv('data/parts/*.csv', header = true)) TO 'build/sum.parquet' (FORMAT parquet);\n",
+            ),
+        ],
+    );
+
+    // 1. Slash-less with.inputs path for a kind: directory child slot is refused cleanly.
+    write_files(
+        &parent_bad,
+        &[
+            (
+                "arcform.yaml",
+                "\
+name: parent_slashless
+steps:
+  - name: call_child
+    op: run_protocol@1
+    with:
+      protocol: ../child_dir_input
+      inputs:
+        parts: data/parts
+      outputs:
+        build/sum.parquet: build/out.parquet
+",
+            ),
+            ("data/parts/p1.csv", "v\n10\n"),
+            ("data/parts/p2.csv", "v\n5\n"),
+        ],
+    );
+    let (code_bad, stdout_bad, stderr_bad) = run_arc(&parent_bad, &db_dir, &["run"], &[], &[]);
+    assert_eq!(
+        code_bad,
+        Some(1),
+        "stdout:\n{stdout_bad}\nstderr:\n{stderr_bad}"
+    );
+    assert!(
+        stderr_bad.contains("parts")
+            && stderr_bad.contains("data/parts")
+            && stderr_bad.contains("data/parts/")
+            && stderr_bad.contains("end with '/'"),
+        "expected trailing slash refusal naming slot and path in stderr:\n{stderr_bad}"
+    );
+    assert!(
+        !parent_bad.join("build/.arcform/subflows").exists(),
+        "slash-less directory input must refuse before creating subflow workspace"
+    );
+
+    // 2. Checked-in directory input WITH trailing '/' runs once and skips as hash_clean when unchanged.
+    write_files(
+        &parent_ok,
+        &[
+            (
+                "arcform.yaml",
+                "\
+name: parent_trailing_slash
+steps:
+  - name: call_child
+    op: run_protocol@1
+    with:
+      protocol: ../child_dir_input
+      inputs:
+        parts: data/parts/
+      outputs:
+        build/sum.parquet: build/out.parquet
+",
+            ),
+            ("data/parts/p1.csv", "v\n10\n"),
+            ("data/parts/p2.csv", "v\n5\n"),
+        ],
+    );
+
+    let (code1, stdout1, stderr1) = run_arc(&parent_ok, &db_dir, &["run"], &[], &[]);
+    assert_eq!(code1, Some(0), "stdout:\n{stdout1}\nstderr:\n{stderr1}");
+    assert_eq!(common::step_outcome(&stdout1, "call_child"), "ran");
+    assert_eq!(
+        read_parquet_rows(&parent_ok.join("build/out.parquet"), "total"),
+        vec![vec!["15".to_string()]]
+    );
+
+    let work_dir = subflow_work_dir(&parent_ok, "call_child");
+    assert_eq!(run_log_paths(&work_dir).len(), 1);
+
+    let (code2, stdout2, stderr2) = run_arc(&parent_ok, &db_dir, &["run"], &[], &[]);
+    assert_eq!(code2, Some(0), "stdout:\n{stdout2}\nstderr:\n{stderr2}");
+    assert_eq!(
+        common::step_outcome(&stdout2, "call_child"),
+        "skip: hash_clean",
+        "unchanged checked-in directory input with trailing '/' must skip as hash_clean"
+    );
+    assert_eq!(run_log_paths(&work_dir).len(), 1);
+
+    // Editing a file inside the checked-in directory input invalidates the step on the next run.
+    write_files(&parent_ok, &[("data/parts/p2.csv", "v\n25\n")]);
+    let (code3, stdout3, stderr3) = run_arc(&parent_ok, &db_dir, &["run"], &[], &[]);
+    assert_eq!(code3, Some(0), "stdout:\n{stdout3}\nstderr:\n{stderr3}");
+    assert_eq!(common::step_outcome(&stdout3, "call_child"), "ran");
+    assert_eq!(
+        read_parquet_rows(&parent_ok.join("build/out.parquet"), "total"),
+        vec![vec!["35".to_string()]]
+    );
+}

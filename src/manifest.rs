@@ -962,6 +962,12 @@ pub(crate) fn normalize_declared_path(raw: &str) -> String {
     }
 }
 
+/// Whether two lexically normalised relative paths name the same path or one nests
+/// inside the other.
+pub(crate) fn normalized_paths_overlap(a: &str, b: &str) -> bool {
+    a == b || a.starts_with(&format!("{b}/")) || b.starts_with(&format!("{a}/"))
+}
+
 /// Whether a `produces:` entry on a `sql:` step is a bare table name (no path
 /// separator and no `.`) rather than a file or directory path.
 ///
@@ -1731,13 +1737,8 @@ impl Manifest {
 
         for (slot, spec) in &self.inputs {
             let norm = normalize_declared_path(&spec.path);
-            let input_prefix = format!("{norm}/");
             for (writer_path, writers) in &declared_writers {
-                let writer_prefix = format!("{writer_path}/");
-                if writer_path == &norm
-                    || writer_path.starts_with(&input_prefix)
-                    || norm.starts_with(&writer_prefix)
-                {
+                if normalized_paths_overlap(&norm, writer_path) {
                     return Err(Error::ManifestValidation(format!(
                         "inputs.{slot}: path '{norm}' conflicts with written path \
                          '{writer_path}' declared by step {} (an input comes from outside \

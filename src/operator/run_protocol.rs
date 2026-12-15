@@ -462,6 +462,15 @@ fn validate_child_containment(
     }
 
     let child_graph = crate::asset::AssetGraph::build(child, child_source_dir);
+    child_graph
+        .validate_no_input_writes(child)
+        .map_err(|e| match e {
+            Error::ManifestValidation(msg) => Error::ManifestValidation(format!(
+                "{NAME}: step '{step_name}': child protocol '{}': {msg}",
+                child.name
+            )),
+            other => other,
+        })?;
     for step in &child.steps {
         let Some(step_assets) = child_graph.steps.get(&step.name) else {
             continue;
@@ -603,6 +612,14 @@ fn resolve_parent_inputs(
                 )));
             }
             _ => {}
+        }
+        if spec.kind == InputKind::Directory && !parent_rel.trim().ends_with('/') {
+            return Err(Error::ManifestValidation(format!(
+                "{NAME}: step '{}' input '{slot}' targets a directory input in child protocol '{}' so parent path '{parent_rel}' must end with '/' (write '{}/')",
+                ctx.step_name,
+                child.name,
+                parent_rel.trim_end_matches('/')
+            )));
         }
         if parent_rel.ends_with('/') && !meta.is_dir() {
             return Err(Error::ManifestValidation(format!(
@@ -1644,6 +1661,27 @@ steps:
         assert!(
             err.contains("opt_slot") && err.contains("directory"),
             "{err}"
+        );
+
+        // Directory input without trailing '/' is refused cleanly before spawning.
+        write_file(&parent.join("data/parts/p1.csv"), "id\n1\n");
+        let err = RunProtocol
+            .run(
+                &yaml("protocol: ../child\ninputs:\n  req_slot: build/in.parquet\n  opt_slot: data/parts\n"),
+                &ctx,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::ManifestValidation(_)),
+            "expected ManifestValidation, got {err:?}"
+        );
+        let err_msg = err.to_string();
+        assert!(
+            err_msg.contains("opt_slot")
+                && err_msg.contains("data/parts")
+                && err_msg.contains("data/parts/")
+                && err_msg.contains("end with '/'"),
+            "{err_msg}"
         );
 
         // Missing/empty secret names only the missing variable name, never other secret values.
@@ -2692,5 +2730,34 @@ steps:
         );
         let ok_m = Manifest::from_yaml_str(ok_yaml).unwrap();
         validate_child_containment(&ok_m, &ok_dir, "call_child").unwrap();
+
+        // 5. Child SQL step writing into child's own declared inputs: is refused before spawning.
+        let sql_in_dir = tmp.path().join("sql_input_write");
+        let sql_in_yaml = "\
+name: child_input_write
+inputs:
+  parts:
+    path: build/parts
+    kind: directory
+steps:
+  - name: overwrite
+    sql: models/overwrite.sql
+";
+        write_file(&sql_in_dir.join("arcform.yaml"), sql_in_yaml);
+        write_file(
+            &sql_in_dir.join("models/overwrite.sql"),
+            "COPY (SELECT 1 AS x) TO 'build/parts/summary.csv';\n",
+        );
+        let sql_in_m = Manifest::from_yaml_str(sql_in_yaml).unwrap();
+        let err = validate_child_containment(&sql_in_m, &sql_in_dir, "call_child")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("child_input_write")
+                && err.contains("overwrite")
+                && err.contains("build/parts/summary.csv")
+                && err.contains("inputs.parts"),
+            "{err}"
+        );
     }
 }

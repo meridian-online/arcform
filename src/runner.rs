@@ -1523,6 +1523,7 @@ pub(crate) fn run_with_overrides_and_scrubber(
     }
     crate::check::refuse_check_shapes(&manifest, dir, &asset_graph)?;
     crate::check::refuse_publish_before_error_check(&manifest, &asset_graph)?;
+    asset_graph.validate_no_input_writes(&manifest)?;
 
     // Resolve parameters: dotenv files → manifest defaults → CLI overrides.
     let dotenv_vars = load_dotenv_files(dir, &manifest.dotenv);
