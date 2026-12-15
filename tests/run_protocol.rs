@@ -840,10 +840,14 @@ steps:
         ],
     );
 
-    // Run 1 & Run 2: check-only subflow always runs even when nothing changed, and bubbles warn checks.
+    // Run 1 & Run 2: check-only subflow always runs even when nothing changed, and bubbles warn checks + stderr warnings.
     let (code1, stdout1, stderr1) = run_arc(&parent, &db_dir, &["run"], &[], &[]);
     assert_eq!(code1, Some(0), "stdout:\n{stdout1}\nstderr:\n{stderr1}");
     assert_eq!(common::step_outcome(&stdout1, "verify"), "ran");
+    assert!(
+        stderr1.contains("warn_chk") && stderr1.contains("optional note is missing"),
+        "expected child warning to surface on parent stderr:\n{stderr1}"
+    );
 
     let (code2, stdout2, stderr2) = run_arc(&parent, &db_dir, &["run"], &[], &[]);
     assert_eq!(code2, Some(0), "stdout:\n{stdout2}\nstderr:\n{stderr2}");
@@ -1663,4 +1667,128 @@ steps:
     );
     assert!(!live_child.join("build").exists());
     assert!(!parent.join("build").exists());
+}
+
+#[test]
+fn hand_back_kind_mismatch_preserves_child_run_and_bubbled_checks_in_parent_log() {
+    let root = tempfile::tempdir().unwrap();
+    let db_dir = root.path().join("arc-db");
+    let child = root.path().join("child_dir_mismatch");
+    let parent = root.path().join("parent_dir_mismatch");
+
+    write_files(
+        &child,
+        &[
+            (
+                "arcform.yaml",
+                "\
+name: child_parts
+outputs:
+  - build/parts/
+steps:
+  - name: make_parts
+    command: \"mkdir -p build/parts && printf 'p1' > build/parts/p1.txt\"
+    produces: [build/parts/]
+  - name: ok_check
+    check: checks/ok.sql
+    risk: parts directory empty
+",
+            ),
+            ("checks/ok.sql", "SELECT 1 AS bad WHERE 1 = 0;\n"),
+        ],
+    );
+
+    write_files(
+        &parent,
+        &[(
+            "arcform.yaml",
+            "\
+name: parent_parts
+steps:
+  - name: run_child
+    op: run_protocol@1
+    with:
+      protocol: ../child_dir_mismatch
+      outputs:
+        build/parts: build/parts
+",
+        )],
+    );
+
+    let (code, stdout, stderr) = run_arc(&parent, &db_dir, &["run"], &[], &[]);
+    assert_eq!(code, Some(2), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(
+        stderr.contains("lacks a trailing '/'"),
+        "expected kind mismatch error in stderr:\n{stderr}"
+    );
+
+    let logs = read_run_logs(&parent);
+    assert_eq!(logs.len(), 1);
+    let latest = &logs[0];
+    assert_eq!(latest["run"]["checks"]["passed"], 1, "{latest}");
+    let step = step_entry(latest, "run_child");
+    assert_eq!(step["status"]["state"], "failed", "{step}");
+    let child_run_id = step["child_run"]["run_id"]
+        .as_str()
+        .expect("failed step must carry child_run.run_id");
+    assert!(!child_run_id.is_empty(), "{step}");
+
+    let work_dir = subflow_work_dir(&parent, "run_child");
+    let child_logs = read_run_logs(&work_dir);
+    assert_eq!(child_logs.len(), 1);
+    assert_eq!(child_logs[0]["run"]["run_id"], child_run_id);
+}
+
+#[test]
+fn child_sql_reading_outside_child_folder_is_refused_before_spawning() {
+    let root = tempfile::tempdir().unwrap();
+    let db_dir = root.path().join("arc-db");
+    let shared = root.path().join("shared");
+    let child = root.path().join("child_escape");
+    let parent = root.path().join("parent_escape");
+
+    write_files(&shared, &[("x.csv", "id\n1\n")]);
+    write_files(
+        &child,
+        &[
+            (
+                "arcform.yaml",
+                "\
+name: child_escape
+steps:
+  - name: read_outside
+    sql: models/read_outside.sql
+",
+            ),
+            (
+                "models/read_outside.sql",
+                "CREATE OR REPLACE TABLE t AS SELECT * FROM read_csv('../shared/x.csv');\n",
+            ),
+        ],
+    );
+    write_files(
+        &parent,
+        &[(
+            "arcform.yaml",
+            "\
+name: parent_escape
+steps:
+  - name: run_child
+    op: run_protocol@1
+    with:
+      protocol: ../child_escape
+",
+        )],
+    );
+
+    let (code, stdout, stderr) = run_arc(&parent, &db_dir, &["run"], &[], &[]);
+    assert_ne!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(
+        stderr.contains("read_outside") && stderr.contains("../shared/x.csv"),
+        "expected escaping step and path in stderr:\n{stderr}"
+    );
+    assert!(
+        !parent.join("build/.arcform/subflows").exists(),
+        "boundary check must refuse before syncing or spawning child workspace"
+    );
 }

@@ -61,7 +61,7 @@ const RESERVED_SECRET_VARS: &[&str] = &[
     "DUCKDB_AGENT_MODE",
 ];
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct RunProtocolConfig {
     pub(crate) protocol: String,
@@ -251,7 +251,7 @@ impl Operator for RunProtocol {
         )?;
 
         let child_manifest = Manifest::load(&resolved.source_dir)?;
-        validate_child_boundary(&cfg, &child_manifest, ctx.step_name)?;
+        validate_child_boundary(&cfg, &child_manifest, &resolved.source_dir, ctx.step_name)?;
 
         let resolved_secrets = resolve_secrets(&cfg.secrets, ctx)?;
         let forwarded_values: Vec<String> = if resolved_secrets.is_empty() {
@@ -303,6 +303,7 @@ impl Operator for RunProtocol {
             publish: ctx.publish,
             no_publish: ctx.no_publish,
             offline: ctx.offline,
+            assets: ctx.assets,
         });
 
         let (status, stderr_tail) = execute_child_command(&mut cmd, ctx.timeout, ctx.step_name)?;
@@ -326,6 +327,7 @@ impl Operator for RunProtocol {
 fn validate_child_boundary(
     cfg: &RunProtocolConfig,
     child: &Manifest,
+    child_source_dir: &Path,
     step_name: &str,
 ) -> Result<()> {
     for slot in cfg.inputs.keys() {
@@ -366,6 +368,98 @@ fn validate_child_boundary(
                 "{NAME}: step '{step_name}' passes parameter '{param}', which child protocol '{}' does not declare in params:",
                 child.name
             )));
+        }
+    }
+
+    validate_child_containment(child, child_source_dir, step_name)?;
+
+    Ok(())
+}
+
+fn validate_child_containment(
+    child: &Manifest,
+    child_source_dir: &Path,
+    step_name: &str,
+) -> Result<()> {
+    for step in &child.steps {
+        if let Some(sql_path) = step.sql_file()
+            && crate::record::leaves_the_folder(sql_path)
+        {
+            return Err(Error::ManifestValidation(format!(
+                "{NAME}: step '{step_name}': child protocol '{}' step '{}' uses path '{sql_path}', \
+                 which leaves the child protocol's folder",
+                child.name, step.name
+            )));
+        }
+    }
+
+    let connections = crate::connection::connection_catalog(child);
+    for (slot, hook_opt) in [
+        ("on_init", &child.hooks.on_init),
+        ("on_success", &child.hooks.on_success),
+        ("on_failure", &child.hooks.on_failure),
+        ("on_exit", &child.hooks.on_exit),
+    ] {
+        let Some(hook) = hook_opt else {
+            continue;
+        };
+        let Some(sql_path) = hook.sql.as_deref() else {
+            continue;
+        };
+        if crate::record::leaves_the_folder(sql_path) {
+            return Err(Error::ManifestValidation(format!(
+                "{NAME}: step '{step_name}': child protocol '{}' hook '{slot}' ('{}') uses SQL path '{sql_path}', \
+                 which leaves the child protocol's folder",
+                child.name, hook.name
+            )));
+        }
+        if let Ok(sql_content) = std::fs::read_to_string(child_source_dir.join(sql_path))
+            && let Ok(step_sql) =
+                crate::asset::read_step_sql(child, hook, &sql_content, None, &connections)
+        {
+            let assets = step_sql.merged();
+            for path in assets.inputs.iter().chain(&assets.outputs) {
+                let kind = assets.kinds.get(path).copied();
+                if !matches!(kind, Some(AssetKind::Table | AssetKind::Remote))
+                    && crate::record::leaves_the_folder(path)
+                {
+                    return Err(Error::ManifestValidation(format!(
+                        "{NAME}: step '{step_name}': child protocol '{}' hook '{slot}' ('{}') accesses path '{path}', \
+                         which leaves the child protocol's folder; external files must cross via `inputs:`",
+                        child.name, hook.name
+                    )));
+                }
+            }
+        }
+    }
+
+    let child_graph = crate::asset::AssetGraph::build(child, child_source_dir);
+    for step in &child.steps {
+        let Some(step_assets) = child_graph.steps.get(&step.name) else {
+            continue;
+        };
+        for asset in step_assets.reads.iter().chain(&step_assets.produces) {
+            let kind = step_assets.declared_kind.get(asset).copied();
+            if matches!(kind, Some(AssetKind::Table | AssetKind::Remote)) {
+                continue;
+            }
+            if let Some(raws) = step_assets.declared_case.get(asset) {
+                for raw in raws {
+                    if crate::record::leaves_the_folder(raw) {
+                        return Err(Error::ManifestValidation(format!(
+                            "{NAME}: step '{step_name}': child protocol '{}' step '{}' accesses path '{raw}', \
+                             which leaves the child protocol's folder; external files must cross via `inputs:`",
+                            child.name, step.name
+                        )));
+                    }
+                }
+            } else if crate::record::leaves_the_folder(asset) {
+                return Err(Error::ManifestValidation(format!(
+                    "{NAME}: step '{step_name}': child protocol '{}' step '{}' accesses path '{asset}', \
+                     which leaves the child protocol's folder; external files must cross via `inputs:`",
+                    child.name, step.name
+                )));
+            }
         }
     }
 
@@ -452,10 +546,12 @@ struct ChildCommandSpec<'a> {
     publish: bool,
     no_publish: bool,
     offline: bool,
+    assets: crate::local_assets::run_plan::AssetRunOptions,
 }
 
 fn build_child_command(spec: ChildCommandSpec<'_>) -> Command {
     let mut cmd = Command::new(spec.executable);
+    let offline = spec.offline || spec.assets.offline;
     cmd.current_dir(spec.work_dir);
     cmd.arg("run")
         .arg("--dir")
@@ -476,6 +572,18 @@ fn build_child_command(spec: ChildCommandSpec<'_>) -> Command {
         cmd.arg("--force");
     }
 
+    if offline {
+        cmd.arg("--offline");
+    } else if spec.assets.no_download {
+        cmd.arg("--no-download-assets");
+    }
+    if spec.assets.download_assets && !offline && !spec.assets.no_download {
+        cmd.arg("--download-assets");
+    }
+    if spec.assets.verify_assets {
+        cmd.arg("--verify-assets");
+    }
+
     for (k, v) in &spec.cfg.params {
         cmd.arg(format!("--param={k}={v}"));
     }
@@ -492,8 +600,10 @@ fn build_child_command(spec: ChildCommandSpec<'_>) -> Command {
     for (name, val) in spec.resolved_secrets {
         cmd.env(name, val);
     }
-    if spec.offline {
+    if offline {
         cmd.env("ARCFORM_OFFLINE", "1");
+    } else {
+        cmd.env_remove("ARCFORM_OFFLINE");
     }
     cmd.env(SUBFLOW_STACK_ENV, spec.next_stack);
     cmd.env(SUBFLOW_DEPTH_ENV, spec.next_depth.to_string());
@@ -855,17 +965,50 @@ fn finalize_child_run_with_scrubber(
         scrubber.scrub_check_section(check);
     }
 
-    hand_back_requested_outputs(
+    if let Err(err) = hand_back_requested_outputs(
         ctx,
         cfg,
         child_protocol_name,
         canon_work_dir,
         &child_contract,
         &info,
-    )?;
+    ) {
+        return Err(match err {
+            Error::ChildRunFailed {
+                step,
+                code,
+                message,
+                child_run,
+                retryable,
+            } => Error::ChildRunFailed {
+                step,
+                code,
+                message: scrubber.scrub(&message),
+                child_run: child_run.or_else(|| Some(Box::new(info.clone()))),
+                retryable,
+            },
+            other => {
+                let raw = match other {
+                    Error::ManifestValidation(msg) => msg,
+                    e => e.to_string(),
+                };
+                Error::ChildRunFailed {
+                    step: ctx.step_name.to_string(),
+                    code: 1,
+                    message: scrubber.scrub(&raw),
+                    child_run: Some(Box::new(info.clone())),
+                    retryable: false,
+                }
+            }
+        });
+    }
 
     Ok(StepOutput {
-        stderr: String::new(),
+        stderr: if stderr_tail.trim().is_empty() {
+            String::new()
+        } else {
+            scrubbed_stderr_tail
+        },
         stdout: None,
         report: None,
         child_run: Some(info),
@@ -1053,6 +1196,7 @@ mod tests {
             publish: false,
             no_publish: false,
             offline: false,
+            assets: crate::local_assets::run_plan::AssetRunOptions::default(),
             forwarded_secrets,
             secrets: crate::operator::ResolvedStepSecrets::empty(),
             strip_env: crate::operator::no_strip_env(),
@@ -1454,6 +1598,12 @@ allow_publish: false
             publish: true,
             no_publish: false,
             offline: true,
+            assets: crate::local_assets::run_plan::AssetRunOptions {
+                no_download: true,
+                offline: true,
+                verify_assets: true,
+                ..Default::default()
+            },
         });
 
         let args: Vec<String> = cmd
@@ -1469,6 +1619,13 @@ allow_publish: false
         assert!(args.contains(&"--no-publish".to_string()), "{args:?}");
         assert!(!args.contains(&"--publish".to_string()), "{args:?}");
         assert!(args.contains(&"--force".to_string()), "{args:?}");
+        assert!(args.contains(&"--offline".to_string()), "{args:?}");
+        assert!(
+            !args.contains(&"--no-download-assets".to_string()),
+            "{args:?}"
+        );
+        assert!(!args.contains(&"--download-assets".to_string()), "{args:?}");
+        assert!(args.contains(&"--verify-assets".to_string()), "{args:?}");
         assert!(args.contains(&"--param=year=2026".to_string()), "{args:?}");
         assert!(
             args.contains(&format!("--input=hts_json={}", input_path.display())),
@@ -1502,8 +1659,8 @@ allow_publish: false
         assert!(!envs.contains_key("ARC_TEST_ERROR_FILE"), "{envs:?}");
         assert!(!envs.contains_key("ARC_MEASURE_HISTORY"), "{envs:?}");
 
-        // allow_publish: true + publish: true + no_publish: false forwards --publish.
-        let mut pub_cfg = cfg;
+        // allow_publish: true + publish: true + no_publish: false + download_assets + verify_assets.
+        let mut pub_cfg = cfg.clone();
         pub_cfg.allow_publish = true;
         let pub_cmd = build_child_command(ChildCommandSpec {
             executable: Path::new("/bin/arc"),
@@ -1519,6 +1676,11 @@ allow_publish: false
             publish: true,
             no_publish: false,
             offline: false,
+            assets: crate::local_assets::run_plan::AssetRunOptions {
+                download_assets: true,
+                verify_assets: true,
+                ..Default::default()
+            },
         });
         let pub_args: Vec<String> = pub_cmd
             .get_args()
@@ -1528,6 +1690,112 @@ allow_publish: false
         assert!(
             !pub_args.contains(&"--no-publish".to_string()),
             "{pub_args:?}"
+        );
+        assert!(
+            pub_args.contains(&"--download-assets".to_string()),
+            "{pub_args:?}"
+        );
+        assert!(
+            pub_args.contains(&"--verify-assets".to_string()),
+            "{pub_args:?}"
+        );
+        assert!(!pub_args.contains(&"--offline".to_string()), "{pub_args:?}");
+        assert!(
+            !pub_args.contains(&"--no-download-assets".to_string()),
+            "{pub_args:?}"
+        );
+        assert!(
+            !pub_cmd
+                .get_envs()
+                .any(|(k, v)| k == "ARCFORM_OFFLINE" && v.is_some()),
+            "ARCFORM_OFFLINE must not be set when parent is online"
+        );
+
+        // --no-download-assets without --offline passes --no-download-assets only (not --offline).
+        let no_dl_cmd = build_child_command(ChildCommandSpec {
+            executable: Path::new("/bin/arc"),
+            work_dir: &work_dir,
+            db_path: &db_path,
+            source_dir: &source_dir,
+            cfg: &cfg,
+            resolved_inputs: &[],
+            resolved_secrets: &[],
+            next_stack: "/a",
+            next_depth: 1,
+            force: false,
+            publish: false,
+            no_publish: false,
+            offline: false,
+            assets: crate::local_assets::run_plan::AssetRunOptions {
+                no_download: true,
+                offline: false,
+                ..Default::default()
+            },
+        });
+        let no_dl_args: Vec<String> = no_dl_cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            no_dl_args.contains(&"--no-download-assets".to_string()),
+            "{no_dl_args:?}"
+        );
+        assert!(
+            !no_dl_args.contains(&"--offline".to_string()),
+            "{no_dl_args:?}"
+        );
+        assert!(
+            !no_dl_args.contains(&"--download-assets".to_string()),
+            "{no_dl_args:?}"
+        );
+        assert!(
+            !no_dl_args.contains(&"--verify-assets".to_string()),
+            "{no_dl_args:?}"
+        );
+        assert!(
+            !no_dl_cmd
+                .get_envs()
+                .any(|(k, v)| k == "ARCFORM_OFFLINE" && v.is_some()),
+            "ARCFORM_OFFLINE must not be set for --no-download-assets"
+        );
+
+        // Default asset options omit all asset download flags and ARCFORM_OFFLINE.
+        let default_cmd = build_child_command(ChildCommandSpec {
+            executable: Path::new("/bin/arc"),
+            work_dir: &work_dir,
+            db_path: &db_path,
+            source_dir: &source_dir,
+            cfg: &cfg,
+            resolved_inputs: &[],
+            resolved_secrets: &[],
+            next_stack: "/a",
+            next_depth: 1,
+            force: false,
+            publish: false,
+            no_publish: false,
+            offline: false,
+            assets: crate::local_assets::run_plan::AssetRunOptions::default(),
+        });
+        let default_args: Vec<String> = default_cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        for flag in [
+            "--offline",
+            "--no-download-assets",
+            "--download-assets",
+            "--verify-assets",
+        ] {
+            assert!(
+                !default_args.contains(&flag.to_string()),
+                "{default_args:?}"
+            );
+        }
+        assert!(
+            !default_cmd
+                .get_envs()
+                .any(|(k, v)| k == "ARCFORM_OFFLINE" && v.is_some()),
+            "ARCFORM_OFFLINE must not be set by default"
         );
     }
 
@@ -1909,5 +2177,260 @@ allow_publish: false
         assert_eq!(status.code(), Some(3));
         assert!(tail.len() <= STDERR_TAIL_BYTES, "len={}", tail.len());
         assert!(tail.ends_with("TAIL_MARKER\n"), "{tail}");
+    }
+
+    #[test]
+    fn finalize_child_run_attaches_child_run_on_hand_back_errors_and_surfaces_scrubbed_stderr() {
+        let tmp = tempdir().unwrap();
+        let parent_dir = tmp.path().join("parent");
+        let work_dir = parent_dir.join("build/.arcform/subflows/sub-err/work");
+        let runs_dir = contract::runs_dir(&work_dir);
+        fs::create_dir_all(&parent_dir).unwrap();
+        fs::create_dir_all(&runs_dir).unwrap();
+
+        let env = HashMap::new();
+        let dotenv = HashMap::new();
+        let forwarded = Mutex::new(Vec::new());
+        let ctx = test_ctx(&parent_dir, &parent_dir, &env, &dotenv, &forwarded);
+        let scrubber = crate::secrets::SecretScrubber::new(vec!["top-secret-xyz".to_string()]);
+
+        // 1. Kind mismatch in hand_back_requested_outputs wraps into ChildRunFailed with child_run.
+        let existing_logs = snapshot_run_log_names(&runs_dir);
+        write_file(&work_dir.join("build/parts/p1.txt"), "part-1");
+        let dir_contract = sample_contract(
+            "20260101-000020-dir",
+            "success",
+            Vec::new(),
+            vec![OutputEntry {
+                path: "build/parts".to_string(),
+                kind: "directory".to_string(),
+                files: vec![OutputFile {
+                    path: "build/parts/p1.txt".to_string(),
+                    bytes: 6,
+                    sha256: "0".repeat(64),
+                }],
+            }],
+            ChecksSummary {
+                passed: 1,
+                warned: 0,
+                failed: 0,
+            },
+        );
+        contract::write_contract_scrubbed(
+            &runs_dir,
+            "20260101-000020-dir",
+            &dir_contract,
+            &crate::secrets::SecretScrubber::default(),
+        )
+        .unwrap();
+        let mismatch_cfg = RunProtocolConfig::parse_and_validate(&yaml(
+            "protocol: ../child\noutputs:\n  build/parts: build/parts\n",
+        ))
+        .unwrap();
+        let err = finalize_child_run_with_scrubber(
+            &ctx,
+            &scrubber,
+            &mismatch_cfg,
+            "child",
+            None,
+            "hash",
+            "sub-err",
+            &work_dir,
+            &existing_logs,
+            exit_status_with(0),
+            "",
+        )
+        .unwrap_err();
+        match err {
+            Error::ChildRunFailed {
+                code,
+                message,
+                child_run,
+                retryable,
+                ..
+            } => {
+                assert_eq!(code, 1);
+                assert!(!retryable);
+                let cr = child_run.expect("child_run must stay attached on kind mismatch");
+                assert_eq!(cr.run_id, "20260101-000020-dir");
+                assert_eq!(cr.checks.passed, 1);
+                assert!(message.contains("lacks a trailing '/'"), "{message}");
+            }
+            other => panic!("expected ChildRunFailed, got {other:?}"),
+        }
+
+        // 2. Exit 0 with non-empty stderr returns scrubbed stderr; whitespace-only returns "".
+        let existing_logs_2 = snapshot_run_log_names(&runs_dir);
+        let ok_contract = sample_contract(
+            "20260101-000021-warn",
+            "success",
+            Vec::new(),
+            Vec::new(),
+            ChecksSummary::default(),
+        );
+        contract::write_contract_scrubbed(
+            &runs_dir,
+            "20260101-000021-warn",
+            &ok_contract,
+            &crate::secrets::SecretScrubber::default(),
+        )
+        .unwrap();
+        let warn_cfg =
+            RunProtocolConfig::parse_and_validate(&yaml("protocol: ../child\n")).unwrap();
+        let out = finalize_child_run_with_scrubber(
+            &ctx,
+            &scrubber,
+            &warn_cfg,
+            "child",
+            None,
+            "hash",
+            "sub-err",
+            &work_dir,
+            &existing_logs_2,
+            exit_status_with(0),
+            "warning: child note top-secret-xyz\n",
+        )
+        .unwrap();
+        assert_eq!(out.stderr, "warning: child note ***REDACTED***\n");
+
+        let existing_logs_3 = snapshot_run_log_names(&runs_dir);
+        let quiet_contract = sample_contract(
+            "20260101-000022-quiet",
+            "success",
+            Vec::new(),
+            Vec::new(),
+            ChecksSummary::default(),
+        );
+        contract::write_contract_scrubbed(
+            &runs_dir,
+            "20260101-000022-quiet",
+            &quiet_contract,
+            &crate::secrets::SecretScrubber::default(),
+        )
+        .unwrap();
+        let quiet_out = finalize_child_run_with_scrubber(
+            &ctx,
+            &scrubber,
+            &warn_cfg,
+            "child",
+            None,
+            "hash",
+            "sub-err",
+            &work_dir,
+            &existing_logs_3,
+            exit_status_with(0),
+            "   \n\t ",
+        )
+        .unwrap();
+        assert_eq!(quiet_out.stderr, "");
+    }
+
+    #[test]
+    fn validate_child_containment_refuses_escaping_paths_and_allows_nested_subflow_and_remote() {
+        let tmp = tempdir().unwrap();
+
+        // 1. Escaping step sql / check / measure path.
+        for (field, bad_path) in [
+            ("sql", "../outside.sql"),
+            ("check", "../outside_chk.sql\n    risk: bad"),
+            ("measure", "/abs/measure.sql"),
+        ] {
+            let dir = tmp.path().join(format!("step_{field}"));
+            let manifest_yaml = format!(
+                "name: child_{field}\nsteps:\n  - name: bad_step\n    {field}: {bad_path}\n"
+            );
+            write_file(&dir.join("arcform.yaml"), &manifest_yaml);
+            let m = Manifest::from_yaml_str(&manifest_yaml).unwrap();
+            let err = validate_child_containment(&m, &dir, "call_child")
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains(&format!("child_{field}")) && err.contains("bad_step"),
+                "{err}"
+            );
+        }
+
+        // 2. Escaping hook sql path and escaping read inside hook SQL.
+        let hook_dir = tmp.path().join("hook_escape");
+        let hook_yaml = "name: child_hook\nhooks:\n  on_init:\n    name: h\n    sql: ../shared/init.sql\nsteps:\n  - name: s\n    command: echo ok\n";
+        write_file(&hook_dir.join("arcform.yaml"), hook_yaml);
+        let hook_m = Manifest::from_yaml_str(hook_yaml).unwrap();
+        let err = validate_child_containment(&hook_m, &hook_dir, "call_child")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("child_hook") && err.contains("../shared/init.sql"),
+            "{err}"
+        );
+
+        let hook_sql_dir = tmp.path().join("hook_sql_read");
+        let hook_sql_yaml = "name: child_hook_sql\nhooks:\n  on_init:\n    name: h\n    sql: hooks/init.sql\nsteps:\n  - name: s\n    command: echo ok\n";
+        write_file(&hook_sql_dir.join("arcform.yaml"), hook_sql_yaml);
+        write_file(
+            &hook_sql_dir.join("hooks/init.sql"),
+            "CREATE TABLE t AS SELECT * FROM read_csv('../shared/lookup.csv');\n",
+        );
+        let hook_sql_m = Manifest::from_yaml_str(hook_sql_yaml).unwrap();
+        let err = validate_child_containment(&hook_sql_m, &hook_sql_dir, "call_child")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("child_hook_sql") && err.contains("../shared/lookup.csv"),
+            "{err}"
+        );
+
+        // 3. Step SQL reading escaping path and command depends_on escaping path.
+        let sql_dir = tmp.path().join("sql_escape");
+        let sql_yaml = "name: child_sql\nsteps:\n  - name: load\n    sql: models/load.sql\n";
+        write_file(&sql_dir.join("arcform.yaml"), sql_yaml);
+        write_file(
+            &sql_dir.join("models/load.sql"),
+            "CREATE TABLE t AS SELECT * FROM read_csv('../shared/x.csv');\n",
+        );
+        let sql_m = Manifest::from_yaml_str(sql_yaml).unwrap();
+        let err = validate_child_containment(&sql_m, &sql_dir, "call_child")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("child_sql") && err.contains("load") && err.contains("../shared/x.csv"),
+            "{err}"
+        );
+
+        let dep_dir = tmp.path().join("dep_escape");
+        let dep_yaml = "name: child_dep\nsteps:\n  - name: cmd\n    command: echo ok\n    depends_on: [../shared/raw.csv]\n";
+        write_file(&dep_dir.join("arcform.yaml"), dep_yaml);
+        let dep_m = Manifest::from_yaml_str(dep_yaml).unwrap();
+        let err = validate_child_containment(&dep_m, &dep_dir, "call_child")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("child_dep") && err.contains("cmd") && err.contains("../shared/raw.csv"),
+            "{err}"
+        );
+
+        // 4. Remote URL, SQL table, internal models/../x, and nested run_protocol ../grandchild are allowed.
+        let ok_dir = tmp.path().join("ok_child");
+        let ok_yaml = "\
+name: ok_child
+outputs:
+  - build/out.parquet
+steps:
+  - name: call_gc
+    op: run_protocol@1
+    with:
+      protocol: ../grandchild
+      outputs:
+        build/gc.parquet: build/gc.parquet
+  - name: combine
+    sql: models/combine.sql
+";
+        write_file(&ok_dir.join("arcform.yaml"), ok_yaml);
+        write_file(
+            &ok_dir.join("models/combine.sql"),
+            "CREATE TABLE staged AS SELECT * FROM read_parquet('models/../build/gc.parquet');\n\
+             COPY (SELECT * FROM staged JOIN read_csv('https://example.com/ref.csv') USING (id)) TO 'build/out.parquet' (FORMAT parquet);\n",
+        );
+        let ok_m = Manifest::from_yaml_str(ok_yaml).unwrap();
+        validate_child_containment(&ok_m, &ok_dir, "call_child").unwrap();
     }
 }

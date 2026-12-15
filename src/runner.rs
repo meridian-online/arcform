@@ -2266,8 +2266,9 @@ pub(crate) fn run_with_overrides_and_scrubber(
                                 force,
                                 publish,
                                 no_publish: overrides.no_publish,
-                                offline: assets.no_download
+                                offline: assets.offline
                                     || crate::local_assets::run_plan::offline_from_env(),
+                                assets,
                                 forwarded_secrets: &forwarded_secrets,
                                 secrets: &step_secrets,
                                 strip_env: &all_declared_secret_vars,
@@ -16831,6 +16832,9 @@ steps:
                 assert!(ctx.publish);
                 assert!(!ctx.no_publish);
                 assert!(ctx.offline);
+                assert!(ctx.assets.no_download);
+                assert!(ctx.assets.offline);
+                assert!(ctx.assets.verify_assets);
 
                 if ctx.step_name == "sub_one" && calls_ref.borrow().len() == 1 {
                     return Err(Error::ChildRunFailed {
@@ -16873,6 +16877,8 @@ steps:
                     true,
                     AssetRunOptions {
                         no_download: true,
+                        offline: true,
+                        verify_assets: true,
                         ..Default::default()
                     },
                     None,
@@ -16949,6 +16955,12 @@ steps:
                     "no_publish must force OpContext.publish=false"
                 );
                 assert!(ctx.no_publish);
+                assert!(ctx.assets.no_download);
+                assert!(!ctx.assets.offline);
+                assert_eq!(
+                    ctx.offline,
+                    crate::local_assets::run_plan::offline_from_env()
+                );
                 Err(Error::ChildRunFailed {
                     step: ctx.step_name.to_string(),
                     code: 7,
@@ -16978,7 +16990,10 @@ steps:
                     &[],
                     true,
                     false,
-                    AssetRunOptions::default(),
+                    AssetRunOptions {
+                        no_download: true,
+                        ..Default::default()
+                    },
                     None,
                     RunOverrides {
                         no_publish: true,
