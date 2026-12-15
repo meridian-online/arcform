@@ -950,7 +950,7 @@ pub fn run_with_overrides(
     // Plumbed here for the `run_protocol` operator, which passes `--source-dir` /
     // `ARC_SUBFLOW_SOURCE_DIR` so nested child runs resolve relative paths against their
     // original source directory rather than an isolated workspace copy.
-    let _effective_source_dir = overrides
+    let effective_source_dir = overrides
         .source_dir
         .clone()
         .or_else(|| {
@@ -1040,6 +1040,7 @@ pub fn run_with_overrides(
     let staleness = compute_staleness(
         &manifest,
         dir,
+        &effective_source_dir,
         state,
         &asset_graph,
         &all_produced,
@@ -1072,6 +1073,7 @@ pub fn run_with_overrides(
     // directory to put it in — a run without one behaves as every run did before the
     // cache existed, which is the comparison the cache is held to.
     let fetch_cache = crate::fetch_cache::FetchCache::from_env();
+    let forwarded_secrets = std::sync::Mutex::new(Vec::<String>::new());
     let mut succeeded = 0;
     let mut executed = 0;
     let mut skipped = 0;
@@ -1294,7 +1296,7 @@ pub fn run_with_overrides(
                 })?;
                 state::content_hash(&content)
             } else if step.op.is_some() {
-                op_config_hash(step)
+                op_config_hash(step, &effective_source_dir).unwrap_or_default()
             } else if step.command.is_some() {
                 command_config_hash(step)
             } else {
@@ -1521,12 +1523,13 @@ pub fn run_with_overrides(
                                 cache: fetch_cache.as_ref(),
                                 packs,
                                 step_name: &step.name,
-                                source_dir: dir,
-                                force: false,
-                                publish: false,
-                                no_publish: false,
-                                offline: false,
-                                forwarded_secrets: &std::sync::Mutex::new(Vec::new()),
+                                source_dir: &effective_source_dir,
+                                force,
+                                publish,
+                                no_publish: overrides.no_publish,
+                                offline: assets.no_download
+                                    || crate::local_assets::run_plan::offline_from_env(),
+                                forwarded_secrets: &forwarded_secrets,
                             };
                             let with = step.with.clone().unwrap_or(serde_yaml::Value::Null);
                             op.run(&with, &ctx)
@@ -1777,7 +1780,7 @@ pub fn run_with_overrides(
                                 check: check_section.take(),
                                 measure,
                                 packs: pack_usages,
-                                child_run: None,
+                                child_run: output.child_run,
                             },
                         );
                         break;
@@ -1791,6 +1794,26 @@ pub fn run_with_overrides(
                         });
                         // Continue to next attempt if retries remain and `retry.on`
                         // names this failure.
+                        if !retry {
+                            break;
+                        }
+                    }
+                    Err(Error::ChildRunFailed {
+                        code,
+                        message,
+                        child_run,
+                        retryable,
+                        ..
+                    }) => {
+                        let retry = retryable
+                            && effective_retry.is_some_and(|p| p.retries(Some(code), &message));
+                        last_error = Some(Error::ChildRunFailed {
+                            step: step.name.clone(),
+                            code,
+                            message,
+                            child_run,
+                            retryable,
+                        });
                         if !retry {
                             break;
                         }
@@ -1898,6 +1921,10 @@ pub fn run_with_overrides(
                 );
                 let _ = state.finish_run(&run_id, executed, "failed", total_retries);
                 stream.step(&step.name, "failed");
+                let child_run = match &err {
+                    Error::ChildRunFailed { child_run, .. } => child_run.as_deref().cloned(),
+                    _ => None,
+                };
                 step_outcomes.insert(
                     step.name.clone(),
                     contract::StepOutcome {
@@ -1912,7 +1939,7 @@ pub fn run_with_overrides(
                         check: step.is_check().then(|| check::not_run(step, &err)),
                         measure: None,
                         packs: Vec::new(),
-                        child_run: None,
+                        child_run,
                     },
                 );
                 return Err(err);
@@ -1988,37 +2015,7 @@ pub fn run_with_overrides(
             if let Some(ref failure_hook) = manifest.hooks.on_failure {
                 let mut failure_env = env_map.clone();
                 // Inject failure context env vars.
-                match e {
-                    Error::StepFailed { step, code, .. } => {
-                        failure_env.insert("ARC_FAILED_STEP".to_string(), step.clone());
-                        failure_env.insert("ARC_EXIT_CODE".to_string(), code.to_string());
-                    }
-                    Error::CheckFailed { step, .. } => {
-                        failure_env.insert("ARC_FAILED_STEP".to_string(), step.clone());
-                        failure_env.insert("ARC_EXIT_CODE".to_string(), "check".to_string());
-                    }
-                    Error::StepTimeout { step } => {
-                        failure_env.insert("ARC_FAILED_STEP".to_string(), step.clone());
-                        failure_env.insert("ARC_EXIT_CODE".to_string(), "timeout".to_string());
-                    }
-                    Error::PipelineTimeout { step, .. } => {
-                        failure_env.insert("ARC_FAILED_STEP".to_string(), step.clone());
-                        failure_env.insert("ARC_EXIT_CODE".to_string(), "timeout".to_string());
-                    }
-                    Error::ExtensionRefusedBeforeItRan {
-                        step: Some(step), ..
-                    }
-                    | Error::ExtensionPinRefusedBeforeItRan {
-                        step: Some(step), ..
-                    }
-                    | Error::SqlNotRead {
-                        step: Some(step), ..
-                    } => {
-                        failure_env.insert("ARC_FAILED_STEP".to_string(), step.clone());
-                        failure_env.insert("ARC_EXIT_CODE".to_string(), "refused".to_string());
-                    }
-                    _ => {}
-                }
+                inject_failure_env(&mut failure_env, e);
 
                 let hook_start = Instant::now();
                 if let Err(hook_err) = execute_hook(
@@ -2166,37 +2163,7 @@ pub fn run_with_overrides(
             Err(e) => {
                 exit_env.insert("ARC_PIPELINE_STATUS".to_string(), "failed".to_string());
                 // Inject failure context on failed status.
-                match e {
-                    Error::StepFailed { step, code, .. } => {
-                        exit_env.insert("ARC_FAILED_STEP".to_string(), step.clone());
-                        exit_env.insert("ARC_EXIT_CODE".to_string(), code.to_string());
-                    }
-                    Error::CheckFailed { step, .. } => {
-                        exit_env.insert("ARC_FAILED_STEP".to_string(), step.clone());
-                        exit_env.insert("ARC_EXIT_CODE".to_string(), "check".to_string());
-                    }
-                    Error::StepTimeout { step } => {
-                        exit_env.insert("ARC_FAILED_STEP".to_string(), step.clone());
-                        exit_env.insert("ARC_EXIT_CODE".to_string(), "timeout".to_string());
-                    }
-                    Error::PipelineTimeout { step, .. } => {
-                        exit_env.insert("ARC_FAILED_STEP".to_string(), step.clone());
-                        exit_env.insert("ARC_EXIT_CODE".to_string(), "timeout".to_string());
-                    }
-                    Error::ExtensionRefusedBeforeItRan {
-                        step: Some(step), ..
-                    }
-                    | Error::ExtensionPinRefusedBeforeItRan {
-                        step: Some(step), ..
-                    }
-                    | Error::SqlNotRead {
-                        step: Some(step), ..
-                    } => {
-                        exit_env.insert("ARC_FAILED_STEP".to_string(), step.clone());
-                        exit_env.insert("ARC_EXIT_CODE".to_string(), "refused".to_string());
-                    }
-                    _ => {}
-                }
+                inject_failure_env(&mut exit_env, e);
             }
         }
 
@@ -2268,7 +2235,12 @@ pub fn run_with_overrides(
                 &runs_dir,
                 &run_id,
                 uploads,
-                &record_secrets(&manifest, &dotenv_vars),
+                &{
+                    let forwarded = forwarded_secrets
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    record_secrets(&manifest, &dotenv_vars, &forwarded)
+                },
                 manifest.check_samples,
             ),
         ) {
@@ -2352,6 +2324,51 @@ pub fn run_with_overrides(
             Ok(())
         }
         Err(e) => Err(e),
+    }
+}
+
+/// Populate `ARC_FAILED_STEP` and `ARC_EXIT_CODE` on hook environments when a step fails.
+fn inject_failure_env(env: &mut HashMap<String, String>, err: &Error) {
+    match err {
+        Error::StepFailed { step, code, .. } => {
+            env.insert("ARC_FAILED_STEP".to_string(), step.clone());
+            env.insert("ARC_EXIT_CODE".to_string(), code.to_string());
+        }
+        Error::ChildRunFailed {
+            step,
+            code,
+            child_run,
+            ..
+        } => {
+            env.insert("ARC_FAILED_STEP".to_string(), step.clone());
+            let exit_code = if child_run.as_ref().is_some_and(|c| c.checks.failed > 0) {
+                "check".to_string()
+            } else {
+                code.to_string()
+            };
+            env.insert("ARC_EXIT_CODE".to_string(), exit_code);
+        }
+        Error::CheckFailed { step, .. } => {
+            env.insert("ARC_FAILED_STEP".to_string(), step.clone());
+            env.insert("ARC_EXIT_CODE".to_string(), "check".to_string());
+        }
+        Error::StepTimeout { step } | Error::PipelineTimeout { step, .. } => {
+            env.insert("ARC_FAILED_STEP".to_string(), step.clone());
+            env.insert("ARC_EXIT_CODE".to_string(), "timeout".to_string());
+        }
+        Error::ExtensionRefusedBeforeItRan {
+            step: Some(step), ..
+        }
+        | Error::ExtensionPinRefusedBeforeItRan {
+            step: Some(step), ..
+        }
+        | Error::SqlNotRead {
+            step: Some(step), ..
+        } => {
+            env.insert("ARC_FAILED_STEP".to_string(), step.clone());
+            env.insert("ARC_EXIT_CODE".to_string(), "refused".to_string());
+        }
+        _ => {}
     }
 }
 
@@ -2446,7 +2463,11 @@ fn send_notify(
 /// dotenv value whose name looks secret. An endpoint, region or account id is not
 /// one, and nor is an ordinary dotenv param, which the public copy redacts anyway.
 #[cfg(feature = "http-fetch")]
-fn record_secrets(manifest: &Manifest, dotenv: &HashMap<String, String>) -> Vec<String> {
+fn record_secrets(
+    manifest: &Manifest,
+    dotenv: &HashMap<String, String>,
+    forwarded: &[String],
+) -> Vec<String> {
     let mut out: Vec<String> = dotenv
         .iter()
         .filter(|(name, _)| contract::is_secret_key(name))
@@ -2475,6 +2496,7 @@ fn record_secrets(manifest: &Manifest, dotenv: &HashMap<String, String>) -> Vec<
             out.extend(value);
         }
     }
+    out.extend(forwarded.iter().cloned());
     out.sort();
     out.dedup();
     out
@@ -2675,17 +2697,31 @@ fn public_record(
     // names stay, so a reader still sees what the check selected. A check's error is
     // DuckDB's own message, which can quote the data it failed on (`Could not convert
     // string '…'`), so it never leaves the machine either: the local record keeps it.
+    let scrub_check = |check: &mut serde_json::Map<String, serde_json::Value>| {
+        if !check_samples {
+            check.insert("sample".to_string(), serde_json::json!([]));
+        }
+        if check.get("error").is_some_and(|e| !e.is_null()) {
+            check.insert(
+                "error".to_string(),
+                serde_json::Value::String(PUBLISHED_CHECK_ERROR.to_string()),
+            );
+        }
+    };
     if let Some(steps) = record.get_mut("steps").and_then(|s| s.as_array_mut()) {
         for step in steps {
             if let Some(check) = step.get_mut("check").and_then(|c| c.as_object_mut()) {
-                if !check_samples {
-                    check.insert("sample".to_string(), serde_json::json!([]));
-                }
-                if check.get("error").is_some_and(|e| !e.is_null()) {
-                    check.insert(
-                        "error".to_string(),
-                        serde_json::Value::String(PUBLISHED_CHECK_ERROR.to_string()),
-                    );
+                scrub_check(check);
+            }
+            if let Some(flagged) = step
+                .get_mut("child_run")
+                .and_then(|cr| cr.get_mut("flagged_checks"))
+                .and_then(|fc| fc.as_array_mut())
+            {
+                for check in flagged {
+                    if let Some(check) = check.as_object_mut() {
+                        scrub_check(check);
+                    }
                 }
             }
         }
@@ -2798,6 +2834,7 @@ fn precondition_skip_reason(preconditions: &[Precondition]) -> SkipReason {
 fn compute_staleness(
     manifest: &Manifest,
     dir: &Path,
+    source_dir: &Path,
     state: &dyn StateBackend,
     asset_graph: &AssetGraph,
     all_produced: &std::collections::HashSet<String>,
@@ -2862,8 +2899,15 @@ fn compute_staleness(
         // step used to reach NONE of these — it returned above on its preconditions alone
         // — so a precondition-gated one skipped while the artifact it produced was
         // rewritten underneath it and while its own command line was edited.
-        let mut hash_check =
-            is_hash_stale(step, dir, state, asset_graph, all_produced, env.is_some())?;
+        let mut hash_check = is_hash_stale(
+            step,
+            dir,
+            source_dir,
+            state,
+            asset_graph,
+            all_produced,
+            env.is_some(),
+        )?;
         let mut param_undecided = false;
         // Config and outputs hold: a pack or referenced parameter may still have moved.
         if hash_check != HashCheck::Stale
@@ -3080,6 +3124,7 @@ fn would_run_with(
     let available_params = resolve_available_params(&manifest.params, &dotenv_vars, cli_params);
     let staleness = compute_staleness(
         manifest,
+        dir,
         dir,
         &snapshot,
         asset_graph,
@@ -3391,17 +3436,28 @@ fn command_config_hash(step: &crate::manifest::Step) -> String {
     state::content_hash(step.command.as_deref().unwrap_or_default().as_bytes())
 }
 
-/// Staleness hash for an `op:` step: the operator reference plus its serialized `with:`
-/// config. An op step re-runs when either changes and skips when neither does — the same
-/// cache-correctness a SQL step gets from its file hash, stored in the same state column.
-fn op_config_hash(step: &crate::manifest::Step) -> String {
-    let op = step.op.as_deref().unwrap_or_default();
+/// Staleness hash for an `op:` step: the operator reference, its serialized `with:`
+/// config, and any [`operator::ExtraConfigHash::Digest`] resolved against `source_dir`.
+/// Returns `None` when the operator reports [`operator::ExtraConfigHash::AlwaysStale`],
+/// forcing unconditional staleness.
+fn op_config_hash(step: &crate::manifest::Step, source_dir: &Path) -> Option<String> {
+    let op = step.op.as_deref()?;
+    let resolved = operator::resolve(op).ok()?;
+    let with_val = step.with.as_ref().unwrap_or(&serde_yaml::Value::Null);
     let with = step
         .with
         .as_ref()
         .and_then(|v| serde_yaml::to_string(v).ok())
         .unwrap_or_default();
-    state::content_hash(format!("{}\n{}", op, with).as_bytes())
+    match resolved.extra_config_hash(with_val, source_dir) {
+        operator::ExtraConfigHash::AlwaysStale => None,
+        operator::ExtraConfigHash::Digest(d) => {
+            Some(state::content_hash(format!("{op}\n{with}\n{d}").as_bytes()))
+        }
+        operator::ExtraConfigHash::None => {
+            Some(state::content_hash(format!("{op}\n{with}").as_bytes()))
+        }
+    }
 }
 
 /// Parse `--param KEY=VALUE` flags into (key, value) pairs.
@@ -3728,6 +3784,7 @@ enum HashCheck {
 fn is_hash_stale(
     step: &crate::manifest::Step,
     dir: &Path,
+    source_dir: &Path,
     state: &dyn StateBackend,
     asset_graph: &AssetGraph,
     all_produced: &std::collections::HashSet<String>,
@@ -3756,8 +3813,9 @@ fn is_hash_stale(
             }
 
             let config_stale = if step.op.is_some() {
-                // Op step — config hash (operator ref + serialized `with:`).
-                op_config_hash(step) != prior_state.sql_hash
+                // Op step — config hash (operator ref + serialized `with:` + extra config hash).
+                // `None` (`AlwaysStale`) forces unconditional staleness.
+                op_config_hash(step, source_dir).is_none_or(|h| h != prior_state.sql_hash)
             } else if step.command.is_some() {
                 // Command step — the command line itself. See `command_config_hash`
                 // for why the first run after this landed re-runs each one once.
@@ -3842,11 +3900,12 @@ fn all_produced_assets(asset_graph: &AssetGraph) -> std::collections::HashSet<St
         .collect()
 }
 
-/// Whether `step` is an operator that runs on every run (`Operator::always_runs`).
+/// Whether `step` is an operator that runs on every run (`Operator::always_runs_for`).
 fn always_runs(step: &crate::manifest::Step) -> bool {
+    let with = step.with.as_ref().unwrap_or(&serde_yaml::Value::Null);
     step.op
         .as_deref()
-        .is_some_and(|op| operator::resolve(op).is_ok_and(|o| o.always_runs()))
+        .is_some_and(|op| operator::resolve(op).is_ok_and(|o| o.always_runs_for(with)))
 }
 
 /// Whether `step` is a publishing operator (`Operator::publishes`).
@@ -4779,7 +4838,8 @@ mod run_log_upload_tests {
         .iter()
         .map(|(k, v)| (k.to_string(), v.to_string()))
         .collect();
-        let secrets = record_secrets(&manifest, &dotenv);
+        let secrets = record_secrets(&manifest, &dotenv, &["fwd-secret-val".to_string()]);
+        assert!(secrets.contains(&"fwd-secret-val".to_string()));
         assert!(secrets.contains(&"AKIAEXAMPLEKEY1".to_string()));
         assert!(secrets.contains(&"wJalrXUtnFEMI-secret".to_string()));
         assert!(secrets.contains(&"token-value-123".to_string()));
@@ -4977,6 +5037,120 @@ mod run_log_upload_tests {
         .to_string();
         assert!(e.contains("home directory"), "{e}");
         assert!(store.get("runs/r2.json").unwrap().is_none());
+    }
+
+    #[test]
+    fn public_record_scrubs_child_flagged_checks_and_forwarded_secrets() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = std::env::var("HOME").unwrap();
+        let forwarded_secret = "fwd-secret-value-9876".to_string();
+
+        // 1. check_samples=false empties child_run.flagged_checks[*].sample while keeping
+        //    sample_columns, replaces non-null error with PUBLISHED_CHECK_ERROR, and lets
+        //    relative log_path pass.
+        let record_with_child = serde_json::json!({
+            "steps": [{
+                "name": "run_child",
+                "child_run": {
+                    "protocol": "../child",
+                    "protocol_name": "child",
+                    "revision": null,
+                    "source_hash": "abc",
+                    "run_id": "r1",
+                    "log_path": "build/.arcform/subflows/run_child-123/work/build/.arcform/runs/r1.json",
+                    "outcome": "error",
+                    "checks": {"passed": 1, "warned": 1, "failed": 1},
+                    "flagged_checks": [
+                        {
+                            "name": "bad_rows",
+                            "risk": "secret rows",
+                            "severity": "warn",
+                            "success": false,
+                            "rows_returned": 1,
+                            "sample": [[forwarded_secret]],
+                            "sample_columns": ["secret_col"],
+                            "error": null
+                        },
+                        {
+                            "name": "broken_query",
+                            "risk": "query broke",
+                            "severity": "error",
+                            "success": false,
+                            "rows_returned": 0,
+                            "sample": [],
+                            "sample_columns": [],
+                            "error": format!("Conversion Error: reading {home}/private.csv")
+                        }
+                    ],
+                    "failed_step": "broken_query"
+                }
+            }]
+        })
+        .to_string();
+
+        let scrubbed = public_record(
+            record_with_child.as_bytes(),
+            dir.path(),
+            std::slice::from_ref(&forwarded_secret),
+            false,
+        )
+        .unwrap();
+        let scrubbed_text = String::from_utf8(scrubbed.clone()).unwrap();
+        assert!(
+            !scrubbed_text.contains(&forwarded_secret),
+            "{scrubbed_text}"
+        );
+        assert!(!scrubbed_text.contains(&home), "{scrubbed_text}");
+        let v: serde_json::Value = serde_json::from_slice(&scrubbed).unwrap();
+        let flagged = v["steps"][0]["child_run"]["flagged_checks"]
+            .as_array()
+            .unwrap();
+        assert_eq!(flagged[0]["sample"], serde_json::json!([]));
+        assert_eq!(
+            flagged[0]["sample_columns"],
+            serde_json::json!(["secret_col"])
+        );
+        assert_eq!(
+            flagged[1]["error"],
+            "the check's query did not run; the local run log holds DuckDB's message"
+        );
+        assert_eq!(
+            v["steps"][0]["child_run"]["log_path"],
+            "build/.arcform/subflows/run_child-123/work/build/.arcform/runs/r1.json"
+        );
+
+        // 2. When check_samples=true, a forwarded secret remaining in child_run.flagged_checks[*].sample
+        //    is caught and refused without leaking the secret.
+        let err = public_record(
+            record_with_child.as_bytes(),
+            dir.path(),
+            std::slice::from_ref(&forwarded_secret),
+            true,
+        )
+        .unwrap_err();
+        assert!(err.contains("credential"), "{err}");
+        assert!(!err.contains(&forwarded_secret), "{err}");
+
+        // 3. A $HOME path inside child_run.log_path is caught and refused.
+        let home_log = serde_json::json!({
+            "steps": [{
+                "name": "run_child",
+                "child_run": {
+                    "protocol": "../child",
+                    "protocol_name": "child",
+                    "revision": null,
+                    "source_hash": "abc",
+                    "run_id": "r1",
+                    "log_path": format!("{home}/elsewhere/run.json"),
+                    "outcome": "success",
+                    "checks": {"passed": 0, "warned": 0, "failed": 0},
+                    "flagged_checks": []
+                }
+            }]
+        })
+        .to_string();
+        let home_err = public_record(home_log.as_bytes(), dir.path(), &[], false).unwrap_err();
+        assert!(home_err.contains("home directory"), "{home_err}");
     }
 }
 
@@ -12515,7 +12689,7 @@ steps:
             state
                 .record_step(
                     &step.name,
-                    &op_config_hash(step),
+                    &op_config_hash(step, dir).unwrap_or_default(),
                     &artifact,
                     "",
                     "",
@@ -12587,6 +12761,7 @@ steps:
         let staleness = compute_staleness(
             &manifest,
             dir.path(),
+            dir.path(),
             &state,
             &asset_graph,
             &all_produced,
@@ -12621,6 +12796,7 @@ steps:
         let env = HashMap::new();
         compute_staleness(
             &manifest,
+            dir,
             dir,
             state,
             &asset_graph,
@@ -14381,5 +14557,583 @@ steps:
             "must not create a cyclic symlink at build/parts"
         );
         assert!(engine2.calls.borrow().is_empty());
+    }
+
+    #[test]
+    fn runner_does_not_retry_non_retryable_child_check_failure_and_records_child_run() {
+        let tmp = tempfile::tempdir().unwrap();
+        let child = tmp.path().join("child");
+        fs::create_dir_all(&child).unwrap();
+        setup_project(
+            &child,
+            "name: child\nsteps:\n  - name: c\n    command: echo ok\n",
+            &[],
+        );
+        let parent = tmp.path().join("parent");
+        fs::create_dir_all(&parent).unwrap();
+        setup_project(
+            &parent,
+            "\
+name: parent
+db: build/parent.duckdb
+defaults:
+  retry:
+    max_attempts: 3
+    backoff_sec: 0.0
+hooks:
+  on_failure:
+    name: fail_hook
+    command: echo failed_hook
+  on_exit:
+    name: exit_hook
+    command: echo exit_hook
+steps:
+  - name: sub
+    op: run_protocol@1
+    with:
+      protocol: ../child
+",
+            &[],
+        );
+
+        let child_check = contract::CheckSection {
+            name: "no_dups".to_string(),
+            risk: "duplicate ids".to_string(),
+            severity: "error".to_string(),
+            success: false,
+            rows_returned: 4,
+            sample: Vec::new(),
+            sample_columns: Vec::new(),
+            error: None,
+        };
+        let child_info = contract::ChildRunInfo {
+            protocol: "../child".to_string(),
+            protocol_name: "child".to_string(),
+            revision: None,
+            source_hash: "deadbeef".to_string(),
+            run_id: "child-run-1".to_string(),
+            log_path: "build/.arcform/subflows/sub-123/work/build/.arcform/runs/child-run-1.json"
+                .to_string(),
+            outcome: "error".to_string(),
+            checks: contract::ChecksSummary {
+                passed: 1,
+                warned: 1,
+                failed: 1,
+            },
+            flagged_checks: vec![child_check],
+            failed_step: Some("no_dups".to_string()),
+        };
+
+        let attempts_observed = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        let attempts_clone = std::rc::Rc::clone(&attempts_observed);
+        let info_clone = child_info.clone();
+
+        let engine = MockEngine::new();
+        let state = MockStateBackend::new();
+        let err = crate::operator::test_run_hook::with(
+            move |_with, ctx| {
+                attempts_clone.set(attempts_clone.get() + 1);
+                assert_eq!(ctx.step_name, "sub");
+                Err(Error::ChildRunFailed {
+                    step: ctx.step_name.to_string(),
+                    code: 2,
+                    message: "child check failed".to_string(),
+                    child_run: Some(Box::new(info_clone.clone())),
+                    retryable: false,
+                })
+            },
+            || run(&parent, &engine, &state, false),
+        )
+        .unwrap_err();
+
+        assert!(matches!(err, Error::ChildRunFailed { .. }), "{err:?}");
+        assert_eq!(
+            attempts_observed.get(),
+            1,
+            "non-retryable child check failure must run only once despite defaults.retry"
+        );
+
+        // Run contract records StepEntry.child_run and folds child checks into parent.run.checks.
+        let contract_raw =
+            fs::read_to_string(parent.join("build/.arcform/runs/run-1.json")).unwrap();
+        let run_contract: contract::Contract = serde_json::from_str(&contract_raw).unwrap();
+        assert_eq!(run_contract.run.outcome, "error");
+        assert_eq!(run_contract.steps[0].attempts, 1);
+        assert_eq!(run_contract.steps[0].status.state, "failed");
+        assert_eq!(
+            run_contract.steps[0].child_run.as_ref(),
+            Some(&child_info),
+            "StepEntry.child_run must record the child run summary on failure"
+        );
+        assert_eq!(
+            run_contract.run.checks,
+            contract::ChecksSummary {
+                passed: 1,
+                warned: 1,
+                failed: 1,
+            },
+            "parent.run.checks must fold child checks"
+        );
+
+        // .jsonl stream contains failed step and run_complete error.
+        let jsonl = fs::read_to_string(parent.join("build/.arcform/runs/run-1.jsonl")).unwrap();
+        let lines: Vec<serde_json::Value> = jsonl
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert!(
+            lines
+                .iter()
+                .any(|l| l["step"] == "sub" && l["state"] == "failed"),
+            "{lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l["event"] == "run_complete" && l["outcome"] == "error"),
+            "{lines:?}"
+        );
+
+        // Step state in DuckDB state backend records StepStatus::Failed.
+        assert_eq!(
+            state.get_step_state("sub").unwrap().map(|s| s.status),
+            Some(StepStatus::Failed)
+        );
+
+        // on_failure and on_exit receive ARC_FAILED_STEP=sub and ARC_EXIT_CODE=check.
+        let calls = engine.calls.borrow();
+        for cmd_name in ["echo failed_hook", "echo exit_hook"] {
+            let env = calls
+                .iter()
+                .find_map(|c| match c {
+                    MockCall::Command { command, env, .. } if command == cmd_name => Some(env),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("expected hook command {cmd_name}"));
+            assert_eq!(env.get("ARC_FAILED_STEP").map(String::as_str), Some("sub"));
+            assert_eq!(env.get("ARC_EXIT_CODE").map(String::as_str), Some("check"));
+        }
+    }
+
+    #[test]
+    fn runner_always_runs_for_and_extra_config_hash_always_stale() {
+        let tmp = tempfile::tempdir().unwrap();
+        let child = tmp.path().join("child");
+        fs::create_dir_all(&child).unwrap();
+        setup_project(
+            &child,
+            "name: child\noutputs:\n  - build/child.txt\nsteps:\n  - name: s\n    sql: models/s.sql\n",
+            &[("models/s.sql", "SELECT 1;\n")],
+        );
+        let parent = tmp.path().join("parent");
+        fs::create_dir_all(&parent).unwrap();
+        setup_project(
+            &parent,
+            "\
+name: parent
+steps:
+  - name: check_only
+    op: run_protocol@1
+    with:
+      protocol: ../child
+  - name: publisher
+    op: run_protocol@1
+    with:
+      protocol: ../child
+      allow_publish: true
+      outputs:
+        build/child.txt: build/pub.txt
+  - name: producer
+    op: run_protocol@1
+    with:
+      protocol: ../child
+      outputs:
+        build/child.txt: build/prod.txt
+  - name: registry_producer
+    op: run_protocol@1
+    with:
+      protocol: acme/child@v1.0.0
+      outputs:
+        build/child.txt: build/reg.txt
+",
+            &[
+                ("build/pub.txt", "pub"),
+                ("build/prod.txt", "prod"),
+                ("build/reg.txt", "reg"),
+            ],
+        );
+
+        let manifest = crate::manifest::Manifest::load(&parent).unwrap();
+        let graph = AssetGraph::build(&manifest, &parent);
+        let all_produced = all_produced_assets(&graph);
+        let check_only = &manifest.steps[0];
+        let publisher = &manifest.steps[1];
+        let producer = &manifest.steps[2];
+        let registry_producer = &manifest.steps[3];
+
+        // always_runs_for controls always_runs() and step_can_skip().
+        assert!(always_runs(check_only));
+        assert!(!step_can_skip(check_only));
+        assert!(always_runs(publisher));
+        assert!(!step_can_skip(publisher));
+        assert!(!always_runs(producer));
+        assert!(step_can_skip(producer));
+        assert!(!always_runs(registry_producer));
+        assert!(step_can_skip(registry_producer));
+
+        // Record a settled prior run for every step.
+        let state = MockStateBackend::new();
+        for step in &manifest.steps {
+            let artifact = produced_artifact_hash(
+                step,
+                &parent,
+                &graph,
+                &all_produced,
+                Unreadable::for_step(step),
+            )
+            .unwrap();
+            let config = op_config_hash(step, &parent).unwrap_or_default();
+            state
+                .record_step(
+                    &step.name,
+                    &config,
+                    &artifact,
+                    "",
+                    "",
+                    "",
+                    "",
+                    StepStatus::Success,
+                )
+                .unwrap();
+        }
+
+        let env = HashMap::new();
+        let staleness = compute_staleness(
+            &manifest,
+            &parent,
+            &parent,
+            &state,
+            &graph,
+            &all_produced,
+            false,
+            Some(&env),
+            &env,
+            &PackPlan::default(),
+        )
+        .unwrap();
+
+        assert!(staleness.stale.contains("check_only"));
+        assert!(staleness.stale.contains("publisher"));
+        assert!(
+            !staleness.stale.contains("producer"),
+            "data-producing local child with unchanged tree and output should skip"
+        );
+        assert!(
+            staleness.stale.contains("registry_producer"),
+            "ExtraConfigHash::AlwaysStale must force staleness even with matching prior state"
+        );
+
+        // When dir != source_dir (isolated workspace mirror), is_hash_stale resolves child
+        // against source_dir (`&parent`), not `dir`.
+        let mirror_work = tmp.path().join("mirror/subflow/work");
+        fs::create_dir_all(mirror_work.join("build")).unwrap();
+        fs::write(mirror_work.join("build/prod.txt"), "prod").unwrap();
+        assert_eq!(
+            is_hash_stale(
+                producer,
+                &mirror_work,
+                &parent,
+                &state,
+                &graph,
+                &all_produced,
+                true,
+            )
+            .unwrap(),
+            HashCheck::Fresh,
+            "is_hash_stale must resolve relative child protocol against source_dir"
+        );
+
+        // Editing the child's SQL file invalidates the transitive Digest and forces staleness.
+        fs::write(child.join("models/s.sql"), "SELECT 2;\n").unwrap();
+        assert_eq!(
+            is_hash_stale(
+                producer,
+                &mirror_work,
+                &parent,
+                &state,
+                &graph,
+                &all_produced,
+                true,
+            )
+            .unwrap(),
+            HashCheck::Stale
+        );
+    }
+
+    #[test]
+    fn runner_retries_retryable_child_failure_passes_real_context_and_folds_checks_on_success() {
+        let tmp = tempfile::tempdir().unwrap();
+        let child = tmp.path().join("child");
+        fs::create_dir_all(&child).unwrap();
+        setup_project(
+            &child,
+            "name: child\noutputs:\n  - build/child.txt\nsteps:\n  - name: c\n    command: echo ok\n",
+            &[],
+        );
+        let orig_source = tmp.path().join("orig_parent");
+        fs::create_dir_all(&orig_source).unwrap();
+        let parent = tmp.path().join("parent");
+        fs::create_dir_all(&parent).unwrap();
+        setup_project(
+            &parent,
+            "\
+name: parent
+db: build/parent.duckdb
+defaults:
+  retry:
+    max_attempts: 2
+    backoff_sec: 0.0
+steps:
+  - name: sub_one
+    op: run_protocol@1
+    with:
+      protocol: ../child
+      outputs:
+        build/child.txt: build/out1.txt
+  - name: sub_two
+    op: run_protocol@1
+    with:
+      protocol: ../child
+      outputs:
+        build/child.txt: build/out2.txt
+",
+            &[("build/out1.txt", "1"), ("build/out2.txt", "2")],
+        );
+
+        let warn_check = contract::CheckSection {
+            name: "warn_rows".to_string(),
+            risk: "soft warning".to_string(),
+            severity: "warn".to_string(),
+            success: false,
+            rows_returned: 2,
+            sample: Vec::new(),
+            sample_columns: Vec::new(),
+            error: None,
+        };
+        let ok_info = contract::ChildRunInfo {
+            protocol: "../child".to_string(),
+            protocol_name: "child".to_string(),
+            revision: None,
+            source_hash: "h".to_string(),
+            run_id: "child-ok".to_string(),
+            log_path: "build/.arcform/subflows/sub_one/work/build/.arcform/runs/child-ok.json"
+                .to_string(),
+            outcome: "success".to_string(),
+            checks: contract::ChecksSummary {
+                passed: 2,
+                warned: 1,
+                failed: 0,
+            },
+            flagged_checks: vec![warn_check],
+            failed_step: None,
+        };
+
+        // 1. Retryable ChildRunFailed on attempt 1 retries, succeeds on attempt 2, shares one
+        //    forwarded_secrets Mutex across steps, passes real OpContext flags, and triggers
+        //    ChecksWarned under fail_on_warn=true.
+        let calls = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+        let calls_ref = std::rc::Rc::clone(&calls);
+        let orig_source_expected = orig_source.clone();
+        let ok_info_clone = ok_info.clone();
+
+        let engine = MockEngine::new();
+        let state = MockStateBackend::new();
+        let err = crate::operator::test_run_hook::with(
+            move |_with, ctx| {
+                calls_ref.borrow_mut().push(ctx.step_name.to_string());
+                assert_eq!(ctx.source_dir, orig_source_expected.as_path());
+                assert!(ctx.force);
+                assert!(ctx.publish);
+                assert!(!ctx.no_publish);
+                assert!(ctx.offline);
+
+                if ctx.step_name == "sub_one" && calls_ref.borrow().len() == 1 {
+                    return Err(Error::ChildRunFailed {
+                        step: ctx.step_name.to_string(),
+                        code: 7,
+                        message: "transient child error".to_string(),
+                        child_run: None,
+                        retryable: true,
+                    });
+                }
+                let mut guard = ctx.forwarded_secrets.lock().unwrap();
+                if ctx.step_name == "sub_one" {
+                    guard.push("forwarded-secret-123".to_string());
+                    return Ok(crate::engine::StepOutput {
+                        stderr: String::new(),
+                        stdout: None,
+                        report: None,
+                        child_run: Some(ok_info_clone.clone()),
+                    });
+                }
+                assert!(
+                    guard.contains(&"forwarded-secret-123".to_string()),
+                    "forwarded_secrets must persist across steps in one run: {guard:?}"
+                );
+                Ok(crate::engine::StepOutput {
+                    stderr: String::new(),
+                    stdout: None,
+                    report: None,
+                    child_run: None,
+                })
+            },
+            || {
+                run_with_overrides(
+                    &parent,
+                    &engine,
+                    &state,
+                    true,
+                    &[],
+                    true,
+                    true,
+                    AssetRunOptions {
+                        no_download: true,
+                        ..Default::default()
+                    },
+                    None,
+                    RunOverrides {
+                        source_dir: Some(orig_source.clone()),
+                        ..Default::default()
+                    },
+                )
+            },
+        )
+        .unwrap_err();
+
+        assert!(
+            matches!(err, Error::ChecksWarned { warned: 1 }),
+            "child warned check must trigger --fail-on-warn: {err:?}"
+        );
+        assert_eq!(
+            calls.borrow().as_slice(),
+            &["sub_one", "sub_one", "sub_two"]
+        );
+
+        let contract_raw =
+            fs::read_to_string(parent.join("build/.arcform/runs/run-1.json")).unwrap();
+        let run_contract: contract::Contract = serde_json::from_str(&contract_raw).unwrap();
+        assert_eq!(run_contract.run.outcome, "success");
+        assert_eq!(run_contract.steps[0].attempts, 2);
+        assert_eq!(run_contract.steps[0].child_run.as_ref(), Some(&ok_info));
+        assert_eq!(
+            run_contract.run.checks,
+            contract::ChecksSummary {
+                passed: 2,
+                warned: 1,
+                failed: 0,
+            }
+        );
+
+        // 2. When no_publish=true overrides publish=true, OpContext sees publish=false and no_publish=true.
+        //    And when retryable ChildRunFailed exhausts retries with checks.failed == 0,
+        //    on_failure/on_exit receive ARC_EXIT_CODE=<code> (not "check").
+        let parent2 = tmp.path().join("parent2");
+        fs::create_dir_all(&parent2).unwrap();
+        setup_project(
+            &parent2,
+            "\
+name: parent2
+db: build/parent2.duckdb
+defaults:
+  retry:
+    max_attempts: 2
+    backoff_sec: 0.0
+hooks:
+  on_failure:
+    name: fail_hook
+    command: echo fail_hook
+  on_exit:
+    name: exit_hook
+    command: echo exit_hook
+steps:
+  - name: reg_sub
+    op: run_protocol@1
+    with:
+      protocol: acme/child@v1.0.0
+      outputs:
+        build/child.txt: build/out.txt
+",
+            &[("build/out.txt", "x")],
+        );
+        let engine2 = MockEngine::new();
+        let state2 = MockStateBackend::new();
+        let err2 = crate::operator::test_run_hook::with(
+            move |_with, ctx| {
+                assert!(
+                    !ctx.publish,
+                    "no_publish must force OpContext.publish=false"
+                );
+                assert!(ctx.no_publish);
+                Err(Error::ChildRunFailed {
+                    step: ctx.step_name.to_string(),
+                    code: 7,
+                    message: "exhausted retryable child failure".to_string(),
+                    child_run: Some(Box::new(contract::ChildRunInfo {
+                        protocol: "acme/child@v1.0.0".to_string(),
+                        protocol_name: "child".to_string(),
+                        revision: None,
+                        source_hash: "h".to_string(),
+                        run_id: "c1".to_string(),
+                        log_path: "build/.arcform/subflows/reg/work/build/.arcform/runs/c1.json"
+                            .to_string(),
+                        outcome: "error".to_string(),
+                        checks: contract::ChecksSummary::default(),
+                        flagged_checks: Vec::new(),
+                        failed_step: Some("s".to_string()),
+                    })),
+                    retryable: true,
+                })
+            },
+            || {
+                run_with_overrides(
+                    &parent2,
+                    &engine2,
+                    &state2,
+                    false,
+                    &[],
+                    true,
+                    false,
+                    AssetRunOptions::default(),
+                    None,
+                    RunOverrides {
+                        no_publish: true,
+                        ..Default::default()
+                    },
+                )
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err2, Error::ChildRunFailed { code: 7, .. }));
+        let step_state = state2.get_step_state("reg_sub").unwrap().unwrap();
+        assert_eq!(step_state.status, StepStatus::Failed);
+        assert_eq!(
+            step_state.sql_hash, "",
+            "AlwaysStale op_config_hash must store empty sql_hash"
+        );
+        let calls2 = engine2.calls.borrow();
+        for cmd_name in ["echo fail_hook", "echo exit_hook"] {
+            let env = calls2
+                .iter()
+                .find_map(|c| match c {
+                    MockCall::Command { command, env, .. } if command == cmd_name => Some(env),
+                    _ => None,
+                })
+                .unwrap();
+            assert_eq!(
+                env.get("ARC_FAILED_STEP").map(String::as_str),
+                Some("reg_sub")
+            );
+            assert_eq!(env.get("ARC_EXIT_CODE").map(String::as_str), Some("7"));
+        }
     }
 }

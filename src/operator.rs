@@ -38,6 +38,8 @@ mod pack_probe;
 #[cfg(test)]
 mod reference;
 mod run_protocol;
+#[cfg(test)]
+pub(crate) use run_protocol::test_run_hook;
 
 /// Assets an operator step reads and produces — merged into the [`crate::asset::AssetGraph`]
 /// exactly as SQL introspection and command `produces`/`depends_on` are.
@@ -139,7 +141,6 @@ pub struct OpContext<'a> {
 }
 
 /// Additional staleness digest beyond an operator's reference and serialized `with:`.
-#[allow(dead_code)] // Consumed when the runner hashes step inputs for staleness.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExtraConfigHash {
     None,
@@ -193,13 +194,11 @@ pub trait Operator: Sync {
     }
 
     /// Whether the step runs on every run for the given `with:` configuration.
-    #[allow(dead_code)]
     fn always_runs_for(&self, _with: &Value) -> bool {
         self.always_runs()
     }
 
     /// Additional staleness digest beyond `op` and serialized `with:`, resolved against `source_dir`.
-    #[allow(dead_code)]
     fn extra_config_hash(&self, _with: &Value, _source_dir: &Path) -> ExtraConfigHash {
         ExtraConfigHash::None
     }

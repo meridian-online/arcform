@@ -203,6 +203,10 @@ impl Operator for RunProtocol {
     }
 
     fn run(&self, with: &Value, ctx: &OpContext) -> Result<StepOutput> {
+        #[cfg(test)]
+        if test_run_hook::is_set() {
+            return test_run_hook::run(with, ctx);
+        }
         let cfg = RunProtocolConfig::parse_and_validate(with)?;
         let proto_ref = parse_protocol_ref(&cfg.protocol)?;
         let resolved = resolve_protocol(&proto_ref, ctx.source_dir)?;
@@ -899,6 +903,55 @@ pub(crate) fn plan(with: &Value, dir: &Path) -> Result<serde_json::Value> {
         "outputs": outputs,
         "secrets": cfg.secrets,
     }))
+}
+
+#[cfg(test)]
+pub(crate) mod test_run_hook {
+    use std::cell::RefCell;
+
+    use serde_yaml::Value;
+
+    use super::OpContext;
+    use crate::engine::StepOutput;
+    use crate::error::Result;
+
+    type Hook = Box<dyn FnMut(&Value, &OpContext) -> Result<StepOutput>>;
+
+    thread_local! {
+        static HOOK: RefCell<Option<Hook>> = const { RefCell::new(None) };
+    }
+
+    pub(crate) fn is_set() -> bool {
+        HOOK.with(|slot| slot.borrow().is_some())
+    }
+
+    pub(super) fn run(with: &Value, ctx: &OpContext) -> Result<StepOutput> {
+        let mut hook = HOOK
+            .with(|slot| slot.borrow_mut().take())
+            .expect("test_run_hook must be set");
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| hook(with, ctx)));
+        HOOK.with(|slot| {
+            let mut guard = slot.borrow_mut();
+            if guard.is_none() {
+                *guard = Some(hook);
+            }
+        });
+        match res {
+            Ok(out) => out,
+            Err(panic) => std::panic::resume_unwind(panic),
+        }
+    }
+
+    /// Run `body` on this thread with `run_protocol` executions routed to `hook`.
+    pub(crate) fn with<T>(
+        hook: impl FnMut(&Value, &OpContext) -> Result<StepOutput> + 'static,
+        body: impl FnOnce() -> T,
+    ) -> T {
+        HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(body));
+        HOOK.with(|slot| *slot.borrow_mut() = None);
+        result.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+    }
 }
 
 #[cfg(test)]

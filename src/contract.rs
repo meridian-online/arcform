@@ -211,27 +211,32 @@ pub struct ChildRunInfo {
     pub failed_step: Option<String>,
 }
 
-/// Extract every flagged (`!success`) check from `contract`, recursing into nested
-/// `step.child_run.flagged_checks` and prefixing nested names with `<step>/<name>`.
-pub(crate) fn extract_flagged_checks(contract: &Contract) -> Vec<CheckSection> {
+/// Every check recorded on `contract`: each top-level `step.check`, plus each flagged check
+/// from an executed `step.child_run.flagged_checks` prefixed with `<step.name>/<check.name>`.
+pub(crate) fn all_checks(contract: &Contract) -> Vec<CheckSection> {
     let mut out = Vec::new();
     for step in &contract.steps {
-        if let Some(check) = &step.check
-            && !check.success
-        {
+        if let Some(check) = &step.check {
             out.push(check.clone());
         }
         if let Some(child_run) = &step.child_run {
             for check in &child_run.flagged_checks {
-                if !check.success {
-                    let mut prefixed = check.clone();
-                    prefixed.name = format!("{}/{}", step.name, check.name);
-                    out.push(prefixed);
-                }
+                let mut prefixed = check.clone();
+                prefixed.name = format!("{}/{}", step.name, check.name);
+                out.push(prefixed);
             }
         }
     }
     out
+}
+
+/// Extract every flagged (`!success`) check from `contract`, recursing into nested
+/// `step.child_run.flagged_checks` and prefixing nested names with `<step>/<name>`.
+pub(crate) fn extract_flagged_checks(contract: &Contract) -> Vec<CheckSection> {
+    all_checks(contract)
+        .into_iter()
+        .filter(|check| !check.success)
+        .collect()
 }
 
 /// What a step measured: a `measure:` step's columns, named `<step>.<column>` in query
@@ -917,9 +922,21 @@ pub fn build_contract(inp: ContractInputs) -> Contract {
             started_at: Some(inp.started_at.to_string()),
             finished_at: Some(inp.finished_at.to_string()),
             outcome: inp.outcome.to_string(),
-            checks: ChecksSummary::count(
-                inp.step_outcomes.values().filter_map(|o| o.check.as_ref()),
-            ),
+            checks: {
+                let mut checks = ChecksSummary::count(
+                    inp.step_outcomes.values().filter_map(|o| o.check.as_ref()),
+                );
+                for child_run in inp
+                    .step_outcomes
+                    .values()
+                    .filter_map(|o| o.child_run.as_ref())
+                {
+                    checks.passed += child_run.checks.passed;
+                    checks.warned += child_run.checks.warned;
+                    checks.failed += child_run.checks.failed;
+                }
+                checks
+            },
             notify: None,
         },
         assets,
@@ -2831,5 +2848,238 @@ steps:
         assert!(json.get("child_run").is_none(), "{json}");
         let parsed: StepEntry = serde_json::from_value(json).unwrap();
         assert_eq!(parsed.child_run, None);
+    }
+
+    #[test]
+    fn build_contract_folds_child_run_checks_into_run_summary_on_success_and_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let child_dir = dir.path().join("child");
+        std::fs::create_dir_all(&child_dir).unwrap();
+        std::fs::write(
+            child_dir.join("arcform.yaml"),
+            "name: child\nsteps:\n  - name: c\n    command: echo ok\n",
+        )
+        .unwrap();
+        let parent_dir = dir.path().join("parent");
+        std::fs::create_dir_all(&parent_dir).unwrap();
+        let yaml = "\
+name: parent
+steps:
+  - name: top_pass
+    check: models/top_pass.sql
+    risk: top check risk
+  - name: run_sub
+    op: run_protocol@1
+    with:
+      protocol: ../child
+  - name: skipped_sub
+    op: run_protocol@1
+    with:
+      protocol: ../child
+";
+        std::fs::write(parent_dir.join("arcform.yaml"), yaml).unwrap();
+        std::fs::create_dir_all(parent_dir.join("models")).unwrap();
+        std::fs::write(
+            parent_dir.join("models/top_pass.sql"),
+            "SELECT 1 WHERE FALSE;\n",
+        )
+        .unwrap();
+
+        let manifest = Manifest::load(&parent_dir).unwrap();
+        let graph = AssetGraph::build(&manifest, &parent_dir);
+
+        let top_pass_check = CheckSection {
+            name: "top_pass".to_string(),
+            risk: "top check risk".to_string(),
+            severity: "error".to_string(),
+            success: true,
+            rows_returned: 0,
+            sample: Vec::new(),
+            sample_columns: Vec::new(),
+            error: None,
+        };
+        let child_warn = CheckSection {
+            name: "child_warn".to_string(),
+            risk: "child warn risk".to_string(),
+            severity: "warn".to_string(),
+            success: false,
+            rows_returned: 4,
+            sample: vec![vec![Some("a".to_string())]],
+            sample_columns: vec!["col".to_string()],
+            error: None,
+        };
+        let success_child = ChildRunInfo {
+            protocol: "../child".to_string(),
+            protocol_name: "child".to_string(),
+            revision: None,
+            source_hash: "h1".to_string(),
+            run_id: "r_child_ok".to_string(),
+            log_path: "build/.arcform/subflows/run_sub-1/work/build/.arcform/runs/r_child_ok.json"
+                .to_string(),
+            outcome: "success".to_string(),
+            checks: ChecksSummary {
+                passed: 2,
+                warned: 1,
+                failed: 0,
+            },
+            flagged_checks: vec![child_warn.clone()],
+            failed_step: None,
+        };
+
+        let mut success_outcomes = HashMap::new();
+        success_outcomes.insert(
+            "top_pass".to_string(),
+            StepOutcome {
+                state: "success".to_string(),
+                attempts: 1,
+                skip_reason: None,
+                start_sec: Some(0.0),
+                duration_sec: Some(0.1),
+                report: None,
+                check: Some(top_pass_check),
+                measure: None,
+                packs: Vec::new(),
+                child_run: None,
+            },
+        );
+        success_outcomes.insert(
+            "run_sub".to_string(),
+            StepOutcome {
+                state: "success".to_string(),
+                attempts: 1,
+                skip_reason: None,
+                start_sec: Some(0.1),
+                duration_sec: Some(0.2),
+                report: None,
+                check: None,
+                measure: None,
+                packs: Vec::new(),
+                child_run: Some(success_child.clone()),
+            },
+        );
+        success_outcomes.insert(
+            "skipped_sub".to_string(),
+            StepOutcome {
+                state: "skipped".to_string(),
+                attempts: 0,
+                skip_reason: Some(crate::state::SkipReason::HashClean),
+                start_sec: None,
+                duration_sec: None,
+                report: None,
+                check: None,
+                measure: None,
+                packs: Vec::new(),
+                child_run: None,
+            },
+        );
+
+        let success_contract = build_contract(ContractInputs {
+            manifest: &manifest,
+            dir: &parent_dir,
+            db_path: &parent_dir.join("missing.duckdb"),
+            graph: &graph,
+            run_id: "r_parent_ok",
+            started_at: "2026-12-15T00:00:00Z",
+            finished_at: "2026-12-15T00:00:01Z",
+            outcome: "success",
+            params: Vec::new(),
+            step_outcomes: &success_outcomes,
+            steps_engine: None,
+            possible_copies: Vec::new(),
+            git: None,
+            outputs: Vec::new(),
+        });
+        assert_eq!(
+            success_contract.run.checks,
+            ChecksSummary {
+                passed: 3,
+                warned: 1,
+                failed: 0,
+            }
+        );
+        assert_eq!(
+            success_contract.steps[1].child_run.as_ref(),
+            Some(&success_child)
+        );
+        assert_eq!(success_contract.steps[2].child_run, None);
+
+        let all = all_checks(&success_contract);
+        assert_eq!(
+            all.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
+            vec!["top_pass", "run_sub/child_warn"]
+        );
+
+        let child_fail = CheckSection {
+            name: "child_fail".to_string(),
+            risk: "child fail risk".to_string(),
+            severity: "error".to_string(),
+            success: false,
+            rows_returned: 2,
+            sample: Vec::new(),
+            sample_columns: Vec::new(),
+            error: None,
+        };
+        let failed_child = ChildRunInfo {
+            protocol: "../child".to_string(),
+            protocol_name: "child".to_string(),
+            revision: None,
+            source_hash: "h2".to_string(),
+            run_id: "r_child_err".to_string(),
+            log_path: "build/.arcform/subflows/run_sub-1/work/build/.arcform/runs/r_child_err.json"
+                .to_string(),
+            outcome: "error".to_string(),
+            checks: ChecksSummary {
+                passed: 1,
+                warned: 1,
+                failed: 1,
+            },
+            flagged_checks: vec![child_warn, child_fail],
+            failed_step: Some("child_fail".to_string()),
+        };
+        let mut fail_outcomes = HashMap::new();
+        fail_outcomes.insert(
+            "run_sub".to_string(),
+            StepOutcome {
+                state: "failed".to_string(),
+                attempts: 1,
+                skip_reason: None,
+                start_sec: Some(0.0),
+                duration_sec: Some(0.2),
+                report: None,
+                check: None,
+                measure: None,
+                packs: Vec::new(),
+                child_run: Some(failed_child.clone()),
+            },
+        );
+        let fail_contract = build_contract(ContractInputs {
+            manifest: &manifest,
+            dir: &parent_dir,
+            db_path: &parent_dir.join("missing.duckdb"),
+            graph: &graph,
+            run_id: "r_parent_err",
+            started_at: "2026-12-15T00:00:00Z",
+            finished_at: "2026-12-15T00:00:01Z",
+            outcome: "error",
+            params: Vec::new(),
+            step_outcomes: &fail_outcomes,
+            steps_engine: None,
+            possible_copies: Vec::new(),
+            git: None,
+            outputs: Vec::new(),
+        });
+        assert_eq!(
+            fail_contract.run.checks,
+            ChecksSummary {
+                passed: 1,
+                warned: 1,
+                failed: 1,
+            }
+        );
+        assert_eq!(
+            fail_contract.steps[1].child_run.as_ref(),
+            Some(&failed_child)
+        );
+        assert_eq!(fail_contract.steps[2].child_run, None);
     }
 }
