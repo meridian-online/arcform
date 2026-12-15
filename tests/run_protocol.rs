@@ -2040,3 +2040,281 @@ steps:
         "boundary check must refuse before syncing or spawning child workspace"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn three_level_nested_subflow_forwards_directory_input_through_middle() {
+    let root = tempfile::tempdir().unwrap();
+    let db_dir = root.path().join("arc-db");
+    let ext_parts = root.path().join("ext_parts");
+    let dir_a = root.path().join("top_a");
+    let dir_b = root.path().join("mid_b");
+    let dir_c = root.path().join("leaf_c");
+
+    write_files(
+        &ext_parts,
+        &[("p1.csv", "id,v\n1,10\n"), ("p2.csv", "id,v\n2,25\n")],
+    );
+
+    write_files(
+        &dir_c,
+        &[
+            (
+                "arcform.yaml",
+                "\
+name: leaf_c
+inputs:
+  parts:
+    path: data/parts/
+    kind: directory
+    required: true
+outputs:
+  - build/c.parquet
+steps:
+  - name: agg
+    sql: models/agg.sql
+",
+            ),
+            (
+                "models/agg.sql",
+                "COPY (SELECT count(*) AS rows, sum(CAST(v AS BIGINT)) AS total FROM read_csv('data/parts/*.csv', header = true)) TO 'build/c.parquet' (FORMAT parquet);\n",
+            ),
+        ],
+    );
+
+    write_files(
+        &dir_b,
+        &[(
+            "arcform.yaml",
+            "\
+name: mid_b
+inputs:
+  parts:
+    path: data/parts/
+    kind: directory
+    required: true
+outputs:
+  - build/b.parquet
+steps:
+  - name: call_c
+    op: run_protocol@1
+    with:
+      protocol: ../leaf_c
+      inputs:
+        parts: data/parts/
+      outputs:
+        build/c.parquet: build/b.parquet
+",
+        )],
+    );
+
+    write_files(
+        &dir_a,
+        &[(
+            "arcform.yaml",
+            "\
+name: top_a
+inputs:
+  parts:
+    path: data/parts/
+    kind: directory
+    required: true
+outputs:
+  - build/a.parquet
+steps:
+  - name: call_b
+    op: run_protocol@1
+    with:
+      protocol: ../mid_b
+      inputs:
+        parts: data/parts/
+      outputs:
+        build/b.parquet: build/a.parquet
+",
+        )],
+    );
+
+    let input_arg = format!("parts={}", ext_parts.display());
+    let (code, stdout, stderr) =
+        run_arc(&dir_a, &db_dir, &["run", "--input", &input_arg], &[], &[]);
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert_eq!(
+        read_parquet_rows(&dir_a.join("build/a.parquet"), "rows, total"),
+        vec![vec!["2".to_string(), "35".to_string()]]
+    );
+
+    // Updating a file inside the external directory and re-running forwards the fresh view A -> B -> C.
+    write_files(&ext_parts, &[("p3.csv", "id,v\n3,5\n")]);
+    let (code2, stdout2, stderr2) = run_arc(&dir_a, &db_dir, &["run"], &[], &[]);
+    assert_eq!(code2, Some(0), "stdout:\n{stdout2}\nstderr:\n{stderr2}");
+    assert_eq!(
+        read_parquet_rows(&dir_a.join("build/a.parquet"), "rows, total"),
+        vec![vec!["3".to_string(), "40".to_string()]]
+    );
+
+    // A manually planted external symlink in the middle Protocol (not recorded in staged-inputs.json)
+    // is still refused when forwarded to C.
+    let rogue_dir = root.path().join("rogue_parts");
+    write_files(&rogue_dir, &[("r.csv", "id,v\n9,99\n")]);
+    let planted_b = root.path().join("planted_b");
+    write_files(
+        &planted_b,
+        &[(
+            "arcform.yaml",
+            "\
+name: planted_b
+steps:
+  - name: call_c
+    op: run_protocol@1
+    with:
+      protocol: ../leaf_c
+      inputs:
+        parts: data/parts/
+      outputs:
+        build/c.parquet: build/b.parquet
+",
+        )],
+    );
+    std::fs::create_dir_all(planted_b.join("data")).unwrap();
+    std::os::unix::fs::symlink(&rogue_dir, planted_b.join("data/parts")).unwrap();
+    let (code_bad, stdout_bad, stderr_bad) = run_arc(&planted_b, &db_dir, &["run"], &[], &[]);
+    assert_ne!(
+        code_bad,
+        Some(0),
+        "stdout:\n{stdout_bad}\nstderr:\n{stderr_bad}"
+    );
+    assert!(
+        stderr_bad.contains("outside") || stderr_bad.contains("escape"),
+        "expected symlink escape refusal:\n{stderr_bad}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn standalone_staged_input_in_child_does_not_block_parent_subflow_run() {
+    let root = tempfile::tempdir().unwrap();
+    let db_dir = root.path().join("arc-db");
+    let ext_standalone_1 = root.path().join("ext_standalone_1");
+    let ext_standalone_2 = root.path().join("ext_standalone_2");
+    let child = root.path().join("child");
+    let parent = root.path().join("parent");
+
+    write_files(&ext_standalone_1, &[("s.csv", "v\n100\n")]);
+    write_files(&ext_standalone_2, &[("s.csv", "v\n999\n")]);
+
+    write_files(
+        &child,
+        &[
+            (
+                "arcform.yaml",
+                "\
+name: child
+inputs:
+  parts:
+    path: data/parts/
+    kind: directory
+    required: true
+outputs:
+  - build/sum.parquet
+steps:
+  - name: sum_parts
+    sql: models/sum.sql
+",
+            ),
+            (
+                "models/sum.sql",
+                "COPY (SELECT sum(CAST(v AS BIGINT)) AS total FROM read_csv('data/parts/*.csv', header = true)) TO 'build/sum.parquet' (FORMAT parquet);\n",
+            ),
+        ],
+    );
+
+    // 1. Run child standalone with --input, leaving a recorded symlink at child/data/parts.
+    let arg1 = format!("parts={}", ext_standalone_1.display());
+    let (code, stdout, stderr) = run_arc(&child, &db_dir, &["run", "--input", &arg1], &[], &[]);
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(
+        std::fs::symlink_metadata(child.join("data/parts"))
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert!(child.join("build/.arcform/staged-inputs.json").is_file());
+    assert_eq!(
+        read_parquet_rows(&child.join("build/sum.parquet"), "total"),
+        vec![vec!["100".to_string()]]
+    );
+
+    // 2. Parent invokes child via run_protocol@1 supplying its own parts directory.
+    write_files(
+        &parent,
+        &[
+            (
+                "arcform.yaml",
+                "\
+name: parent
+steps:
+  - name: call_child
+    op: run_protocol@1
+    with:
+      protocol: ../child
+      inputs:
+        parts: data/parts/
+      outputs:
+        build/sum.parquet: build/out.parquet
+",
+            ),
+            ("data/parts/p.csv", "v\n7\n"),
+        ],
+    );
+
+    let (code_p1, stdout_p1, stderr_p1) = run_arc(&parent, &db_dir, &["run"], &[], &[]);
+    assert_eq!(
+        code_p1,
+        Some(0),
+        "stdout:\n{stdout_p1}\nstderr:\n{stderr_p1}"
+    );
+    assert_eq!(
+        read_parquet_rows(&parent.join("build/out.parquet"), "total"),
+        vec![vec!["7".to_string()]]
+    );
+    // Child's standalone symlink target remains untouched.
+    assert_eq!(
+        std::fs::canonicalize(child.join("data/parts")).unwrap(),
+        std::fs::canonicalize(&ext_standalone_1).unwrap()
+    );
+
+    // 3. Re-running child standalone with a different --input does not perturb parent's authored hash.
+    let arg2 = format!("parts={}", ext_standalone_2.display());
+    let (code_c2, stdout_c2, stderr_c2) =
+        run_arc(&child, &db_dir, &["run", "--input", &arg2], &[], &[]);
+    assert_eq!(
+        code_c2,
+        Some(0),
+        "stdout:\n{stdout_c2}\nstderr:\n{stderr_c2}"
+    );
+
+    let (code_p2, stdout_p2, stderr_p2) = run_arc(&parent, &db_dir, &["run"], &[], &[]);
+    assert_eq!(
+        code_p2,
+        Some(0),
+        "stdout:\n{stdout_p2}\nstderr:\n{stderr_p2}"
+    );
+    assert_eq!(
+        common::step_outcome(&stdout_p2, "call_child"),
+        "skip: hash_clean"
+    );
+
+    // 4. Removing staged-inputs.json turns child/data/parts into an unrecorded symlink, which must fail.
+    std::fs::remove_file(child.join("build/.arcform/staged-inputs.json")).unwrap();
+    let (code_bad, stdout_bad, stderr_bad) =
+        run_arc(&parent, &db_dir, &["run", "--force"], &[], &[]);
+    assert_ne!(
+        code_bad,
+        Some(0),
+        "stdout:\n{stdout_bad}\nstderr:\n{stderr_bad}"
+    );
+    assert!(
+        stderr_bad.contains("outside") || stderr_bad.contains("authored symlink"),
+        "expected unrecorded symlink refusal:\n{stderr_bad}"
+    );
+}

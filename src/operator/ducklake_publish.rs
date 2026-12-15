@@ -761,6 +761,7 @@ mod tests {
             secrets: super::super::ResolvedStepSecrets::empty(),
             strip_env: super::super::no_strip_env(),
             scrubber: super::super::no_scrubber(),
+            parent_inputs: super::super::no_parent_inputs(),
         };
         DucklakePublish
             .run(&with(yaml), &ctx)
@@ -1314,6 +1315,7 @@ mod tests {
             secrets: &step_secrets,
             strip_env: super::super::no_strip_env(),
             scrubber: super::super::no_scrubber(),
+            parent_inputs: super::super::no_parent_inputs(),
         };
         let report = DucklakePublish
             .run(&with(&yaml), &ctx)

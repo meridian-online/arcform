@@ -2176,6 +2176,7 @@ credential:
             secrets: crate::operator::ResolvedStepSecrets::empty(),
             strip_env: crate::operator::no_strip_env(),
             scrubber: crate::operator::no_scrubber(),
+            parent_inputs: crate::operator::no_parent_inputs(),
         };
         let out = DucklakeWrite.run(&with(&yaml), &ctx).unwrap();
         let report = out.report.unwrap();
@@ -2240,6 +2241,7 @@ credential:
             secrets: crate::operator::ResolvedStepSecrets::empty(),
             strip_env: crate::operator::no_strip_env(),
             scrubber: crate::operator::no_scrubber(),
+            parent_inputs: crate::operator::no_parent_inputs(),
         };
         let e = DucklakeWrite
             .run(&with(&yaml), &ctx)
@@ -2275,6 +2277,7 @@ credential:
             secrets: crate::operator::ResolvedStepSecrets::empty(),
             strip_env: crate::operator::no_strip_env(),
             scrubber: crate::operator::no_scrubber(),
+            parent_inputs: crate::operator::no_parent_inputs(),
         };
         let e = DucklakeWrite
             .run(&with(BASE), &ctx)
@@ -2313,6 +2316,7 @@ credential:
             secrets: crate::operator::ResolvedStepSecrets::empty(),
             strip_env: crate::operator::no_strip_env(),
             scrubber: crate::operator::no_scrubber(),
+            parent_inputs: crate::operator::no_parent_inputs(),
         };
         let e = DucklakeWrite
             .run(&with(BASE), &ctx)

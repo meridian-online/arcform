@@ -1301,6 +1301,7 @@ mod tests {
                     secrets: crate::operator::ResolvedStepSecrets::empty(),
                     strip_env: crate::operator::no_strip_env(),
                     scrubber: crate::operator::no_scrubber(),
+                    parent_inputs: crate::operator::no_parent_inputs(),
                 },
             )
             .expect("the fetch succeeds");

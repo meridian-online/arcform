@@ -235,18 +235,28 @@ impl ProtocolCopy {
         };
         let mut skip = vec![PathBuf::from("build")];
         // Every database the manifest names, its targets' included: a test runs on its own.
-        let dbs: Vec<String> = Manifest::load(dir)
-            .map(|m| {
-                m.db.into_iter()
-                    .chain(m.targets.into_values().filter_map(|t| t.db))
-                    .collect()
-            })
-            .unwrap_or_default();
-        for db in dbs.iter().filter_map(|db| normalise(Path::new(db))) {
-            let mut wal = db.clone().into_os_string();
-            wal.push(".wal");
-            skip.push(PathBuf::from(wal));
-            skip.push(db);
+        // Also leave out arc-staged input entries recorded by prior `arc run --input` runs
+        // (their metadata in `build/` is excluded too, so copying them would leave unrecorded
+        // symlinks or stale external files inside the test copy).
+        if let Ok(m) = Manifest::load(dir) {
+            let dbs =
+                m.db.iter()
+                    .chain(m.targets.values().filter_map(|t| t.db.as_ref()));
+            for db in dbs.filter_map(|db| normalise(Path::new(db))) {
+                let mut wal = db.clone().into_os_string();
+                wal.push(".wal");
+                skip.push(PathBuf::from(wal));
+                skip.push(db);
+            }
+            let staged = crate::subflow::recorded_staged_input_paths(dir, &m).map_err(|e| {
+                format!(
+                    "a copy of the Protocol could not be made beside {}: {e}",
+                    dir.display()
+                )
+            })?;
+            for rel in staged.into_iter().filter_map(|p| normalise(Path::new(&p))) {
+                skip.push(rel);
+            }
         }
         copy_tree(dir, copy.path(), Path::new(""), &skip).map_err(cannot)?;
         Ok(copy)

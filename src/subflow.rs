@@ -1,7 +1,7 @@
 //! Subflow protocol resolution, workspace mirroring, transitive tree hashing,
 //! zero-copy input/output exchange, and recursion/cycle guards.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 
 use sha2::{Digest, Sha256};
@@ -381,6 +381,207 @@ pub(crate) fn excluded_db_paths(manifest: &Manifest) -> BTreeSet<String> {
     excluded
 }
 
+/// Relative path under a Protocol directory holding arc's recorded staged input entries.
+pub(crate) const STAGED_INPUTS_REL_PATH: &str = "build/.arcform/staged-inputs.json";
+
+/// On-disk identity recorded when `arc run --input` stages a declared input slot without
+/// copying, so re-runs and subflows distinguish arc-staged entries from user-authored paths.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub(crate) enum StagedInputRecord {
+    Symlink {
+        target: String,
+    },
+    #[cfg(unix)]
+    Hardlink {
+        dev: u64,
+        ino: u64,
+    },
+    #[cfg(not(unix))]
+    Hardlink {
+        len: u64,
+    },
+}
+
+impl<'de> serde::Deserialize<'de> for StagedInputRecord {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(serde::Deserialize)]
+        #[serde(tag = "kind", rename_all = "snake_case")]
+        enum Tagged {
+            Symlink {
+                target: String,
+            },
+            #[cfg(unix)]
+            Hardlink {
+                dev: u64,
+                ino: u64,
+            },
+            #[cfg(not(unix))]
+            Hardlink {
+                len: u64,
+            },
+        }
+
+        #[derive(serde::Deserialize)]
+        #[serde(untagged)]
+        enum AnyRecord {
+            LegacySymlink(String),
+            Tagged(Tagged),
+        }
+
+        match AnyRecord::deserialize(deserializer)? {
+            AnyRecord::LegacySymlink(target) => Ok(Self::Symlink { target }),
+            AnyRecord::Tagged(Tagged::Symlink { target }) => Ok(Self::Symlink { target }),
+            #[cfg(unix)]
+            AnyRecord::Tagged(Tagged::Hardlink { dev, ino }) => Ok(Self::Hardlink { dev, ino }),
+            #[cfg(not(unix))]
+            AnyRecord::Tagged(Tagged::Hardlink { len }) => Ok(Self::Hardlink { len }),
+        }
+    }
+}
+
+/// Read `build/.arcform/staged-inputs.json` under `dir`, returning an empty map if absent,
+/// symlink-escaping, or unreadable.
+pub(crate) fn read_staged_inputs(dir: &Path) -> BTreeMap<String, StagedInputRecord> {
+    let path = dir.join(STAGED_INPUTS_REL_PATH);
+    let is_regular = std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_file());
+    if !is_regular || !crate::protocol_files::resolves_inside(dir, &path).unwrap_or(false) {
+        return BTreeMap::new();
+    }
+    std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
+}
+
+/// Atomically persist `build/.arcform/staged-inputs.json` under `dir` (removing it if empty).
+pub(crate) fn write_staged_inputs(
+    dir: &Path,
+    map: &BTreeMap<String, StagedInputRecord>,
+) -> Result<()> {
+    let path = dir.join(STAGED_INPUTS_REL_PATH);
+    if !crate::protocol_files::resolves_inside(dir, &path)? {
+        return Err(Error::ManifestValidation(
+            "build/.arcform/staged-inputs.json escapes the Protocol directory via a symbolic link"
+                .to_string(),
+        ));
+    }
+    if map.is_empty() {
+        if std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_file()) {
+            std::fs::remove_file(&path)?;
+        }
+        return Ok(());
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let body =
+        serde_json::to_string_pretty(map).map_err(|e| Error::Io(std::io::Error::other(e)))?;
+    let tmp = path.with_file_name(format!(".staged-inputs.tmp.{}", std::process::id()));
+    std::fs::write(&tmp, body)?;
+    std::fs::rename(&tmp, &path)?;
+    Ok(())
+}
+
+/// Capture the on-disk identity of a freshly staged input entry at `dest`.
+pub(crate) fn record_staged_entry(dest: &Path) -> Result<StagedInputRecord> {
+    let meta = std::fs::symlink_metadata(dest)?;
+    if meta.file_type().is_symlink() {
+        let target = std::fs::read_link(dest)?.to_string_lossy().into_owned();
+        return Ok(StagedInputRecord::Symlink { target });
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Ok(StagedInputRecord::Hardlink {
+            dev: meta.dev(),
+            ino: meta.ino(),
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(StagedInputRecord::Hardlink { len: meta.len() })
+    }
+}
+
+/// Whether `dest` is a symbolic link whose target matches the recorded `Symlink` entry
+/// for `slot` in `staged_map`.
+pub(crate) fn is_recorded_staged_symlink(
+    staged_map: &BTreeMap<String, StagedInputRecord>,
+    slot: &str,
+    dest: &Path,
+) -> bool {
+    let Some(StagedInputRecord::Symlink { target }) = staged_map.get(slot) else {
+        return false;
+    };
+    let Ok(meta) = std::fs::symlink_metadata(dest) else {
+        return false;
+    };
+    meta.file_type().is_symlink()
+        && std::fs::read_link(dest)
+            .is_ok_and(|link_target| Path::new(target) == link_target.as_path())
+}
+
+/// Whether `dest` on disk still matches the entry (symlink or hardlink) recorded for `slot`
+/// in `staged_map`.
+pub(crate) fn is_recorded_staged_entry(
+    staged_map: &BTreeMap<String, StagedInputRecord>,
+    slot: &str,
+    dest: &Path,
+) -> bool {
+    let Some(recorded) = staged_map.get(slot) else {
+        return false;
+    };
+    match recorded {
+        StagedInputRecord::Symlink { .. } => is_recorded_staged_symlink(staged_map, slot, dest),
+        #[cfg(unix)]
+        StagedInputRecord::Hardlink { dev, ino } => {
+            use std::os::unix::fs::MetadataExt;
+            std::fs::symlink_metadata(dest).is_ok_and(|meta| {
+                meta.file_type().is_file() && meta.dev() == *dev && meta.ino() == *ino
+            })
+        }
+        #[cfg(not(unix))]
+        StagedInputRecord::Hardlink { len } => std::fs::symlink_metadata(dest)
+            .is_ok_and(|meta| meta.file_type().is_file() && meta.len() == *len),
+    }
+}
+
+/// Return the set of normalised relative paths for declared `manifest.inputs` slots
+/// whose on-disk entry under `protocol_dir` matches `build/.arcform/staged-inputs.json`
+/// (and whose parent directory resolves inside `protocol_dir`).
+/// User-planted symlinks are NOT included.
+pub(crate) fn recorded_staged_input_paths(
+    protocol_dir: &Path,
+    manifest: &Manifest,
+) -> Result<BTreeSet<String>> {
+    if manifest.inputs.is_empty() {
+        return Ok(BTreeSet::new());
+    }
+    let staged_map = read_staged_inputs(protocol_dir);
+    if staged_map.is_empty() {
+        return Ok(BTreeSet::new());
+    }
+    let mut paths = BTreeSet::new();
+    for (slot, spec) in &manifest.inputs {
+        let norm_rel = normalize_declared_path(&spec.path);
+        if norm_rel.is_empty() || norm_rel == "." {
+            continue;
+        }
+        let dest = protocol_dir.join(&norm_rel);
+        let parent = dest.parent().unwrap_or(protocol_dir);
+        if crate::protocol_files::resolves_inside(protocol_dir, parent)?
+            && is_recorded_staged_entry(&staged_map, slot, &dest)
+        {
+            paths.insert(norm_rel);
+        }
+    }
+    Ok(paths)
+}
+
 #[derive(Debug, Clone)]
 struct ExclusionScope {
     prefix: String,
@@ -433,9 +634,11 @@ fn is_excluded_in_scopes(rel: &str, scopes: &[ExclusionScope]) -> bool {
     false
 }
 
-/// Read declared `db:` / `targets.*.db` + `.wal` paths from a nested regular `arcform.yaml`,
-/// if present. Returns `Ok(None)` if no regular `arcform.yaml` exists in `dir`.
-fn read_nested_manifest_dbs(dir: &Path) -> Result<Option<BTreeSet<String>>> {
+/// Read declared `db:` / `targets.*.db` + `.wal` paths and recorded staged inputs from a nested
+/// regular `arcform.yaml`, if present. Returns `Ok(None)` if no regular `arcform.yaml` exists in `dir`.
+fn read_nested_manifest_exclusions(
+    dir: &Path,
+) -> Result<Option<(BTreeSet<String>, BTreeSet<String>)>> {
     let manifest_path = dir.join(MANIFEST_FILENAME);
     let meta = match std::fs::symlink_metadata(&manifest_path) {
         Ok(meta) => meta,
@@ -449,11 +652,14 @@ fn read_nested_manifest_dbs(dir: &Path) -> Result<Option<BTreeSet<String>>> {
         path: manifest_path,
         source: e,
     })?;
-    let dbs = match serde_yaml::from_str::<Manifest>(&contents) {
-        Ok(nested) => excluded_db_paths(&nested),
-        Err(_) => BTreeSet::new(),
+    let exclusions = match serde_yaml::from_str::<Manifest>(&contents) {
+        Ok(nested) => (
+            excluded_db_paths(&nested),
+            recorded_staged_input_paths(dir, &nested)?,
+        ),
+        Err(_) => (BTreeSet::new(), BTreeSet::new()),
     };
-    Ok(Some(dbs))
+    Ok(Some(exclusions))
 }
 
 /// Check whether `canon_target` (already inside `canon_source`) hits an exclusion under `canon_source`
@@ -479,19 +685,18 @@ fn is_excluded_canonical_target(
 
     let components: Vec<_> = rel_from_source.components().collect();
     let mut anc = canon_source.to_path_buf();
-    let empty_extra = BTreeSet::new();
     for (idx, comp) in components
         .iter()
         .enumerate()
         .take(components.len().saturating_sub(1))
     {
         anc.push(comp.as_os_str());
-        if let Some(sub_dbs) = read_nested_manifest_dbs(&anc)? {
+        if let Some((sub_dbs, sub_staged)) = read_nested_manifest_exclusions(&anc)? {
             let sub_rel: PathBuf = components[idx + 1..].iter().collect();
             let sub_rel_str = sub_rel
                 .to_string_lossy()
                 .replace(std::path::MAIN_SEPARATOR, "/");
-            if is_excluded_within_root(&sub_rel_str, &sub_dbs, &empty_extra) {
+            if is_excluded_within_root(&sub_rel_str, &sub_dbs, &sub_staged) {
                 return Ok(true);
             }
         }
@@ -505,10 +710,12 @@ fn collect_authored_files(
     extra_excluded: &BTreeSet<String>,
 ) -> Result<Vec<(String, PathBuf)>> {
     let top_excluded_dbs = excluded_db_paths(manifest);
+    let mut top_extra_excluded = extra_excluded.clone();
+    top_extra_excluded.extend(recorded_staged_input_paths(canon_source, manifest)?);
     let mut scopes = vec![ExclusionScope {
         prefix: String::new(),
         excluded_dbs: top_excluded_dbs.clone(),
-        extra_excluded: extra_excluded.clone(),
+        extra_excluded: top_extra_excluded.clone(),
     }];
     let mut active_dirs = BTreeSet::new();
     active_dirs.insert(canon_source.to_path_buf());
@@ -518,7 +725,7 @@ fn collect_authored_files(
         canon_source,
         "",
         &top_excluded_dbs,
-        extra_excluded,
+        &top_extra_excluded,
         &mut scopes,
         &mut active_dirs,
         &mut files,
@@ -595,16 +802,17 @@ fn walk_authored_dir(
             if !canon_dir.starts_with(canon_source) || !active_dirs.insert(canon_dir.clone()) {
                 continue;
             }
-            let pushed_scope = if let Some(sub_dbs) = read_nested_manifest_dbs(&canon_dir)? {
-                scopes.push(ExclusionScope {
-                    prefix: rel.clone(),
-                    excluded_dbs: sub_dbs,
-                    extra_excluded: BTreeSet::new(),
-                });
-                true
-            } else {
-                false
-            };
+            let pushed_scope =
+                if let Some((sub_dbs, sub_staged)) = read_nested_manifest_exclusions(&canon_dir)? {
+                    scopes.push(ExclusionScope {
+                        prefix: rel.clone(),
+                        excluded_dbs: sub_dbs,
+                        extra_excluded: sub_staged,
+                    });
+                    true
+                } else {
+                    false
+                };
             let res = walk_authored_dir(
                 canon_source,
                 &canon_dir,
@@ -1782,6 +1990,138 @@ steps:
                 && hash_dangling_err.contains("missing_target.sql"),
             "{hash_dangling_err}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn walk_authored_dir_skips_recorded_staged_inputs_and_refuses_user_planted_symlinks() {
+        let tmp = tempdir().unwrap();
+        let src = tmp.path().join("src");
+        let work_root = tmp.path().join("work_root");
+        let work = work_root.join("work");
+        let ext_a = tmp.path().join("ext_a");
+        let ext_b = tmp.path().join("ext_b");
+        let rogue = tmp.path().join("rogue");
+        fs::create_dir_all(&work_root).unwrap();
+        write_file(&ext_a.join("parts/p.csv"), "id\n1\n");
+        write_file(&ext_a.join("cross.csv"), "id\n10\n");
+        write_file(&ext_b.join("parts/p.csv"), "id\n2\n");
+        write_file(&rogue.join("secret.txt"), "secret");
+
+        let manifest_yaml = "\
+name: staged_child
+inputs:
+  parts:
+    path: data/parts/
+    kind: directory
+  cross_file:
+    path: data/cross.csv
+steps:
+  - name: s
+    sql: models/s.sql
+";
+        let nested_yaml = "\
+name: nested_staged
+inputs:
+  sub_parts:
+    path: data/sub_parts/
+    kind: directory
+steps:
+  - name: ns
+    sql: models/ns.sql
+";
+        write_file(&src.join("arcform.yaml"), manifest_yaml);
+        write_file(&src.join("models/s.sql"), "SELECT 1;\n");
+        write_file(&src.join("sub/arcform.yaml"), nested_yaml);
+        write_file(&src.join("sub/models/ns.sql"), "SELECT 2;\n");
+
+        fs::create_dir_all(src.join("data")).unwrap();
+        std::os::unix::fs::symlink(ext_a.join("parts"), src.join("data/parts")).unwrap();
+        std::os::unix::fs::symlink(ext_a.join("cross.csv"), src.join("data/cross.csv")).unwrap();
+        let mut staged = BTreeMap::new();
+        staged.insert(
+            "parts".to_string(),
+            record_staged_entry(&src.join("data/parts")).unwrap(),
+        );
+        staged.insert(
+            "cross_file".to_string(),
+            record_staged_entry(&src.join("data/cross.csv")).unwrap(),
+        );
+        write_staged_inputs(&src, &staged).unwrap();
+
+        fs::create_dir_all(src.join("sub/data")).unwrap();
+        std::os::unix::fs::symlink(ext_a.join("parts"), src.join("sub/data/sub_parts")).unwrap();
+        let mut nested_staged = BTreeMap::new();
+        nested_staged.insert(
+            "sub_parts".to_string(),
+            record_staged_entry(&src.join("sub/data/sub_parts")).unwrap(),
+        );
+        write_staged_inputs(&src.join("sub"), &nested_staged).unwrap();
+
+        let manifest: Manifest = serde_yaml::from_str(manifest_yaml).unwrap();
+        let recorded = recorded_staged_input_paths(&src, &manifest).unwrap();
+        assert_eq!(
+            recorded,
+            BTreeSet::from(["data/cross.csv".to_string(), "data/parts".to_string()])
+        );
+
+        sync_authored_files(&src, &work, &manifest).unwrap();
+        assert!(work.join("models/s.sql").is_file());
+        assert!(work.join("sub/models/ns.sql").is_file());
+        assert!(fs::symlink_metadata(work.join("data/parts")).is_err());
+        assert!(fs::symlink_metadata(work.join("data/cross.csv")).is_err());
+        assert!(fs::symlink_metadata(work.join("sub/data/sub_parts")).is_err());
+
+        let mut active = BTreeSet::new();
+        let h1 = hash_authored_tree(&src, &manifest, &mut active, 0).unwrap();
+
+        // Re-staging to a different external input keeps the authored-tree hash identical.
+        fs::remove_file(src.join("data/parts")).unwrap();
+        std::os::unix::fs::symlink(ext_b.join("parts"), src.join("data/parts")).unwrap();
+        staged.insert(
+            "parts".to_string(),
+            record_staged_entry(&src.join("data/parts")).unwrap(),
+        );
+        write_staged_inputs(&src, &staged).unwrap();
+        let h2 = hash_authored_tree(&src, &manifest, &mut active, 0).unwrap();
+        assert_eq!(h1, h2);
+
+        // Replacing the staged symlink with an unrecorded user-planted external symlink is refused.
+        fs::remove_file(src.join("data/parts")).unwrap();
+        std::os::unix::fs::symlink(&rogue, src.join("data/parts")).unwrap();
+        assert!(
+            !recorded_staged_input_paths(&src, &manifest)
+                .unwrap()
+                .contains("data/parts")
+        );
+        let sync_err = sync_authored_files(&src, &work, &manifest)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            sync_err.contains("data/parts") && sync_err.contains("rogue"),
+            "{sync_err}"
+        );
+        let hash_err = hash_authored_tree(&src, &manifest, &mut active, 0)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            hash_err.contains("data/parts") && hash_err.contains("rogue"),
+            "{hash_err}"
+        );
+
+        // Restore top-level staged link and verify an unrecorded link in nested sub/ is also refused.
+        fs::remove_file(src.join("data/parts")).unwrap();
+        std::os::unix::fs::symlink(ext_b.join("parts"), src.join("data/parts")).unwrap();
+        fs::remove_file(src.join("sub/data/sub_parts")).unwrap();
+        std::os::unix::fs::symlink(&rogue, src.join("sub/data/sub_parts")).unwrap();
+        let nested_sync_err = sync_authored_files(&src, &work, &manifest)
+            .unwrap_err()
+            .to_string();
+        assert!(nested_sync_err.contains("sub_parts"), "{nested_sync_err}");
+        let nested_hash_err = hash_authored_tree(&src, &manifest, &mut active, 0)
+            .unwrap_err()
+            .to_string();
+        assert!(nested_hash_err.contains("sub_parts"), "{nested_hash_err}");
     }
 
     #[test]

@@ -1409,3 +1409,187 @@ fn a_table_fixture_loads_into_the_schema_its_step_made() {
     );
     assert!(!calls(&log).contains("ATTACH"), "{}", calls(&log));
 }
+
+#[cfg(unix)]
+#[test]
+fn arc_test_skips_arc_staged_inputs_and_refuses_planted_external_symlink() {
+    let root = tempfile::tempdir().unwrap();
+    let db_dir = root.path().join("arc-db");
+    let ext = root.path().join("external");
+    let proto = root.path().join("proto");
+
+    std::fs::create_dir_all(ext.join("parts")).unwrap();
+    std::fs::write(ext.join("parts/p.csv"), "code\nEXT\n").unwrap();
+    std::fs::write(ext.join("notes.csv"), "code,label\nEXT,External\n").unwrap();
+
+    std::fs::create_dir_all(proto.join("models")).unwrap();
+    std::fs::create_dir_all(proto.join("testdata")).unwrap();
+    std::fs::write(
+        proto.join("testdata/notes_fixture.csv"),
+        "code,label\nFIX,Fixed\n",
+    )
+    .unwrap();
+    std::fs::write(
+        proto.join("models/out.sql"),
+        "COPY (SELECT code, label FROM read_csv('data/notes.csv', all_varchar = true)) TO 'build/out.parquet' (FORMAT parquet);\n",
+    )
+    .unwrap();
+
+    let make_manifest = |notes_required: bool| {
+        format!(
+            "\
+name: staged_test
+inputs:
+  parts:
+    path: data/parts/
+    kind: directory
+    required: false
+  notes:
+    path: data/notes.csv
+    required: {notes_required}
+steps:
+  - name: out
+    sql: models/out.sql
+"
+        )
+    };
+    std::fs::write(proto.join("arcform.yaml"), make_manifest(true)).unwrap();
+    std::fs::write(
+        proto.join("tests.yaml"),
+        "\
+- name: fixtured file input passes after standalone staged run
+  risk: staged symlink or hardlink leaks into test copy
+  fixtures:
+    notes: testdata/notes_fixture.csv
+  checks:
+    - SELECT * FROM read_parquet('build/out.parquet') WHERE code <> 'FIX' OR label <> 'Fixed'
+",
+    )
+    .unwrap();
+
+    // 1. Run standalone with --input for both optional directory slot and file slot.
+    let run_out = Command::new(env!("CARGO_BIN_EXE_arc"))
+        .args([
+            "run",
+            "--dir",
+            &proto.to_string_lossy(),
+            "--input",
+            &format!("parts={}", ext.join("parts").display()),
+            "--input",
+            &format!("notes={}", ext.join("notes.csv").display()),
+        ])
+        .env("NO_COLOR", "1")
+        .env("ARCFORM_DB_DIR", &db_dir)
+        .output()
+        .expect("spawn arc run");
+    assert_eq!(
+        run_out.status.code(),
+        Some(0),
+        "stdout:\n{}\nstderr:\n{}",
+        common::strip_ansi(&String::from_utf8_lossy(&run_out.stdout)),
+        common::strip_ansi(&String::from_utf8_lossy(&run_out.stderr)),
+    );
+    assert!(
+        std::fs::symlink_metadata(proto.join("data/parts"))
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert!(proto.join("data/notes.csv").is_file());
+    assert!(proto.join("build/.arcform/staged-inputs.json").is_file());
+
+    // 2. `arc test` on the same Protocol directory passes cleanly.
+    let test_out = Command::new(env!("CARGO_BIN_EXE_arc"))
+        .args(["test", "--dir"])
+        .arg(&proto)
+        .env("NO_COLOR", "1")
+        .env("ARCFORM_DB_DIR", &db_dir)
+        .output()
+        .expect("spawn arc test");
+    let test_stdout = common::strip_ansi(&String::from_utf8_lossy(&test_out.stdout));
+    let test_stderr = common::strip_ansi(&String::from_utf8_lossy(&test_out.stderr));
+    assert_eq!(
+        test_out.status.code(),
+        Some(0),
+        "stdout:\n{test_stdout}\nstderr:\n{test_stderr}"
+    );
+    assert!(
+        has_passed(
+            &test_stdout,
+            "fixtured file input passes after standalone staged run"
+        ),
+        "{test_stdout}"
+    );
+
+    // 3. Also test a staged symlink file input (e.g. cross-device fallback): still skips cleanly and
+    //    omitting a fixture for a required staged input reports the missing required input error.
+    let symlink_notes = root.path().join("symlink_notes_proto");
+    std::fs::create_dir_all(symlink_notes.join("models")).unwrap();
+    std::fs::create_dir_all(symlink_notes.join("data")).unwrap();
+    std::fs::create_dir_all(symlink_notes.join("build/.arcform")).unwrap();
+    std::fs::write(symlink_notes.join("arcform.yaml"), make_manifest(true)).unwrap();
+    std::fs::write(
+        symlink_notes.join("models/out.sql"),
+        "COPY (SELECT code, label FROM read_csv('data/notes.csv', all_varchar = true)) TO 'build/out.parquet' (FORMAT parquet);\n",
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(ext.join("notes.csv"), symlink_notes.join("data/notes.csv"))
+        .unwrap();
+    std::fs::write(
+        symlink_notes.join("build/.arcform/staged-inputs.json"),
+        serde_json::json!({
+            "notes": {
+                "kind": "symlink",
+                "target": ext.join("notes.csv").to_string_lossy()
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        symlink_notes.join("tests.yaml"),
+        "\
+- name: missing required staged input fails clearly
+  risk: test relies on unfixtured staged input
+",
+    )
+    .unwrap();
+    let missing_out = Command::new(env!("CARGO_BIN_EXE_arc"))
+        .args(["test", "--dir"])
+        .arg(&symlink_notes)
+        .env("NO_COLOR", "1")
+        .env("ARCFORM_DB_DIR", &db_dir)
+        .output()
+        .expect("spawn arc test");
+    let missing_stdout = common::strip_ansi(&String::from_utf8_lossy(&missing_out.stdout));
+    assert_eq!(missing_out.status.code(), Some(1), "{missing_stdout}");
+    assert!(
+        missing_stdout.contains("missing required input 'notes'"),
+        "expected missing required input diagnostic:\n{missing_stdout}"
+    );
+
+    // 4. A user-planted external symlink at data/parts (not recorded in staged-inputs.json) is still refused.
+    let rogue_dir = root.path().join("rogue");
+    std::fs::create_dir_all(&rogue_dir).unwrap();
+    std::fs::write(rogue_dir.join("leak.txt"), "leak").unwrap();
+    std::fs::remove_file(proto.join("data/parts")).unwrap();
+    std::os::unix::fs::symlink(&rogue_dir, proto.join("data/parts")).unwrap();
+
+    let planted_out = Command::new(env!("CARGO_BIN_EXE_arc"))
+        .args(["test", "--dir"])
+        .arg(&proto)
+        .env("NO_COLOR", "1")
+        .env("ARCFORM_DB_DIR", &db_dir)
+        .output()
+        .expect("spawn arc test");
+    let planted_stdout = common::strip_ansi(&String::from_utf8_lossy(&planted_out.stdout));
+    assert_eq!(
+        planted_out.status.code(),
+        Some(1),
+        "expected planted external symlink to fail arc test:\n{planted_stdout}"
+    );
+    assert!(
+        planted_stdout.contains("parts") && planted_stdout.contains("escape"),
+        "expected symlink escape refusal:\n{planted_stdout}"
+    );
+}

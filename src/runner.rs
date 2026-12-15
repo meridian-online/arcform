@@ -2285,6 +2285,7 @@ pub(crate) fn run_with_overrides_and_scrubber(
                                 secrets: &step_secrets,
                                 strip_env: &all_declared_secret_vars,
                                 scrubber: &scrubber,
+                                parent_inputs: &manifest.inputs,
                             };
                             op.run(&with, &ctx)
                         })
@@ -4622,151 +4623,10 @@ fn check_input_kind(
     }
 }
 
-const STAGED_INPUTS_REL_PATH: &str = "build/.arcform/staged-inputs.json";
-
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-enum StagedInputRecord {
-    Symlink {
-        target: String,
-    },
-    #[cfg(unix)]
-    Hardlink {
-        dev: u64,
-        ino: u64,
-    },
-    #[cfg(not(unix))]
-    Hardlink {
-        len: u64,
-    },
-}
-
-impl<'de> serde::Deserialize<'de> for StagedInputRecord {
-    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        #[derive(serde::Deserialize)]
-        #[serde(tag = "kind", rename_all = "snake_case")]
-        enum Tagged {
-            Symlink {
-                target: String,
-            },
-            #[cfg(unix)]
-            Hardlink {
-                dev: u64,
-                ino: u64,
-            },
-            #[cfg(not(unix))]
-            Hardlink {
-                len: u64,
-            },
-        }
-
-        #[derive(serde::Deserialize)]
-        #[serde(untagged)]
-        enum AnyRecord {
-            LegacySymlink(String),
-            Tagged(Tagged),
-        }
-
-        match AnyRecord::deserialize(deserializer)? {
-            AnyRecord::LegacySymlink(target) => Ok(Self::Symlink { target }),
-            AnyRecord::Tagged(Tagged::Symlink { target }) => Ok(Self::Symlink { target }),
-            #[cfg(unix)]
-            AnyRecord::Tagged(Tagged::Hardlink { dev, ino }) => Ok(Self::Hardlink { dev, ino }),
-            #[cfg(not(unix))]
-            AnyRecord::Tagged(Tagged::Hardlink { len }) => Ok(Self::Hardlink { len }),
-        }
-    }
-}
-
-fn read_staged_inputs(dir: &Path) -> std::collections::BTreeMap<String, StagedInputRecord> {
-    let path = dir.join(STAGED_INPUTS_REL_PATH);
-    let is_regular = std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_file());
-    if !is_regular || !crate::protocol_files::resolves_inside(dir, &path).unwrap_or(false) {
-        return std::collections::BTreeMap::new();
-    }
-    std::fs::read_to_string(&path)
-        .ok()
-        .and_then(|text| serde_json::from_str(&text).ok())
-        .unwrap_or_default()
-}
-
-fn write_staged_inputs(
-    dir: &Path,
-    map: &std::collections::BTreeMap<String, StagedInputRecord>,
-) -> Result<()> {
-    let path = dir.join(STAGED_INPUTS_REL_PATH);
-    if !crate::protocol_files::resolves_inside(dir, &path)? {
-        return Err(Error::ManifestValidation(
-            "build/.arcform/staged-inputs.json escapes the Protocol directory via a symbolic link"
-                .to_string(),
-        ));
-    }
-    if map.is_empty() {
-        if std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_file()) {
-            std::fs::remove_file(&path)?;
-        }
-        return Ok(());
-    }
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let body =
-        serde_json::to_string_pretty(map).map_err(|e| Error::Io(std::io::Error::other(e)))?;
-    let tmp = path.with_file_name(format!(".staged-inputs.tmp.{}", std::process::id()));
-    std::fs::write(&tmp, body)?;
-    std::fs::rename(&tmp, &path)?;
-    Ok(())
-}
-
-fn record_staged_entry(dest: &Path) -> Result<StagedInputRecord> {
-    let meta = std::fs::symlink_metadata(dest)?;
-    if meta.file_type().is_symlink() {
-        let target = std::fs::read_link(dest)?.to_string_lossy().into_owned();
-        return Ok(StagedInputRecord::Symlink { target });
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        Ok(StagedInputRecord::Hardlink {
-            dev: meta.dev(),
-            ino: meta.ino(),
-        })
-    }
-    #[cfg(not(unix))]
-    {
-        Ok(StagedInputRecord::Hardlink { len: meta.len() })
-    }
-}
-
-fn is_recorded_staged_entry(
-    staged_map: &std::collections::BTreeMap<String, StagedInputRecord>,
-    slot: &str,
-    dest: &Path,
-) -> bool {
-    let Some(recorded) = staged_map.get(slot) else {
-        return false;
-    };
-    let Ok(meta) = std::fs::symlink_metadata(dest) else {
-        return false;
-    };
-    match recorded {
-        StagedInputRecord::Symlink { target } => {
-            meta.file_type().is_symlink()
-                && std::fs::read_link(dest)
-                    .is_ok_and(|link_target| Path::new(target) == link_target.as_path())
-        }
-        #[cfg(unix)]
-        StagedInputRecord::Hardlink { dev, ino } => {
-            use std::os::unix::fs::MetadataExt;
-            meta.file_type().is_file() && meta.dev() == *dev && meta.ino() == *ino
-        }
-        #[cfg(not(unix))]
-        StagedInputRecord::Hardlink { len } => meta.file_type().is_file() && meta.len() == *len,
-    }
-}
+use crate::subflow::{
+    StagedInputRecord, is_recorded_staged_entry, read_staged_inputs, record_staged_entry,
+    write_staged_inputs,
+};
 
 /// Validate CLI `--input` slots, stage declared `manifest.inputs` into `dir` without
 /// copying, and populate `ARC_INPUT_<SLOT_UPPER>` in `env_map` for every present input.

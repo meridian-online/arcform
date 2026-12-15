@@ -182,6 +182,8 @@ pub struct OpContext<'a> {
     pub strip_env: &'a std::collections::BTreeSet<String>,
     /// Central run-level secret scrubber applied to child stdout/stderr in [`run_process`].
     pub scrubber: &'a crate::secrets::SecretScrubber,
+    /// Declared `inputs:` of the executing Protocol's manifest (empty outside a run).
+    pub parent_inputs: &'a indexmap::IndexMap<String, crate::manifest::InputSpec>,
 }
 
 /// Additional staleness digest beyond an operator's reference and serialized `with:`.
@@ -241,6 +243,15 @@ pub(crate) fn no_strip_env() -> &'static std::collections::BTreeSet<String> {
 pub(crate) fn no_scrubber() -> &'static crate::secrets::SecretScrubber {
     static EMPTY: std::sync::OnceLock<crate::secrets::SecretScrubber> = std::sync::OnceLock::new();
     EMPTY.get_or_init(crate::secrets::SecretScrubber::default)
+}
+
+/// An empty parent `inputs:` map, for a context built outside a run.
+#[cfg(test)]
+pub(crate) fn no_parent_inputs() -> &'static indexmap::IndexMap<String, crate::manifest::InputSpec>
+{
+    static EMPTY: std::sync::OnceLock<indexmap::IndexMap<String, crate::manifest::InputSpec>> =
+        std::sync::OnceLock::new();
+    EMPTY.get_or_init(indexmap::IndexMap::new)
 }
 
 /// A first-class typed operator. Registered in the [`catalog`], addressed by
@@ -994,7 +1005,7 @@ pub(crate) fn with_schema(op_name: &str) -> Option<serde_json::Value> {
                 "secrets": {
                     "type": "array",
                     "items": { "type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_]*$" },
-                    "description": "Parent environment variable names (or dotenv entries) forwarded into the otherwise clean child process environment. Names starting with `ARC_` or reserved runtime variables are refused, and missing or empty values fail before spawning."
+                    "description": "Secret names resolved from the parent's environment, forwarded secrets, or `dotenv:` files and delivered to the child over `--secrets-stdin` (never as child process environment variables). Values are available only to child steps, connections, or preludes that declare or request those secrets, and are scrubbed from the child's run records. Names starting with `ARC_` or reserved runtime variables are refused, and missing or empty values fail before spawning."
                 },
                 "allow_publish": {
                     "type": "boolean",
@@ -11966,6 +11977,7 @@ mod tests {
             secrets: ResolvedStepSecrets::empty(),
             strip_env: no_strip_env(),
             scrubber: no_scrubber(),
+            parent_inputs: no_parent_inputs(),
         }
     }
 
@@ -12481,6 +12493,7 @@ mod tests {
             secrets: &step_secrets,
             strip_env: no_strip_env(),
             scrubber: &scrubber,
+            parent_inputs: no_parent_inputs(),
         };
 
         // Capture success: stderr is scrubbed while structured stdout stays intact for the operator.
@@ -12771,6 +12784,7 @@ mod tests {
             secrets: ResolvedStepSecrets::empty(),
             strip_env: no_strip_env(),
             scrubber: no_scrubber(),
+            parent_inputs: no_parent_inputs(),
         };
         ParquetExport.run(&with, &ctx).unwrap();
         let dest: String = serde_yaml::from_value::<ParquetExportConfig>(with)
@@ -12992,6 +13006,7 @@ mod tests {
             secrets: ResolvedStepSecrets::empty(),
             strip_env: no_strip_env(),
             scrubber: no_scrubber(),
+            parent_inputs: no_parent_inputs(),
         };
         ParquetExport.run(&with, &ctx)
     }
@@ -13523,6 +13538,7 @@ out: build/records.jsonl
             secrets: ResolvedStepSecrets::empty(),
             strip_env: no_strip_env(),
             scrubber: no_scrubber(),
+            parent_inputs: no_parent_inputs(),
         };
         match Dlt.run(&with, &ctx) {
             Err(Error::ManifestValidation(m)) => assert_eq!(m, at_load),
@@ -16159,6 +16175,7 @@ out: build/records.jsonl
                     secrets: ResolvedStepSecrets::empty(),
                     strip_env: no_strip_env(),
                     scrubber: no_scrubber(),
+                    parent_inputs: no_parent_inputs(),
                 };
                 let err = op.run(&with, &ctx).expect_err(name).to_string();
                 assert!(
@@ -17540,6 +17557,7 @@ out: build/records.jsonl
                 secrets: ResolvedStepSecrets::empty(),
                 strip_env: no_strip_env(),
                 scrubber: no_scrubber(),
+                parent_inputs: no_parent_inputs(),
             },
         )
     }
@@ -17960,6 +17978,7 @@ out: build/records.jsonl
                     secrets: &secrets,
                     strip_env: no_strip_env(),
                     scrubber: no_scrubber(),
+                    parent_inputs: no_parent_inputs(),
                 },
             )
             .unwrap();
@@ -19230,6 +19249,7 @@ produces: ["build/out.json"]
             secrets: &secrets,
             strip_env: no_strip_env(),
             scrubber: no_scrubber(),
+            parent_inputs: no_parent_inputs(),
         };
 
         assert_eq!(ctx.secret("API_KEY").unwrap(), "tok_12345678");
@@ -19459,6 +19479,7 @@ headers_env:
                 secrets: ResolvedStepSecrets::empty(),
                 strip_env: no_strip_env(),
                 scrubber: no_scrubber(),
+                parent_inputs: no_parent_inputs(),
             };
 
             #[cfg(feature = "http-fetch")]
@@ -19523,6 +19544,7 @@ credential:
             secrets: &secrets,
             strip_env: no_strip_env(),
             scrubber: no_scrubber(),
+            parent_inputs: no_parent_inputs(),
         };
 
         let bearer = DltAuth::Bearer {

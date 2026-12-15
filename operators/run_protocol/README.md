@@ -4,7 +4,7 @@ Invokes another Protocol inside an isolated subflow workspace under `build/.arcf
 
 ## Isolation and credentials
 
-The child runs with its own copied workspace and separate DuckDB file (`db/<child>.duckdb`), passing `--input=<slot>=<path>` and `--param=<key>=<value>` strictly along declared manifest boundaries. Parent dotenv entries and environment variables are not inherited automatically; only runtime allowlist variables and explicit entries named in `secrets:` are forwarded, with `--no-publish` enforced unless `allow_publish: true` is set.
+The child runs with its own copied workspace and separate DuckDB file (`db/<child>.duckdb`), passing `--input=<slot>=<path>` and `--param=<key>=<value>` strictly along declared manifest boundaries. Parent dotenv entries and environment variables are not inherited automatically. The child process environment receives only runtime allowlist variables, while entries named in `secrets:` are delivered over `--secrets-stdin` (never as child process environment variables) only to child steps, connections, or preludes that declare or request them and are scrubbed from the child's run records, with `--no-publish` enforced unless `allow_publish: true` is set.
 
 When `outputs:` are mapped and `allow_publish` is false, local child protocols are fingerprinted across all authored files and transitive local subflows so unchanged steps skip automatically. Leaving `outputs:` empty or setting `allow_publish: true` runs the step on every parent run.
 
@@ -39,7 +39,7 @@ Nothing beyond arc: arc does this work in its own code.
 | `allow_publish` | boolean | no | `false` | Allow publish steps inside the child Protocol when the parent runs with `--publish`. When false, the child runs with `--no-publish`. Setting true makes the step run every time. |
 | `params` | mapping | no | none | Parameters passed to the child Protocol via `--param=key=value`. Each key must be declared in the child's `params:` block. |
 | `protocol` | string | yes | none | Child Protocol reference: a relative path (`./sub/` or `../other/`) or a registry identifier (`namespace/name` or `namespace/name@revision`). |
-| `secrets` | list of string | no | none | Parent environment variable names (or dotenv entries) forwarded into the otherwise clean child process environment. Names starting with `ARC_` or reserved runtime variables are refused, and missing or empty values fail before spawning. |
+| `secrets` | list of string | no | none | Secret names resolved from the parent's environment, forwarded secrets, or `dotenv:` files and delivered to the child over `--secrets-stdin` (never as child process environment variables). Values are available only to child steps, connections, or preludes that declare or request those secrets, and are scrubbed from the child's run records. Names starting with `ARC_` or reserved runtime variables are refused, and missing or empty values fail before spawning. |
 
 ### Example step
 

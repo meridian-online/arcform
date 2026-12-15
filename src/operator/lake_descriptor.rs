@@ -313,6 +313,7 @@ mod tests {
             secrets: super::super::ResolvedStepSecrets::empty(),
             strip_env: super::super::no_strip_env(),
             scrubber: super::super::no_scrubber(),
+            parent_inputs: super::super::no_parent_inputs(),
         };
         LakeDescriptor.run(&with(yaml), &ctx)
     }

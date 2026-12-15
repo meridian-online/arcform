@@ -21,8 +21,9 @@ use crate::manifest::{
     validate_relative_output_paths,
 };
 use crate::subflow::{
-    ProtocolRef, SUBFLOW_DEPTH_ENV, SUBFLOW_STACK_ENV, canonicalize_inside, check_cycle_and_depth,
-    hand_back_output_zero_copy, parse_protocol_ref, resolve_protocol, step_workspace_key,
+    ProtocolRef, SUBFLOW_DEPTH_ENV, SUBFLOW_STACK_ENV, StagedInputRecord, canonicalize_inside,
+    check_cycle_and_depth, hand_back_output_zero_copy, is_recorded_staged_symlink,
+    parse_protocol_ref, read_staged_inputs, resolve_protocol, step_workspace_key,
     sync_authored_files_excluding,
 };
 
@@ -518,14 +519,69 @@ fn resolve_secrets(names: &[String], ctx: &OpContext) -> Result<Vec<(String, Str
     Ok(resolved)
 }
 
+fn resolve_recorded_staged_parent_input(
+    ctx: &OpContext,
+    child_slot: &str,
+    parent_rel: &str,
+    norm_rel: &str,
+    joined: &Path,
+    staged_map: &mut Option<BTreeMap<String, StagedInputRecord>>,
+    orig_err: Error,
+) -> Result<PathBuf> {
+    if norm_rel.is_empty() || norm_rel == "." {
+        return Err(orig_err);
+    }
+    let Ok(sym_meta) = std::fs::symlink_metadata(joined) else {
+        return Err(orig_err);
+    };
+    if !sym_meta.file_type().is_symlink() {
+        return Err(orig_err);
+    }
+    let parent = joined.parent().unwrap_or(ctx.dir);
+    if !crate::protocol_files::resolves_inside(ctx.dir, parent)? {
+        return Err(orig_err);
+    }
+    let Some((parent_slot, _)) = ctx
+        .parent_inputs
+        .iter()
+        .find(|(_, spec)| normalize_declared_path(&spec.path) == norm_rel)
+    else {
+        return Err(orig_err);
+    };
+    let map = staged_map.get_or_insert_with(|| read_staged_inputs(ctx.dir));
+    if !is_recorded_staged_symlink(map, parent_slot, joined) {
+        return Err(orig_err);
+    }
+    std::fs::canonicalize(joined).map_err(|e| {
+        Error::ManifestValidation(format!(
+            "{NAME}: step '{}' input '{child_slot}' at '{parent_rel}' cannot be read: {e}",
+            ctx.step_name
+        ))
+    })
+}
+
 fn resolve_parent_inputs(
     cfg: &RunProtocolConfig,
     child: &Manifest,
     ctx: &OpContext,
 ) -> Result<Vec<(String, PathBuf)>> {
+    let mut staged_map: Option<BTreeMap<String, StagedInputRecord>> = None;
     let mut resolved = Vec::with_capacity(cfg.inputs.len());
     for (slot, parent_rel) in &cfg.inputs {
-        let canon = canonicalize_inside(ctx.dir, &ctx.dir.join(parent_rel))?;
+        let norm_rel = normalize_declared_path(parent_rel);
+        let joined = ctx.dir.join(&norm_rel);
+        let canon = match canonicalize_inside(ctx.dir, &joined) {
+            Ok(canon) => canon,
+            Err(orig_err) => resolve_recorded_staged_parent_input(
+                ctx,
+                slot,
+                parent_rel,
+                &norm_rel,
+                &joined,
+                &mut staged_map,
+                orig_err,
+            )?,
+        };
         let meta = std::fs::metadata(&canon).map_err(|e| {
             Error::ManifestValidation(format!(
                 "{NAME}: step '{}' input '{slot}' at '{parent_rel}' cannot be read: {e}",
@@ -1268,6 +1324,7 @@ mod tests {
             secrets: crate::operator::ResolvedStepSecrets::empty(),
             strip_env: crate::operator::no_strip_env(),
             scrubber: crate::operator::no_scrubber(),
+            parent_inputs: crate::operator::no_parent_inputs(),
         }
     }
 
@@ -1628,6 +1685,102 @@ steps:
             .unwrap_err()
             .to_string();
         assert!(err.contains("cycle"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_parent_inputs_accepts_recorded_staged_symlinks_and_refuses_planted_ones() {
+        let tmp = tempdir().unwrap();
+        let parent = tmp.path().join("parent");
+        let ext = tmp.path().join("ext");
+        let rogue = tmp.path().join("rogue");
+        write_file(&ext.join("parts/a.csv"), "id\n1\n");
+        write_file(&ext.join("cross.csv"), "id\n2\n");
+        write_file(&rogue.join("bad.csv"), "id\n9\n");
+
+        let parent_manifest = Manifest::from_yaml_str(
+            "\
+name: parent
+inputs:
+  parts:
+    path: data/parts/
+    kind: directory
+  cross_file:
+    path: data/cross.csv
+steps:
+  - name: s
+    command: echo ok
+",
+        )
+        .unwrap();
+        let child_manifest = Manifest::from_yaml_str(
+            "\
+name: child
+inputs:
+  parts:
+    path: in/parts/
+    kind: directory
+  cross_file:
+    path: in/cross.csv
+steps:
+  - name: s
+    command: echo ok
+",
+        )
+        .unwrap();
+
+        fs::create_dir_all(parent.join("data")).unwrap();
+        std::os::unix::fs::symlink(ext.join("parts"), parent.join("data/parts")).unwrap();
+        std::os::unix::fs::symlink(ext.join("cross.csv"), parent.join("data/cross.csv")).unwrap();
+        let mut staged = BTreeMap::new();
+        staged.insert(
+            "parts".to_string(),
+            crate::subflow::record_staged_entry(&parent.join("data/parts")).unwrap(),
+        );
+        staged.insert(
+            "cross_file".to_string(),
+            crate::subflow::record_staged_entry(&parent.join("data/cross.csv")).unwrap(),
+        );
+        crate::subflow::write_staged_inputs(&parent, &staged).unwrap();
+
+        let env = HashMap::new();
+        let dotenv = HashMap::new();
+        let forwarded = Mutex::new(Vec::new());
+        let mut ctx = test_ctx(&parent, &parent, &env, &dotenv, &forwarded);
+        ctx.parent_inputs = &parent_manifest.inputs;
+
+        // Recorded directory symlink (with trailing '/') and cross-device file symlink both resolve.
+        let cfg = RunProtocolConfig::parse_and_validate(&yaml(
+            "protocol: ../child\ninputs:\n  parts: data/parts/\n  cross_file: data/cross.csv\n",
+        ))
+        .unwrap();
+        let resolved = resolve_parent_inputs(&cfg, &child_manifest, &ctx).unwrap();
+        assert_eq!(
+            resolved,
+            vec![
+                (
+                    "cross_file".to_string(),
+                    fs::canonicalize(ext.join("cross.csv")).unwrap()
+                ),
+                (
+                    "parts".to_string(),
+                    fs::canonicalize(ext.join("parts")).unwrap()
+                ),
+            ]
+        );
+
+        // User-planted external symlink on an undeclared path is still refused.
+        std::os::unix::fs::symlink(&rogue, parent.join("data/planted")).unwrap();
+        let planted_cfg = RunProtocolConfig::parse_and_validate(&yaml(
+            "protocol: ../child\ninputs:\n  parts: data/planted/\n  cross_file: data/cross.csv\n",
+        ))
+        .unwrap();
+        assert!(resolve_parent_inputs(&planted_cfg, &child_manifest, &ctx).is_err());
+
+        // Tampering a recorded staged symlink target without updating staged-inputs.json is refused.
+        fs::remove_file(parent.join("data/parts")).unwrap();
+        std::os::unix::fs::symlink(&rogue, parent.join("data/parts")).unwrap();
+        assert!(resolve_parent_inputs(&cfg, &child_manifest, &ctx).is_err());
     }
 
     #[test]
