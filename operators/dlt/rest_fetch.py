@@ -316,9 +316,27 @@ def fetch(
         return send(request, **kwargs)
 
     session.send = paced_send
-    source["client"]["session"] = session
     if auth_config is not None:
+        orig_rebuild_auth = session.rebuild_auth
+
+        def strip_credentials_on_redirect(prepared_request, response):
+            orig_rebuild_auth(prepared_request, response)
+            # Never carry credentials across any HTTP redirect (same-host or cross-host).
+            for hdr in list(prepared_request.headers):
+                if hdr.lower() in ("authorization", "cookie"):
+                    prepared_request.headers.pop(hdr, None)
+            if (
+                auth_config.get("type") == "api_key"
+                and auth_config.get("location", "header") == "header"
+            ):
+                key_name = auth_config["name"].lower()
+                for hdr in list(prepared_request.headers):
+                    if hdr.lower() == key_name:
+                        prepared_request.headers.pop(hdr, None)
+
+        session.rebuild_auth = strip_credentials_on_redirect
         source["client"]["auth"] = _build_dlt_auth(auth_config)
+    source["client"]["session"] = session
 
     (only,) = rest_api_resources(source)
     records = list(only)

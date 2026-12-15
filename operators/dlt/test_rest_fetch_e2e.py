@@ -443,6 +443,52 @@ class RestFetchE2E(unittest.TestCase):
         self.assertIn("scope=read%3Aitems", token_form)
         self.assertEqual(api.headers_seen[0].get("authorization"), "Bearer minted-oauth2-token")
 
+    def test_api_key_header_is_stripped_on_cross_origin_redirect(self) -> None:
+        target = self.start(Api([RECORDS[:2]]))
+        origin_headers: list[dict[str, str]] = []
+
+        class RedirectHandler(BaseHTTPRequestHandler):
+            def do_GET(self):  # noqa: N802
+                origin_headers.append({k.lower(): v for k, v in self.headers.items()})
+                parts = urlsplit(self.path)
+                self.send_response(302)
+                self.send_header("Location", f"{target.base}/items?{parts.query}")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def log_message(self, *args):
+                pass
+
+        origin_srv = ThreadingHTTPServer(("127.0.0.1", 0), RedirectHandler)
+        self.addCleanup(origin_srv.server_close)
+        self.addCleanup(origin_srv.shutdown)
+        threading.Thread(target=origin_srv.serve_forever, daemon=True).start()
+        origin_base = f"http://127.0.0.1:{origin_srv.server_address[1]}"
+
+        src = {
+            "client": {
+                "base_url": origin_base + "/",
+                "paginator": {"type": "json_link", "next_url_path": "links.next"},
+            },
+            "resources": [{
+                "name": "items",
+                "endpoint": {
+                    "path": "items",
+                    "data_selector": "data",
+                    "params": {"filter[x]": "1", "page[size]": 2, "page[cursor]": "*"},
+                },
+            }],
+        }
+        auth_file = self.dir / "apikey_redirect.json"
+        auth_file.write_text(
+            json.dumps({"type": "api_key", "name": "X-API-Key", "api_key": "secret-redirect-key", "location": "header"}),
+            encoding="utf-8",
+        )
+        r = self.run_op(src, "--auth-file", str(auth_file))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(origin_headers[0].get("x-api-key"), "secret-redirect-key")
+        self.assertNotIn("x-api-key", target.headers_seen[0])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

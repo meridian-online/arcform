@@ -8705,11 +8705,16 @@ fn read_file_sql(recording: &Recording) -> String {
 ///
 /// The live note names the fetch operators this build holds that reach the
 /// scheme: `http_fetch` for `http` and `https` in any case, and, in a build
-/// with the `opendal` feature, `opendal_fetch` for `http`, `https` and `s3`,
-/// lower case, as it compares them. An `s3` URL in a build without the feature
-/// is told that a copy needs one with it; any other scheme, that no fetch arc
-/// holds reaches it.
+/// with the `opendal` feature, `opendal_fetch` for `http`, `https`, `s3`, `r2`,
+/// `gcs`, `gs`, `azblob`, `az` and `azure`, lower case, as it compares them.
+/// An opendal-only URL (`s3`, `r2`, `gcs`, `gs`, `azblob`, `az`, `azure`) in a
+/// build without the feature is told that a copy needs one with it; any other
+/// scheme, that no fetch arc holds reaches it.
 fn read_file_notes(arguments: &serde_json::Map<String, serde_json::Value>) -> Vec<String> {
+    const OPENDAL_ONLY_SCHEMES: &[&str] = &["s3", "r2", "gcs", "gs", "azblob", "az", "azure"];
+    const OPENDAL_SCHEMES: &[&str] = &[
+        "http", "https", "s3", "r2", "gcs", "gs", "azblob", "az", "azure",
+    ];
     let path = arguments
         .get("path")
         .and_then(serde_json::Value::as_str)
@@ -8727,7 +8732,7 @@ fn read_file_notes(arguments: &serde_json::Map<String, serde_json::Value>) -> Ve
         {
             fetches.push("`http_fetch`");
         }
-        if opendal && ["http", "https", "s3"].contains(&scheme) {
+        if opendal && OPENDAL_SCHEMES.contains(&scheme) {
             fetches.push("`opendal_fetch`");
         }
         let snapshot = if !fetches.is_empty() {
@@ -8735,7 +8740,7 @@ fn read_file_notes(arguments: &serde_json::Map<String, serde_json::Value>) -> Ve
                 "for a snapshot, fetch it with {} and read the file the fetch writes",
                 fetches.join(" or ")
             )
-        } else if scheme == "s3" {
+        } else if OPENDAL_ONLY_SCHEMES.contains(&scheme) {
             "for a snapshot, a copy needs a build of arc with the `opendal` feature, whose \
              `opendal_fetch` fetches it"
                 .to_string()
@@ -15194,13 +15199,18 @@ mod tests {
             );
         }
         let opendal = cfg!(feature = "opendal");
-        for (remote, http, by_opendal) in [
-            ("s3://b/k.csv", false, true),
-            ("S3://b/k.csv", false, false),
-            ("HTTPS://x.org/a.csv", true, false),
-            ("http://x.org/a.csv", true, true),
-            ("hf://datasets/x", false, false),
-            ("gs://b/k.csv", false, false),
+        for (remote, http, by_opendal, opendal_only) in [
+            ("s3://b/k.csv", false, true, true),
+            ("S3://b/k.csv", false, false, false),
+            ("r2://b/k.csv", false, true, true),
+            ("gcs://b/k.csv", false, true, true),
+            ("gs://b/k.csv", false, true, true),
+            ("azblob://c/k.csv", false, true, true),
+            ("az://c/k.csv", false, true, true),
+            ("azure://c/k.csv", false, true, true),
+            ("HTTPS://x.org/a.csv", true, false, false),
+            ("http://x.org/a.csv", true, true, false),
+            ("hf://datasets/x", false, false, false),
         ] {
             let notes = notes(remote);
             assert_eq!(notes.len(), 1, "{remote}: {notes:?}");
@@ -15223,12 +15233,12 @@ mod tests {
             );
             assert_eq!(
                 note.contains("needs a build of arc with the `opendal` feature"),
-                !opendal && remote.starts_with("s3://"),
+                !opendal && opendal_only,
                 "{remote}: {note}"
             );
             assert_eq!(
                 note.contains("no fetch arc holds reaches its scheme"),
-                !(http || by_opendal || remote.starts_with("s3://")),
+                !(http || by_opendal || opendal_only),
                 "{remote}: {note}"
             );
             assert!(

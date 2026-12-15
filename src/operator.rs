@@ -7255,7 +7255,16 @@ impl OpendalCredential {
                     OpendalCredentialKind::S3 => matches!(slot.as_str(), "key_id" | "secret"),
                     OpendalCredentialKind::R2 => match slot.as_str() {
                         "key_id" | "secret" => true,
-                        "account_id" => self.account_id.is_none() && self.endpoint.is_none(),
+                        "account_id" => {
+                            self.account_id.is_none()
+                                && self.endpoint.is_none()
+                                && !self.env.contains_key("endpoint")
+                        }
+                        "endpoint" => {
+                            self.account_id.is_none()
+                                && self.endpoint.is_none()
+                                && !self.env.contains_key("account_id")
+                        }
                         _ => false,
                     },
                     OpendalCredentialKind::Gcs => {
@@ -7494,25 +7503,35 @@ impl Operator for OpendalFetch {
                     if let Some(region) = region {
                         builder = builder.region(region);
                     }
-                    let endpoint = if let Some(ref ep) = cred.endpoint {
-                        Some(ep.clone())
-                    } else if let Some(var) = cred.env.get("endpoint") {
-                        ctx.optional_secret(var).map(str::to_string)
-                    } else if cred.kind == OpendalCredentialKind::R2 {
-                        let acct = if let Some(ref a) = cred.account_id {
-                            a.as_str()
-                        } else if let Some(var) = cred.env.get("account_id") {
-                            ctx.secret(var)?
-                        } else {
-                            return Err(fetch_failed(
-                                "opendal_fetch: r2 credential missing account_id or endpoint"
-                                    .to_string(),
-                            ));
-                        };
-                        Some(format!("https://{acct}.r2.cloudflarestorage.com"))
-                    } else {
-                        None
-                    };
+                    let endpoint = cred
+                        .endpoint
+                        .clone()
+                        .or_else(|| {
+                            cred.env
+                                .get("endpoint")
+                                .and_then(|v| ctx.optional_secret(v))
+                                .map(str::to_string)
+                        })
+                        .or_else(|| {
+                            if cred.kind == OpendalCredentialKind::R2 {
+                                cred.account_id
+                                    .as_deref()
+                                    .or_else(|| {
+                                        cred.env
+                                            .get("account_id")
+                                            .and_then(|v| ctx.optional_secret(v))
+                                    })
+                                    .map(|acct| format!("https://{acct}.r2.cloudflarestorage.com"))
+                            } else {
+                                None
+                            }
+                        });
+                    if cred.kind == OpendalCredentialKind::R2 && endpoint.is_none() {
+                        return Err(fetch_failed(
+                            "opendal_fetch: r2 credential missing endpoint or account_id"
+                                .to_string(),
+                        ));
+                    }
                     if let Some(ref ep) = endpoint {
                         builder = builder.endpoint(ep);
                     }

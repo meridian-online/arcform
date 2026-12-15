@@ -733,6 +733,52 @@ steps:
     assert!(find("R2_SECRET").required && find("R2_SECRET").sensitive);
     assert!(find("R2_ACCOUNT_ID").required && !find("R2_ACCOUNT_ID").sensitive);
 
+    // An R2 credential whose only endpoint source is `env.endpoint` must mark it required
+    // (non-sensitive) so `arc secrets check` reports it missing before step 1 instead of
+    // letting OpenDAL fall through to AWS's default S3 endpoint.
+    let r2_endpoint_only_dir = tempfile::tempdir().unwrap();
+    let r2_endpoint_only_yaml = r#"name: r2_endpoint_only
+engine: duckdb
+db: build/a.db
+steps:
+  - name: fetch_r2
+    op: opendal_fetch@1
+    with:
+      from: r2://lake-bucket/data.parquet
+      to: build/r2.parquet
+      credential:
+        type: r2
+        env:
+          key_id: R2_EP_KEY
+          secret: R2_EP_SECRET
+          endpoint: R2_EP_URL
+"#;
+    std::fs::write(
+        r2_endpoint_only_dir.path().join("arcform.yaml"),
+        r2_endpoint_only_yaml,
+    )
+    .unwrap();
+    let (r2_code, r2_stdout, r2_stderr) = run_arc(
+        r2_endpoint_only_dir.path(),
+        &["secrets", "check", "--json"],
+        &[("R2_EP_KEY", "kid"), ("R2_EP_SECRET", "sec")],
+        &["R2_EP_URL"],
+        None,
+    );
+    assert_eq!(
+        r2_code,
+        Some(1),
+        "unset sole R2 env.endpoint must fail secrets check:\n{r2_stdout}\n{r2_stderr}"
+    );
+    let r2_report: serde_json::Value = serde_json::from_str(&r2_stdout).expect("valid JSON");
+    let r2_missing: Vec<&str> = r2_report["missing_required"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert_eq!(r2_missing, vec!["R2_EP_URL"], "{r2_report}");
+
     assert!(find("GCP_SA_JSON").required && find("GCP_SA_JSON").sensitive);
     assert!(find("AZ_ACCOUNT_KEY").required && find("AZ_ACCOUNT_KEY").sensitive);
 
