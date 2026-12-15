@@ -10,15 +10,12 @@ use crate::error::{Error, Result};
 use crate::manifest::{MANIFEST_FILENAME, Manifest, check_protocol_name, normalize_declared_path};
 
 /// Maximum subflow nesting depth before spawning another child protocol is refused.
-#[allow(dead_code)]
 pub(crate) const MAX_SUBFLOW_DEPTH: usize = 16;
 
 /// Environment variable carrying the `\x1f`-delimited stack of active protocol canonical IDs.
-#[allow(dead_code)]
 pub(crate) const SUBFLOW_STACK_ENV: &str = "ARC_SUBFLOW_STACK";
 
 /// Environment variable carrying the current subflow nesting depth.
-#[allow(dead_code)]
 pub(crate) const SUBFLOW_DEPTH_ENV: &str = "ARC_SUBFLOW_DEPTH";
 
 /// Environment variable carrying the original source directory of a subflow invocation.
@@ -26,7 +23,6 @@ pub(crate) const SUBFLOW_SOURCE_DIR_ENV: &str = "ARC_SUBFLOW_SOURCE_DIR";
 
 /// Parsed reference to a child protocol: either a relative local path or a registry entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[allow(dead_code)]
 pub enum ProtocolRef {
     Local(String),
     Registry {
@@ -37,7 +33,6 @@ pub enum ProtocolRef {
 }
 
 /// Parse a child protocol reference into [`ProtocolRef`].
-#[allow(dead_code)]
 pub(crate) fn parse_protocol_ref(raw: &str) -> Result<ProtocolRef> {
     if raw.trim().is_empty() {
         return Err(Error::ManifestValidation(
@@ -156,7 +151,6 @@ fn validate_registry_revision(raw: &str, rev: &str) -> Result<()> {
 
 /// Result of resolving a child protocol reference to an authored directory and hash.
 #[derive(Debug, Clone)]
-#[allow(dead_code)]
 pub struct ResolvedProtocol {
     pub source_dir: PathBuf,
     pub canonical_id: String,
@@ -165,7 +159,6 @@ pub struct ResolvedProtocol {
 }
 
 /// Strategy for resolving a [`ProtocolRef`] against a caller's source directory.
-#[allow(dead_code)]
 pub(crate) trait ProtocolResolver {
     fn resolve(
         &self,
@@ -175,7 +168,6 @@ pub(crate) trait ProtocolResolver {
 }
 
 /// Resolver for local relative protocol paths (`./...` and `../...`).
-#[allow(dead_code)]
 pub(crate) struct LocalProtocolResolver;
 
 impl ProtocolResolver for LocalProtocolResolver {
@@ -203,7 +195,6 @@ impl ProtocolResolver for LocalProtocolResolver {
 }
 
 /// Resolver for registry protocol references (`<namespace>/<name>[@<revision>]`).
-#[allow(dead_code)]
 pub(crate) struct RegistryProtocolResolver;
 
 impl ProtocolResolver for RegistryProtocolResolver {
@@ -235,7 +226,6 @@ impl ProtocolResolver for RegistryProtocolResolver {
 }
 
 /// Dispatch resolution of `reference` to the matching resolver.
-#[allow(dead_code)]
 pub(crate) fn resolve_protocol(
     reference: &ProtocolRef,
     caller_source_dir: &Path,
@@ -278,7 +268,6 @@ fn resolve_local_dir_and_manifest(
 }
 
 /// Derive a safe, collision-resistant directory key for a step's isolated subflow workspace.
-#[allow(dead_code)]
 pub(crate) fn step_workspace_key(step_name: &str) -> String {
     let mut slug = String::new();
     let mut prev_dash = false;
@@ -584,10 +573,6 @@ fn walk_authored_dir(
             if !canon_dir.starts_with(canon_source) || !active_dirs.insert(canon_dir.clone()) {
                 continue;
             }
-            if is_excluded_canonical_target(canon_source, top_excluded_dbs, &canon_dir)? {
-                active_dirs.remove(&canon_dir);
-                continue;
-            }
             let pushed_scope = if let Some(sub_dbs) = read_nested_manifest_dbs(&canon_dir)? {
                 scopes.push(ExclusionScope {
                     prefix: rel.clone(),
@@ -657,7 +642,6 @@ fn clean_work_dir(
 
 /// Mirror authored files from `source_dir` into `work_dir`, deleting stale authored entries while
 /// preserving `work_dir/build/`.
-#[allow(dead_code)]
 pub(crate) fn sync_authored_files(
     source_dir: &Path,
     work_dir: &Path,
@@ -756,7 +740,6 @@ fn is_run_protocol_step(step: &crate::manifest::Step) -> bool {
 }
 
 /// Compute a deterministic SHA-256 digest over a protocol's authored files and transitive local subflows.
-#[allow(dead_code)]
 pub(crate) fn hash_authored_tree(
     source_dir: &Path,
     manifest: &Manifest,
@@ -1111,10 +1094,16 @@ fn move_file_zero_copy(src: &Path, dst: &Path, src_sym_meta: &std::fs::Metadata)
     remove_existing_entry(src, src_sym_meta)
 }
 
-/// Hand back a produced file or directory (`src`) into the parent destination (`dst`) without copying
-/// when on the same filesystem, falling back across devices cleanly.
-#[allow(dead_code)]
-pub(crate) fn hand_back_output_zero_copy(src: &Path, dst: &Path, is_dir: bool) -> Result<()> {
+/// Hand back a produced file or directory (`src`, contained under `src_root`) into the parent
+/// destination (`dst`, contained under `dst_root`) without copying when on the same filesystem,
+/// falling back across devices cleanly.
+pub(crate) fn hand_back_output_zero_copy(
+    src_root: &Path,
+    src: &Path,
+    dst_root: &Path,
+    dst: &Path,
+    is_dir: bool,
+) -> Result<()> {
     let src: PathBuf = src.components().collect();
     let dst: PathBuf = dst.components().collect();
     let src_sym_meta = std::fs::symlink_metadata(&src)?;
@@ -1132,6 +1121,8 @@ pub(crate) fn hand_back_output_zero_copy(src: &Path, dst: &Path, is_dir: bool) -
             Error::Io(e)
         }
     })?;
+    canonicalize_inside(src_root, &src)?;
+    canonicalize_inside(dst_root, &dst)?;
     let src_meta = std::fs::metadata(&src)?;
     if is_dir && !src_meta.is_dir() {
         return Err(Error::ManifestValidation(format!(
@@ -1227,7 +1218,6 @@ pub(crate) fn hand_back_output_zero_copy(src: &Path, dst: &Path, is_dir: bool) -
 }
 
 /// Validate subflow recursion depth and cycle membership, returning the updated stack and child depth.
-#[allow(dead_code)]
 pub(crate) fn check_cycle_and_depth(
     stack_env: Option<&str>,
     depth_env: Option<&str>,
@@ -1908,7 +1898,14 @@ steps:
         write_file(&dst_dir.join("old_part.parquet"), "old-bytes");
         write_file(&dst_dir.join("old_sub/stale.parquet"), "old-nested");
 
-        hand_back_output_zero_copy(&src_dir, &dst_dir, true).unwrap();
+        hand_back_output_zero_copy(
+            &tmp.path().join("work"),
+            &src_dir,
+            &tmp.path().join("parent"),
+            &dst_dir,
+            true,
+        )
+        .unwrap();
 
         assert_eq!(
             fs::read_to_string(dst_dir.join("new_part.parquet")).unwrap(),
@@ -1933,13 +1930,29 @@ steps:
         let src_file = tmp.path().join("work/out.csv");
         let dst_file = tmp.path().join("parent/new_nested/out.csv");
         write_file(&src_file, "a,b\n1,2\n");
-        hand_back_output_zero_copy(&src_file, &dst_file, false).unwrap();
+        hand_back_output_zero_copy(
+            &tmp.path().join("work"),
+            &src_file,
+            &tmp.path().join("parent"),
+            &dst_file,
+            false,
+        )
+        .unwrap();
         assert_eq!(fs::read_to_string(&dst_file).unwrap(), "a,b\n1,2\n");
         assert!(!src_file.exists());
 
         // Missing source fails without removing an existing destination directory.
         let missing_src = tmp.path().join("work/does_not_exist");
-        assert!(hand_back_output_zero_copy(&missing_src, &dst_dir, true).is_err());
+        assert!(
+            hand_back_output_zero_copy(
+                &tmp.path().join("work"),
+                &missing_src,
+                &tmp.path().join("parent"),
+                &dst_dir,
+                true,
+            )
+            .is_err()
+        );
         assert_eq!(
             fs::read_to_string(dst_dir.join("new_part.parquet")).unwrap(),
             "new-bytes"
@@ -2057,22 +2070,25 @@ steps:
     #[test]
     fn hand_back_output_refuses_escaping_and_dangling_symlinks_consistently() {
         let tmp = tempdir().unwrap();
+        let work_root = tmp.path().join("work");
+        let parent_root = tmp.path().join("parent");
         let outside = tmp.path().join("outside");
-        let dst_dir = tmp.path().join("parent/build/parts");
+        let dst_dir = parent_root.join("build/parts");
         write_file(&outside.join("secret.parquet"), "secret");
         write_file(&dst_dir.join("existing.parquet"), "keep-existing");
 
         // Directory output containing an escaping symlink must be refused before touching dst.
-        let src_escape = tmp.path().join("work/build/parts_escape");
+        let src_escape = work_root.join("build/parts_escape");
         write_file(&src_escape.join("ok.parquet"), "ok");
         std::os::unix::fs::symlink(
             outside.join("secret.parquet"),
             src_escape.join("leak.parquet"),
         )
         .unwrap();
-        let escape_err = hand_back_output_zero_copy(&src_escape, &dst_dir, true)
-            .unwrap_err()
-            .to_string();
+        let escape_err =
+            hand_back_output_zero_copy(&work_root, &src_escape, &parent_root, &dst_dir, true)
+                .unwrap_err()
+                .to_string();
         assert!(
             escape_err.contains("leak.parquet") && escape_err.contains("secret.parquet"),
             "{escape_err}"
@@ -2082,14 +2098,26 @@ steps:
             "keep-existing"
         );
 
+        // Top-level symlinked output pointing outside work_root must also be refused.
+        let top_escape = work_root.join("build/top_escape.parquet");
+        let dst_file = parent_root.join("build/out.parquet");
+        write_file(&dst_file, "keep-file");
+        std::os::unix::fs::symlink(outside.join("secret.parquet"), &top_escape).unwrap();
+        assert!(
+            hand_back_output_zero_copy(&work_root, &top_escape, &parent_root, &dst_file, false)
+                .is_err()
+        );
+        assert_eq!(fs::read_to_string(&dst_file).unwrap(), "keep-file");
+
         // Directory output containing a dangling symlink must also be refused before touching dst.
-        let src_dangling = tmp.path().join("work/build/parts_dangling");
+        let src_dangling = work_root.join("build/parts_dangling");
         write_file(&src_dangling.join("ok.parquet"), "ok");
         std::os::unix::fs::symlink("missing_part.parquet", src_dangling.join("broken.parquet"))
             .unwrap();
-        let dangling_err = hand_back_output_zero_copy(&src_dangling, &dst_dir, true)
-            .unwrap_err()
-            .to_string();
+        let dangling_err =
+            hand_back_output_zero_copy(&work_root, &src_dangling, &parent_root, &dst_dir, true)
+                .unwrap_err()
+                .to_string();
         assert!(
             dangling_err.contains("broken.parquet")
                 && dangling_err.contains("missing_part.parquet"),
@@ -2101,14 +2129,18 @@ steps:
         );
 
         // File output that is a dangling symlink must also be refused cleanly.
-        let src_file_dangling = tmp.path().join("work/build/broken_file.parquet");
-        let dst_file = tmp.path().join("parent/build/out.parquet");
-        write_file(&dst_file, "keep-file");
+        let src_file_dangling = work_root.join("build/broken_file.parquet");
         fs::create_dir_all(src_file_dangling.parent().unwrap()).unwrap();
         std::os::unix::fs::symlink("no_such_target.parquet", &src_file_dangling).unwrap();
-        let file_err = hand_back_output_zero_copy(&src_file_dangling, &dst_file, false)
-            .unwrap_err()
-            .to_string();
+        let file_err = hand_back_output_zero_copy(
+            &work_root,
+            &src_file_dangling,
+            &parent_root,
+            &dst_file,
+            false,
+        )
+        .unwrap_err()
+        .to_string();
         assert!(
             file_err.contains("broken_file.parquet") && file_err.contains("no_such_target.parquet"),
             "{file_err}"

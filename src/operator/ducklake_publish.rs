@@ -650,6 +650,7 @@ impl Operator for DucklakePublish {
             stderr: String::new(),
             stdout: None,
             report: Some(serde_json::to_value(&report).expect("a report serializes")),
+            child_run: None,
         })
     }
 }
@@ -703,6 +704,13 @@ mod tests {
             timeout: None,
             cache: None,
             packs: HashMap::new(),
+            step_name: "publish",
+            source_dir: dir,
+            force: false,
+            publish: false,
+            no_publish: false,
+            offline: false,
+            forwarded_secrets: &std::sync::Mutex::new(Vec::new()),
         };
         DucklakePublish
             .run(&with(yaml), &ctx)

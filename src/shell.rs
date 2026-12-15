@@ -54,7 +54,7 @@ pub(crate) fn parse(line: &str) -> std::result::Result<(), String> {
 /// The arc executable to start `arc shell` from: the one running now. Under `cargo test`
 /// the running executable is a test harness, so a unit test reaches the `arc` binary
 /// Cargo builds beside it.
-fn arc_executable() -> PathBuf {
+pub(crate) fn arc_executable() -> PathBuf {
     let running = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("arc"));
     if cfg!(test) {
         // target/<profile>/deps/arcform-<hash> -> target/<profile>/arc

@@ -305,6 +305,15 @@ pub enum Error {
         stderr: String,
     },
 
+    #[error("step '{step}' failed: {message}")]
+    ChildRunFailed {
+        step: String,
+        code: i32,
+        message: String,
+        child_run: Option<Box<crate::contract::ChildRunInfo>>,
+        retryable: bool,
+    },
+
     // An `error` check's query returned rows. Not retried: the same data gives the same rows.
     #[error(
         "check '{step}' failed: {} ({} rows returned)",
@@ -575,6 +584,7 @@ impl Error {
     pub(crate) fn exit_code(&self) -> i32 {
         match self {
             Error::StepFailed { .. }
+            | Error::ChildRunFailed { .. }
             | Error::CheckFailed { .. }
             | Error::ChecksWarned { .. }
             | Error::OutputMissing { .. }
@@ -846,6 +856,23 @@ impl Error {
                     diag = diag.with_hint(
                         "Install DuckDB's `icu` extension (`INSTALL icu;`) before running this query.",
                     );
+                }
+                diag
+            }
+            Error::ChildRunFailed {
+                step,
+                code,
+                message,
+                child_run,
+                retryable: _,
+            } => {
+                let mut diag = Diagnostic::new(format!("step '{step}' failed (exit code {code})"))
+                    .with_cause(message.clone());
+                if let Some(cr) = child_run {
+                    diag = diag.with_hint(format!(
+                        "Inspect the child run log at {}.",
+                        cr.log_path
+                    ));
                 }
                 diag
             }
@@ -1373,6 +1400,13 @@ mod exit_code_tests {
                 code: 1,
                 stderr: "boom".into(),
             },
+            Error::ChildRunFailed {
+                step: "sub".into(),
+                code: 2,
+                message: "child protocol 'p' failed".into(),
+                child_run: None,
+                retryable: false,
+            },
             Error::Precondition {
                 step: "s".into(),
                 command: "test -f x".into(),
@@ -1603,6 +1637,48 @@ mod diagnostic_tests {
         assert!(
             !rendered.contains("defaults:"),
             "Manifest Defaults has no timeout_sec field: {rendered}"
+        );
+    }
+
+    #[test]
+    fn child_run_failed_diagnostic_includes_message_and_log_hint() {
+        let cr = crate::contract::ChildRunInfo {
+            protocol: "../child".into(),
+            protocol_name: "child".into(),
+            revision: None,
+            source_hash: "a".repeat(64),
+            run_id: "r1".into(),
+            log_path: "build/.arcform/subflows/sub/work/build/.arcform/runs/r1.json".into(),
+            outcome: "error".into(),
+            checks: crate::contract::ChecksSummary {
+                passed: 0,
+                warned: 0,
+                failed: 1,
+            },
+            flagged_checks: Vec::new(),
+            failed_step: Some("c".into()),
+        };
+        let err = Error::ChildRunFailed {
+            step: "run_child".into(),
+            code: 2,
+            message: "child protocol 'child' failed at check 'c'".into(),
+            child_run: Some(Box::new(cr)),
+            retryable: false,
+        };
+        let rendered = render(&err);
+        assert!(
+            rendered.contains("error: step 'run_child' failed (exit code 2)\n"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("  cause: child protocol 'child' failed at check 'c'\n"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains(
+                "\nhint: Inspect the child run log at build/.arcform/subflows/sub/work/build/.arcform/runs/r1.json."
+            ),
+            "{rendered}"
         );
     }
 }

@@ -1238,6 +1238,7 @@ pub fn run_with_overrides(
                         check: None,
                         measure,
                         packs: Vec::new(),
+                        child_run: None,
                     },
                 );
                 continue;
@@ -1436,6 +1437,7 @@ pub fn run_with_overrides(
                             stderr: String::new(),
                             stdout: None,
                             report: None,
+                            child_run: None,
                         })
                     })
                 } else if step.is_measure()
@@ -1462,6 +1464,7 @@ pub fn run_with_overrides(
                             stderr: String::new(),
                             stdout: None,
                             report: None,
+                            child_run: None,
                         }
                     })
                 } else if let Some(source) = ProtocolSql::step(step, dir) {
@@ -1517,6 +1520,13 @@ pub fn run_with_overrides(
                                 timeout: step_timeout,
                                 cache: fetch_cache.as_ref(),
                                 packs,
+                                step_name: &step.name,
+                                source_dir: dir,
+                                force: false,
+                                publish: false,
+                                no_publish: false,
+                                offline: false,
+                                forwarded_secrets: &std::sync::Mutex::new(Vec::new()),
                             };
                             let with = step.with.clone().unwrap_or(serde_yaml::Value::Null);
                             op.run(&with, &ctx)
@@ -1767,6 +1777,7 @@ pub fn run_with_overrides(
                                 check: check_section.take(),
                                 measure,
                                 packs: pack_usages,
+                                child_run: None,
                             },
                         );
                         break;
@@ -1852,6 +1863,7 @@ pub fn run_with_overrides(
                                 check,
                                 measure: None,
                                 packs: Vec::new(),
+                                child_run: None,
                             },
                         );
                         return Err(e);
@@ -1900,6 +1912,7 @@ pub fn run_with_overrides(
                         check: step.is_check().then(|| check::not_run(step, &err)),
                         measure: None,
                         packs: Vec::new(),
+                        child_run: None,
                     },
                 );
                 return Err(err);

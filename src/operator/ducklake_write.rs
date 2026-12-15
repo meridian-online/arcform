@@ -1220,6 +1220,7 @@ impl Operator for DucklakeWrite {
             stderr: String::new(),
             stdout: None,
             report: Some(serde_json::to_value(&report).expect("a report serializes")),
+            child_run: None,
         })
     }
 }
@@ -2094,6 +2095,13 @@ credential:
             timeout: None,
             cache: None,
             packs: HashMap::new(),
+            step_name: "publish",
+            source_dir: p,
+            force: false,
+            publish: false,
+            no_publish: false,
+            offline: false,
+            forwarded_secrets: &std::sync::Mutex::new(Vec::new()),
         };
         let out = DucklakeWrite.run(&with(&yaml), &ctx).unwrap();
         let report = out.report.unwrap();
@@ -2147,6 +2155,13 @@ credential:
             timeout: None,
             cache: None,
             packs: HashMap::new(),
+            step_name: "publish",
+            source_dir: p,
+            force: false,
+            publish: false,
+            no_publish: false,
+            offline: false,
+            forwarded_secrets: &std::sync::Mutex::new(Vec::new()),
         };
         let e = DucklakeWrite
             .run(&with(&yaml), &ctx)
@@ -2171,6 +2186,13 @@ credential:
             timeout: None,
             cache: None,
             packs: HashMap::new(),
+            step_name: "publish",
+            source_dir: p,
+            force: false,
+            publish: false,
+            no_publish: false,
+            offline: false,
+            forwarded_secrets: &std::sync::Mutex::new(Vec::new()),
         };
         let e = DucklakeWrite
             .run(&with(BASE), &ctx)
@@ -2198,6 +2220,13 @@ credential:
             timeout: None,
             cache: None,
             packs: HashMap::new(),
+            step_name: "publish",
+            source_dir: dir.path(),
+            force: false,
+            publish: false,
+            no_publish: false,
+            offline: false,
+            forwarded_secrets: &std::sync::Mutex::new(Vec::new()),
         };
         let e = DucklakeWrite
             .run(&with(BASE), &ctx)

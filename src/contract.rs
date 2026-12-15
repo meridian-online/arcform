@@ -194,6 +194,46 @@ pub struct CheckSection {
     pub error: Option<String>,
 }
 
+/// Summary of a child Protocol run executed by a `run_protocol` step.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ChildRunInfo {
+    pub protocol: String,
+    pub protocol_name: String,
+    pub revision: Option<String>,
+    pub source_hash: String,
+    pub run_id: String,
+    pub log_path: String,
+    pub outcome: String,
+    pub checks: ChecksSummary,
+    #[serde(default)]
+    pub flagged_checks: Vec<CheckSection>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed_step: Option<String>,
+}
+
+/// Extract every flagged (`!success`) check from `contract`, recursing into nested
+/// `step.child_run.flagged_checks` and prefixing nested names with `<step>/<name>`.
+pub(crate) fn extract_flagged_checks(contract: &Contract) -> Vec<CheckSection> {
+    let mut out = Vec::new();
+    for step in &contract.steps {
+        if let Some(check) = &step.check
+            && !check.success
+        {
+            out.push(check.clone());
+        }
+        if let Some(child_run) = &step.child_run {
+            for check in &child_run.flagged_checks {
+                if !check.success {
+                    let mut prefixed = check.clone();
+                    prefixed.name = format!("{}/{}", step.name, check.name);
+                    out.push(prefixed);
+                }
+            }
+        }
+    }
+    out
+}
+
 /// What a step measured: a `measure:` step's columns, named `<step>.<column>` in query
 /// order, then `table:<t>.row_count` and `table:<t>.bytes` for each table the step
 /// produced, in name order. A SQL `NULL` is JSON `null`.
@@ -432,6 +472,9 @@ pub struct StepEntry {
     /// none, so a reader that does not know the field reads the record as before.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub packs: Vec<PackUsage>,
+    /// Summary of the child Protocol execution for a `run_protocol` step. Added under `b5/1`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child_run: Option<ChildRunInfo>,
 }
 
 /// A resolved `op:` reference.
@@ -722,6 +765,8 @@ pub struct StepOutcome {
     pub measure: Option<MeasureSection>,
     /// The local asset packs the step ran with; empty when it used none or did not run.
     pub packs: Vec<PackUsage>,
+    /// Child Protocol run summary captured from a `run_protocol` step, if any.
+    pub child_run: Option<ChildRunInfo>,
 }
 
 /// What a run records of the DuckDB its SQL steps ran on: [`EngineInfo`]'s `duckdb_cli`,
@@ -1365,6 +1410,7 @@ fn build_step(
         check: None,
         measure: None,
         packs: Vec::new(),
+        child_run: None,
     });
 
     // Effective retry policy: a step override wins, else the manifest default.
@@ -1406,6 +1452,7 @@ fn build_step(
         check: outcome.check,
         measure: outcome.measure,
         packs: outcome.packs,
+        child_run: outcome.child_run,
     }
 }
 
@@ -1806,6 +1853,7 @@ steps:
             check: None,
             measure: None,
             packs,
+            child_run: None,
         };
 
         let with = HashMap::from([("export".to_string(), outcome(vec![usage.clone()]))]);
@@ -2594,5 +2642,194 @@ steps:
                 sha256: Some(hash),
             }]
         );
+    }
+
+    #[test]
+    fn extract_flagged_checks_recurses_three_levels_deep_with_prefixed_names() {
+        let make_check = |name: &str, success: bool, severity: &str, risk: &str| CheckSection {
+            name: name.to_string(),
+            risk: risk.to_string(),
+            severity: severity.to_string(),
+            success,
+            rows_returned: if success { 0 } else { 2 },
+            sample: Vec::new(),
+            sample_columns: Vec::new(),
+            error: None,
+        };
+        let make_step =
+            |name: &str, check: Option<CheckSection>, child_run: Option<ChildRunInfo>| StepEntry {
+                name: name.to_string(),
+                kind: if check.is_some() {
+                    StepKind::Check
+                } else {
+                    StepKind::Op
+                },
+                op_ref: None,
+                resolved_with: None,
+                sql: None,
+                status: StatusInfo {
+                    state: "success".to_string(),
+                    skip_reason: None,
+                },
+                attempts: 1,
+                start_sec: Some(0.0),
+                duration_sec: Some(0.1),
+                retry: None,
+                timeout_sec: None,
+                io: IoInfo::default(),
+                ingress_meta: None,
+                report: None,
+                narrative: Narrative::default(),
+                check,
+                measure: None,
+                packs: Vec::new(),
+                child_run,
+            };
+        let make_contract = |proto: &str, steps: Vec<StepEntry>| Contract {
+            contract_version: CONTRACT_VERSION.to_string(),
+            run: RunInfo {
+                run_id: "r1".to_string(),
+                attempt_id: "r1".to_string(),
+                protocol: ProtocolInfo {
+                    name: proto.to_string(),
+                    manifest_sha256: None,
+                    dir: ".".to_string(),
+                    possible_copies: Vec::new(),
+                    git: None,
+                },
+                engine: EngineInfo {
+                    arc: "0.3.0".to_string(),
+                    arc_git: None,
+                    duckdb: None,
+                    duckdb_cli: None,
+                    platform: None,
+                    extensions: None,
+                    skipped_installs: Vec::new(),
+                    extensions_unreported: Vec::new(),
+                },
+                params: Vec::new(),
+                target: None,
+                started_at: None,
+                finished_at: None,
+                outcome: "error".to_string(),
+                checks: ChecksSummary::default(),
+                notify: None,
+            },
+            assets: Vec::new(),
+            steps,
+            outputs: Vec::new(),
+        };
+
+        let contract_c = make_contract(
+            "leaf_c",
+            vec![
+                make_step(
+                    "c_pass",
+                    Some(make_check("c_pass", true, "error", "pass risk")),
+                    None,
+                ),
+                make_step(
+                    "c_warn",
+                    Some(make_check("c_warn", false, "warn", "warn risk")),
+                    None,
+                ),
+                make_step(
+                    "c_fail",
+                    Some(make_check("c_fail", false, "error", "fail risk")),
+                    None,
+                ),
+            ],
+        );
+        let flagged_c = extract_flagged_checks(&contract_c);
+        assert_eq!(
+            flagged_c
+                .iter()
+                .map(|c| c.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["c_warn", "c_fail"]
+        );
+
+        let child_c_info = ChildRunInfo {
+            protocol: "../c".to_string(),
+            protocol_name: "leaf_c".to_string(),
+            revision: None,
+            source_hash: "h_c".to_string(),
+            run_id: "rc".to_string(),
+            log_path: "build/.arcform/subflows/c/work/build/.arcform/runs/rc.json".to_string(),
+            outcome: "error".to_string(),
+            checks: ChecksSummary {
+                passed: 1,
+                warned: 1,
+                failed: 1,
+            },
+            flagged_checks: flagged_c,
+            failed_step: Some("c_fail".to_string()),
+        };
+        let contract_b = make_contract(
+            "mid_b",
+            vec![
+                make_step("run_c", None, Some(child_c_info)),
+                make_step(
+                    "b_fail",
+                    Some(make_check("b_fail", false, "error", "b risk")),
+                    None,
+                ),
+            ],
+        );
+        let flagged_b = extract_flagged_checks(&contract_b);
+        assert_eq!(
+            flagged_b
+                .iter()
+                .map(|c| c.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["run_c/c_warn", "run_c/c_fail", "b_fail"]
+        );
+
+        let child_b_info = ChildRunInfo {
+            protocol: "../b".to_string(),
+            protocol_name: "mid_b".to_string(),
+            revision: None,
+            source_hash: "h_b".to_string(),
+            run_id: "rb".to_string(),
+            log_path: "build/.arcform/subflows/b/work/build/.arcform/runs/rb.json".to_string(),
+            outcome: "error".to_string(),
+            checks: ChecksSummary {
+                passed: 1,
+                warned: 1,
+                failed: 2,
+            },
+            flagged_checks: flagged_b,
+            failed_step: Some("b_fail".to_string()),
+        };
+        let contract_a = make_contract("top_a", vec![make_step("run_b", None, Some(child_b_info))]);
+        let flagged_a = extract_flagged_checks(&contract_a);
+        assert_eq!(
+            flagged_a
+                .iter()
+                .map(|c| c.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["run_b/run_c/c_warn", "run_b/run_c/c_fail", "run_b/b_fail",]
+        );
+    }
+
+    #[test]
+    fn step_entry_without_child_run_deserialises_compatibly_on_b5_1() {
+        assert_eq!(CONTRACT_VERSION, "b5/1");
+        let dir = tempfile::tempdir().unwrap();
+        let manifest =
+            Manifest::from_yaml_str("name: test\nsteps:\n  - name: s\n    command: echo ok\n")
+                .unwrap();
+        let graph = AssetGraph::build(&manifest, dir.path());
+        let entry = build_step(
+            &manifest.steps[0],
+            dir.path(),
+            &graph,
+            &manifest,
+            &HashMap::new(),
+        );
+        let json = serde_json::to_value(&entry).unwrap();
+        assert!(json.get("child_run").is_none(), "{json}");
+        let parsed: StepEntry = serde_json::from_value(json).unwrap();
+        assert_eq!(parsed.child_run, None);
     }
 }

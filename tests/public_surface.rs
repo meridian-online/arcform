@@ -169,7 +169,7 @@ const WORDS_EXPORTED: [(&str, &str); 7] = [
 
 /// Every module file in the crate. Frozen so a new one cannot be added without
 /// passing under the checks below.
-const MODULE_FILES: [&str; 88] = [
+const MODULE_FILES: [&str; 89] = [
     "asset.rs",
     "asset_kind.rs",
     // Who made a version, and the configuration file that names the explorer.
@@ -258,6 +258,9 @@ const MODULE_FILES: [&str; 88] = [
     // The generated Reference section of each operator's README, and the test that
     // holds the READMEs to it. Compiled only for tests; it exports nothing.
     "operator/reference.rs",
+    // `run_protocol`, subflow execution step in a file of its own. Private to the crate:
+    // it exports nothing.
+    "operator/run_protocol.rs",
     "precondition.rs",
     "protocol_files.rs",
     // What an application reads from a Protocol it did not write.

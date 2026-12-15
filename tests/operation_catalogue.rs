@@ -89,7 +89,7 @@ const MANAGE_DDL: &str = "manage-ddl";
 /// The operators every build holds, whether or not it can run them: a transport
 /// feature gates only running `http_fetch`, `html_link_discover`, `ducklake_write`,
 /// `lake_descriptor` and `opendal_fetch`.
-const OPERATORS: [&str; 16] = [
+const OPERATORS: [&str; 17] = [
     "parquet_export",
     "archive_extract",
     "datapackage_describe",
@@ -106,6 +106,7 @@ const OPERATORS: [&str; 16] = [
     "ducklake_write",
     "lake_descriptor",
     "opendal_fetch",
+    "run_protocol",
 ];
 
 /// Every operator this build holds: [`OPERATORS`].
@@ -835,6 +836,18 @@ fn describe_names_what_each_operators_step_reads_and_writes_by_role() {
             .get("text_column")
             .is_none(),
         "`text_column` is a role and stays in text_embed's `parameters`:\n{embed}"
+    );
+
+    let subflow = arc_json(&["operation", "describe", "run_protocol"]);
+    assert_eq!(
+        roles(&subflow, "reads"),
+        [entry("inputs", "any", None)],
+        "{subflow}"
+    );
+    assert_eq!(
+        roles(&subflow, "writes"),
+        [entry("outputs", "any", None)],
+        "{subflow}"
     );
 }
 

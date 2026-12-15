@@ -1222,6 +1222,13 @@ mod tests {
                     timeout: None,
                     cache,
                     packs: HashMap::new(),
+                    step_name: "fetch",
+                    source_dir: dir,
+                    force: false,
+                    publish: false,
+                    no_publish: false,
+                    offline: false,
+                    forwarded_secrets: &std::sync::Mutex::new(Vec::new()),
                 },
             )
             .expect("the fetch succeeds");

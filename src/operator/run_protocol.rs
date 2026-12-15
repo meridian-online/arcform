@@ -1,0 +1,1598 @@
+//! `run_protocol@1` — invoke another Protocol in an isolated workspace and take back its
+//! declared outputs and check outcomes.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitStatus, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use serde::Deserialize;
+use serde_yaml::Value;
+
+use super::{ExtraConfigHash, OpAssets, OpContext, Operator};
+use crate::asset_kind::AssetKind;
+use crate::contract::{self, ChildRunInfo, Contract, OutputEntry};
+use crate::engine::StepOutput;
+use crate::error::{Error, Result};
+use crate::manifest::{
+    InputKind, Manifest, check_protocol_name, normalize_declared_path,
+    validate_relative_output_paths,
+};
+use crate::subflow::{
+    ProtocolRef, SUBFLOW_DEPTH_ENV, SUBFLOW_SOURCE_DIR_ENV, SUBFLOW_STACK_ENV, canonicalize_inside,
+    check_cycle_and_depth, hand_back_output_zero_copy, parse_protocol_ref, resolve_protocol,
+    step_workspace_key, sync_authored_files,
+};
+
+const NAME: &str = "run_protocol";
+const STDERR_TAIL_BYTES: usize = 4_000;
+const STDERR_GRACE: Duration = Duration::from_secs(2);
+
+/// Parent process environment variables forwarded into a child `arc run` (never dotenv,
+/// `ARC_PUBLISH`, `ARC_INPUT_*`, `ARC_TEST_ERROR_FILE`, or `ARC_MEASURE_HISTORY`).
+const ALLOWED_ENV_VARS: &[&str] = &[
+    "PATH",
+    "HOME",
+    "TMPDIR",
+    "LD_LIBRARY_PATH",
+    "DYLD_LIBRARY_PATH",
+    "ARC_DUCKDB_BIN",
+    "FINETYPE_BIN",
+    "FINETYPE_DUCKDB_EXT",
+    "ARCFORM_ASSETS_DIR",
+    "ARCFORM_ASSETS_CATALOGUE",
+    "ARCFORM_FETCH_CACHE",
+    "ARCFORM_DB_DIR",
+    "ARCFORM_OFFLINE",
+    "NO_COLOR",
+];
+
+/// Reserved runtime environment variable names that `with.secrets` cannot declare.
+const RESERVED_SECRET_VARS: &[&str] = &[
+    "PATH",
+    "HOME",
+    "TMPDIR",
+    "LD_LIBRARY_PATH",
+    "DYLD_LIBRARY_PATH",
+    "DUCKDB_AGENT_MODE",
+];
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RunProtocolConfig {
+    pub(crate) protocol: String,
+    #[serde(default)]
+    pub(crate) params: BTreeMap<String, String>,
+    #[serde(default)]
+    pub(crate) inputs: BTreeMap<String, String>,
+    #[serde(default)]
+    pub(crate) outputs: BTreeMap<String, String>,
+    #[serde(default)]
+    pub(crate) secrets: Vec<String>,
+    #[serde(default)]
+    pub(crate) allow_publish: bool,
+}
+
+impl RunProtocolConfig {
+    fn parse(with: &Value) -> Result<Self> {
+        serde_yaml::from_value(with.clone())
+            .map_err(|e| Error::ManifestValidation(format!("{NAME}: invalid `with:` config: {e}")))
+    }
+
+    pub(crate) fn parse_and_validate(with: &Value) -> Result<Self> {
+        let cfg = Self::parse(with)?;
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    fn validate(&self) -> Result<()> {
+        parse_protocol_ref(&self.protocol)?;
+
+        for key in self.params.keys() {
+            if key.trim().is_empty() || key.trim() != key || key.contains('=') || key.contains('\0')
+            {
+                return Err(Error::ManifestValidation(format!(
+                    "{NAME}: invalid parameter name '{key}'"
+                )));
+            }
+        }
+
+        for (slot, parent_rel) in &self.inputs {
+            check_protocol_name(slot).map_err(|e| match e {
+                Error::ManifestValidation(msg) => {
+                    Error::ManifestValidation(format!("{NAME}: inputs.{slot}: {msg}"))
+                }
+                other => other,
+            })?;
+            validate_relative_output_paths(std::slice::from_ref(parent_rel), "with.inputs")?;
+        }
+
+        if !self.outputs.is_empty() {
+            let child_keys: Vec<String> = self.outputs.keys().cloned().collect();
+            validate_relative_output_paths(&child_keys, "with.outputs")?;
+            let parent_dests: Vec<String> = self.outputs.values().cloned().collect();
+            validate_relative_output_paths(&parent_dests, "with.outputs")?;
+        }
+
+        for secret in &self.secrets {
+            validate_secret_name(secret)?;
+        }
+
+        Ok(())
+    }
+}
+
+fn validate_secret_name(name: &str) -> Result<()> {
+    let mut chars = name.chars();
+    let valid_ident = chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_');
+    if !valid_ident {
+        return Err(Error::ManifestValidation(format!(
+            "{NAME}: secret '{name}' must match [A-Za-z_][A-Za-z0-9_]*"
+        )));
+    }
+    if name.starts_with("ARC_") {
+        return Err(Error::ManifestValidation(format!(
+            "{NAME}: secret '{name}' cannot start with 'ARC_'"
+        )));
+    }
+    if RESERVED_SECRET_VARS.contains(&name) {
+        return Err(Error::ManifestValidation(format!(
+            "{NAME}: secret '{name}' names a reserved runtime environment variable"
+        )));
+    }
+    Ok(())
+}
+
+fn path_asset_kind(path: &str) -> AssetKind {
+    if path.ends_with('/') {
+        AssetKind::Directory
+    } else {
+        AssetKind::File
+    }
+}
+
+pub(crate) struct RunProtocol;
+
+impl Operator for RunProtocol {
+    fn name(&self) -> &'static str {
+        NAME
+    }
+
+    fn version(&self) -> semver::Version {
+        semver::Version::new(1, 0, 0)
+    }
+
+    fn assets(&self, with: &Value) -> Result<OpAssets> {
+        let cfg = RunProtocolConfig::parse_and_validate(with)?;
+        let mut assets = OpAssets::default();
+        for parent_rel in cfg.inputs.values() {
+            assets.record_reads(parent_rel.clone(), path_asset_kind(parent_rel));
+        }
+        for parent_dest in cfg.outputs.values() {
+            assets.record_produces(parent_dest.clone(), path_asset_kind(parent_dest));
+        }
+        Ok(assets)
+    }
+
+    fn always_runs_for(&self, with: &Value) -> bool {
+        match RunProtocolConfig::parse(with) {
+            Ok(cfg) => cfg.outputs.is_empty() || cfg.allow_publish,
+            Err(_) => true,
+        }
+    }
+
+    fn extra_config_hash(&self, with: &Value, source_dir: &Path) -> ExtraConfigHash {
+        let Ok(cfg) = RunProtocolConfig::parse(with) else {
+            return ExtraConfigHash::AlwaysStale;
+        };
+        let Ok(proto_ref) = parse_protocol_ref(&cfg.protocol) else {
+            return ExtraConfigHash::AlwaysStale;
+        };
+        match proto_ref {
+            ProtocolRef::Registry { .. } => ExtraConfigHash::AlwaysStale,
+            ProtocolRef::Local(_) => match resolve_protocol(&proto_ref, source_dir) {
+                Ok(resolved) => ExtraConfigHash::Digest(resolved.source_hash),
+                Err(_) => ExtraConfigHash::AlwaysStale,
+            },
+        }
+    }
+
+    fn run(&self, with: &Value, ctx: &OpContext) -> Result<StepOutput> {
+        let cfg = RunProtocolConfig::parse_and_validate(with)?;
+        let proto_ref = parse_protocol_ref(&cfg.protocol)?;
+        let resolved = resolve_protocol(&proto_ref, ctx.source_dir)?;
+
+        let caller_canon = std::fs::canonicalize(ctx.source_dir).map_err(|e| Error::FileRead {
+            path: ctx.source_dir.to_path_buf(),
+            source: e,
+        })?;
+        let caller_canonical_id = caller_canon.to_string_lossy().into_owned();
+        let stack_env = ctx
+            .env
+            .get(SUBFLOW_STACK_ENV)
+            .cloned()
+            .or_else(|| std::env::var(SUBFLOW_STACK_ENV).ok());
+        let depth_env = ctx
+            .env
+            .get(SUBFLOW_DEPTH_ENV)
+            .cloned()
+            .or_else(|| std::env::var(SUBFLOW_DEPTH_ENV).ok());
+        let (next_stack, next_depth) = check_cycle_and_depth(
+            stack_env.as_deref(),
+            depth_env.as_deref(),
+            &caller_canonical_id,
+            &resolved.canonical_id,
+        )?;
+
+        let child_manifest = Manifest::load(&resolved.source_dir)?;
+        validate_child_boundary(&cfg, &child_manifest, ctx.step_name)?;
+
+        let resolved_secrets = resolve_secrets(&cfg.secrets, ctx)?;
+        if !resolved_secrets.is_empty() {
+            let mut forwarded = ctx
+                .forwarded_secrets
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for (_, value) in &resolved_secrets {
+                forwarded.push(value.clone());
+            }
+        }
+
+        let resolved_inputs = resolve_parent_inputs(&cfg, &child_manifest, ctx)?;
+
+        let step_key = step_workspace_key(ctx.step_name);
+        let subflows_root = ctx.dir.join("build").join(".arcform").join("subflows");
+        let _ = canonicalize_inside(ctx.dir, &subflows_root)?;
+        let step_root = subflows_root.join(&step_key);
+        let work_dir_raw = step_root.join("work");
+        let db_dir_raw = step_root.join("db");
+        let canon_work_dir = canonicalize_inside(ctx.dir, &work_dir_raw)?;
+        let canon_db_dir = canonicalize_inside(ctx.dir, &db_dir_raw)?;
+        std::fs::create_dir_all(&canon_db_dir)?;
+        sync_authored_files(&resolved.source_dir, &canon_work_dir, &child_manifest)?;
+        let canon_work_dir = canonicalize_inside(ctx.dir, &work_dir_raw)?;
+        let canon_db_dir = canonicalize_inside(ctx.dir, &db_dir_raw)?;
+        let child_db_path = canon_db_dir.join(format!("{}.duckdb", child_manifest.name));
+
+        let child_runs_dir = contract::runs_dir(&canon_work_dir);
+        let existing_logs = snapshot_run_log_names(&child_runs_dir);
+
+        let mut cmd = build_child_command(ChildCommandSpec {
+            executable: &crate::shell::arc_executable(),
+            work_dir: &canon_work_dir,
+            db_path: &child_db_path,
+            source_dir: &resolved.source_dir,
+            cfg: &cfg,
+            resolved_inputs: &resolved_inputs,
+            resolved_secrets: &resolved_secrets,
+            next_stack: &next_stack,
+            next_depth,
+            force: ctx.force,
+            publish: ctx.publish,
+            no_publish: ctx.no_publish,
+            offline: ctx.offline,
+        });
+
+        let (status, stderr_tail) = execute_child_command(&mut cmd, ctx.timeout, ctx.step_name)?;
+
+        finalize_child_run(
+            ctx,
+            &cfg,
+            &child_manifest.name,
+            resolved.revision.as_deref(),
+            &resolved.source_hash,
+            &step_key,
+            &canon_work_dir,
+            &existing_logs,
+            status,
+            &stderr_tail,
+        )
+    }
+}
+
+fn validate_child_boundary(
+    cfg: &RunProtocolConfig,
+    child: &Manifest,
+    step_name: &str,
+) -> Result<()> {
+    for slot in cfg.inputs.keys() {
+        if !child.inputs.contains_key(slot) {
+            return Err(Error::ManifestValidation(format!(
+                "{NAME}: step '{step_name}' supplies input slot '{slot}', which child protocol '{}' does not declare in inputs:",
+                child.name
+            )));
+        }
+    }
+    for (slot, spec) in &child.inputs {
+        if spec.required && !cfg.inputs.contains_key(slot) {
+            return Err(Error::ManifestValidation(format!(
+                "{NAME}: step '{step_name}' is missing required input slot '{slot}' declared by child protocol '{}'",
+                child.name
+            )));
+        }
+    }
+
+    let declared_outputs: BTreeSet<String> = child
+        .outputs
+        .iter()
+        .map(|o| normalize_declared_path(o))
+        .collect();
+    for child_out in cfg.outputs.keys() {
+        let norm = normalize_declared_path(child_out);
+        if !declared_outputs.contains(&norm) {
+            return Err(Error::ManifestValidation(format!(
+                "{NAME}: step '{step_name}' requests output '{child_out}', which child protocol '{}' does not declare in outputs:",
+                child.name
+            )));
+        }
+    }
+
+    for param in cfg.params.keys() {
+        if !child.params.contains_key(param) {
+            return Err(Error::ManifestValidation(format!(
+                "{NAME}: step '{step_name}' passes parameter '{param}', which child protocol '{}' does not declare in params:",
+                child.name
+            )));
+        }
+    }
+
+    Ok(())
+}
+
+fn resolve_secrets(names: &[String], ctx: &OpContext) -> Result<Vec<(String, String)>> {
+    let mut resolved = Vec::with_capacity(names.len());
+    let mut missing = Vec::new();
+    for name in names {
+        let value = ctx
+            .dotenv
+            .get(name)
+            .cloned()
+            .filter(|v| !v.is_empty())
+            .or_else(|| std::env::var(name).ok().filter(|v| !v.is_empty()));
+        match value {
+            Some(v) => resolved.push((name.clone(), v)),
+            None => missing.push(name.clone()),
+        }
+    }
+    if !missing.is_empty() {
+        return Err(Error::ManifestValidation(format!(
+            "{NAME}: step '{}' requires secret variable(s) {}, which are unset or empty in dotenv and environment",
+            ctx.step_name,
+            missing.join(", ")
+        )));
+    }
+    Ok(resolved)
+}
+
+fn resolve_parent_inputs(
+    cfg: &RunProtocolConfig,
+    child: &Manifest,
+    ctx: &OpContext,
+) -> Result<Vec<(String, PathBuf)>> {
+    let mut resolved = Vec::with_capacity(cfg.inputs.len());
+    for (slot, parent_rel) in &cfg.inputs {
+        let canon = canonicalize_inside(ctx.dir, &ctx.dir.join(parent_rel))?;
+        let meta = std::fs::metadata(&canon).map_err(|e| {
+            Error::ManifestValidation(format!(
+                "{NAME}: step '{}' input '{slot}' at '{parent_rel}' cannot be read: {e}",
+                ctx.step_name
+            ))
+        })?;
+        let spec = &child.inputs[slot];
+        match spec.kind {
+            InputKind::Directory if !meta.is_dir() => {
+                return Err(Error::ManifestValidation(format!(
+                    "{NAME}: step '{}' input '{slot}' expects a directory, but '{parent_rel}' is not a directory",
+                    ctx.step_name
+                )));
+            }
+            InputKind::File if !meta.is_file() => {
+                return Err(Error::ManifestValidation(format!(
+                    "{NAME}: step '{}' input '{slot}' expects a file, but '{parent_rel}' is not a regular file",
+                    ctx.step_name
+                )));
+            }
+            _ => {}
+        }
+        if parent_rel.ends_with('/') && !meta.is_dir() {
+            return Err(Error::ManifestValidation(format!(
+                "{NAME}: step '{}' input '{slot}' path '{parent_rel}' has trailing '/' but is not a directory",
+                ctx.step_name
+            )));
+        }
+        resolved.push((slot.clone(), canon));
+    }
+    Ok(resolved)
+}
+
+struct ChildCommandSpec<'a> {
+    executable: &'a Path,
+    work_dir: &'a Path,
+    db_path: &'a Path,
+    source_dir: &'a Path,
+    cfg: &'a RunProtocolConfig,
+    resolved_inputs: &'a [(String, PathBuf)],
+    resolved_secrets: &'a [(String, String)],
+    next_stack: &'a str,
+    next_depth: usize,
+    force: bool,
+    publish: bool,
+    no_publish: bool,
+    offline: bool,
+}
+
+fn build_child_command(spec: ChildCommandSpec<'_>) -> Command {
+    let mut cmd = Command::new(spec.executable);
+    cmd.current_dir(spec.work_dir);
+    cmd.arg("run")
+        .arg("--dir")
+        .arg(spec.work_dir)
+        .arg("--db")
+        .arg(spec.db_path)
+        .arg("--source-dir")
+        .arg(spec.source_dir)
+        .arg("--no-notify");
+
+    if !spec.cfg.allow_publish || spec.no_publish {
+        cmd.arg("--no-publish");
+    } else if spec.publish {
+        cmd.arg("--publish");
+    }
+
+    if spec.force {
+        cmd.arg("--force");
+    }
+
+    for (k, v) in &spec.cfg.params {
+        cmd.arg(format!("--param={k}={v}"));
+    }
+    for (slot, path) in spec.resolved_inputs {
+        cmd.arg(format!("--input={slot}={}", path.display()));
+    }
+
+    cmd.env_clear();
+    for var in ALLOWED_ENV_VARS {
+        if let Some(val) = std::env::var_os(var) {
+            cmd.env(var, val);
+        }
+    }
+    for (name, val) in spec.resolved_secrets {
+        cmd.env(name, val);
+    }
+    if spec.offline {
+        cmd.env("ARCFORM_OFFLINE", "1");
+    }
+    cmd.env(SUBFLOW_STACK_ENV, spec.next_stack);
+    cmd.env(SUBFLOW_DEPTH_ENV, spec.next_depth.to_string());
+    cmd.env(SUBFLOW_SOURCE_DIR_ENV, spec.source_dir);
+
+    cmd
+}
+
+fn execute_child_command(
+    cmd: &mut Command,
+    timeout: Option<Duration>,
+    step_name: &str,
+) -> Result<(ExitStatus, String)> {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+
+    let mut child = cmd.spawn().map_err(|e| Error::StepExecution {
+        step: step_name.to_string(),
+        source: e,
+    })?;
+
+    let tail = Arc::new(Mutex::new(std::collections::VecDeque::<u8>::with_capacity(
+        STDERR_TAIL_BYTES,
+    )));
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+    if let Some(mut pipe) = child.stderr.take() {
+        let tail = Arc::clone(&tail);
+        std::thread::spawn(move || {
+            let mut chunk = [0u8; 4096];
+            loop {
+                match pipe.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let mut guard = tail
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        guard.extend(&chunk[..n]);
+                        let excess = guard.len().saturating_sub(STDERR_TAIL_BYTES);
+                        guard.drain(..excess);
+                    }
+                }
+            }
+            let _ = done_tx.send(());
+        });
+    } else {
+        let _ = done_tx.send(());
+    }
+
+    let status = crate::engine::wait_with_timeout(&mut child, timeout, step_name)?;
+
+    let deadline = Instant::now() + STDERR_GRACE;
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    let _ = done_rx.recv_timeout(remaining);
+
+    let bytes: Vec<u8> = tail
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .copied()
+        .collect();
+    let stderr_tail = decode_utf8_tail(&bytes);
+    Ok((status, stderr_tail))
+}
+
+fn decode_utf8_tail(bytes: &[u8]) -> String {
+    // Drop up to 3 leading UTF-8 continuation bytes if a multi-byte character was split
+    // at the start of the ring buffer.
+    let start = bytes
+        .iter()
+        .take(3)
+        .position(|b| (b & 0b1100_0000) != 0b1000_0000)
+        .unwrap_or_else(|| bytes.len().min(3));
+    String::from_utf8_lossy(&bytes[start..]).into_owned()
+}
+
+fn snapshot_run_log_names(runs_dir: &Path) -> BTreeSet<std::ffi::OsString> {
+    let Ok(entries) = std::fs::read_dir(runs_dir) else {
+        return BTreeSet::new();
+    };
+    entries
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) == Some("json") && path.is_file() {
+                Some(entry.file_name())
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+fn find_new_run_log(
+    runs_dir: &Path,
+    existing_logs: &BTreeSet<std::ffi::OsString>,
+) -> Option<PathBuf> {
+    contract::contracts_by_age(runs_dir)
+        .into_iter()
+        .find(|path| {
+            path.file_name()
+                .is_some_and(|name| !existing_logs.contains(name))
+        })
+}
+
+fn read_child_contract(log_path: &Path) -> std::result::Result<Contract, String> {
+    let text = std::fs::read_to_string(log_path)
+        .map_err(|e| format!("reading child run log {}: {e}", log_path.display()))?;
+    serde_json::from_str(&text)
+        .map_err(|e| format!("parsing child run log {}: {e}", log_path.display()))
+}
+
+fn build_child_run_info(
+    protocol: &str,
+    protocol_name: &str,
+    revision: Option<&str>,
+    source_hash: &str,
+    step_key: &str,
+    log_file_name: &str,
+    child_contract: &Contract,
+) -> ChildRunInfo {
+    let flagged_checks = contract::extract_flagged_checks(child_contract);
+    let failed_step = child_contract
+        .steps
+        .iter()
+        .find(|s| s.status.state == "failed")
+        .map(|s| s.name.clone());
+    ChildRunInfo {
+        protocol: protocol.to_string(),
+        protocol_name: protocol_name.to_string(),
+        revision: revision.map(str::to_string),
+        source_hash: source_hash.to_string(),
+        run_id: child_contract.run.run_id.clone(),
+        log_path: format!(
+            "build/.arcform/subflows/{step_key}/work/build/.arcform/runs/{log_file_name}"
+        ),
+        outcome: child_contract.run.outcome.clone(),
+        checks: child_contract.run.checks,
+        flagged_checks,
+        failed_step,
+    }
+}
+
+fn format_child_failure_message(
+    protocol_name: &str,
+    code: i32,
+    child_run: Option<&ChildRunInfo>,
+    stderr_tail: &str,
+) -> String {
+    let stderr_trimmed = stderr_tail.trim();
+    let Some(cr) = child_run else {
+        return if stderr_trimmed.is_empty() {
+            format!(
+                "child protocol '{protocol_name}' failed before writing a run log (exit code {code})"
+            )
+        } else {
+            format!(
+                "child protocol '{protocol_name}' failed before writing a run log (exit code {code}):\n{stderr_trimmed}"
+            )
+        };
+    };
+
+    let failed_check = cr
+        .flagged_checks
+        .iter()
+        .find(|c| !c.success && (c.error.is_some() || c.severity != "warn"))
+        .or_else(|| cr.flagged_checks.iter().find(|c| !c.success));
+
+    if let Some(check) = failed_check {
+        let step_label = match &cr.failed_step {
+            Some(s) if s != &check.name => format!("step '{s}' / check '{}'", check.name),
+            _ => format!("check '{}'", check.name),
+        };
+        if let Some(err) = &check.error {
+            return format!(
+                "child protocol '{protocol_name}' failed at {step_label}: {err} (risk: {}; log: {})",
+                check.risk, cr.log_path
+            );
+        }
+        let noun = if check.rows_returned == 1 {
+            "row"
+        } else {
+            "rows"
+        };
+        return format!(
+            "child protocol '{protocol_name}' failed at {step_label}: {} ({} {noun} returned; log: {})",
+            check.risk, check.rows_returned, cr.log_path
+        );
+    }
+
+    if let Some(step) = &cr.failed_step {
+        return if stderr_trimmed.is_empty() {
+            format!(
+                "child protocol '{protocol_name}' failed at step '{step}' (exit code {code}; log: {})",
+                cr.log_path
+            )
+        } else {
+            format!(
+                "child protocol '{protocol_name}' failed at step '{step}' (exit code {code}; log: {}):\n{stderr_trimmed}",
+                cr.log_path
+            )
+        };
+    }
+
+    if stderr_trimmed.is_empty() {
+        format!(
+            "child protocol '{protocol_name}' failed with outcome '{}' (exit code {code}; log: {})",
+            cr.outcome, cr.log_path
+        )
+    } else {
+        format!(
+            "child protocol '{protocol_name}' failed with outcome '{}' (exit code {code}; log: {}):\n{stderr_trimmed}",
+            cr.outcome, cr.log_path
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finalize_child_run(
+    ctx: &OpContext,
+    cfg: &RunProtocolConfig,
+    child_protocol_name: &str,
+    revision: Option<&str>,
+    source_hash: &str,
+    step_key: &str,
+    canon_work_dir: &Path,
+    existing_logs: &BTreeSet<std::ffi::OsString>,
+    status: ExitStatus,
+    stderr_tail: &str,
+) -> Result<StepOutput> {
+    let child_runs_dir = contract::runs_dir(canon_work_dir);
+    let new_log = find_new_run_log(&child_runs_dir, existing_logs);
+
+    let parsed_log = new_log.as_ref().map(|path| {
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default()
+            .to_string();
+        let contract = read_child_contract(path);
+        (file_name, contract)
+    });
+
+    if !status.success() {
+        let code = status.code().unwrap_or(1);
+        let child_run = match parsed_log {
+            Some((file_name, Ok(child_contract))) => Some(build_child_run_info(
+                &cfg.protocol,
+                child_protocol_name,
+                revision,
+                source_hash,
+                step_key,
+                &file_name,
+                &child_contract,
+            )),
+            _ => None,
+        };
+        let retryable = child_run.as_ref().is_none_or(|c| c.checks.failed == 0);
+        let message = format_child_failure_message(
+            child_protocol_name,
+            code,
+            child_run.as_ref(),
+            stderr_tail,
+        );
+        return Err(Error::ChildRunFailed {
+            step: ctx.step_name.to_string(),
+            code,
+            message,
+            child_run: child_run.map(Box::new),
+            retryable,
+        });
+    }
+
+    let (file_name, child_contract) = match parsed_log {
+        Some((file_name, Ok(contract))) => (file_name, contract),
+        Some((_, Err(detail))) => {
+            return Err(Error::ChildRunFailed {
+                step: ctx.step_name.to_string(),
+                code: 2,
+                message: format!(
+                    "child protocol '{child_protocol_name}' exited 0 but its run log could not be read: {detail}"
+                ),
+                child_run: None,
+                retryable: false,
+            });
+        }
+        None => {
+            return Err(Error::ChildRunFailed {
+                step: ctx.step_name.to_string(),
+                code: 2,
+                message: format!(
+                    "child protocol '{child_protocol_name}' exited 0 without writing a run log"
+                ),
+                child_run: None,
+                retryable: false,
+            });
+        }
+    };
+
+    let info = build_child_run_info(
+        &cfg.protocol,
+        child_protocol_name,
+        revision,
+        source_hash,
+        step_key,
+        &file_name,
+        &child_contract,
+    );
+
+    hand_back_requested_outputs(
+        ctx,
+        cfg,
+        child_protocol_name,
+        canon_work_dir,
+        &child_contract,
+        &info,
+    )?;
+
+    Ok(StepOutput {
+        stderr: String::new(),
+        stdout: None,
+        report: None,
+        child_run: Some(info),
+    })
+}
+
+fn hand_back_requested_outputs(
+    ctx: &OpContext,
+    cfg: &RunProtocolConfig,
+    child_protocol_name: &str,
+    canon_work_dir: &Path,
+    child_contract: &Contract,
+    info: &ChildRunInfo,
+) -> Result<()> {
+    if cfg.outputs.is_empty() {
+        return Ok(());
+    }
+
+    let contract_outputs: BTreeMap<String, &OutputEntry> = child_contract
+        .outputs
+        .iter()
+        .map(|entry| (normalize_declared_path(&entry.path), entry))
+        .collect();
+
+    let mut planned = Vec::with_capacity(cfg.outputs.len());
+    for (child_out, parent_dest) in &cfg.outputs {
+        let norm = normalize_declared_path(child_out);
+        let Some(entry) = contract_outputs.get(&norm) else {
+            return Err(Error::ChildRunFailed {
+                step: ctx.step_name.to_string(),
+                code: 2,
+                message: format!(
+                    "child protocol '{child_protocol_name}' did not produce requested output '{child_out}' in its run contract (log: {})",
+                    info.log_path
+                ),
+                child_run: Some(Box::new(info.clone())),
+                retryable: false,
+            });
+        };
+        let is_dir = entry.kind == "directory";
+        let parent_is_dir = parent_dest.ends_with('/');
+        if is_dir != parent_is_dir {
+            return Err(Error::ManifestValidation(format!(
+                "{NAME}: step '{}' output '{child_out}' is a {} in child protocol '{child_protocol_name}', \
+                 but parent destination '{parent_dest}' {}",
+                ctx.step_name,
+                entry.kind,
+                if parent_is_dir {
+                    "has a trailing '/'"
+                } else {
+                    "lacks a trailing '/'"
+                }
+            )));
+        }
+
+        let src = canon_work_dir.join(&entry.path);
+        let dst = ctx.dir.join(parent_dest.trim_end_matches('/'));
+        canonicalize_inside(canon_work_dir, &src)?;
+        canonicalize_inside(ctx.dir, &dst)?;
+        planned.push((src, dst, is_dir));
+    }
+
+    for (src, dst, is_dir) in planned {
+        hand_back_output_zero_copy(canon_work_dir, &src, ctx.dir, &dst, is_dir)?;
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+pub(crate) fn plan(with: &Value, dir: &Path) -> Result<serde_json::Value> {
+    let cfg = RunProtocolConfig::parse_and_validate(with)?;
+    let params: Vec<String> = cfg
+        .params
+        .iter()
+        .map(|(k, v)| format!("--param={k}={v}"))
+        .collect();
+    let inputs: Vec<String> = cfg
+        .inputs
+        .iter()
+        .map(|(slot, rel)| format!("--input={slot}={}", dir.join(rel).display()))
+        .collect();
+    let outputs: Vec<serde_json::Value> = cfg
+        .outputs
+        .iter()
+        .map(|(child, parent)| {
+            serde_json::json!({
+                "child": child,
+                "parent": dir.join(parent).display().to_string(),
+            })
+        })
+        .collect();
+    Ok(serde_json::json!({
+        "protocol": cfg.protocol,
+        "allow_publish": cfg.allow_publish,
+        "params": params,
+        "inputs": inputs,
+        "outputs": outputs,
+        "secrets": cfg.secrets,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::contract::{
+        CheckSection, ChecksSummary, EngineInfo, IoInfo, Narrative, OutputFile, ProtocolInfo,
+        RunInfo, StatusInfo, StepEntry, StepKind,
+    };
+    use std::collections::HashMap;
+    use std::fs;
+    use tempfile::tempdir;
+
+    fn yaml(src: &str) -> Value {
+        serde_yaml::from_str(src).unwrap()
+    }
+
+    fn test_ctx<'a>(
+        dir: &'a Path,
+        source_dir: &'a Path,
+        env: &'a HashMap<String, String>,
+        dotenv: &'a HashMap<String, String>,
+        forwarded_secrets: &'a Mutex<Vec<String>>,
+    ) -> OpContext<'a> {
+        OpContext {
+            dir,
+            db_path: dir,
+            env,
+            dotenv,
+            timeout: None,
+            cache: None,
+            packs: HashMap::new(),
+            step_name: "run_child",
+            source_dir,
+            force: false,
+            publish: false,
+            no_publish: false,
+            offline: false,
+            forwarded_secrets,
+        }
+    }
+
+    fn write_file(path: &Path, content: &str) {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(path, content).unwrap();
+    }
+
+    fn sample_contract(
+        run_id: &str,
+        outcome: &str,
+        steps: Vec<StepEntry>,
+        outputs: Vec<OutputEntry>,
+        checks: ChecksSummary,
+    ) -> Contract {
+        Contract {
+            contract_version: contract::CONTRACT_VERSION.to_string(),
+            run: RunInfo {
+                run_id: run_id.to_string(),
+                attempt_id: run_id.to_string(),
+                protocol: ProtocolInfo {
+                    name: "child".to_string(),
+                    manifest_sha256: None,
+                    dir: ".".to_string(),
+                    possible_copies: Vec::new(),
+                    git: None,
+                },
+                engine: EngineInfo {
+                    arc: "0.3.0".to_string(),
+                    arc_git: None,
+                    duckdb: None,
+                    duckdb_cli: None,
+                    platform: None,
+                    extensions: None,
+                    skipped_installs: Vec::new(),
+                    extensions_unreported: Vec::new(),
+                },
+                params: Vec::new(),
+                target: None,
+                started_at: None,
+                finished_at: None,
+                outcome: outcome.to_string(),
+                checks,
+                notify: None,
+            },
+            assets: Vec::new(),
+            steps,
+            outputs,
+        }
+    }
+
+    #[cfg(unix)]
+    fn exit_status_with(code: i32) -> ExitStatus {
+        use std::os::unix::process::ExitStatusExt;
+        ExitStatus::from_raw(code << 8)
+    }
+
+    #[cfg(windows)]
+    fn exit_status_with(code: i32) -> ExitStatus {
+        use std::os::windows::process::ExitStatusExt;
+        ExitStatus::from_raw(code as u32)
+    }
+
+    #[test]
+    fn assets_records_inputs_as_reads_and_outputs_as_produces_with_directory_kinds() {
+        let with = yaml(
+            r#"
+protocol: ../child
+inputs:
+  file_slot: data/in.parquet
+  dir_slot: data/parts/
+outputs:
+  build/out.parquet: build/parent_out.parquet
+  build/parts/: build/parent_parts/
+"#,
+        );
+        let assets = RunProtocol.assets(&with).unwrap();
+        assert_eq!(
+            assets.reads,
+            vec!["data/parts/".to_string(), "data/in.parquet".to_string()]
+        );
+        assert_eq!(assets.kinds.get("data/in.parquet"), Some(&AssetKind::File));
+        assert_eq!(assets.kinds.get("data/parts/"), Some(&AssetKind::Directory));
+        assert_eq!(
+            assets.produces,
+            vec![
+                "build/parent_out.parquet".to_string(),
+                "build/parent_parts/".to_string()
+            ]
+        );
+        assert_eq!(
+            assets.kinds.get("build/parent_out.parquet"),
+            Some(&AssetKind::File)
+        );
+        assert_eq!(
+            assets.kinds.get("build/parent_parts/"),
+            Some(&AssetKind::Directory)
+        );
+    }
+
+    #[test]
+    fn assets_refuses_bad_protocol_bad_paths_duplicate_outputs_and_forbidden_secrets() {
+        let cases = [
+            ("protocol: hts_outline", "hts_outline"),
+            ("protocol: /abs/path", "/abs/path"),
+            ("protocol: ''", "empty"),
+            (
+                "protocol: ./child\ninputs:\n  slot: ../escape.parquet",
+                "..",
+            ),
+            (
+                "protocol: ./child\ninputs:\n  slot: /abs/file.parquet",
+                "absolute",
+            ),
+            (
+                "protocol: ./child\ninputs:\n  slot: build/.arcform/state.duckdb",
+                "build/.arcform",
+            ),
+            (
+                "protocol: ./child\ninputs:\n  BadSlot: data/a.parquet",
+                "BadSlot",
+            ),
+            (
+                "protocol: ./child\noutputs:\n  build/a.parquet: build",
+                "build/.arcform",
+            ),
+            (
+                "protocol: ./child\noutputs:\n  build/a.parquet: build/.arcform/x",
+                "build/.arcform",
+            ),
+            (
+                "protocol: ./child\noutputs:\n  build/a.parquet: ../outside.parquet",
+                "..",
+            ),
+            (
+                "protocol: ./child\noutputs:\n  build/a.parquet: build/dup.parquet\n  build/b.parquet: build/dup.parquet",
+                "twice",
+            ),
+            (
+                "protocol: ./child\noutputs:\n  build/dir/: build/dir/\n  build/sub.parquet: build/dir/sub.parquet",
+                "build/dir/sub.parquet",
+            ),
+            ("protocol: ./child\nsecrets: [ARC_FOO]", "ARC_"),
+            ("protocol: ./child\nsecrets: [PATH]", "PATH"),
+            ("protocol: ./child\nsecrets: [HOME]", "HOME"),
+            ("protocol: ./child\nsecrets: [TMPDIR]", "TMPDIR"),
+            (
+                "protocol: ./child\nsecrets: [LD_LIBRARY_PATH]",
+                "LD_LIBRARY_PATH",
+            ),
+            (
+                "protocol: ./child\nsecrets: [DYLD_LIBRARY_PATH]",
+                "DYLD_LIBRARY_PATH",
+            ),
+            (
+                "protocol: ./child\nsecrets: [DUCKDB_AGENT_MODE]",
+                "DUCKDB_AGENT_MODE",
+            ),
+            ("protocol: ./child\nsecrets: [1BAD]", "1BAD"),
+        ];
+        for (bad, expected_needle) in cases {
+            let err = RunProtocol
+                .assets(&yaml(bad))
+                .expect_err(&format!("expected refusal for:\n{bad}"))
+                .to_string();
+            assert!(
+                err.contains(expected_needle),
+                "expected '{expected_needle}' in error '{err}' for:\n{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn always_runs_for_is_true_when_outputs_empty_or_allow_publish_true() {
+        let check_only = yaml("protocol: ../contracts\n");
+        assert!(RunProtocol.always_runs_for(&check_only));
+
+        let empty_outputs = yaml("protocol: ../contracts\noutputs: {}\n");
+        assert!(RunProtocol.always_runs_for(&empty_outputs));
+
+        let publish_true = yaml(
+            "protocol: ../child\nallow_publish: true\noutputs:\n  build/out.parquet: build/out.parquet\n",
+        );
+        assert!(RunProtocol.always_runs_for(&publish_true));
+
+        let data_producing =
+            yaml("protocol: ../child\noutputs:\n  build/out.parquet: build/out.parquet\n");
+        assert!(!RunProtocol.always_runs_for(&data_producing));
+    }
+
+    #[test]
+    fn extra_config_hash_returns_always_stale_on_resolution_error_and_digest_for_valid_local_child()
+    {
+        let tmp = tempdir().unwrap();
+        let parent = tmp.path().join("parent");
+        let child = tmp.path().join("child");
+        fs::create_dir_all(&parent).unwrap();
+        write_file(
+            &child.join("arcform.yaml"),
+            "name: child\nsteps:\n  - name: s\n    sql: models/s.sql\n",
+        );
+        write_file(&child.join("models/s.sql"), "SELECT 1 AS n;\n");
+
+        let missing_cfg = yaml("protocol: ../missing\n");
+        assert_eq!(
+            RunProtocol.extra_config_hash(&missing_cfg, &parent),
+            ExtraConfigHash::AlwaysStale
+        );
+
+        let registry_cfg = yaml("protocol: usitc/hts_outline@v1.0.0\n");
+        assert_eq!(
+            RunProtocol.extra_config_hash(&registry_cfg, &parent),
+            ExtraConfigHash::AlwaysStale
+        );
+
+        let local_cfg = yaml("protocol: ../child\n");
+        let h1 = match RunProtocol.extra_config_hash(&local_cfg, &parent) {
+            ExtraConfigHash::Digest(d) => d,
+            other => panic!("expected Digest, got {other:?}"),
+        };
+        assert_eq!(h1.len(), 64);
+
+        write_file(&child.join("models/s.sql"), "SELECT 2 AS n;\n");
+        let h2 = match RunProtocol.extra_config_hash(&local_cfg, &parent) {
+            ExtraConfigHash::Digest(d) => d,
+            other => panic!("expected Digest, got {other:?}"),
+        };
+        assert_ne!(h1, h2);
+    }
+
+    #[test]
+    fn run_refuses_boundary_mismatches_missing_secrets_and_cycles_before_spawning() {
+        let tmp = tempdir().unwrap();
+        let parent = tmp.path().join("parent");
+        let child = tmp.path().join("child");
+        fs::create_dir_all(&parent).unwrap();
+        write_file(
+            &child.join("arcform.yaml"),
+            r#"
+name: child
+params:
+  year:
+    default: "2025"
+inputs:
+  req_slot:
+    path: build/req.parquet
+    required: true
+  opt_slot:
+    path: build/opt_dir/
+    required: false
+    kind: directory
+outputs:
+  - build/out.parquet
+steps:
+  - name: s
+    command: echo ok
+"#,
+        );
+        write_file(&parent.join("build/in.parquet"), "data");
+        let env = HashMap::new();
+        let dotenv = HashMap::new();
+        let forwarded = Mutex::new(Vec::new());
+        let ctx = test_ctx(&parent, &parent, &env, &dotenv, &forwarded);
+
+        // Missing required input slot.
+        let err = RunProtocol
+            .run(&yaml("protocol: ../child\n"), &ctx)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("req_slot"), "{err}");
+
+        // Undeclared input slot.
+        let err = RunProtocol
+            .run(
+                &yaml("protocol: ../child\ninputs:\n  req_slot: build/in.parquet\n  extra: build/in.parquet\n"),
+                &ctx,
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("extra"), "{err}");
+
+        // Undeclared output.
+        let err = RunProtocol
+            .run(
+                &yaml("protocol: ../child\ninputs:\n  req_slot: build/in.parquet\noutputs:\n  build/internal.parquet: build/out.parquet\n"),
+                &ctx,
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("build/internal.parquet"), "{err}");
+
+        // Undeclared param.
+        let err = RunProtocol
+            .run(
+                &yaml("protocol: ../child\ninputs:\n  req_slot: build/in.parquet\nparams:\n  unknown_p: '1'\n"),
+                &ctx,
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("unknown_p"), "{err}");
+
+        // Input slot kind mismatch (expects directory, given regular file).
+        let err = RunProtocol
+            .run(
+                &yaml("protocol: ../child\ninputs:\n  req_slot: build/in.parquet\n  opt_slot: build/in.parquet\n"),
+                &ctx,
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("opt_slot") && err.contains("directory"),
+            "{err}"
+        );
+
+        // Missing/empty secret names only the missing variable name, never other secret values.
+        let mut dotenv_with_secret = HashMap::new();
+        dotenv_with_secret.insert(
+            "RUN_PROTOCOL_TEST_PRESENT_SECRET".to_string(),
+            "secret-value-must-never-leak".to_string(),
+        );
+        dotenv_with_secret.insert("RUN_PROTOCOL_TEST_EMPTY_SECRET".to_string(), String::new());
+        let ctx_secrets = test_ctx(&parent, &parent, &env, &dotenv_with_secret, &forwarded);
+        let err = RunProtocol
+            .run(
+                &yaml(
+                    "protocol: ../child\ninputs:\n  req_slot: build/in.parquet\nsecrets:\n  - RUN_PROTOCOL_TEST_PRESENT_SECRET\n  - RUN_PROTOCOL_TEST_EMPTY_SECRET\n  - RUN_PROTOCOL_TEST_MISSING_SECRET\n",
+                ),
+                &ctx_secrets,
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("RUN_PROTOCOL_TEST_EMPTY_SECRET"), "{err}");
+        assert!(err.contains("RUN_PROTOCOL_TEST_MISSING_SECRET"), "{err}");
+        assert!(!err.contains("secret-value-must-never-leak"), "{err}");
+        assert!(forwarded.lock().unwrap().is_empty());
+
+        // Cycle guard via ARC_SUBFLOW_STACK in ctx.env.
+        let canon_child = fs::canonicalize(&child).unwrap();
+        let mut cycle_env = HashMap::new();
+        cycle_env.insert(
+            SUBFLOW_STACK_ENV.to_string(),
+            canon_child.to_string_lossy().into_owned(),
+        );
+        cycle_env.insert(SUBFLOW_DEPTH_ENV.to_string(), "1".to_string());
+        let ctx_cycle = test_ctx(&parent, &parent, &cycle_env, &dotenv, &forwarded);
+        let err = RunProtocol
+            .run(
+                &yaml("protocol: ../child\ninputs:\n  req_slot: build/in.parquet\n"),
+                &ctx_cycle,
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("cycle"), "{err}");
+    }
+
+    #[test]
+    fn build_child_command_uses_clean_allowlist_and_expected_flags() {
+        let tmp = tempdir().unwrap();
+        let work_dir = tmp.path().join("work");
+        let db_path = tmp.path().join("db/child.duckdb");
+        let source_dir = tmp.path().join("src");
+        let input_path = tmp.path().join("parent/build/in.parquet");
+        let cfg = RunProtocolConfig::parse_and_validate(&yaml(
+            r#"
+protocol: ../child
+params:
+  year: "2026"
+inputs:
+  hts_json: build/hts.json
+secrets:
+  - MY_API_KEY
+allow_publish: false
+"#,
+        ))
+        .unwrap();
+
+        let cmd = build_child_command(ChildCommandSpec {
+            executable: Path::new("/bin/arc"),
+            work_dir: &work_dir,
+            db_path: &db_path,
+            source_dir: &source_dir,
+            cfg: &cfg,
+            resolved_inputs: &[("hts_json".to_string(), input_path.clone())],
+            resolved_secrets: &[("MY_API_KEY".to_string(), "secret_xyz".to_string())],
+            next_stack: "/a\x1f/b",
+            next_depth: 1,
+            force: true,
+            publish: true,
+            no_publish: false,
+            offline: true,
+        });
+
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(args.contains(&"--no-notify".to_string()), "{args:?}");
+        assert!(args.contains(&"--no-publish".to_string()), "{args:?}");
+        assert!(!args.contains(&"--publish".to_string()), "{args:?}");
+        assert!(args.contains(&"--force".to_string()), "{args:?}");
+        assert!(args.contains(&"--param=year=2026".to_string()), "{args:?}");
+        assert!(
+            args.contains(&format!("--input=hts_json={}", input_path.display())),
+            "{args:?}"
+        );
+
+        let envs: BTreeMap<String, Option<String>> = cmd
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|s| s.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        assert_eq!(
+            envs.get("MY_API_KEY"),
+            Some(&Some("secret_xyz".to_string()))
+        );
+        assert_eq!(envs.get("ARCFORM_OFFLINE"), Some(&Some("1".to_string())));
+        assert_eq!(
+            envs.get(SUBFLOW_STACK_ENV),
+            Some(&Some("/a\x1f/b".to_string()))
+        );
+        assert_eq!(envs.get(SUBFLOW_DEPTH_ENV), Some(&Some("1".to_string())));
+        assert_eq!(
+            envs.get(SUBFLOW_SOURCE_DIR_ENV),
+            Some(&Some(source_dir.to_string_lossy().into_owned()))
+        );
+        assert!(!envs.contains_key("ARC_PUBLISH"), "{envs:?}");
+        assert!(!envs.contains_key("ARC_TEST_ERROR_FILE"), "{envs:?}");
+        assert!(!envs.contains_key("ARC_MEASURE_HISTORY"), "{envs:?}");
+
+        // allow_publish: true + publish: true + no_publish: false forwards --publish.
+        let mut pub_cfg = cfg;
+        pub_cfg.allow_publish = true;
+        let pub_cmd = build_child_command(ChildCommandSpec {
+            executable: Path::new("/bin/arc"),
+            work_dir: &work_dir,
+            db_path: &db_path,
+            source_dir: &source_dir,
+            cfg: &pub_cfg,
+            resolved_inputs: &[],
+            resolved_secrets: &[],
+            next_stack: "/a\x1f/b",
+            next_depth: 1,
+            force: false,
+            publish: true,
+            no_publish: false,
+            offline: false,
+        });
+        let pub_args: Vec<String> = pub_cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(pub_args.contains(&"--publish".to_string()), "{pub_args:?}");
+        assert!(
+            !pub_args.contains(&"--no-publish".to_string()),
+            "{pub_args:?}"
+        );
+    }
+
+    #[test]
+    fn finalize_child_run_ignores_stale_logs_sets_retryable_and_hands_back_outputs() {
+        let tmp = tempdir().unwrap();
+        let parent_dir = tmp.path().join("parent");
+        let work_dir = parent_dir.join("build/.arcform/subflows/run_child-123/work");
+        let runs_dir = contract::runs_dir(&work_dir);
+        fs::create_dir_all(&parent_dir).unwrap();
+        fs::create_dir_all(&runs_dir).unwrap();
+
+        let stale_contract = sample_contract(
+            "20260101-000000-stale",
+            "success",
+            Vec::new(),
+            Vec::new(),
+            ChecksSummary::default(),
+        );
+        contract::write_contract(&runs_dir, "20260101-000000-stale", &stale_contract).unwrap();
+        let existing_logs = snapshot_run_log_names(&runs_dir);
+        let env = HashMap::new();
+        let dotenv = HashMap::new();
+        let forwarded = Mutex::new(Vec::new());
+        let ctx = test_ctx(&parent_dir, &parent_dir, &env, &dotenv, &forwarded);
+        let cfg = RunProtocolConfig::parse_and_validate(&yaml(
+            "protocol: ../child\noutputs:\n  build/out.parquet: build/parent_out.parquet\n",
+        ))
+        .unwrap();
+
+        // 1. Non-zero exit without a new run log does NOT read the stale prior log and sets retryable=true.
+        let err = finalize_child_run(
+            &ctx,
+            &cfg,
+            "child",
+            None,
+            "hash",
+            "run_child-123",
+            &work_dir,
+            &existing_logs,
+            exit_status_with(1),
+            "boom on preflight",
+        )
+        .unwrap_err();
+        match err {
+            Error::ChildRunFailed {
+                code,
+                message,
+                child_run,
+                retryable,
+                ..
+            } => {
+                assert_eq!(code, 1);
+                assert!(retryable);
+                assert!(child_run.is_none());
+                assert!(message.contains("boom on preflight"), "{message}");
+            }
+            other => panic!("expected ChildRunFailed, got {other:?}"),
+        }
+
+        // 2. Non-zero exit with a new check-failure run log sets retryable=false and bubbles risk + log_path.
+        let check_step = StepEntry {
+            name: "check_unique".to_string(),
+            kind: StepKind::Check,
+            op_ref: None,
+            resolved_with: None,
+            sql: None,
+            status: StatusInfo {
+                state: "failed".to_string(),
+                skip_reason: None,
+            },
+            attempts: 1,
+            start_sec: Some(0.0),
+            duration_sec: Some(0.1),
+            retry: None,
+            timeout_sec: None,
+            io: IoInfo::default(),
+            ingress_meta: None,
+            report: None,
+            narrative: Narrative::default(),
+            check: Some(CheckSection {
+                name: "check_unique".to_string(),
+                risk: "duplicate codes published".to_string(),
+                severity: "error".to_string(),
+                success: false,
+                rows_returned: 3,
+                sample: Vec::new(),
+                sample_columns: Vec::new(),
+                error: None,
+            }),
+            measure: None,
+            packs: Vec::new(),
+            child_run: None,
+        };
+        let fail_contract = sample_contract(
+            "20260101-000001-fail",
+            "error",
+            vec![check_step],
+            Vec::new(),
+            ChecksSummary {
+                passed: 2,
+                warned: 0,
+                failed: 1,
+            },
+        );
+        contract::write_contract(&runs_dir, "20260101-000001-fail", &fail_contract).unwrap();
+        let err = finalize_child_run(
+            &ctx,
+            &cfg,
+            "child",
+            None,
+            "hash",
+            "run_child-123",
+            &work_dir,
+            &existing_logs,
+            exit_status_with(2),
+            "",
+        )
+        .unwrap_err();
+        match err {
+            Error::ChildRunFailed {
+                message,
+                child_run,
+                retryable,
+                ..
+            } => {
+                assert!(!retryable);
+                let cr = child_run.expect("child_run populated");
+                assert_eq!(cr.failed_step.as_deref(), Some("check_unique"));
+                assert_eq!(cr.checks.failed, 1);
+                assert!(message.contains("child"), "{message}");
+                assert!(message.contains("check_unique"), "{message}");
+                assert!(message.contains("duplicate codes published"), "{message}");
+                assert!(message.contains("20260101-000001-fail.json"), "{message}");
+            }
+            other => panic!("expected ChildRunFailed, got {other:?}"),
+        }
+
+        // 3. Exit 0 hands back declared output zero-copy and populates StepOutput.child_run.
+        let existing_after_fail = snapshot_run_log_names(&runs_dir);
+        write_file(&work_dir.join("build/out.parquet"), "parquet-bytes");
+        let ok_contract = sample_contract(
+            "20260101-000002-ok",
+            "success",
+            Vec::new(),
+            vec![OutputEntry {
+                path: "build/out.parquet".to_string(),
+                kind: "file".to_string(),
+                files: vec![OutputFile {
+                    path: "build/out.parquet".to_string(),
+                    bytes: 13,
+                    sha256: "0".repeat(64),
+                }],
+            }],
+            ChecksSummary {
+                passed: 2,
+                warned: 0,
+                failed: 0,
+            },
+        );
+        contract::write_contract(&runs_dir, "20260101-000002-ok", &ok_contract).unwrap();
+        let out = finalize_child_run(
+            &ctx,
+            &cfg,
+            "child",
+            None,
+            "hash",
+            "run_child-123",
+            &work_dir,
+            &existing_after_fail,
+            exit_status_with(0),
+            "",
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read_to_string(parent_dir.join("build/parent_out.parquet")).unwrap(),
+            "parquet-bytes"
+        );
+        assert!(!work_dir.join("build/out.parquet").exists());
+        let cr = out.child_run.expect("child_run");
+        assert_eq!(cr.run_id, "20260101-000002-ok");
+        assert_eq!(
+            cr.log_path,
+            "build/.arcform/subflows/run_child-123/work/build/.arcform/runs/20260101-000002-ok.json"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn execute_child_command_enforces_timeout_and_truncates_stderr_tail() {
+        let mut sleep_cmd = Command::new("sh");
+        sleep_cmd.arg("-c").arg("sleep 5");
+        let err = execute_child_command(
+            &mut sleep_cmd,
+            Some(Duration::from_millis(100)),
+            "slow_subflow",
+        )
+        .unwrap_err();
+        assert!(matches!(err, Error::StepTimeout { .. }), "{err:?}");
+
+        let mut noisy_cmd = Command::new("sh");
+        noisy_cmd
+            .arg("-c")
+            .arg("head -c 8192 /dev/zero | tr '\\0' 'x' >&2; printf 'TAIL_MARKER\\n' >&2; exit 3");
+        let (status, tail) = execute_child_command(&mut noisy_cmd, None, "noisy").unwrap();
+        assert_eq!(status.code(), Some(3));
+        assert!(tail.len() <= STDERR_TAIL_BYTES, "len={}", tail.len());
+        assert!(tail.ends_with("TAIL_MARKER\n"), "{tail}");
+    }
+}
