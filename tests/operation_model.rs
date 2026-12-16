@@ -75,6 +75,13 @@ impl Protocol {
         let step = manifest.steps.iter().find(|s| s.name == name).unwrap();
         std::fs::read_to_string(self.dir.join(step.sql.as_deref().unwrap())).unwrap()
     }
+
+    /// The `extensions:` declared on the manifest's step `name`.
+    fn extensions_of(&self, name: &str) -> Vec<String> {
+        let manifest = arcform::spec::Manifest::load(&self.dir).unwrap();
+        let step = manifest.steps.iter().find(|s| s.name == name).unwrap();
+        step.extensions.clone()
+    }
 }
 
 /// One request, as the command line takes it and as the library takes it.
@@ -791,12 +798,145 @@ fn cases() -> Vec<Case> {
                 "primary_key=id",
             ],
         },
+        Case {
+            long_name: "read-columnar",
+            on: None,
+            reads: json!({}),
+            name: "pq_orders",
+            arguments: json!({
+                "path": "data/*.parquet",
+                "format": "parquet",
+                "filename": true,
+                "hive_partitioning": true,
+                "union_by_name": true,
+                "file_row_number": true,
+            }),
+            description: None,
+            flags: &[
+                "--arg",
+                "path=data/*.parquet",
+                "--arg",
+                "format=parquet",
+                "--arg",
+                "filename=true",
+                "--arg",
+                "hive_partitioning=true",
+                "--arg",
+                "union_by_name=true",
+                "--arg",
+                "file_row_number=true",
+            ],
+        },
+        Case {
+            long_name: "read-columnar",
+            on: None,
+            reads: json!({}),
+            name: "delta_remote",
+            arguments: json!({
+                "path": "https://example.com/warehouse/orders",
+                "format": "delta",
+                "version": 2,
+            }),
+            description: None,
+            flags: &[
+                "--arg",
+                "path=https://example.com/warehouse/orders",
+                "--arg",
+                "format=delta",
+                "--arg",
+                "version=2",
+            ],
+        },
+        Case {
+            long_name: "parse-xml",
+            on: Some("orders"),
+            reads: json!({}),
+            name: "parsed_xml",
+            arguments: json!({
+                "column": "id",
+                "fields": [
+                    { "name": "title", "xpath": "//ns:title" },
+                    { "name": "qty", "xpath": "//ns:qty", "type": "INTEGER" },
+                ],
+                "namespaces": [
+                    { "prefix": "ns", "uri": "http://example.com/ns" },
+                ],
+                "keep_source": false,
+            }),
+            description: None,
+            flags: &[
+                "--arg",
+                "column=id",
+                "--arg",
+                r#"fields=[{"name":"title","xpath":"//ns:title"},{"name":"qty","xpath":"//ns:qty","type":"INTEGER"}]"#,
+                "--arg",
+                r#"namespaces=[{"prefix":"ns","uri":"http://example.com/ns"}]"#,
+                "--arg",
+                "keep_source=false",
+            ],
+        },
+        Case {
+            long_name: "tokenise-text",
+            on: Some("orders"),
+            reads: json!({}),
+            name: "core_tokens",
+            arguments: json!({
+                "column": "amount",
+                "tokenizer": "whitespace",
+                "lowercase": true,
+                "strip_accents": true,
+                "stop_words": ["the", "and"],
+                "min_length": 2,
+            }),
+            description: None,
+            flags: &[
+                "--arg",
+                "column=amount",
+                "--arg",
+                "tokenizer=whitespace",
+                "--arg",
+                "lowercase=true",
+                "--arg",
+                "strip_accents=true",
+                "--arg",
+                "stop_words=the,and",
+                "--arg",
+                "min_length=2",
+            ],
+        },
+        Case {
+            long_name: "tokenise-text",
+            on: Some("orders"),
+            reads: json!({}),
+            name: "fts_tokens",
+            arguments: json!({
+                "column": "amount",
+                "mode": "tokens",
+                "tokenizer": "standard",
+                "stemmer": "english",
+                "keep_empty": true,
+            }),
+            description: None,
+            flags: &[
+                "--arg",
+                "column=amount",
+                "--arg",
+                "mode=tokens",
+                "--arg",
+                "tokenizer=standard",
+                "--arg",
+                "stemmer=english",
+                "--arg",
+                "keep_empty=true",
+            ],
+        },
     ]
 }
 
 #[test]
 fn the_model_is_the_file_arc_operation_record_writes_with_its_notes() {
     let mut noted = false;
+    let mut had_extensions = false;
     for case in cases() {
         let protocol = Protocol::new();
         let model = case
@@ -816,9 +956,20 @@ fn the_model_is_the_file_arc_operation_record_writes_with_its_notes() {
             case.long_name
         );
         assert_eq!(model.notes, notes(&out), "{}: the notes", case.long_name);
+        assert_eq!(
+            model.extensions,
+            protocol.extensions_of(case.name),
+            "{}: the extensions",
+            case.long_name
+        );
         noted |= !model.notes.is_empty();
+        had_extensions |= !model.extensions.is_empty();
     }
     assert!(noted, "no case carried a note, so the notes went unchecked");
+    assert!(
+        had_extensions,
+        "no case carried extensions, so the extensions went unchecked"
+    );
 }
 
 #[test]
@@ -886,6 +1037,58 @@ fn what_arc_operation_record_refuses_before_the_protocol_is_refused_in_its_words
                 "keys=id",
                 "--arg",
                 "columns=amount",
+            ],
+            ..base()
+        },
+        Case {
+            long_name: "read-columnar",
+            on: None,
+            reads: json!({}),
+            name: "bad_orc",
+            arguments: json!({ "path": "a.orc", "format": "orc", "filename": true }),
+            flags: &[
+                "--arg",
+                "path=a.orc",
+                "--arg",
+                "format=orc",
+                "--arg",
+                "filename=true",
+            ],
+            ..base()
+        },
+        Case {
+            long_name: "parse-xml",
+            on: Some("orders"),
+            reads: json!({}),
+            name: "bad_xml",
+            arguments: json!({ "column": "id", "mode": "to_json", "into": "j", "xpath": "//a" }),
+            flags: &[
+                "--arg",
+                "column=id",
+                "--arg",
+                "mode=to_json",
+                "--arg",
+                "into=j",
+                "--arg",
+                "xpath=//a",
+            ],
+            ..base()
+        },
+        Case {
+            long_name: "tokenise-text",
+            on: Some("orders"),
+            reads: json!({}),
+            name: "bad_stem",
+            arguments: json!({ "column": "id", "mode": "stem", "into": "s", "stemmer": "none" }),
+            flags: &[
+                "--arg",
+                "column=id",
+                "--arg",
+                "mode=stem",
+                "--arg",
+                "into=s",
+                "--arg",
+                "stemmer=none",
             ],
             ..base()
         },

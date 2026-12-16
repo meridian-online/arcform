@@ -283,8 +283,8 @@ fn read_columnar_parameters() -> serde_json::Value {
             "file_row_number": {
                 "type": "boolean",
                 "default": false,
-                "description": "Add a 0-based `file_row_number` column per source file (`parquet`, \
-                    `avro`, `arrow`, `delta`, `iceberg`; refused on `orc`).",
+                "description": "Add a 0-based `file_row_number` column per source file (`parquet` \
+                    and `delta`; refused on `avro`, `arrow`, `iceberg`, and `orc`).",
             },
             "version": {
                 "type": "integer",
@@ -365,12 +365,26 @@ fn read_columnar_checks(arguments: &serde_json::Map<String, serde_json::Value>) 
                 ],
             )?;
         }
-        "parquet" | "avro" | "arrow" => {
+        "parquet" => {
+            forbid_args(
+                READ_COLUMNAR,
+                "with `format: \"parquet\"`",
+                arguments,
+                &["version", "timestamp", "snapshot_id", "allow_moved_paths"],
+            )?;
+        }
+        "avro" | "arrow" => {
             forbid_args(
                 READ_COLUMNAR,
                 &format!("with `format: \"{format}\"`"),
                 arguments,
-                &["version", "timestamp", "snapshot_id", "allow_moved_paths"],
+                &[
+                    "file_row_number",
+                    "version",
+                    "timestamp",
+                    "snapshot_id",
+                    "allow_moved_paths",
+                ],
             )?;
         }
         "delta" => {
@@ -392,7 +406,7 @@ fn read_columnar_checks(arguments: &serde_json::Map<String, serde_json::Value>) 
                 READ_COLUMNAR,
                 "with `format: \"iceberg\"`",
                 arguments,
-                &["version"],
+                &["file_row_number", "version"],
             )?;
             if arguments.contains_key("snapshot_id") && arguments.contains_key("timestamp") {
                 return Err(refused(format!(
@@ -1483,6 +1497,9 @@ mod tests {
             serde_json::json!({ "path": "a.orc", "format": "orc", "hive_partitioning": true }),
             serde_json::json!({ "path": "a.orc", "format": "orc", "union_by_name": true }),
             serde_json::json!({ "path": "a.orc", "format": "orc", "file_row_number": true }),
+            serde_json::json!({ "path": "a.avro", "format": "avro", "file_row_number": true }),
+            serde_json::json!({ "path": "a.arrow", "format": "arrow", "file_row_number": true }),
+            serde_json::json!({ "path": "ice_tbl", "format": "iceberg", "file_row_number": true }),
             serde_json::json!({ "path": "a.parquet", "format": "parquet", "version": 1 }),
             serde_json::json!({ "path": "a.avro", "format": "avro", "timestamp": "2026-01-01T00:00:00Z" }),
             serde_json::json!({ "path": "a.arrow", "format": "arrow", "snapshot_id": 1 }),

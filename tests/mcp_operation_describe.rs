@@ -304,6 +304,9 @@ fn called_with_each_operator_and_operation_it_returns_what_arc_operation_describ
                 "list-files",
                 "generate-rows",
                 "manage-ddl",
+                "read-columnar",
+                "parse-xml",
+                "tokenise-text",
             ]
             .map(String::from),
         )
@@ -394,6 +397,9 @@ fn called_with_no_argument_it_lists_no_operator() {
             "list-files",
             "generate-rows",
             "manage-ddl",
+            "read-columnar",
+            "parse-xml",
+            "tokenise-text",
         ],
         "the listing holds the operations alone, not the operators {operators:?}"
     );
