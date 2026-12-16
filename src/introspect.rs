@@ -2120,7 +2120,7 @@ fn object_name_to_string(name: &ObjectName) -> String {
 /// is a path (or list of paths). Matched case-insensitively against the fn name that
 /// [`object_name_to_string`] already lowercased.
 fn is_file_reader(fn_name: &str) -> bool {
-    const READERS: [&str; 17] = [
+    const READERS: [&str; 22] = [
         "read_parquet",
         "parquet_scan",
         "read_csv",
@@ -2138,6 +2138,11 @@ fn is_file_reader(fn_name: &str) -> bool {
         "read_dta",
         "read_stat",
         "st_read",
+        "read_avro",
+        "read_orc",
+        "read_arrow",
+        "iceberg_scan",
+        "delta_scan",
     ];
     READERS.contains(&fn_name)
 }
@@ -3622,6 +3627,110 @@ mod tests {
                 Some(&AssetKind::Pattern),
                 "{reader}: {pattern} should be a Pattern"
             );
+        }
+    }
+
+    // read_avro, read_orc, read_arrow, iceberg_scan, and delta_scan lift file paths,
+    // glob patterns, and URLs as File, Pattern, and Remote inputs rather than opaque table
+    // or function names under both the sqlparser fallback and DuckDB statement rules.
+    #[test]
+    fn test_columnar_readers_lift_file_pattern_and_remote_paths() {
+        let cases = [
+            (
+                "read_avro",
+                "data/events.avro",
+                "data/*.avro",
+                "s3://bucket/events.avro",
+            ),
+            (
+                "read_orc",
+                "data/events.orc",
+                "data/part-*.orc",
+                "https://example.org/events.orc",
+            ),
+            (
+                "read_arrow",
+                "data/events.arrow",
+                "data/shard-?.arrow",
+                "s3://bucket/events.arrow",
+            ),
+            (
+                "iceberg_scan",
+                "warehouse/orders/metadata/v1.metadata.json",
+                "warehouse/orders/metadata/*.json",
+                "s3://warehouse/orders",
+            ),
+            (
+                "delta_scan",
+                "warehouse/events",
+                "warehouse/events-*",
+                "s3://warehouse/events",
+            ),
+        ];
+
+        for (reader, file_path, glob_pattern, url) in cases {
+            for (path, expected_kind) in [
+                (file_path, AssetKind::File),
+                (glob_pattern, AssetKind::Pattern),
+                (url, AssetKind::Remote),
+            ] {
+                let sql = format!("CREATE TABLE r AS SELECT * FROM {reader}('{path}');");
+                let assets = sqlparser_assets(&sql).unwrap();
+                assert_eq!(
+                    assets.inputs,
+                    set(&[path]),
+                    "{reader} ({expected_kind:?}): expected input {path}, got {:?}",
+                    assets.inputs
+                );
+                assert_eq!(
+                    assets.kinds.get(path),
+                    Some(&expected_kind),
+                    "{reader}: {path} should be {expected_kind:?}"
+                );
+                assert!(
+                    assets.unread_table_functions.is_empty(),
+                    "{reader}: must not be flagged as unread: {:?}",
+                    assets.unread_table_functions
+                );
+
+                let stmt = duckdb_lineage::Statement {
+                    text: sql.clone(),
+                    line: 1,
+                    byte_range: None,
+                    form: duckdb_lineage::Form::CreateTable,
+                    reads: Vec::new(),
+                    produces: vec![Relation::Table(duckdb_lineage::TableName {
+                        catalog: None,
+                        schema: None,
+                        name: "r".to_string(),
+                    })],
+                    destroys: Vec::new(),
+                    with: Vec::new(),
+                    calls: vec![TableCall {
+                        function: reader.to_ascii_uppercase(),
+                        args: vec![duckdb_lineage::Arg {
+                            name: None,
+                            value: ArgValue::String(path.to_string()),
+                        }],
+                    }],
+                    options: Vec::new(),
+                };
+                let by_duckdb = duckdb_statement(&stmt);
+                assert_eq!(
+                    by_duckdb.inputs,
+                    set(&[path]),
+                    "{reader} via duckdb_statement ({expected_kind:?})"
+                );
+                assert_eq!(
+                    by_duckdb.kinds.get(path),
+                    Some(&expected_kind),
+                    "{reader} via duckdb_statement: {path} should be {expected_kind:?}"
+                );
+                assert!(
+                    by_duckdb.unread_table_functions.is_empty(),
+                    "{reader} via duckdb_statement: must not be unread"
+                );
+            }
         }
     }
 
