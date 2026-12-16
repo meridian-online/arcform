@@ -40,7 +40,7 @@
       "source": "community",
       "licence": "MIT",
       "repository": "paleolimbot/duckdb-nanoarrow",
-      "duckdb_versions": ["v2.0.0", "v2.0.1"],
+      "duckdb_versions": ["v2.0.1"],
       "proof": "read an Arrow IPC file, stream and hive-partitioned dataset"
     },
     {
@@ -48,7 +48,7 @@
       "source": "community",
       "licence": "MIT",
       "repository": "alitrack/duckdb_orc",
-      "duckdb_versions": ["v2.0.0", "v2.0.1"],
+      "duckdb_versions": ["v2.0.1"],
       "proof": "read an Apache ORC file"
     },
     {

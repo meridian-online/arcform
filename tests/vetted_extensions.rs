@@ -222,7 +222,7 @@ fn tokens_from_real_duckdb() -> String {
 }
 
 /// The version every entry on the list names today, so a run on it draws no warning.
-const VETTED_ON: &str = "2.0.0";
+const VETTED_ON: &str = "2.0.1";
 
 /// What each warning about SQL a step builds or writes while it runs holds, and no other
 /// message arc prints.

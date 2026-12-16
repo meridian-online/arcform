@@ -286,7 +286,7 @@ fn is_glob(path: &str) -> bool {
     path.contains(['*', '?', '['])
 }
 
-/// What a path a statement reads names: a glob pattern, or one file.
+/// What a path a statement reads names: a remote URL, a glob pattern, or one file.
 fn read_path_kind(path: &str) -> AssetKind {
     if crate::asset_kind::is_remote(path) {
         AssetKind::Remote
@@ -294,6 +294,21 @@ fn read_path_kind(path: &str) -> AssetKind {
         AssetKind::Pattern
     } else {
         AssetKind::File
+    }
+}
+
+/// What a path passed to a file/table reader names: remote URLs stay `Remote` and globs
+/// stay `Pattern`, while local `delta_scan` paths and non-`.json` local `iceberg_scan`
+/// paths name table directories (`AssetKind::Directory`) rather than single files.
+fn reader_path_kind(fn_name: &str, path: &str) -> AssetKind {
+    let base = read_path_kind(path);
+    if base != AssetKind::File {
+        return base;
+    }
+    match fn_name {
+        "delta_scan" => AssetKind::Directory,
+        "iceberg_scan" if !path.to_ascii_lowercase().ends_with(".json") => AssetKind::Directory,
+        _ => AssetKind::File,
     }
 }
 
@@ -1530,9 +1545,9 @@ fn record_table_call(call: &FunctionCall, assets: &mut SqlAssets, naming: Naming
     if is_file_reader(&call.function) || call.function == "glob" {
         // `read_parquet('x.parquet')` / `read_csv([...])` / `glob('data/*.csv')` etc: the
         // function reads a path — file contents, or, for `glob`, the filenames it lists —
-        // so its path literal(s) are file/pattern inputs, not the opaque fn name.
+        // so its path literal(s) are file/directory/pattern inputs, not the opaque fn name.
         for path in &call.paths {
-            assets.record_input(path.clone(), read_path_kind(path));
+            assets.record_input(path.clone(), reader_path_kind(&call.function, path));
         }
     } else if reads_no_table(&call.function) {
         // DuckDB row-generators (`range(…)`, `generate_series(…)`) and catalog
@@ -3631,49 +3646,62 @@ mod tests {
     }
 
     // read_avro, read_orc, read_arrow, iceberg_scan, and delta_scan lift file paths,
-    // glob patterns, and URLs as File, Pattern, and Remote inputs rather than opaque table
-    // or function names under both the sqlparser fallback and DuckDB statement rules.
+    // table directories, glob patterns, and URLs as File, Directory, Pattern, and Remote
+    // inputs rather than opaque table or function names under both the sqlparser fallback
+    // and DuckDB statement rules.
     #[test]
     fn test_columnar_readers_lift_file_pattern_and_remote_paths() {
-        let cases = [
+        let cases: &[(&str, &[(&str, AssetKind)])] = &[
             (
                 "read_avro",
-                "data/events.avro",
-                "data/*.avro",
-                "s3://bucket/events.avro",
+                &[
+                    ("data/events.avro", AssetKind::File),
+                    ("data/*.avro", AssetKind::Pattern),
+                    ("s3://bucket/events.avro", AssetKind::Remote),
+                ],
             ),
             (
                 "read_orc",
-                "data/events.orc",
-                "data/part-*.orc",
-                "https://example.org/events.orc",
+                &[
+                    ("data/events.orc", AssetKind::File),
+                    ("data/part-*.orc", AssetKind::Pattern),
+                    ("https://example.org/events.orc", AssetKind::Remote),
+                ],
             ),
             (
                 "read_arrow",
-                "data/events.arrow",
-                "data/shard-?.arrow",
-                "s3://bucket/events.arrow",
+                &[
+                    ("data/events.arrow", AssetKind::File),
+                    ("data/shard-?.arrow", AssetKind::Pattern),
+                    ("s3://bucket/events.arrow", AssetKind::Remote),
+                ],
             ),
             (
                 "iceberg_scan",
-                "warehouse/orders/metadata/v1.metadata.json",
-                "warehouse/orders/metadata/*.json",
-                "s3://warehouse/orders",
+                &[
+                    ("warehouse/ice", AssetKind::Directory),
+                    ("warehouse/ice/metadata/v1.metadata.json", AssetKind::File),
+                    ("warehouse/ice/metadata/V2.METADATA.JSON", AssetKind::File),
+                    ("warehouse/ice/metadata/*.json", AssetKind::Pattern),
+                    ("s3://warehouse/ice", AssetKind::Remote),
+                    (
+                        "s3://warehouse/ice/metadata/v1.metadata.json",
+                        AssetKind::Remote,
+                    ),
+                ],
             ),
             (
                 "delta_scan",
-                "warehouse/events",
-                "warehouse/events-*",
-                "s3://warehouse/events",
+                &[
+                    ("warehouse/events", AssetKind::Directory),
+                    ("warehouse/events-*", AssetKind::Pattern),
+                    ("s3://warehouse/events", AssetKind::Remote),
+                ],
             ),
         ];
 
-        for (reader, file_path, glob_pattern, url) in cases {
-            for (path, expected_kind) in [
-                (file_path, AssetKind::File),
-                (glob_pattern, AssetKind::Pattern),
-                (url, AssetKind::Remote),
-            ] {
+        for (reader, paths) in cases {
+            for &(path, expected_kind) in *paths {
                 let sql = format!("CREATE TABLE r AS SELECT * FROM {reader}('{path}');");
                 let assets = sqlparser_assets(&sql).unwrap();
                 assert_eq!(
