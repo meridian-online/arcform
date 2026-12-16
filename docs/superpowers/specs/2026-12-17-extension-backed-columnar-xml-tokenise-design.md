@@ -30,7 +30,7 @@ All calls below are reversible and stay strictly within existing project archite
 6. **NULL and malformed-XML preservation in `parse-xml`**: Verified live on DuckDB v2.0.1 that `webbed`'s `xml_extract_text(col, xpath)` and `xml_extract_attributes(col, xpath)` return `[]` on a `NULL` column value and `xml_to_json('<broken')` returns `'{}'`. Generated SQL guards `CASE WHEN <col> IS NULL THEN NULL ELSE ... END` (and `WHEN NOT xml_valid(<col>) THEN NULL` in `to_json`) so `NULL` stays `NULL` and malformed XML never silently produces `{}`.
 7. **Argument-dependent `fts` declaration in `tokenise-text`**: Default `tokenizer` is `"standard"` (`fts_tokenize_opensearch_standard`, requiring `fts`), with `"whitespace"` and `"regex"` alternatives. `mode = "stem"` always requires `fts`; `tokens`, `ngrams`, and `tfidf` require `fts` when `tokenizer == "standard"` or `stemmer` is set to a non-`"none"` value, and require no non-static extension otherwise (`ExtensionHint::ByArgument(&["fts"])`).
 8. **DuckDB v2.0.1 lambda syntax**: Verified live on DuckDB v2.0.1 that `->` lambdas raise a Binder Error (`Deprecated lambda arrow (->) detected`). All generated SQL uses `lambda <var>: <expr>`.
-9. **Test split for CI vs live external registries**: Offline tests (recording, schema admission/refusals, `step.extensions` splicing, `operation_model` byte parity, `operation_describe` extension hints, `operation_read`, `rewrite_sql`, lineage lifting, and real DuckDB execution of `read-columnar` `parquet` and `tokenise-text` core SQL modes) run unconditionally in `cargo test --workspace`. Live tests that install `avro`, `delta`, `iceberg`, `orc`, `nanoarrow`, `webbed`, and `fts` over the network carry `#[ignore = "not run by CI: ..."]` matching `tests/vetted_extensions.rs`, and are executed locally with `-- --include-ignored` before PR closeout.
+9. **Test split for CI vs live external registries**: Offline tests (recording, schema admission/refusals, `step.extensions` splicing, `operation_model` byte parity, `operation_describe` extension hints, `operation_read`, `rewrite_sql`, lineage lifting, and real DuckDB execution of `read-columnar` `parquet` and `tokenise-text` core SQL modes) run unconditionally in `cargo test --workspace`. Live tests that install `avro`, `delta`, `iceberg`, `orc`, `nanoarrow`, `webbed`, and `fts` over the network carry `#[ignore = "needs a DuckDB 2.0.1 CLI with network access; ci.yml's build job runs it"]` and are wired into `.github/workflows/ci.yml`'s DuckDB 2.0.1 step (running on `linux_amd64`), as well as run locally on `osx_arm64` with `-- --include-ignored`.
 
 ## Detailed design
 
@@ -38,14 +38,14 @@ All calls below are reversible and stay strictly within existing project archite
 
 #### `src/vetted_extensions.json` and `docs/VETTED_EXTENSIONS.md`
 
-Add two `community` entries in alphabetical order by `name`:
+Add two `community` entries in alphabetical order by `name`, and refresh the top-level probe metadata (`registry_commit: "ee95adbcaaf2"`, `probed: "2026-12-17"`):
 
 | name | source | licence | repository | duckdb_versions | proof |
 |---|---|---|---|---|---|
 | `nanoarrow` | `community` | `MIT` | `paleolimbot/duckdb-nanoarrow` | `["v2.0.0", "v2.0.1"]` | `read an Arrow IPC file, stream and hive-partitioned dataset` |
 | `orc` | `community` | `MIT` | `alitrack/duckdb_orc` | `["v2.0.0", "v2.0.1"]` | `read an Apache ORC file` |
 
-Both were probed against `https://community-extensions.duckdb.org/{v2.0.0,v2.0.1}/{linux_amd64,osx_arm64}/{orc,nanoarrow}.duckdb_extension.gz` (all 8 URLs HTTP 200) and executed on DuckDB v2.0.1 `osx_arm64`. `nanoarrow` carries an MIT `LICENSE` at its registry ref `e390b9b4f8a41e64e41488888defb27d8f1e1421`; `orc` declares `MIT` in its registry descriptor at ref `e2bb83eb1f50531dddf3074b14eb56d85401b8f3` (admitted under the documented rule that a permissive registry declaration stands when no licence file sits at the probed ref). Update the matching prose and table in `docs/VETTED_EXTENSIONS.md` so `tests/vetted_extensions.rs` passes its exact sync check.
+Both were probed against `https://community-extensions.duckdb.org/{v2.0.0,v2.0.1}/{linux_amd64,osx_arm64}/{orc,nanoarrow}.duckdb_extension.gz` (all 8 URLs HTTP 200) and executed with result-asserting proofs on DuckDB v2.0.0 and v2.0.1 on `osx_arm64` (and on DuckDB v2.0.1 `linux_amd64` in CI's `extension_operations -- --include-ignored` step before merge). `nanoarrow` carries an MIT `LICENSE` at its registry ref `e390b9b4f8a41e64e41488888defb27d8f1e1421`; `orc` declares `MIT` in its registry descriptor at ref `e2bb83eb1f50531dddf3074b14eb56d85401b8f3` (admitted under the documented rule that a permissive registry declaration stands when no licence file sits at the probed ref). Update the matching prose and table in `docs/VETTED_EXTENSIONS.md` and update `tests/vetted_extensions.rs` (raising the list count from 12 to 14 and adding `orc` and `nanoarrow` to `each_extension_the_proofs_added_starts_its_step`).
 
 #### `src/introspect.rs`
 
@@ -108,7 +108,7 @@ Add `"read_avro"`, `"read_orc"`, `"read_arrow"`, `"iceberg_scan"`, and `"delta_s
   - `extract_elements`: `CASE WHEN <col> IS NULL THEN NULL ELSE nullif(xml_extract_elements_string(<col>, '<xpath>'[, MAP {...}]), '') END`
   - `attributes`: `CASE WHEN <col> IS NULL THEN NULL ELSE xml_extract_attributes(<col>, '<xpath>'[, MAP {...}]) END`
   - `to_json`: `CASE WHEN <col> IS NULL OR NOT xml_valid(<col>) THEN NULL ELSE xml_to_json(<col>) END`
-  - `validate`: `xml_valid(<col>)`
+  - `validate`: `CASE WHEN <col> IS NULL THEN NULL ELSE xml_valid(<col>) END`
 
 ### 4. `tokenise-text` (`Stage::Model`)
 

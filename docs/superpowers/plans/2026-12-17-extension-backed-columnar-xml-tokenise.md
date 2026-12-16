@@ -4,13 +4,7 @@
 
 ## Local test environment
 
-On macOS with DuckDB v2.0.1 installed separately from Homebrew:
-
-```bash
-export DUCKDB_LIB_DIR=/Users/hugh/arc-builds/libduckdb-v2.0.1
-export DYLD_LIBRARY_PATH=/Users/hugh/arc-builds/libduckdb-v2.0.1
-export PATH="/Users/hugh/arc-builds/libduckdb-v2.0.1:$PATH"
-```
+Where `libduckdb` is not on the default linker path, point `DUCKDB_LIB_DIR`, `DYLD_LIBRARY_PATH` (or `LD_LIBRARY_PATH`), and `PATH` at the unpacked official DuckDB v2.0.1 shared library and CLI directory as documented in `CLAUDE.md` ("Known issues").
 
 ## Task list and dependencies
 
@@ -26,20 +20,22 @@ export PATH="/Users/hugh/arc-builds/libduckdb-v2.0.1:$PATH"
 **Files:**
 - Modify `src/vetted_extensions.json`
 - Modify `docs/VETTED_EXTENSIONS.md`
+- Modify `tests/vetted_extensions.rs`
 - Modify `src/introspect.rs`
 
 **Steps:**
-1. Add `nanoarrow` (`community`, `MIT`, `paleolimbot/duckdb-nanoarrow`, `["v2.0.0", "v2.0.1"]`) and `orc` (`community`, `MIT`, `alitrack/duckdb_orc`, `["v2.0.0", "v2.0.1"]`) in alphabetical order to `src/vetted_extensions.json`.
+1. Add `nanoarrow` (`community`, `MIT`, `paleolimbot/duckdb-nanoarrow`, `["v2.0.0", "v2.0.1"]`) and `orc` (`community`, `MIT`, `alitrack/duckdb_orc`, `["v2.0.0", "v2.0.1"]`) in alphabetical order to `src/vetted_extensions.json`, updating `registry_commit` (`"ee95adbcaaf2"`) and `probed` (`"2026-12-17"`).
 2. Add the matching rows and updated probe prose to `docs/VETTED_EXTENSIONS.md` so the markdown table matches `src/vetted_extensions.json` byte-for-byte.
-3. Add `"read_avro"`, `"read_orc"`, `"read_arrow"`, `"iceberg_scan"`, and `"delta_scan"` to `is_file_reader` in `src/introspect.rs`.
-4. Add unit tests in `src/introspect.rs` proving each of the five readers lifts file paths, glob patterns, and URLs as `File`, `Pattern`, and `Remote` inputs rather than opaque table names.
-5. Run verification and commit.
+3. Update `tests/vetted_extensions.rs`: raise the list count assertions in `the_page_and_the_list_arc_holds_are_the_same_list` from 12 to 14, and add `"orc"` and `"nanoarrow"` to `each_extension_the_proofs_added_starts_its_step`.
+4. Add `"read_avro"`, `"read_orc"`, `"read_arrow"`, `"iceberg_scan"`, and `"delta_scan"` to `is_file_reader` in `src/introspect.rs`.
+5. Add unit tests in `src/introspect.rs` proving each of the five readers lifts file paths, glob patterns, and URLs as `File`, `Pattern`, and `Remote` inputs rather than opaque table names.
+6. Run verification and commit.
 
 **Verification command:**
 ```bash
-cargo test --lib -- extension_meta:: introspect::tests:: && cargo test --test vetted_extensions -- the_list_on_the_page_matches
+cargo test --lib -- extension_meta:: introspect::tests:: && cargo test --test vetted_extensions -- the_page_and_the_list_arc_holds_are_the_same_list each_extension_the_proofs_added_starts_its_step
 ```
-**Expected result:** All `extension_meta`, `introspect`, and vetted-list sync tests pass with 0 failures.
+**Expected result:** All `extension_meta`, `introspect`, and vetted-list sync/proof tests pass with 0 failures.
 
 ---
 
@@ -77,6 +73,7 @@ cargo test --lib -- record:: words:: && cargo test --no-default-features --test 
 - Modify `tests/operation_catalogue.rs`
 - Modify `tests/mcp_operation_describe.rs`
 - Modify `tests/operation_model.rs`
+- Modify `.github/workflows/ci.yml`
 - Create `tests/extension_operations.rs`
 
 **Steps:**
@@ -85,7 +82,7 @@ cargo test --lib -- record:: words:: && cargo test --no-default-features --test 
 3. Update `tests/operation_model.rs` with cases for `read-columnar`, `parse-xml`, and `tokenise-text` verifying byte-for-byte SQL parity, notes parity, and `extensions` parity between `operation_model` and `arc operation record`.
 4. Create `tests/extension_operations.rs` with:
    - Offline tests (unconditional in CI): recording all three operations, verifying `arcform.yaml` `extensions:` sequence splicing (and omission for `read-columnar` `parquet` and `tokenise-text` pure-core modes), `LOAD`-only generated SQL, `arc operation read`, `rewrite_sql` updating `step.extensions` when format/stemmer changes, refusal matrix for every invalid combination, and end-to-end `arc run` execution of pure-core paths (`read-columnar` `parquet` with options/globs; `tokenise-text` `tokens`/`ngrams`/`tfidf` with `whitespace` and `regex` tokenisers, `stop_words`, `min_length`, `keep_empty`, NULLs, empty strings).
-   - Live DuckDB v2.0.1 tests (`#[ignore = "not run by CI: installs live avro, delta, iceberg, orc, nanoarrow, webbed, and fts builds from external registries over the network"]`): end-to-end `arc operation record` + `arc run` proving:
+   - Live DuckDB v2.0.1 tests (`#[ignore = "needs a DuckDB 2.0.1 CLI with network access; ci.yml's build job runs it"]`, wired into `.github/workflows/ci.yml`'s DuckDB 2.0.1 step so `linux_amd64` CI runs them alongside local `osx_arm64` runs): end-to-end `arc operation record` + `arc run` proving:
      - `read-columnar` on real `avro`, `orc`, `arrow` (file, stream, hive-partitioned glob), `delta` (current + `version = 0` time travel), and `iceberg` (with `allow_moved_paths = true` and snapshot time travel).
      - `parse-xml` on `extract` (single, typed cast, multi-`fields`, namespace-bound XPath), `extract_all`, `extract_elements`, `attributes`, `to_json` (including malformed XML -> NULL), `validate`, `keep_source: false`, NULL preservation, and column-clash rollback.
      - `tokenise-text` with `fts` on `tokens` (`standard` tokeniser + English/French `stemmer` + `stop_words` + `min_length` + `keep_empty`), `stem` (English & Porter, NULL & empty string preservation, `keep_source: false`), `ngrams` (bigrams/trigrams + `stemmer`), and `tfidf` (exact values matching `tf * ln(total_docs / df)` + stemming).
