@@ -24,7 +24,7 @@ Where `libduckdb` is not on the default linker path, point `DUCKDB_LIB_DIR`, `DY
 - Modify `src/introspect.rs`
 
 **Steps:**
-1. Add `nanoarrow` (`community`, `MIT`, `paleolimbot/duckdb-nanoarrow`, `["v2.0.0", "v2.0.1"]`) and `orc` (`community`, `MIT`, `alitrack/duckdb_orc`, `["v2.0.0", "v2.0.1"]`) in alphabetical order to `src/vetted_extensions.json`, updating `registry_commit` (`"ee95adbcaaf2"`) and `probed` (`"2026-12-17"`).
+1. Add `nanoarrow` (`community`, `MIT`, `paleolimbot/duckdb-nanoarrow`, `["v2.0.1"]`) and `orc` (`community`, `MIT`, `alitrack/duckdb_orc`, `["v2.0.1"]`) in alphabetical order to `src/vetted_extensions.json`, updating `registry_commit` (`"ee95adbcaaf2"`) and `probed` (`"2026-12-17"`).
 2. Add the matching rows and updated probe prose to `docs/VETTED_EXTENSIONS.md` so the markdown table matches `src/vetted_extensions.json` byte-for-byte.
 3. Update `tests/vetted_extensions.rs`: raise the list count assertions in `the_page_and_the_list_arc_holds_are_the_same_list` from 12 to 14, and add `"orc"` and `"nanoarrow"` to `each_extension_the_proofs_added_starts_its_step`.
 4. Add `"read_avro"`, `"read_orc"`, `"read_arrow"`, `"iceberg_scan"`, and `"delta_scan"` to `is_file_reader` in `src/introspect.rs`.

@@ -2,7 +2,7 @@
 
 ## Goals
 
-1. Admit `orc` and `nanoarrow` to `src/vetted_extensions.json` and `docs/VETTED_EXTENSIONS.md` after verifying dual-platform (`linux_amd64`, `osx_arm64`) builds for DuckDB `v2.0.0` and `v2.0.1`, permissive licences, and passing proofs on DuckDB v2.0.1.
+1. Admit `orc` and `nanoarrow` to `src/vetted_extensions.json` and `docs/VETTED_EXTENSIONS.md` for DuckDB `v2.0.1` after verifying dual-platform (`linux_amd64`, `osx_arm64`) builds, permissive licences, and passing proofs on DuckDB v2.0.1 (`osx_arm64` locally and `linux_amd64` via the CI test added in Task 3).
 2. Extend `is_file_reader` in `src/introspect.rs` with `read_avro`, `read_orc`, `read_arrow`, `iceberg_scan`, and `delta_scan` so both SQL lineage readers lift file, directory, glob, and remote paths as asset inputs rather than opaque table function names.
 3. Add three extension-backed DuckDB SQL operations to `CATALOGUE` via a new private submodule `src/record/extension_ops.rs` (wired through CLI, `arcform::spec::operation_model`, `arcform::words`, `src/operations.json`, and `arc mcp`), declaring required non-static extensions through `Operation.extensions` / `Operation.extension_hint` and emitting `LOAD`-only SQL via `load_extensions_sql`:
    - `read-columnar` (`Stage::Connect`): read Parquet, Avro, ORC, Arrow IPC, Delta Lake, and Apache Iceberg tables.
@@ -42,14 +42,14 @@ Add two `community` entries in alphabetical order by `name`, and refresh the top
 
 | name | source | licence | repository | duckdb_versions | proof |
 |---|---|---|---|---|---|
-| `nanoarrow` | `community` | `MIT` | `paleolimbot/duckdb-nanoarrow` | `["v2.0.0", "v2.0.1"]` | `read an Arrow IPC file, stream and hive-partitioned dataset` |
-| `orc` | `community` | `MIT` | `alitrack/duckdb_orc` | `["v2.0.0", "v2.0.1"]` | `read an Apache ORC file` |
+| `nanoarrow` | `community` | `MIT` | `paleolimbot/duckdb-nanoarrow` | `["v2.0.1"]` | `read an Arrow IPC file, stream and hive-partitioned dataset` |
+| `orc` | `community` | `MIT` | `alitrack/duckdb_orc` | `["v2.0.1"]` | `read an Apache ORC file` |
 
-Both were probed against `https://community-extensions.duckdb.org/{v2.0.0,v2.0.1}/{linux_amd64,osx_arm64}/{orc,nanoarrow}.duckdb_extension.gz` (all 8 URLs HTTP 200) and executed with result-asserting proofs on DuckDB v2.0.0 and v2.0.1 on `osx_arm64` (and on DuckDB v2.0.1 `linux_amd64` in CI's `extension_operations -- --include-ignored` step before merge). `nanoarrow` carries an MIT `LICENSE` at its registry ref `e390b9b4f8a41e64e41488888defb27d8f1e1421`; `orc` declares `MIT` in its registry descriptor at ref `e2bb83eb1f50531dddf3074b14eb56d85401b8f3` (admitted under the documented rule that a permissive registry declaration stands when no licence file sits at the probed ref). Update the matching prose and table in `docs/VETTED_EXTENSIONS.md` and update `tests/vetted_extensions.rs` (raising the list count from 12 to 14 and adding `orc` and `nanoarrow` to `each_extension_the_proofs_added_starts_its_step`).
+Both were probed against `https://community-extensions.duckdb.org/v2.0.1/{linux_amd64,osx_arm64}/{orc,nanoarrow}.duckdb_extension.gz` (HTTP 200 on both platforms) and executed with result-asserting proofs on DuckDB v2.0.1 on `osx_arm64` (with `linux_amd64` v2.0.1 executed in CI once Task 3 adds `extension_operations -- --include-ignored` to `.github/workflows/ci.yml`). `nanoarrow` carries an MIT `LICENSE` at its registry ref `e390b9b4f8a41e64e41488888defb27d8f1e1421`; `orc` declares `MIT` in its registry descriptor at ref `e2bb83eb1f50531dddf3074b14eb56d85401b8f3` (admitted under the documented rule that a permissive registry declaration stands when no licence file sits at the probed ref). Update the matching prose and table in `docs/VETTED_EXTENSIONS.md` and update `tests/vetted_extensions.rs` (raising the list count from 12 to 14 and adding `orc` and `nanoarrow` to `each_extension_the_proofs_added_starts_its_step`).
 
 #### `src/introspect.rs`
 
-Add `"read_avro"`, `"read_orc"`, `"read_arrow"`, `"iceberg_scan"`, and `"delta_scan"` to `is_file_reader` (shared by both the DuckDB lineage reader and the `sqlparser-rs` fallback reader). Each lifts its first path argument (or path list) as a `File`, `Pattern`, or `Remote` asset input rather than an opaque table function name.
+Add `"read_avro"`, `"read_orc"`, `"read_arrow"`, `"iceberg_scan"`, and `"delta_scan"` to `is_file_reader` (shared by both the DuckDB lineage reader and the `sqlparser-rs` fallback reader). Local non-glob paths passed to `delta_scan`, and local non-glob paths passed to `iceberg_scan` that do not end in `.json`, classify as `AssetKind::Directory` (so `hash_directory_contents` hashes them cleanly and unchanged re-runs skip); `iceberg_scan` on `.json` metadata files and `read_avro`/`read_orc`/`read_arrow` classify as `File`, globs as `Pattern`, and URLs as `Remote`.
 
 ### 2. `read-columnar` (`Stage::Connect`)
 
